@@ -166,6 +166,9 @@ test "L2 REPL foreground control: Ctrl+B preserves the old Session on failed rep
     try frontend.handoff(try fixture.config(server, "222222222222222222222222"), options());
     try server.waitUntilResponseGated();
     try std.testing.expectEqual(@as(usize, 1), frontend.backgroundCount());
+    const running_footer = try frontend.footerSnapshot(a);
+    try std.testing.expectEqual(@as(usize, 1), running_footer.agents.total);
+    try std.testing.expectEqual(@as(usize, 1), running_footer.agents.running);
     try std.testing.expectEqualStrings("222222222222222222222222", frontend.session().session_id);
     try std.testing.expectEqual(@as(u64, 0), frontend.session().message_count);
     const old_request = server.requestAt(0) orelse return error.MissingRequest;
@@ -181,6 +184,9 @@ test "L2 REPL foreground control: Ctrl+B preserves the old Session on failed rep
     const background = frontend.background(0);
     try std.testing.expect(background == .completed);
     try std.testing.expectEqual(wire.STOP_END_TURN, background.completed.stop_reason_code);
+    const idle_footer = try frontend.footerSnapshot(a);
+    try std.testing.expectEqual(@as(usize, 1), idle_footer.agents.total);
+    try std.testing.expectEqual(@as(usize, 0), idle_footer.agents.running);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "foreground only") != null);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "background only") == null);
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());

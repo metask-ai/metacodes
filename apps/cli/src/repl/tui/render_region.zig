@@ -36,6 +36,7 @@ const model_command = @import("../model_command.zig");
 const msg_queue = @import("../msg_queue.zig");
 const agent_tree = @import("widget/agent_tree.zig");
 const task_list = @import("widget/task_list.zig");
+const footer_widget = @import("widget/footer.zig");
 const teamwork_board = @import("../teamwork_board.zig");
 const agent_job_registry = @import("metacodes-internal").core.agent_job_registry;
 const task_store = @import("metacodes-internal").core.task_store;
@@ -1596,120 +1597,42 @@ pub const RenderRegion = struct {
     /// mode part 用 modeColor 单独着色(acceptEdits→magenta/bypass·dontAsk→red/auto→yellow);
     /// 其余文字 dim。token 用量走 /cost,不进 footer。
     fn drawFooter(self: *RenderRegion, w: *std.Io.Writer, app: *const app_mod.App) void {
-        const th = self.theme;
-        // The footer is the region's last row and must never wrap: an
-        // autowrapping terminal (every real one) spills a longer line onto rows
-        // the region does not count, and at the bottom of the screen that
-        // scroll pushes the region's top rows into the scrollback for good.
-        // Everything stays inside cols - 1, like the MCP notice below.
-        var room: usize = if (self.cols > 1) self.cols - 1 else 0;
-        // An armed exit press takes the whole footer line (Claude Code).
         if (self.exitHint()) |text| {
-            w.writeAll(th.dim) catch {};
-            if (room > 0) {
-                w.writeAll(" ") catch {};
-                _ = writeClippedWidth(w, text, room - 1);
-            }
-            w.writeAll(th.reset) catch {};
+            footer_widget.draw(w, self.cols, self.theme, .{
+                .mode = .default,
+                .generating = self.inGeneration(),
+                .editor = self.editorView(),
+                .exit_hint = text,
+                .agents = .{ .running = 0, .total = 0 },
+                .newline_hint = "",
+                .notice = null,
+            });
             return;
         }
-        const sb = @import("widget/status_bar.zig");
-        // mode 真相源 = app.permission_ctx.mode(live):输入期与 config 同步,生成期 watcher
-        // (Shift+Tab)直接写它 → spinner tick 重画即反映(修 #11 生成期不联动)。
-        // self.ui.footer.mode 仅当 ctx 为 default 但 footer 被 .usage 喂过非默认值时兜底(罕见)。
         const live = app.permission_ctx.modeValue();
-        const mode_pm = if (live != .default) live else self.ui.footer.mode;
-        const sym = sb.modeSymbol(mode_pm);
-        const title = sb.modeTitle(mode_pm);
-        // 缓冲含粘贴占位符 `[Pasted text #N +M lines]`(空闲期)→ footer 整条换成
-        // `paste again to expand`(对齐真 cc v2.1.172:连 mode part 一起替换),占位符删后自动复原。
-        const paste_placeholder = !self.inGeneration() and
-            std.mem.indexOf(u8, self.editorView(), "[Pasted text #") != null;
-        const show_mode = title.len != 0 and !paste_placeholder; // default/prompt 或占位符态 → 不显 mode part
-
-        // mode part 纯文本(用于宽度计算,不含 SGR)。cc 格式:非 default → `{sym} {title} on (shift+tab to cycle)`;
-        // default → 无 mode part(下方 hint 显 `? for shortcuts`)。对齐 cc 真实 footer。
-        var mode_buf: [96]u8 = undefined;
-        const mode_plain = if (show_mode)
-            (std.fmt.bufPrint(&mode_buf, " {s} {s} on (shift+tab to cycle)", .{ sym, title }) catch "")
-        else
-            "";
-        // default 态显 `? for shortcuts`;非 default 已在 mode part 含 cycle 提示,hint 留空。
-        // 生成期(self.inGeneration()):右接 `esc to interrupt`(对齐 cc:中断提示在 footer 非 spinner 行)。
-        // cc 实测:非 default → `{mode part} · esc to interrupt`(有 `· ` 分隔);default → `esc to interrupt`。
-        // agent 区域(对齐实拍 v2.1.168):
-        //   生成期 + 有 running agent → 追加 ` · ↓ to manage`(进 switcher 选择)。
-        //   空闲期 + 有 agent(running/done 均可查看)→ 追加 ` · ← for agents`。
-        var has_running_agents = false;
-        var has_any_agents = false;
+        const mode = if (live != .default) live else self.ui.footer.mode;
+        var agents: footer_widget.Agents = .{ .running = 0, .total = 0 };
         if (app.agentJobsPtr()) |reg| {
-            // Same scope as the tree and switcher, so a main session handed
-            // off with Ctrl+B keeps its `← for agents` entry (#219).
             const scope = app.agentJobScope();
-            has_running_agents = reg.runningCountInScope(scope) > 0;
-            has_any_agents = reg.totalCountInScope(scope) > 0;
+            agents.running = reg.runningCountInScope(scope);
+            agents.total = reg.totalCountInScope(scope);
         }
-        var hint_buf: [96]u8 = undefined;
-        const hint: []const u8 = blk: {
-            if (self.inGeneration()) {
-                const base = if (show_mode) " · esc to interrupt" else " esc to interrupt";
-                if (has_running_agents) {
-                    break :blk std.fmt.bufPrint(&hint_buf, "{s} · ↓ to manage", .{base}) catch base;
-                }
-                break :blk base;
-            }
-            // 空闲期。
-            // 占位符态:整条 footer = `paste again to expand`(show_mode 已被置 false)。
-            if (paste_placeholder) break :blk " paste again to expand";
-            // 多行编辑中:显示当前终端的换行方式(对齐真 cc getNewlineInstructions,按 cc-zig 实际能力:
-            // 白名单终端 shift+⏎,Apple Terminal 等 \+⏎)。提示最有用时=正在组多行。
-            const multiline = std.mem.indexOfScalar(u8, self.editorView(), '\n') != null;
-            if (multiline) {
-                break :blk std.fmt.bufPrint(&hint_buf, "  {s}", .{input.newlineHint()}) catch " ? for shortcuts";
-            }
-            // `?` and `←` only act on an empty prompt, so a draft hides both
-            // hints (Claude Code).
-            if (self.editorView().len != 0) break :blk "";
-            const base = if (show_mode) "" else " ? for shortcuts";
-            if (has_any_agents) {
-                break :blk std.fmt.bufPrint(&hint_buf, "{s} · ← for agents", .{base}) catch base;
-            }
-            break :blk base;
-        };
-
-        // 写:mode part 用 modeColor 着色,其余 dim。cc footer 纯左对齐快捷键,**无右侧 token**
-        // (对齐 cc:footer 行只左对齐文案;token 用量走 /cost)。
-        if (show_mode) {
-            w.writeAll(sb.modeColor(th, mode_pm)) catch {};
-            room -= writeClippedWidth(w, mode_plain, room);
-            w.writeAll(th.reset) catch {};
-        }
-        w.writeAll(th.dim) catch {};
-        room -= writeClippedWidth(w, hint, room);
-        w.writeAll(th.reset) catch {};
-
-        // MCP servers connecting in the background, then the ones that
-        // failed (Claude Code's "1 MCP server failed · /mcp"). It is not a
-        // key hint, so a draft keeps it; it is dropped when it does not fit
-        // on the line, which must never wrap.
         var notice_buf: [96]u8 = undefined;
         const mcp_startup = @import("metacodes-runner").app.mcp_startup;
-        if (mcp_startup.notice(app.mcp_status.snapshot(), &notice_buf)) |n| {
-            const lead: []const u8 = if (mode_plain.len == 0 and hint.len == 0) " " else " · ";
-            const used = term.displayWidth(mode_plain) + term.displayWidth(hint);
-            const need = term.displayWidth(lead) + term.displayWidth(n.text);
-            if (used + need < self.cols) {
-                w.writeAll(th.dim) catch {};
-                w.writeAll(lead) catch {};
-                w.writeAll(switch (n.tone) {
-                    .progress => th.dim,
-                    .warning => th.warn,
-                    .failure => th.danger,
-                }) catch {};
-                w.writeAll(n.text) catch {};
-                w.writeAll(th.reset) catch {};
-            }
-        }
+        const notice = mcp_startup.notice(app.mcp_status.snapshot(), &notice_buf);
+        footer_widget.draw(w, self.cols, self.theme, .{
+            .mode = footer_widget.nativeMode(mode),
+            .generating = self.inGeneration(),
+            .editor = self.editorView(),
+            .exit_hint = null,
+            .agents = agents,
+            .newline_hint = input.newlineHint(),
+            .notice = if (notice) |n| .{ .text = n.text, .tone = switch (n.tone) {
+                .progress => .progress,
+                .warning => .warning,
+                .failure => .failure,
+            } } else null,
+        });
     }
 
     /// Replace the generating spinner's verb (a turn that first waits on
@@ -3108,26 +3031,7 @@ fn writeTruncatedWidth(w: *std.Io.Writer, s: []const u8, max_w: usize) void {
 
 /// Write at most `max_w` display columns of `s` (an ellipsis included when it
 /// is cut) and return the columns written.
-fn writeClippedWidth(w: *std.Io.Writer, s: []const u8, max_w: usize) usize {
-    if (max_w == 0) return 0;
-    if (displayWidth(s) <= max_w) {
-        w.writeAll(s) catch {};
-        return displayWidth(s);
-    }
-    var vis: usize = 0;
-    var i: usize = 0;
-    while (i < s.len) {
-        const nb = nextCharBytes(s, i);
-        const end = @min(i + nb, s.len);
-        const cw = displayWidth(s[i..end]);
-        if (vis + cw > max_w - 1) break;
-        w.writeAll(s[i..end]) catch {};
-        vis += cw;
-        i = end;
-    }
-    w.writeAll("…") catch {};
-    return vis + 1;
-}
+const writeClippedWidth = footer_widget.writeClippedWidth;
 
 fn capabilityChips(app: *const app_mod.App, model: []const u8, buf: []u8) []const u8 {
     var len: usize = 0;

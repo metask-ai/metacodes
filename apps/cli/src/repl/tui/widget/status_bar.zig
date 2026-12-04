@@ -14,6 +14,7 @@ const app_mod = @import("metacodes-runner").app_root;
 const types = @import("metacodes-internal").types;
 const verbs = @import("../verbs.zig");
 const Theme = @import("../theme.zig").Theme;
+const footer = @import("footer.zig");
 
 pub const StatusBar = struct {
     /// idle 形态:写一行到 writer,返回 1。
@@ -190,33 +191,19 @@ pub fn modeName(m: types.PermissionMode) []const u8 {
 /// footer mode part 的人话标题(对齐 cc PermissionMode.ts title,小写化后接 " on")。
 /// default/prompt 返回 ""——调用方据此跳过 mode part(对齐 cc isDefaultMode)。
 pub fn modeTitle(m: types.PermissionMode) []const u8 {
-    return switch (m) {
-        .default, .prompt => "",
-        .accept_edits => "accept edits",
-        .bypass_permissions, .bypass => "bypass permissions",
-        .dont_ask => "don't ask",
-        .auto => "auto mode",
-    };
+    return footer.modeTitle(footer.nativeMode(m));
 }
 
 /// footer mode part 前缀符号(对齐 cc PermissionMode.ts symbol):非 default=⏵⏵。
 pub fn modeSymbol(m: types.PermissionMode) []const u8 {
-    return switch (m) {
-        .default, .prompt => "",
-        .accept_edits, .bypass_permissions, .bypass, .dont_ask, .auto => "\u{23f5}\u{23f5}",
-    };
+    return footer.modeSymbol(footer.nativeMode(m));
 }
 
 /// footer mode part 着色(对齐 cc getModeColor 的 ansi 降级列):
 /// acceptEdits→autoAccept(ansi:magenta) / bypass·dontAsk→error(ansi:red=danger) /
 /// auto→warning(ansi:yellow=warn)。
 pub fn modeColor(theme: Theme, m: types.PermissionMode) []const u8 {
-    return switch (m) {
-        .default, .prompt => theme.dim,
-        .accept_edits => theme.mode_accept,
-        .bypass_permissions, .bypass, .dont_ask => theme.danger,
-        .auto => theme.warn,
-    };
+    return footer.modeColor(theme, footer.nativeMode(m));
 }
 
 /// token 数紧凑格式:<1K 原样;<1M "1.2K";>=1M "1.23M"。(从 statusline.zig 收敛)
