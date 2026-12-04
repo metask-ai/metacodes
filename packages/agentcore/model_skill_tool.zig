@@ -800,6 +800,7 @@ test "Skill execution policy cannot re-authorize a denied MCP base tool" {
     environment.current_frame = root;
     environment.base_policy = Deny.policy();
     environment.mcp_view = null;
+    environment.configured_servers = null;
     environment.mcp_restrictions = .empty;
     environment.base_mcp_restriction_count = 0;
     try std.testing.expect(!environment.executionPolicy().allowsTool(model_name));
@@ -892,6 +893,7 @@ test "Skill execution policy matches MCP metadata against canonical tool identit
     environment.current_frame = root;
     environment.base_policy = null;
     environment.mcp_view = &view;
+    environment.configured_servers = null;
     environment.mcp_restrictions = .empty;
     environment.base_mcp_restriction_count = 0;
     defer environment.mcp_restrictions.deinit(std.testing.allocator);

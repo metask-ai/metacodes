@@ -250,6 +250,9 @@ status, compatibility boundaries, and entry points are defined by
   `util.path`, `util.spawn`); the old names still point there.
 ### Fixed
 
+- AgentCore bundle creation resolves relative installation prefixes before
+  invoking native archive tools and consumer builds.
+
 - **An idle AgentCore Session remains readable while its background shell runs.**
   Reading its description no longer returns `BUSY` solely because of that job.
   Exporting a checkpoint still requires the job to finish or be stopped.

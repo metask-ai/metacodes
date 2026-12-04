@@ -22663,18 +22663,18 @@ test "L2 run policy: project_instructions puts the workspace's CLAUDE.md chain i
     try std.testing.expect(std.mem.indexOf(u8, try firstReminder(body), "PROJECT_RULE_MARKER") != null);
 }
 
-test "L2 task tools: a process-only tool such as EnterWorktree is still refused" {
+test "L2 task tools: cron tools require Runtime enablement instead of explicit selection" {
     const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
     var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
     defer api.bufferRelease()(&diagnostic);
-    const batch = [_]wire.BytesViewV1{sdk.bytesView("EnterWorktree")};
+    const batch = [_]wire.BytesViewV1{sdk.bytesView("CronCreate")};
     var config = std.mem.zeroes(wire.RuntimeConfigV1);
     config.struct_size = @sizeOf(wire.RuntimeConfigV1);
     config.builtin_tools = &batch;
     config.builtin_tool_count = batch.len;
     var runtime: ?*wire.RuntimeHandle = null;
-    try std.testing.expect(api.runtime().create()(&config, null, &runtime, &diagnostic) != wire.STATUS_OK);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, api.runtime().create()(&config, null, &runtime, &diagnostic));
     try std.testing.expect(runtime == null);
 }
 
