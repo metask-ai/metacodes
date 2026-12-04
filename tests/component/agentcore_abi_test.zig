@@ -19321,6 +19321,10 @@ test "L2 mcp management: edit_configuration adds, replaces and removes a server 
     try std.testing.expect(removed.get("still_configured").? == .null);
     _ = try expectProviderRefusal(&fixture, try tableCall(&fixture, mcp.editConfiguration(), "{\"action\":\"remove\",\"name\":\"docs\"}"), wire.STATUS_INVALID_ARGUMENT, "server_not_found");
     _ = try expectProviderRefusal(&fixture, try tableCall(&fixture, mcp.editConfiguration(), try std.fmt.allocPrint(a, "{{\"action\":\"remove\",\"name\":\"shared\",\"workspace_root\":{s}}}", .{workspace_json})), wire.STATUS_INVALID_ARGUMENT, "configured_elsewhere");
+
+    const configured = try expectProviderOk(&fixture, try tableCall(&fixture, mcp.connectConfigured(), try std.fmt.allocPrint(a, "{{\"workspace_root\":{s}}}", .{workspace_json})));
+    try expectFixtureShape(&fixture, configured, "mcp_configured");
+    try std.testing.expectEqualStrings("connecting", configured.get("state").?.string);
 }
 
 test "L2 skill overrides and agents: set_overrides writes the project's local settings and reports each Skill's state, and agents.list names every agent with its origin" {
