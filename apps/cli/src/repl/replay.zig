@@ -20,7 +20,7 @@ const msg = @import("metacodes-internal").core.message;
 const Conversation = @import("metacodes-internal").core.conversation.Conversation;
 const host_injection_meter = @import("metacodes-internal").core.host_injection_meter;
 const agent_loop = @import("metacodes-internal").core.agent_loop;
-const SessionId = @import("metacodes-internal").core.session_id.SessionId;
+const transcript = @import("transcript.zig");
 const session_service = @import("../session_service.zig");
 const user_echo = @import("user_echo.zig");
 const cmd_output = @import("cmd_output.zig");
@@ -65,6 +65,37 @@ pub const Step = union(enum) {
 /// What replaying `messages` writes, in order (owned slice; the steps borrow
 /// from `messages`).
 pub fn plan(allocator: std.mem.Allocator, messages: []const msg.Message) error{OutOfMemory}![]Step {
+    return planMessages(allocator, messages, true);
+}
+
+pub fn planStored(arena: std.mem.Allocator, messages: []const transcript.Message) error{OutOfMemory}![]Step {
+    const views = try arena.alloc(msg.Message, messages.len);
+    for (messages, views) |message, *view| {
+        var blocks: std.ArrayList(msg.Block) = .empty;
+        for (message.blocks) |block| switch (block) {
+            .text => |text| if (!text.host_injected or message.origin == .host or std.mem.eql(u8, text.text, agent_loop.CONTINUE_AFTER_TRUNCATION)) try blocks.append(arena, .{ .text = text.text }),
+            .thinking => |text| try blocks.append(arena, .{ .thinking = text }),
+            .image => |image| try blocks.append(arena, .{ .image = .{ .media_type = image.media_type, .data = image.data } }),
+            .tool_use => |tool| try blocks.append(arena, .{ .tool_use = .{ .id = tool.id, .name = tool.name, .input = tool.input } }),
+            .tool_result => |result| try blocks.append(arena, .{ .tool_result = .{ .tool_use_id = result.tool_use_id, .content = result.content, .is_error = result.is_error } }),
+            .reasoning_item => {},
+        };
+        view.* = .{
+            .role = switch (message.role) {
+                .user => .user,
+                .assistant => .assistant,
+            },
+            .origin = switch (message.origin) {
+                .participant => .participant,
+                .host => .host,
+            },
+            .blocks = try blocks.toOwnedSlice(arena),
+        };
+    }
+    return planMessages(arena, views, false);
+}
+
+fn planMessages(allocator: std.mem.Allocator, messages: []const msg.Message, classify_host_text: bool) error{OutOfMemory}![]Step {
     var calls = std.StringHashMap(msg.ToolUse).init(allocator);
     defer calls.deinit();
     for (messages) |m| for (m.blocks) |b| if (b == .tool_use) try calls.put(b.tool_use.id, b.tool_use);
@@ -106,8 +137,7 @@ pub fn plan(allocator: std.mem.Allocator, messages: []const msg.Message) error{O
                 }
                 if (m.blocks.len == 1 and m.blocks[0] == .text) {
                     const text = m.blocks[0].text;
-                    // Gate texts recorded before Message.origin existed.
-                    if (host_injection_meter.isHostInjectedText(text)) continue;
+                    if (classify_host_text and host_injection_meter.isHostInjectedText(text)) continue;
                     if (session_service.macroCommand(text)) |command| {
                         try steps.append(allocator, .{ .command = command });
                         continue;
@@ -174,7 +204,17 @@ pub fn replay(allocator: std.mem.Allocator, target: Target, conversation: *Conve
     defer conversation.unlockSnapshot();
     const steps = try plan(allocator, conversation.messages.items);
     defer allocator.free(steps);
+    try writeSteps(allocator, target, steps);
+}
 
+pub fn replayStored(allocator: std.mem.Allocator, target: Target, snapshot: *const transcript.Snapshot) error{OutOfMemory}!void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const steps = try planStored(arena.allocator(), snapshot.messages);
+    try writeSteps(allocator, target, steps);
+}
+
+fn writeSteps(allocator: std.mem.Allocator, target: Target, steps: []const Step) error{OutOfMemory}!void {
     var tb: TuiBackend = .{
         .region = target.region,
         .theme = target.theme,
@@ -182,8 +222,7 @@ pub fn replay(allocator: std.mem.Allocator, target: Target, conversation: *Conve
         .colorize = true,
         .verbose = target.verbose,
     };
-    const ui = tb.backend();
-    const session = SessionId.single;
+    defer tb.deinit();
     // A call whose result is not stored (the session ended mid-tool) must not
     // leave its live card behind for the next frame.
     var open_calls: std.ArrayList([]const u8) = .empty;
@@ -227,30 +266,30 @@ pub fn replay(allocator: std.mem.Allocator, target: Target, conversation: *Conve
             target.region.writeGenText(shaped.items);
         },
         .stream => |blocks| {
-            ui.emitEvent(session, .stream_begin);
+            tb.emitAbi(&.{ .output_segment_begin = .{ .index = 0, .turn = 0, .group = 0 } });
             for (blocks) |b| switch (b) {
                 .thinking => target.region.writeThinkingSummary(),
-                .text => |t| ui.emitEvent(session, .{ .text_chunk = t }),
+                .text => |t| tb.emitAbi(&.{ .text_chunk = t }),
                 else => {},
             };
-            ui.emitEvent(session, .stream_done);
+            tb.emitAbi(&.stream_done);
         },
         .tool_start => |call| {
             try open_calls.append(allocator, call.id);
-            ui.emitEvent(session, .{ .tool_start = .{ .id = call.id, .name = call.name, .input = call.input } });
+            tb.emitAbi(&.{ .tool_start = .{ .id = call.id, .name = call.name, .input = call.input } });
         },
         .tool_result => |r| {
             for (open_calls.items, 0..) |id, i| if (std.mem.eql(u8, id, r.id)) {
                 _ = open_calls.swapRemove(i);
                 break;
             };
-            ui.emitEvent(session, .{ .tool_result = .{ .id = r.id, .name = r.name, .input = r.input, .content = r.content, .is_error = r.is_error } });
+            tb.emitAbi(&.{ .tool_result = .{ .id = r.id, .name = r.name, .input = r.input, .content = r.content, .is_error = r.is_error } });
         },
-        .end_round => ui.emitEvent(session, .clear_current_tool),
-        .continuation => ui.emitEvent(session, .{ .output_segment_end = .{ .index = 0, .turn = 0, .group = 0, .disposition = .continued, .bytes = 0 } }),
+        .end_round => tb.finishToolRound(),
+        .continuation => tb.emitAbi(&.{ .output_segment_end = .{ .index = 0, .turn = 0, .group = 0, .disposition = .continued, .bytes = 0 } }),
     };
     for (open_calls.items) |id| target.region.clearToolCard(id);
-    ui.emitEvent(session, .clear_current_tool);
+    tb.finishToolRound();
     target.region.endScrollLine();
 }
 

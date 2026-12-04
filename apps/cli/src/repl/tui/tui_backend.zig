@@ -239,10 +239,7 @@ pub const TuiBackend = struct {
             .tool_start => |s| self.startTool(s),
             .set_current_tool => |s| self.region.setCurrentTool(s.name, util_time.nowMs()),
             .tool_progress => |p| self.region.setToolProgress(p.id, p.text),
-            .clear_current_tool => {
-                self.region.clearCurrentTool();
-                self.spinner_fed = false; // 本轮结束,重置喂 spinner 标志。
-            },
+            .clear_current_tool => self.finishToolRound(),
             .tool_result => |r| self.finishTool(r),
             .usage => |u| {
                 if (self.usage_acc) |acc| acc.apply(u);
@@ -299,6 +296,11 @@ pub const TuiBackend = struct {
             // Session-only (AgentSession run inputs); the REPL steers through queue_message.
             .input_adopted => {},
         }
+    }
+
+    pub fn finishToolRound(self: *TuiBackend) void {
+        self.region.clearCurrentTool();
+        self.spinner_fed = false;
     }
 
     fn beginStream(self: *TuiBackend) void {

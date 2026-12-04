@@ -1,0 +1,168 @@
+const std = @import("std");
+const sdk = @import("agentcore-sdk");
+
+pub const Block = union(enum) {
+    text: struct { text: []const u8, host_injected: bool },
+    thinking: []const u8,
+    image: struct { media_type: []const u8, data: []const u8 },
+    tool_use: struct { id: []const u8, name: []const u8, input: []const u8 },
+    tool_result: struct { tool_use_id: []const u8, content: []const u8, is_error: bool },
+    reasoning_item: struct { model: []const u8 },
+};
+
+pub const Message = struct {
+    index: usize,
+    role: enum { user, assistant },
+    origin: enum { participant, host },
+    blocks: []const Block,
+};
+
+pub const Error = error{ OutOfMemory, Refused, InvalidTranscript };
+
+pub const Snapshot = struct {
+    arena: std.heap.ArenaAllocator,
+    session_id: []const u8,
+    messages: []const Message,
+    compact_boundary: usize,
+    compact_summary: ?[]const u8,
+
+    pub fn read(gpa: std.mem.Allocator, api: sdk.Api, runtime: *sdk.types.RuntimeHandle, cwd: []const u8, session_id: []const u8, page_size: usize) Error!Snapshot {
+        if (page_size == 0 or page_size > 1000) return error.InvalidTranscript;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const scratch = arena.allocator();
+        const id = try scratch.dupe(u8, session_id);
+        var messages: std.ArrayList(Message) = .empty;
+        var first: ?Page = null;
+        while (true) {
+            const request = try std.json.Stringify.valueAlloc(scratch, .{
+                .cwd = cwd,
+                .session_id = id,
+                .offset = messages.items.len,
+                .limit = page_size,
+            }, .{});
+            var out = std.mem.zeroes(sdk.types.OwnedBytesV1);
+            defer api.bufferRelease()(&out);
+            var diagnostic = std.mem.zeroes(sdk.types.OwnedBytesV1);
+            defer api.bufferRelease()(&diagnostic);
+            const status = api.transcript().readMessages()(runtime, sdk.bytesView(request), &out, &diagnostic);
+            if (status != sdk.types.STATUS_OK) return error.Refused;
+            const bytes = if (out.ptr) |ptr| ptr[0..@intCast(out.len)] else return error.InvalidTranscript;
+            const page = std.json.parseFromSliceLeaky(Page, scratch, bytes, .{
+                .allocate = .alloc_always,
+                .ignore_unknown_fields = true,
+            }) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.InvalidTranscript,
+            };
+            try validatePage(first, page, id, messages.items.len, page_size);
+            if (first == null) first = page;
+            for (page.messages) |message| {
+                const blocks = try scratch.alloc(Block, message.blocks.len);
+                for (message.blocks, blocks) |block, *slot| slot.* = try block.decode();
+                try messages.append(scratch, .{
+                    .index = message.index,
+                    .role = message.role,
+                    .origin = message.origin,
+                    .blocks = blocks,
+                });
+            }
+            if (page.next_offset == null) break;
+        }
+        return .{
+            .arena = arena,
+            .session_id = id,
+            .messages = try messages.toOwnedSlice(scratch),
+            .compact_boundary = first.?.compact_boundary,
+            .compact_summary = first.?.compact_summary,
+        };
+    }
+
+    pub fn deinit(self: *Snapshot) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+const RawBlock = struct {
+    type: enum { text, thinking, image, tool_use, tool_result, reasoning_item },
+    text: ?[]const u8 = null,
+    host_injected: ?bool = null,
+    thinking: ?[]const u8 = null,
+    media_type: ?[]const u8 = null,
+    data: ?[]const u8 = null,
+    id: ?[]const u8 = null,
+    name: ?[]const u8 = null,
+    input: ?[]const u8 = null,
+    tool_use_id: ?[]const u8 = null,
+    content: ?[]const u8 = null,
+    is_error: ?bool = null,
+    model: ?[]const u8 = null,
+
+    fn decode(self: RawBlock) Error!Block {
+        return switch (self.type) {
+            .text => .{ .text = .{ .text = self.text orelse return error.InvalidTranscript, .host_injected = self.host_injected orelse return error.InvalidTranscript } },
+            .thinking => .{ .thinking = self.thinking orelse return error.InvalidTranscript },
+            .image => .{ .image = .{ .media_type = self.media_type orelse return error.InvalidTranscript, .data = self.data orelse return error.InvalidTranscript } },
+            .tool_use => .{ .tool_use = .{ .id = self.id orelse return error.InvalidTranscript, .name = self.name orelse return error.InvalidTranscript, .input = self.input orelse return error.InvalidTranscript } },
+            .tool_result => .{ .tool_result = .{ .tool_use_id = self.tool_use_id orelse return error.InvalidTranscript, .content = self.content orelse return error.InvalidTranscript, .is_error = self.is_error orelse return error.InvalidTranscript } },
+            .reasoning_item => .{ .reasoning_item = .{ .model = self.model orelse return error.InvalidTranscript } },
+        };
+    }
+};
+
+const Page = struct {
+    session_id: []const u8,
+    total: usize,
+    offset: usize,
+    next_offset: ?usize,
+    compact_boundary: usize,
+    compact_summary: ?[]const u8,
+    messages: []const struct {
+        index: usize,
+        role: @FieldType(Message, "role"),
+        origin: @FieldType(Message, "origin"),
+        blocks: []const RawBlock,
+    },
+};
+
+fn validatePage(first: ?Page, page: Page, id: []const u8, offset: usize, page_size: usize) Error!void {
+    if (!std.mem.eql(u8, page.session_id, id) or page.offset != offset or page.messages.len > page_size or
+        offset > page.total or page.messages.len > page.total - offset or page.compact_boundary > page.total)
+        return error.InvalidTranscript;
+    if (first) |previous| {
+        if (page.total != previous.total or page.compact_boundary != previous.compact_boundary or
+            !optionalTextEqual(page.compact_summary, previous.compact_summary)) return error.InvalidTranscript;
+    }
+    for (page.messages, offset..) |message, index| if (message.index != index) return error.InvalidTranscript;
+    const end = offset + page.messages.len;
+    if (page.next_offset) |next| {
+        if (page.messages.len == 0 or next != end or next >= page.total) return error.InvalidTranscript;
+    } else if (end != page.total) return error.InvalidTranscript;
+}
+
+fn optionalTextEqual(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a) |text| return if (b) |other| std.mem.eql(u8, text, other) else false;
+    return b == null;
+}
+
+test "abi_session transcript rejects missing, repeated and changing pages" {
+    const a = std.testing;
+    const first: Page = .{
+        .session_id = "session",
+        .total = 2,
+        .offset = 0,
+        .next_offset = 1,
+        .compact_boundary = 0,
+        .compact_summary = null,
+        .messages = &.{.{ .index = 0, .role = .user, .origin = .participant, .blocks = &.{} }},
+    };
+    try validatePage(null, first, "session", 0, 1);
+    try a.expectError(error.InvalidTranscript, validatePage(first, first, "session", 1, 1));
+    var skipped = first;
+    skipped.next_offset = 2;
+    try a.expectError(error.InvalidTranscript, validatePage(null, skipped, "session", 0, 1));
+    var changed = first;
+    changed.total = 3;
+    try a.expectError(error.InvalidTranscript, validatePage(first, changed, "session", 0, 1));
+}

@@ -70,6 +70,8 @@ const util_time = @import("metacodes-base").util.time;
 const model_command = @import("model_command.zig");
 const session_service = @import("../session_service.zig");
 const replay = @import("replay.zig");
+const saved_transcript = @import("transcript.zig");
+const kernel_runtime = @import("../kernel_runtime.zig");
 const skill_cli_adapter = @import("metacodes-internal").skills.cli_adapter;
 const teamwork = @import("teamwork.zig");
 const feedback_flow_mod = @import("feedback_flow.zig");
@@ -6414,7 +6416,16 @@ fn handleResume(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u
 /// The resumed conversation in the scrollback (`replay.zig`); a failure to
 /// lay it out leaves a dim line instead, the session itself is loaded.
 fn replayConversation(app: *app_mod.App, allocator: std.mem.Allocator, region: *render_region_mod.RenderRegion) void {
-    replay.replay(allocator, .{ .region = region, .theme = &session_theme.theme, .verbose = app.config.verbose }, &app.conversation) catch |err| {
+    const kernel = kernel_runtime.started() orelse {
+        cmd_output.print("{s}(conversation not shown: kernel unavailable){s}\n", .{ session_theme.theme.dim, session_theme.theme.reset });
+        return;
+    };
+    var snapshot = saved_transcript.Snapshot.read(allocator, kernel.api, kernel.runtime, app.cwdAbs(), app.session_id.asSlice(), 1000) catch |err| {
+        cmd_output.print("{s}(conversation not shown: {s}){s}\n", .{ session_theme.theme.dim, @errorName(err), session_theme.theme.reset });
+        return;
+    };
+    defer snapshot.deinit();
+    replay.replayStored(allocator, .{ .region = region, .theme = &session_theme.theme, .verbose = app.config.verbose }, &snapshot) catch |err| {
         cmd_output.print("{s}(conversation not shown: {s}){s}\n", .{ session_theme.theme.dim, @errorName(err), session_theme.theme.reset });
     };
 }

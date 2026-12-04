@@ -119,16 +119,18 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
     var queue = cc.repl_msg_queue.MsgQueue.init(a);
     defer queue.deinit();
     try std.testing.expect(queue.push("queued input through ABI"));
-    var pending = cc.repl_run_inputs.Pending.init(a, &queue, 1);
+    var pending = cc.repl_run_inputs.Pending.init(a, &queue, 2);
     defer pending.deinit();
     var adapter: cc.repl_abi_host.Adapter = .{ .notifications = .{ .ctx = &recorder, .send = Recorder.notify } };
     recorder.adapter = &adapter;
     defer recorder.adapter = null;
     adapter.beginRun(session, 1, &pending);
-    const result = try session.runText(1, "hello", options);
+    const result = try session.runInputs(1, &.{ "hello", "batched input through ABI" }, options);
     try adapter.finishRun();
     try std.testing.expect(adapter.input_failure == null);
-    try std.testing.expectEqual(@as(u32, 1), result.input_adopted_count);
+    try std.testing.expectEqual(@as(u32, 2), result.input_adopted_count);
+    try std.testing.expectEqual(@as(u32, 2), session.last_input_counts.accepted);
+    try std.testing.expectEqual(@as(u32, 2), session.last_input_counts.adopted);
     try std.testing.expectEqual(@as(usize, 0), queue.len());
     const request = server.requestAt(0) orelse return error.MissingRequest;
     var parsed = try std.json.parseFromSlice(std.json.Value, a, request.body(), .{});
@@ -137,8 +139,9 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
     const prompt_index = for (content, 0..) |block, index| {
         if (std.mem.eql(u8, "hello", block.object.get("text").?.string)) break index;
     } else return error.MissingPrompt;
-    try std.testing.expect(prompt_index + 1 < content.len);
-    try std.testing.expectEqualStrings("queued input through ABI", content[prompt_index + 1].object.get("text").?.string);
+    try std.testing.expect(prompt_index + 2 < content.len);
+    try std.testing.expectEqualStrings("batched input through ABI", content[prompt_index + 1].object.get("text").?.string);
+    try std.testing.expectEqualStrings("queued input through ABI", content[prompt_index + 2].object.get("text").?.string);
     try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
     try std.testing.expect(recorder.events > 0);
     try std.testing.expectEqualStrings("done", recorder.text.items);
@@ -148,6 +151,31 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
 
     const compacted = try session.compact(2);
     try std.testing.expectEqual(wire.COMPACT_NO_CHANGE, compacted.outcome_code);
+    var snapshot = try cc.repl_transcript.Snapshot.read(a, api, runtime.?, root, session.session_id, 1);
+    defer snapshot.deinit();
+    try std.testing.expectEqualStrings(session.session_id, snapshot.session_id);
+    try std.testing.expectEqual(@as(usize, 4), snapshot.messages.len);
+    try std.testing.expectEqual(@as(usize, 2), snapshot.messages[0].blocks.len);
+    try std.testing.expectEqualStrings("hello", snapshot.messages[0].blocks[1].text.text);
+    try std.testing.expectEqualStrings("batched input through ABI", snapshot.messages[1].blocks[0].text.text);
+    try std.testing.expectEqualStrings("queued input through ABI", snapshot.messages[2].blocks[0].text.text);
+    try std.testing.expectEqualStrings("done", snapshot.messages[3].blocks[0].text.text);
+    var replay_arena = std.heap.ArenaAllocator.init(a);
+    defer replay_arena.deinit();
+    const replayed = try cc.repl_replay.planStored(replay_arena.allocator(), snapshot.messages);
+    try std.testing.expectEqual(@as(usize, 4), replayed.len);
+    try std.testing.expect(replayed[0] == .prompt);
+    try std.testing.expect(replayed[3] == .stream);
+    var region = cc.tui_render_region.RenderRegion.init(a, -1, cc.tui_theme.monochrome, .none);
+    defer region.deinit();
+    var output: std.Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    region.sink = &output.writer;
+    region.cols = 80;
+    try cc.repl_replay.replayStored(a, .{ .region = &region, .theme = &cc.tui_theme.monochrome, .verbose = false }, &snapshot);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "hello") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "done") != null);
+    try std.testing.expectError(error.Refused, cc.repl_transcript.Snapshot.read(a, api, runtime.?, root, "222222222222222222222222", 1));
     const shell = session.runShell(a, "printf abi-shell-output") catch |err| {
         std.debug.print("shell refused: {s}\n", .{session.lastRefusal()});
         return err;
@@ -183,6 +211,26 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
     try std.testing.expect(saved);
 }
 
+test "L2 abi_session: stored replay respects kernel host markers and joins a truncated answer" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const messages: []const cc.repl_transcript.Message = &.{
+        .{ .index = 0, .role = .user, .origin = .participant, .blocks = &.{.{ .text = .{ .text = "a question", .host_injected = false } }} },
+        .{ .index = 1, .role = .user, .origin = .participant, .blocks = &.{.{ .text = .{ .text = "hidden by the kernel", .host_injected = true } }} },
+        .{ .index = 2, .role = .assistant, .origin = .participant, .blocks = &.{.{ .text = .{ .text = "The answer", .host_injected = false } }} },
+        .{ .index = 3, .role = .user, .origin = .host, .blocks = &.{.{ .text = .{ .text = "Your previous response was cut off by the token limit. Continue exactly where you left off, without repeating.", .host_injected = true } }} },
+        .{ .index = 4, .role = .assistant, .origin = .participant, .blocks = &.{.{ .text = .{ .text = " continues.", .host_injected = false } }} },
+    };
+    const steps = try cc.repl_replay.planStored(arena.allocator(), messages);
+    try std.testing.expectEqual(@as(usize, 4), steps.len);
+    try std.testing.expect(steps[0] == .prompt);
+    try std.testing.expectEqualStrings("a question", steps[0].prompt[0].text);
+    try std.testing.expect(steps[1] == .stream);
+    try std.testing.expect(steps[2] == .continuation);
+    try std.testing.expect(steps[3] == .stream);
+}
+
 fn refusedInput(_: ?*wire.SessionHandle, run_id: u64, _: ?*const wire.RunInputV1, _: ?*const wire.RunOptionsV1, out: ?*wire.RunResultV1, diagnostic: ?*wire.OwnedBytesV1) callconv(.c) u32 {
     out.?.* = std.mem.zeroes(wire.RunResultV1);
     if (run_id == 1) {
@@ -216,6 +264,10 @@ test "L2 abi_session: a refused Run preserves input counts without carrying them
     try std.testing.expectEqual(@as(u32, 2), session.last_input_counts.accepted);
     try std.testing.expectEqual(@as(u32, 1), session.last_input_counts.adopted);
     try std.testing.expectError(error.Refused, session.runText(2, "input", options));
+    try std.testing.expectEqual(@as(u32, 0), session.last_input_counts.accepted);
+    try std.testing.expectEqual(@as(u32, 0), session.last_input_counts.adopted);
+    session.last_input_counts = .{ .accepted = 2, .adopted = 1 };
+    try std.testing.expectError(error.Refused, session.runInputs(3, &.{}, options));
     try std.testing.expectEqual(@as(u32, 0), session.last_input_counts.accepted);
     try std.testing.expectEqual(@as(u32, 0), session.last_input_counts.adopted);
 }
