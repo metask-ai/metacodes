@@ -1068,10 +1068,12 @@ When facade poison occurs after Core has returned to an inspectable idle state,
 `METASK_AGENTCORE_STATUS_BUSY`, so a successful Revision 30 description does not
 emit lifecycle `busy`.
 
-An idle Session remains describable while its background shell jobs run.
-The description reads committed state without stopping those jobs. Explicit
-checkpoint export still requires background shell jobs to finish or be stopped;
-ordinary foreground activity and in-flight provider cancellation remain busy.
+An active background shell job alone does not block `session_describe`,
+`goal->get` or `team->describe`. These reads retain the idle facade and
+committed-state lease, so an overlapping Run, compact, mutation or checkpoint
+still returns `BUSY`. They leave the jobs running and do not consume their
+notifications. Explicit checkpoint export still refuses active shell jobs.
+In-flight provider cancellation also retains its existing busy boundary.
 
 A checkpoint is resumable model state, not a raw transcript archive. Before
 compact it contains the complete Conversation. After compact it contains the

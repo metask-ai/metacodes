@@ -23057,6 +23057,112 @@ test "L2 pending input: the Host can end a job wait normally without consuming a
     try std.testing.expect(std.mem.indexOf(u8, body, "!pwd") == null);
 }
 
+test "L2 pending input: command completion keeps a Session describable while its shell is still running" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const ProbeRead = struct {
+        api: sdk.Api,
+        busy_reads: usize = 0,
+        pending_calls: usize = 0,
+
+        fn event(raw: ?*anyopaque, run: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const context = run orelse return wire.EVENT_FATAL;
+            var description = std.mem.zeroes(wire.OwnedBytesV1);
+            defer self.api.bufferRelease()(&description);
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            defer self.api.bufferRelease()(&diagnostic);
+            for ([_]wire.SessionDescribeFnV1{ self.api.sessionControl().describe(), self.api.goal().get(), self.api.team().describe() }) |read| {
+                if (read(context.session, &description, &diagnostic) != wire.STATUS_BUSY or description.len != 0)
+                    return wire.EVENT_FATAL;
+                self.api.bufferRelease()(&diagnostic);
+            }
+            self.busy_reads += 1;
+            return wire.EVENT_CONTINUE;
+        }
+
+        fn pending(raw: ?*anyopaque, _: ?*const wire.RunContextV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.pending_calls += 1;
+            return 1;
+        }
+    };
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const launch = teamToolSse("b1", "Bash", "{\\\"command\\\":\\\"sleep 30\\\",\\\"run_in_background\\\":true}");
+    var server = try harness.MockServer.startCassette(&.{ launch, FINAL_SSE, launch, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(fixture.arena());
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    for ([_]bool{ false, true }, 0..) |wait_for_jobs, index| {
+        var probe = ProbeRead{ .api = fixture.api };
+        var callbacks = eventCallbacks(&probe, ProbeRead.event);
+        if (wait_for_jobs) callbacks.on_pending_input = ProbeRead.pending;
+        var host: SessionHost = undefined;
+        try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+        defer host.deinit();
+        const before = try host.describe();
+        const session_id = before.get("session_id").?.string;
+        if (wait_for_jobs)
+            _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{\"background_job_notifications\":true}"));
+        const result = try host.run("start the background command");
+        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+        try std.testing.expectEqual(2 * (index + 1), server.requestCount());
+        try std.testing.expect(probe.busy_reads != 0);
+        try std.testing.expectEqual(wait_for_jobs, probe.pending_calls != 0);
+        const jobs = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().list(), host.session, "{}"));
+        const job = jobs.get("shell").?.array.items[0].object;
+        try std.testing.expectEqualStrings("running", job.get("status").?.string);
+
+        const after = try host.describe();
+        try std.testing.expectEqualStrings(session_id, after.get("session_id").?.string);
+        try std.testing.expectEqualStrings("idle", after.get("lifecycle").?.string);
+        try std.testing.expectEqualStrings("test-model", after.get("model").?.string);
+        try std.testing.expectEqual(@as(i64, 1), after.get("last_run_id").?.integer);
+        try std.testing.expectEqual(@as(i64, 4), after.get("conversation").?.object.get("message_count").?.integer);
+
+        var value = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&value);
+        var read_error = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&read_error);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.goal().get()(host.session, &value, &read_error));
+        try std.testing.expectEqualStrings("{\"goal\":null}", try sdk.borrowedBytes(.{ .ptr = value.ptr, .len = value.len }));
+        fixture.api.bufferRelease()(&value);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.team().describe()(host.session, &value, &read_error));
+        try std.testing.expectEqualStrings("{\"team\":null}", try sdk.borrowedBytes(.{ .ptr = value.ptr, .len = value.len }));
+
+        var checkpoint = PublicCheckpointBuffer{};
+        defer checkpoint.deinit();
+        var limits = publicCheckpointLimits();
+        var sink = checkpoint.sink();
+        var config = std.mem.zeroes(wire.CheckpointExportConfigV1);
+        config.struct_size = @sizeOf(wire.CheckpointExportConfigV1);
+        config.limits = &limits;
+        config.sink = &sink;
+        var exported = std.mem.zeroes(wire.CheckpointExportResultV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_BUSY, fixture.api.sessionControl().exportCheckpoint()(host.session, &config, &exported, &diagnostic));
+        try std.testing.expectEqual(@as(usize, 0), checkpoint.writes);
+        try std.testing.expectEqual(@as(usize, 0), checkpoint.bytes.items.len);
+        const again = try host.describe();
+        try std.testing.expectEqual(after.get("checkpoint_generation").?.integer, again.get("checkpoint_generation").?.integer);
+        try std.testing.expectEqual(after.get("budget").?.object.get("durable_usage_bytes").?.integer, again.get("budget").?.object.get("durable_usage_bytes").?.integer);
+        const still_running = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().list(), host.session, "{}"));
+        const same_job = still_running.get("shell").?.array.items[0].object;
+        try std.testing.expectEqualStrings(job.get("id").?.string, same_job.get("id").?.string);
+        try std.testing.expectEqualStrings("running", same_job.get("status").?.string);
+        try std.testing.expectEqual(2 * (index + 1), server.requestCount());
+        fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.jobs().stopAll()(host.session, &diagnostic));
+        const stopped = try host.describe();
+        try std.testing.expectEqualStrings(session_id, stopped.get("session_id").?.string);
+        try std.testing.expectEqual(after.get("conversation").?.object.get("message_count").?.integer, stopped.get("conversation").?.object.get("message_count").?.integer);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().exportCheckpoint()(host.session, &config, &exported, &diagnostic));
+        try std.testing.expect(checkpoint.bytes.items.len > 0 and checkpoint.writes != 0);
+    }
+}
+
 test "L2 jobs: stop_all keeps a stopped Session readable and registered while another Session keeps running" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
