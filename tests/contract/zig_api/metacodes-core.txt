@@ -10426,7 +10426,7 @@ metacodes-core.agents_set.AgentSet.missingDescription: fn missingDescription(age
 metacodes-core.agents_set.AgentSet.missingDescriptionCount: fn missingDescriptionCount(self: *const AgentSet) usize
 metacodes-core.agents_set.AgentSet.loadBuiltins: fn loadBuiltins(self: *AgentSet) !void
 metacodes-core.agents_set.AgentSet.loadFromStandardPaths: fn loadFromStandardPaths(self: *AgentSet, cwd: []const u8) !void
-metacodes-core.agents_set.AgentSet.loadFromStandardPathsWithPluginSources: fn loadFromStandardPathsWithPluginSources( self: *AgentSet, cwd: []const u8, plugin_sources: []const plugin_runtime.AgentSource, state_root: []const u8, ) !void
+metacodes-core.agents_set.AgentSet.loadFromStandardPathsWithPluginSources: fn loadFromStandardPathsWithPluginSources( self: *AgentSet, cwd: []const u8, plugin_sources: []const plugin_runtime.AgentSource, state_root: []const u8, home: ?[]const u8, ) !void
 metacodes-core.agents_set.AgentSet.loadFromDirRecursive: fn loadFromDirRecursive(self: *AgentSet, dir_path: []const u8, origin: Origin) !void
 metacodes-core.agents_set.AgentSet.find: fn find(self: *const AgentSet, name: []const u8) ?*const AgentDef
 metacodes-core.agents_set.AgentSet.len: fn len(self: *const AgentSet) usize

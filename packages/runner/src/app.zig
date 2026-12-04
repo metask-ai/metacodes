@@ -1047,6 +1047,7 @@ pub const App = struct {
             cwd_for_skills orelse "",
             plugin_agent_sources,
             app.stateRoot(),
+            null,
         ) catch |err| {
             if (app.plugin_snapshot != null) return err;
         };

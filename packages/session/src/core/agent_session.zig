@@ -2204,7 +2204,7 @@ pub const AgentSession = struct {
         for ([_][]const u8{ "Task", "Agent", "TaskBatch" }) |name| {
             if (selected_tools.contains(name)) {
                 self.agents = AgentSet.init(self.allocator);
-                self.agents.?.loadFromStandardPathsWithPluginSources(self.workspace.root, self.runtime.plugin_snapshot.agent_sources, self.workspace.state_root) catch |err|
+                self.agents.?.loadFromStandardPathsWithPluginSources(self.workspace.root, self.runtime.plugin_snapshot.agent_sources, self.workspace.state_root, if (self.workspace.home.len > 0) self.workspace.home else null) catch |err|
                     log.warn("agents", "custom agents unavailable: {s}", .{@errorName(err)});
                 break;
             }
@@ -2944,7 +2944,9 @@ pub const AgentSession = struct {
     pub fn setRunPolicy(self: *AgentSession, policy: run_policy_mod.RunPolicy) RunPolicyMutationError!void {
         var next = try run_policy_mod.Owned.initCopy(self.allocator, policy);
         errdefer next.deinit();
-        const loaded: ?*rsi_mod.Loaded = if (next.policy.rsi) blk: {
+        const reused = next.policy.rsi and self.rsi_policy != null and
+            std.mem.eql(u8, self.run_policy.policy.rsi_policy orelse "", next.policy.rsi_policy.?);
+        const loaded: ?*rsi_mod.Loaded = if (next.policy.rsi and !reused) blk: {
             const kept = try self.allocator.create(rsi_mod.Loaded);
             errdefer self.allocator.destroy(kept);
             kept.* = rsi_mod.Loaded.load(self.allocator, next.policy.rsi_policy.?) catch |err| return switch (err) {
@@ -2971,7 +2973,7 @@ pub const AgentSession = struct {
         self.run_policy.deinit();
         self.run_policy = next;
         self.model_tiers = tiers;
-        self.rsi_policy = if (loaded) |kept| &kept.parsed.value else null;
+        if (!reused) self.rsi_policy = if (loaded) |kept| &kept.parsed.value else null;
         if (instructions_changed) self.resetFirstUserContext();
     }
 

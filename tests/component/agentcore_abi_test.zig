@@ -15050,6 +15050,150 @@ test "L2 deferred MCP tools: defer_mcp_tools keeps more than 30 MCP tools out of
     try std.testing.expect(std.mem.indexOf(u8, plain.jsonField("system").?, "# Deferred tools") == null);
 }
 
+const CallToolAskProbe = struct {
+    asks: u32 = 0,
+    tool_call_id: [64]u8 = undefined,
+    tool_call_id_len: usize = 0,
+
+    fn event(_: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+        return wire.EVENT_CONTINUE;
+    }
+
+    fn ui(raw: ?*anyopaque, _: ?*const wire.RunContextV1, request_json: wire.BytesViewV1, out_response: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.UI_FATAL));
+        const encoded = sdk.borrowedBytes(request_json) catch return wire.UI_FATAL;
+        const parsed = sdk.decodeUiRequest(std.heap.c_allocator, encoded) catch return wire.UI_FATAL;
+        defer parsed.deinit();
+        const request = switch (parsed.value) {
+            .permission => |value| value,
+            else => return wire.UI_FATAL,
+        };
+        if (request.tool_call_id.len > self.tool_call_id.len) return wire.UI_FATAL;
+        @memcpy(self.tool_call_id[0..request.tool_call_id.len], request.tool_call_id);
+        self.tool_call_id_len = request.tool_call_id.len;
+        const response_json = sdk.encodeUiResponse(std.heap.c_allocator, parsed.value, .{ .permission = .{
+            .permission = .allow_once,
+            .request_id = request.request_id,
+            .policy_generation = request.policy_generation,
+        } }) catch return wire.UI_FATAL;
+        const out = out_response orelse {
+            std.heap.c_allocator.free(response_json);
+            return wire.UI_FATAL;
+        };
+        out.* = .{ .ptr = response_json.ptr, .len = response_json.len };
+        self.asks += 1;
+        return wire.UI_ANSWERED;
+    }
+
+    fn release(_: ?*anyopaque, response: ?*wire.OwnedBytesV1) callconv(.c) void {
+        const out = response orelse return;
+        if (out.ptr) |ptr| std.heap.c_allocator.free(ptr[0..@intCast(out.len)]);
+        out.* = .{ .ptr = null, .len = 0 };
+    }
+};
+
+test "L2 deferred MCP tools: a deferred MCP tool called through CallTool in the default mode asks the Host once, under the CallTool call's id, and the Session stays usable" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const api = fixture.api;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+
+    var probe = PublicMcpProbe{ .numbered_tools = 31, .business_error = true };
+    var mcp_server = std.mem.zeroes(wire.McpServerV1);
+    mcp_server.struct_size = @sizeOf(wire.McpServerV1);
+    mcp_server.transport_code = wire.MCP_TRANSPORT_STDIO;
+    mcp_server.negotiation_policy_code = wire.MCP_NEGOTIATION_AUTO;
+    mcp_server.server_binding_identity = [_]u8{0x44} ** 32;
+    mcp_server.configuration_fingerprint = mcp_server.server_binding_identity;
+    mcp_server.namespace = sdk.bytesView("many");
+    mcp_server.client_name = sdk.bytesView("agentcore-component-test");
+    mcp_server.client_version = sdk.bytesView("6");
+    mcp_server.timeout_ms = 1000;
+    mcp_server.connector = probe.connector();
+    const mcp_servers = [_]wire.McpServerV1{mcp_server};
+    const builtins = [_]wire.BytesViewV1{ sdk.bytesView("ToolSearch"), sdk.bytesView("CallTool") };
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.builtin_tools = &builtins;
+    runtime_config.builtin_tool_count = builtins.len;
+    runtime_config.mcp_servers = &mcp_servers;
+    runtime_config.mcp_server_count = mcp_servers.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, api.runtime().create()(&runtime_config, null, &runtime, &diagnostic));
+    defer _ = api.runtime().destroy()(runtime, &diagnostic);
+    var generation: u64 = 0;
+    try std.testing.expectEqual(wire.STATUS_OK, api.mcp().refresh()(runtime, &generation, &diagnostic));
+
+    var selectors: [31]wire.McpSelectorV1 = undefined;
+    for (&selectors, 0..) |*selector, index| {
+        selector.* = std.mem.zeroes(wire.McpSelectorV1);
+        selector.struct_size = @sizeOf(wire.McpSelectorV1);
+        selector.server_binding_identity = mcp_server.server_binding_identity;
+        selector.tool_name = sdk.bytesView(try std.fmt.allocPrint(arena, "t{d:0>2}", .{index}));
+    }
+    var selection = std.mem.zeroes(wire.McpSelectionV1);
+    selection.struct_size = @sizeOf(wire.McpSelectionV1);
+    selection.selectors = &selectors;
+    selection.selector_count = selectors.len;
+
+    var provider_bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&provider_bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host.shell_policy_code = wire.SHELL_DISABLED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView(url);
+    host.workspace_root = sdk.bytesView(fixture.settings.root);
+    host.workspace_home = sdk.bytesView(fixture.settings.root);
+    host.allowed_tools = &builtins;
+    host.allowed_tool_count = builtins.len;
+    host.mcp_selection = &selection;
+    var create_config = sessionCreateConfig(&host, "test-model");
+    var asks = CallToolAskProbe{};
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &asks;
+    callbacks.on_event = CallToolAskProbe.event;
+    callbacks.on_ui_request = CallToolAskProbe.ui;
+    callbacks.release_response = CallToolAskProbe.release;
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().create()(runtime, &create_config, &callbacks, &session, &diagnostic));
+    defer _ = api.session().destroy()(session, &diagnostic);
+
+    const target = blk: {
+        const described = try decodeDescription(api, session);
+        defer described.deinit();
+        for (described.value.mcp.tools) |tool| {
+            if (std.mem.eql(u8, tool.canonical_name, "t07")) break :blk try arena.dupe(u8, tool.model_name);
+        }
+        return error.ToolMissing;
+    };
+    provider_bodies[0] = try toolUseSse(arena, "c1", "CallTool", try std.fmt.allocPrint(arena, "{{\\\"name\\\":\\\"{s}\\\",\\\"arguments\\\":{{}}}}", .{target}));
+
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, api.sessionControl().setRunPolicy(), session, "{\"defer_mcp_tools\":true}"));
+    var run_options = std.mem.zeroes(wire.RunOptionsV1);
+    run_options.struct_size = @sizeOf(wire.RunOptionsV1);
+    run_options.max_turns = 4;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(session, 1, sdk.bytesView("use the seventh tool"), &run_options, &result, &diagnostic));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(u32, 1), asks.asks);
+    try std.testing.expectEqualStrings("c1", asks.tool_call_id[0..asks.tool_call_id_len]);
+    try std.testing.expectEqual(@as(u32, 1), probe.call_requests);
+
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(session, 2, sdk.bytesView("still there"), &run_options, &result, &diagnostic));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+}
+
 test "L2 deferred MCP tools: defer_mcp_tools is refused on a Session that does not offer ToolSearch and CallTool" {
     const a = std.testing.allocator;
     var fixture: AuthFixture = undefined;
