@@ -1517,10 +1517,21 @@ ca_cert_path = "/etc/metacodes-gateway/ca.pem"   # Kubernetes: ca_secret_name, k
   or DNS names sandboxes dial; the sidecar trusts it through the CA above.
 - **Token.** The gateway makes a random `Bearer` token on first start and
   keeps it in its volume at `/var/spool/metacodes-gateway/forward/authorization`;
-  a tunnel without exactly that `Proxy-Authorization` gets `407`. Copy it to
+  a tunnel without valid `Proxy-Authorization` gets `407`. Copy it to
   the sandbox host without printing it, for example
   `ssh relay-4090 'docker exec metacodes-gateway cat /var/spool/metacodes-gateway/forward/authorization' | ssh h200 'sudo install -D -m 600 /dev/stdin /etc/metacodes-gateway/authorization'`.
   It changes only when the file is deleted and the gateway restarted.
+- **Standard proxy clients.** The same TLS entry also accepts Basic proxy
+  authentication with username `gateway` and the token's value as password
+  (without the `Bearer ` prefix). This lets Go clients such as containerd
+  use `HTTPS_PROXY=https://gateway:<token-value>@<gateway-host>:<port>`.
+  K3s can scope this to its embedded runtime with `CONTAINERD_HTTPS_PROXY`;
+  keep cluster and node addresses in its `NO_PROXY` exclusions.
+  Keep that environment in the runtime's protected startup configuration,
+  rather than a shell command or a tracked file, and install the gateway CA
+  in the client's system trust store. Restarting with a new token invalidates
+  old credentials in both authentication forms. This configures image downloads; sandbox
+  traffic still needs OpenSandbox's forward mode and its own CA trust.
 - **Routing by name.** After authentication the gateway never connects to
   the `CONNECT` address. TLS goes to squid as `CONNECT <SNI>:<port>`, so the
   decrypted domains are cached and the rest are passed through to the named
