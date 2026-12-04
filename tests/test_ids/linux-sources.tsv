@@ -1,4 +1,4 @@
-checks	py-scripts-tests	.	23
+checks	py-scripts-tests	.	24
 checks	zig-contract-Debug	tests/contract	1
 checks	zig-http-status-boundary-gate-unit-ReleaseSafe	scripts	1
 checks	zig-layer-gate-unit-ReleaseSafe	scripts	1
@@ -18,7 +18,7 @@ checks	zig-metacodes-teamwork-test-ReleaseSafe-0of1	packages/teamwork/src	1
 checks	zig-metacodes-telemetry-test-ReleaseSafe-0of1	packages/telemetry/src	1
 product	py-eval	.	3
 product	py-scripts-tests	.	1
-units	py-scripts-tests	.	19
+units	py-scripts-tests	.	20
 units	zig-ai-test-Debug	packages/ai/src	1
 units	zig-base-test-Debug	packages/base/src	1
 units	zig-cc-test-Debug	apps/cli/src	1
