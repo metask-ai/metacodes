@@ -55,6 +55,7 @@ const diagnostics_backend_mod = @import("metacodes-internal").core.diagnostics_b
 pub const run_policy = @import("../app/run_policy.zig");
 pub const goal_commands = @import("goal_commands.zig");
 pub const loop_control = @import("loop_control.zig");
+pub const loop_driver = @import("loop_driver.zig");
 pub const scheduled = @import("scheduled.zig");
 pub const task_panel = @import("task_panel.zig");
 const run_journal = run_policy.journal;
@@ -294,9 +295,11 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         }
         const queued_count = msg_queue.len() + @intFromBool(lead_reports.items.len > 0);
 
-        if (app.unbound() == null and shouldRunLoopContinuation(app, loop_remaining, queued_count)) {
-            try runLoopContinuation(&turn_host);
-            continue;
+        if (app.unbound() == null) {
+            if (nextLoopRemaining(app, loop_remaining, queued_count)) |remaining_after| {
+                try runLoopContinuation(&turn_host, remaining_after);
+                continue;
+            }
         }
 
         // tty:输入框(含状态/footer)由 readLineRaw 内的 RenderRegion 自画(钉底)。
@@ -4920,9 +4923,9 @@ fn printLoopStatus(app: *const app_mod.App, loop_remaining: u32) void {
     }
 }
 
-fn shouldRunLoopContinuation(app: *const app_mod.App, loop_remaining: u32, queued_count: usize) bool {
+fn nextLoopRemaining(app: *const app_mod.App, loop_remaining: u32, queued_count: usize) ?u32 {
     const goal_status = if (app.goal_state.current) |g| g.status else null;
-    return shouldRunLoopContinuationInput(.{
+    return nextLoopRemainingInput(.{
         .loop_enabled = loop_remaining > 0,
         .loop_remaining = loop_remaining,
         .queued_count = queued_count,
@@ -4932,12 +4935,12 @@ fn shouldRunLoopContinuation(app: *const app_mod.App, loop_remaining: u32, queue
     });
 }
 
-fn runLoopContinuation(host: *const TurnHost) !void {
+fn runLoopContinuation(host: *const TurnHost, remaining_after: u32) !void {
     const app = host.app;
     const allocator = host.allocator;
     const g = if (app.goal_state.current) |*g| g else return;
     const remaining = host.loop_remaining;
-    if (remaining.* > 0) remaining.* -= 1;
+    remaining.* = remaining_after;
     const prompt = try goal_mod.continuationPrompt(allocator, g);
     defer allocator.free(prompt);
     cmd_output.print("\x1b[2m[loop continuation: {d} remaining]\x1b[0m\n", .{remaining.*});
@@ -4957,13 +4960,21 @@ pub const LoopGateInput = struct {
 };
 
 pub fn shouldRunLoopContinuationInput(input_state: LoopGateInput) bool {
+    return nextLoopRemainingInput(input_state) != null;
+}
+
+fn nextLoopRemainingInput(input_state: LoopGateInput) ?u32 {
     return (loop_control.Gate{
         .remaining = if (input_state.loop_enabled) input_state.loop_remaining else 0,
         .queued_count = input_state.queued_count,
-        .goal_active = if (input_state.goal_status) |status| status == .active else false,
+        .goal_state = if (input_state.goal_status) |status| switch (status) {
+            .active => .active,
+            .budget_limited => .budget_limited,
+            else => .inactive,
+        } else .inactive,
         .aborted = input_state.aborted,
         .wakeup_pending = input_state.wakeup_pending,
-    }).ready();
+    }).nextRemaining();
 }
 
 /// The agent loop charged the goal (`App.goal_meter`); a budget it used up

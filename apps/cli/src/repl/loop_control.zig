@@ -23,17 +23,28 @@ pub fn parse(rest_raw: []const u8) Command {
     return .invalid;
 }
 
+pub const GoalState = enum { inactive, active, budget_limited };
+
 pub const Gate = struct {
     remaining: u32,
     queued_count: usize,
-    goal_active: bool,
+    goal_state: GoalState,
     aborted: bool,
     wakeup_pending: bool,
 
     pub fn ready(self: Gate) bool {
-        return self.remaining > 0 and self.queued_count == 0 and self.goal_active and !self.aborted and !self.wakeup_pending;
+        return self.nextRemaining() != null;
+    }
+
+    pub fn nextRemaining(self: Gate) ?u32 {
+        if (!inputReady(self.remaining, self.queued_count, self.aborted) or self.goal_state != .active or self.wakeup_pending) return null;
+        return self.remaining - 1;
     }
 };
+
+pub fn inputReady(remaining: u32, queued_count: usize, aborted: bool) bool {
+    return remaining > 0 and queued_count == 0 and !aborted;
+}
 
 pub const Error = goals.Error || scheduled.Error || error{ MissingGoal, GoalNotActive };
 
@@ -76,7 +87,11 @@ pub const Client = struct {
         return .{
             .remaining = self.remaining.*,
             .queued_count = queued_count,
-            .goal_active = if (goal.goal) |current| current.status == .active else false,
+            .goal_state = if (goal.goal) |current| switch (current.status) {
+                .active => .active,
+                .budget_limited => .budget_limited,
+                else => .inactive,
+            } else .inactive,
             .aborted = aborted,
             .wakeup_pending = (try jobs.value.dynamicWakeup()) != null,
         };

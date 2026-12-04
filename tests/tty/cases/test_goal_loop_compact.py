@@ -19,6 +19,7 @@ class _AnthropicMock(http.server.BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         length = int(self.headers.get("content-length", "0"))
         body = self.rfile.read(length)
+        self.server.request_count += 1
         if b'"stream":false' in body:
             payload = b'{"content":[{"type":"text","text":"COMPACT_SUMMARY"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}'
             self.send_response(200)
@@ -42,6 +43,7 @@ class _AnthropicMock(http.server.BaseHTTPRequestHandler):
 
 def _start_mock():
     server = http.server.HTTPServer(("127.0.0.1", 0), _AnthropicMock)
+    server.request_count = 0
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, f"http://127.0.0.1:{server.server_port}/v1/messages"
@@ -82,6 +84,7 @@ def test_tty_loop_requires_goal_then_enables_and_stops(bin_path):
                   + submit("/exit", "Goodbye"), base_url=base_url)
     finally:
         server.shutdown()
+    assert server.request_count == 2, f"two loop continuations must make two requests, got {server.request_count}"
     a = TTYAssert(raw)
     a.assert_prose_contains("Set a goal first")
     a.assert_prose_contains("Loop continuation: on (2 remaining)")

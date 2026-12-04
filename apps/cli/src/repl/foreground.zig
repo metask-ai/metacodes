@@ -64,6 +64,12 @@ pub const Frontend = struct {
         return self.current.session;
     }
 
+    pub fn lastGoalStatus(self: *const Frontend) ?sdk.protocol.GoalStatus {
+        std.debug.assert(!self.closed);
+        const code = self.current.goal_status.load(.acquire);
+        return if (code == std.math.maxInt(u32)) null else @enumFromInt(code);
+    }
+
     pub fn run(self: *Frontend, request: Request, options: sdk.types.RunOptionsV1, queue: *MsgQueue, binding: Binding) !sdk.types.RunResultV1 {
         std.debug.assert(!self.closed);
         const entry = self.current;
@@ -116,6 +122,7 @@ pub const Frontend = struct {
         if (entry.policy) |*policy| policy.apply(&effective_options);
         var constraints = if (entry.policy) |*policy| policy.descriptor() else std.mem.zeroes(sdk.types.RunConstraintsV1);
         const descriptor: ?*const sdk.types.RunConstraintsV1 = if (entry.policy != null) &constraints else null;
+        entry.goal_status.store(std.math.maxInt(u32), .release);
         const outcome = switch (request) {
             .text => |texts| entry.session.runInputsConstrained(id, texts, effective_options, descriptor),
             .current_history => entry.session.continueHistoryConstrained(id, effective_options, descriptor),
@@ -218,6 +225,7 @@ const Entry = struct {
     policy: ?run_policy.Prepared = null,
     evaluation: std.atomic.Value(?*run_policy.Evaluation) = .init(null),
     diagnostics: bool = false,
+    goal_status: std.atomic.Value(u32) = .init(std.math.maxInt(u32)),
     background_options: sdk.types.RunOptionsV1 = undefined,
     finished: std.atomic.Value(bool) = .init(false),
     outcome: Background = .running,
@@ -303,6 +311,7 @@ const Entry = struct {
 
     fn onEvent(ctx: *anyopaque, run_id: u64, event: *const sdk.CoreEvent, bytes: []const u8) void {
         const self: *Entry = @ptrCast(@alignCast(ctx));
+        if (event.* == .goal_updated) self.goal_status.store(@intFromEnum(event.goal_updated.status), .release);
         if (self.evaluation.load(.acquire)) |owner| owner.observe(&self.identity, run_id, event);
         if (self.retired) return;
         if (self.background_mode and event.* == .run_state and event.run_state.phase == .starting) self.control.starting();

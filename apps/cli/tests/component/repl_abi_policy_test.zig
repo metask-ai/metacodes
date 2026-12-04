@@ -177,6 +177,164 @@ fn prepare(fx: *Fixture, source: native.Source, evaluation: ?*policy.Evaluation,
     return prepareModel(fx, source, evaluation, checks, .{ .provider = "anthropic", .model = "test-model", .permission_mode = "bypassPermissions", .max_input_tokens = 200_000, .max_output_tokens = 32_000 });
 }
 
+fn loopBindings(abort: *AbortSignal, integrity: *native.IntegrityReport, owner: ?*policy.Evaluation) policy.Bindings {
+    return .{
+        .journal_available = true,
+        .evaluation = owner,
+        .abort = abort,
+        .integrity_report = integrity,
+        .limits = .{ .max_turns = 8, .cost_budget_usd = 12 },
+        .model = .{ .provider = "anthropic", .model = "test-model", .permission_mode = "bypassPermissions", .max_input_tokens = 200_000, .max_output_tokens = 32_000 },
+    };
+}
+
+test "L2 REPL loop driver: real goal turns use macro policy and restore the next prompt's evaluation" {
+    const write = try toolSse("loop-write", "Bash", .{ .command = "echo macro-only> loop.txt" });
+    defer a.free(write);
+    const prompt_write = try toolSse("prompt-write", "Write", .{ .file_path = "prompt.txt", .content = "prompt-only" });
+    defer a.free(prompt_write);
+    var server = try harness.MockServer.startCassette(&.{ write, answer, answer, prompt_write, answer }, 0);
+    defer server.stop();
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    var frontend = try fx.open(server, "00112233445566778899ab01");
+    defer frontend.close() catch unreachable;
+    const owner = try fx.evaluationTools(1_000_000_000, 1_000_000, &.{"Write"});
+    defer owner.release();
+    var config = cc.parseArgsForTest(&.{"metacodes"}, fx.arena.allocator());
+    config.host_check_command = "echo checked >> checks.txt";
+    config.check_gate = true;
+    var abort = AbortSignal.init();
+    var integrity = native.IntegrityReport.init(a);
+    defer integrity.deinit();
+    const bindings = loopBindings(&abort, &integrity, owner);
+    var goal: cc.repl_loop.goal_commands.Client = .{ .session = frontend.session() };
+    try goal.apply(.{ .set = "continue the implementation" });
+    var before = try goal.read(a);
+    defer before.deinit();
+    var remaining: u32 = 2;
+    const driver: cc.repl_loop.loop_driver.Driver = .{ .gpa = a, .remaining = &remaining };
+    var queue = cc.repl_msg_queue.MsgQueue.init(a);
+    defer queue.deinit();
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 1;
+    options.time_context_code = wire.TIME_CONTEXT_OFF;
+    for ([_]u32{ 1, 0 }) |expected| {
+        const result = (try driver.step(&frontend, &queue, config, bindings, options, .{})).?;
+        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+        try std.testing.expectEqual(expected, remaining);
+    }
+    try std.testing.expect(try driver.step(&frontend, &queue, config, bindings, options, .{}) == null);
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+    try std.testing.expectEqual(@as(u32, 0), owner.runtime.invocation);
+    try std.testing.expectEqual(@as(u64, 0), owner.runtime.budget.used_metered_tokens);
+    try std.testing.expectError(error.FileNotFound, fx.tmp.dir.access(std.testing.io, "checks.txt", .{}));
+    const content = try fx.tmp.dir.readFileAlloc(std.testing.io, "loop.txt", a, .limited(1024));
+    defer a.free(content);
+    try std.testing.expectEqualStrings("macro-only", std.mem.trim(u8, content, " \r\n"));
+    try expectTools(server, 0, false);
+    try expectTools(server, 2, false);
+    var after = try goal.read(a);
+    defer after.deinit();
+    try std.testing.expectEqualStrings(before.goal.?.id, after.goal.?.id);
+    try std.testing.expectEqual(@as(u64, 10), after.goal.?.tokens_used);
+    var transcript = try cc.repl_transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, frontend.session().session_id, 1);
+    defer transcript.deinit();
+    try std.testing.expectEqual(@as(usize, 6), transcript.messages.len);
+    var primary = try policy.Prepared.init(a, .prompt, config, bindings);
+    defer primary.deinit();
+    const result = try run(&frontend, .{ .text = &.{"return to the prompt"} }, &primary);
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 5), server.requestCount());
+    try expectOnly(server, 3, "Write");
+    try std.testing.expectEqual(@as(u32, 1), owner.runtime.invocation);
+    try std.testing.expectEqual(@as(u64, 6), owner.runtime.budget.used_metered_tokens);
+    const checks = try fx.tmp.dir.readFileAlloc(std.testing.io, "checks.txt", a, .limited(1024));
+    defer a.free(checks);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, checks, "checked"));
+}
+
+test "L2 REPL loop driver: Ctrl+B keeps history continuation and the next step reads the new foreground goal" {
+    var server = try harness.MockServer.startCassette(&.{ answer, answer }, 0);
+    defer server.stop();
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    var frontend = try fx.open(server, "00112233445566778899ab02");
+    defer frontend.close() catch unreachable;
+    defer server.releaseGatedResponse();
+    const owner = try fx.evaluation(1_000_000_000, 1_000_000);
+    defer owner.release();
+    var abort = AbortSignal.init();
+    var integrity = native.IntegrityReport.init(a);
+    defer integrity.deinit();
+    const bindings = loopBindings(&abort, &integrity, owner);
+    const config = cc.parseArgsForTest(&.{"metacodes"}, fx.arena.allocator());
+    var goal: cc.repl_loop.goal_commands.Client = .{ .session = frontend.session() };
+    try goal.apply(.{ .set = "old foreground goal" });
+    var remaining: u32 = 2;
+    const driver: cc.repl_loop.loop_driver.Driver = .{ .gpa = a, .remaining = &remaining };
+    var queue = cc.repl_msg_queue.MsgQueue.init(a);
+    defer queue.deinit();
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.time_context_code = wire.TIME_CONTEXT_OFF;
+    const Control = struct {
+        fn background(_: *anyopaque, control: *cc.repl_abi_host.RunControl) !void {
+            const input = control.input();
+            input.background(input.ctx);
+        }
+    };
+    const result = (try driver.step(&frontend, &queue, config, bindings, options, .{
+        .start_input = .{ .ctx = &fx, .start = Control.background },
+    })).?;
+    try std.testing.expectEqual(wire.STOP_BACKGROUNDED, result.stop_reason_code);
+    try std.testing.expectEqual(@as(u32, 1), remaining);
+    server.gateResponseAt(0);
+    const next = cc.abi_session.Config{
+        .provider_kind_code = wire.PROVIDER_ANTHROPIC,
+        .permission_mode_code = wire.PERMISSION_FULL_ACCESS,
+        .api_key = "test-key",
+        .base_url = try server.urlOwned(fx.arena.allocator()),
+        .workspace_root = fx.root,
+        .workspace_home = fx.root,
+        .model = "test-model",
+        .allowed_tools = &.{ "Read", "Bash", "CronCreate", "Write" },
+        .new_session_id = "00112233445566778899ab03",
+        .reload_hooks = false,
+        .callback_flags = wire.CALLBACK_FLAGS_ALL,
+    };
+    try frontend.handoff(next, options);
+    try server.waitUntilResponseGated();
+    try std.testing.expect(try driver.step(&frontend, &queue, config, bindings, options, .{}) == null);
+    try std.testing.expectEqual(@as(u32, 1), remaining);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    server.releaseGatedResponse();
+    const deadline = time.nowMs() + 10_000;
+    while (frontend.background(0) == .running) {
+        if (time.nowMs() >= deadline) return error.BackgroundDidNotFinish;
+        time.sleepMs(10);
+    }
+    try std.testing.expect(frontend.background(0) == .completed);
+    goal = .{ .session = frontend.session() };
+    try goal.apply(.{ .set = "new foreground goal" });
+    const current = (try driver.step(&frontend, &queue, config, bindings, options, .{})).?;
+    try std.testing.expectEqual(wire.STOP_END_TURN, current.stop_reason_code);
+    try std.testing.expectEqual(@as(u32, 0), remaining);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    try std.testing.expectEqual(@as(u32, 0), owner.runtime.invocation);
+    try std.testing.expectEqual(@as(u64, 0), owner.runtime.budget.used_metered_tokens);
+    var old = try cc.repl_transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, "00112233445566778899ab02", 1);
+    defer old.deinit();
+    var fresh = try cc.repl_transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, "00112233445566778899ab03", 1);
+    defer fresh.deinit();
+    try std.testing.expectEqual(@as(usize, 2), old.messages.len);
+    try std.testing.expectEqual(@as(usize, 2), fresh.messages.len);
+    try std.testing.expect(old.messages[0].role == .user and fresh.messages[0].role == .user);
+}
+
 fn prepareModel(fx: *Fixture, source: native.Source, evaluation: ?*policy.Evaluation, checks: bool, model: native.ModelContext) !policy.Prepared {
     var config = cc.parseArgsForTest(&.{"metacodes"}, fx.arena.allocator());
     config.host_check_command = "printf 'checked\\n' >> checks.txt";

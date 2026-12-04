@@ -8,6 +8,29 @@ const scheduled = cc.repl_loop.scheduled;
 const loop_control = cc.repl_loop.loop_control;
 const wire = sdk.types;
 const a = std.testing.allocator;
+const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
+const native = cc.repl_loop.run_policy;
+const policy = cc.repl_foreground.run_policy;
+
+const LegacyJobs = struct {
+    const payload: []const u8 = "{\"revision\":1,\"changed\":true,\"scheduled\":[{\"kind\":\"scheduled\",\"id\":\"legacy\",\"next_fire_unix\":1,\"recurring\":null}]}";
+
+    fn list(_: ?*wire.SessionHandle, _: wire.BytesViewV1, out: ?*wire.OwnedBytesV1, diagnostic: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        out.?.* = .{ .ptr = @constCast(payload.ptr), .len = payload.len };
+        if (diagnostic) |value| value.* = std.mem.zeroes(wire.OwnedBytesV1);
+        return wire.STATUS_OK;
+    }
+
+    fn release(bytes: ?*wire.OwnedBytesV1) callconv(.c) void {
+        const value = bytes orelse return;
+        if (value.ptr == payload.ptr) {
+            value.* = std.mem.zeroes(wire.OwnedBytesV1);
+        } else {
+            const api = sdk.Api.discover() catch unreachable;
+            api.bufferRelease()(bytes);
+        }
+    }
+};
 
 const answer = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"model\":\"test-model\",\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\n" ++
     "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
@@ -88,6 +111,10 @@ const Fixture = struct {
     }
 
     fn open(self: *Fixture, server: *harness.MockServer, id: []const u8) !cc.repl_foreground.Frontend {
+        return self.openWithFlags(server, id, wire.CALLBACK_FLAGS_ALL);
+    }
+
+    fn openWithFlags(self: *Fixture, server: *harness.MockServer, id: []const u8, flags: u32) !cc.repl_foreground.Frontend {
         return cc.repl_foreground.Frontend.open(a, self.api, self.runtime, .{
             .provider_kind_code = wire.PROVIDER_ANTHROPIC,
             .permission_mode_code = wire.PERMISSION_FULL_ACCESS,
@@ -99,7 +126,7 @@ const Fixture = struct {
             .allowed_tools = &.{ "CronCreate", "PushNotification", "ScheduleWakeup" },
             .new_session_id = id,
             .reload_hooks = false,
-            .callback_flags = wire.CALLBACK_FLAGS_ALL,
+            .callback_flags = flags,
         }, .{ .ctx = self, .send = notice });
     }
 
@@ -168,6 +195,105 @@ fn expectLastRequest(server: *harness.MockServer, index: usize, expected: []cons
         if (text == .string and std.mem.eql(u8, text.string, expected)) count += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), count);
+}
+
+test "L2 REPL loop driver: blockers preserve the count, failed starts consume an attempt, and a real goal budget stops it" {
+    const wakeup = try toolSse("loop-wakeup", "ScheduleWakeup", .{ .prompt = "wait for a signal", .reason = "keep checking", .delaySeconds = 3600, .noop = false });
+    defer a.free(wakeup);
+    var server = try harness.MockServer.startCassette(&.{ wakeup, answer, answer }, 0);
+    defer server.stop();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var frontend = try fixture.openWithFlags(server, "00112233445566778899bb01", 0);
+    defer frontend.close() catch unreachable;
+    var remaining: u32 = 7;
+    const driver: cc.repl_loop.loop_driver.Driver = .{ .gpa = a, .remaining = &remaining };
+    var queue = cc.repl_msg_queue.MsgQueue.init(a);
+    defer queue.deinit();
+    var abort = AbortSignal.init();
+    var integrity = native.IntegrityReport.init(a);
+    defer integrity.deinit();
+    const config = cc.parseArgsForTest(&.{"metacodes"}, fixture.arena.allocator());
+    const bindings: policy.Bindings = .{
+        .journal_available = true,
+        .evaluation = null,
+        .abort = &abort,
+        .integrity_report = &integrity,
+        .limits = .{ .max_turns = 8, .cost_budget_usd = null },
+        .model = .{ .provider = "anthropic", .model = "test-model", .permission_mode = "bypassPermissions", .max_input_tokens = 200_000, .max_output_tokens = 32_000 },
+    };
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 8;
+    options.time_context_code = wire.TIME_CONTEXT_OFF;
+    try std.testing.expect(try driver.step(&frontend, &queue, config, bindings, options, .{}) == null);
+    try std.testing.expectEqual(@as(u32, 7), remaining);
+    var goal: cc.repl_loop.goal_commands.Client = .{ .session = frontend.session() };
+    try goal.apply(.{ .set = "finish the loop" });
+    try std.testing.expect(queue.push("queued input"));
+    try std.testing.expect(try driver.step(&frontend, &queue, config, bindings, options, .{}) == null);
+    try std.testing.expectEqual(@as(usize, 1), queue.len());
+    const held = queue.popAllJoined("\n\n").?;
+    defer a.free(held);
+    try std.testing.expectEqualStrings("queued input", held);
+    abort.abort(.user_interrupt);
+    try std.testing.expect(try driver.step(&frontend, &queue, config, bindings, options, .{}) == null);
+    abort.reset();
+    try goal.apply(.pause);
+    try std.testing.expect(try driver.step(&frontend, &queue, config, bindings, options, .{}) == null);
+    try std.testing.expectEqual(@as(u32, 7), remaining);
+    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+    try goal.apply(.resume_goal);
+    try run(&frontend, "schedule a wakeup");
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    try std.testing.expect(try driver.step(&frontend, &queue, config, bindings, options, .{}) == null);
+    try std.testing.expectEqual(@as(u32, 7), remaining);
+    const commands: loop_control.Client = .{ .session = frontend.session(), .remaining = &remaining };
+    try commands.apply(a, .off);
+    try commands.apply(a, .{ .on = 7 });
+    {
+        const original = frontend.session().api;
+        var api = original.raw.*;
+        var jobs = api.jobs.?.*;
+        jobs.list = LegacyJobs.list;
+        api.jobs = &jobs;
+        api.buffer_release = LegacyJobs.release;
+        frontend.session().api = .{ .raw = &api };
+        defer frontend.session().api = original;
+        try std.testing.expectError(error.WakeupIdentityUnavailable, driver.step(&frontend, &queue, config, bindings, options, .{}));
+        try std.testing.expectEqual(@as(u32, 7), remaining);
+    }
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    const unavailable: cc.repl_loop.loop_driver.Driver = .{ .gpa = failing.allocator(), .remaining = &remaining };
+    try std.testing.expectError(error.OutOfMemory, unavailable.step(&frontend, &queue, config, bindings, options, .{}));
+    try std.testing.expectEqual(@as(u32, 7), remaining);
+    const Start = struct {
+        fn reject(ctx: *anyopaque, _: *cc.repl_abi_host.RunControl) !void {
+            const count: *u32 = @ptrCast(@alignCast(ctx));
+            try std.testing.expectEqual(@as(u32, 6), count.*);
+            return error.StartRejected;
+        }
+    };
+    try std.testing.expectError(error.StartRejected, driver.step(&frontend, &queue, config, bindings, options, .{
+        .start_input = .{ .ctx = &remaining, .start = Start.reject },
+    }));
+    try std.testing.expectEqual(@as(u32, 6), remaining);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    try goal.apply(.{ .budget = 22 });
+    const result = (try driver.step(&frontend, &queue, config, bindings, options, .{})).?;
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+    try std.testing.expectEqual(@as(u32, 0), remaining);
+    try std.testing.expect(try driver.step(&frontend, &queue, config, bindings, options, .{}) == null);
+    var charged = try goal.read(a);
+    defer charged.deinit();
+    try std.testing.expectEqual(@as(u64, 22), charged.goal.?.tokens_used);
+    try std.testing.expectEqual(sdk.protocol.GoalStatus.budget_limited, charged.goal.?.status);
+    var history = try cc.repl_transcript.Snapshot.read(a, fixture.api, fixture.runtime, fixture.root, frontend.session().session_id, 1);
+    defer history.deinit();
+    try std.testing.expectEqual(@as(usize, 6), history.messages.len);
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
 }
 
 test "L2 REPL scheduled: bounded due prompts run once, cancellation is scoped, and snapshots own the payload" {
