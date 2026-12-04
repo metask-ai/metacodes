@@ -19,7 +19,7 @@ pub const Config = struct {
 
 pub const Host = struct {
     ctx: *anyopaque,
-    on_event: *const fn (ctx: *anyopaque, run_id: u64, event: *const sdk.CoreEvent) void,
+    on_event: *const fn (ctx: *anyopaque, run_id: u64, event: *const sdk.CoreEvent, event_json: []const u8) void,
     on_ui_request: *const fn (ctx: *anyopaque, run_id: u64, request: *const sdk.UiRequest, gpa: std.mem.Allocator) ?[]u8,
 };
 
@@ -209,7 +209,7 @@ pub const Session = struct {
                     _ = self.usage[2].fetchAdd(delta.cache_read_input_tokens, .monotonic);
                     _ = self.usage[3].fetchAdd(delta.cache_creation_input_tokens, .monotonic);
                 }
-                self.host.on_event(self.host.ctx, runId(run), event);
+                self.host.on_event(self.host.ctx, runId(run), event, bytes);
             },
             .unknown => {},
         }

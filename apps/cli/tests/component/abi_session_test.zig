@@ -19,7 +19,7 @@ const Recorder = struct {
     text: std.ArrayList(u8) = .empty,
     gpa: std.mem.Allocator,
 
-    fn onEvent(ctx: *anyopaque, _: u64, event: *const sdk.CoreEvent) void {
+    fn onEvent(ctx: *anyopaque, _: u64, event: *const sdk.CoreEvent, _: []const u8) void {
         const self: *Recorder = @ptrCast(@alignCast(ctx));
         self.events += 1;
         if (event.* == .text_chunk) self.text.appendSlice(self.gpa, event.text_chunk) catch {};

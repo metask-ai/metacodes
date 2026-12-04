@@ -42,7 +42,7 @@ const std = @import("std");
 const sync = @import("platform").sync;
 const ui_backend = @import("metacodes-internal").core.protocol.ui_backend;
 const ui_event = @import("metacodes-internal").core.protocol.ui_event;
-const ui_request = @import("metacodes-internal").core.protocol.ui_request;
+pub const ui_request = @import("metacodes-internal").core.protocol.ui_request;
 const abort_mod = @import("metacodes-base").util.abort;
 const usage_mod = @import("metacodes-internal").core.usage;
 const journal_mod = @import("metacodes-base").util.event_journal;
@@ -60,7 +60,7 @@ const UiRequest = ui_request.UiRequest;
 const UiResponse = ui_request.UiResponse;
 const RequestOutcome = ui_request.RequestOutcome;
 const UiRequester = ui_request.UiRequester;
-const PermissionChoice = @import("metacodes-internal").core.protocol.permission_choice.PermissionChoice;
+pub const PermissionChoice = @import("metacodes-internal").core.protocol.permission_choice.PermissionChoice;
 const EventJournal = journal_mod.EventJournal;
 
 /// The last UI request id this process handed out, on any WebBackend.
@@ -347,6 +347,14 @@ pub const WebBackend = struct {
         };
         self.announceClosedBy(id, .answered, by);
         return .answered;
+    }
+
+    pub fn request(self: *WebBackend, allocator: std.mem.Allocator, req: *const UiRequest, out: *UiResponse) anyerror!RequestOutcome {
+        return requestThunk(@ptrCast(self), std.mem.zeroes(SessionId), allocator, req, out);
+    }
+
+    pub fn journalLine(self: *WebBackend, line: []const u8) void {
+        self.journal.append(line);
     }
 
     fn announceClosed(self: *WebBackend, id: u64, outcome: wire.RequestClosed) void {
