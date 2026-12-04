@@ -723,7 +723,7 @@ test "promptLoop answers only a key that follows a quiet spell: keys typed as th
             _ = std.c.close(fd);
         }
     };
-    const timing: answer_gate.Timing = .{ .quiet_ms = 200, .paste_gap_ms = answer_gate.Timing.interactive.paste_gap_ms };
+    const timing: answer_gate.Timing = .interactive;
     const cases = [_]struct { steps: []const Step, choice: PermissionChoice }{
         .{ .steps = &.{ .{ .after_ms = 0, .bytes = "a" }, .{ .after_ms = 450, .bytes = "d" } }, .choice = .deny_tool_session },
         .{ .steps = &.{ .{ .after_ms = 0, .bytes = "\r" }, .{ .after_ms = 450, .bytes = "d" } }, .choice = .deny_tool_session },
@@ -785,7 +785,7 @@ test "promptLoop counts the quiet spell from when the box is on screen: a key ty
     defer _ = std.c.close(keys[0]);
     const terminal = try std.Thread.spawn(.{}, Terminal.takeFramesAfter, .{ screen[0], 600 });
     const typist = try std.Thread.spawn(.{}, Terminal.typeKeys, .{keys[1]});
-    const timing: answer_gate.Timing = .{ .quiet_ms = 200, .paste_gap_ms = answer_gate.Timing.interactive.paste_gap_ms };
+    const timing: answer_gate.Timing = .interactive;
     const got = promptLoopTimed(testing.allocator, theme_mod.monochrome, keys[0], screen[1], "Write", "{}", timing);
     _ = std.c.close(screen[1]);
     terminal.join();
