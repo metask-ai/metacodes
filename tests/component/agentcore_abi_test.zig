@@ -20081,6 +20081,27 @@ test "L2 jobs: list, describe and cancel a Session's background shell job, list 
     try std.testing.expect(!unchanged.get("changed").?.bool);
     try std.testing.expect(unchanged.get("shell") == null);
 
+    defer _ = jobs.stopAll()(session, &diagnostic);
+    var session_description = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&session_description);
+    for (0..2) |_| {
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().describe()(session, &session_description, &diagnostic));
+        try std.testing.expect(session_description.len > 0);
+        fixture.api.bufferRelease()(&session_description);
+    }
+
+    var checkpoint = PublicCheckpointBuffer{};
+    defer checkpoint.deinit();
+    var limits = publicCheckpointLimits();
+    var sink = checkpoint.sink();
+    var export_config = std.mem.zeroes(wire.CheckpointExportConfigV1);
+    export_config.struct_size = @sizeOf(wire.CheckpointExportConfigV1);
+    export_config.limits = &limits;
+    export_config.sink = &sink;
+    var export_result = std.mem.zeroes(wire.CheckpointExportResultV1);
+    try std.testing.expectEqual(wire.STATUS_BUSY, fixture.api.sessionControl().exportCheckpoint()(session, &export_config, &export_result, &diagnostic));
+    try std.testing.expectEqual(@as(usize, 0), checkpoint.bytes.items.len);
+
     const describe_request = try std.fmt.allocPrint(fixture.arena(), "{{\"kind\":\"shell\",\"id\":\"{s}\"}}", .{id});
     var waited: u32 = 0;
     var described = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.describe(), session, describe_request));
@@ -20094,6 +20115,9 @@ test "L2 jobs: list, describe and cancel a Session's background shell job, list 
     const cancelled = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.cancel(), session, describe_request));
     try expectFixtureShape(&fixture, cancelled, "jobs_cancel");
     try std.testing.expect(!std.mem.eql(u8, "running", cancelled.get("job").?.object.get("status").?.string));
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().exportCheckpoint()(session, &export_config, &export_result, &diagnostic));
+    try std.testing.expect(checkpoint.bytes.items.len > 0);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
     const after = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.list(), session, since));
     try std.testing.expect(after.get("changed").?.bool);
 

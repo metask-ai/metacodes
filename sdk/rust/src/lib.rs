@@ -1345,7 +1345,11 @@ mod tests {
             80
         );
         assert_eq!(size_of::<raw::metask_agentcore_skill_api_v1>(), 40);
-        assert_eq!(size_of::<raw::metask_agentcore_mcp_api_v1>(), 104);
+        assert_eq!(size_of::<raw::metask_agentcore_mcp_api_v1>(), 112);
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_mcp_api_v1, connect_configured),
+            104
+        );
         assert_eq!(size_of::<raw::metask_agentcore_goal_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_goal_set_v1>(), 56);
         assert_eq!(size_of::<raw::metask_agentcore_goal_update_v1>(), 64);

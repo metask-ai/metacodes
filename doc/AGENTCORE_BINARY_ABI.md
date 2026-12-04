@@ -75,8 +75,8 @@ thirteenth, `jobs`, which lists, reads and stops a Session's background jobs
 (see "Background jobs"), a fourteenth, `kg`, which reads and syncs the
 project's knowledge graph (see "Knowledge graph"), and a fifteenth,
 `teamwork`, which reads a Teamwork run's state and starts one (see "Teamwork"),
-which grow the root from 80 to 144 bytes; the MCP table grows from 40 to 104
-bytes with the configuration and login slots, the Skill table from 32 to 40
+which grow the root from 80 to 144 bytes; the MCP table grows from 40 to 112
+bytes with the configuration, login and `connect_configured` slots, the Skill table from 32 to 40
 with `set_overrides`, the Team table from 24 to 40 with `deliver_message` and
 `read_inbox`, the Session table from 56 to 72 with `run_shell` and
 `request_background`, and the Session Control table from 88 to 144 with
@@ -1067,6 +1067,11 @@ When facade poison occurs after Core has returned to an inspectable idle state,
 `idle`. An active ordinary Session activity makes `session_describe` return
 `METASK_AGENTCORE_STATUS_BUSY`, so a successful Revision 30 description does not
 emit lifecycle `busy`.
+
+An idle Session remains describable while its background shell jobs run.
+The description reads committed state without stopping those jobs. Explicit
+checkpoint export still requires background shell jobs to finish or be stopped;
+ordinary foreground activity and in-flight provider cancellation remain busy.
 
 A checkpoint is resumable model state, not a raw transcript archive. Before
 compact it contains the complete Conversation. After compact it contains the

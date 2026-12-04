@@ -3076,7 +3076,7 @@ const AbiSession = struct {
         defer runtime_call.deinit();
         if (!self.tryBeginCheckpoint()) return error.SessionBusy;
         defer self.finishCheckpoint();
-        var lease = try self.core_session.snapshotCommitted();
+        var lease = try self.core_session.snapshotCommittedForRunMeasurement();
         defer lease.deinit();
         var description_arena = std.heap.ArenaAllocator.init(description_allocator);
         errdefer description_arena.deinit();

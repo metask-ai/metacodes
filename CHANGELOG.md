@@ -51,6 +51,11 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **TUI, Web and daemon retain their current App integration for this candidate.**
+  They build from this repository and keep their existing product entry points.
+  Bundle-pinned Host builds, the complete ABI migration and independent build
+  boundaries remain follow-up work.
+
 - **`metacodes doctor`, `import`, `kg`, `kgd`, `ledger` and `sealed` run in
   `metacodes-runner`.** The CLI hands them, argv unchanged, to the runner that
   ships beside it; output and exit codes are unchanged. Without the runner
@@ -244,6 +249,10 @@ status, compatibility boundaries, and entry points are defined by
   `spawnCaptureStdoutAbortableTimed` now live in `base` (`util.fs`,
   `util.path`, `util.spawn`); the old names still point there.
 ### Fixed
+
+- **An idle AgentCore Session remains readable while its background shell runs.**
+  Reading its description no longer returns `BUSY` solely because of that job.
+  Exporting a checkpoint still requires the job to finish or be stopped.
 
 - **The Bash tool has a shell on Windows without Git Bash and on Linux
   without `/bin/sh`.** Linux and Windows release units ship a pinned BusyBox
