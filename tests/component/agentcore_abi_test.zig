@@ -20718,7 +20718,8 @@ test "review C3 an omitted policy inherits the Session check gate in a fork root
     try writeSkillFixture(std.testing.allocator, root, "forked", "---\nname: Forked\ndescription: Separate context\ncontext: fork\n---\nWrite the requested file.");
     const first_write = teamToolSse("w1", "Write", "{\\\"file_path\\\":\\\"first.txt\\\",\\\"content\\\":\\\"first\\\"}");
     const second_write = teamToolSse("w2", "Write", "{\\\"file_path\\\":\\\"second.txt\\\",\\\"content\\\":\\\"second\\\"}");
-    var server = try harness.MockServer.startCassette(&.{ first_write, FINAL_SSE, second_write, FINAL_SSE }, 0);
+    const third_write = teamToolSse("w3", "Write", "{\\\"file_path\\\":\\\"third.txt\\\",\\\"content\\\":\\\"third\\\"}");
+    var server = try harness.MockServer.startCassette(&.{ first_write, FINAL_SSE, second_write, FINAL_SSE, third_write, FINAL_SSE }, 0);
     defer server.stop();
     const tools = [_]wire.BytesViewV1{sdk.bytesView("Write")};
     const callbacks = eventCallbacks(null, acceptEvent);
@@ -20728,8 +20729,8 @@ test "review C3 an omitted policy inherits the Session check gate in a fork root
     var ids: ForkSkillIds = undefined;
     try bindForkSkill(&fixture, &host, root, &ids);
     _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{\"check_gate\":{\"command\":\"printf checked >> checks.txt\",\"max_continuations\":0}}"));
-    var constraints = std.mem.zeroes(wire.RunConstraintsV1);
-    constraints.struct_size = @sizeOf(wire.RunConstraintsV1);
+    var probe = ConstraintProbe{};
+    var constraints = probe.descriptor();
     constraints.policy_json = sdk.bytesView("{}");
     var input = std.mem.zeroes(wire.RunInputV1);
     input.struct_size = @sizeOf(wire.RunInputV1);
@@ -20747,11 +20748,19 @@ test "review C3 an omitted policy inherits the Session check gate in a fork root
     try std.testing.expectEqual(wire.STATUS_OK, call(host.session, 1, &input, &options, &constraints, &result, &diagnostic));
     const checked_path = try std.fs.path.join(fixture.arena(), &.{ root, "checks.txt" });
     const inherited_checked = pathExists(checked_path);
+    constraints = std.mem.zeroes(wire.RunConstraintsV1);
+    constraints.struct_size = @sizeOf(wire.RunConstraintsV1);
     constraints.policy_json = sdk.bytesView("{\"policy\":{}}");
     try std.testing.expectEqual(wire.STATUS_OK, call(host.session, 2, &input, &options, &constraints, &result, &diagnostic));
     const explicit_checked = pathExists(checked_path);
-    std.debug.print("C3 omitted_policy_checked={} empty_policy_checked={} requests={d}\n", .{ inherited_checked, explicit_checked, server.requestCount() });
-    try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+    constraints = std.mem.zeroes(wire.RunConstraintsV1);
+    constraints.struct_size = @sizeOf(wire.RunConstraintsV1);
+    constraints.policy_json = sdk.bytesView("{\"allowed_tools\":[\"Write\"]}");
+    try std.testing.expectEqual(wire.STATUS_OK, call(host.session, 3, &input, &options, &constraints, &result, &diagnostic));
+    try std.testing.expectEqualStrings("checkedcheckedchecked", try std.Io.Dir.cwd().readFileAlloc(std.testing.io, checked_path, fixture.arena(), .limited(1024)));
+    try std.testing.expectEqual(@as(usize, 6), server.requestCount());
+    try std.testing.expectEqual(@as(usize, 2), probe.calls.load(.acquire));
+    try std.testing.expect(probe.valid.load(.acquire));
     try std.testing.expect(inherited_checked);
     try std.testing.expect(explicit_checked);
 }
