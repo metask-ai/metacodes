@@ -690,12 +690,13 @@ test "L2 token renewal: switching the process's sign-in while a renewal is in fl
         sender.join();
     };
     try server.waitUntilResponseGated();
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    try expectCatalogFetch(server, 0);
+    try expectTokenRequest(server, 1, "/api/oauth/token", REFRESH_1);
 
     var change = ProviderSwitch{ .app = app, .profile = house };
     const switcher = try std.Thread.spawn(.{}, ProviderSwitch.run, .{&change});
-    var waited_ms: u32 = 0;
-    while (!change.done.load(.acquire) and waited_ms < 1500) : (waited_ms += 10) core.util_time.sleepMs(10);
-    const switched_while_renewing = change.done.load(.acquire);
+    const switched_while_renewing = waitWithin(&change.done, 1500);
     server.releaseGatedResponse();
     sender.join();
     sender_joined = true;
@@ -965,9 +966,9 @@ fn childToolContext(app: *App) core.tool_context.ToolContext {
 }
 
 fn waitUntil(comptime what: []const u8, done: anytype) !void {
-    var waited_ms: u32 = 0;
-    while (!done.check()) : (waited_ms += 10) {
-        if (waited_ms >= 20_000) {
+    const started = core.util_time.nowMs();
+    while (!done.check()) {
+        if (core.util_time.nowMs() - started >= 20_000) {
             std.debug.print("timed out waiting for {s}\n", .{what});
             return error.Timeout;
         }
