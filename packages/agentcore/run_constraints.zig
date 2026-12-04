@@ -99,7 +99,7 @@ pub const Owned = struct {
 
     pub fn native(self: *Owned) core.agent_session.RunConstraints {
         return .{
-            .policy = if (self.patch.policy != null) &self.policy.policy else null,
+            .policy = &self.policy.policy,
             .journal = self.patch.journal,
             .project_rules = self.patch.project_rules,
             .progress_updates = self.patch.progress_updates,

@@ -168,7 +168,8 @@ pub const Api = struct {
     raw: *const types.ApiV1,
 
     pub fn discover() error{UnsupportedAbi}!Api {
-        const ptr = metask_agentcore_get_api(types.ABI_VERSION_V1) orelse return error.UnsupportedAbi;
+        const ptr = metask_agentcore_get_api(types.ABI_V1_EXTENSIONS) orelse
+            metask_agentcore_get_api(types.ABI_VERSION_V1) orelse return error.UnsupportedAbi;
         return validate(ptr);
     }
 

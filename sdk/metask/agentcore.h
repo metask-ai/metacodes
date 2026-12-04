@@ -17,6 +17,7 @@ extern "C" {
  * AgentCore ABI v1 remains experimental. Consumers pin an exact bundle and
  * must validate the exact root and mandatory child-table layouts together. */
 #define METASK_AGENTCORE_ABI_V1 1u
+#define METASK_AGENTCORE_ABI_V1_EXTENSIONS 0x00010001u
 #define METASK_AGENTCORE_ABI_REVISION 30u
 
 #define METASK_AGENTCORE_STATUS_OK 0u
@@ -1762,6 +1763,9 @@ static inline const metask_agentcore_api_v1 *
 metask_agentcore_api_v1_discover(void) {
     const metask_agentcore_api_v1 *api =
         (const metask_agentcore_api_v1 *)metask_agentcore_get_api(
+            METASK_AGENTCORE_ABI_V1_EXTENSIONS);
+    if (api == (const metask_agentcore_api_v1 *)0)
+        api = (const metask_agentcore_api_v1 *)metask_agentcore_get_api(
             METASK_AGENTCORE_ABI_V1);
     return metask_agentcore_api_v1_is_compatible(api) ? api : (const metask_agentcore_api_v1 *)0;
 }

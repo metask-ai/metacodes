@@ -21,6 +21,9 @@ trap 'rm -f "$TMP_FILE" "$TMP_NORMALIZED" "$CHECKED_IN_NORMALIZED"' EXIT HUP INT
     --allowlist-function '^metask_agentcore_get_api$' \
     --allowlist-type '^metask_agentcore_.*' \
     --allowlist-var '^METASK_AGENTCORE_.*' \
+    --raw-line 'pub const METASK_AGENTCORE_CALLBACK_FLAG_DIAGNOSTIC_EVENTS: u64 = 1;' \
+    --raw-line 'pub const METASK_AGENTCORE_CALLBACK_FLAG_EXTENDED_EVENTS: u64 = 2;' \
+    --raw-line 'pub const METASK_AGENTCORE_CALLBACK_FLAGS_ALL: u64 = 3;' \
     --formatter rustfmt \
     -- --target=x86_64-unknown-linux-gnu -std=c11 -nostdinc "-I$BINDGEN_INCLUDES"
 

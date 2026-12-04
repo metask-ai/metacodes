@@ -34,7 +34,10 @@ struct AbiPrefixV1 {
 
 impl Api {
     pub fn discover() -> Result<Self, AbiError> {
-        let ptr = unsafe { raw::metask_agentcore_get_api(raw::METASK_AGENTCORE_ABI_V1) };
+        let mut ptr = unsafe { raw::metask_agentcore_get_api(raw::METASK_AGENTCORE_ABI_V1_EXTENSIONS) };
+        if ptr.is_null() {
+            ptr = unsafe { raw::metask_agentcore_get_api(raw::METASK_AGENTCORE_ABI_V1) };
+        }
         unsafe { Self::from_raw(ptr.cast()) }
     }
 
@@ -1260,6 +1263,14 @@ pub fn permission_mode_name(code: u32) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn callback_flags_are_public_u64_constants() {
+        let diagnostic: u64 = super::METASK_AGENTCORE_CALLBACK_FLAG_DIAGNOSTIC_EVENTS;
+        let extended: u64 = super::METASK_AGENTCORE_CALLBACK_FLAG_EXTENDED_EVENTS;
+        let all: u64 = super::METASK_AGENTCORE_CALLBACK_FLAGS_ALL;
+        assert_eq!((diagnostic, extended, all), (1, 2, 3));
+    }
+
     use super::*;
 
     #[test]

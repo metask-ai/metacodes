@@ -4,6 +4,7 @@
 /// doc/AGENTCORE_BINARY_ABI.md, Status). No stability promise: layouts and
 /// semantics may change incompatibly between commits. Pin an exact bundle.
 pub const ABI_VERSION_V1: u32 = 1;
+pub const ABI_V1_EXTENSIONS: u32 = 0x00010001;
 pub const ABI_REVISION: u32 = 30;
 
 comptime {
