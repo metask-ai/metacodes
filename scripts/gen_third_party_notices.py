@@ -30,6 +30,7 @@ INPUT_FILES = (
     "control-plane/lean/lean-toolchain",
     "release/notices.static.md",
     "vendor/lean-runtime/manifest.json",
+    "vendor/busybox/manifest.json",
 )
 
 OUTPUT_FILE = "THIRD_PARTY_NOTICES.md"
@@ -123,6 +124,21 @@ def lean_runtime(root: Path, lean: str) -> list:
     return rendered
 
 
+def busybox(root: Path) -> list:
+    bundle = _json(root, INPUT_FILES[7], "license")
+    grouped: dict = {}
+    for artifact in bundle["artifacts"]:
+        key = (artifact["version"], artifact["revision"], artifact["upstream"], artifact["source"])
+        grouped.setdefault(key, []).extend(artifact["targets"])
+    return [
+        f"| BusyBox {version} ({revision}) | checked-in unmodified upstream binary for {', '.join(sorted(targets))}, "
+        "shipped as `bin/busybox[.exe]`, the Bash tool's fallback shell | `vendor/busybox/manifest.json` "
+        f"({upstream}; corresponding source {source}) | {bundle['license']}; text retained at `vendor/busybox/LICENSE` "
+        "and shipped as `share/licenses/busybox-LICENSE` |"
+        for (version, revision, upstream, source), targets in sorted(grouped.items())
+    ]
+
+
 def rows(root: Path) -> list:
     ripgrep = _json(root, INPUT_FILES[0], "upstream_release", "upstream_revision", "license", "source_repository")
     tinykg_bundle = _json(root, INPUT_FILES[1], "source_commit")
@@ -140,6 +156,7 @@ def rows(root: Path) -> list:
         "both shipped under `vendor/tinykg/` | `vendor/tinykg/manifest.json` "
         f"({tinykg['source_repository']}, source commit `{tinykg_bundle['source_commit'][:12]}`) | {tinykg['license']}; "
         "license retained at `vendor/tinykg/LICENSE` |",
+        *busybox(root),
         ZIG_ROW,
         f"| Lean 4 toolchain (leanprover/lean4:v{lean}) | build toolchain for the Lean governance kernels; its runtime "
         "libraries ship inside them (rows below) | `control-plane/lean/lean-toolchain` | Apache-2.0 |",
