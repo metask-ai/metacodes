@@ -278,6 +278,23 @@ def judge_argv(judge, relay_url):
     return argv
 
 
+def relay_wiring(relay_url=None, ca_path=None, judge=None, key_env=None):
+    argv = agent_relay_argv(relay_url) if relay_url else []
+    if ca_path:
+        argv += ["--ak", "metrics_ca=" + str(ca_path)]
+    if judge and relay_url:
+        argv += judge_argv(judge, relay_url)
+    drop_env = {judge["env"][role] for role in ("api_key", "base_url", "model")} - {key_env} if judge else set()
+
+    def apply_env(env):
+        for name in drop_env:
+            env.pop(name, None)
+        if judge and ca_path:
+            env["SSL_CERT_FILE"] = str(host_trust_bundle(Path(ca_path)))
+
+    return argv, apply_env
+
+
 def placeholder(run):
     """A random run-scoped stand-in for the credential inside containers."""
     label = re.sub(r"[^A-Za-z0-9]", "", run or "")[-24:] or "run"
