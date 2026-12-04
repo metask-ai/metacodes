@@ -40,6 +40,18 @@ NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]*$")
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "host", "content-length"}
 
 
+def upstream_prefix(target):
+    if not isinstance(target, str) or any(c in target for c in "\\\r\n\t"):
+        raise ValueError("invalid profiling upstream")
+    parts = urlsplit(target)
+    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
+        raise ValueError("invalid profiling upstream")
+    path = parts.path.rstrip("/")
+    if not re.fullmatch(r"(?:/[A-Za-z0-9._~-]+)*", path) or any(p in (".", "..") for p in path.split("/")):
+        raise ValueError("invalid profiling upstream path")
+    return path[:-3] if path.endswith("/v1") else path
+
+
 def count(value):
     if type(value) is int:
         return value if 0 <= value <= (1 << 64) - 1 else None
@@ -391,9 +403,8 @@ class TimingRelay:
         # is a listening socket to serve instead of binding a new one: a
         # newer driver takes over a running relay with both (remote.py).
         public_host = public_host or bind
+        prefix = upstream_prefix(target)
         origin = urlsplit(target)
-        if origin.scheme not in ("http", "https") or not origin.hostname or origin.username or origin.password or origin.query or origin.fragment:
-            raise ValueError("invalid profiling upstream")
         self.origin = origin
         self.credential = StaticCredential(credential) if isinstance(credential, str) else credential
         self.token = token or placeholder("relay")
@@ -529,7 +540,7 @@ class TimingRelay:
                         headers = {k: v for k, v in headers.items() if k.lower() in
                                    ("content-type", "accept", "anthropic-version", "anthropic-beta")}
                     headers["Accept-Encoding"] = "identity"
-                    upstream_path = suffix + ("?" + path.query if path.query else "")
+                    upstream_path = prefix + suffix + ("?" + path.query if path.query else "")
                     response = self.exchange(upstream_path, body, headers, secret)
                     if response.status == 401:
                         # Nothing has reached the container yet: refresh the
@@ -760,13 +771,6 @@ class TimingRelay:
 
 
 def route_problem(spec):
-    """Why this run's model route cannot go through the relay, or None.
-
-    The relay forwards only `/v1/{messages,chat/completions,responses,models}`
-    of one upstream origin and injects the credential into one header, so
-    every channel of the provider must use such a protocol, a base URL whose
-    path is empty or `/v1`, the same origin, and a header credential. A route
-    that cannot be proxied is refused: the container never gets the key."""
     if spec.get("auth_mode") == "metask":
         return None
     if not spec.get("provider_config"):
@@ -784,18 +788,23 @@ def route_problem(spec):
     channels = config.get("channels") or []
     if not channels:
         return f"Provider {provider} 没有配置 channels（base_url），无法经凭据代理转发"
-    origins = set()
+    routes = set()
     for channel in channels:
         if not isinstance(channel, dict):
             return f"Provider {provider} 的 channels 格式无效"
         if channel.get("protocol") not in ("anthropic_messages", "openai_chat", "openai_responses"):
             return f"Provider {provider} 的协议 {channel.get('protocol')} 不受凭据代理支持"
-        parts = urlsplit(channel.get("base_url") or "")
-        if parts.scheme not in ("http", "https") or not parts.hostname or parts.path.rstrip("/") not in ("", "/v1"):
-            return f"Provider {provider} 的 base_url 必须是 http(s)://host 或 http(s)://host/v1，才能经凭据代理转发"
-        origins.add((parts.scheme, parts.netloc))
-    if len(origins) != 1:
-        return f"Provider {provider} 的 channels 指向不同的主机，凭据代理只能转发到一个上游"
+        target = channel.get("base_url") or ""
+        try:
+            prefix = upstream_prefix(target)
+        except ValueError:
+            return f"Provider {provider} 的 base_url 必须是有效的 http(s) 地址，路径前缀不能含编码、空段或相对路径"
+        parts = urlsplit(target)
+        if channel["protocol"] != "anthropic_messages" and parts.path.rstrip("/") and not parts.path.rstrip("/").endswith("/v1"):
+            return f"Provider {provider} 的 OpenAI base_url 路径必须以 /v1 结尾"
+        routes.add((parts.scheme, parts.netloc, prefix))
+    if len(routes) != 1:
+        return f"Provider {provider} 的 channels 指向不同的主机或路径前缀，凭据代理只能转发到一个上游"
     return None
 
 
@@ -837,5 +846,5 @@ def auth_for(spec):
 def routed_config(config, provider, proxy, trial):
     result = json.loads(json.dumps(config))
     for channel in result.get("custom_providers", {}).get(provider, {}).get("channels", []):
-        channel["base_url"] = proxy.rstrip("/") + "/" + trial + urlsplit(channel["base_url"]).path.rstrip("/")
+        channel["base_url"] = proxy.rstrip("/") + "/" + trial + ("" if channel["protocol"] == "anthropic_messages" else "/v1")
     return result
