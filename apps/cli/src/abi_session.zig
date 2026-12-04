@@ -1,6 +1,67 @@
 const std = @import("std");
 const sdk = @import("agentcore-sdk");
 const wire = sdk.types;
+const log = @import("metacodes-base").util.log;
+const sync = @import("platform").sync;
+
+var deferred_mutex: sync.Mutex = .{};
+var deferred_close: ?*Session = null;
+var retrying_close: ?*Session = null;
+var retrying: bool = false;
+
+pub fn hasDeferredSessionId(runtime: *wire.RuntimeHandle, id: []const u8) bool {
+    _ = deferred_mutex.lock();
+    defer _ = deferred_mutex.unlock();
+    for ([_]?*Session{ deferred_close, retrying_close }) |first| {
+        var pending = first;
+        while (pending) |session| : (pending = session.next_deferred) {
+            if (session.runtime == runtime and std.mem.eql(u8, session.session_id, id)) return true;
+        }
+    }
+    return false;
+}
+
+pub fn retryDeferredCloses() bool {
+    _ = deferred_mutex.lock();
+    if (retrying) {
+        _ = deferred_mutex.unlock();
+        return false;
+    }
+    retrying = true;
+    var pending = deferred_close;
+    retrying_close = pending;
+    deferred_close = null;
+    _ = deferred_mutex.unlock();
+    defer {
+        _ = deferred_mutex.lock();
+        retrying = false;
+        _ = deferred_mutex.unlock();
+    }
+    var complete = true;
+    while (pending) |session| {
+        pending = session.next_deferred;
+        const closed = closed: {
+            session.destroyHandle() catch |err| {
+                log.err("session", "deferred Session destroy refused: {s}: {s}", .{ @errorName(err), session.lastRefusal() });
+                break :closed false;
+            };
+            break :closed true;
+        };
+        _ = deferred_mutex.lock();
+        retrying_close = pending;
+        if (closed) {
+            session.next_deferred = null;
+            session.deferred = false;
+        } else {
+            complete = false;
+            session.next_deferred = deferred_close;
+            deferred_close = session;
+        }
+        _ = deferred_mutex.unlock();
+        if (closed) session.release();
+    }
+    return complete;
+}
 
 pub const Config = struct {
     provider_kind_code: u32,
@@ -48,20 +109,32 @@ pub const Host = struct {
     on_ui_request: *const fn (ctx: *anyopaque, run_id: u64, request: *const sdk.UiRequest, gpa: std.mem.Allocator) UiResult,
 };
 
+pub const OwnedHost = struct {
+    callbacks: Host,
+    on_deferred_close: ?*const fn (ctx: *anyopaque) void = null,
+    release: *const fn (ctx: *anyopaque) void,
+};
+
 pub const Usage = struct {
     input_tokens: u64 = 0,
     output_tokens: u64 = 0,
     cache_read_input_tokens: u64 = 0,
     cache_creation_input_tokens: u64 = 0,
+
+    pub fn costUsd(self: Usage, model: []const u8) f64 {
+        const pricing = @import("metacodes-base").util.pricing;
+        return pricing.computeCost(pricing.effectiveRates(model), self.input_tokens, self.output_tokens, self.cache_read_input_tokens, self.cache_creation_input_tokens);
+    }
 };
 
-pub const Error = error{ OutOfMemory, Refused };
+pub const Error = error{ OutOfMemory, Refused, Busy };
 
 pub const Session = struct {
     gpa: std.mem.Allocator,
     api: sdk.Api,
+    runtime: *wire.RuntimeHandle,
     handle: ?*wire.SessionHandle,
-    host: Host,
+    host: OwnedHost,
     model: []u8 = &.{},
     session_id: []u8 = &.{},
     permission_mode: sdk.protocol.PermissionMode = .default,
@@ -73,12 +146,22 @@ pub const Session = struct {
     starting_inputs: []const []const u8 = &.{},
     input_failure: ?Error = null,
     directories_json: []u8 = &.{},
+    workspace_root: []u8 = &.{},
+    next_deferred: ?*Session = null,
+    deferred: bool = false,
 
-    pub fn open(gpa: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle, config: Config, host: Host) Error!*Session {
-        const self = try gpa.create(Session);
-        errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .api = api, .handle = undefined, .host = host };
-        errdefer self.releaseState();
+    pub fn open(gpa: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle, config: Config, host: OwnedHost) Error!*Session {
+        const self = gpa.create(Session) catch |err| {
+            host.release(host.callbacks.ctx);
+            return err;
+        };
+        self.* = .{ .gpa = gpa, .api = api, .runtime = runtime, .handle = null, .host = host };
+        errdefer self.close() catch |err| {
+            log.err("session", "failed-open Session destroy refused: {s}: {s}", .{ @errorName(err), self.lastRefusal() });
+            self.deferClose();
+        };
+        self.workspace_root = try gpa.dupe(u8, config.workspace_root);
+        self.session_id = try gpa.dupe(u8, if (config.saved_session_id.len > 0) config.saved_session_id else config.new_session_id);
 
         const tools = try gpa.alloc(wire.BytesViewV1, config.allowed_tools.len);
         defer gpa.free(tools);
@@ -117,9 +200,9 @@ pub const Session = struct {
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         var handle: ?*wire.SessionHandle = null;
         const status = api.session().create()(runtime, &create_config, &callbacks, &handle, &diagnostic);
+        self.handle = handle;
         try self.settle(status, &diagnostic);
-        self.handle = handle orelse return error.Refused;
-        errdefer self.destroyHandle();
+        if (self.handle == null) return error.Refused;
 
         try self.setRunPolicy(config.run_policy_json);
         if (config.reasoning_effort) |effort| try self.setReasoningEffort(effort);
@@ -129,10 +212,27 @@ pub const Session = struct {
         return self;
     }
 
-    pub fn close(self: *Session) void {
-        self.destroyHandle();
+    pub fn close(self: *Session) Error!void {
+        try self.destroyHandle();
+        self.release();
+    }
+
+    fn release(self: *Session) void {
+        const host = self.host;
+        const gpa = self.gpa;
         self.releaseState();
-        self.gpa.destroy(self);
+        gpa.destroy(self);
+        host.release(host.callbacks.ctx);
+    }
+
+    pub fn deferClose(self: *Session) void {
+        if (self.host.on_deferred_close) |retire| retire(self.host.callbacks.ctx);
+        _ = deferred_mutex.lock();
+        defer _ = deferred_mutex.unlock();
+        std.debug.assert(!self.deferred);
+        self.deferred = true;
+        self.next_deferred = deferred_close;
+        deferred_close = self;
     }
 
     fn releaseState(self: *Session) void {
@@ -140,18 +240,22 @@ pub const Session = struct {
         self.gpa.free(self.session_id);
         self.gpa.free(self.model_error_json);
         self.gpa.free(self.directories_json);
+        self.gpa.free(self.workspace_root);
     }
 
-    fn destroyHandle(self: *Session) void {
+    fn destroyHandle(self: *Session) Error!void {
         const handle = self.handle orelse return;
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
-        _ = self.api.session().destroy()(handle, &diagnostic);
-        self.api.bufferRelease()(&diagnostic);
+        const status = self.api.session().destroy()(handle, &diagnostic);
+        try self.settleLifecycle(status, &diagnostic);
         self.handle = null;
     }
 
-    pub fn stop(self: *Session) void {
-        self.destroyHandle();
+    pub fn stopBackgroundWork(self: *Session) Error!void {
+        const handle = self.handle orelse return error.Refused;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const status = self.api.jobs().stopAll()(handle, &diagnostic);
+        try self.settleLifecycle(status, &diagnostic);
     }
 
     pub fn lastRefusal(self: *const Session) []const u8 {
@@ -272,6 +376,26 @@ pub const Session = struct {
         return self.jsonResponse(gpa, self.api.jobs().list(), "{}");
     }
 
+    pub fn readTasks(self: *Session, gpa: std.mem.Allocator) Error![]u8 {
+        if (self.handle == null) return error.Refused;
+        return self.jsonResponse(gpa, self.api.jobs().listTasks(), "{}");
+    }
+
+    pub fn projectDirectory(self: *Session, gpa: std.mem.Allocator) Error![]u8 {
+        const request = try std.json.Stringify.valueAlloc(gpa, .{ .cwd = self.workspace_root }, .{});
+        defer gpa.free(request);
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&out);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        const status = self.api.transcript().listSessions()(self.runtime, sdk.bytesView(request), &out, &diagnostic);
+        if (status != wire.STATUS_OK) return error.Refused;
+        const bytes = if (out.ptr) |ptr| ptr[0..@intCast(out.len)] else return error.Refused;
+        var parsed = std.json.parseFromSlice(struct { project_dir: []const u8 }, gpa, bytes, .{ .ignore_unknown_fields = true }) catch return error.Refused;
+        defer parsed.deinit();
+        return gpa.dupe(u8, parsed.value.project_dir);
+    }
+
     pub fn pollLeadInput(self: *Session, gpa: std.mem.Allocator) Error!?[]u8 {
         var out = std.mem.zeroes(wire.OwnedBytesV1);
         defer self.api.bufferRelease()(&out);
@@ -333,6 +457,13 @@ pub const Session = struct {
         return error.Refused;
     }
 
+    fn settleLifecycle(self: *Session, status: u32, diagnostic: *wire.OwnedBytesV1) Error!void {
+        self.settle(status, diagnostic) catch |err| {
+            if (status == wire.STATUS_BUSY) return error.Busy;
+            return err;
+        };
+    }
+
     fn fromCtx(ctx: ?*anyopaque) *Session {
         return @ptrCast(@alignCast(ctx.?));
     }
@@ -365,7 +496,7 @@ pub const Session = struct {
                     self.gpa.free(self.model_error_json);
                     self.model_error_json = copy;
                 } else |_| {};
-                self.host.on_event(self.host.ctx, runId(run), event, bytes);
+                self.host.callbacks.on_event(self.host.callbacks.ctx, runId(run), event, bytes);
             },
             .unknown => {},
         }
@@ -378,7 +509,7 @@ pub const Session = struct {
         const bytes = sdk.borrowedBytes(request_json) catch return wire.UI_UNAVAILABLE;
         var parsed = sdk.protocol.decodeUiRequest(self.gpa, bytes) catch return wire.UI_UNAVAILABLE;
         defer parsed.deinit();
-        const result = self.host.on_ui_request(self.host.ctx, runId(run), &parsed.value, self.gpa);
+        const result = self.host.callbacks.on_ui_request(self.host.callbacks.ctx, runId(run), &parsed.value, self.gpa);
         return result.writeResponse(out);
     }
 
