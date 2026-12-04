@@ -20155,6 +20155,10 @@ test "L2 team mail: a lead and a member deliver to each other's inboxes, read_in
     options.max_turns = 3;
     var result = std.mem.zeroes(wire.RunResultV1);
     try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(lead, 1, sdk.bytesView("form a team"), &options, &result, &diagnostic));
+    var team_path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expect(pathExists(core.swarm_team.configPath(root, "crew", &team_path_buffer)));
+    const fallback_root = try std.fs.path.join(fixture.arena(), &.{ root, ".metacodes" });
+    try std.testing.expect(!pathExists(core.swarm_team.configPath(fallback_root, "crew", &team_path_buffer)));
 
     var lead_desc = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
     defer fixture.api.bufferRelease()(&lead_desc);
@@ -20284,7 +20288,7 @@ test "L2 Metask ledger: a Session whose base_url is the Metask model gateway app
     defer server.stop();
     const url = try server.urlOwned(a);
     defer a.free(url);
-    const ledger = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, ".metacodes", "ledger", "metask.ndjson" });
+    const ledger = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "ledger", "metask.ndjson" });
     const callbacks = eventCallbacks(null, acceptEvent);
     {
         var plain: SessionHost = undefined;
@@ -20480,7 +20484,7 @@ test "L2 knowledge graph: a learning turn on a Session with a durable run journa
     } else return error.NoLearningTurnRequest;
     try std.testing.expect(!std.mem.eql(u8, label, "run-1"));
     const session_id = (try host.describe()).get("session_id").?.string;
-    const journal = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, ".metacodes", "agentcore", "sessions", session_id, "tool-observations.jsonl" });
+    const journal = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "agentcore", "sessions", session_id, "tool-observations.jsonl" });
     const records = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, journal, fixture.arena(), .limited(1 << 22));
     const field = try std.fmt.allocPrint(fixture.arena(), "\"run_id\":\"{s}\"", .{label});
     try std.testing.expect(std.mem.indexOf(u8, records, field) != null);
@@ -22091,7 +22095,7 @@ test "L2 session control: set_route sends the next request to the new endpoint w
     const origin = second_url[0 .. std.mem.indexOf(u8, second_url, "/v1/") orelse second_url.len];
     var gateway = try EnvOverride.set("METASK_GATEWAY_URL", try fixture.arena().dupeZ(u8, origin));
     defer gateway.restore();
-    const ledger = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, ".metacodes", "ledger", "metask.ndjson" });
+    const ledger = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "ledger", "metask.ndjson" });
     var session: ?*wire.SessionHandle = null;
     try std.testing.expectEqual(wire.STATUS_OK, createControlSession(&fixture, fixture.runtime, wire.PROVIDER_ANTHROPIC, first_url, fixture.settings.root, &.{}, wire.RUN_JOURNAL_EPHEMERAL, 0, &session));
     defer destroyTranscriptSession(&fixture, &session);
@@ -22203,7 +22207,7 @@ test "L2 session create: run_control_flags record an abandoned Run instead of cl
         break :blk try fixture.arena().dupe(u8, described.value.session_id);
     };
     const sid = core.session_id.SessionId.fromSlice(session_id).?;
-    const journal_dir = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, ".metacodes", "agentcore", "sessions", session_id });
+    const journal_dir = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "agentcore", "sessions", session_id });
     {
         var dead = try core.tool_observation_journal.Journal.init(journal_dir, sid);
         defer dead.deinit();

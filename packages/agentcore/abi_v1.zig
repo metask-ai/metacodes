@@ -6859,6 +6859,8 @@ fn buildAbiSession(
         config.provider_kind,
         config.protocol_kind_code,
     ) orelse return error.InvalidProviderProtocol;
+    var workspace = config.workspace;
+    if (workspace.state_root.len == 0) workspace.state_root = runtime_settings.stateDirectoryOverride();
     const core_config = core.agent_session.SessionConfig{
         .provider_kind = config.provider_kind,
         .openai_protocol = openai_protocol,
@@ -6867,7 +6869,7 @@ fn buildAbiSession(
         .base_url = config.base_url,
         .permission_mode = config.permission_mode,
         .permission_rules = config.permission_rules,
-        .workspace = config.workspace,
+        .workspace = workspace,
         .kg_state_root = if (core.state_root.resolve()) |resolved| resolved.path else |_| "",
         .kg_service_executable = runtime_settings.kgServiceExecutable(),
         .metask_ledger = usesMetaskGateway(config.base_url),

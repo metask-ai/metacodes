@@ -115,6 +115,13 @@ pub fn kgServiceExecutable() []const u8 {
     return applied.kg_service_executable;
 }
 
+pub fn stateDirectoryOverride() []const u8 {
+    _ = g_mutex.lock();
+    defer _ = g_mutex.unlock();
+    const applied = g_applied orelse return "";
+    return applied.state_dir;
+}
+
 pub fn resetForTest() void {
     _ = g_mutex.lock();
     defer _ = g_mutex.unlock();
