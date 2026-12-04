@@ -88,8 +88,6 @@ pub const Options = struct {
     uds_path: ?[]const u8 = null,
 };
 
-/// 一个 session 的全部宿主资源。堆分配 → 地址稳:&slot.wb / &slot.dctx / &slot.state_src 被
-/// WebServer/host 跨线程引用。
 const SessionSlot = struct {
     id: SessionId,
     /// What App.init reads as `config.session_id`; the App keeps the slice.
@@ -100,7 +98,7 @@ const SessionSlot = struct {
     /// host/wb/hooks are set up (`wire`); teardown skips them otherwise.
     wired: bool = false,
     host: *SessionHost = undefined,
-    wb: WebBackend = undefined,
+    wb: *WebBackend = undefined,
     config_sink: web_session.WebConfigSink = undefined,
     dctx: app_driver.DriverCtx = undefined,
     /// U11:per-session rich /state + /command 数据源。
@@ -127,12 +125,13 @@ const SessionSlot = struct {
         closing,
         /// Stopped and its journal closed; freed by `reap` at `refs == 0`.
         closed,
+        stop_failed,
     };
 
     fn view(slot: *SessionSlot) SessionView {
         return .{
             .journal = &slot.host.journal,
-            .web_backend = &slot.wb,
+            .web_backend = slot.wb,
             .inbox = &slot.host.inbox,
             .abort = &slot.app.abort,
             .generating = &slot.host.generating, // S1:/interrupt 生成期门(driver 维护)
@@ -334,6 +333,7 @@ pub const MultiDaemon = struct {
     /// Free every destroyed session whose last lease is back. The daemon's
     /// main loop calls this every tick; it never waits for a lease.
     pub fn reap(md: *MultiDaemon) void {
+        _ = @import("../abi_session.zig").retryDeferredCloses();
         {
             md.mutex.lock();
             defer md.mutex.unlock();
@@ -341,6 +341,22 @@ pub const MultiDaemon = struct {
         }
         md.build_mutex.lock();
         defer md.build_mutex.unlock();
+        var retry_stops: ?*SessionSlot = null;
+        {
+            md.mutex.lock();
+            defer md.mutex.unlock();
+            var cursor = md.retired;
+            while (cursor) |slot| : (cursor = slot.next_retired) {
+                if (slot.state != .stop_failed) continue;
+                slot.state = .closing;
+                slot.next_stopping = retry_stops;
+                retry_stops = slot;
+            }
+        }
+        while (retry_stops) |slot| {
+            retry_stops = slot.next_stopping;
+            md.retire(slot) catch |err| log.err("daemon", "background stop retry refused: {s}: {s}", .{ @errorName(err), slot.abi.session.lastRefusal() });
+        }
         var ready: ?*SessionSlot = null;
         {
             md.mutex.lock();
@@ -360,8 +376,13 @@ pub const MultiDaemon = struct {
         }
         while (ready) |slot| {
             ready = slot.next_retired;
-            log.info("daemon", "session {s} reaped", .{slot.id.asSlice()});
-            md.freeSlot(slot);
+            const id = slot.id;
+            md.freeSlot(slot) catch |err| {
+                log.err("daemon", "Session destroy refused; retaining slot: {s}: {s}", .{ @errorName(err), slot.abi.session.lastRefusal() });
+                md.retainSlot(slot);
+                continue;
+            };
+            log.info("daemon", "session {s} reaped", .{id.asSlice()});
             _ = md.reaped.fetchAdd(1, .acq_rel);
         }
     }
@@ -436,6 +457,11 @@ pub const MultiDaemon = struct {
 
         md.build_mutex.lock();
         defer md.build_mutex.unlock();
+        {
+            md.mutex.lock();
+            defer md.mutex.unlock();
+            try md.checkClosingLocked(id);
+        }
         const persisted = md.hasTranscript(id);
         if (restore and !persisted) return error.TranscriptNotFound;
         // A fresh conversation would be appended to, or overwrite, the
@@ -448,12 +474,12 @@ pub const MultiDaemon = struct {
         };
         md.wire(slot) catch |err| {
             log.err("daemon", "session {s}: driver start failed: {s}", .{ id.asSlice(), @errorName(err) });
-            md.freeSlot(slot);
+            md.discardSlot(slot);
             return if (restore) error.RestoreFailed else error.CreateFailed;
         };
         const messages: usize = if (restore) @intCast(slot.abi.session.message_count) else 0;
         md.publish(slot) catch |err| {
-            md.freeSlot(slot);
+            md.discardSlot(slot);
             return err;
         };
         if (restore) {
@@ -482,11 +508,11 @@ pub const MultiDaemon = struct {
         };
         slot.* = .{ .id = id, .id_text = id.bytes, .io_rt = null, .app = app };
         md.wire(slot) catch {
-            md.freeSlot(slot);
+            md.discardSlot(slot);
             return error.CreateFailed;
         };
         md.publish(slot) catch |err| {
-            md.freeSlot(slot);
+            md.discardSlot(slot);
             return err;
         };
         std.debug.print("session {s} ready\n", .{id.asSlice()});
@@ -524,6 +550,11 @@ pub const MultiDaemon = struct {
     /// close its journal (after `session_lifecycle.closed`, so a stream sees
     /// the run end and then the session close), and hand it to the reaper.
     fn retire(md: *MultiDaemon, slot: *SessionSlot) !void {
+        errdefer {
+            md.mutex.lock();
+            slot.state = .stop_failed;
+            md.mutex.unlock();
+        }
         slot.host.stopDriver();
         try slot.abi.stop();
         // Then the work the driver started beside itself: background agent
@@ -547,14 +578,21 @@ pub const MultiDaemon = struct {
         defer md.mutex.unlock();
         if (md.shutting_down) return error.ShuttingDown;
         if (md.table.contains(id.bytes) or md.reserved.contains(id.bytes)) return error.SessionLive;
+        try md.checkClosingLocked(id);
+        if (md.table.count() + md.reserved.count() >= md.max_sessions) return error.SessionLimit;
+        md.reserved.put(md.gpa, id.bytes, {}) catch return error.CreateFailed;
+    }
+
+    fn checkClosingLocked(md: *MultiDaemon, id: SessionId) CreateError!void {
+        if (kernel_runtime.started()) |kernel| {
+            if (@import("../abi_session.zig").hasDeferredSessionId(kernel.runtime, id.asSlice())) return error.SessionClosing;
+        }
         // A destroyed session keeps its id until it is reaped: its App still
         // owns the session directory (transcript writer, records) until then.
         var retired = md.retired;
         while (retired) |slot| : (retired = slot.next_retired) {
             if (std.mem.eql(u8, &slot.id.bytes, &id.bytes)) return error.SessionClosing;
         }
-        if (md.table.count() + md.reserved.count() >= md.max_sessions) return error.SessionLimit;
-        md.reserved.put(md.gpa, id.bytes, {}) catch return error.CreateFailed;
     }
 
     fn unreserve(md: *MultiDaemon, id: SessionId) void {
@@ -623,25 +661,25 @@ pub const MultiDaemon = struct {
         return slot;
     }
 
-    /// Host, backend, hooks and driver for a slot whose App is set. On error
-    /// `freeSlot` undoes whatever was done.
     fn wire(md: *MultiDaemon, slot: *SessionSlot) !void {
+        const kernel = kernel_runtime.started() orelse return error.RuntimeNotStarted;
         const host = try SessionHost.create(md.gpa, slot.id, @ptrCast(&slot.dctx), app_driver.driverFn, null, null);
-        errdefer host.destroy();
+        const resources = try @import("../web/abi_host.zig").OwnedBackend.adopt(md.gpa, &host.journal, host, SessionHost.releaseAfterSession);
         slot.host = host;
-        slot.wb = WebBackend.init(md.gpa, &host.journal);
-        errdefer slot.wb.deinit();
+        slot.wb = &resources.backend;
         slot.wb.abort = &slot.app.abort;
         slot.wb.usage_totals = &slot.app.usage;
-        const kernel = kernel_runtime.started() orelse return error.RuntimeNotStarted;
-        const session = try web_session.openAbiSession(slot.app, md.gpa, kernel, &slot.wb);
-        errdefer session.close();
+        const session = try web_session.openAbiSession(slot.app, md.gpa, kernel, resources.callbacks());
+        errdefer session.close() catch |err| {
+            log.err("daemon", "failed wire destroy refused: {s}: {s}", .{ @errorName(err), session.lastRefusal() });
+            session.deferClose();
+        };
         slot.abi = .{ .gpa = md.gpa, .session = session };
         errdefer slot.abi.deinit();
         try slot.abi.publish();
-        slot.dctx = .{ .app = slot.app, .wb = &slot.wb, .abi = &slot.abi };
-        slot.config_sink = .{ .wb = &slot.wb };
-        slot.state_src = .{ .app = slot.app, .wb = &slot.wb, .inbox = &host.inbox, .journal = &host.journal, .generating = &host.generating, .abi = &slot.abi };
+        slot.dctx = .{ .app = slot.app, .wb = slot.wb, .abi = &slot.abi };
+        slot.config_sink = .{ .wb = slot.wb };
+        slot.state_src = .{ .app = slot.app, .wb = slot.wb, .inbox = &host.inbox, .journal = &host.journal, .generating = &host.generating, .abi = &slot.abi };
         slot.app.setConfigEventSink(slot.config_sink.sink());
         errdefer slot.app.setConfigEventSink(null);
         web_session.journalSessionLifecycle(&host.journal, md.gpa, .{ .created = slot.id.asSlice() });
@@ -654,15 +692,13 @@ pub const MultiDaemon = struct {
     /// whose `refs` is 0. Joins the driver if it still runs, then App.deinit
     /// (after the join: it closes the client the driver uses) and the io
     /// runtime (after App.deinit). Caller holds `build_mutex`.
-    fn freeSlot(md: *MultiDaemon, slot: *SessionSlot) void {
+    fn freeSlot(md: *MultiDaemon, slot: *SessionSlot) !void {
         std.debug.assert(slot.refs.load(.acquire) == 0);
         if (slot.wired) {
             slot.host.stopDriver();
-            slot.host.destroy(); // join (if still running) + journal/inbox
-            slot.abi.session.close();
-            slot.abi.deinit();
             slot.app.setConfigEventSink(null);
-            slot.wb.deinit();
+            try slot.abi.session.close();
+            slot.abi.deinit();
         }
         slot.app.deinit();
         if (slot.io_rt) |rt| {
@@ -670,6 +706,21 @@ pub const MultiDaemon = struct {
             md.gpa.destroy(rt);
         }
         md.gpa.destroy(slot);
+    }
+
+    fn retainSlot(md: *MultiDaemon, slot: *SessionSlot) void {
+        md.mutex.lock();
+        defer md.mutex.unlock();
+        slot.state = .closed;
+        slot.next_retired = md.retired;
+        md.retired = slot;
+    }
+
+    fn discardSlot(md: *MultiDaemon, slot: *SessionSlot) void {
+        md.freeSlot(slot) catch |err| {
+            log.err("daemon", "unpublished Session destroy refused: {s}: {s}", .{ @errorName(err), slot.abi.session.lastRefusal() });
+            md.retainSlot(slot);
+        };
     }
 
     /// Lease every live session, in id order (ids sort by creation time).

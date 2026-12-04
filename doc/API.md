@@ -1346,6 +1346,16 @@ release destroys it. If background stopping fails, destroy answers
 `500 {"error":"session background work did not stop"}` instead of reporting
 success. That session remains closing, retains its resources and id, and is
 not reaped; a busy ABI result is not treated as completed shutdown.
+Periodic reclamation retries a refused stop; it emits the closed lifecycle
+event and permits final destruction only after the stop succeeds.
+
+Final handle destruction is separate from stopping work. If the kernel refuses
+destruction, the CLI retains the Session together with its callback backend and
+journal, and keeps the id reserved until a later reclamation attempt succeeds.
+Failed session initialization follows the same ownership rule; a retained
+callback never borrows a frontend stack frame that has already returned.
+Runtime shutdown retries these deferred sessions and retains the Runtime if
+any Session still cannot be destroyed.
 
 `--max-sessions M` (default 32, M ≥ 1 and ≥ N) caps live sessions; a session
 being destroyed no longer counts. With `--sessions 0` the daemon starts with no

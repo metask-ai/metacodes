@@ -1020,7 +1020,7 @@ const SessionHost = cc.daemon_registry.SessionHost;
 /// `metacodes serve`'s single-session wiring (daemon/serve.zig), in place.
 const DaemonHost = struct {
     host: *SessionHost,
-    wb: cc.web_backend.WebBackend,
+    wb: *cc.web_backend.WebBackend,
     dctx: cc.daemon_app_driver.DriverCtx,
     config_sink: cc.web_session.WebConfigSink,
     state_src: cc.web_session.StateSource,
@@ -1033,26 +1033,25 @@ const DaemonHost = struct {
 
     fn startWithCommands(self: *DaemonHost, app: *cc.app_module.App, commands: []const []const u8) !void {
         const a = std.testing.allocator;
+        const kernel = cc.kernel_runtime.started() orelse return error.RuntimeNotStarted;
         self.host = try SessionHost.create(a, app.session_id, @ptrCast(&self.dctx), cc.daemon_app_driver.driverFn, null, null);
-        errdefer self.host.destroy();
-        self.wb = cc.web_backend.WebBackend.init(a, &self.host.journal);
-        errdefer self.wb.deinit();
+        const resources = try cc.web_abi_host.OwnedBackend.adopt(a, &self.host.journal, self.host, SessionHost.releaseAfterSession);
+        self.wb = &resources.backend;
         self.wb.abort = &app.abort;
         self.wb.usage_totals = &app.usage;
-        const kernel = cc.kernel_runtime.started() orelse return error.RuntimeNotStarted;
-        const session = try cc.web_session.openAbiSession(app, a, kernel, &self.wb);
-        errdefer session.close();
+        const session = try cc.web_session.openAbiSession(app, a, kernel, resources.callbacks());
+        errdefer session.close() catch |err| std.debug.panic("failed daemon fixture destroy: {s}", .{@errorName(err)});
         self.abi = .{ .gpa = a, .session = session };
         errdefer self.abi.deinit();
         try self.abi.publish();
-        self.dctx = .{ .app = app, .wb = &self.wb, .abi = &self.abi };
-        self.config_sink = .{ .wb = &self.wb };
+        self.dctx = .{ .app = app, .wb = self.wb, .abi = &self.abi };
+        self.config_sink = .{ .wb = self.wb };
         app.setConfigEventSink(self.config_sink.sink());
         errdefer app.setConfigEventSink(null);
-        self.state_src = .{ .app = app, .wb = &self.wb, .inbox = &self.host.inbox, .journal = &self.host.journal, .generating = &self.host.generating, .abi = &self.abi };
+        self.state_src = .{ .app = app, .wb = self.wb, .inbox = &self.host.inbox, .journal = &self.host.journal, .generating = &self.host.generating, .abi = &self.abi };
         self.srv = try cc.web_server.WebServer.start(a, .{ .version = "0.0.0-test" }, .{
             .journal = &self.host.journal,
-            .web_backend = &self.wb,
+            .web_backend = self.wb,
             .inbox = &self.host.inbox,
             .abort = &app.abort,
             .generating = &self.host.generating,
@@ -1079,11 +1078,9 @@ const DaemonHost = struct {
         self.srv.stop();
         self.host.stopDriver();
         self.abi.stop() catch |err| std.debug.panic("daemon background stop failed: {s}", .{@errorName(err)});
-        self.host.destroy();
-        self.abi.session.close();
-        self.abi.deinit();
         app.setConfigEventSink(null);
-        self.wb.deinit();
+        self.abi.session.close() catch |err| std.debug.panic("daemon fixture destroy refused: {s}", .{@errorName(err)});
+        self.abi.deinit();
     }
 
     fn resolve(ctx: *anyopaque, id: []const u8) ?cc.web_server.Lease {
@@ -1092,7 +1089,7 @@ const DaemonHost = struct {
         return .{
             .view = .{
                 .journal = &self.host.journal,
-                .web_backend = &self.wb,
+                .web_backend = self.wb,
                 .inbox = &self.host.inbox,
                 .abort = &self.dctx.app.abort,
                 .generating = &self.host.generating,

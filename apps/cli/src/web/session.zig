@@ -684,7 +684,11 @@ fn runPolicyJson(app: *app_mod.App, gpa: std.mem.Allocator) error{OutOfMemory}![
     return std.json.Stringify.valueAlloc(gpa, policy, .{ .emit_null_optional_fields = false });
 }
 
-pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_runtime.Started, wb: *WebBackend) !*abi_session.Session {
+pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_runtime.Started, host: abi_session.OwnedHost) !*abi_session.Session {
+    var transferred = false;
+    errdefer if (!transferred) {
+        host.release(host.callbacks.ctx);
+    };
     const policy = try runPolicyJson(app, gpa);
     defer gpa.free(policy);
     const provider_code: u32, const base_url: []const u8 = switch (app.config.provider_kind) {
@@ -698,6 +702,7 @@ pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_
     team.struct_size = @sizeOf(sdk.types.TeamConfigV1);
     team.role_code = sdk.types.TEAM_ROLE_LEAD;
     const team_tools = host_tools.builtin ++ [_][]const u8{ "TeamCreate", "TeamDelete", "SendMessage", "SpawnTeammate" };
+    transferred = true;
     return abi_session.Session.open(gpa, kernel.api, kernel.runtime, .{
         .provider_kind_code = provider_code,
         .protocol_kind_code = if (app.config.provider_kind == .openai and app.config.openai_protocol == .responses) sdk.types.OPENAI_PROTOCOL_RESPONSES else sdk.types.PROTOCOL_DEFAULT,
@@ -716,7 +721,7 @@ pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_
         .run_policy_json = policy,
         .reasoning_effort = if (app.config.reasoning_effort) |effort| effort.name() else null,
         .additional_directories = app.additionalDirs(),
-    }, abi_host.host(wb));
+    }, host);
 }
 
 pub fn startAbiSubmission(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_alloc: std.mem.Allocator, submission: *const Submission) bool {
@@ -984,29 +989,31 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
     // 不依赖调用方传入的 allocator 是否线程安全。生命周期 = 本函数,deinit 成对。
     const web_alloc = std.heap.c_allocator;
 
-    var journal = EventJournal.init(web_alloc);
-    defer journal.deinit();
-    var wb = WebBackend.init(web_alloc, &journal);
-    defer wb.deinit();
+    const resources = try abi_host.OwnedBackend.create(web_alloc);
+    const wb = &resources.backend;
+    const journal = wb.journal;
     wb.abort = &app.abort;
     wb.usage_totals = &app.usage;
 
-    const session = openAbiSession(app, web_alloc, kernel, &wb) catch |err| {
+    const session = openAbiSession(app, web_alloc, kernel, resources.callbacks()) catch |err| {
         log.err("web", "the agent kernel refused the web session: {s}", .{@errorName(err)});
         return err;
     };
-    defer session.close();
+    defer session.close() catch |err| {
+        log.err("web", "Session destroy refused; retaining callbacks: {s}: {s}", .{ @errorName(err), session.lastRefusal() });
+        session.deferClose();
+    };
     var abi = WebAbi{ .gpa = web_alloc, .session = session };
     defer abi.deinit();
     try abi.publish();
 
     // U5 B2:session_lifecycle.created 作 journal 第一条(seq 0)——事件流建立点，
     // 任何后来 attach 的客户端(since=0/快照重放)都见 session 边界起点。
-    journalSessionLifecycle(&journal, web_alloc, .{ .created = abi.session_id });
+    journalSessionLifecycle(journal, web_alloc, .{ .created = abi.session_id });
     var inbox = SubmissionQueue.init(web_alloc);
     defer inbox.deinit();
     var generating_flag = std.atomic.Value(bool).init(false);
-    var state_src = StateSource{ .app = app, .wb = &wb, .inbox = &inbox, .journal = &journal, .generating = &generating_flag, .abi = &abi };
+    var state_src = StateSource{ .app = app, .wb = wb, .inbox = &inbox, .journal = journal, .generating = &generating_flag, .abi = &abi };
 
     // U4 A4:装配 config 变更 sink(model/mode/dirs/reasoning 变更 → journal → SSE)。
     // setConfigEventSink 同步设 App sink + permission_ctx.event_sink(mode),并 **seed snapshot_cache**。
@@ -1014,13 +1021,13 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
     // 线程 snapshot() 撞 null-cache fallback(直读 app.additionalDirs(),driver 若此刻 mutate 则 UAF)。
     // 提前 seed 关死该窗口:server 起来时 cache 必已就位。defer setConfigEventSink(null) 注册在
     // srv.stop 之前 → LIFO 保证它在 server 停后才清(无 HTTP 线程读已清 sink)。
-    var config_sink = WebConfigSink{ .wb = &wb };
+    var config_sink = WebConfigSink{ .wb = wb };
     app.setConfigEventSink(config_sink.sink());
     defer app.setConfigEventSink(null);
 
     const srv = try WebServer.start(web_alloc, surface, .{
-        .journal = &journal,
-        .web_backend = &wb,
+        .journal = journal,
+        .web_backend = wb,
         .inbox = &inbox,
         .abort = &app.abort,
         // /interrupt 只在生成期放行:空闲期的 abort 是本 driver 的"优雅退出"信号
@@ -1036,7 +1043,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
     defer journal.close();
     // U5 B2:closed 在 journal.close() **之前** emit(LIFO:此 defer 后注册→先运行)——
     // SSE 客户端在 session_closed 传输帧前先收到 journal 里的 lifecycle.closed 事件。
-    defer journalSessionLifecycle(&journal, web_alloc, .{ .closed = abi.session_id });
+    defer journalSessionLifecycle(journal, web_alloc, .{ .closed = abi.session_id });
 
     srv.announce("metacodes web UI");
 
@@ -1051,14 +1058,14 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
             // 409 门挡死(浏览器 Stop 失效)。
             generating_flag.store(true, .release);
             defer generating_flag.store(false, .release);
-            execAbiCommand(app, &abi, &wb, web_alloc, c, &batch);
+            execAbiCommand(app, &abi, wb, web_alloc, c, &batch);
         }
         if (app.abort.isAborted() and app.abort.reason() == .user_interrupt) app.abort.reset();
 
         var msg: ?Submission = null;
         defer if (msg) |*m| m.deinit(web_alloc);
         if (batch.run_planned) {
-            beginPlannedRun(&wb, &batch);
+            beginPlannedRun(wb, &batch);
         } else {
             // ── 空闲期:等消息 ──────────────────────────────────────────────
             // abort 二义:user_ctrl_c=真 SIGINT(退出进程)vs user_interrupt=浏览器 Stop
@@ -1071,7 +1078,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
                 time.sleepMs(50);
                 continue;
             };
-            if (!startAbiSubmission(app, &abi, &wb, web_alloc, &msg.?)) continue;
+            if (!startAbiSubmission(app, &abi, wb, web_alloc, &msg.?)) continue;
         }
         const message_input = [_][]const u8{if (msg) |*m| m.text else ""};
         const inputs: []const []const u8 = if (msg != null) &message_input else batch.inputs.items;
@@ -1081,13 +1088,13 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
 
         const result = runAbiInputs(session, &app.abort, wb.runId(), inputs) catch |err| {
             log.err("web", "ABI run failed: {s}: {s}", .{ @errorName(err), session.lastRefusal() });
-            announceRunFailed(&wb, @errorName(err));
+            announceRunFailed(wb, @errorName(err));
             exit_code = 1;
             continue;
         };
         abi.publish() catch {};
         const stop = sdk.types.StopReason.fromCode(result.stop_reason_code) catch {
-            announceRunFailed(&wb, "UnknownStopReason");
+            announceRunFailed(wb, "UnknownStopReason");
             exit_code = 1;
             continue;
         };

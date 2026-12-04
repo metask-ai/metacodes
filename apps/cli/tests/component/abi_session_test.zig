@@ -29,6 +29,13 @@ const Recorder = struct {
     fn onUiRequest(_: *anyopaque, _: u64, _: *const sdk.UiRequest, _: std.mem.Allocator) cc.abi_session.UiResult {
         return .unavailable;
     }
+
+    fn release(ctx: *anyopaque) void {
+        const self: *Recorder = @ptrCast(@alignCast(ctx));
+        const gpa = self.gpa;
+        self.text.deinit(gpa);
+        gpa.destroy(self);
+    }
 };
 
 test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage, and saves its transcript" {
@@ -63,9 +70,9 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
     try std.testing.expectEqual(wire.STATUS_OK, api.runtime().create()(&runtime_config, null, &runtime, &diagnostic));
     defer _ = api.runtime().destroy()(runtime, &diagnostic);
 
-    var recorder: Recorder = .{ .gpa = a };
-    defer recorder.text.deinit(a);
-    const session = cc.abi_session.Session.open(a, api, runtime.?, .{
+    const recorder = try a.create(Recorder);
+    recorder.* = .{ .gpa = a };
+    const session = try cc.abi_session.Session.open(a, api, runtime.?, .{
         .provider_kind_code = wire.PROVIDER_ANTHROPIC,
         .permission_mode_code = wire.PERMISSION_FULL_ACCESS,
         .api_key = "test-key",
@@ -75,11 +82,8 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
         .model = "test-model",
         .run_policy_json = "{\"project_instructions\":true}",
         .reload_hooks = false,
-    }, .{ .ctx = &recorder, .on_event = Recorder.onEvent, .on_ui_request = Recorder.onUiRequest }) catch |err| {
-        std.debug.print("refused: {s}\n", .{diagnostic.ptr.?[0..diagnostic.len]});
-        return err;
-    };
-    defer session.close();
+    }, .{ .callbacks = .{ .ctx = recorder, .on_event = Recorder.onEvent, .on_ui_request = Recorder.onUiRequest }, .release = Recorder.release });
+    defer session.close() catch |err| std.debug.panic("Session destroy refused: {s}", .{@errorName(err)});
     try std.testing.expectEqualStrings("test-model", session.model);
     try std.testing.expectEqual(@as(usize, 24), session.session_id.len);
     try std.testing.expectEqual(sdk.protocol.PermissionMode.full_access, session.permission_mode);
@@ -104,4 +108,70 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
         if (std.mem.eql(u8, entry.basename, "transcript.jsonl") and std.mem.indexOf(u8, entry.path, session.session_id) != null) saved = true;
     }
     try std.testing.expect(saved);
+}
+
+test "L2 abi_session: failed initialization retains callbacks on destroy refusal and Runtime shutdown retries them" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const Gate = @import("../helpers/abi_destroy_gate.zig").Gate;
+    const a = std.testing.allocator;
+    state_root.resetForTest();
+    defer state_root.resetForTest();
+    abi.runtime_settings.resetForTest();
+    defer abi.runtime_settings.resetForTest();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    var gate: Gate = undefined;
+    defer gate.deinit();
+    try cc.kernel_runtime.start(.{ .state_dir = root, .release_layout = false, .quiet_stderr = true });
+    defer @import("platform").process.stopSharingSpawnLockForTest();
+    defer cc.kernel_runtime.stop();
+    const kernel = cc.kernel_runtime.started().?;
+    gate.install(kernel.api, wire.STATUS_BUSY);
+    defer gate.status = wire.STATUS_OK;
+    const Resource = struct {
+        journal: @import("metacodes-base").util.event_journal.EventJournal,
+        releases: *usize,
+        fn release(ctx: *anyopaque, gpa: std.mem.Allocator) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.releases.* += 1;
+            self.journal.deinit();
+            gpa.destroy(self);
+        }
+    };
+    var releases: usize = 0;
+    const resource = try a.create(Resource);
+    resource.* = .{ .journal = @FieldType(Resource, "journal").init(a), .releases = &releases };
+    const resources = try cc.web_abi_host.OwnedBackend.adopt(a, &resource.journal, resource, Resource.release);
+    const wanted = "00000000000000aa00000010";
+    try std.testing.expectError(error.Refused, cc.abi_session.Session.open(a, try gate.api(), kernel.runtime, .{
+        .provider_kind_code = wire.PROVIDER_ANTHROPIC,
+        .permission_mode_code = wire.PERMISSION_DEFAULT,
+        .api_key = "test-key",
+        .workspace_root = root,
+        .workspace_home = root,
+        .model = "test-model",
+        .run_policy_json = "[]",
+        .new_session_id = wanted,
+    }, resources.callbacks()));
+    try std.testing.expectEqual(@as(usize, 0), releases);
+    try std.testing.expect(cc.abi_session.hasDeferredSessionId(kernel.runtime, wanted));
+    cc.kernel_runtime.stop();
+    try std.testing.expect(cc.kernel_runtime.started() != null);
+    try std.testing.expectEqual(@as(usize, 0), releases);
+    gate.status = wire.STATUS_INVALID_STATE;
+    try std.testing.expect(!cc.abi_session.retryDeferredCloses());
+    try std.testing.expectEqual(@as(usize, 0), releases);
+    const callbacks = gate.callbacks.?;
+    const notification = try std.json.Stringify.valueAlloc(a, sdk.CoreEvent{ .notification = .{ .message = "retained callback" } }, .{});
+    defer a.free(notification);
+    const before = resource.journal.count();
+    try std.testing.expectEqual(wire.EVENT_CONTINUE, callbacks.on_event.?(callbacks.ctx, null, sdk.bytesView(notification)));
+    try std.testing.expectEqual(before + 1, resource.journal.count());
+    gate.status = wire.STATUS_OK;
+    cc.kernel_runtime.stop();
+    try std.testing.expect(cc.kernel_runtime.started() == null);
+    try std.testing.expectEqual(@as(usize, 1), releases);
+    try std.testing.expect(!cc.abi_session.hasDeferredSessionId(kernel.runtime, wanted));
 }
