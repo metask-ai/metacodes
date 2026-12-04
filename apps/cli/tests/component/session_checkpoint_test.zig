@@ -74,6 +74,10 @@ const Fixture = struct {
     }
 
     fn open(self: *Fixture, server: *harness.MockServer, saved: bool) !*Session {
+        return self.openWithControls(server, saved, 0);
+    }
+
+    fn openWithControls(self: *Fixture, server: *harness.MockServer, saved: bool, controls: u32) !*Session {
         const url = try server.urlOwned(self.arena.allocator());
         const owner = try a.create(Owner);
         owner.* = .{ .fixture = self };
@@ -89,6 +93,7 @@ const Fixture = struct {
             .new_session_id = if (saved) "" else id,
             .saved_session_id = if (saved) id else "",
             .reload_hooks = false,
+            .run_control_flags = controls,
             .callback_flags = wire.CALLBACK_FLAGS_ALL,
         }, .{ .callbacks = .{ .ctx = owner, .on_event = Owner.event, .on_ui_request = Owner.ui, .on_pending_input = Owner.hasPending }, .release = Owner.release });
     }
@@ -133,6 +138,14 @@ const Fixture = struct {
     }
 
     fn restore(self: *Fixture, server: *harness.MockServer, bytes: []const u8, mode: u32) !*wire.SessionHandle {
+        return self.restoreWithRecording(server, bytes, mode, false);
+    }
+
+    fn restoreRecorded(self: *Fixture, server: *harness.MockServer, bytes: []const u8, mode: u32) !*wire.SessionHandle {
+        return self.restoreWithRecording(server, bytes, mode, true);
+    }
+
+    fn restoreWithRecording(self: *Fixture, server: *harness.MockServer, bytes: []const u8, mode: u32, record: bool) !*wire.SessionHandle {
         var host = std.mem.zeroes(wire.SessionHostConfigV1);
         host.struct_size = @sizeOf(wire.SessionHostConfigV1);
         host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
@@ -153,7 +166,10 @@ const Fixture = struct {
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         defer self.api.bufferRelease()(&diagnostic);
         var session: ?*wire.SessionHandle = null;
-        const status = checkpoint.restore(self.api, self.runtime, &host, &callbacks, bytes, &session, &report, &diagnostic);
+        const status = if (record)
+            checkpoint.restorePersisted(self.api, self.runtime, &host, &callbacks, bytes, &session, &report, &diagnostic)
+        else
+            checkpoint.restore(self.api, self.runtime, &host, &callbacks, bytes, &session, &report, &diagnostic);
         if (status != wire.STATUS_OK and diagnostic.ptr != null) std.debug.print("restore refused: {s}\n", .{diagnostic.ptr.?[0..@intCast(diagnostic.len)]});
         try std.testing.expectEqual(wire.STATUS_OK, status);
         return session.?;
@@ -265,7 +281,10 @@ test "L2 product checkpoint: close saves billed goal and raw restore rechecks cu
     session = null;
     const bytes = try file.load();
     defer a.free(bytes);
-    try std.testing.expectError(error.CheckpointPersistenceUnavailable, fixture.open(server, true));
+    session = try fixture.open(server, true);
+    try expectFinal(before.id, try fixture.goal(session.?.handle.?));
+    try session.?.close();
+    session = null;
     const restored = try fixture.restore(server, bytes, wire.PERMISSION_DONT_ASK);
     defer fixture.destroy(restored);
     try expectFinal(before.id, try fixture.goal(restored));
@@ -371,7 +390,7 @@ test "L2 product checkpoint: background export stays BUSY without stopping work 
     try std.testing.expectEqual(@as(usize, 1), fixture.releases);
 }
 
-test "L2 product checkpoint: legacy App goals are refused intact rather than replaced with an empty goal" {
+test "L2 product checkpoint: an old library refuses legacy App goals intact rather than replacing them with an empty goal" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -389,6 +408,13 @@ test "L2 product checkpoint: legacy App goals are refused intact rather than rep
     try legacy.setNew("legacy objective", null);
     legacy.current.?.tokens_used = 10;
     try legacy.persistToDir(directory);
+    var old = fixture.api.raw.session_control.?.*;
+    old.struct_size = @offsetOf(wire.SessionControlApiV1, "initialize");
+    old.initialize = null;
+    old.export_state = null;
+    var api = fixture.api.raw.*;
+    api.session_control = &old;
+    fixture.api = try sdk.Api.validate(&api);
     try std.testing.expectError(error.LegacyGoalImportUnavailable, fixture.open(server, true));
     var unchanged = native_goal.State.init(a);
     defer unchanged.deinit();
@@ -456,7 +482,7 @@ test "L2 product checkpoint: corrupt bytes refuse reopen without falling back to
     defer server.stop();
     var session: ?*Session = try fixture.open(server, false);
     defer if (session) |live| live.close() catch unreachable;
-    _ = try charge(&fixture, session.?);
+    const before = try charge(&fixture, session.?);
     var file = try savedFile(session.?);
     defer file.deinit();
     try session.?.close();
@@ -470,7 +496,8 @@ test "L2 product checkpoint: corrupt bytes refuse reopen without falling back to
     try std.testing.expectError(error.Refused, fixture.open(server, true));
     try fixture.history(2, "do the work");
     try files.writeAtomicPrivate(a, file.path, bytes);
-    try std.testing.expectError(error.CheckpointPersistenceUnavailable, fixture.open(server, true));
+    session = try fixture.open(server, true);
+    try expectFinal(before.id, try fixture.goal(session.?.handle.?));
     try std.testing.expectEqual(@as(usize, 1), server.requestCount());
 }
 
@@ -545,7 +572,7 @@ test "L2 goal continuation regression: a restored checkpoint continues writing p
     session = null;
     const bytes = try file.load();
     defer a.free(bytes);
-    const restored = try fixture.restore(server, bytes, wire.PERMISSION_DEFAULT);
+    const restored = try fixture.restoreRecorded(server, bytes, wire.PERMISSION_DEFAULT);
     defer fixture.destroy(restored);
     try expectFinal(before.id, try fixture.goal(restored));
     var result = std.mem.zeroes(wire.RunResultV1);
@@ -583,6 +610,164 @@ test "L2 goal continuation regression: legacy App goals import their original id
     try expectFinal(&legacy.current.?.id, try fixture.goal(session.?.handle.?));
     try fixture.history(2, "legacy history");
     try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+}
+
+test "L2 product checkpoint: read-only restore leaves paged files unchanged after another Run" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ answer, answer }, 0);
+    defer server.stop();
+    var session: ?*Session = try fixture.open(server, false);
+    defer if (session) |live| live.close() catch unreachable;
+    const before = try charge(&fixture, session.?);
+    var file = try savedFile(session.?);
+    defer file.deinit();
+    try session.?.close();
+    session = null;
+    const bytes = try file.load();
+    defer a.free(bytes);
+    const restored = try fixture.restore(server, bytes, wire.PERMISSION_DEFAULT);
+    defer fixture.destroy(restored);
+    var result = std.mem.zeroes(wire.RunResultV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    var run_options = options();
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(restored, 2, sdk.bytesView("memory only"), &run_options, &result, &diagnostic));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    const continued = try fixture.goal(restored);
+    try std.testing.expectEqualStrings(before.id, continued.id);
+    try std.testing.expectEqual(@as(u64, 20), continued.tokens_used);
+    try fixture.history(2, "do the work");
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+}
+
+test "L2 product checkpoint: restore refuses unrepresentable current Run controls without changing saved state" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{answer}, 0);
+    defer server.stop();
+    var session: ?*Session = try fixture.open(server, false);
+    defer if (session) |live| live.close() catch unreachable;
+    const before = try charge(&fixture, session.?);
+    var file = try savedFile(session.?);
+    defer file.deinit();
+    try session.?.close();
+    session = null;
+    const bytes = try file.load();
+    defer a.free(bytes);
+    for ([_]u32{ wire.RUN_CONTROL_ENFORCE_PROJECT_RULES, wire.RUN_CONTROL_RECORD_ABANDONED, wire.RUN_CONTROL_ALL }) |controls| {
+        try std.testing.expectError(error.CheckpointPersistenceUnavailable, fixture.openWithControls(server, true, controls));
+        const unchanged = try file.load();
+        defer a.free(unchanged);
+        try std.testing.expectEqualSlices(u8, bytes, unchanged);
+    }
+    try std.testing.expectEqual(@as(usize, 4), fixture.releases);
+    try fixture.history(2, "do the work");
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    session = try fixture.open(server, true);
+    try expectFinal(before.id, try fixture.goal(session.?.handle.?));
+}
+
+test "L2 product checkpoint: missing recording initialization refuses reopen intact and allows retry" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{answer}, 0);
+    defer server.stop();
+    var session: ?*Session = try fixture.open(server, false);
+    defer if (session) |live| live.close() catch unreachable;
+    const before = try charge(&fixture, session.?);
+    var file = try savedFile(session.?);
+    defer file.deinit();
+    try session.?.close();
+    session = null;
+    const bytes = try file.load();
+    defer a.free(bytes);
+    const current = fixture.api;
+    var old = current.raw.session_control.?.*;
+    old.struct_size = @offsetOf(wire.SessionControlApiV1, "initialize");
+    old.initialize = null;
+    old.export_state = null;
+    var api = current.raw.*;
+    api.session_control = &old;
+    fixture.api = try sdk.Api.validate(&api);
+    try std.testing.expectError(error.CheckpointPersistenceUnavailable, fixture.open(server, true));
+    try std.testing.expectEqual(@as(usize, 2), fixture.releases);
+    const unchanged = try file.load();
+    defer a.free(unchanged);
+    try std.testing.expectEqualSlices(u8, bytes, unchanged);
+    try fixture.history(2, "do the work");
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    fixture.api = current;
+    session = try fixture.open(server, true);
+    try expectFinal(before.id, try fixture.goal(session.?.handle.?));
+}
+
+test "L2 product checkpoint: missing full state exporter refuses close with a live owner for retry" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{answer}, 0);
+    defer server.stop();
+    const session = try fixture.open(server, false);
+    const current = session.api;
+    defer {
+        session.api = current;
+        session.close() catch unreachable;
+    }
+    const before = try charge(&fixture, session);
+    try session.saveCheckpoint();
+    var file = try savedFile(session);
+    defer file.deinit();
+    const bytes = try file.load();
+    defer a.free(bytes);
+    var old = current.raw.session_control.?.*;
+    old.struct_size = @offsetOf(wire.SessionControlApiV1, "export_state");
+    old.export_state = null;
+    var api = current.raw.*;
+    api.session_control = &old;
+    session.api = try sdk.Api.validate(&api);
+    try std.testing.expectError(error.CheckpointPersistenceUnavailable, session.close());
+    try std.testing.expectEqual(@as(usize, 0), fixture.releases);
+    try expectFinal(before.id, try fixture.goal(session.handle.?));
+    const unchanged = try file.load();
+    defer a.free(unchanged);
+    try std.testing.expectEqualSlices(u8, bytes, unchanged);
+    try fixture.history(2, "do the work");
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+}
+
+test "L2 product checkpoint: malformed or nonregular legacy goals refuse without losing history and allow retry" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{answer}, 0);
+    defer server.stop();
+    var session: ?*Session = try fixture.open(server, false);
+    defer if (session) |live| live.close() catch unreachable;
+    _ = try session.?.runText(1, "legacy history", options());
+    const directory = try session.?.sessionDirectory();
+    defer a.free(directory);
+    try session.?.close();
+    session = null;
+    const path = try std.fs.path.join(a, &.{ directory, "goal.json" });
+    defer a.free(path);
+    try files.writeAtomicPrivate(a, path, "{");
+    try std.testing.expectError(error.Refused, fixture.open(server, true));
+    const malformed = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(10));
+    defer a.free(malformed);
+    try std.testing.expectEqualStrings("{", malformed);
+    try std.Io.Dir.cwd().deleteFile(std.testing.io, path);
+    try std.Io.Dir.cwd().createDir(std.testing.io, path, .default_dir);
+    try std.testing.expectError(error.CheckpointIo, fixture.open(server, true));
+    try std.Io.Dir.cwd().deleteDir(std.testing.io, path);
+    try std.testing.expectEqual(@as(usize, 3), fixture.releases);
+    try fixture.history(2, "legacy history");
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    session = try fixture.open(server, true);
+    try std.testing.expectEqual(@as(u64, 2), session.?.message_count);
 }
 
 const GateProbe = struct {

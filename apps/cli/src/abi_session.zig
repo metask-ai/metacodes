@@ -209,6 +209,9 @@ pub const Session = struct {
         callbacks.flags = config.callback_flags;
         if (host.callbacks.on_pending_input != null) callbacks.on_pending_input = onPendingInput;
 
+        var restored_checkpoint = false;
+        var initial_goal: ?[]u8 = null;
+        defer if (initial_goal) |bytes| gpa.free(bytes);
         if (config.saved_session_id.len > 0 and config.new_session_id.len > 0) return error.Refused;
         if (self.session_id.len > 0) {
             if (!checkpoint.validSessionId(self.session_id)) return error.Refused;
@@ -224,31 +227,38 @@ pub const Session = struct {
             if (saved) |bytes| {
                 defer gpa.free(bytes);
                 if (config.saved_session_id.len == 0) return error.Refused;
+                if (api.sessionControl().initialize() == null or config.run_control_flags != 0) return error.CheckpointPersistenceUnavailable;
                 var report = std.mem.zeroes(wire.OwnedBytesV1);
                 defer api.bufferRelease()(&report);
                 var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
-                const status = checkpoint.restore(api, runtime, &host_config, &callbacks, bytes, &self.handle, &report, &diagnostic);
+                const status = checkpoint.restorePersisted(api, runtime, &host_config, &callbacks, bytes, &self.handle, &report, &diagnostic);
                 try self.settleLifecycle(status, &diagnostic);
                 try self.refresh();
                 if (!std.mem.eql(u8, self.session_id, config.saved_session_id)) return error.Refused;
-                return error.CheckpointPersistenceUnavailable;
+                restored_checkpoint = true;
+            } else {
+                initial_goal = try checkpoint.legacyGoal(gpa, directory);
+                if (initial_goal != null and config.saved_session_id.len == 0) return error.Refused;
             }
-            const goal = try std.fs.path.joinZ(gpa, &.{ directory, "goal.json" });
-            defer gpa.free(goal);
-            const fd = @import("platform").fs.open(goal.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
-            if (fd >= 0) {
-                @import("platform").fs.close(fd);
-                if (config.saved_session_id.len == 0) return error.Refused;
-                return error.LegacyGoalImportUnavailable;
-            }
-            if (!@import("platform").fs.lastErrnoIs(.NOENT)) return error.CheckpointIo;
         }
 
-        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
-        var handle: ?*wire.SessionHandle = null;
-        const status = api.session().create()(runtime, &create_config, &callbacks, &handle, &diagnostic);
-        self.handle = handle;
-        try self.settle(status, &diagnostic);
+        if (self.handle == null) {
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            if (initial_goal) |json| {
+                const initialize = api.sessionControl().initialize() orelse return error.LegacyGoalImportUnavailable;
+                var initial = std.mem.zeroes(wire.SessionInitializeConfigV1);
+                initial.struct_size = @sizeOf(wire.SessionInitializeConfigV1);
+                initial.create_config = &create_config;
+                initial.initial_goal_json = sdk.bytesView(json);
+                var report = std.mem.zeroes(wire.OwnedBytesV1);
+                defer api.bufferRelease()(&report);
+                const status = initialize(runtime, &initial, &callbacks, &self.handle, &report, &diagnostic);
+                try self.settleLifecycle(status, &diagnostic);
+            } else {
+                const status = api.session().create()(runtime, &create_config, &callbacks, &self.handle, &diagnostic);
+                try self.settle(status, &diagnostic);
+            }
+        }
         if (self.handle == null) return error.Refused;
 
         try self.setRunPolicy(config.run_policy_json);
@@ -256,7 +266,7 @@ pub const Session = struct {
         try self.setAdditionalDirectories(config.additional_directories);
         if (config.reload_hooks) try self.jsonRequest(api.sessionControl().reloadHooks(), "{}");
         try self.refresh();
-        self.persistence = .recording;
+        self.persistence = if (restored_checkpoint or initial_goal != null) .checkpointed else .recording;
         return self;
     }
 
