@@ -1,0 +1,198 @@
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import tarfile
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+from scripts import npm_publish as npm
+
+ROOT = Path(__file__).resolve().parents[2]
+CLI_VERSION = "1.2.3"
+AGENTCORE_VERSION = "0.4.5"
+
+
+def add_file(tar: tarfile.TarFile, name: str, data: bytes, mode: int) -> None:
+    info = tarfile.TarInfo(name)
+    info.size = len(data)
+    info.mode = mode
+    tar.addfile(info, io.BytesIO(data))
+
+
+def node_tgz(path: Path, version: str, target: str) -> None:
+    manifest = {
+        "name": "metacodes",
+        "version": version,
+        "main": "index.js",
+        "types": "index.d.ts",
+        "engines": {"node": ">=18"},
+        "files": ["index.js", "index.d.ts", "prebuilds/", "README.md"],
+        "keywords": ["agent"],
+    }
+    os_name, cpu = npm.NPM_PLATFORMS[target]
+    with tarfile.open(path, "w:gz") as tar:
+        add_file(tar, "package/package.json", json.dumps(manifest).encode(), 0o644)
+        add_file(tar, "package/index.js", b"module.exports = { platform: true };\n", 0o644)
+        add_file(tar, "package/index.d.ts", b"export const platform: boolean;\n", 0o644)
+        add_file(tar, "package/README.md", b"readme\n", 0o644)
+        add_file(tar, f"package/prebuilds/{os_name}-{cpu}/metacodes.node", b"addon", 0o755)
+
+
+def cli_archive(directory: Path, version: str, target: str) -> None:
+    top = f"metacodes-{version}-{target}"
+    if target.endswith("windows-gnu"):
+        with zipfile.ZipFile(directory / f"{top}.zip", "w") as bundle:
+            bundle.writestr(f"{top}/bin/metacodes.exe", b"exe")
+            bundle.writestr(f"{top}/manifest.json", b"{}")
+        return
+    with tarfile.open(directory / f"{top}.tar.gz", "w:gz") as tar:
+        add_file(tar, f"{top}/bin/metacodes", b"#!/bin/sh\n", 0o755)
+        add_file(tar, f"{top}/manifest.json", b"{}", 0o644)
+
+
+def fake_dist(directory: Path) -> None:
+    for target in npm.AGENTCORE.targets:
+        node_tgz(directory / f"metacodes-node-{AGENTCORE_VERSION}-{target}.tgz", AGENTCORE_VERSION, target)
+    for target in npm.METACODES.targets:
+        cli_archive(directory, CLI_VERSION, target)
+    with tarfile.open(directory / f"metacodes-{CLI_VERSION}-x86_64-linux-gnu-debug.tar.gz", "w:gz") as tar:
+        add_file(tar, "debug/metacodes.debug", b"symbols", 0o644)
+
+
+def manifest(directory: Path) -> dict:
+    return json.loads((directory / "package.json").read_text(encoding="utf-8"))
+
+
+class Registry:
+    def __init__(self, published=(), npm_version="11.6.0"):
+        self.published = set(published)
+        self.npm_version = npm_version
+        self.calls = []
+
+    def __call__(self, argv, cwd=None):
+        args = list(argv[1:])
+        self.calls.append(args)
+        if args[0] == "--version":
+            return subprocess.CompletedProcess(argv, 0, f"{self.npm_version}\n", "")
+        if args[0] == "view":
+            if args[1] in self.published:
+                return subprocess.CompletedProcess(argv, 0, json.dumps(args[1].rsplit("@", 1)[1]), "")
+            return subprocess.CompletedProcess(argv, 1, "", "npm error code E404\n")
+        if args[0] == "publish" and cwd is not None:
+            self.published.add(f"{manifest(Path(cwd))['name']}@{manifest(Path(cwd))['version']}")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+
+class NpmPublishTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dist = Path(self.tmp.name) / "dist"
+        self.dist.mkdir()
+        self.work = Path(self.tmp.name) / "work"
+
+    def test_names_are_eleven_platform_packages_before_their_main_package(self):
+        names = npm.all_package_names()
+        self.assertEqual(len(names), 11)
+        self.assertEqual(names.index("@metask-labs/agentcore"), 4)
+        self.assertEqual(names[-1], "@metask-labs/metacodes")
+        self.assertIn("@metask-labs/metacodes-win32-x64", names)
+        self.assertNotIn("@metask-labs/agentcore-win32-x64", names)
+
+    def test_stage_builds_every_package_with_its_platform_and_version(self):
+        fake_dist(self.dist)
+        packages = npm.stage(self.dist, self.work, ROOT)
+        self.assertEqual([package.name for package in packages], npm.all_package_names())
+        linux = manifest(self.work / "agentcore-linux-x64")
+        self.assertEqual((linux["version"], linux["os"], linux["cpu"]), (AGENTCORE_VERSION, ["linux"], ["x64"]))
+        self.assertEqual(linux["repository"], npm.REPOSITORY)
+        self.assertTrue(os.access(self.work / "agentcore-linux-x64/prebuilds/linux-x64/metacodes.node", os.X_OK))
+        main = manifest(self.work / "agentcore")
+        self.assertEqual(main["optionalDependencies"], {name: AGENTCORE_VERSION for name in npm.all_package_names()[:4]})
+        cli = manifest(self.work / "metacodes")
+        self.assertEqual(cli["version"], CLI_VERSION)
+        self.assertEqual(cli["bin"], {"metacodes": "bin/metacodes.js"})
+        self.assertEqual(sorted(cli["optionalDependencies"]), sorted(npm.all_package_names()[5:10]))
+        self.assertTrue(os.access(self.work / "metacodes-darwin-arm64/unit/bin/metacodes", os.X_OK))
+        self.assertTrue((self.work / "metacodes-win32-x64/unit/bin/metacodes.exe").is_file())
+        self.assertEqual(manifest(self.work / "metacodes-win32-x64")["cpu"], ["x64"])
+
+    def test_stage_refuses_a_missing_platform(self):
+        fake_dist(self.dist)
+        (self.dist / f"metacodes-{CLI_VERSION}-aarch64-linux-gnu.tar.gz").unlink()
+        with self.assertRaisesRegex(npm.NpmError, "aarch64-linux-gnu"):
+            npm.stage(self.dist, self.work, ROOT)
+
+    def test_stage_refuses_two_versions_of_one_product(self):
+        fake_dist(self.dist)
+        target = "x86_64-macos"
+        (self.dist / f"metacodes-node-{AGENTCORE_VERSION}-{target}.tgz").unlink()
+        node_tgz(self.dist / f"metacodes-node-0.4.6-{target}.tgz", "0.4.6", target)
+        with self.assertRaisesRegex(npm.NpmError, "one AgentCore version"):
+            npm.stage(self.dist, self.work, ROOT)
+
+    def test_stage_refuses_an_archive_member_outside_its_unit(self):
+        fake_dist(self.dist)
+        target = "x86_64-macos"
+        with tarfile.open(self.dist / f"metacodes-{CLI_VERSION}-{target}.tar.gz", "w:gz") as tar:
+            add_file(tar, "../escape", b"x", 0o644)
+        with self.assertRaisesRegex(npm.NpmError, "unsafe archive member"):
+            npm.stage(self.dist, self.work, ROOT)
+
+    def plan(self, version_of_cli=CLI_VERSION):
+        directory = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        entries = []
+        for name in npm.all_package_names():
+            version = AGENTCORE_VERSION if "agentcore" in name else version_of_cli
+            entries.append({"name": name, "version": version, "file": f"{name[1:].replace('/', '-')}-{version}.tgz"})
+        npm.write_json(directory / npm.PLAN_FILE, {"packages": entries})
+        return directory
+
+    def test_publish_skips_what_the_registry_already_has(self):
+        registry = Registry(published=[f"@metask-labs/agentcore-{suffix}@{AGENTCORE_VERSION}" for suffix in ("darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64")] + [f"@metask-labs/agentcore@{AGENTCORE_VERSION}"])
+        lines = npm.publish(self.plan(), dry_run=False, runner=registry)
+        self.assertEqual(sum(line.endswith("already published") for line in lines), 5)
+        publishes = [call for call in registry.calls if call[0] == "publish"]
+        self.assertEqual(len(publishes), 6)
+        self.assertTrue(all("--provenance" in call and call[call.index("--tag") + 1] == "latest" for call in publishes))
+        self.assertTrue(publishes[-1][1].endswith(f"metask-labs-metacodes-{CLI_VERSION}.tgz"))
+
+    def test_publish_refuses_a_development_version_and_an_old_npm(self):
+        with self.assertRaisesRegex(npm.NpmError, "only X.Y.Z"):
+            npm.publish(self.plan("1.2.4-dev"), dry_run=False, runner=Registry())
+        with self.assertRaisesRegex(npm.NpmError, "11.5.1"):
+            npm.publish(self.plan(), dry_run=False, runner=Registry(npm_version="10.9.2"))
+
+    def test_dry_run_checks_every_package_without_the_registry(self):
+        registry = Registry(npm_version="9.0.0")
+        lines = npm.publish(self.plan("1.2.4-dev"), dry_run=True, runner=registry)
+        self.assertEqual(len(lines), 11)
+        self.assertFalse([call for call in registry.calls if call[0] in ("view", "--version")])
+        cli = [call for call in registry.calls if call[1].endswith("metask-labs-metacodes-1.2.4-dev.tgz")][0]
+        self.assertEqual((cli[cli.index("--tag") + 1], cli[-1]), ("next", "--dry-run"))
+
+    def test_publish_refuses_a_plan_out_of_order(self):
+        directory = self.plan()
+        entries = json.loads((directory / npm.PLAN_FILE).read_text(encoding="utf-8"))["packages"]
+        npm.write_json(directory / npm.PLAN_FILE, {"packages": list(reversed(entries))})
+        with self.assertRaisesRegex(npm.NpmError, "publishing order"):
+            npm.publish(directory, dry_run=True, runner=Registry())
+
+    def test_bootstrap_reserves_each_name_once_and_deprecates_the_placeholder(self):
+        registry = Registry(published=[f"@metask-labs/metacodes@{npm.PLACEHOLDER_VERSION}"])
+        lines = npm.bootstrap(runner=registry)
+        self.assertEqual(lines[-1], "@metask-labs/metacodes already reserved")
+        publishes = [call for call in registry.calls if call[0] == "publish"]
+        deprecations = [call for call in registry.calls if call[0] == "deprecate"]
+        self.assertEqual((len(publishes), len(deprecations)), (10, 10))
+        self.assertTrue(all(call[call.index("--tag") + 1] == "placeholder" for call in publishes))
+        self.assertEqual(deprecations[0][1], f"@metask-labs/agentcore-darwin-arm64@{npm.PLACEHOLDER_VERSION}")
+
+
+if __name__ == "__main__":
+    unittest.main()
