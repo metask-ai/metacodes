@@ -67,6 +67,7 @@ const presets_mod = app_presets;
 const build_options = @import("build_info");
 pub const kernel_runtime = @import("kernel_runtime.zig");
 pub const abi_session = @import("abi_session.zig");
+pub const session_checkpoint = @import("session_checkpoint.zig");
 pub const wire_line = @import("wire_line.zig");
 pub const host_tools = @import("host_tools.zig");
 pub const web_abi_host = @import("web/abi_host.zig");

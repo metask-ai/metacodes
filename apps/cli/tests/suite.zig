@@ -21,6 +21,7 @@ comptime {
     _ = @import("component/session_import_cli_test.zig");
     _ = @import("component/runner_forward_test.zig");
     _ = @import("component/abi_session_test.zig");
+    _ = @import("component/session_checkpoint_test.zig");
     _ = @import("component/wire_line_parity_test.zig");
     _ = @import("component/web_abi_host_test.zig");
     _ = @import("component/repl_abi_host_test.zig");

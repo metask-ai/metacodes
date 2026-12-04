@@ -3,6 +3,7 @@ const sdk = @import("agentcore-sdk");
 const wire = sdk.types;
 const log = @import("metacodes-base").util.log;
 const sync = @import("platform").sync;
+const checkpoint = @import("session_checkpoint.zig");
 
 var deferred_mutex: sync.Mutex = .{};
 var deferred_close: ?*Session = null;
@@ -41,8 +42,8 @@ pub fn retryDeferredCloses() bool {
     while (pending) |session| {
         pending = session.next_deferred;
         const closed = closed: {
-            session.destroyHandle() catch |err| {
-                log.err("session", "deferred Session destroy refused: {s}: {s}", .{ @errorName(err), session.lastRefusal() });
+            session.prepareClose() catch |err| {
+                log.err("session", "deferred Session close refused: {s}: {s}", .{ @errorName(err), session.lastRefusal() });
                 break :closed false;
             };
             break :closed true;
@@ -129,7 +130,7 @@ pub const Usage = struct {
     }
 };
 
-pub const Error = error{ OutOfMemory, Refused, Busy };
+pub const Error = checkpoint.Error || error{ CheckpointPersistenceUnavailable, LegacyGoalImportUnavailable };
 
 pub const InputCounts = struct {
     accepted: u32 = 0,
@@ -157,6 +158,7 @@ pub const Session = struct {
     workspace_root: []u8 = &.{},
     next_deferred: ?*Session = null,
     deferred: bool = false,
+    persistence: enum { opening, recording, checkpointed } = .opening,
 
     pub fn open(gpa: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle, config: Config, host: OwnedHost) Error!*Session {
         const self = gpa.create(Session) catch |err| {
@@ -207,6 +209,41 @@ pub const Session = struct {
         callbacks.flags = config.callback_flags;
         if (host.callbacks.on_pending_input != null) callbacks.on_pending_input = onPendingInput;
 
+        if (config.saved_session_id.len > 0 and config.new_session_id.len > 0) return error.Refused;
+        if (self.session_id.len > 0) {
+            if (!checkpoint.validSessionId(self.session_id)) return error.Refused;
+            const directory = try self.sessionDirectory();
+            defer gpa.free(directory);
+            var file = try checkpoint.File.init(gpa, directory);
+            defer file.deinit();
+            const saved: ?[]u8 = file.load() catch |err| switch (err) {
+                error.NotFound => null,
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.CheckpointIo,
+            };
+            if (saved) |bytes| {
+                defer gpa.free(bytes);
+                if (config.saved_session_id.len == 0) return error.Refused;
+                var report = std.mem.zeroes(wire.OwnedBytesV1);
+                defer api.bufferRelease()(&report);
+                var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+                const status = checkpoint.restore(api, runtime, &host_config, &callbacks, bytes, &self.handle, &report, &diagnostic);
+                try self.settleLifecycle(status, &diagnostic);
+                try self.refresh();
+                if (!std.mem.eql(u8, self.session_id, config.saved_session_id)) return error.Refused;
+                return error.CheckpointPersistenceUnavailable;
+            }
+            const goal = try std.fs.path.joinZ(gpa, &.{ directory, "goal.json" });
+            defer gpa.free(goal);
+            const fd = @import("platform").fs.open(goal.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+            if (fd >= 0) {
+                @import("platform").fs.close(fd);
+                if (config.saved_session_id.len == 0) return error.Refused;
+                return error.LegacyGoalImportUnavailable;
+            }
+            if (!@import("platform").fs.lastErrnoIs(.NOENT)) return error.CheckpointIo;
+        }
+
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         var handle: ?*wire.SessionHandle = null;
         const status = api.session().create()(runtime, &create_config, &callbacks, &handle, &diagnostic);
@@ -219,12 +256,46 @@ pub const Session = struct {
         try self.setAdditionalDirectories(config.additional_directories);
         if (config.reload_hooks) try self.jsonRequest(api.sessionControl().reloadHooks(), "{}");
         try self.refresh();
+        self.persistence = .recording;
         return self;
     }
 
     pub fn close(self: *Session) Error!void {
-        try self.destroyHandle();
+        try self.prepareClose();
         self.release();
+    }
+
+    fn prepareClose(self: *Session) Error!void {
+        if (self.persistence != .opening) {
+            var goal = std.mem.zeroes(wire.OwnedBytesV1);
+            defer self.api.bufferRelease()(&goal);
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            try self.settleLifecycle(self.api.goal().get()(self.handle, &goal, &diagnostic), &diagnostic);
+            const bytes = sdk.borrowedBytes(.{ .ptr = goal.ptr, .len = goal.len }) catch return error.Refused;
+            var arena = std.heap.ArenaAllocator.init(self.gpa);
+            defer arena.deinit();
+            const document = sdk.protocol.decodeGoalDocument(arena.allocator(), bytes) catch return error.Refused;
+            if (document.goal != null or self.persistence == .checkpointed) try self.saveCheckpoint();
+        }
+        try self.destroyHandle();
+    }
+
+    pub fn sessionDirectory(self: *Session) Error![]u8 {
+        if (!checkpoint.validSessionId(self.session_id)) return error.Refused;
+        const project = try self.projectDirectory(self.gpa);
+        defer self.gpa.free(project);
+        return std.fs.path.join(self.gpa, &.{ project, self.session_id });
+    }
+
+    pub fn saveCheckpoint(self: *Session) Error!void {
+        if (self.persistence == .opening) return error.Refused;
+        const handle = self.handle orelse return error.Refused;
+        const directory = try self.sessionDirectory();
+        defer self.gpa.free(directory);
+        var file = try checkpoint.File.init(self.gpa, directory);
+        defer file.deinit();
+        try file.save(self.api, handle);
+        self.persistence = .checkpointed;
     }
 
     fn release(self: *Session) void {
