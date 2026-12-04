@@ -650,6 +650,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     napi_value cfg = argv[1];
 
     owned_t api_key = {0}, base_url = {0}, workspace_root = {0}, workspace_home = {0}, model = {0};
+    owned_t new_session_id = {0};
     string_list_t tools = {0}, allow = {0}, ask = {0}, deny = {0};
     metask_agentcore_session_host_config_v1 host;
     memset(&host, 0, sizeof(host));
@@ -665,6 +666,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
         !get_property_string(env, cfg, "baseUrl", &base_url) ||
         !get_property_string(env, cfg, "workspaceRoot", &workspace_root) ||
         !get_property_string(env, cfg, "workspaceHome", &workspace_home) ||
+        !get_property_string(env, cfg, "newSessionId", &new_session_id) ||
         !get_property_string(env, cfg, "model", &model) ||
         !get_string_list(env, cfg, "tools", &tools) ||
         !get_string_list(env, cfg, "allow", &allow) ||
@@ -695,6 +697,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     config.struct_size = (uint32_t)sizeof(config);
     config.host = &host;
     config.model = view_of(&model);
+    config.new_session_id = view_of(&new_session_id);
 
     session = (session_t *)calloc(1, sizeof(session_t));
     if (session == NULL) {
@@ -737,6 +740,7 @@ done:
     free(workspace_root.ptr);
     free(workspace_home.ptr);
     free(model.ptr);
+    free(new_session_id.ptr);
     free_list(&tools);
     free_list(&allow);
     free_list(&ask);
@@ -925,6 +929,28 @@ static napi_value session_describe(napi_env env, napi_callback_info info) {
     return value;
 }
 
+static napi_value session_list_tasks(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    session_t *session = get_session(env, argv[0]);
+    if (session == NULL) return NULL;
+    const uint8_t request[] = "{}";
+    metask_agentcore_bytes_view_v1 view = {request, 2};
+    metask_agentcore_owned_bytes_v1 output = {NULL, 0}, diagnostic = {NULL, 0};
+    uint32_t status = g_api->jobs->list_tasks(session->handle, view, &output, &diagnostic);
+    if (status != METASK_AGENTCORE_STATUS_OK) {
+        g_api->buffer_release(&output);
+        throw_status(env, "jobs.list_tasks", status, &diagnostic);
+        return NULL;
+    }
+    g_api->buffer_release(&diagnostic);
+    napi_value value;
+    napi_create_string_utf8(env, output.ptr ? (const char *)output.ptr : "", (size_t)output.len, &value);
+    g_api->buffer_release(&output);
+    return value;
+}
+
 static napi_value session_set_model(napi_env env, napi_callback_info info) {
     size_t argc = 2;
     napi_value argv[2];
@@ -1083,6 +1109,7 @@ NAPI_MODULE_INIT() {
     EXPORT("sessionSubmit", session_submit);
     EXPORT("sessionUpdateCredential", session_update_credential);
     EXPORT("sessionDescribe", session_describe);
+    EXPORT("sessionListTasks", session_list_tasks);
     EXPORT("sessionSetModel", session_set_model);
     EXPORT("sessionSetPermissionMode", session_set_permission_mode);
     EXPORT("sessionRewindToUserMessage", session_rewind_to_user_message);

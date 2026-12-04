@@ -105,6 +105,20 @@ test('a text run returns the final answer, events and usage', { skip }, async (t
   assert.match(JSON.stringify(provider.requests[0].messages), /say hello/);
 });
 
+test('the Host selects a new session id', { skip }, async (t) => {
+  const newSessionId = '1234567890abcdef12345678';
+  const provider = await withProvider(t, [['text', 'selected']]);
+  const root = workspace(t);
+  const { runtime, session } = open(t, { tools: [] }, provider, root, { newSessionId });
+  const options = { baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: root, newSessionId };
+  assert.equal(session.describe().session_id, newSessionId);
+  assert.throws(() => runtime.session('mock-model', options), { code: 'LOGICAL_SESSION_CONFLICT' });
+  assert.equal((await session.run('hello')).text, 'selected');
+  session.close();
+  assert.equal(runtime.session('mock-model', options).describe().session_id, newSessionId);
+  assert.throws(() => runtime.session('mock-model', { ...options, newSessionId: '../../etc' }), { code: 'INVALID_ARGUMENT' });
+});
+
 test('a model failure reaches the result and a later success clears it', { skip }, async (t) => {
   const provider = await withProvider(t, [
     ['status', 402, { 'x-request-id': 'req-node-1' }, { error: { code: 'insufficient_balance', message: 'Balance too low' } }],
@@ -351,10 +365,31 @@ test('a shell tool requires a shell policy', { skip }, async (t) => {
   );
 });
 
+test('the Host reads a model task ledger from event callbacks', { skip }, async (t) => {
+  const provider = await withProvider(t, [
+    ['tool', 'TaskCreate', { subject: 'parser', description: 'write it', activeForm: 'writing' }],
+    ['tool', 'TaskUpdate', { taskId: '1', status: 'completed', owner: 'worker' }],
+    ['text', 'done'],
+  ]);
+  const { session } = open(t, { tools: ['TaskCreate', 'TaskUpdate'] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const snapshots = [];
+  const result = await session.run('plan', { onEvent: () => snapshots.push(session.listTasks()) });
+  const { tasks } = session.listTasks();
+  assert.equal(result.stopReason, 'end_turn');
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0].subject, 'parser');
+  assert.equal(tasks[0].active_form, 'writing');
+  assert.equal(tasks[0].owner, 'worker');
+  assert.equal(tasks[0].status, 'completed');
+  assert.ok(tasks[0].completed_ms > 0);
+  assert.ok(snapshots.some((snapshot) => snapshot.tasks.some((row) => row.status === 'pending')));
+});
+
 test('describe and setModel', { skip }, async (t) => {
   const provider = await withProvider(t, []);
   const { session } = open(t, { tools: [] }, provider, workspace(t));
   assert.match(JSON.stringify(session.describe()), /mock-model/);
+  assert.deepEqual(session.listTasks(), { tasks: [] });
   session.setModel('mock-model-2');
   assert.match(JSON.stringify(session.describe()), /mock-model-2/);
 });

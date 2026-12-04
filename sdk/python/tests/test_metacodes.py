@@ -93,6 +93,8 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(library.api.struct_size, 144)
 
     def test_revision_30_layouts_and_permission_mode_names(self) -> None:
+        self.assertEqual(ctypes.sizeof(_native.SessionCreateConfig), 80)
+        self.assertEqual(_native.SessionCreateConfig.new_session_id.offset, 64)
         self.assertEqual(ctypes.sizeof(_native.RuntimeConfig), 96)
         self.assertEqual(_native.RuntimeConfig.progress_updates.offset, 80)
         self.assertEqual(_native.RuntimeConfig.settings.offset, 88)
@@ -127,6 +129,23 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(result.segments[-1]["disposition"], "final")
         # The prompt reached the provider as the user's message.
         self.assertIn("say hello", str(provider.requests[0]["messages"]))
+
+    def test_host_selects_a_new_session_id(self) -> None:
+        session_id = "1234567890abcdef12345678"
+        with MockProvider([("text", "selected")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider, new_session_id=session_id)
+                self.assertEqual(session.describe()["session_id"], session_id)
+                with self.assertRaises(metacodes.AgentCoreError) as conflict:
+                    self.session(runtime, provider, new_session_id=session_id)
+                self.assertEqual(conflict.exception.status_name, "LOGICAL_SESSION_CONFLICT")
+                self.assertEqual(session.run("hello").text, "selected")
+                session.close()
+                reopened = self.session(runtime, provider, new_session_id=session_id)
+                self.assertEqual(reopened.describe()["session_id"], session_id)
+                with self.assertRaises(metacodes.AgentCoreError) as invalid:
+                    self.session(runtime, provider, new_session_id="../../etc")
+                self.assertEqual(invalid.exception.status_name, "INVALID_ARGUMENT")
 
     def test_a_model_failure_reaches_the_result_and_a_later_success_clears_it(self) -> None:
         events = []
@@ -428,11 +447,33 @@ class PythonSdkTest(unittest.TestCase):
         self.assertIn("Read", advertised)
         self.assertNotIn("Bash", advertised)
 
+    def test_host_reads_model_task_ledger_from_callbacks(self) -> None:
+        script = [
+            ("tool", "TaskCreate", {"subject": "parser", "description": "write it", "activeForm": "writing"}),
+            ("tool", "TaskUpdate", {"taskId": "1", "status": "completed", "owner": "worker"}),
+            ("text", "done"),
+        ]
+        snapshots = []
+        with MockProvider(script) as provider:
+            with metacodes.Runtime(tools=["TaskCreate", "TaskUpdate"]) as runtime:
+                session = self.session(runtime, provider, permission_mode="full_access")
+                result = session.run("plan", on_event=lambda _: snapshots.append(session.list_tasks()))
+                tasks = session.list_tasks()["tasks"]
+                self.assertEqual(result.stop_reason, "end_turn")
+                self.assertEqual(len(tasks), 1)
+                self.assertEqual(tasks[0]["subject"], "parser")
+                self.assertEqual(tasks[0]["active_form"], "writing")
+                self.assertEqual(tasks[0]["owner"], "worker")
+                self.assertEqual(tasks[0]["status"], "completed")
+                self.assertGreater(tasks[0]["completed_ms"], 0)
+        self.assertTrue(any(row["status"] == "pending" for snapshot in snapshots for row in snapshot["tasks"]))
+
     def test_describe_reports_the_model(self) -> None:
         with MockProvider([]) as provider:
             with metacodes.Runtime(tools=()) as runtime:
                 session = self.session(runtime, provider)
                 description = session.describe()
+                self.assertEqual(session.list_tasks(), {"tasks": []})
                 session.set_model("mock-model-2")
                 self.assertIn("mock-model-2", str(session.describe()))
         self.assertIn("mock-model", str(description))

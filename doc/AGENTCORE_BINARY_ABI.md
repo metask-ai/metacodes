@@ -234,7 +234,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 96 | `models` | non-null 40-byte table |
 | 104 | `agents` | non-null 16-byte table |
 | 112 | `transcript` | non-null 40-byte table |
-| 120 | `jobs` | non-null 40-byte table |
+| 120 | `jobs` | non-null 48-byte table |
 | 128 | `kg` | non-null 32-byte table |
 | 136 | `teamwork` | non-null 40-byte table |
 
@@ -3134,8 +3134,10 @@ Host picks the id again rather than the Runtime. With
 directory read after, in the order `saved_session_id` uses: an id that already
 has a `transcript.jsonl` for that `workspace_root` is `INVALID_ARGUMENT`, and
 a refused create leaves no registration and no directory behind. For one id
-with a transcript, exactly one of `new_session_id` and `saved_session_id`
-succeeds. A checkpoint `session_control->restore`
+with a transcript and no live holder, exactly one of `new_session_id` and
+`saved_session_id` succeeds. Registration serializes creates within one
+Runtime; checking a shared state root is not atomic across processes.
+A checkpoint `session_control->restore`
 does not save a transcript; it restores the checkpoint's own state.
 
 | Slot | Request | Result |
@@ -3171,6 +3173,27 @@ The `jobs` table lists, reads and stops one Session's background work: the
 shell commands its `Bash` tool started with `run_in_background` (`shell`), its
 cron jobs (`scheduled`) and its sub-agents (`agent`, see "Sub-agents and
 tasks"). A Session sees only its own jobs.
+
+Revision 30 also appends `list_tasks(session, request_json, out_result_json,
+out_error)` to this table. The request is `{}` and the response is
+`{"tasks":[...]}`. These are the Session's task ledger rows, distinct from its
+background jobs. Rows appear in creation order and include `id`, `subject`,
+`description`, nullable `active_form` and `owner`, `status`, `completed_ms`,
+`claim_seq`, nullable `claimed_by`, `claimed_at_ms`, and the `blocks` and
+`blocked_by` ID arrays. Status is `pending`, `in_progress` or `completed`;
+deleted tasks are absent. `completed_ms` uses the kernel's monotonic millisecond
+clock, and `claimed_at_ms` uses Unix milliseconds. A completed task has zero
+`claim_seq`; among tasks in progress a larger sequence means a more recent claim.
+
+This read is available while a Run executes and from that Session's callbacks.
+It copies the entire local ledger under its own lock, then releases the lock
+before encoding. The caller owns the returned JSON until `buffer_release`,
+regardless of later task changes. It does not start a Run, call a provider,
+change permissions or refresh KG or file mirrors. It reads the same local
+projection the CLI renders. Each call reads only that Session's local
+projection; configured KG or file mirroring retains its existing sharing
+semantics. A host may refresh after `tasks_changed` when it enables the extended
+event projection.
 
 | Slot | Request | Result |
 |---|---|---|
@@ -3567,6 +3590,7 @@ yet; its budget bounds it.
 | `session_abort` | May run concurrently with the matching synchronous Run, including from a callback | Cooperative; callback or provider code that blocks can delay completion |
 | `session_submit_input` | May run concurrently with the matching synchronous Run, with abort, and with other `submit_input` calls, including from a callback | Never blocks on the Run; a refusal changes nothing and never ends, aborts, or poisons the Run |
 | `session_update_credential` | May run concurrently with any call on the same handle except `destroy`: a Run (also from inside its callbacks), compact, checkpoint export, mutations, `abort`, `submit_input`, and other updates, which are linearized | Never blocks and never returns `STATUS_BUSY`; a refusal keeps the previous credential and never ends, aborts, or poisons a Run |
+| `jobs->list_tasks` | May overlap any call on the same handle except `destroy`, including a Run and its callbacks; copies the local task ledger under the task-store lock | A refusal changes no Session state; the returned JSON owns its bytes |
 | `session_abort_compact` | May run concurrently only with the matching synchronous compact | Cancellation propagates to in-flight provider I/O |
 | `set_prompt_profile` | An idle-Session mutation like `set_model`; never concurrent with a Run, compact, checkpoint, or another mutation | Busy Session returns `STATUS_BUSY`; refusal leaves the profile unchanged |
 | `update_permission_mode` | An idle-Session mutation like `update_permission_rules`; never concurrent with a Run (including from its callbacks), compact, checkpoint, or another mutation | Busy Session returns `STATUS_BUSY`; any refusal leaves mode, policy generation and grants unchanged |
@@ -3581,16 +3605,18 @@ aborts and resubmits. The untyped in-process steering seam —
 `UiBackend.poll` returning `UiEvent.queue_message` — remains a source-level
 `metacodes-core` facility; the facade's backend poll always returns null.
 
-Callbacks may request abort, submit input, and update the credential. A
+Callbacks may request abort, submit input, update the credential, and read the
+task ledger through `jobs->list_tasks`. A
 callback attempt to re-enter Run or destroy on the same handle returns
 `METASK_AGENTCORE_STATUS_BUSY`; callers must not spin or wait for that
 operation from inside the callback. Matching abort, matching `submit_input`,
-and `update_credential` are the only concurrency exceptions to ordinary
+`update_credential`, and `jobs->list_tasks` are the concurrency exceptions to ordinary
 Session operations. The Host must wait for every `session_abort`,
 `session_submit_input`, and `session_abort_compact` call to return before
 issuing any subsequent call on the same handle, including a new Run, compact,
 mutation, or destroy; a `session_update_credential` call may overlap any of
-them and must only return before destroy. A successful destroy invalidates the handle; calling any API with that
+them and must only return before destroy. Every `jobs->list_tasks` call must
+also return before destroy. A successful destroy invalidates the handle; calling any API with that
 pointer afterward is invalid Host behavior. C++ exceptions,
 `longjmp`, and other non-local control transfers must never cross an AgentCore
 callback or release-callback boundary.

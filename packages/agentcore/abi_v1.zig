@@ -9211,6 +9211,7 @@ fn sessionSetRoute(self: *AbiSession, request: []const u8, failure: *auth_login.
         .model = route.model,
         .base_url = base_url,
     }, failure);
+    self.core_session.metask_ledger = usesMetaskGateway(base_url);
     self.commitDurableReplacement(projected);
     self.setTranscriptModel(route.model);
     return session_route.writeRoute(failure, route);
@@ -9291,6 +9292,11 @@ fn jobsList(self: *AbiSession, request: []const u8, failure: *auth_login.Failure
     return jobs_admin.list(self.core_session, request, failure);
 }
 
+fn jobsListTasks(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    return @import("task_ledger.zig").list(self.core_session, request, failure);
+}
+
 fn jobsDescribe(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
     return jobs_admin.describe(self.core_session, request, failure);
@@ -9342,6 +9348,7 @@ const jobs_api_v1 = wire.JobsApiV1{
     .describe = SessionJsonCall(jobsDescribe).run,
     .cancel = SessionJsonCall(jobsCancel).run,
     .take_due = SessionJsonCall(jobsTakeDue).run,
+    .list_tasks = SessionJsonCall(jobsListTasks).run,
 };
 
 const teamwork_api_v1 = wire.TeamworkApiV1{
