@@ -5,6 +5,7 @@ const abi = @import("agentcore-abi");
 const sdk = @import("agentcore-sdk");
 const cc = @import("cc");
 const state_root = @import("metacodes-base").util.state_root;
+const time = @import("metacodes-base").util.time;
 const wire = sdk.types;
 const a = std.testing.allocator;
 
@@ -294,4 +295,141 @@ test "L2 REPL Ctrl+B cancels the scheduled tasks of the Session it sends to the 
     try std.testing.expectEqual(@as(usize, 1), frontend.backgroundCount());
     try std.testing.expectEqual(@as(usize, 0), try scheduledCount(old));
     try std.testing.expectEqual(@as(usize, 0), try scheduledCount(frontend.session()));
+}
+
+fn backgroundRun(frontend: *cc.repl_foreground.Frontend, fixture: *Fixture, text: []const u8) !void {
+    var queue = cc.repl_msg_queue.MsgQueue.init(a);
+    defer queue.deinit();
+    var region = cc.tui_render_region.RenderRegion.init(a, -1, cc.tui_theme.monochrome, .none);
+    defer region.deinit();
+    var output: std.Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    region.sink = &output.writer;
+    region.cols = 80;
+    var backend = cc.tui_backend.TuiBackend.init(&region);
+    defer backend.deinit();
+    const Control = struct {
+        fn background(_: *anyopaque, control: *cc.repl_abi_host.RunControl) !void {
+            const input = control.input();
+            input.background(input.ctx);
+        }
+    };
+    const stopped = try frontend.run(.{ .text = &.{text} }, options(), &queue, .{
+        .backend = &backend,
+        .start_input = .{ .ctx = fixture, .start = Control.background },
+    });
+    try std.testing.expectEqual(wire.STOP_BACKGROUNDED, stopped.stop_reason_code);
+}
+
+fn waitBackground(frontend: *cc.repl_foreground.Frontend) !void {
+    const deadline = time.nowMs() + 10_000;
+    while (frontend.background(0) == .running) {
+        if (time.nowMs() >= deadline) return error.BackgroundRunDidNotFinish;
+        time.sleepMs(10);
+    }
+}
+
+test "L2 REPL /resume of a Session that cannot be opened changes nothing: same foreground, its scheduled task kept" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const schedule = try toolSse("c1", "CronCreate", .{ .prompt = "keep me", .delaySeconds = 3600, .recurring = false });
+    defer a.free(schedule);
+    const start_job = try toolSse("b1", "Bash", .{ .command = "sleep 30", .run_in_background = true, .description = "long job" });
+    defer a.free(start_job);
+    var server = try harness.MockServer.startCassette(&.{ schedule, start_job, reply("both started") }, 0);
+    defer server.stop();
+    var frontend = try fixture.open(server, "model-first");
+    defer frontend.close() catch unreachable;
+    _ = try runText(&frontend, "schedule and start");
+    const current = frontend.session();
+    try std.testing.expect(std.meta.isError(frontend.replace(try fixture.config(server, "model-first", "", "ffffffffffffffffffffffff"))));
+    try std.testing.expectEqual(current, frontend.session());
+    try std.testing.expectEqual(@as(usize, 1), try scheduledCount(current));
+    try std.testing.expectEqual(@as(usize, 0), frontend.retiredCount());
+}
+
+test "L2 REPL /resume of a kept-alive Session applies the given settings: permission mode, model, endpoint and key" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const start_job = try toolSse("b1", "Bash", .{ .command = "sleep 30", .run_in_background = true, .description = "long job" });
+    defer a.free(start_job);
+    var first = try harness.MockServer.startCassette(&.{ start_job, reply("job started") }, 0);
+    defer first.stop();
+    var second = try harness.MockServer.startCassette(&.{reply("on the new route")}, 0);
+    defer second.stop();
+    var frontend = try fixture.open(first, "model-first");
+    defer frontend.close() catch unreachable;
+    _ = try runText(&frontend, "start a long job");
+    const kept = frontend.session();
+    try std.testing.expectEqual(sdk.protocol.PermissionMode.full_access, kept.permission_mode);
+    try frontend.replace(try fixture.config(first, "model-first", cleared_id, ""));
+    try std.testing.expectEqual(@as(usize, 1), frontend.retiredCount());
+
+    var resume_config = try fixture.config(second, "model-second", "", first_id);
+    resume_config.permission_mode_code = wire.PERMISSION_ACCEPT_EDITS;
+    resume_config.api_key = "key-second";
+    try frontend.replace(resume_config);
+    try std.testing.expectEqual(kept, frontend.session());
+    try std.testing.expectEqual(sdk.protocol.PermissionMode.accept_edits, kept.permission_mode);
+    try std.testing.expectEqualStrings("model-second", kept.model);
+    _ = try runText(&frontend, "after resume");
+    try std.testing.expectEqual(@as(usize, 1), second.requestCount());
+    const sent = second.requestAt(0) orelse return error.MissingRequest;
+    try std.testing.expectEqualStrings("\"model-second\"", sent.jsonField("model") orelse return error.MissingModel);
+    try std.testing.expect(std.mem.indexOf(u8, sent.raw, "key-second") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent.raw, "test-key") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sent.body(), "job started") != null);
+}
+
+test "L2 REPL /resume of a Session sent to the background with Ctrl+B: refused while it runs, taken back once it finished" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ reply("background answer"), reply("after return") }, 0);
+    defer server.stop();
+    var frontend = try fixture.open(server, "model-first");
+    defer frontend.close() catch unreachable;
+    defer server.releaseGatedResponse();
+    try backgroundRun(&frontend, &fixture, "long background question");
+    const old = frontend.session();
+    server.gateResponseAt(0);
+    try frontend.handoff(try fixture.config(server, "model-first", cleared_id, ""), options());
+    try server.waitUntilResponseGated();
+    const foreground = frontend.session();
+
+    try std.testing.expectError(error.SessionRunningInBackground, frontend.replace(try fixture.config(server, "model-first", "", first_id)));
+    try std.testing.expectEqual(foreground, frontend.session());
+    try std.testing.expectEqual(@as(usize, 1), frontend.backgroundCount());
+
+    server.releaseGatedResponse();
+    try waitBackground(&frontend);
+    try frontend.replace(try fixture.config(server, "model-first", "", first_id));
+    try std.testing.expectEqual(old, frontend.session());
+    try std.testing.expectEqualStrings(first_id, frontend.session().session_id);
+    try std.testing.expectEqual(@as(usize, 0), frontend.backgroundCount());
+    _ = try runText(&frontend, "back in front");
+    const sent = (server.requestAt(1) orelse return error.MissingRequest).body();
+    try std.testing.expect(std.mem.indexOf(u8, sent, "long background question") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent, "background answer") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent, "back in front") != null);
+}
+
+test "L2 REPL /resume of the foreground Session's own id succeeds without opening another" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{reply("unused")}, 0);
+    defer server.stop();
+    var frontend = try fixture.open(server, "model-first");
+    defer frontend.close() catch unreachable;
+    const current = frontend.session();
+    try frontend.replace(try fixture.config(server, "model-first", "", first_id));
+    try std.testing.expectEqual(current, frontend.session());
+    try std.testing.expectEqual(@as(usize, 0), frontend.retiredCount());
 }

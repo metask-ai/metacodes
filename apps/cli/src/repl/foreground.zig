@@ -39,6 +39,7 @@ pub const Error = abi_session.Error || std.Thread.SpawnError || error{
     InputRecoveryPending,
     EmptyInput,
     InvalidRunIdentity,
+    SessionRunningInBackground,
 };
 
 fn stopScheduled(gpa: std.mem.Allocator, session: *abi_session.Session) Error!void {
@@ -48,6 +49,21 @@ fn stopScheduled(gpa: std.mem.Allocator, session: *abi_session.Session) Error!vo
         error.Busy => error.Busy,
         else => error.Refused,
     };
+}
+
+fn applyConfig(session: *abi_session.Session, config: abi_session.Config) Error!void {
+    try session.setReasoningEffort(null);
+    try session.setRoute(.{
+        .provider_kind_code = config.provider_kind_code,
+        .protocol_kind_code = config.protocol_kind_code,
+        .base_url = config.base_url,
+        .api_key = config.api_key,
+        .model = config.model,
+    });
+    try session.setReasoningEffort(config.reasoning_effort);
+    try session.setPermissionMode(config.permission_mode_code);
+    try session.setAdditionalDirectories(config.additional_directories);
+    try session.setRunPolicy(config.run_policy_json);
 }
 
 fn hasRunningWork(gpa: std.mem.Allocator, session: *abi_session.Session) bool {
@@ -194,23 +210,47 @@ pub const Frontend = struct {
         std.debug.assert(!self.closed);
         const old = self.current;
         if (old.pending != null) return error.InputRecoveryPending;
+        const wanted = config.saved_session_id;
+        if (wanted.len > 0 and std.mem.eql(u8, old.session.session_id, wanted)) return;
         try self.retired.ensureUnusedCapacity(self.gpa, 1);
+        const target = try self.acquire(config);
+        errdefer if (target.origin == .opened) target.entry.close() catch target.entry.session.deferClose();
+        if (target.origin != .opened) try applyConfig(target.entry.session, config);
         const keep_old = hasRunningWork(self.gpa, old.session);
         if (keep_old) try stopScheduled(self.gpa, old.session);
-        const replacement = self.takeRetired(config.saved_session_id) orelse
-            try Entry.open(self.gpa, self.api, self.runtime, config, self.notifications);
-        self.current = replacement;
+        switch (target.origin) {
+            .opened => {},
+            .retired => |index| _ = self.retired.orderedRemove(index),
+            .background => |index| {
+                _ = self.backgrounds.orderedRemove(index);
+                target.entry.returnToForeground();
+            },
+        }
+        self.current = target.entry;
         if (keep_old) {
             self.retired.appendAssumeCapacity(old);
         } else old.close() catch self.retired.appendAssumeCapacity(old);
     }
 
-    fn takeRetired(self: *Frontend, session_id: []const u8) ?*Entry {
-        if (session_id.len == 0) return null;
-        for (self.retired.items, 0..) |entry, index| {
-            if (std.mem.eql(u8, entry.session.session_id, session_id)) return self.retired.orderedRemove(index);
+    const Target = struct {
+        entry: *Entry,
+        origin: union(enum) { opened, retired: usize, background: usize },
+    };
+
+    fn acquire(self: *Frontend, config: abi_session.Config) Error!Target {
+        const wanted = config.saved_session_id;
+        if (wanted.len > 0) {
+            for (self.retired.items, 0..) |entry, index| {
+                if (std.mem.eql(u8, entry.session.session_id, wanted)) return .{ .entry = entry, .origin = .{ .retired = index } };
+            }
+            for (self.backgrounds.items, 0..) |entry, index| {
+                if (!std.mem.eql(u8, entry.session.session_id, wanted)) continue;
+                if (!entry.finished.load(.acquire)) return error.SessionRunningInBackground;
+                entry.join();
+                return .{ .entry = entry, .origin = .{ .background = index } };
+            }
         }
-        return null;
+        return .{ .entry = try Entry.open(self.gpa, self.api, self.runtime, config, self.notifications), .origin = .opened };
     }
 
     pub fn retiredCount(self: *const Frontend) usize {
@@ -353,6 +393,17 @@ const Entry = struct {
             worker.join();
             self.worker = null;
         }
+    }
+
+    fn returnToForeground(self: *Entry) void {
+        std.debug.assert(self.worker == null);
+        self.last_stop = switch (self.outcome) {
+            .completed => |result| result.stop_reason_code,
+            .running, .failed => null,
+        };
+        self.background_mode = false;
+        self.outcome = .running;
+        self.finished.store(false, .release);
     }
 
     fn close(self: *Entry) Error!void {
