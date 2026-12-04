@@ -249,8 +249,10 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     var feedback_flow: feedback_flow_mod.Flow = .{ .gpa = allocator };
     defer feedback_flow.deinit();
 
+    var loop_remaining: u32 = 0;
     const turn_host: TurnHost = .{
         .app = app,
+        .loop_remaining = &loop_remaining,
         .allocator = allocator,
         .tty = tty,
         .stdin_fd = stdin_fd,
@@ -298,7 +300,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         }
         const queued_count = msg_queue.len() + @intFromBool(lead_reports.items.len > 0);
 
-        if (app.unbound() == null and shouldRunLoopContinuation(app, queued_count)) {
+        if (app.unbound() == null and shouldRunLoopContinuation(app, loop_remaining, queued_count)) {
             try runLoopContinuation(&turn_host);
             continue;
         }
@@ -557,7 +559,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         }
         if (std.mem.eql(u8, trimmed, "/loop") or std.mem.startsWith(u8, trimmed, "/loop ")) {
             const rest = std.mem.trim(u8, trimmed[5..], " \t");
-            handleLoop(app, rest);
+            handleLoop(app, &loop_remaining, rest);
             continue;
         }
         if (std.mem.eql(u8, trimmed, "/retry")) {
@@ -935,6 +937,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
 /// What the generation path needs from the REPL loop that owns it.
 const TurnHost = struct {
     app: *app_mod.App,
+    loop_remaining: *u32,
     allocator: std.mem.Allocator,
     tty: bool,
     stdin_fd: c_int,
@@ -1352,7 +1355,7 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
     };
     if (run_control) |control| try control.finishRun(@tagName(result.stop_reason));
     app.clearPendingModelSwitchCompact();
-    stopLoopIfGoalLimited(app);
+    stopLoopIfGoalLimited(app, host.loop_remaining);
     // 停 watcher + 清 stdin 缓冲（生成期间用户可能误按的键，别污染下一轮）
     if (tui_be) |*tb| tb.stopInput();
     if (gen_region) |r| leaveGenerationRegion(app, r);
@@ -4982,15 +4985,14 @@ pub fn parseLoopCommand(rest_raw: []const u8) LoopCommand {
     return .{ .invalid = {} };
 }
 
-fn handleLoop(app: *app_mod.App, rest: []const u8) void {
+fn handleLoop(app: *app_mod.App, loop_remaining: *u32, rest: []const u8) void {
     switch (parseLoopCommand(rest)) {
         .status => {
-            printLoopStatus(app);
+            printLoopStatus(app, loop_remaining.*);
             return;
         },
         .off => {
-            app.loop_enabled = false;
-            app.loop_remaining = 0;
+            loop_remaining.* = 0;
             _ = app.cron_registry.stopWakeup();
             cmd_output.print("Loop continuation stopped.\n", .{});
             return;
@@ -5004,9 +5006,8 @@ fn handleLoop(app: *app_mod.App, rest: []const u8) void {
                 cmd_output.print("Goal must be active before loop continuation can start.\n", .{});
                 return;
             }
-            app.loop_enabled = true;
-            app.loop_remaining = n;
-            printLoopStatus(app);
+            loop_remaining.* = n;
+            printLoopStatus(app, loop_remaining.*);
             return;
         },
         .invalid => {},
@@ -5014,9 +5015,9 @@ fn handleLoop(app: *app_mod.App, rest: []const u8) void {
     cmd_output.print("usage: /loop [status|on [max-continuations]|off]\n", .{});
 }
 
-fn printLoopStatus(app: *const app_mod.App) void {
-    cmd_output.print("Loop continuation: {s}", .{if (app.loop_enabled) "on" else "off"});
-    if (app.loop_enabled) cmd_output.print(" ({d} remaining)", .{app.loop_remaining});
+fn printLoopStatus(app: *const app_mod.App, loop_remaining: u32) void {
+    cmd_output.print("Loop continuation: {s}", .{if (loop_remaining > 0) "on" else "off"});
+    if (loop_remaining > 0) cmd_output.print(" ({d} remaining)", .{loop_remaining});
     if (app.cron_registry.pendingWakeup()) |job| cmd_output.print(" (next wakeup at unix {d})", .{job.next_fire_unix});
     cmd_output.print("\n", .{});
     if (app.goal_state.current) |g| {
@@ -5026,12 +5027,12 @@ fn printLoopStatus(app: *const app_mod.App) void {
     }
 }
 
-fn shouldRunLoopContinuation(app: *const app_mod.App, queued_count: usize) bool {
+fn shouldRunLoopContinuation(app: *const app_mod.App, loop_remaining: u32, queued_count: usize) bool {
     if (app.cron_registry.pendingWakeup() != null) return false;
     const goal_status = if (app.goal_state.current) |g| g.status else null;
     return shouldRunLoopContinuationInput(.{
-        .loop_enabled = app.loop_enabled,
-        .loop_remaining = app.loop_remaining,
+        .loop_enabled = loop_remaining > 0,
+        .loop_remaining = loop_remaining,
         .queued_count = queued_count,
         .goal_status = goal_status,
         .aborted = app.abort.isAborted(),
@@ -5042,13 +5043,13 @@ fn runLoopContinuation(host: *const TurnHost) !void {
     const app = host.app;
     const allocator = host.allocator;
     const g = if (app.goal_state.current) |*g| g else return;
-    if (app.loop_remaining > 0) app.loop_remaining -= 1;
+    const remaining = host.loop_remaining;
+    if (remaining.* > 0) remaining.* -= 1;
     const prompt = try goal_mod.continuationPrompt(allocator, g);
     defer allocator.free(prompt);
-    cmd_output.print("\x1b[2m[loop continuation: {d} remaining]\x1b[0m\n", .{app.loop_remaining});
+    cmd_output.print("\x1b[2m[loop continuation: {d} remaining]\x1b[0m\n", .{remaining.*});
     try runTurn(host, .macro, prompt);
-    if (app.loop_remaining == 0) {
-        app.loop_enabled = false;
+    if (remaining.* == 0) {
         cmd_output.print("\x1b[2m[loop continuation stopped: limit reached]\x1b[0m\n", .{});
     }
 }
@@ -5072,11 +5073,10 @@ pub fn shouldRunLoopContinuationInput(input_state: LoopGateInput) bool {
 
 /// The agent loop charged the goal (`App.goal_meter`); a budget it used up
 /// ends `/loop` continuation.
-fn stopLoopIfGoalLimited(app: *app_mod.App) void {
+fn stopLoopIfGoalLimited(app: *app_mod.App, loop_remaining: *u32) void {
     const g = app.goal_state.current orelse return;
-    if (g.status != .budget_limited or !app.loop_enabled) return;
-    app.loop_enabled = false;
-    app.loop_remaining = 0;
+    if (g.status != .budget_limited or loop_remaining.* == 0) return;
+    loop_remaining.* = 0;
     cmd_output.print("\x1b[2m[goal budget reached]\x1b[0m\n", .{});
 }
 

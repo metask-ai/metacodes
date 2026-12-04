@@ -747,10 +747,6 @@ pub const App = struct {
     /// web, daemon, headless alike - and writes goal.json when it changes.
     /// Set once `app` has its final address.
     goal_meter: ?@import("metacodes-internal").core.goal.Meter = null,
-    /// User-controlled automatic continuation. /loop on sets enabled + remaining budget;
-    /// the REPL starts continuations only from idle boundaries via agent_loop.run().
-    loop_enabled: bool = false,
-    loop_remaining: u32 = 0,
     /// 预构造的 system prompt（app 启动时一次性 build）。null = build 失败时降级为无 prompt。
     system_prompt: ?[]u8 = null,
     rsi_policy: ?@import("metacodes-internal").skills.rsi.Loaded = null,
@@ -928,8 +924,6 @@ pub const App = struct {
             .read_state = ReadState.init(allocator),
             .tasks = TaskStore.init(allocator),
             .goal_state = GoalState.init(allocator),
-            .loop_enabled = false,
-            .loop_remaining = 0,
             .dyn_registry = DynRegistry.init(allocator),
             .mcp_sessions = .empty,
             .agents = AgentSet.init(allocator),
