@@ -3146,24 +3146,11 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
 
 /// The multi-session daemon's live-session cap: `--max-sessions`, else the default.
 pub fn multiSessionCap(config: types.Config) usize {
-    return config.serve_max_sessions orelse web_surface.DEFAULT_MAX_SESSIONS;
+    return web_surface.sessionCap(config);
 }
 
-fn webBindHint(err: platform_net.AddressError) []const u8 {
-    return switch (err) {
-        error.InvalidAddress => "expected an IPv4 or IPv6 literal such as 127.0.0.1, 0.0.0.0, ::1 or :: (host names are not resolved)",
-        error.ScopedAddress => "IPv6 zone ids (%interface) are not supported",
-        error.Ipv4Mapped => "write the IPv4 address itself, not ::ffff:a.b.c.d",
-    };
-}
-
-fn webTokenHint(err: web_surface.TokenError) []const u8 {
-    return switch (err) {
-        error.EmptyToken => "the token is empty",
-        error.TokenTooLong => std.fmt.comptimePrint("the token is longer than {d} bytes", .{web_surface.MAX_TOKEN_LEN}),
-        error.TokenCharset => "the token may only contain visible ASCII characters (no spaces or control bytes)",
-    };
-}
+const webBindHint = web_surface.bindHint;
+const webTokenHint = web_surface.tokenHint;
 
 /// The learning-turn settings main reads from the environment; tests pass them in.
 pub const LearningTurnEnv = struct {
@@ -3239,12 +3226,7 @@ pub fn resolveVerifier(config: *types.Config, env: VerifierEnv, allocator: std.m
 }
 
 /// The web-surface settings main reads from the environment; tests pass them in.
-pub const WebEnv = struct {
-    /// METACODES_WEB_BIND.
-    bind: ?[]const u8 = null,
-    /// METACODES_WEB_TOKEN.
-    token: ?[]const u8 = null,
-};
+pub const WebEnv = web_surface.Env;
 
 /// #252/#253, after argument parsing and before anything starts: fill
 /// `web_bind`/`web_token` from the environment where no flag set them (a flag
@@ -3252,47 +3234,12 @@ pub const WebEnv = struct {
 /// authentication. Returns the message main prints before exiting 2 (owned by
 /// `allocator`), or null to go on. Does nothing without --web or serve: the
 /// variables configure only that surface. No message quotes the token.
-pub fn resolveWebSurface(config: *types.Config, env: WebEnv, allocator: std.mem.Allocator) ?[]const u8 {
-    if (config.web_port == null and config.serve_port == null) return null;
-    if (config.web_bind == null) {
-        if (env.bind) |text| {
-            config.web_bind = platform_net.parseIpLiteral(text, 0) catch |err|
-                return std.fmt.allocPrint(allocator, "invalid METACODES_WEB_BIND '{s}': {s}", .{ text, webBindHint(err) }) catch "invalid METACODES_WEB_BIND";
-        }
-    }
-    if (config.web_token == null) {
-        if (env.token) |token| {
-            web_surface.validateToken(token) catch |err|
-                return std.fmt.allocPrint(allocator, "invalid METACODES_WEB_TOKEN: {s}", .{webTokenHint(err)}) catch "invalid METACODES_WEB_TOKEN";
-            config.web_token = token;
-        }
-    }
-    const address = config.web_bind orelse platform_net.loopback(0);
-    web_surface.checkExposure(address, config.web_token, config.web_allow_unauth) catch {
-        // `{f}` prints host:port; the port is not chosen yet, so drop it.
-        var buffer: [64]u8 = undefined;
-        const host_port = std.fmt.bufPrint(&buffer, "{f}", .{address}) catch "the requested address";
-        const host = host_port[0 .. std.mem.lastIndexOfScalar(u8, host_port, ':') orelse host_port.len];
-        return std.fmt.allocPrint(allocator, "refusing to serve on {s} without authentication: set METACODES_WEB_TOKEN " ++
-            "(preferred; a --web-token value is visible in ps) or pass --web-token, or pass --web-allow-unauth " ++
-            "to let anyone who can reach the port use this session", .{host}) catch "refusing to serve on a non-loopback address without authentication";
-    };
-    return null;
-}
+pub const resolveWebSurface = web_surface.resolve;
 
 /// The HTTP surface `--web`/`serve` start with: the resolved bind address on
 /// `port`, the token, the operator's `--web-allow-unauth`, and the text
 /// `--version` prints for `GET /health`.
-pub fn webSurface(config: *const types.Config, port: u16, version: []const u8) web_surface.Surface {
-    var address = config.web_bind orelse platform_net.loopback(port);
-    address.setPort(port);
-    return .{
-        .address = address,
-        .token = config.web_token,
-        .allow_unauth = config.web_allow_unauth,
-        .version = version,
-    };
-}
+pub const webSurface = web_surface.fromConfig;
 
 /// 读 stdin 全部内容（headless `-` 模式）。EOF 即停;读错误显式报错(不把
 /// EINTR/EIO 截断的部分输入当完整 prompt)。

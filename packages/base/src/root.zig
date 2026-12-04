@@ -21,6 +21,7 @@ pub const util = struct {
     pub const file_lock = @import("util/file_lock.zig");
     pub const fs = @import("util/fs.zig");
     pub const http = @import("util/http.zig");
+    pub const http_surface = @import("util/http_surface.zig");
     pub const json = @import("util/json.zig");
     pub const json_merge = @import("util/json_merge.zig");
     pub const log = @import("util/log.zig");
