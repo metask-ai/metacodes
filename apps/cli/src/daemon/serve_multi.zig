@@ -355,7 +355,7 @@ pub const MultiDaemon = struct {
         }
         while (retry_stops) |slot| {
             retry_stops = slot.next_stopping;
-            md.retire(slot) catch |err| log.err("daemon", "background stop retry refused: {s}: {s}", .{ @errorName(err), slot.abi.session.lastRefusal() });
+            md.retire(slot) catch {};
         }
         var ready: ?*SessionSlot = null;
         {
@@ -410,7 +410,7 @@ pub const MultiDaemon = struct {
         while (slot) |s| : (slot = s.next_stopping) s.host.signalStop();
         while (stopping) |s| {
             stopping = s.next_stopping;
-            md.retire(s) catch |err| log.err("daemon", "session {s} stop failed: {s}: {s}", .{ s.id.asSlice(), @errorName(err), s.abi.session.lastRefusal() });
+            md.retire(s) catch {};
         }
         if (md.srv) |srv| {
             if (!srv.stopDrained()) md.transports_drained = false;
@@ -529,10 +529,7 @@ pub const MultiDaemon = struct {
             md.unpublishLocked(entry.value);
             break :slot entry.value;
         };
-        md.retire(slot) catch |err| {
-            log.err("daemon", "session {s} stop failed: {s}: {s}", .{ slot.id.asSlice(), @errorName(err), slot.abi.session.lastRefusal() });
-            return error.StopFailed;
-        };
+        md.retire(slot) catch return error.StopFailed;
     }
 
     /// A slot leaves the live set (the caller takes it out of the table):
@@ -550,7 +547,8 @@ pub const MultiDaemon = struct {
     /// close its journal (after `session_lifecycle.closed`, so a stream sees
     /// the run end and then the session close), and hand it to the reaper.
     fn retire(md: *MultiDaemon, slot: *SessionSlot) !void {
-        errdefer {
+        errdefer |err| {
+            log.err("daemon", "session {s} stop failed: {s}: {s}", .{ slot.id.asSlice(), @errorName(err), slot.abi.session.lastRefusal() });
             md.mutex.lock();
             slot.state = .stop_failed;
             md.mutex.unlock();
