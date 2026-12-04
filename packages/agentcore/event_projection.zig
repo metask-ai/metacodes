@@ -18,6 +18,30 @@ pub const Mode = enum {
     model_tool,
 };
 
+/// Whether the model's tool call `name`/`input` is the call the permission
+/// path asks about: the call itself, or the tool a `CallTool` call names
+/// (agent_loop admits `CallTool` as its target).
+pub fn isToolCall(
+    allocator: std.mem.Allocator,
+    id: []const u8,
+    name: []const u8,
+    input: []const u8,
+    asked_name: []const u8,
+    asked_input: []const u8,
+) error{OutOfMemory}!bool {
+    var call_name = name;
+    var call_input = input;
+    if (core.call_tool.resolve(.{ .id = id, .name = name, .input = input })) |resolution| switch (resolution) {
+        .call => |unwrapped| {
+            call_name = unwrapped.name;
+            call_input = unwrapped.input;
+        },
+        .invalid => return false,
+    };
+    if (!std.mem.eql(u8, call_name, asked_name)) return false;
+    return core.tool_args.sameArgs(allocator, call_input, asked_input);
+}
+
 pub const Projector = struct {
     const ToolAttempt = struct {
         id: []u8,
@@ -101,8 +125,7 @@ pub const Projector = struct {
         for (self.tool_attempts.items) |attempt| {
             // The attempt keeps the model's bytes; the permission path asks
             // with the admitted canonical spelling (#494).
-            if (!std.mem.eql(u8, attempt.name, tool_name) or
-                !try core.tool_args.sameArgs(allocator, attempt.input, input)) continue;
+            if (!try isToolCall(allocator, attempt.id, attempt.name, attempt.input, tool_name, input)) continue;
             if (found != null) return error.InvalidIdentity;
             found = attempt.id;
         }

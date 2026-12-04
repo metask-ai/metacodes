@@ -72,7 +72,12 @@ pub fn nowWallNs() Nanos {
 }
 
 /// REALTIME 秒(unix epoch)。Cron 调度用。
+pub var unix_override_for_test: ?i64 = null;
+
 pub fn nowUnix() i64 {
+    if (@import("builtin").is_test) {
+        if (unix_override_for_test) |fixed| return fixed;
+    }
     return @intCast(@divTrunc(wallRawNs(), std.time.ns_per_s));
 }
 

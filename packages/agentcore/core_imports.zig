@@ -55,6 +55,7 @@ pub const swarm_tools = @import("metacodes-coding").swarm.tools;
 pub const system_prompt = @import("metacodes-coding").core.system_prompt;
 pub const time_context = @import("metacodes-coding").core.time_context;
 pub const tool_args = @import("metacodes-guard").tools.common;
+pub const call_tool = @import("metacodes-coding").tools.call_tool;
 pub const tool_catalog = @import("metacodes-coding").core.tool_catalog;
 pub const tool_context = @import("metacodes-coding").tools.context;
 pub const tool_exec = @import("metacodes-coding").core.tool_exec;

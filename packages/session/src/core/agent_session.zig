@@ -8,6 +8,7 @@ const std = @import("std");
 const sync = @import("platform").sync;
 const telemetry_mod = @import("metacodes-telemetry").telemetry;
 const model_tiers_mod = @import("metacodes-ai").api.model_tiers;
+const rsi_mod = @import("metacodes-coding").skills.rsi;
 const types = @import("metacodes-ai").types;
 const provider_factory = @import("metacodes-ai").api.provider_factory;
 const model_error = @import("metacodes-ai").api.model_error;
@@ -33,6 +34,8 @@ const secure = @import("metacodes-base").util.secure;
 const tool_catalog = @import("metacodes-coding").core.tool_catalog;
 const plugin_contract = @import("metacodes-coding").plugin.contract;
 const plugin_runtime = @import("metacodes-coding").plugin.runtime;
+const AgentSet = @import("metacodes-coding").agents.set.AgentSet;
+const time_context = @import("metacodes-coding").core.time_context;
 const plugin_support = @import("metacodes-coding").plugin.support;
 const first_party_plugins = @import("metacodes-coding").plugin.first_party;
 const workspace_mod = @import("metacodes-guard").core.workspace_policy;
@@ -102,6 +105,8 @@ pub const WORKSPACE_BUILTIN_TOOLS = [_][]const u8{ "ApplyPatch", "NotebookEdit",
 
 pub const LSP_BUILTIN_TOOLS = [_][]const u8{ "CodeMap", "FindSymbol" };
 
+pub const DEFERRED_TOOL_BUILTINS = [_][]const u8{ "ToolSearch", "CallTool" };
+
 pub const ImpliedPermissionTool = struct { name: []const u8, by: []const u8 };
 
 const IMPLIED_PERMISSION_TOOLS = [_]ImpliedPermissionTool{.{ .name = "Write", .by = "ApplyPatch" }};
@@ -136,6 +141,7 @@ pub fn isSessionBuiltin(name: []const u8) bool {
     if (containsToolName(&KG_BUILTIN_TOOLS, name)) return true;
     if (containsToolName(&WORKSPACE_BUILTIN_TOOLS, name)) return true;
     if (containsToolName(&LSP_BUILTIN_TOOLS, name)) return true;
+    if (containsToolName(&DEFERRED_TOOL_BUILTINS, name)) return true;
     for (SESSION_BUILTIN_TOOLS) |supported| {
         if (std.mem.eql(u8, supported, name)) return true;
     }
@@ -1161,7 +1167,7 @@ pub const InheritPermissionsError = error{
     InvalidPermissionLender,
 };
 
-pub const RunPolicyMutationError = error{ OutOfMemory, InvalidRunPolicy, SessionBusy, InvalidSessionState };
+pub const RunPolicyMutationError = error{ OutOfMemory, InvalidRunPolicy, RsiPolicyUnusable, SessionBusy, InvalidSessionState };
 
 pub const ReasoningEffortMutationError = error{
     SessionBusy,
@@ -1791,11 +1797,17 @@ pub const AgentSession = struct {
     first_context: ?[]u8 = null,
     first_context_built: bool = false,
     lsp: ?*@import("metacodes-lsp").service.Service = null,
+    agents: ?AgentSet = null,
+    session_start: i64 = 0,
+    session_zone: time_context.Zone = time_context.Zone.utc_unknown,
+    announcer: ?time_context.Announcer = null,
     telemetry: ?telemetry_mod.RunTelemetry = null,
     metask_ledger: bool = false,
     run_policy: run_policy_mod.Owned,
     tier_tables: std.heap.ArenaAllocator,
     model_tiers: ?*const model_tiers_mod.ProviderTiers = null,
+    rsi_policies: std.ArrayList(*rsi_mod.Loaded) = .empty,
+    rsi_policy: ?*const rsi_mod.Policy = null,
     background_request: std.atomic.Value(bool) = .init(false),
     hooks: ?hook_files.Loaded = null,
     /// Issue #445: the Session's scheduled prompts, present when it selected
@@ -2186,6 +2198,17 @@ pub const AgentSession = struct {
                 break;
             }
         }
+        self.session_start = @import("metacodes-base").util.time.nowUnix();
+        self.session_zone = time_context.systemZone(self.session_start);
+        self.announcer = time_context.Announcer.init(self.session_start, &self.session_zone, time_context.Announcer.defaultNow);
+        for ([_][]const u8{ "Task", "Agent", "TaskBatch" }) |name| {
+            if (selected_tools.contains(name)) {
+                self.agents = AgentSet.init(self.allocator);
+                self.agents.?.loadFromStandardPathsWithPluginSources(self.workspace.root, self.runtime.plugin_snapshot.agent_sources, self.workspace.state_root, if (self.workspace.home.len > 0) self.workspace.home else null) catch |err|
+                    log.warn("agents", "custom agents unavailable: {s}", .{@errorName(err)});
+                break;
+            }
+        }
         return self;
     }
 
@@ -2261,8 +2284,9 @@ pub const AgentSession = struct {
         if (self.first_context_built) return self.first_context;
         self.first_context_built = true;
         const project = self.run_policy.policy.project_instructions;
+        const dated = self.run_policy.policy.session_start_date;
         if (self.kg) |kg| kg.settle();
-        if (!project and self.kg == null) return null;
+        if (!project and !dated and self.kg == null) return null;
         const memory_index: []u8 = if (self.kg) |kg| kg.memoryIndex(self.workspace.root) else &.{};
         defer if (memory_index.len > 0) self.allocator.free(memory_index);
         const built = @import("metacodes-coding").core.memory.user_context.build(self.allocator, .{
@@ -2271,7 +2295,9 @@ pub const AgentSession = struct {
             .state_root = if (project) self.workspace.state_root else "",
             .auto_mem = memory_index,
             .kg_summary = if (self.kg) |kg| kg.summary else "",
-            .date = false,
+            .now = self.session_start,
+            .zone = self.session_zone,
+            .date = dated,
         }) catch |err| {
             log.warn("session", "first message context skipped: {s}", .{@errorName(err)});
             return null;
@@ -2367,6 +2393,7 @@ pub const AgentSession = struct {
         if (self.kg) |kg| kg.destroy();
         if (self.first_context) |text| self.allocator.free(text);
         if (self.lsp) |service| service.shutdown();
+        if (self.agents) |*set| set.deinit();
         self.tasks.deinit();
         self.provider.deinit();
         self.conversation.deinit();
@@ -2383,6 +2410,11 @@ pub const AgentSession = struct {
         self.goal_state.deinit();
         if (self.swarm) |*s| s.deinit();
         self.tier_tables.deinit();
+        for (self.rsi_policies.items) |kept| {
+            kept.deinit();
+            self.allocator.destroy(kept);
+        }
+        self.rsi_policies.deinit(self.allocator);
         if (self.swarm_self_name) |n| allocator.free(n);
         self.model_capabilities.deinit();
         if (self.last_prompt_manifest) |*manifest| manifest.deinit();
@@ -2912,6 +2944,21 @@ pub const AgentSession = struct {
     pub fn setRunPolicy(self: *AgentSession, policy: run_policy_mod.RunPolicy) RunPolicyMutationError!void {
         var next = try run_policy_mod.Owned.initCopy(self.allocator, policy);
         errdefer next.deinit();
+        const reused = next.policy.rsi and self.rsi_policy != null and
+            std.mem.eql(u8, self.run_policy.policy.rsi_policy orelse "", next.policy.rsi_policy.?);
+        const loaded: ?*rsi_mod.Loaded = if (next.policy.rsi and !reused) blk: {
+            const kept = try self.allocator.create(rsi_mod.Loaded);
+            errdefer self.allocator.destroy(kept);
+            kept.* = rsi_mod.Loaded.load(self.allocator, next.policy.rsi_policy.?) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.RsiPolicyUnusable,
+            };
+            break :blk kept;
+        } else null;
+        errdefer if (loaded) |kept| {
+            kept.deinit();
+            self.allocator.destroy(kept);
+        };
         self.mutex.lock();
         defer self.mutex.unlock();
         switch (self.state) {
@@ -2920,10 +2967,13 @@ pub const AgentSession = struct {
             .poisoned, .destroying => return error.InvalidSessionState,
         }
         const tiers = if (next.policy.model_tiers) |table| try self.keepTiers(table) else null;
-        const instructions_changed = self.run_policy.policy.project_instructions != policy.project_instructions;
+        if (loaded) |kept| try self.rsi_policies.append(self.allocator, kept);
+        const instructions_changed = self.run_policy.policy.project_instructions != policy.project_instructions or
+            self.run_policy.policy.session_start_date != policy.session_start_date;
         self.run_policy.deinit();
         self.run_policy = next;
         self.model_tiers = tiers;
+        if (!reused) self.rsi_policy = if (loaded) |kept| &kept.parsed.value else null;
         if (instructions_changed) self.resetFirstUserContext();
     }
 
@@ -3799,6 +3849,7 @@ pub const AgentSession = struct {
             .profile = self.promptProfile(),
             .memdir_abs = kg_inputs.memdir_abs,
             .kg_ready = kg_inputs.ready,
+            .agents = if (self.agents) |*set| set else null,
         }) catch |err| {
             _ = self.poisonRun();
             return err;
@@ -3855,6 +3906,7 @@ pub const AgentSession = struct {
             .preview = self.runtime.preview,
             .progress_updates = self.runtime.progress_updates,
             .progress_updates_observe = policy.progress_updates_observe,
+            .hide_deferred_tools = policy.defer_mcp_tools,
             .cost_budget_usd = policy.cost_budget_usd,
             .check_gate = policy.check_gate,
             .isolated_verifier = policy.isolated_verifier,
@@ -3907,6 +3959,11 @@ pub const AgentSession = struct {
             .sandbox = self.workspace.sandbox(),
             .parent_model = self.model,
             .model_tiers = self.model_tiers,
+            .harnessmm = policy.harnessmm,
+            .rsi = policy.rsi,
+            .rsi_policy = self.rsi_policy,
+            .time_announcer = if (policy.session_start_date) if (self.announcer) |*announcer| announcer else null else null,
+            .agents = if (self.agents) |*set| set else null,
             .colorize = false,
             .system_prompt = system_prompt,
             .goal_meter = &self.goal_meter,

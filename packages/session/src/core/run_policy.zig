@@ -28,6 +28,11 @@ pub const RunPolicy = struct {
     progress_updates_observe: bool = false,
     background_job_notifications: bool = false,
     project_instructions: bool = false,
+    session_start_date: bool = false,
+    defer_mcp_tools: bool = false,
+    harnessmm: bool = false,
+    rsi: bool = false,
+    rsi_policy: ?[]const u8 = null,
     model_tiers: ?model_tiers.ProviderTiers = null,
 };
 
@@ -54,6 +59,7 @@ pub const Owned = struct {
             turn.task_hint = try arena.dupe(u8, turn.task_hint);
             turn.run_label = try arena.dupe(u8, turn.run_label);
         }
+        if (owned.policy.rsi_policy) |path| owned.policy.rsi_policy = try arena.dupe(u8, path);
         if (owned.policy.model_tiers) |*tiers| {
             inline for (.{ &tiers.low, &tiers.mid, &tiers.high }) |spec| {
                 if (spec.model) |model| spec.model = try arena.dupe(u8, model);
@@ -75,6 +81,7 @@ pub const Problem = enum {
     learning_turn_without_check_gate,
     delivery_cadence_thresholds,
     model_tiers,
+    rsi_policy,
 
     pub fn field(self: Problem) []const u8 {
         return switch (self) {
@@ -84,6 +91,7 @@ pub const Problem = enum {
             .learning_turn_without_check_gate => "learning_turn",
             .delivery_cadence_thresholds => "delivery_cadence",
             .model_tiers => "model_tiers",
+            .rsi_policy => "rsi_policy",
         };
     }
 };
@@ -100,6 +108,8 @@ pub fn firstProblem(policy: RunPolicy) ?Problem {
     if (policy.delivery_cadence) |cadence| {
         if (cadence.thresholds.first == 0 or cadence.thresholds.second <= cadence.thresholds.first) return .delivery_cadence_thresholds;
     }
+    if (policy.rsi and policy.rsi_policy == null) return .rsi_policy;
+    if (policy.rsi_policy) |path| if (!std.fs.path.isAbsolute(path)) return .rsi_policy;
     if (policy.model_tiers) |tiers| {
         for ([_]model_tiers.TierSpec{ tiers.low, tiers.mid, tiers.high }) |spec| {
             if (spec.model) |model| if (std.mem.trim(u8, model, " \t\r\n").len == 0) return .model_tiers;

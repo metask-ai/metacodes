@@ -79,6 +79,11 @@ const PolicyRequest = struct {
     progress_updates_observe: bool = false,
     background_job_notifications: bool = false,
     project_instructions: bool = false,
+    session_start_date: bool = false,
+    defer_mcp_tools: bool = false,
+    harnessmm: bool = false,
+    rsi: bool = false,
+    rsi_policy: ?[]const u8 = null,
     model_tiers: ?TiersRequest = null,
 };
 
@@ -107,6 +112,11 @@ pub fn parsePolicy(arena: std.mem.Allocator, request_json: []const u8, failure: 
         .progress_updates_observe = request.progress_updates_observe,
         .background_job_notifications = request.background_job_notifications,
         .project_instructions = request.project_instructions,
+        .session_start_date = request.session_start_date,
+        .defer_mcp_tools = request.defer_mcp_tools,
+        .harnessmm = request.harnessmm,
+        .rsi = request.rsi,
+        .rsi_policy = request.rsi_policy,
         .model_tiers = if (request.model_tiers) |tiers| .{
             .low = TierRequest.spec(tiers.low),
             .mid = TierRequest.spec(tiers.mid),
@@ -122,9 +132,12 @@ pub fn setRunPolicy(session: *agent_session.AgentSession, request_json: []const 
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const policy = try parsePolicy(arena_state.allocator(), request_json, failure);
+    if (policy.defer_mcp_tools and !(session.tools.contains("ToolSearch") and session.tools.contains("CallTool")))
+        return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "deferred MCP tools need the Session to offer ToolSearch and CallTool", "invalid_run_policy", &.{.{ .key = "problem", .value = "defer_mcp_tools" }});
     session.setRunPolicy(policy) catch |err| return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
         error.InvalidRunPolicy => provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "the run policy is not valid", "invalid_run_policy", &.{.{ .key = "problem", .value = if (run_policy.firstProblem(policy)) |found| found.field() else "policy" }}),
+        error.RsiPolicyUnusable => provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "the RSI policy file cannot be read or is not valid", "invalid_run_policy", &.{.{ .key = "problem", .value = "rsi_policy" }}),
         error.SessionBusy => auth.refuse(failure, wire.STATUS_BUSY, "the run policy changes only while the session is idle"),
         error.InvalidSessionState => auth.refuse(failure, wire.STATUS_INVALID_STATE, "the session can no longer be used"),
     };
@@ -199,6 +212,16 @@ pub fn writePolicy(out: *Writer, policy: run_policy.RunPolicy) !void {
     try out.boolean(policy.background_job_notifications);
     try out.raw(",\"project_instructions\":");
     try out.boolean(policy.project_instructions);
+    try out.raw(",\"session_start_date\":");
+    try out.boolean(policy.session_start_date);
+    try out.raw(",\"defer_mcp_tools\":");
+    try out.boolean(policy.defer_mcp_tools);
+    try out.raw(",\"harnessmm\":");
+    try out.boolean(policy.harnessmm);
+    try out.raw(",\"rsi\":");
+    try out.boolean(policy.rsi);
+    try out.raw(",\"rsi_policy\":");
+    try out.optionalString(policy.rsi_policy);
     try out.raw(",\"model_tiers\":");
     if (policy.model_tiers) |tiers| {
         try out.raw("{\"low\":");
