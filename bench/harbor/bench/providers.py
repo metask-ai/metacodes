@@ -73,7 +73,7 @@ def normalize_base_url(value, protocol):
         if path.endswith(suffix):
             path = path[: -len(suffix)].rstrip("/")
             break
-    if path and not path.endswith("/v1"):
+    if protocol != "anthropic_messages" and path and not path.endswith("/v1"):
         raise ValueError("Base URL 路径必须以 /v1 结尾，支持 /路径前缀/v1")
     origin = parts.scheme + "://" + parts.netloc
     try:

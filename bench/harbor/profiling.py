@@ -798,10 +798,10 @@ def route_problem(spec):
         try:
             prefix = upstream_prefix(target)
         except ValueError:
-            return f"Provider {provider} 的 base_url 必须是有效的 http(s) 地址，路径前缀不能含编码、空段或相对路径"
+            return f"Provider {provider} 的 base_url 必须是有效的 http(s) 地址，路径前缀不能含编码、空段或相对路径，才能经凭据代理转发"
         parts = urlsplit(target)
         if channel["protocol"] != "anthropic_messages" and parts.path.rstrip("/") and not parts.path.rstrip("/").endswith("/v1"):
-            return f"Provider {provider} 的 OpenAI base_url 路径必须以 /v1 结尾"
+            return f"Provider {provider} 的 OpenAI base_url 路径必须以 /v1 结尾，才能经凭据代理转发"
         routes.add((parts.scheme, parts.netloc, prefix))
     if len(routes) != 1:
         return f"Provider {provider} 的 channels 指向不同的主机或路径前缀，凭据代理只能转发到一个上游"

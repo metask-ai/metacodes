@@ -103,15 +103,18 @@ class HelpersTest(unittest.TestCase):
         self.assertEqual(normalize_base_url('https://api.x.com/v1/messages', 'anthropic_messages'), 'https://api.x.com')
         for protocol, base in [('openai_chat', '/h200-glm/v1'), ('openai_responses', '/h200-glm/v1'),
                                ('anthropic_messages', '/h200-glm')]:
-            self.assertEqual(normalize_base_url('https://api.x.com/h200-glm/v1/', protocol), 'https://api.x.com' + base)
+            normalized = normalize_base_url('https://api.x.com/h200-glm/v1/', protocol)
+            self.assertEqual(normalized, 'https://api.x.com' + base)
+            self.assertEqual(normalize_base_url(normalized, protocol), normalized)
         self.assertEqual(normalize_base_url('https://api.x.com/api/h200/v1/responses', 'openai_responses'),
                          'https://api.x.com/api/h200/v1')
         for bad in ('', 'ftp://x', 'https://x.com/api/paas/v4', 'https://u:p@x.com', 'https://x.com/v1?key=1'):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 normalize_base_url(bad, 'openai_chat')
         for path in ('/a/../v1', '/./v1', '//v1', '/a//v1', '/%2e%2e/v1', '/a%2fb/v1', '/a\\b/v1', '/a\nb/v1'):
-            with self.subTest(path=path), self.assertRaises(ValueError):
-                normalize_base_url('https://api.x.com' + path, 'openai_responses')
+            for protocol in ('openai_responses', 'anthropic_messages'):
+                with self.subTest(path=path, protocol=protocol), self.assertRaises(ValueError):
+                    normalize_base_url('https://api.x.com' + path, protocol)
 
     def test_echo_must_be_the_exact_string(self):
         self.assertTrue(echoed('mc-echo-ab12', 'mc-echo-ab12'))
@@ -157,6 +160,16 @@ class ProviderStoreTest(unittest.TestCase):
                 route = self.store.run_route(protocol + '/echo')
                 path = providers.write_config(self.root / (protocol + '.json'), route['config'])
                 self.assertIsNone(route_problem({'auth_mode': 'provider', 'model': route['model'], 'provider_config': path}))
+
+    def test_anthropic_displayed_base_url_can_replace_the_same_provider(self):
+        added = self.store.add({'id': 'claude', 'base_url': self.url + '/h200-glm/v1', 'api_key': KEY,
+                                'protocol': 'anthropic_messages', 'models': ['echo']})
+        revision = self.store.find('claude')['revision']
+        updated = self.store.add({'id': 'claude', 'base_url': added['base_url'], 'name': 'Renamed',
+                                  'protocol': 'anthropic_messages', 'models': ['echo'], 'replace': True})
+        self.assertEqual(updated['base_url'], self.url + '/h200-glm')
+        self.assertEqual(self.store.find('claude')['revision'], revision)
+        self.assertEqual(self.store.secret('claude', revision), KEY)
 
     def test_models_are_discovered_and_the_key_stays_in_a_private_file(self):
         added = self.store.add({'id': 'gw', 'name': 'Gateway', 'base_url': self.url + '/v1', 'api_key': KEY})
