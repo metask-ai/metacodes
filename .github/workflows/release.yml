@@ -513,7 +513,7 @@ jobs:
       # have an ARM64 Windows bundle. No unsupported unit is published.
       - name: Windows ARM64 SDK compiles and links
         shell: cmd
-        run: zig build agentcore:bundle -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\sdk-arm64"
+        run: zig build agentcore:sdk-check -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe
 
   npm-stage:
     name: npm packages

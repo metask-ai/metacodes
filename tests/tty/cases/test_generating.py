@@ -254,22 +254,28 @@ SHIFT_ENTERS = {
 IDLE_UNDER_A_MULTILINE_DRAFT = wait_for("for newline")
 
 
-def _reply_with_keys(bin_path, keys, after=(), second_turn=None, idle=None):
-    """Press `keys` while a slow reply streams, then let the reply end on its
-    own. The TTYAssert and the model requests that were made."""
+def _reply_with_keys(bin_path, keys, after=(), second_turn=None, idle=None, queued=None):
     from tty_driver import IDLE, IS_WINDOWS, READY, wait_for
-    from slow_mock_server import SlowMockServer, simple_text, slow_text_then_end
+    from slow_mock_server import HeldText, SlowMockServer, simple_text, slow_text_then_end
 
-    # A message queued during the reply is sent when it ends; the second turn
-    # answers it at once, so the request is in hand before the case finishes.
-    # The reply has to outlast the keys: through ConPTY they land several times
-    # slower than through a pty (a Windows run typed about one key in 0.45 s
-    # and the 4 s reply ended halfway through the draft).
-    turns = [slow_text_then_end(n_chunks=50 if IS_WINDOWS else 14, delay=0.3),
+    first = HeldText("tok0\n") if queued is not None else slow_text_then_end(
+        n_chunks=50 if IS_WINDOWS else 14, delay=0.3)
+    turns = [first,
              second_turn or simple_text("SECOND_REPLY")]
+
+    def events():
+        yield from [READY, "type:go", "key:enter", wait_for("esc to interrupt")]
+        if queued is not None:
+            yield "waitline:⏺ tok0:20"
+        yield from keys
+        if queued is not None:
+            yield f"waitline:⏳ {queued}:20"
+            first.release.set()
+        yield from [idle or IDLE, "strictsleep:1.0"]
+        yield from after
+
     with SlowMockServer(turns) as srv:
-        raw = run(bin_path, [READY, "type:go", "key:enter", wait_for("esc to interrupt")]
-                  + keys + [idle or IDLE, "strictsleep:1.0"] + list(after),
+        raw = run(bin_path, events(),
                   base_url=srv.url, startup_drain=0.8, per_key_drain=0.05)
         requests = list(srv.requests)
     return TTYAssert(raw), requests
@@ -367,7 +373,7 @@ def test_enter_after_shift_enter_during_a_reply_sends_one_message(bin_path):
     first line went into the queue on its own and the two queued messages
     were joined as `DRAFT_A\\n\\nDRAFT_B`."""
     a, requests = _reply_with_keys(
-        bin_path, ["type:DRAFT_A", "key:shift_enter", "type:DRAFT_B", "key:enter"])
+        bin_path, ["type:DRAFT_A", "key:shift_enter", "type:DRAFT_B", "key:enter"], queued="DRAFT_A")
     if not any(_box_rows(a, sc) == ["❯ DRAFT_A", "DRAFT_B"] for sc in _reply_frames(a)):
         a._fail("the draft was not whole in the box while the reply streamed; "
                 "the keys landed after it ended, so the case tested nothing")
@@ -414,7 +420,11 @@ def test_a_paste_during_a_reply_stays_whole_in_the_draft(bin_path):
 
 
 def test_enter_after_a_paste_during_a_reply_sends_it_as_one_message(bin_path):
-    a, requests = _reply_with_keys(bin_path, [_bracketed_paste("PASTE_ONE\nPASTE_TWO"), "key:enter"])
+    a, requests = _reply_with_keys(
+        bin_path, [_bracketed_paste("PASTE_ONE\nPASTE_TWO"), "waitline:PASTE_TWO:20", "key:enter"],
+        queued="PASTE_ONE")
+    if b"Interrupted" in a.raw:
+        a._fail("Enter after a paste interrupted the reply")
     sent = _second_request_text(a, requests, "Enter after a paste")
     if "PASTE_ONE\nPASTE_TWO" not in sent:
         a._fail(f"the next request did not carry the paste as one two-line message: {sent!r}")
@@ -423,7 +433,8 @@ def test_enter_after_a_paste_during_a_reply_sends_it_as_one_message(bin_path):
 def test_a_long_paste_during_a_reply_is_held_as_at_the_prompt_and_sent_whole(bin_path):
     lines = [f"LONG_PASTE_{i}" for i in range(6)]
     a, requests = _reply_with_keys(
-        bin_path, [_bracketed_paste("\n".join(lines)), "strictsleep:0.5", "key:enter"])
+        bin_path, [_bracketed_paste("\n".join(lines)), "strictsleep:0.5", "key:enter"],
+        queued="[Pasted text #1 +5 lines]")
     if not any(_box_rows(a, sc) == ["❯ [Pasted text #1 +5 lines]"] for sc in _reply_frames(a)):
         a._fail("the box did not hold the long paste as a placeholder during the reply")
     sent = _second_request_text(a, requests, "Enter after a long paste")
@@ -448,7 +459,7 @@ def test_a_draft_left_when_a_reply_ends_stays_in_the_box_through_the_queued_repl
         return echo is not None and box is not None and echo < box
 
     a, requests = _reply_with_keys(bin_path, ["type:QUEUED_MSG", "key:enter", "type:LEFT_OVER"],
-                                   second_turn=slow_text_then_end(n_chunks=6, delay=0.3))
+                                   second_turn=slow_text_then_end(n_chunks=6, delay=0.3), queued="QUEUED_MSG")
     queued_reply = [sc for sc in _reply_frames(a) if echoed_above_the_box(sc)]
     if not queued_reply:
         a._fail("no frame of the reply to the queued message was drawn")
@@ -470,7 +481,7 @@ def test_backslash_enter_during_a_reply_starts_a_new_line(bin_path):
 
 def test_enter_after_a_backslash_newline_during_a_reply_sends_one_message(bin_path):
     a, requests = _reply_with_keys(
-        bin_path, ["type:DRAFT_A\\", "key:enter", "type:DRAFT_B", "key:enter"])
+        bin_path, ["type:DRAFT_A\\", "key:enter", "type:DRAFT_B", "key:enter"], queued="DRAFT_A")
     sent = _second_request_text(a, requests, "Enter after \\ then Enter")
     if "DRAFT_A\nDRAFT_B" not in sent or "\\" in sent:
         a._fail(f"the next request did not carry the draft as one two-line message: {sent!r}")

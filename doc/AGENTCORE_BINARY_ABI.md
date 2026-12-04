@@ -388,6 +388,13 @@ Windows-on-ARM runs through its built-in x64 emulation. Hosts deploy the file
 next to their own executable (that location is probed automatically) or point
 `RG_BIN` at it.
 
+`agentcore:sdk-check -Dtarget=<triple>` compiles the static and shared libraries,
+checks their symbols and C/C++ headers, and links Zig, C, C++17 and dynamic-loader
+consumers. It does not execute target code or produce a deployment bundle.
+The Windows ARM64 GNU/MSVC release jobs use this SDK check: their target has no
+validated TinyKG runtime assets. Complete bundles still require their runner,
+validated runtime assets, manifest hashes and installed-artifact checks.
+
 `agentcore:bundle` cross-compiles one bundle per explicit target and link-checks
 source-free Zig, C, and C++17 consumers against the installed artifacts. The
 static library filename comes from Zig `out_filename` for that target (`.a` or
