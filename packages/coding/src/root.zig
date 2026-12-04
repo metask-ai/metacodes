@@ -28,7 +28,6 @@ pub const core = struct {
     pub const diagnostics_backend = @import("core/diagnostics_backend.zig");
     pub const doctor = @import("core/doctor.zig");
     pub const evaluation_backend = @import("core/evaluation_backend.zig");
-    pub const event_journal = @import("core/event_journal.zig");
     pub const file_config = @import("core/file_config.zig");
     pub const file_reference = @import("core/file_reference.zig");
     pub const harnessmm = @import("core/harnessmm.zig");

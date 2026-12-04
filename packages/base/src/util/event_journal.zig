@@ -22,9 +22,9 @@
 //! 不一致即整体重放(见 web/server.zig serveSse)。
 
 const std = @import("std");
-const time = @import("metacodes-base").util.time;
+const time = @import("time.zig");
 const sync = @import("platform").sync;
-const log = @import("metacodes-base").util.log;
+const log = @import("log.zig");
 
 /// 默认容量上限(慷慨但有界):20k 事件 或 16MB,先到者触发淘汰。web 单 session 生命周期内
 /// 足够长回放,又挡住无界增长。测试用 initWithLimits 强制小上限触发淘汰路径。

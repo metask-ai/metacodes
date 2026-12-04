@@ -49,7 +49,7 @@
 
 const std = @import("std");
 const time = @import("metacodes-base").util.time;
-const journal_mod = @import("metacodes-internal").core.event_journal;
+const journal_mod = @import("metacodes-base").util.event_journal;
 const backend_mod = @import("backend.zig");
 const submission_mod = @import("submission.zig");
 const abort_mod = @import("metacodes-base").util.abort;
@@ -986,7 +986,7 @@ fn writeError(fd: net.Socket, comptime status: []const u8, message: []const u8) 
 }
 
 /// SSE 游标来源优先级:?since=N(&epoch=E) > Last-Event-ID 头 > 0。解析与续接判定在
-/// core/event_journal.zig(`Cursor`、`EventJournal.planResume`),任何宿主共用同一规则。
+/// base 的 util/event_journal.zig(`Cursor`、`EventJournal.planResume`),任何宿主共用同一规则。
 pub fn resolveCursor(query: []const u8, head: []const u8) journal_mod.Cursor {
     if (queryParam(query, "since")) |since| return journal_mod.Cursor.fromSince(since, queryParam(query, "epoch"));
     if (headerValue(head, "last-event-id")) |raw| return journal_mod.Cursor.fromLastEventId(raw);

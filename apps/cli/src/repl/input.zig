@@ -16,7 +16,7 @@ const platform_term = @import("platform").terminal;
 const win32_input = @import("platform").win32_input;
 const platform_signal = @import("platform").signal;
 const process = @import("platform").process;
-const shutdown = @import("metacodes-internal").core.shutdown;
+const shutdown = @import("../host_shutdown.zig");
 const bg_probe = @import("tui/bg_probe.zig");
 const util_time = @import("metacodes-base").util.time;
 

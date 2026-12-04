@@ -65,6 +65,7 @@ const presets_mod = app_presets;
 const build_options = @import("build_info");
 pub const kernel_runtime = @import("kernel_runtime.zig");
 const runner_forward = @import("runner_forward.zig");
+const host_shutdown = @import("host_shutdown.zig");
 pub const permission_names = @import("permission_names.zig");
 const kernel_auth = @import("kernel_auth.zig");
 const key_sign_in = @import("metacodes-runner").key_sign_in;
@@ -161,6 +162,7 @@ test "compact summary module tests are reachable from root" {
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
     forwardKernelCommand(init, allocator);
+    @atomicStore(?*const fn () void, &app_mod.interrupt_listener, host_shutdown.request, .seq_cst);
 
     // SIGPIPE 全局忽略:向已关闭的 pipe/socket 写(hook 子进程 stdin、web SSE、子进程管道)默认会
     // 收 SIGPIPE 直接杀进程;改成 SIG_IGN → write 返 EPIPE(n<0)由各处的 `n<=0` 分支优雅处理。
@@ -2262,6 +2264,7 @@ test {
     _ = &@import("session_service.zig");
     _ = &@import("kernel_runtime.zig");
     _ = &@import("runner_forward.zig");
+    _ = &@import("host_shutdown.zig");
     _ = &@import("permission_names.zig");
     _ = &@import("repl/loop.zig");
     _ = &@import("repl/replay.zig");

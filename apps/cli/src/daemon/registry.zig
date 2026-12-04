@@ -31,7 +31,7 @@ const sync = @import("platform").sync;
 const time = @import("metacodes-base").util.time;
 const abort = @import("metacodes-base").util.abort;
 const SessionId = @import("metacodes-internal").core.session_id.SessionId;
-const EventJournal = @import("metacodes-internal").core.event_journal.EventJournal;
+const EventJournal = @import("metacodes-base").util.event_journal.EventJournal;
 const SubmissionQueue = @import("../web/submission.zig").SubmissionQueue;
 
 /// 一个 session 的运行时宿主单元。堆分配,registry 持 *SessionHost。
