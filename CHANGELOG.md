@@ -251,8 +251,9 @@ status, compatibility boundaries, and entry points are defined by
 ### Fixed
 
 - Unix CLI and AgentCore archives assign executable modes from the payload
-  paths, so packaging on Windows preserves runnable binaries. Receipts and
-  licenses keep data-file modes, independent of the build host's permissions.
+  paths, so packaging on Windows preserves executable programs and shared
+  libraries. Static libraries, receipts and licenses keep data-file modes,
+  independent of the build host's permissions.
 
 - Permission and sandbox settings release partially parsed rules and paths
   when allocation or layer publication fails; malformed rules do not leak.

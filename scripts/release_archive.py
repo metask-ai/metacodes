@@ -56,6 +56,7 @@ ZIP_COMPRESSION_LEVEL = 9
 KINDS = ("agentcore", "cli")
 EXECUTABLE_PATHS = frozenset({
     "bin/metacodes", "bin/metacodes-runner", "bin/metacodes-fs-helper", "bin/rg", "bin/busybox",
+    "lib/libmetask_agentcore.so", "lib/libmetask_agentcore.dylib",
     "vendor/tinykg/tinykg", "vendor/tinykg/tinykgd",
     "libexec/metacodes/metacodes-formal-kernel", "libexec/metacodes/metacodes-project-kernel",
 })
@@ -424,7 +425,8 @@ def _sdk_fixture(root: Path, target_os: str, target_id: str, version: str = "0.1
     member's text afterwards, with the manifest digest following it, so a test
     states exactly which file disagrees."""
     bundle = root / "sdk-bundle"
-    library = "metask_agentcore.dll" if target_os == "windows" else "libmetask_agentcore.so"
+    library = ("metask_agentcore.dll" if target_os == "windows" else
+               "libmetask_agentcore.dylib" if target_os == "macos" else "libmetask_agentcore.so")
     members = {
         "include/metask/agentcore.h": f"#define METASK_AGENTCORE_ABI_REVISION {revision}u\n",
         "bindings/zig/src/types.zig": f"pub const ABI_REVISION: u32 = {revision};\n",
@@ -528,7 +530,9 @@ class ArchiveTests(unittest.TestCase):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 suffix = ".exe" if target_os == "windows" else ""
-                binaries = [f"bin/metacodes-runner{suffix}", f"vendor/tinykg/tinykg{suffix}", f"vendor/tinykg/tinykgd{suffix}"]
+                library = ("metask_agentcore.dll" if target_os == "windows" else
+                           "libmetask_agentcore.dylib" if target_os == "macos" else "libmetask_agentcore.so")
+                binaries = [f"bin/metacodes-runner{suffix}", f"vendor/tinykg/tinykg{suffix}", f"vendor/tinykg/tinykgd{suffix}", f"lib/{library}"]
                 members = {name: f"{name} from {COMMIT}\n" for name in binaries}
                 members.update({"vendor/tinykg/tinykg.provenance.json": "client receipt\n",
                                 "vendor/tinykg/tinykgd.provenance.json": "daemon receipt\n",
