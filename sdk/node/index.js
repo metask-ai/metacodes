@@ -12,6 +12,8 @@ const BUILTIN_TOOLS = [
   'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'BashOutput', 'KillShell',
   'WebSearch', 'WebFetch', 'AskUserQuestion',
   'ListMcpResourcesTool', 'ReadMcpResourceTool',
+  'EnterWorktree', 'ExitWorktree',
+  'ToolSearch', 'CallTool',
 ];
 const DEFAULT_TOOLS = ['Read'];
 const SHELL_TOOLS = ['Bash', 'BashOutput', 'KillShell'];
@@ -278,6 +280,14 @@ class Runtime {
     this._native.runtimeDestroy(this._handle);
     this._handle = null;
   }
+
+  connectConfigured(request) {
+    return JSON.parse(this._native.runtimeConnectConfigured(this._handle, toJson(request, 'configured MCP request')));
+  }
+
+  describeMcp() {
+    return JSON.parse(this._native.runtimeDescribeMcp(this._handle));
+  }
 }
 
 class Session {
@@ -514,6 +524,10 @@ class Session {
 
   describe() {
     return JSON.parse(this._native.sessionDescribe(this._handle));
+  }
+
+  setRunPolicy(policy) {
+    return JSON.parse(this._native.sessionSetRunPolicy(this._handle, toJson(policy, 'Run policy')));
   }
 
   setModel(model) {

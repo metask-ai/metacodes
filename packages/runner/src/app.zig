@@ -6493,7 +6493,11 @@ pub const App = struct {
             const was_connected = app.mcpServerConnected(name.*);
             app.retireMcpServer(name.*);
             app.dropMcpStatus(name.*);
-            if (was_connected) try app.noteMcpEvent("'{s}' was removed from the configuration; its tools are gone.", .{name.*});
+            if (was_connected) {
+                const event = try mcp_startup.removedEvent(app.allocator, name.*);
+                errdefer app.allocator.free(event);
+                try app.mcp_events.append(app.allocator, event);
+            }
         }
         try app.adoptMcpConfiguration(resolved.sources, resolved.servers, resolved.problems);
         try app.adoptMcpReportLists(resolved);
@@ -6704,11 +6708,9 @@ pub const App = struct {
             if (job.result == .kept) continue;
             const status = app.settleMcpJob(job);
             try app.setMcpStatus(status);
-            switch (status.state) {
-                .connected => try app.noteMcpEvent("'{s}' connected ({d} tools).", .{ status.name, status.tool_count }),
-                .needs_auth => try app.noteMcpEvent("'{s}' needs authorization: the user runs `{s} mcp login {s}`; it connects automatically after that.", .{ status.name, app.commandName(), status.name }),
-                .failed => try app.noteMcpEvent("'{s}' failed to connect: {s}", .{ status.name, status.detail }),
-                .connecting, .not_loaded => {},
+            if (try mcp_startup.serverEvent(app.allocator, status, app.commandName())) |event| {
+                errdefer app.allocator.free(event);
+                try app.mcp_events.append(app.allocator, event);
             }
         }
         try app.publishToolGeneration();

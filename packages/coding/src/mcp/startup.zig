@@ -507,6 +507,19 @@ pub const Report = struct {
     problems: []const mcp_config.Problem = &.{},
 };
 
+pub fn serverEvent(a: std.mem.Allocator, status: ServerStatus, command_name: []const u8) !?[]u8 {
+    return switch (status.state) {
+        .connected => try std.fmt.allocPrint(a, "'{s}' connected ({d} tools).", .{ status.name, status.tool_count }),
+        .needs_auth => try std.fmt.allocPrint(a, "'{s}' needs authorization: the user runs `{s} mcp login {s}`; it connects automatically after that.", .{ status.name, command_name, status.name }),
+        .failed => try std.fmt.allocPrint(a, "'{s}' failed to connect: {s}", .{ status.name, status.detail }),
+        .connecting, .not_loaded => null,
+    };
+}
+
+pub fn removedEvent(a: std.mem.Allocator, name: []const u8) ![]u8 {
+    return std.fmt.allocPrint(a, "'{s}' was removed from the configuration; its tools are gone.", .{name});
+}
+
 pub const Registrar = struct {
     ctx: *anyopaque,
     register_fn: *const fn (ctx: *anyopaque, server: mcp_config.Server, client: *McpClient, tools_json: []const u8) anyerror!usize,

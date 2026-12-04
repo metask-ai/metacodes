@@ -349,11 +349,15 @@ fn allowsEntrySkillRestrictions(
     entry: *const Entry,
     restrictions: []const SkillRestriction,
 ) bool {
+    return allowsCanonicalSkillRestrictions(entry.server.namespace, entry.tool.identity.name, restrictions);
+}
+
+pub fn allowsCanonicalSkillRestrictions(namespace: []const u8, tool_name: []const u8, restrictions: []const SkillRestriction) bool {
     for (restrictions) |restriction| {
         if (restriction.allowed.len != 0 and
-            !anyMcpRuleMatches(restriction.allowed, entry))
+            !anyCanonicalMcpRuleMatches(restriction.allowed, namespace, tool_name))
             return false;
-        if (anyMcpRuleMatches(restriction.disallowed, entry)) return false;
+        if (anyCanonicalMcpRuleMatches(restriction.disallowed, namespace, tool_name)) return false;
     }
     return true;
 }
@@ -688,28 +692,24 @@ fn encodeFailure(
     return std.json.Stringify.valueAlloc(allocator, dto, .{}) catch error.OutOfMemory;
 }
 
-fn anyMcpRuleMatches(rules: []const []const u8, entry: *const Entry) bool {
-    for (rules) |rule| if (mcpRuleMatches(rule, entry)) return true;
+fn anyCanonicalMcpRuleMatches(rules: []const []const u8, namespace: []const u8, tool_name: []const u8) bool {
+    for (rules) |rule| if (canonicalMcpRuleMatches(rule, namespace, tool_name)) return true;
     return false;
 }
 
-/// Canonical interpretation of the existing Skill/Permission authoring
-/// vocabulary. Namespace uniqueness is enforced by the Runtime catalog;
-/// binding identity remains attached to `entry` and is never inferred from
-/// the author-facing namespace.
-fn mcpRuleMatches(rule: []const u8, entry: *const Entry) bool {
+fn canonicalMcpRuleMatches(rule: []const u8, server_namespace: []const u8, tool_name: []const u8) bool {
     const prefix = "mcp__";
     if (!std.mem.startsWith(u8, rule, prefix)) return false;
     const remainder = rule[prefix.len..];
     if (remainder.len == 0) return false;
     const separator = std.mem.indexOf(u8, remainder, "__") orelse
-        return std.mem.eql(u8, remainder, entry.server.namespace);
+        return std.mem.eql(u8, remainder, server_namespace);
     const namespace = remainder[0..separator];
     const tool = remainder[separator + 2 ..];
-    if (!std.mem.eql(u8, namespace, entry.server.namespace) or tool.len == 0)
+    if (!std.mem.eql(u8, namespace, server_namespace) or tool.len == 0)
         return false;
     return std.mem.eql(u8, tool, "*") or
-        std.mem.eql(u8, tool, entry.tool.identity.name);
+        std.mem.eql(u8, tool, tool_name);
 }
 
 test "model-facing MCP name is stable bounded and does not expose raw tool name" {

@@ -102,6 +102,11 @@ empty `### Migration`.
   `configured`, and the run policy `configured_mcp` offers their tools to a
   Session with the CLI's names. The Zig SDK exposes it as
   `McpApi.connectConfigured`, Rust as `McpApi::connect_configured`.
+  Subsequent calls reread and retry configuration; optional `server` forces a
+  named reconnect, and a concurrent connect is `BUSY`. Runs and background
+  agents retain connection snapshots until they finish. Session grants bind
+  to the endpoint and schema, and checkpoint restore invalidates configured
+  MCP grants.
 - The Skill table (40 bytes, Revision 30) adds `set_overrides`, Claude Code's
   per-Skill visibility in the project's local settings. Each Skill catalog
   descriptor entry now carries `argument_hint` and `user_invocable`, which a
@@ -236,6 +241,15 @@ empty `### Migration`.
 
 ### Migration
 
+- Configuration MCP is opt-in and cannot be combined with a catalog MCP
+  selection or used from a different workspace. `connect_configured` accepts
+  repeated calls and optional `server`; pending work returns `BUSY`.
+  Sessions in one Runtime share server state. Checkpoint restore invalidates
+  configured MCP grants before the Host reconnects and enables the policy.
+  Worktree tools now switch only their Session's root. Background and
+  `TaskBatch` approvals still fail closed, and Teamwork interviews still
+  require waiting for their return; neither difference is an asynchronous UI
+  or cancellation API.
 - Resource tools need no new C layout or SDK method: name them in the existing
   tool lists and select an MCP tool from each catalog server they may reach.
   A direct call to an unoffered tool, including `Write` when only `ApplyPatch`

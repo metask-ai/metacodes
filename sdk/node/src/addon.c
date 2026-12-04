@@ -469,6 +469,48 @@ fail_after_list:
     return NULL;
 }
 
+static napi_value json_output(napi_env env, const char *operation, uint32_t status,
+                              metask_agentcore_owned_bytes_v1 *output,
+                              metask_agentcore_owned_bytes_v1 *diagnostic) {
+    if (status != METASK_AGENTCORE_STATUS_OK) {
+        g_api->buffer_release(output);
+        throw_status(env, operation, status, diagnostic);
+        return NULL;
+    }
+    g_api->buffer_release(diagnostic);
+    napi_value value;
+    napi_create_string_utf8(env, output->ptr ? (const char *)output->ptr : "", (size_t)output->len, &value);
+    g_api->buffer_release(output);
+    return value;
+}
+
+static napi_value runtime_connect_configured(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    if (argc != 2) { napi_throw_type_error(env, NULL, "runtime and request are required"); return NULL; }
+    runtime_t *runtime = get_runtime(env, argv[0]);
+    if (runtime == NULL) return NULL;
+    owned_t request;
+    if (!get_string(env, argv[1], &request)) return NULL;
+    metask_agentcore_owned_bytes_v1 output = {NULL, 0}, diagnostic = {NULL, 0};
+    uint32_t status = g_api->mcp->connect_configured(runtime->handle, view_of(&request), &output, &diagnostic);
+    free(request.ptr);
+    return json_output(env, "mcp.connect_configured", status, &output, &diagnostic);
+}
+
+static napi_value runtime_describe_mcp(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    if (argc != 1) { napi_throw_type_error(env, NULL, "runtime is required"); return NULL; }
+    runtime_t *runtime = get_runtime(env, argv[0]);
+    if (runtime == NULL) return NULL;
+    metask_agentcore_owned_bytes_v1 output = {NULL, 0}, diagnostic = {NULL, 0};
+    uint32_t status = g_api->mcp->describe(runtime->handle, &output, &diagnostic);
+    return json_output(env, "mcp.describe", status, &output, &diagnostic);
+}
+
 static napi_value runtime_destroy(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1];
@@ -905,6 +947,21 @@ static napi_value session_update_credential(napi_env env, napi_callback_info inf
     return NULL;
 }
 
+static napi_value session_set_run_policy(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    if (argc != 2) { napi_throw_type_error(env, NULL, "session and policy are required"); return NULL; }
+    session_t *session = get_session(env, argv[0]);
+    if (session == NULL) return NULL;
+    owned_t request;
+    if (!get_string(env, argv[1], &request)) return NULL;
+    metask_agentcore_owned_bytes_v1 output = {NULL, 0}, diagnostic = {NULL, 0};
+    uint32_t status = g_api->session_control->set_run_policy(session->handle, view_of(&request), &output, &diagnostic);
+    free(request.ptr);
+    return json_output(env, "session.set_run_policy", status, &output, &diagnostic);
+}
+
 static napi_value session_describe(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1];
@@ -1077,12 +1134,15 @@ NAPI_MODULE_INIT() {
     EXPORT("load", load_library);
     EXPORT("runtimeCreate", runtime_create);
     EXPORT("runtimeDestroy", runtime_destroy);
+    EXPORT("runtimeConnectConfigured", runtime_connect_configured);
+    EXPORT("runtimeDescribeMcp", runtime_describe_mcp);
     EXPORT("sessionCreate", session_create);
     EXPORT("sessionRun", session_run);
     EXPORT("sessionAbort", session_abort);
     EXPORT("sessionSubmit", session_submit);
     EXPORT("sessionUpdateCredential", session_update_credential);
     EXPORT("sessionDescribe", session_describe);
+    EXPORT("sessionSetRunPolicy", session_set_run_policy);
     EXPORT("sessionSetModel", session_set_model);
     EXPORT("sessionSetPermissionMode", session_set_permission_mode);
     EXPORT("sessionRewindToUserMessage", session_rewind_to_user_message);

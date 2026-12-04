@@ -262,6 +262,8 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         .preview = ctx.preview,
         .state_root = ctx.state_root,
         .dyn_registry = ctx.dyn_registry,
+        .resource_lease = ctx.resource_lease,
+        .skills_set = ctx.skills,
         .tool_defs_override = sub_tool_defs, // 始终 override(含剥 TaskBatch);spawnAgentSink 内 override 赢
         .execution_policy = child_tool_policy.executionPolicy(),
         .host_services = if (ctx.host_services) |hs| hs.skillOnly() else null,
@@ -314,6 +316,8 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         // **主线程串行**造好每个 item 的独立 provider(makeProvider 用 reg.allocator 非线程安全,
         // 绝不能在 worker 线程里造)。造好后交给线程只读使用;join 后统一 deinit。
         var detached = perm.scopedDerive(null);
+        const resource_lease = if (ctx.resource_lease) |lease| try lease.fork(&detached) else null;
+        defer if (resource_lease) |lease| lease.release();
         if (!reg.ask_host_off_run_thread) {
             detached.ui_requester = null;
             for (jobs) |*j| j.perm = &detached;

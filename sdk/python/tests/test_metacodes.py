@@ -347,11 +347,17 @@ class PythonSdkTest(unittest.TestCase):
             with self.subTest(tool=name), self.assertRaisesRegex(ValueError, "unknown built-in tools"):
                 metacodes.Runtime(tools=[name])
 
-    def test_mcp_resource_builtins_reach_the_provider_tool_surface(self) -> None:
-        tools = ["ListMcpResourcesTool", "ReadMcpResourceTool"]
+    def test_mcp_resource_and_worktree_builtins_reach_the_provider_tool_surface(self) -> None:
+        tools = ["ListMcpResourcesTool", "ReadMcpResourceTool", "EnterWorktree", "ExitWorktree"]
         with MockProvider([("text", "ready")]) as provider:
             with metacodes.Runtime(tools=tools) as runtime:
                 session = self.session(runtime, provider)
+                with self.assertRaises(metacodes.AgentCoreError) as refused:
+                    runtime.connect_configured({})
+                self.assertEqual(refused.exception.status_name, "INVALID_ARGUMENT")
+                self.assertFalse(session.set_run_policy({})["configured_mcp"])
+                with self.assertRaises(metacodes.AgentCoreError):
+                    session.set_run_policy({"configured_mcp": True})
                 result = session.run("inspect the available tools")
         self.assertEqual(result.text, "ready")
         self.assertEqual(sorted(tool["name"] for tool in provider.requests[0]["tools"]), sorted([*tools, "ReadArtifact"]))

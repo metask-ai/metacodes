@@ -415,6 +415,29 @@ class Runtime:
         self._sessions.append(session)
         return session
 
+    def connect_configured(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        if not self._handle:
+            raise RuntimeError("the Runtime is closed")
+        arena = n.ViewArena()
+        output = n.OwnedBytes()
+        diagnostic = n.OwnedBytes()
+        status = self._lib.api.mcp.contents.connect_configured(
+            self._handle, arena.view(json.dumps(request)), ctypes.byref(output), ctypes.byref(diagnostic)
+        )
+        data = self._lib.take_bytes(output)
+        self._lib.check("mcp.connect_configured", status, diagnostic)
+        return json.loads(data.decode("utf-8"))
+
+    def describe_mcp(self) -> Dict[str, Any]:
+        if not self._handle:
+            raise RuntimeError("the Runtime is closed")
+        output = n.OwnedBytes()
+        diagnostic = n.OwnedBytes()
+        status = self._lib.api.mcp.contents.describe(self._handle, ctypes.byref(output), ctypes.byref(diagnostic))
+        data = self._lib.take_bytes(output)
+        self._lib.check("mcp.describe", status, diagnostic)
+        return json.loads(data.decode("utf-8"))
+
     def close(self, timeout: Optional[float] = None) -> None:
         """Close every Session (see :meth:`Session.close`; ``timeout`` applies
         to each), then destroy the Runtime. The handle is kept when AgentCore
@@ -800,6 +823,20 @@ class Session:
             self._lib.take_bytes(output)
         self._lib.check("session.describe", status, diagnostic)
         return json.loads(self._lib.take_bytes(output).decode("utf-8"))
+
+    def set_run_policy(self, policy: Dict[str, Any]) -> Dict[str, Any]:
+        arena = n.ViewArena()
+        output = n.OwnedBytes()
+        diagnostic = n.OwnedBytes()
+        with self._handle_lock:
+            if not self._handle:
+                raise RuntimeError("the Session is closed")
+            status = self._lib.api.session_control.contents.set_run_policy(
+                self._handle, arena.view(json.dumps(policy)), ctypes.byref(output), ctypes.byref(diagnostic)
+            )
+        data = self._lib.take_bytes(output)
+        self._lib.check("session.set_run_policy", status, diagnostic)
+        return json.loads(data.decode("utf-8"))
 
     def set_model(self, model: str) -> None:
         arena = n.ViewArena()

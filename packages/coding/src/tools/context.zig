@@ -66,6 +66,7 @@ pub const CodeExecutor = struct {
 /// (activateSkill 返 error.HostCapabilityUnavailable;worktree push/pop 同)。
 pub const HostServices = struct {
     ctx: *anyopaque,
+    worktree_scope: enum { process, session } = .process,
     activateSkillFn: ?*const fn (ctx: *anyopaque, skill_name: []const u8, allowed: []const []const u8, disallowed: []const []const u8) anyerror!void = null,
     /// The host copies both paths into memory of its own (the caller's are per-call)
     /// and makes `wt_path` the session's working root.
@@ -121,6 +122,27 @@ pub const HostServices = struct {
     /// it was handed and cannot switch worktrees.
     pub fn withoutWorktree(self: HostServices) HostServices {
         return .{ .ctx = self.ctx, .activateSkillFn = self.activateSkillFn };
+    }
+};
+
+pub const ResourceLease = struct {
+    ctx: *anyopaque,
+    retainFn: *const fn (*anyopaque) void,
+    releaseFn: *const fn (*anyopaque) void,
+    forkFn: ?*const fn (*anyopaque, *@import("metacodes-guard").permission_root.PermissionContext) anyerror!ResourceLease = null,
+
+    pub fn retain(self: ResourceLease) void {
+        self.retainFn(self.ctx);
+    }
+
+    pub fn release(self: ResourceLease) void {
+        self.releaseFn(self.ctx);
+    }
+
+    pub fn fork(self: ResourceLease, permission: *@import("metacodes-guard").permission_root.PermissionContext) !ResourceLease {
+        if (self.forkFn) |fork_fn| return fork_fn(self.ctx, permission);
+        self.retain();
+        return self;
     }
 };
 
@@ -450,6 +472,7 @@ pub const ToolContext = struct {
     /// dispatch authority; tools not selected into it remain unexecutable even
     /// though they exist in the process-wide built-in registry.
     tool_dispatcher: ?ToolDispatcher = null,
+    resource_lease: ?ResourceLease = null,
     code_executor: ?CodeExecutor = null,
     /// Optional execution-context upper bound (for example a nested Skill
     /// PolicyFrame). It is checked independently of Session dispatch and

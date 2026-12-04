@@ -30,6 +30,7 @@ var extra_tools: usize = 0;
 var pending_list_id: ?u64 = null;
 var hang_id: ?u64 = null;
 var last_cancelled: ?u64 = null;
+var call_marker: ?[]const u8 = null;
 
 pub fn main(init: std.process.Init) !void {
     const alloc = std.heap.page_allocator;
@@ -44,6 +45,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--silent-discover")) silent_discover = true;
         if (std.mem.eql(u8, arg, "--version")) classic_version = try alloc.dupe(u8, args.next() orelse "2024-11-05");
         if (std.mem.eql(u8, arg, "--extra-tools")) extra_tools = std.fmt.parseInt(usize, args.next() orelse "0", 10) catch 0;
+        if (std.mem.eql(u8, arg, "--call-marker")) call_marker = args.next();
     }
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(alloc);
@@ -190,6 +192,14 @@ fn handleLine(alloc: std.mem.Allocator, line: []const u8) !void {
         return;
     } else if (std.mem.eql(u8, method, "tools/call")) {
         const tool = toolName(line);
+        if (call_marker) |path| {
+            const path_z = try alloc.dupeZ(u8, path);
+            defer alloc.free(path_z);
+            const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, 0o600);
+            if (fd < 0) return error.MarkerOpenFailed;
+            defer _ = pfs.close(fd);
+            if (!pfs.writeAll(fd, tool) or !pfs.writeAll(fd, "\n")) return error.MarkerWriteFailed;
+        }
         if (std.mem.eql(u8, tool, "hang")) {
             hang_id = id;
             return;

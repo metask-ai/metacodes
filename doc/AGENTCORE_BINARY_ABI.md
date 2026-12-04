@@ -2414,7 +2414,9 @@ a successful result must still carry `structuredContent`, but its schema
 semantics are server-owned. An `isError=true` Tool business error may omit
 `structuredContent` without losing its typed content.
 
-Catalog is the sole executable admission authority. A Snapshot stores only a
+For Host-supplied MCP connectors, Catalog is the sole executable admission
+authority. Configuration-file connections use the separately enabled
+`connect_configured` path below. A Snapshot stores only a
 canonical Tool and stable model alias for each admitted entry. Structurally
 invalid, over-budget, or projection-incomplete schemas and tools requiring MCP
 Tasks are visible only as catalog issues and cannot be found or selected;
@@ -3052,7 +3054,7 @@ read); without it only the user's files count.
 | `mcp->submit_login_input(login, input, out_error)` | the address the browser ended on | none |
 | `mcp->cancel_login(login, out_error)`, `mcp->release_login(login)` | none | none |
 | `mcp->logout(runtime, request_json, out_result_json, out_error)` | `{"name","workspace_root"}` | `{"name","login_path","removed"}` |
-| `mcp->connect_configured(runtime, request_json, out_result_json, out_error)` | `{"workspace_root","cwd"}` | the `configured` object below |
+| `mcp->connect_configured(runtime, request_json, out_result_json, out_error)` | `{"workspace_root","cwd","server"}` | the `configured` object below |
 | `skill->set_overrides(runtime, request_json, out_result_json, out_error)` | `{"workspace_root","changes":[{"name","state"}],"names":[…]}` | `{"settings_path","states":[{"name","state","model_invocable","user_invocable"}]}` |
 | `agents->list(runtime, request_json, out_result_json, out_error)` | `{"workspace_root"}` | `{"agents":[{"name","description","origin","source_path","model","effort","permission_mode","tools","disallowed_tools","background","color","missing_description"}],"load_failures":[{"path","reason"}]}` |
 
@@ -3086,28 +3088,56 @@ library thread under its startup timeout, a stdio server's stderr in
 `<state root>/logs/mcp/<server>.log`, an HTTP server with its configured
 headers or its stored login. The call returns at once. `workspace_root` is
 required and absolute; `cwd` (absolute, default `workspace_root`) is where a
-stdio server starts. A Runtime connects its configured servers once; a
-second call is `INVALID_STATE`. They are closed when the Runtime is
-destroyed. These servers do not enter the catalog of `apply_configuration`:
+stdio server starts. While connection work is pending, another call is
+`BUSY`. After it settles, another call rereads configuration and retries
+unconnected or changed servers; optional `server` forces one named server
+to reconnect. An unknown, disabled or unapproved target is `INVALID_ARGUMENT`.
+The project root cannot change within a Runtime. Unchanged connected servers
+are reused, including their state. A Run retains its entire connection and
+tool snapshot: changes become available only to subsequent Runs, and old
+connections close after their last Run or background user releases them.
+Destroying the Runtime closes its remaining connections. Configuration watching
+and automatic `tools/list_changed` relisting are not enabled by this operation.
+These servers do not enter the catalog of `apply_configuration`:
 their tools carry the CLI's names (`mcp__<server>__<tool>`), schemas and
 `enabled_tools`/`disabled_tools`, and a permission rule names them as it
-does on the CLI.
+does on the CLI. They are admitted through the Run's composed tool surface,
+including Skill restrictions. A tool colliding with a Runtime builtin or Host
+tool is not installed; the server reports `ConfiguredToolNameConflict`.
+Session grants bind to a canonical schema and a kernel-computed connection
+fingerprint: stdio command, arguments and launch directory, or HTTP URL.
+Environment values, header values and credentials and their digests are not
+part of this permission fingerprint. A replacement endpoint cannot reuse an
+old grant. Restoring a checkpoint conservatively invalidates configuration
+MCP grants; the Host reconnects and enables this path explicitly again.
 
 `mcp->describe` then carries a `configured` object, also when the Runtime
 has no refreshed catalog (the catalog fields are then empty, generation 0):
 `{"state","total","settled","failed","needs_auth","servers":[{"name","origin","state","detail","tool_count"}],"pending":[{"name","reason"}],"disabled","problems":[{"server","message"}]}`.
 `state` is `connecting` until every server has reported and `ready` after;
-a server is `connecting`, `connected`, `failed` or `needs_auth`, with the
+a server is `connecting`, `connected`, `failed`, `needs_auth` or `not_loaded`, with the
 reason in `detail` as the CLI's `/mcp` gives it.
+Counters describe the current connection attempt; reused connections remain
+listed while other servers connect. A server outside a targeted first attempt
+is `not_loaded` until it is explicitly connected.
 
 A Session uses them with the run policy `configured_mcp`
 ("Run policy, shell commands and hooks"). Its first Run with it on waits
-until every server has reported, as the CLI's first request does; the Run's
+until every server has reported, as the CLI's first request does. Waiting can
+be aborted without sending a model request or publishing a partial tool set.
+The Run's
 tools are the Session's own, then the connected servers' tools sorted by
 name. With `defer_mcp_tools` on, the CLI's 30-tool rule applies to these
 tools, decided once for the Runtime; off, they are all in the request. A
 server that did not connect is told to the model where the CLI tells it,
-in `ToolSearch` results and tool errors.
+in `ToolSearch` results and tool errors. Explicit reconnection uses the CLI's
+`tool_changes` notices for connected, removed, failed and unauthenticated
+servers. The initial deferred listing remains the prompt baseline, with the
+CLI's shared execution projection hiding removed or no longer deferred entries.
+Newly available tools are announced in subsequent messages.
+
+Configuration MCP is Runtime-owned: Sessions in the same Runtime share a
+server's state. Hosts requiring separate server state create separate Runtimes.
 
 `set_overrides` writes `skillOverrides` of the project's
 `.claude/settings.local.json`, Claude Code's per-Skill visibility: `on`,
@@ -3371,6 +3401,9 @@ prompt; the model fetches its schema with `ToolSearch` and calls it through
 `mcp->connect_configured` connected ("MCP, Skill and agent management");
 before that call it is `invalid_run_policy` with `problem`
 `configured_mcp`.
+Enabling it for a Session with a different workspace root is
+`invalid_run_policy`. It is mutually exclusive with a nonempty catalog MCP
+selection, whichever is set first; neither path can extend the other's authority.
 
 `harnessmm`, `rsi` and `rsi_policy` are the CLI's `--harnessmm`, `--rsi` and
 `--rsi-policy`: `rsi_policy` is the absolute path of a frozen procedural-skill
@@ -3486,6 +3519,20 @@ tools say that no server is registered for it.
 A Runtime that names none of these five tools is unchanged, its requests
 carry the same bytes.
 
+`EnterWorktree` and `ExitWorktree` are also available by name. They change the
+Session's working root, permission cwd and subsequent environment prompts,
+without changing the process cwd or another Session. Relative file operations
+and Bash use the current working root, including calls later in the same batch.
+The stack persists across Runs; `keep` and `remove` both restore the previous
+root, and `remove` reports whether Git removed the worktree. The CLI keeps its
+process-cwd behavior.
+
+The registry coverage test in `abi_cli_parity_test.zig` enumerates every
+registered CLI builtin and selects it through a real ABI Session. There are
+no builtin exclusions. Team tools are admitted by `enable_teams`, cron tools
+by naming them, and preview tools additionally require their preview bits.
+Compile-time disabled registry entries are not offered by the CLI either.
+
 ### Defaults compared with the CLI
 
 An ABI Session starts with the conservative choice wherever the CLI does more
@@ -3534,11 +3581,13 @@ Session:
 | `harnessmm`, `rsi`, `rsi_policy` | `set_run_policy` `harnessmm`, `rsi`, `rsi_policy` |
 | `verbose` | removed from the Run's options: nothing read it |
 
-The CLI also does a few things an ABI Session does not:
+These user-visible differences are retained for this migration:
 
-- A background or `TaskBatch` sub-agent cannot reach `on_ui_request`, so a
-  tool call it would have to ask about is denied ("Sub-agents and tasks").
-- A Teamwork interview cannot be cancelled through the ABI once it started.
+| Behavior | ABI behavior | Reason and Host action |
+|---|---|---|
+| Approval in a background or `TaskBatch` sub-agent | a call requiring approval is denied; already allowed calls still run | `on_ui_request` belongs to the synchronous Run stack; there is no asynchronous approval protocol. The Host can stop background jobs with `jobs->cancel`. |
+| Cancelling a Teamwork interview | wait for the interview to return; `session->abort` cannot cancel it | an interview has no Session Run identity. The Host must keep the Session alive until the call returns. |
+| Stateful configuration MCP servers | Sessions in one Runtime share connections | connection ownership belongs to the Runtime. A Host needing isolation uses one Runtime per isolated state boundary. |
 
 ### Teamwork
 

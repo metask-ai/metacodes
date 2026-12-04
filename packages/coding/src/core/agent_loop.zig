@@ -536,6 +536,7 @@ pub const Options = struct {
     agent_depth: u8 = 0,
     /// 运行时工具（Skill/MCP）注册表。null = 仅静态工具。
     dyn_registry: ?*const @import("../tools/dynamic.zig").DynRegistry = null,
+    resource_lease: ?@import("../tools/context.zig").ResourceLease = null,
     /// Embedding Sessions set this to route execution through the same
     /// immutable selection that produced `tool_defs`. Null preserves the App's
     /// existing process registry behavior.
@@ -3333,6 +3334,7 @@ const TurnDriver = struct {
             .tool_defs = opts.tool_defs,
             .agent_depth = opts.agent_depth,
             .dyn_registry = opts.dyn_registry,
+            .resource_lease = opts.resource_lease,
             .tool_dispatcher = opts.tool_dispatcher,
             .execution_policy = opts.execution_policy,
             .tool_observer = opts.tool_observer,
@@ -4875,6 +4877,7 @@ const TurnDriver = struct {
             .tool_defs = opts.tool_defs,
             .agent_depth = opts.agent_depth,
             .dyn_registry = opts.dyn_registry,
+            .resource_lease = opts.resource_lease,
             .tool_dispatcher = opts.tool_dispatcher,
             .execution_policy = opts.execution_policy,
             .tool_observer = opts.tool_observer,

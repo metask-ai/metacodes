@@ -286,6 +286,7 @@ pub const SpawnTeammateParams = struct {
     worktree: ?@import("../agents/isolation.zig").Worktree = null,
     // 借用(App 生命周期):
     dyn_registry: ?*const @import("../tools/dynamic.zig").DynRegistry = null,
+    resource_lease: ?@import("../tools/context.zig").ResourceLease = null,
     host_services: ?@import("../tools/context.zig").HostServices = null,
     kg: ?*@import("../kg/client.zig").KgClient = null,
     kg_projects_dir: []const u8 = "",
@@ -310,6 +311,7 @@ const TeammateInput = struct {
     perm_override: ?types_mod.PermissionMode,
     max_turns_per_run: u32,
     dyn_registry: ?*const @import("../tools/dynamic.zig").DynRegistry,
+    resource_lease: ?@import("../tools/context.zig").ResourceLease,
     host_services: ?@import("../tools/context.zig").HostServices,
     kg: ?*@import("../kg/client.zig").KgClient,
     kg_projects_dir: []const u8,
@@ -328,6 +330,7 @@ const TeammateInput = struct {
 
     fn cleanup(self: *TeammateInput) void {
         const a = self.allocator;
+        defer if (self.resource_lease) |lease| lease.release();
         a.free(self.prompt);
         a.free(self.system_prompt);
         for (self.desc_copies) |d| a.free(d);
@@ -893,6 +896,8 @@ pub const TeammateRegistry = struct {
         permission_owned.match_ctx.home = home_sb_owned;
         permission_owned.match_ctx.additional_dirs = adirs_sb_owned;
         permission_owned.match_ctx.alloc = a;
+        const resource_lease = if (p.resource_lease) |lease| try lease.fork(&permission_owned) else null;
+        errdefer if (!committed) if (resource_lease) |lease| lease.release();
 
         input.* = .{
             .allocator = a,
@@ -912,6 +917,7 @@ pub const TeammateRegistry = struct {
             .perm_override = p.perm_override,
             .max_turns_per_run = p.max_turns_per_run,
             .dyn_registry = p.dyn_registry,
+            .resource_lease = resource_lease,
             .host_services = p.host_services,
             .kg = p.kg,
             .kg_projects_dir = p.kg_projects_dir,
@@ -1503,6 +1509,7 @@ fn teammateThreadMain(input: *TeammateInput) void {
                 .tool_defs = input.tool_defs_owned,
                 .agent_depth = 1, // teammate 不得再 spawn teammate(扁平 roster);Task 深度守卫沿用
                 .dyn_registry = input.dyn_registry,
+                .resource_lease = input.resource_lease,
                 .execution_policy = child_tool_policy.executionPolicy(),
                 .host_services = input.host_services,
                 .agent_jobs = null, // SW1 登记:teammate 无嵌套后台 job
