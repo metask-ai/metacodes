@@ -7,14 +7,17 @@ const run_inputs = @import("run_inputs.zig");
 const MsgQueue = @import("msg_queue.zig").MsgQueue;
 const TuiBackend = @import("tui/tui_backend.zig").TuiBackend;
 pub const footer = @import("footer.zig");
+pub const run_policy = @import("../app/abi_run_policy.zig");
 
 pub const Request = union(enum) {
     text: []const []const u8,
     current_history,
+    typed: sdk.types.RunInputV1,
 };
 
 pub const Binding = struct {
     backend: ?*TuiBackend = null,
+    policy: ?*const run_policy.Prepared = null,
     start_input: ?struct {
         ctx: *anyopaque,
         start: *const fn (*anyopaque, *abi_host.RunControl) anyerror!void,
@@ -32,6 +35,7 @@ pub const Error = abi_session.Error || std.Thread.SpawnError || error{
     RunIdExhausted,
     InputRecoveryPending,
     EmptyInput,
+    InvalidRunIdentity,
 };
 
 pub const Frontend = struct {
@@ -64,9 +68,28 @@ pub const Frontend = struct {
         if (entry.pending != null) return error.InputRecoveryPending;
         const first_id: u64 = switch (request) {
             .text => |texts| if (texts.len > 0) @intCast(texts.len) else return error.EmptyInput,
-            .current_history => 1,
+            .current_history, .typed => 1,
         };
+        if (binding.policy) |policy| {
+            if (policy.gate != null and !entry.diagnostics) return error.EvaluationDiagnosticsUnavailable;
+        }
+        const captured = if (binding.policy) |policy| try policy.clone(self.gpa) else null;
+        if (captured) |prepared| if (prepared.evaluation) |owner| {
+            if (entry.evaluation.load(.acquire)) |existing| {
+                if (existing != owner) {
+                    var rejected = prepared;
+                    rejected.deinit();
+                    return error.EvaluationOwnerMismatch;
+                }
+            } else {
+                owner.retain();
+                entry.evaluation.store(owner, .release);
+            }
+        };
+        if (entry.policy) |*previous| previous.deinit();
+        entry.policy = captured;
         const id = try entry.nextRun();
+        if (entry.policy) |*policy| try policy.bind(&entry.identity, id);
         const pending = try self.gpa.create(run_inputs.Pending);
         pending.* = run_inputs.Pending.init(self.gpa, queue, first_id);
         entry.pending = pending;
@@ -87,9 +110,14 @@ pub const Frontend = struct {
             try entry.recoverInputs();
             return err;
         };
+        var effective_options = options;
+        if (entry.policy) |*policy| policy.apply(&effective_options);
+        var constraints = if (entry.policy) |*policy| policy.descriptor() else std.mem.zeroes(sdk.types.RunConstraintsV1);
+        const descriptor: ?*const sdk.types.RunConstraintsV1 = if (entry.policy != null) &constraints else null;
         const outcome = switch (request) {
-            .text => |texts| entry.session.runInputs(id, texts, options),
-            .current_history => entry.session.continueHistory(id, options),
+            .text => |texts| entry.session.runInputsConstrained(id, texts, effective_options, descriptor),
+            .current_history => entry.session.continueHistoryConstrained(id, effective_options, descriptor),
+            .typed => |input| entry.session.runInputConstrained(id, input, effective_options, descriptor),
         };
         if (binding.backend) |backend| backend.stopInput();
         try entry.recoverInputs();
@@ -111,6 +139,7 @@ pub const Frontend = struct {
         const replacement = try Entry.open(self.gpa, self.api, self.runtime, config, self.notifications);
         errdefer replacement.close() catch replacement.session.deferClose();
         const id = try old.nextRun();
+        if (old.policy) |*policy| try policy.bind(&old.identity, id);
         old.control = .{ .session = old.session, .id = id };
         old.background_options = options;
         old.background_mode = true;
@@ -159,6 +188,7 @@ pub const Frontend = struct {
 const Entry = struct {
     gpa: std.mem.Allocator,
     session: *abi_session.Session,
+    identity: [24]u8 = undefined,
     adapter: abi_host.Adapter,
     control: abi_host.RunControl = undefined,
     pending: ?*run_inputs.Pending = null,
@@ -166,6 +196,9 @@ const Entry = struct {
     last_stop: ?u32 = null,
     worker: ?std.Thread = null,
     background_mode: bool = false,
+    policy: ?run_policy.Prepared = null,
+    evaluation: std.atomic.Value(?*run_policy.Evaluation) = .init(null),
+    diagnostics: bool = false,
     background_options: sdk.types.RunOptionsV1 = undefined,
     finished: std.atomic.Value(bool) = .init(false),
     outcome: Background = .running,
@@ -173,7 +206,12 @@ const Entry = struct {
 
     fn open(gpa: std.mem.Allocator, api: sdk.Api, runtime: *sdk.types.RuntimeHandle, config: abi_session.Config, notifications: abi_host.Notifications) Error!*Entry {
         const self = try gpa.create(Entry);
-        self.* = .{ .gpa = gpa, .session = undefined, .adapter = .{ .notifications = notifications } };
+        self.* = .{
+            .gpa = gpa,
+            .session = undefined,
+            .adapter = .{ .notifications = notifications },
+            .diagnostics = config.callback_flags & sdk.types.CALLBACK_FLAG_DIAGNOSTIC_EVENTS != 0,
+        };
         var host = self.adapter.host();
         host.ctx = self;
         host.on_event = onEvent;
@@ -184,6 +222,8 @@ const Entry = struct {
             .on_deferred_close = retire,
             .release = release,
         });
+        std.debug.assert(self.session.session_id.len == self.identity.len);
+        @memcpy(&self.identity, self.session.session_id);
         return self;
     }
 
@@ -203,7 +243,11 @@ const Entry = struct {
     }
 
     fn continueBackground(self: *Entry) void {
-        self.outcome = if (self.session.continueHistory(self.control.id, self.background_options)) |result|
+        var options = self.background_options;
+        if (self.policy) |*policy| policy.apply(&options);
+        var constraints = if (self.policy) |*policy| policy.descriptor() else std.mem.zeroes(sdk.types.RunConstraintsV1);
+        const descriptor: ?*const sdk.types.RunConstraintsV1 = if (self.policy != null) &constraints else null;
+        self.outcome = if (self.session.continueHistoryConstrained(self.control.id, options, descriptor)) |result|
             .{ .completed = result }
         else |err|
             .{ .failed = err };
@@ -232,11 +276,14 @@ const Entry = struct {
     fn release(ctx: *anyopaque) void {
         const self: *Entry = @ptrCast(@alignCast(ctx));
         std.debug.assert(self.worker == null and self.pending == null);
+        if (self.policy) |*policy| policy.deinit();
+        if (self.evaluation.load(.acquire)) |owner| owner.release();
         self.gpa.destroy(self);
     }
 
     fn onEvent(ctx: *anyopaque, run_id: u64, event: *const sdk.CoreEvent, bytes: []const u8) void {
         const self: *Entry = @ptrCast(@alignCast(ctx));
+        if (self.evaluation.load(.acquire)) |owner| owner.observe(&self.identity, run_id, event);
         if (self.retired) return;
         if (self.background_mode and event.* == .run_state and event.run_state.phase == .starting) self.control.starting();
         const host = self.adapter.host();
