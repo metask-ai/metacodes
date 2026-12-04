@@ -12,6 +12,12 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **AgentCore bundles include the headless runner.** The bundle stages
+  `metacodes-runner` from the same commit with the release layout, its
+  validated TinyKG client and daemon, provenance receipts and licenses,
+  plus the existing BusyBox runtime on Linux and Windows. Manifest checks
+  and source-free consumer checks cover the added payloads.
+
 - **Bench's forward gateway supports per-sandbox network policies.**
   A local authenticated registration API stores `open`, `deny` or domain
   allowlists before sandbox creation. Squid checks persistent and decrypted

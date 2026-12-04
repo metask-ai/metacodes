@@ -174,6 +174,9 @@ pub fn build(b: *std.Build) void {
     verifyTextArtifact(b, rust_raw_path, manifest_contract.fileSha256(manifest.value.files, "bindings/rust/src/raw.rs").?);
     verifyTextArtifact(b, rust_link_probe_path, manifest_contract.fileSha256(manifest.value.files, "bindings/rust/examples/link_probe.rs").?);
     verifyTextArtifact(b, readme_path, manifest_contract.fileSha256(manifest.value.files, "README.md").?);
+    for (manifest_contract.runnerRuntimeFiles(os)) |relative| {
+        verifySha256(b, b.pathJoin(&.{ bundle_root, relative }), manifest_contract.fileSha256(manifest.value.files, relative).?);
+    }
     verifyPackageProjection(
         b,
         readme_path,
