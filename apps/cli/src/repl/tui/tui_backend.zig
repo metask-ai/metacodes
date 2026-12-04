@@ -275,6 +275,7 @@ pub const TuiBackend = struct {
             .prompt_manifest => {},
             // #277: goal.json is written by App's Meter observer; /goal shows it.
             .goal_updated => {},
+            .notification => {},
             // 文件修改契约:TUI 的 diff 工具卡走既有 tool_result 渲染路径(见 tool_card),
             // 这条是给进程外/程序化消费者的证据流,TUI no-op。
             .file_changes => {},

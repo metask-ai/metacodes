@@ -186,6 +186,7 @@ pub fn event(arena: std.mem.Allocator, value: InternalEvent) error{OutOfMemory}!
             .bytes = v.bytes,
         } },
         .stream_done => .stream_done,
+        .notification => |notice| .{ .notification = .{ .message = notice.message } },
         .prompt_manifest => |manifest| .{ .prompt_manifest = try promptManifest(arena, manifest) },
         .goal_updated => |goal| .{ .goal_updated = .{
             .id = &goal.id,

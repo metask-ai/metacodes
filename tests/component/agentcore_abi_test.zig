@@ -21589,6 +21589,59 @@ test "L2 task tools: a sub-agent's relative Write lands in the Session's workspa
     try expectRelativeChildWriteInWorkspace("Task", "{\\\"description\\\":\\\"probe\\\",\\\"prompt\\\":\\\"write it\\\",\\\"run_in_background\\\":true}", "relative-background-child.txt", 1);
 }
 
+const NotificationProbe = struct {
+    notifications: u32 = 0,
+    message: [64]u8 = undefined,
+    message_len: usize = 0,
+
+    fn event(raw: ?*anyopaque, _: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
+        const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.EVENT_FATAL));
+        const encoded = sdk.borrowedBytes(event_json) catch return wire.EVENT_FATAL;
+        const parsed = sdk.decodeCoreEvent(std.heap.c_allocator, encoded) catch return wire.EVENT_FATAL;
+        defer parsed.deinit();
+        switch (parsed.value) {
+            .known => |known| switch (known) {
+                .notification => |notice| {
+                    if (notice.message.len > self.message.len) return wire.EVENT_FATAL;
+                    @memcpy(self.message[0..notice.message.len], notice.message);
+                    self.message_len = notice.message.len;
+                    self.notifications += 1;
+                },
+                else => {},
+            },
+            .unknown => {},
+        }
+        return wire.EVENT_CONTINUE;
+    }
+};
+
+test "L2 workspace tools: PushNotification hands its message to the Host as a notification event instead of notifying the desktop" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{
+        teamToolSse("n1", "PushNotification", "{\\\"message\\\":\\\"build finished\\\"}"),
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("PushNotification")};
+    var probe = NotificationProbe{};
+    const callbacks = eventCallbacks(&probe, NotificationProbe.event);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+
+    const result = try host.run("tell me when the build is done");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(u32, 1), probe.notifications);
+    try std.testing.expectEqualStrings("build finished", probe.message[0..probe.message_len]);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), "\\\"sent\\\":true") != null);
+}
+
 test "L2 workspace tools: ApplyPatch adds a file in the workspace, NotebookEdit replaces a cell and Monitor starts a background command the jobs table lists" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -21779,12 +21832,12 @@ test "L2 run policy: project_instructions puts the workspace's CLAUDE.md chain i
     try std.testing.expect(std.mem.indexOf(u8, try firstReminder(body), "PROJECT_RULE_MARKER") != null);
 }
 
-test "L2 task tools: a process-only tool such as PushNotification is still refused" {
+test "L2 task tools: a process-only tool such as EnterWorktree is still refused" {
     const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
     var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
     defer api.bufferRelease()(&diagnostic);
-    const batch = [_]wire.BytesViewV1{sdk.bytesView("PushNotification")};
+    const batch = [_]wire.BytesViewV1{sdk.bytesView("EnterWorktree")};
     var config = std.mem.zeroes(wire.RuntimeConfigV1);
     config.struct_size = @sizeOf(wire.RuntimeConfigV1);
     config.builtin_tools = &batch;
