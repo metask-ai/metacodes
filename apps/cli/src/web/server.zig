@@ -1381,23 +1381,12 @@ test "loopback: /message 入队(不回显), /state 快照, 404" {
 }
 
 test "loopback: /spans serves the session span store as OTLP/JSON, /trace serves the viewer" {
-    const telemetry = @import("metacodes-internal").telemetry.telemetry;
+    const span_store = @import("metacodes-base").util.span_store;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
-    {
-        var store = try telemetry.store.SessionStore.init(testing.allocator, dir);
-        defer store.deinit();
-        const s: telemetry.span.Span = .{
-            .trace_id = telemetry.span.TraceId.random(),
-            .span_id = telemetry.span.SpanId.random(),
-            .name = "invoke_agent metacodes",
-            .start_unix_nano = 1,
-            .end_unix_nano = 2,
-        };
-        try store.append(&s);
-    }
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = span_store.FILE_NAME, .data = "{\"traceId\":\"11111111111111111111111111111111\",\"spanId\":\"2222222222222222\",\"name\":\"invoke_agent metacodes\",\"kind\":0,\"startTimeUnixNano\":\"1\",\"endTimeUnixNano\":\"2\",\"attributes\":[],\"status\":{\"code\":0}}\n" });
 
     var j = EventJournal.init(testing.allocator);
     defer j.deinit();
@@ -1412,7 +1401,7 @@ test "loopback: /spans serves the session span store as OTLP/JSON, /trace serves
         }
         fn spans(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
             const d: *[]const u8 = @ptrCast(@alignCast(ctx));
-            return telemetry.store.readAsRequest(allocator, d.*, "test");
+            return span_store.readAsRequest(allocator, d.*, "test");
         }
     };
     var dir_ref: []const u8 = dir;

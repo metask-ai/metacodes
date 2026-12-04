@@ -13305,7 +13305,7 @@ metacodes-core.telemetry.recorder.Recorder.noteRequestAttempts: fn noteRequestAt
 metacodes-core.telemetry.recorder.Recorder.deinit: fn deinit(self: *Recorder) void
 metacodes-core.telemetry.store: file
 metacodes-core.telemetry.store.FILE_NAME: const = "spans.jsonl"
-metacodes-core.telemetry.store.MAX_READ_BYTES: const usize = 32 * 1024 * 1024
+metacodes-core.telemetry.store.MAX_READ_BYTES: const usize = span_store.MAX_READ_BYTES
 metacodes-core.telemetry.store.local_policy: const otlp.ContentPolicy = .{ .include = true, .max_content_bytes = recorder.MAX_RECORDED_CONTENT_BYTES }
 metacodes-core.telemetry.store.DirCell: struct
 metacodes-core.telemetry.store.DirCell.mutex: @import("platform").sync.Mutex = .{}

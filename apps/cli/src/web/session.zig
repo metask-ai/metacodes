@@ -92,12 +92,10 @@ pub const StateSource = struct {
     /// - **seq = journal.count()（锁内，Linus ① 定死）**：语义=下界，客户端订阅 `?since=seq` 严格续接。
     /// - **slice 字段(model/dirs) 经 app.snapshotSlices 锁内 dup 读**：避免撞 driver free 的 UAF(§1.4)。
     /// - 标量(mode/usage/generating)直读(值语义良性 skew)。
-    /// `GET /spans` (HTTP thread): the session's span store as an OTLP/JSON
-    /// request. The directory is copied from the App's published cell, never
-    /// borrowed (the driver replaces it on `/clear`).
     pub fn spans(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
         const self: *StateSource = @ptrCast(@alignCast(ctx));
-        const store = @import("metacodes-internal").telemetry.store;
+        if (self.abi) |abi| return abi.readSpans(allocator);
+        const store = @import("metacodes-base").util.span_store;
         var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
         const dir = self.app.session_dir_cell.copy(&dir_buf) orelse "";
         return store.readAsRequest(allocator, dir, @import("metacodes-base").version.semver);
@@ -526,6 +524,7 @@ pub const WebAbi = struct {
     compacts: u64 = 0,
     directories_json: []u8 = &.{},
     last_mail_poll_ms: time.Millis = 0,
+    span_directory: ?[]u8 = null,
 
     pub const View = struct {
         model: []u8,
@@ -544,6 +543,7 @@ pub const WebAbi = struct {
         self.gpa.free(self.model);
         self.gpa.free(self.session_id);
         self.gpa.free(self.directories_json);
+        if (self.span_directory) |directory| self.gpa.free(directory);
     }
 
     pub fn readJobs(self: *WebAbi, allocator: std.mem.Allocator) abi_session.Error![]u8 {
@@ -556,6 +556,21 @@ pub const WebAbi = struct {
         _ = self.mutex.lock();
         defer _ = self.mutex.unlock();
         return self.session.readTasks(allocator);
+    }
+
+    pub fn readSpans(self: *WebAbi, allocator: std.mem.Allocator) abi_session.Error![]u8 {
+        const directory = blk: {
+            _ = self.mutex.lock();
+            defer _ = self.mutex.unlock();
+            if (self.span_directory == null) {
+                const project = try self.session.projectDirectory(self.gpa);
+                defer self.gpa.free(project);
+                self.span_directory = try std.fs.path.join(self.gpa, &.{ project, self.session_id });
+            }
+            break :blk try allocator.dupe(u8, self.span_directory.?);
+        };
+        defer allocator.free(directory);
+        return @import("metacodes-base").util.span_store.readAsRequest(allocator, directory, @import("metacodes-base").version.semver);
     }
 
     pub fn stop(self: *WebAbi) void {
@@ -598,6 +613,10 @@ pub const WebAbi = struct {
         const directories_json = try self.gpa.dupe(u8, self.session.directories_json);
         _ = self.mutex.lock();
         defer _ = self.mutex.unlock();
+        if (!std.mem.eql(u8, self.session_id, session_id)) {
+            if (self.span_directory) |directory| self.gpa.free(directory);
+            self.span_directory = null;
+        }
         self.gpa.free(self.model);
         self.gpa.free(self.session_id);
         self.gpa.free(self.directories_json);

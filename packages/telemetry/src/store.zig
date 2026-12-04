@@ -17,10 +17,11 @@ const otlp = @import("otlp.zig");
 const span_mod = @import("span.zig");
 const recorder = @import("recorder.zig");
 const log = @import("metacodes-base").util.log;
+const span_store = @import("metacodes-base").util.span_store;
 
-pub const FILE_NAME = "spans.jsonl";
+pub const FILE_NAME = span_store.FILE_NAME;
 /// The newest part of a store this large is served; older spans are skipped.
-pub const MAX_READ_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_READ_BYTES: usize = span_store.MAX_READ_BYTES;
 
 pub const local_policy: otlp.ContentPolicy = .{ .include = true, .max_content_bytes = recorder.MAX_RECORDED_CONTENT_BYTES };
 
@@ -100,63 +101,7 @@ pub const SessionStore = struct {
 /// The store's spans as one OTLP/JSON `ExportTraceServiceRequest`, or an
 /// empty request when the session has none yet. Caller frees.
 pub fn readAsRequest(gpa: std.mem.Allocator, session_dir: []const u8, service_version: []const u8) error{OutOfMemory}![]u8 {
-    if (session_dir.len == 0) return emptyRequest(gpa, service_version);
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ std.mem.trimEnd(u8, session_dir, "/\\"), FILE_NAME }) catch
-        return emptyRequest(gpa, service_version);
-    const bytes = readTail(gpa, path) catch return emptyRequest(gpa, service_version);
-    defer gpa.free(bytes);
-
-    var lines: std.ArrayList([]const u8) = .empty;
-    defer lines.deinit(gpa);
-    var it = std.mem.splitScalar(u8, bytes, '\n');
-    while (it.next()) |line| {
-        // The last piece has no newline yet: a span being written.
-        if (it.peek() == null) break;
-        if (line.len < 2 or line[0] != '{' or line[line.len - 1] != '}') continue;
-        try lines.append(gpa, line);
-    }
-    return writeRequest(gpa, service_version, lines.items);
-}
-
-fn emptyRequest(gpa: std.mem.Allocator, service_version: []const u8) error{OutOfMemory}![]u8 {
-    return writeRequest(gpa, service_version, &.{});
-}
-
-fn writeRequest(gpa: std.mem.Allocator, service_version: []const u8, spans: []const []const u8) error{OutOfMemory}![]u8 {
-    const resource = [_]span_mod.Attribute{
-        span_mod.Attribute.str("service.name", "metacodes"),
-        span_mod.Attribute.str("service.version", service_version),
-    };
-    var out: std.Io.Writer.Allocating = .init(gpa);
-    errdefer out.deinit();
-    otlp.writeRequestJson(&out.writer, .{ .attributes = &resource }, .{ .version = service_version }, spans) catch return error.OutOfMemory;
-    return out.toOwnedSlice() catch return error.OutOfMemory;
-}
-
-/// The whole file, or its last `MAX_READ_BYTES` starting at a line boundary.
-fn readTail(gpa: std.mem.Allocator, path: []const u8) ![]u8 {
-    const fd = try pfs.openZ(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-    defer pfs.close(fd);
-    const size = pfs.lseek(fd, 0, .end);
-    if (size < 0) return error.ReadFailed;
-    const total: usize = @intCast(size);
-    const start = total -| MAX_READ_BYTES;
-    if (pfs.lseek(fd, @intCast(start), .set) < 0) return error.ReadFailed;
-    const buf = try gpa.alloc(u8, total - start);
-    errdefer gpa.free(buf);
-    var off: usize = 0;
-    while (off < buf.len) {
-        const n = try pfs.readZ(fd, buf[off..]);
-        if (n == 0) break;
-        off += n;
-    }
-    if (start == 0) return gpa.realloc(buf, off);
-    // Skip the partial first line of a cut file.
-    const nl = std.mem.indexOfScalar(u8, buf[0..off], '\n') orelse off;
-    const kept = off - @min(off, nl + 1);
-    std.mem.copyForwards(u8, buf[0..kept], buf[off - kept .. off]);
-    return gpa.realloc(buf, kept);
+    return span_store.readAsRequest(gpa, session_dir, service_version);
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────
@@ -187,9 +132,13 @@ test "otel: spans appended to the store come back as one OTLP/JSON request, part
         .attributes = &attrs,
     };
     try store.append(&s);
+    const first_json = try otlp.encodeSpanJson(a, &s, local_policy);
+    defer a.free(first_json);
     s.span_id = span_mod.SpanId.random();
     s.name = "turn 1";
     try store.append(&s);
+    const second_json = try otlp.encodeSpanJson(a, &s, local_policy);
+    defer a.free(second_json);
     // A writer caught mid-line.
     {
         const fd = try pfs.openZ(store.path, .{ .ACCMODE = .WRONLY, .APPEND = true }, 0);
@@ -199,6 +148,14 @@ test "otel: spans appended to the store come back as one OTLP/JSON request, part
 
     const body = try readAsRequest(a, dir, "9.9.9");
     defer a.free(body);
+    var expected: std.Io.Writer.Allocating = .init(a);
+    defer expected.deinit();
+    const resource = [_]span_mod.Attribute{
+        span_mod.Attribute.str("service.name", "metacodes"),
+        span_mod.Attribute.str("service.version", "9.9.9"),
+    };
+    try otlp.writeRequestJson(&expected.writer, .{ .attributes = &resource }, .{ .version = "9.9.9" }, &.{ first_json, second_json });
+    try testing.expectEqualStrings(expected.written(), body);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
     defer parsed.deinit();
     const spans = parsed.value.object.get("resourceSpans").?.array.items[0].object.get("scopeSpans").?.array.items[0].object.get("spans").?.array.items;

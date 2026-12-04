@@ -30,6 +30,7 @@ pub const util = struct {
     pub const pricing = @import("util/pricing.zig");
     pub const secure = @import("util/secure.zig");
     pub const spawn = @import("util/spawn.zig");
+    pub const span_store = @import("util/span_store.zig");
     pub const state_root = @import("util/state_root.zig");
     pub const time = @import("util/time.zig");
     pub const toml = @import("util/toml.zig");

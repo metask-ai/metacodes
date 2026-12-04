@@ -90,7 +90,7 @@ const AppFixture = struct {
     tmp: std.testing.TmpDir,
     arena: std.heap.ArenaAllocator,
     io_rt: std.Io.Threaded,
-    guards: [4]EnvGuard,
+    guards: [6]EnvGuard,
     guard_count: usize,
     mock: *harness.MockServer,
     app: *cc.app_module.App,
@@ -101,6 +101,10 @@ const AppFixture = struct {
 
     /// `settings_json`, when given, is the session's `--settings` layer.
     fn setupWithSettings(self: *AppFixture, responses: []const []const u8, settings_json: ?[]const u8) !void {
+        return self.setupConfigured(responses, settings_json, false);
+    }
+
+    fn setupConfigured(self: *AppFixture, responses: []const []const u8, settings_json: ?[]const u8, telemetry: bool) !void {
         self.guard_count = 0;
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
@@ -116,6 +120,10 @@ const AppFixture = struct {
         try self.guard("METACODES_KG_AUTOSTART", "0");
         // The saved login lives at <state root>/auth.json, not wherever the developer points it.
         try self.guard("METACODES_AUTH_FILE", null);
+        if (telemetry) {
+            try self.guard("METACODES_SPANS", "on");
+            try self.guard("OTEL_TRACES_EXPORTER", "none");
+        }
 
         self.mock = try harness.MockServer.startCassette(responses, 0);
         errdefer self.mock.stop();
@@ -134,7 +142,7 @@ const AppFixture = struct {
         self.io_rt = @import("platform").signal.threadedIo(allocator, .{});
         errdefer self.io_rt.deinit();
         resetKernelProcess();
-        try cc.kernel_runtime.start(.{ .state_dir = root, .release_layout = false, .quiet_stderr = true, .builtin_tools = &cc.host_tools.builtin, .progress_updates = config.progress_updates });
+        try cc.kernel_runtime.start(.{ .state_dir = root, .release_layout = false, .quiet_stderr = true, .builtin_tools = &cc.host_tools.builtin, .progress_updates = config.progress_updates, .telemetry_on = telemetry });
         errdefer stopKernel();
         self.app = try cc.app_module.App.init(allocator, self.io_rt.io(), config, "test-key");
     }
@@ -642,6 +650,38 @@ test "L2 web ABI state: tasks created and updated by the kernel appear in the HT
     try std.testing.expectEqualStrings("updated ABI task", tasks[0].object.get("subject").?.string);
     try std.testing.expectEqualStrings("in_progress", tasks[0].object.get("state").?.string);
     try std.testing.expectEqual(@as(usize, 3), fx.mock.requestCount());
+}
+
+test "L2 web ABI state: trace reads the kernel Session when launched from a project subdirectory" {
+    const a = std.testing.allocator;
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const previous = try a.dupeZ(u8, pfs.getCwd(&cwd_buf) orelse return error.TestCwdUnavailable);
+    defer a.free(previous);
+    const nested = try std.fmt.allocPrintSentinel(a, "{s}/apps/cli", .{previous}, 0);
+    defer a.free(nested);
+    if (pfs.chdir(nested.ptr) != 0) return error.TestChdirFailed;
+    defer _ = pfs.chdir(previous.ptr);
+    var fx: AppFixture = undefined;
+    try fx.setupConfigured(&.{TEXT_SSE}, null, true);
+    defer fx.deinit();
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    defer web.stop() catch {};
+    var before = try getState(a, web.port);
+    defer before.deinit();
+    const ack = try postMessage(a, web.port, "{\"text\":\"record this provider turn\"}");
+    defer a.free(ack);
+    const done = try eventsFrom(a, web.port, &before, "\"run_done\"");
+    defer a.free(done);
+    const response = try request(a, web.port, "GET", "/spans", "", null);
+    defer a.free(response);
+    try std.testing.expect(std.mem.indexOf(u8, response, "200 OK") != null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, responseBody(response), .{});
+    defer parsed.deinit();
+    const spans = parsed.value.object.get("resourceSpans").?.array.items[0].object.get("scopeSpans").?.array.items[0].object.get("spans").?.array.items;
+    try std.testing.expect(spans.len > 0);
+    try std.testing.expect(std.mem.indexOf(u8, response, "chat ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "invoke_agent") != null);
 }
 
 fn taskToolSse(a: std.mem.Allocator, name: []const u8, input: []const u8) ![]u8 {

@@ -65,6 +65,7 @@ pub const Error = error{ OutOfMemory, Refused };
 pub const Session = struct {
     gpa: std.mem.Allocator,
     api: sdk.Api,
+    runtime: *wire.RuntimeHandle,
     handle: ?*wire.SessionHandle,
     host: Host,
     model: []u8 = &.{},
@@ -78,12 +79,14 @@ pub const Session = struct {
     starting_inputs: []const []const u8 = &.{},
     input_failure: ?Error = null,
     directories_json: []u8 = &.{},
+    workspace_root: []u8 = &.{},
 
     pub fn open(gpa: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle, config: Config, host: Host) Error!*Session {
         const self = try gpa.create(Session);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .api = api, .handle = undefined, .host = host };
+        self.* = .{ .gpa = gpa, .api = api, .runtime = runtime, .handle = undefined, .host = host };
         errdefer self.releaseState();
+        self.workspace_root = try gpa.dupe(u8, config.workspace_root);
 
         const tools = try gpa.alloc(wire.BytesViewV1, config.allowed_tools.len);
         defer gpa.free(tools);
@@ -145,6 +148,7 @@ pub const Session = struct {
         self.gpa.free(self.session_id);
         self.gpa.free(self.model_error_json);
         self.gpa.free(self.directories_json);
+        self.gpa.free(self.workspace_root);
     }
 
     fn destroyHandle(self: *Session) void {
@@ -280,6 +284,21 @@ pub const Session = struct {
     pub fn readTasks(self: *Session, gpa: std.mem.Allocator) Error![]u8 {
         if (self.handle == null) return error.Refused;
         return self.jsonResponse(gpa, self.api.jobs().listTasks(), "{}");
+    }
+
+    pub fn projectDirectory(self: *Session, gpa: std.mem.Allocator) Error![]u8 {
+        const request = try std.json.Stringify.valueAlloc(gpa, .{ .cwd = self.workspace_root }, .{});
+        defer gpa.free(request);
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&out);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        const status = self.api.transcript().listSessions()(self.runtime, sdk.bytesView(request), &out, &diagnostic);
+        if (status != wire.STATUS_OK) return error.Refused;
+        const bytes = if (out.ptr) |ptr| ptr[0..@intCast(out.len)] else return error.Refused;
+        var parsed = std.json.parseFromSlice(struct { project_dir: []const u8 }, gpa, bytes, .{ .ignore_unknown_fields = true }) catch return error.Refused;
+        defer parsed.deinit();
+        return gpa.dupe(u8, parsed.value.project_dir);
     }
 
     pub fn pollLeadInput(self: *Session, gpa: std.mem.Allocator) Error!?[]u8 {

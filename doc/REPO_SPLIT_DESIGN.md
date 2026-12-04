@@ -420,6 +420,11 @@ EOF2
 HTTP 宿主的地址、令牌校验、暴露限制及环境变量优先级已移到 `base.util.http_surface`。
 TUI 的 server 和启动装配直接使用它；运行器的旧模块转发到同一份实现，不再由 TUI 引用运行器的 `web_surface` 源码。
 
+HTTP `/spans` 的读取和 OTLP/JSON 包装已移到 `base.util.span_store`，内核仍负责记录 span。
+ABI 路径通过 `transcript.list_sessions` 返回的 `project_dir` 和已发布的 Session ID 找到存储目录，
+不再借用 `App` 的目录；从项目子目录启动时也读取实际内核会话的追踪。读取器保留 32 MiB 尾部、
+完整行及原 OTLP 编码规则。遥测开关通过 Runtime 设置下发；公共启动和其余 `App` 清理仍未完成。
+
 **哪个宿主现在就能切：没有一个能整体切。** web 和 daemon 的运行路径用到知识图谱召回（b）和遥测（c），REPL
 另外用到团队（a2）和扩展（d），所以三个宿主的运行路径都要等 META-367 做完。会话回看、`/kg` 命令和值类型
 现在改都会在切 Session 时重写，留到那时做；现在做了的只有子命令转发。
