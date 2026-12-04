@@ -21422,6 +21422,90 @@ test "L2 task tools: a Session that names TaskCreate and TaskList keeps a task l
     try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 2), "LEDGER_SUBJECT") != null);
 }
 
+test "L2 task ledger: the Host reads an owned task snapshot while a Run changes it, without entering another Run" {
+    const TaskLedgerProbe = struct {
+        fixture: *AuthFixture,
+        reads: usize = 0,
+        saw_in_progress: bool = false,
+
+        fn event(raw: ?*anyopaque, run: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const session = (run orelse return wire.EVENT_FATAL).session;
+            var output = std.mem.zeroes(wire.OwnedBytesV1);
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            defer self.fixture.api.bufferRelease()(&output);
+            defer self.fixture.api.bufferRelease()(&diagnostic);
+            const code = self.fixture.api.jobs().listTasks()(session, sdk.bytesView("{}"), &output, &diagnostic);
+            if (code != wire.STATUS_OK) return wire.EVENT_FATAL;
+            const bytes = sdk.borrowedBytes(.{ .ptr = output.ptr, .len = output.len }) catch return wire.EVENT_FATAL;
+            const parsed = std.json.parseFromSlice(std.json.Value, std.heap.c_allocator, bytes, .{}) catch return wire.EVENT_FATAL;
+            defer parsed.deinit();
+            for (parsed.value.object.get("tasks").?.array.items) |task| {
+                if (std.mem.eql(u8, task.object.get("status").?.string, "in_progress")) {
+                    if (task.object.get("claim_seq").?.integer <= 0) return wire.EVENT_FATAL;
+                    self.saw_in_progress = true;
+                }
+            }
+            self.reads += 1;
+            return wire.EVENT_CONTINUE;
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var probe = TaskLedgerProbe{ .fixture = &fixture };
+    const bodies = [_][]const u8{
+        teamToolSse("c1", "TaskCreate", "{\\\"subject\\\":\\\"LEDGER_SUBJECT\\\",\\\"description\\\":\\\"write the parser\\\",\\\"activeForm\\\":\\\"writing\\\"}"),
+        teamToolSse("u1", "TaskUpdate", "{\\\"taskId\\\":\\\"1\\\",\\\"status\\\":\\\"in_progress\\\",\\\"owner\\\":\\\"worker\\\"}"),
+        teamToolSse("u2", "TaskUpdate", "{\\\"taskId\\\":\\\"1\\\",\\\"status\\\":\\\"completed\\\"}"),
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("TaskCreate"), sdk.bytesView("TaskUpdate") };
+    const callbacks = eventCallbacks(&probe, TaskLedgerProbe.event);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    const empty = try sessionJson(&fixture, fixture.api.jobs().listTasks(), host.session, "{}");
+    try std.testing.expectEqual(wire.STATUS_OK, empty.code);
+    try std.testing.expectEqualStrings("{\"tasks\":[]}", empty.json);
+    const malformed = try sessionJson(&fixture, fixture.api.jobs().listTasks(), host.session, "[]");
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, malformed.code);
+    const result = try host.run("plan and finish the work");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expect(probe.reads > 0);
+    try std.testing.expect(probe.saw_in_progress);
+    const answer = try sessionJson(&fixture, fixture.api.jobs().listTasks(), host.session, "{}");
+    try std.testing.expectEqual(wire.STATUS_OK, answer.code);
+    const ledger = try fixture.object(answer.json);
+    try expectFixtureShape(&fixture, ledger, "jobs_list_tasks");
+    const tasks = ledger.get("tasks").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), tasks.len);
+    const task = tasks[0].object;
+    try std.testing.expectEqualStrings("1", task.get("id").?.string);
+    try std.testing.expectEqualStrings("LEDGER_SUBJECT", task.get("subject").?.string);
+    try std.testing.expectEqualStrings("write the parser", task.get("description").?.string);
+    try std.testing.expectEqualStrings("writing", task.get("active_form").?.string);
+    try std.testing.expectEqualStrings("worker", task.get("owner").?.string);
+    try std.testing.expectEqualStrings("completed", task.get("status").?.string);
+    try std.testing.expect(task.get("completed_ms").?.integer > 0);
+    try std.testing.expectEqual(@as(i64, 0), task.get("claim_seq").?.integer);
+    try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+    const stable = try sessionJson(&fixture, fixture.api.jobs().listTasks(), host.session, "{}");
+    try std.testing.expectEqualStrings(answer.json, stable.json);
+    var other: SessionHost = undefined;
+    const other_callbacks = eventCallbacks(null, acceptEvent);
+    try other.init(&fixture, url, fixture.settings.root, &.{}, null, &other_callbacks, null);
+    defer other.deinit();
+    const isolated = try sessionJson(&fixture, fixture.api.jobs().listTasks(), other.session, "{}");
+    try std.testing.expectEqual(wire.STATUS_OK, isolated.code);
+    try std.testing.expectEqualStrings("{\"tasks\":[]}", isolated.json);
+}
+
 test "L2 task tools: a foreground Task runs a sub-agent on the Session's route and returns its answer to the parent" {
     const a = std.testing.allocator;
     var fixture: AuthFixture = undefined;

@@ -11,6 +11,7 @@ const BUILTIN_TOOLS = [
   'ExecuteCode',
   'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'BashOutput', 'KillShell',
   'WebSearch', 'WebFetch', 'AskUserQuestion',
+  'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet', 'TaskStop',
 ];
 const DEFAULT_TOOLS = ['Read'];
 const SHELL_TOOLS = ['Bash', 'BashOutput', 'KillShell'];
@@ -515,6 +516,10 @@ class Session {
 
   describe() {
     return JSON.parse(this._native.sessionDescribe(this._handle));
+  }
+
+  listTasks() {
+    return JSON.parse(this._native.sessionListTasks(this._handle));
   }
 
   setModel(model) {

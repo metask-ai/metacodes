@@ -690,6 +690,10 @@ impl JobsApi {
     pub fn take_due(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
         self.table().take_due
     }
+
+    pub fn list_tasks(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().list_tasks
+    }
 }
 
 unsafe fn validate_jobs_api(ptr: *const raw::metask_agentcore_jobs_api_v1) -> bool {
@@ -705,6 +709,7 @@ unsafe fn validate_jobs_api(ptr: *const raw::metask_agentcore_jobs_api_v1) -> bo
         && table.describe.is_some()
         && table.cancel.is_some()
         && table.take_due.is_some()
+        && table.list_tasks.is_some()
 }
 
 #[derive(Clone, Copy)]
@@ -1323,7 +1328,7 @@ mod tests {
         assert_eq!(size_of::<raw::metask_agentcore_models_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_agents_api_v1>(), 16);
         assert_eq!(size_of::<raw::metask_agentcore_transcript_api_v1>(), 40);
-        assert_eq!(size_of::<raw::metask_agentcore_jobs_api_v1>(), 40);
+        assert_eq!(size_of::<raw::metask_agentcore_jobs_api_v1>(), 48);
         assert_eq!(size_of::<raw::metask_agentcore_kg_api_v1>(), 32);
         assert_eq!(size_of::<raw::metask_agentcore_teamwork_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_api_v1>(), 144);

@@ -447,11 +447,33 @@ class PythonSdkTest(unittest.TestCase):
         self.assertIn("Read", advertised)
         self.assertNotIn("Bash", advertised)
 
+    def test_host_reads_model_task_ledger_from_callbacks(self) -> None:
+        script = [
+            ("tool", "TaskCreate", {"subject": "parser", "description": "write it", "activeForm": "writing"}),
+            ("tool", "TaskUpdate", {"taskId": "1", "status": "completed", "owner": "worker"}),
+            ("text", "done"),
+        ]
+        snapshots = []
+        with MockProvider(script) as provider:
+            with metacodes.Runtime(tools=["TaskCreate", "TaskUpdate"]) as runtime:
+                session = self.session(runtime, provider, permission_mode="full_access")
+                result = session.run("plan", on_event=lambda _: snapshots.append(session.list_tasks()))
+                tasks = session.list_tasks()["tasks"]
+                self.assertEqual(result.stop_reason, "end_turn")
+                self.assertEqual(len(tasks), 1)
+                self.assertEqual(tasks[0]["subject"], "parser")
+                self.assertEqual(tasks[0]["active_form"], "writing")
+                self.assertEqual(tasks[0]["owner"], "worker")
+                self.assertEqual(tasks[0]["status"], "completed")
+                self.assertGreater(tasks[0]["completed_ms"], 0)
+        self.assertTrue(any(row["status"] == "pending" for snapshot in snapshots for row in snapshot["tasks"]))
+
     def test_describe_reports_the_model(self) -> None:
         with MockProvider([]) as provider:
             with metacodes.Runtime(tools=()) as runtime:
                 session = self.session(runtime, provider)
                 description = session.describe()
+                self.assertEqual(session.list_tasks(), {"tasks": []})
                 session.set_model("mock-model-2")
                 self.assertIn("mock-model-2", str(session.describe()))
         self.assertIn("mock-model", str(description))

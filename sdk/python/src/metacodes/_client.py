@@ -812,6 +812,20 @@ class Session:
         self._lib.check("session.set_model", status, diagnostic)
         self.model = model
 
+    def list_tasks(self) -> Dict[str, Any]:
+        arena = n.ViewArena()
+        output = n.OwnedBytes()
+        diagnostic = n.OwnedBytes()
+        with self._handle_lock:
+            if not self._handle:
+                raise RuntimeError("the Session is closed")
+            call = self._lib.api.jobs.contents.list_tasks
+            status = call(self._handle, arena.view("{}"), ctypes.byref(output), ctypes.byref(diagnostic))
+        if status != n.STATUS_OK:
+            self._lib.take_bytes(output)
+        self._lib.check("jobs.list_tasks", status, diagnostic)
+        return json.loads(self._lib.take_bytes(output).decode("utf-8"))
+
     def set_permission_mode(self, mode: str) -> None:
         permission_code = n.permission_mode_code(mode)
         if permission_code is None:

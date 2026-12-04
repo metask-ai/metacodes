@@ -365,10 +365,31 @@ test('a shell tool requires a shell policy', { skip }, async (t) => {
   );
 });
 
+test('the Host reads a model task ledger from event callbacks', { skip }, async (t) => {
+  const provider = await withProvider(t, [
+    ['tool', 'TaskCreate', { subject: 'parser', description: 'write it', activeForm: 'writing' }],
+    ['tool', 'TaskUpdate', { taskId: '1', status: 'completed', owner: 'worker' }],
+    ['text', 'done'],
+  ]);
+  const { session } = open(t, { tools: ['TaskCreate', 'TaskUpdate'] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const snapshots = [];
+  const result = await session.run('plan', { onEvent: () => snapshots.push(session.listTasks()) });
+  const { tasks } = session.listTasks();
+  assert.equal(result.stopReason, 'end_turn');
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0].subject, 'parser');
+  assert.equal(tasks[0].active_form, 'writing');
+  assert.equal(tasks[0].owner, 'worker');
+  assert.equal(tasks[0].status, 'completed');
+  assert.ok(tasks[0].completed_ms > 0);
+  assert.ok(snapshots.some((snapshot) => snapshot.tasks.some((row) => row.status === 'pending')));
+});
+
 test('describe and setModel', { skip }, async (t) => {
   const provider = await withProvider(t, []);
   const { session } = open(t, { tools: [] }, provider, workspace(t));
   assert.match(JSON.stringify(session.describe()), /mock-model/);
+  assert.deepEqual(session.listTasks(), { tasks: [] });
   session.setModel('mock-model-2');
   assert.match(JSON.stringify(session.describe()), /mock-model-2/);
 });
