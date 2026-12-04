@@ -529,7 +529,7 @@
         },
         {
           "file": "doc/AGENTCORE_BINARY_ABI.md",
-          "regex": "\\| 40 \\| `session_control` \\| non-null (\\d+)-byte table \\|"
+          "regex": "\\| 40 \\| `session_control` \\| non-null 144-byte default table; (\\d+)-byte negotiated extension \\|"
         },
         {
           "file": "sdk/CHANGELOG.md",

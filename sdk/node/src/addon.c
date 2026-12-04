@@ -815,7 +815,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     napi_value cfg = argv[1];
 
     owned_t api_key = {0}, base_url = {0}, workspace_root = {0}, workspace_home = {0}, model = {0};
-    owned_t new_session_id = {0};
+    owned_t new_session_id = {0}, initial_goal = {0};
     uint32_t callback_flags = 0;
     uint32_t pending_input_enabled = 0;
     string_list_t tools = {0}, allow = {0}, ask = {0}, deny = {0};
@@ -834,6 +834,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
         !get_property_string(env, cfg, "workspaceRoot", &workspace_root) ||
         !get_property_string(env, cfg, "workspaceHome", &workspace_home) ||
         !get_property_string(env, cfg, "newSessionId", &new_session_id) ||
+        !get_property_string(env, cfg, "initialGoalJson", &initial_goal) ||
         !get_property_u32(env, cfg, "callbackFlags", &callback_flags) ||
         !get_property_u32(env, cfg, "pendingInputEnabled", &pending_input_enabled) ||
         !get_property_string(env, cfg, "model", &model) ||
@@ -895,7 +896,25 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     callbacks.flags = callback_flags;
     callbacks.on_pending_input = pending_input_enabled ? session_pending_input : NULL;
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
-    uint32_t status = g_api->session->create(runtime->handle, &config, &callbacks, &session->handle, &diagnostic);
+    uint32_t status;
+    if (initial_goal.len != 0) {
+        const metask_agentcore_session_control_api_v1 *control = g_api->session_control;
+        if (control->struct_size < offsetof(metask_agentcore_session_control_api_v1, initialize) + sizeof(control->initialize) || control->initialize == NULL) {
+            napi_release_threadsafe_function(session->tsfn, napi_tsfn_abort);
+            free(session);
+            session = NULL;
+            napi_throw_error(env, NULL, "Session initialization is unavailable in this library");
+            goto done;
+        }
+        metask_agentcore_session_initialize_config_v1 initialize;
+        memset(&initialize, 0, sizeof(initialize));
+        initialize.struct_size = sizeof(initialize);
+        initialize.create_config = &config;
+        initialize.initial_goal_json = view_of(&initial_goal);
+        status = control->initialize(runtime->handle, &initialize, &callbacks, &session->handle, NULL, &diagnostic);
+    } else {
+        status = g_api->session->create(runtime->handle, &config, &callbacks, &session->handle, &diagnostic);
+    }
     if (status != METASK_AGENTCORE_STATUS_OK) {
         napi_release_threadsafe_function(session->tsfn, napi_tsfn_abort);
         free(session);
@@ -913,6 +932,7 @@ done:
     free(workspace_home.ptr);
     free(model.ptr);
     free(new_session_id.ptr);
+    free(initial_goal.ptr);
     free_list(&tools);
     free_list(&allow);
     free_list(&ask);

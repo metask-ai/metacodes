@@ -1936,7 +1936,8 @@ leaving every Host to rebuild them:
   `snapshot().cron_jobs` lists them oldest first, each a
   `session_host.CronJob`: `id` (a `CronJobId`, the 12 hex digits
   `CronCreate` gave the model), `next_fire_unix` (unix seconds) and
-  `schedule`, `.once` or `.recurring` with its cron expression; the prompt
+  `schedule`, `.once` or `.recurring` with its cron expression, and
+  `dynamic_wakeup`, true only for the current dynamically scheduled wakeup; the prompt
   stays with the model. The list is as of the last time the Session was
   between Runs: a job a Run creates or deletes shows from its `run_done` on,
   and a one-shot job is gone once it fired. `command(.{ .cancel_cron_job =
@@ -2182,6 +2183,17 @@ table tails with fallback to the original profile. Both require ABI revision 30,
 the exact 144-byte root, all fifteen mandatory typed tables, reserved zeros, function
 slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.
+Agent job list/describe/cancel include the existing bounded `current_tool` and
+`current_tool_input` snapshots. New libraries supply strings, including known
+empty values; missing fields from older libraries remain unknown. Finished jobs
+retain the last action, so Hosts consider status before rendering activity.
+
+The extension profile's optional `session_control.initialize` accepts an independent
+state descriptor over the existing create/restore configs, imports canonical Goal
+identity and usage, and can bind restored committed history to transcript recording.
+Its optional `export_state` companion saves raw history and compact positions as
+opaque schema-2 bytes; the old exporter retains its bounded model projection.
+The original restore config remains 64 bytes and its default still writes no files.
 What the fifteen tables cover, signing in and out through the `auth` table, provider configuration through the `provider` table, model offers through the `models` table, MCP, Skill and agent management, fresh sessions under a Host-chosen `new_session_id`, saved sessions through the `transcript` table, background jobs and the Session task ledger (`list_tasks`) through the `jobs` table, team mail, the knowledge graph through the `kg` table, Teamwork runs, the run policy, shell commands, background requests and hooks, provider protocol selection, the `on_event`
 observation stream and its visible-output tags, stopping and joining background
 work while retaining the readable Session (`jobs->stop_all`), independent

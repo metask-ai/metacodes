@@ -525,7 +525,8 @@
         "kind": "scheduled",
         "id": "0f1e2d3c4b5a",
         "next_fire_unix": 1767229200,
-        "recurring": "0 * * * *"
+        "recurring": "0 * * * *",
+        "dynamic_wakeup": false
       }
     ],
     "agent": [
@@ -539,7 +540,9 @@
         "turns": 3,
         "tool_calls": 5,
         "tokens": 1200,
-        "started_ms": 1767225600000
+        "started_ms": 1767225600000,
+        "current_tool": "Read",
+        "current_tool_input": "{\"file_path\":\"parser.zig\"}"
       }
     ]
   },
@@ -572,7 +575,8 @@
       "kind": "scheduled",
       "id": "0f1e2d3c4b5a",
       "next_fire_unix": 1767229200,
-      "recurring": "0 * * * *"
+      "recurring": "0 * * * *",
+      "dynamic_wakeup": false
     }
   },
   "jobs_cancel": {
@@ -739,7 +743,9 @@
       "turns": 3,
       "tool_calls": 5,
       "tokens": 1200,
-      "started_ms": 1767225600000
+      "started_ms": 1767225600000,
+      "current_tool": "Read",
+      "current_tool_input": "{\"file_path\":\"parser.zig\"}"
     },
     "output": {
       "total_bytes": 12,

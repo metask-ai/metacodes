@@ -16,6 +16,21 @@ empty `### Migration`.
 
 ### Added
 
+- Agent job list, describe and cancel project the registry's bounded
+  `current_tool` and `current_tool_input` snapshots. New libraries distinguish
+  known empty strings from fields missing in old libraries; SDK consumers
+  preserve missing fields as unknown. Finished jobs retain their last action.
+
+- The Session Control table (160 bytes in the negotiated extension profile)
+  adds optional `initialize` and `export_state` slots. A strict, independent
+  48-byte initialization descriptor reuses creation/restoration and accepts a
+  complete canonical Goal document. Full-state export preserves raw history
+  and compact/rewind positions in schema 2; optional restored recording binds
+  that state to the existing transcript service. Default discovery keeps the
+  144-byte Control table, the original restore config stays 64 bytes, and
+  default restore still writes no transcript. Schema-1 exports remain unchanged
+  and cannot be used to bind recording because their hidden history is absent.
+
 - Revision 30 optional `session.run_input_constrained` tail and independent
   72-byte constraints descriptor: Run-local gate overlays, tool ceilings and a
   leased request-boundary callback inherited by background children. Zig, Rust,
@@ -224,7 +239,7 @@ empty `### Migration`.
   lock. Return 0/1; any other value is a fatal callback failure. It neither
   consumes commands nor counts adoption. Python and Node expose synchronous
   boolean probes carrying Session/Run identity, with the default unset.
-- The Session Control table (144 bytes, Revision 30) adds `append_input` at
+- The original 144-byte Session Control prefix adds `append_input` at
   offset 136 for one idle text/multimodal user record, with ordinary validation,
   image capability checks, budget admission and optional transcript saving.
   `RUN_INPUT_CONTINUE_HISTORY` (5) runs existing history without appending input,
@@ -234,12 +249,12 @@ empty `### Migration`.
   Successful shell records are saved after budget acceptance; rejected records
   are removed before saving. Shared Writer I/O failures retain warning/repair
   semantics; paged transcript reads may lag until the next successful repair.
-- The Session Control table (144 bytes, Revision 30) adds `poll_events`
+- The original 144-byte Session Control prefix adds `poll_events`
   at offset 128. The Host pumps it while idle to receive completed-agent and
   coalesced task-ledger observations. Idle observations pass a null RunContext;
   mode changes emit during the mode mutation. A rejected observation poisons
   the Session and fails the mutation or poll after any mode publication.
-- The Session Control table (144 bytes, Revision 30) adds `set_run_policy`
+- The original 144-byte Session Control prefix adds `set_run_policy`
   (the check gate, isolated verifier, learning turn, test-integrity, stall and
   delivery-cadence gates and a cost budget for every later Run),
   `reload_hooks` (the project's and user's Claude Code hooks, off until the
@@ -311,6 +326,13 @@ empty `### Migration`.
   New and restored Sessions share the fix; C layouts and revision are unchanged.
 
 ### Migration
+
+- Request the explicit extension discovery profile and probe the optional
+  Control tail before using `initialize` or `export_state`. Hosts that bind
+  restored recording must save with `export_state`; the original projected
+  export lacks hidden history and is refused for this purpose. Supply canonical
+  Goal state after converting old product files, keeping file formats in the
+  Host. Default discovery and non-recording restore remain compatible.
 
 - Discover `run_input_constrained` only when the Session table has 80 bytes;
   its required prefix remains 72. Existing RunOptions (40) and callbacks (88)

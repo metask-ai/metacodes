@@ -10,6 +10,8 @@ const message = core.message;
 const SessionId = core.session_id.SessionId;
 
 pub const STATE_SCHEMA_REVISION: u32 = 1;
+pub const FULL_STATE_SCHEMA_REVISION: u32 = 2;
+pub const ConversationMode = enum { projected, full };
 /// Persisted compatibility marker for the current checkpoint envelope. This is
 /// intentionally independent from the public AgentCore API table revision.
 pub const CHECKPOINT_COMPATIBILITY_MARKER: u32 = 8;
@@ -107,9 +109,11 @@ pub const Snapshot = struct {
     prompt_profile: []const u8 = "",
     /// The encoded goal section (`goal_checkpoint`); empty without a goal.
     goal: []const u8 = "",
+    conversation_mode: ConversationMode = .projected,
 };
 
 pub const Descriptor = struct {
+    conversation_mode: ConversationMode = .projected,
     session_id: SessionId,
     checkpoint_generation: u64,
     total_bytes: u64,
@@ -197,7 +201,7 @@ pub fn exportToSink(snapshot: Snapshot, limits: Limits, sink: Sink) Error!Export
     try writer.writeHashed(snapshot.authority.mcp);
     try writer.writeHashed(snapshot.prompt_profile);
     try writer.writeHashed(snapshot.goal);
-    for (snapshot.conversation.activeMessages()) |item|
+    for (snapshotMessages(snapshot)) |item|
         try writeMessage(&writer, item);
     var digest: [DIGEST_BYTES]u8 = undefined;
     writer.hasher.final(&digest);
@@ -321,10 +325,9 @@ pub fn decodeFromSource(
 
     var conversation = Conversation.init(allocator);
     errdefer conversation.deinit();
-    // A checkpoint is resumable canonical state, not a transcript archive.
-    // Materialize the compact summary as the first assistant message so a
-    // later compact includes it even though the hidden raw prefix was omitted.
-    if (summary) |bytes| try conversation.appendText(.assistant, bytes);
+    if (parsed.descriptor.conversation_mode == .projected) {
+        if (summary) |bytes| try conversation.appendText(.assistant, bytes);
+    }
     var message_index: u64 = 0;
     while (message_index < parsed.measurement.message_count) : (message_index += 1) {
         const item = try readMessage(
@@ -340,9 +343,9 @@ pub fn decodeFromSource(
             },
         };
     }
-    if (reader.position != parsed.messages_end or
-        parsed.measurement.compact_boundary != 0)
-        return error.Corrupt;
+    if (reader.position != parsed.messages_end) return error.Corrupt;
+    if (parsed.descriptor.conversation_mode == .full)
+        try conversation.restoreCompactState(@intCast(parsed.measurement.compact_boundary), summary);
 
     var expected_digest: [DIGEST_BYTES]u8 = undefined;
     reader.hasher.final(&expected_digest);
@@ -375,6 +378,13 @@ pub fn decodeFromSource(
     };
 }
 
+fn snapshotMessages(snapshot: Snapshot) []const message.Message {
+    return switch (snapshot.conversation_mode) {
+        .projected => snapshot.conversation.activeMessages(),
+        .full => snapshot.conversation.messages.items,
+    };
+}
+
 fn measure(snapshot: Snapshot, limits: Limits) Error!Measurement {
     if (snapshot.checkpoint_generation == 0 or snapshot.model.len == 0 or
         !std.unicode.utf8ValidateSlice(snapshot.model))
@@ -392,17 +402,15 @@ fn measure(snapshot: Snapshot, limits: Limits) Error!Measurement {
     const goal_bytes = try boundedSection(snapshot.goal, limits);
     // Its length lives in the header's four spare bytes.
     if (goal_bytes > std.math.maxInt(u32)) return error.ResourceLimit;
-    const active_messages = snapshot.conversation.activeMessages();
+    const active_messages = snapshotMessages(snapshot);
     const message_count: u64 = @intCast(active_messages.len);
     const restored_message_count = try checkedAdd(
         message_count,
-        @intFromBool(snapshot.conversation.compact_summary != null),
+        @intFromBool(snapshot.conversation_mode == .projected and snapshot.conversation.compact_summary != null),
     );
     if (restored_message_count > limits.max_messages) return error.ResourceLimit;
-    // Hidden pre-compact messages are transcript history, not resumable model
-    // state. The summary section plus active messages is the exact projection
-    // seen by the next provider call.
-    const compact_boundary: u64 = 0;
+    const compact_boundary: u64 = if (snapshot.conversation_mode == .full) snapshot.conversation.compact_boundary else 0;
+    if (compact_boundary > message_count) return error.Corrupt;
     var message_bytes: u64 = 0;
     for (active_messages) |item|
         message_bytes = try checkedAdd(message_bytes, try measureMessage(item, limits));
@@ -536,7 +544,7 @@ fn addEncodedString(base: u64, bytes: []const u8, limits: Limits) Error!u64 {
 fn encodeHeader(snapshot: Snapshot, measured: Measurement) [HEADER_BYTES]u8 {
     var out = [_]u8{0} ** HEADER_BYTES;
     @memcpy(out[0..magic.len], magic);
-    putInt(&out, 16, u32, STATE_SCHEMA_REVISION);
+    putInt(&out, 16, u32, if (snapshot.conversation_mode == .full) FULL_STATE_SCHEMA_REVISION else STATE_SCHEMA_REVISION);
     const has_prompt_profile = measured.prompt_bytes != 0;
     const has_goal = measured.goal_bytes != 0;
     putInt(&out, 20, u32, if (has_goal)
@@ -583,8 +591,11 @@ const ParsedHeader = struct {
 
 fn parseHeader(header: *const [HEADER_BYTES]u8, limits: Limits) Error!ParsedHeader {
     if (!std.mem.eql(u8, header[0..magic.len], magic)) return error.Corrupt;
-    if (getInt(header, 16, u32) != STATE_SCHEMA_REVISION)
-        return error.UnsupportedSchema;
+    const conversation_mode: ConversationMode = switch (getInt(header, 16, u32)) {
+        STATE_SCHEMA_REVISION => .projected,
+        FULL_STATE_SCHEMA_REVISION => .full,
+        else => return error.UnsupportedSchema,
+    };
     const marker = getInt(header, 20, u32);
     switch (marker) {
         CHECKPOINT_COMPATIBILITY_MARKER, PROMPT_PROFILE_COMPATIBILITY_MARKER, GOAL_COMPATIBILITY_MARKER => {},
@@ -617,10 +628,10 @@ fn parseHeader(header: *const [HEADER_BYTES]u8, limits: Limits) Error!ParsedHead
     const mcp_bytes = getInt(header, 128, u64);
     const restored_message_count = try checkedAdd(
         message_count,
-        @intFromBool((flags & flag_has_compact_summary) != 0),
+        @intFromBool(conversation_mode == .projected and (flags & flag_has_compact_summary) != 0),
     );
     if (total_bytes < HEADER_BYTES + DIGEST_BYTES or
-        compact_boundary != 0 or model_bytes == 0 or
+        (conversation_mode == .projected and compact_boundary != 0) or compact_boundary > message_count or model_bytes == 0 or
         ((flags & flag_has_compact_summary) == 0 and summary_bytes != 0))
         return error.Corrupt;
     if (total_bytes > limits.hard_bytes or
@@ -658,6 +669,7 @@ fn parseHeader(header: *const [HEADER_BYTES]u8, limits: Limits) Error!ParsedHead
         else => return error.Corrupt,
     };
     const descriptor = Descriptor{
+        .conversation_mode = conversation_mode,
         .session_id = session_id,
         .checkpoint_generation = getInt(header, 32, u64),
         .total_bytes = total_bytes,
@@ -1039,6 +1051,44 @@ const TestSource = struct {
     }
 };
 
+fn fullStateAllocationFailure(allocator: std.mem.Allocator) !void {
+    const a = std.testing.allocator;
+    var conversation = try testConversation(a);
+    defer conversation.deinit();
+    var sink = TestSink{ .allocator = a };
+    defer sink.deinit();
+    const limits = Limits{ .hard_bytes = 1024 * 1024 };
+    const snapshot = Snapshot{
+        .session_id = core.session_id.gen(),
+        .checkpoint_generation = 1,
+        .last_run_id = 0,
+        .last_compact_id = 0,
+        .terminal_kind = .none,
+        .terminal_id = 0,
+        .model = "full-state-model",
+        .conversation = &conversation,
+        .conversation_mode = .full,
+    };
+    const report = try exportToSink(snapshot, limits, .{ .ctx = &sink, .write_fn = TestSink.write });
+    var source = TestSource{ .bytes = sink.bytes.items, .step = 7 };
+    var decoded = try decodeFromSource(allocator, .{ .ctx = &source, .read_fn = TestSource.read }, limits);
+    defer decoded.deinit();
+    try std.testing.expectEqual(ConversationMode.full, decoded.descriptor.conversation_mode);
+    try std.testing.expectEqualDeep(conversation.messages.items, decoded.conversation.messages.items);
+    try std.testing.expectEqual(conversation.compact_boundary, decoded.conversation.compact_boundary);
+    try std.testing.expectEqualStrings(conversation.compact_summary.?, decoded.conversation.compact_summary.?);
+    var refused = TestSink{ .allocator = a };
+    defer refused.deinit();
+    var small = limits;
+    small.hard_bytes = report.total_bytes - 1;
+    try std.testing.expectError(error.ResourceLimit, exportToSink(snapshot, small, .{ .ctx = &refused, .write_fn = TestSink.write }));
+    try std.testing.expectEqual(@as(usize, 0), refused.calls);
+}
+
+test "state initialization full snapshots preserve raw compact history and unwind decode allocation failures" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, fullStateAllocationFailure, .{});
+}
+
 fn testConversation(allocator: std.mem.Allocator) !Conversation {
     var conversation = Conversation.init(allocator);
     errdefer conversation.deinit();
@@ -1256,6 +1306,7 @@ test "Revision 6 checkpoint snapshot surface excludes runtime capabilities" {
         "authority",
         "prompt_profile",
         "goal",
+        "conversation_mode",
     };
     const fields = @typeInfo(Snapshot).@"struct".fields;
     try std.testing.expectEqual(expected_fields.len, fields.len);
