@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import http.client
 import io
 import json
@@ -461,7 +462,8 @@ class ForwardTest(unittest.TestCase):
         raw = socket.create_connection(("127.0.0.1", self.port), timeout=10)
         tls = self.context.wrap_socket(raw, server_hostname=name)
         self.addCleanup(tls.close)
-        header = f"Proxy-Authorization: {self.token}\r\n" if authorization else ""
+        value = self.token if authorization is True else authorization
+        header = f"Proxy-Authorization: {value}\r\n" if value else ""
         tls.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nOpenSandbox-Sandbox-Id: sb-1\r\n{header}\r\n".encode())
         return tls, tls.recv(4096).split(b"\r\n")[0]
 
@@ -496,6 +498,27 @@ class ForwardTest(unittest.TestCase):
         self.assertEqual(tls.recv(4), b"pong")
         self.assertEqual(self.seen["bump"], b"CONNECT files.pythonhosted.org:8443 HTTP/1.1")
         self.assertEqual(self.seen["bump_bytes"], hello)
+
+    def test_standard_proxy_basic_authentication_uses_the_same_token_and_routing(self):
+        password = self.token.removeprefix("Bearer ")
+        basic = "Basic " + base64.b64encode(f"gateway:{password}".encode()).decode()
+        hello = client_hello("files.pythonhosted.org")
+        tls, status = self.tunnel("203.0.113.5:443", authorization=basic)
+        self.assertEqual(status, b"HTTP/1.1 200 Connection established")
+        tls.sendall(hello)
+        self.assertEqual(tls.recv(4), b"pong")
+        self.assertEqual(self.seen["bump"], b"CONNECT files.pythonhosted.org:443 HTTP/1.1")
+        self.assertEqual(self.seen["bump_bytes"], hello)
+
+    def test_basic_authentication_refuses_wrong_credentials_and_malformed_values(self):
+        password = self.token.removeprefix("Bearer ")
+        credentials = [f"gateway:{password}x", f"other:{password}", f"gateway:{self.token}", "gateway:", password]
+        headers = ["Basic " + base64.b64encode(value.encode()).decode() for value in credentials]
+        for authorization in headers + ["Basic", "Basic !!!", "Basic ", "Bearer "]:
+            with self.subTest(authorization=authorization):
+                _, status = self.tunnel("203.0.113.5:443", authorization=authorization)
+                self.assertEqual(status, b"HTTP/1.1 407 Proxy Authentication Required")
+        self.assertEqual(self.seen, {})
 
     def test_plain_http_goes_to_squid_by_host_and_unnamed_tls_is_dropped(self):
         tls, _ = self.tunnel("203.0.113.5:80")

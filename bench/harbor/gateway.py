@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import datetime as dt
 import hmac
 import ipaddress
@@ -389,13 +390,23 @@ def serve_dns(port: int, address: str) -> None:
 
 def forward_reply(writer: asyncio.StreamWriter, status: str) -> None:
     writer.write(f"HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n".encode()
-                 + (b"Proxy-Authenticate: Bearer\r\n" if status.startswith("407") else b"") + b"\r\n")
+                 + (b'Proxy-Authenticate: Bearer\r\nProxy-Authenticate: Basic realm="metacodes-gateway"\r\n'
+                    if status.startswith("407") else b"") + b"\r\n")
+
+
+def forward_authorized(authorization: bytes, token: bytes) -> bool:
+    if hmac.compare_digest(authorization, token):
+        return True
+    if not token.startswith(b"Bearer "):
+        return False
+    basic = b"Basic " + base64.b64encode(b"gateway:" + token[len(b"Bearer "):])
+    return hmac.compare_digest(authorization, basic)
 
 
 async def forward_target(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, token: bytes) -> Optional[str]:
     lines = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").split("\r\n")
     headers = {name.strip().lower(): value.strip() for name, _, value in (line.partition(":") for line in lines[1:])}
-    if not hmac.compare_digest(headers.get("proxy-authorization", "").encode("latin-1"), token):
+    if not forward_authorized(headers.get("proxy-authorization", "").encode("latin-1"), token):
         forward_reply(writer, "407 Proxy Authentication Required")
         return None
     request = lines[0].split(" ")
