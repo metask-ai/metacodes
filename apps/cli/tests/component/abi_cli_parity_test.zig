@@ -120,7 +120,7 @@ fn cliRequest(a: std.mem.Allocator) ![]u8 {
     return a.dupe(u8, captured.body());
 }
 
-const PENDING = [_][]const u8{ "EnterWorktree", "ExitWorktree", "ListMcpResourcesTool", "ReadMcpResourceTool", "PushNotification" };
+const PENDING = [_][]const u8{ "EnterWorktree", "ExitWorktree", "ListMcpResourcesTool", "ReadMcpResourceTool" };
 
 fn writeMcpConfig(ws: *Workspace, mock: []const u8) !void {
     const config = try std.fmt.allocPrint(
