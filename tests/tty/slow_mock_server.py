@@ -242,6 +242,7 @@ class SlowMockServer:
         if self._srv:
             self._srv.shutdown()
             self._srv.server_close()
+            self._thr.join()
 
 
 def _split_delays(body):
