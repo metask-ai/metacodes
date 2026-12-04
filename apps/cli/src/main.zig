@@ -36,7 +36,9 @@ const loadLocalConfig = configuration.loadLocalConfig;
 const hostRoot = configuration.hostRoot;
 pub const selectedProfileIsMetask = configuration.selectedProfileIsMetask;
 const buildProviderHost = configuration.buildProviderHost;
-pub const resolveProviderScopedCredential = startup.resolveProviderScopedCredential;
+pub fn resolveProviderScopedCredential(allocator: std.mem.Allocator, config: Config, profile_name: []const u8) !configuration.ScopedCredential {
+    return configuration.resolveProviderScopedCredential(allocator, config, profile_name, invokedCommand);
+}
 pub const providerSignInToken = configuration.providerSignInToken;
 pub const resolveLearningTurn = startup.resolveLearningTurn;
 pub const resolveVerifier = startup.resolveVerifier;
