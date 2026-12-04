@@ -11,6 +11,7 @@ pub const mcp_instance_pool = core.mcp_instance_pool;
 pub const mcp_negotiation = core.mcp_negotiation;
 pub const mcp_session = @import("mcp_session.zig");
 pub const mcp_checkpoint = @import("mcp_checkpoint.zig");
+const mcp_configured = @import("mcp_configured.zig");
 pub const mcp_canonical = core.mcp_canonical;
 pub const prompt_checkpoint = @import("prompt_checkpoint.zig");
 pub const goal_checkpoint = @import("goal_checkpoint.zig");
@@ -49,6 +50,7 @@ pub const jobs_admin = @import("jobs.zig");
 pub const team_mail = @import("team_mail.zig");
 pub const kg_admin = @import("kg.zig");
 pub const run_controls = @import("run_controls.zig");
+pub const session_route = @import("session_route.zig");
 pub const teamwork_admin = @import("teamwork_admin.zig");
 pub const teamwork_session = @import("teamwork_session.zig");
 
@@ -663,9 +665,218 @@ const AbiRuntime = struct {
     /// current pre-freeze construction path MCP-free until the hard-cut DTO is
     /// published later in this revision.
     mcp_manager: ?mcp_catalog.Manager = null,
+    configured_mcp: core.mcp_configured.Manager = .{},
 
     fn handle(self: *AbiRuntime) *wire.RuntimeHandle {
         return @ptrCast(self);
+    }
+};
+
+const RunResources = struct {
+    refs: std.atomic.Value(usize) = .init(1),
+    facade: *AbiSession,
+    servers: ?*core.mcp_configured.Servers,
+    skills: ?core.skill_projection.SkillSet = null,
+    skills_view: ?*const core.skill_projection.SkillSet = null,
+    parent: ?*RunResources = null,
+    permission_snapshot: ?core.permission.PermissionContext = null,
+    settings_arena: ?std.heap.ArenaAllocator = null,
+    settings_snapshot: ?core.permission_settings.MergedSettings = null,
+
+    fn create(facade: *AbiSession, servers: ?*core.mcp_configured.Servers, binding: ?*const SkillBinding) !*RunResources {
+        const self = try allocator.create(RunResources);
+        if (servers) |configured| configured.retain();
+        self.* = .{ .facade = facade, .servers = servers };
+        errdefer self.release();
+        if (binding) |value| {
+            self.skills = core.skill_projection.SkillSet.init(allocator);
+            try self.skills.?.replaceFromSnapshotView(value.snapshot(), value.view());
+            self.skills_view = &self.skills.?;
+        }
+        return self;
+    }
+
+    fn lease(self: *RunResources) core.tool_context.ResourceLease {
+        return .{ .ctx = self, .retainFn = retainRaw, .releaseFn = releaseRaw, .forkFn = fork };
+    }
+
+    const Scope = struct {
+        resources: *RunResources,
+        previous_servers: ?*const core.mcp_configured.Servers,
+        previous_skills: ?*const core.skill_projection.SkillSet,
+        previous_lease: ?core.tool_context.ResourceLease,
+        previous_override: ?core.permission.PermissionDecisionOverride,
+
+        fn deinit(self: *Scope) void {
+            const session = self.resources.facade.core_session;
+            session.setConfiguredMcp(self.previous_servers);
+            session.run_skills = self.previous_skills;
+            session.run_resources_lease = self.previous_lease;
+            session.permission_ctx.decision_override = self.previous_override;
+            self.resources.release();
+        }
+    };
+
+    fn enter(self: *RunResources) Scope {
+        const session = self.facade.core_session;
+        const scope = Scope{
+            .resources = self,
+            .previous_servers = session.configured_mcp,
+            .previous_skills = session.run_skills,
+            .previous_lease = session.run_resources_lease,
+            .previous_override = session.permission_ctx.decision_override,
+        };
+        _ = self.refs.fetchAdd(1, .monotonic);
+        session.setConfiguredMcp(self.servers);
+        session.run_skills = self.skills_view;
+        session.run_resources_lease = self.lease();
+        session.permission_ctx.decision_override = .{ .ctx = self, .decideFn = decide };
+        return scope;
+    }
+
+    fn retainRaw(raw: *anyopaque) void {
+        const self: *RunResources = @ptrCast(@alignCast(raw));
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    fn releaseRaw(raw: *anyopaque) void {
+        const self: *RunResources = @ptrCast(@alignCast(raw));
+        self.release();
+    }
+
+    fn release(self: *RunResources) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        if (self.servers) |servers| servers.release();
+        if (self.skills) |*skills| skills.deinit();
+        if (self.settings_arena) |*arena| arena.deinit();
+        if (self.parent) |parent| parent.release();
+        allocator.destroy(self);
+    }
+
+    fn fork(raw: *anyopaque, permission: *core.permission.PermissionContext) !core.tool_context.ResourceLease {
+        const parent: *RunResources = @ptrCast(@alignCast(raw));
+        const self = try create(parent.facade, parent.servers, null);
+        errdefer self.release();
+        _ = parent.refs.fetchAdd(1, .monotonic);
+        self.parent = parent;
+        self.skills_view = parent.skills_view;
+        try self.capturePermission(permission);
+        permission.decision_override = .{ .ctx = self, .decideFn = decideDetached };
+        return self.lease();
+    }
+
+    fn copyRules(arena: std.mem.Allocator, rules: []const core.permission_settings.Rule) ![]const core.permission_settings.Rule {
+        const copies = try arena.alloc(core.permission_settings.Rule, rules.len);
+        for (rules, copies) |rule, *copy| {
+            const raw = try arena.dupe(u8, rule.raw);
+            copy.* = .{ .raw = raw, .spec = try core.permission_rule_spec.parseRule(raw), .source = rule.source };
+        }
+        return copies;
+    }
+
+    fn copyStrings(arena: std.mem.Allocator, strings: []const []const u8) ![]const []const u8 {
+        const copies = try arena.alloc([]const u8, strings.len);
+        for (strings, copies) |string, *copy| copy.* = try arena.dupe(u8, string);
+        return copies;
+    }
+
+    fn capturePermission(self: *RunResources, permission: *core.permission.PermissionContext) !void {
+        self.settings_arena = .init(allocator);
+        const arena = self.settings_arena.?.allocator();
+        const lender = permission.inherited;
+        if (lender) |lent| lent.mutex.lock();
+        defer if (lender) |lent| lent.mutex.unlock();
+        const source_settings = if (lender) |lent| lent.borrowedSettings() else permission.settings;
+        if (source_settings) |settings| {
+            const layers = try arena.alloc(core.permission_settings.Layer, settings.layers.len);
+            for (settings.layers, layers) |layer, *copy| {
+                copy.* = layer;
+                copy.allow = try copyRules(arena, layer.allow);
+                copy.ask = try copyRules(arena, layer.ask);
+                copy.deny = try copyRules(arena, layer.deny);
+                copy.additional_directories = try copyStrings(arena, layer.additional_directories);
+            }
+            self.settings_snapshot = .{ .allocator = arena, .layers = layers };
+        }
+        var snapshot = permission.scopedDerive(null);
+        snapshot.inherited = null;
+        snapshot.settings = if (self.settings_snapshot) |*settings| settings else null;
+        snapshot.match_ctx.cwd = try arena.dupe(u8, permission.match_ctx.cwd);
+        snapshot.match_ctx.project_root = try arena.dupe(u8, permission.match_ctx.project_root);
+        snapshot.match_ctx.home = try arena.dupe(u8, permission.match_ctx.home);
+        snapshot.match_ctx.additional_dirs = try copyStrings(arena, if (lender) |lent| lent.additional_dirs else permission.match_ctx.additional_dirs);
+        permission.inherited = null;
+        permission.settings = snapshot.settings;
+        permission.match_ctx = snapshot.match_ctx;
+        self.permission_snapshot = snapshot;
+    }
+
+    fn decideDetached(raw: *anyopaque, name: []const u8, arguments: []const u8, imported: core.permission.ImportedPermissionDecision) ?core.permission.PermissionResult {
+        const self: *RunResources = @ptrCast(@alignCast(raw));
+        const permission = self.permission_snapshot orelse return .deny;
+        switch (imported.source()) {
+            .core_safety, .active_skill, .session_memory => if (imported.resolved()) |decision| return if (decision == .ask) .deny else decision,
+            .none, .settings => {},
+        }
+        const identity = self.facade.permissionToolIdentityFor(name, self.servers) catch return .deny;
+        const rule_name = if (self.servers) |servers| mcp_configured.Surface.permissionRuleNameFor(allocator, servers, name) catch return .deny else null;
+        defer if (rule_name) |owned| allocator.free(owned);
+        var match = permission.match_ctx;
+        match.alloc = allocator;
+        const explicit = session_permission.evaluateExplicit(permission.settings, &match, rule_name orelse name, arguments);
+        const digest = session_permission.digestCanonicalArguments(allocator, arguments, .{}) catch return .deny;
+        var target = session_permission.deriveFileTarget(allocator, identity, arguments, .{
+            .home = permission.match_ctx.home,
+            .base_dir = permission.match_ctx.cwd,
+            .resolve_relative = true,
+        }) catch return .deny;
+        defer if (target) |*value| value.deinit(allocator);
+        const fallback: session_permission.Decision = if (identity.namespace == .builtin) .ask else switch (permission.effectiveMode()) {
+            .bypass_permissions, .bypass => .allow,
+            .dont_ask => .deny,
+            .default, .accept_edits, .auto, .prompt => .ask,
+        };
+        const result = self.facade.permission_state.decide(identity, .{ .arguments_digest = digest, .file_target = if (target) |value| value.digest else null }, explicit, .{ .decision = fallback, .source = .mode_fallback }) catch return .deny;
+        if (identity.namespace == .builtin and result.source == .mode_fallback) return null;
+        return switch (result.decision) {
+            .allow => .allow,
+            .ask, .deny => .deny,
+        };
+    }
+
+    fn decide(raw: *anyopaque, name: []const u8, arguments: []const u8, imported: core.permission.ImportedPermissionDecision) ?core.permission.PermissionResult {
+        const self: *RunResources = @ptrCast(@alignCast(raw));
+        return self.facade.permissionDecisionFor(name, arguments, imported, self.servers);
+    }
+};
+
+const ConfiguredChanges = struct {
+    session: *core.agent_session.AgentSession,
+    servers: *const core.mcp_configured.Servers,
+    sent: bool = false,
+
+    fn hook(self: *ConfiguredChanges) core.tool_changes.Hook {
+        return .{ .ctx = self, .refresh_fn = refresh };
+    }
+
+    fn refresh(raw: *anyopaque, gpa: std.mem.Allocator, _: ?*const core.util_abort.AbortSignal) core.tool_changes.Refresh {
+        const self: *ConfiguredChanges = @ptrCast(@alignCast(raw));
+        if (self.sent) return .{};
+        const previous = self.session.configured_generation_seen;
+        const source = if (previous != 0 and previous != self.servers.generation) self.servers.events.items else &.{};
+        const events = gpa.alloc([]const u8, source.len) catch return .{};
+        var copied: usize = 0;
+        for (source, events) |line, *event| {
+            event.* = gpa.dupe(u8, line) catch {
+                for (events[0..copied]) |owned| gpa.free(owned);
+                gpa.free(events);
+                return .{};
+            };
+            copied += 1;
+        }
+        self.session.configured_generation_seen = self.servers.generation;
+        self.sent = true;
+        return .{ .events = events };
     }
 };
 
@@ -804,6 +1015,7 @@ const AbiSession = struct {
     const CallState = enum { idle, running, compacting, mutating, checkpointing, destroying };
 
     callbacks: wire.SessionCallbacksV1,
+    task_fingerprint: u64 = std.hash.Wyhash.hash(0, "[]"),
     callback_status: std.atomic.Value(u32),
     facade_poisoned: std.atomic.Value(bool),
     core_session: *core.agent_session.AgentSession,
@@ -818,6 +1030,7 @@ const AbiSession = struct {
     /// Borrowed only while one synchronous Run is admitted. Permission uses
     /// it to resolve the model-facing alias back to canonical MCP identity.
     active_mcp_environment: ?*const mcp_session.Environment = null,
+    active_configured_surface: ?*const mcp_configured.Surface = null,
     /// The innermost synchronous fork projector supplies exact child
     /// tool-call identity to Permission provenance. Nested forks restore the
     /// outer projector when their own scope quiesces.
@@ -943,6 +1156,10 @@ const AbiSession = struct {
         imported: core.permission.ImportedPermissionDecision,
     ) ?core.permission.PermissionResult {
         const self: *AbiSession = @ptrCast(@alignCast(raw));
+        return self.permissionDecisionFor(tool_name, arguments_json, imported, null);
+    }
+
+    fn permissionDecisionFor(self: *AbiSession, tool_name: []const u8, arguments_json: []const u8, imported: core.permission.ImportedPermissionDecision, configured: ?*const core.mcp_configured.Servers) ?core.permission.PermissionResult {
         self.pending_permission = null;
         const mcp_entry = if (self.active_mcp_environment) |mcp_bound|
             mcp_bound.findModelTool(tool_name)
@@ -950,11 +1167,13 @@ const AbiSession = struct {
             null;
         const explicit_name_owned = if (mcp_entry) |entry|
             entry.permissionRuleName(allocator) catch return .deny
+        else if (configured) |servers|
+            mcp_configured.Surface.permissionRuleNameFor(allocator, servers, tool_name) catch return .deny
         else
             null;
         defer if (explicit_name_owned) |name| allocator.free(name);
         const explicit_name = explicit_name_owned orelse tool_name;
-        const tool = self.permissionToolIdentity(tool_name) catch return .deny;
+        const tool = self.permissionToolIdentityFor(tool_name, configured) catch return .deny;
         const digest = session_permission.digestCanonicalArguments(
             allocator,
             arguments_json,
@@ -989,7 +1208,10 @@ const AbiSession = struct {
                 },
             }
         }
-        var match_context = self.core_session.permission_ctx.match_ctx;
+        const permission_context = &self.core_session.permission_ctx;
+        const settings = if (permission_context.inherited) |lent| lent.borrowedSettings() else permission_context.settings;
+        var match_context = permission_context.match_ctx;
+        if (permission_context.inherited) |lent| match_context.additional_dirs = lent.additional_dirs;
         if (match_context.alloc == null)
             match_context.alloc = self.core_session.permission_ctx.allocator;
         const imported_decision = imported.resolved();
@@ -1007,9 +1229,9 @@ const AbiSession = struct {
                 .ask => .ask,
                 .allow => .allow,
             }
-        else if (self.core_session.permission_ctx.settings != null)
+        else if (settings != null)
             session_permission.evaluateExplicit(
-                self.core_session.permission_ctx.settings,
+                settings,
                 &match_context,
                 explicit_name,
                 arguments_json,
@@ -1021,7 +1243,8 @@ const AbiSession = struct {
         } else .undecided;
         // The mode decisions run under: one the Session's settings disable is
         // decided as `default` (decision.effectiveMode), here as in the shared layer.
-        const permission_mode = self.core_session.permission_ctx.effectiveMode();
+        const stored_mode = permission_context.modeValue();
+        const permission_mode = if (settings != null and !settings.?.allowsMode(stored_mode)) .default else stored_mode;
         const external_fallback: session_permission.Decision = if (tool.namespace == .builtin)
             .ask
         else switch (permission_mode) {
@@ -1097,7 +1320,7 @@ const AbiSession = struct {
     fn fileTargetContext(self: *const AbiSession) core.tool_file_target.Context {
         return .{
             .home = self.core_session.workspace.home,
-            .base_dir = self.core_session.workspace.root,
+            .base_dir = self.core_session.workingRoot(),
             .resolve_relative = true,
         };
     }
@@ -1106,6 +1329,12 @@ const AbiSession = struct {
         self: *AbiSession,
         tool_name: []const u8,
     ) session_permission.Error!session_permission.ToolIdentity {
+        return self.permissionToolIdentityFor(tool_name, if (self.active_configured_surface) |surface| surface.servers else null);
+    }
+
+    fn permissionToolIdentityFor(self: *AbiSession, tool_name: []const u8, configured: ?*const core.mcp_configured.Servers) session_permission.Error!session_permission.ToolIdentity {
+        if (configured) |servers|
+            if (try mcp_configured.Surface.permissionIdentityFor(allocator, servers, tool_name)) |identity| return identity;
         if (self.active_mcp_environment) |mcp_bound|
             if (mcp_bound.findModelTool(tool_name)) |entry|
                 return entry.permissionIdentity();
@@ -1634,7 +1863,7 @@ const AbiSession = struct {
         const callback = self.callbacks.on_event orelse return true;
         var event_arena = std.heap.ArenaAllocator.init(allocator);
         defer event_arena.deinit();
-        const public_event = (protocol_v1.event(event_arena.allocator(), event) catch {
+        const public_event = (protocol_v1.eventWithFlags(event_arena.allocator(), event, self.callbacks.flags) catch {
             self.recordCallbackStatus(wire.STATUS_OUT_OF_MEMORY);
             return false;
         }) orelse return true;
@@ -1648,6 +1877,73 @@ const AbiSession = struct {
         const accepted = callback(self.callbacks.ctx, &run, view(json)) == wire.EVENT_CONTINUE;
         if (!accepted) self.recordCallbackStatus(wire.STATUS_CALLBACK_FAILED);
         return accepted;
+    }
+
+    fn configChanged(raw: *anyopaque, change: core.protocol.ui_event.ConfigChange) void {
+        const self: *AbiSession = @ptrCast(@alignCast(raw));
+        self.core_session.emitLifecycleEvent(.{ .config_changed = change });
+    }
+
+    fn pendingInput(raw: *anyopaque, identity: core.agent_session.RunIdentity) !bool {
+        const self: *AbiSession = @ptrCast(@alignCast(raw));
+        const callback = self.callbacks.on_pending_input orelse return false;
+        const run = self.runContext(&identity);
+        return switch (callback(self.callbacks.ctx, &run)) {
+            0 => false,
+            1 => true,
+            else => {
+                self.recordCallbackStatus(wire.STATUS_CALLBACK_FAILED);
+                return error.CallbackFailed;
+            },
+        };
+    }
+
+    fn emitSessionEvent(raw: *anyopaque, _: core.session_id.SessionId, event: core.protocol.ui_event.CoreEvent) void {
+        const self: *AbiSession = @ptrCast(@alignCast(raw));
+        if (self.facade_poisoned.load(.acquire)) return;
+        const callback = self.callbacks.on_event orelse return;
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const projected = (protocol_v1.eventWithFlags(arena.allocator(), event, self.callbacks.flags) catch {
+            self.recordCallbackStatus(wire.STATUS_OUT_OF_MEMORY);
+            self.facade_poisoned.store(true, .release);
+            return;
+        }) orelse return;
+        const json = encodePublicEventJson(allocator, projected) catch {
+            self.recordCallbackStatus(wire.STATUS_OUT_OF_MEMORY);
+            self.facade_poisoned.store(true, .release);
+            return;
+        };
+        defer allocator.free(json);
+        if (callback(self.callbacks.ctx, null, view(json)) == wire.EVENT_CONTINUE) return;
+        self.recordCallbackStatus(wire.STATUS_CALLBACK_FAILED);
+        self.facade_poisoned.store(true, .release);
+    }
+
+    fn pollEvents(self: *AbiSession) !void {
+        var ledger = try self.core_session.tasks.snapshotLedger(allocator);
+        defer ledger.deinit();
+        const encoded = try std.json.Stringify.valueAlloc(allocator, ledger.tasks, .{});
+        defer allocator.free(encoded);
+        const fingerprint = std.hash.Wyhash.hash(0, encoded);
+        if (fingerprint != self.task_fingerprint) {
+            self.core_session.emitLifecycleEvent(.{ .tasks_changed = .invalidated });
+            if (self.callback_status.load(.acquire) != wire.STATUS_OK) return error.CallbackFailed;
+            self.task_fingerprint = fingerprint;
+        }
+        const registry = if (self.core_session.agent_jobs) |*registry| registry else return;
+        const completed = try registry.drainNewlyDoneForSession(allocator, self.core_session.session_id);
+        defer core.agent_job_registry.AgentJobRegistry.freeDoneInfos(allocator, completed);
+        for (completed) |job| {
+            self.core_session.emitLifecycleEvent(.{ .agent_lifecycle = .{ .done = .{
+                .id = job.id,
+                .state = @tagName(job.status),
+                .turns = job.turns,
+                .tool_calls = job.tool_calls,
+                .tokens = job.tokens,
+            } } });
+            if (self.callback_status.load(.acquire) != wire.STATUS_OK) return error.CallbackFailed;
+        }
     }
 
     fn requestUi(raw: *anyopaque, identity: core.agent_session.RunIdentity, response_allocator: std.mem.Allocator, req: *const ui_request.UiRequest, out: *ui_request.UiResponse) anyerror!ui_request.RequestOutcome {
@@ -2856,6 +3152,7 @@ const AbiSession = struct {
             .prompt_profile = prompt_profile,
             .prompt_manifest = prompt_manifest,
             .run_control = self.core_session.run_control,
+            .abandoned_run_notice = if (self.core_session.abandoned_run_notice) |notice| try a.dupe(u8, notice) else null,
         };
     }
 
@@ -3302,6 +3599,7 @@ const AbiSession = struct {
         if (self.facade_poisoned.load(.acquire)) return error.InvalidSessionState;
         if (!self.tryBeginMutation()) return error.SessionBusy;
         defer self.finishMutation();
+        if (selectors.len != 0 and self.core_session.runPolicy().configured_mcp) return error.InvalidSelection;
         if (selectors.len == 0 and self.mcp_selection == null) return;
         const runtime_owner = self.runtime orelse return error.InvalidSessionState;
         const manager = if (runtime_owner.mcp_manager) |*value| value else return error.InvalidMcpBinding;
@@ -3413,6 +3711,15 @@ const AbiSession = struct {
     /// Resolve the Session's copied selectors against the latest published
     /// Runtime generation. The returned View owns the generation lease for
     /// exactly one synchronous Run.
+    fn configuredMcpServers(self: *AbiSession, abort: *const @import("metacodes-base").util.abort.AbortSignal) !?*core.mcp_configured.Servers {
+        if (!self.core_session.runPolicy().configured_mcp) return null;
+        const runtime_owner = self.runtime orelse return null;
+        const servers = runtime_owner.configured_mcp.latest() orelse return null;
+        errdefer servers.release();
+        try servers.awaitReady(abort);
+        return servers;
+    }
+
     fn materializeMcpRunView(self: *AbiSession) !?mcp_session.View {
         const selection = if (self.mcp_selection) |*value| value else return null;
         if (selection.selectors.len == 0) return null;
@@ -3634,6 +3941,7 @@ const AbiSession = struct {
     const RootRunInput = union(enum) {
         text: []const u8,
         parts: []const core.message.UserContentPart,
+        continue_history,
     };
 
     fn runTextWithBoundSkills(
@@ -3706,6 +4014,15 @@ const AbiSession = struct {
         const preflight = switch (input) {
             .text => |prompt| try self.preflightRootRecords(&.{prompt}),
             .parts => |parts| try self.preflightRootParts(parts),
+            .continue_history => continuation: {
+                var lease = try self.core_session.snapshotCommittedForRunMeasurement();
+                core.agent_session.checkContinuableHistory(lease.conversation) catch |err| {
+                    lease.deinit();
+                    return err;
+                };
+                lease.deinit();
+                break :continuation try self.preflightRootRecords(&.{});
+            },
         };
         var budget_controller = session_budget.Controller.init(
             allocator,
@@ -3774,6 +4091,36 @@ const AbiSession = struct {
         var mcp_environment_live = mcp_environment != null;
         defer if (mcp_environment_live) mcp_environment.?.deinit();
 
+        var admitted = try self.core_session.admitRun(run_id, .{ .ctx = self, .emit = AbiSession.emit });
+        errdefer _ = admitted.finishWithoutConversation() catch {};
+        admitted.stream_retry_budget = stream_retry_budget;
+        if (!self.startRunState(identity.session_id, run_id)) return error.CallbackFailed;
+        const configured_servers = self.configuredMcpServers(admitted.abortSignal()) catch |err| {
+            const completion = try admitted.finishWithoutConversation();
+            if (err == error.Aborted or completion.aborted) return .aborted;
+            return err;
+        };
+        defer if (configured_servers) |servers| servers.release();
+        const base_surface = if (mcp_environment) |*environment|
+            environment.surface()
+        else
+            core.agent_session.RunToolSurface{ .definitions = self.core_session.tools.definitions, .dispatcher = self.core_session.tools.dispatcher() };
+        var configured_surface: ?mcp_configured.Surface = if (configured_servers) |servers|
+            try mcp_configured.Surface.init(allocator, base_surface, servers, self.core_session.runPolicy().defer_mcp_tools)
+        else
+            null;
+        defer if (configured_surface) |*value| value.deinit();
+        self.active_configured_surface = if (configured_surface) |*value| value else null;
+        defer self.active_configured_surface = null;
+        const resources = if (configured_servers != null or binding != null) try RunResources.create(self, configured_servers, binding) else null;
+        defer if (resources) |value| value.release();
+        var resource_scope: ?RunResources.Scope = if (resources) |value| value.enter() else null;
+        defer if (resource_scope) |*scope| scope.deinit();
+        var changes: ?ConfiguredChanges = if (configured_servers) |servers| .{ .session = self.core_session, .servers = servers } else null;
+        self.core_session.run_tool_changes = if (changes) |*value| value.hook() else null;
+        defer self.core_session.run_tool_changes = null;
+        const configured_base = if (configured_surface) |*value| value.surface() else base_surface;
+
         var skill_environment: ?model_skill_tool.Environment = if (has_model_skill) blk: {
             const root_frame = self.policy_root orelse return error.InvalidSessionState;
             const value = binding.?;
@@ -3788,44 +4135,25 @@ const AbiSession = struct {
                 .abort = &self.core_session.abort_signal,
                 .event_sink = .{ .ctx = self, .emit = AbiSession.emit },
                 .max_turns = max_turns,
-                .base_surface = if (mcp_environment) |*environment|
-                    environment.surface()
-                else
-                    null,
+                .base_surface = configured_base,
                 .base_policy = if (mcp_environment) |*environment|
                     environment.executionPolicy()
                 else
                     null,
                 .mcp_view = if (has_mcp) &mcp_run_view.? else null,
+                .configured_servers = configured_servers,
                 .budget_controller = &budget_controller,
                 .permission_owner = self.permissionForkOwner(),
             });
         } else null;
         var skill_environment_live = skill_environment != null;
         defer if (skill_environment_live) skill_environment.?.deinit() catch {};
-
-        var admitted = try self.core_session.admitRun(
-            run_id,
-            .{ .ctx = self, .emit = AbiSession.emit },
-        );
-        // Revision 28 (#452): the Host's re-issue budget for this Run's own
-        // model requests.
-        admitted.stream_retry_budget = stream_retry_budget;
-        if (!self.startRunState(identity.session_id, run_id)) {
-            _ = admitted.finishWithoutConversation() catch {};
-            return error.CallbackFailed;
-        }
-        self.active_mcp_environment = if (mcp_environment) |*environment| environment else null;
-        defer self.active_mcp_environment = null;
-        const inner_surface = if (skill_environment) |*environment|
-            environment.surface()
-        else if (mcp_environment) |*environment|
+        const run_surface = if (skill_environment) |*environment|
             environment.surface()
         else
-            core.agent_session.RunToolSurface{
-                .definitions = self.core_session.tools.definitions,
-                .dispatcher = self.core_session.tools.dispatcher(),
-            };
+            configured_base;
+        self.active_mcp_environment = if (mcp_environment) |*environment| environment else null;
+        defer self.active_mcp_environment = null;
         const execution_policy = if (skill_environment) |*environment|
             environment.executionPolicy()
         else if (mcp_environment) |*environment|
@@ -3834,7 +4162,7 @@ const AbiSession = struct {
             null;
         var budget_tools = session_budget.ToolEnvironment{
             .controller = &budget_controller,
-            .base = inner_surface,
+            .base = run_surface,
         };
         // Debug-only structural check on the fully composed Run directory
         // (budget∘skill∘mcp∘Selection): every advertised name must resolve
@@ -3849,6 +4177,12 @@ const AbiSession = struct {
                 );
         }
         const run_attempt = switch (input) {
+            .continue_history => admitted.continueHistoryWithToolSurfaceUsingProvider(
+                max_turns,
+                execution_policy,
+                budget_tools.surface(),
+                budget_provider.provider(),
+            ),
             .text => |prompt| admitted.runUserMessagesWithToolSurfaceUsingProvider(
                 &.{prompt},
                 max_turns,
@@ -3954,14 +4288,27 @@ const AbiSession = struct {
             _ = admitted.finishWithoutConversation() catch {};
             return error.CallbackFailed;
         }
+        const configured_servers = self.configuredMcpServers(admitted.abortSignal()) catch |err| {
+            const completion = try admitted.finishWithoutConversation();
+            if (err == error.Aborted or completion.aborted) return .aborted;
+            return err;
+        };
+        defer if (configured_servers) |servers| servers.release();
+        const binding = if (self.skill_binding) |*value| value else null;
+        const resources = if (configured_servers != null or binding != null) RunResources.create(self, configured_servers, binding) catch |err| {
+            _ = try admitted.finishWithoutConversation();
+            return err;
+        } else null;
+        var keep_resources = false;
+        defer if (!keep_resources) if (resources) |value| value.release();
         var activation = skill_activation.activate(allocator, plan, .{
             .materializations = materializations,
             .parent_frame = parent_frame,
             .abort = admitted.abortSignal(),
-            .project_dir = self.core_session.workspace.root,
+            .project_dir = self.core_session.workingRoot(),
             .session_id = admitted.identity().session_id.asSlice(),
             .sandbox = self.core_session.workspace.sandbox(),
-            .cwd_abs = self.core_session.workspace.root,
+            .cwd_abs = self.core_session.workingRoot(),
             .home_dir = self.core_session.workspace.home,
         }) catch |activation_error| {
             const completion = try admitted.finishWithoutConversation();
@@ -3980,6 +4327,7 @@ const AbiSession = struct {
             return .aborted;
         }
         keep_mcp_run_view = true;
+        keep_resources = true;
         return .{ .ready = .{
             .facade = self,
             .materializations = materializations,
@@ -3989,6 +4337,7 @@ const AbiSession = struct {
             .budget_provider = budget_provider,
             .invocation_record = invocation_record,
             .mcp_view = mcp_run_view,
+            .resources = resources,
         } };
     }
 };
@@ -4015,6 +4364,7 @@ const MaterializedSkillRun = struct {
     invocation_record: ?[]const u8,
     /// Exact catalog generation retained for this admitted Run.
     mcp_view: ?mcp_session.View,
+    resources: ?*RunResources = null,
     /// The Host's rendered context blocks for a Skill invocation Run (#534),
     /// borrowed from the synchronous external run. It leads the invocation
     /// record in the Session Conversation and, for a fork, the child's first
@@ -4027,6 +4377,8 @@ const MaterializedSkillRun = struct {
         max_turns: u32,
         stream_retry_budget: u8,
     ) anyerror!SkillExecution {
+        var resource_scope: ?RunResources.Scope = if (self.resources) |value| value.enter() else null;
+        defer if (resource_scope) |*scope| scope.deinit();
         var owned_invocation: ?[]u8 = null;
         defer if (owned_invocation) |record| allocator.free(record);
         const invocation_record = self.invocation_record orelse blk: {
@@ -4101,6 +4453,24 @@ const MaterializedSkillRun = struct {
             null;
         var mcp_environment_live = mcp_environment != null;
         defer if (mcp_environment_live) mcp_environment.?.deinit();
+        const configured_servers = if (self.resources) |value| value.servers else null;
+        var configured_surface: ?mcp_configured.Surface = if (configured_servers) |servers| mcp_configured.Surface.init(allocator, .{
+            .definitions = self.admitted.session.tools.definitions,
+            .dispatcher = self.admitted.session.tools.dispatcher(),
+        }, servers, self.admitted.session.runPolicy().defer_mcp_tools) catch |err| {
+            _ = try self.finishWithoutConversation();
+            return err;
+        } else null;
+        defer if (configured_surface) |*surface| surface.deinit();
+        const previous_configured_surface = self.facade.active_configured_surface;
+        self.facade.active_configured_surface = if (configured_surface) |*surface| surface else null;
+        defer self.facade.active_configured_surface = previous_configured_surface;
+        var changes: ?ConfiguredChanges = if (configured_servers) |servers| .{ .session = self.admitted.session, .servers = servers } else null;
+        self.admitted.session.run_tool_changes = if (changes) |*value| value.hook() else null;
+        defer self.admitted.session.run_tool_changes = null;
+        var configured_restriction: ?mcp_configured.Restriction = if (configured_servers) |servers| .{ .servers = servers, .parent = self.activation.frame.executionPolicy(), .rules = &root_mcp_restrictions } else null;
+        const configured_policy = if (configured_restriction) |*restriction| restriction.policy() else null;
+        const configured_base = if (configured_surface) |*surface| surface.surface() else null;
         var environment: ?model_skill_tool.Environment =
             if (model_skill_tool.Environment.hasModelInvocable(
                 binding.snapshot(),
@@ -4120,15 +4490,16 @@ const MaterializedSkillRun = struct {
                         .emit = AbiSession.emit,
                     },
                     .max_turns = max_turns,
-                    .base_surface = if (mcp_environment) |*mcp_env|
+                    .base_surface = if (configured_base) |surface| surface else if (mcp_environment) |*mcp_env|
                         mcp_env.surface()
                     else
                         null,
-                    .base_policy = if (mcp_environment) |*mcp_env|
+                    .base_policy = if (configured_policy) |policy| policy else if (mcp_environment) |*mcp_env|
                         mcp_env.executionPolicy()
                     else
                         null,
                     .mcp_view = if (has_mcp) &self.mcp_view.? else null,
+                    .configured_servers = configured_servers,
                     .budget_controller = budget_controller,
                     .permission_owner = self.facade.permissionForkOwner(),
                 }) catch |environment_error| {
@@ -4141,8 +4512,10 @@ const MaterializedSkillRun = struct {
         defer if (environment_live) environment.?.deinit() catch {};
         self.facade.active_mcp_environment = if (mcp_environment) |*mcp_env| mcp_env else null;
         defer self.facade.active_mcp_environment = null;
-        const inner_surface = if (environment) |*env|
+        const unrestricted_surface = if (environment) |*env|
             env.surface()
+        else if (configured_base) |surface|
+            surface
         else if (mcp_environment) |*mcp_env|
             mcp_env.surface()
         else
@@ -4150,8 +4523,12 @@ const MaterializedSkillRun = struct {
                 .definitions = self.admitted.session.tools.definitions,
                 .dispatcher = self.admitted.session.tools.dispatcher(),
             };
+        var captured_surface = @import("child_tool_policy.zig").Surface{ .inner = unrestricted_surface, .frame = self.activation.frame, .servers = configured_servers, .restrictions = &root_mcp_restrictions };
+        const inner_surface = if (environment != null) unrestricted_surface else captured_surface.surface();
         const execution_policy = if (environment) |*env|
             env.executionPolicy()
+        else if (configured_policy) |policy|
+            policy
         else if (mcp_environment) |*mcp_env|
             mcp_env.executionPolicy()
         else
@@ -4210,6 +4587,8 @@ const MaterializedSkillRun = struct {
         max_turns: u32,
         stream_retry_budget: u8,
     ) anyerror!SkillExecution {
+        var resource_scope: ?RunResources.Scope = if (self.resources) |value| value.enter() else null;
+        defer if (resource_scope) |*scope| scope.deinit();
         var owned_invocation: ?[]u8 = null;
         defer if (owned_invocation) |record| allocator.free(record);
         const invocation_record = self.invocation_record orelse blk: {
@@ -4259,6 +4638,7 @@ const MaterializedSkillRun = struct {
             .budget_controller = budget_controller,
             .budget_provider = budget_provider,
             .mcp_view = if (self.mcp_view) |*run_view| run_view else null,
+            .configured_servers = if (self.resources) |value| value.servers else null,
             .context_reminder = self.context_reminder,
         };
         // #534: the Host's context leads the invocation record the Session
@@ -4280,6 +4660,10 @@ const MaterializedSkillRun = struct {
     }
 
     fn releaseAssets(self: *MaterializedSkillRun) !void {
+        if (self.resources) |value| {
+            value.release();
+            self.resources = null;
+        }
         var cleanup_failed = false;
         self.activation.deinit() catch {
             cleanup_failed = true;
@@ -4318,6 +4702,7 @@ const ForkExecutorContext = struct {
     budget_controller: *session_budget.Controller,
     budget_provider: *session_budget.BudgetedProvider,
     mcp_view: ?*const mcp_session.View,
+    configured_servers: ?*const core.mcp_configured.Servers = null,
     /// The Host's context for a Skill invocation Run (#534): it leads the
     /// child's first user record, before the Skill body. Null for a
     /// model-invoked fork and for a Run without context.
@@ -4372,6 +4757,17 @@ const ForkExecutorContext = struct {
             null;
         var mcp_environment_live = mcp_environment != null;
         defer if (mcp_environment_live) mcp_environment.?.deinit();
+        var configured_surface: ?mcp_configured.Surface = if (self.configured_servers) |servers| try mcp_configured.Surface.init(output_allocator, .{
+            .definitions = self.session.tools.definitions,
+            .dispatcher = self.session.tools.dispatcher(),
+        }, servers, self.session.runPolicy().defer_mcp_tools) else null;
+        defer if (configured_surface) |*surface| surface.deinit();
+        const previous_configured_surface = self.facade.active_configured_surface;
+        self.facade.active_configured_surface = if (configured_surface) |*surface| surface else null;
+        defer self.facade.active_configured_surface = previous_configured_surface;
+        var configured_restriction: ?mcp_configured.Restriction = if (self.configured_servers) |servers| .{ .servers = servers, .parent = self.activation.frame.executionPolicy(), .rules = &root_mcp_restrictions } else null;
+        const configured_policy = if (configured_restriction) |*restriction| restriction.policy() else null;
+        const configured_base = if (configured_surface) |*surface| surface.surface() else null;
         var environment: ?model_skill_tool.Environment =
             if (model_skill_tool.Environment.hasModelInvocable(
                 binding.snapshot(),
@@ -4392,15 +4788,16 @@ const ForkExecutorContext = struct {
                     },
                     .max_turns = self.max_turns,
                     .agent_depth = child_depth,
-                    .base_surface = if (mcp_environment) |*mcp_env|
+                    .base_surface = if (configured_base) |surface| surface else if (mcp_environment) |*mcp_env|
                         mcp_env.surface()
                     else
                         null,
-                    .base_policy = if (mcp_environment) |*mcp_env|
+                    .base_policy = if (configured_policy) |policy| policy else if (mcp_environment) |*mcp_env|
                         mcp_env.executionPolicy()
                     else
                         null,
                     .mcp_view = if (has_mcp) self.mcp_view else null,
+                    .configured_servers = self.configured_servers,
                     .budget_controller = self.budget_controller,
                     .permission_owner = self.facade.permissionForkOwner(),
                 })
@@ -4408,8 +4805,10 @@ const ForkExecutorContext = struct {
                 null;
         var environment_live = environment != null;
         defer if (environment_live) environment.?.deinit() catch {};
-        const inner_surface = if (environment) |*env|
+        const unrestricted_surface = if (environment) |*env|
             env.surface()
+        else if (configured_base) |surface|
+            surface
         else if (mcp_environment) |*mcp_env|
             mcp_env.surface()
         else
@@ -4417,6 +4816,8 @@ const ForkExecutorContext = struct {
                 .definitions = self.session.tools.definitions,
                 .dispatcher = self.session.tools.dispatcher(),
             };
+        var captured_surface = @import("child_tool_policy.zig").Surface{ .inner = unrestricted_surface, .frame = self.activation.frame, .servers = self.configured_servers, .restrictions = &root_mcp_restrictions };
+        const inner_surface = if (environment != null) unrestricted_surface else captured_surface.surface();
         // The child runs on its own Conversation, discarded when it returns;
         // its tool results and assistant increments never reach the Session
         // checkpoint, so they reserve and cap but do not grow the durable
@@ -4436,6 +4837,8 @@ const ForkExecutorContext = struct {
         };
         const execution_policy = if (environment) |*env|
             env.executionPolicy()
+        else if (configured_policy) |policy|
+            policy
         else if (mcp_environment) |*mcp_env|
             mcp_env.executionPolicy()
         else
@@ -4502,6 +4905,10 @@ const ForkExecutorContext = struct {
                 .session = identity.session_id,
                 .agent_depth = child_depth,
                 .tool_dispatcher = child_surface.dispatcher,
+                .resource_lease = self.session.run_resources_lease,
+                .skills_set = self.session.run_skills,
+                .dyn_registry = if (self.configured_servers) |servers| &servers.registry else null,
+                .mcp_sessions = if (self.configured_servers) |servers| &servers.sessions_view else null,
                 .execution_policy = execution_policy,
                 .tool_observer = evidence.tool_observer,
                 .execution_boundary = evidence.execution_boundary,
@@ -4532,9 +4939,9 @@ const ForkExecutorContext = struct {
                     .model_tool => null,
                 },
                 .model_override = null,
-                .project_dir = self.session.workspace.root,
+                .project_dir = self.session.workingRoot(),
                 .sandbox = self.session.workspace.sandbox(),
-                .cwd_abs = self.session.workspace.root,
+                .cwd_abs = self.session.workingRoot(),
                 .resolve_relative_paths = true,
                 .home_dir = self.session.workspace.home,
                 .state_root = self.session.workspace.state_root,
@@ -4750,6 +5157,44 @@ fn parseMultimodalParts(
     }
     out_has_image.* = has_image;
     return parsed;
+}
+
+fn parseUserInputParts(arena: std.mem.Allocator, input: *const wire.RunInputV1, has_image: *bool) ![]const core.message.UserContentPart {
+    if (input.struct_size != @sizeOf(wire.RunInputV1) or !allZero(input.reserved) or
+        !canonicalEmpty(input.skill_id) or !canonicalEmpty(input.catalog_revision) or
+        !canonicalEmpty(input.arguments_json)) return error.InvalidUserInput;
+    has_image.* = false;
+    return switch (input.kind_code) {
+        wire.RUN_INPUT_TEXT => parts: {
+            if (input.parts != null or input.part_count != 0) return error.InvalidUserInput;
+            if (input.text.len > wire.MAX_PROMPT_BYTES_V1) return error.ResourceLimit;
+            const prompt = try text(input.text);
+            const result = try arena.alloc(core.message.UserContentPart, 1);
+            result[0] = .{ .text = prompt };
+            break :parts result;
+        },
+        wire.RUN_INPUT_MULTIMODAL => parts: {
+            if (!canonicalEmpty(input.text)) return error.InvalidUserInput;
+            break :parts try parseMultimodalParts(arena, input.parts, input.part_count, has_image);
+        },
+        else => error.InvalidUserInput,
+    };
+}
+
+fn preflightImageInput(self: *AbiSession, has_image: bool, out_error: ?*wire.OwnedBytesV1) u32 {
+    if (!has_image) return wire.STATUS_OK;
+    const resolution = self.core_session.provider.provider().imageInput(null);
+    if (resolution.supported) return wire.STATUS_OK;
+    return fail(
+        if (resolution.isUnknown()) wire.STATUS_IMAGE_INPUT_CAPABILITY_UNKNOWN else wire.STATUS_IMAGE_INPUT_UNSUPPORTED,
+        switch (resolution.source) {
+            .unknown => "image input capability of the Session model is unknown: no Host declaration, provider catalog entry or built-in model family covers it; declare it in SessionHostConfigV1.model_capabilities",
+            .host => "the Session model does not take image input (declared by the Host)",
+            .catalog => "the Session model does not take image input (declared by the provider catalog)",
+            .model_family => "the Session model does not take image input (built-in model family)",
+        },
+        out_error,
+    );
 }
 
 /// Wire validation of a prompt profile: layouts, codes and limits, every
@@ -5198,21 +5643,40 @@ fn sessionTranscript(config: *const wire.SessionCreateConfigV1, out_error: ?*wir
     }
     var saved_id: ?core.session_id.SessionId = null;
     if (saved_text.len != 0) {
-        const id = core.session_id.SessionId.fromSlice(saved_text) orelse
+        saved_id = hostSessionId(saved_text) orelse
             return .{ .refused = fail(wire.STATUS_INVALID_ARGUMENT, "saved_session_id is not a session id", out_error) };
-        if (std.mem.eql(u8, &id.bytes, &core.session_id.SessionId.single.bytes))
-            return .{ .refused = fail(wire.STATUS_INVALID_ARGUMENT, "saved_session_id is not a session id", out_error) };
-        saved_id = id;
     }
     const root = core.state_root.resolve() catch
         return .{ .refused = fail(wire.STATUS_INVALID_STATE, "persist_transcript needs a state root: pass RuntimeSettingsV1.state_dir or set METACODES_HOME", out_error) };
     return .{ .chosen = .{ .state_root = .{ .path = root.path }, .saved_id = saved_id } };
 }
 
+fn hostSessionId(id_text: []const u8) ?core.session_id.SessionId {
+    const id = core.session_id.SessionId.fromSlice(id_text) orelse return null;
+    if (std.mem.eql(u8, &id.bytes, &core.session_id.SessionId.single.bytes)) return null;
+    return id;
+}
+
+const NewSessionIdChoice = union(enum) {
+    refused: u32,
+    chosen: ?core.session_id.SessionId,
+};
+
+fn sessionNewId(config: *const wire.SessionCreateConfigV1, out_error: ?*wire.OwnedBytesV1) NewSessionIdChoice {
+    const new_text = text(config.new_session_id) catch |err|
+        return .{ .refused = failError(wire.STATUS_INVALID_ARGUMENT, err, out_error) };
+    if (new_text.len == 0) return .{ .chosen = null };
+    if (config.saved_session_id.len != 0)
+        return .{ .refused = fail(wire.STATUS_INVALID_ARGUMENT, "new_session_id and saved_session_id are exclusive", out_error) };
+    const id = hostSessionId(new_text) orelse
+        return .{ .refused = fail(wire.STATUS_INVALID_ARGUMENT, "new_session_id is not a session id", out_error) };
+    return .{ .chosen = id };
+}
+
 fn sessionCreateErrorStatus(err: anyerror) u32 {
     return switch (err) {
         error.OutOfMemory => wire.STATUS_OUT_OF_MEMORY,
-        error.TranscriptNotFound => wire.STATUS_INVALID_ARGUMENT,
+        error.TranscriptNotFound, error.TranscriptExists => wire.STATUS_INVALID_ARGUMENT,
         error.SessionAlreadyOpen => wire.STATUS_LOGICAL_SESSION_CONFLICT,
         error.NotRefreshed => wire.STATUS_MCP_NOT_REFRESHED,
         error.InvalidMcpBinding, error.InvalidSelection => wire.STATUS_INVALID_MCP_SELECTION,
@@ -5225,6 +5689,7 @@ fn sessionCreateErrorStatus(err: anyerror) u32 {
         error.ShellToolDisabled,
         error.EmptyCredential,
         error.InvalidCredentialByte,
+        error.RunControlRequiresRunJournal,
         => wire.STATUS_INVALID_ARGUMENT,
         error.CredentialTooLong => wire.STATUS_RESOURCE_LIMIT,
         error.RuntimeUnavailable => wire.STATUS_INVALID_STATE,
@@ -5239,6 +5704,7 @@ fn runErrorStatus(self: *const AbiSession, err: anyerror) u32 {
         error.StaleRun => wire.STATUS_STALE_RUN,
         error.InvalidSessionState => wire.STATUS_INVALID_STATE,
         error.CallbackFailed => self.callbackFailureStatus(),
+        error.NothingToContinue => wire.STATUS_INVALID_STATE,
         error.CheckpointBudgetRequired => wire.STATUS_CHECKPOINT_BUDGET_REQUIRED,
         error.ImageInputUnsupported => wire.STATUS_IMAGE_INPUT_UNSUPPORTED,
         else => wire.STATUS_CORE_ERROR,
@@ -6006,6 +6472,7 @@ fn runtimeCreateImpl(
 
     const self = allocator.create(AbiRuntime) catch return fail(wire.STATUS_OUT_OF_MEMORY, "allocating Runtime failed", out_error);
     self.mcp_manager = null;
+    self.configured_mcp = .{};
     var keep_self = false;
     defer if (!keep_self) allocator.destroy(self);
     self.catalogs = skill_catalog_handles.RuntimeCatalogs.init(allocator) catch |err|
@@ -6128,6 +6595,7 @@ fn runtimeCreateImpl(
         self.core_runtime.destroy() catch unreachable;
         return fail(wire.STATUS_RESOURCE_LIMIT, "Runtime tool count exceeds AgentCore ABI v1 limit", out_error);
     }
+    self.configured_mcp.catalog = &self.core_runtime.catalog;
     out.* = self.handle();
     keep_host_tools = true;
     keep_host_stream_tools = true;
@@ -6148,6 +6616,7 @@ fn runtimeDestroy(handle: ?*wire.RuntimeHandle, out_error: ?*wire.OwnedBytesV1) 
     self.core_runtime.destroy() catch |err|
         return failError(if (err == error.RuntimeBusy) wire.STATUS_BUSY else wire.STATUS_INVALID_STATE, err, out_error);
     if (self.mcp_manager) |*manager| manager.deinit();
+    self.configured_mcp.deinit();
     self.materializations.deinitFinal();
     self.catalogs.finishDestroy();
     destroy_committed = true;
@@ -6304,11 +6773,24 @@ fn lowerHexAlloc(
 
 fn encodeMcpCatalogDescription(
     output_allocator: std.mem.Allocator,
-    description: *const mcp_catalog.Description,
+    optional_description: ?*const mcp_catalog.Description,
+    configured: ?*const core.mcp_configured.Servers,
 ) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(output_allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    const empty = mcp_catalog.Description{
+        .arena = undefined,
+        .generation = 0,
+        .desired_revision = 0,
+        .active_revision = 0,
+        .convergence = .converged,
+        .fingerprint = [_]u8{0} ** 32,
+        .servers = &.{},
+        .tools = &.{},
+        .issues = &.{},
+    };
+    const description = optional_description orelse &empty;
     const servers = try a.alloc(McpCatalogServerJson, description.servers.len);
     for (description.servers, servers) |server, *dto| dto.* = .{
         .server_binding_identity = try lowerHexAlloc(a, &server.server_binding_identity),
@@ -6346,13 +6828,63 @@ fn encodeMcpCatalogDescription(
         .tools = tools,
         .issues = issues,
     };
-    const encoded = stringifyJson(output_allocator, dto) catch
-        return error.OutOfMemory;
-    if (encoded.len > wire.MAX_DESCRIPTION_JSON_BYTES_V1) {
-        output_allocator.free(encoded);
-        return error.ResourceLimit;
+    const catalog_json = try stringifyJson(a, dto);
+    var out: std.Io.Writer.Allocating = .init(a);
+    try out.writer.writeAll(catalog_json[0 .. catalog_json.len - 1]);
+    if (configured) |configured_servers| {
+        try out.writer.writeAll(",\"configured\":");
+        try configured_servers.writeDescription(&out.writer);
     }
-    return encoded;
+    try out.writer.writeByte('}');
+    if (out.written().len > wire.MAX_DESCRIPTION_JSON_BYTES_V1) return error.ResourceLimit;
+    return output_allocator.dupe(u8, out.written());
+}
+
+const ConfiguredMcpRequest = struct {
+    workspace_root: []const u8,
+    cwd: ?[]const u8 = null,
+    server: ?[]const u8 = null,
+};
+
+fn mcpConnectConfigured(
+    runtime_handle: ?*wire.RuntimeHandle,
+    request_json: wire.BytesViewV1,
+    out_result_json: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_result_json) |out| out.* = .{ .ptr = null, .len = 0 };
+    emptyError(out_error);
+    const runtime = runtimeFrom(runtime_handle orelse
+        return fail(wire.STATUS_INVALID_ARGUMENT, "runtime is required", out_error));
+    const out = out_result_json orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_result_json is required", out_error);
+    const request_bytes = jsonRequest(request_json, out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+    const request = provider_config.parse(ConfiguredMcpRequest, arena, request_bytes, &failure) catch
+        return jsonFailed(failure, out, out_error);
+    if (!std.fs.path.isAbsolute(request.workspace_root) or (request.cwd != null and !std.fs.path.isAbsolute(request.cwd.?)))
+        return fail(wire.STATUS_INVALID_ARGUMENT, "workspace_root and cwd must be absolute paths", out_error);
+    const root = auth_login.resolvedRoot(&failure) catch return jsonFailed(failure, out, out_error);
+    var runtime_call = runtime.catalogs.enterCall() catch |err| return failError(catalogLifecycleStatus(err), err, out_error);
+    defer runtime_call.deinit();
+    const servers = runtime.configured_mcp.connect(allocator, .{
+        .io = auth_login.processIo(),
+        .state_root = root,
+        .home = @import("platform").paths.homeDir() orelse "",
+        .cwd = request.cwd orelse request.workspace_root,
+        .workspace_root = request.workspace_root,
+        .codex_home = @import("platform").paths.codexHomeEnv() orelse "",
+    }, "metacodes", request.server) catch |err| return failError(if (err == error.Busy) wire.STATUS_BUSY else if (err == error.InvalidServer or err == error.InvalidWorkspaceRoot) wire.STATUS_INVALID_ARGUMENT else inputErrorStatus(err), err, out_error);
+    defer servers.release();
+    var description: std.Io.Writer.Allocating = .init(allocator);
+    servers.writeDescription(&description.writer) catch {
+        description.deinit();
+        return fail(wire.STATUS_OUT_OF_MEMORY, "out of memory", out_error);
+    };
+    const encoded = description.toOwnedSlice() catch return fail(wire.STATUS_OUT_OF_MEMORY, "out of memory", out_error);
+    return ownedJson(out, encoded);
 }
 
 fn runtimeRefreshMcp(
@@ -6453,16 +6985,22 @@ fn runtimeDescribeMcp(
     var runtime_call = runtime.catalogs.enterCall() catch |err|
         return failError(catalogLifecycleStatus(err), err, out_error);
     defer runtime_call.deinit();
-    const manager = if (runtime.mcp_manager) |*value| value else return fail(wire.STATUS_INVALID_STATE, "Runtime has no MCP manager", out_error);
-    var description = manager.describeCurrent(allocator) catch |err|
-        return failError(switch (err) {
-            error.NotRefreshed => wire.STATUS_MCP_NOT_REFRESHED,
-            error.OutOfMemory => wire.STATUS_OUT_OF_MEMORY,
-            error.ResourceLimit => wire.STATUS_RESOURCE_LIMIT,
-            else => wire.STATUS_CORE_ERROR,
-        }, err, out_error);
-    defer description.deinit();
-    const encoded = encodeMcpCatalogDescription(allocator, &description) catch |err|
+    const configured = runtime.configured_mcp.latest();
+    defer if (configured) |servers| servers.release();
+    if (configured) |servers| if (servers.settled()) servers.publish();
+    var description: ?mcp_catalog.Description = if (runtime.mcp_manager) |*manager|
+        manager.describeCurrent(allocator) catch |err| switch (err) {
+            error.NotRefreshed => if (configured != null) null else return failError(wire.STATUS_MCP_NOT_REFRESHED, err, out_error),
+            error.OutOfMemory => return failError(wire.STATUS_OUT_OF_MEMORY, err, out_error),
+            error.ResourceLimit => return failError(wire.STATUS_RESOURCE_LIMIT, err, out_error),
+            else => return failError(wire.STATUS_CORE_ERROR, err, out_error),
+        }
+    else if (configured != null)
+        null
+    else
+        return fail(wire.STATUS_INVALID_STATE, "Runtime has no MCP manager", out_error);
+    defer if (description) |*value| value.deinit();
+    const encoded = encodeMcpCatalogDescription(allocator, if (description) |*value| value else null, configured) catch |err|
         return failError(inputErrorStatus(err), err, out_error);
     out.* = .{ .ptr = encoded.ptr, .len = encoded.len };
     return wire.STATUS_OK;
@@ -6494,6 +7032,7 @@ const SessionBuildConfig = struct {
     authority_issue_seeds: []const session_authority.AuthorityIssueSeed = &.{},
     budget_profile: session_budget.Profile = .{},
     run_journal: core.agent_session.RunJournalConfig = .ephemeral,
+    run_control: core.agent_session.RunControlConfig = .{},
     /// Validated; borrowed for the call.
     prompt_profile: core.prompt_sections.Profile = .{},
     /// Revision 21 Host declarations; validated, borrowed for the call.
@@ -6501,6 +7040,7 @@ const SessionBuildConfig = struct {
     /// Revision 24: team membership, borrowed for the call (issue #277).
     team: ?core.agent_session.TeamConfig = null,
     transcript: ?TranscriptPersistence = null,
+    new_session_id: ?core.session_id.SessionId = null,
 };
 
 const TranscriptPersistence = struct {
@@ -6517,6 +7057,17 @@ const SavedTranscriptRead = struct {
         const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{self.dir}) catch return error.TranscriptNotFound;
         if (!pfs.exists(file.ptr)) return error.TranscriptNotFound;
         try core.transcript.loadTranscript(conversation, self.dir, allocator);
+    }
+};
+
+const AbsentTranscript = struct {
+    dir: []const u8,
+
+    fn read(ctx: *anyopaque, _: *core.conversation.Conversation) core.agent_session.RestoredSessionState.ReadError!void {
+        const self: *AbsentTranscript = @ptrCast(@alignCast(ctx));
+        var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{self.dir}) catch return error.PathTooLong;
+        if (pfs.exists(file.ptr)) return error.TranscriptExists;
     }
 };
 
@@ -6824,6 +7375,8 @@ fn buildAbiSession(
         config.provider_kind,
         config.protocol_kind_code,
     ) orelse return error.InvalidProviderProtocol;
+    var workspace = config.workspace;
+    if (workspace.state_root.len == 0) workspace.state_root = runtime_settings.stateDirectoryOverride();
     const core_config = core.agent_session.SessionConfig{
         .provider_kind = config.provider_kind,
         .openai_protocol = openai_protocol,
@@ -6832,12 +7385,13 @@ fn buildAbiSession(
         .base_url = config.base_url,
         .permission_mode = config.permission_mode,
         .permission_rules = config.permission_rules,
-        .workspace = config.workspace,
+        .workspace = workspace,
         .kg_state_root = if (core.state_root.resolve()) |resolved| resolved.path else |_| "",
         .kg_service_executable = runtime_settings.kgServiceExecutable(),
         .metask_ledger = usesMetaskGateway(config.base_url),
         .artifact_store = .session_under_workspace_home,
         .run_journal = config.run_journal,
+        .run_control = config.run_control,
         .allowed_tools = config.allowed_tools,
         // Always attach the AgentCore requester. A missing Host callback is a
         // typed `unavailable` outcome with provenance, never an implicit
@@ -6857,6 +7411,12 @@ fn buildAbiSession(
     var saved_conversation = core.conversation.Conversation.init(allocator);
     defer saved_conversation.deinit();
     var saved_read: SavedTranscriptRead = .{ .dir = saved_dir orelse "" };
+    const new_dir: ?[]u8 = if (config.new_session_id) |id| if (config.transcript) |persistence|
+        try core.transcript.sessionDir(allocator, persistence.state_root, config.workspace.root, id)
+    else
+        null else null;
+    defer if (new_dir) |dir| allocator.free(dir);
+    var absent_read: AbsentTranscript = .{ .dir = new_dir orelse "" };
     self.core_session = if (config.restored) |decoded|
         try runtime.core_runtime.createRestoredSession(core_config, .{
             .session_id = decoded.descriptor.session_id,
@@ -6872,6 +7432,14 @@ fn buildAbiSession(
             .last_compact_id = 0,
             .conversation = &saved_conversation,
             .read_after_register = .{ .ctx = &saved_read, .read = SavedTranscriptRead.read },
+        })
+    else if (config.new_session_id) |id|
+        try runtime.core_runtime.createRestoredSession(core_config, .{
+            .session_id = id,
+            .last_run_id = 0,
+            .last_compact_id = 0,
+            .conversation = &saved_conversation,
+            .read_after_register = if (new_dir != null) .{ .ctx = &absent_read, .read = AbsentTranscript.read } else null,
         })
     else
         try runtime.core_runtime.createSession(core_config);
@@ -6894,6 +7462,12 @@ fn buildAbiSession(
     // AgentCore owns its Session rules. Disconnect the product-level
     // name-only memory and install the optional, otherwise inert shared seam.
     self.core_session.permission_ctx.session_rules = null;
+    if (self.callbacks.on_pending_input != null)
+        self.core_session.host_pending_input = .{ .ctx = self, .hasPendingFn = AbiSession.pendingInput };
+    if ((self.callbacks.flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) != 0) {
+        self.core_session.session_event_sink = .{ .ctx = self, .emit = AbiSession.emitSessionEvent };
+        self.core_session.permission_ctx.event_sink = .{ .ctx = self, .emitFn = AbiSession.configChanged };
+    }
     self.core_session.permission_ctx.decision_override = .{
         .ctx = self,
         .decideFn = AbiSession.permissionDecisionOverride,
@@ -7269,6 +7843,7 @@ const SessionDescriptionJson = struct {
     run_control: struct {
         project_rules: []const u8,
         abandoned_run: []const u8,
+        abandoned_notice: ?[]const u8,
     },
     session_id: []const u8,
     origin: []const u8,
@@ -7406,6 +7981,7 @@ fn encodeSessionDescription(
         .run_control = .{
             .project_rules = @tagName(description.run_control.project_rules),
             .abandoned_run = @tagName(description.run_control.abandoned_run),
+            .abandoned_notice = description.abandoned_run_notice,
         },
         .session_id = description.session_id.asSlice(),
         .origin = @tagName(description.origin),
@@ -7533,10 +8109,10 @@ fn sessionCreate(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const wire.
     const host = config.host orelse return fail(wire.STATUS_INVALID_ARGUMENT, "Session Host config is required", out_error);
     const callbacks = callbacks_ptr orelse return fail(wire.STATUS_INVALID_ARGUMENT, "session callbacks are required", out_error);
     const out = out_session orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_session is required", out_error);
-    if (config.struct_size != @sizeOf(wire.SessionCreateConfigV1) or config.reserved0 != 0 or config.reserved1 != 0 or
+    if (config.struct_size != @sizeOf(wire.SessionCreateConfigV1) or config.reserved0 != 0 or (config.run_control_flags & ~wire.RUN_CONTROL_ALL) != 0 or
         host.struct_size != @sizeOf(wire.SessionHostConfigV1) or
         callbacks.struct_size != @sizeOf(wire.SessionCallbacksV1) or callbacks.reserved0 != 0 or
-        !allZero(callbacks.reserved) or callbacks.on_event == null or
+        !allZero(callbacks.reserved) or (callbacks.flags & ~wire.CALLBACK_FLAGS_ALL) != 0 or callbacks.on_event == null or
         (callbacks.on_ui_request != null and callbacks.release_response == null))
         return fail(wire.STATUS_INVALID_ARGUMENT, "invalid Session create, Host, or callback config", out_error);
     const kind = provider(host.provider_kind_code) orelse
@@ -7566,6 +8142,10 @@ fn sessionCreate(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const wire.
     if (api_key.len == 0 or model.len == 0 or root.len == 0) return fail(wire.STATUS_INVALID_ARGUMENT, "api_key, model and workspace_root are required", out_error);
     if (refuseInvalidCredential(api_key, out_error)) |status| return status;
     const transcript_persistence = switch (sessionTranscript(config, out_error)) {
+        .refused => |status| return status,
+        .chosen => |chosen| chosen,
+    };
+    const new_session_id = switch (sessionNewId(config, out_error)) {
         .refused => |status| return status,
         .chosen => |chosen| chosen,
     };
@@ -7659,10 +8239,15 @@ fn sessionCreate(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const wire.
         .mcp_selectors = initial_mcp_selection,
         .budget_profile = budget_profile,
         .run_journal = run_journal,
+        .run_control = .{
+            .abandoned_run = if (config.run_control_flags & wire.RUN_CONTROL_RECORD_ABANDONED != 0) .record_abandoned else .fail_closed,
+            .project_rules = if (config.run_control_flags & wire.RUN_CONTROL_ENFORCE_PROJECT_RULES != 0) .enforced else .ignored,
+        },
         .prompt_profile = prompt_profile,
         .model_capabilities = model_capabilities,
         .team = team_config,
         .transcript = transcript_persistence,
+        .new_session_id = new_session_id,
     }) catch |err| {
         return failError(
             if (err == error.OutOfMemory)
@@ -7713,7 +8298,7 @@ fn sessionRestore(
         config.reserved0 != 0 or !allZero(config.reserved) or
         host.struct_size != @sizeOf(wire.SessionHostConfigV1) or
         callbacks.struct_size != @sizeOf(wire.SessionCallbacksV1) or
-        callbacks.reserved0 != 0 or !allZero(callbacks.reserved) or
+        callbacks.reserved0 != 0 or !allZero(callbacks.reserved) or (callbacks.flags & ~wire.CALLBACK_FLAGS_ALL) != 0 or
         callbacks.on_event == null or
         (callbacks.on_ui_request != null and callbacks.release_response == null) or
         source_raw.struct_size != @sizeOf(wire.CheckpointSourceV1) or
@@ -7888,6 +8473,67 @@ fn sessionDestroy(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBytesV1) 
         return failError(if (err == error.SessionBusy) wire.STATUS_BUSY else wire.STATUS_INVALID_STATE, err, out_error);
     };
     deinitAbiSession(self, runtime);
+    return wire.STATUS_OK;
+}
+
+fn sessionAppendInput(handle: ?*wire.SessionHandle, input_ptr: ?*const wire.RunInputV1, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    emptyError(out_error);
+    const self = sessionFrom(handle orelse return fail(wire.STATUS_INVALID_ARGUMENT, "session is required", out_error));
+    const runtime = self.runtime orelse return fail(wire.STATUS_INVALID_STATE, "Session has no owning Runtime", out_error);
+    var runtime_call = runtime.catalogs.enterCall() catch |err|
+        return failError(catalogLifecycleStatus(err), err, out_error);
+    defer runtime_call.deinit();
+    if (!self.tryBeginMutation()) return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
+    defer self.finishMutation();
+    if (self.facade_poisoned.load(.acquire)) return fail(wire.STATUS_INVALID_STATE, "Session is poisoned", out_error);
+    const input = input_ptr orelse return fail(wire.STATUS_INVALID_ARGUMENT, "RunInputV1 is required", out_error);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var has_image = false;
+    const parts = parseUserInputParts(arena.allocator(), input, &has_image) catch |err|
+        return failError(inputErrorStatus(err), err, out_error);
+    const image_status = preflightImageInput(self, has_image, out_error);
+    if (image_status != wire.STATUS_OK) return image_status;
+    const preflight = self.preflightRootParts(parts) catch |err|
+        return failError(if (err == error.CheckpointBudgetRequired) wire.STATUS_CHECKPOINT_BUDGET_REQUIRED else runErrorStatus(self, err), err, out_error);
+    self.core_session.appendIdleUserParts(parts) catch |err|
+        return failError(runErrorStatus(self, err), err, out_error);
+    self.commitDurableReplacement(preflight.projected_usage_bytes);
+    self.persistTranscript();
+    return wire.STATUS_OK;
+}
+
+fn sessionPollEvents(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    emptyError(out_error);
+    const self = sessionFrom(handle orelse return fail(wire.STATUS_INVALID_ARGUMENT, "session is required", out_error));
+    const runtime = self.runtime orelse return fail(wire.STATUS_INVALID_STATE, "Session has no owning Runtime", out_error);
+    var runtime_call = runtime.catalogs.enterCall() catch |err|
+        return failError(catalogLifecycleStatus(err), err, out_error);
+    defer runtime_call.deinit();
+    if (!self.tryBeginMutation()) return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
+    defer self.finishMutation();
+    if (self.facade_poisoned.load(.acquire)) return fail(wire.STATUS_INVALID_STATE, "Session is poisoned", out_error);
+    if ((self.callbacks.flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) == 0) return wire.STATUS_OK;
+    self.pollEvents() catch |err| {
+        if (err == error.OutOfMemory) self.recordCallbackStatus(wire.STATUS_OUT_OF_MEMORY);
+        return self.failOnRecordedCallbackFailure(out_error);
+    };
+    return wire.STATUS_OK;
+}
+
+fn sessionStopBackground(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    emptyError(out_error);
+    const self = sessionFrom(handle orelse return fail(wire.STATUS_INVALID_ARGUMENT, "session is required", out_error));
+    const runtime = self.runtime orelse
+        return fail(wire.STATUS_INVALID_STATE, "Session has no owning Runtime", out_error);
+    var runtime_call = runtime.catalogs.enterCall() catch |err|
+        return failError(catalogLifecycleStatus(err), err, out_error);
+    defer runtime_call.deinit();
+    if (!self.tryBeginMutation()) return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
+    defer self.finishMutation();
+    self.core_session.stopBackgroundWork() catch |err|
+        return failError(if (err == error.SessionBusy) wire.STATUS_BUSY else wire.STATUS_INVALID_STATE, err, out_error);
+    self.teamwork.deinit();
     return wire.STATUS_OK;
 }
 
@@ -8207,6 +8853,7 @@ fn sessionUpdatePermissionMode(
         return fail(wire.STATUS_INVALID_ARGUMENT, "unknown permission mode", out_error);
     self.updatePermissionModeAdmitted(mode) catch |err|
         return failError(sessionMutationStatus(err), err, out_error);
+    if (self.facade_poisoned.load(.acquire)) return self.failOnRecordedCallbackFailure(out_error);
     return wire.STATUS_OK;
 }
 
@@ -8372,6 +9019,12 @@ fn sessionRunInput(
     if (options.stream_retry_budget > wire.MAX_STREAM_RETRY_BUDGET_V1)
         return fail(wire.STATUS_RESOURCE_LIMIT, "stream_retry_budget exceeds AgentCore ABI v1 limit", out_error);
     const stream_retry_budget: u8 = @intCast(options.stream_retry_budget);
+    if (input.kind_code == wire.RUN_INPUT_CONTINUE_HISTORY and
+        (!canonicalEmpty(input.text) or !canonicalEmpty(input.skill_id) or
+            !canonicalEmpty(input.catalog_revision) or !canonicalEmpty(input.arguments_json) or
+            input.parts != null or input.part_count != 0 or
+            options.context_blocks != null or options.context_block_count != 0))
+        return fail(wire.STATUS_INVALID_ARGUMENT, "ContinueHistory has no input or context blocks", out_error);
     // Host context blocks become one <system-reminder> text part leading the
     // Run's user record: conversation content, so later requests keep it in
     // their cached prefix and checkpoints keep it byte for byte.
@@ -8416,6 +9069,23 @@ fn sessionRunInput(
             else => wire.STATUS_CORE_ERROR,
         }, err, out_error);
     const execution: SkillExecution = switch (input.kind_code) {
+        wire.RUN_INPUT_CONTINUE_HISTORY => self.runRootWithBoundSkills(
+            &runtime.materializations,
+            run_id,
+            .continue_history,
+            options.max_turns,
+            stream_retry_budget,
+        ) catch |err| {
+            if (err == error.CheckpointBudgetRequired) writeRunBudgetFields(self, out);
+            return self.reconcileRunFailure(
+                self.core_session.session_id,
+                run_id,
+                runErrorStatus(self, err),
+                err,
+                self.core_session.isPoisoned(),
+                out_error,
+            );
+        },
         wire.RUN_INPUT_TEXT, wire.RUN_INPUT_GOAL_CONTINUATION => text_run: {
             if (!canonicalEmpty(input.skill_id) or !canonicalEmpty(input.catalog_revision) or
                 !canonicalEmpty(input.arguments_json))
@@ -8423,10 +9093,10 @@ fn sessionRunInput(
             if (input.parts != null or input.part_count != 0)
                 return fail(wire.STATUS_INVALID_ARGUMENT, "TextInput parts must be null with zero count", out_error);
             const prompt = if (input.kind_code == wire.RUN_INPUT_TEXT) prompt: {
-                if (input.text.len > wire.MAX_PROMPT_BYTES_V1)
-                    return fail(wire.STATUS_RESOURCE_LIMIT, "prompt exceeds AgentCore ABI v1 limit", out_error);
-                break :prompt text(input.text) catch |err|
-                    return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
+                var has_image = false;
+                const parts = parseUserInputParts(context_scratch.allocator(), input, &has_image) catch |err|
+                    return failError(inputErrorStatus(err), err, out_error);
+                break :prompt parts[0].text;
             } else prompt: {
                 // Revision 23 (#277): the runtime writes the input from the
                 // Session's goal, which only this admitted call can change now.
@@ -8520,12 +9190,8 @@ fn sessionRunInput(
             var scratch = std.heap.ArenaAllocator.init(allocator);
             defer scratch.deinit();
             var has_image = false;
-            const parts = parseMultimodalParts(
-                scratch.allocator(),
-                input.parts,
-                input.part_count,
-                &has_image,
-            ) catch |err| return failError(inputErrorStatus(err), err, out_error);
+            const parts = parseUserInputParts(scratch.allocator(), input, &has_image) catch |err|
+                return failError(inputErrorStatus(err), err, out_error);
             const record_parts = if (context_reminder) |reminder| with_context: {
                 const all = scratch.allocator().alloc(core.message.UserContentPart, parts.len + 1) catch
                     return fail(wire.STATUS_OUT_OF_MEMORY, "out of memory", out_error);
@@ -8538,22 +9204,8 @@ fn sessionRunInput(
             // before admission and before any Provider request, so the Run ID stays
             // reusable and Conversation is untouched. An unknown capability is its
             // own status: a declaration fixes it, another model is not required.
-            if (has_image) {
-                const resolution = self.core_session.provider.provider().imageInput(null);
-                if (!resolution.supported) return fail(
-                    if (resolution.isUnknown())
-                        wire.STATUS_IMAGE_INPUT_CAPABILITY_UNKNOWN
-                    else
-                        wire.STATUS_IMAGE_INPUT_UNSUPPORTED,
-                    switch (resolution.source) {
-                        .unknown => "image input capability of the Session model is unknown: no Host declaration, provider catalog entry or built-in model family covers it; declare it in SessionHostConfigV1.model_capabilities",
-                        .host => "the Session model does not take image input (declared by the Host)",
-                        .catalog => "the Session model does not take image input (declared by the provider catalog)",
-                        .model_family => "the Session model does not take image input (built-in model family)",
-                    },
-                    out_error,
-                );
-            }
+            const image_status = preflightImageInput(self, has_image, out_error);
+            if (image_status != wire.STATUS_OK) return image_status;
             const multimodal_execution = self.runMultimodalWithBoundSkills(
                 &runtime.materializations,
                 run_id,
@@ -8985,6 +9637,11 @@ const session_control_api_v1 = wire.SessionControlApiV1{
     .rewind_to_user_message = sessionRewindToUserMessage,
     .set_run_policy = SessionJsonCall(sessionSetRunPolicy).run,
     .reload_hooks = SessionJsonCall(sessionReloadHooks).run,
+    .set_reasoning_effort = SessionJsonCall(sessionSetReasoningEffort).run,
+    .set_route = SessionJsonCall(sessionSetRoute).run,
+    .set_additional_directories = SessionJsonCall(sessionSetAdditionalDirectories).run,
+    .poll_events = sessionPollEvents,
+    .append_input = sessionAppendInput,
 };
 
 const skill_api_v1 = wire.SkillApiV1{
@@ -9011,6 +9668,7 @@ const mcp_api_v1 = wire.McpApiV1{
     .cancel_login = mcpCancelLogin,
     .release_login = mcpReleaseLogin,
     .logout = JsonCall(mcp_admin.logout).run,
+    .connect_configured = mcpConnectConfigured,
 };
 
 const goal_api_v1 = wire.GoalApiV1{
@@ -9102,7 +9760,66 @@ fn sessionSetRunPolicy(self: *AbiSession, request: []const u8, failure: *auth_lo
     if (!self.tryBeginMutation()) return sessionBusy(failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
-    return run_controls.setRunPolicy(self.core_session, request, failure);
+    const servers = if (self.runtime) |runtime_owner| runtime_owner.configured_mcp.latest() else null;
+    defer if (servers) |configured| configured.release();
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const policy = try run_controls.parsePolicy(scratch.allocator(), request, failure);
+    if (policy.configured_mcp) {
+        if (servers) |configured| {
+            if (!std.mem.eql(u8, configured.workspace_root, self.core_session.workspace.root))
+                return provider_config.reject(failure, wire.STATUS_INVALID_ARGUMENT, "configured MCP workspace differs from the Session workspace", "invalid_run_policy", &.{.{ .key = "problem", .value = "configured_mcp" }});
+        }
+        if (self.mcp_selection) |selection| if (selection.selectors.len != 0)
+            return provider_config.reject(failure, wire.STATUS_INVALID_ARGUMENT, "configured MCP and catalog selection are mutually exclusive", "invalid_run_policy", &.{.{ .key = "problem", .value = "configured_mcp" }});
+    }
+    return run_controls.setRunPolicy(self.core_session, request, servers != null, failure);
+}
+
+fn sessionSetReasoningEffort(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    defer self.finishMutation();
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    return session_route.setReasoningEffort(self.core_session, request, failure);
+}
+
+fn sessionSetAdditionalDirectories(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    defer self.finishMutation();
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    return session_route.setAdditionalDirectories(self.core_session, request, failure);
+}
+
+fn sessionSetRoute(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    defer self.finishMutation();
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const route = try session_route.parseRoute(arena_state.allocator(), request, failure);
+    var code_text: [16]u8 = undefined;
+    const kind = provider(route.provider_kind_code) orelse
+        return provider_config.invalid(failure, "unknown_provider", &.{.{ .key = "provider", .value = std.fmt.bufPrint(&code_text, "{d}", .{route.provider_kind_code}) catch "" }});
+    const protocol = coreOpenAiProtocol(kind, route.protocol_kind_code) orelse
+        return provider_config.invalid(failure, "unknown_protocol", &.{.{ .key = "protocol", .value = std.fmt.bufPrint(&code_text, "{d}", .{route.protocol_kind_code}) catch "" }});
+    if (route.model.len == 0 or route.api_key.len == 0)
+        return provider_config.invalid(failure, "missing_route_field", &.{});
+    if (route.model.len > wire.MAX_METADATA_STRING_BYTES_V1 or route.api_key.len > wire.MAX_CREDENTIAL_BYTES_V1)
+        return auth_login.refuse(failure, wire.STATUS_RESOURCE_LIMIT, "the route exceeds an AgentCore ABI v1 limit");
+    const projected = self.admitDurableReplacement(self.core_session.model.len, route.model.len) catch |err|
+        return auth_login.refuse(failure, sessionMutationStatus(err), @errorName(err));
+    const base_url = if (route.base_url) |url| (if (url.len == 0) null else url) else null;
+    try session_route.applyRoute(self.core_session, .{
+        .provider_kind = kind,
+        .openai_protocol = protocol,
+        .api_key = route.api_key,
+        .model = route.model,
+        .base_url = base_url,
+    }, failure);
+    self.core_session.metask_ledger = usesMetaskGateway(base_url);
+    self.commitDurableReplacement(projected);
+    self.setTranscriptModel(route.model);
+    return session_route.writeRoute(failure, route);
 }
 
 fn sessionReloadHooks(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
@@ -9154,6 +9871,7 @@ fn sessionRunShell(self: *AbiSession, request: []const u8, failure: *auth_login.
         return shellOverBudget(failure);
     }
     self.commitDurableReplacement(usage.total_bytes);
+    self.persistTranscript();
     return record.takeResult();
 }
 
@@ -9178,6 +9896,11 @@ fn sessionRequestBackground(handle: ?*wire.SessionHandle, run_id: u64, out_error
 fn jobsList(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
     return jobs_admin.list(self.core_session, request, failure);
+}
+
+fn jobsListTasks(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    return @import("task_ledger.zig").list(self.core_session, request, failure);
 }
 
 fn jobsDescribe(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
@@ -9231,6 +9954,8 @@ const jobs_api_v1 = wire.JobsApiV1{
     .describe = SessionJsonCall(jobsDescribe).run,
     .cancel = SessionJsonCall(jobsCancel).run,
     .take_due = SessionJsonCall(jobsTakeDue).run,
+    .list_tasks = SessionJsonCall(jobsListTasks).run,
+    .stop_all = sessionStopBackground,
 };
 
 const teamwork_api_v1 = wire.TeamworkApiV1{
@@ -9804,8 +10529,9 @@ test "ABI discovery is versioned" {
     try std.testing.expect(api.runtime != null);
     try std.testing.expect(api.session != null);
     try std.testing.expect(api.session_control != null);
-    try std.testing.expectEqual(@as(u32, 104), api.session_control.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 128), api.session_control.?.struct_size);
     try std.testing.expect(api.session_control.?.rewind_to_user_message != null);
+    try std.testing.expect(api.session_control.?.set_additional_directories != null);
     try std.testing.expect(api.skill != null);
     try std.testing.expect(api.mcp != null);
     try std.testing.expect(api.goal != null);
@@ -9815,7 +10541,7 @@ test "ABI discovery is versioned" {
     try std.testing.expect(api.provider.?.probe != null);
     try std.testing.expectEqual(@as(u32, 40), api.models.?.struct_size);
     try std.testing.expectEqual(@as(u32, 16), api.agents.?.struct_size);
-    try std.testing.expectEqual(@as(u32, 104), api.mcp.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 112), api.mcp.?.struct_size);
     try std.testing.expectEqual(@as(u32, 40), api.skill.?.struct_size);
 }
 
@@ -14102,7 +14828,7 @@ test "Revision 6 restore preserves Conversation and invalidates unavailable MCP 
 }
 
 test "ABI Runtime rejects process-only built-ins as invalid input" {
-    const names = [_]wire.BytesViewV1{view("PushNotification")};
+    const names = [_]wire.BytesViewV1{view("EnterWorktree")};
     var config = std.mem.zeroes(wire.RuntimeConfigV1);
     config.struct_size = @sizeOf(wire.RuntimeConfigV1);
     config.builtin_tools = &names;

@@ -93,6 +93,8 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(library.api.struct_size, 144)
 
     def test_revision_30_layouts_and_permission_mode_names(self) -> None:
+        self.assertEqual(ctypes.sizeof(_native.SessionCreateConfig), 80)
+        self.assertEqual(_native.SessionCreateConfig.new_session_id.offset, 64)
         self.assertEqual(ctypes.sizeof(_native.RuntimeConfig), 96)
         self.assertEqual(_native.RuntimeConfig.progress_updates.offset, 80)
         self.assertEqual(_native.RuntimeConfig.settings.offset, 88)
@@ -127,6 +129,23 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(result.segments[-1]["disposition"], "final")
         # The prompt reached the provider as the user's message.
         self.assertIn("say hello", str(provider.requests[0]["messages"]))
+
+    def test_host_selects_a_new_session_id(self) -> None:
+        session_id = "1234567890abcdef12345678"
+        with MockProvider([("text", "selected")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider, new_session_id=session_id)
+                self.assertEqual(session.describe()["session_id"], session_id)
+                with self.assertRaises(metacodes.AgentCoreError) as conflict:
+                    self.session(runtime, provider, new_session_id=session_id)
+                self.assertEqual(conflict.exception.status_name, "LOGICAL_SESSION_CONFLICT")
+                self.assertEqual(session.run("hello").text, "selected")
+                session.close()
+                reopened = self.session(runtime, provider, new_session_id=session_id)
+                self.assertEqual(reopened.describe()["session_id"], session_id)
+                with self.assertRaises(metacodes.AgentCoreError) as invalid:
+                    self.session(runtime, provider, new_session_id="../../etc")
+                self.assertEqual(invalid.exception.status_name, "INVALID_ARGUMENT")
 
     def test_a_model_failure_reaches_the_result_and_a_later_success_clears_it(self) -> None:
         events = []
@@ -347,6 +366,21 @@ class PythonSdkTest(unittest.TestCase):
             with self.subTest(tool=name), self.assertRaisesRegex(ValueError, "unknown built-in tools"):
                 metacodes.Runtime(tools=[name])
 
+    def test_mcp_resource_and_worktree_builtins_reach_the_provider_tool_surface(self) -> None:
+        tools = ["ListMcpResourcesTool", "ReadMcpResourceTool", "EnterWorktree", "ExitWorktree"]
+        with MockProvider([("text", "ready")]) as provider:
+            with metacodes.Runtime(tools=tools) as runtime:
+                session = self.session(runtime, provider)
+                with self.assertRaises(metacodes.AgentCoreError) as refused:
+                    runtime.connect_configured({})
+                self.assertEqual(refused.exception.status_name, "INVALID_ARGUMENT")
+                self.assertFalse(session.set_run_policy({})["configured_mcp"])
+                with self.assertRaises(metacodes.AgentCoreError):
+                    session.set_run_policy({"configured_mcp": True})
+                result = session.run("inspect the available tools")
+        self.assertEqual(result.text, "ready")
+        self.assertEqual(sorted(tool["name"] for tool in provider.requests[0]["tools"]), sorted([*tools, "ReadArtifact"]))
+
     def test_permission_request_reaches_the_handler_and_deny_holds(self) -> None:
         requests = []
 
@@ -412,6 +446,78 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(result.text, "answer")
         self.assertEqual(result.stop_reason, "end_turn")
 
+    def test_idle_observations_keep_their_scope_and_report_listener_errors(self) -> None:
+        events = []
+        run_events = []
+
+        def observe(event):
+            events.append(event)
+            if event.get("config_changed", {}).get("mode") == "default":
+                raise KeyError("idle listener bug")
+
+        with MockProvider([("text", "answer"), ("text", "again")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider, diagnostic_events=True, extended_events=True, on_event=observe)
+                session.set_permission_mode("accept_edits")
+                self.assertEqual(session.run("one", on_event=run_events.append).text, "answer")
+                self.assertEqual(sum("config_changed" in event for event in events), 1)
+                self.assertFalse(any("config_changed" in event for event in run_events))
+                self.assertTrue(any("diag_turn_begin" in event for event in run_events))
+                self.assertTrue(any("stream_begin" in event for event in run_events))
+                session.poll_events()
+                with self.assertRaisesRegex(KeyError, "idle listener bug"):
+                    session.set_permission_mode("default")
+                self.assertEqual(session.describe()["permission_mode"], "default")
+                self.assertEqual(session.run("two").text, "again")
+
+    def test_idle_inputs_continue_existing_history_without_an_extra_user_message(self) -> None:
+        with MockProvider([("text", "answer")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                with self.assertRaisesRegex(metacodes.AgentCoreError, "NothingToContinue"):
+                    session.continue_history()
+                session.append_input("input-alpha")
+                session.append_input([{"kind": "text", "text": "input-beta"}, {"kind": "text", "text": "input-gamma"}])
+                self.assertEqual(len(provider.requests), 0)
+                result = session.continue_history()
+                self.assertEqual(result.text, "answer")
+                self.assertEqual(session.describe()["conversation"]["message_count"], 3)
+                self.assertEqual((result.input_accepted, result.input_adopted), (0, 0))
+                self.assertEqual(len(provider.requests), 1)
+                message = str(provider.requests[0]["messages"])
+                self.assertLess(message.index("input-alpha"), message.index("input-beta"))
+                self.assertLess(message.index("input-beta"), message.index("input-gamma"))
+
+    def test_pending_input_probes_end_job_wait_and_validate_their_result(self) -> None:
+        for invalid in (False, True):
+            calls = []
+
+            def pending(run):
+                calls.append(run)
+                self.assertEqual(run["run_id"], 1)
+                self.assertRegex(run["session_id"], r"^[0-9a-f]{24}$")
+                return "not a bool" if invalid else True
+
+            with self.subTest(invalid=invalid), MockProvider([
+                ("tool", "Bash", {"command": "sleep 30", "run_in_background": True}), ("text", "waiting")
+            ]) as provider:
+                with metacodes.Runtime(tools=["Bash"]) as runtime:
+                    session = self.session(runtime, provider, tools=["Bash"], shell="unrestricted",
+                                           permission_mode="full_access", has_pending_input=pending)
+                    session.set_run_policy({"background_job_notifications": True})
+                    if invalid:
+                        with self.assertRaisesRegex(TypeError, "has_pending_input must return a bool"):
+                            session.run("start a background command")
+                        with self.assertRaises(metacodes.AgentCoreError) as raised:
+                            session.run("poisoned")
+                        self.assertEqual(raised.exception.status_name, "INVALID_STATE")
+                    else:
+                        result = session.run("start a background command")
+                        self.assertEqual(result.stop_reason, "end_turn")
+                        self.assertEqual((result.input_accepted, result.input_adopted), (0, 0))
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(len(provider.requests), 2)
+
     def test_shell_tool_requires_a_shell_policy(self) -> None:
         with MockProvider([]) as provider:
             with metacodes.Runtime(tools=["Bash"]) as runtime:
@@ -428,11 +534,33 @@ class PythonSdkTest(unittest.TestCase):
         self.assertIn("Read", advertised)
         self.assertNotIn("Bash", advertised)
 
+    def test_host_reads_model_task_ledger_from_callbacks(self) -> None:
+        script = [
+            ("tool", "TaskCreate", {"subject": "parser", "description": "write it", "activeForm": "writing"}),
+            ("tool", "TaskUpdate", {"taskId": "1", "status": "completed", "owner": "worker"}),
+            ("text", "done"),
+        ]
+        snapshots = []
+        with MockProvider(script) as provider:
+            with metacodes.Runtime(tools=["TaskCreate", "TaskUpdate"]) as runtime:
+                session = self.session(runtime, provider, permission_mode="full_access")
+                result = session.run("plan", on_event=lambda _: snapshots.append(session.list_tasks()))
+                tasks = session.list_tasks()["tasks"]
+                self.assertEqual(result.stop_reason, "end_turn")
+                self.assertEqual(len(tasks), 1)
+                self.assertEqual(tasks[0]["subject"], "parser")
+                self.assertEqual(tasks[0]["active_form"], "writing")
+                self.assertEqual(tasks[0]["owner"], "worker")
+                self.assertEqual(tasks[0]["status"], "completed")
+                self.assertGreater(tasks[0]["completed_ms"], 0)
+        self.assertTrue(any(row["status"] == "pending" for snapshot in snapshots for row in snapshot["tasks"]))
+
     def test_describe_reports_the_model(self) -> None:
         with MockProvider([]) as provider:
             with metacodes.Runtime(tools=()) as runtime:
                 session = self.session(runtime, provider)
                 description = session.describe()
+                self.assertEqual(session.list_tasks(), {"tasks": []})
                 session.set_model("mock-model-2")
                 self.assertIn("mock-model-2", str(session.describe()))
         self.assertIn("mock-model", str(description))

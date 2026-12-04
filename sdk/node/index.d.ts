@@ -8,6 +8,7 @@ export const DEFAULT_TOOLS: readonly string[];
 
 /** One AgentCore observation event: a single key (the tag) and its payload. */
 export type AgentEvent = Record<string, unknown>;
+export type InputPart = { kind: 'text'; text: string } | { kind: 'image'; mediaType: string; data: string };
 
 export interface Tool<Args = Record<string, unknown>> {
   name: string;
@@ -86,6 +87,10 @@ export interface SessionOptions {
   baseUrl?: string;
   workspace?: string;
   workspaceHome?: string;
+  newSessionId?: string;
+  diagnosticEvents?: boolean;
+  extendedEvents?: boolean;
+  hasPendingInput?: (run: { sessionId: string; runId: number }) => boolean;
   tools?: string[];
   permissionMode?: 'default' | 'acceptEdits' | 'accept_edits' | 'accept-edits' | 'auto' | 'dontAsk' | 'dont_ask' | 'dont-ask' | 'bypassPermissions' | 'bypass_permissions' | 'bypass-permissions' | 'prompt' | 'bypass' | 'full_access' | 'full-access';
   shell?: 'disabled' | 'sandboxed' | 'unrestricted';
@@ -119,6 +124,12 @@ export class Session {
   /** Revision 25: replace the provider credential in place, also mid-Run. */
   updateCredential(apiKey: string): void;
   describe(): Record<string, unknown>;
+  setRunPolicy(policy: Record<string, unknown>): Record<string, unknown>;
+  listTasks(): Record<string, unknown>;
+  stopBackgroundWork(): void;
+  pollEvents(): void;
+  appendInput(input: string | InputPart[]): void;
+  continueHistory(options?: RunOptions): Promise<RunResult>;
   setModel(model: string): void;
   setPermissionMode(mode: NonNullable<SessionOptions['permissionMode']>): void;
   /** Revision 27: drop the user message at a 1-based position and everything after it. */
@@ -131,6 +142,8 @@ export class Runtime {
   readonly tools: string[];
   readonly hostTools: Tool<any>[];
   session(model: string, options?: SessionOptions): Session;
+  connectConfigured(request: { workspace_root: string; cwd?: string; server?: string }): Record<string, unknown>;
+  describeMcp(): Record<string, unknown>;
   close(): void;
 }
 

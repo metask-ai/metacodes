@@ -1,7 +1,40 @@
 # AgentCore SDK
 
 This directory contains source-free host bindings for the experimental AgentCore
-C ABI v1 revision 30:
+C ABI v1 revision 30.
+
+The Session task ledger is available through `jobs.list_tasks` (Zig
+`api.jobs().listTasks()`, Rust `api.jobs().list_tasks()`, Python
+`session.list_tasks()`, Node `session.listTasks()`). It returns an owned
+`{"tasks":[...]}` snapshot, including progress and completion metadata, and can
+be read during a Run or from a callback.
+
+`jobs.stop_all` stops and joins a Session's background work while keeping its
+history, task ledger and job records readable until `session.destroy`. Zig
+exposes `api.jobs().stopAll()`, Rust `api.jobs().stop_all()`, Python
+`session.stop_background_work()` and Node `session.stopBackgroundWork()`.
+Call it after synchronous work returns; a concurrent Run returns `BUSY`.
+
+Session callbacks append a zero-defaulted `flags` word: diagnostics and other
+extended events can be enabled independently. Python uses `diagnostic_events`
+and `extended_events`, Node `diagnosticEvents` and `extendedEvents`. Pump
+`session_control.poll_events` while idle for completed agents and coalesced
+task changes. These events have a null RunContext; mode changes arrive during
+the mode mutation. Python exposes `session.poll_events()`, Node
+`session.pollEvents()`, and the Zig/Rust Session Control bindings expose the slot.
+Session listeners receive idle observations; Run listeners receive only that
+Run’s events, including when Node delivers a queued idle observation after the
+next Run starts.
+
+For mixed interactive input, append text or ordered text/image parts with
+`session_control.append_input`, then run `RUN_INPUT_CONTINUE_HISTORY` (5) once.
+Python provides `append_input`/`continue_history`, Node
+`appendInput`/`continueHistory`. This adds no placeholder user record.
+Optional synchronous `has_pending_input` (Python) / `hasPendingInput` (Node)
+callbacks peek at Host input during the background-job wait, carry the current
+Session/Run IDs, and return a bool. They must leave commands queued for the
+Host. Enable that wait through `set_run_policy`/`setRunPolicy` with
+`background_job_notifications: true`; the probe defaults to unset.
 
 - `metask/agentcore.h` — normative C11/C++17 layout declarations;
 - `zig/` — typed Zig consumer bindings;
@@ -19,7 +52,18 @@ C ABI v1 revision 30:
   see gets an entry here.
 
 Do not copy individual files into a release. Consume the complete generated bundle
-and validate its manifest, hashes, target, ABI version, exact 144-byte root, all
+including `bin/metacodes-runner[.exe]`, the headless runner built from the
+bundle's source commit with the release layout. The existing build graph
+stages its pinned TinyKG client and daemon with their provenance receipts in
+`vendor/tinykg/`, alongside the filesystem helper and ripgrep in `bin/`.
+Linux and Windows also carry the existing pinned BusyBox in `bin/`.
+Redistribute the licenses in `licenses/` and the complete relative layout;
+every shipped file is covered by the manifest and archive hash. The Lean
+governance checkers remain separate optional executables for AgentCore hosts.
+The runner reports the main-project version from that commit; `sdk/VERSION`
+continues to identify the AgentCore bundle.
+
+Validate the bundle's manifest, hashes, target, ABI version, exact 144-byte root, all
 fifteen mandatory typed tables, function slots, and reserved fields. Pin the bundle
 in a lock entry, per platform: a formal release by its version, any commit of
 `main` or of a `release/X.Y` maintenance branch by its commit, whose development
@@ -45,12 +89,40 @@ until it has closed its copies of the child's ends.
 names the spellings of each permission mode, and every SDK parses them the same
 way (Zig `PermissionMode.parseName`, Python `permission_mode_code`, Node
 `permissionModeCode`, Rust `permission_mode_code`).
+`SessionCreateConfigV1.new_session_id` selects a fresh Session's id. The Python
+and Node constructors accept it as `new_session_id` and `newSessionId`,
+respectively. An empty string uses a generated id; an id already open in the
+same Runtime is `LOGICAL_SESSION_CONFLICT`. These constructors keep their
+existing non-persistent behavior.
 `SessionCreateConfigV1.prompt_profile` edits the named system-prompt sections
 (replace the identity, add Host sections; governance sections stay locked) and
 is frozen into the Session and its checkpoints; `session_control->set_prompt_profile`
 replaces it while idle. `RunOptionsV1.context_blocks` adds volatile Host facts to
 one Run as user-role context instead of system-prompt text, for a Text,
 Multimodal or Skill invocation Run alike.
+
+All four SDKs admit `ListMcpResourcesTool` and `ReadMcpResourceTool` through
+their existing `builtin_tools` and `allowed_tools` lists. With a Host MCP
+connector, select a tool from each server whose resources the Session may
+read; other Runtime servers remain inaccessible. Results use the shared CLI
+tool implementation. Remote errors retain the connection's profile: typed
+diagnostics for catalog connections, existing CLI handling for configured clients.
+There is no new layout or SDK method.
+The same lists admit `EnterWorktree` and `ExitWorktree`; their stack and
+working root belong to the Session, and they leave the process cwd unchanged.
+`mcp->connect_configured` explicitly loads the CLI configuration: Zig
+`McpApi.connectConfigured`, Rust `McpApi::connect_configured`, Node
+`Runtime.connectConfigured`, Python `Runtime.connect_configured`. Repeated calls
+retry unconnected or changed servers; `server` selects a forced reconnect,
+and a pending connect returns `BUSY`. Enable `configured_mcp` on Sessions of
+that workspace, with no catalog MCP selection. Runs and background agents
+retain their connection snapshots across reconnects.
+
+Background and `TaskBatch` agents deny calls requiring Host approval; allowed
+calls and `jobs` cancellation remain available. A Teamwork interview must
+return before its Session can be released and cannot currently be cancelled
+through the ABI. Configuration MCP state is shared by Sessions in one Runtime.
+
 `session_control->update_permission_mode` changes an existing Session's
 permission mode in place while idle: same handle and Conversation, a new policy
 generation, every Session grant revoked; `describe` reports `permission_mode`.

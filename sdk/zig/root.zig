@@ -454,6 +454,21 @@ pub const SessionControlApi = struct {
     pub fn reloadHooks(self: SessionControlApi) types.SessionJsonRequestFnV1 {
         return self.raw.reload_hooks.?;
     }
+    pub fn setReasoningEffort(self: SessionControlApi) types.SessionJsonRequestFnV1 {
+        return self.raw.set_reasoning_effort.?;
+    }
+    pub fn setRoute(self: SessionControlApi) types.SessionJsonRequestFnV1 {
+        return self.raw.set_route.?;
+    }
+    pub fn setAdditionalDirectories(self: SessionControlApi) types.SessionJsonRequestFnV1 {
+        return self.raw.set_additional_directories.?;
+    }
+    pub fn pollEvents(self: SessionControlApi) types.SessionPollEventsFnV1 {
+        return self.raw.poll_events.?;
+    }
+    pub fn appendInput(self: SessionControlApi) types.SessionAppendInputFnV1 {
+        return self.raw.append_input.?;
+    }
 };
 
 pub const SkillApi = struct {
@@ -513,6 +528,9 @@ pub const McpApi = struct {
     }
     pub fn logout(self: McpApi) types.JsonRequestFnV1 {
         return self.raw.logout.?;
+    }
+    pub fn connectConfigured(self: McpApi) types.JsonRequestFnV1 {
+        return self.raw.connect_configured.?;
     }
 };
 
@@ -665,7 +683,8 @@ fn validateSessionControlApi(raw: ?*const types.SessionControlApiV1) bool {
         api.update_permission_rules != null and api.compact != null and
         api.abort_compact != null and api.export_checkpoint != null and
         api.set_prompt_profile != null and api.update_permission_mode != null and
-        api.rewind_to_user_message != null and api.set_run_policy != null and api.reload_hooks != null;
+        api.rewind_to_user_message != null and api.set_run_policy != null and api.reload_hooks != null and
+        api.set_reasoning_effort != null and api.set_route != null and api.set_additional_directories != null and api.poll_events != null and api.append_input != null;
 }
 
 fn validateSkillApi(raw: ?*const types.SkillApiV1) bool {
@@ -684,7 +703,7 @@ fn validateMcpApi(raw: ?*const types.McpApiV1) bool {
         api.update_selection != null and api.list_configuration != null and
         api.edit_configuration != null and api.begin_login != null and api.poll_login != null and
         api.submit_login_input != null and api.cancel_login != null and api.release_login != null and
-        api.logout != null;
+        api.logout != null and api.connect_configured != null;
 }
 
 pub const ModelsApi = struct {
@@ -766,13 +785,21 @@ pub const JobsApi = struct {
     pub fn takeDue(self: JobsApi) types.SessionJsonRequestFnV1 {
         return self.raw.take_due.?;
     }
+
+    pub fn listTasks(self: JobsApi) types.SessionJsonRequestFnV1 {
+        return self.raw.list_tasks.?;
+    }
+
+    pub fn stopAll(self: JobsApi) types.SessionStopBackgroundFnV1 {
+        return self.raw.stop_all.?;
+    }
 };
 
 fn validateJobsApi(raw: ?*const types.JobsApiV1) bool {
     const api = raw orelse return false;
     if (@intFromPtr(api) % @alignOf(types.JobsApiV1) != 0) return false;
     return api.struct_size == @sizeOf(types.JobsApiV1) and api.reserved0 == 0 and
-        api.list != null and api.describe != null and api.cancel != null and api.take_due != null;
+        api.list != null and api.describe != null and api.cancel != null and api.take_due != null and api.list_tasks != null and api.stop_all != null;
 }
 
 pub const KgApi = struct {

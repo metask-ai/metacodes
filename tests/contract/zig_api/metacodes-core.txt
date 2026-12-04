@@ -353,6 +353,7 @@ metacodes-core.agent_loop.Options.provider_factory: ?@import("provider_factory.z
 metacodes-core.agent_loop.Options.tool_defs: ?[]const @import("json.zig").ToolDefinition = null
 metacodes-core.agent_loop.Options.agent_depth: u8 = 0
 metacodes-core.agent_loop.Options.dyn_registry: ?*const @import("dynamic.zig").DynRegistry = null
+metacodes-core.agent_loop.Options.resource_lease: ?@import("context.zig").ResourceLease = null
 metacodes-core.agent_loop.Options.tool_dispatcher: ?tools_mod.ToolDispatcher = null
 metacodes-core.agent_loop.Options.suspend_all_pending: bool = false
 metacodes-core.agent_loop.Options.host_run: ?tools_mod.HostRunIdentity = null
@@ -380,6 +381,7 @@ metacodes-core.agent_loop.Options.model_override: ?[]const u8 = null
 metacodes-core.agent_loop.Options.model_switch_compact: ?ModelSwitchCompact = null
 metacodes-core.agent_loop.Options.skills_set: ?*const @import("skill.zig").SkillSet = null
 metacodes-core.agent_loop.Options.hide_deferred_tools: bool = false
+metacodes-core.agent_loop.Options.host_notifications: bool = false
 metacodes-core.agent_loop.Options.execution_policy: ?tools_mod.ToolExecutionPolicy = null
 metacodes-core.agent_loop.Options.tool_observer: ?tools_mod.ToolObservationSink = null
 metacodes-core.agent_loop.Options.project_rule_gate: ?tools_mod.ProjectRuleGate = null
@@ -512,10 +514,10 @@ metacodes-core.harnessmm.State.observe: fn observe(self: *State, message: msg.Me
 metacodes-core.agent_session: file
 metacodes-core.agent_session.CronAccessError: const = error{ OutOfMemory, SessionBusy, InvalidSessionState }
 metacodes-core.agent_session.DEFAULT_BUILTIN_TOOLS: const = first_party_plugins.CODING_TOOLS ++ first_party_plugins.ARTIFACT_TOOLS
-metacodes-core.agent_session.SESSION_BUILTIN_TOOLS: const = DEFAULT_BUILTIN_TOOLS ++ first_party_plugins.PREVIEW_TOOLS ++ [_][]const u8{"AskUserQuestion"} ++ search_tools
+metacodes-core.agent_session.SESSION_BUILTIN_TOOLS: const = DEFAULT_BUILTIN_TOOLS ++ first_party_plugins.PREVIEW_TOOLS ++ [_][]const u8{ "AskUserQuestion", "ListMcpResourcesTool", "ReadMcpResourceTool", "EnterWorktree", "ExitWorktree" } ++ search_tools
 metacodes-core.agent_session.TEAM_BUILTIN_TOOLS: const = [_][]const u8{ "TeamCreate", "TeamDelete", "SendMessage", "SpawnTeammate" }
 metacodes-core.agent_session.CRON_BUILTIN_TOOLS: const = [_][]const u8{ "CronCreate", "CronDelete", "CronList", "ScheduleWakeup" }
-metacodes-core.agent_session.WORKSPACE_BUILTIN_TOOLS: const = [_][]const u8{ "ApplyPatch", "NotebookEdit", "Monitor" }
+metacodes-core.agent_session.WORKSPACE_BUILTIN_TOOLS: const = [_][]const u8{ "ApplyPatch", "NotebookEdit", "Monitor", "PushNotification" }
 metacodes-core.agent_session.LSP_BUILTIN_TOOLS: const = [_][]const u8{ "CodeMap", "FindSymbol" }
 metacodes-core.agent_session.DEFERRED_TOOL_BUILTINS: const = [_][]const u8{ "ToolSearch", "CallTool" }
 metacodes-core.agent_session.ImpliedPermissionTool: struct
@@ -693,6 +695,12 @@ metacodes-core.agent_session.Config = metacodes-core.agent_session.SessionConfig
 metacodes-core.agent_session.EventSink: struct
 metacodes-core.agent_session.EventSink.ctx: *anyopaque
 metacodes-core.agent_session.EventSink.emit: *const fn (ctx: *anyopaque, session_id: SessionId, run_id: u64, event: CoreEvent) bool
+metacodes-core.agent_session.SessionEventSink: struct
+metacodes-core.agent_session.SessionEventSink.ctx: *anyopaque
+metacodes-core.agent_session.SessionEventSink.emit: *const fn (ctx: *anyopaque, session_id: SessionId, event: CoreEvent) void
+metacodes-core.agent_session.HostPendingInputProbe: struct
+metacodes-core.agent_session.HostPendingInputProbe.ctx: *anyopaque
+metacodes-core.agent_session.HostPendingInputProbe.hasPendingFn: *const fn (ctx: *anyopaque, identity: RunIdentity) anyerror!bool
 metacodes-core.agent_session.RunToolSurface: struct
 metacodes-core.agent_session.RunToolSurface.definitions: []const ToolDefinition
 metacodes-core.agent_session.RunToolSurface.dispatcher: ToolDispatcher
@@ -728,7 +736,7 @@ metacodes-core.agent_session.RestoredSessionState.last_compact_id: u64
 metacodes-core.agent_session.RestoredSessionState.conversation: *Conversation
 metacodes-core.agent_session.RestoredSessionState.read_after_register: ?struct { ctx: *anyopaque, read: *const fn (*anyopaque, *Conversation) ReadError!void, } = null
 metacodes-core.agent_session.RestoredSessionState.goal: ?*const goal_mod.Goal = null
-metacodes-core.agent_session.RestoredSessionState.ReadError: const = error{ OutOfMemory, TranscriptNotFound, SuspendedPermissionModeMismatch, SuspendedModelMismatch, WriteFailed, NoSpaceLeft, ReadFailed, Overflow, InvalidCharacter, LockBusy, PathTooLong, NoParentDir, OpenFailed, TranscriptTooLarge, TranscriptLineTooLarge, UnexpectedToken, InvalidNumber, InvalidEnumTag, DuplicateField, UnknownField, MissingField, LengthMismatch, SyntaxError, UnexpectedEndOfInput, BufferUnderrun, ValueTooLong, InvalidTranscript, WithdrawnDocumentBlock, SyncFailed, RenameFailed, OverlappingItems, }
+metacodes-core.agent_session.RestoredSessionState.ReadError: const = error{ OutOfMemory, TranscriptNotFound, TranscriptExists, SuspendedPermissionModeMismatch, SuspendedModelMismatch, WriteFailed, NoSpaceLeft, ReadFailed, Overflow, InvalidCharacter, LockBusy, PathTooLong, NoParentDir, OpenFailed, TranscriptTooLarge, TranscriptLineTooLarge, UnexpectedToken, InvalidNumber, InvalidEnumTag, DuplicateField, UnknownField, MissingField, LengthMismatch, SyntaxError, UnexpectedEndOfInput, BufferUnderrun, ValueTooLong, InvalidTranscript, WithdrawnDocumentBlock, SyncFailed, RenameFailed, OverlappingItems, }
 metacodes-core.agent_session.CheckpointLease: struct
 metacodes-core.agent_session.CheckpointLease.session: ?*AgentSession
 metacodes-core.agent_session.CheckpointLease.session_id: SessionId
@@ -769,6 +777,7 @@ metacodes-core.agent_session.AdmittedRun.runUserMessagesWithToolSurfaceUsingProv
 metacodes-core.agent_session.AdmittedRun.runUserParts: fn runUserParts( self: *AdmittedRun, parts: []const message_mod.UserContentPart, max_turns: u32, ) anyerror!agent_loop.RunResult
 metacodes-core.agent_session.AdmittedRun.runUserPartsWithToolSurfaceUsingProvider: fn runUserPartsWithToolSurfaceUsingProvider( self: *AdmittedRun, parts: []const message_mod.UserContentPart, max_turns: u32, execution_policy: ?ToolExecutionPolicy, tool_surface: ?RunToolSurface, provider_override: provider_mod.Provider, ) anyerror!agent_loop.RunResult
 metacodes-core.agent_session.AdmittedRun.resumeWithResults: fn resumeWithResults( self: *AdmittedRun, results: []const agent_loop.SuspendInfo.CompletedResult, max_turns: u32, ) anyerror!agent_loop.RunResult
+metacodes-core.agent_session.AdmittedRun.continueHistoryWithToolSurfaceUsingProvider: fn continueHistoryWithToolSurfaceUsingProvider( self: *AdmittedRun, max_turns: u32, execution_policy: ?ToolExecutionPolicy, tool_surface: ?RunToolSurface, provider_override: provider_mod.Provider, ) anyerror!agent_loop.RunResult
 metacodes-core.agent_session.AdmittedRun.runIsolated: fn runIsolated( self: *AdmittedRun, root_records: []const []const u8, executor: IsolatedRunExecutor, ) anyerror!agent_loop.RunResult
 metacodes-core.agent_session.AdmittedCompletion: struct
 metacodes-core.agent_session.AdmittedCompletion.aborted: bool
@@ -787,6 +796,9 @@ metacodes-core.agent_session.AgentSession.provider: provider_factory.OwnedProvid
 metacodes-core.agent_session.AgentSession.reasoning_effort: ?types.ReasoningEffort = null
 metacodes-core.agent_session.AgentSession.conversation: Conversation
 metacodes-core.agent_session.AgentSession.workspace: workspace_mod.WorkspacePolicy
+metacodes-core.agent_session.AgentSession.working_root: std.atomic.Value(?*const WorkingRoot) = .init(null)
+metacodes-core.agent_session.AgentSession.worktree_history: ?std.heap.ArenaAllocator = null
+metacodes-core.agent_session.AgentSession.worktree_stack: std.ArrayList(WorktreeFrame) = .empty
 metacodes-core.agent_session.AgentSession.artifact_root: []u8
 metacodes-core.agent_session.AgentSession.run_journal_root: []u8
 metacodes-core.agent_session.AgentSession.run_control: RunControlConfig
@@ -797,11 +809,19 @@ metacodes-core.agent_session.AgentSession.jobs: ?JobRegistry
 metacodes-core.agent_session.AgentSession.agent_jobs: ?AgentJobRegistry = null
 metacodes-core.agent_session.AgentSession.tasks: TaskStore
 metacodes-core.agent_session.AgentSession.kg: ?*kg_attachment.Attachment = null
+metacodes-core.agent_session.AgentSession.configured_mcp: ?*const @import("configured.zig").Servers = null
+metacodes-core.agent_session.AgentSession.run_resources_lease: ?@import("context.zig").ResourceLease = null
+metacodes-core.agent_session.AgentSession.run_skills: ?*const @import("skill.zig").SkillSet = null
+metacodes-core.agent_session.AgentSession.run_tool_changes: ?@import("tool_changes.zig").Hook = null
+metacodes-core.agent_session.AgentSession.configured_generation_seen: u64 = 0
+metacodes-core.agent_session.AgentSession.configured_prompt: ?ConfiguredPrompt = null
 metacodes-core.agent_session.AgentSession.first_context: ?[]u8 = null
 metacodes-core.agent_session.AgentSession.first_context_built: bool = false
+metacodes-core.agent_session.AgentSession.first_context_root: []const u8 = ""
 metacodes-core.agent_session.AgentSession.lsp: ?*@import("service.zig").Service = null
 metacodes-core.agent_session.AgentSession.agents: ?AgentSet = null
 metacodes-core.agent_session.AgentSession.session_start: i64 = 0
+metacodes-core.agent_session.AgentSession.abandoned_run_notice: ?[]u8 = null
 metacodes-core.agent_session.AgentSession.session_zone: time_context.Zone = time_context.Zone.utc_unknown
 metacodes-core.agent_session.AgentSession.announcer: ?time_context.Announcer = null
 metacodes-core.agent_session.AgentSession.telemetry: ?telemetry_mod.RunTelemetry = null
@@ -830,6 +850,8 @@ metacodes-core.agent_session.AgentSession.swarm_self_name: ?[]u8 = null
 metacodes-core.agent_session.AgentSession.abort_signal: AbortSignal
 metacodes-core.agent_session.AgentSession.compact_abort_signal: AbortSignal
 metacodes-core.agent_session.AgentSession.active_sink: ?EventSink = null
+metacodes-core.agent_session.AgentSession.session_event_sink: ?SessionEventSink = null
+metacodes-core.agent_session.AgentSession.host_pending_input: ?HostPendingInputProbe = null
 metacodes-core.agent_session.AgentSession.response_observer: ?@import("response_candidate.zig").Observer = null
 metacodes-core.agent_session.AgentSession.compaction_control: ?@import("compaction_control.zig").Control = null
 metacodes-core.agent_session.AgentSession.run_inputs: run_input.Queue
@@ -867,6 +889,7 @@ metacodes-core.agent_session.AgentSession.KgFirstRequest.user_context: ?[]const 
 metacodes-core.agent_session.AgentSession.KgFirstRequest.recall: ?[]u8 = null
 metacodes-core.agent_session.AgentSession.KgFirstRequest.deinit: fn deinit(self: *KgFirstRequest) void
 metacodes-core.agent_session.AgentSession.kgFirstRequest: fn kgFirstRequest(self: *AgentSession, prompt: []const u8) KgFirstRequest
+metacodes-core.agent_session.AgentSession.stopBackgroundWork: fn stopBackgroundWork(self: *AgentSession) LifecycleError!void
 metacodes-core.agent_session.AgentSession.destroy: fn destroy(self: *AgentSession) LifecycleError!void
 metacodes-core.agent_session.AgentSession.isPoisoned: fn isPoisoned(self: *AgentSession) bool
 metacodes-core.agent_session.AgentSession.pluginGeneration: fn pluginGeneration(self: *const AgentSession) plugin_contract.GenerationId
@@ -899,6 +922,7 @@ metacodes-core.agent_session.AgentSession.HookSummary.post_compact: usize
 metacodes-core.agent_session.AgentSession.reloadHooks: fn reloadHooks(self: *AgentSession) (error{ OutOfMemory, SessionBusy, InvalidSessionState })!HookSummary
 metacodes-core.agent_session.AgentSession.hookDiagnostics: fn hookDiagnostics(self: *const AgentSession) []const @import("hooks.zig").Problem
 metacodes-core.agent_session.AgentSession.requestBackground: fn requestBackground(self: *AgentSession, run_id: u64) error{ StaleRun, AbortTooLate, InvalidSessionState }!void
+metacodes-core.agent_session.AgentSession.appendIdleUserParts: fn appendIdleUserParts(self: *AgentSession, parts: []const message_mod.UserContentPart) !void
 metacodes-core.agent_session.AgentSession.recordSpansIn: fn recordSpansIn(self: *AgentSession, session_dir: ?[]const u8) void
 metacodes-core.agent_session.AgentSession.runPolicy: fn runPolicy(self: *const AgentSession) run_policy_mod.RunPolicy
 metacodes-core.agent_session.AgentSession.setReasoningEffort: fn setReasoningEffort( self: *AgentSession, effort: ?types.ReasoningEffort, ) ReasoningEffortMutationError!void
@@ -929,6 +953,8 @@ metacodes-core.agent_session.AgentSession.setRoute: fn setRoute(self: *AgentSess
 metacodes-core.agent_session.AgentSession.runText: fn runText(self: *AgentSession, run_id: u64, prompt: []const u8, max_turns: u32, sink: EventSink) anyerror!agent_loop.RunResult
 metacodes-core.agent_session.AgentSession.runUserParts: fn runUserParts( self: *AgentSession, run_id: u64, parts: []const message_mod.UserContentPart, max_turns: u32, sink: EventSink, ) anyerror!agent_loop.RunResult
 metacodes-core.agent_session.AgentSession.setResponseObserver: fn setResponseObserver( self: *AgentSession, observer: ?@import("response_candidate.zig").Observer, ) void
+metacodes-core.agent_session.AgentSession.setConfiguredMcp: fn setConfiguredMcp(self: *AgentSession, servers: ?*const @import("configured.zig").Servers) void
+metacodes-core.agent_session.AgentSession.workingRoot: fn workingRoot(self: *const AgentSession) []const u8
 metacodes-core.agent_session.AgentSession.setCompactionControl: fn setCompactionControl( self: *AgentSession, control: ?@import("compaction_control.zig").Control, ) void
 metacodes-core.agent_session.AgentSession.setRunInputAdmission: fn setRunInputAdmission(self: *AgentSession, admission: ?run_input.Admission) void
 metacodes-core.agent_session.AgentSession.finishRunInputAdmission: fn finishRunInputAdmission(self: *AgentSession) void
@@ -941,6 +967,7 @@ metacodes-core.agent_session.AgentSession.admitRun: fn admitRun( self: *AgentSes
 metacodes-core.agent_session.AgentSession.abort: fn abort(self: *AgentSession, run_id: u64, reason: AbortReason) LifecycleError!void
 metacodes-core.agent_session.AgentSession.emitLifecycleEvent: fn emitLifecycleEvent(self: *AgentSession, event: CoreEvent) void
 metacodes-core.agent_session.AgentSession.noteCallbackFailure: fn noteCallbackFailure(self: *AgentSession) void
+metacodes-core.agent_session.checkContinuableHistory: fn checkContinuableHistory(conversation: *const Conversation) error{NothingToContinue}!void
 metacodes-core.agent_session.secureClear: fn secureClear(bytes: []u8) void
 metacodes-core.tool_catalog: file
 metacodes-core.tool_catalog.MAX_HOST_SYNC_RESULT_BYTES: const usize = 16 * 1024 * 1024
@@ -1297,6 +1324,8 @@ metacodes-core.subagent.SpawnOptions.goal_meter: ?*@import("goal.zig").Meter = n
 metacodes-core.subagent.SpawnOptions.session: @import("session_id.zig").SessionId = .single
 metacodes-core.subagent.SpawnOptions.agent_depth: u8 = 1
 metacodes-core.subagent.SpawnOptions.dyn_registry: ?*const @import("dynamic.zig").DynRegistry = null
+metacodes-core.subagent.SpawnOptions.resource_lease: ?@import("context.zig").ResourceLease = null
+metacodes-core.subagent.SpawnOptions.skills_set: ?*const @import("skill.zig").SkillSet = null
 metacodes-core.subagent.SpawnOptions.tool_defs_override: ?[]const json_mod.ToolDefinition = null
 metacodes-core.subagent.SpawnOptions.permission_mode_override: ?@import("types.zig").PermissionMode = null
 metacodes-core.subagent.SpawnOptions.model_override: ?[]const u8 = null
@@ -1336,6 +1365,21 @@ metacodes-core.subagent.SpawnOptions.mcp_late: ?@import("mcp_session.zig").McpLa
 metacodes-core.subagent.SpawnOptions.transcript_out: ?*ChildTranscript = null
 metacodes-core.subagent.spawnAgent: fn spawnAgent( allocator: std.mem.Allocator, prov: provider_mod.Provider, anthropic_client: ?*client_mod.Client, tool_defs: []const json_mod.ToolDefinition, permission_ctx: *const permission_mod.PermissionContext, abort: ?*const AbortSignal, prompt: []const u8, opts: SpawnOptions, ) !SubagentResult
 metacodes-core.subagent.spawnAgentSink: fn spawnAgentSink( allocator: std.mem.Allocator, prov: provider_mod.Provider, anthropic_client: ?*client_mod.Client, tool_defs: []const json_mod.ToolDefinition, permission_ctx: *const permission_mod.PermissionContext, abort: ?*const AbortSignal, prompt: []const u8, opts: SpawnOptions, backend: *const ui_backend.UiBackend, ) !SubagentResult
+metacodes-core.ephemeral_query: file
+metacodes-core.ephemeral_query.Query: union(enum)
+metacodes-core.ephemeral_query.Query.side_question: []const u8
+metacodes-core.ephemeral_query.Query.recap
+metacodes-core.ephemeral_query.Error: const = error{ OutOfMemory, EmptyQuestion, NotEnoughConversation }
+metacodes-core.ephemeral_query.Execution: struct
+metacodes-core.ephemeral_query.Execution.provider: ai.api.provider.Provider
+metacodes-core.ephemeral_query.Execution.anthropic_client: ?*ai.client.Client
+metacodes-core.ephemeral_query.Execution.tool_defs: []const ai.json.ToolDefinition
+metacodes-core.ephemeral_query.Execution.permission_ctx: *const guard.permission_root.PermissionContext
+metacodes-core.ephemeral_query.Execution.abort: ?*const AbortSignal
+metacodes-core.ephemeral_query.Execution.session_id: kernel.session_id.SessionId
+metacodes-core.ephemeral_query.Execution.preview: ai.preview.Features
+metacodes-core.ephemeral_query.buildPrompt: fn buildPrompt(allocator: std.mem.Allocator, conversation: *const kernel.conversation.Conversation, query: Query) Error![]u8
+metacodes-core.ephemeral_query.run: fn run(allocator: std.mem.Allocator, prompt: []const u8, execution: Execution) ![]u8
 metacodes-core.tool_exec: file
 metacodes-core.tool_exec.MAX_TOOL_CONCURRENCY: const usize = 8
 metacodes-core.tool_exec.MAX_TOOL_ERROR_PAYLOAD_BYTES_V1: const usize = 1024 * 1024
@@ -3893,6 +3937,24 @@ metacodes-core.task_store.TaskStore.TaskView.subject: []u8
 metacodes-core.task_store.TaskStore.TaskView.status: TaskStatus
 metacodes-core.task_store.TaskStore.TaskView.expired_claim: bool = false
 metacodes-core.task_store.TaskStore.snapshotTasks: fn snapshotTasks(self: *TaskStore, allocator: std.mem.Allocator) ![]TaskView
+metacodes-core.task_store.TaskStore.LedgerEntry: struct
+metacodes-core.task_store.TaskStore.LedgerEntry.id: []const u8
+metacodes-core.task_store.TaskStore.LedgerEntry.subject: []const u8
+metacodes-core.task_store.TaskStore.LedgerEntry.description: []const u8
+metacodes-core.task_store.TaskStore.LedgerEntry.active_form: ?[]const u8
+metacodes-core.task_store.TaskStore.LedgerEntry.owner: ?[]const u8
+metacodes-core.task_store.TaskStore.LedgerEntry.status: TaskStatus
+metacodes-core.task_store.TaskStore.LedgerEntry.completed_ms: i64
+metacodes-core.task_store.TaskStore.LedgerEntry.claim_seq: u64
+metacodes-core.task_store.TaskStore.LedgerEntry.claimed_by: ?[]const u8
+metacodes-core.task_store.TaskStore.LedgerEntry.claimed_at_ms: i64
+metacodes-core.task_store.TaskStore.LedgerEntry.blocks: []const []const u8
+metacodes-core.task_store.TaskStore.LedgerEntry.blocked_by: []const []const u8
+metacodes-core.task_store.TaskStore.LedgerSnapshot: struct
+metacodes-core.task_store.TaskStore.LedgerSnapshot.arena: std.heap.ArenaAllocator
+metacodes-core.task_store.TaskStore.LedgerSnapshot.tasks: []const LedgerEntry
+metacodes-core.task_store.TaskStore.LedgerSnapshot.deinit: fn deinit(self: *LedgerSnapshot) void
+metacodes-core.task_store.TaskStore.snapshotLedger: fn snapshotLedger(self: *TaskStore, backing: std.mem.Allocator) error{OutOfMemory}!LedgerSnapshot
 metacodes-core.task_store.TaskStore.snapshotOwnInProgress: fn snapshotOwnInProgress(self: *TaskStore, allocator: std.mem.Allocator) ![]TaskView
 metacodes-core.task_store.TaskStore.freeTaskViews: fn freeTaskViews(allocator: std.mem.Allocator, views: []const TaskView) void
 metacodes-core.task_store.TaskStore.deinit: fn deinit(self: *TaskStore) void
@@ -3908,6 +3970,7 @@ metacodes-core.task_store.TaskStore.ledgerCounts: fn ledgerCounts(self: *TaskSto
 metacodes-core.task_store.TaskStore.noteKgMirrorClosed: fn noteKgMirrorClosed(self: *TaskStore) void
 metacodes-core.task_store.TaskStore.updateStatus: fn updateStatus(self: *TaskStore, id: []const u8, status: TaskStatus) !void
 metacodes-core.task_store.TaskStore.update: fn update( self: *TaskStore, id: []const u8, opts: struct { subject: ?[]u8 = null, description: ?[]u8 = null, active_form: ?[]u8 = null, owner: ?[]u8 = null, }, ) !void
+metacodes-core.task_store.TaskStore.updateBorrowed: fn updateBorrowed( self: *TaskStore, id: []const u8, opts: struct { subject: ?[]const u8 = null, description: ?[]const u8 = null, active_form: ?[]const u8 = null, owner: ?[]const u8 = null, }, ) !void
 metacodes-core.task_store.TaskStore.addBlocks: fn addBlocks(self: *TaskStore, id: []const u8, blocked_ids: []const []const u8) !void
 metacodes-core.task_store.TaskStore.addBlockedBy: fn addBlockedBy(self: *TaskStore, id: []const u8, blocker_ids: []const []const u8) !void
 metacodes-core.job_registry: file
@@ -4116,6 +4179,7 @@ metacodes-core.agent_job_registry.SpawnParams.tool_defs: []const json_mod.ToolDe
 metacodes-core.agent_job_registry.SpawnParams.permission_ctx: permission_mod.PermissionContext
 metacodes-core.agent_job_registry.SpawnParams.agents: ?*const AgentSet = null
 metacodes-core.agent_job_registry.SpawnParams.dyn_registry: ?*const DynRegistry = null
+metacodes-core.agent_job_registry.SpawnParams.resource_lease: ?@import("context.zig").ResourceLease = null
 metacodes-core.agent_job_registry.SpawnParams.skills: ?*const SkillSet = null
 metacodes-core.agent_job_registry.SpawnParams.agent_depth: u8 = 1
 metacodes-core.agent_job_registry.SpawnParams.max_turns: u32 = 0
@@ -4723,6 +4787,7 @@ metacodes-core.system_prompt.SessionPromptInput.profile: prompt_sections.Profile
 metacodes-core.system_prompt.SessionPromptInput.memdir_abs: []const u8 = ""
 metacodes-core.system_prompt.SessionPromptInput.kg_ready: bool = false
 metacodes-core.system_prompt.SessionPromptInput.agents: ?*const @import("set.zig").AgentSet = null
+metacodes-core.system_prompt.SessionPromptInput.skills: ?*const @import("skill.zig").SkillSet = null
 metacodes-core.system_prompt.renderSessionPrompt: fn renderSessionPrompt(allocator: std.mem.Allocator, input: SessionPromptInput) !prompt_sections.Rendered
 metacodes-core.system_prompt.kernel_infos: const = blk: { const fields = std.meta.fields(KernelSection); var infos: [fields.len]prompt_sections.KernelInfo = undefined; for (fields, &infos) |field, *info| { const s = @as(KernelSection, @enumFromInt(field.value)).spec(); info.* = .{ .id = s.id, .class = s.class }; } const result = infos; break :blk result; }
 metacodes-core.system_prompt.validateProfile: fn validateProfile(profile: prompt_sections.Profile) ?prompt_sections.Diagnostic
@@ -9492,6 +9557,7 @@ metacodes-core.tools.ToolContext.tool_defs: ?[]const ToolDefinition = null
 metacodes-core.tools.ToolContext.agent_depth: u8 = 0
 metacodes-core.tools.ToolContext.dyn_registry: ?*const DynRegistry = null
 metacodes-core.tools.ToolContext.tool_dispatcher: ?ToolDispatcher = null
+metacodes-core.tools.ToolContext.resource_lease: ?ResourceLease = null
 metacodes-core.tools.ToolContext.code_executor: ?CodeExecutor = null
 metacodes-core.tools.ToolContext.execution_policy: ?ToolExecutionPolicy = null
 metacodes-core.tools.ToolContext.host_services: ?HostServices = null
@@ -9521,6 +9587,7 @@ metacodes-core.tools.ToolContext.request_tools: ?RequestTools = null
 metacodes-core.tools.ToolContext.model_tiers: ?*const @import("model_tiers.zig").ProviderTiers = null
 metacodes-core.tools.ToolContext.skills: ?*const @import("skill.zig").SkillSet = null
 metacodes-core.tools.ToolContext.mcp_sessions: ?*const []@import("mcp_session.zig").McpSessionEntry = null
+metacodes-core.tools.ToolContext.mcp_resources: ?[]const @import("resources.zig").Server = null
 metacodes-core.tools.ToolContext.mcp_unavailable: []const @import("mcp_session.zig").McpUnavailable = &.{}
 metacodes-core.tools.ToolContext.mcp_late: ?@import("mcp_session.zig").McpLateProbe = null
 metacodes-core.tools.ToolContext.cron_registry: ?*@import("cron_registry.zig").CronRegistry = null
@@ -9552,6 +9619,7 @@ metacodes-core.tools.ToolContext.withAbort: fn withAbort(allocator: std.mem.Allo
 metacodes-core.tools.ToolContext.throwIfAborted: fn throwIfAborted(self: *const ToolContext) error{Aborted}!void
 metacodes-core.tools.ToolDispatcher: struct
 metacodes-core.tools.ToolDispatcher.ctx: *const anyopaque
+metacodes-core.tools.ToolDispatcher.unknown_tool_policy: enum { reject, forward_to_client } = .reject
 metacodes-core.tools.ToolDispatcher.dispatchFn: *const fn (ctx: *const anyopaque, tool_ctx: *const ToolContext, name: []const u8, args: []const u8) anyerror!ToolDispatchOutcome
 metacodes-core.tools.ToolDispatcher.metadataFn: *const fn (ctx: *const anyopaque, name: []const u8) ?ToolMeta
 metacodes-core.tools.ToolDispatcher.nameAtFn: *const fn (ctx: *const anyopaque, index: usize) ?[]const u8
@@ -9585,6 +9653,7 @@ metacodes-core.tools.RunIdentity = metacodes-core.agent_session.RunIdentity
 metacodes-core.tools.HostRunIdentity = metacodes-core.agent_session.HostRunIdentity
 metacodes-core.tools.HostServices: struct
 metacodes-core.tools.HostServices.ctx: *anyopaque
+metacodes-core.tools.HostServices.worktree_scope: enum { process, session } = .process
 metacodes-core.tools.HostServices.activateSkillFn: ?*const fn (ctx: *anyopaque, skill_name: []const u8, allowed: []const []const u8, disallowed: []const []const u8) anyerror!void = null
 metacodes-core.tools.HostServices.worktreePushFn: ?*const fn (ctx: *anyopaque, wt_path: []const u8, original_cwd: []const u8) anyerror!void = null
 metacodes-core.tools.HostServices.worktreePopFn: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator) anyerror!?@import("worktree.zig").WorktreeEntry = null
@@ -9890,6 +9959,7 @@ metacodes-core.tools.toolSchemaJson: fn toolSchemaJson(allocator: std.mem.Alloca
 metacodes-core.tools.toToolDefinitions: fn toToolDefinitions(allocator: std.mem.Allocator) ![]json.ToolDefinition
 metacodes-core.tools.toToolDefinitionsWithDyn: fn toToolDefinitionsWithDyn( allocator: std.mem.Allocator, dyn: ?*const @import("dynamic.zig").DynRegistry, ) ![]json.ToolDefinition
 metacodes-core.tools.toToolDefinitionsFull: fn toToolDefinitionsFull( allocator: std.mem.Allocator, dyn: ?*const @import("dynamic.zig").DynRegistry, prompt_ctx: ?*const PromptContext, ) ![]json.ToolDefinition
+metacodes-core.tools.appendDynamicDefinitions: fn appendDynamicDefinitions( defs: *std.ArrayList(json.ToolDefinition), allocator: std.mem.Allocator, dyn: *const @import("dynamic.zig").DynRegistry, ) !void
 metacodes-core.tools.redescribeForContext: fn redescribeForContext( allocator: std.mem.Allocator, defs: []json.ToolDefinition, prompt_ctx: *const PromptContext, ) !void
 metacodes-core.tools.executeTool: fn executeTool(tool: *const ToolEntry, ctx: *const ToolContext, args: []const u8) anyerror![]u8
 metacodes-core.tools.validateRequired: fn validateRequired(name: []const u8, args: []const u8) anyerror!void
@@ -9937,6 +10007,14 @@ metacodes-core.tool_context.CodeExecutor: struct
 metacodes-core.tool_context.CodeExecutor.ctx: *anyopaque
 metacodes-core.tool_context.CodeExecutor.executeFn: *const fn (*anyopaque, *const ToolContext, []const u8, u32) anyerror![]u8
 metacodes-core.tool_context.HostServices = metacodes-core.tools.HostServices
+metacodes-core.tool_context.ResourceLease: struct
+metacodes-core.tool_context.ResourceLease.ctx: *anyopaque
+metacodes-core.tool_context.ResourceLease.retainFn: *const fn (*anyopaque) void
+metacodes-core.tool_context.ResourceLease.releaseFn: *const fn (*anyopaque) void
+metacodes-core.tool_context.ResourceLease.forkFn: ?*const fn (*anyopaque, *@import("permission.zig").PermissionContext) anyerror!ResourceLease = null
+metacodes-core.tool_context.ResourceLease.retain: fn retain(self: ResourceLease) void
+metacodes-core.tool_context.ResourceLease.release: fn release(self: ResourceLease) void
+metacodes-core.tool_context.ResourceLease.fork: fn fork(self: ResourceLease, permission: *@import("permission.zig").PermissionContext) !ResourceLease
 metacodes-core.tool_context.ToolProgressReporter = metacodes-core.tools.ToolProgressReporter
 metacodes-core.tool_context.ToolObservationSink = metacodes-core.tools.ToolObservationSink
 metacodes-core.tool_context.ProjectRuleGate = metacodes-core.project_rule_gate_protocol.Gate
@@ -10495,6 +10573,7 @@ metacodes-core.skills.SkillSet.overrides: ?*overrides_mod.Overrides = null
 metacodes-core.skills.SkillSet.init: fn init(allocator: std.mem.Allocator) SkillSet
 metacodes-core.skills.SkillSet.deinit: fn deinit(self: *SkillSet) void
 metacodes-core.skills.SkillSet.replaceFromSnapshot: fn replaceFromSnapshot(self: *SkillSet, snapshot: *const catalog.Snapshot) !void
+metacodes-core.skills.SkillSet.replaceFromSnapshotView: fn replaceFromSnapshotView(self: *SkillSet, snapshot: *const catalog.Snapshot, view: @import("availability.zig").View) !void
 metacodes-core.skills.SkillSet.find: fn find(self: *const SkillSet, invocation_name: []const u8) ?*const Skill
 metacodes-core.skills.SkillSet.len: fn len(self: *const SkillSet) usize
 metacodes-core.skills.SkillSet.listingOf: fn listingOf(self: *const SkillSet, name: []const u8) Listing
@@ -11571,9 +11650,11 @@ metacodes-core.mcp_client.McpClient.callToolAbortable: fn callToolAbortable(self
 metacodes-core.mcp_client.McpClient.listResources: fn listResources(self: *McpClient) ![]u8
 metacodes-core.mcp_client.McpClient.listResourcesAbortable: fn listResourcesAbortable(self: *McpClient, abort: ?*const AbortSignal) ![]u8
 metacodes-core.mcp_client.McpClient.listResourcesBodyAbortable: fn listResourcesBodyAbortable( self: *McpClient, artifact_root: []const u8, budget: result_budget.Budget, abort: ?*const AbortSignal, ) !ToolResultBody
+metacodes-core.mcp_client.McpClient.listResourcesBody: fn listResourcesBody( self: *McpClient, result_allocator: std.mem.Allocator, artifact_root: []const u8, budget: result_budget.Budget, abort: ?*const AbortSignal, ) !ToolResultBody
 metacodes-core.mcp_client.McpClient.readResource: fn readResource(self: *McpClient, uri: []const u8) ![]u8
 metacodes-core.mcp_client.McpClient.readResourceAbortable: fn readResourceAbortable(self: *McpClient, uri: []const u8, abort: ?*const AbortSignal) ![]u8
 metacodes-core.mcp_client.McpClient.readResourceBodyAbortable: fn readResourceBodyAbortable( self: *McpClient, uri: []const u8, artifact_root: []const u8, budget: result_budget.Budget, abort: ?*const AbortSignal, ) !ToolResultBody
+metacodes-core.mcp_client.McpClient.readResourceBody: fn readResourceBody( self: *McpClient, result_allocator: std.mem.Allocator, uri: []const u8, artifact_root: []const u8, budget: result_budget.Budget, abort: ?*const AbortSignal, ) !ToolResultBody
 metacodes-core.mcp_client.admitOutcome: fn admitOutcome(out: *ToolResultBody, allocator: std.mem.Allocator, outcome: BodyOutcome) !void
 metacodes-core.mcp_client.structuredMcpError: fn structuredMcpError( allocator: std.mem.Allocator, detail: []const u8, code: tool_error.Code, category: tool_error.Category, ) !ToolResultBody
 metacodes-core.mcp_protocol: file
@@ -12589,6 +12670,7 @@ metacodes-core.protocol: struct
 metacodes-core.protocol.ui_backend: file
 metacodes-core.protocol.ui_backend.CoreEvent: union(enum)
 metacodes-core.protocol.ui_backend.CoreEvent.text_chunk: []const u8
+metacodes-core.protocol.ui_backend.CoreEvent.notification: struct { message: []const u8, }
 metacodes-core.protocol.ui_backend.CoreEvent.thinking_chunk: []const u8
 metacodes-core.protocol.ui_backend.CoreEvent.stream_begin
 metacodes-core.protocol.ui_backend.CoreEvent.tool_start: struct { id: []const u8, name: []const u8, input: []const u8, }
@@ -12672,6 +12754,8 @@ metacodes-core.protocol.ui_event.EventReporter: struct
 metacodes-core.protocol.ui_event.EventReporter.ctx: *anyopaque
 metacodes-core.protocol.ui_event.EventReporter.agentFn: *const fn (ctx: *anyopaque, ev: AgentLifecycle) void
 metacodes-core.protocol.ui_event.EventReporter.tasksFn: *const fn (ctx: *anyopaque, ev: TasksChanged) void
+metacodes-core.protocol.ui_event.EventReporter.notificationFn: ?*const fn (ctx: *anyopaque, message: []const u8) void = null
+metacodes-core.protocol.ui_event.EventReporter.notify: fn notify(self: EventReporter, message: []const u8) bool
 metacodes-core.protocol.ui_event.EventReporter.agentLifecycle: fn agentLifecycle(self: EventReporter, ev: AgentLifecycle) void
 metacodes-core.protocol.ui_event.EventReporter.tasksChanged: fn tasksChanged(self: EventReporter, ev: TasksChanged) void
 metacodes-core.protocol.ui_event.CoreEvent = metacodes-core.protocol.ui_backend.CoreEvent

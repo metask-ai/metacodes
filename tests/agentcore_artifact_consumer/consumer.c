@@ -872,6 +872,9 @@ int main(int argc, char **argv) {
         api->session->request_background != raw_api->session->request_background ||
         api->session_control->set_run_policy != raw_api->session_control->set_run_policy ||
         api->session_control->reload_hooks != raw_api->session_control->reload_hooks ||
+        api->session_control->set_reasoning_effort != raw_api->session_control->set_reasoning_effort ||
+        api->session_control->set_route != raw_api->session_control->set_route ||
+        api->session_control->set_additional_directories != raw_api->session_control->set_additional_directories ||
         api->mcp->begin_login != raw_api->mcp->begin_login ||
         api->skill->set_overrides != raw_api->skill->set_overrides ||
         api->session->create != raw_api->session->create ||
