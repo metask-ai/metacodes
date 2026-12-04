@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const manifest_contract = @import("manifest_contract.zig");
+const link_probes = @import("link_probes.zig");
 
 const Manifest = manifest_contract.Manifest;
 
@@ -61,14 +62,6 @@ fn verifyPackageProjection(
     const expected_cargo_version = b.fmt("version = \"{s}\"", .{version});
     if (std.mem.indexOf(u8, cargo, expected_cargo_version) == null) @panic("AgentCore Rust package version mismatch");
     if (std.mem.indexOf(u8, cargo, "links = \"metask_agentcore\"") == null) @panic("AgentCore Rust package links key mismatch");
-}
-
-fn applySystemLinkInputs(module: *std.Build.Module, manifest: Manifest) void {
-    module.link_libc = manifest.link.requires_c_runtime;
-    for (manifest.link.system_libraries) |library|
-        module.linkSystemLibrary(library, .{ .use_pkg_config = .no });
-    for (manifest.link.system_frameworks) |framework|
-        module.linkFramework(framework, .{});
 }
 
 fn rustTarget(arch: std.Target.Cpu.Arch, os: std.Target.Os.Tag, abi: std.Target.Abi) []const u8 {
@@ -193,38 +186,17 @@ pub fn build(b: *std.Build) void {
     sdk.addImport("metask_agentcore_types", types);
     sdk.addImport("metask_agentcore_protocol", protocol);
 
-    const zig_link_probe = b.createModule(.{
-        .root_source_file = b.path("link_probe.zig"),
+    const probes = link_probes.addLinkProbes(b, .{
         .target = target,
         .optimize = optimize,
+        .name_prefix = "agentcore-artifact",
+        .probe_dir = b.path("."),
+        .include_dir = .{ .cwd_relative = b.pathJoin(&.{ bundle_root, "include" }) },
+        .zig_sdk = sdk,
+        .static_library = .{ .cwd_relative = lib_path },
+        .link = manifest.value.link,
     });
-    zig_link_probe.addImport("metask_agentcore", sdk);
-    zig_link_probe.addObjectFile(.{ .cwd_relative = lib_path });
-    applySystemLinkInputs(zig_link_probe, manifest.value);
-    const zig_link_exe = b.addExecutable(.{ .name = "agentcore-artifact-zig-link-probe", .root_module = zig_link_probe });
-    _ = zig_link_exe.getEmittedBin();
-
-    const c_link_probe = b.createModule(.{
-        .target = target,
-        .optimize = optimize,
-    });
-    c_link_probe.addCSourceFile(.{ .file = b.path("link_probe.c"), .flags = &.{"-std=c11"} });
-    c_link_probe.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ bundle_root, "include" }) });
-    c_link_probe.addObjectFile(.{ .cwd_relative = lib_path });
-    applySystemLinkInputs(c_link_probe, manifest.value);
-    const c_link_exe = b.addExecutable(.{ .name = "agentcore-artifact-c-link-probe", .root_module = c_link_probe });
-    _ = c_link_exe.getEmittedBin();
-
-    const cpp_link_probe = b.createModule(.{
-        .target = target,
-        .optimize = optimize,
-    });
-    cpp_link_probe.addCSourceFile(.{ .file = b.path("link_probe.cpp"), .flags = &.{"-std=c++17"} });
-    cpp_link_probe.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ bundle_root, "include" }) });
-    cpp_link_probe.addObjectFile(.{ .cwd_relative = lib_path });
-    applySystemLinkInputs(cpp_link_probe, manifest.value);
-    const cpp_link_exe = b.addExecutable(.{ .name = "agentcore-artifact-cpp-link-probe", .root_module = cpp_link_probe });
-    const cpp_run = b.addRunArtifact(cpp_link_exe);
+    const cpp_run = b.addRunArtifact(probes.cpp);
 
     const app = b.createModule(.{
         .root_source_file = b.path("main.zig"),
@@ -243,7 +215,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }));
     app.addObjectFile(.{ .cwd_relative = lib_path });
-    applySystemLinkInputs(app, manifest.value);
+    link_probes.applySystemLinkInputs(app, manifest.value.link);
     const exe = b.addExecutable(.{ .name = "agentcore-artifact-consumer", .root_module = app });
     const run = b.addRunArtifact(exe);
 
@@ -254,7 +226,7 @@ pub fn build(b: *std.Build) void {
     c_app.addCSourceFile(.{ .file = b.path("consumer.c"), .flags = &.{"-std=c11"} });
     c_app.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ bundle_root, "include" }) });
     c_app.addObjectFile(.{ .cwd_relative = lib_path });
-    applySystemLinkInputs(c_app, manifest.value);
+    link_probes.applySystemLinkInputs(c_app, manifest.value.link);
     // The C test's loopback mock server uses Winsock directly. This is a test
     // dependency, not an AgentCore library link input recorded in the manifest.
     if (target.result.os.tag == .windows)
@@ -262,32 +234,14 @@ pub fn build(b: *std.Build) void {
     const c_exe = b.addExecutable(.{ .name = "agentcore-artifact-c-consumer", .root_module = c_app });
     const c_run = b.addRunArtifact(c_exe);
 
-    // The same C consumer against the shared library (#182): no AgentCore
-    // link input at all; the API comes from dlopen/LoadLibrary of the pinned
-    // file, the way a ctypes or FFI Host obtains it.
-    const c_dynamic_app = b.createModule(.{
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    c_dynamic_app.addCSourceFile(.{
-        .file = b.path("consumer.c"),
-        .flags = &.{ "-std=c11", "-DMETASK_AGENTCORE_CONSUMER_DYNAMIC=1" },
-    });
-    c_dynamic_app.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ bundle_root, "include" }) });
-    if (target.result.os.tag == .windows)
-        c_dynamic_app.linkSystemLibrary("ws2_32", .{ .use_pkg_config = .no });
-    if (target.result.os.tag == .linux)
-        c_dynamic_app.linkSystemLibrary("dl", .{ .use_pkg_config = .no });
-    const c_dynamic_exe = b.addExecutable(.{ .name = "agentcore-artifact-c-dynamic-consumer", .root_module = c_dynamic_app });
-    const c_dynamic_run = b.addRunArtifact(c_dynamic_exe);
+    const c_dynamic_run = b.addRunArtifact(probes.dynamic);
     c_dynamic_run.addArg(shared_library_path);
 
     const link_step = b.step("link", "Link source-free Zig, C and C++ consumers");
-    link_step.dependOn(&zig_link_exe.step);
-    link_step.dependOn(&c_link_exe.step);
-    link_step.dependOn(&cpp_link_exe.step);
-    link_step.dependOn(&c_dynamic_exe.step);
+    link_step.dependOn(&probes.zig.step);
+    link_step.dependOn(&probes.c.step);
+    link_step.dependOn(&probes.cpp.step);
+    link_step.dependOn(&probes.dynamic.step);
 
     const test_step = b.step("test", "Run consumers against the installed AgentCore bundle");
     test_step.dependOn(&run.step);

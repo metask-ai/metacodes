@@ -1,5 +1,7 @@
 const std = @import("std");
 const root = @import("../build.zig");
+const link_probes = @import("../tests/agentcore_artifact_consumer/link_probes.zig");
+const manifest_contract = @import("../tests/agentcore_artifact_consumer/manifest_contract.zig");
 
 const addNestedBuildCacheArgs = root.addNestedBuildCacheArgs;
 const addPlatform = root.addPlatform;
@@ -640,58 +642,28 @@ fn addSdkLinkChecks(
     library: *std.Build.Step.Compile,
 ) *std.Build.Step {
     const step = b.step("agentcore:sdk-check", "Compile AgentCore libraries and link Zig, C and C++ SDK consumers");
-    const zig_module = b.createModule(.{
-        .root_source_file = b.path("tests/agentcore_artifact_consumer/link_probe.zig"),
+    const probes = link_probes.addLinkProbes(b, .{
         .target = target,
         .optimize = optimize,
+        .name_prefix = "agentcore-sdk",
+        .probe_dir = b.path("tests/agentcore_artifact_consumer"),
+        .include_dir = b.path("sdk"),
+        .zig_sdk = sdk,
+        .static_library = library.getEmittedBin(),
+        .link = manifest_contract.expectedLinkInputs(@tagName(target.result.os.tag)),
     });
-    zig_module.addImport("metask_agentcore", sdk);
-    linkSdkLibrary(zig_module, library, target.result.os.tag);
-    const zig_exe = b.addExecutable(.{ .name = "agentcore-sdk-zig-link-probe", .root_module = zig_module });
-    _ = zig_exe.getEmittedBin();
-    step.dependOn(&zig_exe.step);
-
-    inline for (.{
-        .{ "c", "-std=c11" },
-        .{ "cpp", "-std=c++17" },
-    }) |language| {
-        const module = b.createModule(.{ .target = target, .optimize = optimize });
-        module.addCSourceFile(.{
-            .file = b.path("tests/agentcore_artifact_consumer/link_probe." ++ language[0]),
-            .flags = &.{language[1]},
-        });
-        module.addIncludePath(b.path("sdk"));
-        linkSdkLibrary(module, library, target.result.os.tag);
-        const exe = b.addExecutable(.{ .name = "agentcore-sdk-" ++ language[0] ++ "-link-probe", .root_module = module });
-        _ = exe.getEmittedBin();
-        step.dependOn(&exe.step);
-    }
-
-    const dynamic_module = b.createModule(.{
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
+    step.dependOn(&probes.zig.step);
+    step.dependOn(&probes.c.step);
+    step.dependOn(&probes.cpp.step);
+    step.dependOn(&probes.dynamic.step);
+    const contract_test = addRecordedTest(b, .{
+        .name = "agentcore-sdk-manifest-contract",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/agentcore_artifact_consumer/manifest_contract.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
     });
-    dynamic_module.addCSourceFile(.{
-        .file = b.path("tests/agentcore_artifact_consumer/consumer.c"),
-        .flags = &.{ "-std=c11", "-DMETASK_AGENTCORE_CONSUMER_DYNAMIC=1" },
-    });
-    dynamic_module.addIncludePath(b.path("sdk"));
-    if (target.result.os.tag == .windows)
-        dynamic_module.linkSystemLibrary("ws2_32", .{ .use_pkg_config = .no });
-    if (target.result.os.tag == .linux)
-        dynamic_module.linkSystemLibrary("dl", .{ .use_pkg_config = .no });
-    const dynamic_exe = b.addExecutable(.{ .name = "agentcore-sdk-dynamic-link-probe", .root_module = dynamic_module });
-    _ = dynamic_exe.getEmittedBin();
-    step.dependOn(&dynamic_exe.step);
+    step.dependOn(&b.addRunArtifact(contract_test).step);
     return step;
-}
-
-fn linkSdkLibrary(module: *std.Build.Module, library: *std.Build.Step.Compile, os: std.Target.Os.Tag) void {
-    module.linkLibrary(library);
-    if (os == .windows) {
-        const contract = @import("../tests/agentcore_artifact_consumer/manifest_contract.zig");
-        for (contract.windows_system_link_inputs) |name|
-            module.linkSystemLibrary(name, .{ .use_pkg_config = .no });
-    }
 }
