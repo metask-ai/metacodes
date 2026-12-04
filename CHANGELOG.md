@@ -12,6 +12,12 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **CLI kernel-bundle preparation tools.** `scripts/cli_agentcore.py` combines
+  platform locks and verifies locked or explicitly supplied local bundles,
+  including the SDK and runner required by the CLI. Offline fixtures cover
+  bundle validation and CI scope replay. Build and CI switching remain pending
+  ([implementation plan](doc/CLI_AGENTCORE_BUNDLE.md)).
+
 - **Bench's TLS cache gateway accepts standard proxy authentication.**
   containerd and other Go proxy clients can use Basic authentication with
   the existing gateway token, while OpenSandbox keeps using Bearer.

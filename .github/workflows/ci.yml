@@ -833,7 +833,7 @@ jobs:
         run: python3 -m unittest scripts.tests.test_release_fast_path -v
       - name: Change scope unit tests
         if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false'
-        run: python3 -m unittest scripts.tests.test_ci_scope scripts.tests.test_zig_closure -v
+        run: python3 -m unittest scripts.tests.test_ci_scope scripts.tests.test_zig_closure scripts.tests.test_cli_bundle_scope -v
       - name: Change scope replay
         if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SCOPE_REPLAY == 'true'
         run: python3 scripts/ci_scope.py replay --max-count 100 --ref HEAD^1 --rules HEAD --fail-on-error
@@ -851,7 +851,7 @@ jobs:
         run: python3 -m unittest scripts.tests.test_sdk_package_versions -v
       - name: AgentCore release unit tests
         if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false'
-        run: python3 -m unittest scripts.tests.test_agentcore_release -v
+        run: python3 -m unittest scripts.tests.test_agentcore_release scripts.tests.test_cli_agentcore -v
       - name: Runner plan and VM pool unit tests
         if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false'
         run: python3 -m unittest scripts.tests.test_ci_pool_plan scripts.tests.test_vm_pool -v

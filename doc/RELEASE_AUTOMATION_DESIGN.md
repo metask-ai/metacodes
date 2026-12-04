@@ -136,8 +136,8 @@ changed code. In practice a release that touches `src/` releases AgentCore too.
 
 **Tags.** AgentCore has no tag of its own: `0.13.0` may one day name a main-project
 release. A stable archive needs the main-project tag at HEAD, HEAD at the manifest's
-commit, and that tag being the entry's `main_releases[0]`. After the repository
-split AgentCore is tagged `agentcore-vX.Y.Z` (§2b).
+commit, and that tag being the entry's `main_releases[0]`. The kernel and its
+consumers stay in one monorepo; this transition adds no AgentCore tag (§2b).
 
 **Reuse.** `release.yml` asks `release-mode`. When this release reuses AgentCore, each
 platform job runs `fetch-reused` instead of `agentcore:archive`: the assets of the
@@ -158,7 +158,7 @@ path on real binaries.
 
 ## 2b. AgentCore development bundles, locks and compatibility
 
-A consumer of AgentCore (MetaWork today, the TUI after the repository split)
+A consumer of AgentCore (MetaWork today, the TUI after its bundle transition)
 builds against one AgentCore bundle that it names in a lock file. A formal
 release can be locked by its version. Every other commit of `main` or of a
 `release/X.Y` maintenance branch can be locked by its commit, because
@@ -283,17 +283,16 @@ when the change can affect the SDK. What is reused is the Zig cache.
 | While ABI v1 is experimental a consumer matches exactly: the bundle by SHA-256, the revision by equality | `fetch-bundle` (`LockedBundleTest`); at load time the Zig, Rust, Python and Node bindings refuse a library whose revision differs from theirs. A C or C++ consumer must call `metask_agentcore_api_v1_is_compatible` itself: nothing enforces that it does |
 | Every commit of `main` and of `release/X.Y` has a lockable bundle | `agentcore-dev.yml` (`DevelopmentWorkflowTest`) |
 | A `release/X.Y` branch takes fixes and publishes their bundles | `release_cut.py --maintenance X.Y` reopens it at the next patch `-dev` with `agentcore-dev.yml` (`MaintenanceLineTest`) |
-| A patch on `release/X.Y` keeps that line's ABI revision | Not enforced before the split: the version state gate checks that the five mirrors agree, not that they equal the line's. A consumer's own revision check (MetaWork's `supportedAbiRevision`) catches a moved one when it updates its lock, and the cut that releases the patch refuses it (`validated`) |
+| A patch on `release/X.Y` keeps that line's ABI revision | The version state gate checks that the five mirrors agree, not that they equal the line's. A consumer's own revision check (MetaWork's `supportedAbiRevision`) catches a moved one when it updates its lock, and the cut that releases the patch refuses it (`validated`) |
 | When to open or end a maintenance line, and its formal patch release (§4) | Not automated: a maintainer follows §4 |
-| AgentCore's own tags after the split | Not enforced until the split; the name is fixed below |
+| Kernel identity in the monorepo | `sdk/VERSION`, the release ledger for formal bundles, and full `source.commit` plus archive SHA-256 for development bundles |
 
-**Tags after the split.** The kernel repository tags AgentCore releases
-`agentcore-vX.Y.Z` (`agentcore-v0.19.0`). The kernel repository keeps this
-repository's history, whose bare `X.Y.Z` tags name main-project releases and
-overlap AgentCore's version numbers (`0.13.0` is both), so AgentCore's tags
-take a prefix. Its maintenance branches are `release/X.Y` with AgentCore's
-`X.Y`. Until the split nothing creates an `agentcore-v` tag: AgentCore still
-releases with the main project (§2a).
+**Kernel identity in the monorepo.** The kernel, presentation and Bench stay
+in this repository. Bare `X.Y.Z` tags continue to name main-project releases;
+AgentCore keeps its own `sdk/VERSION` and release ledger (§2a). Development
+bundles are identified by full commit and locked archive SHA-256. Maintenance
+branches remain `release/X.Y` with AgentCore's `X.Y`. No `agentcore-v` tag or
+separate release pipeline is introduced by the CLI bundle transition.
 
 ## 3. Pipeline: four stages, two of them already exist
 
@@ -582,12 +581,11 @@ fix, and `agentcore-dev.yml` builds nothing for a final version.
 `release/X.Y` carries it (`git cherry-pick -x`). PR CI runs on it as on any PR.
 The patch must not change the ABI revision (§2b). As soon as it merges,
 `agentcore-dev.yml` publishes the branch commit's development bundle, and the
-consumer locks that commit (`agentcore_release.py lock --commit`). Before the
-split the formal patch release is not automated: AgentCore releases only with a
+consumer locks that commit (`agentcore_release.py lock --commit`). In the
+monorepo's current workflow the formal patch release is not automated: AgentCore releases only with a
 main-project release, and `release_cut.py` opens its release PR against `main`.
 A consumer stays on the commit lock (90 days, §2b) or moves to the next formal
-release on `main`. After the split the kernel's own cut runs against
-`release/X.Y` and tags `agentcore-vX.Y.(Z+1)`.
+release on `main`. Keeping the monorepo does not change this release flow.
 
 **Ending one.** When no consumer's lock is on `X.Y` any more, the line takes no
 further PRs. The branch is kept, not deleted, so its commits stay reachable.

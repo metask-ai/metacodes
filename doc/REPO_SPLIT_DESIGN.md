@@ -1,12 +1,12 @@
-# 拆成内核、呈现态、bench 三个仓库：方案、TUI 引用归类和 ABI 缺口
+# 同一仓库里的内核、呈现态与 bench：边界、TUI 引用归类和 ABI 缺口
 
-状态：方案已确认，第 0 步（本文档）。其余步骤按 §8 的分解推进，本文不含任何代码迁移。
+状态：留在同一 monorepo 的决定已确认。第 0、1、2 步及多数 ABI 迁移已完成，宿主源码依赖归零仍在进行；第 4 步目前只准备脚本、文档和离线用例，尚未切换构建或生产 CI。§5–§8 的盘点保留为迁移基线，不代表当前剩余数量。
 
 metacodes 现在是一个仓库，里面耦合着三样东西：内核（agent 运行时和对外的 C
-ABI）、呈现态（TUI、web）和 bench（评测工作台）。目标是拆成三个仓库：内核有自己的版本和发布节奏，TUI
+ABI）、呈现态（TUI、web）和 bench（评测工作台）。三部分留在同一仓库，通过分层、C ABI 发布包和 lock 文件隔离：内核有自己的版本，TUI
 锁定一个内核版本构建，升级内核时由 TUI 自己解决冲突；内核改动不再跑 TUI 的测试。
 
-做法是先在现有仓库里立边界，边界成立后再拆仓库。难点在 TUI：它现在不经 C ABI，而是通过
+难点在 TUI：初始盘点时它不经 C ABI，而是通过
 `metacodes-internal`（`src/internal.zig`，对内核各包的源码级转出）直接引用内核 488
 个内部条目。本文逐条给出这些条目的去向（§5）、C ABI 要补的接口（§6）、两条运行路径的差异（§7）、`base`
 的全局状态（§4.3），以及第 2、3 步的任务分解（§8）。
@@ -17,7 +17,7 @@ ABI）、呈现态（TUI、web）和 bench（评测工作台）。目标是拆�
 
 1. **内核只通过两样东西对外**：C ABI 发布包（`packages/agentcore`、`sdk/`），以及 headless
    运行器的命令行和 stream-json 输出。
-2. **headless 运行器留在内核仓库。** bench 和 `scripts/eval` 只依赖运行器，不依赖 TUI。
+2. **headless 运行器归内核部分。** bench 和 `scripts/eval` 只依赖运行器，不依赖 TUI。
 3. **登录、provider 配置、模型列表的实现留在 `packages/ai`**，通过 C ABI 新增的表提供给 TUI 和 MetaWork。
 4. **`base`（`platform`、`util`）作为带版本的 Zig 包单独提供给 TUI。**
 5. **内核有自己的版本和发布节奏。**
@@ -32,21 +32,21 @@ ABI）、呈现态（TUI、web）和 bench（评测工作台）。目标是拆�
 6. **TUI 用 lock 文件锁定一个内核版本**（构建时锁定，不做运行时切换），升级时自己解决冲突。TUI
    的测试（`tests/tty`、`apps/cli/tests`）由 TUI 负责，内核改动不再跑它们。
 7. **步骤**：0 文档和归类；1 bench 自成一体；2 运行器和启动代码移到内核侧，内核侧测试不再以 CLI
-   为根；3 给 ABI 补表，TUI 改成只用 ABI 和 `base` 包；4 TUI 按内核发布包构建，CI 规则切换；5 拆仓库。
+   为根；3 给 ABI 补表，TUI 改成只用 ABI 和 `base` 包；4 TUI 按内核发布包构建，CI 规则切换。原定拆仓库步骤取消。
 
-第 1 步和第 2、3 步互不依赖。第 2 到 4 步都在现有仓库里做，每步都能单独回退。
+第 1 步和第 2、3 步互不依赖。所有步骤都在现有仓库里做，每步都能单独回退。
 
-## 2. 三个仓库各放什么
+## 2. 三个部分各负责什么
 
-| 仓库 | 目录 | 测试 |
+| 部分 | 目录 | 测试 |
 |---|---|---|
-| 内核 | `packages/*`（含 C ABI 的 `packages/agentcore`）、`src/`（`metacodes-internal` 转出，拆完后只剩内核内部使用）、`sdk/`、headless 运行器（§8 新建的包）、`lib/`、`vendor/`、`deps/`、`evals/`、`scripts/eval`、`control-plane/`、`example/`、`examples/`、`release/`（内核发布包部分） | 包内单测、`tests/component`、`tests/integration`、`tests/contract`、`tests/agentcore_*`、ABI 契约测试、运行器契约测试 |
+| 内核 | `packages/*`（独立的 `base` 除外，含 C ABI 的 `packages/agentcore` 和 headless 运行器 `packages/runner`）、`src/`、`sdk/`、`lib/`、`vendor/`、`deps/`、`evals/`、`scripts/eval`、`control-plane/`、`example/`、`examples/`、`release/`（内核发布包部分） | 包内单测、`tests/component`、`tests/integration`、`tests/contract`、`tests/agentcore_*`、ABI 契约测试、运行器契约测试 |
 | 呈现态 | `apps/cli`（TUI、REPL、斜杠命令、web、daemon、安装和更新），发行包里带上内核发布包中的运行器 | `tests/tty`、`apps/cli/tests`、`tests/e2e` 中驱动 TUI 的部分 |
 | bench | `bench/`、WorkBuddy overlay、工作台部署 | `bench/tests` |
 
-`build.zig`、`build/`、`scripts/`（CI、lint、发布、门禁）和 `doc/` 按上面的归属分成三份，在第 5 步完成。
+`build.zig`、`build/`、`scripts/`（CI、lint、发布、门禁）和 `doc/` 保留在同一仓库，按上述依赖边界维护。`packages/base` 是内核和呈现态共同依赖的独立 Zig 包。
 
-## 3. 仓库之间的三种依赖
+## 3. 三个部分之间的依赖
 
 1. **TUI → 内核 C ABI 发布包。** 照 MetaWork 的做法：lock 文件写明内核版本、平台和哈希。
 2. **TUI → `base` 包。** `platform` 和 `util` 作为带版本的 Zig 包发布，TUI 用 `build.zig.zon`
@@ -66,16 +66,17 @@ bench 和呈现态之间没有依赖。用户平时用的 `metacodes -p` 保持�
 | 1 | bench 不再嵌入 CLI，成为可独立安装运行的 Python 包 | 只有 bench 包和一个 metacodes bundle、没有源码树的目录里能启动工作台并跑通 CLI smoke；`bench/` 外没有文件嵌入或 import bench |
 | 2 | 运行器、启动代码和内核自有的子命令移到 `cli` 之下的新包；内核侧测试换根；`apps/cli/tests` 里直接测内核模块的用例归位 | `zig build layer:check` 证明运行器、新包和内核侧测试都不依赖 `cli`；bench smoke 用运行器跑通；`metacodes` 的 stream-json 输出逐字节不变 |
 | 3 | 给 ABI 补表；TUI、web、daemon 从 `agent_loop.run` 换到 Session；TUI 只用 ABI 和 `base` | `apps/cli/src` 对 `metacodes-internal` 的引用从 1331 降到 0，`layers.zon` 里 `cli` 的 `allowed_dependencies` 只剩 `base` 和 ABI SDK |
-| 4 | TUI 按内核发布包构建，CI 规则切换 | 只改内核的 PR 不跑 TTY 和 CLI 套件；改 lock 的 PR 全跑 |
-| 5 | 拆仓库，保留历史 | 三个仓库各自 CI 通过并能独立发版 |
+| 4 | TUI 按内核发布包构建，CI 规则切换；当前是独立准备阶段 | 只改内核的 PR 不跑 TTY 和 CLI 套件，内核等价测试仍运行；改 lock 的 PR 全跑；真实升级、ABI 拒绝、runner 打包、体积比较及 `gate:pr` 通过 |
+
+第 4 步的锁格式、本地覆盖、构建接入与待验证清单见 [CLI AgentCore bundles](CLI_AGENTCORE_BUNDLE.md)。生产 CI 在宿主源码依赖归零、真实 bundle 验证完成前保持原保护。
 
 ### 4.1 风险
 
-- **内核失去 TUI 测试这层保护。** `tests/tty/cases` 和 product 套件现在顺带验证内核行为。切换前要把其中验证内核行为的用例（MCP、provider、TinyKG、teamwork）在内核侧用运行器补上等价测试，否则这类回归要到 TUI 升级时才发现。
-- **跨边界的改动变成三步。** 拆开以后，同时改 TUI 和内核的功能要走“内核 PR、内核出开发版、TUI 升级 lock”三步。每次合并都产出开发版（决定 5）就是为了让这一步不必等正式发版。
+- **内核失去 TUI 测试这层保护。** 内核等价测试已由 [#1110](https://github.com/metask-ai/metacodes/pull/1110) 合入，对照表在 `tests/tty/kernel_equivalents.json`，登记由 `test:tty-kernel-equivalents` 检查。切换 CI 时还要证明内核改动会选中这些测试，不能只检查跳过 TTY。
+- **跨边界的改动变成三步。** 同一仓库里同时改 TUI 和内核的功能仍要走“内核 PR、内核出开发版、TUI 升级 lock”三步。每次合并都产出开发版（决定 5）就是为了让这一步不必等正式发版。
 - **ABI revision 会涨得更快。** experimental 期间每次加表都是一次硬切，MetaWork 也要跟着升级。§8 建议把新表合并进少数几个 revision。
 - **`release/X.Y` 与现有发布分支同前缀。** 发版流程已经用 `release/<version>`（如 `release/0.18.1`）承载发版 PR（[发布设计](RELEASE_AUTOMATION_DESIGN.md) §3 Stage A）。维护分支的命名和分支保护规则要在定发布规则时一并处理，避免两类分支混淆。
-- **二进制体积。** TUI 静态链接内核库以后，标准库和 `base` 可能各带一份，要实测。
+- **二进制体积。** TUI 静态链接内核库以后，标准库和 `base` 可能各带一份。尚未实测；宿主迁移完成后，在同平台、同 optimize/strip 设置下记录源码链接与发布包链接的字节数、两个提交和锁定内核，作为第 4 步的验收证据。
 
 ### 4.2 运行路径
 

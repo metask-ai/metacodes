@@ -50,6 +50,13 @@ meaning its decision job failed, runs the step.
 
 ## 2. Change scope
 
+The CLI bundle transition is still in preparation; current kernel-to-CLI
+dependencies continue to select CLI and TTY protection. The offline replay
+fixtures in `scripts/tests/test_cli_bundle_scope.py` exercise the proposed
+isolated graph and lock-change behavior without changing production scope.
+[CLI AgentCore bundles](CLI_AGENTCORE_BUNDLE.md) lists the remaining replay
+cases and the kernel-test protection required before switching.
+
 `scripts/ci_scope.py` compares the changed paths against a base. On a pull
 request the base is `HEAD^1`, the first parent of the merge commit CI tests.
 In a legacy merge queue group it is the group's `base_sha`. Renames count as a delete

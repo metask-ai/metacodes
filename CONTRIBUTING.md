@@ -56,6 +56,19 @@ gate. [tests/README.md](tests/README.md) maps the test layers to build steps;
 [doc/GETTING_STARTED.md](doc/GETTING_STARTED.md) covers platforms, Lean
 kernels and Windows.
 
+## Preparing a CLI kernel upgrade
+
+The kernel, CLI and Bench stay in this monorepo. The planned CLI bundle lock
+keeps the CLI on an explicitly selected kernel: merge the kernel change,
+publish its development bundle, then update the CLI lock and run the CLI's
+tests. A PR that changes both does not implicitly upgrade the locked kernel.
+
+The independent lock/preparation helper and explicit local bundle override
+are described in [CLI AgentCore bundles](doc/CLI_AGENTCORE_BUNDLE.md).
+They are preparation tools at this stage; the ordinary Zig build and CI
+still use the existing path until host source dependencies reach zero and
+the runner ships in the AgentCore bundle.
+
 ## How changes get accepted
 
 Read [AGENTS.md](AGENTS.md) once; it is short and it is the contract every
