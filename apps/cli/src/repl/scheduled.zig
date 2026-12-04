@@ -77,26 +77,18 @@ pub const Client = struct {
         return self.call(Cancelled, gpa, self.session.api.jobs().cancel(), encoded);
     }
 
+    pub fn stop(self: *Client, gpa: std.mem.Allocator, id: []const u8) Error!void {
+        const encoded = try std.json.Stringify.valueAlloc(gpa, .{ .kind = "scheduled", .id = id }, .{});
+        defer gpa.free(encoded);
+        var bytes = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.session.api.bufferRelease()(&bytes);
+        try self.send(self.session.api.jobs().cancel(), encoded, &bytes);
+    }
+
     fn call(self: *Client, comptime Body: type, gpa: std.mem.Allocator, slot: wire.SessionJsonRequestFnV1, encoded: []const u8) Error!Response(Body) {
         var bytes = std.mem.zeroes(wire.OwnedBytesV1);
         defer self.session.api.bufferRelease()(&bytes);
-        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
-        defer self.session.api.bufferRelease()(&diagnostic);
-        const status = slot(self.session.handle, sdk.bytesView(encoded), &bytes, &diagnostic);
-        self.last_status = status;
-        self.diagnostic_len = 0;
-        if (status != wire.STATUS_OK) {
-            const failure = if (diagnostic.len > 0) diagnostic else bytes;
-            if (failure.ptr) |p| {
-                self.diagnostic_len = @intCast(@min(failure.len, self.diagnostic.len));
-                @memcpy(self.diagnostic[0..self.diagnostic_len], p[0..self.diagnostic_len]);
-            }
-            return switch (status) {
-                wire.STATUS_BUSY => error.Busy,
-                wire.STATUS_OUT_OF_MEMORY => error.OutOfMemory,
-                else => error.Refused,
-            };
-        }
+        try self.send(slot, encoded, &bytes);
         const payload = if (bytes.ptr) |p| p[0..@intCast(bytes.len)] else return error.InvalidResponse;
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
@@ -109,5 +101,25 @@ pub const Client = struct {
             else => error.InvalidResponse,
         };
         return .{ .arena = arena, .value = value };
+    }
+
+    fn send(self: *Client, slot: wire.SessionJsonRequestFnV1, encoded: []const u8, bytes: *wire.OwnedBytesV1) Error!void {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.session.api.bufferRelease()(&diagnostic);
+        const status = slot(self.session.handle, sdk.bytesView(encoded), bytes, &diagnostic);
+        self.last_status = status;
+        self.diagnostic_len = 0;
+        if (status != wire.STATUS_OK) {
+            const failure = if (diagnostic.len > 0) diagnostic else bytes.*;
+            if (failure.ptr) |p| {
+                self.diagnostic_len = @intCast(@min(failure.len, self.diagnostic.len));
+                @memcpy(self.diagnostic[0..self.diagnostic_len], p[0..self.diagnostic_len]);
+            }
+            return switch (status) {
+                wire.STATUS_BUSY => error.Busy,
+                wire.STATUS_OUT_OF_MEMORY => error.OutOfMemory,
+                else => error.Refused,
+            };
+        }
     }
 };

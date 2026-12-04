@@ -59,8 +59,7 @@ pub const Client = struct {
                 var snapshot = try client.list(gpa);
                 defer snapshot.deinit();
                 if (try snapshot.value.dynamicWakeup()) |job| {
-                    var cancelled = try client.cancel(gpa, job.id);
-                    cancelled.deinit();
+                    try client.stop(gpa, job.id);
                 }
                 self.remaining.* = 0;
             },
