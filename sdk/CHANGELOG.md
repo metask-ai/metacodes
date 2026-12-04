@@ -114,6 +114,9 @@ empty `### Migration`.
   it. `saved_session_id` (offset 48) opens a saved session, the CLI's, a
   Host's or an imported one, and continues it. Both take the last three
   reserved words; a Host that zeroes the config keeps today's behavior.
+  `new_session_id` (offset 64, making the config 80 bytes) creates a fresh
+  Session under the Host's id; an id with a saved transcript is refused, so
+  for one id exactly one of the two succeeds.
 - The Jobs table (40 bytes, Revision 30), the root's thirteenth: `list`,
   `describe` and `cancel` take the Session handle and list, read the output
   of and stop its background shell commands and cron jobs; `take_due` hands
@@ -171,11 +174,18 @@ empty `### Migration`.
   `on_ui_request`; a tool call it would have to ask about is denied. While a
   background sub-agent runs, `set_model`, changing the route,
   `update_permission_rules` and `reload_hooks` are BUSY.
-- The Session Control table (104 bytes, Revision 30) adds `set_run_policy`
+- The Session Control table (128 bytes, Revision 30) adds `set_run_policy`
   (the check gate, isolated verifier, learning turn, test-integrity, stall and
-  delivery-cadence gates and a cost budget for every later Run) and
+  delivery-cadence gates and a cost budget for every later Run),
   `reload_hooks` (the project's and user's Claude Code hooks, off until the
-  Host calls it).
+  Host calls it), `set_reasoning_effort`, `set_route` (provider, protocol,
+  endpoint, credential and model at once, keeping the conversation, task
+  ledger, grants and background jobs) and `set_additional_directories`.
+- `SessionCreateConfigV1.run_control_flags` (offset 44, the former
+  `reserved1`): `RUN_CONTROL_RECORD_ABANDONED` closes a Run whose process
+  died as abandoned and goes on, with its description in `describe`'s
+  `run_control.abandoned_notice`; `RUN_CONTROL_ENFORCE_PROJECT_RULES` gates
+  Runs by the project's rule bundle. Either needs a durable Run journal.
 - The Session table (72 bytes, Revision 30) adds `run_shell` (the CLI's
   `!command`, recorded in the Conversation) and `request_background` (ends the
   named Run at its next turn).
@@ -248,7 +258,7 @@ empty `### Migration`.
   with all six, a 40-byte `models` table at 96, a 16-byte `agents` table at
   104, 32-byte `transcript`, `jobs` and `kg` tables at 112, 120 and 128 with
   three slots each and a 16-byte `teamwork` table at 136, a 72-byte Session
-  table with eight slots, a 104-byte Session Control table with twelve, a
+  table with eight slots, a 128-byte Session Control table with fifteen, a
   104-byte MCP table with twelve slots, a 40-byte Skill table with four and a
   40-byte Team table with four; the header's
   `metask_agentcore_api_v1_is_compatible` and every SDK do so already.

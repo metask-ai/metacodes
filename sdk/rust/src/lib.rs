@@ -311,6 +311,15 @@ impl SessionControlApi {
     pub fn reload_hooks(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
         self.table().reload_hooks
     }
+    pub fn set_reasoning_effort(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().set_reasoning_effort
+    }
+    pub fn set_route(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().set_route
+    }
+    pub fn set_additional_directories(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().set_additional_directories
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -850,6 +859,9 @@ unsafe fn validate_session_control_api(
         && table.rewind_to_user_message.is_some()
         && table.set_run_policy.is_some()
         && table.reload_hooks.is_some()
+        && table.set_reasoning_effort.is_some()
+        && table.set_route.is_some()
+        && table.set_additional_directories.is_some()
 }
 
 unsafe fn validate_skill_api(ptr: *const raw::metask_agentcore_skill_api_v1) -> bool {
@@ -1249,7 +1261,7 @@ mod tests {
         );
         assert_eq!(
             size_of::<raw::metask_agentcore_session_create_config_v1>(),
-            64
+            80
         );
         assert_eq!(raw::METASK_AGENTCORE_STATUS_SKILL_CATALOG_INCOMPLETE, 27);
         assert_eq!(raw::METASK_AGENTCORE_STATUS_IMAGE_INPUT_UNSUPPORTED, 28);
