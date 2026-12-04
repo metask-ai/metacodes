@@ -400,6 +400,9 @@ impl McpApi {
     pub fn logout(self) -> raw::metask_agentcore_json_request_fn_v1 {
         self.table().logout
     }
+    pub fn connect_configured(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().connect_configured
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -918,6 +921,7 @@ unsafe fn validate_mcp_api(ptr: *const raw::metask_agentcore_mcp_api_v1) -> bool
         && table.cancel_login.is_some()
         && table.release_login.is_some()
         && table.logout.is_some()
+        && table.connect_configured.is_some()
 }
 
 /// Library-owned output buffer. Use this only for diagnostics, catalog/session
@@ -1341,7 +1345,11 @@ mod tests {
             80
         );
         assert_eq!(size_of::<raw::metask_agentcore_skill_api_v1>(), 40);
-        assert_eq!(size_of::<raw::metask_agentcore_mcp_api_v1>(), 104);
+        assert_eq!(size_of::<raw::metask_agentcore_mcp_api_v1>(), 112);
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_mcp_api_v1, connect_configured),
+            104
+        );
         assert_eq!(size_of::<raw::metask_agentcore_goal_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_goal_set_v1>(), 56);
         assert_eq!(size_of::<raw::metask_agentcore_goal_update_v1>(), 64);

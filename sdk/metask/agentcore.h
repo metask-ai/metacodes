@@ -1396,6 +1396,7 @@ typedef struct metask_agentcore_mcp_api_v1 {
     metask_agentcore_mcp_cancel_login_fn_v1 cancel_login;
     metask_agentcore_mcp_release_login_fn_v1 release_login;
     metask_agentcore_json_request_fn_v1 logout;
+    metask_agentcore_json_request_fn_v1 connect_configured;
 } metask_agentcore_mcp_api_v1;
 
 /* Revision 23: the Session's goal. */
@@ -1638,6 +1639,7 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
            api->mcp->cancel_login != (metask_agentcore_mcp_cancel_login_fn_v1)0 &&
            api->mcp->release_login != (metask_agentcore_mcp_release_login_fn_v1)0 &&
            api->mcp->logout != (metask_agentcore_json_request_fn_v1)0 &&
+           api->mcp->connect_configured != (metask_agentcore_json_request_fn_v1)0 &&
            api->goal != (const metask_agentcore_goal_api_v1 *)0 &&
            ((uintptr_t)api->goal % sizeof(void *)) == 0 &&
            api->goal->struct_size == sizeof(*api->goal) &&
@@ -1834,7 +1836,7 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_runtime_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_api_v1, 72);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_control_api_v1, 144);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_skill_api_v1, 40);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_mcp_api_v1, 104);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_mcp_api_v1, 112);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_goal_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_team_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_team_config_v1, 88);
@@ -1958,6 +1960,7 @@ METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_api_v1, kg, 128);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_api_v1, teamwork, 136);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_team_api_v1, read_inbox, 32);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_mcp_api_v1, logout, 96);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_mcp_api_v1, connect_configured, 104);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_skill_api_v1, set_overrides, 32);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, set_prompt_profile, 64);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, update_permission_mode, 72);

@@ -2744,11 +2744,12 @@ pub struct metask_agentcore_mcp_api_v1 {
     pub cancel_login: metask_agentcore_mcp_cancel_login_fn_v1,
     pub release_login: metask_agentcore_mcp_release_login_fn_v1,
     pub logout: metask_agentcore_json_request_fn_v1,
+    pub connect_configured: metask_agentcore_json_request_fn_v1,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of metask_agentcore_mcp_api_v1"]
-        [::std::mem::size_of::<metask_agentcore_mcp_api_v1>() - 104usize];
+        [::std::mem::size_of::<metask_agentcore_mcp_api_v1>() - 112usize];
     ["Alignment of metask_agentcore_mcp_api_v1"]
         [::std::mem::align_of::<metask_agentcore_mcp_api_v1>() - 8usize];
     ["Offset of field: metask_agentcore_mcp_api_v1::struct_size"]
@@ -2779,6 +2780,8 @@ const _: () = {
         [::std::mem::offset_of!(metask_agentcore_mcp_api_v1, release_login) - 88usize];
     ["Offset of field: metask_agentcore_mcp_api_v1::logout"]
         [::std::mem::offset_of!(metask_agentcore_mcp_api_v1, logout) - 96usize];
+    ["Offset of field: metask_agentcore_mcp_api_v1::connect_configured"]
+        [::std::mem::offset_of!(metask_agentcore_mcp_api_v1, connect_configured) - 104usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

@@ -1,4 +1,4 @@
-agentcore.h sha256 1d3c4563c19b5a172127b7da8574f35d5968d2091c5976192a8b155053defecc
+agentcore.h sha256 5af248ad92ac9e789ee63f514fd68bde72df67ebb5e600c10e265cb7c54f96a6
 
 opaque metask_agentcore_runtime
 
@@ -670,7 +670,7 @@ struct metask_agentcore_skill_api_v1 size 40 align 8
     24   8 bind_policy: metask_agentcore_session_bind_skills_fn_v1
     32   8 set_overrides: metask_agentcore_auth_logout_fn_v1
 
-struct metask_agentcore_mcp_api_v1 size 104 align 8
+struct metask_agentcore_mcp_api_v1 size 112 align 8
      0   4 struct_size: u32
      4   4 reserved0: u32
      8   8 apply_configuration: metask_agentcore_runtime_apply_mcp_configuration_fn_v1
@@ -685,6 +685,7 @@ struct metask_agentcore_mcp_api_v1 size 104 align 8
     80   8 cancel_login: metask_agentcore_mcp_cancel_login_fn_v1
     88   8 release_login: metask_agentcore_mcp_release_login_fn_v1
     96   8 logout: metask_agentcore_auth_logout_fn_v1
+   104   8 connect_configured: metask_agentcore_auth_logout_fn_v1
 
 struct metask_agentcore_goal_api_v1 size 40 align 8
      0   4 struct_size: u32

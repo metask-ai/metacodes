@@ -251,8 +251,8 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     const agentcore_library_file = agentcore_lib.out_filename;
     const agentcore_bundle_rel = b.fmt("agentcore/{s}", .{resolved_agentcore_target});
     const agentcore_lib_rel = b.fmt("{s}/lib", .{agentcore_bundle_rel});
-    const agentcore_install_root = b.getInstallPath(.prefix, agentcore_bundle_rel);
-    const agentcore_install_root_abs = b.pathFromRoot(agentcore_install_root);
+    const agentcore_install_root = b.pathFromRoot(b.getInstallPath(.prefix, agentcore_bundle_rel));
+    const agentcore_install_root_abs = agentcore_install_root;
     const install_agentcore_lib = b.addInstallArtifact(agentcore_lib, .{
         .dest_dir = .{ .override = .{ .custom = agentcore_lib_rel } },
     });

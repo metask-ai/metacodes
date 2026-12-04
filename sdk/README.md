@@ -100,6 +100,29 @@ is frozen into the Session and its checkpoints; `session_control->set_prompt_pro
 replaces it while idle. `RunOptionsV1.context_blocks` adds volatile Host facts to
 one Run as user-role context instead of system-prompt text, for a Text,
 Multimodal or Skill invocation Run alike.
+
+All four SDKs admit `ListMcpResourcesTool` and `ReadMcpResourceTool` through
+their existing `builtin_tools` and `allowed_tools` lists. With a Host MCP
+connector, select a tool from each server whose resources the Session may
+read; other Runtime servers remain inaccessible. Results use the shared CLI
+tool implementation. Remote errors retain the connection's profile: typed
+diagnostics for catalog connections, existing CLI handling for configured clients.
+There is no new layout or SDK method.
+The same lists admit `EnterWorktree` and `ExitWorktree`; their stack and
+working root belong to the Session, and they leave the process cwd unchanged.
+`mcp->connect_configured` explicitly loads the CLI configuration: Zig
+`McpApi.connectConfigured`, Rust `McpApi::connect_configured`, Node
+`Runtime.connectConfigured`, Python `Runtime.connect_configured`. Repeated calls
+retry unconnected or changed servers; `server` selects a forced reconnect,
+and a pending connect returns `BUSY`. Enable `configured_mcp` on Sessions of
+that workspace, with no catalog MCP selection. Runs and background agents
+retain their connection snapshots across reconnects.
+
+Background and `TaskBatch` agents deny calls requiring Host approval; allowed
+calls and `jobs` cancellation remain available. A Teamwork interview must
+return before its Session can be released and cannot currently be cancelled
+through the ABI. Configuration MCP state is shared by Sessions in one Runtime.
+
 `session_control->update_permission_mode` changes an existing Session's
 permission mode in place while idle: same handle and Conversation, a new policy
 generation, every Session grant revoked; `describe` reports `permission_mode`.

@@ -494,7 +494,9 @@ class Handoff:
         return {"handoff": HANDOFF, "sockets": names, "keeper": self.harbor.keeper, "harbor": self.harbor.pid,
                 "log_offset": self.harbor.offset, "lost_for": None if lost is None else time.monotonic() - lost,
                 "credential": self.credential.current() if self.credential is not None else None,
-                "judge_credential": self.judge_credential, "docker_config": self.docker_config,
+                "judge_credential": self.relay.judge_credential.current() if self.relay is not None
+                    and self.relay.judge_token else self.judge_credential,
+                "docker_config": self.docker_config,
                 "relay": None if self.relay is None else {
                     "token": self.relay.token, "judge_token": self.relay.judge_token,
                     "sequence": self.relay.sequence},
@@ -681,7 +683,7 @@ def run(spec_path):
     hung_up = threading.Event()
     try:
         if spec.get("relay"):
-            from bench.harbor.profiling import JUDGE_TOKEN_ENV, host_trust_bundle, judge_argv
+            from bench.harbor.profiling import JUDGE_TOKEN_ENV, agent_relay_argv, host_trust_bundle, judge_argv
             options = spec["relay"]
             if options.get("refuse_local_upstream"):
                 from bench.harbor.bench.egress import names_this_machine
@@ -693,6 +695,11 @@ def run(spec_path):
                     return 2
             token = secret_env[spec["key_env"]]
             judge = options.get("judge")
+            if judge and judge.get("provider"):
+                from bench.harbor.bench.egress import names_this_machine
+                if names_this_machine(urlsplit(judge["upstream"]).hostname or ""):
+                    emit("error", message="导入的评委 Provider 地址在执行机器上解析为本机（回环地址），已拒绝连接")
+                    return 2
             # The verifier's judge: its own placeholder (in Harbor's env from
             # the stdin line), the run's pushed token unless a fixed key came.
             judge_token = secret_env.get(JUDGE_TOKEN_ENV) if judge else None
@@ -701,11 +708,13 @@ def run(spec_path):
                 return 2
             relay = start_relay(options, run_dir, real or token, token, judge_token, judge_real)
             credential = relay.credential
-            argv += ["--ak", "metrics_proxy=" + relay.url, "--ak", "metrics_ca=" + str(relay.ca_path)]
+            argv += agent_relay_argv(relay.url) + ["--ak", "metrics_ca=" + str(relay.ca_path)]
             if judge:
                 argv += judge_argv(judge, relay.url)
                 for role in ("api_key", "base_url", "model"):
-                    env.pop(judge["env"][role], None)  # the executor's own judge settings
+                    name = judge["env"][role]
+                    if name != spec["key_env"]:
+                        env.pop(name, None)
                 env["SSL_CERT_FILE"] = str(host_trust_bundle(relay.ca_path))
         if spec.get("egress") or spec.get("ghcr_mirror"):
             from bench.harbor.bench import egress
@@ -743,7 +752,8 @@ def start_relay(options, run_dir, credential, token, judge_token, judge_credenti
                         bind=options.get("bind") or "172.17.0.1", auth_header=options["auth_header"],
                         auth_prefix=options["auth_prefix"], tls=True, token=token,
                         record=options.get("record", True), judge_token=judge_token,
-                        judge_credential=judge_credential, connect=connect, cert_dir=run_dir / RELAY_TLS,
+                        judge_credential=PushedCredential(judge_credential) if judge_credential else None,
+                        judge_route=options.get("judge"), connect=connect, cert_dir=run_dir / RELAY_TLS,
                         listener=listener, sequence=sequence)
     return relay if listener is not None else relay.__enter__()
 
@@ -781,7 +791,7 @@ def cancelled_exit(run_dir):
     return 130
 
 
-def control_lines(stop, credential, limit_path, retarget):
+def control_lines(stop, credential, limit_path, retarget, judge_credential=None):
     """The handler of the control lines a session sends."""
 
     def on_line(line):
@@ -793,6 +803,7 @@ def control_lines(stop, credential, limit_path, retarget):
         try:
             message = json.loads(line)
             update = message.get("credential")
+            judge_update = message.get("judge_credential")
             concurrency = message.get("concurrency")
             auto = message.get("auto") is True
             port = message.get("tunnel_port")
@@ -810,6 +821,8 @@ def control_lines(stop, credential, limit_path, retarget):
         if update is not None and credential is not None:
             credential.set(update)
             emit("credential", pushes=credential.pushes)  # a count, never the token
+        if judge_update is not None and judge_credential is not None:
+            judge_credential.set(judge_update)
 
     return on_line
 
@@ -838,7 +851,8 @@ def supervise(spec, argv, env, credential, stop, hung_up, egress=None, cwd=None,
     run ends. With `run_dir`, sessions can attach (Control) and the run
     stops only when none is back within the spec's `detach_grace`;
     `retarget(port)` points the egress forwarder at a new session's tunnel."""
-    control = Control(run_dir, control_lines(stop, credential, limit_path, retarget),
+    judge_credential = handoff.relay.judge_credential if handoff and handoff.relay else None
+    control = Control(run_dir, control_lines(stop, credential, limit_path, retarget, judge_credential),
                       float(spec.get("detach_grace") or DETACH_GRACE))
     if run_dir is None:
         control.grace = 0  # nothing can attach: a closed channel stops the run
@@ -1072,7 +1086,8 @@ def take_over(spec_path, report):
         handoff = Handoff(run_dir, relay, forwarder, state.get("docker_config"), credential,
                           state.get("judge_credential"), listener=sockets["handoff"])
         retarget = (lambda port: handoff.retarget(port, predecessor.report)) if forwarder is not None else None
-        control = Control(run_dir, control_lines(stop, credential, run_dir / LIMIT_FILE, retarget), grace)
+        control = Control(run_dir, control_lines(stop, credential, run_dir / LIMIT_FILE, retarget,
+                                                relay.judge_credential if relay else None), grace)
         control.adopt(sockets["attach"])
         conn.sendall(b'{"ready": true}\n')
         released = json.loads(reader.readline() or b"null")

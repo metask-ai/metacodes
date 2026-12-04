@@ -217,6 +217,45 @@ class LibraryTest(unittest.TestCase):
         self.assertFalse(row["empty_final"])
         self.assertIsNotNone(rows["running"]["elapsed_s"])
 
+    def test_profile_scores_separate_suites_models_and_authoritative_results(self):
+        row = next(r for r in data.job_view(self.library.job_dir("glm-pilot"))["rows"] if r["status"] == "pass")
+        passed = {**row, "task": "shared-task"}
+        partial = {**passed, "status": "partial", "reward": 0.5}
+        invalid = {**passed, "task": "invalid", "trial": "invalid__1", "status": "invalid", "reward": None, "cause": "provider"}
+        running = {**passed, "task": "running", "trial": "running__1", "status": "running", "reward": None}
+        views = {}
+        items = []
+        for name, suite, model, rows in [
+            ("a-old", "suite-a", "m1", [passed]),
+            ("a-new", "suite-a", "m1", [{**passed, "status": "fail", "reward": 0}]),
+            ("a-other", "suite-a", "m2", [partial]),
+            ("b", "suite-b", "m1", [{**partial, "reward": 0.25}, {**passed, "trial": "retry__2"}, invalid, running]),
+        ]:
+            items.append({"suite": suite, "suite_name": suite.upper(), "model": model, "run": name, "status": "finished"})
+            views[name] = {"name": name, "summary": data.summarize(rows), "rows": rows}
+        items.append({"suite": "suite-empty", "model": "m1", "status": "pending", "tasks": ["shared-task"]})
+        record = {"id": "p", "items": items, "authoritative": {"suite-a": {"m1": "a-old"}}}
+        wb = Workbench(self.library)
+        self.addCleanup(wb.close)
+        for aggregated in (False, True):
+            with self.subTest(aggregated=aggregated):
+                source = {name: {**view, "task_summaries": results.task_summaries(view["rows"])}
+                          for name, view in views.items()} if aggregated else views
+                if aggregated:
+                    source = {name: {k: v for k, v in view.items() if k != "rows"} for name, view in source.items()}
+                scores = {entry["suite"]: entry for entry in wb.profile_summary(record, source)["by_suite"]}
+                a, b, empty = (scores[suite] for suite in ("suite-a", "suite-b", "suite-empty"))
+                self.assertEqual(a["suite_name"], "SUITE-A")
+                self.assertEqual(a["summary"]["mean_reward"], 0.75)
+                self.assertEqual(a["summary"]["one_shot_pass_rate"], 0.5)
+                self.assertEqual([m["summary"]["mean_reward"] for m in a["by_model"]], [1, 0.5])
+                self.assertEqual(b["summary"]["mean_reward"], 0.625)
+                self.assertEqual(b["summary"]["valid"], 2)
+                self.assertEqual(b["summary"]["first_pass_rate"], 0)
+                self.assertEqual(b["summary"]["solved_rate"], 1)
+                self.assertIsNone(empty["summary"]["mean_reward"])
+                self.assertEqual(empty["summary"]["valid"], 0)
+
     def test_row_heals_legacy_workbuddy_input_tokens_missing_cache(self):
         job = self.root / "workbuddy-legacy"
         trial = _trial(job, "legacy-cache__aaa", reward=1.0)
@@ -797,6 +836,41 @@ vm.runInContext(fs.readFileSync({json.dumps(str(self.VIEWER_JS))}, 'utf8'), ctx)
         proc = subprocess.run([node, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", check=True)
         return json.loads(proc.stdout)
 
+    def test_create_run_stays_visible_during_overview_refresh(self):
+        result = self._run_js("""
+FakeNode.prototype.querySelector = () => null;
+for (const id of ['#app', '#connection', '#error', '#updated']) nodes[id] = new FakeNode('div');
+nodes['#connection'].lastChild = new FakeNode('span');
+nodes['#create-run'].hidden = true;
+let respond, fail;
+ctx.fetch = () => new Promise((resolve, reject) => {
+  respond = (can_run) => resolve({ ok: true, json: async () => ({ profiles: [], jobs: [], runs: [], can_run }) });
+  fail = () => reject(new Error('offline'));
+});
+(async () => {
+  const render = vm.runInContext('render', ctx);
+  const hidden = [];
+  const record = () => hidden.push(nodes['#create-run'].hidden);
+  let pending = render(); record(); respond(true); await pending; record();
+  pending = render(); record(); respond(true); await pending; record();
+  const content = nodes['#app'].children[0];
+  pending = render(); record(); fail(); await pending; record();
+  const keptContent = nodes['#app'].children[0] === content;
+  const failed = nodes['#error'].hidden === false;
+  pending = render(); respond(false); await pending; record();
+  pending = render(); respond(true); await pending; record();
+  ctx.location.hash = '#/monitor';
+  pending = render(); record(); fail(); await pending; record();
+  ctx.location.hash = '#/';
+  pending = render(); record(); respond(true); await pending; record();
+  console.log(JSON.stringify({ hidden, keptContent, failed }));
+})();
+""")
+        self.assertEqual(result['hidden'], [True, False, False, False, False, False,
+                                            True, False, True, True, True, False])
+        self.assertTrue(result['keptContent'])
+        self.assertTrue(result['failed'])
+
     def test_run_form_folds_builds_that_are_neither_current_nor_chosen(self):
         result = self._run_js("""
 Object.defineProperty(FakeNode.prototype, 'dataset', { get() { return this._dataset || (this._dataset = {}); } });
@@ -1228,6 +1302,12 @@ const profile = {
   metacodes: { label: '0.12.0' }, profile_version_label: 'v0.12.0', features: ['stall_gate'],
   models: ['model-a', 'model-b'],
   summary,
+  by_suite: [
+    { suite: 'suite-a', suite_name: 'Suite A', summary: { ...summary, one_shot_pass_rate: 1, mean_reward: 1 },
+      by_model: [{ model: 'model-a', summary: { ...summary, one_shot_pass_rate: 1, mean_reward: 1 } }] },
+    { suite: 'suite-b', suite_name: 'Suite B', summary: { ...summary, one_shot_pass_rate: 0, mean_reward: 0.25 },
+      by_model: [{ model: 'model-b', summary: { ...summary, one_shot_pass_rate: 0, mean_reward: 0.25 } }] },
+  ],
   by_model: [
     { model: 'model-a', tasks: 1, summary },
     { model: 'model-b', tasks: 1, summary },
@@ -1260,6 +1340,14 @@ const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) w
   const expandBtn = () => walk(root).find((n) => n.tagName === 'button' && n.attrs['aria-expanded'] !== undefined);
   const hasExpanded = () => walk(root).some((n) => n.className === 'profile-expanded');
   const before = { expanded: hasExpanded(), aria: expandBtn().attrs['aria-expanded'], label: expandBtn().textContent };
+  const scores = () => walk(root).filter((n) => n.className === 'profile-suite-score').map((n) => ({
+    name: n.children[0].textContent, values: walk(n).filter((c) => c.tagName === 'strong').map((c) => c.textContent),
+  }));
+  const allScores = scores();
+  const suiteChip = (name) => walk(root).find((n) => n.tagName === 'button' && n.className === 'chip' && n.textContent.startsWith(name));
+  suiteChip('Suite B').dispatch('click');
+  const suiteScores = scores();
+  suiteChip('全部 ').dispatch('click');
 
   expandBtn().dispatch('click');
   const opened = {
@@ -1277,11 +1365,12 @@ const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) w
   const modelChip = walk(root).find((n) => n.tagName === 'button' && n.className === 'chip' && n.textContent === 'model-a');
   modelChip.dispatch('click');
   const afterModelChip = vm.runInContext('state.profileModel', ctx);
+  const modelScores = scores();
 
   expandBtn().dispatch('click');
   const closed = { expanded: hasExpanded(), aria: expandBtn().attrs['aria-expanded'], label: expandBtn().textContent };
 
-  console.log(JSON.stringify({ fetches, before, opened, failRows, afterModelChip, closed }));
+  console.log(JSON.stringify({ fetches, before, opened, failRows, afterModelChip, closed, allScores, suiteScores, modelScores }));
 })();
 """)
         self.assertEqual(result["fetches"], 1)
@@ -1296,6 +1385,11 @@ const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) w
         self.assertEqual(len(result["failRows"]), 1)
         self.assertIn("t2", result["failRows"][0])
         self.assertEqual(result["afterModelChip"], "model-a")
+        self.assertEqual([s["name"] for s in result["allScores"]], ["Suite A", "Suite B"])
+        self.assertEqual([s["values"][0] for s in result["allScores"]], ["100%", "0%"])
+        self.assertEqual([s["values"][-1] for s in result["allScores"]], ["1.00", "0.25"])
+        self.assertEqual([s["name"] for s in result["suiteScores"]], ["Suite B"])
+        self.assertEqual([s["values"][0] for s in result["modelScores"]], ["100%", "—"])
         self.assertFalse(result["closed"]["expanded"])
         self.assertEqual(result["closed"]["aria"], "false")
 

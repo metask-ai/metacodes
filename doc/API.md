@@ -28,6 +28,14 @@ accepts `outline=true` for one file. For captured output, page with ReadArtifact
 using the returned artifact ID and next offset. Embedded hosts can opt in to
 Bash for workspace searches. The minimal profile provides Read.
 
+Embedded Sessions can select `ListMcpResourcesTool` and `ReadMcpResourceTool`
+in their existing tool lists. They share the CLI resource implementation; a
+Host-connector Session reaches resources only on its selected MCP servers.
+An unoffered tool returns `unknown_tool` before asking for permission, including
+`Write` when the Host offers only `ApplyPatch`.
+A sealed Skill gateway forwards remote tool calls to the client, whose tool
+directory and permission rules remain authoritative.
+
 The CLI's `/tools` listing uses the session's teams, TinyKG and preview
 switches. Zig callers can use `tools.ToolEntry.offeredIn(tools.ToolOffer)`
 to apply these built-in offer gates, including platform registration.
@@ -2137,6 +2145,15 @@ See [LIB_API.md](LIB_API.md) for the dependency/build wiring and
 `example/main.zig` for a complete consumer fixture.
 
 ## AgentCore binary embedding
+
+Hosts explicitly connect configuration MCP with `mcp->connect_configured` and
+enable the Session's `configured_mcp` policy. Repeated calls retry connections,
+optionally forcing one `server`; Runs retain immutable connection snapshots.
+Sessions of one Runtime share server state. `EnterWorktree` and `ExitWorktree`
+switch only the calling Session's working root, including relative file and
+Bash operations. The [ABI behavior table](AGENTCORE_BINARY_ABI.md#defaults-compared-with-the-cli)
+also records the retained differences: background approval requests are denied,
+and a Teamwork interview cannot yet be cancelled through the ABI.
 
 Zig hosts decode auth logout and token-import JSON with
 `decodeAuthLogoutResult` and `decodeAuthImportResult`. Their owned results

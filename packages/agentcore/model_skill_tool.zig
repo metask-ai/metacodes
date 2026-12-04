@@ -45,6 +45,7 @@ pub const Options = struct {
     base_surface: ?core.agent_session.RunToolSurface = null,
     base_policy: ?core.tools.ToolExecutionPolicy = null,
     mcp_view: ?*const mcp_session.View = null,
+    configured_servers: ?*const core.mcp_configured.Servers = null,
     initial_mcp_restrictions: []const mcp_session.SkillRestriction = &.{},
     /// Borrowed from the synchronous AgentCore Run. Nested fork Skills share
     /// the same atomic durable-state reservation controller.
@@ -74,6 +75,7 @@ pub const Environment = struct {
     base_dispatcher: core.tools.ToolDispatcher,
     base_policy: ?core.tools.ToolExecutionPolicy,
     mcp_view: ?*const mcp_session.View,
+    configured_servers: ?*const core.mcp_configured.Servers,
     budget_controller: ?*session_budget.Controller,
     permission_owner: child_permission.Owner,
     mcp_restrictions: std.ArrayList(mcp_session.SkillRestriction) = .empty,
@@ -129,7 +131,7 @@ pub const Environment = struct {
         ) catch return error.OutOfMemory;
         errdefer options.allocator.free(properties);
         @memcpy(properties, &model_semantics.INPUT_PROPERTIES);
-        properties[0].enum_values = owned_names;
+        properties[0].enum_values = if (options.configured_servers != null) null else owned_names;
 
         const base_definitions = if (options.base_surface) |base|
             base.definitions
@@ -166,6 +168,15 @@ pub const Environment = struct {
                 options.availability,
             ),
         };
+        if (options.configured_servers != null) {
+            const skill_definition = definitions[base_definitions.len];
+            for (base_definitions, 0..) |definition, index| {
+                if (definition.mcp_server == null) continue;
+                std.mem.copyBackwards(core.json.ToolDefinition, definitions[index + 1 ..], definitions[index..base_definitions.len]);
+                definitions[index] = skill_definition;
+                break;
+            }
+        }
 
         var mcp_restrictions: std.ArrayList(mcp_session.SkillRestriction) = .empty;
         errdefer mcp_restrictions.deinit(options.allocator);
@@ -191,6 +202,7 @@ pub const Environment = struct {
             .base_dispatcher = base_dispatcher,
             .base_policy = options.base_policy,
             .mcp_view = options.mcp_view,
+            .configured_servers = options.configured_servers,
             .budget_controller = options.budget_controller,
             .permission_owner = options.permission_owner,
             .mcp_restrictions = mcp_restrictions,
@@ -269,11 +281,7 @@ pub const Environment = struct {
         const self: *Environment = @ptrCast(@alignCast(@constCast(raw)));
         return switch (resolveTool(name)) {
             .skill => self.invokeSkill(tool_ctx, arguments_json),
-            .base => self.base_dispatcher.dispatch(
-                tool_ctx,
-                name,
-                arguments_json,
-            ),
+            .base => @import("child_tool_policy.zig").dispatchCaptured(self.base_dispatcher, tool_ctx, name, arguments_json, self.current_frame, self.configured_servers, self.mcp_restrictions.items),
         };
     }
 
@@ -309,6 +317,7 @@ pub const Environment = struct {
 
     fn nameAt(raw: *const anyopaque, index: usize) ?[]const u8 {
         const self: *const Environment = @ptrCast(@alignCast(raw));
+        if (self.configured_servers != null) return if (index < self.definitions.len) self.definitions[index].name else null;
         if (index < self.base_definitions.len)
             return self.base_dispatcher.nameAt(index);
         if (index == self.base_definitions.len) return TOOL_NAME;
@@ -319,6 +328,10 @@ pub const Environment = struct {
         const self: *const Environment = @ptrCast(@alignCast(raw));
         if (std.mem.eql(u8, name, TOOL_NAME))
             return self.base_frame.allowsSkillTool();
+        if (self.configured_servers) |servers| if (servers.registry.find(name) != null) {
+            if (!@import("mcp_configured.zig").Surface.allowsSkillRestrictions(servers, name, self.mcp_restrictions.items[0..self.base_mcp_restriction_count])) return false;
+            return if (self.base_policy) |policy| policy.allowsTool(name) else true;
+        };
         if (self.mcp_view) |view| if (view.findModelTool(name) != null) {
             if (!view.allowsSkillRestrictions(name, self.mcp_restrictions.items[0..self.base_mcp_restriction_count]))
                 return false;
@@ -336,6 +349,10 @@ pub const Environment = struct {
         const self: *const Environment = @ptrCast(@alignCast(raw));
         if (std.mem.eql(u8, name, TOOL_NAME))
             return self.current_frame.allowsSkillInvocation(arguments_json);
+        if (self.configured_servers) |servers| if (servers.registry.find(name) != null) {
+            if (!@import("mcp_configured.zig").Surface.allowsSkillRestrictions(servers, name, self.mcp_restrictions.items)) return false;
+            return if (self.base_policy) |policy| policy.allowsInvocation(name, arguments_json) else true;
+        };
         if (self.mcp_view) |view| if (view.findModelTool(name) != null) {
             if (!view.allowsSkillRestrictions(name, self.mcp_restrictions.items))
                 return false;
@@ -365,7 +382,7 @@ pub const Environment = struct {
         );
         const skill = self.snapshot.findByInvocation(parsed.name) orelse
             return error.SkillNotFound;
-        if (self.mcp_view != null and skill.definition.context == .inline_ctx)
+        if ((self.mcp_view != null or self.configured_servers != null) and skill.definition.context == .inline_ctx)
             self.mcp_restrictions.ensureUnusedCapacity(
                 self.allocator,
                 1,
@@ -401,10 +418,10 @@ pub const Environment = struct {
                 .materializations = self.materializations,
                 .parent_frame = self.current_frame,
                 .abort = self.abort,
-                .project_dir = self.session.workspace.root,
+                .project_dir = self.session.workingRoot(),
                 .session_id = self.identity.session_id.asSlice(),
                 .sandbox = self.session.workspace.sandbox(),
-                .cwd_abs = self.session.workspace.root,
+                .cwd_abs = self.session.workingRoot(),
                 .home_dir = self.session.workspace.home,
                 .additional_dirs = self.session.permission_ctx.match_ctx.additional_dirs,
                 .parent_agent_depth = self.agent_depth,
@@ -450,7 +467,7 @@ pub const Environment = struct {
             return err;
         };
         self.current_frame = owned_activation.frame;
-        if (self.mcp_view != null) self.mcp_restrictions.appendAssumeCapacity(.{
+        if (self.mcp_view != null or self.configured_servers != null) self.mcp_restrictions.appendAssumeCapacity(.{
             .allowed = skill.definition.allowed_tools,
             .disallowed = skill.definition.disallowed_tools,
         });
@@ -482,6 +499,7 @@ pub const Environment = struct {
             },
             .base_policy = self.base_policy,
             .mcp_view = self.mcp_view,
+            .configured_servers = self.configured_servers,
             .initial_mcp_restrictions = self.mcp_restrictions.items,
             .budget_controller = self.budget_controller,
             .permission_owner = self.permission_owner,
@@ -489,7 +507,7 @@ pub const Environment = struct {
             activation.deinit() catch return error.CoreError;
             return err;
         };
-        if (self.mcp_view != null) child_environment.mcp_restrictions.append(
+        if (self.mcp_view != null or self.configured_servers != null) child_environment.mcp_restrictions.append(
             self.allocator,
             .{
                 .allowed = plan.skill.definition.allowed_tools,
@@ -568,6 +586,10 @@ pub const Environment = struct {
                 .session = self.identity.session_id,
                 .agent_depth = child_depth,
                 .tool_dispatcher = child_surface.dispatcher,
+                .resource_lease = self.session.run_resources_lease,
+                .skills_set = self.session.run_skills,
+                .dyn_registry = if (self.configured_servers) |servers| &servers.registry else null,
+                .mcp_sessions = if (self.configured_servers) |servers| &servers.sessions_view else null,
                 .execution_policy = child_environment.executionPolicy(),
                 .host_run = host_run,
                 // SubagentResult has no resumable suspend payload. Allowing a
@@ -578,9 +600,9 @@ pub const Environment = struct {
                 .jobs = if (self.session.jobs) |*jobs| jobs else null,
                 .event_projection = .model_tool,
                 .model_override = null,
-                .project_dir = self.session.workspace.root,
+                .project_dir = self.session.workingRoot(),
                 .sandbox = self.session.workspace.sandbox(),
-                .cwd_abs = self.session.workspace.root,
+                .cwd_abs = self.session.workingRoot(),
                 .resolve_relative_paths = true,
                 .home_dir = self.session.workspace.home,
                 .state_root = self.session.workspace.state_root,
@@ -778,6 +800,7 @@ test "Skill execution policy cannot re-authorize a denied MCP base tool" {
     environment.current_frame = root;
     environment.base_policy = Deny.policy();
     environment.mcp_view = null;
+    environment.configured_servers = null;
     environment.mcp_restrictions = .empty;
     environment.base_mcp_restriction_count = 0;
     try std.testing.expect(!environment.executionPolicy().allowsTool(model_name));
@@ -870,6 +893,7 @@ test "Skill execution policy matches MCP metadata against canonical tool identit
     environment.current_frame = root;
     environment.base_policy = null;
     environment.mcp_view = &view;
+    environment.configured_servers = null;
     environment.mcp_restrictions = .empty;
     environment.base_mcp_restriction_count = 0;
     defer environment.mcp_restrictions.deinit(std.testing.allocator);

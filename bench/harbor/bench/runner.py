@@ -780,16 +780,17 @@ class RunManager:
         imported = chosen.get("provider") if chosen.get("source") == "provider" else None
         route = ({"source": "imported", "provider": imported, "revision": self.providers.run_route(model)["revision"]}
                  if imported else {"source": catalog["authentication"]["kind"]})
+        cfg = settings(self.config_path)
+        judge = suites.judge(suite, cfg, root=self.providers.root, imported_model=model if imported else None)
+        if judge and judge.get("provider"):
+            route["judge"] = judge
+            problem = ssh_loopback_problem(state["kind"], state["name"], judge["provider"], judge["upstream"])
+            if problem:
+                raise ValueError(problem)
         if pinned is not None and pinned != route:
             raise ValueError(f"模型 {model} 的来源在排队后已变化（导入的 Provider 被修改、删除或与配置重名），"
                              "本项不再运行；请重新运行")
         if imported:
-            # In Metask authentication the judge goes through the run's relay,
-            # which forwards to the imported upstream instead; in provider
-            # authentication it reads the execution host's variables, which
-            # do not depend on the agent's model, and stays allowed.
-            if suites.judge(suite, settings(self.config_path)):
-                raise ValueError(suite.id + " 的 LLM 评委经 Metask 账号转发，Metask 认证下导入的 Provider 不能运行带评委的评测集")
             problem = self.imported_route_problem(self.providers.run_route(model))
             if problem:
                 raise ValueError(problem)
@@ -813,7 +814,7 @@ class RunManager:
                 problem = harness_problem(harness["name"], data.read_json(Path(config)), model.split("/", 1)[0])
             if problem:
                 raise ValueError(problem)
-        if not suites.judge(suite, settings(self.config_path)):
+        if not judge:
             # The worker replaces the agent's key variable with the run's
             # relay placeholder, so a task reading the same name would get it.
             cfg = settings(self.config_path)
@@ -863,9 +864,13 @@ class RunManager:
             account_key_id = self.account_catalog(cfg)["routes"].get(model) if mode == "metask" else None
             if mode == "metask" and account_key_id is None:
                 raise ValueError("账号模型目录已变化，请刷新后重试")
-            # An LLM-judged suite in Metask authentication: its verifier goes
-            # through the run's relay with a judge-only placeholder.
-            judge = suites.judge(suite, cfg)
+            current_judge = suites.judge(suite, cfg, root=self.providers.root, imported_model=model if imported else None)
+            if current_judge != judge:
+                raise ValueError("评委模型的来源在排队或启动期间已变化，请重新运行")
+            if judge and judge.get("provider"):
+                problem = ssh_loopback_problem(executor.kind, executor.name, judge["provider"], judge["upstream"])
+                if problem:
+                    raise ValueError(problem)
             name = "bench-" + dt.datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
             record = {"name": name, "status": "queued", "created_at": now(), "model": model,
                       **suites.label(suite.id), "runner": suite.runner, "executor": executor.name,
@@ -875,7 +880,7 @@ class RunManager:
                 record["result_owner"] = executor.name
             if max_tokens is not None:
                 record["max_tokens"] = max_tokens
-            shown_judge = suites.judge_label(suite, cfg)
+            shown_judge = suites.routed_judge_label(judge) if judge else suites.judge_label(suite, cfg)
             if shown_judge:
                 record["judge"] = shown_judge  # model id and route only
             from bench.harbor.bench.profiles import current_metacodes
@@ -918,8 +923,8 @@ class RunManager:
                 config = write_config(self.records / (name + ".provider"),
                                       {"custom_providers": native.get("custom_providers") or {}})
             spec = {**record, "jobs_dir": str(self.jobs_dir), "bundle": used_bundle,
-                    "auth_mode": mode, "account_state_dir": cfg.get("account_state_dir") if mode == "metask" else None,
-                    "account_gateway": cfg.get("account_gateway") if mode == "metask" else None,
+                    "auth_mode": mode, "account_state_dir": cfg.get("account_state_dir") if mode == "metask" or judge else None,
+                    "account_gateway": cfg.get("account_gateway") if mode == "metask" or judge else None,
                     "account_key_id": account_key_id,
                     "reasoning_effort": catalog.get("reasoning_effort"),
                     "provider_config": config,
@@ -942,6 +947,7 @@ class RunManager:
                 spec["harbor_options"] = options
             if judge:
                 spec["judge"] = judge
+                spec["providers_root"] = str(self.providers.root)
             if suite.runner == suites.HARBOR_LOCAL and executor.kind == "ssh":
                 # Shipped to the executor, addressed by content digest.
                 spec["local_dataset"] = str(ctx.dataset_dir(suite).resolve())

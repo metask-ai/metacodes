@@ -1465,6 +1465,8 @@ const PublicMcpProbe = struct {
     list_requests: u32 = 0,
     list_requests_by_era: [4]u32 = [_]u32{0} ** 4,
     call_requests: u32 = 0,
+    resource_list_requests: u32 = 0,
+    resource_read_requests: u32 = 0,
     saw_schema_mismatch_arguments: bool = false,
     notifications: u32 = 0,
     notifications_by_era: [4]u32 = [_]u32{0} ** 4,
@@ -1655,6 +1657,14 @@ const PublicMcpProbe = struct {
                 "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"resultType\":\"complete\",\"content\":[{{\"type\":\"text\",\"text\":\"city must be string\"}}],\"isError\":true}}}}",
                 .{id},
             );
+        } else if (std.mem.indexOf(u8, encoded, "resources/list") != null) blk: {
+            self.resource_list_requests += 1;
+            break :blk std.fmt.allocPrint(std.heap.c_allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"resources\":[{{\"uri\":\"memory://note\",\"name\":\"note\"}}]}}}}", .{id});
+        } else if (std.mem.indexOf(u8, encoded, "resources/read") != null) blk: {
+            self.resource_read_requests += 1;
+            if (std.mem.indexOf(u8, encoded, "missing") != null)
+                break :blk std.fmt.allocPrint(std.heap.c_allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32002,\"message\":\"resource missing\"}}}}", .{id});
+            break :blk std.fmt.allocPrint(std.heap.c_allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"contents\":[{{\"uri\":\"memory://note\",\"mimeType\":\"text/plain\",\"text\":\"resource payload\"}}]}}}}", .{id});
         } else return wire.MCP_EXCHANGE_FATAL;
         const owned = response catch return wire.MCP_EXCHANGE_FATAL;
         self.requests += 1;
@@ -19321,6 +19331,10 @@ test "L2 mcp management: edit_configuration adds, replaces and removes a server 
     try std.testing.expect(removed.get("still_configured").? == .null);
     _ = try expectProviderRefusal(&fixture, try tableCall(&fixture, mcp.editConfiguration(), "{\"action\":\"remove\",\"name\":\"docs\"}"), wire.STATUS_INVALID_ARGUMENT, "server_not_found");
     _ = try expectProviderRefusal(&fixture, try tableCall(&fixture, mcp.editConfiguration(), try std.fmt.allocPrint(a, "{{\"action\":\"remove\",\"name\":\"shared\",\"workspace_root\":{s}}}", .{workspace_json})), wire.STATUS_INVALID_ARGUMENT, "configured_elsewhere");
+
+    const configured = try expectProviderOk(&fixture, try tableCall(&fixture, mcp.connectConfigured(), try std.fmt.allocPrint(a, "{{\"workspace_root\":{s}}}", .{workspace_json})));
+    try expectFixtureShape(&fixture, configured, "mcp_configured");
+    try std.testing.expectEqualStrings("connecting", configured.get("state").?.string);
 }
 
 test "L2 skill overrides and agents: set_overrides writes the project's local settings and reports each Skill's state, and agents.list names every agent with its origin" {
@@ -20067,6 +20081,27 @@ test "L2 jobs: list, describe and cancel a Session's background shell job, list 
     try std.testing.expect(!unchanged.get("changed").?.bool);
     try std.testing.expect(unchanged.get("shell") == null);
 
+    defer _ = jobs.stopAll()(session, &diagnostic);
+    var session_description = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&session_description);
+    for (0..2) |_| {
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().describe()(session, &session_description, &diagnostic));
+        try std.testing.expect(session_description.len > 0);
+        fixture.api.bufferRelease()(&session_description);
+    }
+
+    var checkpoint = PublicCheckpointBuffer{};
+    defer checkpoint.deinit();
+    var limits = publicCheckpointLimits();
+    var sink = checkpoint.sink();
+    var export_config = std.mem.zeroes(wire.CheckpointExportConfigV1);
+    export_config.struct_size = @sizeOf(wire.CheckpointExportConfigV1);
+    export_config.limits = &limits;
+    export_config.sink = &sink;
+    var export_result = std.mem.zeroes(wire.CheckpointExportResultV1);
+    try std.testing.expectEqual(wire.STATUS_BUSY, fixture.api.sessionControl().exportCheckpoint()(session, &export_config, &export_result, &diagnostic));
+    try std.testing.expectEqual(@as(usize, 0), checkpoint.bytes.items.len);
+
     const describe_request = try std.fmt.allocPrint(fixture.arena(), "{{\"kind\":\"shell\",\"id\":\"{s}\"}}", .{id});
     var waited: u32 = 0;
     var described = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.describe(), session, describe_request));
@@ -20080,6 +20115,9 @@ test "L2 jobs: list, describe and cancel a Session's background shell job, list 
     const cancelled = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.cancel(), session, describe_request));
     try expectFixtureShape(&fixture, cancelled, "jobs_cancel");
     try std.testing.expect(!std.mem.eql(u8, "running", cancelled.get("job").?.object.get("status").?.string));
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().exportCheckpoint()(session, &export_config, &export_result, &diagnostic));
+    try std.testing.expect(checkpoint.bytes.items.len > 0);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
     const after = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.list(), session, since));
     try std.testing.expect(after.get("changed").?.bool);
 
@@ -20880,6 +20918,12 @@ test "L2 idle input: a failed transcript write stays usable and the next save re
 }
 
 test "L2 idle input: history ending in unanswered tool calls is refused without consuming the Run id" {
+    const Trace = struct {
+        fn mark(comptime phase: []const u8) void {
+            if (@import("builtin").os.tag == .windows) std.debug.print("idle history: {s}\n", .{phase});
+        }
+    };
+    Trace.mark("fixture init");
     var fixture: AuthFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -20896,12 +20940,20 @@ test "L2 idle input: history ending in unanswered tool calls is refused without 
         pending.deinit(std.testing.allocator);
         return err;
     };
-    var writer = try core.transcript.Writer.init(std.testing.allocator, root, .{ .path = fixture.settings.root }, "test-model", id);
-    defer writer.deinit();
-    writer.flush(&conversation);
+    {
+        var writer = try core.transcript.Writer.init(std.testing.allocator, root, .{ .path = fixture.settings.root }, "test-model", id);
+        defer writer.deinit();
+        writer.flush(&conversation);
+    }
+    Trace.mark("seed writer closed");
     var session: ?*wire.SessionHandle = null;
-    defer destroyTranscriptSession(&fixture, &session);
+    defer {
+        Trace.mark("session cleanup begin");
+        destroyTranscriptSession(&fixture, &session);
+        Trace.mark("session cleanup complete");
+    }
     try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, url, root, 1, id.asSlice(), &session));
+    Trace.mark("restored");
     var input = std.mem.zeroes(wire.RunInputV1);
     input.struct_size = @sizeOf(wire.RunInputV1);
     input.kind_code = wire.RUN_INPUT_CONTINUE_HISTORY;
@@ -20914,9 +20966,12 @@ test "L2 idle input: history ending in unanswered tool calls is refused without 
     try std.testing.expectEqual(wire.STATUS_INVALID_STATE, fixture.api.session().runInput()(session, 1, &input, &options, &result, &diagnostic));
     try std.testing.expect(std.mem.indexOf(u8, try fixture.take(&diagnostic), "NothingToContinue") != null);
     try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+    Trace.mark("continue refused without a request");
     try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().rewindToUserMessage()(session, 1, &diagnostic));
+    Trace.mark("rewound");
     try runTranscriptText(&fixture, session, 1, "replacement");
     try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    Trace.mark("same Run id completed");
 }
 
 test "L2 idle input: multimodal validation and limits reject before changing history" {
@@ -22103,6 +22158,129 @@ test "L2 workspace tools: PushNotification hands its message to the Host as a no
     try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), "\\\"sent\\\":true") != null);
 }
 
+test "L2 ABI tools: ApplyPatch alone rejects a direct Write without asking the Host and keeps per-file rules" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{
+        WRITE_SSE,
+        teamToolSse("allowed-patch", "ApplyPatch", "{\\\"patch\\\":\\\"*** Begin Patch\\\\n*** Add File: patched.txt\\\\n+PATCHED\\\\n*** End Patch\\\"}"),
+        teamToolSse("denied-patch", "ApplyPatch", "{\\\"patch\\\":\\\"*** Begin Patch\\\\n*** Add File: denied.txt\\\\n+BLOCKED\\\\n*** End Patch\\\"}"),
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(std.testing.allocator);
+    defer std.testing.allocator.free(url);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("ApplyPatch")};
+    var probe = UiFailureProbe{ .mode = .unavailable };
+    var callbacks = eventCallbacks(&probe, acceptEvent);
+    callbacks.on_ui_request = UiFailureProbe.ui;
+    callbacks.release_response = UiFailureProbe.release;
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().updatePermissionMode()(host.session, wire.PERMISSION_DEFAULT, &diagnostic));
+    const denied_path = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "denied.txt" });
+    const deny = [_]wire.BytesViewV1{sdk.bytesView("Write(./denied.txt)")};
+    const allow = [_]wire.BytesViewV1{sdk.bytesView("ApplyPatch")};
+    var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
+    rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
+    rules.allow = &allow;
+    rules.allow_count = allow.len;
+    rules.deny = &deny;
+    rules.deny_count = deny.len;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().updatePermissionRules()(host.session, &rules, &diagnostic));
+    const result = try host.run("write a file");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 0), probe.calls);
+    const followup = try requestBody(server, 1);
+    try std.testing.expect(std.mem.indexOf(u8, followup, "not offered in this session") != null);
+    try std.testing.expect(std.mem.indexOf(u8, followup, "\"is_error\":true") != null);
+    const denied_path_z = try fixture.arena().dupeZ(u8, denied_path);
+    try std.testing.expect(!pfs.exists(denied_path_z.ptr));
+    const direct_path = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "blocked.txt" });
+    const direct_path_z = try fixture.arena().dupeZ(u8, direct_path);
+    try std.testing.expect(!pfs.exists(direct_path_z.ptr));
+    const patched_path = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "patched.txt" });
+    const patched = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, patched_path, fixture.arena(), .limited(4096));
+    try std.testing.expectEqualStrings("PATCHED\n", patched);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 3), "apply_patch denied") != null);
+}
+
+test "L2 ABI tools: MCP resource builtins serve list and read and reject unselected servers" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{
+        teamToolSse("list", "ListMcpResourcesTool", "{}"),
+        teamToolSse("read", "ReadMcpResourceTool", "{\\\"uri\\\":\\\"memory://note\\\",\\\"server\\\":\\\"resources\\\"}"),
+        teamToolSse("missing", "ReadMcpResourceTool", "{\\\"uri\\\":\\\"memory://missing\\\"}"),
+        teamToolSse("unselected", "ReadMcpResourceTool", "{\\\"uri\\\":\\\"memory://note\\\",\\\"server\\\":\\\"private\\\"}"),
+        FINAL_SSE,
+    };
+    var provider = try harness.MockServer.startCassette(&bodies, 0);
+    defer provider.stop();
+    const url = try provider.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("ListMcpResourcesTool"), sdk.bytesView("ReadMcpResourceTool") };
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var public_probe = PublicMcpProbe{};
+    var private_probe = PublicMcpProbe{};
+    var servers: [2]wire.McpServerV1 = @splat(std.mem.zeroes(wire.McpServerV1));
+    for (&servers, 0..) |*server, index| {
+        server.struct_size = @sizeOf(wire.McpServerV1);
+        server.transport_code = wire.MCP_TRANSPORT_STDIO;
+        server.negotiation_policy_code = wire.MCP_NEGOTIATION_MODERN_ONLY;
+        server.server_binding_identity = @splat(@as(u8, @intCast(index + 1)));
+        server.configuration_fingerprint = server.server_binding_identity;
+        server.namespace = sdk.bytesView(if (index == 0) "resources" else "private");
+        server.client_name = sdk.bytesView("resource-test");
+        server.client_version = sdk.bytesView("1");
+        server.timeout_ms = 1000;
+        server.connector = if (index == 0) public_probe.connector() else private_probe.connector();
+    }
+    var configuration = std.mem.zeroes(wire.McpConfigurationV1);
+    configuration.struct_size = @sizeOf(wire.McpConfigurationV1);
+    configuration.servers = &servers;
+    configuration.server_count = servers.len;
+    configuration.desired_revision = 1;
+    var report = std.mem.zeroes(wire.McpApplyReportV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.mcp().applyConfiguration()(host.runtime, &configuration, &report, &diagnostic));
+    try std.testing.expectEqual(wire.MCP_APPLY_APPLIED, report.disposition_code);
+    var selector = std.mem.zeroes(wire.McpSelectorV1);
+    selector.struct_size = @sizeOf(wire.McpSelectorV1);
+    selector.server_binding_identity = servers[0].server_binding_identity;
+    selector.tool_name = sdk.bytesView("weather");
+    var selection = std.mem.zeroes(wire.McpSelectionV1);
+    selection.struct_size = @sizeOf(wire.McpSelectionV1);
+    selection.selectors = @ptrCast(&selector);
+    selection.selector_count = 1;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.mcp().updateSelection()(host.session, &selection, &diagnostic));
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 6;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(host.session, 1, sdk.bytesView("read resources"), &options, &result, &diagnostic));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(u32, 1), public_probe.resource_list_requests);
+    try std.testing.expectEqual(@as(u32, 2), public_probe.resource_read_requests);
+    try std.testing.expectEqual(@as(u32, 0), private_probe.resource_list_requests);
+    try std.testing.expectEqual(@as(u32, 0), private_probe.resource_read_requests);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(provider, 1), "memory://note") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(provider, 2), "resource payload") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(provider, 3), "remote_error") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(provider, 4), "server_not_found") != null);
+}
+
 test "L2 workspace tools: ApplyPatch adds a file in the workspace, NotebookEdit replaces a cell and Monitor starts a background command the jobs table lists" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -22395,7 +22573,9 @@ test "L2 session control: set_additional_directories lets an accept-edits Sessio
     var outside_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const outside_root = try rootPath(&outside, &outside_buffer);
     const target = try std.fs.path.join(fixture.arena(), &.{ outside_root, "notes.txt" });
-    const write_sse = try toolUseSse(fixture.arena(), "w1", "Write", try std.fmt.allocPrint(fixture.arena(), "{{\\\"file_path\\\":\\\"{s}\\\",\\\"content\\\":\\\"OUTSIDE-MARKER\\\"}}", .{target}));
+    const input_json = try std.json.Stringify.valueAlloc(fixture.arena(), .{ .file_path = target, .content = "OUTSIDE-MARKER" }, .{});
+    const escaped_input = try quoted(&fixture, input_json);
+    const write_sse = try toolUseSse(fixture.arena(), "w1", "Write", escaped_input[1 .. escaped_input.len - 1]);
     const bodies = [_][]const u8{ write_sse, FINAL_SSE, write_sse, FINAL_SSE };
     var server = try harness.MockServer.startCassette(&bodies, 0);
     defer server.stop();
@@ -22502,18 +22682,18 @@ test "L2 run policy: project_instructions puts the workspace's CLAUDE.md chain i
     try std.testing.expect(std.mem.indexOf(u8, try firstReminder(body), "PROJECT_RULE_MARKER") != null);
 }
 
-test "L2 task tools: a process-only tool such as EnterWorktree is still refused" {
+test "L2 task tools: an unknown built-in is refused before publishing a Runtime" {
     const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
     var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
     defer api.bufferRelease()(&diagnostic);
-    const batch = [_]wire.BytesViewV1{sdk.bytesView("EnterWorktree")};
+    const batch = [_]wire.BytesViewV1{sdk.bytesView("UnsupportedProcessTool")};
     var config = std.mem.zeroes(wire.RuntimeConfigV1);
     config.struct_size = @sizeOf(wire.RuntimeConfigV1);
     config.builtin_tools = &batch;
     config.builtin_tool_count = batch.len;
     var runtime: ?*wire.RuntimeHandle = null;
-    try std.testing.expect(api.runtime().create()(&config, null, &runtime, &diagnostic) != wire.STATUS_OK);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, api.runtime().create()(&config, null, &runtime, &diagnostic));
     try std.testing.expect(runtime == null);
 }
 
@@ -22937,6 +23117,112 @@ test "L2 pending input: the Host can end a job wait normally without consuming a
     try std.testing.expect(std.mem.indexOf(u8, body, "[shell] $ pwd").? < std.mem.indexOf(u8, body, "ordinary input after the command").?);
     try std.testing.expect(std.mem.indexOf(u8, body, "must stay out") == null);
     try std.testing.expect(std.mem.indexOf(u8, body, "!pwd") == null);
+}
+
+test "L2 pending input: command completion keeps a Session describable while its shell is still running" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const ProbeRead = struct {
+        api: sdk.Api,
+        busy_reads: usize = 0,
+        pending_calls: usize = 0,
+
+        fn event(raw: ?*anyopaque, run: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const context = run orelse return wire.EVENT_FATAL;
+            var description = std.mem.zeroes(wire.OwnedBytesV1);
+            defer self.api.bufferRelease()(&description);
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            defer self.api.bufferRelease()(&diagnostic);
+            for ([_]wire.SessionDescribeFnV1{ self.api.sessionControl().describe(), self.api.goal().get(), self.api.team().describe() }) |read| {
+                if (read(context.session, &description, &diagnostic) != wire.STATUS_BUSY or description.len != 0)
+                    return wire.EVENT_FATAL;
+                self.api.bufferRelease()(&diagnostic);
+            }
+            self.busy_reads += 1;
+            return wire.EVENT_CONTINUE;
+        }
+
+        fn pending(raw: ?*anyopaque, _: ?*const wire.RunContextV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.pending_calls += 1;
+            return 1;
+        }
+    };
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const launch = teamToolSse("b1", "Bash", "{\\\"command\\\":\\\"sleep 30\\\",\\\"run_in_background\\\":true}");
+    var server = try harness.MockServer.startCassette(&.{ launch, FINAL_SSE, launch, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(fixture.arena());
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    for ([_]bool{ false, true }, 0..) |wait_for_jobs, index| {
+        var probe = ProbeRead{ .api = fixture.api };
+        var callbacks = eventCallbacks(&probe, ProbeRead.event);
+        if (wait_for_jobs) callbacks.on_pending_input = ProbeRead.pending;
+        var host: SessionHost = undefined;
+        try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+        defer host.deinit();
+        const before = try host.describe();
+        const session_id = before.get("session_id").?.string;
+        if (wait_for_jobs)
+            _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{\"background_job_notifications\":true}"));
+        const result = try host.run("start the background command");
+        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+        try std.testing.expectEqual(2 * (index + 1), server.requestCount());
+        try std.testing.expect(probe.busy_reads != 0);
+        try std.testing.expectEqual(wait_for_jobs, probe.pending_calls != 0);
+        const jobs = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().list(), host.session, "{}"));
+        const job = jobs.get("shell").?.array.items[0].object;
+        try std.testing.expectEqualStrings("running", job.get("status").?.string);
+
+        const after = try host.describe();
+        try std.testing.expectEqualStrings(session_id, after.get("session_id").?.string);
+        try std.testing.expectEqualStrings("idle", after.get("lifecycle").?.string);
+        try std.testing.expectEqualStrings("test-model", after.get("model").?.string);
+        try std.testing.expectEqual(@as(i64, 1), after.get("last_run_id").?.integer);
+        try std.testing.expectEqual(@as(i64, 4), after.get("conversation").?.object.get("message_count").?.integer);
+
+        var value = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&value);
+        var read_error = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&read_error);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.goal().get()(host.session, &value, &read_error));
+        try std.testing.expectEqualStrings("{\"goal\":null}", try sdk.borrowedBytes(.{ .ptr = value.ptr, .len = value.len }));
+        fixture.api.bufferRelease()(&value);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.team().describe()(host.session, &value, &read_error));
+        try std.testing.expectEqualStrings("{\"team\":null}", try sdk.borrowedBytes(.{ .ptr = value.ptr, .len = value.len }));
+
+        var checkpoint = PublicCheckpointBuffer{};
+        defer checkpoint.deinit();
+        var limits = publicCheckpointLimits();
+        var sink = checkpoint.sink();
+        var config = std.mem.zeroes(wire.CheckpointExportConfigV1);
+        config.struct_size = @sizeOf(wire.CheckpointExportConfigV1);
+        config.limits = &limits;
+        config.sink = &sink;
+        var exported = std.mem.zeroes(wire.CheckpointExportResultV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_BUSY, fixture.api.sessionControl().exportCheckpoint()(host.session, &config, &exported, &diagnostic));
+        try std.testing.expectEqual(@as(usize, 0), checkpoint.writes);
+        try std.testing.expectEqual(@as(usize, 0), checkpoint.bytes.items.len);
+        const again = try host.describe();
+        try std.testing.expectEqual(after.get("checkpoint_generation").?.integer, again.get("checkpoint_generation").?.integer);
+        try std.testing.expectEqual(after.get("budget").?.object.get("durable_usage_bytes").?.integer, again.get("budget").?.object.get("durable_usage_bytes").?.integer);
+        const still_running = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().list(), host.session, "{}"));
+        const same_job = still_running.get("shell").?.array.items[0].object;
+        try std.testing.expectEqualStrings(job.get("id").?.string, same_job.get("id").?.string);
+        try std.testing.expectEqualStrings("running", same_job.get("status").?.string);
+        try std.testing.expectEqual(2 * (index + 1), server.requestCount());
+        fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.jobs().stopAll()(host.session, &diagnostic));
+        const stopped = try host.describe();
+        try std.testing.expectEqualStrings(session_id, stopped.get("session_id").?.string);
+        try std.testing.expectEqual(after.get("conversation").?.object.get("message_count").?.integer, stopped.get("conversation").?.object.get("message_count").?.integer);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().exportCheckpoint()(host.session, &config, &exported, &diagnostic));
+        try std.testing.expect(checkpoint.bytes.items.len > 0 and checkpoint.writes != 0);
+    }
 }
 
 test "L2 jobs: stop_all keeps a stopped Session readable and registered while another Session keeps running" {

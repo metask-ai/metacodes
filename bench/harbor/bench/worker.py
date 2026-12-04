@@ -14,7 +14,7 @@ from pathlib import Path
 from bench.harbor import live_concurrency
 from bench.harbor.command import HARNESSES, harness_agent_kwargs, split_model, without_host_credentials
 from bench.harbor.bench.runner import acquire_worker_lock, atomic_json, now, release_worker_lock, runtime_env
-from bench.harbor.profiling import (JUDGE_TOKEN_ENV, TimingRelay, auth_for, host_trust_bundle, judge_argv, placeholder,
+from bench.harbor.profiling import (JUDGE_TOKEN_ENV, TimingRelay, agent_relay_argv, auth_for, host_trust_bundle, judge_argv, placeholder,
                                            route_problem, upstream_for)
 from bench.harbor.bench import credentials
 from bench.harbor.store.ingest import WorkerSync
@@ -74,7 +74,7 @@ def command(spec, path_arg=path_argument):
     for name, value in (options.get("verifier_env") or {}).items():
         argv += ["--ve", name + "=" + value]
     if spec.get("metrics_proxy"):
-        argv += ["--ak", "metrics_proxy=" + spec["metrics_proxy"]]
+        argv += agent_relay_argv(spec["metrics_proxy"])
     if spec.get("metrics_ca"):
         argv += ["--ak", "metrics_ca=" + spec["metrics_ca"]]
     if spec.get("judge") and spec.get("metrics_proxy"):
@@ -122,19 +122,26 @@ def prepare(spec, env):
     env[spec["key_env"]] = token  # the only credential Harbor ever sees
     judge_token, judge_secret = None, None
     if spec.get("judge"):
-        judge_secret = judge_credential(spec, source)
+        judge_source, judge_upstream = judge_credential(spec, source)
+        spec = {**spec, "judge": {**spec["judge"], "upstream": judge_upstream,
+                                 "auth_header": spec["judge"].get("auth_header", "Authorization"),
+                                 "auth_prefix": spec["judge"].get("auth_prefix", "Bearer ")}}
+        source = credentials.RunCredentials(source, judge_source)
+        judge_secret = judge_source
         judge_token = placeholder(spec["name"] + "judge")
         # Harbor resolves `${JUDGE_TOKEN_ENV}` for the verifier; a real
         # judge key in the service environment never reaches Harbor.
         for role in ("api_key", "base_url", "model"):
-            env.pop(spec["judge"]["env"][role], None)
+            name = spec["judge"]["env"][role]
+            if name != spec["key_env"]:
+                env.pop(name, None)
         env[JUDGE_TOKEN_ENV] = judge_token
     record = bool(spec.get("metrics_enabled", True))
     if (spec.get("executor") or {}).get("kind") == "ssh":
         # The relay must sit beside the Docker daemon that runs the trials,
         # so the remote driver starts it; here only files are staged.
         remote = RemoteRun(spec)
-        remote.judge_credential = judge_secret  # a fixed key over stdin, or None
+        remote.judge_credential = judge_secret
         try:
             remote.stage()
         except ValueError as exc:  # staging messages are user-facing, secret-free
@@ -147,16 +154,12 @@ def prepare(spec, env):
                         public_host=spec.get("metrics_host"),
                         auth_header=auth[0], auth_prefix=auth[1], tls=True,
                         token=token, record=record, judge_token=judge_token,
-                        judge_credential=judge_secret).__enter__()
+                        judge_credential=judge_secret, judge_route=spec.get("judge")).__enter__()
     spec = {**spec, "metrics_proxy": relay.url, "metrics_ca": str(relay.ca_path)}
     return spec, relay, source
 
 
 def judge_credential(spec, source):
-    """The fixed key the judge's requests carry upstream, or None to use the
-    run's own credential (a session login serves every model).
-
-    Refuses the launch when the account's model directory lacks the judge."""
     try:
         return credentials.for_judge(spec, source)
     except ValueError as exc:  # account messages are user-facing, secret-free
@@ -196,6 +199,8 @@ def supervise_remote(remote, spec, env, spec_path, record_path, record, source=N
     # refreshed one follows on the same channel. The refresh token stays here.
     if getattr(source, "refreshing", False):
         source.subscribe(remote.push_credential)  # first: no refresh is missed
+    if isinstance(source, credentials.RunCredentials) and getattr(source.judge, "refreshing", False):
+        source.judge.subscribe(remote.push_judge_credential)
     remote.start(secret_env, spec["remote_spec_path"], credential=source.current())
     record.update(status="running", executor=spec["executor"]["name"])
     atomic_json(record_path, record)

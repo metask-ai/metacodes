@@ -948,22 +948,27 @@ pub fn toToolDefinitionsFull(
     // 动态工具(Skill/MCP)按 name 排序后追加(对齐 cc:builtin 前缀稳定 + dyn 排序,
     // 这样增删一个 MCP 工具不会打乱其余顺序、击穿下游 prompt cache)。静态 registry
     // 是 comptime 固定序,不动(reorder 它本身就会击穿缓存)。
-    if (dyn) |d| {
-        const dyn_start = defs.items.len;
-        try d.appendDefinitions(&defs, allocator);
-        const dyn_slice = defs.items[dyn_start..];
-        std.sort.block(json.ToolDefinition, dyn_slice, {}, struct {
-            fn lt(_: void, a: json.ToolDefinition, b: json.ToolDefinition) bool {
-                return std.mem.order(u8, a.name, b.name) == .lt;
-            }
-        }.lt);
-    }
+    if (dyn) |d| try appendDynamicDefinitions(&defs, allocator, d);
 
     // 注:不再发 Anthropic server-tool 形态的 web_search(异形对象毒化弱后端 function-calling,
     // 二分实证为根因)。WebSearch 改为普通函数工具(对齐 mecode),见 registry 里的 "WebSearch"
     // 条目;其 execute 在隔离子请求里用 server tool 真搜,主请求只暴露规整 schema。
 
     return try defs.toOwnedSlice(allocator);
+}
+
+pub fn appendDynamicDefinitions(
+    defs: *std.ArrayList(json.ToolDefinition),
+    allocator: std.mem.Allocator,
+    dyn: *const @import("tools/dynamic.zig").DynRegistry,
+) !void {
+    const dyn_start = defs.items.len;
+    try dyn.appendDefinitions(defs, allocator);
+    std.sort.block(json.ToolDefinition, defs.items[dyn_start..], {}, struct {
+        fn lt(_: void, a: json.ToolDefinition, b: json.ToolDefinition) bool {
+            return std.mem.order(u8, a.name, b.name) == .lt;
+        }
+    }.lt);
 }
 
 /// 就地用新的 PromptContext 重写已有 defs 里"有 describe_fn"工具的 description。

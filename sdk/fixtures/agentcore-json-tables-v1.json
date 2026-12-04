@@ -371,6 +371,37 @@
     "login_path": "/home/ada/.metacodes/mcp-oauth/docs.json",
     "removed": true
   },
+  "mcp_configured": {
+    "state": "ready",
+    "total": 2,
+    "settled": 2,
+    "failed": 1,
+    "needs_auth": 0,
+    "servers": [
+      {
+        "name": "docs",
+        "origin": "metacodes",
+        "state": "failed",
+        "detail": "command not found on the server's PATH",
+        "tool_count": 0
+      }
+    ],
+    "pending": [
+      {
+        "name": "local",
+        "reason": "needs_approval"
+      }
+    ],
+    "disabled": [
+      "old"
+    ],
+    "problems": [
+      {
+        "server": "broken",
+        "message": "<why the entry was skipped>"
+      }
+    ]
+  },
   "mcp_login_poll": {
     "name": "docs",
     "state": "succeeded",
@@ -633,6 +664,7 @@
     "harnessmm": false,
     "rsi": false,
     "rsi_policy": null,
+    "configured_mcp": false,
     "model_tiers": null
   },
   "session_run_shell": {

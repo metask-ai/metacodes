@@ -124,12 +124,12 @@ export class Session {
   /** Revision 25: replace the provider credential in place, also mid-Run. */
   updateCredential(apiKey: string): void;
   describe(): Record<string, unknown>;
+  setRunPolicy(policy: Record<string, unknown>): Record<string, unknown>;
   listTasks(): Record<string, unknown>;
   stopBackgroundWork(): void;
   pollEvents(): void;
   appendInput(input: string | InputPart[]): void;
   continueHistory(options?: RunOptions): Promise<RunResult>;
-  setRunPolicy(policy: Record<string, unknown>): Record<string, unknown>;
   setModel(model: string): void;
   setPermissionMode(mode: NonNullable<SessionOptions['permissionMode']>): void;
   /** Revision 27: drop the user message at a 1-based position and everything after it. */
@@ -142,6 +142,8 @@ export class Runtime {
   readonly tools: string[];
   readonly hostTools: Tool<any>[];
   session(model: string, options?: SessionOptions): Session;
+  connectConfigured(request: { workspace_root: string; cwd?: string; server?: string }): Record<string, unknown>;
+  describeMcp(): Record<string, unknown>;
   close(): void;
 }
 

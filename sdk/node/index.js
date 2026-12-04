@@ -11,6 +11,9 @@ const BUILTIN_TOOLS = [
   'ExecuteCode',
   'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'BashOutput', 'KillShell',
   'WebSearch', 'WebFetch', 'AskUserQuestion',
+  'ListMcpResourcesTool', 'ReadMcpResourceTool',
+  'EnterWorktree', 'ExitWorktree',
+  'ToolSearch', 'CallTool',
   'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet', 'TaskStop',
 ];
 const DEFAULT_TOOLS = ['Read'];
@@ -277,6 +280,14 @@ class Runtime {
     for (const session of [...this.sessions]) session.close();
     this._native.runtimeDestroy(this._handle);
     this._handle = null;
+  }
+
+  connectConfigured(request) {
+    return JSON.parse(this._native.runtimeConnectConfigured(this._handle, toJson(request, 'configured MCP request')));
+  }
+
+  describeMcp() {
+    return JSON.parse(this._native.runtimeDescribeMcp(this._handle));
   }
 }
 
@@ -550,6 +561,10 @@ class Session {
     return JSON.parse(this._native.sessionDescribe(this._handle));
   }
 
+  setRunPolicy(policy) {
+    return JSON.parse(this._native.sessionSetRunPolicy(this._handle, toJson(policy, 'Run policy')));
+  }
+
   pollEvents() {
     this._native.sessionPollEvents(this._handle);
   }
@@ -561,10 +576,6 @@ class Session {
       throw new TypeError('input part kind must be text or image');
     });
     this._native.sessionAppendInput(this._handle, value);
-  }
-
-  setRunPolicy(policy) {
-    return JSON.parse(this._native.sessionSetRunPolicy(this._handle, toJson(policy, 'run policy')));
   }
 
   stopBackgroundWork() {
