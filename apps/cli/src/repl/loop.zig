@@ -56,6 +56,7 @@ pub const run_policy = @import("../app/run_policy.zig");
 pub const goal_commands = @import("goal_commands.zig");
 pub const loop_control = @import("loop_control.zig");
 pub const scheduled = @import("scheduled.zig");
+pub const task_panel = @import("task_panel.zig");
 const run_journal = run_policy.journal;
 const tui_backend_mod = @import("tui/tui_backend.zig");
 const terminal_title = @import("tui/terminal_title.zig");
