@@ -3076,7 +3076,7 @@ const AbiSession = struct {
         defer runtime_call.deinit();
         if (!self.tryBeginCheckpoint()) return error.SessionBusy;
         defer self.finishCheckpoint();
-        var lease = try self.core_session.snapshotCommitted();
+        var lease = try self.core_session.snapshotCommittedForRunMeasurement();
         defer lease.deinit();
         var description_arena = std.heap.ArenaAllocator.init(description_allocator);
         errdefer description_arena.deinit();
@@ -3373,7 +3373,7 @@ const AbiSession = struct {
     fn readGoal(self: *AbiSession) ![]u8 {
         if (!self.tryBeginCheckpoint()) return error.SessionBusy;
         defer self.finishCheckpoint();
-        var lease = try self.core_session.snapshotCommitted();
+        var lease = try self.core_session.snapshotCommittedForRunMeasurement();
         defer lease.deinit();
         var out: std.Io.Writer.Allocating = .init(allocator);
         defer out.deinit();
@@ -3391,7 +3391,7 @@ const AbiSession = struct {
     fn readTeam(self: *AbiSession) ![]u8 {
         if (!self.tryBeginCheckpoint()) return error.SessionBusy;
         defer self.finishCheckpoint();
-        var lease = try self.core_session.snapshotCommitted();
+        var lease = try self.core_session.snapshotCommittedForRunMeasurement();
         defer lease.deinit();
         if (self.core_session.swarm) |*sw|
             return core.swarm_tools.writeTeamDescription(allocator, sw);
