@@ -461,6 +461,7 @@ class Session:
         base_url: Optional[str] = None,
         workspace: str = ".",
         workspace_home: Optional[str] = None,
+        new_session_id: str = "",
         tools: Optional[Sequence[str]] = None,
         permission_mode: str = "default",
         shell: str = "disabled",
@@ -535,6 +536,7 @@ class Session:
         config = n.SessionCreateConfig(struct_size=ctypes.sizeof(n.SessionCreateConfig))
         config.host = ctypes.pointer(host)
         config.model = arena.view(model)
+        config.new_session_id = arena.view(new_session_id)
 
         self._event_fn = n.OnEventFn(self._event)
         self._ui_fn = n.OnUiRequestFn(self._ui_request)

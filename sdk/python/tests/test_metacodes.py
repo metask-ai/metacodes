@@ -93,6 +93,8 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(library.api.struct_size, 144)
 
     def test_revision_30_layouts_and_permission_mode_names(self) -> None:
+        self.assertEqual(ctypes.sizeof(_native.SessionCreateConfig), 80)
+        self.assertEqual(_native.SessionCreateConfig.new_session_id.offset, 64)
         self.assertEqual(ctypes.sizeof(_native.RuntimeConfig), 96)
         self.assertEqual(_native.RuntimeConfig.progress_updates.offset, 80)
         self.assertEqual(_native.RuntimeConfig.settings.offset, 88)
@@ -127,6 +129,23 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(result.segments[-1]["disposition"], "final")
         # The prompt reached the provider as the user's message.
         self.assertIn("say hello", str(provider.requests[0]["messages"]))
+
+    def test_host_selects_a_new_session_id(self) -> None:
+        session_id = "1234567890abcdef12345678"
+        with MockProvider([("text", "selected")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider, new_session_id=session_id)
+                self.assertEqual(session.describe()["session_id"], session_id)
+                with self.assertRaises(metacodes.AgentCoreError) as conflict:
+                    self.session(runtime, provider, new_session_id=session_id)
+                self.assertEqual(conflict.exception.status_name, "LOGICAL_SESSION_CONFLICT")
+                self.assertEqual(session.run("hello").text, "selected")
+                session.close()
+                reopened = self.session(runtime, provider, new_session_id=session_id)
+                self.assertEqual(reopened.describe()["session_id"], session_id)
+                with self.assertRaises(metacodes.AgentCoreError) as invalid:
+                    self.session(runtime, provider, new_session_id="../../etc")
+                self.assertEqual(invalid.exception.status_name, "INVALID_ARGUMENT")
 
     def test_a_model_failure_reaches_the_result_and_a_later_success_clears_it(self) -> None:
         events = []

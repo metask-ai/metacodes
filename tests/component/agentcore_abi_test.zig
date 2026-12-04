@@ -19716,9 +19716,13 @@ test "L2 transcript: new_session_id creates a fresh Session under the Host's id;
     const sid = core.session_id.SessionId.fromSlice(owned_id).?;
     const dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, root, sid);
     const entries = try directoryEntryCount(dir);
+    const transcript_path = try std.fs.path.join(arena, &.{ dir, "transcript.jsonl" });
+    const before = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, transcript_path, arena, .limited(1 << 20));
     try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try openTranscriptSessionWithIds(&fixture, fixture.runtime, url, root, 1, "", owned_id, &.{}, &second));
     try std.testing.expect(second == null);
     try std.testing.expectEqual(entries, try directoryEntryCount(dir));
+    const after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, transcript_path, arena, .limited(1 << 20));
+    try std.testing.expectEqualStrings(before, after);
 
     try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, url, root, 1, owned_id, &session));
     try runTranscriptText(&fixture, session, 2, "what was the code word?");
@@ -19736,6 +19740,61 @@ test "L2 transcript: new_session_id creates a fresh Session under the Host's id;
     destroyTranscriptSession(&fixture, &session);
     const other_dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, root, core.session_id.SessionId.fromSlice(other).?);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, other_dir, .{}));
+}
+
+test "L2 transcript: new_session_id reaches every event context and an empty id still generates one" {
+    const SessionIdEvents = struct {
+        expected: []const u8,
+        events: usize = 0,
+
+        fn event(ctx: ?*anyopaque, run: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx orelse return wire.EVENT_FATAL));
+            const context = run orelse return wire.EVENT_FATAL;
+            const id = sdk.borrowedBytes(context.session_id) catch return wire.EVENT_FATAL;
+            if (!std.mem.eql(u8, self.expected, id)) return wire.EVENT_FATAL;
+            self.events += 1;
+            return wire.EVENT_CONTINUE;
+        }
+    };
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{teamTextSse("selected")};
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(fixture.arena());
+    const root = try transcriptWorkspace(&fixture);
+    const id = core.session_id.gen();
+    var probe: SessionIdEvents = .{ .expected = id.asSlice() };
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host.shell_policy_code = wire.SHELL_DISABLED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView(url);
+    host.workspace_root = sdk.bytesView(root);
+    host.workspace_home = sdk.bytesView(root);
+    var config = sessionCreateConfig(&host, "test-model");
+    config.new_session_id = sdk.bytesView(id.asSlice());
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &probe;
+    callbacks.on_event = SessionIdEvents.event;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &config, &callbacks, &session, &diagnostic));
+    try std.testing.expectEqualStrings(id.asSlice(), try describedSessionId(&fixture, session));
+    try runTranscriptText(&fixture, session, 1, "hello");
+    try std.testing.expect(probe.events > 0);
+    destroyTranscriptSession(&fixture, &session);
+
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, url, root, 0, "", &session));
+    const generated = try describedSessionId(&fixture, session);
+    try std.testing.expect(core.session_id.SessionId.fromSlice(generated) != null);
+    try std.testing.expect(!std.mem.eql(u8, id.asSlice(), generated));
 }
 
 fn transcriptSpansPath(fixture: *AuthFixture, session: ?*wire.SessionHandle, root: []const u8) ![]const u8 {

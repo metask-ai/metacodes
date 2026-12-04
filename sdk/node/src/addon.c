@@ -650,6 +650,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     napi_value cfg = argv[1];
 
     owned_t api_key = {0}, base_url = {0}, workspace_root = {0}, workspace_home = {0}, model = {0};
+    owned_t new_session_id = {0};
     string_list_t tools = {0}, allow = {0}, ask = {0}, deny = {0};
     metask_agentcore_session_host_config_v1 host;
     memset(&host, 0, sizeof(host));
@@ -665,6 +666,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
         !get_property_string(env, cfg, "baseUrl", &base_url) ||
         !get_property_string(env, cfg, "workspaceRoot", &workspace_root) ||
         !get_property_string(env, cfg, "workspaceHome", &workspace_home) ||
+        !get_property_string(env, cfg, "newSessionId", &new_session_id) ||
         !get_property_string(env, cfg, "model", &model) ||
         !get_string_list(env, cfg, "tools", &tools) ||
         !get_string_list(env, cfg, "allow", &allow) ||
@@ -695,6 +697,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     config.struct_size = (uint32_t)sizeof(config);
     config.host = &host;
     config.model = view_of(&model);
+    config.new_session_id = view_of(&new_session_id);
 
     session = (session_t *)calloc(1, sizeof(session_t));
     if (session == NULL) {
@@ -737,6 +740,7 @@ done:
     free(workspace_root.ptr);
     free(workspace_home.ptr);
     free(model.ptr);
+    free(new_session_id.ptr);
     free_list(&tools);
     free_list(&allow);
     free_list(&ask);
