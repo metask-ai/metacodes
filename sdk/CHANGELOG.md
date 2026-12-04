@@ -294,8 +294,9 @@ empty `### Migration`.
 - Native bundle creation accepts a relative installation prefix, including
   the macOS static-library repack and source-free consumer checks.
 
-- `session_control.describe` can read an idle Session while a background shell
-  is running. The read leaves the job running; checkpoint export still returns
+- `session_control.describe`, `goal.get` and `team.describe` can read an idle
+  Session while a background shell is running. The reads leave the job running;
+  checkpoint export still returns
   `BUSY` until the job finishes or is stopped. Active foreground operations and
   provider cancellation retain their existing admission checks.
 

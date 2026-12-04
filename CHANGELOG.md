@@ -250,6 +250,9 @@ status, compatibility boundaries, and entry points are defined by
   `util.path`, `util.spawn`); the old names still point there.
 ### Fixed
 
+- Permission and sandbox settings release partially parsed rules and paths
+  when allocation or layer publication fails; malformed rules do not leak.
+
 - AgentCore bundle creation resolves relative installation prefixes before
   invoking native archive tools and consumer builds.
 

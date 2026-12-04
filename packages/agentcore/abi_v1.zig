@@ -14830,8 +14830,8 @@ test "Revision 6 restore preserves Conversation and invalidates unavailable MCP 
     try std.testing.expectEqual(@as(u32, 0), second.report.mcp_bindings_invalidated);
 }
 
-test "ABI Runtime rejects separately enabled built-ins in an explicit selection" {
-    for ([_][]const u8{ "CronCreate", "SpawnTeammate" }) |name| {
+test "ABI Runtime rejects unknown built-ins before publishing a handle" {
+    for ([_][]const u8{ "UnknownBuiltinTool", "EnterWorktreeUnknown", "ExitWorktreeUnknown" }) |name| {
         const names = [_]wire.BytesViewV1{view(name)};
         var config = std.mem.zeroes(wire.RuntimeConfigV1);
         config.struct_size = @sizeOf(wire.RuntimeConfigV1);
