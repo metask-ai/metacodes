@@ -16,10 +16,10 @@ const provider_api_key_store = @import("metacodes-internal").provider.api_key_st
 
 const loadLocalConfig = configuration.loadLocalConfig;
 const applyAuthPrecedenceEnv = startup.applyAuthPrecedenceEnv;
-const presetFacts = startup.presetFacts;
-const localSignInKey = startup.localSignInKey;
+const presetFacts = @import("routing.zig").presetFacts;
+const localSignInKey = @import("routing.zig").localSignInKey;
 const startupFacts = startup.startupFacts;
-const providerDisplayName = startup.providerDisplayName;
+const providerDisplayName = @import("routing.zig").providerDisplayName;
 const invokedCommand = startup.invokedCommand;
 const buildProviderHost = configuration.buildProviderHost;
 const nonEmptyEnv = startup.nonEmptyEnv;

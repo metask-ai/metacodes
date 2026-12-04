@@ -8,6 +8,9 @@ const provider_config_doc = @import("metacodes-internal").provider.config_doc;
 const openrouter_login = @import("metacodes-internal").api.openrouter_login;
 const openrouter_catalog = @import("metacodes-internal").api.openrouter_catalog;
 const types = @import("metacodes-internal").types;
+const provider_ids = @import("metacodes-internal").provider.ids;
+const provider_credential = @import("metacodes-internal").provider.credential;
+const provider_api_key_store = @import("metacodes-internal").provider.api_key_store;
 const provider_profile = @import("metacodes-internal").provider.profile;
 const provider_oauth_mod = @import("metacodes-internal").provider.oauth;
 const oauth_exchange_mod = @import("metacodes-internal").api.oauth_exchange;
@@ -258,4 +261,166 @@ pub fn providerSignInStored(
     var session = provider_oauth_mod.Session.initHome(allocator, state_root, profile.id) catch return false;
     defer session.deinit();
     return session.load() catch false;
+}
+
+/// What a provider whose server needs no key (Ollama, vLLM started without
+/// `--api-key`) stores as its key. A request is bound only with a credential,
+/// so a provider without one does not start and `/model` does not list it;
+/// such a server ignores the `Authorization` header this is sent in.
+pub const no_key_placeholder = "none";
+
+pub const CommandName = *const fn (std.mem.Allocator) []const u8;
+
+/// A provider-scoped credential and where it came from (the banner says it).
+pub const ScopedCredential = struct {
+    /// Owned by the caller's allocator; zero it before freeing.
+    secret: []u8,
+    origin: route_state_mod.CredentialOrigin,
+};
+
+/// `resolveProviderScopedSecret`, with the credential's origin.
+pub fn resolveProviderScopedCredential(
+    allocator: std.mem.Allocator,
+    config: types.Config,
+    profile_name: []const u8,
+    command_name: CommandName,
+) !ScopedCredential {
+    return resolveProviderScopedCredentialReporting(allocator, config, profile_name, .print_help, command_name);
+}
+
+/// What a provider-scoped resolution says when it fails, and how far it goes.
+/// `print_help` (`-p`, the CLI) prints the provider's credential help;
+/// `quiet` (the TUI's reminder) leaves saying it to the caller. Both end
+/// with the provider's own sign-in, refreshed when it is due. `keys_only` (a
+/// dry check: the startup order, `login status`) is quiet and stops at the
+/// keys, so it never refreshes a sign-in and sends nothing.
+pub const CredentialReport = enum { print_help, quiet, keys_only };
+
+pub fn resolveProviderScopedCredentialReporting(
+    allocator: std.mem.Allocator,
+    config: types.Config,
+    profile_name: []const u8,
+    report: CredentialReport,
+    command_name: CommandName,
+) !ScopedCredential {
+    const host = buildProviderHost(allocator) orelse return error.UnknownProviderProfile;
+    defer host.destroy();
+    const profile = host.registry.find(profile_name) orelse return error.UnknownProviderProfile;
+    return resolveProfileCredential(allocator, config, profile, report, command_name);
+}
+
+/// `resolveProviderScopedCredentialReporting` for a profile already found.
+pub fn resolveProfileCredential(
+    allocator: std.mem.Allocator,
+    config: types.Config,
+    profile: *const provider_profile.ProviderProfile,
+    report: CredentialReport,
+    command_name: CommandName,
+) !ScopedCredential {
+    const credential_mod = provider_credential;
+    const provider_ids_local = provider_ids;
+
+    // The key `login --provider` stored for this provider, in its own file.
+    var stored_key = provider_api_key_store.load(allocator, config.state_root, profile.id) catch |err| blk: {
+        if (report == .print_help) std.debug.print("warning: the stored key for '{s}' cannot be used ({s}); run `{s} login --provider {s}` again\n", .{ profile.id.slice(), @errorName(err), command_name(allocator), profile.id.slice() });
+        break :blk null;
+    };
+    defer if (stored_key) |*key| key.deinit();
+
+    var reference_buffer: [provider_ids_local.MAX_SLUG_LEN]u8 = undefined;
+    const resolved = credential_mod.resolve(.{
+        .provider_id = profile.id,
+        .accepted_kinds = profile.accepted_credential_kinds,
+        .env_aliases = profile.env_aliases,
+        .cli_api_key = config.api_key,
+        .stored_api_key = if (stored_key) |*key| key.entry() else null,
+        .env = credential_mod.EnvLookup.process(),
+        // `<state root>/.env` (#486), below the process environment.
+        .env_fallback = config.credential_env_fallback orelse credential_mod.EnvLookup.empty(),
+    }, &reference_buffer) catch |err| {
+        // Below every key in the credential order: the provider's own OAuth
+        // sign-in (`login --provider`, `/login <provider>`), refreshed first
+        // when it expires within two minutes or already has.
+        if (err == error.MissingCredentials and report != .keys_only) {
+            if (providerSignInToken(allocator, config.state_root, profile)) |found| {
+                if (found) |token| return .{ .secret = token, .origin = .sign_in };
+            } else |sign_in_err| {
+                if (report == .print_help) std.debug.print(
+                    "error: the {s} sign-in could not be used ({s}); sign in again: {s} login --provider {s}\n",
+                    .{ profile.display_name, @errorName(sign_in_err), command_name(allocator), profile.id.slice() },
+                );
+                return error.MissingCredentials;
+            }
+        }
+        if (report != .print_help) return err;
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const local_path: []const u8 = if (config.state_root.len == 0) "" else std.fmt.bufPrint(&path_buf, "{s}{c}{s}", .{
+            config.state_root, std.fs.path.sep, state_env_mod.file_name,
+        }) catch "";
+        printProviderCredentialHelp(profile.*, err, command_name(allocator), local_path);
+        return err;
+    };
+    const origin: route_state_mod.CredentialOrigin = switch (resolved.ref.source) {
+        .cli, .runtime_fd => .flag,
+        .stored => .saved_key,
+        // The process environment wins over `.env` (#486): an alias it does
+        // not set came from the file.
+        .env => if (resolved.alias_used) |name| (if (credential_mod.EnvLookup.process().get(name) != null) .environment else .local_config) else .unknown,
+        .interactive, .unknown => .unknown,
+    };
+    return .{ .secret = try allocator.dupe(u8, resolved.secret), .origin = origin };
+}
+
+/// `command` is the command the user ran (`invokedCommand`); `local_path`
+/// this install's `<state root>/.env` ("" when it has no state root).
+fn printProviderCredentialHelp(
+    profile: @import("metacodes-internal").provider.profile.ProviderProfile,
+    err: anyerror,
+    command: []const u8,
+    local_path: []const u8,
+) void {
+    switch (err) {
+        error.AmbiguousCredentialAliases => {
+            std.debug.print(
+                "Conflicting credentials for provider '{s}'.\n" ++
+                    "Several accepted environment variables hold different values; unset all but one.\n",
+                .{profile.id.slice()},
+            );
+            if (local_path.len > 0) std.debug.print(
+                "When the environment sets none of them, the ones in {s} are read instead and must agree too.\n",
+                .{local_path},
+            );
+            std.debug.print("No token value was printed.\n", .{});
+        },
+        else => {
+            std.debug.print(
+                "Authentication required for provider '{s}'.\n",
+                .{profile.id.slice()},
+            );
+            if (profile.api_key_setup) |setup| {
+                // A provider the user defined has no page: its key comes from
+                // whoever runs it (`KeyPage.url`).
+                const opens_page = for (setup.pages) |page| {
+                    if (page.url != null) break true;
+                } else false;
+                if (opens_page) {
+                    std.debug.print("  {s} login --provider {s}   (opens the page the key is created on, then stores it)\n", .{ command, profile.id.slice() });
+                } else {
+                    std.debug.print("  {s} login --provider {s}   (stores a key you paste; for a server that needs none, paste `{s}`)\n", .{ command, profile.id.slice(), no_key_placeholder });
+                }
+                if (setup.note) |note| std.debug.print("  {s}\n", .{note});
+            } else if (profile.declaresInteractiveOAuth() and profile.oauth_client_id != null) {
+                std.debug.print("  {s} login --provider {s}   (signs in in the browser, then stores the sign-in)\n", .{ command, profile.id.slice() });
+            }
+            for (profile.accepted_credential_kinds) |kind| {
+                if (profile.canonicalEnvAlias(kind)) |canonical| {
+                    std.debug.print("  export {s}=...\n", .{canonical});
+                    if (local_path.len > 0) std.debug.print("    or {s}=... in {s} (read when metacodes starts)\n", .{ canonical, local_path });
+                }
+            }
+            // A provider that signs in only (`chatgpt-codex`) takes no key.
+            if (profile.takesApiKey()) std.debug.print("  {s} --api-key <key> --provider {s} ...\n", .{ command, profile.id.slice() });
+            std.debug.print("No token value was printed.\n", .{});
+        },
+    }
 }

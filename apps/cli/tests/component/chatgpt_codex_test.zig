@@ -272,6 +272,59 @@ test "L2 chatgpt-codex: a stored default counts its sign-in by being stored, nea
     try testing.expectEqual(@as(usize, 1), token_server.requestCount());
 }
 
+test "L2 chatgpt-codex: shared credential dry and quiet checks never resolve a help command" {
+    const service = @import("metacodes-runner").configuration;
+    const Command = struct {
+        var reads: usize = 0;
+
+        fn name(_: std.mem.Allocator) []const u8 {
+            reads += 1;
+            return "unexpected-help-command";
+        }
+    };
+    Command.reads = 0;
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var root: Root = .{ .tmp = undefined };
+    try root.init();
+    defer root.deinit();
+    const fresh = try accessToken(a, ACCOUNT);
+    defer a.free(fresh);
+    const reply = try std.fmt.allocPrint(a, "{{\"access_token\":\"{s}\",\"refresh_token\":\"rt-new\",\"expires_in\":864000}}", .{fresh});
+    defer a.free(reply);
+    var token_server = try harness.MockServer.start(reply, 0);
+    defer token_server.stop();
+    var profile = codex.PROFILE;
+    profile.oauth_token_url = try token_server.urlOwned(arena_state.allocator());
+    var config = cc.parseArgsForTest(&.{"metacodes"}, arena_state.allocator());
+    config.state_root = root.path;
+    config.api_key = null;
+    for ([_]service.CredentialReport{ .keys_only, .quiet }) |report| {
+        try testing.expectError(error.MissingCredentials, service.resolveProfileCredential(a, config, &profile, report, Command.name));
+    }
+    try testing.expectEqual(@as(usize, 0), Command.reads);
+    try testing.expectEqual(@as(usize, 0), token_server.requestCount());
+    try writeStoredSignIn(&root, a, fresh, 1);
+    const before = try root.read(a, "oauth/chatgpt-codex.json");
+    defer a.free(before);
+    try testing.expectError(error.MissingCredentials, service.resolveProfileCredential(a, config, &profile, .keys_only, Command.name));
+    const after = try root.read(a, "oauth/chatgpt-codex.json");
+    defer a.free(after);
+    try testing.expectEqualStrings(before, after);
+    try testing.expectEqual(@as(usize, 0), Command.reads);
+    try testing.expectEqual(@as(usize, 0), token_server.requestCount());
+    const scoped = try service.resolveProfileCredential(a, config, &profile, .quiet, Command.name);
+    defer {
+        std.crypto.secureZero(u8, scoped.secret);
+        a.free(scoped.secret);
+    }
+    try testing.expect(scoped.origin == .sign_in);
+    try testing.expectEqualStrings(fresh, scoped.secret);
+    try testing.expectEqual(@as(usize, 0), Command.reads);
+    try testing.expectEqual(@as(usize, 1), token_server.requestCount());
+}
+
 test "L2 chatgpt-codex: signing out revokes the refresh token at the profile's endpoint as JSON, then deletes the sign-in" {
     const a = testing.allocator;
     var root: Root = .{ .tmp = undefined };

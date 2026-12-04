@@ -6,7 +6,7 @@ const files = @import("metacodes-base").util.fs;
 
 pub const filename = "agentcore.checkpoint";
 pub const max_bytes = 64 * 1024 * 1024;
-pub const Error = error{ OutOfMemory, Busy, Refused, CheckpointIo };
+pub const Error = error{ OutOfMemory, Busy, Refused, CheckpointIo, CheckpointPersistenceUnavailable };
 
 pub fn limits() wire.CheckpointLimitsV1 {
     var result = std.mem.zeroes(wire.CheckpointLimitsV1);
@@ -41,9 +41,13 @@ pub const File = struct {
     pub fn load(self: *const File) error{ OutOfMemory, CheckpointIo, NotFound }![]u8 {
         const path = try self.gpa.dupeZ(u8, self.path);
         defer self.gpa.free(path);
-        const fd = pfs.open(path.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+        var flags: pfs.O = .{ .ACCMODE = .RDONLY, .NOFOLLOW = true };
+        if (@import("builtin").os.tag != .windows) flags.NONBLOCK = true;
+        const fd = pfs.open(path.ptr, flags, 0);
         if (fd < 0) return if (pfs.lastErrnoIs(.NOENT)) error.NotFound else error.CheckpointIo;
         defer pfs.close(fd);
+        const info = pfs.fileInfo(fd) catch return error.CheckpointIo;
+        if (!info.is_regular or info.size > max_bytes) return error.CheckpointIo;
         var bytes: std.ArrayList(u8) = .empty;
         errdefer bytes.deinit(self.gpa);
         var buffer: [64 * 1024]u8 = undefined;
@@ -60,6 +64,7 @@ pub const File = struct {
     }
 
     pub fn save(self: *const File, api: sdk.Api, session: *wire.SessionHandle) Error!void {
+        const export_state = api.sessionControl().exportState() orelse return error.CheckpointPersistenceUnavailable;
         var buffer: Buffer = .{ .gpa = self.gpa };
         defer buffer.bytes.deinit(self.gpa);
         var sink = std.mem.zeroes(wire.CheckpointSinkV1);
@@ -74,7 +79,7 @@ pub const File = struct {
         var result = std.mem.zeroes(wire.CheckpointExportResultV1);
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         defer api.bufferRelease()(&diagnostic);
-        try check(api.sessionControl().exportCheckpoint()(session, &config, &result, &diagnostic));
+        try check(export_state(session, &config, &result, &diagnostic));
         files.writeAtomicPrivate(self.gpa, self.path, buffer.bytes.items) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             else => error.CheckpointIo,
@@ -83,6 +88,14 @@ pub const File = struct {
 };
 
 pub fn restore(api: sdk.Api, runtime: *wire.RuntimeHandle, host: *const wire.SessionHostConfigV1, callbacks: *const wire.SessionCallbacksV1, bytes: []const u8, out: *?*wire.SessionHandle, report: *wire.OwnedBytesV1, diagnostic: *wire.OwnedBytesV1) u32 {
+    return restoreWithRecording(api, runtime, host, callbacks, bytes, false, out, report, diagnostic);
+}
+
+pub fn restorePersisted(api: sdk.Api, runtime: *wire.RuntimeHandle, host: *const wire.SessionHostConfigV1, callbacks: *const wire.SessionCallbacksV1, bytes: []const u8, out: *?*wire.SessionHandle, report: *wire.OwnedBytesV1, diagnostic: *wire.OwnedBytesV1) u32 {
+    return restoreWithRecording(api, runtime, host, callbacks, bytes, true, out, report, diagnostic);
+}
+
+fn restoreWithRecording(api: sdk.Api, runtime: *wire.RuntimeHandle, host: *const wire.SessionHostConfigV1, callbacks: *const wire.SessionCallbacksV1, bytes: []const u8, record: bool, out: *?*wire.SessionHandle, report: *wire.OwnedBytesV1, diagnostic: *wire.OwnedBytesV1) u32 {
     var input: Reader = .{ .bytes = bytes };
     var source = std.mem.zeroes(wire.CheckpointSourceV1);
     source.struct_size = @sizeOf(wire.CheckpointSourceV1);
@@ -94,7 +107,30 @@ pub fn restore(api: sdk.Api, runtime: *wire.RuntimeHandle, host: *const wire.Ses
     config.host = host;
     config.source = &source;
     config.limits = &bounds;
+    if (record) {
+        const initialize = api.sessionControl().initialize() orelse return wire.STATUS_CHECKPOINT_UNSUPPORTED;
+        var initial = std.mem.zeroes(wire.SessionInitializeConfigV1);
+        initial.struct_size = @sizeOf(wire.SessionInitializeConfigV1);
+        initial.restore_config = &config;
+        initial.restore_transcript = 1;
+        return initialize(runtime, &initial, callbacks, out, report, diagnostic);
+    }
     return api.sessionControl().restore()(runtime, &config, callbacks, out, report, diagnostic);
+}
+
+pub fn legacyGoal(gpa: std.mem.Allocator, directory: []const u8) Error!?[]u8 {
+    var file: File = .{ .gpa = gpa, .path = try std.fs.path.join(gpa, &.{ directory, "goal.json" }) };
+    defer file.deinit();
+    const bytes = file.load() catch |err| return switch (err) {
+        error.NotFound => null,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.CheckpointIo,
+    };
+    defer gpa.free(bytes);
+    var parsed = std.json.parseFromSlice(sdk.protocol.Goal, gpa, bytes, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.Refused;
+    defer parsed.deinit();
+    sdk.protocol.validateGoal(parsed.value) catch return error.Refused;
+    return try std.json.Stringify.valueAlloc(gpa, sdk.protocol.GoalDocument{ .goal = parsed.value }, .{});
 }
 
 fn check(status: u32) Error!void {
