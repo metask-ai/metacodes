@@ -130,7 +130,7 @@ pub const Usage = struct {
     }
 };
 
-pub const Error = checkpoint.Error || error{ CheckpointPersistenceUnavailable, LegacyGoalImportUnavailable };
+pub const Error = checkpoint.Error || error{ CheckpointPersistenceUnavailable, LegacyGoalImportUnavailable, ConstraintsUnavailable };
 
 pub const InputCounts = struct {
     accepted: u32 = 0,
@@ -366,16 +366,19 @@ pub const Session = struct {
     }
 
     pub fn runInputs(self: *Session, run_id: u64, inputs: []const []const u8, options: wire.RunOptionsV1) Error!wire.RunResultV1 {
+        return self.runInputsConstrained(run_id, inputs, options, null);
+    }
+
+    pub fn runInputsConstrained(self: *Session, run_id: u64, inputs: []const []const u8, options: wire.RunOptionsV1, constraints: ?*const wire.RunConstraintsV1) Error!wire.RunResultV1 {
         self.last_input_counts = .{};
         if (inputs.len == 0) return error.Refused;
         self.starting_inputs = inputs[1..];
-        self.input_failure = null;
         defer self.starting_inputs = &.{};
         var input = std.mem.zeroes(wire.RunInputV1);
         input.struct_size = @sizeOf(wire.RunInputV1);
         input.kind_code = wire.RUN_INPUT_TEXT;
         input.text = sdk.bytesView(inputs[0]);
-        return self.runInput(run_id, input, options);
+        return self.runInputConstrained(run_id, input, options, constraints);
     }
 
     pub fn appendText(self: *Session, text: []const u8) Error!void {
@@ -390,20 +393,31 @@ pub const Session = struct {
     }
 
     pub fn continueHistory(self: *Session, run_id: u64, options: wire.RunOptionsV1) Error!wire.RunResultV1 {
+        return self.continueHistoryConstrained(run_id, options, null);
+    }
+
+    pub fn continueHistoryConstrained(self: *Session, run_id: u64, options: wire.RunOptionsV1, constraints: ?*const wire.RunConstraintsV1) Error!wire.RunResultV1 {
         var input = std.mem.zeroes(wire.RunInputV1);
         input.struct_size = @sizeOf(wire.RunInputV1);
         input.kind_code = wire.RUN_INPUT_CONTINUE_HISTORY;
-        self.input_failure = null;
-        return self.runInput(run_id, input, options);
+        return self.runInputConstrained(run_id, input, options, constraints);
     }
 
-    fn runInput(self: *Session, run_id: u64, input: wire.RunInputV1, options: wire.RunOptionsV1) Error!wire.RunResultV1 {
+    pub fn runInputConstrained(self: *Session, run_id: u64, input: wire.RunInputV1, options: wire.RunOptionsV1, constraints: ?*const wire.RunConstraintsV1) Error!wire.RunResultV1 {
+        const constrained: ?wire.SessionRunInputConstrainedFnV1 = if (constraints != null)
+            self.api.session().runInputConstrained() orelse return error.ConstraintsUnavailable
+        else
+            null;
+        self.input_failure = null;
         self.gpa.free(self.model_error_json);
         self.model_error_json = &.{};
         self.last_input_counts = .{};
         var result = std.mem.zeroes(wire.RunResultV1);
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
-        const status = self.api.session().runInput()(self.handle, run_id, &input, &options, &result, &diagnostic);
+        const status = if (constrained) |run|
+            run(self.handle, run_id, &input, &options, constraints, &result, &diagnostic)
+        else
+            self.api.session().runInput()(self.handle, run_id, &input, &options, &result, &diagnostic);
         self.last_input_counts = .{ .accepted = result.input_accepted_count, .adopted = result.input_adopted_count };
         try self.settle(status, &diagnostic);
         if (self.input_failure) |err| return err;

@@ -585,3 +585,161 @@ test "L2 goal continuation regression: legacy App goals import their original id
     try fixture.history(2, "legacy history");
     try std.testing.expectEqual(@as(usize, 1), server.requestCount());
 }
+
+const GateProbe = struct {
+    allow: bool,
+    calls: usize = 0,
+    run_id: u64 = 0,
+    session_id: [24]u8 = undefined,
+    input_bound: u64 = 0,
+    output_bound: u64 = 0,
+    destroyed: *usize,
+
+    fn create(allow: bool, destroyed: *usize) !*sdk.RequestGateLease {
+        const probe = try a.create(GateProbe);
+        errdefer a.destroy(probe);
+        probe.* = .{ .allow = allow, .destroyed = destroyed };
+        return sdk.RequestGateLease.create(a, probe, permits, destroy);
+    }
+
+    fn permits(raw: *anyopaque, request: sdk.RequestGateRequest) !bool {
+        const self: *GateProbe = @ptrCast(@alignCast(raw));
+        self.calls += 1;
+        self.run_id = request.run_id;
+        if (request.session_id.len != self.session_id.len) return error.InvalidIdentity;
+        @memcpy(&self.session_id, request.session_id);
+        self.input_bound = request.max_input_tokens;
+        self.output_bound = request.max_output_tokens;
+        return self.allow;
+    }
+
+    fn destroy(raw: *anyopaque) void {
+        const self: *GateProbe = @ptrCast(@alignCast(raw));
+        self.destroyed.* += 1;
+        a.destroy(self);
+    }
+};
+
+test "L2 host C3: constrained batches retain FIFO counts and deliver the real request bound" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{answer}, 0);
+    defer server.stop();
+    const session = try fixture.open(server, false);
+    defer session.close() catch unreachable;
+    var destroyed: usize = 0;
+    var lease: ?*sdk.RequestGateLease = try GateProbe.create(true, &destroyed);
+    defer if (lease) |owned| owned.release();
+    const probe: *GateProbe = @ptrCast(@alignCast(lease.?.ctx));
+    var descriptor = lease.?.descriptor("{}");
+    const result = try session.runInputsConstrained(1, &.{ "C3 first input", "C3 queued input" }, options(), &descriptor);
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(u32, 1), session.last_input_counts.accepted);
+    try std.testing.expectEqual(@as(u32, 1), session.last_input_counts.adopted);
+    try std.testing.expectEqual(@as(u64, 3), session.message_count);
+    try std.testing.expectEqual(@as(u64, 1), probe.run_id);
+    try std.testing.expectEqualStrings(session.session_id, &probe.session_id);
+    try std.testing.expect(probe.calls > 0 and probe.input_bound > 0 and probe.output_bound > 0);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    const body = (server.requestAt(0) orelse return error.NoRequest).body();
+    const first = std.mem.indexOf(u8, body, "C3 first input") orelse return error.MissingFirst;
+    const second = std.mem.indexOf(u8, body, "C3 queued input") orelse return error.MissingSecond;
+    try std.testing.expect(first < second);
+    lease.?.release();
+    lease = null;
+    try std.testing.expectEqual(@as(usize, 1), destroyed);
+}
+
+test "L2 host C3: a request refusal stops before the network and does not become a callback failure" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{answer}, 0);
+    defer server.stop();
+    const session = try fixture.open(server, false);
+    defer session.close() catch unreachable;
+    var destroyed: usize = 0;
+    const lease = try GateProbe.create(false, &destroyed);
+    defer lease.release();
+    var descriptor = lease.descriptor("{}");
+    const result = try session.runInputsConstrained(1, &.{"must not be sent"}, options(), &descriptor);
+    try std.testing.expectEqual(wire.STOP_BUDGET, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+    const next = try session.runText(2, "ordinary input restores the default", options());
+    try std.testing.expectEqual(wire.STOP_END_TURN, next.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+}
+
+test "L2 host C3: a missing extension refuses explicit constraints without consuming a Run" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var old = fixture.api.raw.session.?.*;
+    old.struct_size = @offsetOf(wire.SessionApiV1, "run_input_constrained");
+    old.run_input_constrained = null;
+    var api = fixture.api.raw.*;
+    api.session = &old;
+    fixture.api = try sdk.Api.validate(&api);
+    var server = try harness.MockServer.startCassette(&.{answer}, 0);
+    defer server.stop();
+    const session = try fixture.open(server, false);
+    defer session.close() catch unreachable;
+    var descriptor = std.mem.zeroes(wire.RunConstraintsV1);
+    descriptor.struct_size = @sizeOf(wire.RunConstraintsV1);
+    descriptor.policy_json = sdk.bytesView("{}");
+    try std.testing.expectError(error.ConstraintsUnavailable, session.runInputsConstrained(1, &.{"must not silently lose constraints"}, options(), &descriptor));
+    try session.refresh();
+    try std.testing.expectEqual(@as(u64, 0), session.message_count);
+    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+    const result = try session.runText(1, "same id through the ordinary API", options());
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+}
+
+test "L2 host C3: malformed policy leaves the generic input and Run identity unconsumed" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{answer}, 0);
+    defer server.stop();
+    const session = try fixture.open(server, false);
+    defer session.close() catch unreachable;
+    var descriptor = std.mem.zeroes(wire.RunConstraintsV1);
+    descriptor.struct_size = @sizeOf(wire.RunConstraintsV1);
+    descriptor.policy_json = sdk.bytesView("[]");
+    var input = std.mem.zeroes(wire.RunInputV1);
+    input.struct_size = @sizeOf(wire.RunInputV1);
+    input.kind_code = wire.RUN_INPUT_TEXT;
+    input.text = sdk.bytesView("one generic input");
+    try std.testing.expectError(error.Refused, session.runInputConstrained(1, input, options(), &descriptor));
+    try session.refresh();
+    try std.testing.expectEqual(@as(u64, 0), session.message_count);
+    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+    descriptor.policy_json = sdk.bytesView("{}");
+    const result = try session.runInputConstrained(1, input, options(), &descriptor);
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(u64, 2), session.message_count);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+}
+
+test "L2 host C3: constrained history continuation never adds a synthetic user record" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{answer}, 0);
+    defer server.stop();
+    const session = try fixture.open(server, false);
+    defer session.close() catch unreachable;
+    _ = try session.runText(1, "do the work", options());
+    const before = session.message_count;
+    var destroyed: usize = 0;
+    const lease = try GateProbe.create(false, &destroyed);
+    defer lease.release();
+    var descriptor = lease.descriptor("{}");
+    const result = try session.continueHistoryConstrained(2, options(), &descriptor);
+    try std.testing.expectEqual(wire.STOP_BUDGET, result.stop_reason_code);
+    try std.testing.expectEqual(before, session.message_count);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    try fixture.history(2, "do the work");
+}
