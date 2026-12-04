@@ -147,6 +147,7 @@ pub const Session = struct {
     session_id: []u8 = &.{},
     permission_mode: sdk.protocol.PermissionMode = .default,
     message_count: u64 = 0,
+    last_run_id: u64 = 0,
     usage: [4]std.atomic.Value(u64) = .{ .init(0), .init(0), .init(0), .init(0) },
     refusal: [512]u8 = undefined,
     refusal_len: usize = 0,
@@ -610,6 +611,7 @@ pub const Session = struct {
         self.session_id = session_id;
         self.permission_mode = parsed.value.permission_mode;
         self.message_count = parsed.value.conversation.message_count;
+        self.last_run_id = parsed.value.last_run_id;
     }
 
     fn settle(self: *Session, status: u32, diagnostic: *wire.OwnedBytesV1) Error!void {

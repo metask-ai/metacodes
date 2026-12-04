@@ -13,6 +13,7 @@ pub const run_policy = @import("../app/abi_run_policy.zig");
 pub const Request = union(enum) {
     text: []const []const u8,
     current_history,
+    goal_continuation,
     typed: sdk.types.RunInputV1,
 };
 
@@ -69,7 +70,7 @@ pub const Frontend = struct {
         if (entry.pending != null) return error.InputRecoveryPending;
         const first_id: u64 = switch (request) {
             .text => |texts| if (texts.len > 0) @intCast(texts.len) else return error.EmptyInput,
-            .current_history, .typed => 1,
+            .current_history, .goal_continuation, .typed => 1,
         };
         if (binding.policy) |policy| {
             if (policy.gate != null and !entry.diagnostics) return error.EvaluationDiagnosticsUnavailable;
@@ -118,6 +119,12 @@ pub const Frontend = struct {
         const outcome = switch (request) {
             .text => |texts| entry.session.runInputsConstrained(id, texts, effective_options, descriptor),
             .current_history => entry.session.continueHistoryConstrained(id, effective_options, descriptor),
+            .goal_continuation => goal: {
+                var input = std.mem.zeroes(sdk.types.RunInputV1);
+                input.struct_size = @sizeOf(sdk.types.RunInputV1);
+                input.kind_code = sdk.types.RUN_INPUT_GOAL_CONTINUATION;
+                break :goal entry.session.runInputConstrained(id, input, effective_options, descriptor);
+            },
             .typed => |input| entry.session.runInputConstrained(id, input, effective_options, descriptor),
         };
         if (binding.backend) |backend| backend.stopInput();
@@ -240,6 +247,7 @@ const Entry = struct {
     }
 
     fn nextRun(self: *Entry) Error!u64 {
+        self.next_id = @max(self.next_id, self.session.last_run_id +| 1);
         if (self.next_id == std.math.maxInt(u64)) return error.RunIdExhausted;
         const id = self.next_id;
         self.next_id += 1;
