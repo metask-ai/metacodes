@@ -26,6 +26,16 @@ Session listeners receive idle observations; Run listeners receive only that
 Run’s events, including when Node delivers a queued idle observation after the
 next Run starts.
 
+For mixed interactive input, append text or ordered text/image parts with
+`session_control.append_input`, then run `RUN_INPUT_CONTINUE_HISTORY` (5) once.
+Python provides `append_input`/`continue_history`, Node
+`appendInput`/`continueHistory`. This adds no placeholder user record.
+Optional synchronous `has_pending_input` (Python) / `hasPendingInput` (Node)
+callbacks peek at Host input during the background-job wait, carry the current
+Session/Run IDs, and return a bool. They must leave commands queued for the
+Host. Enable that wait through `set_run_policy`/`setRunPolicy` with
+`background_job_notifications: true`; the probe defaults to unset.
+
 - `metask/agentcore.h` — normative C11/C++17 layout declarations;
 - `zig/` — typed Zig consumer bindings;
 - `rust/` — Rust sys bindings and build integration;
@@ -42,7 +52,18 @@ next Run starts.
   see gets an entry here.
 
 Do not copy individual files into a release. Consume the complete generated bundle
-and validate its manifest, hashes, target, ABI version, exact 144-byte root, all
+including `bin/metacodes-runner[.exe]`, the headless runner built from the
+bundle's source commit with the release layout. The existing build graph
+stages its pinned TinyKG client and daemon with their provenance receipts in
+`vendor/tinykg/`, alongside the filesystem helper and ripgrep in `bin/`.
+Linux and Windows also carry the existing pinned BusyBox in `bin/`.
+Redistribute the licenses in `licenses/` and the complete relative layout;
+every shipped file is covered by the manifest and archive hash. The Lean
+governance checkers remain separate optional executables for AgentCore hosts.
+The runner reports the main-project version from that commit; `sdk/VERSION`
+continues to identify the AgentCore bundle.
+
+Validate the bundle's manifest, hashes, target, ABI version, exact 144-byte root, all
 fifteen mandatory typed tables, function slots, and reserved fields. Pin the bundle
 in a lock entry, per platform: a formal release by its version, any commit of
 `main` or of a `release/X.Y` maintenance branch by its commit, whose development

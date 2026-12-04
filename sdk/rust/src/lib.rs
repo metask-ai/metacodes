@@ -323,6 +323,9 @@ impl SessionControlApi {
     pub fn poll_events(self) -> raw::metask_agentcore_session_poll_events_fn_v1 {
         self.table().poll_events
     }
+    pub fn append_input(self) -> raw::metask_agentcore_session_append_input_fn_v1 {
+        self.table().append_input
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -876,6 +879,7 @@ unsafe fn validate_session_control_api(
         && table.set_route.is_some()
         && table.set_additional_directories.is_some()
         && table.poll_events.is_some()
+        && table.append_input.is_some()
 }
 
 unsafe fn validate_skill_api(ptr: *const raw::metask_agentcore_skill_api_v1) -> bool {
@@ -1146,6 +1150,7 @@ impl raw::metask_agentcore_session_callbacks_v1 {
             release_response: None,
             reserved: [0; 4],
             flags: 0,
+            on_pending_input: None,
         }
     }
 }
@@ -1318,14 +1323,22 @@ mod tests {
         assert_eq!(raw::METASK_AGENTCORE_MCP_APPLY_REJECTED, 3);
         assert_eq!(size_of::<raw::metask_agentcore_runtime_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_session_api_v1>(), 72);
-        assert_eq!(size_of::<raw::metask_agentcore_session_callbacks_v1>(), 80);
+        assert_eq!(size_of::<raw::metask_agentcore_session_callbacks_v1>(), 88);
         assert_eq!(
             std::mem::offset_of!(raw::metask_agentcore_session_callbacks_v1, flags),
             72
         );
         assert_eq!(
             size_of::<raw::metask_agentcore_session_control_api_v1>(),
+            144
+        );
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_session_control_api_v1, append_input),
             136
+        );
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_session_callbacks_v1, on_pending_input),
+            80
         );
         assert_eq!(size_of::<raw::metask_agentcore_skill_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_mcp_api_v1>(), 104);

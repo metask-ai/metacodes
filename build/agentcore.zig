@@ -17,8 +17,10 @@ pub const Inputs = struct {
     core_mod: *std.Build.Module,
     test_harness_mod: *std.Build.Module,
     sandbox_helper_exe: *std.Build.Step.Compile,
+    runner_exe: *std.Build.Step.Compile,
     http_status_gate_step: *std.Build.Step,
     tinykg: ?root.StagedTinyKg,
+    tinykgd: ?root.StagedTinyKgd,
 };
 
 pub const Outputs = struct {
@@ -294,6 +296,39 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .dest_dir = .{ .override = .{ .custom = b.fmt("{s}/bin", .{agentcore_bundle_rel}) } },
         .pdb_dir = .disabled,
     });
+    const install_agentcore_runner = b.addInstallArtifact(inputs.runner_exe, .{
+        .dest_dir = .{ .override = .{ .custom = b.fmt("{s}/bin", .{agentcore_bundle_rel}) } },
+        .pdb_dir = .disabled,
+    });
+    const runner_runtime_step = b.step("agentcore:runner-runtime", "Stage the headless runner's pinned runtime assets");
+    const exe_suffix = target.result.exeFileExt();
+    if (inputs.tinykg) |client| {
+        const binary = b.addInstallFileWithDir(client.artifact, .prefix, b.fmt("{s}/vendor/tinykg/tinykg{s}", .{ agentcore_bundle_rel, exe_suffix }));
+        const receipt = b.addInstallFileWithDir(client.receipt_artifact, .prefix, b.fmt("{s}/vendor/tinykg/tinykg.provenance.json", .{agentcore_bundle_rel}));
+        runner_runtime_step.dependOn(&binary.step);
+        runner_runtime_step.dependOn(&receipt.step);
+    } else runner_runtime_step.dependOn(&b.addFail("AgentCore runner needs the validated TinyKG client for its target").step);
+    if (inputs.tinykgd) |daemon| {
+        const binary = b.addInstallFileWithDir(daemon.artifact, .prefix, b.fmt("{s}/vendor/tinykg/tinykgd{s}", .{ agentcore_bundle_rel, exe_suffix }));
+        const receipt = b.addInstallFileWithDir(daemon.receipt_artifact, .prefix, b.fmt("{s}/vendor/tinykg/tinykgd.provenance.json", .{agentcore_bundle_rel}));
+        runner_runtime_step.dependOn(&binary.step);
+        runner_runtime_step.dependOn(&receipt.step);
+    } else runner_runtime_step.dependOn(&b.addFail("AgentCore runner needs the validated TinyKG daemon for its target").step);
+    const tinykg_license = b.addInstallFileWithDir(b.path("vendor/tinykg/LICENSE"), .prefix, b.fmt("{s}/licenses/tinykg-LICENSE", .{agentcore_bundle_rel}));
+    runner_runtime_step.dependOn(&tinykg_license.step);
+    if (target.result.os.tag == .linux or target.result.os.tag == .windows) {
+        const busybox = b.addSystemCommand(&.{
+            if (@import("builtin").os.tag == .windows) "python" else "python3",
+            "scripts/stage_busybox_binary.py",
+            agentcore_architecture,
+            agentcore_os,
+            b.getInstallPath(.prefix, b.fmt("{s}/bin", .{agentcore_bundle_rel})),
+        });
+        busybox.setCwd(b.path("."));
+        const license = b.addInstallFileWithDir(b.path("vendor/busybox/LICENSE"), .prefix, b.fmt("{s}/licenses/busybox-LICENSE", .{agentcore_bundle_rel}));
+        runner_runtime_step.dependOn(&busybox.step);
+        runner_runtime_step.dependOn(&license.step);
+    }
     const install_agentcore_header = b.addInstallFileWithDir(
         b.path("sdk/metask/agentcore.h"),
         .prefix,
@@ -387,6 +422,8 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     manifest_cmd.step.dependOn(installed_agentcore_lib_ready);
     manifest_cmd.step.dependOn(&install_agentcore_shared.step);
     manifest_cmd.step.dependOn(&install_agentcore_sandbox_helper.step);
+    manifest_cmd.step.dependOn(&install_agentcore_runner.step);
+    manifest_cmd.step.dependOn(runner_runtime_step);
     manifest_cmd.step.dependOn(&install_agentcore_header.step);
     manifest_cmd.step.dependOn(&install_agentcore_sdk.step);
     manifest_cmd.step.dependOn(&install_agentcore_protocol.step);

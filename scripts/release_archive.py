@@ -516,6 +516,42 @@ def _symbols_fixture(root: Path, target_os: str = "linux", channel: str = "pre",
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_sdk_runner_runtime_is_archived_with_hashes_and_executable_modes(self) -> None:
+        for target_os, target in (("windows", "x86_64-windows-gnu"), ("linux", "x86_64-linux-gnu"), ("macos", "aarch64-macos")):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                suffix = ".exe" if target_os == "windows" else ""
+                binaries = [f"bin/metacodes-runner{suffix}", f"vendor/tinykg/tinykg{suffix}", f"vendor/tinykg/tinykgd{suffix}"]
+                members = {name: f"{name} from {COMMIT}\n" for name in binaries}
+                members.update({"vendor/tinykg/tinykg.provenance.json": "client receipt\n",
+                                "vendor/tinykg/tinykgd.provenance.json": "daemon receipt\n",
+                                "licenses/tinykg-LICENSE": "license\n"})
+                if target_os in ("windows", "linux"):
+                    binaries.append(f"bin/busybox{suffix}")
+                    members[binaries[-1]] = "busybox\n"
+                    members["licenses/busybox-LICENSE"] = "license\n"
+                bundle = _sdk_fixture(root, target_os, target, overrides=members)
+                for name in binaries:
+                    (bundle / name).chmod(0o755)
+                archive, _ = write_archive(bundle, root / "dist", "agentcore", None)
+                coordinate = load_bundle(bundle, "agentcore").coordinate
+                if target_os == "windows":
+                    with zipfile.ZipFile(archive) as opened:
+                        for name, content in members.items():
+                            self.assertEqual(opened.read(f"{coordinate}/{name}"), content.encode())
+                else:
+                    with tarfile.open(archive, "r:gz") as opened:
+                        for name, content in members.items():
+                            self.assertEqual(opened.extractfile(f"{coordinate}/{name}").read(), content.encode())
+                        self.assertTrue(all(opened.getmember(f"{coordinate}/{name}").mode & 0o111 for name in binaries))
+                runner = bundle / binaries[0]
+                runner.write_bytes(b"tampered runner")
+                with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                    write_archive(bundle, root / "other", "agentcore", None)
+                runner.unlink()
+                with self.assertRaisesRegex(ValueError, "not a regular file"):
+                    write_archive(bundle, root / "other", "agentcore", None)
+
     def test_symbols_archive_holds_the_linked_debug_file_reproducibly(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

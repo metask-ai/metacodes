@@ -441,6 +441,19 @@ fn buildInfoOptions(
 
 const GitIdentity = struct { commit: []const u8, dirty: bool };
 
+fn addRunnerExecutable(b: *std.Build, target: std.Build.ResolvedTarget, build_info: *std.Build.Step.Options) *std.Build.Step.Compile {
+    const module = b.createModule(.{
+        .root_source_file = b.path("packages/runner/src/runner_main.zig"),
+        .target = target,
+        .optimize = .ReleaseSmall,
+        .link_libc = true,
+        .unwind_tables = if (target.result.os.tag == .linux) std.builtin.UnwindTables.none else null,
+    });
+    module.addOptions("build_info", build_info);
+    addHlWithProjectHarnessActuation(b, addInternal(b, module, false), false);
+    return b.addExecutable(.{ .name = runner_executable_name, .root_module = module });
+}
+
 /// `-Dbuild-commit` names the commit when no repository is available (an
 /// exported tree); otherwise git answers for the build root, and a tree
 /// without git reports "unknown" rather than failing the build.
@@ -604,6 +617,7 @@ fn tinyKgBinaryInput(b: *std.Build, target: std.Target) TinyKgBinaryInput {
 pub const StagedTinyKg = struct {
     install_step: *std.Build.Step,
     artifact: std.Build.LazyPath,
+    receipt_artifact: std.Build.LazyPath,
     installed_path: []const u8,
     source_sha256: []const u8,
 };
@@ -613,6 +627,7 @@ pub const StagedTinyKgd = struct {
     /// `vendor/tinykg/tinykgd.provenance.json`, which the release unit ships.
     receipt_install_step: *std.Build.Step,
     artifact: std.Build.LazyPath,
+    receipt_artifact: std.Build.LazyPath,
     installed_path: []const u8,
     source_sha256: []const u8,
 };
@@ -1337,19 +1352,7 @@ pub fn build(b: *std.Build) void {
     const install_cli = cli_install.step;
     b.getInstallStep().dependOn(install_cli);
 
-    const runner_mod = b.createModule(.{
-        .root_source_file = b.path("packages/runner/src/runner_main.zig"),
-        .target = target,
-        .optimize = .ReleaseSmall,
-        .link_libc = true,
-        .unwind_tables = if (target.result.os.tag == .linux) std.builtin.UnwindTables.none else null,
-    });
-    runner_mod.addOptions("build_info", build_info);
-    addHlWithProjectHarnessActuation(b, addInternal(b, runner_mod, false), false);
-    const runner_exe = b.addExecutable(.{
-        .name = "metacodes-runner",
-        .root_module = runner_mod,
-    });
+    const runner_exe = addRunnerExecutable(b, target, build_info);
     const install_runner = b.addInstallArtifact(runner_exe, .{});
     b.getInstallStep().dependOn(&install_runner.step);
     const runner_step = b.step("runner", "Build and install the headless runner, bin/metacodes-runner");
@@ -1456,6 +1459,7 @@ pub fn build(b: *std.Build) void {
             staged_tinykg = .{
                 .install_step = &install_binary.step,
                 .artifact = staged_binary,
+                .receipt_artifact = staged_receipt,
                 .installed_path = b.getInstallPath(.{ .custom = "vendor/tinykg" }, bin_name),
                 .source_sha256 = input.sha256,
             };
@@ -1481,7 +1485,7 @@ pub fn build(b: *std.Build) void {
                 // `tinykg:stage` plus the test wiring stage it everywhere else.
                 tinykg_stage_step.dependOn(&install_daemon.step);
                 tinykg_stage_step.dependOn(&install_daemon_receipt.step);
-                staged_tinykgd = .{ .install_step = &install_daemon.step, .receipt_install_step = &install_daemon_receipt.step, .artifact = staged_daemon, .installed_path = b.getInstallPath(.{ .custom = "vendor/tinykg" }, daemon_name), .source_sha256 = daemon.sha256 };
+                staged_tinykgd = .{ .install_step = &install_daemon.step, .receipt_install_step = &install_daemon_receipt.step, .artifact = staged_daemon, .receipt_artifact = staged_daemon_receipt, .installed_path = b.getInstallPath(.{ .custom = "vendor/tinykg" }, daemon_name), .source_sha256 = daemon.sha256 };
             }
         },
         .explicit => |input| {
@@ -1522,6 +1526,7 @@ pub fn build(b: *std.Build) void {
             staged_tinykg = .{
                 .install_step = &install_binary.step,
                 .artifact = staged_binary,
+                .receipt_artifact = staged_receipt,
                 .installed_path = b.getInstallPath(.{ .custom = "vendor/tinykg" }, bin_name),
                 .source_sha256 = input.sha256,
             };
@@ -1922,8 +1927,14 @@ pub fn build(b: *std.Build) void {
         .core_mod = core_mod,
         .test_harness_mod = test_harness_mod,
         .sandbox_helper_exe = sandbox_helper_exe,
+        .runner_exe = if (release_layout) runner_exe else addRunnerExecutable(
+            b,
+            target,
+            buildInfoOptions(b, target.result, .ReleaseSmall, true, tinykg_input, build_identity),
+        ),
         .http_status_gate_step = http_status_gate_step,
         .tinykg = staged_tinykg,
+        .tinykgd = staged_tinykgd,
     });
     const agentcore_manifest_types_mod = agentcore_outputs.agentcore_manifest_types_mod;
     const agentcore_abi_test_mod = agentcore_outputs.agentcore_abi_test_mod;
