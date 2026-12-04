@@ -8,6 +8,7 @@ const std = @import("std");
 const sync = @import("platform").sync;
 const telemetry_mod = @import("metacodes-telemetry").telemetry;
 const model_tiers_mod = @import("metacodes-ai").api.model_tiers;
+const rsi_mod = @import("metacodes-coding").skills.rsi;
 const types = @import("metacodes-ai").types;
 const provider_factory = @import("metacodes-ai").api.provider_factory;
 const model_error = @import("metacodes-ai").api.model_error;
@@ -1166,7 +1167,7 @@ pub const InheritPermissionsError = error{
     InvalidPermissionLender,
 };
 
-pub const RunPolicyMutationError = error{ OutOfMemory, InvalidRunPolicy, SessionBusy, InvalidSessionState };
+pub const RunPolicyMutationError = error{ OutOfMemory, InvalidRunPolicy, RsiPolicyUnusable, SessionBusy, InvalidSessionState };
 
 pub const ReasoningEffortMutationError = error{
     SessionBusy,
@@ -1805,6 +1806,8 @@ pub const AgentSession = struct {
     run_policy: run_policy_mod.Owned,
     tier_tables: std.heap.ArenaAllocator,
     model_tiers: ?*const model_tiers_mod.ProviderTiers = null,
+    rsi_policies: std.ArrayList(*rsi_mod.Loaded) = .empty,
+    rsi_policy: ?*const rsi_mod.Policy = null,
     background_request: std.atomic.Value(bool) = .init(false),
     hooks: ?hook_files.Loaded = null,
     /// Issue #445: the Session's scheduled prompts, present when it selected
@@ -2407,6 +2410,11 @@ pub const AgentSession = struct {
         self.goal_state.deinit();
         if (self.swarm) |*s| s.deinit();
         self.tier_tables.deinit();
+        for (self.rsi_policies.items) |kept| {
+            kept.deinit();
+            self.allocator.destroy(kept);
+        }
+        self.rsi_policies.deinit(self.allocator);
         if (self.swarm_self_name) |n| allocator.free(n);
         self.model_capabilities.deinit();
         if (self.last_prompt_manifest) |*manifest| manifest.deinit();
@@ -2936,6 +2944,19 @@ pub const AgentSession = struct {
     pub fn setRunPolicy(self: *AgentSession, policy: run_policy_mod.RunPolicy) RunPolicyMutationError!void {
         var next = try run_policy_mod.Owned.initCopy(self.allocator, policy);
         errdefer next.deinit();
+        const loaded: ?*rsi_mod.Loaded = if (next.policy.rsi) blk: {
+            const kept = try self.allocator.create(rsi_mod.Loaded);
+            errdefer self.allocator.destroy(kept);
+            kept.* = rsi_mod.Loaded.load(self.allocator, next.policy.rsi_policy.?) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.RsiPolicyUnusable,
+            };
+            break :blk kept;
+        } else null;
+        errdefer if (loaded) |kept| {
+            kept.deinit();
+            self.allocator.destroy(kept);
+        };
         self.mutex.lock();
         defer self.mutex.unlock();
         switch (self.state) {
@@ -2944,11 +2965,13 @@ pub const AgentSession = struct {
             .poisoned, .destroying => return error.InvalidSessionState,
         }
         const tiers = if (next.policy.model_tiers) |table| try self.keepTiers(table) else null;
+        if (loaded) |kept| try self.rsi_policies.append(self.allocator, kept);
         const instructions_changed = self.run_policy.policy.project_instructions != policy.project_instructions or
             self.run_policy.policy.session_start_date != policy.session_start_date;
         self.run_policy.deinit();
         self.run_policy = next;
         self.model_tiers = tiers;
+        self.rsi_policy = if (loaded) |kept| &kept.parsed.value else null;
         if (instructions_changed) self.resetFirstUserContext();
     }
 
@@ -3934,6 +3957,9 @@ pub const AgentSession = struct {
             .sandbox = self.workspace.sandbox(),
             .parent_model = self.model,
             .model_tiers = self.model_tiers,
+            .harnessmm = policy.harnessmm,
+            .rsi = policy.rsi,
+            .rsi_policy = self.rsi_policy,
             .time_announcer = if (policy.session_start_date) if (self.announcer) |*announcer| announcer else null else null,
             .agents = if (self.agents) |*set| set else null,
             .colorize = false,

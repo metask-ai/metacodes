@@ -716,7 +716,7 @@ metacodes-core.agent_session.PermissionRuleMutationError: const = error{ Session
 metacodes-core.agent_session.PermissionModeMutationError: const = error{ SessionBusy, InvalidSessionState, PermissionModeDisabled, }
 metacodes-core.agent_session.AdditionalDirectoriesMutationError: const = error{ SessionBusy, InvalidSessionState, InvalidAdditionalDirectory, OutOfMemory, PermissionsInherited, }
 metacodes-core.agent_session.InheritPermissionsError: const = error{ SessionBusy, InvalidSessionState, PermissionsInherited, InvalidPermissionLender, }
-metacodes-core.agent_session.RunPolicyMutationError: const = error{ OutOfMemory, InvalidRunPolicy, SessionBusy, InvalidSessionState }
+metacodes-core.agent_session.RunPolicyMutationError: const = error{ OutOfMemory, InvalidRunPolicy, RsiPolicyUnusable, SessionBusy, InvalidSessionState }
 metacodes-core.agent_session.ReasoningEffortMutationError: const = error{ SessionBusy, InvalidSessionState, AgentEffortUnsupportedProvider, }
 metacodes-core.agent_session.PromptProfileMutationError: const = error{ SessionBusy, InvalidSessionState, InvalidPromptProfile, OutOfMemory, }
 metacodes-core.agent_session.CompactError: const = error{ InvalidOperationId, StaleCompact, SessionBusy, InvalidSessionState, OutOfMemory, ConcurrentMutation, }
@@ -809,6 +809,8 @@ metacodes-core.agent_session.AgentSession.metask_ledger: bool = false
 metacodes-core.agent_session.AgentSession.run_policy: run_policy_mod.Owned
 metacodes-core.agent_session.AgentSession.tier_tables: std.heap.ArenaAllocator
 metacodes-core.agent_session.AgentSession.model_tiers: ?*const model_tiers_mod.ProviderTiers = null
+metacodes-core.agent_session.AgentSession.rsi_policies: std.ArrayList(*rsi_mod.Loaded) = .empty
+metacodes-core.agent_session.AgentSession.rsi_policy: ?*const rsi_mod.Policy = null
 metacodes-core.agent_session.AgentSession.background_request: std.atomic.Value(bool) = .init(false)
 metacodes-core.agent_session.AgentSession.hooks: ?hook_files.Loaded = null
 metacodes-core.agent_session.AgentSession.cron: ?CronRegistry = null

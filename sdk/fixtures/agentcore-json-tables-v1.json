@@ -630,6 +630,9 @@
     "project_instructions": false,
     "session_start_date": false,
     "defer_mcp_tools": false,
+    "harnessmm": false,
+    "rsi": false,
+    "rsi_policy": null,
     "model_tiers": null
   },
   "session_run_shell": {

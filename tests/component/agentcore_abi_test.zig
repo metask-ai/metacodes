@@ -21563,6 +21563,48 @@ test "L2 run policy: session_start_date puts the session's start date in the fir
     try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, fixture.api.session().runText(host.session, 3, sdk.bytesView("offset"), &options, &result, &diagnostic));
 }
 
+test "L2 run policy: harnessmm, rsi and rsi_policy reach the Run as the CLI's --harnessmm, --rsi and --rsi-policy do; off, the request carries neither" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const instruction = "RSI ABI fixture";
+    const hash = core.harnessmm.sha256(instruction);
+    const policy_json = try std.fmt.allocPrint(arena,
+        \\{{"schema_version":1,"feature_schema":"{s}","model":"test-model","seed":{{"instruction":"{s}","sha256":"{s}","router":{{"instruction_sha256":"{s}","intercept":1,"weights":[0,0,0,0,0],"threshold":0.5,"minimum":[0,0,0,0,0],"maximum":[100,100,1,1,1]}}}}}}
+    , .{ core.skill_rsi.FEATURE_SCHEMA, instruction, &hash, &hash });
+    const policy_path = try std.fs.path.join(arena, &.{ fixture.settings.root, "rsi-policy.json" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = policy_path, .data = policy_json });
+    const bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+
+    _ = try host.run("read before editing");
+    const plain = try requestBody(server, 0);
+    try std.testing.expect(std.mem.indexOf(u8, plain, core.harnessmm.AUTHOR_MARKER) == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, instruction) == null);
+
+    const request = try std.fmt.allocPrint(arena, "{{\"harnessmm\":true,\"rsi\":true,\"rsi_policy\":{f}}}", .{std.json.fmt(policy_path, .{})});
+    const echoed = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, request));
+    try std.testing.expectEqualStrings(policy_path, echoed.get("rsi_policy").?.string);
+    _ = try host.run("read before editing");
+    const selected = try requestBody(server, 1);
+    try std.testing.expect(std.mem.indexOf(u8, selected, core.harnessmm.AUTHOR_MARKER) != null);
+    try std.testing.expect(std.mem.indexOf(u8, selected, instruction) != null);
+
+    _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{\"rsi\":true}"), wire.STATUS_INVALID_ARGUMENT, "invalid_run_policy");
+    const missing = try std.fmt.allocPrint(arena, "{{\"rsi\":true,\"rsi_policy\":{f}}}", .{std.json.fmt(try std.fs.path.join(arena, &.{ fixture.settings.root, "missing.json" }), .{})});
+    _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, missing), wire.STATUS_INVALID_ARGUMENT, "invalid_run_policy");
+}
+
 test "L2 run policy: project_instructions puts the workspace's CLAUDE.md chain in the first message; off, the request carries none" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
