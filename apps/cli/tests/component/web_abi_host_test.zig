@@ -54,32 +54,88 @@ fn ask(wb: *cc.web_backend.WebBackend, request: sdk.UiRequest, browser_answer: [
     return asker.answer;
 }
 
+fn permissionRequest() sdk.UiRequest {
+    return .{ .permission = .{
+        .type = "permission",
+        .request_id = "a" ** 64,
+        .session_id = "1" ** 24,
+        .run_id = 1,
+        .tool_call_id = "c1",
+        .tool = .{ .namespace = .builtin, .name = "Bash", .binding = "" },
+        .canonical_arguments_digest = "c" ** 64,
+        .policy_generation = 3,
+        .arguments_json = "{\"command\":\"rm -rf build\"}",
+        .hard_to_undo = true,
+        .responses = &.{ .allow_once, .allow_session, .deny_once, .deny_session },
+        .candidate = .{ .rule_id = "b" ** 64, .scope = .exact_arguments, .target = null },
+    } };
+}
+
 test "L2 web over ABI: a permission request is announced as a wire ui_request and the browser's choice answers the ABI" {
     const a = std.testing.allocator;
     var journal = EventJournal.init(a);
     defer journal.deinit();
     var wb = cc.web_backend.WebBackend.init(a, &journal);
     defer wb.deinit();
-    const request: sdk.UiRequest = .{ .permission = .{
-        .type = "permission",
-        .request_id = "req-1",
-        .session_id = "000001a23e9d4f4e769f380a",
-        .run_id = 1,
-        .tool_call_id = "c1",
-        .tool = .{ .namespace = .builtin, .name = "Bash", .binding = "" },
-        .canonical_arguments_digest = "d",
-        .policy_generation = 3,
-        .arguments_json = "{\"command\":\"rm -rf build\"}",
-        .responses = &.{ .allow_once, .allow_session, .deny_once, .deny_session },
-        .candidate = null,
-    } };
+    const request = permissionRequest();
     const answer = (try ask(&wb, request, "{\"choice\":\"deny_tool_session\"}")).?;
     defer a.free(answer);
-    try std.testing.expectEqualStrings("{\"permission\":{\"permission\":\"deny_session\",\"request_id\":\"req-1\",\"policy_generation\":3,\"rule_id\":null}}", answer);
+    var decoded = try sdk.protocol.decodeUiResponse(a, answer);
+    defer decoded.deinit();
+    const permission = decoded.value.permission;
+    try std.testing.expectEqual(sdk.protocol.PermissionChoice.deny_session, permission.permission);
+    try std.testing.expectEqualStrings(request.permission.request_id, permission.request_id);
+    try std.testing.expectEqual(request.permission.policy_generation, permission.policy_generation);
+    try std.testing.expectEqualStrings(request.permission.candidate.?.rule_id, permission.rule_id.?);
     const lines = try journalLines(a, &journal);
     defer freeLines(a, lines);
     try std.testing.expect(std.mem.indexOf(u8, lines[0], "\"type\":\"ui_request\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, lines[0], "\"kind\":\"permission\",\"request\":{\"tool\":\"Bash\",\"args\":\"{\\\"command\\\":\\\"rm -rf build\\\"}\"}") != null);
+}
+
+test "L2 web over ABI: all browser permission choices use canonical SDK responses and echo only session rules" {
+    const a = std.testing.allocator;
+    var journal = EventJournal.init(a);
+    defer journal.deinit();
+    var wb = cc.web_backend.WebBackend.init(a, &journal);
+    defer wb.deinit();
+    const request = permissionRequest();
+    const choices = [_]struct { browser: []const u8, abi: sdk.protocol.PermissionChoice }{
+        .{ .browser = "allow_once", .abi = .allow_once },
+        .{ .browser = "deny_once", .abi = .deny_once },
+        .{ .browser = "allow_always", .abi = .allow_session },
+        .{ .browser = "deny_tool_session", .abi = .deny_session },
+    };
+    for (choices) |choice| {
+        const browser_answer = try std.fmt.allocPrint(a, "{{\"choice\":\"{s}\"}}", .{choice.browser});
+        defer a.free(browser_answer);
+        const answer = (try ask(&wb, request, browser_answer)) orelse return error.MissingAnswer;
+        defer a.free(answer);
+        var decoded = try sdk.protocol.decodeUiResponse(a, answer);
+        defer decoded.deinit();
+        const permission = decoded.value.permission;
+        try std.testing.expectEqual(choice.abi, permission.permission);
+        try std.testing.expectEqualStrings(request.permission.request_id, permission.request_id);
+        try std.testing.expectEqual(request.permission.policy_generation, permission.policy_generation);
+        switch (choice.abi) {
+            .allow_session, .deny_session => try std.testing.expectEqualStrings(request.permission.candidate.?.rule_id, permission.rule_id.?),
+            else => try std.testing.expect(permission.rule_id == null),
+        }
+    }
+}
+
+test "L2 web over ABI: permission answers must be offered by the kernel and session choices need a candidate" {
+    const a = std.testing.allocator;
+    var journal = EventJournal.init(a);
+    defer journal.deinit();
+    var wb = cc.web_backend.WebBackend.init(a, &journal);
+    defer wb.deinit();
+    var request = permissionRequest();
+    request.permission.responses = &.{ .allow_once, .deny_once };
+    try std.testing.expect((try ask(&wb, request, "{\"choice\":\"allow_always\"}")) == null);
+    request = permissionRequest();
+    request.permission.candidate = null;
+    try std.testing.expect((try ask(&wb, request, "{\"choice\":\"deny_tool_session\"}")) == null);
 }
 
 test "L2 web over ABI: a multi-select answer reaches the ABI as one value per picked option" {

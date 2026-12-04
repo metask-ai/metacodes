@@ -71,11 +71,19 @@ pub fn abiChoice(choice: PermissionChoice) sdk.protocol.PermissionChoice {
 fn toAbiResponse(gpa: std.mem.Allocator, arena: std.mem.Allocator, request: *const sdk.UiRequest, answer: ui_request.UiResponse) ![]u8 {
     const response: sdk.UiResponse = switch (request.*) {
         .permission => |permission| switch (answer) {
-            .permission => |choice| .{ .permission = .{
-                .permission = abiChoice(choice),
-                .request_id = permission.request_id,
-                .policy_generation = permission.policy_generation,
-            } },
+            .permission => |choice| blk: {
+                const decision = abiChoice(choice);
+                const rule_id = switch (decision) {
+                    .allow_session, .deny_session => (permission.candidate orelse return error.InvalidUiResponse).rule_id,
+                    else => null,
+                };
+                break :blk .{ .permission = .{
+                    .permission = decision,
+                    .request_id = permission.request_id,
+                    .policy_generation = permission.policy_generation,
+                    .rule_id = rule_id,
+                } };
+            },
             else => return error.InvalidUiResponse,
         },
         .ask_question => |questions| switch (answer) {
@@ -95,5 +103,5 @@ fn toAbiResponse(gpa: std.mem.Allocator, arena: std.mem.Allocator, request: *con
             else => return error.InvalidUiResponse,
         },
     };
-    return std.json.Stringify.valueAlloc(gpa, response, .{});
+    return sdk.protocol.encodeUiResponse(gpa, request.*, response);
 }
