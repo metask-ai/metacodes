@@ -13,8 +13,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import premerge_check as pm
 
 FAKE_ZIG = """#!/bin/sh
-[ "$*" = "build gate:static" ] || exit 2
+[ "$1 $2" = "build gate:static" ] || exit 2
 echo ran >> "$ZIG_MARK"
+shift 2
+echo "options $*" >> "$ZIG_MARK"
 [ -e guard ] || exit 0
 for case in cases/*; do
   grep -qx "$(basename "$case")" registry || { echo "unregistered $case" >> "$ZIG_MARK"; exit 1; }
@@ -90,6 +92,7 @@ class PremergeCheckTest(unittest.TestCase):
         r.git("push", "-q", "upstream", "HEAD:refs/pull/1110/head")
         r.git("push", "-q", "origin", "main", "guard")
         r.git("switch", "-q", "main")
+        self.labels = set()
 
     def check(self, runs):
         out = io.StringIO()
@@ -98,6 +101,7 @@ class PremergeCheckTest(unittest.TestCase):
         try:
             with patch.object(pm, "repository_url", return_value=str(self.repo.remote)), \
                  patch.object(pm, "pr_head", return_value=self.head), \
+                 patch.object(pm, "pr_labels", return_value=self.labels), \
                  patch.object(pm, "ci_runs", return_value=runs), contextlib.redirect_stdout(out):
                 code = pm.main(["--pr", "1110", "--head", self.head])
         finally:
@@ -133,6 +137,19 @@ class PremergeCheckTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("ran", out)
         self.assertIn("gate:static passes", out)
+
+    def test_layer_check_compares_against_the_target_main(self):
+        main = self.land_on_main({"README": "docs"}, "docs", "2026-12-03T14:48:00Z")
+        code, out = self.check([run_record(self.head, "2026-12-03T14:39:00Z")])
+        self.assertEqual(code, 0)
+        self.assertIn("options -Dlayer-base=%s\n" % main, out)
+
+    def test_layer_labels_carry_over_as_in_ci(self):
+        self.labels = {"cli-internal-growth", "layer-widening", "bug"}
+        main = self.land_on_main({"README": "docs"}, "docs", "2026-12-03T14:48:00Z")
+        code, out = self.check([run_record(self.head, "2026-12-03T14:39:00Z")])
+        self.assertEqual(code, 0)
+        self.assertIn("options -Dlayer-base=%s -Dlayer-allow-cli-internal-growth=true -Dlayer-allow-widening=true\n" % main, out)
 
     def test_main_commit_within_the_slack_of_the_run_is_checked(self):
         self.land_on_main({"README": "docs"}, "docs", "2026-12-03T14:38:30Z")

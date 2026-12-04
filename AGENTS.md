@@ -113,7 +113,9 @@ These rules apply to the entire repository.
   down, except in a change of its own: `max_lines` may rise together with a
   new `raise_reason` in a PR that does not itself grow the kernel past the
   base's budget, and the code that needs the room follows. CI checks the PR
-  against its base (`zig build layer:check -Dlayer-base=<ref>`) and fails
+  against its base (`zig build layer:check -Dlayer-base=<ref>`), and a local
+  run without `-Dlayer-base` (not under `CI`) checks against where `HEAD`
+  left `origin/main`, skipping the comparison when there is none; both fail
   when the baseline or the budget grows or `allowed_dependencies` widen,
   unless the layering PR of its own carries the `layer-widening` label
   (`doc/CI_DESIGN.md` §2). An exemption in `layer:check`'s base comparison

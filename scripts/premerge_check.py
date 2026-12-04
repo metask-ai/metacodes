@@ -12,6 +12,11 @@ import tempfile
 
 REPOSITORY = "metask-ai/metacodes"
 CREATION_SLACK = timedelta(minutes=2)
+# The PR labels CI's "Layer baseline only shrinks" step turns into layer:check options.
+LAYER_LABELS = {
+    "cli-internal-growth": "-Dlayer-allow-cli-internal-growth=true",
+    "layer-widening": "-Dlayer-allow-widening=true",
+}
 
 
 def git(root, *args):
@@ -54,6 +59,20 @@ def pr_head(repository: str, pr: int) -> str:
     return subprocess.check_output(
         ["gh", "pr", "view", str(pr), "--repo", repository, "--json", "headRefOid", "--jq", ".headRefOid"],
         text=True).strip()
+
+
+def pr_labels(repository: str, pr: int):
+    out = subprocess.check_output(
+        ["gh", "pr", "view", str(pr), "--repo", repository, "--json", "labels", "--jq", ".labels[].name"],
+        text=True)
+    return set(out.split())
+
+
+def gate_command(main_ref: str, labels):
+    # layer:check compares against main as CI compares a PR against its base;
+    # left alone it would pick where HEAD left the local origin/main.
+    return (["zig", "build", "gate:static", "-Dlayer-base=" + main_ref]
+            + [flag for label, flag in LAYER_LABELS.items() if label in labels])
 
 
 def merged_worktree(root, main_ref: str, head: str, path: Path) -> bool:
@@ -102,7 +121,8 @@ def main(argv=None):
             print("%s does not merge cleanly onto main %s: merge main into the branch first" % (args.head[:12], main_ref[:12]))
             return 1
         print("running zig build gate:static on %s + main %s in %s" % (args.head[:12], main_ref[:12], path))
-        if subprocess.run(["zig", "build", "gate:static"], cwd=path).returncode != 0:
+        command = gate_command(main_ref, pr_labels(args.repository, args.pr))
+        if subprocess.run(command, cwd=path).returncode != 0:
             print("gate:static fails on the merge with main %s: merge main into the branch, fix, and let CI run again" % main_ref[:12])
             return 1
         print("gate:static passes on the merge with main %s" % main_ref[:12])

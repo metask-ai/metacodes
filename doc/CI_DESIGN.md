@@ -101,6 +101,12 @@ PR that removes uses edits no baseline file and does not conflict with others do
 urgent fix that needs a new use carries the `cli-internal-growth` label: CI
 then passes `-Dlayer-allow-cli-internal-growth=true`, and the gate still
 prints the added lines. Labelling a PR reruns CI with the new labels.
+Outside CI (no `CI` variable) and without `-Dlayer-base`, `layer:check`, and
+so `gate:static` and `gate:pr`, compares against `git merge-base HEAD
+origin/main`, so a growth fails before the push rather than in CI's "Layer
+baseline only shrinks" step (#1133 took an extra CI run and review round);
+with no `origin/main` it prints a note and skips the comparison. A labelled
+PR passes the matching `-Dlayer-allow-…=true` locally as well.
 A package's `allowed_dependencies` do not widen against the base either. A
 change to the layering itself, in a PR of its own, carries the
 `layer-widening` label: CI then passes `-Dlayer-allow-widening=true`, and the
@@ -411,7 +417,8 @@ an hour later. `scripts/premerge_check.py` finds the head's latest
 `pull_request` run of `ci.yml`; when main has first-parent commits from two
 minutes before that run was created onward (or there is no run), it merges
 the head into the current main in a temporary worktree and runs
-`zig build gate:static` there. It exits 1 when the head is no longer the
+`zig build gate:static -Dlayer-base=<main>` there, with the
+`-Dlayer-allow-…` options of the PR's labels as CI passes them. It exits 1 when the head is no longer the
 reviewed one, the merge conflicts or a guard fails: merge main into the
 branch and let CI run again. It checks only the source-level guards, a few
 minutes, not the full suites; requiring up-to-date branches would rerun
