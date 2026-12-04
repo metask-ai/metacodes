@@ -49,6 +49,7 @@ metacodes-runner [--state-dir <dir>] [options] --resume-response <json>
 metacodes-runner [--state-dir <dir>] --preview=teamwork teamwork run --request-file <file> --approve [...]
 metacodes-runner [--state-dir <dir>] teamwork status <id> [--json] | teamwork resume <id> --approve
 metacodes-runner [--state-dir <dir>] doctor [--json | --plain] [--strict]
+metacodes-runner [--state-dir <dir>] feedback reproduce <FB-id | report.zip>
 metacodes-runner [--state-dir <dir>] import <claude-code|codex|workbuddy|dsh> <session-file>
 metacodes-runner [--state-dir <dir>] kg install [--config <path>] [--store <path>] [--port <port>]
 metacodes-runner [--state-dir <dir>] kgd [--config <path>] [--store <path>]
@@ -83,7 +84,7 @@ provider, MCP server or session starts:
 `status`, `resume` and the teamwork MCP server) only read and write kernel
 state and print text or JSON, so they belong to the runner.
 
-`metacodes doctor`, `import`, `kg`, `kgd`, `ledger` and `sealed` start the
+`metacodes doctor`, `feedback`, `import`, `kg`, `kgd`, `ledger` and `sealed` start the
 `bin/metacodes-runner` beside `bin/metacodes` (found through the CLI's own
 physical path) with the whole argv unchanged, a leading `--state-dir <dir>`
 included, before the CLI changes any process state
@@ -96,8 +97,17 @@ ran as `METACODES_INVOKED_COMMAND`, so the runner's hints (`import`'s
 `… --resume <id>`) name it. Without the runner beside it, `metacodes doctor`
 exits 2 and names the missing file; `install` and `update` stay in the CLI,
 so a broken install can still be repaired. `teamwork` still goes through
-`startup.start` in both executables, and `feedback reproduce` stays in the
-CLI, since it opens the restored session interactively.
+`startup.start` in both executables.
+
+`feedback reproduce` is split, since the runner opens no interactive session.
+The runner restores the report's session and never resumes it; given
+`--restored-json` it also prints one JSON line on stdout, `{"session_id",
+"state_root","model"}`. Without `--no-resume`, `metacodes feedback reproduce`
+starts the runner as a child with `--restored-json` added (stderr passed
+through, stdout read), and on success opens the session itself as
+`metacodes --state-dir <root> --resume <id> [--model <model>]`. With
+`--no-resume`, or for its help and usage errors, it hands the command over
+like the others.
 
 With `METACODES_LOG` set, these subcommands no longer print the AgentCore
 Runtime's `runtime settings applied` line, since the runner sets the state

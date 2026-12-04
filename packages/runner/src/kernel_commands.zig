@@ -17,6 +17,7 @@ const localConfigAllowlist = startup.localConfigAllowlist;
 
 pub const StartKernel = *const fn (state_dir: []const u8) bool;
 
+const feedback_reproduce = @import("feedback_reproduce.zig");
 const KernelCommand = @import("metacodes-internal").kernel_command.KernelCommand;
 
 pub fn run(init: std.process.Init, allocator: std.mem.Allocator, leading: u8, start_kernel: StartKernel) ?u8 {
@@ -30,6 +31,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, leading: u8, st
     if (!start_kernel(state_dir)) return 2;
     return switch (command) {
         .doctor => runDoctor(&args, allocator, init.io),
+        .feedback => feedback_reproduce.run(&args, allocator, init.io, state_dir),
         .import => import_cli.run(&args, allocator, state_dir, startup.invokedCommand(allocator)),
         .kgd => runKgd(&args, allocator),
         .kg => runKg(&args, allocator),
