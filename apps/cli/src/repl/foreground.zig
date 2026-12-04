@@ -40,6 +40,20 @@ pub const Error = abi_session.Error || std.Thread.SpawnError || error{
     InvalidRunIdentity,
 };
 
+fn hasRunningWork(gpa: std.mem.Allocator, session: *abi_session.Session) bool {
+    const bytes = session.readJobs(gpa) catch return true;
+    defer gpa.free(bytes);
+    const Job = struct { status: []const u8 };
+    const parsed = std.json.parseFromSlice(struct {
+        shell: []const Job = &.{},
+        agent: []const Job = &.{},
+    }, gpa, bytes, .{ .ignore_unknown_fields = true }) catch return true;
+    defer parsed.deinit();
+    for (parsed.value.shell) |job| if (std.mem.eql(u8, job.status, "running")) return true;
+    for (parsed.value.agent) |job| if (std.mem.eql(u8, job.status, "running")) return true;
+    return false;
+}
+
 pub const Frontend = struct {
     gpa: std.mem.Allocator,
     api: sdk.Api,
@@ -47,6 +61,7 @@ pub const Frontend = struct {
     notifications: abi_host.Notifications,
     current: *Entry,
     backgrounds: std.ArrayList(*Entry) = .empty,
+    retired: std.ArrayList(*Entry) = .empty,
     closed: bool = false,
 
     pub fn open(gpa: std.mem.Allocator, api: sdk.Api, runtime: *sdk.types.RuntimeHandle, config: abi_session.Config, notifications: abi_host.Notifications) Error!Frontend {
@@ -164,6 +179,22 @@ pub const Frontend = struct {
         self.current = replacement;
     }
 
+    pub fn replace(self: *Frontend, config: abi_session.Config) Error!void {
+        std.debug.assert(!self.closed);
+        const old = self.current;
+        if (old.pending != null) return error.InputRecoveryPending;
+        try self.retired.ensureUnusedCapacity(self.gpa, 1);
+        const replacement = try Entry.open(self.gpa, self.api, self.runtime, config, self.notifications);
+        self.current = replacement;
+        if (hasRunningWork(self.gpa, old.session)) {
+            self.retired.appendAssumeCapacity(old);
+        } else old.close() catch self.retired.appendAssumeCapacity(old);
+    }
+
+    pub fn retiredCount(self: *const Frontend) usize {
+        return self.retired.items.len;
+    }
+
     pub fn backgroundCount(self: *const Frontend) usize {
         return self.backgrounds.items.len;
     }
@@ -187,6 +218,11 @@ pub const Frontend = struct {
             snapshot.agents.total += 1 + children.total;
             snapshot.agents.running += @intFromBool(!entry.finished.load(.acquire)) + children.running;
         }
+        for (self.retired.items) |entry| {
+            const children = try footer.readAgents(gpa, entry.session);
+            snapshot.agents.total += children.total;
+            snapshot.agents.running += children.running;
+        }
         return snapshot;
     }
 
@@ -200,13 +236,19 @@ pub const Frontend = struct {
         for (self.backgrounds.items) |entry| entry.join();
         try self.current.session.stopBackgroundWork();
         for (self.backgrounds.items) |entry| try entry.session.stopBackgroundWork();
+        for (self.retired.items) |entry| try entry.session.stopBackgroundWork();
         try self.current.recoverInputs();
         while (self.backgrounds.items.len > 0) {
             try self.backgrounds.items[self.backgrounds.items.len - 1].close();
             _ = self.backgrounds.pop();
         }
+        while (self.retired.items.len > 0) {
+            try self.retired.items[self.retired.items.len - 1].close();
+            _ = self.retired.pop();
+        }
         try self.current.close();
         self.backgrounds.deinit(self.gpa);
+        self.retired.deinit(self.gpa);
         self.closed = true;
     }
 };

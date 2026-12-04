@@ -1,0 +1,192 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const harness = @import("harness");
+const abi = @import("agentcore-abi");
+const sdk = @import("agentcore-sdk");
+const cc = @import("cc");
+const state_root = @import("metacodes-base").util.state_root;
+const wire = sdk.types;
+const a = std.testing.allocator;
+
+fn reply(comptime text: []const u8) []const u8 {
+    return "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"" ++ text ++ "\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+}
+
+fn toolSse(id: []const u8, name: []const u8, args: anytype) ![]u8 {
+    const encoded = try std.json.Stringify.valueAlloc(a, args, .{});
+    defer a.free(encoded);
+    const quoted = try std.json.Stringify.valueAlloc(a, encoded, .{});
+    defer a.free(quoted);
+    return std.fmt.allocPrint(a, "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"tool\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+        "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{s}\",\"name\":\"{s}\",\"input\":{{}}}}}}\n\n" ++
+        "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}\n\n" ++
+        "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+        "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+        "data: {{\"type\":\"message_stop\"}}\n\n", .{ id, name, quoted });
+}
+
+const Fixture = struct {
+    tmp: std.testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    root: []const u8,
+    api: sdk.Api,
+    runtime: *wire.RuntimeHandle,
+
+    fn init(self: *Fixture) !void {
+        state_root.resetForTest();
+        abi.runtime_settings.resetForTest();
+        self.* = .{
+            .tmp = std.testing.tmpDir(.{}),
+            .arena = std.heap.ArenaAllocator.init(a),
+            .root = undefined,
+            .api = undefined,
+            .runtime = undefined,
+        };
+        errdefer self.tmp.cleanup();
+        errdefer self.arena.deinit();
+        const scratch = self.arena.allocator();
+        var path: [std.fs.max_path_bytes]u8 = undefined;
+        self.root = try scratch.dupe(u8, path[0..try self.tmp.dir.realPath(std.testing.io, &path)]);
+        self.api = try sdk.Api.discover();
+        var settings = std.mem.zeroes(wire.RuntimeSettingsV1);
+        settings.struct_size = @sizeOf(wire.RuntimeSettingsV1);
+        settings.state_dir = sdk.bytesView(try std.fs.path.join(scratch, &.{ self.root, "state" }));
+        var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+        runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+        runtime_config.settings = &settings;
+        const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+        runtime_config.builtin_tools = &tools;
+        runtime_config.builtin_tool_count = tools.len;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        var runtime: ?*wire.RuntimeHandle = null;
+        try std.testing.expectEqual(wire.STATUS_OK, self.api.runtime().create()(&runtime_config, null, &runtime, &diagnostic));
+        self.runtime = runtime.?;
+    }
+
+    fn deinit(self: *Fixture) void {
+        std.debug.assert(cc.abi_session.retryDeferredCloses());
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        std.debug.assert(self.api.runtime().destroy()(self.runtime, &diagnostic) == wire.STATUS_OK);
+        self.api.bufferRelease()(&diagnostic);
+        self.arena.deinit();
+        self.tmp.cleanup();
+        abi.runtime_settings.resetForTest();
+        state_root.resetForTest();
+    }
+
+    fn open(self: *Fixture, server: *harness.MockServer, model: []const u8) !cc.repl_foreground.Frontend {
+        return cc.repl_foreground.Frontend.open(a, self.api, self.runtime, try self.config(server, model, "00112233445566778899aabb", ""), .{ .ctx = self, .send = ignoreNotice });
+    }
+
+    fn config(self: *Fixture, server: *harness.MockServer, model: []const u8, new_id: []const u8, saved_id: []const u8) !cc.abi_session.Config {
+        return .{
+            .provider_kind_code = wire.PROVIDER_ANTHROPIC,
+            .permission_mode_code = wire.PERMISSION_FULL_ACCESS,
+            .api_key = "key-first",
+            .base_url = try server.urlOwned(self.arena.allocator()),
+            .workspace_root = self.root,
+            .workspace_home = self.root,
+            .model = model,
+            .allowed_tools = &.{"Bash"},
+            .new_session_id = new_id,
+            .saved_session_id = saved_id,
+            .reload_hooks = false,
+        };
+    }
+
+    fn ignoreNotice(_: *anyopaque, _: []const u8) void {}
+};
+
+fn options() wire.RunOptionsV1 {
+    var value = std.mem.zeroes(wire.RunOptionsV1);
+    value.struct_size = @sizeOf(wire.RunOptionsV1);
+    value.max_turns = 3;
+    return value;
+}
+
+fn runText(frontend: *cc.repl_foreground.Frontend, text: []const u8) !wire.RunResultV1 {
+    var queue = cc.repl_msg_queue.MsgQueue.init(a);
+    defer queue.deinit();
+    var region = cc.tui_render_region.RenderRegion.init(a, -1, cc.tui_theme.monochrome, .none);
+    defer region.deinit();
+    var output: std.Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    region.sink = &output.writer;
+    region.cols = 80;
+    var backend = cc.tui_backend.TuiBackend.init(&region);
+    defer backend.deinit();
+    return frontend.run(.{ .text = &.{text} }, options(), &queue, .{ .backend = &backend });
+}
+
+const first_id = "00112233445566778899aabb";
+const cleared_id = "aabbccddeeff001122334455";
+
+test "L2 REPL /clear starts a new Session with empty context, closes the idle old one, and /resume brings its history back" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ reply("before answer"), reply("cleared answer"), reply("resumed answer") }, 0);
+    defer server.stop();
+    var frontend = try fixture.open(server, "model-first");
+    defer frontend.close() catch unreachable;
+    _ = try runText(&frontend, "before clear");
+
+    try frontend.replace(try fixture.config(server, "model-first", cleared_id, ""));
+    try std.testing.expectEqualStrings(cleared_id, frontend.session().session_id);
+    try std.testing.expectEqual(@as(u64, 0), frontend.session().message_count);
+    try std.testing.expectEqual(@as(usize, 0), frontend.retiredCount());
+    _ = try runText(&frontend, "after clear");
+    const cleared = (server.requestAt(1) orelse return error.MissingRequest).body();
+    try std.testing.expect(std.mem.indexOf(u8, cleared, "after clear") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cleared, "before clear") == null);
+    try std.testing.expect(std.mem.indexOf(u8, cleared, "before answer") == null);
+
+    try frontend.replace(try fixture.config(server, "model-first", "", first_id));
+    try std.testing.expectEqualStrings(first_id, frontend.session().session_id);
+    try std.testing.expectEqual(@as(u64, 2), frontend.session().message_count);
+    _ = try runText(&frontend, "after resume");
+    const resumed = (server.requestAt(2) orelse return error.MissingRequest).body();
+    try std.testing.expect(std.mem.indexOf(u8, resumed, "before clear") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resumed, "before answer") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resumed, "after resume") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resumed, "after clear") == null);
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+}
+
+test "L2 REPL /clear keeps the old Session alive while its background shell job runs, and closing the REPL stops it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const start_job = try toolSse("b1", "Bash", .{ .command = "sleep 30", .run_in_background = true, .description = "long job" });
+    defer a.free(start_job);
+    var server = try harness.MockServer.startCassette(&.{ start_job, reply("started"), reply("fresh") }, 0);
+    defer server.stop();
+    var frontend = try fixture.open(server, "model-first");
+    var closed = false;
+    defer if (!closed) frontend.close() catch unreachable;
+    _ = try runText(&frontend, "start a long job");
+    const old_session = frontend.session();
+    const jobs = try old_session.readJobs(a);
+    defer a.free(jobs);
+    try std.testing.expect(std.mem.indexOf(u8, jobs, "\"status\":\"running\"") != null);
+
+    try frontend.replace(try fixture.config(server, "model-first", cleared_id, ""));
+    try std.testing.expectEqual(@as(usize, 1), frontend.retiredCount());
+    try std.testing.expectEqualStrings(cleared_id, frontend.session().session_id);
+    const still = try old_session.readJobs(a);
+    defer a.free(still);
+    try std.testing.expect(std.mem.indexOf(u8, still, "\"status\":\"running\"") != null);
+    _ = try runText(&frontend, "fresh prompt");
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+
+    closed = true;
+    try frontend.close();
+}
