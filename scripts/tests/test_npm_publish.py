@@ -76,7 +76,7 @@ import time
 
 
 def stop(number, frame):
-    print(signal.Signals(number).name[3:], flush=True)
+    os.write(1, signal.Signals(number).name[3:].encode() + b"\\n")
     os._exit(128 + number)
 
 
