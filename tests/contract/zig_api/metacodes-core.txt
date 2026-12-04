@@ -517,6 +517,7 @@ metacodes-core.agent_session.TEAM_BUILTIN_TOOLS: const = [_][]const u8{ "TeamCre
 metacodes-core.agent_session.CRON_BUILTIN_TOOLS: const = [_][]const u8{ "CronCreate", "CronDelete", "CronList", "ScheduleWakeup" }
 metacodes-core.agent_session.WORKSPACE_BUILTIN_TOOLS: const = [_][]const u8{ "ApplyPatch", "NotebookEdit", "Monitor" }
 metacodes-core.agent_session.LSP_BUILTIN_TOOLS: const = [_][]const u8{ "CodeMap", "FindSymbol" }
+metacodes-core.agent_session.DEFERRED_TOOL_BUILTINS: const = [_][]const u8{ "ToolSearch", "CallTool" }
 metacodes-core.agent_session.ImpliedPermissionTool: struct
 metacodes-core.agent_session.ImpliedPermissionTool.name: []const u8
 metacodes-core.agent_session.ImpliedPermissionTool.by: []const u8
@@ -10082,11 +10083,16 @@ metacodes-core.tools_dynamic.DynToolEntry.isLive: fn isLive(self: *const DynTool
 metacodes-core.tools_dynamic.DynToolEntry.definition: fn definition(self: *const DynToolEntry) json.ToolDefinition
 metacodes-core.tools_dynamic.DynToolEntry.execute: fn execute( self: *const DynToolEntry, ctx: *const ToolContext, args: []const u8, ) anyerror!ToolResultBody
 metacodes-core.tools_dynamic.RESIDENT_MCP_TOOL_LIMIT: const usize = 30
+metacodes-core.tools_dynamic.McpResidency: struct
+metacodes-core.tools_dynamic.McpResidency.names: std.StringHashMapUnmanaged(void) = .empty
+metacodes-core.tools_dynamic.McpResidency.deinit: fn deinit(self: *McpResidency, allocator: std.mem.Allocator) void
+metacodes-core.tools_dynamic.McpResidency.admit: fn admit(self: *McpResidency, allocator: std.mem.Allocator, live: []const []const u8, limit: usize) !void
+metacodes-core.tools_dynamic.McpResidency.isResident: fn isResident(self: *const McpResidency, name: []const u8) bool
 metacodes-core.tools_dynamic.DynRegistry: struct
 metacodes-core.tools_dynamic.DynRegistry.allocator: std.mem.Allocator
 metacodes-core.tools_dynamic.DynRegistry.mutex: sync.Mutex = .{}
 metacodes-core.tools_dynamic.DynRegistry.entries: std.ArrayList(*DynToolEntry)
-metacodes-core.tools_dynamic.DynRegistry.resident_mcp: std.StringHashMapUnmanaged(void) = .empty
+metacodes-core.tools_dynamic.DynRegistry.resident_mcp: McpResidency = .{}
 metacodes-core.tools_dynamic.DynRegistry.init: fn init(allocator: std.mem.Allocator) DynRegistry
 metacodes-core.tools_dynamic.DynRegistry.deinit: fn deinit(self: *DynRegistry) void
 metacodes-core.tools_dynamic.DynRegistry.makeMcpResident: fn makeMcpResident(self: *DynRegistry, limit: usize) !void

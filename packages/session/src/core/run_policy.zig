@@ -28,6 +28,7 @@ pub const RunPolicy = struct {
     progress_updates_observe: bool = false,
     background_job_notifications: bool = false,
     project_instructions: bool = false,
+    defer_mcp_tools: bool = false,
     model_tiers: ?model_tiers.ProviderTiers = null,
 };
 

@@ -628,6 +628,7 @@
     "progress_updates_observe": false,
     "background_job_notifications": false,
     "project_instructions": false,
+    "defer_mcp_tools": false,
     "model_tiers": null
   },
   "session_run_shell": {

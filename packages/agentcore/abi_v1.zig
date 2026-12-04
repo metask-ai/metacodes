@@ -813,6 +813,8 @@ const AbiSession = struct {
     workspace_scope_id: [64]u8 = [_]u8{0} ** 64,
     skill_binding: ?SkillBinding = null,
     mcp_selection: ?mcp_session.Selection = null,
+    mcp_residency: core.tools_dynamic.McpResidency = .{},
+    mcp_residency_settled: bool = false,
     /// Borrowed only while one synchronous Run is admitted. Permission uses
     /// it to resolve the model-facing alias back to canonical MCP identity.
     active_mcp_environment: ?*const mcp_session.Environment = null,
@@ -3419,7 +3421,21 @@ const AbiSession = struct {
         const manager = if (runtime_owner.mcp_manager) |*value| value else return error.InvalidMcpBinding;
         const snapshot = try manager.retainCurrent();
         defer snapshot.release();
-        return try selection.materialize(allocator, snapshot);
+        var run_view = try selection.materialize(allocator, snapshot);
+        errdefer run_view.deinit();
+        if (self.core_session.runPolicy().defer_mcp_tools) try self.deferMcpTools(&run_view);
+        return run_view;
+    }
+
+    fn deferMcpTools(self: *AbiSession, run_view: *mcp_session.View) !void {
+        if (!self.mcp_residency_settled) {
+            const names = try allocator.alloc([]const u8, run_view.entries.len);
+            defer allocator.free(names);
+            for (run_view.entries, names) |entry, *name| name.* = entry.model_name;
+            try self.mcp_residency.admit(allocator, names, core.tools_dynamic.RESIDENT_MCP_TOOL_LIMIT);
+            self.mcp_residency_settled = true;
+        }
+        for (run_view.entries) |*entry| entry.prepared.definition.deferred = !self.mcp_residency.isResident(entry.model_name);
     }
 
     /// A Session grant names the connection it was given over (#389). When a
@@ -7890,6 +7906,7 @@ fn deinitAbiSession(self: *AbiSession, runtime: *AbiRuntime) void {
         selection.deinit();
         self.mcp_selection = null;
     }
+    self.mcp_residency.deinit(allocator);
     if (self.permission_audit) |*audit| audit.deinit();
     if (self.authority_issues) |*issues| issues.deinit();
     self.permission_state.deinit();

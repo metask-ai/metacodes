@@ -41,6 +41,8 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
                 if (dr.find(name)) |e| {
                     if (visibleToModel(ctx, name, e.deferred)) try matched.append(allocator, name);
                 }
+            } else if (ctx.request_tools) |request| {
+                if (request.offersDeferred(name)) try matched.append(allocator, name);
             }
         }
     } else if (ctx.request_tools) |request| {

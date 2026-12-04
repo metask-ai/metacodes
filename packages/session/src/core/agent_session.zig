@@ -102,6 +102,8 @@ pub const WORKSPACE_BUILTIN_TOOLS = [_][]const u8{ "ApplyPatch", "NotebookEdit",
 
 pub const LSP_BUILTIN_TOOLS = [_][]const u8{ "CodeMap", "FindSymbol" };
 
+pub const DEFERRED_TOOL_BUILTINS = [_][]const u8{ "ToolSearch", "CallTool" };
+
 pub const ImpliedPermissionTool = struct { name: []const u8, by: []const u8 };
 
 const IMPLIED_PERMISSION_TOOLS = [_]ImpliedPermissionTool{.{ .name = "Write", .by = "ApplyPatch" }};
@@ -136,6 +138,7 @@ pub fn isSessionBuiltin(name: []const u8) bool {
     if (containsToolName(&KG_BUILTIN_TOOLS, name)) return true;
     if (containsToolName(&WORKSPACE_BUILTIN_TOOLS, name)) return true;
     if (containsToolName(&LSP_BUILTIN_TOOLS, name)) return true;
+    if (containsToolName(&DEFERRED_TOOL_BUILTINS, name)) return true;
     for (SESSION_BUILTIN_TOOLS) |supported| {
         if (std.mem.eql(u8, supported, name)) return true;
     }
@@ -3855,6 +3858,7 @@ pub const AgentSession = struct {
             .preview = self.runtime.preview,
             .progress_updates = self.runtime.progress_updates,
             .progress_updates_observe = policy.progress_updates_observe,
+            .hide_deferred_tools = policy.defer_mcp_tools,
             .cost_budget_usd = policy.cost_budget_usd,
             .check_gate = policy.check_gate,
             .isolated_verifier = policy.isolated_verifier,

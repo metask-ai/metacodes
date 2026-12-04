@@ -1416,6 +1416,18 @@ fn sessionCreateConfig(
     return config;
 }
 
+fn numberedToolList(id: anytype, count: u8) error{OutOfMemory}![]u8 {
+    var out: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
+    errdefer out.deinit();
+    out.writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"resultType\":\"complete\",\"tools\":[", .{id}) catch return error.OutOfMemory;
+    for (0..count) |index| {
+        if (index > 0) out.writer.writeAll(",") catch return error.OutOfMemory;
+        out.writer.print("{{\"name\":\"t{d:0>2}\",\"description\":\"numbered tool {d}\",\"inputSchema\":{{\"type\":\"object\"}}}}", .{ index, index }) catch return error.OutOfMemory;
+    }
+    out.writer.writeAll("],\"ttlMs\":1000,\"cacheScope\":\"private\"}}") catch return error.OutOfMemory;
+    return out.toOwnedSlice() catch error.OutOfMemory;
+}
+
 const PublicMcpProbe = struct {
     const Connection = struct {
         owner: ?*anyopaque = null,
@@ -1431,6 +1443,7 @@ const PublicMcpProbe = struct {
     business_error: bool = false,
     successful_call_padding_bytes: usize = 0,
     tool_count: u8 = 1,
+    numbered_tools: u8 = 0,
     probe_open_status: u32 = wire.MCP_OPEN_OK,
     probe_exchange_status: ?u32 = null,
     probe_response_body: ?[]const u8 = null,
@@ -1600,6 +1613,7 @@ const PublicMcpProbe = struct {
                 eraIndex(connection.era_code) orelse
                     return wire.MCP_EXCHANGE_FATAL
             ] += 1;
+            if (self.numbered_tools > 0) break :blk numberedToolList(id, self.numbered_tools);
             if (!self.dialect_matrix and (self.tool_count == 0 or self.tool_count > 2))
                 return wire.MCP_EXCHANGE_FATAL;
             break :blk if (self.required_task) std.fmt.allocPrint(
@@ -14912,6 +14926,146 @@ fn swapMcpServer(
     server.timeout_ms = timeout_ms;
     server.connector = connector.connector();
     return server;
+}
+
+fn toolUseSse(allocator: std.mem.Allocator, id: []const u8, name: []const u8, escaped_input: []const u8) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{s}\",\"name\":\"{s}\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{s}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{ id, name, escaped_input },
+    );
+}
+
+test "L2 deferred MCP tools: defer_mcp_tools keeps more than 30 MCP tools out of the request behind ToolSearch and CallTool, as the CLI does; off, every MCP tool is in the request" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const api = fixture.api;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+
+    var probe = PublicMcpProbe{ .numbered_tools = 31, .business_error = true };
+    var mcp_server = std.mem.zeroes(wire.McpServerV1);
+    mcp_server.struct_size = @sizeOf(wire.McpServerV1);
+    mcp_server.transport_code = wire.MCP_TRANSPORT_STDIO;
+    mcp_server.negotiation_policy_code = wire.MCP_NEGOTIATION_AUTO;
+    mcp_server.server_binding_identity = [_]u8{0x43} ** 32;
+    mcp_server.configuration_fingerprint = mcp_server.server_binding_identity;
+    mcp_server.namespace = sdk.bytesView("many");
+    mcp_server.client_name = sdk.bytesView("agentcore-component-test");
+    mcp_server.client_version = sdk.bytesView("6");
+    mcp_server.timeout_ms = 1000;
+    mcp_server.connector = probe.connector();
+    const mcp_servers = [_]wire.McpServerV1{mcp_server};
+    const builtins = [_]wire.BytesViewV1{ sdk.bytesView("ToolSearch"), sdk.bytesView("CallTool") };
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.builtin_tools = &builtins;
+    runtime_config.builtin_tool_count = builtins.len;
+    runtime_config.mcp_servers = &mcp_servers;
+    runtime_config.mcp_server_count = mcp_servers.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, api.runtime().create()(&runtime_config, null, &runtime, &diagnostic));
+    defer _ = api.runtime().destroy()(runtime, &diagnostic);
+    var generation: u64 = 0;
+    try std.testing.expectEqual(wire.STATUS_OK, api.mcp().refresh()(runtime, &generation, &diagnostic));
+
+    var selectors: [31]wire.McpSelectorV1 = undefined;
+    for (&selectors, 0..) |*selector, index| {
+        selector.* = std.mem.zeroes(wire.McpSelectorV1);
+        selector.struct_size = @sizeOf(wire.McpSelectorV1);
+        selector.server_binding_identity = mcp_server.server_binding_identity;
+        selector.tool_name = sdk.bytesView(try std.fmt.allocPrint(arena, "t{d:0>2}", .{index}));
+    }
+    var selection = std.mem.zeroes(wire.McpSelectionV1);
+    selection.struct_size = @sizeOf(wire.McpSelectionV1);
+    selection.selectors = &selectors;
+    selection.selector_count = selectors.len;
+
+    var provider_bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&provider_bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host.shell_policy_code = wire.SHELL_DISABLED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView(url);
+    host.workspace_root = sdk.bytesView(fixture.settings.root);
+    host.workspace_home = sdk.bytesView(fixture.settings.root);
+    host.allowed_tools = &builtins;
+    host.allowed_tool_count = builtins.len;
+    host.mcp_selection = &selection;
+    var create_config = sessionCreateConfig(&host, "test-model");
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().create()(runtime, &create_config, &callbacks, &session, &diagnostic));
+    defer _ = api.session().destroy()(session, &diagnostic);
+
+    const target = blk: {
+        const described = try decodeDescription(api, session);
+        defer described.deinit();
+        try std.testing.expectEqual(@as(usize, 31), described.value.mcp.tools.len);
+        for (described.value.mcp.tools) |tool| {
+            if (std.mem.eql(u8, tool.canonical_name, "t07")) break :blk try arena.dupe(u8, tool.model_name);
+        }
+        return error.ToolMissing;
+    };
+    provider_bodies[0] = try toolUseSse(arena, "s1", "ToolSearch", try std.fmt.allocPrint(arena, "{{\\\"query\\\":\\\"select:{s}\\\"}}", .{target}));
+    provider_bodies[1] = try toolUseSse(arena, "c1", "CallTool", try std.fmt.allocPrint(arena, "{{\\\"name\\\":\\\"{s}\\\",\\\"arguments\\\":{{}}}}", .{target}));
+
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, api.sessionControl().setRunPolicy(), session, "{\"defer_mcp_tools\":true}"));
+    var run_options = std.mem.zeroes(wire.RunOptionsV1);
+    run_options.struct_size = @sizeOf(wire.RunOptionsV1);
+    run_options.max_turns = 4;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(session, 1, sdk.bytesView("use the seventh tool"), &run_options, &result, &diagnostic));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    const first = server.requestAt(0) orelse return error.NoRequestCaptured;
+    const first_tools = first.jsonField("tools").?;
+    try std.testing.expect(std.mem.indexOf(u8, first_tools, "\"ToolSearch\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first_tools, target) == null);
+    const system = first.jsonField("system").?;
+    try std.testing.expect(std.mem.indexOf(u8, system, "# Deferred tools") != null);
+    try std.testing.expect(std.mem.indexOf(u8, system, try std.fmt.allocPrint(arena, "- {s} ", .{target})) != null);
+    const searched = try requestBody(server, 1);
+    try std.testing.expect(std.mem.indexOf(u8, searched, "<functions>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, searched, target) != null);
+    try std.testing.expectEqual(@as(u32, 1), probe.call_requests);
+
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, api.sessionControl().setRunPolicy(), session, "{}"));
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(session, 2, sdk.bytesView("hello"), &run_options, &result, &diagnostic));
+    const plain = server.requestAt(3) orelse return error.NoRequestCaptured;
+    try std.testing.expect(std.mem.indexOf(u8, plain.jsonField("tools").?, target) != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain.jsonField("system").?, "# Deferred tools") == null);
+}
+
+test "L2 deferred MCP tools: defer_mcp_tools is refused on a Session that does not offer ToolSearch and CallTool" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{FINAL_SSE};
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("ToolSearch")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{\"defer_mcp_tools\":true}"), wire.STATUS_INVALID_ARGUMENT, "invalid_run_policy");
 }
 
 fn swapToolSse(allocator: std.mem.Allocator, model_name: []const u8) ![]u8 {
