@@ -1750,6 +1750,15 @@ pub fn build(b: *std.Build) void {
         .root_module = mock_mcp_mod,
     });
     const install_mock_mcp = b.addInstallArtifact(mock_mcp_exe, .{});
+    const mock_mcp_abi_mod = b.createModule(.{
+        .root_source_file = b.path("tests/_harness/mock_mcp_abi_server.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addPlatform(b, mock_mcp_abi_mod);
+    const mock_mcp_abi_exe = b.addExecutable(.{ .name = "mock_mcp_abi_server", .root_module = mock_mcp_abi_mod });
+    const install_mock_mcp_abi = b.addInstallArtifact(mock_mcp_abi_exe, .{});
 
     // selfexe_probe 二进制:相邻产物解析的进程级探针(adjacent_symlink_test 把它复制成
     // <prefix>/bin/metacodes 后经 symlink 启动)。只链 platform + toolchain,不拖整个 app 图。
@@ -1827,6 +1836,7 @@ pub fn build(b: *std.Build) void {
     const install_replay = b.addInstallArtifact(replay_exe, .{});
     const test_harness_step = b.step("test:harness", "Install the test harness binaries: mock_mcp_server, replay_server, selfexe_probe and update_unit_probe");
     test_harness_step.dependOn(&install_mock_mcp.step);
+    test_harness_step.dependOn(&install_mock_mcp_abi.step);
     test_harness_step.dependOn(&install_replay.step);
     test_harness_step.dependOn(&install_selfexe_probe.step);
     test_harness_step.dependOn(&install_update_unit_probe.step);
@@ -2817,7 +2827,7 @@ pub fn build(b: *std.Build) void {
     const aggregate_suite_inputs: AggregateSuiteInputs = .{
         .cli_bin = b.getInstallPath(.bin, exe.out_filename),
         .runner_bin = b.getInstallPath(.bin, runner_exe.out_filename),
-        .installs = &.{ install_cli, &install_runner.step, &install_mock_mcp.step, &install_selfexe_probe.step, &install_update_unit_probe.step },
+        .installs = &.{ install_cli, &install_runner.step, &install_mock_mcp.step, &install_mock_mcp_abi.step, &install_selfexe_probe.step, &install_update_unit_probe.step },
         .tinykg = staged_tinykg,
         .tinykgd = staged_tinykgd,
         .lean_kernels = staged_lean_kernels,

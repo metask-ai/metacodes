@@ -63,7 +63,8 @@ _Static_assert(sizeof(metask_agentcore_session_control_api_v1) == 144 &&
                "Session Control table layout changed");
 _Static_assert(sizeof(metask_agentcore_skill_api_v1) == 40,
                "Skill table layout changed");
-_Static_assert(sizeof(metask_agentcore_mcp_api_v1) == 104,
+_Static_assert(sizeof(metask_agentcore_mcp_api_v1) == 112 &&
+                   offsetof(metask_agentcore_mcp_api_v1, connect_configured) == 104,
                "MCP table layout changed");
 _Static_assert(sizeof(metask_agentcore_goal_api_v1) == 40,
                "Goal table layout changed");

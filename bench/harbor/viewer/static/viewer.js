@@ -342,7 +342,7 @@ async function render() {
   const hash = location.hash;
   const r = route();
   try {
-    $('#create-run').hidden = true;
+    if (r.view !== 'overview') $('#create-run').hidden = true;
     syncPriceControl(r.view);
     let node;
     if (r.view === 'settings') node = await renderSettings(r.tab);
@@ -1011,10 +1011,17 @@ async function renderProfile(id) {
 
     const banner = h('section', { class: 'profile-banner', 'aria-label': authCount ? '权威评测汇总' : '各题最新结果' },
       h('div', { class: 'profile-banner-left' },
-        metric('一次性完成率', pct(s.one_shot_pass_rate), int(s.counts.pass) + ' 通过 / ' + int(s.valid) + ' 有效', true),
-        metric('首轮满分率', pct(s.first_pass_rate), int(s.first_passed) + ' / ' + int(s.first_valid) + ' 首次有效'),
-        metric('至少通过一次', pct(s.solved_rate), int(s.tasks_solved) + ' / ' + int(s.tasks_attempted) + ' 道'),
-        metric('平均得分', rewardText(s.mean_reward), '有效尝试 reward 均值')),
+        ...(b.by_suite || []).filter((entry) => (state.profileSuite || 'all') === 'all' || entry.suite === state.profileSuite).map((entry) => {
+          const score = ((state.profileModel || 'all') === 'all' ? entry.summary
+            : entry.by_model.find((model) => model.model === state.profileModel)?.summary) || {};
+          return h('section', { class: 'profile-suite-score', 'aria-label': entry.suite_name },
+            h('h2', { text: entry.suite_name }),
+            h('div', { class: 'profile-score-metrics' },
+              metric('一次性完成率', pct(score.one_shot_pass_rate), int(score.counts?.pass || 0) + ' 通过 / ' + int(score.valid || 0) + ' 有效', true),
+              metric('首轮满分率', pct(score.first_pass_rate), int(score.first_passed || 0) + ' / ' + int(score.first_valid || 0) + ' 首次有效'),
+              metric('至少通过一次', pct(score.solved_rate), int(score.tasks_solved || 0) + ' / ' + int(score.tasks_attempted || 0) + ' 道'),
+              metric('平均得分', rewardText(score.mean_reward), '有效尝试 reward 均值')));
+        })),
       h('div', { class: 'profile-banner-right' },
         h('div', {},
           h('div', { style: 'display:flex;justify-content:space-between;gap:10px;font-size:11.5px;margin-bottom:6px;flex-wrap:wrap;align-items:center' },

@@ -153,7 +153,7 @@ const skill_overrides_mod = @import("metacodes-internal").skills.overrides;
 const plugin_mod = @import("metacodes-internal").plugin.root;
 const path_util = @import("metacodes-internal").util.path;
 const McpClient = @import("metacodes-internal").mcp.client.McpClient;
-const mcp_startup = @import("app/mcp_startup.zig");
+const mcp_startup = @import("metacodes-internal").mcp.startup;
 const mcp_hotplug = @import("app/mcp_hotplug.zig");
 const mcp_config_mod = @import("metacodes-internal").mcp.config;
 const tool_changes_mod = @import("metacodes-internal").core.tool_changes;
@@ -6487,7 +6487,11 @@ pub const App = struct {
             const was_connected = app.mcpServerConnected(name.*);
             app.retireMcpServer(name.*);
             app.dropMcpStatus(name.*);
-            if (was_connected) try app.noteMcpEvent("'{s}' was removed from the configuration; its tools are gone.", .{name.*});
+            if (was_connected) {
+                const event = try mcp_startup.removedEvent(app.allocator, name.*);
+                errdefer app.allocator.free(event);
+                try app.mcp_events.append(app.allocator, event);
+            }
         }
         try app.adoptMcpConfiguration(resolved.sources, resolved.servers, resolved.problems);
         try app.adoptMcpReportLists(resolved);
@@ -6698,11 +6702,9 @@ pub const App = struct {
             if (job.result == .kept) continue;
             const status = app.settleMcpJob(job);
             try app.setMcpStatus(status);
-            switch (status.state) {
-                .connected => try app.noteMcpEvent("'{s}' connected ({d} tools).", .{ status.name, status.tool_count }),
-                .needs_auth => try app.noteMcpEvent("'{s}' needs authorization: the user runs `{s} mcp login {s}`; it connects automatically after that.", .{ status.name, app.commandName(), status.name }),
-                .failed => try app.noteMcpEvent("'{s}' failed to connect: {s}", .{ status.name, status.detail }),
-                .connecting, .not_loaded => {},
+            if (try mcp_startup.serverEvent(app.allocator, status, app.commandName())) |event| {
+                errdefer app.allocator.free(event);
+                try app.mcp_events.append(app.allocator, event);
             }
         }
         try app.publishToolGeneration();
@@ -6710,42 +6712,16 @@ pub const App = struct {
     }
 
     fn settleMcpJob(app: *App, job: *mcp_startup.Job) McpServerStatus {
-        const log = @import("metacodes-internal").util.log;
-        const a = app.mcpArena();
-        var status = McpServerStatus{
-            .name = job.server.name,
-            .origin = job.server.origin,
-            .origin_path = job.server.origin_path,
-            .log_path = job.log_path,
-            .state = .failed,
-        };
-        switch (job.result) {
-            .pending, .kept => unreachable,
-            .failed => |err| {
-                status.detail = mcp_startup.failureDetail(err, job);
-                if (err == error.McpAuthRequired) {
-                    status.state = .needs_auth;
-                    status.detail = std.fmt.allocPrint(a, "the server requires authorization (401/403); run `{s} mcp login {s}` (it connects automatically once the login is stored), or configure a bearer token or headers", .{ app.commandName(), job.server.name }) catch status.detail;
-                }
-                log.warn("mcp", "server '{s}' ({s}) failed: {s}", .{ job.server.name, job.server.origin.label(), status.detail });
-            },
-            .connected => |connected| {
-                var client = connected.client;
-                const tools_json = connected.tools_json;
-                defer std.heap.c_allocator.free(tools_json);
-                status.protocol = client.protocol_version;
-                if (app.registerMcpServer(job.server, &client, tools_json)) |count| {
-                    status.state = .connected;
-                    status.tool_count = count;
-                    log.info("mcp", "connected '{s}' ({s}, {d} tools)", .{ job.server.name, client.protocol_version, count });
-                } else |err| {
-                    client.close();
-                    status.detail = @errorName(err);
-                    log.warn("mcp", "server '{s}' tool registration failed: {s}", .{ job.server.name, @errorName(err) });
-                }
-            },
-        }
-        return status;
+        return mcp_startup.settleJob(app.mcpArena(), job, app.commandName(), app.mcpRegistrar());
+    }
+
+    fn mcpRegistrar(app: *App) mcp_startup.Registrar {
+        return .{ .ctx = app, .register_fn = registerMcpServerFor };
+    }
+
+    fn registerMcpServerFor(raw: *anyopaque, server: @import("metacodes-internal").mcp.config.Server, client: *McpClient, tools_json: []const u8) anyerror!usize {
+        const app: *App = @ptrCast(@alignCast(raw));
+        return app.registerMcpServer(server, client, tools_json);
     }
 
     fn toolGenerationCurrent(app: *App) bool {
@@ -6868,51 +6844,25 @@ pub const App = struct {
     /// record each server's outcome in `mcp_report`. A client that cannot be
     /// registered is closed here; none is left without an owner.
     fn registerMcpOutcomes(app: *App, startup: *mcp_startup.Startup) void {
-        const log = @import("metacodes-internal").util.log;
         const a = app.mcp_arena.?.allocator();
         const previous = app.mcp_report.servers;
         var statuses = std.ArrayList(McpServerStatus).initCapacity(a, startup.jobs.len + previous.len) catch null;
         for (startup.jobs) |*job| {
-            var status = McpServerStatus{
-                .name = job.server.name,
-                .origin = job.server.origin,
-                .origin_path = job.server.origin_path,
-                .log_path = job.log_path,
-                .state = .failed,
-            };
-            switch (job.result) {
+            const status = switch (job.result) {
                 .pending => unreachable, // joined: every job has settled
-                .kept => status = previousMcpStatus(previous, job.server.name) orelse .{
+                .kept => previousMcpStatus(previous, job.server.name) orelse McpServerStatus{
                     .name = job.server.name,
                     .origin = job.server.origin,
                     .origin_path = job.server.origin_path,
                     .detail = std.fmt.allocPrint(a, "configured after this session started; `/mcp reconnect {s}` connects it", .{job.server.name}) catch "configured after this session started",
                 },
-                .failed => |err| {
-                    status.detail = mcp_startup.failureDetail(err, job);
-                    if (err == error.McpAuthRequired) {
-                        status.state = .needs_auth;
-                        status.detail = std.fmt.allocPrint(a, "the server requires authorization (401/403); run `{s} mcp login {s}` (it connects automatically once the login is stored), or configure a bearer token or headers", .{ app.commandName(), job.server.name }) catch status.detail;
-                    }
-                    log.warn("mcp", "server '{s}' ({s}) failed: {s}", .{ job.server.name, job.server.origin.label(), status.detail });
+                .failed => mcp_startup.settleJob(a, job, app.commandName(), app.mcpRegistrar()),
+                .connected => connected: {
+                    const settled = mcp_startup.settleJob(a, job, app.commandName(), app.mcpRegistrar());
+                    if (settled.state != .connected) _ = app.mcp_status.failed.fetchAdd(1, .release);
+                    break :connected settled;
                 },
-                .connected => |connected| {
-                    var client = connected.client;
-                    const tools_json = connected.tools_json;
-                    defer std.heap.c_allocator.free(tools_json);
-                    status.protocol = client.protocol_version;
-                    if (app.registerMcpServer(job.server, &client, tools_json)) |count| {
-                        status.state = .connected;
-                        status.tool_count = count;
-                        log.info("mcp", "connected '{s}' ({s}, {d} tools)", .{ job.server.name, client.protocol_version, count });
-                    } else |err| {
-                        client.close();
-                        status.detail = @errorName(err);
-                        _ = app.mcp_status.failed.fetchAdd(1, .release);
-                        log.warn("mcp", "server '{s}' tool registration failed: {s}", .{ job.server.name, @errorName(err) });
-                    }
-                },
-            }
+            };
             if (statuses) |*list| list.appendAssumeCapacity(status);
         }
         for (previous) |old| {
@@ -6962,14 +6912,7 @@ pub const App = struct {
     }
 
     fn unavailableServers(a: std.mem.Allocator, servers: []const McpServerStatus) []const @import("metacodes-internal").core.mcp_session.McpUnavailable {
-        const McpUnavailable = @import("metacodes-internal").core.mcp_session.McpUnavailable;
-        var list: std.ArrayList(McpUnavailable) = .empty;
-        for (servers) |status| {
-            if (status.state == .connected) continue;
-            const detail = if (status.state == .connecting) "still connecting; its tools are announced once it has connected" else status.detail;
-            list.append(a, .{ .name = status.name, .detail = detail }) catch return list.items;
-        }
-        return list.items;
+        return mcp_startup.unavailableServers(a, servers);
     }
 
     /// The model the system prompt names. `--model-display-name` is the
@@ -7092,36 +7035,9 @@ pub const App = struct {
     /// Move a connected client into App ownership and publish its tools.
     /// Returns the number of tools registered.
     fn registerMcpServer(app: *App, server: @import("metacodes-internal").mcp.config.Server, client: *McpClient, tools_json: []const u8) !usize {
-        // Reserve every App-owned resource before publishing any tool
-        // definition into dyn_registry. After registration succeeds the
-        // final session append is infallible, so registry ctx_ptr values
-        // cannot outlive an unowned/freed McpSession.
-        const name_owned = try app.allocator.dupe(u8, server.name);
-        errdefer app.allocator.free(name_owned);
-        try app.mcp_sessions.ensureUnusedCapacity(app.allocator, 1);
-        const client_heap = try app.allocator.create(McpClient);
-        errdefer app.allocator.destroy(client_heap);
-        client_heap.* = client.*;
-
-        // **诚实登记(elicitation UI 未接线)**:client.elicit 回调机制已实现+测试(见 mcp/client.zig),
-        // 但连接时**不传** handler → 不声明 elicitation 能力;server 仍发 elicitation 时一律安全 decline
-        // (协议正确闭合,tool 继续/优雅失败,不 hang)。接真 UI 需一个 elicitation 渲染器(同 custom
-        // UiRequest,TUI 暂无);有渲染器后在 app/mcp_startup.zig 经 ConnectOptions.elicit 传入(声明随之打开)。
-        var session = McpSession.init(app.allocator, client_heap);
-        errdefer session.deinit();
-        try session.registerToolsFromJsonFiltered(&app.dyn_registry, name_owned, tools_json, .{
-            .enabled = server.enabled_tools,
-            .disabled = server.disabled_tools,
-            .http_param_headers = server.transport == .http,
-        });
-        const count = session.bindings.items.len;
         try app.mcp_session_configs.ensureUnusedCapacity(app.allocator, 1);
-        app.mcp_sessions.appendAssumeCapacity(.{
-            .name = name_owned,
-            .client = client_heap,
-            .session = session,
-        });
-        app.mcp_session_configs.putAssumeCapacity(name_owned, server);
+        const count = try mcp_startup.registerServer(app.allocator, &app.dyn_registry, &app.mcp_sessions, server, client, tools_json);
+        app.mcp_session_configs.putAssumeCapacity(app.mcp_sessions.items[app.mcp_sessions.items.len - 1].name, server);
         return count;
     }
 
@@ -7218,29 +7134,8 @@ const McpRelist = struct {
     }
 };
 
-/// One configured MCP server and what became of it at startup (for /mcp).
-pub const McpServerStatus = struct {
-    name: []const u8,
-    origin: @import("metacodes-internal").mcp.config.Origin,
-    origin_path: []const u8,
-    /// `needs_auth`: the server answered 401/403 (a failure with its own
-    /// remedy: credentials, not a restart).
-    state: enum { connected, failed, needs_auth, connecting, not_loaded } = .failed,
-    /// Failure reason ("" when connected).
-    detail: []const u8 = "",
-    /// Negotiated protocol revision ("" when not connected).
-    protocol: []const u8 = "",
-    tool_count: usize = 0,
-    /// The server's stderr log ("" when none).
-    log_path: []const u8 = "",
-};
-
-pub const McpReport = struct {
-    servers: []const McpServerStatus = &.{},
-    pending: []const @import("metacodes-internal").mcp.config.Pending = &.{},
-    disabled: []const []const u8 = &.{},
-    problems: []const @import("metacodes-internal").mcp.config.Problem = &.{},
-};
+pub const McpServerStatus = mcp_startup.ServerStatus;
+pub const McpReport = mcp_startup.Report;
 
 /// 从 Config 的方言字段构造 RequestOverrides(给 OpenAI/Gemini client 用)。
 /// reasoning_effort 不进 overrides(它有独立 legacy 字段 + setter,保持原路径)。

@@ -3,6 +3,10 @@
 A web workbench over Harbor job directories: launch selected tasks/models,
 watch progress, then inspect how each task ended and why.
 
+Profile score cards show each suite separately, using its authoritative or latest
+task results. Suite and model filters also scope these scores; suites without
+valid results show no score.
+
 The supported CLI is [`metacodes-bench`](../../BENCH_WORKBENCH.md).
 The server can still be started directly in read-only mode:
 

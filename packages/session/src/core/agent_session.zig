@@ -84,7 +84,7 @@ pub const DEFAULT_BUILTIN_TOOLS = first_party_plugins.CODING_TOOLS ++ first_part
 /// internal web service/provider. It is an ordinary function tool, not a
 /// provider-specific server-tool descriptor; AgentSession owns its
 /// implementation and the Host does not register an executor callback.
-pub const SESSION_BUILTIN_TOOLS = DEFAULT_BUILTIN_TOOLS ++ first_party_plugins.PREVIEW_TOOLS ++ [_][]const u8{"AskUserQuestion"} ++ search_tools;
+pub const SESSION_BUILTIN_TOOLS = DEFAULT_BUILTIN_TOOLS ++ first_party_plugins.PREVIEW_TOOLS ++ [_][]const u8{ "AskUserQuestion", "ListMcpResourcesTool", "ReadMcpResourceTool", "EnterWorktree", "ExitWorktree" } ++ search_tools;
 
 /// Issue #277: the team tools, admissible only when the Runtime enables teams
 /// (`RuntimeConfig.enable_teams`). Unlike Task they are Session-owned — their
@@ -1820,6 +1820,9 @@ pub const AgentSession = struct {
     reasoning_effort: ?types.ReasoningEffort = null,
     conversation: Conversation,
     workspace: workspace_mod.WorkspacePolicy,
+    working_root: std.atomic.Value(?*const WorkingRoot) = .init(null),
+    worktree_history: ?std.heap.ArenaAllocator = null,
+    worktree_stack: std.ArrayList(WorktreeFrame) = .empty,
     artifact_root: []u8,
     run_journal_root: []u8,
     /// `SessionConfig.run_control`; meaningful only with a durable journal.
@@ -1831,8 +1834,15 @@ pub const AgentSession = struct {
     agent_jobs: ?AgentJobRegistry = null,
     tasks: TaskStore,
     kg: ?*kg_attachment.Attachment = null,
+    configured_mcp: ?*const @import("metacodes-coding").mcp.configured.Servers = null,
+    run_resources_lease: ?@import("metacodes-coding").tools.context.ResourceLease = null,
+    run_skills: ?*const @import("metacodes-coding").skills.skill.SkillSet = null,
+    run_tool_changes: ?@import("metacodes-coding").core.tool_changes.Hook = null,
+    configured_generation_seen: u64 = 0,
+    configured_prompt: ?ConfiguredPrompt = null,
     first_context: ?[]u8 = null,
     first_context_built: bool = false,
+    first_context_root: []const u8 = "",
     lsp: ?*@import("metacodes-lsp").service.Service = null,
     agents: ?AgentSet = null,
     session_start: i64 = 0,
@@ -2321,8 +2331,11 @@ pub const AgentSession = struct {
     }
 
     fn firstUserContext(self: *AgentSession) ?[]const u8 {
+        const root = self.workingRoot();
+        if (self.first_context_built and !std.mem.eql(u8, self.first_context_root, root)) self.resetFirstUserContext();
         if (self.first_context_built) return self.first_context;
         self.first_context_built = true;
+        self.first_context_root = root;
         const project = self.run_policy.policy.project_instructions;
         const dated = self.run_policy.policy.session_start_date;
         if (self.kg) |kg| kg.settle();
@@ -2330,7 +2343,7 @@ pub const AgentSession = struct {
         const memory_index: []u8 = if (self.kg) |kg| kg.memoryIndex(self.workspace.root) else &.{};
         defer if (memory_index.len > 0) self.allocator.free(memory_index);
         const built = @import("metacodes-coding").core.memory.user_context.build(self.allocator, .{
-            .cwd = if (project) self.workspace.root else "",
+            .cwd = if (project) root else "",
             .home = if (project) self.workspace.home else "",
             .state_root = if (project) self.workspace.state_root else "",
             .auto_mem = memory_index,
@@ -2478,6 +2491,9 @@ pub const AgentSession = struct {
         self.read_state.deinit();
         self.tools.deinit();
         self.workspace.deinit();
+        self.worktree_stack.deinit(allocator);
+        if (self.worktree_history) |*history| history.deinit();
+        if (self.configured_prompt) |*prompt| prompt.arena.deinit();
         self.prompt_profile.deinit();
         self.goal_state.deinit();
         self.tier_tables.deinit();
@@ -3303,7 +3319,7 @@ pub const AgentSession = struct {
             .artifact_root = self.artifact_root,
             .result_budget = result_budget.Budget.fromModel(provider.maxInputTokens()),
             .tool_result_metrics = &self.tool_result_metrics,
-            .cwd_abs = self.workspace.root,
+            .cwd_abs = self.workingRoot(),
             .home_dir = self.workspace.home,
             .additional_dirs = self.workspace.additional_dirs,
             .sandbox = self.workspace.sandbox(),
@@ -3359,7 +3375,7 @@ pub const AgentSession = struct {
     /// Render this Session's subagent system prompt: `metacodes:subagent` and
     /// the environment, with the Session's prompt profile inherited.
     pub fn renderSubagentPrompt(self: *const AgentSession, allocator: std.mem.Allocator) !prompt_sections.Rendered {
-        return system_prompt_mod.renderSubagentPromptWithPreview(allocator, self.model, self.workspace.root, self.promptProfile(), self.runtime.preview);
+        return system_prompt_mod.renderSubagentPromptWithPreview(allocator, self.model, self.workingRoot(), self.promptProfile(), self.runtime.preview);
     }
 
     /// Record the manifest of the prompt this Run sends and, when it differs
@@ -3730,9 +3746,95 @@ pub const AgentSession = struct {
         self.response_observer = observer;
     }
 
-    /// Install the durable-state compaction control for the Runs that follow,
-    /// or clear it with null (issue #430). Paired with the facade-owned
-    /// Provider override exactly like `setResponseObserver`.
+    pub fn setConfiguredMcp(self: *AgentSession, servers: ?*const @import("metacodes-coding").mcp.configured.Servers) void {
+        self.configured_mcp = servers;
+    }
+
+    const WorkingRoot = struct { path: []const u8 };
+    const WorktreeFrame = struct { entered: *const WorkingRoot, previous: ?*const WorkingRoot };
+
+    const ConfiguredPrompt = struct {
+        arena: std.heap.ArenaAllocator,
+        root: []const u8,
+        model: []const u8,
+        definitions: []const @import("metacodes-ai").json.ToolDefinition,
+    };
+
+    fn configuredPromptDefinitions(self: *AgentSession, definitions: []const @import("metacodes-ai").json.ToolDefinition) !?[]const @import("metacodes-ai").json.ToolDefinition {
+        if (self.configured_mcp == null or !self.runPolicy().defer_mcp_tools) return null;
+        if (self.configured_prompt) |*prompt| {
+            if (!std.mem.eql(u8, prompt.root, self.workingRoot()) or !std.mem.eql(u8, prompt.model, self.model)) {
+                prompt.arena.deinit();
+                self.configured_prompt = null;
+            }
+        }
+        if (self.configured_prompt == null) {
+            var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+            errdefer arena_state.deinit();
+            const arena = arena_state.allocator();
+            var kept: std.ArrayList(@import("metacodes-ai").json.ToolDefinition) = .empty;
+            for (definitions) |definition| {
+                const server = definition.mcp_server orelse continue;
+                try kept.append(arena, .{
+                    .name = try arena.dupe(u8, definition.name),
+                    .description = try arena.dupe(u8, definition.description),
+                    .input_schema = .{},
+                    .mcp_server = try arena.dupe(u8, server),
+                    .deferred = definition.deferred,
+                });
+            }
+            const root = try arena.dupe(u8, self.workingRoot());
+            const model = try arena.dupe(u8, self.model);
+            self.configured_prompt = .{ .arena = arena_state, .root = root, .model = model, .definitions = kept.items };
+        }
+        var prompt_definitions: std.ArrayList(@import("metacodes-ai").json.ToolDefinition) = .empty;
+        errdefer prompt_definitions.deinit(self.allocator);
+        for (definitions) |definition| if (definition.mcp_server == null) try prompt_definitions.append(self.allocator, definition);
+        try prompt_definitions.appendSlice(self.allocator, self.configured_prompt.?.definitions);
+        return try prompt_definitions.toOwnedSlice(self.allocator);
+    }
+
+    pub fn workingRoot(self: *const AgentSession) []const u8 {
+        return if (self.working_root.load(.acquire)) |root| root.path else self.workspace.root;
+    }
+
+    fn workingRootCallback(raw: *anyopaque) []const u8 {
+        const self: *AgentSession = @ptrCast(@alignCast(raw));
+        return self.workingRoot();
+    }
+
+    fn worktreePush(raw: *anyopaque, path: []const u8, original: []const u8) anyerror!void {
+        const self: *AgentSession = @ptrCast(@alignCast(raw));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (!std.mem.eql(u8, self.workingRoot(), original)) return error.WorktreeRootChanged;
+        try self.worktree_stack.ensureUnusedCapacity(self.allocator, 1);
+        if (self.worktree_history == null) self.worktree_history = .init(self.allocator);
+        const arena = self.worktree_history.?.allocator();
+        const root = try arena.create(WorkingRoot);
+        root.* = .{ .path = try arena.dupe(u8, path) };
+        self.worktree_stack.appendAssumeCapacity(.{ .entered = root, .previous = self.working_root.load(.acquire) });
+        self.working_root.store(root, .release);
+        self.permission_ctx.match_ctx.cwd = root.path;
+        self.permission_ctx.match_ctx.project_root = root.path;
+    }
+
+    fn worktreePop(raw: *anyopaque, allocator: std.mem.Allocator) anyerror!?@import("metacodes-coding").tools.worktree.WorktreeEntry {
+        const self: *AgentSession = @ptrCast(@alignCast(raw));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const frame = if (self.worktree_stack.items.len == 0) return null else self.worktree_stack.items[self.worktree_stack.items.len - 1];
+        const previous = if (frame.previous) |root| root.path else self.workspace.root;
+        const path_copy = try allocator.dupe(u8, frame.entered.path);
+        errdefer allocator.free(path_copy);
+        const original_copy = try allocator.dupe(u8, previous);
+        _ = self.worktree_stack.pop();
+        self.working_root.store(frame.previous, .release);
+        self.permission_ctx.match_ctx.cwd = previous;
+        self.permission_ctx.match_ctx.project_root = previous;
+        return .{ .worktree_path = path_copy, .original_cwd = original_copy };
+    }
+
     pub fn setCompactionControl(
         self: *AgentSession,
         control: ?@import("metacodes-coding").core.compaction_control.Control,
@@ -3917,27 +4019,30 @@ pub const AgentSession = struct {
             break :blk plugin;
         } else execution_policy;
 
-        // 缺陷 A 修复:主 Agent 注入环境段 + 工具段 system_prompt。
-        // 环境段 cwd 用 workspace.root(非进程 cwd——Session 隔离);工具段按 enabled_tool_names 裁剪。
-        // skills/agents/kg/memory 为 CLI 专属,Session 不渲染。#184:按 Session 的提示词档案编辑
-        // 内核段;渲染失败即 poison——不能退回无 system prompt 的请求(锁定段随之丢失)。
-        const sp_names = self.allocator.alloc([]const u8, tool_definitions.len) catch |err| {
+        const configured_prompt_definitions = self.configuredPromptDefinitions(tool_definitions) catch |err| {
+            _ = self.poisonRun();
+            return err;
+        };
+        defer if (configured_prompt_definitions) |definitions| self.allocator.free(definitions);
+        const prompt_definitions = configured_prompt_definitions orelse tool_definitions;
+        const sp_names = self.allocator.alloc([]const u8, prompt_definitions.len) catch |err| {
             _ = self.poisonRun();
             return err;
         };
         defer self.allocator.free(sp_names);
-        for (tool_definitions, 0..) |d, i| sp_names[i] = d.name;
+        for (prompt_definitions, 0..) |d, i| sp_names[i] = d.name;
         const kg_inputs = self.kgRunInputs();
         var rendered_prompt = system_prompt_mod.renderSessionPrompt(self.allocator, .{
             .preview = self.runtime.preview,
             .model = self.model,
-            .cwd = self.workspace.root,
+            .cwd = self.workingRoot(),
             .enabled_tool_names = sp_names,
-            .tool_defs = tool_definitions,
+            .tool_defs = prompt_definitions,
             .profile = self.promptProfile(),
             .memdir_abs = kg_inputs.memdir_abs,
             .kg_ready = kg_inputs.ready,
             .agents = if (self.agents) |*set| set else null,
+            .skills = self.run_skills,
         }) catch |err| {
             _ = self.poisonRun();
             return err;
@@ -3996,6 +4101,7 @@ pub const AgentSession = struct {
             .progress_updates_observe = policy.progress_updates_observe,
             .hide_deferred_tools = policy.defer_mcp_tools,
             .host_notifications = true,
+            .host_services = .{ .ctx = self, .worktree_scope = .session, .worktreePushFn = worktreePush, .worktreePopFn = worktreePop, .workingRootFn = workingRootCallback },
             .cost_budget_usd = policy.cost_budget_usd,
             .check_gate = policy.check_gate,
             .isolated_verifier = policy.isolated_verifier,
@@ -4037,8 +4143,8 @@ pub const AgentSession = struct {
             .compaction_control = self.compaction_control,
             .run_inputs = &self.run_inputs,
             .emit_tool_cards = true,
-            .project_dir = self.workspace.root,
-            .cwd_abs = self.workspace.root,
+            .project_dir = self.workingRoot(),
+            .cwd_abs = self.workingRoot(),
             .additional_dirs = self.workspace.additional_dirs,
             .resolve_relative_paths = true,
             .home_dir = self.workspace.home,
@@ -4053,6 +4159,12 @@ pub const AgentSession = struct {
             .rsi_policy = self.rsi_policy,
             .time_announcer = if (policy.session_start_date) if (self.announcer) |*announcer| announcer else null else null,
             .agents = if (self.agents) |*set| set else null,
+            .dyn_registry = if (self.configured_mcp) |servers| &servers.registry else null,
+            .resource_lease = self.run_resources_lease,
+            .skills_set = self.run_skills,
+            .tool_changes = self.run_tool_changes,
+            .mcp_sessions = if (self.configured_mcp) |servers| &servers.sessions_view else null,
+            .mcp_unavailable = if (self.configured_mcp) |servers| servers.unavailable else &.{},
             .colorize = false,
             .system_prompt = system_prompt,
             .goal_meter = &self.goal_meter,
@@ -6600,9 +6712,9 @@ test "restored AgentSession preserves logical identity and operation continuity"
     reopened_live = false;
 }
 
-test "AgentRuntime rejects process-only built-ins that AgentSession cannot wire" {
+test "AgentRuntime rejects unknown builtins" {
     try std.testing.expectError(error.UnsupportedBuiltinTool, AgentRuntime.create(std.testing.allocator, .{
-        .builtin_tools = &.{"EnterWorktree"},
+        .builtin_tools = &.{"UnknownBuiltin"},
     }));
 }
 

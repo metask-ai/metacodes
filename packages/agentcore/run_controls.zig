@@ -85,6 +85,7 @@ const PolicyRequest = struct {
     rsi: bool = false,
     rsi_policy: ?[]const u8 = null,
     model_tiers: ?TiersRequest = null,
+    configured_mcp: bool = false,
 };
 
 pub fn parsePolicy(arena: std.mem.Allocator, request_json: []const u8, failure: *Failure) Error!run_policy.RunPolicy {
@@ -114,6 +115,7 @@ pub fn parsePolicy(arena: std.mem.Allocator, request_json: []const u8, failure: 
         .project_instructions = request.project_instructions,
         .session_start_date = request.session_start_date,
         .defer_mcp_tools = request.defer_mcp_tools,
+        .configured_mcp = request.configured_mcp,
         .harnessmm = request.harnessmm,
         .rsi = request.rsi,
         .rsi_policy = request.rsi_policy,
@@ -128,10 +130,12 @@ pub fn parsePolicy(arena: std.mem.Allocator, request_json: []const u8, failure: 
     return policy;
 }
 
-pub fn setRunPolicy(session: *agent_session.AgentSession, request_json: []const u8, failure: *Failure) Error![]u8 {
+pub fn setRunPolicy(session: *agent_session.AgentSession, request_json: []const u8, configured_available: bool, failure: *Failure) Error![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const policy = try parsePolicy(arena_state.allocator(), request_json, failure);
+    if (policy.configured_mcp and !configured_available)
+        return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "configured MCP servers need mcp->connect_configured on the Runtime first", "invalid_run_policy", &.{.{ .key = "problem", .value = "configured_mcp" }});
     if (policy.defer_mcp_tools and !(session.tools.contains("ToolSearch") and session.tools.contains("CallTool")))
         return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "deferred MCP tools need the Session to offer ToolSearch and CallTool", "invalid_run_policy", &.{.{ .key = "problem", .value = "defer_mcp_tools" }});
     session.setRunPolicy(policy) catch |err| return switch (err) {
@@ -222,6 +226,8 @@ pub fn writePolicy(out: *Writer, policy: run_policy.RunPolicy) !void {
     try out.boolean(policy.rsi);
     try out.raw(",\"rsi_policy\":");
     try out.optionalString(policy.rsi_policy);
+    try out.raw(",\"configured_mcp\":");
+    try out.boolean(policy.configured_mcp);
     try out.raw(",\"model_tiers\":");
     if (policy.model_tiers) |tiers| {
         try out.raw("{\"low\":");

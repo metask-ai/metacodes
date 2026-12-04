@@ -154,6 +154,12 @@ BUILTIN_TOOLS = (
     "WebSearch",
     "WebFetch",
     "AskUserQuestion",
+    "ListMcpResourcesTool",
+    "EnterWorktree",
+    "ExitWorktree",
+    "ToolSearch",
+    "CallTool",
+    "ReadMcpResourceTool",
     "TaskCreate",
     "TaskUpdate",
     "TaskList",
@@ -452,7 +458,8 @@ SessionSubmitInputFn = ctypes.CFUNCTYPE(
 )
 SessionUpdateCredentialFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, BytesView, _DIAG)
 SessionDescribeFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, ctypes.POINTER(OwnedBytes), _DIAG)
-SessionJsonRequestFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, BytesView, ctypes.POINTER(OwnedBytes), _DIAG)
+JsonRequestFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, BytesView, ctypes.POINTER(OwnedBytes), _DIAG)
+SessionJsonRequestFn = JsonRequestFn
 SessionSetModelFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, BytesView, _DIAG)
 SessionUpdateRulesFn = ctypes.CFUNCTYPE(
     ctypes.c_uint32, _P, ctypes.POINTER(PermissionRuleSet), _DIAG
@@ -535,7 +542,24 @@ class JobsApi(ctypes.Structure):
 # Tables this module does not call; they are validated for size and non-null
 # slots exactly like the header's metask_agentcore_api_v1_is_compatible.
 SkillApi = _slot_table("SkillApi", 4)
-McpApi = _slot_table("McpApi", 12)
+class McpApi(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+        ("apply_configuration", ctypes.c_void_p),
+        ("refresh", ctypes.c_void_p),
+        ("describe", SessionDescribeFn),
+        ("update_selection", ctypes.c_void_p),
+        ("list_configuration", ctypes.c_void_p),
+        ("edit_configuration", ctypes.c_void_p),
+        ("begin_login", ctypes.c_void_p),
+        ("poll_login", ctypes.c_void_p),
+        ("submit_login_input", ctypes.c_void_p),
+        ("cancel_login", ctypes.c_void_p),
+        ("release_login", ctypes.c_void_p),
+        ("logout", ctypes.c_void_p),
+        ("connect_configured", JsonRequestFn),
+    ]
 GoalApi = _slot_table("GoalApi", 4)
 TeamApi = _slot_table("TeamApi", 4)
 AuthApi = _slot_table("AuthApi", 9)

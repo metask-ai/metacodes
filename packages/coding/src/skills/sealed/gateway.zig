@@ -1390,7 +1390,7 @@ const RemoteDispatcher = struct {
     defs: []const json_mod.ToolDefinition,
 
     fn dispatcher(self: *const RemoteDispatcher) tool_context.ToolDispatcher {
-        return .{ .ctx = @ptrCast(self), .dispatchFn = &dispatchFn, .metadataFn = &metadataFn, .nameAtFn = &nameAtFn };
+        return .{ .ctx = @ptrCast(self), .unknown_tool_policy = .forward_to_client, .dispatchFn = &dispatchFn, .metadataFn = &metadataFn, .nameAtFn = &nameAtFn };
     }
 
     fn cast(ctx: *const anyopaque) *const RemoteDispatcher {

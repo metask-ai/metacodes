@@ -16,6 +16,10 @@ empty `### Migration`.
 
 ### Added
 
+- Revision 30 admits `ListMcpResourcesTool` and `ReadMcpResourceTool` through
+  `builtin_tools` and `allowed_tools`. Host-connector Sessions read resources
+  only from selected MCP servers, using the shared CLI implementation.
+
 - Python `Session(new_session_id=...)` and Node `SessionOptions.newSessionId`
   pass the Host's chosen id to `SessionCreateConfigV1.new_session_id`; an empty
   string keeps generated ids, and persistence remains off in these wrappers.
@@ -94,13 +98,23 @@ empty `### Migration`.
   as `Api::models()`.
 - The Agents table (16 bytes, Revision 30), the root's eleventh: `list`
   names the built-in, user and project agents with their origin.
-- The MCP table (104 bytes, Revision 30) adds `list_configuration`,
+- The MCP table (112 bytes, Revision 30) adds `list_configuration`,
   `edit_configuration` (`metacodes mcp add`/`remove` on `config.json`),
   `begin_login`, `poll_login`, `submit_login_input`, `cancel_login`,
   `release_login` (an MCP server's OAuth login behind a
   `metask_agentcore_mcp_login` handle the Host polls) and `logout`; the
   header names the tool-name prefix and separator
   (`METASK_AGENTCORE_MCP_TOOL_PREFIX`, `METASK_AGENTCORE_MCP_TOOL_SEPARATOR`).
+  `connect_configured` connects the servers of the configuration files as
+  the CLI does at start; `describe` reports their progress and outcome under
+  `configured`, and the run policy `configured_mcp` offers their tools to a
+  Session with the CLI's names. The Zig SDK exposes it as
+  `McpApi.connectConfigured`, Rust as `McpApi::connect_configured`.
+  Subsequent calls reread and retry configuration; optional `server` forces a
+  named reconnect, and a concurrent connect is `BUSY`. Runs and background
+  agents retain connection snapshots until they finish. Session grants bind
+  to the endpoint and schema, and checkpoint restore invalidates configured
+  MCP grants.
 - The Skill table (40 bytes, Revision 30) adds `set_overrides`, Claude Code's
   per-Skill visibility in the project's local settings. Each Skill catalog
   descriptor entry now carries `argument_hint` and `user_invocable`, which a
@@ -284,6 +298,19 @@ empty `### Migration`.
 
 ### Migration
 
+- Configuration MCP is opt-in and cannot be combined with a catalog MCP
+  selection or used from a different workspace. `connect_configured` accepts
+  repeated calls and optional `server`; pending work returns `BUSY`.
+  Sessions in one Runtime share server state. Checkpoint restore invalidates
+  configured MCP grants before the Host reconnects and enables the policy.
+  Worktree tools now switch only their Session's root. Background and
+  `TaskBatch` approvals still fail closed, and Teamwork interviews still
+  require waiting for their return; neither difference is an asynchronous UI
+  or cancellation API.
+- Resource tools need no new C layout or SDK method: name them in the existing
+  tool lists and select an MCP tool from each catalog server they may reach.
+  A direct call to an unoffered tool, including `Write` when only `ApplyPatch`
+  is offered, now returns `unknown_tool` without asking the Host.
 - A Host using `RuntimeSettingsV1.state_dir` needs no new field; its Session
   workspace now writes state below that directory too.
 
@@ -319,6 +346,11 @@ empty `### Migration`.
 - A hand-written root validator expects 144 bytes, a non-null 80-byte `auth`
   table at offset 80 with all nine slots, a 56-byte `provider` table at 88
   with all six, a 40-byte `models` table at 96, a 16-byte `agents` table at
+  104, 32-byte `transcript`, `jobs` and `kg` tables at 112, 120 and 128 with
+  three slots each and a 16-byte `teamwork` table at 136, a 72-byte Session
+  table with eight slots, a 104-byte Session Control table with twelve, a
+  112-byte MCP table with thirteen slots, a 40-byte Skill table with four and a
+  104, a 40-byte `transcript` table at 112, a 48-byte `jobs` table at 120,
   104, a 40-byte `transcript` table at 112, a 56-byte `jobs` table at 120,
   a 32-byte `kg` table at 128 and a 40-byte `teamwork` table at 136, a 72-byte Session
   table with eight slots, a 144-byte Session Control table with seventeen, a
