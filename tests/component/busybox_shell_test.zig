@@ -1,6 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const cc = @import("cc");
+const cc = @import("test_core");
 const pfs = @import("platform").fs;
 
 fn pinnedBusybox(path_buf: *[std.fs.max_path_bytes:0]u8) !?[:0]const u8 {
