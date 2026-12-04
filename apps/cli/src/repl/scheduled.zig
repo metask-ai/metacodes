@@ -1,0 +1,94 @@
+const std = @import("std");
+const sdk = @import("agentcore-sdk");
+const Session = @import("../abi_session.zig").Session;
+const wire = sdk.types;
+
+pub const Job = struct {
+    kind: enum { scheduled },
+    id: []const u8,
+    next_fire_unix: i64,
+    recurring: ?[]const u8,
+};
+
+pub const Listing = struct {
+    revision: u64,
+    changed: bool,
+    scheduled: ?[]const Job,
+};
+
+pub const Prompts = struct { prompts: []const []const u8 };
+pub const Cancelled = struct { job: Job };
+pub const Error = error{ OutOfMemory, Refused, Busy, InvalidResponse };
+
+pub fn Response(comptime Body: type) type {
+    return struct {
+        arena: std.heap.ArenaAllocator,
+        value: Body,
+
+        pub fn deinit(self: *@This()) void {
+            self.arena.deinit();
+            self.* = undefined;
+        }
+    };
+}
+
+pub const Client = struct {
+    session: *Session,
+    last_status: u32 = wire.STATUS_OK,
+    diagnostic: [512]u8 = undefined,
+    diagnostic_len: usize = 0,
+
+    pub fn lastRefusal(self: *const Client) []const u8 {
+        return self.diagnostic[0..self.diagnostic_len];
+    }
+
+    pub fn list(self: *Client, gpa: std.mem.Allocator) Error!Response(Listing) {
+        return self.call(Listing, gpa, self.session.api.jobs().list(), "{}");
+    }
+
+    pub fn takeDue(self: *Client, gpa: std.mem.Allocator, limit: usize) Error!Response(Prompts) {
+        const encoded = try std.json.Stringify.valueAlloc(gpa, .{ .limit = limit }, .{});
+        defer gpa.free(encoded);
+        return self.call(Prompts, gpa, self.session.api.jobs().takeDue(), encoded);
+    }
+
+    pub fn cancel(self: *Client, gpa: std.mem.Allocator, id: []const u8) Error!Response(Cancelled) {
+        const encoded = try std.json.Stringify.valueAlloc(gpa, .{ .kind = "scheduled", .id = id }, .{});
+        defer gpa.free(encoded);
+        return self.call(Cancelled, gpa, self.session.api.jobs().cancel(), encoded);
+    }
+
+    fn call(self: *Client, comptime Body: type, gpa: std.mem.Allocator, slot: wire.SessionJsonRequestFnV1, encoded: []const u8) Error!Response(Body) {
+        var bytes = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.session.api.bufferRelease()(&bytes);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.session.api.bufferRelease()(&diagnostic);
+        const status = slot(self.session.handle, sdk.bytesView(encoded), &bytes, &diagnostic);
+        self.last_status = status;
+        self.diagnostic_len = 0;
+        if (status != wire.STATUS_OK) {
+            const failure = if (diagnostic.len > 0) diagnostic else bytes;
+            if (failure.ptr) |p| {
+                self.diagnostic_len = @intCast(@min(failure.len, self.diagnostic.len));
+                @memcpy(self.diagnostic[0..self.diagnostic_len], p[0..self.diagnostic_len]);
+            }
+            return switch (status) {
+                wire.STATUS_BUSY => error.Busy,
+                wire.STATUS_OUT_OF_MEMORY => error.OutOfMemory,
+                else => error.Refused,
+            };
+        }
+        const payload = if (bytes.ptr) |p| p[0..@intCast(bytes.len)] else return error.InvalidResponse;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const value = std.json.parseFromSliceLeaky(Body, arena.allocator(), payload, .{
+            .allocate = .alloc_always,
+            .duplicate_field_behavior = .@"error",
+            .ignore_unknown_fields = true,
+        }) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidResponse,
+        };
+        return .{ .arena = arena, .value = value };
+    }
+};

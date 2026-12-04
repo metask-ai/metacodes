@@ -54,6 +54,8 @@ const tee_backend_mod = @import("metacodes-internal").core.tee_backend;
 const diagnostics_backend_mod = @import("metacodes-internal").core.diagnostics_backend;
 pub const run_policy = @import("../app/run_policy.zig");
 pub const goal_commands = @import("goal_commands.zig");
+pub const loop_control = @import("loop_control.zig");
+pub const scheduled = @import("scheduled.zig");
 const run_journal = run_policy.journal;
 const tui_backend_mod = @import("tui/tui_backend.zig");
 const terminal_title = @import("tui/terminal_title.zig");
@@ -4872,25 +4874,8 @@ fn printGoalError(err: anyerror) void {
     cmd_output.print("\x1b[31m/goal failed: {s}\x1b[0m\n", .{msg});
 }
 
-pub const LoopCommand = union(enum) {
-    status: void,
-    off: void,
-    on: u32,
-    invalid: void,
-};
-
-pub fn parseLoopCommand(rest_raw: []const u8) LoopCommand {
-    const rest = std.mem.trim(u8, rest_raw, " \t");
-    if (rest.len == 0 or std.mem.eql(u8, rest, "status")) return .{ .status = {} };
-    if (std.mem.eql(u8, rest, "off") or std.mem.eql(u8, rest, "stop")) return .{ .off = {} };
-    if (std.mem.eql(u8, rest, "on") or std.mem.startsWith(u8, rest, "on ")) {
-        const n_raw = if (rest.len > 2) std.mem.trim(u8, rest[2..], " \t") else "";
-        const n = if (n_raw.len == 0) @as(u32, 10) else std.fmt.parseInt(u32, n_raw, 10) catch return .{ .invalid = {} };
-        if (n == 0) return .{ .invalid = {} };
-        return .{ .on = n };
-    }
-    return .{ .invalid = {} };
-}
+pub const LoopCommand = loop_control.Command;
+pub const parseLoopCommand = loop_control.parse;
 
 fn handleLoop(app: *app_mod.App, loop_remaining: *u32, rest: []const u8) void {
     switch (parseLoopCommand(rest)) {
@@ -4935,7 +4920,6 @@ fn printLoopStatus(app: *const app_mod.App, loop_remaining: u32) void {
 }
 
 fn shouldRunLoopContinuation(app: *const app_mod.App, loop_remaining: u32, queued_count: usize) bool {
-    if (app.cron_registry.pendingWakeup() != null) return false;
     const goal_status = if (app.goal_state.current) |g| g.status else null;
     return shouldRunLoopContinuationInput(.{
         .loop_enabled = loop_remaining > 0,
@@ -4943,6 +4927,7 @@ fn shouldRunLoopContinuation(app: *const app_mod.App, loop_remaining: u32, queue
         .queued_count = queued_count,
         .goal_status = goal_status,
         .aborted = app.abort.isAborted(),
+        .wakeup_pending = app.cron_registry.pendingWakeup() != null,
     });
 }
 
@@ -4967,15 +4952,17 @@ pub const LoopGateInput = struct {
     queued_count: usize,
     goal_status: ?goal_mod.Status,
     aborted: bool,
+    wakeup_pending: bool = false,
 };
 
 pub fn shouldRunLoopContinuationInput(input_state: LoopGateInput) bool {
-    if (!input_state.loop_enabled or input_state.loop_remaining == 0) return false;
-    if (input_state.queued_count > 0) return false;
-    const status = input_state.goal_status orelse return false;
-    if (status != .active) return false;
-    if (input_state.aborted) return false;
-    return true;
+    return (loop_control.Gate{
+        .remaining = if (input_state.loop_enabled) input_state.loop_remaining else 0,
+        .queued_count = input_state.queued_count,
+        .goal_active = if (input_state.goal_status) |status| status == .active else false,
+        .aborted = input_state.aborted,
+        .wakeup_pending = input_state.wakeup_pending,
+    }).ready();
 }
 
 /// The agent loop charged the goal (`App.goal_meter`); a budget it used up
