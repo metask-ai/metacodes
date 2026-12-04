@@ -242,6 +242,10 @@ const EventTramp = struct {
         const self: *@This() = @ptrCast(@alignCast(state));
         self.be.emitEvent(self.session, .{ .tasks_changed = ev });
     }
+    fn notificationCb(state: *anyopaque, message: []const u8) void {
+        const self: *@This() = @ptrCast(@alignCast(state));
+        self.be.emitEvent(self.session, .{ .notification = .{ .message = message } });
+    }
 };
 
 /// Auto-compact 阈值下限:避免 catalog 返回异常小值(测试 mock、未知模型)导致每 turn 都 compact。
@@ -600,6 +604,7 @@ pub const Options = struct {
     /// Skill 集合(Task 工具 subagent preload_skills 字段用)。
     skills_set: ?*const @import("../skills/skill.zig").SkillSet = null,
     hide_deferred_tools: bool = false,
+    host_notifications: bool = false,
     /// Borrowed immutable upper bound for this execution context. The owner
     /// keeps it alive until this synchronous Run and all tool workers quiesce.
     execution_policy: ?tools_mod.ToolExecutionPolicy = null,
@@ -4934,6 +4939,7 @@ const TurnDriver = struct {
                 .ctx = @ptrCast(&event_tramp),
                 .agentFn = &EventTramp.agentCb,
                 .tasksFn = &EventTramp.tasksCb,
+                .notificationFn = if (opts.host_notifications) &EventTramp.notificationCb else null,
             };
         }
 

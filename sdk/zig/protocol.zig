@@ -442,6 +442,10 @@ pub const CoreEvent = union(enum) {
     /// out (`budget_limited`), or the Run ended and its usage and time are on
     /// the goal.
     goal_updated: Goal,
+    /// The model asked the Host to notify the user with `PushNotification`.
+    notification: struct {
+        message: []const u8,
+    },
     stream_done,
 };
 
@@ -859,6 +863,7 @@ pub fn decodeCoreEvent(allocator: std.mem.Allocator, encoded: []const u8) Decode
                 return error.InvalidPayload,
             .model_error => |value| if (value.run_id == 0 or value.message.len == 0 or value.attempts == 0)
                 return error.InvalidPayload,
+            .notification => |value| if (value.message.len == 0) return error.InvalidPayload,
             else => {},
         }
         return .{ .arena = arena, .value = .{ .known = known } };
