@@ -36,6 +36,7 @@ pub const compact_kernel = @import("metacodes-coding").core.compact_kernel;
 pub const compaction_control = @import("metacodes-coding").core.compaction_control; // durable-state owner seam into Run compaction (#430)
 pub const message = @import("metacodes-kernel").message;
 pub const subagent = @import("metacodes-coding").core.subagent;
+pub const ephemeral_query = @import("metacodes-coding").core.ephemeral_query;
 pub const tool_exec = @import("metacodes-coding").core.tool_exec;
 pub const execution_effect = @import("metacodes-guard").core.execution_effect;
 pub const response_candidate = @import("metacodes-coding").core.response_candidate; // candidate Provider response -> Conversation commit boundary

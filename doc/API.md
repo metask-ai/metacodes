@@ -34,6 +34,15 @@ to apply these built-in offer gates, including platform registration.
 ToolSearch additionally applies the request, policy and provider capability
 filters; name resolution keeps teams and TinyKG names available.
 
+Zig source callers share the CLI's `/btw` and `/recap` construction from an
+idle Conversation through `ephemeral_query.buildPrompt`: a
+`Query.side_question` carries its question,
+and `Query.recap` requires at least two Conversation records. The returned
+prompt labels injected user-role text as `Host` and preserves the CLI's bytes.
+`ephemeral_query.run` executes that prompt in one child turn using the supplied
+provider, tools, permission context and abort signal, without adding a system
+prompt or initial context. Free both returned byte slices with their allocator.
+
 On Windows, when the Bash tool runs PowerShell or cmd because Git Bash is not
 installed, the CLI and the Zig `AgentRuntime`'s default `coding` and
 `offline-coding` profiles add `Grep` and `Glob`, provided ripgrep resolves.

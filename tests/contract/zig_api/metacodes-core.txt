@@ -1338,6 +1338,21 @@ metacodes-core.subagent.SpawnOptions.mcp_late: ?@import("mcp_session.zig").McpLa
 metacodes-core.subagent.SpawnOptions.transcript_out: ?*ChildTranscript = null
 metacodes-core.subagent.spawnAgent: fn spawnAgent( allocator: std.mem.Allocator, prov: provider_mod.Provider, anthropic_client: ?*client_mod.Client, tool_defs: []const json_mod.ToolDefinition, permission_ctx: *const permission_mod.PermissionContext, abort: ?*const AbortSignal, prompt: []const u8, opts: SpawnOptions, ) !SubagentResult
 metacodes-core.subagent.spawnAgentSink: fn spawnAgentSink( allocator: std.mem.Allocator, prov: provider_mod.Provider, anthropic_client: ?*client_mod.Client, tool_defs: []const json_mod.ToolDefinition, permission_ctx: *const permission_mod.PermissionContext, abort: ?*const AbortSignal, prompt: []const u8, opts: SpawnOptions, backend: *const ui_backend.UiBackend, ) !SubagentResult
+metacodes-core.ephemeral_query: file
+metacodes-core.ephemeral_query.Query: union(enum)
+metacodes-core.ephemeral_query.Query.side_question: []const u8
+metacodes-core.ephemeral_query.Query.recap
+metacodes-core.ephemeral_query.Error: const = error{ OutOfMemory, EmptyQuestion, NotEnoughConversation }
+metacodes-core.ephemeral_query.Execution: struct
+metacodes-core.ephemeral_query.Execution.provider: ai.api.provider.Provider
+metacodes-core.ephemeral_query.Execution.anthropic_client: ?*ai.client.Client
+metacodes-core.ephemeral_query.Execution.tool_defs: []const ai.json.ToolDefinition
+metacodes-core.ephemeral_query.Execution.permission_ctx: *const guard.permission_root.PermissionContext
+metacodes-core.ephemeral_query.Execution.abort: ?*const AbortSignal
+metacodes-core.ephemeral_query.Execution.session_id: kernel.session_id.SessionId
+metacodes-core.ephemeral_query.Execution.preview: ai.preview.Features
+metacodes-core.ephemeral_query.buildPrompt: fn buildPrompt(allocator: std.mem.Allocator, conversation: *const kernel.conversation.Conversation, query: Query) Error![]u8
+metacodes-core.ephemeral_query.run: fn run(allocator: std.mem.Allocator, prompt: []const u8, execution: Execution) ![]u8
 metacodes-core.tool_exec: file
 metacodes-core.tool_exec.MAX_TOOL_CONCURRENCY: const usize = 8
 metacodes-core.tool_exec.MAX_TOOL_ERROR_PAYLOAD_BYTES_V1: const usize = 1024 * 1024

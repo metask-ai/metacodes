@@ -27,6 +27,7 @@ pub const core = struct {
     pub const delivery_cadence = @import("core/delivery_cadence.zig");
     pub const diagnostics_backend = @import("core/diagnostics_backend.zig");
     pub const doctor = @import("core/doctor.zig");
+    pub const ephemeral_query = @import("core/ephemeral_query.zig");
     pub const evaluation_backend = @import("core/evaluation_backend.zig");
     pub const file_config = @import("core/file_config.zig");
     pub const file_reference = @import("core/file_reference.zig");
