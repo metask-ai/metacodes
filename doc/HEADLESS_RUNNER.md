@@ -101,10 +101,12 @@ so a broken install can still be repaired. `teamwork` still goes through
 
 `feedback reproduce` is split, since the runner opens no interactive session.
 The runner restores the report's session and never resumes it; given
-`--restored-json` it also prints one JSON line on stdout, `{"session_id",
-"state_root","model"}`. Without `--no-resume`, `metacodes feedback reproduce`
-starts the runner as a child with `--restored-json` added (stderr passed
-through, stdout read), and on success opens the session itself as
+`--restored-json <file>` it also writes one JSON line to that file,
+`{"session_id","state_root","model"}`. Without `--no-resume`, `metacodes
+feedback reproduce` runs the runner as a child in the same process group,
+with stdin, stdout and stderr inherited and `--restored-json` naming a
+temporary file, so Ctrl+C stops both; on success it opens the session itself
+as
 `metacodes --state-dir <root> --resume <id> [--model <model>]`. With
 `--no-resume`, or for its help and usage errors, it hands the command over
 like the others.

@@ -63,26 +63,17 @@ pub fn reproduceThenOpen(arena: std.mem.Allocator, argv: []const [:0]const u8, c
     const runner = runnerPath(arena, "feedback", command_name);
     var args: std.ArrayList([:0]const u8) = .empty;
     args.appendSlice(arena, argv[1..]) catch std.process.exit(2);
+    const json_path = std.fmt.allocPrintSentinel(arena, "{s}{c}metacodes-restored-{d}.json", .{ paths.tempDir(), std.fs.path.sep, process.currentPid() }, 0) catch std.process.exit(2);
     args.append(arena, "--restored-json") catch std.process.exit(2);
-    const child = process.spawnPipesWith(childArgv(arena, runner, args.items), .{ .inherit_env = true, .stderr_fd = 2 }) catch |err| {
+    args.append(arena, json_path) catch std.process.exit(2);
+    const code = process.runInherit(childArgv(arena, runner, args.items), true) catch |err| {
         std.debug.print("error: cannot start {s}: {s}\n", .{ runner, @errorName(err) });
         std.process.exit(2);
     };
-    child.closeStdin();
-    var out: std.ArrayList(u8) = .empty;
-    var buf: [4096]u8 = undefined;
-    while (true) {
-        const n = child.read(&buf);
-        if (n <= 0) break;
-        out.appendSlice(arena, buf[0..@intCast(n)]) catch std.process.exit(2);
-    }
-    child.closeStdout();
-    const code = while (true) switch (child.tryWait()) {
-        .running => @import("platform").sync.sleepMs(10),
-        .exited => |exit_code| break exit_code,
-    };
+    const restored_line = readSmall(arena, json_path);
+    pfs.unlinkPath(json_path) catch {};
     if (code != 0) std.process.exit(@intCast(std.math.clamp(code, 1, 255)));
-    const restored = std.json.parseFromSliceLeaky(RestoredSession, arena, std.mem.trim(u8, out.items, " \r\n"), .{}) catch {
+    const restored = std.json.parseFromSliceLeaky(RestoredSession, arena, std.mem.trim(u8, restored_line, " \r\n"), .{}) catch {
         std.debug.print("error: {s} did not report the restored session\n", .{runner});
         std.process.exit(1);
     };
@@ -100,6 +91,20 @@ pub fn reproduceThenOpen(arena: std.mem.Allocator, argv: []const [:0]const u8, c
         resume_args.append(arena, arena.dupeZ(u8, arg) catch std.process.exit(2)) catch std.process.exit(2);
     };
     replaceWith(childArgv(arena, arena.dupeZ(u8, self) catch std.process.exit(2), resume_args.items));
+}
+
+fn readSmall(arena: std.mem.Allocator, path: [:0]const u8) []const u8 {
+    const fd = pfs.open(path.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    if (fd < 0) return "";
+    defer pfs.close(fd);
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [4096]u8 = undefined;
+    while (out.items.len < 64 * 1024) {
+        const n = pfs.read(fd, &buf);
+        if (n <= 0) break;
+        out.appendSlice(arena, buf[0..@intCast(n)]) catch return "";
+    }
+    return out.items;
 }
 
 const RestoredSession = struct {

@@ -29,12 +29,15 @@ pub fn run(args: anytype, gpa: std.mem.Allocator, io: std.Io, state_root: []cons
         return 2;
     }
     var source: ?[]const u8 = null;
-    var restored_json = false;
+    var restored_json: ?[]const u8 = null;
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--no-resume")) {
             continue;
         } else if (std.mem.eql(u8, arg, "--restored-json")) {
-            restored_json = true;
+            restored_json = args.next() orelse {
+                std.debug.print("error: --restored-json needs a file\n{s}", .{usage});
+                return 2;
+            };
         } else if (source == null and !std.mem.startsWith(u8, arg, "-")) {
             source = arg;
         } else {
@@ -59,13 +62,15 @@ pub fn run(args: anytype, gpa: std.mem.Allocator, io: std.Io, state_root: []cons
     };
     std.debug.print("{s}", .{restored.summary});
     std.debug.print("Restored as session {s} in {s}\n", .{ restored.session_id, restored.session_dir });
-    if (!restored_json) {
+    const json_path = restored_json orelse {
         std.debug.print("Resume it with: metacodes --resume {s}\n", .{restored.session_id});
         return 0;
-    }
+    };
     const restored_line = std.json.Stringify.valueAlloc(arena, RestoredSession{ .session_id = restored.session_id, .state_root = state_root, .model = restored.model }, .{}) catch return 1;
-    _ = platform.fs.writeAll(1, restored_line);
-    _ = platform.fs.writeAll(1, "\n");
+    util_fs.writeAtomicPrivate(arena, json_path, restored_line) catch |err| {
+        std.debug.print("error: cannot write {s} ({s})\n", .{ json_path, @errorName(err) });
+        return 1;
+    };
     return 0;
 }
 

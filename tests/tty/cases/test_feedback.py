@@ -247,3 +247,63 @@ def test_reproduce_restores_a_reported_session_that_resumes(bin_path):
     screen = screen_of(raw)
     assert "Resumed session (2 messages)" in screen, screen
     assert "remember HERON-42" in screen, screen
+
+
+def test_ctrl_c_while_reproduce_downloads_stops_everything_and_restores_nothing(bin_path):
+    if os.name != "posix":
+        return
+    import signal
+    import socket
+    state = case_tmpdir("cc-tty-feedback-cancel-")
+    project = case_tmpdir("cc-tty-feedback-cancel-project-")
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+    port = listener.getsockname()[1]
+    held = []
+    stop = threading.Event()
+
+    def hold():
+        listener.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                conn, _ = listener.accept()
+                held.append(conn)
+            except OSError:
+                continue
+
+    threading.Thread(target=hold, daemon=True).start()
+    env = dict(os.environ, METACODES_HOME=state, HOME=state,
+               METACODES_FEEDBACK_URL="http://127.0.0.1:%d" % port, METACODES_FEEDBACK_TOKEN="test-token")
+    proc = subprocess.Popen([os.path.abspath(bin_path), "feedback", "reproduce", "FB-20261203-ABCDEFGH"],
+                            cwd=project, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            start_new_session=True)
+    try:
+        deadline = time.time() + 15
+        while not held and time.time() < deadline:
+            time.sleep(0.05)
+        assert held, "the runner never asked the feedback service for the report"
+        os.killpg(proc.pid, signal.SIGINT)
+        proc.wait(timeout=10)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            listing = subprocess.run(["ps", "-A", "-ww", "-o", "pid=,command="], stdout=subprocess.PIPE,
+                                     text=True, errors="replace").stdout
+            left = []
+            for line in listing.splitlines():
+                fields = line.split()
+                if len(fields) > 3 and os.path.basename(fields[1]) in ("metacodes", "metacodes-runner") \
+                        and fields[2:4] == ["feedback", "reproduce"]:
+                    left.append(line)
+            if not left:
+                break
+            time.sleep(0.2)
+        assert not left, "still reproducing the report after Ctrl+C: %r" % left
+        assert glob.glob(os.path.join(state, "projects", "*", "*", "transcript.jsonl")) == []
+    finally:
+        stop.set()
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+        for conn in held:
+            conn.close()
+        listener.close()

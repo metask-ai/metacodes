@@ -435,7 +435,7 @@ Ctrl+C、等它结束并带回退出码（`platform.process.execReplacing`）。
 |---|---|
 | `teamwork run`、`status`、`resume` 和 teamwork MCP 服务 | 能，运行器已接受同样的参数；等 META-367 a2 合入后做 |
 | 打印模式（`-p`、`-`、`--resume-response`） | 能，运行器就是为它写的（`doc/HEADLESS_RUNNER.md`） |
-| `feedback reproduce` | 已做：运行器恢复（`--restored-json` 报告会话），TUI 打开 |
+| `feedback reproduce` | 已做：运行器恢复（`--restored-json <文件>` 报告会话），TUI 在同一进程组里等它结束后打开 |
 | `/feedback`、`/bug` 和报错上报（`repl/feedback_flow.zig`、`main.zig` 的 `feedback.build`） | 不能：在 REPL 里交互，上传用 Metask 凭据和内核的 HTTP 栈。要么给 ABI 加一张反馈表，要么随切 Session 时把它作为宿主的一个运行器子命令（如 `feedback submit`）；待定 |
 | 交互会话、`--web`、`serve` 和其余各组 | 不能，它们是 TUI 自己的运行路径，要经 ABI Session |
 
