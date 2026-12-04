@@ -68,7 +68,17 @@ pub fn serve(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mo
 
     defer {
         if (registered) host.stopDriver();
-        abi.stop();
+        while (true) {
+            abi.stop() catch |err| {
+                if (err == error.Busy) {
+                    time.sleepMs(1);
+                    continue;
+                }
+                log.err("daemon", "session background stop failed: {s}: {s}", .{ @errorName(err), session.lastRefusal() });
+                break;
+            };
+            break;
+        }
         reg.shutdownAll();
     }
     try reg.put(host);

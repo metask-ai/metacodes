@@ -573,10 +573,10 @@ pub const WebAbi = struct {
         return @import("metacodes-base").util.span_store.readAsRequest(allocator, directory, @import("metacodes-base").version.semver);
     }
 
-    pub fn stop(self: *WebAbi) void {
+    pub fn stop(self: *WebAbi) abi_session.Error!void {
         _ = self.mutex.lock();
         defer _ = self.mutex.unlock();
-        self.session.stop();
+        try self.session.stopBackgroundWork();
     }
 
     pub fn takeLeadSubmission(self: *WebAbi, allocator: std.mem.Allocator) ?Submission {

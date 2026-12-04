@@ -60,7 +60,7 @@ pub const Usage = struct {
     }
 };
 
-pub const Error = error{ OutOfMemory, Refused };
+pub const Error = error{ OutOfMemory, Refused, Busy };
 
 pub const Session = struct {
     gpa: std.mem.Allocator,
@@ -159,8 +159,14 @@ pub const Session = struct {
         self.handle = null;
     }
 
-    pub fn stop(self: *Session) void {
-        self.destroyHandle();
+    pub fn stopBackgroundWork(self: *Session) Error!void {
+        const handle = self.handle orelse return error.Refused;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const status = self.api.jobs().stopAll()(handle, &diagnostic);
+        self.settle(status, &diagnostic) catch |err| {
+            if (status == wire.STATUS_BUSY) return error.Busy;
+            return err;
+        };
     }
 
     pub fn lastRefusal(self: *const Session) []const u8 {

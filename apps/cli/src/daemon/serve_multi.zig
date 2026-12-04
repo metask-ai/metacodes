@@ -389,7 +389,7 @@ pub const MultiDaemon = struct {
         while (slot) |s| : (slot = s.next_stopping) s.host.signalStop();
         while (stopping) |s| {
             stopping = s.next_stopping;
-            md.retire(s);
+            md.retire(s) catch |err| log.err("daemon", "session {s} stop failed: {s}: {s}", .{ s.id.asSlice(), @errorName(err), s.abi.session.lastRefusal() });
         }
         if (md.srv) |srv| {
             if (!srv.stopDrained()) md.transports_drained = false;
@@ -401,9 +401,7 @@ pub const MultiDaemon = struct {
         md.uds = null;
         md.reap();
         if (md.stats().retired > 0) {
-            // Only when a transport left a connection thread running: it may still
-            // hold a lease, so that session's memory is left alone.
-            log.warn("daemon", "stop: a destroyed session is still leased after the transports stopped; leaking it", .{});
+            log.warn("daemon", "stop: a session has not finished closing; retaining its resources", .{});
         }
     }
 
@@ -505,7 +503,10 @@ pub const MultiDaemon = struct {
             md.unpublishLocked(entry.value);
             break :slot entry.value;
         };
-        md.retire(slot);
+        md.retire(slot) catch |err| {
+            log.err("daemon", "session {s} stop failed: {s}: {s}", .{ slot.id.asSlice(), @errorName(err), slot.abi.session.lastRefusal() });
+            return error.StopFailed;
+        };
     }
 
     /// A slot leaves the live set (the caller takes it out of the table):
@@ -522,9 +523,9 @@ pub const MultiDaemon = struct {
     /// A closing slot: stop and join its driver and its background work,
     /// close its journal (after `session_lifecycle.closed`, so a stream sees
     /// the run end and then the session close), and hand it to the reaper.
-    fn retire(md: *MultiDaemon, slot: *SessionSlot) void {
+    fn retire(md: *MultiDaemon, slot: *SessionSlot) !void {
         slot.host.stopDriver();
-        slot.abi.stop();
+        try slot.abi.stop();
         // Then the work the driver started beside itself: background agent
         // jobs, teammates, background shells. They write into the session
         // directory, and a destroy stops the session's work at once; only its
@@ -657,7 +658,6 @@ pub const MultiDaemon = struct {
         std.debug.assert(slot.refs.load(.acquire) == 0);
         if (slot.wired) {
             slot.host.stopDriver();
-            slot.abi.stop();
             slot.host.destroy(); // join (if still running) + journal/inbox
             slot.abi.session.close();
             slot.abi.deinit();

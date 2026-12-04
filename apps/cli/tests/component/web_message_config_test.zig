@@ -1078,7 +1078,7 @@ const DaemonHost = struct {
         self.host.journal.close();
         self.srv.stop();
         self.host.stopDriver();
-        self.abi.stop();
+        self.abi.stop() catch |err| std.debug.panic("daemon background stop failed: {s}", .{@errorName(err)});
         self.host.destroy();
         self.abi.session.close();
         self.abi.deinit();

@@ -1340,6 +1340,13 @@ characters.
 | `POST /sessions/<id>/resume` | `200 {"session_id":"<id>","live":true}` when the session is live, `404` otherwise; it loads nothing (a caller restores with `create {"resume":true}`). |
 | `POST /sessions/<id>/destroy` | `200 {"ok":true,"session_id":"<id>"}` once the session's work has stopped and been joined: its driver (an in-flight run is aborted and its provider request cancelled) and its background work (background agent jobs, swarm teammates, background shell commands); `404` when it is not live. From then on the id resolves nowhere (`/s/<id>/...` is 404); every `GET /s/<id>/events` stream and UDS `attach` receives the aborted run's last events, then `session_lifecycle.closed`, then its transport's close, and ends. The destroy never waits for such readers: the session's memory is freed once the last request using it has finished, normally milliseconds later. Until then the session still owns its directory, and a create with its id answers `409 {"error":"session is still closing"}`; retry. The persisted transcript stays. |
 
+The ABI daemon joins the driver before calling `jobs.stop_all`. A successful
+stop keeps the Session handle readable for existing leases; only the last
+release destroys it. If background stopping fails, destroy answers
+`500 {"error":"session background work did not stop"}` instead of reporting
+success. That session remains closing, retains its resources and id, and is
+not reaped; a busy ABI result is not treated as completed shutdown.
+
 `--max-sessions M` (default 32, M ≥ 1 and ≥ N) caps live sessions; a session
 being destroyed no longer counts. With `--sessions 0` the daemon starts with no
 session. The UDS `list` op lists the same live sessions.

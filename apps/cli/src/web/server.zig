@@ -214,6 +214,7 @@ pub const CreateError = error{
 pub const DestroyError = error{
     /// Not a live session: unknown, or already being destroyed (404).
     UnknownSession,
+    StopFailed,
 };
 
 /// Dynamic session lifecycle (#254), present only for the multi-session
@@ -944,6 +945,7 @@ fn serveLifecycle(fd: net.Socket, allocator: std.mem.Allocator, method: []const 
             const id = SessionId.fromSlice(text) orelse return writeError(fd, "404 Not Found", "unknown session");
             lifecycle.destroy(lifecycle.ctx, id) catch |err| switch (err) {
                 error.UnknownSession => return writeError(fd, "404 Not Found", "unknown session"),
+                error.StopFailed => return writeError(fd, "500 Internal Server Error", "session background work did not stop"),
             };
             var buffer: [64]u8 = undefined;
             const json = std.fmt.bufPrint(&buffer, "{{\"ok\":true,\"session_id\":\"{s}\"}}", .{id.asSlice()}) catch unreachable;
