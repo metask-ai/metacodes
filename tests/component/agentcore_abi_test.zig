@@ -3604,14 +3604,25 @@ test "L2 SDK rejects API tables that violate rigid v1 discovery" {
         @field(child, field.name) = null;
         var root = actual.*;
         root.session = &child;
-        try std.testing.expectError(error.UnsupportedAbi, sdk.Api.validate(&root));
+        if (comptime std.mem.eql(u8, field.name, "run_input_constrained")) {
+            const compatible = try sdk.Api.validate(&root);
+            try std.testing.expect(compatible.session().runInputConstrained() == null);
+        } else {
+            try std.testing.expectError(error.UnsupportedAbi, sdk.Api.validate(&root));
+        }
     }
     inline for (std.meta.fields(wire.SessionControlApiV1)[2..]) |field| {
         var child = actual.session_control.?.*;
         @field(child, field.name) = null;
         var root = actual.*;
         root.session_control = &child;
-        try std.testing.expectError(error.UnsupportedAbi, sdk.Api.validate(&root));
+        if (comptime std.mem.eql(u8, field.name, "initialize") or std.mem.eql(u8, field.name, "export_state")) {
+            const compatible = try sdk.Api.validate(&root);
+            try std.testing.expect(compatible.sessionControl().initialize() == null);
+            try std.testing.expect(compatible.sessionControl().exportState() == null);
+        } else {
+            try std.testing.expectError(error.UnsupportedAbi, sdk.Api.validate(&root));
+        }
     }
     inline for (std.meta.fields(wire.SkillApiV1)[2..]) |field| {
         var child = actual.skill.?.*;
@@ -4080,22 +4091,27 @@ test "L2 public MCP checkpoint restore facade preserves Conversation under narro
 
     var schema_revision_bytes: [4]u8 = undefined;
     @memcpy(&schema_revision_bytes, checkpoint.bytes.items[16..20]);
-    std.mem.writeInt(u32, checkpoint.bytes.items[16..20], 2, .little);
-    source = checkpoint.source();
-    restore_config.source = &source;
-    try std.testing.expectEqual(
-        wire.STATUS_CHECKPOINT_UNSUPPORTED,
-        api.sessionControl().restore()(
-            runtime,
-            &restore_config,
-            &callbacks,
-            &session,
-            &restore_report,
-            &diagnostic,
-        ),
-    );
-    try std.testing.expect(session == null);
-    api.bufferRelease()(&diagnostic);
+    for ([_]struct { schema: u32, status: u32 }{
+        .{ .schema = 2, .status = wire.STATUS_CHECKPOINT_CORRUPT },
+        .{ .schema = 99, .status = wire.STATUS_CHECKPOINT_UNSUPPORTED },
+    }) |invalid| {
+        std.mem.writeInt(u32, checkpoint.bytes.items[16..20], invalid.schema, .little);
+        source = checkpoint.source();
+        restore_config.source = &source;
+        try std.testing.expectEqual(
+            invalid.status,
+            api.sessionControl().restore()(
+                runtime,
+                &restore_config,
+                &callbacks,
+                &session,
+                &restore_report,
+                &diagnostic,
+            ),
+        );
+        try std.testing.expect(session == null);
+        api.bufferRelease()(&diagnostic);
+    }
     @memcpy(checkpoint.bytes.items[16..20], &schema_revision_bytes);
 
     var abi_revision_bytes: [4]u8 = undefined;

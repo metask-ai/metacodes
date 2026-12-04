@@ -651,7 +651,7 @@ pub fn main(init: std.process.Init) !void {
     if (argv.len == 3 and std.mem.eql(u8, argv[1], settings_child_flag)) return runtimeSettingsChild(argv[2]);
     const api = try sdk.Api.discover();
     if (api.raw.abi_revision != wire.ABI_REVISION) return error.UnexpectedRevision;
-    const legacy = try sdk.Api.fromRaw(sdk.metask_agentcore_get_api(wire.ABI_VERSION_V1));
+    const legacy = try sdk.Api.validate(sdk.metask_agentcore_get_api(wire.ABI_VERSION_V1));
     if (legacy.raw.session.?.struct_size != 72 or legacy.raw.session_control.?.struct_size != 144 or
         legacy.session().runInputConstrained() != null or legacy.sessionControl().initialize() != null or
         legacy.sessionControl().exportState() != null) return error.UnexpectedLegacySurface;
