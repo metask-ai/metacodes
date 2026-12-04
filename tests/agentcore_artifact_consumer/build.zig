@@ -164,6 +164,7 @@ pub fn build(b: *std.Build) void {
     verifyTextArtifact(b, zig_build_path, manifest_contract.fileSha256(manifest.value.files, "bindings/zig/build.zig").?);
     verifyTextArtifact(b, zig_zon_path, manifest_contract.fileSha256(manifest.value.files, "bindings/zig/build.zig.zon").?);
     verifyTextArtifact(b, sdk_path, manifest_contract.fileSha256(manifest.value.files, "bindings/zig/src/root.zig").?);
+    verifyTextArtifact(b, b.pathJoin(&.{ bundle_root, "bindings/zig/src/request_gate.zig" }), manifest_contract.fileSha256(manifest.value.files, "bindings/zig/src/request_gate.zig").?);
     verifyTextArtifact(b, protocol_path, manifest_contract.fileSha256(manifest.value.files, "bindings/zig/src/protocol.zig").?);
     verifyTextArtifact(b, types_path, manifest_contract.fileSha256(manifest.value.files, "bindings/zig/src/types.zig").?);
     verifyTextArtifact(b, cargo_path, manifest_contract.fileSha256(manifest.value.files, "bindings/rust/Cargo.toml").?);
@@ -171,6 +172,7 @@ pub fn build(b: *std.Build) void {
     verifyTextArtifact(b, rust_link_config_path, manifest_contract.fileSha256(manifest.value.files, "bindings/rust/link.cfg").?);
     verifyTextArtifact(b, rust_build_path, manifest_contract.fileSha256(manifest.value.files, "bindings/rust/build.rs").?);
     verifyTextArtifact(b, rust_lib_path, manifest_contract.fileSha256(manifest.value.files, "bindings/rust/src/lib.rs").?);
+    verifyTextArtifact(b, b.pathJoin(&.{ bundle_root, "bindings/rust/src/constraints.rs" }), manifest_contract.fileSha256(manifest.value.files, "bindings/rust/src/constraints.rs").?);
     verifyTextArtifact(b, rust_raw_path, manifest_contract.fileSha256(manifest.value.files, "bindings/rust/src/raw.rs").?);
     verifyTextArtifact(b, rust_link_probe_path, manifest_contract.fileSha256(manifest.value.files, "bindings/rust/examples/link_probe.rs").?);
     verifyTextArtifact(b, readme_path, manifest_contract.fileSha256(manifest.value.files, "README.md").?);
