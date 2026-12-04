@@ -2390,6 +2390,8 @@ pub const AgentSession = struct {
         const sid = self.session_id;
         const lender = self.permission_lender;
         if (self.agent_jobs) |*registry| registry.deinit();
+        if (self.swarm) |*s| s.deinit();
+        if (self.swarm_self_name) |n| allocator.free(n);
         if (self.kg) |kg| kg.destroy();
         if (self.first_context) |text| self.allocator.free(text);
         if (self.lsp) |service| service.shutdown();
@@ -2408,14 +2410,12 @@ pub const AgentSession = struct {
         self.workspace.deinit();
         self.prompt_profile.deinit();
         self.goal_state.deinit();
-        if (self.swarm) |*s| s.deinit();
         self.tier_tables.deinit();
         for (self.rsi_policies.items) |kept| {
             kept.deinit();
             self.allocator.destroy(kept);
         }
         self.rsi_policies.deinit(self.allocator);
-        if (self.swarm_self_name) |n| allocator.free(n);
         self.model_capabilities.deinit();
         if (self.last_prompt_manifest) |*manifest| manifest.deinit();
         allocator.free(self.artifact_root);
