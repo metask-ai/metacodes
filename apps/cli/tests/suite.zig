@@ -24,6 +24,7 @@ comptime {
     _ = @import("component/wire_line_parity_test.zig");
     _ = @import("component/web_abi_host_test.zig");
     _ = @import("component/repl_abi_host_test.zig");
+    _ = @import("component/repl_run_inputs_test.zig");
     _ = @import("component/openrouter_login_test.zig");
     _ = @import("component/kimi_code_provider_test.zig");
     _ = @import("component/plugin_runtime_test.zig");

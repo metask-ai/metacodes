@@ -3,6 +3,8 @@ const sdk = @import("agentcore-sdk");
 const abi_session = @import("../abi_session.zig");
 const TuiBackend = @import("tui/tui_backend.zig").TuiBackend;
 const PermissionChoice = @import("tui/dialog/permission.zig").PermissionChoice;
+const run_inputs = @import("run_inputs.zig");
+const paste = @import("paste.zig");
 
 pub const Notifications = struct {
     ctx: *anyopaque,
@@ -10,16 +12,67 @@ pub const Notifications = struct {
 };
 
 pub const Adapter = struct {
+    const Run = struct {
+        session: *abi_session.Session,
+        id: u64,
+        inputs: *run_inputs.Pending,
+    };
+
     notifications: Notifications,
     backend: ?*TuiBackend = null,
+    active_run: ?Run = null,
+    input_failure: ?anyerror = null,
 
     pub fn host(self: *Adapter) abi_session.Host {
         return .{ .ctx = self, .on_event = onEvent, .on_ui_request = onUiRequest };
     }
+
+    pub fn beginRun(self: *Adapter, session: *abi_session.Session, id: u64, inputs: *run_inputs.Pending) void {
+        std.debug.assert(self.active_run == null and id > 0);
+        self.active_run = .{ .session = session, .id = id, .inputs = inputs };
+        self.input_failure = null;
+        inputs.observer = .{ .ctx = self, .show = showInput };
+    }
+
+    pub fn finishRun(self: *Adapter) !void {
+        const run = self.active_run orelse return;
+        try run.inputs.finish(run.session.last_input_counts.adopted);
+        run.inputs.observer = null;
+        self.active_run = null;
+    }
+
+    fn submit(ctx: *anyopaque, input_id: u64, text: []const u8) !u32 {
+        const self: *Adapter = @ptrCast(@alignCast(ctx));
+        const run = self.active_run orelse return error.NoActiveRun;
+        const expanded = if (self.backend) |backend|
+            if (backend.state_root.len > 0) paste.expandPlaceholders(run.session.gpa, backend.state_root, text) catch null else null
+        else
+            null;
+        defer if (expanded) |bytes| run.session.gpa.free(bytes);
+        const receipt = try run.session.submitInput(run.id, input_id, expanded orelse text);
+        return receipt.sequence;
+    }
+
+    fn showInput(ctx: *anyopaque, _: u64, text: []const u8) void {
+        const self: *Adapter = @ptrCast(@alignCast(ctx));
+        if (self.backend) |backend| backend.showQueuedInput(text);
+    }
 };
 
-fn onEvent(ctx: *anyopaque, _: u64, event: *const sdk.CoreEvent, _: []const u8) void {
+fn onEvent(ctx: *anyopaque, run_id: u64, event: *const sdk.CoreEvent, _: []const u8) void {
     const adapter: *Adapter = @ptrCast(@alignCast(ctx));
+    if (adapter.active_run) |run| {
+        if (run.id == run_id) {
+            if (event.* == .input_adopted) run.inputs.adopted(event.input_adopted.input_id);
+            const terminal = event.* == .run_state and switch (event.run_state.phase) {
+                .finalizing, .completed, .failed, .aborted, .poisoned => true,
+                else => false,
+            };
+            if (!terminal) run.inputs.submitQueued(.{ .ctx = adapter, .submit = Adapter.submit }) catch |err| {
+                adapter.input_failure = err;
+            };
+        }
+    }
     if (event.* == .notification) return adapter.notifications.send(adapter.notifications.ctx, event.notification.message);
     const backend = adapter.backend orelse return;
     backend.emitAbi(event);

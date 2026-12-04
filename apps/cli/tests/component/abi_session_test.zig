@@ -19,9 +19,14 @@ const Recorder = struct {
     events: usize = 0,
     text: std.ArrayList(u8) = .empty,
     gpa: std.mem.Allocator,
+    adapter: ?*cc.repl_abi_host.Adapter = null,
 
-    fn onEvent(ctx: *anyopaque, _: u64, event: *const sdk.CoreEvent, _: []const u8) void {
+    fn onEvent(ctx: *anyopaque, run_id: u64, event: *const sdk.CoreEvent, bytes: []const u8) void {
         const self: *Recorder = @ptrCast(@alignCast(ctx));
+        if (self.adapter) |adapter| {
+            const host = adapter.host();
+            host.on_event(host.ctx, run_id, event, bytes);
+        }
         self.events += 1;
         if (event.* == .text_chunk) self.text.appendSlice(self.gpa, event.text_chunk) catch {};
     }
@@ -29,6 +34,8 @@ const Recorder = struct {
     fn onUiRequest(_: *anyopaque, _: u64, _: *const sdk.UiRequest, _: std.mem.Allocator) cc.abi_session.UiResult {
         return .unavailable;
     }
+
+    fn notify(_: *anyopaque, _: []const u8) void {}
 };
 
 test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage, and saves its transcript" {
@@ -58,6 +65,9 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
     var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
     runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
     runtime_config.settings = &settings;
+    const builtins = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    runtime_config.builtin_tools = &builtins;
+    runtime_config.builtin_tool_count = builtins.len;
     var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
     var runtime: ?*wire.RuntimeHandle = null;
     try std.testing.expectEqual(wire.STATUS_OK, api.runtime().create()(&runtime_config, null, &runtime, &diagnostic));
@@ -73,6 +83,10 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
         .workspace_root = root,
         .workspace_home = root,
         .model = "test-model",
+        .allowed_tools = &.{"Bash"},
+        .new_session_id = "111111111111111111111111",
+        .run_control_flags = wire.RUN_CONTROL_RECORD_ABANDONED,
+        .run_journal_mode_code = wire.RUN_JOURNAL_DURABLE_WORKSPACE,
         .run_policy_json = "{\"project_instructions\":true}",
         .reload_hooks = false,
     }, .{ .ctx = &recorder, .on_event = Recorder.onEvent, .on_ui_request = Recorder.onUiRequest }) catch |err| {
@@ -82,18 +96,52 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
     defer session.close();
     try std.testing.expectEqualStrings("test-model", session.model);
     try std.testing.expectEqual(@as(usize, 24), session.session_id.len);
+    try std.testing.expectEqualStrings("111111111111111111111111", session.session_id);
     try std.testing.expectEqual(sdk.protocol.PermissionMode.full_access, session.permission_mode);
 
     var options = std.mem.zeroes(wire.RunOptionsV1);
     options.struct_size = @sizeOf(wire.RunOptionsV1);
     options.max_turns = 2;
+    var queue = cc.repl_msg_queue.MsgQueue.init(a);
+    defer queue.deinit();
+    try std.testing.expect(queue.push("queued input through ABI"));
+    var pending = cc.repl_run_inputs.Pending.init(a, &queue, 1);
+    defer pending.deinit();
+    var adapter: cc.repl_abi_host.Adapter = .{ .notifications = .{ .ctx = &recorder, .send = Recorder.notify } };
+    recorder.adapter = &adapter;
+    defer recorder.adapter = null;
+    adapter.beginRun(session, 1, &pending);
     const result = try session.runText(1, "hello", options);
+    try adapter.finishRun();
+    try std.testing.expect(adapter.input_failure == null);
+    try std.testing.expectEqual(@as(u32, 1), result.input_adopted_count);
+    try std.testing.expectEqual(@as(usize, 0), queue.len());
+    const request = server.requestAt(0) orelse return error.MissingRequest;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, request.body(), .{});
+    defer parsed.deinit();
+    const content = parsed.value.object.get("messages").?.array.items[0].object.get("content").?.array.items;
+    const prompt_index = for (content, 0..) |block, index| {
+        if (std.mem.eql(u8, "hello", block.object.get("text").?.string)) break index;
+    } else return error.MissingPrompt;
+    try std.testing.expect(prompt_index + 1 < content.len);
+    try std.testing.expectEqualStrings("queued input through ABI", content[prompt_index + 1].object.get("text").?.string);
     try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
     try std.testing.expect(recorder.events > 0);
     try std.testing.expectEqualStrings("done", recorder.text.items);
     const usage = session.usageTotals();
     try std.testing.expectEqual(@as(u64, 7), usage.input_tokens);
     try std.testing.expect(usage.output_tokens > 0);
+
+    const compacted = try session.compact(2);
+    try std.testing.expectEqual(wire.COMPACT_NO_CHANGE, compacted.outcome_code);
+    const shell = session.runShell(a, "printf abi-shell-output") catch |err| {
+        std.debug.print("shell refused: {s}\n", .{session.lastRefusal()});
+        return err;
+    };
+    defer a.free(shell);
+    try std.testing.expect(std.mem.indexOf(u8, shell, "abi-shell-output") != null);
+    try std.testing.expectError(error.Refused, session.rewindToUserMessage(0));
+    try session.rewindToUserMessage(1);
 
     var projects = try tmp.dir.openDir(std.testing.io, "state/projects", .{ .iterate = true });
     defer projects.close(std.testing.io);
@@ -104,4 +152,41 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
         if (std.mem.eql(u8, entry.basename, "transcript.jsonl") and std.mem.indexOf(u8, entry.path, session.session_id) != null) saved = true;
     }
     try std.testing.expect(saved);
+}
+
+fn refusedInput(_: ?*wire.SessionHandle, run_id: u64, _: ?*const wire.RunInputV1, _: ?*const wire.RunOptionsV1, out: ?*wire.RunResultV1, diagnostic: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    out.?.* = std.mem.zeroes(wire.RunResultV1);
+    if (run_id == 1) {
+        out.?.input_accepted_count = 2;
+        out.?.input_adopted_count = 1;
+    }
+    diagnostic.?.* = .{ .ptr = null, .len = 0 };
+    return wire.STATUS_CORE_ERROR;
+}
+
+test "L2 abi_session: a refused Run preserves input counts without carrying them into the next Run" {
+    const a = std.testing.allocator;
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var session_api = api.session().raw.*;
+    session_api.run_input = refusedInput;
+    var table = api.raw.*;
+    table.session = &session_api;
+    var recorder: Recorder = .{ .gpa = a };
+    defer recorder.text.deinit(a);
+    var storage: u8 = 0;
+    var session: cc.abi_session.Session = .{
+        .gpa = a,
+        .api = .{ .raw = &table },
+        .handle = @ptrCast(&storage),
+        .host = .{ .ctx = &recorder, .on_event = Recorder.onEvent, .on_ui_request = Recorder.onUiRequest },
+    };
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    try std.testing.expectError(error.Refused, session.runText(1, "input", options));
+    try std.testing.expectEqual(@as(u32, 2), session.last_input_counts.accepted);
+    try std.testing.expectEqual(@as(u32, 1), session.last_input_counts.adopted);
+    try std.testing.expectError(error.Refused, session.runText(2, "input", options));
+    try std.testing.expectEqual(@as(u32, 0), session.last_input_counts.accepted);
+    try std.testing.expectEqual(@as(u32, 0), session.last_input_counts.adopted);
 }

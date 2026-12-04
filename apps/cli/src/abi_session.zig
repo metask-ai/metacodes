@@ -13,8 +13,13 @@ pub const Config = struct {
     model: []const u8,
     allowed_tools: []const []const u8 = &.{},
     saved_session_id: []const u8 = "",
+    new_session_id: []const u8 = "",
     run_policy_json: []const u8 = "{}",
     reload_hooks: bool = true,
+    protocol_kind_code: u32 = wire.PROTOCOL_DEFAULT,
+    run_control_flags: u32 = 0,
+    run_journal_mode_code: u32 = wire.RUN_JOURNAL_EPHEMERAL,
+    team: ?*const wire.TeamConfigV1 = null,
 };
 
 pub const UiResult = union(enum) {
@@ -50,6 +55,11 @@ pub const Usage = struct {
 
 pub const Error = error{ OutOfMemory, Refused };
 
+pub const InputCounts = struct {
+    accepted: u32 = 0,
+    adopted: u32 = 0,
+};
+
 pub const Session = struct {
     gpa: std.mem.Allocator,
     api: sdk.Api,
@@ -62,6 +72,7 @@ pub const Session = struct {
     refusal: [512]u8 = undefined,
     refusal_len: usize = 0,
     model_error_json: []u8 = &.{},
+    last_input_counts: InputCounts = .{},
 
     pub fn open(gpa: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle, config: Config, host: Host) Error!*Session {
         const self = try gpa.create(Session);
@@ -80,6 +91,9 @@ pub const Session = struct {
         host_config.base_url = sdk.bytesView(config.base_url);
         host_config.workspace_root = sdk.bytesView(config.workspace_root);
         host_config.workspace_home = sdk.bytesView(config.workspace_home);
+        host_config.protocol_kind_code = config.protocol_kind_code;
+        host_config.run_journal_mode_code = config.run_journal_mode_code;
+        host_config.team = config.team;
         if (tools.len > 0) {
             host_config.allowed_tools = tools.ptr;
             host_config.allowed_tool_count = tools.len;
@@ -90,6 +104,8 @@ pub const Session = struct {
         create_config.model = sdk.bytesView(config.model);
         create_config.persist_transcript = 1;
         create_config.saved_session_id = sdk.bytesView(config.saved_session_id);
+        create_config.new_session_id = sdk.bytesView(config.new_session_id);
+        create_config.run_control_flags = config.run_control_flags;
         var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
         callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
         callbacks.ctx = self;
@@ -149,11 +165,27 @@ pub const Session = struct {
     pub fn runText(self: *Session, run_id: u64, text: []const u8, options: wire.RunOptionsV1) Error!wire.RunResultV1 {
         self.gpa.free(self.model_error_json);
         self.model_error_json = &.{};
+        self.last_input_counts = .{};
         var result = std.mem.zeroes(wire.RunResultV1);
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         const status = self.api.session().runText(self.handle, run_id, sdk.bytesView(text), &options, &result, &diagnostic);
+        self.last_input_counts = .{ .accepted = result.input_accepted_count, .adopted = result.input_adopted_count };
         try self.settle(status, &diagnostic);
         return result;
+    }
+
+    pub fn submitInput(self: *Session, run_id: u64, input_id: u64, text: []const u8) Error!wire.InputReceiptV1 {
+        var receipt = std.mem.zeroes(wire.InputReceiptV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const status = self.api.session().submitInput(self.handle, run_id, input_id, sdk.bytesView(text), &receipt, &diagnostic);
+        try self.settle(status, &diagnostic);
+        return receipt;
+    }
+
+    pub fn requestBackground(self: *Session, run_id: u64) Error!void {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const status = self.api.session().requestBackground()(self.handle, run_id, &diagnostic);
+        try self.settle(status, &diagnostic);
     }
 
     pub fn abort(self: *Session, run_id: u64) void {
@@ -178,6 +210,33 @@ pub const Session = struct {
 
     pub fn setRunPolicy(self: *Session, policy_json: []const u8) Error!void {
         try self.jsonRequest(self.api.sessionControl().setRunPolicy(), policy_json);
+    }
+
+    pub fn rewindToUserMessage(self: *Session, position: u64) Error!void {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const status = self.api.sessionControl().rewindToUserMessage()(self.handle, position, &diagnostic);
+        try self.settle(status, &diagnostic);
+        try self.refresh();
+    }
+
+    pub fn compact(self: *Session, operation_id: u64) Error!wire.CompactResultV1 {
+        var result = std.mem.zeroes(wire.CompactResultV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const status = self.api.sessionControl().compact()(self.handle, operation_id, &result, &diagnostic);
+        try self.settle(status, &diagnostic);
+        return result;
+    }
+
+    pub fn runShell(self: *Session, gpa: std.mem.Allocator, command: []const u8) Error![]u8 {
+        const request = try std.json.Stringify.valueAlloc(gpa, .{ .command = command }, .{});
+        defer gpa.free(request);
+        var result = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&result);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const status = self.api.session().runShell()(self.handle, sdk.bytesView(request), &result, &diagnostic);
+        try self.settle(status, &diagnostic);
+        const bytes = if (result.ptr) |ptr| ptr[0..@intCast(result.len)] else return error.Refused;
+        return gpa.dupe(u8, bytes);
     }
 
     fn jsonRequest(self: *Session, slot: wire.SessionJsonRequestFnV1, request: []const u8) Error!void {

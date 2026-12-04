@@ -511,9 +511,13 @@ pub const TuiBackend = struct {
         // popFront 转移所有权 → 调用方(agent_loop)用 run 的 allocator free(见 ui_event.zig)。
         // agent_loop 在 turn 边界把它追加进对话(#115);这里同步回显 + 记历史,用户看得到它去了哪、
         // ↑ 也翻得到它——与 Run 之间消费队列时的 echoUserSubmission/history.append 对齐。
-        self.echoQueuedSubmission(msg);
-        if (self.history) |h| h.append(msg) catch {};
+        self.showQueuedInput(msg);
         return .{ .queue_message = self.withPastesExpanded(q.allocator, msg) };
+    }
+
+    pub fn showQueuedInput(self: *TuiBackend, text: []const u8) void {
+        self.echoQueuedSubmission(text);
+        if (self.history) |history| history.append(text) catch {};
     }
 
     fn withPastesExpanded(self: *const TuiBackend, allocator: std.mem.Allocator, msg: []u8) []u8 {
