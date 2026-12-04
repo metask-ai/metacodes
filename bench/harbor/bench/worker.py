@@ -132,7 +132,9 @@ def prepare(spec, env):
         # Harbor resolves `${JUDGE_TOKEN_ENV}` for the verifier; a real
         # judge key in the service environment never reaches Harbor.
         for role in ("api_key", "base_url", "model"):
-            env.pop(spec["judge"]["env"][role], None)
+            name = spec["judge"]["env"][role]
+            if name != spec["key_env"]:
+                env.pop(name, None)
         env[JUDGE_TOKEN_ENV] = judge_token
     record = bool(spec.get("metrics_enabled", True))
     if (spec.get("executor") or {}).get("kind") == "ssh":

@@ -950,6 +950,28 @@ class ImportedProviderRunTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'openai_chat'):
             self.manager.launch(request, dry_run=True)
 
+    def test_imported_judge_preserves_the_agents_shared_key_environment_variable(self):
+        request = self.configure_imported_judge('gaia2-cli', judge='local/echo')
+        cfg = json.loads(self.manager.config_path.read_text())
+        cfg.update(auth_mode='provider', key_env='OPENAI_API_KEY')
+        atomic_json(self.manager.config_path, cfg)
+        request['model'] = 'tokenjoy/test-model'
+        with patch.dict(os.environ, {'OPENAI_API_KEY': 'shared-name-agent-test-key', 'FAKE_JUDGE_REQUEST': '1'}):
+            self.manager.launch(request, dry_run=True)
+            run = self.client.request('api/runs', request)
+            final = wait_run(self.manager, run['name'])
+        self.assertEqual(final['status'], 'finished', final)
+        job = self.manager.jobs_dir / run['name']
+        agent = json.loads((job / 'container-env.json').read_text())['OPENAI_API_KEY']
+        verifier = json.loads((job / 'verifier-env.json').read_text())['OPENAI_API_KEY']
+        self.assertTrue(agent.startswith('mcb-'))
+        self.assertTrue(verifier.startswith('mcb-'))
+        self.assertNotEqual(agent, verifier)
+        self.assertEqual(json.loads((job / 'judge-statuses.json').read_text()),
+                         {'judge': [200, 'grade'], 'agent-token': [403, None]})
+        files = [p for p in job.rglob('*') if p.is_file()] + list(self.manager.records.iterdir())
+        self.assertNotIn(b'shared-name-agent-test-key', b''.join(p.read_bytes() for p in files))
+
 
 if __name__ == '__main__':
     unittest.main()

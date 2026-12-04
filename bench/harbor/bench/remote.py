@@ -712,7 +712,9 @@ def run(spec_path):
             if judge:
                 argv += judge_argv(judge, relay.url)
                 for role in ("api_key", "base_url", "model"):
-                    env.pop(judge["env"][role], None)  # the executor's own judge settings
+                    name = judge["env"][role]
+                    if name != spec["key_env"]:
+                        env.pop(name, None)
                 env["SSL_CERT_FILE"] = str(host_trust_bundle(relay.ca_path))
         if spec.get("egress") or spec.get("ghcr_mirror"):
             from bench.harbor.bench import egress
