@@ -454,6 +454,15 @@ pub const SessionControlApi = struct {
     pub fn reloadHooks(self: SessionControlApi) types.SessionJsonRequestFnV1 {
         return self.raw.reload_hooks.?;
     }
+    pub fn setReasoningEffort(self: SessionControlApi) types.SessionJsonRequestFnV1 {
+        return self.raw.set_reasoning_effort.?;
+    }
+    pub fn setRoute(self: SessionControlApi) types.SessionJsonRequestFnV1 {
+        return self.raw.set_route.?;
+    }
+    pub fn setAdditionalDirectories(self: SessionControlApi) types.SessionJsonRequestFnV1 {
+        return self.raw.set_additional_directories.?;
+    }
 };
 
 pub const SkillApi = struct {
@@ -668,7 +677,8 @@ fn validateSessionControlApi(raw: ?*const types.SessionControlApiV1) bool {
         api.update_permission_rules != null and api.compact != null and
         api.abort_compact != null and api.export_checkpoint != null and
         api.set_prompt_profile != null and api.update_permission_mode != null and
-        api.rewind_to_user_message != null and api.set_run_policy != null and api.reload_hooks != null;
+        api.rewind_to_user_message != null and api.set_run_policy != null and api.reload_hooks != null and
+        api.set_reasoning_effort != null and api.set_route != null and api.set_additional_directories != null;
 }
 
 fn validateSkillApi(raw: ?*const types.SkillApiV1) bool {

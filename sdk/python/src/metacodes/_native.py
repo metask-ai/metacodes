@@ -100,6 +100,8 @@ INSTALL_LAYOUT_DEVELOPMENT = 0
 INSTALL_LAYOUT_RELEASE = 1
 SIGNAL_POLICY_DEFAULT = 0
 SIGNAL_POLICY_SIGPIPE_IGNORED = 1
+RUN_CONTROL_RECORD_ABANDONED = 1
+RUN_CONTROL_ENFORCE_PROJECT_RULES = 2
 TELEMETRY_OFF = 0
 TELEMETRY_ON = 1
 PREVIEW_EXECUTE_CODE = 1 << 0
@@ -315,8 +317,9 @@ class SessionCreateConfig(ctypes.Structure):
         ("model", BytesView),
         ("prompt_profile", ctypes.c_void_p),
         ("persist_transcript", ctypes.c_uint32),
-        ("reserved1", ctypes.c_uint32),
+        ("run_control_flags", ctypes.c_uint32),
         ("saved_session_id", BytesView),
+        ("new_session_id", BytesView),
     ]
 
 
@@ -473,6 +476,9 @@ class SessionControlApi(ctypes.Structure):
         ("rewind_to_user_message", SessionRewindFn),
         ("set_run_policy", ctypes.c_void_p),
         ("reload_hooks", ctypes.c_void_p),
+        ("set_reasoning_effort", ctypes.c_void_p),
+        ("set_route", ctypes.c_void_p),
+        ("set_additional_directories", ctypes.c_void_p),
     ]
 
 
@@ -525,7 +531,7 @@ class ApiV1(ctypes.Structure):
 
 assert ctypes.sizeof(ApiV1) == 144, "AgentCore root is 144 bytes"
 assert ctypes.sizeof(SessionApi) == 72, "AgentCore Session table is 72 bytes"
-assert ctypes.sizeof(SessionControlApi) == 104, "AgentCore Session Control table is 104 bytes"
+assert ctypes.sizeof(SessionControlApi) == 128, "AgentCore Session Control table is 128 bytes"
 assert ctypes.sizeof(RunOptions) == 40, "AgentCore RunOptionsV1 is 40 bytes"
 
 

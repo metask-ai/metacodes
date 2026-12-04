@@ -242,6 +242,7 @@ pub const SessionDescription = struct {
     prompt_profile: core.prompt_sections.Profile = .{},
     prompt_manifest: ?core.prompt_sections.Manifest = null,
     run_control: core.agent_session.RunControlConfig = .{},
+    abandoned_run_notice: ?[]const u8 = null,
 
     pub fn deinit(self: *SessionDescription) void {
         self.arena.deinit();

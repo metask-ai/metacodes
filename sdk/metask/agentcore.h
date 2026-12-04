@@ -103,6 +103,9 @@ extern "C" {
 #define METASK_AGENTCORE_INSTALL_LAYOUT_RELEASE 1u
 #define METASK_AGENTCORE_SIGNAL_POLICY_DEFAULT 0u
 #define METASK_AGENTCORE_SIGNAL_POLICY_SIGPIPE_IGNORED 1u
+#define METASK_AGENTCORE_RUN_CONTROL_RECORD_ABANDONED 0x1u
+#define METASK_AGENTCORE_RUN_CONTROL_ENFORCE_PROJECT_RULES 0x2u
+#define METASK_AGENTCORE_RUN_CONTROL_ALL 0x3u
 #define METASK_AGENTCORE_TELEMETRY_OFF 0u
 #define METASK_AGENTCORE_TELEMETRY_ON 1u
 
@@ -905,9 +908,14 @@ typedef struct {
     /* 1: the Session saves its conversation under
      * <state root>/projects/<workspace hash>/<session id>/ as the CLI does. */
     uint32_t persist_transcript;
-    uint32_t reserved1;
+    /* RUN_CONTROL_* bits; 0 keeps a Session closed after an abandoned Run and
+     * ignores the project's rule bundle. Any bit needs a durable Run journal. */
+    uint32_t run_control_flags;
     /* Non-empty: open that saved Session instead of a fresh one. */
     metask_agentcore_bytes_view_v1 saved_session_id;
+    /* Non-empty: a fresh Session under this id instead of a generated one.
+     * Exclusive with saved_session_id. */
+    metask_agentcore_bytes_view_v1 new_session_id;
 } metask_agentcore_session_create_config_v1;
 
 /* Revision 26: `priority` ranks this source against the other sources of its
@@ -1342,6 +1350,9 @@ typedef struct metask_agentcore_session_control_api_v1 {
     metask_agentcore_session_rewind_to_user_message_fn_v1 rewind_to_user_message;
     metask_agentcore_session_json_request_fn_v1 set_run_policy;
     metask_agentcore_session_json_request_fn_v1 reload_hooks;
+    metask_agentcore_session_json_request_fn_v1 set_reasoning_effort;
+    metask_agentcore_session_json_request_fn_v1 set_route;
+    metask_agentcore_session_json_request_fn_v1 set_additional_directories;
 } metask_agentcore_session_control_api_v1;
 
 typedef struct metask_agentcore_skill_api_v1 {
@@ -1571,6 +1582,12 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
                (metask_agentcore_session_json_request_fn_v1)0 &&
            api->session_control->reload_hooks !=
                (metask_agentcore_session_json_request_fn_v1)0 &&
+           api->session_control->set_reasoning_effort !=
+               (metask_agentcore_session_json_request_fn_v1)0 &&
+           api->session_control->set_route !=
+               (metask_agentcore_session_json_request_fn_v1)0 &&
+           api->session_control->set_additional_directories !=
+               (metask_agentcore_session_json_request_fn_v1)0 &&
            api->skill != (const metask_agentcore_skill_api_v1 *)0 &&
            ((uintptr_t)api->skill % sizeof(void *)) == 0 &&
            api->skill->struct_size == sizeof(*api->skill) &&
@@ -1776,7 +1793,7 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_model_capability_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_prompt_section_v1, 72);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_prompt_profile_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_context_block_v1, 56);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_create_config_v1, 64);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_create_config_v1, 80);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_skill_source_v1, 64);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_skill_catalog_query_v1, 80);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_run_input_part_v1, 72);
@@ -1794,7 +1811,7 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_checkpoint_export_result_v1, 96);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_restore_config_v1, 64);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_runtime_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_api_v1, 72);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_control_api_v1, 104);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_control_api_v1, 128);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_skill_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_mcp_api_v1, 112);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_goal_api_v1, 40);
@@ -1867,7 +1884,9 @@ METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_create_config_v1, host, 
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_create_config_v1, model, 16);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_create_config_v1, prompt_profile, 32);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_create_config_v1, persist_transcript, 40);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_create_config_v1, run_control_flags, 44);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_create_config_v1, saved_session_id, 48);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_create_config_v1, new_session_id, 64);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_prompt_section_v1, id, 8);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_prompt_section_v1, order, 24);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_prompt_section_v1, text, 32);
@@ -1924,6 +1943,9 @@ METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, set_prom
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, update_permission_mode, 72);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, rewind_to_user_message, 80);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, reload_hooks, 96);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, set_reasoning_effort, 104);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, set_route, 112);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, set_additional_directories, 120);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_api_v1, request_background, 64);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_result_v1, durable_usage_bytes, 24);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_result_v1, required_checkpoint_bytes, 32);

@@ -99,6 +99,15 @@ status, compatibility boundaries, and entry points are defined by
   service. The ABI document lists every default that differs from the CLI and
   the switch that gives the CLI's behavior
   ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host switches a live Session's route,
+  reasoning effort and directories.** `session_control` gains
+  `set_route` (provider, endpoint, credential and model at once, without
+  losing the conversation, task ledger, grants or background work),
+  `set_reasoning_effort` and `set_additional_directories`, and
+  `SessionCreateConfigV1.run_control_flags` lets a Session record an
+  abandoned Run, as the CLI does, and hand its description to the Host.
+  `SessionCreateConfigV1.new_session_id` creates a Session under an id the
+  Host chose ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **AgentCore ABI revision 30: a Host's Session can send what the CLI sends.**
   New run-policy switches give a Session the CLI's dated first message
   (`session_start_date`), its deferred MCP tools behind `ToolSearch` and

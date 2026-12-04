@@ -890,8 +890,9 @@ pub fn main(init: std.process.Init) !void {
         .model = sdk.bytesView("artifact-model"),
         .prompt_profile = &prompt_profile,
         .persist_transcript = 0,
-        .reserved1 = 0,
+        .run_control_flags = 0,
         .saved_session_id = .{ .ptr = null, .len = 0 },
+        .new_session_id = .{ .ptr = null, .len = 0 },
     };
     var callbacks = wire.SessionCallbacksV1{
         .struct_size = @sizeOf(wire.SessionCallbacksV1),
