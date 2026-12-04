@@ -1478,18 +1478,26 @@ class IntelReleaseWorkflowTest(unittest.TestCase):
             with self.subTest(job=job):
                 steps = self.jobs[job]["steps"]
                 suite, = [s for s in steps if s.get("run", "").startswith("zig build test ")]
-                clean, = [s for s in steps if "git status --porcelain" in s.get("run", "")]
+                cleans = [s for s in steps if "git status --porcelain" in s.get("run", "")]
+                self.assertTrue(cleans)
+                clean = cleans[0]
                 self.assertIn("-Doptimize=ReleaseSafe", suite["run"])
                 self.assertIn("--test-timeout 5m", suite["run"])
                 self.assertIn("-Dlean-kernels=on", suite["run"])
                 self.assertNotIn("continue-on-error", suite)
-                self.assertNotIn("if", clean)
+                for each in cleans:
+                    self.assertNotIn("if", each)
                 if job == "build-posix":
                     self.assertEqual(suite["if"], "matrix.runner != 'macos-15-intel'")
                     self.assertEqual(sum(row["runner"] == "macos-15-intel"
                                          for row in posix["strategy"]["matrix"]["include"]), 1)
                 else:
                     self.assertNotIn("if", suite)
+                if job != "test-macos-intel":
+                    gate, = [s for s in steps if "agentcore:gate" in s.get("run", "")]
+                    archive, = [s for s in steps if s.get("name") == "Archive (CLI unit)"]
+                    clean_positions = [i for i, step in enumerate(steps) if step in cleans]
+                    self.assertTrue(any(steps.index(gate) < i < steps.index(archive) for i in clean_positions))
                 if job == "test-macos-intel":
                     self.assertLess(steps.index(suite), steps.index(clean))
                     self.assertIn("--summary all", suite["run"])
