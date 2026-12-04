@@ -434,7 +434,7 @@ def readiness(suite: Suite, ctx: Context) -> List[str]:
         if module is not None and hasattr(module, "check"):
             reasons += [str(r) for r in module.check(ctx)]
         try:
-            judge(suite, ctx.cfg)
+            judge(suite, ctx.cfg, root=ctx.root)
         except ValueError as exc:
             reasons.append(str(exc))
     missing = [n for n in suite.required_env if not ctx.env.get(n)]
@@ -515,16 +515,8 @@ def needs_workbuddy(suite: Suite) -> bool:
     return harbor_options(suite).get("verifier", "").split(".", 1)[0].split(":", 1)[0] == "workbuddy_bench"
 
 
-def judge(suite: Suite, cfg) -> Optional[Dict]:
-    """The suite's LLM judge routed through the run's credential relay, or
-    None (no judge, or provider authentication: the verifier then reads
-    HOST_ENV on the execution host).
-
-    {"model": bare gateway model id, "env": the verifier's variable names}.
-    The model is `judges.<suite id>.model` in workbench.json, else the
-    adapter's default; a `metask/` prefix (the catalog's spelling) is
-    dropped, since the gateway names models without it."""
-    if suite.runner != HARBOR_LOCAL or auth_mode(cfg) != "metask":
+def judge(suite: Suite, cfg, *, root=None, imported_model=None) -> Optional[Dict]:
+    if suite.runner != HARBOR_LOCAL:
         return None
     declared = getattr(adapter_module(suite), "JUDGE", None)
     if not isinstance(declared, dict):
@@ -532,9 +524,20 @@ def judge(suite: Suite, cfg) -> Optional[Dict]:
     entry = ((cfg or {}).get("judges") or {}).get(suite.id) or {}
     if not isinstance(entry, dict) or set(entry) - {"model"}:
         raise ValueError(f"workbench.json 的 judges.{suite.id} 只接受 model")
-    model = entry.get("model", declared["default_model"])
+    if auth_mode(cfg) != "metask" and not entry:
+        return None
+    model = entry.get("model", imported_model or declared["default_model"])
+    provider = None
+    store = None
     if isinstance(model, str):
-        model = model.removeprefix("metask/")
+        if "/" in model and not model.startswith("metask/"):
+            from bench.harbor.bench.providers import Providers
+            store = Providers(root) if root is not None else None
+            candidate = model.split("/", 1)[0]
+            if store is not None and any(item["id"] == candidate for item in store.entries()):
+                provider, model = model.split("/", 1)
+        else:
+            model = model.removeprefix("metask/")
     from bench.harbor.profiling import JUDGE_ENV_NAME, JUDGE_MODEL
     if not isinstance(model, str) or not JUDGE_MODEL.fullmatch(model):
         raise ValueError(f"judges.{suite.id}.model 无效：{str(model)[:80]}")
@@ -543,14 +546,32 @@ def judge(suite: Suite, cfg) -> Optional[Dict]:
             not all(k in env for k in ("api_key", "base_url", "model")) or \
             not all(isinstance(v, str) and JUDGE_ENV_NAME.fullmatch(v) for v in env.values()):
         raise ValueError(suite.id + " 适配器的 JUDGE.env 无效")
-    return {"model": model, "env": env}
+    result = {"model": model, "env": env}
+    if provider:
+        route = store.run_route(provider + "/" + model)
+        native = next(iter(route["config"]["custom_providers"].values()))
+        if not any(channel["protocol"] == "openai_chat" for channel in native["channels"]):
+            raise ValueError(f"评委 Provider {provider} 需要 OpenAI Chat Completions 协议（openai_chat）")
+        auth = native["auth"]
+        result.update(provider=provider, revision=route["revision"], upstream=route["base_url"],
+                      auth_header="Authorization" if auth["kind"] == "bearer" else auth["header"],
+                      auth_prefix="Bearer " if auth["kind"] == "bearer" else "")
+    elif auth_mode(cfg) != "metask":
+        raise ValueError("第三方 Provider 模式的 judges.model 请使用导入的 <provider>/<model>")
+    return result
 
 
-def judge_label(suite: Suite, cfg, env=None) -> Optional[Dict]:
+def routed_judge_label(judge):
+    provider = judge.get("provider")
+    return {"model": provider + "/" + judge["model"] if provider else judge["model"],
+            "via": "provider" if provider else "metask"}
+
+
+def judge_label(suite: Suite, cfg, env=None, *, root=None, imported_model=None) -> Optional[Dict]:
     """The run record's (non-secret) view of the suite's judge, or None."""
-    routed = judge(suite, cfg)
+    routed = judge(suite, cfg, root=root, imported_model=imported_model)
     if routed:
-        return {"model": routed["model"], "via": "metask"}
+        return routed_judge_label(routed)
     declared = getattr(adapter_module(suite), "JUDGE", None) if suite.runner == HARBOR_LOCAL else None
     if not isinstance(declared, dict):
         return None
@@ -593,7 +614,7 @@ def public(suite: Suite, ctx: Context, common_reasons=()) -> dict:
     except Unavailable:
         count = None
     try:
-        shown_judge = judge_label(suite, ctx.cfg, ctx.env)
+        shown_judge = judge_label(suite, ctx.cfg, ctx.env, root=ctx.root)
     except ValueError:
         shown_judge = None  # the readiness reasons say why
     return {"id": suite.id, "category": suite.category, "name": suite.name,

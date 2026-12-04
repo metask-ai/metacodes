@@ -32,7 +32,7 @@ import urllib.request
 from functools import partial
 from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler
 from pathlib import Path
-from unittest.mock import Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import bench
 from bench.harbor import cli, live_concurrency
@@ -956,6 +956,31 @@ class RemotePathArgumentsTest(unittest.TestCase):
         _, argv = self.execute({"name": "claude-code", "version": "2.1.187"}, kwargs)
         for key, value in kwargs.items():
             self.assertIn(key + "=" + value, argv)
+
+    def test_remote_judge_cleanup_preserves_the_agents_shared_key_environment_variable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ca = root / 'ca.pem'
+            ca.write_text('test-ca')
+            judge = {'model': 'echo', 'env': {'api_key': 'OPENAI_API_KEY', 'base_url': 'OPENAI_BASE_URL',
+                                            'model': 'JUDGE_MODEL'}}
+            spec = {'argv': ['harbor', 'run'], 'key_env': 'OPENAI_API_KEY',
+                    'relay': {'upstream': 'https://agent.example', 'judge': judge}}
+            path = root / 'spec.json'
+            atomic_json(path, spec)
+            secret_env = {'OPENAI_API_KEY': 'mcb-agent', 'METACODES_BENCH_JUDGE_TOKEN': 'mcb-judge'}
+            line = json.dumps({'env': secret_env, 'credential': 'agent-real', 'judge_credential': 'judge-real'})
+            relay = MagicMock(url='https://relay.example', ca_path=ca)
+            with patch.object(remote.os, 'chdir'), patch.object(remote, 'start_relay', return_value=relay), \
+                    patch.object(remote.sys, 'stdin', types.SimpleNamespace(buffer=io.BytesIO(line.encode() + b'\n'))), \
+                    patch.object(remote, 'supervise', return_value=0) as supervise:
+                self.assertEqual(remote.run(str(path)), 0)
+            argv, env = supervise.call_args.args[1:3]
+            self.assertEqual(env['OPENAI_API_KEY'], 'mcb-agent')
+            self.assertIn('OPENAI_API_KEY=${METACODES_BENCH_JUDGE_TOKEN}', argv)
+            self.assertEqual(env['METACODES_BENCH_JUDGE_TOKEN'], 'mcb-judge')
+            self.assertNotIn('agent-real', json.dumps(env))
+            self.assertNotIn('judge-real', json.dumps(env))
 
 class ExecutorEntryTest(SetupFixture):
     def test_rejected_executor_changes_leave_config_and_backups_untouched(self):

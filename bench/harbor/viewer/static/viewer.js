@@ -1449,7 +1449,7 @@ const RUN_STATUS = { queued: '等待启动', starting: '准备环境', running: 
 
 const RUNNERS = { 'harbor-registry': 'Harbor 注册表', 'harbor-local': '本地生成数据集' };
 // The LLM judge that scores a suite/run: model id and how it is reached.
-const judgeText = (j) => '评委 ' + j.model + (j.via === 'metask' ? '（Metask 网关）' : j.via === 'host_env' ? '（执行机器环境变量）' : '');
+const judgeText = (j) => '评委 ' + j.model + (j.via === 'metask' ? '（Metask 网关）' : j.via === 'provider' ? '（导入的 Provider）' : j.via === 'host_env' ? '（执行机器环境变量）' : '');
 
 function openRunDialog() {
   if (document.querySelector('.run-dialog[open]')) return;
@@ -4075,8 +4075,10 @@ async function renderDatabase() {
 }
 
 // ------------------------------------------------------------ providers
-function probeText(p) {
+function probeText(p, protocols = {}) {
   if (!p) return h('span', { class: 'na', text: '未探测' });
+  if (p.results) return h('div', {}, p.results.map(r => h('div', {},
+    h('small', { class: 'muted', text: (protocols[r.protocol] || r.protocol) + ' · ' }), probeText(r, protocols))));
   const detail = p.ok ? `${when(p.at)} · ${p.latency_ms} ms` : (p.error || '') + (p.reply !== undefined ? `（回复：${JSON.stringify(p.reply)}）` : '');
   return h('span', { class: p.ok ? 'probe ok' : 'probe bad', title: `发送 ${p.expected}` + (p.reply !== undefined ? `，回复 ${JSON.stringify(p.reply)}` : '') },
     p.ok ? '探测通过' : '探测失败', h('small', { text: ' ' + detail }));
@@ -4097,7 +4099,7 @@ async function renderProviders() {
     show(true, `正在探测 ${id}/${model}：发送一个随机字符串，等模型原样返回…`);
     try {
       const r = await api('/api/providers/probe', { id, model });
-      show(r.ok, r.ok ? `探测通过：${id}/${model} 原样返回了 ${r.expected}（${r.latency_ms} ms）` :
+      show(r.ok, r.results ? r.results.map(p => `${protocols[p.protocol]}：${p.ok ? '探测通过' : '探测失败 · ' + p.error}`).join('\n') : r.ok ? `探测通过：${id}/${model} 原样返回了 ${r.expected}（${r.latency_ms} ms）` :
         `探测失败：${id}/${model}，${r.error}${r.reply !== undefined ? `\n发送 ${r.expected}，回复 ${JSON.stringify(r.reply)}` : ''}`);
       setTimeout(render, 600);
     } catch (e) { show(false, e.message); button.disabled = false; }
@@ -4112,7 +4114,7 @@ async function renderProviders() {
     i ? h('td', {}) : h('td', {}, h('strong', { text: p.name }), h('div', { class: 'mono muted', text: p.id })),
     i ? h('td', {}) : h('td', {}, h('div', { class: 'mono', text: p.base_url }), h('small', { class: 'muted', text: `${p.protocol_label} · ${p.auth} · Key ${p.key_hint}` })),
     h('td', { class: 'mono', text: m.name }),
-    h('td', {}, probeText(m.probe)),
+    h('td', {}, probeText(m.probe, protocols)),
     h('td', {}, h('button', { type: 'button', class: 'button', onclick: (e) => probe(e.currentTarget, p.id, m.name) }, '探测'),
       i ? null : h('button', { type: 'button', class: 'button', onclick: (e) => remove(e.currentTarget, p.id) }, '删除')))));
   const table = rows.length ? h('div', { class: 'table-scroll' }, h('table', {},
@@ -4122,7 +4124,11 @@ async function renderProviders() {
   const id = h('input', { type: 'text', required: true, maxlength: 32, pattern: '[a-z0-9][a-z0-9_\\-]{0,31}', placeholder: 'my-gateway', 'aria-label': 'Provider 标识' });
   const name = h('input', { type: 'text', maxlength: 80, placeholder: '例如：My Gateway', 'aria-label': '显示名称' });
   const baseUrl = h('input', { type: 'url', required: true, placeholder: 'https://api.example.com/v1', 'aria-label': 'Base URL' });
-  const protocol = h('select', { 'aria-label': '协议' }, Object.entries(protocols).map(([value, label]) => h('option', { value }, label)));
+  const protocolInputs = Object.entries(protocols).map(([value, label]) => {
+    const input = h('input', { type: 'checkbox', value, 'aria-label': label });
+    input.checked = value === 'openai_chat';
+    return { input, field: h('label', { class: 'check' }, input, label) };
+  });
   const auth = h('select', { 'aria-label': '认证' }, h('option', { value: '' }, '自动（Anthropic 用 x-api-key，其余 Bearer）'),
     h('option', { value: 'bearer' }, 'Authorization: Bearer'), h('option', { value: 'x-api-key' }, 'x-api-key'));
   const key = h('input', { type: 'password', autocomplete: 'off', placeholder: 'sk-…', 'aria-label': 'API Key' });
@@ -4136,19 +4142,21 @@ async function renderProviders() {
       h('label', { class: 'field' }, h('span', { text: 'Provider 标识' }), id),
       h('label', { class: 'field' }, h('span', { text: '显示名称（可选）' }), name)),
     h('label', { class: 'field' }, h('span', { text: 'Base URL' }), baseUrl),
-    h('div', { class: 'form-row' },
-      h('label', { class: 'field' }, h('span', { text: '协议' }), protocol),
-      h('label', { class: 'field' }, h('span', { text: '认证' }), auth)),
+    h('div', { class: 'field' }, h('span', { text: '支持的协议（可多选）' }),
+      protocolInputs.map(p => p.field), h('small', { class: 'muted', text: '模型只列一次；Pi、Codex 使用各自的协议，metacodes 默认使用勾选的第一个协议。' })),
+    h('label', { class: 'field' }, h('span', { text: '认证' }), auth),
     h('label', { class: 'field' }, h('span', { text: 'API Key' }), key),
     h('label', { class: 'field' }, h('span', { text: '模型（可选）' }), models),
     h('label', { class: 'check' }, replace, '覆盖同标识的 Provider'),
-    h('label', { class: 'check' }, probeAfter, '导入后立即探测第一个模型（真实发送一次请求）'),
+    h('label', { class: 'check' }, probeAfter, '导入后立即探测第一个模型的所有协议（每种协议真实发送一次请求）'),
     h('div', { class: 'header-actions' }, submit));
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     submit.disabled = true;
     show(true, models.value.trim() ? '正在导入…' : '正在读取模型列表并导入…');
-    const request = { id: id.value.trim(), base_url: baseUrl.value.trim(), protocol: protocol.value,
+    const selectedProtocols = protocolInputs.filter(p => p.input.checked).map(p => p.input.value);
+    if (!selectedProtocols.length) { show(false, '请至少选择一种协议'); submit.disabled = false; return; }
+    const request = { id: id.value.trim(), base_url: baseUrl.value.trim(), protocols: selectedProtocols,
       models: models.value.split(/[\n,]/).map((m) => m.trim()).filter(Boolean), probe: probeAfter.checked };
     if (name.value.trim()) request.name = name.value.trim();
     if (auth.value) request.auth = auth.value;
@@ -4159,7 +4167,7 @@ async function renderProviders() {
       key.value = '';
       const p = r.probe;
       show(!p || p.ok, `已导入 ${r.id}：${r.models.length} 个模型（${r.models.map((m) => m.name).join('、')}）` +
-        (p ? (p.ok ? `\n探测通过：${p.model} 原样返回了 ${p.expected}` : `\n探测失败：${p.model}，${p.error}${p.reply !== undefined ? `（回复 ${JSON.stringify(p.reply)}）` : ''}`) : ''));
+        (p ? (p.results ? '\n' + p.results.map(r => `${protocols[r.protocol]}：${r.ok ? '探测通过' : '探测失败 · ' + r.error}`).join('\n') : p.ok ? `\n探测通过：${p.model} 原样返回了 ${p.expected}` : `\n探测失败：${p.model}，${p.error}${p.reply !== undefined ? `（回复 ${JSON.stringify(p.reply)}）` : ''}`) : ''));
       setTimeout(render, 1200);
     } catch (e) { show(false, e.message); } finally { submit.disabled = false; }
   });

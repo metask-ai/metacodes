@@ -12,6 +12,20 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **Bench's forward gateway supports per-sandbox network policies.**
+  A local authenticated registration API stores `open`, `deny` or domain
+  allowlists before sandbox creation. Squid checks persistent and decrypted
+  HTTP requests using the connection's authenticated sandbox identity;
+  existing clients retain their default access. Gateway setup also preserves
+  the container's system DNS resolver
+  ([bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md#sandbox-policies)).
+
+- **Bench's TLS cache gateway accepts standard proxy authentication.**
+  containerd and other Go proxy clients can use Basic authentication with
+  the existing gateway token, while OpenSandbox keeps using Bearer.
+  Both enter the same domain routing and private-address restrictions
+  ([bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md#opensandbox-sandboxes-through-the-gateway)).
+
 - **`metacodes import` brings in sessions from other agents.**
   `metacodes import <claude-code|codex|workbuddy|dsh> <session-file>` turns a
   Claude Code, Codex, WorkBuddy (or CodeBuddy Code) or DeepSeek Harness session
@@ -222,6 +236,16 @@ status, compatibility boundaries, and entry points are defined by
   `util.path`, `util.spawn`); the old names still point there.
 ### Fixed
 
+- **The Bash tool has a shell on Windows without Git Bash and on Linux
+  without `/bin/sh`.** Linux and Windows release units ship a pinned BusyBox
+  as `bin/busybox[.exe]` (Debian `busybox-static` 1.37.0 for Linux,
+  busybox-w32 FRP-6354 for Windows; GPL-2.0-only, licence under
+  `share/licenses/busybox-LICENSE`). On Windows the Bash tool now tries Git
+  Bash, then this BusyBox `sh`, then PowerShell and cmd; on Linux it runs
+  Bash, hooks and checks when `/bin/sh` is missing. BusyBox's own `grep`,
+  `find`, `sort` and other applets take precedence over programs of the same
+  name, so read-only classification describes the program that runs, and the
+  release manifest lists BusyBox as a component on those targets.
 - **Bench trace comparisons share job visibility, status and pricing rules.**
   Legacy trace selections use server-generated lanes, and reply labels agree
   between lanes and the step minimap.

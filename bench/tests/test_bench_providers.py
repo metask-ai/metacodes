@@ -9,15 +9,19 @@ from __future__ import annotations
 import io
 import json
 import os
+import socket
+import ssl
 import stat
 import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 from contextlib import redirect_stdout
 from functools import partial
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from bench.harbor import cli
@@ -29,12 +33,14 @@ from bench.harbor.bench.runner import RunManager, atomic_json
 from bench.harbor.bench.workbench import Workbench
 from bench.tests.http_fixture import BoundedThreadingHTTPServer as ThreadingHTTPServer
 from bench.tests.posix_only import POSIX
-from bench.tests.test_bench_workbench import fixture, offline_hugging_face, stop_profiles_and_workers, wait_run
+from bench.tests.test_bench_workbench import (fixture, gaia2_dataset, offline_hugging_face, session_fixture,
+                                            stop_profiles_and_workers, wait_run)
+from bench.tests.test_bench_suites import harbor_with_workbuddy, workbuddy_dataset
 
 KEY = 'imported-secret-key-1234'
 
 
-def fake_provider():
+def fake_provider(prefix='', expected_key=KEY, auth=None):
     """An OpenAI/Anthropic-compatible endpoint. Model `echo` repeats the
     string it is asked for, `period` repeats it with a final period,
     `wrong` answers something else, `broken` fails."""
@@ -50,13 +56,15 @@ def fake_provider():
             self.wfile.write(body)
 
         def key(self):
+            if auth == 'x-api-key' and self.headers.get('Authorization'):
+                return 'wrong auth header'
             return self.headers.get('x-api-key') or self.headers.get('Authorization', '').removeprefix('Bearer ')
 
         def do_GET(self):
             calls.append(('GET', self.path, self.key()))
-            if self.key() != KEY:
+            if self.key() != expected_key:
                 self.reply({'error': 'bad key ' + self.key()}, 401)
-            elif self.path == '/v1/models':
+            elif self.path == prefix + '/v1/models':
                 self.reply({'data': [{'id': 'echo'}, {'id': 'wrong'}]})
             else:
                 self.reply({}, 404)
@@ -64,7 +72,7 @@ def fake_provider():
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             calls.append(('POST', self.path, self.key(), body))
-            if self.key() != KEY:
+            if self.key() != expected_key:
                 self.reply({'error': 'invalid key ' + self.key()}, 401)
                 return
             if self.path == '/fix-git__fake/v1/messages' or body.get('n') is not None:
@@ -77,11 +85,11 @@ def fake_provider():
                 self.reply({'error': {'message': 'model overloaded'}}, 503)
                 return
             text = {'echo': expected, 'period': expected + '.', 'spaced': expected + ' '}.get(model, 'Sure! ' + expected[::-1])
-            if self.path == '/v1/chat/completions':
+            if self.path == prefix + '/v1/chat/completions':
                 self.reply({'choices': [{'message': {'role': 'assistant', 'content': text}}]})
-            elif self.path == '/v1/messages':
+            elif self.path == prefix + '/v1/messages':
                 self.reply({'content': [{'type': 'thinking', 'thinking': 'x'}, {'type': 'text', 'text': text}]})
-            elif self.path == '/v1/responses':
+            elif self.path == prefix + '/v1/responses':
                 self.reply({'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': text}]}]})
             else:
                 self.reply({}, 404)
@@ -101,9 +109,20 @@ class HelpersTest(unittest.TestCase):
         self.assertEqual(normalize_base_url('https://api.x.com/v1/chat/completions', 'openai_chat'), 'https://api.x.com/v1')
         self.assertEqual(normalize_base_url('http://10.0.0.2:8000/v1', 'anthropic_messages'), 'http://10.0.0.2:8000')
         self.assertEqual(normalize_base_url('https://api.x.com/v1/messages', 'anthropic_messages'), 'https://api.x.com')
+        for protocol, base in [('openai_chat', '/h200-glm/v1'), ('openai_responses', '/h200-glm/v1'),
+                               ('anthropic_messages', '/h200-glm')]:
+            normalized = normalize_base_url('https://api.x.com/h200-glm/v1/', protocol)
+            self.assertEqual(normalized, 'https://api.x.com' + base)
+            self.assertEqual(normalize_base_url(normalized, protocol), normalized)
+        self.assertEqual(normalize_base_url('https://api.x.com/api/h200/v1/responses', 'openai_responses'),
+                         'https://api.x.com/api/h200/v1')
         for bad in ('', 'ftp://x', 'https://x.com/api/paas/v4', 'https://u:p@x.com', 'https://x.com/v1?key=1'):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 normalize_base_url(bad, 'openai_chat')
+        for path in ('/a/../v1', '/./v1', '//v1', '/a//v1', '/%2e%2e/v1', '/a%2fb/v1', '/a\\b/v1', '/a\nb/v1'):
+            for protocol in ('openai_responses', 'anthropic_messages'):
+                with self.subTest(path=path, protocol=protocol), self.assertRaises(ValueError):
+                    normalize_base_url('https://api.x.com' + path, protocol)
 
     def test_echo_must_be_the_exact_string(self):
         self.assertTrue(echoed('mc-echo-ab12', 'mc-echo-ab12'))
@@ -133,6 +152,74 @@ class ProviderStoreTest(unittest.TestCase):
         self.addCleanup(self.http.shutdown)
         self.url = f'http://127.0.0.1:{self.http.server_port}'
         self.store = Providers(self.root)
+
+    def test_one_model_has_multiple_protocol_routes_and_each_is_probed(self):
+        upstream, calls = fake_provider('/gateway/messages')
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+        base = f'http://127.0.0.1:{upstream.server_port}/gateway/messages/v1'
+        protocols = ['openai_chat', 'openai_responses', 'anthropic_messages']
+        self.store.add({'id': 'gw', 'base_url': base, 'api_key': KEY, 'protocols': protocols, 'models': ['echo']})
+        self.assertEqual([m['id'] for m in self.store.models()], ['gw/echo'])
+        route = self.store.run_route('gw/echo')
+        channels = route['config']['custom_providers']['bench-gw']['channels']
+        self.assertEqual([c['protocol'] for c in channels], protocols)
+        self.assertEqual([c['base_url'] for c in channels], [base, base, base[:-3]])
+        path = providers.write_config(self.root / 'route.json', route['config'])
+        self.assertIsNone(route_problem({'auth_mode': 'provider', 'model': route['model'], 'provider_config': path}))
+        result = self.store.probe('gw', 'echo')
+        self.assertTrue(result['ok'], result)
+        self.assertEqual([r['protocol'] for r in result['results']], protocols)
+        self.assertEqual([c[1] for c in calls], [base.split(str(upstream.server_port), 1)[1] + suffix for suffix in
+                                               ['/chat/completions', '/responses', '/messages']])
+        self.assertTrue(all(c[2] == KEY for c in calls))
+        with patch.object(self.store, 'probe_one', side_effect=lambda entry, model: {
+                'model': model, 'protocol': entry['protocol'], 'ok': entry['protocol'] != 'openai_responses',
+                'error': 'HTTP 404', 'latency_ms': 1}):
+            self.assertFalse(self.store.probe('gw', 'echo')['ok'])
+        self.assertFalse(self.store.models()[0]['probe']['ok'])
+
+    def test_protocol_capabilities_rotate_the_route_without_duplicating_the_model(self):
+        self.store.add({'id': 'gw', 'base_url': self.url, 'api_key': KEY, 'models': ['echo']})
+        old = self.store.run_route('gw/echo')['revision']
+        self.store.probe('gw', 'echo')
+        self.store.add({'id': 'gw', 'base_url': self.url, 'models': ['echo'], 'replace': True,
+                        'protocols': ['openai_chat', 'openai_responses']})
+        current = self.store.find('gw')['revision']
+        self.assertNotEqual(current, old)
+        self.assertIsNone(self.store.models()[0]['probe'])
+        with self.assertRaises(ValueError):
+            self.store.secret('gw', old)
+        self.store.add({'id': 'gw', 'base_url': self.url, 'models': ['echo'], 'replace': True,
+                        'protocols': ['openai_chat', 'openai_responses']})
+        self.assertEqual(self.store.find('gw')['revision'], current)
+        self.assertEqual([m['id'] for m in self.store.models()], ['gw/echo'])
+
+    def test_prefixed_provider_discovery_probe_and_native_route(self):
+        upstream, calls = fake_provider('/h200-glm')
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+        base = f'http://127.0.0.1:{upstream.server_port}/h200-glm/v1'
+        for protocol, endpoint in [('openai_chat', '/chat/completions'), ('openai_responses', '/responses'),
+                                   ('anthropic_messages', '/messages')]:
+            with self.subTest(protocol=protocol):
+                self.store.add({'id': protocol, 'base_url': base, 'api_key': KEY, 'protocol': protocol})
+                self.assertEqual(calls[-1][:3], ('GET', '/h200-glm/v1/models', KEY))
+                self.assertTrue(self.store.probe(protocol, 'echo')['ok'])
+                self.assertEqual(calls[-1][:3], ('POST', '/h200-glm/v1' + endpoint, KEY))
+                route = self.store.run_route(protocol + '/echo')
+                path = providers.write_config(self.root / (protocol + '.json'), route['config'])
+                self.assertIsNone(route_problem({'auth_mode': 'provider', 'model': route['model'], 'provider_config': path}))
+
+    def test_anthropic_displayed_base_url_can_replace_the_same_provider(self):
+        added = self.store.add({'id': 'claude', 'base_url': self.url + '/h200-glm/v1', 'api_key': KEY,
+                                'protocol': 'anthropic_messages', 'models': ['echo']})
+        revision = self.store.find('claude')['revision']
+        updated = self.store.add({'id': 'claude', 'base_url': added['base_url'], 'name': 'Renamed',
+                                  'protocol': 'anthropic_messages', 'models': ['echo'], 'replace': True})
+        self.assertEqual(updated['base_url'], self.url + '/h200-glm')
+        self.assertEqual(self.store.find('claude')['revision'], revision)
+        self.assertEqual(self.store.secret('claude', revision), KEY)
 
     def test_models_are_discovered_and_the_key_stays_in_a_private_file(self):
         added = self.store.add({'id': 'gw', 'name': 'Gateway', 'base_url': self.url + '/v1', 'api_key': KEY})
@@ -359,6 +446,51 @@ class ProviderStoreTest(unittest.TestCase):
         events = [json.loads(x) for x in out.getvalue().splitlines()]
         self.assertTrue(any(e['event'] == 'error' and '本机' in e['message'] for e in events), events)
 
+    def test_the_executor_also_refuses_a_judge_that_resolves_to_itself(self):
+        from bench.harbor.bench import remote
+        spec = {'argv': ['harbor', 'run'], 'key_env': providers.KEY_ENV,
+                'relay': {'upstream': 'https://agent.example', 'bind': '127.0.0.1',
+                          'auth_header': 'Authorization', 'auth_prefix': 'Bearer ',
+                          'metrics_dir': str(self.root / 'metrics'),
+                          'judge': {'provider': 'scorer', 'upstream': 'http://127.0.0.1:9'}}}
+        self.root.mkdir(parents=True, exist_ok=True)
+        spec_path = self.root / 'spec.json'
+        spec_path.write_text(json.dumps(spec))
+        line = json.dumps({'env': {providers.KEY_ENV: 'mcb-placeholder'}, 'credential': KEY}) + '\n'
+        out = io.StringIO()
+        with patch.object(remote.os, 'chdir'), patch('sys.stdin', io.TextIOWrapper(io.BytesIO(line.encode()))), \
+                redirect_stdout(out), patch('bench.harbor.profiling.TimingRelay') as relay:
+            self.assertEqual(remote.run(str(spec_path)), 2)
+        relay.assert_not_called()
+        self.assertIn('评委 Provider', json.loads(out.getvalue())['message'])
+        self.assertNotIn(KEY, out.getvalue())
+
+    def test_remote_judge_route_and_refreshed_key_survive_the_handoff_snapshot(self):
+        from bench.harbor.bench import egress, remote
+        self.root.mkdir(parents=True, exist_ok=True)
+        options = {'upstream': 'http://127.0.0.1:1', 'bind': '127.0.0.1', 'auth_header': 'Authorization',
+                   'auth_prefix': 'Bearer ', 'metrics_dir': str(self.root / 'metrics'), 'record': False,
+                   'judge': {'provider': 'scorer', 'upstream': self.url, 'auth_header': 'x-api-key',
+                             'auth_prefix': '', 'refuse_local_upstream': True}}
+        with patch.object(egress, 'connect_not_local', wraps=socket.create_connection) as connect:
+            relay = remote.start_relay(options, self.root, 'agent-key', 'mcb-agent', 'mcb-judge', 'stale-key')
+            self.addCleanup(relay.__exit__, None, None, None)
+            handler = remote.control_lines(threading.Event(), relay.credential, None, None, relay.judge_credential)
+            handler(json.dumps({'judge_credential': KEY}).encode())
+            request = urllib.request.Request(relay.url + '/bench-judge/v1/chat/completions',
+                                             data=b'{"model":"echo","messages":[{"role":"user","content":"grade"}]}',
+                                             headers={'Authorization': 'Bearer mcb-judge'})
+            with urllib.request.urlopen(request, context=ssl.create_default_context(cafile=str(relay.ca_path))) as response:
+                self.assertEqual(response.status, 200)
+                response.read()
+            connect.assert_called_once()
+            self.assertEqual(relay.credential.current(), 'agent-key')
+            handoff = remote.Handoff(self.root, relay, credential=relay.credential)
+            handoff.control = SimpleNamespace(lost_at=None)
+            handoff.harbor = SimpleNamespace(keeper=1, pid=2, offset=0)
+            state = handoff.state([])
+            self.assertEqual((state['credential'], state['judge_credential']), ('agent-key', KEY))
+
     def test_loopback_addresses_are_recognized(self):
         for url in ('http://127.0.0.1:8000/v1', 'http://localhost:11434', 'http://[::1]:8000', 'http://0.0.0.0:1',
                     'http://127.1.2.3', 'http://api.localhost'):
@@ -459,6 +591,17 @@ class ProviderCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(Providers(self.state / 'bench').entries(), [])
 
+    def test_repeated_protocol_flags_keep_one_model_and_probe_each_protocol(self):
+        code, out = self.run_cli('provider', 'add', '--id', 'gw', '--base-url', self.url,
+                                '--protocol', 'openai_chat', '--protocol', 'openai_responses',
+                                '--provider-model', 'echo', '--probe', '--json', stdin=KEY + '\n')
+        self.assertEqual(code, 0, out)
+        result = json.loads(out)
+        self.assertEqual([m['id'] for m in result['models']], ['gw/echo'])
+        self.assertEqual(result['protocols'], ['openai_chat', 'openai_responses'])
+        self.assertTrue(result['probe']['ok'])
+        self.assertEqual([r['protocol'] for r in result['probe']['results']], result['protocols'])
+
 
 @unittest.skipUnless(POSIX, 'fake executable and worker signal test are POSIX')
 class ImportedProviderRunTest(unittest.TestCase):
@@ -485,6 +628,20 @@ class ImportedProviderRunTest(unittest.TestCase):
         self.addCleanup(self.http.shutdown)
         self.addCleanup(stop_profiles_and_workers, self.manager)
         self.client = cli.Client(f'http://127.0.0.1:{self.http.server_address[1]}/')
+
+    def test_the_same_catalog_model_can_launch_pi_or_codex(self):
+        added = self.client.request('api/providers', {
+            'id': 'local', 'base_url': f'http://127.0.0.1:{self.upstream.server_port}/v1',
+            'api_key': KEY, 'protocols': ['openai_chat', 'openai_responses'], 'models': ['echo'], 'probe': True})
+        self.assertTrue(added['probe']['ok'], added)
+        self.assertEqual(len(added['probe']['results']), 2)
+        catalog = self.client.request('api/workbench')
+        self.assertEqual([m['id'] for m in catalog['models'] if m.get('provider') == 'local'], ['local/echo'])
+        routes = [self.manager.launch({'model': 'local/echo', 'tasks': ['fix-git']}, dry_run=True,
+                                      harness={'name': name, 'version': '1.0.0'})['route']
+                  for name in ['pi', 'codex']]
+        self.assertEqual(routes[0], routes[1])
+        self.assertEqual(routes[0]['provider'], 'local')
 
     def test_imported_model_runs_with_only_a_placeholder_and_the_relay_sends_the_key(self):
         added = self.client.request('api/providers', {
@@ -689,16 +846,131 @@ class ImportedProviderRunTest(unittest.TestCase):
             self.manager.launch({'model': 'tokenjoy/test-model', 'tasks': ['fix-git']}, pinned=pinned)
         self.assertEqual(self.manager.runs(), [])
 
-    def test_judged_and_workbuddy_suites_refuse_imported_models(self):
+    def configure_imported_judge(self, suite='workbuddy-web', judge=None, **provider):
         self.client.request('api/providers', {'id': 'local', 'base_url': f'http://127.0.0.1:{self.upstream.server_port}',
-                                              'api_key': KEY, 'models': ['echo']})
+                                            'api_key': KEY, 'models': ['echo'], 'replace': True, **provider})
         cfg = json.loads(self.manager.config_path.read_text())
-        cfg['auth_mode'] = 'metask'  # a judge goes through the Metask account
+        dataset = self.root / ('gaia2-dataset' if suite == 'gaia2-cli' else suite)
+        if not dataset.exists():
+            dataset = gaia2_dataset(self.root) if suite == 'gaia2-cli' else workbuddy_dataset(dataset)
+        harbor_with_workbuddy(self.root / 'bin')
+        cfg.update(auth_mode='metask', metrics_bind='127.0.0.1', account_state_dir=str(self.root / 'no-account'),
+                   datasets={suite: str(dataset)})
+        if judge:
+            cfg['judges'] = {suite: {'model': judge}}
         atomic_json(self.manager.config_path, cfg)
-        with patch('bench.harbor.suites.judge', return_value={'model': 'glm-5.3-flash', 'env': {}}):
-            with self.assertRaisesRegex(ValueError, '评委'):
-                self.manager.launch({'model': 'local/echo', 'tasks': ['fix-git']}, dry_run=True)
-        self.assertEqual(self.manager.runs(), [])
+        return {'suite': suite, 'model': 'local/echo',
+                'tasks': ['gaia2-search-0000-abc' if suite == 'gaia2-cli' else 'bug_fix-easy-alpha']}
+
+    def test_imported_model_can_judge_workbuddy_and_gaia_without_a_metask_account(self):
+        for suite in ('workbuddy-web', 'workbuddy-office', 'gaia2-cli'):
+            with self.subTest(suite=suite):
+                request = self.configure_imported_judge(suite)
+                with patch.dict(os.environ, {'FAKE_JUDGE_REQUEST': '1'}):
+                    run = self.client.request('api/runs', request)
+                    final = wait_run(self.manager, run['name'])
+                self.assertEqual(final['status'], 'finished', final)
+                self.assertEqual(final['judge'], {'model': 'local/echo', 'via': 'provider'})
+                job = self.manager.jobs_dir / run['name']
+                self.assertEqual(json.loads((job / 'judge-statuses.json').read_text()),
+                                 {'judge': [200, 'grade'], 'agent-token': [403, None]})
+                self.assertIn(('POST', '/v1/chat/completions', KEY,
+                               {'model': 'echo', 'messages': [{'role': 'user', 'content': 'grade'}]}), self.calls)
+                public = b''.join(p.read_bytes() for p in job.rglob('*') if p.is_file())
+                public += b''.join(p.read_bytes() for p in self.manager.records.iterdir() if p.is_file())
+                self.assertNotIn(KEY.encode(), public)
+
+    def test_a_separate_imported_judge_keeps_its_url_auth_and_namespaced_model(self):
+        judge_key = 'separate-judge-test-key'
+        judge, calls = fake_provider('/judge', expected_key=judge_key, auth='x-api-key')
+        self.addCleanup(judge.server_close)
+        self.addCleanup(judge.shutdown)
+        request = self.configure_imported_judge(judge='scorer/vendor/echo')
+        self.manager.providers.add({'id': 'scorer', 'base_url': f'http://127.0.0.1:{judge.server_port}/judge/v1',
+                                    'api_key': judge_key, 'auth': 'x-api-key', 'models': ['vendor/echo']})
+        with patch.dict(os.environ, {'FAKE_JUDGE_REQUEST': '1', 'FAKE_RELAY_REQUESTS': '1'}):
+            run = self.client.request('api/runs', request)
+            final = wait_run(self.manager, run['name'])
+        self.assertEqual(final['status'], 'finished', final)
+        self.assertEqual(final['judge'], {'model': 'scorer/vendor/echo', 'via': 'provider'})
+        self.assertTrue(any(c[:3] == ('POST', '/judge/v1/chat/completions', judge_key)
+                            and c[3]['model'] == 'vendor/echo' for c in calls), calls)
+        self.assertFalse(any(c[1].endswith('/chat/completions') for c in self.calls), self.calls)
+        self.assertTrue(any(c[1] == '/v1/messages' and c[3].get('n') == 0 for c in self.calls))
+
+    def test_imported_agent_can_keep_an_explicit_metask_judge(self):
+        request = self.configure_imported_judge('gaia2-cli', judge='metask/glm-5.3-flash')
+        state, gateway, calls = session_fixture(self.root)
+        self.addCleanup(gateway.server_close)
+        self.addCleanup(gateway.shutdown)
+        cfg = json.loads(self.manager.config_path.read_text())
+        cfg['account_state_dir'] = str(state)
+        atomic_json(self.manager.config_path, cfg)
+        with patch.dict(os.environ, {'FAKE_JUDGE_REQUEST': '1',
+                                     'METASK_SITE_URL': f'http://127.0.0.1:{gateway.server_port}'}):
+            run = self.client.request('api/runs', request)
+            final = wait_run(self.manager, run['name'])
+        self.assertEqual(final['status'], 'finished', final)
+        self.assertIn(('judge-request', 'Bearer session-access',
+                       {'model': 'glm-5.3-flash', 'messages': [{'role': 'user', 'content': 'grade'}]}), calls)
+        self.assertFalse(any(c[1].endswith('/chat/completions') for c in self.calls), self.calls)
+
+    def test_imported_judge_can_score_a_metask_or_configured_provider_agent(self):
+        request = self.configure_imported_judge('gaia2-cli', judge='local/echo')
+        state, gateway, _ = session_fixture(self.root)
+        self.addCleanup(gateway.server_close)
+        self.addCleanup(gateway.shutdown)
+        for mode, model in (('metask', 'metask/session-model'), ('provider', 'tokenjoy/test-model')):
+            with self.subTest(mode=mode):
+                cfg = json.loads(self.manager.config_path.read_text())
+                cfg.update(auth_mode=mode, account_state_dir=str(state))
+                atomic_json(self.manager.config_path, cfg)
+                with patch.dict(os.environ, {'FAKE_JUDGE_REQUEST': '1',
+                                             'METASK_SITE_URL': f'http://127.0.0.1:{gateway.server_port}'}):
+                    run = self.client.request('api/runs', {**request, 'model': model})
+                    final = wait_run(self.manager, run['name'])
+                self.assertEqual(final['status'], 'finished', final)
+                self.assertEqual(final['judge'], {'model': 'local/echo', 'via': 'provider'})
+
+    def test_queued_judge_refuses_edits_and_non_chat_providers(self):
+        request = self.configure_imported_judge(judge='scorer/echo')
+        self.manager.providers.add({'id': 'scorer', 'base_url': f'http://127.0.0.1:{self.upstream.server_port}',
+                                    'api_key': KEY, 'models': ['echo']})
+        pinned = self.manager.launch(request, dry_run=True)['route']
+        self.manager.providers.add({'id': 'scorer', 'base_url': f'http://127.0.0.1:{self.upstream.server_port}',
+                                    'api_key': KEY + '-changed', 'models': ['echo'], 'replace': True})
+        with self.assertRaisesRegex(ValueError, '来源在排队后已变化'):
+            self.manager.launch(request, pinned=pinned)
+        from bench.harbor.bench import credentials
+        from bench.harbor.profiling import StaticCredential
+        with self.assertRaisesRegex(ValueError, '排队期间被修改'):
+            credentials.for_judge({'judge': pinned['judge'], 'providers_root': str(self.manager.providers.root)},
+                                  StaticCredential('agent-key'))
+        request = self.configure_imported_judge(judge='local/echo', protocols=['anthropic_messages'], replace=True)
+        with self.assertRaisesRegex(ValueError, 'openai_chat'):
+            self.manager.launch(request, dry_run=True)
+
+    def test_imported_judge_preserves_the_agents_shared_key_environment_variable(self):
+        request = self.configure_imported_judge('gaia2-cli', judge='local/echo')
+        cfg = json.loads(self.manager.config_path.read_text())
+        cfg.update(auth_mode='provider', key_env='OPENAI_API_KEY')
+        atomic_json(self.manager.config_path, cfg)
+        request['model'] = 'tokenjoy/test-model'
+        with patch.dict(os.environ, {'OPENAI_API_KEY': 'shared-name-agent-test-key', 'FAKE_JUDGE_REQUEST': '1'}):
+            self.manager.launch(request, dry_run=True)
+            run = self.client.request('api/runs', request)
+            final = wait_run(self.manager, run['name'])
+        self.assertEqual(final['status'], 'finished', final)
+        job = self.manager.jobs_dir / run['name']
+        agent = json.loads((job / 'container-env.json').read_text())['OPENAI_API_KEY']
+        verifier = json.loads((job / 'verifier-env.json').read_text())['OPENAI_API_KEY']
+        self.assertTrue(agent.startswith('mcb-'))
+        self.assertTrue(verifier.startswith('mcb-'))
+        self.assertNotEqual(agent, verifier)
+        self.assertEqual(json.loads((job / 'judge-statuses.json').read_text()),
+                         {'judge': [200, 'grade'], 'agent-token': [403, None]})
+        files = [p for p in job.rglob('*') if p.is_file()] + list(self.manager.records.iterdir())
+        self.assertNotIn(b'shared-name-agent-test-key', b''.join(p.read_bytes() for p in files))
 
 
 if __name__ == '__main__':

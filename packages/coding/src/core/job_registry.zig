@@ -487,11 +487,11 @@ pub const JobRegistry = struct {
 
         // 走可移植 platform/process.spawnToFiles(POSIX fork+dup2 / Windows CreateProcessW NO_WINDOW
         // + _get_osfhandle 把落盘 fd 转 HANDLE)。可移植 shell(复刻 codex):POSIX /bin/sh -c;
-        // Windows Git Bash 优先,否则原生 PowerShell/cmd。wrapCommand:PowerShell 前置 UTF-8 输出编码。
+        // Windows Git Bash 优先,其次附带的 busybox,再次原生 PowerShell/cmd。wrapCommand:PowerShell 前置 UTF-8 输出编码。
         const shell = shell_mod.detectBashTool();
         const cmd_z = try shell_mod.wrapCommand(self.allocator, shell, command);
         defer self.allocator.free(cmd_z);
-        var argv: [6]?[*:0]const u8 = undefined;
+        var argv: shell_mod.ExecArgs = undefined;
         shell_mod.deriveExecArgs(shell, cmd_z.ptr, &argv);
         var env_arena = std.heap.ArenaAllocator.init(self.allocator);
         defer env_arena.deinit();
