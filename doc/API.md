@@ -28,6 +28,12 @@ accepts `outline=true` for one file. For captured output, page with ReadArtifact
 using the returned artifact ID and next offset. Embedded hosts can opt in to
 Bash for workspace searches. The minimal profile provides Read.
 
+Embedded Sessions can select `ListMcpResourcesTool` and `ReadMcpResourceTool`
+in their existing tool lists. They share the CLI resource implementation; a
+Host-connector Session reaches resources only on its selected MCP servers.
+An unoffered tool returns `unknown_tool` before asking for permission, including
+`Write` when the Host offers only `ApplyPatch`.
+
 The CLI's `/tools` listing uses the session's teams, TinyKG and preview
 switches. Zig callers can use `tools.ToolEntry.offeredIn(tools.ToolOffer)`
 to apply these built-in offer gates, including platform registration.

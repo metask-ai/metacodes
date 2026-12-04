@@ -22,6 +22,7 @@ pub const mcp_instance_pool = @import("metacodes-coding").mcp.instance_pool;
 pub const mcp_negotiation = @import("metacodes-coding").mcp.negotiation;
 pub const mcp_registry_bridge = @import("metacodes-coding").mcp.registry_bridge;
 pub const mcp_runtime = @import("metacodes-coding").mcp.runtime;
+pub const mcp_resources = @import("metacodes-coding").mcp.resources;
 pub const mcp_schema = @import("metacodes-coding").mcp.schema;
 pub const mcp_test_support = @import("metacodes-coding").mcp.test_support;
 pub const message = @import("metacodes-kernel").message;

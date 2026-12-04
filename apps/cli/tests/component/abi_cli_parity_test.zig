@@ -119,7 +119,7 @@ fn cliRequest(a: std.mem.Allocator) ![]u8 {
     return a.dupe(u8, captured.body());
 }
 
-const PENDING = [_][]const u8{ "EnterWorktree", "ExitWorktree", "ListMcpResourcesTool", "ReadMcpResourceTool" };
+const PENDING = [_][]const u8{ "EnterWorktree", "ExitWorktree" };
 
 fn isPending(name: []const u8) bool {
     for (PENDING) |pending| if (std.mem.eql(u8, pending, name)) return true;

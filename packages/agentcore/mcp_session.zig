@@ -490,7 +490,14 @@ pub const Environment = struct {
         const self: *const Environment = @ptrCast(@alignCast(raw));
         const entry = switch (self.resolveTool(name)) {
             .mcp => |entry| entry,
-            .base => return self.base_dispatcher.dispatch(tool_ctx, name, arguments_json),
+            .base => {
+                if (std.mem.eql(u8, name, "ListMcpResourcesTool") or std.mem.eql(u8, name, "ReadMcpResourceTool")) {
+                    if (self.base_dispatcher.metadata(name)) |meta| {
+                        if (meta.kind == .builtin) return self.dispatchResource(tool_ctx, name, arguments_json);
+                    }
+                }
+                return self.base_dispatcher.dispatch(tool_ctx, name, arguments_json);
+            },
         };
         switch (self.validateInvocation(name, arguments_json)) {
             .valid => {},
@@ -526,6 +533,39 @@ pub const Environment = struct {
                 else => .{ .host_failed = try encodeFailure(tool_ctx.allocator, failure) },
             },
         };
+    }
+
+    fn dispatchResource(self: *const Environment, tool_ctx: *const core.tool_context.ToolContext, name: []const u8, arguments_json: []const u8) anyerror!core.tools.ToolDispatchOutcome {
+        var leases: std.ArrayList(core.mcp_instance_pool.Lease) = .empty;
+        defer {
+            for (leases.items) |*lease| lease.deinit();
+            leases.deinit(tool_ctx.allocator);
+        }
+        var servers: std.ArrayList(core.mcp_resources.Server) = .empty;
+        defer servers.deinit(tool_ctx.allocator);
+        for (self.entries) |entry| {
+            if (!allowsTool(self, entry.model_name)) continue;
+            var duplicate = false;
+            for (leases.items) |*lease| {
+                if (lease.id() == entry.server.instance_id) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) continue;
+            var lease = self.view.snapshot.retainInstance(entry.server.instance_id) catch |err| switch (err) {
+                error.InstanceUnavailable => continue,
+                else => return err,
+            };
+            leases.append(tool_ctx.allocator, lease) catch |err| {
+                lease.deinit();
+                return err;
+            };
+            try servers.append(tool_ctx.allocator, .{ .name = entry.server.namespace, .client = .{ .mcp = &lease.client().mcp } });
+        }
+        var resource_ctx = tool_ctx.*;
+        resource_ctx.mcp_resources = servers.items;
+        return self.base_dispatcher.dispatch(&resource_ctx, name, arguments_json);
     }
 
     /// The same resolution `dispatch` performs, answered once for every

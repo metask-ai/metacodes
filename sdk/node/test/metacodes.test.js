@@ -264,6 +264,15 @@ test('unsupported workspace builtins are rejected', () => {
   }
 });
 
+test('MCP resource builtins reach the provider tool surface', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'ready']]);
+  const tools = ['ListMcpResourcesTool', 'ReadMcpResourceTool'];
+  const { session } = open(t, { tools }, provider, workspace(t));
+  const result = await session.run('inspect the available tools');
+  assert.equal(result.text, 'ready');
+  assert.deepEqual(provider.requests[0].tools.map((tool) => tool.name).sort(), [...tools, 'ReadArtifact'].sort());
+});
+
 test('a permission request reaches the handler and a deny holds', { skip }, async (t) => {
   const root = workspace(t);
   const target = path.join(root, 'out.txt');

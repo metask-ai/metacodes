@@ -84,7 +84,7 @@ pub const DEFAULT_BUILTIN_TOOLS = first_party_plugins.CODING_TOOLS ++ first_part
 /// internal web service/provider. It is an ordinary function tool, not a
 /// provider-specific server-tool descriptor; AgentSession owns its
 /// implementation and the Host does not register an executor callback.
-pub const SESSION_BUILTIN_TOOLS = DEFAULT_BUILTIN_TOOLS ++ first_party_plugins.PREVIEW_TOOLS ++ [_][]const u8{"AskUserQuestion"} ++ search_tools;
+pub const SESSION_BUILTIN_TOOLS = DEFAULT_BUILTIN_TOOLS ++ first_party_plugins.PREVIEW_TOOLS ++ [_][]const u8{ "AskUserQuestion", "ListMcpResourcesTool", "ReadMcpResourceTool" } ++ search_tools;
 
 /// Issue #277: the team tools, admissible only when the Runtime enables teams
 /// (`RuntimeConfig.enable_teams`). Unlike Task they are Session-owned — their

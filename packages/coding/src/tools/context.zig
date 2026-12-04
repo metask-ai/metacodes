@@ -542,6 +542,7 @@ pub const ToolContext = struct {
     /// MCP session 列表(ListMcpResourcesTool / ReadMcpResourceTool 用)。
     /// 不直接 import app.zig(防循环);用 anytype pointer 转译。
     mcp_sessions: ?*const []@import("../core/mcp_session.zig").McpSessionEntry = null,
+    mcp_resources: ?[]const @import("../mcp/resources.zig").Server = null,
     mcp_unavailable: []const @import("../core/mcp_session.zig").McpUnavailable = &.{},
     mcp_late: ?@import("../core/mcp_session.zig").McpLateProbe = null,
     /// Cron registry(CronCreate/Delete/List 用)。

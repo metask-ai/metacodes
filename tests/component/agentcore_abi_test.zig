@@ -1465,6 +1465,8 @@ const PublicMcpProbe = struct {
     list_requests: u32 = 0,
     list_requests_by_era: [4]u32 = [_]u32{0} ** 4,
     call_requests: u32 = 0,
+    resource_list_requests: u32 = 0,
+    resource_read_requests: u32 = 0,
     saw_schema_mismatch_arguments: bool = false,
     notifications: u32 = 0,
     notifications_by_era: [4]u32 = [_]u32{0} ** 4,
@@ -1655,6 +1657,14 @@ const PublicMcpProbe = struct {
                 "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"resultType\":\"complete\",\"content\":[{{\"type\":\"text\",\"text\":\"city must be string\"}}],\"isError\":true}}}}",
                 .{id},
             );
+        } else if (std.mem.indexOf(u8, encoded, "resources/list") != null) blk: {
+            self.resource_list_requests += 1;
+            break :blk std.fmt.allocPrint(std.heap.c_allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"resources\":[{{\"uri\":\"memory://note\",\"name\":\"note\"}}]}}}}", .{id});
+        } else if (std.mem.indexOf(u8, encoded, "resources/read") != null) blk: {
+            self.resource_read_requests += 1;
+            if (std.mem.indexOf(u8, encoded, "missing") != null)
+                break :blk std.fmt.allocPrint(std.heap.c_allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32002,\"message\":\"resource missing\"}}}}", .{id});
+            break :blk std.fmt.allocPrint(std.heap.c_allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"contents\":[{{\"uri\":\"memory://note\",\"mimeType\":\"text/plain\",\"text\":\"resource payload\"}}]}}}}", .{id});
         } else return wire.MCP_EXCHANGE_FATAL;
         const owned = response catch return wire.MCP_EXCHANGE_FATAL;
         self.requests += 1;
@@ -21640,6 +21650,129 @@ test "L2 workspace tools: PushNotification hands its message to the Host as a no
     try std.testing.expectEqual(@as(u32, 1), probe.notifications);
     try std.testing.expectEqualStrings("build finished", probe.message[0..probe.message_len]);
     try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), "\\\"sent\\\":true") != null);
+}
+
+test "L2 ABI tools: ApplyPatch alone rejects a direct Write without asking the Host and keeps per-file rules" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{
+        WRITE_SSE,
+        teamToolSse("allowed-patch", "ApplyPatch", "{\\\"patch\\\":\\\"*** Begin Patch\\\\n*** Add File: patched.txt\\\\n+PATCHED\\\\n*** End Patch\\\"}"),
+        teamToolSse("denied-patch", "ApplyPatch", "{\\\"patch\\\":\\\"*** Begin Patch\\\\n*** Add File: denied.txt\\\\n+BLOCKED\\\\n*** End Patch\\\"}"),
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(std.testing.allocator);
+    defer std.testing.allocator.free(url);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("ApplyPatch")};
+    var probe = UiFailureProbe{ .mode = .unavailable };
+    var callbacks = eventCallbacks(&probe, acceptEvent);
+    callbacks.on_ui_request = UiFailureProbe.ui;
+    callbacks.release_response = UiFailureProbe.release;
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().updatePermissionMode()(host.session, wire.PERMISSION_DEFAULT, &diagnostic));
+    const denied_path = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "denied.txt" });
+    const deny = [_]wire.BytesViewV1{sdk.bytesView("Write(./denied.txt)")};
+    const allow = [_]wire.BytesViewV1{sdk.bytesView("ApplyPatch")};
+    var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
+    rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
+    rules.allow = &allow;
+    rules.allow_count = allow.len;
+    rules.deny = &deny;
+    rules.deny_count = deny.len;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().updatePermissionRules()(host.session, &rules, &diagnostic));
+    const result = try host.run("write a file");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 0), probe.calls);
+    const followup = try requestBody(server, 1);
+    try std.testing.expect(std.mem.indexOf(u8, followup, "not offered in this session") != null);
+    try std.testing.expect(std.mem.indexOf(u8, followup, "\"is_error\":true") != null);
+    const denied_path_z = try fixture.arena().dupeZ(u8, denied_path);
+    try std.testing.expect(!pfs.exists(denied_path_z.ptr));
+    const direct_path = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "blocked.txt" });
+    const direct_path_z = try fixture.arena().dupeZ(u8, direct_path);
+    try std.testing.expect(!pfs.exists(direct_path_z.ptr));
+    const patched_path = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "patched.txt" });
+    const patched = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, patched_path, fixture.arena(), .limited(4096));
+    try std.testing.expectEqualStrings("PATCHED\n", patched);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 3), "apply_patch denied") != null);
+}
+
+test "L2 ABI tools: MCP resource builtins serve list and read and reject unselected servers" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{
+        teamToolSse("list", "ListMcpResourcesTool", "{}"),
+        teamToolSse("read", "ReadMcpResourceTool", "{\\\"uri\\\":\\\"memory://note\\\",\\\"server\\\":\\\"resources\\\"}"),
+        teamToolSse("missing", "ReadMcpResourceTool", "{\\\"uri\\\":\\\"memory://missing\\\"}"),
+        teamToolSse("unselected", "ReadMcpResourceTool", "{\\\"uri\\\":\\\"memory://note\\\",\\\"server\\\":\\\"private\\\"}"),
+        FINAL_SSE,
+    };
+    var provider = try harness.MockServer.startCassette(&bodies, 0);
+    defer provider.stop();
+    const url = try provider.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("ListMcpResourcesTool"), sdk.bytesView("ReadMcpResourceTool") };
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var public_probe = PublicMcpProbe{};
+    var private_probe = PublicMcpProbe{};
+    var servers: [2]wire.McpServerV1 = @splat(std.mem.zeroes(wire.McpServerV1));
+    for (&servers, 0..) |*server, index| {
+        server.struct_size = @sizeOf(wire.McpServerV1);
+        server.transport_code = wire.MCP_TRANSPORT_STDIO;
+        server.negotiation_policy_code = wire.MCP_NEGOTIATION_MODERN_ONLY;
+        server.server_binding_identity = @splat(@as(u8, @intCast(index + 1)));
+        server.configuration_fingerprint = server.server_binding_identity;
+        server.namespace = sdk.bytesView(if (index == 0) "resources" else "private");
+        server.client_name = sdk.bytesView("resource-test");
+        server.client_version = sdk.bytesView("1");
+        server.timeout_ms = 1000;
+        server.connector = if (index == 0) public_probe.connector() else private_probe.connector();
+    }
+    var configuration = std.mem.zeroes(wire.McpConfigurationV1);
+    configuration.struct_size = @sizeOf(wire.McpConfigurationV1);
+    configuration.servers = &servers;
+    configuration.server_count = servers.len;
+    configuration.desired_revision = 1;
+    var report = std.mem.zeroes(wire.McpApplyReportV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.mcp().applyConfiguration()(host.runtime, &configuration, &report, &diagnostic));
+    try std.testing.expectEqual(wire.MCP_APPLY_APPLIED, report.disposition_code);
+    var selector = std.mem.zeroes(wire.McpSelectorV1);
+    selector.struct_size = @sizeOf(wire.McpSelectorV1);
+    selector.server_binding_identity = servers[0].server_binding_identity;
+    selector.tool_name = sdk.bytesView("weather");
+    var selection = std.mem.zeroes(wire.McpSelectionV1);
+    selection.struct_size = @sizeOf(wire.McpSelectionV1);
+    selection.selectors = @ptrCast(&selector);
+    selection.selector_count = 1;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.mcp().updateSelection()(host.session, &selection, &diagnostic));
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 6;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(host.session, 1, sdk.bytesView("read resources"), &options, &result, &diagnostic));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(u32, 1), public_probe.resource_list_requests);
+    try std.testing.expectEqual(@as(u32, 2), public_probe.resource_read_requests);
+    try std.testing.expectEqual(@as(u32, 0), private_probe.resource_list_requests);
+    try std.testing.expectEqual(@as(u32, 0), private_probe.resource_read_requests);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(provider, 1), "memory://note") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(provider, 2), "resource payload") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(provider, 3), "remote_error") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(provider, 4), "server_not_found") != null);
 }
 
 test "L2 workspace tools: ApplyPatch adds a file in the workspace, NotebookEdit replaces a cell and Monitor starts a background command the jobs table lists" {

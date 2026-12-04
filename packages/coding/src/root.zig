@@ -137,6 +137,7 @@ pub const kg = struct {
     pub const transport = @import("kg/transport.zig");
 };
 pub const mcp = struct {
+    pub const resources = @import("mcp/resources.zig");
     pub const canonical = @import("mcp/canonical.zig");
     pub const catalog = @import("mcp/catalog.zig");
     pub const client = @import("mcp/client.zig");

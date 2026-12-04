@@ -51,6 +51,14 @@ is frozen into the Session and its checkpoints; `session_control->set_prompt_pro
 replaces it while idle. `RunOptionsV1.context_blocks` adds volatile Host facts to
 one Run as user-role context instead of system-prompt text, for a Text,
 Multimodal or Skill invocation Run alike.
+
+All four SDKs admit `ListMcpResourcesTool` and `ReadMcpResourceTool` through
+their existing `builtin_tools` and `allowed_tools` lists. With a Host MCP
+connector, select a tool from each server whose resources the Session may
+read; other Runtime servers remain inaccessible. Results use the shared CLI
+tool implementation. Remote errors retain the connection's profile: typed
+diagnostics for catalog connections, existing CLI handling for configured clients.
+There is no new layout or SDK method.
 `session_control->update_permission_mode` changes an existing Session's
 permission mode in place while idle: same handle and Conversation, a new policy
 generation, every Session grant revoked; `describe` reports `permission_mode`.

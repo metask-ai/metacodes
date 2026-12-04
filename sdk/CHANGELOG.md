@@ -16,6 +16,10 @@ empty `### Migration`.
 
 ### Added
 
+- Revision 30 admits `ListMcpResourcesTool` and `ReadMcpResourceTool` through
+  `builtin_tools` and `allowed_tools`. Host-connector Sessions read resources
+  only from selected MCP servers, using the shared CLI implementation.
+
 - Zig SDK provider and MCP refusal decoders expose typed reason enums and
   diagnostic fields. Unknown reasons fail decoding; wire JSON and ABI revision
   are unchanged.
@@ -216,6 +220,11 @@ empty `### Migration`.
   `new Runtime({preview: true})` still enable every feature.
 
 ### Migration
+
+- Resource tools need no new C layout or SDK method: name them in the existing
+  tool lists and select an MCP tool from each catalog server they may reach.
+  A direct call to an unoffered tool, including `Write` when only `ApplyPatch`
+  is offered, now returns `unknown_tool` without asking the Host.
 
 - Existing `complete_login` callers need no change. A Host that needs live-session
   rollback may use `action: "store"`, bind its session, then explicitly finish or

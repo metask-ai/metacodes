@@ -3580,7 +3580,9 @@ catalog can offer further tools. No permission mode, `full_access` included,
 adds a tool: a Session whose `allowed_tools` does not name `Read` has no
 `Read`. A model call to a tool the Session does not offer never runs: its tool
 result is an `unknown_tool` error, "tool 'Read' is not offered in this
-session". `WebSearch` uses the Session's configured internal web
+session", without a permission request. `ApplyPatch` still checks its targets
+against `Write` rules internally; that does not offer `Write` for direct calls.
+`WebSearch` uses the Session's configured internal web
 service/provider; it is an ordinary function tool rather than a
 provider-specific server-tool descriptor. The Host may select `WebSearch` in
 `builtin_tools`, but does not provide or register an executor callback for it.
@@ -3596,10 +3598,18 @@ and redirect policy remains the owning tool's contract. Existing WebFetch
 permission-rule and streaming-prefetch behavior also remains in force; Hosts
 that need domain restriction must provide the corresponding `WebFetch(domain:…)`
 rule. Runtime creation
-rejects process-level tools whose dependencies are not owned by AgentSession,
-including Task, Cron, KG, MCP, worktree, and notification tools. Adding those
-requires a future explicit Host capability contract; they are not silently
-advertised with missing state.
+rejects tools whose dependencies are not available through its Session or an
+explicit Host capability. `ListMcpResourcesTool` and `ReadMcpResourceTool` are
+available when named in `builtin_tools` and the Session's `allowed_tools`.
+They use the same resource implementation as the CLI. For a Host-connector
+catalog, they reach only servers represented by the Run's selected MCP tools,
+after its Skill restrictions and execution policy, never other Runtime servers.
+Each call retains the selected connections until its result is complete;
+results use the tool call's allocator and artifact budget. With no connected
+servers, listing reports `NoMcpSessions`; a read naming an unselected server
+returns `server_not_found`. Remote read errors retain the connection's protocol
+profile: a Host-connector catalog reports typed diagnostics such as
+`remote_error`; configured connections preserve existing CLI error handling.
 
 `Glob` and `Grep` execute through an external ripgrep executable (`rg`).
 Selecting either tool makes its resolution part of Runtime creation: the

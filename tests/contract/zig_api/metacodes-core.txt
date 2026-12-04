@@ -513,7 +513,7 @@ metacodes-core.harnessmm.State.observe: fn observe(self: *State, message: msg.Me
 metacodes-core.agent_session: file
 metacodes-core.agent_session.CronAccessError: const = error{ OutOfMemory, SessionBusy, InvalidSessionState }
 metacodes-core.agent_session.DEFAULT_BUILTIN_TOOLS: const = first_party_plugins.CODING_TOOLS ++ first_party_plugins.ARTIFACT_TOOLS
-metacodes-core.agent_session.SESSION_BUILTIN_TOOLS: const = DEFAULT_BUILTIN_TOOLS ++ first_party_plugins.PREVIEW_TOOLS ++ [_][]const u8{"AskUserQuestion"} ++ search_tools
+metacodes-core.agent_session.SESSION_BUILTIN_TOOLS: const = DEFAULT_BUILTIN_TOOLS ++ first_party_plugins.PREVIEW_TOOLS ++ [_][]const u8{ "AskUserQuestion", "ListMcpResourcesTool", "ReadMcpResourceTool" } ++ search_tools
 metacodes-core.agent_session.TEAM_BUILTIN_TOOLS: const = [_][]const u8{ "TeamCreate", "TeamDelete", "SendMessage", "SpawnTeammate" }
 metacodes-core.agent_session.CRON_BUILTIN_TOOLS: const = [_][]const u8{ "CronCreate", "CronDelete", "CronList", "ScheduleWakeup" }
 metacodes-core.agent_session.WORKSPACE_BUILTIN_TOOLS: const = [_][]const u8{ "ApplyPatch", "NotebookEdit", "Monitor", "PushNotification" }
@@ -9522,6 +9522,7 @@ metacodes-core.tools.ToolContext.request_tools: ?RequestTools = null
 metacodes-core.tools.ToolContext.model_tiers: ?*const @import("model_tiers.zig").ProviderTiers = null
 metacodes-core.tools.ToolContext.skills: ?*const @import("skill.zig").SkillSet = null
 metacodes-core.tools.ToolContext.mcp_sessions: ?*const []@import("mcp_session.zig").McpSessionEntry = null
+metacodes-core.tools.ToolContext.mcp_resources: ?[]const @import("resources.zig").Server = null
 metacodes-core.tools.ToolContext.mcp_unavailable: []const @import("mcp_session.zig").McpUnavailable = &.{}
 metacodes-core.tools.ToolContext.mcp_late: ?@import("mcp_session.zig").McpLateProbe = null
 metacodes-core.tools.ToolContext.cron_registry: ?*@import("cron_registry.zig").CronRegistry = null
@@ -11571,9 +11572,11 @@ metacodes-core.mcp_client.McpClient.callToolAbortable: fn callToolAbortable(self
 metacodes-core.mcp_client.McpClient.listResources: fn listResources(self: *McpClient) ![]u8
 metacodes-core.mcp_client.McpClient.listResourcesAbortable: fn listResourcesAbortable(self: *McpClient, abort: ?*const AbortSignal) ![]u8
 metacodes-core.mcp_client.McpClient.listResourcesBodyAbortable: fn listResourcesBodyAbortable( self: *McpClient, artifact_root: []const u8, budget: result_budget.Budget, abort: ?*const AbortSignal, ) !ToolResultBody
+metacodes-core.mcp_client.McpClient.listResourcesBody: fn listResourcesBody( self: *McpClient, result_allocator: std.mem.Allocator, artifact_root: []const u8, budget: result_budget.Budget, abort: ?*const AbortSignal, ) !ToolResultBody
 metacodes-core.mcp_client.McpClient.readResource: fn readResource(self: *McpClient, uri: []const u8) ![]u8
 metacodes-core.mcp_client.McpClient.readResourceAbortable: fn readResourceAbortable(self: *McpClient, uri: []const u8, abort: ?*const AbortSignal) ![]u8
 metacodes-core.mcp_client.McpClient.readResourceBodyAbortable: fn readResourceBodyAbortable( self: *McpClient, uri: []const u8, artifact_root: []const u8, budget: result_budget.Budget, abort: ?*const AbortSignal, ) !ToolResultBody
+metacodes-core.mcp_client.McpClient.readResourceBody: fn readResourceBody( self: *McpClient, result_allocator: std.mem.Allocator, uri: []const u8, artifact_root: []const u8, budget: result_budget.Budget, abort: ?*const AbortSignal, ) !ToolResultBody
 metacodes-core.mcp_client.admitOutcome: fn admitOutcome(out: *ToolResultBody, allocator: std.mem.Allocator, outcome: BodyOutcome) !void
 metacodes-core.mcp_client.structuredMcpError: fn structuredMcpError( allocator: std.mem.Allocator, detail: []const u8, code: tool_error.Code, category: tool_error.Category, ) !ToolResultBody
 metacodes-core.mcp_protocol: file

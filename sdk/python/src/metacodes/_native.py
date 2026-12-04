@@ -148,6 +148,8 @@ BUILTIN_TOOLS = (
     "WebSearch",
     "WebFetch",
     "AskUserQuestion",
+    "ListMcpResourcesTool",
+    "ReadMcpResourceTool",
 )
 
 
