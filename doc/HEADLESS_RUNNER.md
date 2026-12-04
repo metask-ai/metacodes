@@ -15,7 +15,8 @@ startup both executables share:
 |---|---|
 | `packages/runner/src/arguments.zig` | argument parsing and process-argument ownership for both executables, including leading `--state-dir`, stdin and image/file inputs |
 | `packages/runner/src/configuration.zig` | state-root configuration loading and notices, provider Host construction, preview selection and provider credential resolution, help and sign-in storage/refresh/scoping; shared product services without an `App` dependency |
-| `packages/runner/src/startup.zig` | provider and credential resolution, `App` initialization and the dispatch of a run (`-p`, `--resume-response`, `teamwork run`, a teammate process, `--dump-prompt`) |
+| `packages/runner/src/routing.zig` | provider routes, stored selections and presets, model-list cache and renewal; shared product services without an `App` dependency |
+| `packages/runner/src/startup.zig` | frontend presentation, credential lifetime, `App` initialization and the dispatch of a run (`-p`, `--resume-response`, `teamwork run`, a teammate process, `--dump-prompt`) |
 | `packages/runner/src/app.zig`, `app/` | the `App`: configuration, provider routing, MCP and TinyKG startup, session state |
 | `packages/runner/src/model_picker.zig` | the `/model` picker's state, which the `App` holds and the TUI draws: the models and routes on offer and the choice the host applies through the kernel |
 | `packages/runner/src/next_step.zig` | what to do when a request failed because the sign-in or key was rejected or the balance ran out: the last line of the failure, naming slash commands in the TUI and command lines under `-p` |

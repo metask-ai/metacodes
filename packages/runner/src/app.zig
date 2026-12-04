@@ -367,11 +367,7 @@ pub const MetaskKeyRoute = struct {
     /// `messages_url` without its `/v1/messages` path, or null when it does
     /// not end in one (the same rule `Client.fetchModelsList` derives its
     /// `/v1/models` URL by).
-    pub fn gatewayOriginOf(messages_url: []const u8) ?[]const u8 {
-        const suffix = "/v1/messages";
-        if (!std.mem.endsWith(u8, messages_url, suffix)) return null;
-        return messages_url[0 .. messages_url.len - suffix.len];
-    }
+    pub const gatewayOriginOf = @import("routing.zig").metaskGatewayOrigin;
 
     fn deinit(self: *MetaskKeyRoute, allocator: std.mem.Allocator) void {
         allocator.free(self.gateway_origin);

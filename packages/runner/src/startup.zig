@@ -7,8 +7,6 @@ const app_mod = @import("app.zig");
 const auth = @import("metacodes-internal").core.auth;
 const openrouter_login = @import("metacodes-internal").api.openrouter_login;
 const openrouter_catalog = @import("metacodes-internal").api.openrouter_catalog;
-const metask_oauth_mod = @import("metacodes-internal").api.metask_oauth;
-const oauth_exchange_mod = @import("metacodes-internal").api.oauth_exchange;
 const provider_oauth_mod = @import("metacodes-internal").provider.oauth;
 const provider_ids_mod = @import("metacodes-internal").provider.ids;
 const invocation = @import("app/invocation.zig");
@@ -25,11 +23,6 @@ const provider_offer = @import("metacodes-internal").provider.offer;
 const provider_profile = @import("metacodes-internal").provider.profile;
 const provider_registry = @import("metacodes-internal").provider.registry;
 const provider_selection = @import("metacodes-internal").provider.selection;
-const provider_config_doc = @import("metacodes-internal").provider.config_doc;
-const provider_config_store = @import("metacodes-internal").provider.config_store;
-const provider_startup = @import("metacodes-internal").provider.startup;
-const provider_host = @import("metacodes-internal").provider.host;
-const api_catalog_fetch = @import("metacodes-internal").api.catalog_fetch;
 const api_model_error = @import("metacodes-internal").api.model_error;
 const requirement_ledger = @import("metacodes-internal").core.requirement_ledger;
 const delivery_cadence = @import("metacodes-internal").core.delivery_cadence;
@@ -42,7 +35,6 @@ const conversation = @import("metacodes-internal").core.conversation;
 const message = @import("metacodes-internal").core.message;
 const agent_loop = @import("metacodes-internal").core.agent_loop;
 const harnessmm = @import("metacodes-internal").core.harnessmm;
-const util_time = @import("metacodes-internal").util.time;
 const models_cache = @import("metacodes-internal").api.models_cache;
 const swarm_context = @import("metacodes-internal").swarm.context;
 const swarm_teammate_process = @import("metacodes-internal").swarm.teammate_process;
@@ -823,246 +815,58 @@ fn serveTeamworkMcp(gpa: std.mem.Allocator, run: *@import("metacodes-internal").
 pub const parseArgsForTest = arguments.parseArgsForTest;
 pub const argsIter = arguments.argsIter;
 
-/// 据 model 名前缀推断 provider 协议(纯函数,无 env)。gpt*/o1*/o3* → openai,gemini* → gemini,
-/// 其余 anthropic。env METACODES_PROVIDER 在 main 里显式覆盖此推断。
-/// Resolve `--provider/--channel/--offer` into a concrete route and apply it.
-///
-/// The registry owns endpoint construction, protocol choice, wire model id, and
-/// the auth scheme, so nothing downstream has to re-derive them. A provider,
-/// channel, offer, or `--base-url` the profile rejects exits before any request
-/// is built rather than silently degrading to another endpoint.
-fn applyProviderRoute(
-    config: *types.Config,
-    allocator: std.mem.Allocator,
-    profile_name: ?[]const u8,
-) void {
-    const startup = @import("metacodes-internal").provider.startup;
-    const host = buildProviderHost(allocator) orelse {
-        std.debug.print("error: provider registry initialization failed\n", .{});
-        std.process.exit(2);
-    };
-    defer host.destroy();
-    const registry = &host.registry;
-
-    const outcome = startup.resolve(allocator, registry, .{
-        .provider = profile_name,
-        .channel = config.provider_channel,
-        .offer_id = config.provider_offer,
-        .model = if (config.model_explicit) config.model else null,
-        .base_url = config.base_url,
-    }) catch {
-        std.debug.print("error: out of memory while resolving the provider route\n", .{});
-        std.process.exit(2);
-    };
-
-    applyStartupOutcome(config, allocator, outcome);
-}
-
-const MetaskListing = struct {
-    io: std.Io,
-    gpa: std.mem.Allocator,
-    session: *?provider_oauth_mod.Session,
-};
-
+pub const routing = @import("routing.zig");
+const MetaskListing = routing.MetaskListing;
+const MetaskSessionError = routing.MetaskSessionError;
+pub const MissingListing = routing.MissingListing;
+pub const MISSING_LISTING_WAIT_MS = routing.MISSING_LISTING_WAIT_MS;
+const presetFactsOutOfMemory = routing.presetFactsOutOfMemory;
+const applyProviderRoute = routing.applyProviderRoute;
 pub fn applyStoredSelection(config: *types.Config, allocator: std.mem.Allocator, metask: ?MetaskListing) bool {
-    var store = provider_config_store.Store.initHome(allocator, config.state_root) catch return false;
-    defer store.deinit();
-
-    var document = store.load() catch |err| {
-        // Unreadable is not "absent": say so rather than quietly ignoring a
-        // selection that may well be in there.
-        std.debug.print(
-            "warning: <state root>/config.json could not be read ({s}); " ++
-                "any stored provider selection is being ignored\n",
-            .{@errorName(err)},
-        );
-        return false;
-    };
-    defer document.deinit();
-    const selection = document.global_selection orelse return false;
-
-    const host = buildProviderHost(allocator) orelse {
-        std.debug.print("error: provider registry initialization failed\n", .{});
-        std.process.exit(2);
-    };
-    defer host.destroy();
-
-    var outcome = resolveStoredSelection(allocator, host, selection);
-    if (outcome == .failure and outcome.failure == .unresolved_selection) {
-        switch (fetchMissingOpenRouterListing(allocator, config.*)) {
-            .skipped => {},
-            .kept => {
-                _ = openrouter_catalog.adoptKept(host, allocator, config.state_root);
-                outcome = resolveStoredSelection(allocator, host, selection);
-            },
-            .failed => |failure| failMissingOpenRouterListing(allocator, failure),
-            .timed_out => failMissingOpenRouterListing(allocator, null),
-        }
-    }
-    if (outcome == .failure and outcome.failure == .unresolved_selection) if (metask) |listing| {
-        if (adoptMetaskListing(allocator, host, config.state_root, listing)) |why| failMissingMetaskDefault(allocator, selection, store.path, why);
-        outcome = resolveStoredSelection(allocator, host, selection);
-        if (outcome == .failure and outcome.failure == .unresolved_selection) failMissingMetaskDefault(allocator, selection, store.path, null);
-    };
-    applyStartupOutcome(config, allocator, outcome);
-    return true;
+    return routing.applyStoredSelection(config, allocator, metask, invokedCommand);
 }
-
-const ListingMiss = struct {
-    reason: []const u8,
-    sign_in_again: bool = false,
-};
-
-fn adoptMetaskListing(allocator: std.mem.Allocator, host: *provider_host.Host, state_root: []const u8, listing: MetaskListing) ?ListingMiss {
-    const session = loadStartupMetask(listing.session, listing.gpa, state_root) catch
-        return .{ .reason = "the Metask session cannot be read", .sign_in_again = true };
-    const bearer = resolveMetaskBearer(session, listing.io) catch |err| return sessionMiss(err);
-    defer provider_oauth_mod.secureFree(listing.gpa, bearer);
-    const stored_gateway = (metask_oauth_mod.modelGateway(session.tokens.?.gateway_url) catch null) orelse
-        return .{ .reason = "the Metask session names no model gateway", .sign_in_again = true };
-    const gateway = allocator.dupe(u8, stored_gateway) catch return .{ .reason = "out of memory" };
-    const url = std.fmt.allocPrint(allocator, "{s}/v1/models", .{gateway}) catch return .{ .reason = "out of memory" };
-    var fetched = fetchMetaskListing(allocator, listing.io, url, bearer);
-    if (fetched == .refused) {
-        var site_buf: [1024]u8 = undefined;
-        const token_url = metask_oauth_mod.tokenUrl(metask_oauth_mod.siteUrl(), &site_buf) catch
-            return .{ .reason = "the Metask sign-in was refused", .sign_in_again = true };
-        var exchange = oauth_exchange_mod.MetaskHttpExchange{ .allocator = session.allocator, .io = listing.io, .token_url = token_url };
-        const renewed = session.refreshIfStale(@import("metacodes-internal").util.time.nowUnix(), exchange.exchange(), bearer) catch |err| return sessionMiss(err);
-        defer provider_oauth_mod.secureFree(session.allocator, renewed);
-        fetched = fetchMetaskListing(allocator, listing.io, url, renewed);
-    }
-    const body = switch (fetched) {
-        .body => |value| value,
-        .refused => return .{ .reason = "the Metask sign-in was refused", .sign_in_again = true },
-        .failed => |reason| return .{ .reason = reason },
-    };
-    defer allocator.free(body);
-    host.ingestMetask(gateway, body, .messages_and_chat) catch return .{ .reason = "the answer was not a model list" };
-    return null;
-}
-
-const MetaskListingFetch = union(enum) {
-    body: []u8,
-    refused,
-    failed: []const u8,
-};
-
-fn fetchMetaskListing(allocator: std.mem.Allocator, io: std.Io, url: []const u8, bearer: []const u8) MetaskListingFetch {
-    const fetched = api_catalog_fetch.fetchModelPages(allocator, io, .{
-        .url = url,
-        .bearer = bearer,
-        .timeout_ms = models_cache.STARTUP_WAIT_MS,
-    }) catch |err| return switch (err) {
-        error.Unauthorized => .refused,
-        error.RateLimited => .{ .failed = "rate limited" },
-        error.TimedOut => .{ .failed = std.fmt.comptimePrint("no answer within {d} s", .{models_cache.STARTUP_WAIT_MS / 1000}) },
-        error.HttpError => .{ .failed = "server error" },
-        error.TooLarge => .{ .failed = "the list is too large" },
-        else => .{ .failed = "no connection" },
-    };
-    return .{ .body = fetched.body };
-}
-
-fn sessionMiss(err: MetaskSessionError) ListingMiss {
-    return switch (err) {
-        error.NoSession, error.NoTokens => .{ .reason = "the Metask session holds no token", .sign_in_again = true },
-        error.RefreshRejected => .{ .reason = "the Metask sign-in has expired", .sign_in_again = true },
-        error.GatewayChanged => .{ .reason = "Metask's model gateway changed; start again to use the saved session" },
-        error.RefreshFailed => .{ .reason = "no connection while renewing the Metask session" },
-        error.MalformedTokenResponse => .{ .reason = "Metask's answer to renewing the session was not understood" },
-        error.OutOfMemory, error.PersistFailed, error.NoHome, error.PathTooLong => .{ .reason = "the renewed Metask session could not be saved" },
-    };
-}
-
-fn failMissingMetaskDefault(allocator: std.mem.Allocator, selection: provider_selection.RuntimeSelection, config_path: []const u8, miss: ?ListingMiss) noreturn {
-    const pin = storedPin(allocator, selection.target) catch "it";
-    const command = invokedCommand(allocator);
-    if (miss) |why| {
-        std.debug.print("error: the default model stored with /model ({s}) is not among the built-in models, and Metask's model list could not be fetched: {s}.\n", .{ pin, why.reason });
-        if (why.sign_in_again) {
-            std.debug.print("Sign in again with `{s} login`, pass --provider/--model to choose another route, or remove \"global_selection\" from {s}\n", .{ command, config_path });
-            std.process.exit(2);
-        }
-    } else {
-        std.debug.print("error: the default model stored with /model ({s}) is in neither the built-in models nor Metask's model list.\n", .{pin});
-    }
-    std.debug.print("Pass --provider/--model to choose another route (`{s} --provider metask` starts on your Metask sign-in without it), or remove \"global_selection\" from {s}\n", .{ command, config_path });
-    std.process.exit(2);
-}
-
-fn resolveStoredSelection(
-    allocator: std.mem.Allocator,
-    host: *provider_host.Host,
-    selection: provider_selection.RuntimeSelection,
-) provider_startup.Outcome {
-    return provider_startup.resolveSelection(allocator, &host.registry, selection) catch {
-        std.debug.print("error: out of memory while resolving the stored provider selection\n", .{});
-        std.process.exit(2);
-    };
-}
-
-pub const MissingListing = union(enum) {
-    skipped,
-    kept,
-    failed: openrouter_catalog.Failure,
-    timed_out,
-};
-
-pub const MISSING_LISTING_WAIT_MS: u64 = 30_000;
-
 pub fn fetchMissingOpenRouterListing(allocator: std.mem.Allocator, config: types.Config) MissingListing {
-    if (std.c.getenv("METACODES_NO_PROBE") != null) return .skipped;
-    if (openrouter_catalog.keptAge(allocator, config.state_root) != .none) return .skipped;
-    const credential = configuration.resolveProviderScopedCredentialReporting(allocator, config, "openrouter", .keys_only, invokedCommand) catch return .skipped;
-    defer {
-        std.crypto.secureZero(u8, credential.secret);
-        allocator.free(credential.secret);
-    }
-    std.debug.print("Downloading OpenRouter's model list for the stored default model…\n", .{});
-    const refresh = openrouter_catalog.Refresh.start(credential.secret, config.state_root, .{}) catch return .{ .failed = .other };
-    defer refresh.release();
-    var waited_ms: u64 = 0;
-    while (!refresh.finished()) {
-        if (waited_ms >= MISSING_LISTING_WAIT_MS) {
-            refresh.supersede();
-            return .timed_out;
-        }
-        util_time.sleepMs(100);
-        waited_ms += 100;
-    }
-    return if (refresh.kept()) .kept else .{ .failed = refresh.failureReason() };
+    return routing.fetchMissingOpenRouterListing(allocator, config, invokedCommand);
 }
-
-fn failMissingOpenRouterListing(allocator: std.mem.Allocator, failure: ?openrouter_catalog.Failure) noreturn {
-    const command = invokedCommand(allocator);
-    if (failure != null and failure.? == .refused) {
-        std.debug.print(
-            "error: the stored default model was not found, and OpenRouter refused the key when its model list was requested; sign in again: {s} login --provider openrouter\n",
-            .{command},
-        );
-        std.process.exit(2);
-    }
-    std.debug.print(
-        "error: the stored default model was not found, and OpenRouter's model list, which is not on this machine, could not be downloaded ({s}); `{s} --provider openrouter` starts without that model and downloads the list, or pass --provider/--model to choose another route\n",
-        .{ missingListingWords(failure), command },
-    );
-    std.process.exit(2);
+pub fn storedDefaultOn(
+    arena: std.mem.Allocator,
+    config: types.Config,
+    metask_key_present: bool,
+    registry: *const provider_registry.ProviderRegistry,
+    selection: provider_selection.RuntimeSelection,
+) StoredDefault {
+    return routing.storedDefaultOn(arena, config, metask_key_present, registry, selection, invokedCommand);
 }
-
-fn missingListingWords(failure: ?openrouter_catalog.Failure) []const u8 {
-    const known = failure orelse return "no answer within 30 s";
-    return switch (known) {
-        .connection => "no connection",
-        .interrupted => "answer cut off",
-        .refused => "key refused",
-        .busy => "rate limited",
-        .server_error => "server error",
-        .not_a_list => "not a model list",
-        .too_large => "list too large",
-        .other => "unexpected error",
-    };
+pub const baseUrlFollowsFlag = routing.baseUrlFollowsFlag;
+pub const applyAuthPrecedenceEnv = routing.applyAuthPrecedenceEnv;
+pub fn startupFacts(allocator: std.mem.Allocator, config: types.Config, local: *const state_env_mod.Loaded, local_metask_key: ?[]const u8, presets: *const presets_mod.Facts) startup_order.Facts {
+    return routing.startupFacts(allocator, config, local, local_metask_key, presets, invokedCommand);
 }
+pub const presetFacts = routing.presetFacts;
+const unchosenDirectoryError = routing.unchosenDirectoryError;
+const applyDecidedPreset = routing.applyDecidedPreset;
+const browserSignInKey = routing.browserSignInKey;
+const skippedDefaultNotice = routing.skippedDefaultNotice;
+const loadStartupMetask = routing.loadStartupMetask;
+const metaskEndpointBase = routing.metaskEndpointBase;
+fn applyMetaskWire(config: *types.Config, allocator: std.mem.Allocator) !void {
+    return routing.applyMetaskWire(config, allocator, invokedCommand);
+}
+fn startupMetaskGateway(allocator: std.mem.Allocator, session: *const provider_oauth_mod.Session) !?[]const u8 {
+    return routing.startupMetaskGateway(allocator, session, invokedCommand);
+}
+const providerKnown = routing.providerKnown;
+pub const providerDisplayName = routing.providerDisplayName;
+const subscriptionPlanName = routing.subscriptionPlanName;
+pub const providerIsMetask = routing.providerIsMetask;
+const shadowedLocalNotice = routing.shadowedLocalNotice;
+pub const localSignInKey = routing.localSignInKey;
+pub const nonEmptyEnv = routing.nonEmptyEnv;
+pub const applyStartupOutcome = routing.applyStartupOutcome;
+pub const inferProviderKind = routing.inferProviderKind;
+const applyStoredLoginSelection = routing.applyStoredLoginSelection;
+const resolveMetaskBearer = routing.resolveMetaskBearer;
+pub const checkProviders = routing.checkProviders;
 
 /// `<state root>/.env` (#486), read once at startup. The provider runtime
 /// that decides which names it may set is built only when there is a file
@@ -1074,179 +878,6 @@ const warnLocalConfig = configuration.warnLocalConfig;
 const printLocalConfigHint = configuration.printLocalConfigHint;
 const joinNotices = configuration.joinNotices;
 const unchosenLocalNotice = configuration.unchosenLocalNotice;
-
-/// Whether the default stored by `/model` can serve this start: its route
-/// resolves and its provider has a credential (`storedDefaultOn`). Nothing is
-/// printed and nothing sent; the strings live in `arena`.
-fn storedDefault(arena: std.mem.Allocator, config: types.Config, metask_key_present: bool) StoredDefault {
-    var store = provider_config_store.Store.initHome(arena, hostRoot()) catch return .none;
-    defer store.deinit();
-    var document = store.load() catch return .unreadable;
-    defer document.deinit();
-    const selection = document.global_selection orelse return .none;
-    const host = buildProviderHost(arena) orelse return .{ .usable = .{} };
-    defer host.destroy();
-    return storedDefaultOn(arena, config, metask_key_present, &host.registry, selection);
-}
-
-/// `storedDefault` once the stored selection is read, judged against
-/// `registry`. A Metask default needs a Metask device-code session or a Metask
-/// key (`metask_key_present`, the historical path's own sign-in): that is what
-/// a named Metask route authenticates with. Another provider's needs a key, or
-/// its own sign-in, which counts by being stored (`providerSignInStored`), the
-/// way the Metask session does: refreshing it here would send a request from
-/// `login status` and pass the default over whenever the refresh failed. A
-/// start refreshes it when it uses it. Pub for the component test that gives
-/// the provider a token endpoint of its own.
-pub fn storedDefaultOn(
-    arena: std.mem.Allocator,
-    config: types.Config,
-    metask_key_present: bool,
-    registry: *const provider_registry.ProviderRegistry,
-    selection: provider_selection.RuntimeSelection,
-) StoredDefault {
-    const outcome = provider_startup.resolveSelection(arena, registry, selection) catch return .{ .usable = .{} };
-    const route = switch (outcome) {
-        .failure => |failure| return switch (failure) {
-            .unresolved_selection => |target| .{ .unresolved = storedPin(arena, target) catch return .{ .usable = .{} } },
-            else => .{ .usable = .{} },
-        },
-        .route => |value| value,
-    };
-    const provider_name = if (registry.findById(route.provider_id)) |profile| profile.display_name else route.provider_id.slice();
-    const label = std.fmt.allocPrint(arena, "{s} · {s}", .{ provider_name, route.request_model_id }) catch return .{ .usable = .{} };
-    const usable: StoredDefault.Usable = .{
-        .label = label,
-        .provider = arena.dupe(u8, route.provider_id.slice()) catch null,
-    };
-    if (route.provider_id.eqlText("metask")) {
-        if (metask_key_present) return .{ .usable = usable };
-        // The browser sign-in's key serves a stored Metask default too
-        // (`browserSignInKey`), the way it serves the historical path.
-        if (browserSignInKey(arena, config.state_root)) |key| {
-            std.crypto.secureZero(u8, key);
-            arena.free(key);
-            return .{ .usable = usable };
-        }
-        var session = provider_oauth_mod.Session.initHome(arena, config.state_root, provider_ids_mod.Slug.lit("metask")) catch
-            return .{ .lacks_credential = label };
-        defer session.deinit();
-        return if (session.load() catch false) .{ .usable = usable } else .{ .lacks_credential = label };
-    }
-    const profile = registry.findById(route.provider_id) orelse return .{ .usable = usable };
-    if (configuration.resolveProfileCredential(arena, config, profile, .keys_only, invokedCommand)) |found| {
-        std.crypto.secureZero(u8, found.secret);
-        arena.free(found.secret);
-        return .{ .usable = usable };
-    } else |err| if (err != error.MissingCredentials) return .{ .usable = usable };
-    return if (providerSignInStored(arena, config.state_root, profile)) .{ .usable = usable } else .{ .lacks_credential = label };
-}
-
-pub fn baseUrlFollowsFlag(final: ?[]const u8, flag: ?[]const u8) bool {
-    const url = final orelse return false;
-    const base = metaskEndpointBase(flag orelse return false);
-    if (base.len == 0 or !std.mem.startsWith(u8, url, base)) return false;
-    return url.len == base.len or url[base.len] == '/';
-}
-
-test "baseUrlFollowsFlag: an endpoint built from --base-url follows it, another provider's endpoint does not" {
-    try std.testing.expect(baseUrlFollowsFlag("https://relay.example/v1", "https://relay.example/v1"));
-    try std.testing.expect(baseUrlFollowsFlag("https://relay.example/v1/messages", "https://relay.example/v1/"));
-    try std.testing.expect(baseUrlFollowsFlag("https://relay.example", "https://relay.example/v1/messages"));
-    try std.testing.expect(!baseUrlFollowsFlag("https://api.provider-p.example/v1/messages", "https://relay.example"));
-    try std.testing.expect(!baseUrlFollowsFlag("https://relay.example.evil/v1", "https://relay.example"));
-    try std.testing.expect(!baseUrlFollowsFlag(null, "https://relay.example"));
-    try std.testing.expect(!baseUrlFollowsFlag("https://relay.example", null));
-}
-
-fn keepRuntimeKeyFdFromChildren() void {
-    const raw = std.c.getenv(auth.RUNTIME_API_KEY_FD_ENV) orelse return;
-    const fd = std.fmt.parseInt(pfs.Fd, std.mem.span(raw), 10) catch return;
-    if (fd < 3) return;
-    pfs.makeCloseOnExec(fd) catch {};
-}
-
-fn storedPin(arena: std.mem.Allocator, target: provider_selection.SelectionTarget) ![]const u8 {
-    return switch (target) {
-        .pinned_offer => |pin| std.fmt.allocPrint(arena, "offer {s}", .{&pin.offer_id.render()}),
-        .auto_route => |route| std.fmt.allocPrint(arena, "'{s}'", .{route.selector.slice()}),
-    };
-}
-
-/// `METACODES_AUTH_PRECEDENCE`, which overrides `--auth-precedence`. A start
-/// applies it before the startup order; `login status` (#537) does too, so
-/// both judge an empty `METASK_API_KEY` the same way under `oauth-first`.
-pub fn applyAuthPrecedenceEnv(config: *types.Config) void {
-    if (std.c.getenv("METACODES_AUTH_PRECEDENCE")) |c| {
-        if (auth.parsePrecedence(std.mem.span(c))) |p| config.auth_precedence = p;
-    }
-}
-
-/// What the startup order reads (`startup_order.Facts`), for `config` as the
-/// start holds it once its flags and the environment are applied (level 1),
-/// `local`, the install's `.env`, and `presets`, what `presetFacts` read.
-/// Reads files, sends nothing, changes nothing: a start applies the
-/// decision, `login status` shows it.
-pub fn startupFacts(allocator: std.mem.Allocator, config: types.Config, local: *const state_env_mod.Loaded, local_metask_key: ?[]const u8, presets: *const presets_mod.Facts) startup_order.Facts {
-    const named = config.provider_profile != null or config.provider_offer != null;
-    // A level above the stored default decides: the default is not judged.
-    const above_default = named or presets.named == .found or presets.directory_preset == .found;
-    const metask_key_requested = config.api_key != null or
-        (config.auth_precedence == .api_key_first and (std.c.getenv("METASK_API_KEY") != null or local_metask_key != null));
-    return .{
-        .named = named,
-        .preset = presets.named,
-        .directory_preset = presets.directory_preset,
-        .stored_default = if (above_default or !presets.global_default) .none else storedDefault(allocator, config, metask_key_requested),
-        .metask_key = metaskSignInPresent(allocator, config, local_metask_key),
-        .metask_key_requested = metask_key_requested,
-        .metask_session = metaskSessionStored(allocator, config.state_root),
-        .local_preset = presets.local_preset,
-        .local = local.choice(),
-        .global_default = presets.global_default,
-        .metask_key_handed = config.api_key != null or std.c.getenv(auth.RUNTIME_API_KEY_FD_ENV) != null,
-    };
-}
-
-/// Levels 2, 3 and 6 of the startup order (#489): the preset `--preset` (or
-/// `METACODES_PRESET` in the shell) names, the one the working directory
-/// remembers, and `METACODES_PRESET` in `local`, each judged against
-/// config.json (`packages/runner/src/app/presets.zig`). `with_routes` names each found
-/// preset's route (`login status`), which builds the provider runtime once
-/// more. Reads files, sends nothing; everything is in `arena`.
-pub fn presetFacts(arena: std.mem.Allocator, config: types.Config, local: *const state_env_mod.Loaded, with_routes: bool) presets_mod.Facts {
-    var inputs: presets_mod.Inputs = .{
-        .flag = config.preset,
-        .local = local.get(state_env_mod.preset_variable),
-        .cwd = @import("metacodes-internal").util.fs.getCwd(arena) catch null,
-    };
-    var store = provider_config_store.Store.initHome(arena, hostRoot()) catch
-        return presets_mod.gather(arena, inputs) catch presetFactsOutOfMemory();
-    defer store.deinit();
-    inputs.config_path = store.path;
-    var loaded = store.load();
-    defer if (loaded) |*document| document.deinit() else |_| {};
-    if (loaded) |*document| {
-        inputs.document = .{ .read = document };
-    } else |err| {
-        inputs.document = .{ .unreadable = @errorName(err) };
-        if (store.readText() catch null) |text| {
-            defer arena.free(text);
-            inputs.unreadable_global_default = provider_config_doc.globalDefaultIn(arena, text);
-        }
-    }
-    const host: ?*provider_host.Host = if (with_routes and inputs.document == .read) buildProviderHost(arena) else null;
-    defer if (host) |value| value.destroy();
-    if (host) |value| inputs.registry = &value.registry;
-    var facts = presets_mod.gather(arena, inputs) catch presetFactsOutOfMemory();
-    facts.config_path = arena.dupe(u8, store.path) catch presetFactsOutOfMemory();
-    return facts;
-}
-
-fn presetFactsOutOfMemory() noreturn {
-    std.debug.print("error: out of memory while reading the presets\n", .{});
-    std.process.exit(2);
-}
 
 /// A preset this start was asked for that config.json does not define
 /// (#489): `-p`, `serve`, `--web` and the rest stop, listing the presets
@@ -1267,335 +898,11 @@ fn presetNotice(
     return std.fmt.allocPrint(allocator, "{s}\nStarted without it.", .{report}) catch report;
 }
 
-fn unchosenDirectoryError(arena: std.mem.Allocator, facts: *const presets_mod.Facts) []const u8 {
-    const directory = if (facts.directory.len > 0) facts.directory else "the working directory";
-    const config_path = if (facts.config_path.len > 0) facts.config_path else "config.json";
-    if (facts.unreadable) |why| return std.fmt.allocPrint(arena, "error: {s} cannot be read ({s}), so no preset can be looked up, and it sets \"global_default\": false, so nothing is chosen for this directory.\n" ++
-        "Name one for this run with --provider <id> or --offer <id>, or correct {s}.\n", .{ config_path, why, config_path }) catch
-        "error: nothing is chosen for this directory (global_default is false in config.json)\n";
-    const listed = if (facts.defined.len == 0) "" else std.fmt.allocPrint(arena, " (presets: {s})", .{std.mem.join(arena, ", ", facts.defined) catch ""}) catch "";
-    return std.fmt.allocPrint(arena, "error: {s} remembers no preset, and {s} sets \"global_default\": false, so nothing is chosen for this directory.\n" ++
-        "Name one for this run with --preset <name>{s}, --provider <id> or --offer <id>, or remember a preset for it under directory_presets.\n", .{ directory, config_path, listed }) catch
-        "error: nothing is chosen for this directory (global_default is false in config.json)\n";
-}
-
-/// Levels 2, 3 and 6 (#489): the preset that decided names the route the
-/// way `--provider`, `--channel`, `--model` (or `--offer`) and
-/// `--reasoning-effort` would; a flag the start was given keeps its field.
-/// A preset whose route does not resolve stops the start, as a stored
-/// default's does. Returns whether a preset decided.
-fn applyDecidedPreset(
-    config: *types.Config,
-    allocator: std.mem.Allocator,
-    local: *const state_env_mod.Loaded,
-    facts: *const presets_mod.Facts,
-    decision: startup_order.Decision,
-) bool {
-    const found = facts.decided(decision) orelse return false;
-    const selection = facts.selection(found.name) orelse return false;
-    // `.env`'s METACODES_MODEL is `--model` for the file's own choice.
-    if (decision == .local_preset and !config.model_explicit) if (local.get(state_env_mod.model_variable)) |model| {
-        config.model = model;
-        config.model_explicit = true;
-    };
-    const host = buildProviderHost(allocator) orelse {
-        std.debug.print("error: provider registry initialization failed\n", .{});
-        std.process.exit(2);
-    };
-    defer host.destroy();
-    const outcome = presets_mod.apply(allocator, &host.registry, selection.*, config) catch presetFactsOutOfMemory();
-    switch (outcome) {
-        .refused => |why| {
-            std.debug.print("error: {s}\n", .{why.message(allocator, found.name, facts.config_path) catch "the preset cannot be applied"});
-            std.process.exit(2);
-        },
-        .applied => |applied| @import("metacodes-internal").util.log.info("config", "preset {s}: provider {s}", .{ found.name, applied.provider }),
-    }
-    return true;
-}
-
-/// The API key a browser sign-in (`metacodes login`, `/login`) stored in
-/// `auth.json`, owned by `arena`; null when there is none. It authenticates a
-/// stored Metask default as it authenticates the historical path (#485):
-/// a `/model` "every future session" pick of a Metask route, made while
-/// signed in in the browser, must not need the device-code session that a
-/// named Metask route otherwise reads.
-fn browserSignInKey(arena: std.mem.Allocator, state_root: []const u8) ?[]u8 {
-    var stored = auth.loadDefault(arena, state_root) catch return null;
-    defer stored.deinit(arena);
-    // The key as it is sent: blanks around it in the file are not part of it.
-    const key = std.mem.trim(u8, stored.api_key orelse return null, " \t\r\n");
-    if (key.len == 0) return null;
-    return arena.dupe(u8, key) catch null;
-}
-
-/// What this start uses instead of a passed-over default, for the notice.
-const StartRoute = struct {
-    model: []const u8,
-    origin: route_state_mod.CredentialOrigin,
-};
-
-/// `The default model, DeepSeek · deepseek-v4-pro, has no key or sign-in;
-/// this session uses glm-5 · Metask.` (#485, 第四节第 2 级). `instead` is
-/// null when nothing else is set up either. In `arena`.
-fn skippedDefaultNotice(arena: std.mem.Allocator, label: []const u8, instead: ?StartRoute) ?[]const u8 {
-    const route = instead orelse return std.fmt.allocPrint(arena, "The default model, {s}, has no key or sign-in, and nothing else is set up.", .{label}) catch null;
-    var buf: [256]u8 = undefined;
-    const line = route_state_mod.modelLine(&buf, .{ .bound = route.origin }, route.model);
-    return std.fmt.allocPrint(arena, "The default model, {s}, has no key or sign-in; this session uses {s}.", .{ label, line }) catch null;
-}
-
-/// Level 5 of the startup order: a Metask sign-in the historical path would
-/// use — `--api-key`, a runtime key descriptor, `METASK_API_KEY` (the
-/// environment's, or `file_key` from `.env`), or a login stored in
-/// `auth.json`. A stored login that cannot be read counts, so the run says
-/// why rather than quietly using another provider. The Metask session
-/// (`metaskSessionStored`) is level 5 too, after these (#499, #527).
-fn metaskSignInPresent(allocator: std.mem.Allocator, config: types.Config, file_key: ?[]const u8) bool {
-    if (config.api_key != null) return true;
-    if (std.c.getenv(auth.RUNTIME_API_KEY_FD_ENV) != null) return true;
-    if (file_key != null or nonEmptyEnv(auth.METASK_API_KEY_ENV) != null) return true;
-    const path = auth.authFilePath(allocator, config.state_root) catch return false;
-    defer allocator.free(path);
-    var stored = auth.loadFromPath(allocator, path) catch |err| return err != error.NotFound;
-    defer stored.deinit(allocator);
-    return stored.api_key != null or stored.oauth != null;
-}
-
-fn loadStartupMetask(slot: *?provider_oauth_mod.Session, allocator: std.mem.Allocator, state_root: []const u8) !*provider_oauth_mod.Session {
-    if (slot.* == null) {
-        var session = try provider_oauth_mod.Session.initHome(allocator, state_root, provider_ids_mod.Slug.lit("metask"));
-        errdefer session.deinit();
-        _ = try session.load();
-        slot.* = session;
-    }
-    return &slot.*.?;
-}
-
-fn metaskEndpointBase(endpoint: []const u8) []const u8 {
-    const url = std.mem.trimEnd(u8, endpoint, "/");
-    for ([_][]const u8{ "/v1/messages", "/v1/chat/completions" }) |suffix| {
-        if (std.mem.endsWith(u8, url, suffix)) return url[0 .. url.len - suffix.len];
-    }
-    return url;
-}
-
-fn applyMetaskWire(config: *types.Config, allocator: std.mem.Allocator) !void {
-    const name = config.provider_profile orelse return;
-    if (!std.ascii.eqlIgnoreCase(name, "metask") or !config.openai_protocol_explicit) return;
-    const current = config.base_url orelse {
-        std.debug.print("error: Metask gateway route has no endpoint; run `{s} login --provider metask`\n", .{invokedCommand(allocator)});
-        std.process.exit(2);
-    };
-    const origin = app_mod.MetaskKeyRoute.gatewayOriginOf(current) orelse current;
-    config.base_url = try std.fmt.allocPrint(allocator, "{s}/v1/chat/completions", .{origin});
-    allocator.free(current);
-    config.provider_kind = .openai;
-}
-
-fn startupMetaskGateway(allocator: std.mem.Allocator, session: *const provider_oauth_mod.Session) !?[]const u8 {
-    const stored = if (session.tokens) |tokens| tokens.gateway_url orelse "" else null;
-    return metask_oauth_mod.modelGateway(stored) catch |err| {
-        std.debug.print("error: Metask requires a valid gateway origin from the stored session or METASK_GATEWAY_URL; run `{s} login --provider metask`\n", .{invokedCommand(allocator)});
-        return err;
-    };
-}
-
-/// Whether `<state root>/oauth/metask.json` holds a Metask session a start
-/// can use (#499, #527): what the browser sign-in and the device code store.
-fn metaskSessionStored(allocator: std.mem.Allocator, state_root: []const u8) bool {
-    var session = provider_oauth_mod.Session.initHome(allocator, state_root, provider_ids_mod.Slug.lit("metask")) catch return false;
-    defer session.deinit();
-    return session.load() catch false;
-}
-
-/// Whether the registry this run builds knows `name` as a provider id or
-/// alias. Unknown here means route resolution would refuse it too.
-fn providerKnown(allocator: std.mem.Allocator, name: []const u8) bool {
-    const host = buildProviderHost(allocator) orelse return true;
-    defer host.destroy();
-    return host.registry.find(name) != null;
-}
-
-/// `name`'s display name in the registry this run builds (`name` itself when
-/// it names no provider there); in `arena`.
-pub fn providerDisplayName(arena: std.mem.Allocator, name: []const u8) []const u8 {
-    const host = buildProviderHost(arena) orelse return name;
-    defer host.destroy();
-    const profile = host.registry.find(name) orelse return name;
-    return arena.dupe(u8, profile.display_name) catch name;
-}
-
-/// `name`'s display name when it is a subscription plan in the registry this
-/// run builds (`ProviderProfile.subscription_plan`), else null; in `arena`.
-fn subscriptionPlanName(arena: std.mem.Allocator, name: []const u8) ?[]const u8 {
-    const host = buildProviderHost(arena) orelse return null;
-    defer host.destroy();
-    const profile = host.registry.find(name) orelse return null;
-    if (!profile.subscription_plan) return null;
-    return arena.dupe(u8, profile.display_name) catch null;
-}
-
-/// Whether `name` (a provider id or alias, as `--provider` takes it) is
-/// Metask in the registry this run builds.
-pub fn providerIsMetask(allocator: std.mem.Allocator, name: []const u8) bool {
-    const host = buildProviderHost(allocator) orelse return std.ascii.eqlIgnoreCase(name, "metask");
-    defer host.destroy();
-    const profile = host.registry.find(name) orelse return false;
-    return profile.id.eqlText("metask");
-}
-
-fn shadowedLocalNotice(arena: std.mem.Allocator, local: presets_mod.LocalRoute) ?[]const u8 {
-    switch (local) {
-        .provider => |chosen| {
-            if (providerIsMetask(arena, chosen.name)) return null;
-            const name = providerDisplayName(arena, chosen.name);
-            return std.fmt.allocPrint(arena, ".env configures {s}; the default is Metask. To use {s}: /model, or /logout", .{ name, name }) catch null;
-        },
-        .preset => |preset| {
-            const route_label: []const u8 = label: {
-                const host = buildProviderHost(arena) orelse break :label "";
-                defer host.destroy();
-                const resolved = (presets_mod.resolveLocal(arena, &host.registry, local) catch null) orelse break :label "";
-                const route = resolved.route;
-                if (route.provider_id.eqlText("metask")) return null;
-                const provider_name = if (host.registry.findById(route.provider_id)) |profile| profile.display_name else route.provider_id.slice();
-                break :label std.fmt.allocPrint(arena, " ({s} · {s})", .{ provider_name, route.request_model_id }) catch "";
-            };
-            return std.fmt.allocPrint(arena, ".env configures the preset {s}{s}; the default is Metask. To use it: /model, or /logout", .{ preset.name, route_label }) catch null;
-        },
-    }
-}
-
-/// `METASK_API_KEY` in `<state root>/.env`, for the historical path: it
-/// counts as the environment variable only while the file chooses nothing
-/// but Metask (#486, #748): its METACODES_PRESET when config.json defines it,
-/// else its METACODES_PROVIDER. A file that says METACODES_PROVIDER=deepseek,
-/// or names a DeepSeek preset, chose DeepSeek; a Metask key beside it is there
-/// for when Metask is chosen (`--provider metask`, `/model`), and must not
-/// sign the start in, take the legacy route, or outrank auth.json.
-pub fn localSignInKey(allocator: std.mem.Allocator, local: *const state_env_mod.Loaded, presets: *const presets_mod.Facts) ?[]const u8 {
-    const key = local.get(auth.METASK_API_KEY_ENV) orelse return null;
-    switch (presets.local_preset) {
-        .none => {},
-        .found => |found| return if (localPresetOnMetask(allocator, presets, found.name)) key else null,
-        .unknown => if (local.get(state_env_mod.provider_variable) == null) return null,
-    }
-    const named = local.get(state_env_mod.provider_variable) orelse return key;
-    return if (providerIsMetask(allocator, named)) key else null;
-}
-
-fn localPresetOnMetask(allocator: std.mem.Allocator, presets: *const presets_mod.Facts, name: []const u8) bool {
-    const selection = presets.selection(name) orelse return false;
-    const host = buildProviderHost(allocator) orelse return false;
-    defer host.destroy();
-    const resolved = (presets_mod.resolveLocal(allocator, &host.registry, .{ .preset = .{ .name = name, .selection = selection.* } }) catch return false) orelse return false;
-    return resolved.route.provider_id.eqlText("metask");
-}
-
-/// An environment variable's value, with an empty one treated as unset.
-pub fn nonEmptyEnv(name: [*:0]const u8) ?[]const u8 {
-    const raw = std.c.getenv(name) orelse return null;
-    const value = std.mem.span(raw);
-    return if (value.len == 0) null else value;
-}
-
-pub fn applyStartupOutcome(
-    config: *types.Config,
-    allocator: std.mem.Allocator,
-    outcome: provider_startup.Outcome,
-) void {
-    switch (outcome) {
-        .failure => |failure| {
-            const text = failure.message(allocator) catch "provider route resolution failed";
-            std.debug.print("error: {s}\n", .{text});
-            std.process.exit(2);
-        },
-        .route => |resolved| {
-            var route = resolved;
-            config.provider_kind = route.transport;
-            if (!config.openai_protocol_explicit) config.openai_protocol = route.openai_protocol;
-            // Ownership of the two strings transfers into Config; the display
-            // name is not consumed here.
-            config.base_url = route.endpoint_url;
-            config.model = route.request_model_id;
-            // The route *is* the model decision, so a stored Metask selection
-            // must not overwrite it later in startup.
-            config.model_explicit = true;
-            config.auth_scheme = route.auth_scheme;
-            config.dialect = route.dialect;
-            const rendered = route.offer_id.render();
-            config.selected_offer_id = allocator.dupe(u8, &rendered) catch null;
-            config.resolved_provider_id = allocator.dupe(u8, route.provider_id.slice()) catch null;
-            config.resolved_channel_id = route.channel_id;
-            // A stored selection names no provider on the command line, so the
-            // credential scope has to come from the route itself. Without this
-            // the session would fall back to the Metask credential path for a
-            // route that is not Metask.
-            if (config.provider_profile == null) {
-                config.provider_profile = config.resolved_provider_id;
-            }
-            // Setup/doctor visibility: the selected region, protocol, and
-            // endpoint are shown before any request is sent. The endpoint is a
-            // channel base URL and carries no credential; the credential itself
-            // is never printed or logged.
-            @import("metacodes-internal").util.log.info(
-                "provider",
-                "route provider={s} channel={s} protocol={s} region={s} model={s} endpoint={s} offer={s}",
-                .{
-                    route.provider_id.slice(),
-                    route.channel_id.slice(),
-                    route.protocol_id,
-                    route.region orelse "-",
-                    route.request_model_id,
-                    route.endpoint_url,
-                    &rendered,
-                },
-            );
-            if (config.verbose) {
-                std.debug.print(
-                    "provider route: {s}/{s} [{s}] region={s} model={s}\n  endpoint {s}\n  offer    {s}\n",
-                    .{
-                        route.provider_id.slice(),
-                        route.channel_id.slice(),
-                        route.protocol_id,
-                        route.region orelse "-",
-                        route.request_model_id,
-                        route.endpoint_url,
-                        &rendered,
-                    },
-                );
-            }
-            // Only `endpoint_url` and `request_model_id` transfer into Config;
-            // everything else this route owns is consumed by the summary above
-            // and freed here.
-            allocator.free(route.display_name);
-            if (route.region) |value| allocator.free(value);
-            if (route.plan) |value| allocator.free(value);
-        },
-    }
-}
-
-pub fn inferProviderKind(model: []const u8) types.ProviderKind {
-    if (model_name.startsWithIgnoreCase(model, "gpt") or
-        model_name.startsWithIgnoreCase(model, "o1") or
-        model_name.startsWithIgnoreCase(model, "o3"))
-    {
-        return .openai;
-    }
-    if (model_name.startsWithIgnoreCase(model, "gemini")) return .gemini;
-    return .anthropic;
-}
-
-test "inferProviderKind:model 前缀选 provider 协议" {
-    try std.testing.expectEqual(types.ProviderKind.openai, inferProviderKind("gpt-4o"));
-    try std.testing.expectEqual(types.ProviderKind.openai, inferProviderKind("gpt-4o-mini"));
-    try std.testing.expectEqual(types.ProviderKind.openai, inferProviderKind("o1-preview"));
-    try std.testing.expectEqual(types.ProviderKind.openai, inferProviderKind("o3-mini"));
-    try std.testing.expectEqual(types.ProviderKind.gemini, inferProviderKind("gemini-2.5-flash"));
-    try std.testing.expectEqual(types.ProviderKind.gemini, inferProviderKind("gemini-2.5-pro"));
-    try std.testing.expectEqual(types.ProviderKind.anthropic, inferProviderKind("claude-sonnet-4-20250514"));
-    try std.testing.expectEqual(types.ProviderKind.anthropic, inferProviderKind("claude-opus-4-1"));
+fn keepRuntimeKeyFdFromChildren() void {
+    const raw = std.c.getenv(auth.RUNTIME_API_KEY_FD_ENV) orelse return;
+    const fd = std.fmt.parseInt(pfs.Fd, std.mem.span(raw), 10) catch return;
+    if (fd < 3) return;
+    pfs.makeCloseOnExec(fd) catch {};
 }
 
 /// Argv[0], recorded by `main` for `invokedCommand`.
@@ -1987,117 +1294,9 @@ fn maybePrepareTeamwork(init: std.process.Init, arena: std.mem.Allocator, leadin
     return prepared;
 }
 
-fn applyStoredLoginSelection(allocator: std.mem.Allocator, config: *types.Config) !void {
-    var stored = auth.loadDefault(allocator, config.state_root) catch |err| switch (err) {
-        error.NotFound, error.NoHome => return,
-        else => return err,
-    };
-    defer stored.deinit(allocator);
-    if (!config.model_explicit) {
-        if (stored.selected_model) |m| {
-            config.model = try allocator.dupe(u8, m);
-            config.model_explicit = true;
-        }
-    }
-    if (config.reasoning_effort == null) {
-        config.reasoning_effort = stored.reasoning_effort;
-    }
-}
-
 pub const selectedProfileIsMetask = configuration.selectedProfileIsMetask;
 
-const MetaskSessionError = provider_oauth_mod.OAuthError || error{NoSession};
-
-fn resolveMetaskBearer(session: *provider_oauth_mod.Session, io: std.Io) MetaskSessionError![]u8 {
-    if (session.tokens == null) return error.NoSession;
-    return oauth_exchange_mod.metaskAccessToken(session, io, @import("metacodes-internal").util.time.nowUnix(), oauth_exchange_mod.EXCHANGE_TIMEOUT_MS);
-}
-
 pub const buildProviderHost = configuration.buildProviderHost;
-
-/// `--check-providers`: validate the configuration and print every route it
-/// produces, without any network I/O. This is the dry run — it answers "would
-/// this definition work?" before a request is ever built.
-pub fn checkProviders(allocator: std.mem.Allocator) u8 {
-    // Built the same way a session builds it, so the dry run cannot describe a
-    // different set of routes than the one a session will actually get.
-    const host = provider_host.Host.create(allocator) catch {
-        std.debug.print("error: provider registry initialization failed\n", .{});
-        return 2;
-    };
-    defer host.destroy();
-
-    var status: u8 = 0;
-    var store = provider_config_store.Store.initHome(allocator, hostRoot()) catch null;
-    defer if (store) |*value| value.deinit();
-
-    if (store) |*value| {
-        if (value.readText()) |text| {
-            defer allocator.free(text);
-            // Reported individually rather than swallowed: the whole point of a
-            // dry run is to say which definition is wrong.
-            host.adoptCustomProviders(text) catch |err| {
-                std.debug.print("custom_providers: INVALID ({s})\n", .{@errorName(err)});
-                status = 2;
-            };
-            host.ingestConfiguredCatalogs(text) catch |err| {
-                std.debug.print("provider_catalogs: NOT INGESTED ({s})\n", .{@errorName(err)});
-                status = 2;
-            };
-            var shadowed_buf: [256]u8 = undefined;
-            if (host.shadowedNotice(&shadowed_buf)) |notice| std.debug.print("note: {s}\n", .{notice});
-            if (value.load()) |loaded| {
-                var document = loaded;
-                defer document.deinit();
-                host.applyProviderConfiguration(&document) catch |err| {
-                    std.debug.print("providers: NOT APPLIED ({s})\n", .{@errorName(err)});
-                    status = 2;
-                };
-            } else |err| {
-                std.debug.print("config: unparseable ({s})\n", .{@errorName(err)});
-                status = 2;
-            }
-        } else |err| {
-            std.debug.print("config: unreadable ({s})\n", .{@errorName(err)});
-            status = 2;
-        }
-    }
-
-    const catalog = host.kernel.catalogSnapshot();
-    for (catalog.items()) |item| {
-        const rendered = item.offer_id.render();
-        std.debug.print("{s}/{s} [{s}] model={s}\n  endpoint {s}\n  offer    {s}\n", .{
-            item.provider_id.slice(),
-            item.channel_id.slice(),
-            item.protocol,
-            item.request_model_id,
-            item.endpoint_ref,
-            &rendered,
-        });
-        if (item.limits.context_window) |window| {
-            std.debug.print("  context  {d}\n", .{window});
-        } else {
-            std.debug.print("  context  unknown (admission fails closed)\n", .{});
-        }
-        if (item.quote.priced()) |price| {
-            std.debug.print("  price    {s} {s}{s}\n", .{
-                price.currency.slice(),
-                switch (price.billing_unit) {
-                    .per_million_tokens => "per 1M tokens",
-                    .per_thousand_tokens => "per 1K tokens",
-                    .per_token => "per token",
-                    .per_request => "per request",
-                    .provider_defined => "provider-defined unit",
-                },
-                if (price.estimated) " (estimated)" else "",
-            });
-        } else {
-            std.debug.print("  price    unknown\n", .{});
-        }
-    }
-    std.debug.print("{d} route(s); no request was made.\n", .{catalog.items().len});
-    return status;
-}
 
 pub const ScopedCredential = configuration.ScopedCredential;
 const CredentialReport = configuration.CredentialReport;
