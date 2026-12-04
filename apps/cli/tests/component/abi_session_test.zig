@@ -25,8 +25,8 @@ const Recorder = struct {
         if (event.* == .text_chunk) self.text.appendSlice(self.gpa, event.text_chunk) catch {};
     }
 
-    fn onUiRequest(_: *anyopaque, _: u64, _: *const sdk.UiRequest, _: std.mem.Allocator) ?[]u8 {
-        return null;
+    fn onUiRequest(_: *anyopaque, _: u64, _: *const sdk.UiRequest, _: std.mem.Allocator) cc.abi_session.UiResult {
+        return .unavailable;
     }
 };
 

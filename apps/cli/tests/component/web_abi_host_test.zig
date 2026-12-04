@@ -3,6 +3,7 @@ const sdk = @import("agentcore-sdk");
 const cc = @import("cc");
 const core = @import("test_core");
 const EventJournal = core.event_journal.EventJournal;
+const wire = sdk.types;
 
 fn journalLines(a: std.mem.Allocator, journal: *EventJournal) ![][]u8 {
     return (try journal.waitSince(a, 0, 1000)) orelse error.NoLines;
@@ -32,7 +33,7 @@ test "L2 web over ABI: an ABI event is journaled as the wire line web clients re
 const Asker = struct {
     host: cc.abi_session.Host,
     request: sdk.UiRequest,
-    answer: ?[]u8 = null,
+    answer: cc.abi_session.UiResult = .unavailable,
 
     fn run(self: *Asker) void {
         self.answer = self.host.on_ui_request(self.host.ctx, 1, &self.request, std.testing.allocator);
@@ -40,6 +41,15 @@ const Asker = struct {
 };
 
 fn ask(wb: *cc.web_backend.WebBackend, request: sdk.UiRequest, browser_answer: []const u8) !?[]u8 {
+    const result = try askResult(wb, request, browser_answer);
+    var response = std.mem.zeroes(wire.OwnedBytesV1);
+    return switch (result.writeResponse(&response)) {
+        wire.UI_ANSWERED => response.ptr.?[0..@intCast(response.len)],
+        else => null,
+    };
+}
+
+fn askResult(wb: *cc.web_backend.WebBackend, request: sdk.UiRequest, browser_answer: []const u8) !cc.abi_session.UiResult {
     var asker: Asker = .{ .host = cc.web_abi_host.host(wb), .request = request };
     const thread = try std.Thread.spawn(.{}, Asker.run, .{&asker});
     var id: u64 = 0;
@@ -52,6 +62,10 @@ fn ask(wb: *cc.web_backend.WebBackend, request: sdk.UiRequest, browser_answer: [
     try std.testing.expect(wb.respond(id, browser_answer));
     thread.join();
     return asker.answer;
+}
+
+fn questionRequest() sdk.UiRequest {
+    return .{ .ask_question = &.{.{ .question = "Which?", .header = "Pick", .multi = false, .options = &.{} }} };
 }
 
 fn permissionRequest() sdk.UiRequest {
@@ -69,6 +83,62 @@ fn permissionRequest() sdk.UiRequest {
         .responses = &.{ .allow_once, .allow_session, .deny_once, .deny_session },
         .candidate = .{ .rule_id = "b" ** 64, .scope = .exact_arguments, .target = null },
     } };
+}
+
+test "L2 web over ABI: browser Stop cancels permission and question requests at the ABI boundary" {
+    const a = std.testing.allocator;
+    for ([_]sdk.UiRequest{ permissionRequest(), questionRequest() }) |request| {
+        var journal = EventJournal.init(a);
+        defer journal.deinit();
+        var wb = cc.web_backend.WebBackend.init(a, &journal);
+        defer wb.deinit();
+        var signal = core.util_abort.AbortSignal.init();
+        wb.abort = &signal;
+        var asker: Asker = .{ .host = cc.web_abi_host.host(&wb), .request = request };
+        const thread = try std.Thread.spawn(.{}, Asker.run, .{&asker});
+        var id: u64 = 0;
+        for (0..500) |_| {
+            id = wb.pendingId();
+            if (id != 0) break;
+            @import("platform").sync.sleepMs(5);
+        }
+        signal.abort(.user_interrupt);
+        thread.join();
+        try std.testing.expect(id != 0);
+        var response = std.mem.zeroes(wire.OwnedBytesV1);
+        try std.testing.expectEqual(wire.UI_CANCELLED, asker.answer.writeResponse(&response));
+        try std.testing.expect(response.ptr == null);
+        try std.testing.expectEqual(@as(u64, 0), response.len);
+        try std.testing.expectEqual(@as(u64, 0), wb.pendingId());
+        const lines = try journalLines(a, &journal);
+        defer freeLines(a, lines);
+        try std.testing.expect(std.mem.indexOf(u8, lines[lines.len - 1], "\"outcome\":\"cancelled\"") != null);
+    }
+}
+
+test "L2 web over ABI: unrenderable and unreadable requests are unavailable rather than cancelled" {
+    const a = std.testing.allocator;
+    for ([_]sdk.UiRequest{ permissionRequest(), questionRequest() }) |request| {
+        var journal = EventJournal.init(a);
+        defer journal.deinit();
+        var wb = cc.web_backend.WebBackend.init(a, &journal);
+        defer wb.deinit();
+        var signal = core.util_abort.AbortSignal.init();
+        wb.abort = &signal;
+        const malformed = try askResult(&wb, request, "not json");
+        var response = std.mem.zeroes(wire.OwnedBytesV1);
+        try std.testing.expectEqual(wire.UI_UNAVAILABLE, malformed.writeResponse(&response));
+        try std.testing.expect(response.ptr == null);
+        try std.testing.expectEqual(@as(u64, 0), response.len);
+        const accepted = try wb.declareCapabilities("{\"v\":1,\"type\":\"capabilities\",\"ui_requests\":[]}");
+        defer a.free(accepted);
+        const host = cc.web_abi_host.host(&wb);
+        const unrenderable = host.on_ui_request(host.ctx, 1, &request, a);
+        try std.testing.expectEqual(wire.UI_UNAVAILABLE, unrenderable.writeResponse(&response));
+        try std.testing.expect(response.ptr == null);
+        try std.testing.expectEqual(@as(u64, 0), response.len);
+        try std.testing.expectEqual(@as(u64, 0), wb.pendingId());
+    }
 }
 
 test "L2 web over ABI: a permission request is announced as a wire ui_request and the browser's choice answers the ABI" {
