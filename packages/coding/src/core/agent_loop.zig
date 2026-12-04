@@ -3325,12 +3325,10 @@ const TurnDriver = struct {
             .agent_jobs = opts.agent_jobs,
             .permission_ctx = &pc_prefetch, // hooks 已剥离
             .tasks = opts.tasks,
-            .kg = opts.kg,
             .kg_lexical_ledger = kg_lexical_ledger,
             .jev = opts.jev,
             .jev_request = kg_enumeration_text orelse "",
             .lesson_binding = if (learning_state.active()) &learning_state.binding else null,
-            .kg_projects_dir = opts.kg_projects_dir,
             .memdir_abs = opts.memdir_abs,
             .api_client = opts.api_client,
             .provider = provider,
@@ -3351,22 +3349,12 @@ const TurnDriver = struct {
             .session_id = sessionIdText(&opts),
             .project_dir = opts.project_dir,
             .disable_shell_execution = opts.disable_shell_execution,
-            .sandbox = opts.sandbox,
-            .cwd_abs = opts.cwd_abs,
-            .resolve_relative_paths = opts.resolve_relative_paths,
-            .path_aliases = opts.path_aliases,
-            .home_dir = opts.home_dir,
-            .state_root = opts.state_root,
-            .artifact_root = opts.artifact_root,
             // Mirrors base_ctx: Bash bounds its own channels against this, so a
             // prefetched Bash result must be sized by the same window as a
             // committed one or the two paths render differently. Resolved
             // against `model_override`, because a subagent shares its parent's
             // Provider and differs from it only by that field.
             .result_budget = result_budget_mod.Budget.fromModel(provider.maxInputTokensFor(opts.model_override)),
-            .tool_result_metrics = opts.tool_result_metrics,
-            .file_change_journal = opts.file_change_journal,
-            .additional_dirs = opts.additional_dirs,
             .agents = opts.agents,
             .parent_model = opts.parent_model,
             // 本 run 真会命名的模型及其收图能力——Read 的图片门控按 model_override 判,
@@ -3375,7 +3363,6 @@ const TurnDriver = struct {
             .image_input_supported = provider.supportsForModel(.image_input, opts.model_override),
             // ToolSearch answers from the tools this request actually carried.
             .request_tools = .{ .advertised = gated_tool_defs, .catalog = deferred_catalog_defs },
-            .model_tiers = opts.model_tiers,
             .skills = opts.skills_set,
             .mcp_sessions = opts.mcp_sessions,
             .mcp_unavailable = opts.mcp_unavailable,
@@ -3383,6 +3370,7 @@ const TurnDriver = struct {
             .cron_registry = opts.cron_registry,
             .spawn_tick_fn = opts.spawn_tick_fn, // Bash/WebFetch 长命令心跳
         };
+        @import("child_environment.zig").ChildEnvironment.from(opts).apply(&prefetch_ctx);
 
         request_recovery: while (true) {
             if (fast_action) |action| {
@@ -4861,12 +4849,10 @@ const TurnDriver = struct {
             .swarm = opts.swarm,
             .permission_ctx = @constCast(permission_ctx),
             .tasks = opts.tasks,
-            .kg = opts.kg,
             .kg_lexical_ledger = kg_lexical_ledger,
             .jev = opts.jev,
             .jev_request = kg_enumeration_text orelse "",
             .lesson_binding = if (learning_state.active()) &learning_state.binding else null,
-            .kg_projects_dir = opts.kg_projects_dir,
             .memdir_abs = opts.memdir_abs,
             .api_client = opts.api_client,
             // Root App runs may reuse agent_jobs' owned provider config. Nested
@@ -4896,22 +4882,12 @@ const TurnDriver = struct {
             .session_id = sessionIdText(&opts),
             .project_dir = opts.project_dir,
             .disable_shell_execution = opts.disable_shell_execution,
-            .sandbox = opts.sandbox,
-            .cwd_abs = opts.cwd_abs,
-            .resolve_relative_paths = opts.resolve_relative_paths,
-            .path_aliases = opts.path_aliases,
-            .home_dir = opts.home_dir,
-            .state_root = opts.state_root,
-            .artifact_root = opts.artifact_root,
             // The same value the projection pass below uses. Deriving it here
             // is what lets a tool bound its own output against the real window
             // instead of against the floor the budget can never go under - and
             // against the window of the model this run will actually name, not
             // the parent's.
             .result_budget = result_budget_mod.Budget.fromModel(provider.maxInputTokensFor(opts.model_override)),
-            .tool_result_metrics = opts.tool_result_metrics,
-            .file_change_journal = opts.file_change_journal,
-            .additional_dirs = opts.additional_dirs,
             .agents = opts.agents,
             .parent_model = opts.parent_model,
             // 本 run 真会命名的模型及其收图能力——Read 的图片门控按 model_override 判,
@@ -4920,13 +4896,13 @@ const TurnDriver = struct {
             .image_input_supported = provider.supportsForModel(.image_input, opts.model_override),
             // ToolSearch answers from the tools this request actually carried.
             .request_tools = .{ .advertised = gated_tool_defs, .catalog = deferred_catalog_defs },
-            .model_tiers = opts.model_tiers,
             .skills = opts.skills_set,
             .mcp_sessions = opts.mcp_sessions,
             .mcp_unavailable = opts.mcp_unavailable,
             .mcp_late = opts.mcp_late,
             .cron_registry = opts.cron_registry,
         };
+        @import("child_environment.zig").ChildEnvironment.from(opts).apply(&base_ctx);
 
         // 工具执行期 progress 通路(对齐 cc onProgress):把 WebSearch 子请求的
         // query_update/results_received 格式化成第二行文本,经 backend.emit(.tool_progress) 喂 UI。

@@ -12,7 +12,6 @@ const materialization = @import("materialization.zig");
 const policy_frame = @import("metacodes-guard").skills.runtime.policy_frame;
 const workspace = @import("metacodes-guard").core.workspace_policy;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
-const sandbox_config = @import("metacodes-guard").sandbox.config;
 const render = @import("../render.zig");
 
 pub const MAX_ARGUMENT_VALUES: usize = 64;
@@ -80,6 +79,7 @@ pub const ActivationPlan = struct {
 };
 
 pub const ExecuteOptions = struct {
+    env: @import("../../core/child_environment.zig").ChildEnvironment = .{},
     /// Required for snapshot (canonical) Skills; a live-directory (compat)
     /// Skill needs no working tree.
     materializations: ?*materialization.Manager,
@@ -87,10 +87,6 @@ pub const ExecuteOptions = struct {
     abort: *const AbortSignal,
     project_dir: []const u8,
     session_id: []const u8,
-    sandbox: ?*const sandbox_config.SandboxSettings,
-    cwd_abs: []const u8,
-    home_dir: []const u8,
-    additional_dirs: []const []const u8 = &.{},
     parent_agent_depth: u8 = 0,
 };
 
@@ -301,10 +297,10 @@ pub fn activate(
             .shell = plan.skill.definition.shell,
             .disable_shell_execution = frame.shellPolicy() == .disabled,
             .abort = options.abort,
-            .sandbox = options.sandbox,
-            .cwd_abs = options.cwd_abs,
-            .home_dir = options.home_dir,
-            .additional_dirs = options.additional_dirs,
+            .sandbox = options.env.sandbox,
+            .cwd_abs = options.env.cwd_abs,
+            .home_dir = options.env.home_dir,
+            .additional_dirs = options.env.additional_dirs,
         },
     ) catch |render_error| {
         frame.release();
@@ -878,9 +874,7 @@ test "model-tool and external callers share activation kernel and parent lineage
             .abort = &abort,
             .project_dir = root_path,
             .session_id = "session",
-            .sandbox = null,
-            .cwd_abs = root_path,
-            .home_dir = root_path,
+            .env = .{ .cwd_abs = root_path, .home_dir = root_path },
         });
         defer activated.deinit() catch unreachable;
         try std.testing.expect(activated.frame.parent() == parent_frame);
@@ -941,9 +935,7 @@ test "Activation owns model selection after Plan and catalog teardown" {
         .abort = &abort,
         .project_dir = root_path,
         .session_id = "session",
-        .sandbox = null,
-        .cwd_abs = root_path,
-        .home_dir = root_path,
+        .env = .{ .cwd_abs = root_path, .home_dir = root_path },
     });
     defer activated.deinit() catch unreachable;
 
@@ -1006,9 +998,7 @@ test "Activation model override copy reports allocation failure without leaks" {
             .abort = &abort,
             .project_dir = root_path,
             .session_id = "session",
-            .sandbox = null,
-            .cwd_abs = root_path,
-            .home_dir = root_path,
+            .env = .{ .cwd_abs = root_path, .home_dir = root_path },
         }),
     );
     try std.testing.expectEqual(@as(usize, 0), manager.active_count);

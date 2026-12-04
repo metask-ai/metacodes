@@ -12,6 +12,7 @@ pub const api = struct {
     pub const model_name_consumers_test = @import("api/model_name_consumers_test.zig");
 };
 pub const core = struct {
+    pub const child_environment = @import("core/child_environment.zig");
     pub const agent_job_registry = @import("core/agent_job_registry.zig");
     pub const agent_loop = @import("core/agent_loop.zig");
     pub const cache_break = @import("core/cache_break.zig");

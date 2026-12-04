@@ -4337,9 +4337,11 @@ const AbiSession = struct {
             .abort = admitted.abortSignal(),
             .project_dir = self.core_session.workingRoot(),
             .session_id = admitted.identity().session_id.asSlice(),
-            .sandbox = self.core_session.workspace.sandbox(),
-            .cwd_abs = self.core_session.workingRoot(),
-            .home_dir = self.core_session.workspace.home,
+            .env = .{
+                .sandbox = self.core_session.workspace.sandbox(),
+                .cwd_abs = self.core_session.workingRoot(),
+                .home_dir = self.core_session.workspace.home,
+            },
         }) catch |activation_error| {
             const completion = try admitted.finishWithoutConversation();
             if (activation_error != error.OutOfMemory and
@@ -4985,17 +4987,19 @@ const ForkExecutorContext = struct {
                 },
                 .model_override = null,
                 .project_dir = self.session.workingRoot(),
-                .sandbox = self.session.workspace.sandbox(),
-                .cwd_abs = self.session.workingRoot(),
-                .resolve_relative_paths = true,
-                .home_dir = self.session.workspace.home,
-                .state_root = self.session.workspace.state_root,
-                .additional_dirs = self.session.permission_ctx.match_ctx.additional_dirs,
+                .env = .{
+                    .sandbox = self.session.workspace.sandbox(),
+                    .cwd_abs = self.session.workingRoot(),
+                    .resolve_relative_paths = true,
+                    .home_dir = self.session.workspace.home,
+                    .state_root = self.session.workspace.state_root,
+                    .additional_dirs = self.session.permission_ctx.match_ctx.additional_dirs,
+                    .kg = kg_inputs.kg,
+                    .kg_projects_dir = kg_inputs.projects_dir,
+                },
                 .prebuilt_conversation = child_conversation,
                 .inject_user_context = kg_first_request.user_context,
                 .synthetic_user_input = kg_first_request.recall,
-                .kg = kg_inputs.kg,
-                .kg_projects_dir = kg_inputs.projects_dir,
             },
             &child_backend,
         ) catch |run_error| {
@@ -7275,12 +7279,8 @@ fn restoreHealth(
 }
 
 fn usesMetaskGateway(base_url: ?[]const u8) bool {
-    const base = base_url orelse return false;
     const root = core.state_root.resolve() catch return false;
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const gateway = auth_login.metaskGateway(arena.allocator(), root.path) orelse return false;
-    return auth_login.underGateway(base, gateway);
+    return @import("metacodes-ai").api.metask_oauth.usesGateway(allocator, root.path, base_url);
 }
 
 /// Construct a facade only from canonical, already-bounded inputs. The caller

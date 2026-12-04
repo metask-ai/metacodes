@@ -260,7 +260,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         .session = ctx.session,
         .agent_depth = ctx.agent_depth + 1,
         .preview = ctx.preview,
-        .state_root = ctx.state_root,
+        .env = ctx.childEnv(),
         .dyn_registry = ctx.dyn_registry,
         .resource_lease = ctx.resource_lease,
         .request_gate = ctx.request_gate,
@@ -272,17 +272,6 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         .execution_boundary = ctx.execution_boundary,
         .project_rule_gate = ctx.project_rule_gate,
         .project_dir = ctx.project_dir,
-        .kg = ctx.kg,
-        .kg_projects_dir = ctx.kg_projects_dir,
-        .artifact_root = ctx.artifact_root,
-        .tool_result_metrics = ctx.tool_result_metrics,
-        .file_change_journal = ctx.file_change_journal,
-        .sandbox = ctx.sandbox,
-        .cwd_abs = ctx.cwd_abs,
-        .resolve_relative_paths = ctx.resolve_relative_paths,
-        .home_dir = ctx.home_dir,
-        .additional_dirs = ctx.additional_dirs,
-        .model_tiers = ctx.model_tiers,
     };
 
     // 展开每个 item 的 prompt(c_allocator owned;并发线程与串行都用)。

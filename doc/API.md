@@ -283,6 +283,13 @@ Completed and failed requests are appended as one NDJSON record to
 `$HOME/.metacodes/ledger/metask.ndjson` (or `METACODES_LEDGER_DIR`), with
 server-reported usage only, local/server request ids, HTTP status, retry
 attempt, outcome, and elapsed time. `metacodes ledger metask` prints the file.
+AgentCore Sessions and `metacodes -p` enable this ledger with the shared
+`api_metask_oauth.usesGateway(allocator, state_root, base_url)` Zig helper:
+the address must equal the Metask gateway origin or start with that origin
+followed by `/`. `METASK_GATEWAY_URL` takes precedence over the stored Metask
+sign-in's gateway. The provider profile's name does not select the ledger;
+`metask_ledger.protocolFor` still selects the protocol name. The interactive
+CLI keeps its provider-name rule until its migration to AgentCore.
 The schema-1 keys are `ts` (unix milliseconds), `session_id`, `provider_id`,
 `protocol`, `model`, `local_request_id`, `server_request_id`, `http_status`,
 `outcome`, `retry_attempt`, `input_tokens`, `output_tokens`,
@@ -1415,6 +1422,19 @@ The `--uds` transport of `serve` is not HTTP and takes no token: its access
 control is the socket file's mode 0600 (owner only).
 
 ## Zig source embedding
+
+`ToolContext.childEnv()` captures the inherited execution environment. Pass it
+as `subagent.SpawnOptions.env`, `agent_job_registry.SpawnParams.env`, or the
+Skill activation's `ExecuteOptions.env`. These replace the separate sandbox,
+path, artifact, journal, metrics, knowledge-graph and model-tier fields on those spawn options.
+`ChildEnvironment.with(.{ .cwd_abs = worktree_path, .resolve_relative_paths = true })`
+overrides a worktree's location while preserving the other inherited fields.
+Background jobs and in-process teammates copy environment paths into their own
+storage and borrow session-owned sandbox, journal, metrics and model-tier pointers.
+The environment carries the parent knowledge-graph client as a source; the child
+run clones it into a separate client with the same store and project identity.
+This is a Zig source API migration; tool schemas, wire formats and the C ABI
+retain their existing layouts.
 
 `src/lib.zig` exports the UI-neutral core. In a consumer, these types are reached
 through the module namespaces `mc.agent_session.AgentRuntime`,

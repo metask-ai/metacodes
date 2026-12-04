@@ -51,6 +51,14 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **`metacodes -p` and AgentCore use one Metask ledger routing rule.** A
+  request is recorded only when its `base_url` is the configured Metask
+  gateway or a path under it, using the stored sign-in or `METASK_GATEWAY_URL`.
+  `--provider metask --base-url <another relay>` no longer writes a Metask
+  record; a custom provider pointing at the gateway now does. Ledger records
+  and protocol names are unchanged. The interactive CLI retains its provider
+  name rule until it moves to AgentCore.
+
 - **TUI, Web and daemon retain their current App integration for this candidate.**
   They build from this repository and keep their existing product entry points.
   Bundle-pinned Host builds, the complete ABI migration and independent build
