@@ -124,18 +124,46 @@ test "L2 web over ABI: all browser permission choices use canonical SDK response
     }
 }
 
-test "L2 web over ABI: permission answers must be offered by the kernel and session choices need a candidate" {
+test "L2 web over ABI: browser permission answers narrow to offered scopes without changing the decision" {
     const a = std.testing.allocator;
     var journal = EventJournal.init(a);
     defer journal.deinit();
     var wb = cc.web_backend.WebBackend.init(a, &journal);
     defer wb.deinit();
-    var request = permissionRequest();
-    request.permission.responses = &.{ .allow_once, .deny_once };
-    try std.testing.expect((try ask(&wb, request, "{\"choice\":\"allow_always\"}")) == null);
-    request = permissionRequest();
-    request.permission.candidate = null;
-    try std.testing.expect((try ask(&wb, request, "{\"choice\":\"deny_tool_session\"}")) == null);
+    const once = [_]sdk.protocol.PermissionChoice{ .allow_once, .deny_once };
+    const full = permissionRequest().permission.responses;
+    const cases = [_]struct {
+        offered: []const sdk.protocol.PermissionChoice,
+        candidate: bool = true,
+        browser: []const u8,
+        expected: ?sdk.protocol.PermissionChoice,
+    }{
+        .{ .offered = &once, .browser = "allow_always", .expected = .allow_once },
+        .{ .offered = &once, .browser = "deny_tool_session", .expected = .deny_once },
+        .{ .offered = full, .candidate = false, .browser = "allow_always", .expected = .allow_once },
+        .{ .offered = full, .candidate = false, .browser = "deny_tool_session", .expected = .deny_once },
+        .{ .offered = &.{ .deny_once, .deny_session }, .browser = "allow_always", .expected = null },
+        .{ .offered = &.{ .allow_once, .allow_session }, .browser = "deny_tool_session", .expected = null },
+    };
+    for (cases) |scenario| {
+        var request = permissionRequest();
+        request.permission.responses = scenario.offered;
+        if (!scenario.candidate) request.permission.candidate = null;
+        const browser_answer = try std.fmt.allocPrint(a, "{{\"choice\":\"{s}\"}}", .{scenario.browser});
+        defer a.free(browser_answer);
+        const answer = try ask(&wb, request, browser_answer);
+        defer if (answer) |bytes| a.free(bytes);
+        if (scenario.expected) |expected| {
+            var decoded = try sdk.protocol.decodeUiResponse(a, answer orelse return error.MissingAnswer);
+            defer decoded.deinit();
+            try std.testing.expectEqual(expected, decoded.value.permission.permission);
+            try std.testing.expectEqualStrings(request.permission.request_id, decoded.value.permission.request_id);
+            try std.testing.expectEqual(request.permission.policy_generation, decoded.value.permission.policy_generation);
+            try std.testing.expect(decoded.value.permission.rule_id == null);
+        } else {
+            try std.testing.expect(answer == null);
+        }
+    }
 }
 
 test "L2 web over ABI: a multi-select answer reaches the ABI as one value per picked option" {
