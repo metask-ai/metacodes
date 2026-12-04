@@ -917,6 +917,7 @@ metacodes-core.agent_session.AgentSession.setPermissionMode: fn setPermissionMod
 metacodes-core.agent_session.AgentSession.setAdditionalDirectories: fn setAdditionalDirectories( self: *AgentSession, dirs: []const []const u8, ) AdditionalDirectoriesMutationError!void
 metacodes-core.agent_session.AgentSession.inheritPermissions: fn inheritPermissions(self: *AgentSession, lead: *AgentSession) InheritPermissionsError!void
 metacodes-core.agent_session.AgentSession.takeDueCronPrompts: fn takeDueCronPrompts( self: *AgentSession, allocator: std.mem.Allocator, limit: usize, ) CronAccessError![]const []const u8
+metacodes-core.agent_session.AgentSession.takeDueCronPromptsPrepared: fn takeDueCronPromptsPrepared(self: *AgentSession, allocator: std.mem.Allocator, limit: usize, preparation: ?cron_registry.DuePreparation) CronAccessError![]const []const u8
 metacodes-core.agent_session.AgentSession.cronJobCount: fn cronJobCount(self: *const AgentSession) usize
 metacodes-core.agent_session.AgentSession.cronDueCount: fn cronDueCount(self: *const AgentSession) usize
 metacodes-core.agent_session.AgentSession.cronJobs: fn cronJobs(self: *AgentSession, allocator: std.mem.Allocator) CronAccessError![]cron_registry.JobView
@@ -4362,6 +4363,7 @@ metacodes-core.cron_registry.JobView: struct
 metacodes-core.cron_registry.JobView.id: JobId
 metacodes-core.cron_registry.JobView.next_fire_unix: i64
 metacodes-core.cron_registry.JobView.schedule: Schedule
+metacodes-core.cron_registry.JobView.dynamic_wakeup: bool = false
 metacodes-core.cron_registry.JobView.dupe: fn dupe(self: JobView, allocator: std.mem.Allocator) error{OutOfMemory}!JobView
 metacodes-core.cron_registry.JobView.deinit: fn deinit(self: JobView, allocator: std.mem.Allocator) void
 metacodes-core.cron_registry.freeViews: fn freeViews(allocator: std.mem.Allocator, views: []const JobView) void
@@ -4374,6 +4376,9 @@ metacodes-core.cron_registry.CronJob.prompt: []const u8
 metacodes-core.cron_registry.CronJob.recurring: bool
 metacodes-core.cron_registry.CronJob.next_fire_unix: i64
 metacodes-core.cron_registry.CronJob.created_unix: i64
+metacodes-core.cron_registry.DuePreparation: struct
+metacodes-core.cron_registry.DuePreparation.ctx: *anyopaque
+metacodes-core.cron_registry.DuePreparation.prepare_fn: *const fn (*anyopaque, []const []const u8) error{OutOfMemory}!void
 metacodes-core.cron_registry.CronRegistry: struct
 metacodes-core.cron_registry.CronRegistry.allocator: std.mem.Allocator
 metacodes-core.cron_registry.CronRegistry.jobs: std.ArrayList(CronJob)
@@ -4387,6 +4392,7 @@ metacodes-core.cron_registry.CronRegistry.delete: fn delete(self: *CronRegistry,
 metacodes-core.cron_registry.CronRegistry.remove: fn remove(self: *CronRegistry, id: JobId) bool
 metacodes-core.cron_registry.CronRegistry.clear: fn clear(self: *CronRegistry) usize
 metacodes-core.cron_registry.CronRegistry.collectDue: fn collectDue(self: *CronRegistry, allocator: std.mem.Allocator, limit: usize) ![]const []const u8
+metacodes-core.cron_registry.CronRegistry.collectDuePrepared: fn collectDuePrepared(self: *CronRegistry, allocator: std.mem.Allocator, limit: usize, preparation: ?DuePreparation) error{OutOfMemory}![]const []const u8
 metacodes-core.cron_registry.CronRegistry.count: fn count(self: *const CronRegistry) usize
 metacodes-core.cron_registry.CronRegistry.dueCount: fn dueCount(self: *const CronRegistry) usize
 metacodes-core.cron_registry.CronRegistry.list: fn list(self: *const CronRegistry, allocator: std.mem.Allocator) error{OutOfMemory}![]JobView

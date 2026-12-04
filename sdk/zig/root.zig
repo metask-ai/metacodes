@@ -478,6 +478,16 @@ pub const SessionControlApi = struct {
     pub fn appendInput(self: SessionControlApi) types.SessionAppendInputFnV1 {
         return self.raw.append_input.?;
     }
+
+    pub fn initialize(self: SessionControlApi) ?types.SessionInitializeFnV1 {
+        if (self.raw.struct_size < @offsetOf(types.SessionControlApiV1, "initialize") + @sizeOf(?types.SessionInitializeFnV1)) return null;
+        return self.raw.initialize;
+    }
+
+    pub fn exportState(self: SessionControlApi) ?types.SessionExportCheckpointFnV1 {
+        if (self.raw.struct_size < @offsetOf(types.SessionControlApiV1, "export_state") + @sizeOf(?types.SessionExportCheckpointFnV1)) return null;
+        return self.raw.export_state;
+    }
 };
 
 pub const SkillApi = struct {
@@ -687,7 +697,7 @@ fn validateSessionApi(raw: ?*const types.SessionApiV1) bool {
 fn validateSessionControlApi(raw: ?*const types.SessionControlApiV1) bool {
     const api = raw orelse return false;
     if (@intFromPtr(api) % @alignOf(types.SessionControlApiV1) != 0) return false;
-    return api.struct_size == @sizeOf(types.SessionControlApiV1) and api.reserved0 == 0 and
+    return api.struct_size >= @offsetOf(types.SessionControlApiV1, "initialize") and api.struct_size % @alignOf(types.SessionControlApiV1) == 0 and api.reserved0 == 0 and
         api.restore != null and api.describe != null and api.set_model != null and
         api.update_permission_rules != null and api.compact != null and
         api.abort_compact != null and api.export_checkpoint != null and

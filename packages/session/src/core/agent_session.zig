@@ -2963,11 +2963,18 @@ pub const AgentSession = struct {
         allocator: std.mem.Allocator,
         limit: usize,
     ) CronAccessError![]const []const u8 {
+        return self.takeDueCronPromptsPrepared(allocator, limit, null);
+    }
+
+    pub fn takeDueCronPromptsPrepared(self: *AgentSession, allocator: std.mem.Allocator, limit: usize, preparation: ?cron_registry.DuePreparation) CronAccessError![]const []const u8 {
         self.mutex.lock();
         defer self.mutex.unlock();
         try self.requireIdleForCron();
-        const registry = if (self.cron) |*registry| registry else return &.{};
-        return registry.collectDue(allocator, limit);
+        const registry = if (self.cron) |*registry| registry else {
+            if (preparation) |prepare| try prepare.prepare_fn(prepare.ctx, &.{});
+            return &.{};
+        };
+        return registry.collectDuePrepared(allocator, limit, preparation);
     }
 
     /// Issue #445: how many cron jobs the Session has scheduled; 0 without

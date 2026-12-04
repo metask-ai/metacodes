@@ -345,6 +345,18 @@ class SessionCreateConfig(ctypes.Structure):
     ]
 
 
+class SessionInitializeConfig(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+        ("create_config", ctypes.POINTER(SessionCreateConfig)),
+        ("restore_config", ctypes.c_void_p),
+        ("initial_goal_json", BytesView),
+        ("restore_transcript", ctypes.c_uint32),
+        ("reserved1", ctypes.c_uint32),
+    ]
+
+
 class RunInputPart(ctypes.Structure):
     _fields_ = [
         ("struct_size", ctypes.c_uint32),
@@ -463,6 +475,10 @@ SessionUpdateCredentialFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, BytesView, _DI
 SessionDescribeFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, ctypes.POINTER(OwnedBytes), _DIAG)
 JsonRequestFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, BytesView, ctypes.POINTER(OwnedBytes), _DIAG)
 SessionJsonRequestFn = JsonRequestFn
+SessionInitializeFn = ctypes.CFUNCTYPE(
+    ctypes.c_uint32, _P, ctypes.POINTER(SessionInitializeConfig),
+    ctypes.POINTER(SessionCallbacks), ctypes.POINTER(_P), _DIAG, _DIAG,
+)
 SessionSetModelFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, BytesView, _DIAG)
 SessionUpdateRulesFn = ctypes.CFUNCTYPE(
     ctypes.c_uint32, _P, ctypes.POINTER(PermissionRuleSet), _DIAG
@@ -548,6 +564,8 @@ class SessionControlApi(ctypes.Structure):
         ("set_additional_directories", ctypes.c_void_p),
         ("poll_events", SessionPollEventsFn),
         ("append_input", SessionAppendInputFn),
+        ("initialize", SessionInitializeFn),
+        ("export_state", ctypes.c_void_p),
     ]
 
 
@@ -633,7 +651,12 @@ assert SessionApi.run_input_constrained.offset == 72
 assert ctypes.sizeof(RunConstraints) == 72
 assert RunConstraints.on_request.offset == 32
 assert ctypes.sizeof(RequestBound) == 24
-assert ctypes.sizeof(SessionControlApi) == 144, "AgentCore Session Control table is 144 bytes"
+assert ctypes.sizeof(SessionControlApi) == 160, "AgentCore extended Session Control table is 160 bytes"
+assert SessionControlApi.export_state.offset == 152
+assert SessionControlApi.initialize.offset == 144
+assert ctypes.sizeof(SessionInitializeConfig) == 48
+assert SessionInitializeConfig.initial_goal_json.offset == 24
+assert SessionInitializeConfig.restore_transcript.offset == 40
 assert SessionControlApi.poll_events.offset == 128
 assert ctypes.sizeof(SessionCallbacks) == 88
 assert SessionCallbacks.on_pending_input.offset == 80
@@ -727,17 +750,23 @@ class Library:
             ("kg", KgApi),
             ("teamwork", TeamworkApi),
         )
+        prefixes = {"session": 72, "session_control": 144}
         for name, layout in tables:
             pointer = getattr(api, name)
             if not pointer:
                 problems.append("null %s table" % name)
                 continue
             table = pointer.contents
-            if ((table.struct_size < 72 if name == "session" else table.struct_size != ctypes.sizeof(layout)) or table.reserved0 != 0):
+            compatible = table.struct_size == ctypes.sizeof(layout)
+            if name in prefixes:
+                compatible = table.struct_size >= prefixes[name] and table.struct_size % ctypes.alignment(layout) == 0
+            if not compatible or table.reserved0 != 0:
                 problems.append("%s table size %d" % (name, table.struct_size))
                 continue
             for field, _ in layout._fields_[2:]:
                 if name == "session" and field == "run_input_constrained":
+                    continue
+                if name == "session_control" and field in ("initialize", "export_state"):
                     continue
                 slot = getattr(table, field)
                 if not slot:

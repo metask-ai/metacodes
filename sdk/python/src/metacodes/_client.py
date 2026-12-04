@@ -539,6 +539,7 @@ class Session:
         workspace: str = ".",
         workspace_home: Optional[str] = None,
         new_session_id: str = "",
+        initial_goal_json: str = "",
         diagnostic_events: bool = False,
         extended_events: bool = False,
         has_pending_input: Optional[Callable[[Dict[str, Any]], bool]] = None,
@@ -642,13 +643,22 @@ class Session:
         )
         handle = ctypes.c_void_p()
         diagnostic = n.OwnedBytes()
-        status = self._lib.api.session.contents.create(
-            runtime._handle,
-            ctypes.byref(config),
-            ctypes.byref(callbacks),
-            ctypes.byref(handle),
-            ctypes.byref(diagnostic),
-        )
+        if initial_goal_json:
+            control = self._lib.api.session_control.contents
+            if control.struct_size < n.SessionControlApi.initialize.offset + ctypes.sizeof(ctypes.c_void_p) or not control.initialize:
+                raise RuntimeError("Session initialization is unavailable in this library")
+            initialize = n.SessionInitializeConfig(struct_size=ctypes.sizeof(n.SessionInitializeConfig))
+            initialize.create_config = ctypes.pointer(config)
+            initialize.initial_goal_json = arena.view(initial_goal_json)
+            status = control.initialize(runtime._handle, ctypes.byref(initialize), ctypes.byref(callbacks), ctypes.byref(handle), None, ctypes.byref(diagnostic))
+        else:
+            status = self._lib.api.session.contents.create(
+                runtime._handle,
+                ctypes.byref(config),
+                ctypes.byref(callbacks),
+                ctypes.byref(handle),
+                ctypes.byref(diagnostic),
+            )
         self._lib.check("session.create", status, diagnostic)
         self._handle = handle
 

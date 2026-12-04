@@ -88,6 +88,7 @@ export interface SessionOptions {
   workspace?: string;
   workspaceHome?: string;
   newSessionId?: string;
+  initialGoalJson?: string;
   diagnosticEvents?: boolean;
   extendedEvents?: boolean;
   hasPendingInput?: (run: { sessionId: string; runId: number }) => boolean;

@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import ctypes
 import csv
+import json
 import os
 import shutil
 import subprocess
@@ -129,6 +130,25 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(result.segments[-1]["disposition"], "final")
         # The prompt reached the provider as the user's message.
         self.assertIn("say hello", str(provider.requests[0]["messages"]))
+
+    def test_state_initialization_imports_usage_and_rejects_invalid_goal_without_consuming_the_id(self):
+        goal = {"id": "0123456789abcdef01234567", "objective": "imported goal", "status": "active",
+                "token_budget": None, "tokens_used": 10, "time_used_ms": 42, "created_at_ms": 1, "updated_at_ms": 2}
+        events = []
+        with MockProvider([("text", "continued")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                invalid = dict(goal, tokens_used=-1)
+                with self.assertRaises(metacodes.AgentCoreError):
+                    self.session(runtime, provider, new_session_id=goal["id"], initial_goal_json=json.dumps({"goal": invalid}))
+                session = self.session(runtime, provider, new_session_id=goal["id"], initial_goal_json=json.dumps({"goal": goal}))
+                result = session.run("continue", on_event=events.append)
+                self.assertEqual(session.describe()["session_id"], goal["id"])
+        updated = [event["goal_updated"] for event in events if "goal_updated" in event][-1]
+        self.assertEqual(updated["id"], goal["id"])
+        self.assertEqual(updated["created_at_ms"], 1)
+        self.assertEqual(updated["tokens_used"], 10 + result.usage["input_tokens"] + result.usage["output_tokens"] - result.usage["cache_read_input_tokens"])
+        self.assertGreaterEqual(updated["time_used_ms"], 42)
+        self.assertEqual(len(provider.requests), 1)
 
     def test_run_constraints_gate_is_synchronous_and_run_scoped(self):
         bounds = []
