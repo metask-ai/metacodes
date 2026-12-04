@@ -59,23 +59,36 @@ fn toInternal(arena: std.mem.Allocator, request: *const sdk.UiRequest) !ui_reque
     };
 }
 
-pub fn abiChoice(choice: PermissionChoice) sdk.protocol.PermissionChoice {
-    return switch (choice) {
-        .allow_once => .allow_once,
-        .allow_always => .allow_session,
-        .deny_once => .deny_once,
-        .deny_tool_session => .deny_session,
+pub fn abiChoice(request: sdk.PermissionRequest, choice: PermissionChoice) error{InvalidUiResponse}!sdk.protocol.PermissionChoice {
+    const preferences: []const sdk.protocol.PermissionChoice = switch (choice) {
+        .allow_once => &.{.allow_once},
+        .allow_always => &.{ .allow_session, .allow_once },
+        .deny_once => &.{.deny_once},
+        .deny_tool_session => &.{ .deny_session, .deny_once },
     };
+    for (preferences) |candidate| {
+        if ((candidate == .allow_session or candidate == .deny_session) and request.candidate == null) continue;
+        for (request.responses) |offered| if (candidate == offered) return candidate;
+    }
+    return error.InvalidUiResponse;
 }
 
 fn toAbiResponse(gpa: std.mem.Allocator, arena: std.mem.Allocator, request: *const sdk.UiRequest, answer: ui_request.UiResponse) ![]u8 {
     const response: sdk.UiResponse = switch (request.*) {
         .permission => |permission| switch (answer) {
-            .permission => |choice| .{ .permission = .{
-                .permission = abiChoice(choice),
-                .request_id = permission.request_id,
-                .policy_generation = permission.policy_generation,
-            } },
+            .permission => |choice| blk: {
+                const decision = try abiChoice(permission, choice);
+                const rule_id = switch (decision) {
+                    .allow_session, .deny_session => (permission.candidate orelse return error.InvalidUiResponse).rule_id,
+                    else => null,
+                };
+                break :blk .{ .permission = .{
+                    .permission = decision,
+                    .request_id = permission.request_id,
+                    .policy_generation = permission.policy_generation,
+                    .rule_id = rule_id,
+                } };
+            },
             else => return error.InvalidUiResponse,
         },
         .ask_question => |questions| switch (answer) {
@@ -95,5 +108,5 @@ fn toAbiResponse(gpa: std.mem.Allocator, arena: std.mem.Allocator, request: *con
             else => return error.InvalidUiResponse,
         },
     };
-    return std.json.Stringify.valueAlloc(gpa, response, .{});
+    return sdk.protocol.encodeUiResponse(gpa, request.*, response);
 }
