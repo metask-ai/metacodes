@@ -19,6 +19,11 @@ empty `### Migration`.
 - Python `Session(new_session_id=...)` and Node `SessionOptions.newSessionId`
   pass the Host's chosen id to `SessionCreateConfigV1.new_session_id`; an empty
   string keeps generated ids, and persistence remains off in these wrappers.
+- Bundles include the same-commit headless runner with the release layout,
+  validated TinyKG client/daemon and receipts, licenses, and the existing
+  BusyBox runtime on Linux/Windows. These payloads are covered by the
+  manifest, source-free consumer checks and archive digest.
+
 - Zig SDK provider and MCP refusal decoders expose typed reason enums and
   diagnostic fields. Unknown reasons fail decoding; wire JSON and ABI revision
   are unchanged.

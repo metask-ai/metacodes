@@ -14,6 +14,7 @@ from unittest import mock
 import yaml
 
 from scripts import test_id_baseline as baseline
+from scripts import test_id_inventory as inventory
 from scripts.test_id_replay import replay_steps
 from scripts import test_ids
 
@@ -510,6 +511,108 @@ class MigrationBaselineTest(unittest.TestCase):
             gate = next(step for step in steps if step.get('name') == 'Layer baseline only shrinks')
             self.assertTrue(gate['if'].startswith(('true' if leg == 'checks' else 'false') + ' &&'))
             self.assertIn('zig build layer:check', gate['run'])
+
+
+class ScriptSuiteInventoryTest(unittest.TestCase):
+    WORKFLOW = """\
+name: CI
+jobs:
+  scope:
+    runs-on: ubuntu-latest
+    steps:
+      - run: true
+  gates-linux:
+    strategy:
+      matrix:
+        include:
+          - leg: units
+            units: true
+          - leg: product
+            product: true
+          - leg: checks
+            checks: true
+    env:
+      FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
+      SUITES: ${{ needs.scope.outputs.suites }}
+      PACKAGE_TESTS: ${{ needs.scope.outputs.package_tests }}
+      SCRIPT_TESTS: ${{ needs.scope.outputs.script_tests }}
+    steps: &gates-steps
+      - name: Source-level guards
+        run: zig build gate:static
+      - name: Record the executed test IDs
+        run: echo "METACODES_TEST_IDS_DIR=$RUNNER_TEMP/test-ids" >> "$GITHUB_ENV"
+      - name: Suites
+        if: matrix.units && env.FAST_PATH != 'true' && env.PACKAGE_TESTS == ''
+        run: zig build test:units test:integration -j"$ZIG_BUILD_JOBS" --test-timeout 5m --summary all
+      - name: Affected
+        if: matrix.units && env.PACKAGE_TESTS != ''
+        run: zig build test:units
+      - name: Product
+        if: (matrix.product || matrix.checks) && env.SUITES != 'false'
+        run: python3 -m unittest scripts.tests.test_bench scripts.tests.test_more && python3 bench/tests/run.py
+      - name: Changed
+        if: matrix.checks && env.SCRIPT_TESTS != ''
+        run: python3 -m unittest scripts.tests.test_changed
+      - name: Docs
+        if: matrix.checks && runner.os == 'Linux'
+        run: |
+          zig build release:docs:check --prefix "$RUNNER_TEMP/docs"
+          # the unit tests
+          python3 -m unittest scripts.tests.test_docs -v
+      - name: macOS
+        if: matrix.checks && runner.os == 'macOS'
+        run: python3 -m unittest scripts.tests.test_mac
+"""
+    RUNS = 'gate:static\t0\tscripts.tests.test_scan\n' \
+           'test:units\t1\tscripts.tests.test_a\ntest:units\t2\tscripts.tests.test_b\n' \
+           'test:integration\t2\tscripts.tests.test_b\nrelease:docs:check\t3\tscripts.tests.test_c\n'
+
+    def runs(self, workflow, leg):
+        found = {}
+        for line in self.RUNS.splitlines():
+            step, index, module = line.split('\t')
+            found.setdefault(step, set()).add((int(index), module))
+        return inventory.script_suite_runs(workflow, leg, found)
+
+    def check(self, sources, workflow=WORKFLOW):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.github/workflows').mkdir(parents=True)
+            (root / '.github/workflows/ci.yml').write_text(workflow)
+            (root / 'tests/test_ids').mkdir(parents=True)
+            (root / inventory.SOURCES).write_text(sources)
+            (root / 'runs.tsv').write_text(self.RUNS)
+            with mock.patch.object(inventory, 'ROOT', root), \
+                 mock.patch.object(sys, 'stderr', new_callable=io.StringIO) as stderr:
+                status = inventory.inventory(SimpleNamespace(script_suite_runs=root / 'runs.tsv'))
+            return status, stderr.getvalue()
+
+    def test_each_leg_counts_the_unittest_runs_its_full_scope_steps_write(self):
+        self.assertEqual(self.runs(self.WORKFLOW, 'units'), ['Suites: scripts.tests.test_a', 'Suites: scripts.tests.test_b'])
+        self.assertEqual(self.runs(self.WORKFLOW, 'product'), ['Product: scripts.tests.test_bench'])
+        self.assertEqual(self.runs(self.WORKFLOW, 'checks'), ['Product: scripts.tests.test_bench',
+                                                              'Docs: scripts.tests.test_c', 'Docs: scripts.tests.test_docs'])
+
+    def test_a_condition_it_cannot_decide_fails_instead_of_guessing(self):
+        workflow = self.WORKFLOW.replace("if: matrix.checks && runner.os == 'Linux'", 'if: matrix.checks && cancelled()')
+        with self.assertRaisesRegex(inventory.InventoryError, 'cannot tell whether the checks leg runs "Docs"'):
+            self.runs(workflow, 'checks')
+        self.assertEqual(len(self.runs(workflow, 'units')), 2)
+
+    def test_a_count_the_list_misses_fails_with_the_count_to_set(self):
+        listed = 'units\tpy-scripts-tests\t.\t2\nproduct\tpy-scripts-tests\t.\t1\nunits\tzig-suite\tsrc\t1\n'
+        self.assertEqual(self.check(listed + 'checks\tpy-scripts-tests\t.\t3\n'), (0, ''))
+        self.assertEqual(self.check(listed + 'checks\tpy-scripts-tests\t.\t2\npr-checks\tpy-scripts-tests\t.\t1\n'), (0, ''))
+        status, message = self.check(listed + 'checks\tpy-scripts-tests\t.\t2\n')
+        self.assertEqual(status, 1)
+        self.assertIn('checks\tpy-scripts-tests\t.\t3  (listed 2)', message)
+        self.assertIn('Docs: scripts.tests.test_c', message)
+        self.assertNotIn('units\tpy-scripts-tests', message)
+
+    def test_gate_static_runs_the_check_on_the_whole_build_graph(self):
+        build = (ROOT / 'build.zig').read_text(encoding='utf-8')
+        self.assertIn('addScriptSuiteInventoryCheck(b, gate_static_step);\n}', build)
+        self.assertIn('"scripts/test_id_inventory.py"', build)
 
 
 if __name__ == "__main__":

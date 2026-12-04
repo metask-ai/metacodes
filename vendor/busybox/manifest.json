@@ -1,0 +1,61 @@
+{
+  "artifacts": [
+    {
+      "architectures": [
+        "x86_64"
+      ],
+      "format": "elf-static",
+      "key": "linux-x86_64",
+      "package": "https://deb.debian.org/debian/pool/main/b/busybox/busybox-static_1.37.0-6+b9_amd64.deb",
+      "package_sha256": "598a3fd92bdafc34cd81196b2952ad36e910e47a4ecf162f8ce5e8e262598e53",
+      "path": "bin/busybox-linux-x86_64",
+      "revision": "1:1.37.0-6+b9",
+      "sha256": "7ae95c260622412ceba6eb9f45d68f616cdc091a1d71d6c0a08b5875bb2c31dd",
+      "source": "https://deb.debian.org/debian/pool/main/b/busybox/busybox_1.37.0-6.dsc",
+      "targets": [
+        "x86_64-linux"
+      ],
+      "upstream": "https://salsa.debian.org/installer-team/busybox",
+      "version": "1.37.0"
+    },
+    {
+      "architectures": [
+        "aarch64"
+      ],
+      "format": "elf-static",
+      "key": "linux-aarch64",
+      "package": "https://deb.debian.org/debian/pool/main/b/busybox/busybox-static_1.37.0-6+b9_arm64.deb",
+      "package_sha256": "c833be48abfa16bc19c4966ec93e289ff1ce5d2f1476cad3a57bd105378cd15c",
+      "path": "bin/busybox-linux-aarch64",
+      "revision": "1:1.37.0-6+b9",
+      "sha256": "7d93682be37cf6ed46699f6fff546b80bf133cf8ec342c2d04bc23387f78bc34",
+      "source": "https://deb.debian.org/debian/pool/main/b/busybox/busybox_1.37.0-6.dsc",
+      "targets": [
+        "aarch64-linux"
+      ],
+      "upstream": "https://salsa.debian.org/installer-team/busybox",
+      "version": "1.37.0"
+    },
+    {
+      "architectures": [
+        "x86_64"
+      ],
+      "format": "pe",
+      "key": "windows-x86_64",
+      "package": "https://frippery.org/files/busybox/busybox-w64u-FRP-6354-g5f09fb446.exe",
+      "package_sha256": "36b266923fc5765b42f5f981319f39568498fba60b53ccf26e8fc1e575e2a9a9",
+      "path": "bin/busybox-windows-x86_64.exe",
+      "revision": "FRP-6354-g5f09fb446",
+      "sha256": "36b266923fc5765b42f5f981319f39568498fba60b53ccf26e8fc1e575e2a9a9",
+      "source": "https://frippery.org/files/busybox/busybox-w32-FRP-6354-g5f09fb446.tgz",
+      "targets": [
+        "aarch64-windows",
+        "x86_64-windows"
+      ],
+      "upstream": "https://github.com/rmyorston/busybox-w32",
+      "version": "1.39.0.git"
+    }
+  ],
+  "bundle_schema": "metacodes.busybox-bundle/v1",
+  "license": "GPL-2.0-only"
+}
