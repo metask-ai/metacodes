@@ -3351,7 +3351,10 @@ Destroying the Runtime closes its remaining connections.
 `mode` is `"reconnect"` (the default, everything above) or `"auto"`, the
 follow-up the CLI makes before each request, for a Host to call before each
 Run. AgentCore watches nothing itself: an `auto` call compares the
-configuration and the stored logins with what the last generation read.
+configuration and the stored logins with what the last generation read. A
+first call, with no generation yet, is the same as the explicit connect: it
+connects every configured server, as the CLI does at start; the rule below
+for the working directories applies to what changes after that.
 When nothing changed it starts nothing and returns the current description,
 `"state":"ready"`, at once. Otherwise:
 
