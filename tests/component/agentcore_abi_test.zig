@@ -25120,3 +25120,631 @@ test "L2 event projection: independent flags preserve provider requests, idle mo
     try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, fixture.api.session().create()(runtime, &config, &callbacks, &refused, &diagnostic));
     try std.testing.expect(refused == null);
 }
+
+fn takeSpawn(api: sdk.Api, session: ?*wire.SessionHandle) ![]u8 {
+    var out = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer api.bufferRelease()(&out);
+    var diagnostic = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, api.team().takeSpawn()(session, sdk.bytesView("{}"), &out, &diagnostic));
+    return std.testing.allocator.dupe(u8, try sdk.borrowedBytes(.{ .ptr = out.ptr, .len = out.len }));
+}
+
+fn pendingSpawns(api: sdk.Api, session: ?*wire.SessionHandle) ![]u8 {
+    var out = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer api.bufferRelease()(&out);
+    var diagnostic = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, api.team().describe()(session, &out, &diagnostic));
+    const text = try sdk.borrowedBytes(.{ .ptr = out.ptr, .len = out.len });
+    const start = std.mem.indexOf(u8, text, "\"pending_spawns\":") orelse return error.NoPendingSpawns;
+    return std.testing.allocator.dupe(u8, text[start..]);
+}
+
+test "L2 Revision 31 team->take_spawn hands the Host the oldest spawn request with its Task model and forgets it; delegating the same name again is a new request" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer api.bufferRelease()(&diagnostic);
+
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.enable_teams = 1;
+    const builtins = [_]wire.BytesViewV1{sdk.bytesView("Task")};
+    runtime_config.builtin_tools = &builtins;
+    runtime_config.builtin_tool_count = builtins.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, api.runtime().create()(&runtime_config, null, &runtime, &diagnostic));
+    defer if (runtime) |h| {
+        _ = api.runtime().destroy()(h, &diagnostic);
+    };
+
+    const bodies = [_][]const u8{
+        teamToolSse("t1", "TeamCreate", "{\\\"name\\\":\\\"crew\\\"}"),
+        teamToolSse("t2", "Task", "{\\\"name\\\":\\\"solver\\\",\\\"prompt\\\":\\\"fix the parser\\\",\\\"model\\\":\\\"claude-opus-4-5\\\"}"),
+        teamToolSse("t3", "SpawnTeammate", "{\\\"name\\\":\\\"writer\\\",\\\"prompt\\\":\\\"write the docs\\\"}"),
+        teamTextSse("delegated"),
+        teamToolSse("t4", "SpawnTeammate", "{\\\"name\\\":\\\"solver\\\",\\\"prompt\\\":\\\"fix the parser\\\"}"),
+        teamTextSse("delegated again"),
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var team = std.mem.zeroes(wire.TeamConfigV1);
+    team.struct_size = @sizeOf(wire.TeamConfigV1);
+    team.role_code = wire.TEAM_ROLE_LEAD;
+    team.team_name = sdk.bytesView("");
+    const allowed = [_]wire.BytesViewV1{ sdk.bytesView("TeamCreate"), sdk.bytesView("Task"), sdk.bytesView("SpawnTeammate") };
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host.shell_policy_code = wire.SHELL_DISABLED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView(url);
+    host.workspace_root = sdk.bytesView(root);
+    host.workspace_home = sdk.bytesView(root);
+    host.allowed_tools = &allowed;
+    host.allowed_tool_count = allowed.len;
+    host.team = &team;
+    var create = sessionCreateConfig(&host, "test-model");
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptEvent;
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().create()(runtime, &create, &callbacks, &session, &diagnostic));
+    defer if (session) |h| {
+        _ = api.session().destroy()(h, &diagnostic);
+    };
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 6;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(session, 1, sdk.bytesView("form a team and delegate"), &options, &result, &diagnostic));
+
+    const first = try takeSpawn(api, session);
+    defer a.free(first);
+    try std.testing.expectEqualStrings(
+        "{\"spawn\":{\"name\":\"solver\",\"prompt\":\"fix the parser\",\"agent_type\":\"general-purpose\",\"effort\":null,\"model\":\"claude-opus-4-5\"}}",
+        first,
+    );
+    const left = try pendingSpawns(api, session);
+    defer a.free(left);
+    try std.testing.expect(std.mem.indexOf(u8, left, "\"solver\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, left, "{\"name\":\"writer\",\"prompt\":\"write the docs\",\"agent_type\":null,\"effort\":null,\"model\":null}") != null);
+
+    const second = try takeSpawn(api, session);
+    defer a.free(second);
+    try std.testing.expect(std.mem.startsWith(u8, second, "{\"spawn\":{\"name\":\"writer\""));
+    const none = try takeSpawn(api, session);
+    defer a.free(none);
+    try std.testing.expectEqualStrings("{\"spawn\":null}", none);
+    const empty = try pendingSpawns(api, session);
+    defer a.free(empty);
+    try std.testing.expectEqualStrings("\"pending_spawns\":[]}}", empty);
+
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(session, 2, sdk.bytesView("delegate the parser again"), &options, &result, &diagnostic));
+    const again = try takeSpawn(api, session);
+    defer a.free(again);
+    try std.testing.expectEqualStrings(
+        "{\"spawn\":{\"name\":\"solver\",\"prompt\":\"fix the parser\",\"agent_type\":null,\"effort\":null,\"model\":null}}",
+        again,
+    );
+}
+
+fn openJournaledTranscriptSession(fixture: *AuthFixture, url: []const u8, root: []const u8, new_session_id: []const u8, session: *?*wire.SessionHandle) !u32 {
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host_config.shell_policy_code = wire.SHELL_DISABLED;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(url);
+    host_config.workspace_root = sdk.bytesView(root);
+    host_config.workspace_home = sdk.bytesView(root);
+    host_config.run_journal_mode_code = wire.RUN_JOURNAL_DURABLE_WORKSPACE;
+    var config = sessionCreateConfig(&host_config, "test-model");
+    config.persist_transcript = 1;
+    config.new_session_id = sdk.bytesView(new_session_id);
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptEvent;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    return fixture.api.session().create()(fixture.runtime, &config, &callbacks, session, &diagnostic);
+}
+
+fn expectLeaseRefusal(fixture: *AuthFixture, session: ?*wire.SessionHandle, run_id: u64) !void {
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 2;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_BUSY, fixture.api.session().runText(session, run_id, sdk.bytesView("are you there?"), &options, &result, &diagnostic));
+    const text = try sdk.borrowedBytes(.{ .ptr = diagnostic.ptr, .len = diagnostic.len });
+    try std.testing.expect(std.mem.startsWith(u8, text, "Another metacodes process (pid "));
+    try std.testing.expect(std.mem.indexOf(u8, text, "has been running a turn in this session since") != null);
+}
+
+const LeasedRun = struct {
+    fixture: *AuthFixture,
+    session: ?*wire.SessionHandle,
+    run_id: u64,
+    status: u32 = 0,
+
+    fn go(self: *LeasedRun) void {
+        var options = std.mem.zeroes(wire.RunOptionsV1);
+        options.struct_size = @sizeOf(wire.RunOptionsV1);
+        options.max_turns = 2;
+        var result = std.mem.zeroes(wire.RunResultV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.fixture.api.bufferRelease()(&diagnostic);
+        self.status = self.fixture.api.session().runText(self.session, self.run_id, sdk.bytesView("go on"), &options, &result, &diagnostic);
+    }
+};
+
+test "L2 Revision 31 run lease: a saved Session keeps its journal where the CLI does, another holder of that lease refuses only the Run and is named, and a journal at the earlier location is settled and moved aside" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const bodies = [_][]const u8{ teamTextSse("first"), teamTextSse("second") };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const root = try transcriptWorkspace(&fixture);
+    const id = try arena.dupe(u8, core.session_id.gen().asSlice());
+    const sid = core.session_id.SessionId.fromSlice(id).?;
+    const dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, root, sid);
+    const earlier = try std.fs.path.join(arena, &.{ fixture.settings.root, "agentcore", "sessions", id });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, earlier);
+    {
+        var left = try core.tool_observation_journal.Journal.init(earlier, sid);
+        defer left.deinit();
+        try left.finishRun("end_turn");
+    }
+
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(wire.STATUS_OK, try openJournaledTranscriptSession(&fixture, url, root, id, &session));
+
+    {
+        var older_host = try core.tool_observation_journal.Journal.init(earlier, sid);
+        defer older_host.deinit();
+        try expectLeaseRefusal(&fixture, session, 1);
+        try older_host.finishRun("end_turn");
+    }
+    {
+        var cli = try core.tool_observation_journal.Journal.init(dir, sid);
+        defer cli.deinit();
+        try expectLeaseRefusal(&fixture, session, 2);
+        try cli.finishRun("end_turn");
+    }
+    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+
+    try runTranscriptText(&fixture, session, 3, "remember the code word kiwi");
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    const earlier_journal = try std.fs.path.join(arena, &.{ earlier, core.tool_observation_journal.FILE_NAME });
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, earlier_journal, .{}));
+    var moved: usize = 0;
+    {
+        var earlier_dir = try std.Io.Dir.cwd().openDir(std.testing.io, earlier, .{ .iterate = true });
+        defer earlier_dir.close(std.testing.io);
+        var it = earlier_dir.iterate();
+        while (try it.next(std.testing.io)) |entry| {
+            if (std.mem.endsWith(u8, entry.name, ".moved.jsonl")) moved += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), moved);
+    _ = try core.tool_observation_journal.validate(dir, sid);
+
+    server.gateNextResponse();
+    var running = LeasedRun{ .fixture = &fixture, .session = session, .run_id = 4 };
+    const thread = try std.Thread.spawn(.{}, LeasedRun.go, .{&running});
+    try server.waitUntilResponseGated();
+    var report: core.tool_observation_journal.OpenReport = .{};
+    try std.testing.expectError(error.JournalBusy, core.tool_observation_journal.Journal.initWithOptions(dir, sid, .{ .report = &report }));
+    try std.testing.expect(report.holder == .process);
+    server.releaseGatedResponse();
+    thread.join();
+    try std.testing.expectEqual(wire.STATUS_OK, running.status);
+}
+
+const ToolWideAnswerProbe = struct {
+    calls: u32 = 0,
+    later_answer: []const u8 = "allow_tool",
+    buffer: [512]u8 = undefined,
+
+    fn ui(raw: ?*anyopaque, _: ?*const wire.RunContextV1, request_json: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.UI_FATAL));
+        const result = out orelse return wire.UI_FATAL;
+        self.calls += 1;
+        const encoded = sdk.borrowedBytes(request_json) catch return wire.UI_FATAL;
+        var parsed = std.json.parseFromSlice(std.json.Value, std.heap.c_allocator, encoded, .{}) catch return wire.UI_FATAL;
+        defer parsed.deinit();
+        const root = parsed.value.object;
+        const answer = std.fmt.bufPrint(
+            &self.buffer,
+            "{{\"permission\":\"{s}\",\"request_id\":\"{s}\",\"policy_generation\":{d}}}",
+            .{ if (self.calls == 1) "allow_tool" else self.later_answer, root.get("request_id").?.string, root.get("policy_generation").?.integer },
+        ) catch return wire.UI_FATAL;
+        result.* = .{ .ptr = answer.ptr, .len = answer.len };
+        return wire.UI_ANSWERED;
+    }
+
+    fn release(_: ?*anyopaque, _: ?*wire.OwnedBytesV1) callconv(.c) void {}
+};
+
+test "L2 Revision 31 allow_tool answered on a Run's first Write lets the same Run's next Write go without asking" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+
+    const bodies = [_][]const u8{
+        teamToolSse("w1", "Write", "{\\\"file_path\\\":\\\"a.txt\\\",\\\"content\\\":\\\"one\\\"}"),
+        teamToolSse("w2", "Write", "{\\\"file_path\\\":\\\"b.txt\\\",\\\"content\\\":\\\"two\\\"}"),
+        teamTextSse("written"),
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    const builtins = [_]wire.BytesViewV1{sdk.bytesView("Write")};
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.builtin_tools = &builtins;
+    runtime_config.builtin_tool_count = builtins.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, api.runtime().create()(&runtime_config, null, &runtime, &diagnostic));
+    defer if (runtime) |handle| {
+        _ = api.runtime().destroy()(handle, &diagnostic);
+    };
+
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host.shell_policy_code = wire.SHELL_DISABLED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView(url);
+    host.workspace_root = sdk.bytesView(root);
+    host.workspace_home = sdk.bytesView(root);
+    host.allowed_tools = &builtins;
+    host.allowed_tool_count = builtins.len;
+    var create_config = sessionCreateConfig(&host, "test-model");
+    var probe = ToolWideAnswerProbe{};
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &probe;
+    callbacks.on_event = acceptEvent;
+    callbacks.on_ui_request = ToolWideAnswerProbe.ui;
+    callbacks.release_response = ToolWideAnswerProbe.release;
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().create()(runtime, &create_config, &callbacks, &session, &diagnostic));
+    defer if (session) |handle| {
+        _ = api.session().destroy()(handle, &diagnostic);
+    };
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 4;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(session, 1, sdk.bytesView("write two files"), &options, &result, &diagnostic));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(u32, 1), probe.calls);
+    for ([_][]const u8{ "a.txt", "b.txt" }) |name| {
+        const path = try std.fs.path.join(a, &.{ root, name });
+        defer a.free(path);
+        try std.Io.Dir.cwd().access(std.testing.io, path, .{});
+    }
+}
+
+const HeldKgService = struct {
+    listener: @import("platform").net.Listener,
+    release: std.atomic.Value(bool) = .init(false),
+
+    fn serve(self: *HeldKgService) void {
+        const net = @import("platform").net;
+        var held: [8]?net.Socket = .{null} ** 8;
+        var count: usize = 0;
+        defer for (held[0..count]) |conn| if (conn) |sock| net.closeSocket(sock);
+        while (!self.release.load(.acquire)) {
+            if (!net.pollReadable(self.listener.sock, 20)) continue;
+            const conn = net.acceptConn(self.listener.sock) orelse continue;
+            if (count < held.len) {
+                held[count] = conn;
+                count += 1;
+            } else net.closeSocket(conn);
+        }
+    }
+};
+
+const KgWaitProbe = struct {
+    waiting: std.atomic.Value(bool) = .init(false),
+
+    fn event(raw: ?*anyopaque, _: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
+        const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.EVENT_FATAL));
+        const text = sdk.borrowedBytes(event_json) catch return wire.EVENT_FATAL;
+        if (std.mem.indexOf(u8, text, "\"run_state\"") == null) return wire.EVENT_CONTINUE;
+        if (std.mem.indexOf(u8, text, "\"phase\":\"waiting\",") != null) {
+            if (std.mem.indexOf(u8, text, "\"waiting_for\":\"knowledge_graph\"") == null) return wire.EVENT_FATAL;
+            self.waiting.store(true, .release);
+        }
+        return wire.EVENT_CONTINUE;
+    }
+};
+
+const KgWaitRun = struct {
+    host: *SessionHost,
+    result: wire.RunResultV1 = undefined,
+    failed: bool = false,
+
+    fn go(self: *KgWaitRun) void {
+        self.result = self.host.run("hello") catch {
+            self.failed = true;
+            return;
+        };
+    }
+};
+
+test "L2 Revision 31 a Run waiting for TinyKG says so in run_state, and an abort ends it before any request while the probe goes on" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const net = @import("platform").net;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cleared = [_][*:0]const u8{
+        "METACODES_KG_TRANSPORT", "METACODES_KG_BIN",               "METACODES_KG_STORE",
+        "METACODES_KG_CONFIG",    "METACODES_KG_URL",               "METACODES_KG_API_KEY",
+        "METACODES_KG_AUTOSTART", "METACODES_KG_EXPECTED_BUILD_ID", "METACODES_KG_DOMAIN",
+    };
+    var env: [cleared.len]EnvOverride = undefined;
+    for (cleared, 0..) |name, index| env[index] = try EnvOverride.clear(name);
+    defer for (&env) |*entry| entry.restore();
+
+    var service = HeldKgService{ .listener = try net.listenLoopback(0, 4) };
+    defer net.closeSocket(service.listener.sock);
+    const kg_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "kg" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, kg_dir);
+    const config_path = try std.fs.path.joinZ(arena, &.{ kg_dir, "daemon.json" });
+    const config = try std.fmt.allocPrint(arena, "{{\"url\":\"http://127.0.0.1:{d}\",\"api_key\":\"stand-in\",\"expected_build_id\":\"sha256:{s}\"}}", .{ service.listener.port, "0" ** 64 });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = config_path, .data = config });
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(config_path.ptr, 0o600));
+    const service_thread = try std.Thread.spawn(.{}, HeldKgService.serve, .{&service});
+    var service_released = false;
+    defer if (!service_released) {
+        service.release.store(true, .release);
+        service_thread.join();
+    };
+
+    const bodies = [_][]const u8{FINAL_SSE};
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    abi.runtime_settings.resetForTest();
+    defer abi.runtime_settings.resetForTest();
+    var settings = runtimeSettings();
+    settings.state_dir = sdk.bytesView(fixture.settings.root);
+    var probe = KgWaitProbe{};
+    const callbacks = eventCallbacks(&probe, KgWaitProbe.event);
+    var host: SessionHost = undefined;
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("KgRemember")};
+    try host.init(&fixture, url, fixture.settings.root, &tools, &settings, &callbacks, null);
+    defer host.deinit();
+
+    var first = KgWaitRun{ .host = &host };
+    const run_thread = try std.Thread.spawn(.{}, KgWaitRun.go, .{&first});
+    const deadline = core.util_time.nowMs() + 10_000;
+    while (!probe.waiting.load(.acquire) and core.util_time.nowMs() < deadline) std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake) catch {};
+    try std.testing.expect(probe.waiting.load(.acquire));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().abort()(host.session, 1, wire.ABORT_USER_REQUEST, &diagnostic));
+    run_thread.join();
+    try std.testing.expect(!first.failed);
+    try std.testing.expectEqual(wire.STOP_ABORTED, first.result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+
+    service.release.store(true, .release);
+    service_thread.join();
+    service_released = true;
+    const second = try host.run("hello again");
+    try std.testing.expectEqual(wire.STOP_END_TURN, second.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+}
+
+test "L2 Revision 31 allow_tool does not answer a later Core safety prompt or explicit ask of the same Tool" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+
+    const bodies = [_][]const u8{
+        teamToolSse("w1", "Write", "{\\\"file_path\\\":\\\"a.txt\\\",\\\"content\\\":\\\"one\\\"}"),
+        teamToolSse("w2", "Write", "{\\\"file_path\\\":\\\".git/config\\\",\\\"content\\\":\\\"x\\\"}"),
+        teamTextSse("done"),
+        teamToolSse("w3", "Write", "{\\\"file_path\\\":\\\"secrets/key.txt\\\",\\\"content\\\":\\\"k\\\"}"),
+        teamToolSse("w4", "Write", "{\\\"file_path\\\":\\\"b.txt\\\",\\\"content\\\":\\\"two\\\"}"),
+        teamTextSse("done again"),
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    const builtins = [_]wire.BytesViewV1{sdk.bytesView("Write")};
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.builtin_tools = &builtins;
+    runtime_config.builtin_tool_count = builtins.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, api.runtime().create()(&runtime_config, null, &runtime, &diagnostic));
+    defer if (runtime) |handle| {
+        _ = api.runtime().destroy()(handle, &diagnostic);
+    };
+
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host.shell_policy_code = wire.SHELL_DISABLED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView(url);
+    host.workspace_root = sdk.bytesView(root);
+    host.workspace_home = sdk.bytesView(root);
+    host.allowed_tools = &builtins;
+    host.allowed_tool_count = builtins.len;
+    var create_config = sessionCreateConfig(&host, "test-model");
+    var probe = ToolWideAnswerProbe{ .later_answer = "deny_once" };
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &probe;
+    callbacks.on_event = acceptEvent;
+    callbacks.on_ui_request = ToolWideAnswerProbe.ui;
+    callbacks.release_response = ToolWideAnswerProbe.release;
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().create()(runtime, &create_config, &callbacks, &session, &diagnostic));
+    defer if (session) |handle| {
+        _ = api.session().destroy()(handle, &diagnostic);
+    };
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 4;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(session, 1, sdk.bytesView("write the files"), &options, &result, &diagnostic));
+    try std.testing.expectEqual(@as(u32, 2), probe.calls);
+    const git_config = try std.fs.path.join(a, &.{ root, ".git", "config" });
+    defer a.free(git_config);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, git_config, .{}));
+
+    const ask_rules = [_]wire.BytesViewV1{sdk.bytesView("Write(secrets/**)")};
+    var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
+    rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
+    rules.ask = &ask_rules;
+    rules.ask_count = ask_rules.len;
+    try std.testing.expectEqual(wire.STATUS_OK, api.sessionControl().updatePermissionRules()(session, &rules, &diagnostic));
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(session, 2, sdk.bytesView("write the secret"), &options, &result, &diagnostic));
+    try std.testing.expectEqual(@as(u32, 3), probe.calls);
+    const secret = try std.fs.path.join(a, &.{ root, "secrets", "key.txt" });
+    defer a.free(secret);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, secret, .{}));
+    const plain = try std.fs.path.join(a, &.{ root, "b.txt" });
+    defer a.free(plain);
+    try std.Io.Dir.cwd().access(std.testing.io, plain, .{});
+}
+
+const KgWaitSkillRun = struct {
+    host: *SessionHost,
+    ids: *const ForkSkillIds,
+    status: u32 = 0,
+    result: wire.RunResultV1 = undefined,
+
+    fn go(self: *KgWaitSkillRun) void {
+        var input = std.mem.zeroes(wire.RunInputV1);
+        input.struct_size = @sizeOf(wire.RunInputV1);
+        input.kind_code = wire.RUN_INPUT_SKILL;
+        input.skill_id = sdk.bytesView(self.ids.skill_id);
+        input.catalog_revision = sdk.bytesView(self.ids.revision);
+        var options = std.mem.zeroes(wire.RunOptionsV1);
+        options.struct_size = @sizeOf(wire.RunOptionsV1);
+        options.max_turns = 4;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.host.fixture.api.bufferRelease()(&diagnostic);
+        self.status = self.host.fixture.api.session().runInput()(self.host.session, 1, &input, &options, &self.result, &diagnostic);
+    }
+};
+
+test "L2 Revision 31 a forked Skill Run waiting for TinyKG says so in run_state, and an abort ends it before any request" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const net = @import("platform").net;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cleared = [_][*:0]const u8{
+        "METACODES_KG_TRANSPORT", "METACODES_KG_BIN",               "METACODES_KG_STORE",
+        "METACODES_KG_CONFIG",    "METACODES_KG_URL",               "METACODES_KG_API_KEY",
+        "METACODES_KG_AUTOSTART", "METACODES_KG_EXPECTED_BUILD_ID", "METACODES_KG_DOMAIN",
+    };
+    var env: [cleared.len]EnvOverride = undefined;
+    for (cleared, 0..) |name, index| env[index] = try EnvOverride.clear(name);
+    defer for (&env) |*entry| entry.restore();
+
+    var service = HeldKgService{ .listener = try net.listenLoopback(0, 4) };
+    defer net.closeSocket(service.listener.sock);
+    const kg_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "kg" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, kg_dir);
+    const config_path = try std.fs.path.joinZ(arena, &.{ kg_dir, "daemon.json" });
+    const config = try std.fmt.allocPrint(arena, "{{\"url\":\"http://127.0.0.1:{d}\",\"api_key\":\"stand-in\",\"expected_build_id\":\"sha256:{s}\"}}", .{ service.listener.port, "0" ** 64 });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = config_path, .data = config });
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(config_path.ptr, 0o600));
+    const service_thread = try std.Thread.spawn(.{}, HeldKgService.serve, .{&service});
+    defer {
+        service.release.store(true, .release);
+        service_thread.join();
+    }
+
+    const root = fixture.settings.root;
+    try writeSkillFixture(a, root, "forked", "---\nname: Forked\ndescription: Separate context\ncontext: fork\n---\nSay done.");
+    const bodies = [_][]const u8{FINAL_SSE};
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    abi.runtime_settings.resetForTest();
+    defer abi.runtime_settings.resetForTest();
+    var settings = runtimeSettings();
+    settings.state_dir = sdk.bytesView(root);
+    var probe = KgWaitProbe{};
+    const callbacks = eventCallbacks(&probe, KgWaitProbe.event);
+    var host: SessionHost = undefined;
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("KgRemember")};
+    try host.init(&fixture, url, root, &tools, &settings, &callbacks, null);
+    defer host.deinit();
+    var ids: ForkSkillIds = undefined;
+    try bindForkSkill(&fixture, &host, root, &ids);
+
+    var run = KgWaitSkillRun{ .host = &host, .ids = &ids };
+    const run_thread = try std.Thread.spawn(.{}, KgWaitSkillRun.go, .{&run});
+    const deadline = core.util_time.nowMs() + 10_000;
+    while (!probe.waiting.load(.acquire) and core.util_time.nowMs() < deadline) std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake) catch {};
+    const waited = probe.waiting.load(.acquire);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    const aborted = fixture.api.session().abort()(host.session, 1, wire.ABORT_USER_REQUEST, &diagnostic);
+    run_thread.join();
+    try std.testing.expect(waited);
+    try std.testing.expectEqual(wire.STATUS_OK, aborted);
+    try std.testing.expectEqual(wire.STATUS_OK, run.status);
+    try std.testing.expectEqual(wire.STOP_ABORTED, run.result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+}

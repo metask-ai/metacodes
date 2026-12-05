@@ -599,6 +599,9 @@ pub const TeamApi = struct {
     pub fn readInbox(self: TeamApi) types.SessionJsonRequestFnV1 {
         return self.raw.read_inbox.?;
     }
+    pub fn takeSpawn(self: TeamApi) types.SessionJsonRequestFnV1 {
+        return self.raw.take_spawn.?;
+    }
 };
 
 fn validateTeamApi(raw: ?*const types.TeamApiV1) bool {
@@ -606,7 +609,7 @@ fn validateTeamApi(raw: ?*const types.TeamApiV1) bool {
     if (@intFromPtr(api) % @alignOf(types.TeamApiV1) != 0) return false;
     return api.struct_size == @sizeOf(types.TeamApiV1) and api.reserved0 == 0 and
         api.describe != null and api.poll != null and api.deliver_message != null and
-        api.read_inbox != null;
+        api.read_inbox != null and api.take_spawn != null;
 }
 
 pub const AuthApi = struct {

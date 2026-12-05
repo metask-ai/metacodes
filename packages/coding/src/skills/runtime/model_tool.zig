@@ -438,7 +438,7 @@ test "model Skill surface omits disabled records while catalog stays intact" {
     };
     defer snapshot.arena.deinit();
     const exceptions = [_]availability.Exception{
-        .{ .skill_id = &records[1].skill_id, .state = .disabled },
+        .{ .skill_id = &records[1].skill_id, .visibility = .off },
     };
     var selection = try availability.Selection.init(
         std.testing.allocator,

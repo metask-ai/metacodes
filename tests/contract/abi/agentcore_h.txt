@@ -1,4 +1,4 @@
-agentcore.h sha256 0da0d282c3d1f9f9aab01dfe9dfe98a65e90e29b498ece81b829dcac05ba788e
+agentcore.h sha256 8924e2561561c591e9ed120e9dad22c6d847e237b054731664139efbb8beb820
 
 opaque metask_agentcore_runtime
 
@@ -735,13 +735,14 @@ struct metask_agentcore_goal_api_v1 size 40 align 8
     24   8 update: metask_agentcore_goal_update_fn_v1
     32   8 clear: metask_agentcore_session_destroy_fn_v1
 
-struct metask_agentcore_team_api_v1 size 40 align 8
+struct metask_agentcore_team_api_v1 size 48 align 8
      0   4 struct_size: u32
      4   4 reserved0: u32
      8   8 describe: metask_agentcore_session_describe_fn_v1
     16   8 poll: metask_agentcore_session_describe_fn_v1
     24   8 deliver_message: metask_agentcore_session_json_request_fn_v1
     32   8 read_inbox: metask_agentcore_session_json_request_fn_v1
+    40   8 take_spawn: metask_agentcore_session_json_request_fn_v1
 
 struct metask_agentcore_auth_api_v1 size 80 align 8
      0   4 struct_size: u32

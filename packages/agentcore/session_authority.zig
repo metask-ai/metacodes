@@ -599,8 +599,8 @@ test "Revision 6 Skill authority round-trips and never expands on restore" {
     var snapshot = testSnapshot(&records);
     defer snapshot.arena.deinit();
     const persisted_exceptions = [_]skill_availability.Exception{
-        .{ .skill_id = &records[0].skill_id, .state = .enabled },
-        .{ .skill_id = &records[1].skill_id, .state = .enabled },
+        .{ .skill_id = &records[0].skill_id },
+        .{ .skill_id = &records[1].skill_id },
     };
     var persisted_selection = try skill_availability.Selection.init(
         std.testing.allocator,
@@ -618,7 +618,7 @@ test "Revision 6 Skill authority round-trips and never expands on restore" {
     defer decoded.deinit();
 
     const ceiling_exceptions = [_]skill_availability.Exception{
-        .{ .skill_id = &records[1].skill_id, .state = .disabled },
+        .{ .skill_id = &records[1].skill_id, .visibility = .off },
     };
     var ceiling = try skill_availability.Selection.init(
         std.testing.allocator,

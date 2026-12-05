@@ -48,6 +48,8 @@ const ToolExecutionPolicy = @import("metacodes-coding").tools_root.ToolExecution
 const ToolDispatcher = @import("metacodes-coding").tools_root.ToolDispatcher;
 const ToolDefinition = @import("metacodes-ai").json.ToolDefinition;
 const tool_observation_journal = @import("metacodes-guard").core.tool_observation_journal;
+const transcript_mod = @import("metacodes-coding").core.transcript;
+const pfs = @import("platform").fs;
 const project_rule_activation = @import("metacodes-coding").core.project_rule_activation;
 const learning_turn = @import("metacodes-coding").core.learning_turn;
 const kg_attachment = @import("kg_attachment.zig");
@@ -835,6 +837,16 @@ pub const RunJournalConfig = union(enum) {
     ephemeral,
     exact_root: []const u8,
     session_under_workspace_home,
+    /// The saved session's directory (`transcript.sessionDir`), where the
+    /// CLI and headless runner keep its journal and lease too, so one lease
+    /// guards a saved session whichever process runs it. Borrowed for the
+    /// call.
+    saved_session: SavedSessionDir,
+
+    pub const SavedSessionDir = struct {
+        state_root: transcript_mod.StateRoot,
+        cwd: []const u8,
+    };
 
     pub fn enabled(self: RunJournalConfig) bool {
         return self != .ephemeral;
@@ -862,8 +874,29 @@ pub const RunJournalConfig = union(enum) {
                     .{ workspace.state_root, session_id.asSlice() },
                 );
             },
+            .saved_session => |dir| transcript_mod.sessionDir(allocator, dir.state_root, dir.cwd, session_id),
         };
     }
+
+    /// Where `session_under_workspace_home` kept a saved session's journal
+    /// before it moved to the session's directory, or "" when nothing moved.
+    fn resolveEarlierRoot(
+        self: RunJournalConfig,
+        allocator: std.mem.Allocator,
+        workspace: workspace_mod.WorkspacePolicy,
+        session_id: SessionId,
+    ) ![]u8 {
+        if (self != .saved_session or workspace.state_root.len == 0) return allocator.dupe(u8, "");
+        return (RunJournalConfig{ .session_under_workspace_home = {} }).resolve(allocator, workspace, session_id);
+    }
+};
+
+/// What a Run waits for, after admission and before its first request.
+pub const RunWaitReason = enum { knowledge_graph };
+
+pub const RunWaitSink = struct {
+    ctx: *anyopaque,
+    waitFn: *const fn (ctx: *anyopaque, session_id: SessionId, run_id: u64, reason: ?RunWaitReason) bool,
 };
 
 /// What a Run whose process died, without its terminal record, gets when the
@@ -1722,7 +1755,31 @@ pub const AdmittedRun = struct {
         // The executor runs on its own Conversation, discarded when it returns:
         // no boundary of this Run can adopt Host input, so stop accepting it.
         self.session.refuseRunInputs();
+        self.session.awaitKgStartup() catch {
+            const completion = self.session.finishRunLifecycle();
+            if (completion.callback_failed) return error.CallbackFailed;
+            return .{ .stop_reason = .aborted, .turns = 0, .tool_calls = 0 };
+        };
+        var rendered_prompt = self.session.renderSubagentPrompt(self.session.allocator) catch |err| {
+            _ = self.session.poisonRun();
+            return err;
+        };
+        defer rendered_prompt.deinit(self.session.allocator);
+        var run_journal: ?tool_observation_journal.Journal = if (self.session.run_journal_root.len == 0 or self.constraints.journal == false)
+            null
+        else
+            self.session.openRunJournal(self.identity_value.session_id, rendered_prompt.manifest) catch |err| {
+                if (err == error.JournalBusy) {
+                    const completion = self.session.finishRunLifecycle();
+                    if (completion.callback_failed) return error.CallbackFailed;
+                    return err;
+                }
+                _ = self.session.poisonRun();
+                return err;
+            };
+        defer if (run_journal) |*journal| journal.deinit();
         self.session.appendUserTexts(self.lead_text, root_records) catch |err| {
+            if (run_journal) |*journal| journal.finishRun(@errorName(err)) catch {};
             _ = self.session.poisonRun();
             return err;
         };
@@ -1734,23 +1791,6 @@ pub const AdmittedRun = struct {
             .emit = AgentSession.backendEmit,
             .poll = AgentSession.backendPoll,
         };
-        var rendered_prompt = self.session.renderSubagentPrompt(self.session.allocator) catch |err| {
-            _ = self.session.poisonRun();
-            return err;
-        };
-        defer rendered_prompt.deinit(self.session.allocator);
-        var run_journal: ?tool_observation_journal.Journal = if (self.session.run_journal_root.len == 0 or self.constraints.journal == false)
-            null
-        else
-            tool_observation_journal.Journal.initWithOptions(
-                self.session.run_journal_root,
-                self.identity_value.session_id,
-                .{ .prompt = rendered_prompt.manifest, .abandoned_run = self.session.run_control.abandoned_run },
-            ) catch |err| {
-                _ = self.session.poisonRun();
-                return err;
-            };
-        defer if (run_journal) |*journal| journal.deinit();
         self.session.announcePromptManifest(rendered_prompt.manifest) catch |err| {
             if (run_journal) |*journal| journal.finishRun(@errorName(err)) catch {};
             _ = self.session.poisonRun();
@@ -1856,6 +1896,9 @@ pub const AgentSession = struct {
     worktree_stack: std.ArrayList(WorktreeFrame) = .empty,
     artifact_root: []u8,
     run_journal_root: []u8,
+    /// `RunJournalConfig.resolveEarlierRoot`: a journal found there is settled
+    /// and moved aside before a Run opens `run_journal_root`.
+    earlier_run_journal_root: []u8,
     /// `SessionConfig.run_control`; meaningful only with a durable journal.
     run_control: RunControlConfig,
     tool_result_metrics: @import("metacodes-coding").core.tool_result_metrics.Metrics = .{},
@@ -1878,6 +1921,12 @@ pub const AgentSession = struct {
     agents: ?AgentSet = null,
     session_start: i64 = 0,
     abandoned_run_notice: ?[]u8 = null,
+    /// Told when the active Run starts and stops waiting before its first
+    /// request (`RunWaitReason`); false fails the Run's event delivery.
+    run_wait_sink: ?RunWaitSink = null,
+    /// Why the last Run was turned away before it began, as
+    /// `tool_observation_journal.describeRefusal` says it; owned.
+    run_refusal_notice: ?[]u8 = null,
     session_zone: time_context.Zone = time_context.Zone.utc_unknown,
     announcer: ?time_context.Announcer = null,
     telemetry: ?telemetry_mod.RunTelemetry = null,
@@ -2246,6 +2295,8 @@ pub const AgentSession = struct {
         const run_journal_root = try config.run_journal.resolve(allocator, workspace, session_id);
         errdefer allocator.free(run_journal_root);
         if (config.run_journal.enabled()) try util_fs.mkdirParents(run_journal_root);
+        const earlier_run_journal_root = try config.run_journal.resolveEarlierRoot(allocator, workspace, session_id);
+        errdefer allocator.free(earlier_run_journal_root);
         var permission_ctx = permission.createContext(config.permission_mode, allocator);
         permission_ctx.session = session_id;
 
@@ -2279,6 +2330,7 @@ pub const AgentSession = struct {
             .artifact_root = artifact_root,
             .metask_ledger = config.metask_ledger,
             .run_journal_root = run_journal_root,
+            .earlier_run_journal_root = earlier_run_journal_root,
             .run_control = config.run_control,
             .tools = selected_tools,
             .read_state = ReadState.init(allocator),
@@ -2395,6 +2447,21 @@ pub const AgentSession = struct {
         jev: ?*@import("metacodes-jev").advisor.Advisor = null,
         ready: bool = false,
     };
+
+    /// Waits, before a Run's first request, for the knowledge graph the
+    /// Session began probing at creation, telling the Run's events what it
+    /// waits for. An abort ends the wait with `error.Aborted`; the probe goes
+    /// on, and a later Run uses its result.
+    fn awaitKgStartup(self: *AgentSession) error{Aborted}!void {
+        const kg = self.kg orelse return;
+        if (!kg.starting()) return;
+        self.emitRunWait(.knowledge_graph);
+        defer self.emitRunWait(null);
+        while (kg.starting()) {
+            if (self.abort_signal.isAborted()) return error.Aborted;
+            sync.sleepMs(10);
+        }
+    }
 
     pub fn kgRunInputs(self: *AgentSession) KgRunInputs {
         const kg = self.kg orelse return .{};
@@ -2590,6 +2657,7 @@ pub const AgentSession = struct {
         if (self.lsp) |service| service.shutdown();
         if (self.agents) |*set| set.deinit();
         if (self.abandoned_run_notice) |notice| self.allocator.free(notice);
+        if (self.run_refusal_notice) |notice| self.allocator.free(notice);
         self.tasks.deinit();
         self.provider.deinit();
         self.conversation.deinit();
@@ -2618,6 +2686,7 @@ pub const AgentSession = struct {
         if (self.last_prompt_manifest) |*manifest| manifest.deinit();
         allocator.free(self.artifact_root);
         allocator.free(self.run_journal_root);
+        allocator.free(self.earlier_run_journal_root);
         if (self.base_url) |url| allocator.free(url);
         freeAuthScheme(allocator, self.auth_scheme);
         allocator.free(self.model);
@@ -4206,6 +4275,11 @@ pub const AgentSession = struct {
         };
         defer self.allocator.free(sp_names);
         for (prompt_definitions, 0..) |d, i| sp_names[i] = d.name;
+        self.awaitKgStartup() catch {
+            const completion = self.finishRunLifecycle();
+            if (completion.callback_failed) return error.CallbackFailed;
+            return .{ .stop_reason = .aborted, .turns = 0, .tool_calls = 0 };
+        };
         const kg_inputs = self.kgRunInputs();
         var rendered_prompt = system_prompt_mod.renderSessionPrompt(self.allocator, .{
             .preview = self.runtime.preview,
@@ -4401,7 +4475,9 @@ pub const AgentSession = struct {
         project_rules: ?bool,
     ) !RunControlOpening {
         var report: tool_observation_journal.OpenReport = .{};
-        const control = try project_rule_activation.RunControl.initWithOptions(
+        self.clearRunRefusal();
+        self.settleEarlierRunJournal(identity.session_id, &report) catch |err| return self.refuseOnBusyLease(err, &report);
+        const control = project_rule_activation.RunControl.initWithOptions(
             self.allocator,
             self.run_journal_root,
             identity.session_id,
@@ -4411,16 +4487,8 @@ pub const AgentSession = struct {
                 .prompt = prompt,
                 .report = &report,
             },
-        );
-        if (report.unfinished) |abandoned| {
-            var text: [512]u8 = undefined;
-            const notice = tool_observation_journal.describeAbandoned(&text, &abandoned);
-            log.warn("agent_session", "{s}", .{notice});
-            if (self.allocator.dupe(u8, notice)) |kept| {
-                if (self.abandoned_run_notice) |previous| self.allocator.free(previous);
-                self.abandoned_run_notice = kept;
-            } else |_| {}
-        }
+        ) catch |err| return self.refuseOnBusyLease(err, &report);
+        self.noteAbandonedRun(&report);
         switch (if (project_rules) |enabled| (if (enabled) ProjectRules.enforced else ProjectRules.ignored) else self.run_control.project_rules) {
             .ignored => {},
             .enforced => control.loadProjectGate(self.workspace.root, &self.abort_signal) catch |err| {
@@ -4437,6 +4505,81 @@ pub const AgentSession = struct {
             return .{ .refused = err };
         };
         return .{ .open = control };
+    }
+
+    /// A journal the Session kept at `earlier_run_journal_root` (before saved
+    /// sessions kept theirs in the session's directory) is opened once more,
+    /// so a Run its process left open is settled under this Session's policy
+    /// and a process still running there holds this Run off, then renamed
+    /// aside under that Run's id.
+    fn settleEarlierRunJournal(self: *AgentSession, session_id: SessionId, report: *tool_observation_journal.OpenReport) !void {
+        if (self.earlier_run_journal_root.len == 0) return;
+        var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const path = try std.fmt.bufPrintZ(&path_buf, "{s}/{s}", .{ self.earlier_run_journal_root, tool_observation_journal.FILE_NAME });
+        if (!pfs.exists(path.ptr)) return;
+        var journal = try tool_observation_journal.Journal.initWithOptions(
+            self.earlier_run_journal_root,
+            session_id,
+            .{ .abandoned_run = self.run_control.abandoned_run, .report = report },
+        );
+        var moved_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const moved = std.fmt.bufPrintZ(&moved_buf, "{s}/tool-observations.{s}.moved.jsonl", .{ self.earlier_run_journal_root, journal.runId() });
+        const finished = journal.finishRun("moved");
+        journal.deinit();
+        try finished;
+        if (pfs.renameReplace(path.ptr, (try moved).ptr) != 0) return error.RenameFailed;
+        self.noteAbandonedRun(report);
+    }
+
+    /// The journal of a Run executed outside `RunControl` (`runIsolated`),
+    /// opened as `openRunControl` opens one; `JournalBusy` is noted in
+    /// `run_refusal_notice`.
+    fn openRunJournal(self: *AgentSession, session_id: SessionId, prompt: prompt_sections.Manifest) !tool_observation_journal.Journal {
+        var report: tool_observation_journal.OpenReport = .{};
+        self.clearRunRefusal();
+        errdefer |err| if (err == error.JournalBusy) self.noteRunRefusal(err, &report);
+        try self.settleEarlierRunJournal(session_id, &report);
+        const journal = try tool_observation_journal.Journal.initWithOptions(
+            self.run_journal_root,
+            session_id,
+            .{ .prompt = prompt, .abandoned_run = self.run_control.abandoned_run, .report = &report },
+        );
+        self.noteAbandonedRun(&report);
+        return journal;
+    }
+
+    fn noteAbandonedRun(self: *AgentSession, report: *const tool_observation_journal.OpenReport) void {
+        const abandoned = report.unfinished orelse return;
+        var text: [512]u8 = undefined;
+        const notice = tool_observation_journal.describeAbandoned(&text, &abandoned);
+        log.warn("agent_session", "{s}", .{notice});
+        if (self.allocator.dupe(u8, notice)) |kept| {
+            if (self.abandoned_run_notice) |previous| self.allocator.free(previous);
+            self.abandoned_run_notice = kept;
+        } else |_| {}
+    }
+
+    /// `JournalBusy`, another process running a Run of this saved session,
+    /// refuses only this Run, as the CLI does, and keeps the reason
+    /// (`run_refusal_notice`); any other error is returned to poison the
+    /// Session.
+    fn refuseOnBusyLease(self: *AgentSession, err: anyerror, report: *const tool_observation_journal.OpenReport) anyerror!RunControlOpening {
+        if (err != error.JournalBusy) return err;
+        self.noteRunRefusal(err, report);
+        return .{ .refused = err };
+    }
+
+    fn noteRunRefusal(self: *AgentSession, err: anyerror, report: *const tool_observation_journal.OpenReport) void {
+        var text: [512]u8 = undefined;
+        const notice = tool_observation_journal.describeRefusal(&text, err, report) orelse return;
+        log.warn("agent_session", "{s}", .{notice});
+        self.clearRunRefusal();
+        self.run_refusal_notice = self.allocator.dupe(u8, notice) catch null;
+    }
+
+    fn clearRunRefusal(self: *AgentSession) void {
+        if (self.run_refusal_notice) |notice| self.allocator.free(notice);
+        self.run_refusal_notice = null;
     }
 
     /// The Run's input, appended to the Conversation (#445). A record is
@@ -4644,6 +4787,21 @@ pub const AgentSession = struct {
         _ = self.run_inputs.close();
         self.mutex.unlock();
         return failed;
+    }
+
+    /// Tells `run_wait_sink` what the active Run waits for, null once it
+    /// stops waiting; delivered in order with the Run's events.
+    fn emitRunWait(self: *AgentSession, reason: ?RunWaitReason) void {
+        self.callback_mutex.lock();
+        defer self.callback_mutex.unlock();
+        self.mutex.lock();
+        const already_failed = self.callback_failed;
+        const run_id = self.active_run_id;
+        const sink = self.run_wait_sink;
+        self.mutex.unlock();
+        if (already_failed or run_id == 0) return;
+        const wait_sink = sink orelse return;
+        if (!wait_sink.waitFn(wait_sink.ctx, self.session_id, run_id, reason)) self.noteCallbackFailure();
     }
 
     fn backendEmit(ctx: *anyopaque, _: SessionId, event: CoreEvent) void {

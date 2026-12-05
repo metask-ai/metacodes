@@ -882,6 +882,7 @@ int main(int argc, char **argv) {
         api->kg != raw_api->kg ||
         api->kg->sync != raw_api->kg->sync ||
         api->team->read_inbox != raw_api->team->read_inbox ||
+        api->team->take_spawn != raw_api->team->take_spawn ||
         api->teamwork != raw_api->teamwork ||
         api->teamwork->snapshot != raw_api->teamwork->snapshot ||
         api->session->run_shell != raw_api->session->run_shell ||
