@@ -295,6 +295,15 @@ pub const Frontend = struct {
         if (first) |err| return err;
     }
 
+    pub fn standInFor(self: *Frontend, session_id: []const u8) void {
+        std.debug.assert(!self.closed and session_id.len == 24);
+        self.current.stands_in_for = session_id[0..24].*;
+    }
+
+    pub fn standsInFor(self: *const Frontend) ?[24]u8 {
+        return self.current.stands_in_for;
+    }
+
     pub fn retiredCount(self: *const Frontend) usize {
         return self.retired.items.len;
     }
@@ -377,6 +386,7 @@ const Entry = struct {
     outcome: Background = .running,
     retired: bool = false,
     route: model_switch.Synced,
+    stands_in_for: ?[24]u8 = null,
 
     fn open(gpa: std.mem.Allocator, api: sdk.Api, runtime: *sdk.types.RuntimeHandle, config: abi_session.Config, notifications: abi_host.Notifications) Error!*Entry {
         const self = try gpa.create(Entry);

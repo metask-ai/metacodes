@@ -251,9 +251,9 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     };
     var frontend = try foreground.Frontend.open(allocator, kernel.api, kernel.runtime, try abi_start.config(app, first_id), .{ .ctx = &abi_start, .send = printAbiNotice });
     defer frontend.close() catch {};
+    if (app.unbound() != null and first_id == .new) frontend.standInFor(first_id.new);
 
     var route_notice: RouteNotice = .{};
-    var placeholder = app.unbound() != null;
 
     var loop_remaining: u32 = 0;
     const turn_host: TurnHost = .{
@@ -262,7 +262,6 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         .mcp = &mcp_client,
         .route_notice = &route_notice,
         .start = &abi_start,
-        .placeholder = &placeholder,
         .loop_remaining = &loop_remaining,
         .allocator = allocator,
         .tty = tty,
@@ -959,7 +958,7 @@ const AbiStart = struct {
         const route = try abiRoute(app);
         const project_dir = app.project_dir_or_empty();
         var built = try self.boundConfig(app, session_id, route, project_dir);
-        if (app.unbound() != null) {
+        if (app.unbound() != null and session_id == .new) {
             built.saved_session_id = "";
             built.new_session_id = "";
             built.persist_transcript = false;
@@ -1052,8 +1051,8 @@ const RouteNotice = struct {
 };
 
 fn syncAbiRoute(host: *const TurnHost) bool {
-    if (host.placeholder.* and host.app.unbound() == null) {
-        const config = host.start.config(host.app, .{ .new = host.app.session_id.asSlice() }) catch {
+    if (host.frontend.standsInFor()) |intended| if (host.app.unbound() == null) {
+        const config = host.start.config(host.app, .{ .new = &intended }) catch {
             host.route_notice.say("Bedrock is not available on this path yet; the session stays on its previous model.", .{});
             return false;
         };
@@ -1062,8 +1061,7 @@ fn syncAbiRoute(host: *const TurnHost) bool {
             host.route_notice.say("The session for the selected model could not be opened ({s}); it is retried before the next turn.", .{if (why.len > 0) why else @errorName(err)});
             return false;
         };
-        host.placeholder.* = false;
-    }
+    };
     const target = abiRouteTarget(host.app) catch {
         host.route_notice.say("Bedrock is not available on this path yet; the session stays on its previous model.", .{});
         return false;
@@ -1113,7 +1111,6 @@ const TurnHost = struct {
     mcp: *mcp_status.Client,
     route_notice: *RouteNotice,
     start: *const AbiStart,
-    placeholder: *bool,
     loop_remaining: *u32,
     allocator: std.mem.Allocator,
     tty: bool,

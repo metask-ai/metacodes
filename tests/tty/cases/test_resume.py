@@ -274,3 +274,23 @@ def test_resume_command_redraws_the_screen_as_the_resumed_session(bin_path):
     assert CONTINUATION.encode() not in raw, "the host's continuation request must not be replayed"
     # The session is now the resumed one.
     _assert_hint(raw, sid)
+
+
+def test_an_unbound_resume_opens_the_saved_session_itself_and_leaves_no_other_record(bin_path):
+    # Without a credential the REPL still resumes the saved session under its
+    # own id (a placeholder session is only for a new conversation): the
+    # restored conversation shows, a prompt sends nothing, and the exit hint
+    # names the same id with no second session on disk.
+    env, cwd = _workspace()
+    sid, _ = _seed(bin_path, env, cwd)
+    unbound = dict(env)
+    unbound["METASK_API_KEY"] = None
+    with SlowMockServer([simple_text("NEVER_SENT")]) as srv:
+        raw = run(bin_path, [wait_for("Resumed session (2 messages)"), "type:hello", "key:enter", "sleep:1.0",
+                             "key:ctrl_c", "key:ctrl_c", wait_for(HINT)],
+                  env=unbound, cwd=cwd, base_url=srv.url, extra_args=["--resume", sid])
+        assert len(srv.requests) == 0, "an unbound session sent a request"
+    assert b"Resumed session (2 messages)" in raw
+    assert b"not set" in raw, "the resume should have started without a credential"
+    assert _sessions(env) == [sid], f"an unbound resume left another session: {_sessions(env)}"
+    _assert_hint(raw, sid)
