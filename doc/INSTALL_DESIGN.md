@@ -181,11 +181,14 @@ got the unit — `--release-base <the base it downloaded from>`, or with `--dev`
 `--checkout <checkout>` — for a unit whose installer knows the options, and
 `metacodes update` then brings the install up to date from there.
 
+`metacodes uninstall` removes the install the running executable belongs to.
 `install.sh --uninstall` (with the same `--dev`/`--prefix`/`--link-name`
-selection) removes an install: only a prefix holding this product's install
-record, never while a process runs from it, together with its launcher when
-that launcher is this install's own. A state root inside the prefix goes with
-it; an outside `--state-dir` root is kept. Neither imports an existing
+selection) remains available when selecting another install from the checkout.
+Both remove only a prefix holding this product's install record, never while a
+process runs from it, together with the launcher only when it is this install's
+own. A state root inside the prefix goes with it; an outside `--state-dir` root
+is kept. On Windows a detached cleanup process waits for the CLI to exit before
+removing the prefix. Neither imports an existing
 `~/.metacodes`; when one exists and the new root is empty, the script says how
 to reuse it (`--state-dir ~/.metacodes`, or copying `config.json`, `auth.json`
 and `models.toml`).
