@@ -8441,7 +8441,6 @@ metacodes-core.api_metask_oauth.ReplacedOutcome.failed
 metacodes-core.api_metask_oauth.ReplacedOutcome.timed_out
 metacodes-core.api_metask_oauth.ReplacedOutcome.other_site
 metacodes-core.api_metask_oauth.revokeReplaced: fn revokeReplaced( allocator: std.mem.Allocator, replaced: ?[]const u8, token_json: []const u8, site: []const u8, wait_ms: u64, ) ReplacedOutcome
-metacodes-core.api_metask_oauth.sameOrigin: fn sameOrigin(a: []const u8, b: []const u8) bool
 metacodes-core.api_metask_oauth.Replaced: struct
 metacodes-core.api_metask_oauth.Replaced.snapshot: ?oauth.StoredSnapshot = null
 metacodes-core.api_metask_oauth.Replaced.none: const Replaced = .{}
@@ -10628,6 +10627,7 @@ metacodes-core.skills.SkillSet.allocator: std.mem.Allocator
 metacodes-core.skills.SkillSet.skills: std.ArrayList(Skill)
 metacodes-core.skills.SkillSet.catalog_revision: [64]u8 = [_]u8{0} ** 64
 metacodes-core.skills.SkillSet.overrides: ?*overrides_mod.Overrides = null
+metacodes-core.skills.SkillSet.listings: std.ArrayList(Listing) = .empty
 metacodes-core.skills.SkillSet.init: fn init(allocator: std.mem.Allocator) SkillSet
 metacodes-core.skills.SkillSet.deinit: fn deinit(self: *SkillSet) void
 metacodes-core.skills.SkillSet.replaceFromSnapshot: fn replaceFromSnapshot(self: *SkillSet, snapshot: *const catalog.Snapshot) !void
@@ -10755,9 +10755,14 @@ metacodes-core.skills_runtime.availability: file
 metacodes-core.skills_runtime.availability.State: enum(u8)
 metacodes-core.skills_runtime.availability.State.disabled
 metacodes-core.skills_runtime.availability.State.enabled
+metacodes-core.skills_runtime.availability.Listing: enum
+metacodes-core.skills_runtime.availability.Listing.full
+metacodes-core.skills_runtime.availability.Listing.name_only
+metacodes-core.skills_runtime.availability.Listing.hidden
 metacodes-core.skills_runtime.availability.Exception: struct
 metacodes-core.skills_runtime.availability.Exception.skill_id: []const u8
 metacodes-core.skills_runtime.availability.Exception.state: State
+metacodes-core.skills_runtime.availability.Exception.listing: Listing = .full
 metacodes-core.skills_runtime.availability.Spec: struct
 metacodes-core.skills_runtime.availability.Spec.default_state: State
 metacodes-core.skills_runtime.availability.Spec.exceptions: []const Exception
@@ -10766,6 +10771,7 @@ metacodes-core.skills_runtime.availability.Selection: struct
 metacodes-core.skills_runtime.availability.Selection.allocator: std.mem.Allocator
 metacodes-core.skills_runtime.availability.Selection.snapshot: *const catalog.Snapshot
 metacodes-core.skills_runtime.availability.Selection.states: []State
+metacodes-core.skills_runtime.availability.Selection.listings: []Listing
 metacodes-core.skills_runtime.availability.Selection.init: fn init( allocator: std.mem.Allocator, snapshot: *const catalog.Snapshot, spec: Spec, ) Error!Selection
 metacodes-core.skills_runtime.availability.Selection.deinit: fn deinit(self: *Selection) void
 metacodes-core.skills_runtime.availability.Selection.isEnabled: fn isEnabled( self: *const Selection, snapshot: *const catalog.Snapshot, skill: *const catalog.SkillRecord, ) bool
@@ -10775,6 +10781,8 @@ metacodes-core.skills_runtime.availability.View.all
 metacodes-core.skills_runtime.availability.View.selected: *const Selection
 metacodes-core.skills_runtime.availability.View.isEnabled: fn isEnabled( self: View, snapshot: *const catalog.Snapshot, skill: *const catalog.SkillRecord, ) bool
 metacodes-core.skills_runtime.availability.View.isEnabledAt: fn isEnabledAt( self: View, snapshot: *const catalog.Snapshot, index: usize, ) bool
+metacodes-core.skills_runtime.availability.View.listings: fn listings(self: View) ?[]const Listing
+metacodes-core.skills_runtime.availability.View.listingOf: fn listingOf( self: View, snapshot: *const catalog.Snapshot, skill: *const catalog.SkillRecord, ) Listing
 metacodes-core.skills_runtime.materialization: file
 metacodes-core.skills_runtime.materialization.MAX_ACTIVE_BYTES: const usize = 256 * 1024 * 1024
 metacodes-core.skills_runtime.materialization.Error: const = error{ OutOfMemory, RandomUnavailable, CandidateUnavailable, ResourceLimit, Aborted, CoreError, Busy, Unavailable, UnsupportedFilesystem, }
@@ -10907,10 +10915,7 @@ metacodes-core.skills_runtime.model_tool.Invocation.name: []const u8
 metacodes-core.skills_runtime.model_tool.Invocation.values: []const []const u8
 metacodes-core.skills_runtime.model_tool.hasModelInvocable: fn hasModelInvocable(snapshot: *const catalog.Snapshot) bool
 metacodes-core.skills_runtime.model_tool.hasModelInvocableWithAvailability: fn hasModelInvocableWithAvailability( snapshot: *const catalog.Snapshot, available: availability.View, ) bool
-metacodes-core.skills_runtime.model_tool.Listing: enum
-metacodes-core.skills_runtime.model_tool.Listing.full
-metacodes-core.skills_runtime.model_tool.Listing.name_only
-metacodes-core.skills_runtime.model_tool.Listing.hidden
+metacodes-core.skills_runtime.model_tool.Listing = metacodes-core.skills_runtime.availability.Listing
 metacodes-core.skills_runtime.model_tool.requiredFirstInvocationWithAvailability: fn requiredFirstInvocationWithAvailability( snapshot: *const catalog.Snapshot, available: availability.View, ) ?[]const u8
 metacodes-core.skills_runtime.model_tool.requiredFirstInvocationWithListing: fn requiredFirstInvocationWithListing( snapshot: *const catalog.Snapshot, available: availability.View, listings: ?[]const Listing, ) ?[]const u8
 metacodes-core.skills_runtime.model_tool.requiredFirstInvocation: fn requiredFirstInvocation(snapshot: *const catalog.Snapshot) ?[]const u8
@@ -10924,6 +10929,8 @@ metacodes-core.skills_runtime.model_tool.buildDescriptionWithListing: fn buildDe
 metacodes-core.skills_runtime.model_tool.LISTING_MAX_DESCRIPTION_BYTES: const usize = 1536
 metacodes-core.skills_runtime.model_tool.listingDescription: fn listingDescription(arena: std.mem.Allocator, description: []const u8, when_to_use: []const u8) ![]const u8
 metacodes-core.skills_runtime.model_tool.truncateUtf8: fn truncateUtf8(arena: std.mem.Allocator, text: []const u8, max_bytes: usize) ![]const u8
+metacodes-core.skills_runtime.model_tool.bodyWithBaseDirectory: fn bodyWithBaseDirectory(allocator: std.mem.Allocator, base_dir: []const u8, body: []const u8) error{OutOfMemory}![]u8
+metacodes-core.skills_runtime.model_tool.formatInlineResult: fn formatInlineResult( allocator: std.mem.Allocator, skill: *const definition.Skill, base_dir: []const u8, body: []const u8, ) ![]u8
 metacodes-core.skills_runtime.model_tool.formatResult: fn formatResult( allocator: std.mem.Allocator, skill: *const definition.Skill, body: []const u8, forked: bool, ) ![]u8
 metacodes-core.skills_sealed_protocol: file
 metacodes-core.skills_sealed_protocol.PROTOCOL_ID: const = "metask.sealed-skill/v1"
@@ -12592,7 +12599,6 @@ metacodes-core.mcp_url.Parts.path: []const u8
 metacodes-core.mcp_url.Parts.query: []const u8
 metacodes-core.mcp_url.split: fn split(url: []const u8) ?Parts
 metacodes-core.mcp_url.origin: fn origin(arena: std.mem.Allocator, url: []const u8) ![]const u8
-metacodes-core.mcp_url.sameOrigin: fn sameOrigin(a: []const u8, b: []const u8) bool
 metacodes-core.mcp_url.isLoopbackHost: fn isLoopbackHost(url: []const u8) bool
 metacodes-core.mcp_url.isSecureEndpoint: fn isSecureEndpoint(url: []const u8) bool
 metacodes-core.mcp_url.canonicalResource: fn canonicalResource(arena: std.mem.Allocator, url: []const u8) ![]const u8

@@ -482,6 +482,9 @@ pub fn reconcileSkillState(
     const states = allocator.alloc(skill_availability.State, persisted.entries.len) catch
         return error.OutOfMemory;
     errdefer allocator.free(states);
+    const listings = allocator.dupe(skill_availability.Listing, ceiling.listings) catch
+        return error.OutOfMemory;
+    errdefer allocator.free(listings);
     var restored_enabled: u32 = 0;
     var invalidated: u32 = 0;
     for (persisted.entries, ceiling.states, 0..) |entry, ceiling_state, index| {
@@ -502,6 +505,7 @@ pub fn reconcileSkillState(
             .allocator = allocator,
             .snapshot = snapshot,
             .states = states,
+            .listings = listings,
         },
     };
 }

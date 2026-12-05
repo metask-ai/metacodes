@@ -15,6 +15,37 @@ empty `### Migration`.
 
 ## Unreleased
 
+### Added
+
+- `SkillPolicyV1.granted_skill_states` (offset 24, from a reserved word; the
+  struct stays 56 bytes): one `SKILL_STATE_*` per granted Skill, the CLI's
+  `skillOverrides` states. `name_only` lists a Skill's name without its
+  description, `user_invocable_only` hides it from the model and runs it only
+  as `RUN_INPUT_SKILL`, `off` runs it neither way. Null keeps today's behavior.
+- `SkillSourceV1.skill_namespace` (offset 48, from the last two reserved
+  words; the struct stays 64 bytes): a namespaced source publishes its Skills
+  as `<namespace>:<name>`, as the CLI names a plugin's Skills, so same-named
+  Skills from different plugins and the Workspace coexist. Empty keeps today's
+  names.
+
+### Changed
+
+- An inline Skill's body record now starts with `Base directory for this
+  skill: <dir>` and a blank line, as the CLI's does, so relative paths in a
+  Skill resolve.
+
+### Migration
+
+- ABI revision 31. Revision 30 shipped in 0.19.0 and 0.20.0; a 0.20.0
+  library rejects the new `SkillPolicyV1` and `SkillSourceV1` fields as
+  nonzero reserved words. Rebuild against the header, SDK and library of one
+  revision-31 bundle and update the lock together.
+- Model-visible bytes change for inline Skills: the body record gains the
+  base-directory line. A Host that compared or cached that record re-baselines
+  it; nothing else changes.
+
+## 0.20.0 — 2026-12-05
+
 ### Fixed
 
 - 0.19.0 was never released. Its tag, `agentcore-v0.19.0`, is on a commit

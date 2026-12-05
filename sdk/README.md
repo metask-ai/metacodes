@@ -1,7 +1,7 @@
 # AgentCore SDK
 
 This directory contains source-free host bindings for the experimental AgentCore
-C ABI v1 revision 30.
+C ABI v1 revision 31.
 
 The negotiated Session Control tail provides optional `initialize`, with a
 separate 48-byte SessionInitializeConfigV1 referencing exactly one existing
@@ -105,7 +105,7 @@ accepts it only at the locked SHA-256, ABI revision, target and commit or
 version, and unpacks it. A patch version keeps the ABI revision, a minor may
 move it with migration notes, and while ABI v1 is experimental the match is
 exact ([doc/RELEASE_AUTOMATION_DESIGN.md](../doc/RELEASE_AUTOMATION_DESIGN.md)
-§2b, §4). Revision 30 is
+§2b, §4). Revision 31 is
 the Agent Runtime surface; it does not expose an independent Completion client.
 `RuntimeConfigV1.settings` (Revision 30) hands the library the process settings
 a Host resolves at startup: log level, module filter, log file and whether the
@@ -260,7 +260,7 @@ before closing the Runtime, allowing JS to answer callbacks during join.
 Zig `RequestGateLease` and Rust `RunConstraints::with_request_gate` retain a
 heap/Arc context for background children; release/drop the caller's owner after
 the synchronous entry returns. A raw C context must live until its paired
-release. See the [binary contract](../doc/AGENTCORE_BINARY_ABI.md#per-run-constraints-revision-30)
+release. See the [binary contract](../doc/AGENTCORE_BINARY_ABI.md#per-run-constraints-revision-31)
 for exact field, validation and thread semantics. Sources and evaluation budget
 accounting remain Host choices; the kernel applies the existing request gate
 and tool ceilings at their original execution boundaries.
