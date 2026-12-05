@@ -2011,13 +2011,13 @@ fn startTeammates(host: *const TurnHost) void {
 }
 
 fn keepTeammates(host: *const TurnHost, lead_reports: *std.ArrayList(u8)) void {
-    const lead = host.frontend.session();
-    const team_name = lead.teamName(host.allocator) catch null;
-    defer if (team_name) |name| host.allocator.free(name);
-    host.team.retain(lead.session_id, team_name);
-    const shared = host.team.takeShared() catch return;
-    defer host.team.freeFailures(shared);
-    for (shared) |note| cmd_output.print("{s}Teammate {s} works in this directory: its git worktree could not be created ({s}).{s}\n", .{ session_theme.theme.warn, note.name, note.reason, session_theme.theme.reset });
+    const described = host.frontend.session().teamName(host.allocator);
+    const foreground_team: teammates.ForegroundTeam = if (described) |maybe|
+        (if (maybe) |name| .{ .named = name } else .none)
+    else |_|
+        .unknown;
+    defer if (described) |maybe| if (maybe) |name| host.allocator.free(name) else {} else |_| {};
+    host.team.retain(host.frontend, foreground_team);
     const failures = host.team.takeFailures() catch return;
     defer host.team.freeFailures(failures);
     for (failures) |failure| {

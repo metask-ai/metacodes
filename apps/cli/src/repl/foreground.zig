@@ -337,6 +337,12 @@ pub const Frontend = struct {
         return true;
     }
 
+    pub fn hostsSession(self: *const Frontend, session_id: []const u8) bool {
+        if (std.mem.eql(u8, &self.current.identity, session_id)) return true;
+        for (self.backgrounds.items) |entry| if (std.mem.eql(u8, &entry.identity, session_id)) return true;
+        return false;
+    }
+
     pub fn standsIn(self: *const Frontend) StandIn {
         return self.current.stands_in;
     }

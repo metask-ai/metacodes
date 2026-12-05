@@ -6,10 +6,13 @@ const sync = @import("platform").sync;
 const abi_session = @import("../abi_session.zig");
 const transcript = @import("transcript.zig");
 const model_switch = @import("model_switch.zig");
+const foreground = @import("foreground.zig");
 
-pub const Error = abi_session.Error || model_switch.Error || std.Thread.SpawnError || error{NoRandomBytes};
+pub const Error = abi_session.Error || model_switch.Error || std.Thread.SpawnError || error{ NoRandomBytes, WorktreeAddFailed };
 
 pub const Failure = struct { name: []u8, reason: []u8 };
+
+pub const ForegroundTeam = union(enum) { unknown, none, named: []const u8 };
 
 pub const Placement = union(enum) {
     shared,
@@ -29,12 +32,10 @@ pub const Team = struct {
     runtime: *sdk.types.RuntimeHandle,
     members: std.ArrayList(*Member) = .empty,
     failures: std.ArrayList(Failure) = .empty,
-    shared: std.ArrayList(Failure) = .empty,
 
     pub fn fulfil(self: *Team, launch: Launch) error{OutOfMemory}!void {
-        const team_name = (launch.lead.teamName(self.gpa) catch null) orelse return self.retain(launch.lead.session_id, null);
+        const team_name = (launch.lead.teamName(self.gpa) catch return) orelse return;
         defer self.gpa.free(team_name);
-        self.retain(launch.lead.session_id, team_name);
         while (true) {
             var taken = launch.lead.takeSpawn(self.gpa) catch return;
             defer taken.deinit();
@@ -51,31 +52,20 @@ pub const Team = struct {
         const member = try Member.open(self, launch, team_name, spawn, reason);
         errdefer member.close();
         try self.members.append(self.gpa, member);
+        errdefer _ = self.members.pop();
         try member.submit(spawn.prompt);
     }
 
     fn fail(self: *Team, name: []const u8, reason: []const u8) error{OutOfMemory}!void {
-        try self.record(&self.failures, name, reason);
-    }
-
-    fn noteShared(self: *Team, name: []const u8, reason: []const u8) error{OutOfMemory}!void {
-        try self.record(&self.shared, name, reason);
-    }
-
-    fn record(self: *Team, list: *std.ArrayList(Failure), name: []const u8, reason: []const u8) error{OutOfMemory}!void {
         const owned_name = try self.gpa.dupe(u8, name);
         errdefer self.gpa.free(owned_name);
         const owned_reason = try self.gpa.dupe(u8, reason);
         errdefer self.gpa.free(owned_reason);
-        try list.append(self.gpa, .{ .name = owned_name, .reason = owned_reason });
+        try self.failures.append(self.gpa, .{ .name = owned_name, .reason = owned_reason });
     }
 
     pub fn takeFailures(self: *Team) error{OutOfMemory}![]Failure {
         return self.failures.toOwnedSlice(self.gpa);
-    }
-
-    pub fn takeShared(self: *Team) error{OutOfMemory}![]Failure {
-        return self.shared.toOwnedSlice(self.gpa);
     }
 
     pub fn freeFailures(self: *Team, failures: []Failure) void {
@@ -86,11 +76,17 @@ pub const Team = struct {
         self.gpa.free(failures);
     }
 
-    pub fn retain(self: *Team, lead_session_id: []const u8, team_name: ?[]const u8) void {
+    pub fn retain(self: *Team, frontend: *const foreground.Frontend, foreground_team: ForegroundTeam) void {
+        const lead = frontend.current.identity[0..];
         var index: usize = 0;
         while (index < self.members.items.len) {
             const member = self.members.items[index];
-            const kept = if (team_name) |name| member.belongsTo(lead_session_id, name) else false;
+            const kept = frontend.hostsSession(member.lead_session_id) and
+                (!std.mem.eql(u8, member.lead_session_id, lead) or switch (foreground_team) {
+                    .unknown => true,
+                    .none => false,
+                    .named => |name| std.mem.eql(u8, member.team_name, name),
+                });
             if (kept) {
                 index += 1;
                 continue;
@@ -113,8 +109,6 @@ pub const Team = struct {
         self.members.deinit(self.gpa);
         const failures = self.failures.toOwnedSlice(self.gpa) catch return;
         self.freeFailures(failures);
-        const shared = self.shared.toOwnedSlice(self.gpa) catch return;
-        self.freeFailures(shared);
     }
 
     fn find(self: *Team, lead_session_id: []const u8, team_name: []const u8, name: []const u8) ?*Member {
@@ -168,17 +162,12 @@ const Member = struct {
                     .branch = try std.fmt.allocPrint(a, "teammate-{s}-{s}", .{ spawn.name, lease[0..8] }),
                     .repo_root = try a.dupe(u8, where.repo_root),
                 };
-                var refused: abi_session.Refusal = .{};
-                if (git(a, where.repo_root, &.{ "worktree", "add", "-b", worktree.branch, worktree.path, "HEAD" }, &refused)) {
-                    self.worktree = worktree;
-                    config.workspace_root = worktree.path;
-                    config.skill_catalog = null;
-                    config.skill_policy = null;
-                    config.run_policy_json = where.run_policy_json;
-                } else |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.WorktreeAddFailed => try team.noteShared(spawn.name, refused.text()),
-                }
+                try git(a, where.repo_root, &.{ "worktree", "add", "-b", worktree.branch, worktree.path, "HEAD" }, reason);
+                self.worktree = worktree;
+                config.workspace_root = worktree.path;
+                config.skill_catalog = null;
+                config.skill_policy = null;
+                config.run_policy_json = where.run_policy_json;
             },
         }
         errdefer if (self.worktree) |worktree| removeWorktree(a, worktree);
@@ -315,7 +304,9 @@ const Member = struct {
             const busy = self.worker != null;
             _ = self.mutex.unlock();
             if (!busy) break;
-            std.Thread.yield() catch {};
+            const running = self.running_run.load(.acquire);
+            if (running != 0) self.session.abort(running);
+            @import("metacodes-base").util.time.sleepMs(10);
         }
         self.session.close() catch self.session.deferClose();
         if (self.worktree) |worktree| removeWorktree(self.arena.allocator(), worktree);

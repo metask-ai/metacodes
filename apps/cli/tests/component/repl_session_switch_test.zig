@@ -732,3 +732,48 @@ test "L2 REPL a teammate the kernel refuses to open is recorded with the kernel'
     try std.testing.expect(!std.mem.eql(u8, failures[0].reason, "Refused"));
     try std.testing.expectEqual(@as(usize, 3), server.requestCount());
 }
+
+test "L2 REPL a teammate stays while its lead runs in the background or its team cannot be read" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.initWith(true);
+    defer fixture.deinit();
+    const create = try toolSse("t1", "TeamCreate", .{ .name = "crew", .description = "x" });
+    defer a.free(create);
+    const spawn = try toolSse("t2", "SpawnTeammate", .{ .name = "worker", .prompt = "do the work" });
+    defer a.free(spawn);
+    var server = try harness.MockServer.startCassette(&.{ create, spawn, reply("delegated"), reply("member done"), reply("background done") }, 0);
+    defer server.stop();
+    var config = try fixture.config(server, "model-first", first_id, "");
+    var lead_team = std.mem.zeroes(wire.TeamConfigV1);
+    lead_team.struct_size = @sizeOf(wire.TeamConfigV1);
+    lead_team.role_code = wire.TEAM_ROLE_LEAD;
+    config.team = &lead_team;
+    config.allowed_tools = &.{ "Bash", "TeamCreate", "SendMessage", "SpawnTeammate" };
+    var frontend = try cc.repl_foreground.Frontend.open(a, fixture.api, fixture.runtime, config, .{ .ctx = &fixture, .send = Fixture.ignoreNotice });
+    defer frontend.close() catch unreachable;
+    _ = try runText(&frontend, "make a team and delegate");
+
+    var team: cc.repl_teammates.Team = .{ .gpa = a, .api = fixture.api, .runtime = fixture.runtime };
+    defer team.close();
+    var member_config = config;
+    member_config.team = null;
+    try team.fulfil(.{ .lead = frontend.session(), .config = member_config, .placement = .shared, .max_turns = 3 });
+    try std.testing.expectEqual(@as(usize, 1), team.members.items.len);
+    const deadline = time.nowMs() + 10_000;
+    while (server.requestCount() < 4) {
+        if (time.nowMs() >= deadline) return error.TeammateNeverRan;
+        time.sleepMs(10);
+    }
+
+    team.retain(&frontend, .unknown);
+    try std.testing.expectEqual(@as(usize, 1), team.members.items.len);
+
+    try backgroundRun(&frontend, &fixture, "keep going in the background");
+    try frontend.handoff(try fixture.config(server, "model-first", cleared_id, ""), options(), "");
+    team.retain(&frontend, .none);
+    try std.testing.expectEqual(@as(usize, 1), team.members.items.len);
+    try waitBackground(&frontend);
+    team.retain(&frontend, .none);
+    try std.testing.expectEqual(@as(usize, 1), team.members.items.len);
+}
