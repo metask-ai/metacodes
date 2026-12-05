@@ -15,6 +15,8 @@ empty `### Migration`.
 
 ## Unreleased
 
+## 0.19.0 — 2026-12-05
+
 ### Added
 
 - `PROVIDER_BEDROCK` (4): a Session, a restored one and `set_route` can use
