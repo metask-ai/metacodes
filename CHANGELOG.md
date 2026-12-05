@@ -12,6 +12,13 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **AgentCore follows MCP configuration changes between Runs.**
+  `mcp->connect_configured` with `"mode":"auto"`, called before each Run,
+  applies what changed in the MCP configuration and stored logins the way the
+  CLI does between requests, including keeping servers a model could have
+  written inside the workspace from connecting by themselves, and tells the
+  model at the next Run; a server that changes its tool list is listed again
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **AgentCore: one Run lease per saved session, and a Host can take a
   teammate spawn request.** A saved Session keeps its journal and Run lease
   where the CLI does, so a turn from a CLI, `metacodes -p` or another Host on
@@ -31,6 +38,15 @@ status, compatibility boundaries, and entry points are defined by
   refuses them under every mode. Neither is cleared by a rule or mode change,
   so a Host no longer re-sends its remembered Tools as rules mid-Session
   ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+
+### Changed
+
+- **A CLI session without `ToolSearch` is now told when its MCP servers
+  change.** When servers connect, fail, need a login, are removed or change
+  their tools during the session, the next request opens with the same
+  `MCP tools changed during this session.` reminder's `MCP servers:` lines
+  that a session with `ToolSearch` already got; before, such a session was
+  told nothing. Bytes already sent are unchanged.
 
 ## 0.16.0 — 2026-12-05
 

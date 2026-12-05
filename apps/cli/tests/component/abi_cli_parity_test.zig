@@ -1120,6 +1120,255 @@ test "L2 configured MCP: reconnect preserves the original resident tools when th
     try std.testing.expectEqualStrings(first[1], next[1]);
 }
 
+const AutoFixture = struct {
+    arena: std.mem.Allocator,
+    ws: *Workspace,
+    rt: *ConfiguredRuntime,
+    project: Workspace,
+    session: ?*wire.SessionHandle = null,
+    next_run: u64 = 1,
+
+    fn init(self: *AutoFixture, arena: std.mem.Allocator, ws: *Workspace, rt: *ConfiguredRuntime, url: []const u8, builtins: []const wire.BytesViewV1) !void {
+        try ws.tmp.dir.createDirPath(std.testing.io, "project");
+        self.* = .{ .arena = arena, .ws = ws, .rt = rt, .project = ws.* };
+        self.project.root = try std.fs.path.join(arena, &.{ ws.root, "project" });
+        try openConfiguredSession(rt, &self.project, url, builtins, &self.session);
+    }
+
+    fn deinit(self: *AutoFixture) void {
+        if (self.session) |handle| _ = self.rt.api.session().destroy()(handle, &self.rt.diagnostic);
+    }
+
+    fn auto(self: *AutoFixture, extra_dirs: []const []const u8) ![]u8 {
+        const request = try std.json.Stringify.valueAlloc(self.arena, .{
+            .workspace_root = self.project.root,
+            .mode = "auto",
+            .additional_directories = extra_dirs,
+            .reconnect_command = "/mcp reconnect",
+        }, .{});
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        const status = self.rt.api.mcp().connectConfigured()(self.rt.runtime, sdk.bytesView(request), &out, &self.rt.diagnostic);
+        if (status != wire.STATUS_OK) std.debug.print("auto refused: {s}\n", .{if (self.rt.diagnostic.ptr) |p| p[0..self.rt.diagnostic.len] else ""});
+        try std.testing.expectEqual(wire.STATUS_OK, status);
+        return self.rt.json(self.arena, &out);
+    }
+
+    fn enable(self: *AutoFixture) !void {
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        try std.testing.expectEqual(wire.STATUS_OK, self.rt.api.sessionControl().setRunPolicy()(self.session, sdk.bytesView("{\"configured_mcp\":true}"), &out, &self.rt.diagnostic));
+        self.rt.api.bufferRelease()(&out);
+    }
+
+    fn run(self: *AutoFixture) !void {
+        var options = std.mem.zeroes(wire.RunOptionsV1);
+        options.struct_size = @sizeOf(wire.RunOptionsV1);
+        options.max_turns = 3;
+        var result = std.mem.zeroes(wire.RunResultV1);
+        try std.testing.expectEqual(wire.STATUS_OK, self.rt.api.session().runText(self.session, self.next_run, sdk.bytesView(PROMPT), &options, &result, &self.rt.diagnostic));
+        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+        self.next_run += 1;
+    }
+
+    fn serverState(self: *AutoFixture, name: []const u8) ![]const u8 {
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        try std.testing.expectEqual(wire.STATUS_OK, self.rt.api.mcp().describe()(self.rt.runtime, &out, &self.rt.diagnostic));
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, self.arena, try self.rt.json(self.arena, &out), .{});
+        for (parsed.object.get("configured").?.object.get("servers").?.array.items) |entry| {
+            if (std.mem.eql(u8, entry.object.get("name").?.string, name)) return entry.object.get("state").?.string;
+        }
+        return error.ServerNotListed;
+    }
+};
+
+fn pidServer(arena: std.mem.Allocator, ws: *Workspace, mock: []const u8, name: []const u8, extra_args: []const u8) ![]u8 {
+    return std.fmt.allocPrint(arena, "\"{s}\":{{\"command\":\"/bin/sh\",\"args\":[\"-c\",\"echo $$ >> '{s}/{s}.pids'; exec '{s}'{s}\"]}}", .{ name, ws.root, name, mock, extra_args });
+}
+
+fn pids(arena: std.mem.Allocator, ws: *Workspace, name: []const u8) ![]i32 {
+    const path = try std.fmt.allocPrint(arena, "{s}.pids", .{name});
+    const bytes = ws.tmp.dir.readFileAlloc(std.testing.io, path, arena, .limited(4096)) catch return &.{};
+    var list: std.ArrayList(i32) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    while (lines.next()) |line| try list.append(arena, try std.fmt.parseInt(i32, line, 10));
+    return list.items;
+}
+
+fn writeServers(ws: *Workspace, arena: std.mem.Allocator, entries: []const []const u8) !void {
+    try ws.write(".metacodes/config.json", try std.fmt.allocPrint(arena, "{{\"mcpServers\":{{{s}}}}}", .{try std.mem.join(arena, ",", entries)}));
+}
+
+fn requestPart(server: *harness.MockServer, index: usize, key: []const u8) ![]const u8 {
+    return (server.requestAt(index) orelse return error.NoRequestCaptured).jsonField(key) orelse error.MissingField;
+}
+
+fn has(haystack: []const u8, needle: []const u8) bool {
+    return std.mem.indexOf(u8, haystack, needle) != null;
+}
+
+test "L2 configured MCP auto: an unchanged configuration does nothing; an outside server connects, an inside one waits, an inside change keeps the process, a removed one is reaped, each said to the model at the next Run" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const mock = try std.fs.path.join(arena, &.{ pfs.getCwd(&cwd_buffer) orelse return error.NoCwd, MOCK_MCP });
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    defer abi.runtime_settings.resetForTest();
+    const keep = try pidServer(arena, &ws, mock, "keep", "");
+    try writeServers(&ws, arena, &.{keep});
+    var server = try harness.MockServer.startCassette(&.{ REPLY_SSE, REPLY_SSE, REPLY_SSE, REPLY_SSE, REPLY_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+    const builtins = [_]wire.BytesViewV1{sdk.bytesView("Read")};
+    var rt: ConfiguredRuntime = undefined;
+    try rt.create(&ws, &builtins);
+    defer rt.destroy();
+    var fx: AutoFixture = undefined;
+    try fx.init(arena, &ws, &rt, url, &builtins);
+    defer fx.deinit();
+
+    _ = try fx.auto(&.{});
+    try fx.enable();
+    try fx.run();
+    try std.testing.expect(has(try requestPart(server, 0, "tools"), "\"name\":\"mcp__keep__echo\""));
+
+    const unchanged = try fx.auto(&.{});
+    try std.testing.expect(has(unchanged, "\"state\":\"ready\""));
+    try fx.run();
+    try std.testing.expectEqualStrings(try requestPart(server, 0, "system"), try requestPart(server, 1, "system"));
+    try std.testing.expectEqualStrings(try requestPart(server, 0, "tools"), try requestPart(server, 1, "tools"));
+    try std.testing.expectEqual(@as(usize, 1), (try pids(arena, &ws, "keep")).len);
+
+    const outside = try pidServer(arena, &ws, mock, "outside", "");
+    try writeServers(&ws, arena, &.{ keep, outside });
+    _ = try fx.auto(&.{});
+    try fx.run();
+    try std.testing.expect(has(try requestPart(server, 2, "tools"), "\"name\":\"mcp__outside__echo\""));
+    try std.testing.expect(has((server.requestAt(2) orelse return error.NoRequestCaptured).body(), "'outside' connected ("));
+
+    const changed_keep = try pidServer(arena, &ws, mock, "keep", " --extra-tools 1");
+    const inside = try std.fmt.allocPrint(arena, "\"inside\":{{\"command\":\"{s}\"}}", .{mock});
+    try writeServers(&ws, arena, &.{ changed_keep, outside, inside });
+    const working = [_][]const u8{ws.root};
+    _ = try fx.auto(&working);
+    try fx.run();
+    const held = (server.requestAt(3) orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(!has(try requestPart(server, 3, "tools"), "mcp__inside__"));
+    try std.testing.expect(has(held, "'inside' was added in"));
+    try std.testing.expect(has(held, "so it was not connected automatically; the user loads it with `/mcp reconnect inside`."));
+    try std.testing.expect(has(held, "'keep' was changed in"));
+    try std.testing.expectEqualStrings("not_loaded", try fx.serverState("inside"));
+    try std.testing.expectEqualStrings("connected", try fx.serverState("keep"));
+    try std.testing.expectEqual(@as(usize, 1), (try pids(arena, &ws, "keep")).len);
+    try std.testing.expect(!has(try requestPart(server, 3, "tools"), "mcp__keep__extra_00"));
+
+    const outside_pid = (try pids(arena, &ws, "outside"))[0];
+    try writeServers(&ws, arena, &.{ changed_keep, inside });
+    _ = try fx.auto(&working);
+    try fx.run();
+    try std.testing.expect(has((server.requestAt(4) orelse return error.NoRequestCaptured).body(), "'outside' was removed from the configuration"));
+    try std.testing.expect(!has(try requestPart(server, 4, "tools"), "mcp__outside__"));
+    var waited: usize = 0;
+    while (std.c.kill(outside_pid, @enumFromInt(0)) == 0 and waited < 300) : (waited += 1) @import("platform").sync.sleepMs(10);
+    try std.testing.expect(std.c.kill(outside_pid, @enumFromInt(0)) != 0);
+}
+
+test "L2 configured MCP auto: a server that announces a new tool list is listed again over the same process and the next Run is told" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const grow = "tests/_harness/mock_mcp_grow_server.py";
+    if (std.c.access(grow, 1) != 0) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const grow_path = try std.fs.path.join(arena, &.{ pfs.getCwd(&cwd_buffer) orelse return error.NoCwd, grow });
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    defer abi.runtime_settings.resetForTest();
+    try writeServers(&ws, arena, &.{try pidServer(arena, &ws, grow_path, "g", "")});
+    const call = try toolReply(arena, &.{.{ .name = "mcp__g__grow", .input = "{}" }});
+    var server = try harness.MockServer.startCassette(&.{ call, REPLY_SSE, REPLY_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+    const builtins = [_]wire.BytesViewV1{sdk.bytesView("Read")};
+    var rt: ConfiguredRuntime = undefined;
+    try rt.create(&ws, &builtins);
+    defer rt.destroy();
+    var fx: AutoFixture = undefined;
+    try fx.init(arena, &ws, &rt, url, &builtins);
+    defer fx.deinit();
+
+    _ = try fx.auto(&.{});
+    try fx.enable();
+    try fx.run();
+    try std.testing.expect(!has(try requestPart(server, 1, "tools"), "mcp__g__grown"));
+    var waited: usize = 0;
+    while (waited < 300) : (waited += 1) {
+        const started = try fx.auto(&.{});
+        if (has(started, "\"state\":\"connecting\"") or has(try fx.auto(&.{}), "\"tool_count\":3")) break;
+        @import("platform").sync.sleepMs(10);
+    }
+    try fx.run();
+    const after = (server.requestAt(2) orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(has(after, "'g' changed its tools."));
+    try std.testing.expect(has(try requestPart(server, 2, "tools"), "\"name\":\"mcp__g__grown\""));
+    try std.testing.expectEqual(@as(usize, 1), (try pids(arena, &ws, "g")).len);
+}
+
+test "L2 configured MCP auto: a server that needed a login connects at the next auto call once the login is stored" {
+    var mock = @import("mcp_reconnect_test.zig").AuthMock.start() orelse return error.SkipZigTest;
+    defer mock.stop();
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    defer abi.runtime_settings.resetForTest();
+    const server_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/oauth-mcp", .{mock.port});
+    try writeServers(&ws, arena, &.{try std.fmt.allocPrint(arena, "\"authd\":{{\"type\":\"http\",\"url\":\"{s}\"}}", .{server_url})});
+    var server = try harness.MockServer.startCassette(&.{ REPLY_SSE, REPLY_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+    const builtins = [_]wire.BytesViewV1{sdk.bytesView("Read")};
+    var rt: ConfiguredRuntime = undefined;
+    try rt.create(&ws, &builtins);
+    defer rt.destroy();
+    var fx: AutoFixture = undefined;
+    try fx.init(arena, &ws, &rt, url, &builtins);
+    defer fx.deinit();
+
+    _ = try fx.auto(&.{});
+    try fx.enable();
+    try fx.run();
+    try std.testing.expectEqualStrings("needs_auth", try fx.serverState("authd"));
+    {
+        const Browser = @import("mcp_reconnect_test.zig").Browser;
+        var browser: Browser = .{};
+        var result = @import("test_core").mcp_oauth.login(a, std.testing.io, ws.state, .{
+            .name = "authd",
+            .target = .{ .url = server_url, .wire = .streamable },
+        }, .{ .open_browser = false, .open_url = browser.opener() }) catch |err| {
+            browser.finish();
+            return err;
+        };
+        browser.finish();
+        result.deinit(a);
+    }
+    _ = try fx.auto(&.{});
+    try fx.run();
+    const body = (server.requestAt(1) orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(has(try requestPart(server, 1, "tools"), "mcp__authd__whoami"));
+    try std.testing.expect(has(body, "'authd' connected ("));
+    try std.testing.expectEqualStrings("connected", try fx.serverState("authd"));
+}
+
 test "L2 parity: the TUI's built-in tool list names exactly the built-in tools the CLI App offers" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     state_root.resetForTest();
