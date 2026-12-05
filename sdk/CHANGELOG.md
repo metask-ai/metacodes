@@ -20,7 +20,8 @@ empty `### Migration`.
 - A Session whose workspace is a git worktree of another checkout's
   repository can use that checkout's configured MCP servers
   (`set_run_policy` `configured_mcp`) and bind its Skill catalog
-  (`bind_policy`); both still refuse any other workspace.
+  (`bind_policy`); both still refuse any other workspace. Not on Windows yet:
+  there the workspace roots must still be the same.
 - `session_control->update_permission_mode` is accepted during a Run, from any
   thread including the Run's callbacks, as the CLI's Shift+Tab is: the next
   Tool call the Run decides uses the new mode, under a new policy generation

@@ -421,8 +421,8 @@ pub fn linkedWorktreeGitDir(alloc: std.mem.Allocator, dir: []const u8) ?[]u8 {
 /// the common directory a linked worktree's `.git` file leads to
 /// (`linkedWorktreeGitDir`). Two checkouts with the same value are worktrees of
 /// one repository. Null when `dir` holds no `.git` of its own (a directory
-/// inside a checkout, or no repository) and in a submodule. Physical path,
-/// owned by `alloc`.
+/// inside a checkout, or no repository), in a submodule, and on Windows, where
+/// `pfs.statMode` reports nothing. Physical path, owned by `alloc`.
 pub fn checkoutGitDir(alloc: std.mem.Allocator, dir: []const u8) ?[]u8 {
     if (!std.fs.path.isAbsolute(dir)) return null;
     var buf: [std.fs.max_path_bytes + 1]u8 = undefined;

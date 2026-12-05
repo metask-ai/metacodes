@@ -26111,6 +26111,7 @@ test "L2 Revision 31 set_route to a smaller window compacts on the previous rout
 }
 
 test "L2 Revision 31 a Session in a linked worktree binds the Skill catalog of its repository's main checkout and runs its Skill; a Session outside the repository cannot" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
