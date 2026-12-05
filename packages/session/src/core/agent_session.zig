@@ -2002,17 +2002,9 @@ pub const AgentSession = struct {
         provider.io.setAsyncLimit(provider.io.async_limit.min(.limited(2)));
     }
 
-    fn providerLimits(self: *const AgentSession) ?@import("metacodes-ai").api.model_limits.ModelLimitsSource {
-        return limitsFor(self.request_overrides);
-    }
-
     fn limitsFor(wanted: run_policy_mod.RequestOverrides) ?@import("metacodes-ai").api.model_limits.ModelLimitsSource {
         const max_tokens = wanted.max_tokens orelse return null;
         return .{ .max_tokens_override = max_tokens };
-    }
-
-    fn applyRequestOverrides(self: *const AgentSession, provider: provider_mod.Provider) void {
-        applyOverrides(self.request_overrides, provider);
     }
 
     fn applyOverrides(wanted: run_policy_mod.RequestOverrides, provider: provider_mod.Provider) void {
@@ -2028,35 +2020,91 @@ pub const AgentSession = struct {
         provider.setRequestOverrides(overrides) catch {};
     }
 
-    fn makeToolProvider(raw: *anyopaque) anyerror!provider_factory.OwnedProvider {
-        const self: *AgentSession = @ptrCast(@alignCast(raw));
-        var owned = try provider_factory.makeProviderWithOptions(
-            std.heap.c_allocator,
-            self.provider.kind(),
-            .{ .replaceable = self.credential },
-            self.model,
-            self.base_url,
-            self.openai_protocol,
-            self.runtime.plugin_snapshot.dialectResolver(),
-            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = self.providerLimits(), .capability_declarations = self.model_capabilities },
-        );
-        self.applyRequestOverrides(owned.provider());
+    /// The route a provider is built for. Every byte slice is borrowed and
+    /// must outlive a `.session` or `.tool` provider; a `.detached` provider
+    /// copies them.
+    const ProviderSpec = struct {
+        kind: types.ProviderKind,
+        credential: *credential_cell.Cell,
+        model: []const u8,
+        base_url: ?[]const u8,
+        openai_protocol: types.OpenAIProtocol,
+        auth_scheme: ?AuthScheme,
+        dialect: @import("metacodes-ai").provider.vendor.Declaration,
+        capability_declarations: image_capability.Declarations,
+        dialect_resolver: @import("metacodes-ai").api.dialect.Resolver,
+    };
+
+    const ProviderPurpose = enum {
+        /// `AgentSession.provider`: borrows the route and holds at most two
+        /// workers on an IP-literal endpoint.
+        session,
+        /// A tool's per-call provider. Borrows the route. No reasoning effort:
+        /// a subagent applies its own definition's (`subagent.zig`). No worker
+        /// limit: #839 added it to the Session's provider only; whether tools
+        /// need it is undecided.
+        tool,
+        /// Teamwork's background provider: owns a copy of the route, so it
+        /// survives a later route change; otherwise configured as `.tool`.
+        detached,
+    };
+
+    const ProviderSettings = struct {
+        purpose: ProviderPurpose,
+        overrides: run_policy_mod.RequestOverrides,
+        effort: ?types.ReasoningEffort = null,
+        /// `.refuse` returns `error.AgentEffortUnsupportedProvider` when the
+        /// provider takes no effort; `.ignore` builds it without one.
+        unsupported_effort: enum { refuse, ignore } = .refuse,
+    };
+
+    fn currentProviderSpec(self: *const AgentSession) ProviderSpec {
+        return .{
+            .kind = self.provider.kind(),
+            .credential = self.credential,
+            .model = self.model,
+            .base_url = self.base_url,
+            .openai_protocol = self.openai_protocol,
+            .auth_scheme = self.auth_scheme,
+            .dialect = self.dialect,
+            .capability_declarations = self.model_capabilities,
+            .dialect_resolver = self.runtime.plugin_snapshot.dialectResolver(),
+        };
+    }
+
+    fn buildProvider(allocator: std.mem.Allocator, spec: ProviderSpec, settings: ProviderSettings) !provider_factory.OwnedProvider {
+        std.debug.assert(settings.purpose == .session or settings.effort == null);
+        const args = .{
+            allocator,
+            spec.kind,
+            credential_cell.Credential{ .replaceable = spec.credential },
+            spec.model,
+            spec.base_url,
+            spec.openai_protocol,
+            spec.dialect_resolver,
+            provider_factory.Options{ .auth_scheme = spec.auth_scheme, .dialect = spec.dialect, .limits = limitsFor(settings.overrides), .capability_declarations = spec.capability_declarations },
+        };
+        var owned = switch (settings.purpose) {
+            .session, .tool => try @call(.auto, provider_factory.makeProviderWithOptions, args),
+            .detached => try @call(.auto, provider_factory.makeProviderOwningRouteFor, args),
+        };
+        errdefer owned.deinit();
+        if (settings.purpose == .session) limitSingleAddressWorkers(&owned, spec.base_url);
+        if (settings.effort) |effort| owned.provider().setReasoningEffort(effort) catch |err| switch (settings.unsupported_effort) {
+            .refuse => return err,
+            .ignore => {},
+        };
+        applyOverrides(settings.overrides, owned.provider());
         return owned;
     }
 
+    fn makeToolProvider(raw: *anyopaque) anyerror!provider_factory.OwnedProvider {
+        const self: *AgentSession = @ptrCast(@alignCast(raw));
+        return buildProvider(std.heap.c_allocator, self.currentProviderSpec(), .{ .purpose = .tool, .overrides = self.request_overrides });
+    }
+
     pub fn makeDetachedProvider(self: *AgentSession) !provider_factory.OwnedProvider {
-        var owned = try provider_factory.makeProviderOwningRouteFor(
-            std.heap.c_allocator,
-            self.provider.kind(),
-            .{ .replaceable = self.credential },
-            self.model,
-            self.base_url,
-            self.openai_protocol,
-            self.runtime.plugin_snapshot.dialectResolver(),
-            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = self.providerLimits(), .capability_declarations = self.model_capabilities },
-        );
-        self.applyRequestOverrides(owned.provider());
-        return owned;
+        return buildProvider(std.heap.c_allocator, self.currentProviderSpec(), .{ .purpose = .detached, .overrides = self.request_overrides });
     }
 
     fn toolProviderFactory(self: *AgentSession) provider_factory.Factory {
@@ -2155,19 +2203,18 @@ pub const AgentSession = struct {
             goal_state.current = try g.clone(allocator);
         };
 
-        var owned_provider = try provider_factory.makeProviderWithOptions(
-            allocator,
-            config.provider_kind,
-            .{ .replaceable = credential },
-            model,
-            base_url,
-            config.openai_protocol,
-            runtime.plugin_snapshot.dialectResolver(),
-            .{ .auth_scheme = auth_scheme, .dialect = config.dialect, .limits = null, .capability_declarations = model_capabilities },
-        );
+        var owned_provider = try buildProvider(allocator, .{
+            .kind = config.provider_kind,
+            .credential = credential,
+            .model = model,
+            .base_url = base_url,
+            .openai_protocol = config.openai_protocol,
+            .auth_scheme = auth_scheme,
+            .dialect = config.dialect,
+            .capability_declarations = model_capabilities,
+            .dialect_resolver = runtime.plugin_snapshot.dialectResolver(),
+        }, .{ .purpose = .session, .overrides = .{}, .effort = config.reasoning_effort });
         errdefer owned_provider.deinit();
-        limitSingleAddressWorkers(&owned_provider, base_url);
-        if (config.reasoning_effort) |effort| try owned_provider.provider().setReasoningEffort(effort);
 
         // collision detection:锁下原子注册,冲突则重新生成;重试超限 = 生成器故障,
         // 报不可达级错误而非无限循环。创建失败由 errdefer 回滚注册。
@@ -2704,27 +2751,25 @@ pub const AgentSession = struct {
         // A model entry's dialect declaration does: the new model keeps only
         // the route's.
         const replacement_dialect = self.dialect.rebind(self.model, replacement_model);
-        var replacement_provider = provider_factory.makeProviderWithOptions(
-            self.allocator,
-            provider_kind,
-            .{ .replaceable = self.credential },
-            replacement_model,
-            self.base_url,
-            self.openai_protocol,
-            self.runtime.plugin_snapshot.dialectResolver(),
-            .{ .auth_scheme = self.auth_scheme, .dialect = replacement_dialect, .limits = self.providerLimits(), .capability_declarations = self.model_capabilities },
-        ) catch |err| {
-            self.cancelMutation();
-            return err;
-        };
-        errdefer replacement_provider.deinit();
-        limitSingleAddressWorkers(&replacement_provider, self.base_url);
+        var spec = self.currentProviderSpec();
+        spec.kind = provider_kind;
+        spec.model = replacement_model;
+        spec.dialect = replacement_dialect;
         // A fresh client starts at the provider default; carry the Session's
         // effort over. The replacement has the same provider kind, whose
         // client accepted this effort when it was set, so it has the setter.
-        if (self.reasoning_effort) |effort|
-            replacement_provider.provider().setReasoningEffort(effort) catch unreachable;
-        self.applyRequestOverrides(replacement_provider.provider());
+        var replacement_provider = buildProvider(self.allocator, spec, .{
+            .purpose = .session,
+            .overrides = self.request_overrides,
+            .effort = self.reasoning_effort,
+        }) catch |err| {
+            self.cancelMutation();
+            return switch (err) {
+                error.AgentEffortUnsupportedProvider => unreachable,
+                else => |other| other,
+            };
+        };
+        errdefer replacement_provider.deinit();
         self.rerouteAgentJobs(self.agentJobEndpoint(replacement_model, self.base_url, provider_kind, self.openai_protocol, self.auth_scheme, replacement_dialect)) catch |err| {
             self.cancelMutation();
             return err;
@@ -3121,20 +3166,15 @@ pub const AgentSession = struct {
         var replacement: ?provider_factory.OwnedProvider = null;
         defer if (replacement) |*unused| unused.deinit();
         if (!wanted.eql(self.request_overrides)) {
-            var rebuilt = try provider_factory.makeProviderWithOptions(
-                self.allocator,
-                self.provider.kind(),
-                .{ .replaceable = self.credential },
-                self.model,
-                self.base_url,
-                self.openai_protocol,
-                self.runtime.plugin_snapshot.dialectResolver(),
-                .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = limitsFor(wanted), .capability_declarations = self.model_capabilities },
-            );
-            limitSingleAddressWorkers(&rebuilt, self.base_url);
-            if (self.reasoning_effort) |effort| rebuilt.provider().setReasoningEffort(effort) catch {};
-            applyOverrides(wanted, rebuilt.provider());
-            replacement = rebuilt;
+            replacement = buildProvider(self.allocator, self.currentProviderSpec(), .{
+                .purpose = .session,
+                .overrides = wanted,
+                .effort = self.reasoning_effort,
+                .unsupported_effort = .ignore,
+            }) catch |err| return switch (err) {
+                error.AgentEffortUnsupportedProvider => unreachable,
+                else => |other| other,
+            };
         }
         try self.commitRunPolicy(&next, policy, loaded, reused, wanted, &replacement);
         if (max_tokens_changed) if (self.agent_jobs) |*registry|
@@ -3782,21 +3822,18 @@ pub const AgentSession = struct {
         errdefer credential.discard();
         // Reads the cell at each request, so it authenticates with the new
         // credential once it is published below, and is not used before.
-        var provider = try provider_factory.makeProviderWithOptions(
-            self.allocator,
-            route.provider_kind,
-            .{ .replaceable = self.credential },
-            model,
-            base_url,
-            route.openai_protocol,
-            self.runtime.plugin_snapshot.dialectResolver(),
-            .{ .auth_scheme = auth_scheme, .dialect = route.dialect, .limits = self.providerLimits(), .capability_declarations = self.model_capabilities },
-        );
+        var provider = try buildProvider(self.allocator, .{
+            .kind = route.provider_kind,
+            .credential = self.credential,
+            .model = model,
+            .base_url = base_url,
+            .openai_protocol = route.openai_protocol,
+            .auth_scheme = auth_scheme,
+            .dialect = route.dialect,
+            .capability_declarations = self.model_capabilities,
+            .dialect_resolver = self.runtime.plugin_snapshot.dialectResolver(),
+        }, .{ .purpose = .session, .overrides = self.request_overrides, .effort = effort });
         errdefer provider.deinit();
-        limitSingleAddressWorkers(&provider, base_url);
-        if (effort) |value| provider.provider().setReasoningEffort(value) catch
-            return error.AgentEffortUnsupportedProvider;
-        self.applyRequestOverrides(provider.provider());
         try self.rerouteAgentJobs(self.agentJobEndpoint(model, base_url, route.provider_kind, route.openai_protocol, auth_scheme, route.dialect));
 
         self.mutex.lock();
@@ -4924,6 +4961,68 @@ test "request overrides outlive the run policy that named them, and a Task sub-a
     try session.setRunPolicy(.{});
     try std.testing.expect(session.provider.provider().requestOverrides().prompt_cache_key == null);
     try std.testing.expectEqual(@as(?u32, null), session.agent_jobs.?.limits.?.max_tokens_override);
+}
+
+test "each provider the Session builds is configured as its path's row says" {
+    const a = std.testing.allocator;
+    const runtime = try createTestRuntime(a);
+    defer runtime.destroy() catch unreachable;
+    const cwd = try testCwd();
+    defer a.free(cwd);
+    const base_url = "http://127.0.0.1:9/v1";
+    const session = try runtime.createSession(.{
+        .provider_kind = .bedrock,
+        .api_key = "test-key",
+        .model = "claude-sonnet-4",
+        .base_url = base_url,
+        .reasoning_effort = .high,
+        .workspace = .{ .root = cwd },
+        .allowed_tools = &.{},
+    });
+    defer session.destroy() catch unreachable;
+    var plain = try provider_factory.makeProviderWithOptions(a, .bedrock, .{ .fixed = "test-key" }, "claude-sonnet-4", base_url, .chat_completions, runtime.plugin_snapshot.dialectResolver(), .{});
+    defer plain.deinit();
+
+    const Row = struct {
+        path: []const u8,
+        effort: bool,
+        worker_limit: bool,
+        overrides: bool,
+
+        fn expect(row: @This(), owned: *provider_factory.OwnedProvider, baseline: *provider_factory.OwnedProvider) !void {
+            errdefer std.debug.print("path: {s}\n", .{row.path});
+            const p = owned.provider();
+            const sent = p.requestOverrides();
+            try std.testing.expectEqual(if (row.effort) @as(?types.ReasoningEffort, .high) else baseline.provider().reasoningEffort(), p.reasoningEffort());
+            const limit = baseline.io.async_limit;
+            try std.testing.expectEqual(if (row.worker_limit) limit.min(.limited(2)) else limit, owned.io.async_limit);
+            try std.testing.expectEqual(if (row.overrides) @as(?f32, 0.25) else null, sent.temperature);
+            try std.testing.expectEqualStrings(if (row.overrides) "cache-kiwi" else "", sent.prompt_cache_key orelse "");
+            try std.testing.expectEqual(if (row.overrides) 777 else baseline.provider().maxTokens(), p.maxTokens());
+        }
+    };
+    const rows = [_]Row{
+        .{ .path = "createWithHooks", .effort = true, .worker_limit = true, .overrides = false },
+        .{ .path = "setRunPolicy", .effort = true, .worker_limit = true, .overrides = true },
+        .{ .path = "makeToolProvider", .effort = false, .worker_limit = false, .overrides = true },
+        .{ .path = "makeDetachedProvider", .effort = false, .worker_limit = false, .overrides = true },
+        .{ .path = "setModel", .effort = true, .worker_limit = true, .overrides = true },
+        .{ .path = "setRoute", .effort = true, .worker_limit = true, .overrides = true },
+    };
+
+    try rows[0].expect(&session.provider, &plain);
+    try session.setRunPolicy(.{ .request_overrides = .{ .temperature = 0.25, .prompt_cache_key = "cache-kiwi", .max_tokens = 777 } });
+    try rows[1].expect(&session.provider, &plain);
+    var tool = try AgentSession.makeToolProvider(session);
+    defer tool.deinit();
+    try rows[2].expect(&tool, &plain);
+    var detached = try session.makeDetachedProvider();
+    defer detached.deinit();
+    try rows[3].expect(&detached, &plain);
+    try session.setModel("claude-haiku-4");
+    try rows[4].expect(&session.provider, &plain);
+    try session.setRoute(.{ .provider_kind = .bedrock, .api_key = "other-key", .model = "claude-sonnet-4", .base_url = base_url });
+    try rows[5].expect(&session.provider, &plain);
 }
 
 test "a session's named endpoint can connect to IPv4 while IPv6 is still pending" {
