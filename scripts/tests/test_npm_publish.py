@@ -232,10 +232,10 @@ class NpmPublishTest(unittest.TestCase):
         with self.assertRaisesRegex(npm.NpmError, "unsafe archive member"):
             npm.stage(self.dist, self.work, ROOT)
 
-    def plan(self, version_of_cli=CLI_VERSION):
+    def plan(self, version_of_cli=CLI_VERSION, names=None):
         directory = Path(tempfile.mkdtemp(dir=self.tmp.name))
         entries = []
-        for name in npm.all_package_names():
+        for name in names or npm.all_package_names():
             version = AGENTCORE_VERSION if "agentcore" in name else version_of_cli
             entries.append({"name": name, "version": version, "file": f"{name[1:].replace('/', '-')}-{version}.tgz"})
         npm.write_json(directory / npm.PLAN_FILE, {"packages": entries})
@@ -263,6 +263,15 @@ class NpmPublishTest(unittest.TestCase):
         self.assertFalse([call for call in registry.calls if call[0] in ("view", "--version")])
         cli = [call for call in registry.calls if call[1].endswith("metask-labs-metacodes-1.2.4-dev.tgz")][0]
         self.assertEqual((cli[cli.index("--tag") + 1], cli[-1]), ("next", "--dry-run"))
+
+    def test_publish_takes_the_plan_of_one_product(self):
+        for product in npm.PRODUCTS:
+            names = npm.product_package_names(product)
+            with self.subTest(product.name):
+                lines = npm.publish(self.plan(names=names), dry_run=True, runner=Registry())
+                self.assertEqual(len(lines), len(names))
+        with self.assertRaisesRegex(npm.NpmError, "publishing order"):
+            npm.publish(self.plan(names=npm.product_package_names(npm.AGENTCORE)[1:]), dry_run=True, runner=Registry())
 
     def test_publish_refuses_a_plan_out_of_order(self):
         directory = self.plan()
