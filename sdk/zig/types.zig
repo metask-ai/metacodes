@@ -146,12 +146,14 @@ pub const ProviderKind = enum(u32) {
     anthropic = 1,
     openai = 2,
     gemini = 3,
+    bedrock = 4,
 
     pub fn fromCode(code: u32) error{UnknownProviderKind}!ProviderKind {
         return switch (code) {
             @intFromEnum(ProviderKind.anthropic) => .anthropic,
             @intFromEnum(ProviderKind.openai) => .openai,
             @intFromEnum(ProviderKind.gemini) => .gemini,
+            @intFromEnum(ProviderKind.bedrock) => .bedrock,
             else => error.UnknownProviderKind,
         };
     }
@@ -160,6 +162,7 @@ pub const ProviderKind = enum(u32) {
 pub const PROVIDER_ANTHROPIC: u32 = @intFromEnum(ProviderKind.anthropic);
 pub const PROVIDER_OPENAI: u32 = @intFromEnum(ProviderKind.openai);
 pub const PROVIDER_GEMINI: u32 = @intFromEnum(ProviderKind.gemini);
+pub const PROVIDER_BEDROCK: u32 = @intFromEnum(ProviderKind.bedrock);
 /// Use the selected provider's existing default wire protocol.
 pub const PROTOCOL_DEFAULT: u32 = 0;
 /// OpenAI `POST /v1/responses`. Other providers reject this code.
@@ -1752,6 +1755,7 @@ pub const SessionControlApiV1 = extern struct {
     append_input: ?SessionAppendInputFnV1,
     initialize: ?SessionInitializeFnV1 = null,
     export_state: ?SessionExportCheckpointFnV1 = null,
+    rollback_for_retry: ?SessionJsonRequestFnV1 = null,
 };
 
 pub const SkillApiV1 = extern struct {
@@ -1956,8 +1960,9 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(RunConstraintsV1));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(RequestBoundV1));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(RunConstraintsV1, "on_request"));
-    try std.testing.expectEqual(@as(usize, 160), @sizeOf(SessionControlApiV1));
+    try std.testing.expectEqual(@as(usize, 168), @sizeOf(SessionControlApiV1));
     try std.testing.expectEqual(@as(usize, 152), @offsetOf(SessionControlApiV1, "export_state"));
+    try std.testing.expectEqual(@as(usize, 160), @offsetOf(SessionControlApiV1, "rollback_for_retry"));
     try std.testing.expectEqual(@as(usize, 144), @offsetOf(SessionControlApiV1, "initialize"));
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(SessionInitializeConfigV1));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(SessionInitializeConfigV1, "initial_goal_json"));
@@ -2170,7 +2175,7 @@ test "typed provider kind validates every public code" {
         try std.testing.expectEqual(value, try ProviderKind.fromCode(field.value));
     }
     try std.testing.expectError(error.UnknownProviderKind, ProviderKind.fromCode(0));
-    try std.testing.expectError(error.UnknownProviderKind, ProviderKind.fromCode(4));
+    try std.testing.expectError(error.UnknownProviderKind, ProviderKind.fromCode(5));
     try std.testing.expectError(
         error.UnknownProviderKind,
         ProviderKind.fromCode(std.math.maxInt(u32)),
