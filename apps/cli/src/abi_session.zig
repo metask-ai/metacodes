@@ -90,6 +90,8 @@ pub const Config = struct {
     permission_rules: ?*const wire.PermissionRuleSetV1 = null,
     auth_scheme: AuthScheme = .{},
     dialect: ?Dialect = null,
+    skill_catalog: ?*wire.SkillCatalogHandle = null,
+    skill_policy: ?*const wire.SkillPolicyV1 = null,
 };
 
 pub const Dialect = struct {
@@ -230,6 +232,8 @@ pub const Session = struct {
         host_config.run_journal_mode_code = config.run_journal_mode_code;
         host_config.team = config.team;
         host_config.permission_rules = config.permission_rules;
+        host_config.skill_catalog = config.skill_catalog;
+        host_config.skill_policy = if (config.skill_catalog != null) config.skill_policy else null;
         if (tools.len > 0) {
             host_config.allowed_tools = tools.ptr;
             host_config.allowed_tool_count = tools.len;

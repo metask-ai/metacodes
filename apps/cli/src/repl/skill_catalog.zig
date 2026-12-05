@@ -1,0 +1,148 @@
+const std = @import("std");
+const sdk = @import("agentcore-sdk");
+const pfs = @import("platform").fs;
+const catalog_mod = @import("metacodes-internal").skills.runtime.catalog;
+const wire = sdk.types;
+
+pub const Inputs = struct {
+    workspace_root: []const u8,
+    workspace_home: []const u8,
+    cwd: []const u8,
+    repo_root: []const u8,
+    state_root: []const u8,
+    codex_home: []const u8 = "",
+    additional_dirs: []const []const u8 = &.{},
+};
+
+pub const Skill = struct {
+    skill_id: []const u8,
+    invocation_name: []const u8,
+    user_invocable: bool,
+};
+
+pub const Catalog = struct {
+    api: sdk.Api,
+    arena: std.heap.ArenaAllocator,
+    handle: ?*wire.SkillCatalogHandle,
+    revision: []const u8,
+    skills: []const Skill,
+    grants: []wire.BytesViewV1,
+    policy: wire.SkillPolicyV1,
+
+    pub fn resolve(gpa: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle, inputs: Inputs) error{OutOfMemory}!*Catalog {
+        const self = try gpa.create(Catalog);
+        errdefer gpa.destroy(self);
+        self.* = .{
+            .api = api,
+            .arena = .init(gpa),
+            .handle = null,
+            .revision = "",
+            .skills = &.{},
+            .grants = &.{},
+            .policy = std.mem.zeroes(wire.SkillPolicyV1),
+        };
+        errdefer self.arena.deinit();
+        self.policy.struct_size = @sizeOf(wire.SkillPolicyV1);
+        const a = self.arena.allocator();
+
+        var query = std.mem.zeroes(wire.SkillCatalogQueryV1);
+        query.struct_size = @sizeOf(wire.SkillCatalogQueryV1);
+        query.workspace_root = sdk.bytesView(inputs.workspace_root);
+        query.workspace_home = sdk.bytesView(inputs.workspace_home);
+        const sources = try additionalSources(a, inputs, &query);
+        if (sources.len > 0) {
+            query.additional_sources = sources.ptr;
+            query.additional_source_count = sources.len;
+        }
+
+        var bytes = std.mem.zeroes(wire.OwnedBytesV1);
+        defer api.bufferRelease()(&bytes);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer api.bufferRelease()(&diagnostic);
+        var handle: ?*wire.SkillCatalogHandle = null;
+        const status = api.skill().resolveCatalog()(runtime, &query, &handle, &bytes, &diagnostic);
+        if (status != wire.STATUS_OK or handle == null) {
+            if (handle) |owned| self.release(owned);
+            return self;
+        }
+        self.handle = handle;
+        const encoded = if (bytes.ptr) |ptr| ptr[0..@intCast(bytes.len)] else return self;
+        var parsed = sdk.decodeSkillCatalog(gpa, encoded) catch return self;
+        defer parsed.deinit();
+        self.revision = try a.dupe(u8, parsed.value.catalog_revision);
+        const skills = try a.alloc(Skill, parsed.value.skills.len);
+        const grants = try a.alloc(wire.BytesViewV1, parsed.value.skills.len);
+        for (parsed.value.skills, skills, grants) |descriptor, *skill, *grant| {
+            skill.* = .{
+                .skill_id = try a.dupe(u8, descriptor.skill_id),
+                .invocation_name = try a.dupe(u8, descriptor.invocation_name),
+                .user_invocable = descriptor.user_invocable,
+            };
+            grant.* = sdk.bytesView(skill.skill_id);
+        }
+        self.skills = skills;
+        self.grants = grants;
+        if (grants.len > 0) {
+            self.policy.granted_skill_ids = grants.ptr;
+            self.policy.granted_skill_id_count = grants.len;
+        }
+        return self;
+    }
+
+    pub fn find(self: *const Catalog, name: []const u8) ?Skill {
+        for (self.skills) |skill| if (std.mem.eql(u8, skill.invocation_name, name)) return skill;
+        return null;
+    }
+
+    pub fn destroy(self: *Catalog, gpa: std.mem.Allocator) void {
+        if (self.handle) |handle| self.release(handle);
+        self.arena.deinit();
+        gpa.destroy(self);
+    }
+
+    fn release(self: *Catalog, handle: *wire.SkillCatalogHandle) void {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        _ = self.api.skill().releaseCatalog()(handle, &diagnostic);
+    }
+};
+
+fn additionalSources(a: std.mem.Allocator, inputs: Inputs, query: *wire.SkillCatalogQueryV1) error{OutOfMemory}![]wire.SkillSourceV1 {
+    const defaults = try catalog_mod.defaultSources(a, .{
+        .cwd = inputs.cwd,
+        .workspace_root = inputs.repo_root,
+        .home = inputs.workspace_home,
+        .state_root = inputs.state_root,
+        .codex_home = inputs.codex_home,
+        .additional_dirs = inputs.additional_dirs,
+    });
+    const workspace_default = try std.fs.path.join(a, &.{ inputs.workspace_root, ".agents", "skills" });
+    const user_default = try std.fs.path.join(a, &.{ inputs.workspace_home, ".agents", "skills" });
+    var sources: std.ArrayList(wire.SkillSourceV1) = .empty;
+    for (defaults) |source| {
+        const priority: i32 = @intCast(@min(source.priority, std.math.maxInt(i32)));
+        if (std.mem.eql(u8, source.root, workspace_default)) {
+            query.default_workspace_source_priority = priority;
+            continue;
+        }
+        if (std.mem.eql(u8, source.root, user_default)) {
+            query.default_user_source_priority = priority;
+            continue;
+        }
+        if (!isDirectory(a, source.root)) continue;
+        if (sources.items.len >= wire.MAX_SKILL_SOURCES_V1) break;
+        var entry = std.mem.zeroes(wire.SkillSourceV1);
+        entry.struct_size = @sizeOf(wire.SkillSourceV1);
+        entry.scope_code = wire.SKILL_SOURCE_WORKSPACE;
+        entry.root = sdk.bytesView(source.root);
+        entry.source_instance_id = sdk.bytesView(try std.fmt.allocPrint(a, "cli.{d}", .{sources.items.len}));
+        entry.priority = priority;
+        try sources.append(a, entry);
+    }
+    return sources.toOwnedSlice(a);
+}
+
+fn isDirectory(a: std.mem.Allocator, path: []const u8) bool {
+    const z = a.dupeZ(u8, path) catch return false;
+    return pfs.exists(z.ptr);
+}

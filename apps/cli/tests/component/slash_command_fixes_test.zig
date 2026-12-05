@@ -257,7 +257,6 @@ test "L2 a user Skill named like a test command runs when the test hooks are off
         .data = "---\nname: md-test\ndescription: A Skill named like a test command\n---\nRun the md-test skill steps.\n",
     }} }, &.{REPLY_SSE});
     defer fx.deinit();
-    if (true) return error.SkipZigTest;
     try fx.feed("/md-test\n");
 
     try testing.expectEqual(@as(usize, 1), fx.server.requestCount());

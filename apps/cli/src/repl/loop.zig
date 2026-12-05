@@ -18,6 +18,7 @@ const tools = @import("metacodes-internal").tools_root;
 const agent_loop = @import("metacodes-internal").core.agent_loop;
 const side_query = @import("side_query.zig");
 const permission_rules = @import("permission_rules.zig");
+const skill_catalog = @import("skill_catalog.zig");
 const input = @import("input.zig");
 const copy_select = @import("tui/copy_select.zig");
 const complete = @import("complete.zig");
@@ -253,6 +254,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         return;
     };
     var mcp_client: mcp_status.Client = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = first_config.workspace_root };
+    abi_start.skills = try resolveSkills(app, allocator, kernel, first_config);
     mcp_client.connect(allocator, null) catch {
         allocator.free(abi_start.policy_json);
         abi_start.policy_json = try abiRunPolicyJson(app, allocator, false);
@@ -801,6 +803,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 },
                 .not_a_command => {},
             }
+            if (try runCatalogSkill(&turn_host, abi_start.skills, trimmed[1..])) continue;
             switch (try skill_cli_adapter.handleSlash(app, allocator, trimmed[1..])) {
                 .handled => continue,
                 .disabled => {
@@ -808,7 +811,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .run => {
-                    printUnavailable("Skill invocation");
+                    cmd_output.print("\x1b[31m{s}: this Skill is not in the session's Skill catalog\x1b[0m\n", .{trimmed});
                     continue;
                 },
                 .unknown_command => {
@@ -922,8 +925,10 @@ const AbiStart = struct {
     team: sdk.types.TeamConfigV1,
     mode: ?*AbiMode = null,
     rules: *permission_rules.Rules,
+    skills: ?*skill_catalog.Catalog = null,
 
     fn deinit(self: *AbiStart, gpa: std.mem.Allocator) void {
+        if (self.skills) |skills| skills.destroy(gpa);
         self.rules.destroy(gpa);
         gpa.free(self.policy_json);
     }
@@ -952,6 +957,8 @@ const AbiStart = struct {
             .base_url = route.base_url,
             .auth_scheme = route.auth_scheme,
             .dialect = route.dialect,
+            .skill_catalog = if (self.skills) |skills| skills.handle else null,
+            .skill_policy = if (self.skills) |skills| &skills.policy else null,
             .workspace_root = if (project_dir.len > 0) project_dir else app.cwdAbs(),
             .workspace_home = app.homeDir(),
             .model = route.model,
@@ -1091,6 +1098,21 @@ fn syncAbiRoute(host: *const TurnHost) bool {
     };
     host.route_notice.clear();
     return true;
+}
+
+fn resolveSkills(app: *app_mod.App, gpa: std.mem.Allocator, kernel: anytype, config: abi_session.Config) error{OutOfMemory}!*skill_catalog.Catalog {
+    const cwd = app.cwdAbs();
+    const repo_root = @import("metacodes-base").util.path.findRepoRoot(gpa, cwd) catch try gpa.dupe(u8, cwd);
+    defer gpa.free(repo_root);
+    return skill_catalog.Catalog.resolve(gpa, kernel.api, kernel.runtime, .{
+        .workspace_root = config.workspace_root,
+        .workspace_home = config.workspace_home,
+        .cwd = cwd,
+        .repo_root = repo_root,
+        .state_root = app.stateRoot(),
+        .codex_home = @import("platform").paths.codexHomeEnv() orelse "",
+        .additional_dirs = app.additionalDirs(),
+    });
 }
 
 fn startAbi(app: *app_mod.App, gpa: std.mem.Allocator) error{ OutOfMemory, InvalidPermissionRules }!AbiStart {
@@ -1568,8 +1590,32 @@ fn backgroundLabel(request: foreground.Request) []const u8 {
     return line[0..end];
 }
 
-fn printUnavailable(what: []const u8) void {
-    cmd_output.print("\x1b[33m{s} is not available on this path yet.\x1b[0m\n", .{what});
+fn runCatalogSkill(host: *const TurnHost, skills: ?*skill_catalog.Catalog, rest: []const u8) !bool {
+    const catalog = skills orelse return false;
+    const head = switch (skill_cli_adapter.parseSlashSyntax(rest)) {
+        .command => |value| value,
+        .not_a_command => return false,
+    };
+    const skill = catalog.find(head) orelse return false;
+    if (!skill.user_invocable or !host.app.skill_runtime.overrideState(head).userInvocable()) return false;
+    const values = skill_cli_adapter.parseSlashValues(host.allocator, std.mem.trim(u8, rest[head.len..], " \t")) catch |err| {
+        cmd_output.print("\x1b[31m/{s}: invalid Skill arguments: {s}\x1b[0m\n", .{ head, @errorName(err) });
+        return true;
+    };
+    defer {
+        for (values) |value| host.allocator.free(value);
+        host.allocator.free(values);
+    }
+    const arguments = if (values.len == 0) null else try std.json.Stringify.valueAlloc(host.allocator, .{ .values = values }, .{});
+    defer if (arguments) |owned| host.allocator.free(owned);
+    var invocation = std.mem.zeroes(sdk.types.RunInputV1);
+    invocation.struct_size = @sizeOf(sdk.types.RunInputV1);
+    invocation.kind_code = sdk.types.RUN_INPUT_SKILL;
+    invocation.skill_id = sdk.bytesView(skill.skill_id);
+    invocation.catalog_revision = sdk.bytesView(catalog.revision);
+    if (arguments) |encoded| invocation.arguments_json = sdk.bytesView(encoded);
+    try runTurnAbi(host, .skill, .{ .typed = invocation });
+    return true;
 }
 
 fn printEditableAbi(host: *const TurnHost) void {
