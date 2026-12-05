@@ -1651,7 +1651,7 @@ pub struct metask_agentcore_skill_source_v1 {
     pub source_instance_id: metask_agentcore_bytes_view_v1,
     pub priority: i32,
     pub reserved0: u32,
-    pub reserved: [u64; 2usize],
+    pub skill_namespace: metask_agentcore_bytes_view_v1,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -1671,8 +1671,8 @@ const _: () = {
         [::std::mem::offset_of!(metask_agentcore_skill_source_v1, priority) - 40usize];
     ["Offset of field: metask_agentcore_skill_source_v1::reserved0"]
         [::std::mem::offset_of!(metask_agentcore_skill_source_v1, reserved0) - 44usize];
-    ["Offset of field: metask_agentcore_skill_source_v1::reserved"]
-        [::std::mem::offset_of!(metask_agentcore_skill_source_v1, reserved) - 48usize];
+    ["Offset of field: metask_agentcore_skill_source_v1::skill_namespace"]
+        [::std::mem::offset_of!(metask_agentcore_skill_source_v1, skill_namespace) - 48usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

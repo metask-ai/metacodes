@@ -6879,7 +6879,6 @@ test "L2 Revision 10 catalog resolves one Workspace authority and rejects reserv
         .source_instance_id = sdk.bytesView("consumer.claude.compatible"),
         .priority = 0,
         .reserved0 = 0,
-        .reserved = [_]u64{0} ** 2,
     };
     query.additional_sources = @ptrCast(&explicit_source);
     query.additional_source_count = 1;
@@ -6915,7 +6914,6 @@ test "L2 Revision 10 catalog resolves one Workspace authority and rejects reserv
         .source_instance_id = sdk.bytesView("consumer.codex.compatible"),
         .priority = 0,
         .reserved0 = 0,
-        .reserved = [_]u64{0} ** 2,
     };
     const explicit_sources = [_]wire.SkillSourceV1{ explicit_source, conflict_source };
     query.additional_sources = &explicit_sources;
@@ -6999,7 +6997,6 @@ test "L2 Revision 26 Skill source priorities pick the Host's winner through the 
             .source_instance_id = sdk.bytesView("consumer.codex"),
             .priority = 0,
             .reserved0 = 0,
-            .reserved = [_]u64{0} ** 2,
         },
         .{
             .struct_size = @sizeOf(wire.SkillSourceV1),
@@ -7008,7 +7005,6 @@ test "L2 Revision 26 Skill source priorities pick the Host's winner through the 
             .source_instance_id = sdk.bytesView("consumer.claude"),
             .priority = 0,
             .reserved0 = 0,
-            .reserved = [_]u64{0} ** 2,
         },
         .{
             .struct_size = @sizeOf(wire.SkillSourceV1),
@@ -7017,7 +7013,6 @@ test "L2 Revision 26 Skill source priorities pick the Host's winner through the 
             .source_instance_id = sdk.bytesView("consumer.user.claude"),
             .priority = std.math.maxInt(i32),
             .reserved0 = 0,
-            .reserved = [_]u64{0} ** 2,
         },
     };
     var query = wire.SkillCatalogQueryV1{
@@ -7139,9 +7134,9 @@ test "L2 Revision 26 Skill source priorities pick the Host's winner through the 
         try std.testing.expect(found_default);
     }
 
-    // The words beside `priority` stay reserved.
+    // `reserved0` stays reserved, and a namespace must be one name segment.
     for ([_]u8{ 0, 1 }) |field| {
-        if (field == 0) sources[0].reserved0 = 1 else sources[0].reserved[1] = 1;
+        if (field == 0) sources[0].reserved0 = 1 else sources[0].skill_namespace = sdk.bytesView("bad:ns");
         var rejected: ?*wire.SkillCatalogHandle = null;
         var rejected_descriptor = std.mem.zeroes(wire.OwnedBytesV1);
         try std.testing.expectEqual(
@@ -7152,7 +7147,7 @@ test "L2 Revision 26 Skill source priorities pick the Host's winner through the 
         try std.testing.expectEqual(@as(u64, 0), rejected_descriptor.len);
         api.bufferRelease()(&diagnostic);
         sources[0].reserved0 = 0;
-        sources[0].reserved[1] = 0;
+        sources[0].skill_namespace = sdk.bytesView("");
     }
 
     // Authorization and execution use the same winner the descriptor names.
@@ -7384,7 +7379,6 @@ test "L2 Revision 10 Skill execution pins content and incomplete observation pre
         .source_instance_id = sdk.bytesView("temporary.unavailable"),
         .priority = 0,
         .reserved0 = 0,
-        .reserved = [_]u64{0} ** 2,
     };
     query.additional_sources = @ptrCast(&unavailable_source);
     query.additional_source_count = 1;
@@ -22720,6 +22714,96 @@ test "L2 skill policy states: on lists name and description, name-only lists the
     var result = std.mem.zeroes(wire.RunResultV1);
     try std.testing.expect(fixture.api.session().runSkill(host.session, 4, sdk.bytesView(off_ids.skill_id), sdk.bytesView(off_ids.revision), sdk.bytesView(""), &options, &result, &diagnostic) != wire.STATUS_OK);
     try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+}
+
+test "L2 skill source namespaces: same-named Skills from two namespaced sources and the workspace coexist as namespace:name, and RUN_INPUT_SKILL runs the one named" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const root = fixture.settings.root;
+    try writeSkillFixture(a, root, "deploy", "---\nname: deploy\ndescription: Workspace deploy\n---\nWorkspace deploy body.");
+    const alpha_root = try std.fs.path.join(a, &.{ root, "plugins", "alpha", "skills" });
+    defer a.free(alpha_root);
+    const beta_root = try std.fs.path.join(a, &.{ root, "plugins", "beta", "skills" });
+    defer a.free(beta_root);
+    inline for (.{ .{ "alpha", "Alpha" }, .{ "beta", "Beta" } }) |plugin| {
+        const dir = try std.fs.path.join(a, &.{ root, "plugins", plugin[0], "skills", "deploy" });
+        defer a.free(dir);
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, dir);
+        const file = try std.fs.path.join(a, &.{ dir, "SKILL.md" });
+        defer a.free(file);
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = file, .data = "---\nname: deploy\ndescription: " ++ plugin[1] ++ " deploy\n---\n" ++ plugin[1] ++ " deploy body." });
+    }
+
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, root, &.{}, null, &callbacks, null);
+    defer host.deinit();
+
+    var sources = [_]wire.SkillSourceV1{
+        .{ .struct_size = @sizeOf(wire.SkillSourceV1), .scope_code = wire.SKILL_SOURCE_WORKSPACE, .root = sdk.bytesView(alpha_root), .source_instance_id = sdk.bytesView("plugin.alpha"), .priority = 0, .reserved0 = 0, .skill_namespace = sdk.bytesView("alpha") },
+        .{ .struct_size = @sizeOf(wire.SkillSourceV1), .scope_code = wire.SKILL_SOURCE_WORKSPACE, .root = sdk.bytesView(beta_root), .source_instance_id = sdk.bytesView("plugin.beta"), .priority = 0, .reserved0 = 0, .skill_namespace = sdk.bytesView("beta") },
+    };
+    var query = wire.SkillCatalogQueryV1{
+        .struct_size = @sizeOf(wire.SkillCatalogQueryV1),
+        .reserved0 = 0,
+        .workspace_root = sdk.bytesView(root),
+        .workspace_home = sdk.bytesView(root),
+        .workspace_epoch = sdk.bytesView("skill-namespace-epoch"),
+        .additional_sources = &sources,
+        .additional_source_count = sources.len,
+        .default_user_source_priority = 0,
+        .default_workspace_source_priority = 0,
+    };
+    var catalog: ?*wire.SkillCatalogHandle = null;
+    var descriptor = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&descriptor);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.skill().resolveCatalog()(host.runtime, &query, &catalog, &descriptor, &diagnostic));
+    defer if (catalog) |handle| {
+        _ = fixture.api.skill().releaseCatalog()(handle, &diagnostic);
+    };
+    const descriptor_bytes = try sdk.borrowedBytes(.{ .ptr = descriptor.ptr, .len = descriptor.len });
+    var policy = try DecodedSkillPolicy.init(a, descriptor_bytes);
+    defer policy.deinit();
+    try std.testing.expectEqual(@as(usize, 3), policy.catalog.value.skills.len);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.skill().bindPolicy()(host.session, catalog, &policy.policy, &diagnostic));
+
+    try runControlText(&fixture, host.session, 1, "which deploy?");
+    const listed = try requestBody(server, 0);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "- alpha:deploy: Alpha deploy\\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "- beta:deploy: Beta deploy\\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "- deploy: Workspace deploy\\n") != null);
+
+    const alpha = try extractCatalogIdentities(a, descriptor_bytes, "alpha:deploy");
+    defer a.free(alpha.revision);
+    defer a.free(alpha.skill_id);
+    host.next_run_id = 2;
+    const ran = try runForkSkill(&fixture, &host, alpha.skill_id, alpha.revision);
+    try std.testing.expectEqual(wire.STOP_END_TURN, ran.stop_reason_code);
+    const alpha_body = try requestBody(server, 1);
+    try std.testing.expect(std.mem.indexOf(u8, alpha_body, "Alpha deploy body.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, alpha_body, "Beta deploy body.") == null);
+    try std.testing.expect(std.mem.indexOf(u8, alpha_body, "Workspace deploy body.") == null);
+
+    sources[1].skill_namespace = sdk.bytesView("alpha");
+    var conflicting: ?*wire.SkillCatalogHandle = null;
+    var conflicting_descriptor = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&conflicting_descriptor);
+    if (fixture.api.skill().resolveCatalog()(host.runtime, &query, &conflicting, &conflicting_descriptor, &diagnostic) == wire.STATUS_OK) {
+        defer if (conflicting) |handle| {
+            _ = fixture.api.skill().releaseCatalog()(handle, &diagnostic);
+        };
+        var conflicted = try sdk.decodeSkillCatalog(a, try sdk.borrowedBytes(.{ .ptr = conflicting_descriptor.ptr, .len = conflicting_descriptor.len }));
+        defer conflicted.deinit();
+        for (conflicted.value.skills) |skill| try std.testing.expect(!std.mem.eql(u8, skill.invocation_name, "alpha:deploy"));
+    }
 }
 
 const ForkSkillIds = struct { skill_id: []const u8, revision: []const u8 };

@@ -174,7 +174,8 @@ optional-capability negotiation, or compatibility shim:
   update_credential, and rewind_to_user_message entries are mandatory;
 - `SkillSourceV1`, `SkillPolicyV1`, and `SkillCatalogQueryV1` are respectively
   64, 56, and 80 bytes; `SkillSourceV1` replaces its first reserved word with
-  the `int32_t` `priority` (offset 40) and a zero `reserved0` (offset 44), and
+  the `int32_t` `priority` (offset 40) and a zero `reserved0` (offset 44) and
+  its last two with the `skill_namespace` view (offset 48), and
   `SkillCatalogQueryV1` its last reserved word with the `int32_t`
   `default_user_source_priority` (offset 72) and
   `default_workspace_source_priority` (offset 76);
@@ -2117,7 +2118,16 @@ The Host may add at most 64 `SkillSourceV1` local directories. Each source has
 scope `SKILL_SOURCE_USER` or `SKILL_SOURCE_WORKSPACE` and a 1..128 byte stable
 ASCII `source_instance_id` using letters, digits, `.`, `_`, `:`, or `-`.
 Duplicate canonical roots or source ids are invalid. `SkillSourceV1.reserved0`
-and `reserved[]` must be zero.
+must be zero.
+
+`SkillSourceV1.skill_namespace` is empty or one name segment (letters, digits,
+`_` and `-`, starting with a letter, digit or `_`, no `:`; anything else is
+`INVALID_ARGUMENT`). A namespaced source publishes every Skill as
+`<namespace>:<name>`, the invocation name the CLI gives a plugin's Skills, and
+that full name is what ranks, conflicts, appears to the model and is run: two
+plugins' `deploy` Skills and the Workspace's `deploy` coexist as
+`alpha:deploy`, `beta:deploy` and `deploy`. Which plugins are enabled and where
+their Skills live is the Host's to read; AgentCore takes the source list.
 
 Every source, default or additional, has a signed 32-bit source priority
 (Revision 26, #390). `SkillSourceV1.priority` sets it for an additional

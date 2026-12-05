@@ -384,6 +384,7 @@ pub const AdditionalSource = struct {
     scope: AuthorityScope,
     source_instance_id: []const u8,
     priority: i32 = DEFAULT_SOURCE_PRIORITY,
+    namespace: []const u8 = "",
 };
 
 /// Maps a scope and a source priority onto the shared catalog's single
@@ -434,7 +435,8 @@ fn agentCoreSources(
 
     for (additional) |source| {
         if (source.root.len == 0 or !std.fs.path.isAbsolute(source.root) or
-            !validSourceInstanceId(source.source_instance_id))
+            !validSourceInstanceId(source.source_instance_id) or
+            !validNamespace(source.namespace))
             return error.InvalidSource;
         for (sources[0..next]) |existing| {
             if (std.mem.eql(u8, existing.root, source.root) or
@@ -449,10 +451,16 @@ fn agentCoreSources(
             },
             .priority = catalogPriority(source.scope, source.priority),
             .source_instance_id = source.source_instance_id,
+            .namespace = source.namespace,
         };
         next += 1;
     }
     return sources[0..next];
+}
+
+pub fn validNamespace(value: []const u8) bool {
+    if (value.len == 0) return true;
+    return catalog.validInvocationName(value) and std.mem.indexOfScalar(u8, value, ':') == null;
 }
 
 pub fn validSourceInstanceId(value: []const u8) bool {

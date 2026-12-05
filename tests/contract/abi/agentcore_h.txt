@@ -1,4 +1,4 @@
-agentcore.h sha256 efb53648015cd7161d1a93bb34e5971565c17bf036e608931b1b7f90527043ca
+agentcore.h sha256 b1227d449214d9a70b8783369ff3099337549a547f85a45253f65085af64be0a
 
 opaque metask_agentcore_runtime
 
@@ -378,7 +378,7 @@ struct metask_agentcore_skill_source_v1 size 64 align 8
     24  16 source_instance_id: metask_agentcore_bytes_view_v1
     40   4 priority: i32
     44   4 reserved0: u32
-    48  16 reserved: [2]u64
+    48  16 skill_namespace: metask_agentcore_bytes_view_v1
 
 struct metask_agentcore_skill_catalog_query_v1 size 80 align 8
      0   4 struct_size: u32

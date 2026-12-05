@@ -22,6 +22,11 @@ empty `### Migration`.
   `skillOverrides` states. `name_only` lists a Skill's name without its
   description, `user_invocable_only` hides it from the model and runs it only
   as `RUN_INPUT_SKILL`, `off` runs it neither way. Null keeps today's behavior.
+- `SkillSourceV1.skill_namespace` (offset 48, from the last two reserved
+  words; the struct stays 64 bytes): a namespaced source publishes its Skills
+  as `<namespace>:<name>`, as the CLI names a plugin's Skills, so same-named
+  Skills from different plugins and the Workspace coexist. Empty keeps today's
+  names.
 
 ### Changed
 

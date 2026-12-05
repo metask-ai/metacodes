@@ -16,7 +16,9 @@ status, compatibility boundaries, and entry points are defined by
   Skill names its base directory.** `SkillPolicyV1.granted_skill_states` gives
   every granted Skill one of the CLI's `skillOverrides` states (`on`,
   `name-only`, `user-invocable-only`, `off`); an inline Skill's body starts with
-  `Base directory for this skill: <dir>` as in the CLI
+  `Base directory for this skill: <dir>` as in the CLI; and a Skill source can
+  carry a namespace, publishing its Skills as `<namespace>:<name>` like a
+  plugin's in the CLI
   ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **WebSearch on OpenAI Chat Completions and Responses routes (#1164).** A
   route on the OpenAI wire offers WebSearch while its provider also serves the

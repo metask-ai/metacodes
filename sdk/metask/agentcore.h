@@ -945,7 +945,8 @@ typedef struct {
     metask_agentcore_bytes_view_v1 source_instance_id;
     int32_t priority;
     uint32_t reserved0;
-    uint64_t reserved[2];
+    /* Empty, or the prefix of every Skill's invocation name: "<namespace>:<name>". */
+    metask_agentcore_bytes_view_v1 skill_namespace;
 } metask_agentcore_skill_source_v1;
 
 /* Resolves one complete Workspace authority. The raw function-table slot keeps
@@ -1993,7 +1994,7 @@ METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_skill_catalog_query_v1, default_
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_skill_catalog_query_v1, default_workspace_source_priority, 76);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_skill_source_v1, priority, 40);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_skill_source_v1, reserved0, 44);
-METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_skill_source_v1, reserved, 48);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_skill_source_v1, skill_namespace, 48);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_mcp_selector_v1, tool_name, 40);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_input_part_v1, text, 8);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_input_part_v1, media_type, 24);

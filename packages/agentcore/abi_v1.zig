@@ -5935,8 +5935,7 @@ fn parseAdditionalSkillSources(
     const sources = try scratch.alloc(skill_catalog_handles.AdditionalSource, count);
     for (raw_sources, sources) |raw, *source| {
         if (raw.struct_size != @sizeOf(wire.SkillSourceV1) or
-            raw.reserved0 != 0 or
-            !allZero(raw.reserved)) return error.InvalidArgument;
+            raw.reserved0 != 0) return error.InvalidArgument;
         const scope: skill_catalog_handles.AuthorityScope = switch (raw.scope_code) {
             wire.SKILL_SOURCE_USER => .user,
             wire.SKILL_SOURCE_WORKSPACE => .workspace,
@@ -5952,9 +5951,16 @@ fn parseAdditionalSkillSources(
             raw.source_instance_id.len,
             wire.MAX_SESSION_METADATA_BYTES_V1,
         );
+        try addMetadata(
+            metadata_total,
+            raw.skill_namespace.len,
+            wire.MAX_SESSION_METADATA_BYTES_V1,
+        );
         const root = try text(raw.root);
         const source_instance_id = try text(raw.source_instance_id);
-        if (root.len == 0 or !skill_catalog_handles.validSourceInstanceId(source_instance_id))
+        const namespace = try text(raw.skill_namespace);
+        if (root.len == 0 or !skill_catalog_handles.validSourceInstanceId(source_instance_id) or
+            !skill_catalog_handles.validNamespace(namespace))
             return error.InvalidArgument;
         const canonical = skill_catalog_handles.CanonicalWorkspace.init(
             scratch,
@@ -5969,6 +5975,7 @@ fn parseAdditionalSkillSources(
             .scope = scope,
             .source_instance_id = source_instance_id,
             .priority = raw.priority,
+            .namespace = namespace,
         };
         // `scratch` is an Arena in every caller; the canonical strings remain
         // live through the synchronous query and are released with the Arena.

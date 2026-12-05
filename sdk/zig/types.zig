@@ -1130,7 +1130,7 @@ pub const SkillSourceV1 = extern struct {
     source_instance_id: BytesViewV1,
     priority: i32,
     reserved0: u32,
-    reserved: [2]u64,
+    skill_namespace: BytesViewV1 = .{ .ptr = null, .len = 0 },
 };
 
 /// Resolves the complete effective Catalog for one Workspace authority.
@@ -2123,8 +2123,8 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 72), @offsetOf(SkillCatalogQueryV1, "default_user_source_priority"));
     try std.testing.expectEqual(@as(usize, 76), @offsetOf(SkillCatalogQueryV1, "default_workspace_source_priority"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(SkillSourceV1, "priority"));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(SkillSourceV1, "skill_namespace"));
     try std.testing.expectEqual(@as(usize, 44), @offsetOf(SkillSourceV1, "reserved0"));
-    try std.testing.expectEqual(@as(usize, 48), @offsetOf(SkillSourceV1, "reserved"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(RunInputPartV1, "text"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(RunInputPartV1, "media_type"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(RunInputPartV1, "data"));
