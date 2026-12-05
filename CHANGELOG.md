@@ -12,6 +12,11 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **`metacodes uninstall` removes the current install.** The new subcommand
+  verifies the install record, refuses while another process runs from the
+  prefix, removes only this install's own launcher, and preserves an outside
+  state root. Windows cleanup starts after the CLI exits.
+
 - **WebSearch on OpenAI Chat Completions and Responses routes (#1164).** A
   route on the OpenAI wire offers WebSearch while its provider also serves the
   same model over Anthropic Messages at the same scheme, host and port with

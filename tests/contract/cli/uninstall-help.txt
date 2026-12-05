@@ -1,0 +1,10 @@
+$ metacodes --state-dir <ROOT>/state uninstall --help
+exit: 0
+--- stdout
+usage: metacodes uninstall
+
+Removes this install, including a state root inside its prefix. An outside
+state root is kept. Only this install's own launcher is removed. The command
+refuses while another session or this install's TinyKG service is running.
+On Windows, removal starts when this command exits.
+--- stderr
