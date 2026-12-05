@@ -48,8 +48,7 @@ pub fn driverFn(host: *SessionHost, ctx: *anyopaque) void {
         var submission: ?@import("../web/submission.zig").Submission = null;
         defer if (submission) |*message| message.deinit(infra);
         if (batch.run_planned) {
-            if (!web_session.prepareAbiBatch(abi, wb, infra, &batch)) continue;
-            web_session.beginPlannedRun(wb, &batch);
+            if (!web_session.startAbiPlannedRun(abi, wb, infra, &batch)) continue;
         } else {
             submission = host.inbox.popFront() orelse abi.takeLeadSubmission(infra) orelse {
                 time.sleepMs(50);

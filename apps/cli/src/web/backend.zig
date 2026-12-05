@@ -15,7 +15,7 @@
 //!   {"v":1,"type":"ui_request","id":N,"kind":"...","request":{...}} — requester 发起
 //!   {"v":1,"type":"ui_request_closed","id":N,"outcome":"answered"|"cancelled"}
 //!                                                                  — 回答/中断(重放时关对话框)
-//! Run 编号同 SessionHost:每会话从 1 起,driver 在 Run 开始时 beginRun(随即写 user_message),
+//! Run 编号从已恢复下界与本地计数之后接续,driver 在 Run 开始时 beginRun(随即写 user_message),
 //! endRun 写 run_done;其间 emit 的内核事件都带这个 run_id。本宿主不收 trace ID,故无 trace_id。
 //! 浏览器回填的 JSON 由 wire.parseResponse 解析。
 //!
@@ -189,10 +189,20 @@ pub const WebBackend = struct {
     /// SessionHost numbers them) and returns its id. The caller journals its
     /// `user_message` lines next, unless a macro or `/retry` started it.
     pub fn beginRun(self: *WebBackend) u64 {
+        const run_id = self.nextRunId(0) catch @panic("RunIdExhausted");
+        self.beginRunAt(run_id);
+        return run_id;
+    }
+
+    pub fn nextRunId(self: *const WebBackend, last_run_id: u64) error{RunIdExhausted}!u64 {
+        return std.math.add(u64, @max(self.runs, last_run_id), 1) catch error.RunIdExhausted;
+    }
+
+    pub fn beginRunAt(self: *WebBackend, run_id: u64) void {
         std.debug.assert(self.current_run.load(.acquire) == 0);
-        self.runs += 1;
-        self.current_run.store(self.runs, .release);
-        return self.runs;
+        std.debug.assert(run_id > self.runs);
+        self.runs = run_id;
+        self.current_run.store(run_id, .release);
     }
 
     /// The Run in progress, 0 between Runs.

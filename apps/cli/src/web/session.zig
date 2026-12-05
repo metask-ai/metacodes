@@ -311,6 +311,10 @@ pub const CommandBatch = struct {
 pub fn beginPlannedRun(wb: *WebBackend, batch: *const CommandBatch) void {
     std.debug.assert(batch.run_planned);
     const run_id = wb.beginRun();
+    journalPlannedRun(wb, batch, run_id);
+}
+
+fn journalPlannedRun(wb: *WebBackend, batch: *const CommandBatch, run_id: u64) void {
     for (batch.echoes.items) |echo| {
         wb.journalHost(.{ .user_message = .{ .run_id = run_id, .text = echo.text, .replaces = echo.replaces } });
     }
@@ -772,12 +776,16 @@ pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_
 }
 
 pub fn startAbiSubmission(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_alloc: std.mem.Allocator, submission: *const Submission) bool {
+    const run_id = wb.nextRunId(abi.session.last_run_id) catch |err| {
+        journalRejected(wb, submission, @errorName(err));
+        return false;
+    };
     if (!applySubmissionConfig(app, wb, web_alloc, submission, abi)) return false;
     abi.follow(app) catch {
         journalRejected(wb, submission, abi.session.lastRefusal());
         return false;
     };
-    const run_id = wb.beginRun();
+    wb.beginRunAt(run_id);
     wb.journalHost(.{ .user_message = .{ .run_id = run_id, .text = submission.text } });
     return true;
 }
@@ -920,6 +928,18 @@ pub fn prepareAbiBatch(abi: *WebAbi, wb: *WebBackend, allocator: std.mem.Allocat
         abiCommandFailed(abi, wb, "prompt", err);
         return false;
     };
+    return true;
+}
+
+pub fn startAbiPlannedRun(abi: *WebAbi, wb: *WebBackend, allocator: std.mem.Allocator, batch: *CommandBatch) bool {
+    std.debug.assert(batch.run_planned);
+    const run_id = wb.nextRunId(abi.session.last_run_id) catch |err| {
+        abiCommandFailed(abi, wb, "run", err);
+        return false;
+    };
+    if (!prepareAbiBatch(abi, wb, allocator, batch)) return false;
+    wb.beginRunAt(run_id);
+    journalPlannedRun(wb, batch, run_id);
     return true;
 }
 
@@ -1169,8 +1189,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
         var msg: ?Submission = null;
         defer if (msg) |*m| m.deinit(web_alloc);
         if (batch.run_planned) {
-            if (!prepareAbiBatch(&abi, wb, web_alloc, &batch)) continue;
-            beginPlannedRun(wb, &batch);
+            if (!startAbiPlannedRun(&abi, wb, web_alloc, &batch)) continue;
         } else {
             // ── 空闲期:等消息 ──────────────────────────────────────────────
             // abort 二义:user_ctrl_c=真 SIGINT(退出进程)vs user_interrupt=浏览器 Stop

@@ -28,6 +28,7 @@ const core = @import("test_core");
 const pnet = @import("platform").net;
 const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
+const sdk = @import("agentcore-sdk");
 
 const START_MODEL = "claude-sonnet-4-20250514";
 const TURN_MODEL = "claude-opus-4-6";
@@ -247,6 +248,292 @@ fn roundtrip(a: std.mem.Allocator, port: u16, raw: []const u8, until: ?[]const u
 fn responseBody(resp: []const u8) []const u8 {
     const sep = std.mem.indexOf(u8, resp, "\r\n\r\n") orelse return "";
     return resp[sep + 4 ..];
+}
+
+const DefaultRunHost = struct {
+    resources: *cc.web_abi_host.OwnedBackend,
+    abi: cc.web_session.WebAbi,
+
+    fn open(app: *cc.app_module.App, saved: bool) !DefaultRunHost {
+        const a = std.testing.allocator;
+        const resources = try cc.web_abi_host.OwnedBackend.create(a);
+        resources.backend.abort = &app.abort;
+        const session = try openDefaultRunSession(app, saved, resources.callbacks());
+        return .{ .resources = resources, .abi = .{ .gpa = a, .session = session } };
+    }
+
+    fn close(self: *DefaultRunHost) !void {
+        try self.abi.session.close();
+        self.abi.deinit();
+    }
+};
+
+const RUN_ID_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"resume\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":7,\"output_tokens\":0}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+fn openDefaultRunSession(app: *cc.app_module.App, saved: bool, host: cc.abi_session.OwnedHost) !*cc.abi_session.Session {
+    const kernel = cc.kernel_runtime.started() orelse {
+        host.release(host.callbacks.ctx);
+        return error.RuntimeNotStarted;
+    };
+    return cc.abi_session.Session.open(std.testing.allocator, kernel.api, kernel.runtime, .{
+        .provider_kind_code = sdk.types.PROVIDER_ANTHROPIC,
+        .permission_mode_code = sdk.types.PERMISSION_DEFAULT,
+        .api_key = app.api_key,
+        .base_url = app.api_client.base_url,
+        .workspace_root = app.cwdAbs(),
+        .workspace_home = app.homeDir(),
+        .model = app.activeModel(),
+        .allowed_tools = &cc.host_tools.builtin,
+        .saved_session_id = if (saved) app.session_id.asSlice() else "",
+        .new_session_id = if (saved) "" else app.session_id.asSlice(),
+        .reload_hooks = false,
+        .callback_flags = sdk.types.CALLBACK_FLAGS_ALL,
+    }, host);
+}
+
+fn runGoal(session: *cc.abi_session.Session, arena: std.mem.Allocator) !sdk.protocol.Goal {
+    var out = std.mem.zeroes(sdk.types.OwnedBytesV1);
+    defer session.api.bufferRelease()(&out);
+    var diagnostic = std.mem.zeroes(sdk.types.OwnedBytesV1);
+    defer session.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(sdk.types.STATUS_OK, session.api.goal().get()(session.handle, &out, &diagnostic));
+    return (try sdk.protocol.decodeGoalDocument(arena, out.ptr.?[0..@intCast(out.len)])).goal orelse error.MissingGoal;
+}
+
+fn setRunGoal(session: *cc.abi_session.Session) !void {
+    var request_goal = std.mem.zeroes(sdk.types.GoalSetV1);
+    request_goal.struct_size = @sizeOf(sdk.types.GoalSetV1);
+    request_goal.objective = sdk.bytesView("final objective");
+    var diagnostic = std.mem.zeroes(sdk.types.OwnedBytesV1);
+    defer session.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(sdk.types.STATUS_OK, session.api.goal().set()(session.handle, &request_goal, &diagnostic));
+}
+
+fn expectRunHistory(app: *cc.app_module.App, expected: u64) !void {
+    const kernel = cc.kernel_runtime.started() orelse return error.RuntimeNotStarted;
+    const a = std.testing.allocator;
+    for (0..@intCast(expected)) |offset| {
+        const request_json = try std.json.Stringify.valueAlloc(a, .{ .cwd = app.cwdAbs(), .session_id = app.session_id.asSlice(), .offset = offset, .limit = 1 }, .{});
+        defer a.free(request_json);
+        var out = std.mem.zeroes(sdk.types.OwnedBytesV1);
+        defer kernel.api.bufferRelease()(&out);
+        var diagnostic = std.mem.zeroes(sdk.types.OwnedBytesV1);
+        defer kernel.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(sdk.types.STATUS_OK, kernel.api.transcript().readMessages()(kernel.runtime, sdk.bytesView(request_json), &out, &diagnostic));
+        var doc = try std.json.parseFromSlice(std.json.Value, a, out.ptr.?[0..@intCast(out.len)], .{});
+        defer doc.deinit();
+        try std.testing.expectEqual(@as(i64, @intCast(expected)), doc.value.object.get("total").?.integer);
+        const messages = doc.value.object.get("messages").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), messages.len);
+        if (offset == 0) {
+            const blocks = messages[0].object.get("blocks").?.array.items;
+            try std.testing.expectEqualStrings("user", messages[0].object.get("role").?.string);
+            try std.testing.expectEqualStrings("participant", messages[0].object.get("origin").?.string);
+            var input_count: usize = 0;
+            for (blocks) |block| {
+                if (block.object.get("text")) |text| {
+                    if (std.mem.eql(u8, text.string, "first input")) input_count += 1;
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 1), input_count);
+        }
+    }
+}
+
+const RestoredInput = enum { message, batch, history, history_only };
+
+fn finishDefaultRun(host: *DefaultRunHost, app: *cc.app_module.App, kind: RestoredInput, text: []const u8) !void {
+    const wb = &host.resources.backend;
+    var batch: cc.web_session.CommandBatch = .{};
+    defer batch.deinit(std.testing.allocator);
+    switch (kind) {
+        .message => try std.testing.expect(cc.web_session.startAbiSubmission(app, &host.abi, wb, std.testing.allocator, &.{ .text = @constCast(text) })),
+        .batch, .history => {
+            cc.web_session.execAbiCommand(app, &host.abi, wb, std.testing.allocator, text, &batch);
+            if (kind == .history) batch.run_kind = .history;
+            try std.testing.expect(cc.web_session.startAbiPlannedRun(&host.abi, wb, std.testing.allocator, &batch));
+        },
+        .history_only => {
+            batch.run_planned = true;
+            batch.run_kind = .history;
+            try std.testing.expect(cc.web_session.startAbiPlannedRun(&host.abi, wb, std.testing.allocator, &batch));
+        },
+    }
+    const result = (if (kind == .history or kind == .history_only)
+        cc.web_session.runAbiHistory(host.abi.session, &app.abort, wb.runId())
+    else if (kind == .batch)
+        cc.web_session.runAbiInputs(host.abi.session, &app.abort, wb.runId(), batch.inputs.items)
+    else
+        cc.web_session.runAbi(host.abi.session, &app.abort, wb.runId(), text)) catch |err| {
+        std.debug.print("real restored Run refused: {s}: {s}\n", .{ @errorName(err), host.abi.session.lastRefusal() });
+        cc.web_session.announceRunFailed(wb, @errorName(err));
+        return err;
+    };
+    wb.endRun(.{ .stop_reason = "end_turn" });
+    try std.testing.expectEqual(sdk.types.STOP_END_TURN, result.stop_reason_code);
+}
+
+fn expectRestoredRun(kind: RestoredInput, local_floor: u64) !void {
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{ RUN_ID_SSE, RUN_ID_SSE });
+    defer fx.deinit();
+    var live: ?DefaultRunHost = try DefaultRunHost.open(fx.app, false);
+    defer if (live) |*host| host.close() catch unreachable;
+    try setRunGoal(live.?.abi.session);
+    try finishDefaultRun(&live.?, fx.app, .message, "first input");
+    const before = try runGoal(live.?.abi.session, fx.arena.allocator());
+    try std.testing.expectEqual(@as(u64, 10), before.tokens_used);
+    try std.testing.expectEqual(sdk.protocol.GoalStatus.active, before.status);
+    try std.testing.expect(before.token_budget == null);
+    try expectRunHistory(fx.app, 2);
+    try std.testing.expectEqual(@as(usize, 1), fx.mock.requestCount());
+    try live.?.close();
+    live = null;
+    live = try DefaultRunHost.open(fx.app, true);
+    const restored = try runGoal(live.?.abi.session, fx.arena.allocator());
+    try std.testing.expectEqualStrings(before.id, restored.id);
+    try std.testing.expectEqual(@as(u64, 10), restored.tokens_used);
+    try std.testing.expectEqual(@as(u64, 1), live.?.abi.session.last_run_id);
+    live.?.resources.backend.runs = local_floor;
+    try finishDefaultRun(&live.?, fx.app, kind, "continue");
+    const run_id = @max(@as(u64, 1), local_floor) + 1;
+    try std.testing.expectEqual(run_id, live.?.abi.session.last_run_id);
+    try std.testing.expectEqual(@as(u64, 0), live.?.resources.backend.runId());
+    const continued = try runGoal(live.?.abi.session, fx.arena.allocator());
+    try std.testing.expectEqualStrings(before.id, continued.id);
+    try std.testing.expectEqualStrings("final objective", continued.objective);
+    try std.testing.expectEqual(@as(u64, 20), continued.tokens_used);
+    try std.testing.expectEqual(sdk.protocol.GoalStatus.active, continued.status);
+    try std.testing.expect(continued.token_budget == null);
+    try expectRunHistory(fx.app, if (kind == .history_only) 3 else 4);
+    try std.testing.expectEqual(@as(usize, 2), fx.mock.requestCount());
+    const lines = (try live.?.resources.backend.journal.waitSince(std.testing.allocator, 0, 0)).?;
+    defer freeLines(std.testing.allocator, lines);
+    var user_count: usize = 0;
+    var done_count: usize = 0;
+    var core_count: usize = 0;
+    for (lines) |line| {
+        var doc = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, line, .{});
+        defer doc.deinit();
+        if (doc.value.object.get("run_id")) |value| {
+            try std.testing.expectEqual(@as(i64, @intCast(run_id)), value.integer);
+            core_count += 1;
+        }
+        const tag = doc.value.object.get("type").?.string;
+        if (std.mem.eql(u8, tag, "user_message") or std.mem.eql(u8, tag, "run_done")) {
+            try std.testing.expectEqual(@as(i64, @intCast(run_id)), doc.value.object.get("data").?.object.get("run_id").?.integer);
+            if (std.mem.eql(u8, tag, "user_message")) user_count += 1 else done_count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, if (kind == .history_only) 0 else 1), user_count);
+    try std.testing.expectEqual(@as(usize, 1), done_count);
+    try std.testing.expect(core_count > 0);
+    try live.?.close();
+    live = null;
+    live = try DefaultRunHost.open(fx.app, true);
+    try std.testing.expectEqual(run_id, live.?.abi.session.last_run_id);
+    const reopened = try runGoal(live.?.abi.session, fx.arena.allocator());
+    try std.testing.expectEqualStrings(before.id, reopened.id);
+    try std.testing.expectEqual(@as(u64, 20), reopened.tokens_used);
+    try expectRunHistory(fx.app, if (kind == .history_only) 3 else 4);
+    try std.testing.expectEqual(@as(usize, 2), fx.mock.requestCount());
+}
+
+test "L2 restored Run ids: resumes normal Web messages with the same Goal and event identity" {
+    try expectRestoredRun(.message, 0);
+}
+
+test "L2 restored Run ids: resumes planned Web batches with the same Goal and event identity" {
+    try expectRestoredRun(.batch, 0);
+}
+
+test "L2 restored Run ids: resumes current history with the same Goal and event identity" {
+    try expectRestoredRun(.history, 0);
+}
+
+test "L2 restored Run ids: continues history without fabricating a user record" {
+    try expectRestoredRun(.history_only, 0);
+}
+
+test "L2 restored Run ids: respects the larger local counter on all submission paths" {
+    for ([_]RestoredInput{ .message, .batch, .history, .history_only }) |kind| try expectRestoredRun(kind, 7);
+}
+
+fn expectExhaustedRun(kind: RestoredInput, restored_maximum: bool) !void {
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{RUN_ID_SSE});
+    defer fx.deinit();
+    var live: ?DefaultRunHost = try DefaultRunHost.open(fx.app, false);
+    defer if (live) |*host| host.close() catch unreachable;
+    try setRunGoal(live.?.abi.session);
+    if (restored_maximum) live.?.resources.backend.runs = std.math.maxInt(u64) - 1;
+    try finishDefaultRun(&live.?, fx.app, .message, "first input");
+    const before = try runGoal(live.?.abi.session, fx.arena.allocator());
+    try live.?.close();
+    live = null;
+    live = try DefaultRunHost.open(fx.app, true);
+    const session = live.?.abi.session;
+    const wb = &live.?.resources.backend;
+    const saved_id: u64 = if (restored_maximum) std.math.maxInt(u64) else 1;
+    try std.testing.expectEqual(saved_id, session.last_run_id);
+    if (!restored_maximum) wb.runs = std.math.maxInt(u64);
+    const local = wb.runs;
+    const directory = try session.sessionDirectory();
+    defer a.free(directory);
+    var file = try cc.session_checkpoint.File.init(a, directory);
+    defer file.deinit();
+    const bytes = try file.load();
+    defer a.free(bytes);
+    var batch: cc.web_session.CommandBatch = .{};
+    defer batch.deinit(a);
+    switch (kind) {
+        .message => try std.testing.expect(!cc.web_session.startAbiSubmission(fx.app, &live.?.abi, wb, a, &.{ .text = @constCast("refused") })),
+        .batch, .history, .history_only => {
+            if (kind != .history_only) cc.web_session.execAbiCommand(fx.app, &live.?.abi, wb, a, "refused", &batch);
+            batch.run_planned = true;
+            if (kind != .batch) batch.run_kind = .history;
+            try std.testing.expect(!cc.web_session.startAbiPlannedRun(&live.?.abi, wb, a, &batch));
+        },
+    }
+    try std.testing.expectEqual(local, wb.runs);
+    try std.testing.expectEqual(@as(u64, 0), wb.runId());
+    try std.testing.expectEqual(saved_id, session.last_run_id);
+    try session.refresh();
+    try std.testing.expectEqual(@as(u64, 2), session.message_count);
+    const after = try runGoal(session, fx.arena.allocator());
+    try std.testing.expectEqualStrings(before.id, after.id);
+    try std.testing.expectEqual(@as(u64, 10), after.tokens_used);
+    try expectRunHistory(fx.app, 2);
+    try std.testing.expectEqual(@as(usize, 1), fx.mock.requestCount());
+    const unchanged = try file.load();
+    defer a.free(unchanged);
+    try std.testing.expectEqualSlices(u8, bytes, unchanged);
+    const lines = (try wb.journal.waitSince(a, 0, 0)).?;
+    defer freeLines(a, lines);
+    try std.testing.expectEqual(@as(usize, 0), countLines(lines, "\"type\":\"user_message\""));
+    try std.testing.expectEqual(@as(usize, 0), countLines(lines, "\"type\":\"run_done\""));
+    try std.testing.expectEqual(@as(usize, 1), countLines(lines, "RunIdExhausted"));
+}
+
+test "L2 restored Run ids: refuses exhausted message IDs before user history or network changes" {
+    for ([_]bool{ false, true }) |restored| try expectExhaustedRun(.message, restored);
+}
+
+test "L2 restored Run ids: refuses exhausted batch IDs before user history or network changes" {
+    for ([_]bool{ false, true }) |restored| try expectExhaustedRun(.batch, restored);
+}
+
+test "L2 restored Run ids: refuses exhausted history IDs before appending pending text" {
+    for ([_]RestoredInput{ .history, .history_only }) |kind| {
+        for ([_]bool{ false, true }) |restored| try expectExhaustedRun(kind, restored);
+    }
 }
 
 fn postMessage(a: std.mem.Allocator, port: u16, body: []const u8) ![]u8 {
@@ -1077,6 +1364,10 @@ const DaemonHost = struct {
     }
 
     fn startWithCommands(self: *DaemonHost, app: *cc.app_module.App, commands: []const []const u8) !void {
+        return self.startConfigured(app, commands, null);
+    }
+
+    fn startConfigured(self: *DaemonHost, app: *cc.app_module.App, commands: []const []const u8, saved_default: ?bool) !void {
         const a = std.testing.allocator;
         const kernel = cc.kernel_runtime.started() orelse return error.RuntimeNotStarted;
         self.host = try SessionHost.create(a, app.session_id, @ptrCast(&self.dctx), cc.daemon_app_driver.driverFn, null, null);
@@ -1085,7 +1376,10 @@ const DaemonHost = struct {
         self.wb = &resources.backend;
         self.wb.abort = &app.abort;
         self.wb.usage_totals = &app.usage;
-        const session = try cc.web_session.openAbiSession(app, a, kernel, resources.callbacks());
+        const session = if (saved_default) |saved|
+            try openDefaultRunSession(app, saved, resources.callbacks())
+        else
+            try cc.web_session.openAbiSession(app, a, kernel, resources.callbacks());
         errdefer session.close() catch |err| std.debug.panic("failed daemon fixture destroy: {s}", .{@errorName(err)});
         self.abi = .{ .gpa = a, .session = session };
         errdefer self.abi.deinit();
@@ -1165,6 +1459,69 @@ const DaemonHost = struct {
         return error.TestTimedOutWaitingForJournal;
     }
 };
+
+fn expectDaemonRestoredRun(planned: bool) !void {
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{ RUN_ID_SSE, RUN_ID_SSE });
+    defer fx.deinit();
+    var live: ?DefaultRunHost = try DefaultRunHost.open(fx.app, false);
+    defer if (live) |*host| host.close() catch unreachable;
+    try setRunGoal(live.?.abi.session);
+    try finishDefaultRun(&live.?, fx.app, .message, "first input");
+    const before = try runGoal(live.?.abi.session, fx.arena.allocator());
+    try std.testing.expectEqual(@as(u64, 10), before.tokens_used);
+    try expectRunHistory(fx.app, 2);
+    try std.testing.expectEqual(@as(usize, 1), fx.mock.requestCount());
+    try live.?.close();
+    live = null;
+    var daemon: DaemonHost = undefined;
+    try daemon.startConfigured(fx.app, if (planned) &.{"continue"} else &.{}, true);
+    var stopped = false;
+    defer if (!stopped) daemon.stop();
+    if (!planned) {
+        const response = try postMessage(a, daemon.srv.port, "{\"text\":\"continue\"}");
+        defer a.free(response);
+        try std.testing.expect(std.mem.indexOf(u8, response, "200 OK") != null);
+    }
+    const lines = try daemon.linesUntil(a, 0, "\"run_done\"");
+    defer freeLines(a, lines);
+    var open: ?u64 = null;
+    var runs: u64 = 1;
+    for (lines) |line| try checkWireLine(a, line, &open, &runs);
+    try std.testing.expect(open == null);
+    try std.testing.expectEqual(@as(u64, 2), runs);
+    try std.testing.expectEqual(@as(usize, 1), countLines(lines, "\"type\":\"user_message\""));
+    try std.testing.expectEqual(@as(usize, 1), countLines(lines, "\"type\":\"run_done\""));
+    daemon.host.stopDriver();
+    const after = try runGoal(daemon.abi.session, fx.arena.allocator());
+    try std.testing.expectEqualStrings(before.id, after.id);
+    try std.testing.expectEqualStrings("final objective", after.objective);
+    try std.testing.expectEqual(@as(u64, 20), after.tokens_used);
+    try std.testing.expectEqual(sdk.protocol.GoalStatus.active, after.status);
+    try std.testing.expect(after.token_budget == null);
+    try std.testing.expectEqual(@as(u64, 2), daemon.abi.session.last_run_id);
+    try expectRunHistory(fx.app, 4);
+    try std.testing.expectEqual(@as(usize, 2), fx.mock.requestCount());
+    daemon.stop();
+    stopped = true;
+    fx.app.abort.reset();
+    live = try DefaultRunHost.open(fx.app, true);
+    try std.testing.expectEqual(@as(u64, 2), live.?.abi.session.last_run_id);
+    const reopened = try runGoal(live.?.abi.session, fx.arena.allocator());
+    try std.testing.expectEqualStrings(before.id, reopened.id);
+    try std.testing.expectEqual(@as(u64, 20), reopened.tokens_used);
+    try expectRunHistory(fx.app, 4);
+    try std.testing.expectEqual(@as(usize, 2), fx.mock.requestCount());
+}
+
+test "L2 restored Run ids: daemon HTTP messages continue the saved Goal using the restored Run identity" {
+    try expectDaemonRestoredRun(false);
+}
+
+test "L2 restored Run ids: daemon planned batches continue the saved Goal using the restored Run identity" {
+    try expectDaemonRestoredRun(true);
+}
 
 test "L2 web over ABI: planned command inputs retain separate ordered text blocks" {
     const a = std.testing.allocator;

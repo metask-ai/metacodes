@@ -134,9 +134,12 @@ refuse an `idempotency_key` and never write these fields.
 
 ### 1.2 Runs
 
-A Host numbers the Runs of a Session 1, 2, … in the order they start. A
-restored or rebuilt Session starts again at 1 in a new journal, so the
-journal epoch tells the two apart. A Run's lines run from its
+A fresh Host numbers the Runs of a Session 1, 2, … in the order they start.
+A Host restoring an AgentCore Session chooses the next ID above both its
+recovered `last_run_id` and its locally issued IDs; a new journal epoch does
+not reset the kernel's Run identity. When no unsigned 64-bit ID remains, it
+rejects the message or plan before journaling a Run. A Host rebuilding only
+the legacy App transcript starts at 1 in a new journal. A Run's lines run from its
 `user_message` to its `run_done`, and each carries its `run_id`:
 
 ```text
