@@ -17,6 +17,11 @@ empty `### Migration`.
 
 ### Added
 
+- `team->poll` takes a member's mail too: the lead's and other members' plain
+  messages, the lead's first, as the input for the member's next Run, marked
+  read; a Host polls an idle member and runs it when there is input. The lead
+  may `SendMessage` (or `deliver_message`) to a name it has asked for and that
+  has not joined yet; the member takes it once it joins.
 - `SkillPolicyV1.granted_skill_states` (offset 24, from a reserved word; the
   struct stays 56 bytes): one `SKILL_STATE_*` per granted Skill, the CLI's
   `skillOverrides` states. `name_only` lists a Skill's name without its

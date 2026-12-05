@@ -1580,9 +1580,10 @@ pub const TeamDescribeFnV1 = *const fn (
     out_team_json: ?*OwnedBytesV1,
     out_diagnostic: ?*OwnedBytesV1,
 ) callconv(.c) u32;
-/// Revision 24. Takes the lead's pending inbox as the model input for its
-/// next Run, marked read: `{"input":null}` or `{"input":"<text>"}`. Idle-only;
-/// a non-lead or team-less Session writes `{"input":null}`.
+/// Revision 24. Takes the Session's pending inbox (the lead's, or from
+/// Revision 31 a member's) as the model input for its next Run, marked read:
+/// `{"input":null}` or `{"input":"<text>"}`. Idle-only; a team-less Session
+/// writes `{"input":null}`.
 pub const TeamPollFnV1 = *const fn (
     session: ?*SessionHandle,
     out_input_json: ?*OwnedBytesV1,

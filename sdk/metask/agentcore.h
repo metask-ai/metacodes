@@ -1289,8 +1289,8 @@ typedef uint32_t (*metask_agentcore_team_describe_fn_v1)(
     metask_agentcore_session *, metask_agentcore_owned_bytes_v1 *,
     metask_agentcore_owned_bytes_v1 *);
 /* Revision 24. Takes the lead's pending inbox as the model input for its next
- * Run, marked read: {"input":null} or {"input":"<text>"}. Idle-only; a
- * non-lead or team-less Session writes {"input":null}. */
+ * Run, marked read: {"input":null} or {"input":"<text>"}. From Revision 31 a
+ * member's inbox too. Idle-only; a team-less Session writes {"input":null}. */
 typedef uint32_t (*metask_agentcore_team_poll_fn_v1)(
     metask_agentcore_session *, metask_agentcore_owned_bytes_v1 *,
     metask_agentcore_owned_bytes_v1 *);

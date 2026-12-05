@@ -5332,6 +5332,7 @@ metacodes-core.swarm_tools.sendMessage: fn sendMessage(allocator: std.mem.Alloca
 metacodes-core.swarm_tools.writeTeamDescription: fn writeTeamDescription(allocator: std.mem.Allocator, sw: *const SwarmContext) ![]u8
 metacodes-core.swarm_tools.writeSpawnRequest: fn writeSpawnRequest(w: *std.Io.Writer, req: *const SpawnRequest) !void
 metacodes-core.swarm_tools.executeSpawnTeammate: fn executeSpawnTeammate(ctx: *const ToolContext, args: []const u8) anyerror![]u8
+metacodes-core.swarm_tools.pollMemberInbox: fn pollMemberInbox(allocator: std.mem.Allocator, sw: *SwarmContext) !?[]u8
 metacodes-core.swarm_tools.pollLeadInbox: fn pollLeadInbox(allocator: std.mem.Allocator, sw: *SwarmContext) !?[]u8
 metacodes-core.swarm_tools.removeMemberFromConfig: fn removeMemberFromConfig( a: std.mem.Allocator, config_path: []const u8, name_sanitized: []const u8, session: []const u8, lease: []const u8, ) bool
 metacodes-core.teamwork_types: file
