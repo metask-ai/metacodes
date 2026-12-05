@@ -10134,14 +10134,6 @@ fn teamTakeSpawn(self: *AbiSession, request: []const u8, failure: *auth_login.Fa
     return team_mail.takeSpawn(if (self.core_session.swarm) |*sw| sw else null, failure);
 }
 
-fn sameRepository(first: []const u8, second: []const u8) bool {
-    const first_git = core.sandbox_exec.checkoutGitDir(allocator, first) orelse return false;
-    defer allocator.free(first_git);
-    const second_git = core.sandbox_exec.checkoutGitDir(allocator, second) orelse return false;
-    defer allocator.free(second_git);
-    return std.mem.eql(u8, first_git, second_git);
-}
-
 fn sessionSetRunPolicy(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
     if (!self.tryBeginMutation()) return sessionBusy(failure);
     defer self.finishMutation();
@@ -10153,8 +10145,7 @@ fn sessionSetRunPolicy(self: *AbiSession, request: []const u8, failure: *auth_lo
     const policy = try run_controls.parsePolicy(scratch.allocator(), request, failure);
     if (policy.configured_mcp) {
         if (servers) |configured| {
-            if (!std.mem.eql(u8, configured.workspace_root, self.core_session.workspace.root) and
-                !sameRepository(configured.workspace_root, self.core_session.workspace.root))
+            if (!std.mem.eql(u8, configured.workspace_root, self.core_session.workspace.root))
                 return provider_config.reject(failure, wire.STATUS_INVALID_ARGUMENT, "configured MCP workspace differs from the Session workspace", "invalid_run_policy", &.{.{ .key = "problem", .value = "configured_mcp" }});
         }
         if (self.mcp_selection) |selection| if (selection.selectors.len != 0)
