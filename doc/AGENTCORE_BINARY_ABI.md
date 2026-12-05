@@ -1318,8 +1318,9 @@ budget's value.
 `session_compact` runs the canonical default compact policy as a best-effort
 Conversation maintenance operation. Revision 31 has no Host-supplied target
 token budget and does not guarantee that the result fits the context window of
-the current or a future model. A Host does not call it before `session_set_model`:
-the next Run compacts for a smaller window itself, with the previous model.
+the current or a future model. A Host does not call it before `set_model` or
+`set_route`: the next Run compacts for a smaller window itself, with the
+previous model.
 
 From Revision 31 it acts only when the context is past the manual compact
 threshold, half the model's input window, the rule the CLI's `/compact` uses.
@@ -4157,10 +4158,13 @@ a Session that offers `Task`, `Agent` or `TaskBatch` lists the custom agents
 of the workspace, the home and the state directory as the CLI does; file changes are
 the `file_changes` observation; the CLI's `/loop` steering is the Host's next
 Run; `WebSearch` uses the same backend on both paths, the server-side
-`web_search` tool of the Session's own route; and after `set_model` moves to
-a model with a smaller input window, the next Run compacts with the previous
-model before its first request when the context is past the new model's
-automatic threshold, as the CLI does (`set_route` drops that pending step).
+`web_search` tool of the Session's own route; and after `set_model` or
+`set_route` moves to a model with a smaller input window, the next Run
+compacts with the previous model before its first request when the context is
+past the new model's automatic threshold, as the CLI does. After `set_route`
+that compaction goes to the previous route with the previous credential, which
+the Session keeps until that Run ends; the step is dropped when the Run ends,
+whether or not it compacted.
 
 The CLI's Run takes ten prompt options. This is what each is on an ABI
 Session:
@@ -4171,7 +4175,7 @@ Session:
 | `synthetic_user_input` | the knowledge graph's recall for the prompt; the CLI's `/loop` steering is a Host Run |
 | `model_tiers` | `set_run_policy` `model_tiers` |
 | `metask_ledger_protocol` | the same rule as `metacodes -p`: enabled when `base_url` is under the Metask gateway, with the protocol name selected by provider kind |
-| `model_switch_compact` | set by `set_model` to a smaller window, used by the next Run |
+| `model_switch_compact` | set by `set_model` or `set_route` to a smaller window, used by the next Run |
 | `hide_deferred_tools` | `set_run_policy` `defer_mcp_tools` |
 | `harnessmm`, `rsi`, `rsi_policy` | `set_run_policy` `harnessmm`, `rsi`, `rsi_policy` |
 | `verbose` | removed from the Run's options: nothing read it |

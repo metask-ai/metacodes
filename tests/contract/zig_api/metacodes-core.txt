@@ -422,6 +422,7 @@ metacodes-core.agent_loop.ModelSwitchCompact: struct
 metacodes-core.agent_loop.ModelSwitchCompact.previous_model: []const u8
 metacodes-core.agent_loop.ModelSwitchCompact.previous_context_window: u32
 metacodes-core.agent_loop.ModelSwitchCompact.current_context_window: u32
+metacodes-core.agent_loop.ModelSwitchCompact.previous_provider: ?provider_mod.Provider = null
 metacodes-core.agent_loop.drainFileChangesForTest: fn drainFileChangesForTest( slots: []tool_exec_mod.Slot, base_ctx: *const @import("context.zig").ToolContext, backend: *const UiBackend, sess: @import("session_id.zig").SessionId, journal: ?*file_change_mod.Journal, allocator: std.mem.Allocator, ) void
 metacodes-core.agent_loop.JobWaitPoll: struct
 metacodes-core.agent_loop.JobWaitPoll.events: []@import("job_registry.zig").JobExitEvent
@@ -820,7 +821,7 @@ metacodes-core.agent_session.AgentSession.dialect: @import("vendor.zig").Declara
 metacodes-core.agent_session.AgentSession.model_capabilities: image_capability.Declarations = .{}
 metacodes-core.agent_session.AgentSession.provider: provider_factory.OwnedProvider
 metacodes-core.agent_session.AgentSession.reasoning_effort: ?types.ReasoningEffort = null
-metacodes-core.agent_session.AgentSession.pending_model_switch_compact: ?agent_loop.ModelSwitchCompact = null
+metacodes-core.agent_session.AgentSession.pending_model_switch: ?PendingModelSwitch = null
 metacodes-core.agent_session.AgentSession.conversation: Conversation
 metacodes-core.agent_session.AgentSession.workspace: workspace_mod.WorkspacePolicy
 metacodes-core.agent_session.AgentSession.working_root: std.atomic.Value(?*const WorkingRoot) = .init(null)
@@ -8407,6 +8408,7 @@ metacodes-core.api_credential_cell.Cell.mutex: sync.Mutex = .{}
 metacodes-core.api_credential_cell.Cell.bytes: []u8
 metacodes-core.api_credential_cell.Cell.generation: u64 = 1
 metacodes-core.api_credential_cell.Cell.create: fn create(allocator: std.mem.Allocator, initial: []const u8) CreateError!*Cell
+metacodes-core.api_credential_cell.Cell.duplicate: fn duplicate(self: *Cell) CreateError!*Cell
 metacodes-core.api_credential_cell.Cell.destroy: fn destroy(self: *Cell) void
 metacodes-core.api_credential_cell.Cell.prepare: fn prepare(self: *Cell, candidate: []const u8) ReplacementError!Replacement
 metacodes-core.api_credential_cell.Cell.header: fn header( self: *Cell, allocator: std.mem.Allocator, scheme: ?auth_header.AuthScheme, ) auth_header.Error!auth_header.Header

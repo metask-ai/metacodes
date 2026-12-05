@@ -25945,3 +25945,57 @@ test "L2 Revision 31 set_model to a smaller window compacts with the previous mo
     try std.testing.expectEqualStrings("\"small-model\"", turn.jsonField("model").?);
     try std.testing.expect(std.mem.indexOf(u8, turn.body(), old_context[0..1024]) == null);
 }
+
+test "L2 Revision 31 set_route to a smaller window compacts on the previous route with its own credential before the next Run's first request" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.toml", .data = "[models]\n\"big-model\" = 1000000\n\"small-model\" = 40000\n" });
+    core.util_state_root.resetForTest();
+    defer core.util_state_root.resetForTest();
+    const root_z = try a.dupeZ(u8, root);
+    defer a.free(root_z);
+    ppaths.setEnv(core.util_state_root.env_variable, root_z);
+    defer ppaths.unsetEnv(core.util_state_root.env_variable);
+
+    const first_bodies = [_][]const u8{FINAL_SSE} ** 7;
+    var first = try harness.MockServer.startCassette(&first_bodies, 0);
+    defer first.stop();
+    const first_url = try first.urlOwned(a);
+    defer a.free(first_url);
+    var second = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer second.stop();
+    const second_url = try second.urlOwned(a);
+    defer a.free(second_url);
+    var fixture = try PublicSessionFixture.init(root, first_url, "big-model");
+    defer fixture.deinit();
+    const old_context = try a.alloc(u8, 200_000);
+    defer a.free(old_context);
+    @memset(old_context, 'A');
+    var result = try fixture.runText(1, old_context);
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    for (2..7) |run_id| {
+        result = try fixture.runText(run_id, "recent context");
+        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    }
+
+    const request = try std.fmt.allocPrint(a, "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"second-key\",\"model\":\"small-model\"}}", .{ wire.PROVIDER_ANTHROPIC, std.json.fmt(second_url, .{}) });
+    defer a.free(request);
+    var out = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer fixture.api.bufferRelease()(&out);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().setRoute()(fixture.session, sdk.bytesView(request), &out, &fixture.diagnostic));
+    result = try fixture.runText(7, "continue on the smaller route");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+
+    try std.testing.expectEqual(@as(usize, 7), first.requestCount());
+    const compaction = first.requestAt(6) orelse return error.NoRequestCaptured;
+    try std.testing.expectEqualStrings("\"big-model\"", compaction.jsonField("model").?);
+    try std.testing.expect(std.mem.indexOf(u8, compaction.raw, "second-key") == null);
+    try std.testing.expectEqual(@as(usize, 1), second.requestCount());
+    const turn = second.requestAt(0) orelse return error.NoRequestCaptured;
+    try std.testing.expectEqualStrings("\"small-model\"", turn.jsonField("model").?);
+    try std.testing.expect(std.mem.indexOf(u8, turn.raw, "second-key") != null);
+    try std.testing.expect(std.mem.indexOf(u8, turn.body(), old_context[0..1024]) == null);
+}

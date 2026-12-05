@@ -26,8 +26,9 @@ empty `### Migration`.
   `<state root>/models.toml`, as the CLI does. After `set_model` moves to a
   model with a smaller window, the next Run compacts with the previous model
   before its first request when the context is past the new model's
-  automatic threshold, as the CLI does; a Host no longer calls `compact`
-  before `set_model`, and `set_route` drops the pending step.
+  automatic threshold, as the CLI does; after `set_route` it compacts on the
+  previous route with the previous credential. A Host no longer calls
+  `compact` before `set_model` or `set_route`.
 - `team->poll` takes a member's mail too: the lead's and other members' plain
   messages, the lead's first, as the input for the member's next Run, marked
   read; a Host polls an idle member and runs it when there is input. The lead
