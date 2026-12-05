@@ -9,7 +9,7 @@ ABI v1 is an experimental in-process embedding contract for synchronous,
 stateful AgentSession execution. It does not expose or define a host product
 model.
 
-**Status: experimental.** Revision 30 is one exact hard-cut Agent Runtime wire
+**Status: experimental.** Revision 31 is one exact hard-cut Agent Runtime wire
 shape. It keeps the existing checkpoint/restore, durable budget, MCP
 Runtime/Session seams, Workspace Skill source/identity/policy binding,
 hash-pinned process-tool packages, Host/MCP byte-zero Tool Result streaming,
@@ -84,6 +84,10 @@ with `set_overrides`, the Team table from 24 to 40 with `deliver_message` and
 hooks"), `set_reasoning_effort`, `set_route` and `set_additional_directories`
 (see "Route, reasoning effort and additional directories"). A Run that reaches its cost budget or a Host's background request
 ends with the new stop reasons `budget` (9) and `backgrounded` (10).
+Revision 31 reports shared-session transcript persistence outcomes in
+`RunResultV1` (`transcript_outcome_code` / `transcript_error_code` at offsets
+48/52), `CompactResultV1` (offsets 56/60) and `describe.transcript`, and grows
+the Transcript table from 40 to 48 bytes with `delete_session`.
 Revision 16 stays
 skipped: it named the withdrawn first-class PDF input on `main`, and a
 revision keeps a single meaning. The independent public Completion facade
@@ -94,7 +98,7 @@ and treat a different revision as incompatible. Layouts, numeric values,
 function-table order, and semantics may change only through another explicit
 revision cut while v1 remains experimental.
 
-The current experimental bundle is **ABI v1 revision 30**. Revision 30 is a
+The current experimental bundle is **ABI v1 revision 31**. Revision 31 is a
 hard-cut replacement for every earlier revision. The root is no longer a
 capability-tagged flat table. It is a 144-byte exact layout containing the
 stable 16-byte discovery prefix, `buffer_release`, and fifteen non-null typed
@@ -102,7 +106,7 @@ table pointers. Every table is mandatory at discovery; consumers simply avoid
 calling domains they do not use. There is no `query_interface`, string ID,
 optional-capability negotiation, or compatibility shim:
 
-- `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 30`;
+- `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 31`;
 - Runtime, Session, Session Control, Skill, MCP, Goal, Team, Auth, Provider,
   Models, Agents, Transcript, Jobs, Kg, and Teamwork tables are respectively
   40, 72, 144, 40, 104, 40, 40, 80, 56, 40, 16, 48, 56, 32, and 40 bytes;
@@ -192,11 +196,11 @@ optional-capability negotiation, or compatibility shim:
   nullable `team` pointer (offset 160); `ModelCapabilityV1` is 40 bytes;
 - `GoalSetV1` and `GoalUpdateV1` are respectively 56 and 64 bytes;
 - `TeamConfigV1` is 88 bytes; `TeamApiV1` is 40 bytes;
-- `manifest.json` keeps schema version 1 and records revision 30 and root size
+- `manifest.json` keeps schema version 1 and records revision 31 and root size
   144. Child-table validation belongs to ABI discovery and is not duplicated in
   bundle metadata.
 
-Revision 30 provides no earlier AgentCore revision compatibility, shim, dual dispatch, or old
+Revision 31 provides no earlier AgentCore revision compatibility, shim, dual dispatch, or old
 table layout. Consumers update the header, SDK, manifest, and library
 atomically, validate the stable
 `struct_size`/`abi_version` prefix before reading later fields, then validate
@@ -214,7 +218,7 @@ interfaces. Projecting generic inventory into this binary table requires a
 later explicit ABI revision. A revision-30 consumer must not infer plugin
 identity from tool or Skill names, and every reserved field remains zero.
 
-### Revision 30 table topology
+### Revision 31 table topology
 
 The root layout is exact on the required 64-bit pointer ABI:
 
@@ -222,7 +226,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 |---:|---|---|
 | 0 | `struct_size` | exactly 144 |
 | 4 | `abi_version` | exactly 1 |
-| 8 | `abi_revision` | exactly 30 |
+| 8 | `abi_revision` | exactly 31 |
 | 12 | `reserved0` | zero |
 | 16 | `buffer_release` | non-null function |
 | 24 | `runtime` | non-null 40-byte table |
@@ -4389,7 +4393,7 @@ reliable automatic classification.
 ### ABI evolution
 
 All v1 POD descriptors and the API table require their exact documented
-`struct_size`; every reserved field must be zero. While Revision 30 remains
+`struct_size`; every reserved field must be zero. While Revision 31 remains
 unreleased and experimental, an explicitly approved hard cut may replace its
 wire shape in place only when the library, headers, SDKs, consumers, tests, and
 documentation move atomically; the replaced bundle is void and no compatibility

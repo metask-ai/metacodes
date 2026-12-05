@@ -9,7 +9,7 @@
 #error "revision 28 must not retain historical callback aliases"
 #endif
 
-#if METASK_AGENTCORE_ABI_REVISION != 30u || \
+#if METASK_AGENTCORE_ABI_REVISION != 31u || \
     METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1 != 16384u || \
     METASK_AGENTCORE_MAX_SUBMITTED_INPUTS_V1 != 64u || \
     METASK_AGENTCORE_MAX_SUBMITTED_INPUT_BYTES_V1 != 16777216u || \
@@ -77,7 +77,7 @@
     METASK_AGENTCORE_TRANSCRIPT_ERROR_LOCK_BUSY != 5u || \
     METASK_AGENTCORE_TRANSCRIPT_ERROR_OUT_OF_MEMORY != 6u || \
     METASK_AGENTCORE_TRANSCRIPT_ERROR_IO != 7u
-#error "source-free Revision 23-30 codes must match the public contract"
+#error "source-free Revision 23-31 codes must match the public contract"
 #endif
 
 #ifdef _WIN32

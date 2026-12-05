@@ -5,11 +5,11 @@
 /// semantics may change incompatibly between commits. Pin an exact bundle.
 pub const ABI_VERSION_V1: u32 = 1;
 pub const ABI_V1_EXTENSIONS: u32 = 0x00010001;
-pub const ABI_REVISION: u32 = 30;
+pub const ABI_REVISION: u32 = 31;
 
 comptime {
     if (@sizeOf(usize) != 8)
-        @compileError("AgentCore ABI v1 revision 30 requires a 64-bit pointer ABI");
+        @compileError("AgentCore ABI v1 revision 31 requires a 64-bit pointer ABI");
 }
 
 pub const Status = enum(u32) {
@@ -2219,9 +2219,9 @@ test "permission mode names parse to their codes" {
     try std.testing.expect(PermissionMode.fromCode(0) == null);
 }
 
-test "Revision 30 keeps MCP wire codes stable" {
+test "Revision 31 keeps MCP wire codes stable" {
     const std = @import("std");
-    try std.testing.expectEqual(@as(u32, 30), ABI_REVISION);
+    try std.testing.expectEqual(@as(u32, 31), ABI_REVISION);
     try std.testing.expectEqual(@as(u32, 1), MCP_NEGOTIATION_AUTO);
     try std.testing.expectEqual(@as(u32, 2), MCP_NEGOTIATION_MODERN_ONLY);
     try std.testing.expectEqual(@as(u32, 3), MCP_NEGOTIATION_LEGACY_ONLY);

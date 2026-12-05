@@ -151,19 +151,20 @@ empty `### Migration`.
   per-Skill visibility in the project's local settings. Each Skill catalog
   descriptor entry now carries `argument_hint` and `user_invocable`, which a
   Host's `/` completion needs.
-- The Transcript table (48 bytes, Revision 30), the root's twelfth:
+- The Transcript table (48 bytes; 40 bytes in Revision 30, extended to 48 in
+  Revision 31), the root's twelfth:
   `list_sessions`, `resolve_session_id` and `read_messages` list the sessions
   saved for a working directory, resolve an id prefix as `--resume` does and
   read a session's messages a page at a time, each text block marked
   `host_injected` when the Host or the harness added it; `import_session`
   saves a Claude Code, Codex, WorkBuddy or DSH session file as a new session
-  of the directory; `delete_session` removes a saved session directory for
-  `{"cwd","session_id"}` and refuses with `LOGICAL_SESSION_CONFLICT`
-  (`session_open`) while that session is open in the Runtime. `RunResultV1`
-  (offsets 48/52), `CompactResultV1` (offsets 56/60) and `describe.transcript`
-  report each transcript flush's outcome (`written`/`failed`) and error
-  category. The Zig SDK exposes the table as `Api.transcript()`, Rust as
-  `Api::transcript()`.
+  of the directory; Revision 31 appends `delete_session` (offset 40), which
+  removes a saved session directory for `{"cwd","session_id"}` and refuses with
+  `LOGICAL_SESSION_CONFLICT` (`session_open`) while that session is open in the
+  Runtime. Revision 31 also reports each transcript flush's outcome
+  (`written`/`failed`) and error category in `RunResultV1` (offsets 48/52),
+  `CompactResultV1` (offsets 56/60) and `describe.transcript`. The Zig SDK
+  exposes the table as `Api.transcript()`, Rust as `Api::transcript()`.
 - `SessionCreateConfigV1.persist_transcript` (offset 40, Revision 30): 1 saves
   the Session's conversation where `transcript` lists it and the CLI resumes
   it. `saved_session_id` (offset 48) opens a saved session, the CLI's, a
@@ -376,8 +377,12 @@ empty `### Migration`.
 - Existing `complete_login` callers need no change. A Host that needs live-session
   rollback may use `action: "store"`, bind its session, then explicitly finish or
   roll back the pending login.
-- Pin the revision-30 library, manifest, header and SDK together; a
-  revision-29 consumer is refused at discovery.
+- Pin the revision-31 library, manifest, header and SDK together; a
+  revision-30 (or earlier) consumer is refused at discovery. A hand-written
+  Transcript table declaration expects 48 bytes and appends `delete_session`
+  at offset 40. `RunResultV1` (72 bytes) and `CompactResultV1` (88 bytes) keep
+  their sizes and replace one reserved word with `transcript_outcome_code` and
+  `transcript_error_code` (offsets 48/52 and 56/60).
 - A hand-written Session callback descriptor expects 88 bytes and appends
   `flags` at offset 72. Leave it zero for the existing event set; idle extended
   observations use a null RunContext. The Session Control table appends
