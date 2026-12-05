@@ -86,6 +86,7 @@ pub const Config = struct {
     reasoning_effort: ?[]const u8 = null,
     additional_directories: []const []const u8 = &.{},
     callback_flags: u64 = 0,
+    persist_transcript: bool = true,
 };
 
 pub const Route = struct {
@@ -206,7 +207,7 @@ pub const Session = struct {
         create_config.struct_size = @sizeOf(wire.SessionCreateConfigV1);
         create_config.host = &host_config;
         create_config.model = sdk.bytesView(config.model);
-        create_config.persist_transcript = 1;
+        create_config.persist_transcript = @intFromBool(config.persist_transcript);
         create_config.saved_session_id = sdk.bytesView(config.saved_session_id);
         create_config.new_session_id = sdk.bytesView(config.new_session_id);
         create_config.run_control_flags = config.run_control_flags;

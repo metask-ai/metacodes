@@ -253,6 +253,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     defer frontend.close() catch {};
 
     var route_notice: RouteNotice = .{};
+    var placeholder = app.unbound() != null;
 
     var loop_remaining: u32 = 0;
     const turn_host: TurnHost = .{
@@ -260,6 +261,8 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         .frontend = &frontend,
         .mcp = &mcp_client,
         .route_notice = &route_notice,
+        .start = &abi_start,
+        .placeholder = &placeholder,
         .loop_remaining = &loop_remaining,
         .allocator = allocator,
         .tty = tty,
@@ -955,6 +958,18 @@ const AbiStart = struct {
     fn config(self: *const AbiStart, app: *app_mod.App, session_id: AbiSessionId) error{ProviderNotOnAbi}!abi_session.Config {
         const route = try abiRoute(app);
         const project_dir = app.project_dir_or_empty();
+        var built = try self.boundConfig(app, session_id, route, project_dir);
+        if (app.unbound() != null) {
+            built.saved_session_id = "";
+            built.new_session_id = "";
+            built.persist_transcript = false;
+            built.run_journal_mode_code = sdk.types.RUN_JOURNAL_EPHEMERAL;
+            built.run_control_flags = 0;
+        }
+        return built;
+    }
+
+    fn boundConfig(self: *const AbiStart, app: *app_mod.App, session_id: AbiSessionId, route: abi_session.Route, project_dir: []const u8) error{ProviderNotOnAbi}!abi_session.Config {
         return .{
             .provider_kind_code = route.provider_kind_code,
             .protocol_kind_code = route.protocol_kind_code,
@@ -1032,6 +1047,18 @@ const RouteNotice = struct {
 };
 
 fn syncAbiRoute(host: *const TurnHost) bool {
+    if (host.placeholder.* and host.app.unbound() == null) {
+        const config = host.start.config(host.app, .{ .new = host.app.session_id.asSlice() }) catch {
+            host.route_notice.say("Bedrock is not available on this path yet; the session stays on its previous model.", .{});
+            return false;
+        };
+        host.frontend.replace(config) catch |err| {
+            const why = host.frontend.session().lastRefusal();
+            host.route_notice.say("The session for the selected model could not be opened ({s}); it is retried before the next turn.", .{if (why.len > 0) why else @errorName(err)});
+            return false;
+        };
+        host.placeholder.* = false;
+    }
     const target = abiRouteTarget(host.app) catch {
         host.route_notice.say("Bedrock is not available on this path yet; the session stays on its previous model.", .{});
         return false;
@@ -1080,6 +1107,8 @@ const TurnHost = struct {
     frontend: *foreground.Frontend,
     mcp: *mcp_status.Client,
     route_notice: *RouteNotice,
+    start: *const AbiStart,
+    placeholder: *bool,
     loop_remaining: *u32,
     allocator: std.mem.Allocator,
     tty: bool,
@@ -1223,6 +1252,23 @@ fn refreshAbiCredential(host: *const TurnHost) void {
     };
 }
 
+fn nextStepFor(app: *app_mod.App, arena: std.mem.Allocator, failure: ?sdk.protocol.ModelError) error{OutOfMemory}!?[]u8 {
+    const runner = @import("metacodes-runner");
+    const next_step = runner.next_step;
+    const known = failure orelse return null;
+    const category = std.meta.stringToEnum(@FieldType(next_step.Input, "category"), @tagName(known.category)) orelse return null;
+    const route = next_step.routeOf(app) orelse return null;
+    const state_root = app.stateRoot();
+    return next_step.render(arena, .{
+        .category = category,
+        .code = known.code,
+        .route = route,
+        .env_path = if (state_root.len == 0) "" else try std.fs.path.join(arena, &.{ state_root, runner.app.state_env.file_name }),
+        .surface = .interactive,
+        .retry_after_ms = known.retry_after_ms,
+    });
+}
+
 fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request) !void {
     const app = host.app;
     const allocator = host.allocator;
@@ -1298,9 +1344,12 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
         sdk.types.STOP_API_ERROR => {
             var scratch = std.heap.ArenaAllocator.init(allocator);
             defer scratch.deinit();
-            if (host.frontend.session().lastModelError(scratch.allocator())) |failure| {
-                cmd_output.print("\x1b[31mAPI request failed; the turn stopped.\n  {s}\x1b[0m\n", .{failure.message});
-            } else cmd_output.print("\x1b[31mAPI request failed (retries exhausted, server error, or context too long); the turn stopped.\x1b[0m\n", .{});
+            const failure = host.frontend.session().lastModelError(scratch.allocator());
+            const advice = nextStepFor(app, scratch.allocator(), failure) catch null;
+            const next = advice orelse "Retry with /retry, or switch models or compact the context first.";
+            if (failure) |known| {
+                cmd_output.print("\x1b[31mAPI request failed; the turn stopped.\n  {s}\n{s}\x1b[0m\n", .{ known.message, next });
+            } else cmd_output.print("\x1b[31mAPI request failed (retries exhausted, server error, or context too long); the turn stopped.\n{s}\x1b[0m\n", .{next});
         },
         sdk.types.STOP_BUDGET => cmd_output.print("\x1b[33mCost budget reached; the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET.\x1b[0m\n", .{}),
         sdk.types.STOP_BACKGROUNDED => cmd_output.print("\x1b[33mMoving a turn to the background is not available on this path yet.\x1b[0m\n", .{}),
