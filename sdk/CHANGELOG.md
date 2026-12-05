@@ -3,26 +3,41 @@
 AgentCore's own release notes, apart from the main project's `CHANGELOG.md`. It
 versions independently (`sdk/VERSION`, SemVer `MAJOR.MINOR.PATCH`), and
 `sdk/agentcore-releases.json` maps each release to its binary ABI revision and to
-the main-project releases that carry it.
+the tag that built it. AgentCore is released on its own: `scripts/release_cut.py
+--agentcore` opens its release PR and the release is tagged `agentcore-vX.Y.Z`.
 
 Note a change a Host can see under `## Unreleased`, in `### Added`, `### Changed`,
 `### Deprecated`, `### Removed`, `### Fixed` or `### Security`, and what a Host
-must do about it under `### Migration`. `scripts/release_cut.py` turns the block
-into the release's section and the release notes print it. A cut whose AgentCore
-changed refuses an empty block, and one that moves the ABI revision refuses an
+must do about it under `### Migration`. `scripts/release_cut.py --agentcore` turns the block
+into the release's section and the release notes print it. A cut refuses an
+empty block, and one that moves the ABI revision refuses an
 empty `### Migration`.
 
 ## Unreleased
 
+## 0.19.0 — 2026-12-05
+
 ### Added
+
+- `PROVIDER_BEDROCK` (4): a Session, a restored one and `set_route` can use
+  Amazon Bedrock with a Bedrock API key, as the CLI does. The Python and Node
+  clients take `provider="bedrock"` and read `AWS_BEARER_TOKEN_BEDROCK`.
+- The run policy takes `request_overrides` (`temperature`, `top_p`,
+  `max_tokens`, `prompt_cache_key`, `parallel_tool_calls`,
+  `response_format`), the CLI's request parameter flags.
+- `set_route` takes `auth_scheme` and `dialect`: a route's credential can be
+  presented in a named header and its vendor dialect declared; a request
+  without them is unchanged. `buffer_release` zeroes what it frees.
 
 - Agent job list, describe and cancel project the registry's bounded
   `current_tool` and `current_tool_input` snapshots. New libraries distinguish
   known empty strings from fields missing in old libraries; SDK consumers
   preserve missing fields as unknown. Finished jobs retain their last action.
 
-- The Session Control table (160 bytes in the negotiated extension profile)
-  adds optional `initialize` and `export_state` slots. A strict, independent
+- The Session Control table (168 bytes in the negotiated extension profile)
+  adds optional `initialize`, `export_state` and `rollback_for_retry` slots;
+  the last is `/retry`'s history step (keep the last user record, drop what
+  follows) before a `RUN_INPUT_CONTINUE_HISTORY` Run. A strict, independent
   48-byte initialization descriptor reuses creation/restoration and accepts a
   complete canonical Goal document. Full-state export preserves raw history
   and compact/rewind positions in schema 2; optional restored recording binds
@@ -297,6 +312,12 @@ empty `### Migration`.
 
 ### Changed
 
+- AgentCore is released on its own, under `agentcore-vX.Y.Z` tags: the GitHub
+  release of that tag carries the `metask-agentcore-X.Y.Z-*` archives (the C ABI
+  library, `metask/agentcore.h`, the Zig and Rust bindings), the Python wheels
+  and the Node packages, and the metacodes `X.Y.Z` releases no longer do.
+  `agentcore_release.py lock --version` and `fetch-bundle` find each version
+  at the tag the ledger names, so a lock on 0.13.0 to 0.18.0 keeps working.
 - Python and Node Session creation and mode updates accept the canonical,
   underscore, hyphenated and historical names their public permission lookup
   accepts, preserving `full_access`. Shared permission cases cover all SDKs,
