@@ -1752,6 +1752,9 @@ pub const SessionControlApiV1 = extern struct {
     append_input: ?SessionAppendInputFnV1,
     initialize: ?SessionInitializeFnV1 = null,
     export_state: ?SessionExportCheckpointFnV1 = null,
+    ephemeral_query: ?SessionJsonRequestFnV1 = null,
+    abort_ephemeral_query: ?SessionJsonRequestFnV1 = null,
+    rollback_for_retry: ?SessionJsonRequestFnV1 = null,
 };
 
 pub const SkillApiV1 = extern struct {
@@ -1957,8 +1960,11 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(RunConstraintsV1));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(RequestBoundV1));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(RunConstraintsV1, "on_request"));
-    try std.testing.expectEqual(@as(usize, 160), @sizeOf(SessionControlApiV1));
+    try std.testing.expectEqual(@as(usize, 184), @sizeOf(SessionControlApiV1));
     try std.testing.expectEqual(@as(usize, 152), @offsetOf(SessionControlApiV1, "export_state"));
+    try std.testing.expectEqual(@as(usize, 160), @offsetOf(SessionControlApiV1, "ephemeral_query"));
+    try std.testing.expectEqual(@as(usize, 168), @offsetOf(SessionControlApiV1, "abort_ephemeral_query"));
+    try std.testing.expectEqual(@as(usize, 176), @offsetOf(SessionControlApiV1, "rollback_for_retry"));
     try std.testing.expectEqual(@as(usize, 144), @offsetOf(SessionControlApiV1, "initialize"));
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(SessionInitializeConfigV1));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(SessionInitializeConfigV1, "initial_goal_json"));

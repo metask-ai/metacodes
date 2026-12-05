@@ -30,6 +30,7 @@ const CoreEvent = ui_backend.CoreEvent;
 const UiEvent = ui_backend.UiEvent;
 const SessionId = ui_backend.SessionId;
 const agent_loop = @import("metacodes-coding").core.agent_loop;
+const ephemeral_query = @import("metacodes-coding").core.ephemeral_query;
 const secure = @import("metacodes-base").util.secure;
 const tool_catalog = @import("metacodes-coding").core.tool_catalog;
 const plugin_contract = @import("metacodes-coding").plugin.contract;
@@ -1927,6 +1928,8 @@ pub const AgentSession = struct {
     swarm_self_name: ?[]u8 = null,
     abort_signal: AbortSignal,
     compact_abort_signal: AbortSignal,
+    ephemeral_abort_signal: AbortSignal,
+    ephemeral_active: bool = false,
     active_sink: ?EventSink = null,
     session_event_sink: ?SessionEventSink = null,
     host_pending_input: ?HostPendingInputProbe = null,
@@ -2220,6 +2223,7 @@ pub const AgentSession = struct {
             .swarm_self_name = swarm_self_name,
             .abort_signal = AbortSignal.init(),
             .compact_abort_signal = AbortSignal.init(),
+            .ephemeral_abort_signal = AbortSignal.init(),
             .run_inputs = run_input.Queue.init(allocator, .{}),
             .last_run_id = if (hooks.restored) |restored|
                 restored.last_run_id
@@ -3378,6 +3382,59 @@ pub const AgentSession = struct {
         const before = self.conversation.len();
         self.conversation.appendText(.user, record) catch return error.OutOfMemory;
         return .{ .result_json = result, .message_count_before = before };
+    }
+
+    pub const RetryRollbackError = error{ SessionBusy, InvalidSessionState, NoUserMessage };
+
+    pub fn rollbackForRetry(self: *AgentSession) RetryRollbackError!void {
+        try self.beginGoalMutation();
+        defer self.endGoalMutation();
+        try self.conversation.rollbackToLastUser();
+    }
+
+    pub const EphemeralQueryError = ephemeral_query.Error || error{ SessionBusy, InvalidSessionState };
+
+    pub fn ephemeralQuery(self: *AgentSession, allocator: std.mem.Allocator, query: ephemeral_query.Query) (EphemeralQueryError || anyerror)![]u8 {
+        try self.beginGoalMutation();
+        defer self.endGoalMutation();
+        const prompt = try ephemeral_query.buildPrompt(allocator, &self.conversation, query);
+        defer allocator.free(prompt);
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.ephemeral_abort_signal = AbortSignal.init();
+            self.ephemeral_active = true;
+        }
+        defer {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.ephemeral_active = false;
+        }
+        return ephemeral_query.run(allocator, prompt, .{
+            .provider = self.provider.provider(),
+            .anthropic_client = self.provider.anthropicClient(),
+            .tool_defs = self.tools.definitions,
+            .permission_ctx = &self.permission_ctx,
+            .abort = &self.ephemeral_abort_signal,
+            .session_id = self.session_id,
+            .preview = self.runtime.preview,
+        });
+    }
+
+    pub fn abortEphemeralQuery(self: *AgentSession) bool {
+        self.mutex.lock();
+        if (!self.ephemeral_active) {
+            self.mutex.unlock();
+            return false;
+        }
+        self.ephemeral_abort_signal.abort(.user_interrupt);
+        const provider = self.provider.provider();
+        std.debug.assert(self.in_flight_provider_cancels < std.math.maxInt(usize));
+        self.in_flight_provider_cancels += 1;
+        self.mutex.unlock();
+        defer self.finishProviderCancel();
+        provider.cancel(&self.ephemeral_abort_signal);
+        return true;
     }
 
     pub fn discardShellRecord(self: *AgentSession, record: ShellRecord) RewindMutationError!void {

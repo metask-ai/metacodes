@@ -566,6 +566,9 @@ class SessionControlApi(ctypes.Structure):
         ("append_input", SessionAppendInputFn),
         ("initialize", SessionInitializeFn),
         ("export_state", ctypes.c_void_p),
+        ("ephemeral_query", ctypes.c_void_p),
+        ("abort_ephemeral_query", ctypes.c_void_p),
+        ("rollback_for_retry", ctypes.c_void_p),
     ]
 
 
@@ -651,7 +654,7 @@ assert SessionApi.run_input_constrained.offset == 72
 assert ctypes.sizeof(RunConstraints) == 72
 assert RunConstraints.on_request.offset == 32
 assert ctypes.sizeof(RequestBound) == 24
-assert ctypes.sizeof(SessionControlApi) == 160, "AgentCore extended Session Control table is 160 bytes"
+assert ctypes.sizeof(SessionControlApi) == 184, "AgentCore extended Session Control table is 184 bytes"
 assert SessionControlApi.export_state.offset == 152
 assert SessionControlApi.initialize.offset == 144
 assert ctypes.sizeof(SessionInitializeConfig) == 48
@@ -766,7 +769,7 @@ class Library:
             for field, _ in layout._fields_[2:]:
                 if name == "session" and field == "run_input_constrained":
                     continue
-                if name == "session_control" and field in ("initialize", "export_state"):
+                if name == "session_control" and field in ("initialize", "export_state", "ephemeral_query", "abort_ephemeral_query", "rollback_for_retry"):
                     continue
                 if name == "models" and field == "slot4":
                     continue

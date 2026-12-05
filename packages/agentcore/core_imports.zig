@@ -1,5 +1,6 @@
 pub const agent_loop = @import("metacodes-coding").core.agent_loop;
 pub const agent_session = @import("metacodes-session").core.agent_session;
+pub const ephemeral_query = @import("metacodes-coding").core.ephemeral_query;
 pub const api_credential_cell = @import("metacodes-ai").api.credential_cell;
 pub const api_error_class = @import("metacodes-ai").api.error_class;
 pub const api_model_error = @import("metacodes-ai").api.model_error;

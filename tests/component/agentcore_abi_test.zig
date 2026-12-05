@@ -3616,7 +3616,7 @@ test "L2 SDK rejects API tables that violate rigid v1 discovery" {
         @field(child, field.name) = null;
         var root = actual.*;
         root.session_control = &child;
-        if (comptime std.mem.eql(u8, field.name, "initialize") or std.mem.eql(u8, field.name, "export_state")) {
+        if (comptime @offsetOf(wire.SessionControlApiV1, field.name) >= @offsetOf(wire.SessionControlApiV1, "initialize")) {
             const compatible = try sdk.Api.validate(&root);
             try std.testing.expect(compatible.sessionControl().initialize() == null);
             try std.testing.expect(compatible.sessionControl().exportState() == null);
@@ -23890,6 +23890,113 @@ test "L2 models: bind_selection turns an offer into the route set_route takes, w
     try std.testing.expect(std.mem.indexOf(u8, headed, "Bearer " ++ RELAY_HEADER_KEY) == null);
     try std.testing.expect(std.mem.indexOf(u8, headed, "\"model\":\"relay-model\"") != null);
     _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), routed, "{\"provider_kind_code\":1,\"api_key\":\"k\",\"model\":\"m\",\"auth_scheme\":\"cookie\"}"), wire.STATUS_INVALID_ARGUMENT, "invalid_auth_scheme");
+}
+
+fn continueHistory(fixture: *AuthFixture, session: ?*wire.SessionHandle, run_id: u64) !void {
+    var input = std.mem.zeroes(wire.RunInputV1);
+    input.struct_size = @sizeOf(wire.RunInputV1);
+    input.kind_code = wire.RUN_INPUT_CONTINUE_HISTORY;
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 3;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runInput()(session, run_id, &input, &options, &result, &diagnostic));
+}
+
+test "L2 session control: ephemeral_query answers a side question or a recap from the Session's conversation without recording it, and refuses an empty question or a short recap" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.api = try sdk.Api.validate(abi.metask_agentcore_get_api(wire.ABI_V1_EXTENSIONS));
+    const control = fixture.api.sessionControl();
+    const ask = control.ephemeralQuery() orelse return error.MissingSlot;
+    const abort_ask = control.abortEphemeralQuery() orelse return error.MissingSlot;
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE, teamTextSse("it was kiwi"), teamTextSse("worked on kiwi"), FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, createControlSession(&fixture, fixture.runtime, wire.PROVIDER_ANTHROPIC, url, fixture.settings.root, &.{}, wire.RUN_JOURNAL_EPHEMERAL, 0, &session));
+    defer destroyTranscriptSession(&fixture, &session);
+
+    _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, ask, session, "{\"kind\":\"recap\"}"), wire.STATUS_INVALID_STATE, "not_enough_conversation");
+    try runControlText(&fixture, session, 1, "remember kiwi");
+    try runControlText(&fixture, session, 2, "and the colour green");
+    const before = (try describeRewindView(fixture.api, session)).message_count;
+    _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, ask, session, "{\"kind\":\"side_question\",\"question\":\"\"}"), wire.STATUS_INVALID_ARGUMENT, "empty_question");
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+
+    const side = try expectProviderOk(&fixture, try sessionJson(&fixture, ask, session, "{\"kind\":\"side_question\",\"question\":\"which fruit?\"}"));
+    try std.testing.expectEqualStrings("it was kiwi", side.get("text").?.string);
+    const side_body = try requestBody(server, 2);
+    try std.testing.expect(std.mem.indexOf(u8, side_body, "\"text\":\"Here is the current conversation so far:\\n\\nUser: ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, side_body, "User: remember kiwi\\nAssistant: done\\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, side_body, "User: and the colour green\\nAssistant: done\\n\\n\\nSide question (answer concisely from context only, do not use tools): which fruit?\"") != null);
+    const recap = try expectProviderOk(&fixture, try sessionJson(&fixture, ask, session, "{\"kind\":\"recap\"}"));
+    try std.testing.expectEqualStrings("worked on kiwi", recap.get("text").?.string);
+    const recap_body = try requestBody(server, 3);
+    try std.testing.expect(std.mem.indexOf(u8, recap_body, "\"text\":\"Summarize this session in ONE concise line (what was worked on, current state):\\n\\nUser: ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, recap_body, "User: and the colour green\\nAssistant: done\\n\"") != null);
+    try std.testing.expectEqual(before, (try describeRewindView(fixture.api, session)).message_count);
+    const idle_abort = try expectProviderOk(&fixture, try sessionJson(&fixture, abort_ask, session, "{}"));
+    try std.testing.expect(!idle_abort.get("aborted").?.bool);
+
+    try runControlText(&fixture, session, 3, "next turn");
+    const next = try requestBody(server, 4);
+    try std.testing.expect(std.mem.indexOf(u8, next, "which fruit?") == null);
+    try std.testing.expect(std.mem.indexOf(u8, next, "worked on kiwi") == null);
+    try std.testing.expect(std.mem.indexOf(u8, next, "Summarize this session") == null);
+}
+
+test "L2 session control: rollback_for_retry keeps the last user message, drops what followed, and a continue-history Run resends exactly the request before it" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.api = try sdk.Api.validate(abi.metask_agentcore_get_api(wire.ABI_V1_EXTENSIONS));
+    const retry = fixture.api.sessionControl().rollbackForRetry() orelse return error.MissingSlot;
+    const workspace = fixture.settings.root;
+    const note = try std.fs.path.join(fixture.arena(), &.{ workspace, "note.txt" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = note, .data = "kiwi note\n" });
+    const input_json = try std.json.Stringify.valueAlloc(fixture.arena(), .{ .file_path = note }, .{});
+    const escaped_input = try quoted(&fixture, input_json);
+    const tool_sse = try toolUseSse(fixture.arena(), "toolu_retry", "Read", escaped_input[1 .. escaped_input.len - 1]);
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE, tool_sse, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Read")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, workspace, &tools, null, &callbacks, null);
+    defer host.deinit();
+    const session = host.session;
+
+    try runControlText(&fixture, session, 1, "say something");
+    try std.testing.expectEqual(@as(u64, 2), (try describeRewindView(fixture.api, session)).message_count);
+    const retried = try expectProviderOk(&fixture, try sessionJson(&fixture, retry, session, "{}"));
+    try std.testing.expectEqual(@as(i64, 1), retried.get("message_count").?.integer);
+    try continueHistory(&fixture, session, 2);
+    try std.testing.expectEqualStrings(try requestBody(server, 0), try requestBody(server, 1));
+
+    try runControlText(&fixture, session, 3, "read the note");
+    try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+    const answered = try requestBody(server, 3);
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, retry, session, "{}"));
+    try continueHistory(&fixture, session, 4);
+    try std.testing.expectEqual(@as(usize, 5), server.requestCount());
+    try std.testing.expectEqualStrings(answered, try requestBody(server, 4));
+    try std.testing.expect(std.mem.indexOf(u8, answered, "kiwi note") != null);
+
+    var empty: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, createControlSession(&fixture, host.runtime.?, wire.PROVIDER_ANTHROPIC, url, workspace, &.{}, wire.RUN_JOURNAL_EPHEMERAL, 0, &empty));
+    defer destroyTranscriptSession(&fixture, &empty);
+    _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, retry, empty, "{}"), wire.STATUS_INVALID_STATE, "no_user_message");
+    try std.testing.expectEqual(@as(u64, 0), (try describeRewindView(fixture.api, empty)).message_count);
+    try std.testing.expectEqual(@as(usize, 5), server.requestCount());
 }
 
 test "L2 session control: set_additional_directories lets an accept-edits Session write beside the workspace without asking" {

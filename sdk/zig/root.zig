@@ -488,6 +488,21 @@ pub const SessionControlApi = struct {
         if (self.raw.struct_size < @offsetOf(types.SessionControlApiV1, "export_state") + @sizeOf(?types.SessionExportCheckpointFnV1)) return null;
         return self.raw.export_state;
     }
+
+    pub fn ephemeralQuery(self: SessionControlApi) ?types.SessionJsonRequestFnV1 {
+        if (self.raw.struct_size < @offsetOf(types.SessionControlApiV1, "ephemeral_query") + @sizeOf(?types.SessionJsonRequestFnV1)) return null;
+        return self.raw.ephemeral_query;
+    }
+
+    pub fn abortEphemeralQuery(self: SessionControlApi) ?types.SessionJsonRequestFnV1 {
+        if (self.raw.struct_size < @offsetOf(types.SessionControlApiV1, "abort_ephemeral_query") + @sizeOf(?types.SessionJsonRequestFnV1)) return null;
+        return self.raw.abort_ephemeral_query;
+    }
+
+    pub fn rollbackForRetry(self: SessionControlApi) ?types.SessionJsonRequestFnV1 {
+        if (self.raw.struct_size < @offsetOf(types.SessionControlApiV1, "rollback_for_retry") + @sizeOf(?types.SessionJsonRequestFnV1)) return null;
+        return self.raw.rollback_for_retry;
+    }
 };
 
 pub const SkillApi = struct {

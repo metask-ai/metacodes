@@ -9811,6 +9811,9 @@ const session_control_api_v1 = wire.SessionControlApiV1{
     .append_input = sessionAppendInput,
     .initialize = sessionInitialize,
     .export_state = sessionExportState,
+    .ephemeral_query = SessionJsonCall(sessionEphemeralQuery).run,
+    .abort_ephemeral_query = SessionJsonCall(sessionAbortEphemeralQuery).run,
+    .rollback_for_retry = SessionJsonCall(sessionRollbackForRetry).run,
 };
 
 const legacy_session_control_api_v1 = blk: {
@@ -9818,6 +9821,9 @@ const legacy_session_control_api_v1 = blk: {
     value.struct_size = @offsetOf(wire.SessionControlApiV1, "initialize");
     value.initialize = null;
     value.export_state = null;
+    value.ephemeral_query = null;
+    value.abort_ephemeral_query = null;
+    value.rollback_for_retry = null;
     break :blk value;
 };
 
@@ -10054,6 +10060,68 @@ fn sessionRunShell(self: *AbiSession, request: []const u8, failure: *auth_login.
     self.commitDurableReplacement(usage.total_bytes);
     self.persistTranscript();
     return record.takeResult();
+}
+
+const EphemeralQueryRequest = struct {
+    kind: enum { side_question, recap },
+    question: ?[]const u8 = null,
+};
+
+fn sessionEphemeralQuery(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    defer self.finishMutation();
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = try provider_config.parse(EphemeralQueryRequest, arena, request, failure);
+    const query: core.ephemeral_query.Query = switch (parsed.kind) {
+        .side_question => .{ .side_question = parsed.question orelse "" },
+        .recap => .recap,
+    };
+    const answer = self.core_session.ephemeralQuery(arena, query) catch |err| return switch (err) {
+        error.OutOfMemory => auth_login.outOfMemory(failure),
+        error.SessionBusy => sessionBusy(failure),
+        error.InvalidSessionState => sessionUnusable(failure),
+        error.EmptyQuestion => provider_config.invalid(failure, "empty_question", &.{}),
+        error.NotEnoughConversation => provider_config.reject(failure, wire.STATUS_INVALID_STATE, "the conversation is too short to recap", "not_enough_conversation", &.{}),
+        else => provider_config.reject(failure, wire.STATUS_CORE_ERROR, "the query did not finish", "query_failed", &.{.{ .key = "cause", .value = @errorName(err) }}),
+    };
+    var out = auth_login.Writer.init();
+    defer out.deinit();
+    out.raw("{\"text\":") catch return auth_login.outOfMemory(failure);
+    out.string(answer) catch return auth_login.outOfMemory(failure);
+    out.raw("}") catch return auth_login.outOfMemory(failure);
+    return out.finish() catch auth_login.outOfMemory(failure);
+}
+
+fn sessionAbortEphemeralQuery(self: *AbiSession, _: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    const aborted = self.core_session.abortEphemeralQuery();
+    var out = auth_login.Writer.init();
+    defer out.deinit();
+    out.raw(if (aborted) "{\"aborted\":true}" else "{\"aborted\":false}") catch return auth_login.outOfMemory(failure);
+    return out.finish() catch auth_login.outOfMemory(failure);
+}
+
+fn sessionRollbackForRetry(self: *AbiSession, _: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    defer self.finishMutation();
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    self.core_session.rollbackForRetry() catch |err| return switch (err) {
+        error.SessionBusy => sessionBusy(failure),
+        error.InvalidSessionState => sessionUnusable(failure),
+        error.NoUserMessage => provider_config.reject(failure, wire.STATUS_INVALID_STATE, "the history has no user message to retry", "no_user_message", &.{}),
+    };
+    const usage = self.measureDurableUsage() catch null;
+    if (usage) |measured| if (measured.total_bytes <= self.budget_state.profile.hard_bytes)
+        self.commitDurableReplacement(measured.total_bytes);
+    self.persistTranscript();
+    var out = auth_login.Writer.init();
+    defer out.deinit();
+    out.raw("{\"message_count\":") catch return auth_login.outOfMemory(failure);
+    out.number(self.core_session.conversation.len()) catch return auth_login.outOfMemory(failure);
+    out.raw("}") catch return auth_login.outOfMemory(failure);
+    return out.finish() catch auth_login.outOfMemory(failure);
 }
 
 fn shellOverBudget(failure: *auth_login.Failure) auth_login.Error {
@@ -10738,6 +10806,11 @@ test "ABI discovery is versioned" {
     try std.testing.expect(api.session_control.?.append_input != null);
     try std.testing.expect(api.session_control.?.rewind_to_user_message != null);
     try std.testing.expect(api.session_control.?.set_additional_directories != null);
+    try std.testing.expect(api.session_control.?.rollback_for_retry == null);
+    try std.testing.expectEqual(@as(u32, 184), extended.session_control.?.struct_size);
+    try std.testing.expect(extended.session_control.?.ephemeral_query != null);
+    try std.testing.expect(extended.session_control.?.abort_ephemeral_query != null);
+    try std.testing.expect(extended.session_control.?.rollback_for_retry != null);
     try std.testing.expect(api.skill != null);
     try std.testing.expect(api.mcp != null);
     try std.testing.expect(api.goal != null);

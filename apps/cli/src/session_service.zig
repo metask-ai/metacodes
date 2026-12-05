@@ -526,19 +526,9 @@ pub fn submitMacroImpl(self: *SessionService, macro_prompt: []const u8) Dispatch
 /// 无 user 消息 → err outcome,零 mutation。回卷本体在 Conversation.rollbackForRetry
 /// (持快照锁 + bump mutation + compact_boundary 钳制——见其 doc)。
 pub fn prepareRetryImpl(self: *SessionService) Dispatched {
-    var idx: ?usize = null;
-    var i = self.app.conversation.messages.items.len;
-    while (i > 0) {
-        i -= 1;
-        if (self.app.conversation.messages.items[i].role == .user) {
-            idx = i;
-            break;
-        }
-    }
-    if (idx == null) {
+    self.app.conversation.rollbackToLastUser() catch {
         return .{ .outcome = .{ .kind = .err, .ok = false, .data = .{ .text = "no user message to retry" } } };
-    }
-    self.app.conversation.rollbackForRetry(idx.?);
+    };
     return .{
         .outcome = .{ .kind = .noop, .ok = true },
         .run = .{ .kind = .retry },

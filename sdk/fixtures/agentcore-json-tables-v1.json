@@ -930,6 +930,12 @@
     "unbindable_offer": [
       "cause"
     ],
+    "empty_question": [],
+    "not_enough_conversation": [],
+    "query_failed": [
+      "cause"
+    ],
+    "no_user_message": [],
     "unknown_capability": [
       "capability"
     ],

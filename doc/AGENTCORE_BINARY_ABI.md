@@ -224,7 +224,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 16 | `buffer_release` | non-null function |
 | 24 | `runtime` | non-null 40-byte table |
 | 32 | `session` | non-null 72-byte default table; 80-byte negotiated extension |
-| 40 | `session_control` | non-null 144-byte default table; 160-byte negotiated extension |
+| 40 | `session_control` | non-null 144-byte default table; 184-byte negotiated extension |
 | 48 | `skill` | non-null 40-byte table |
 | 56 | `mcp` | non-null 112-byte table |
 | 64 | `goal` | non-null 40-byte table |
@@ -1823,6 +1823,50 @@ destroy and restore are not needed, also not while a Run is going.
 Support is discovered through Revision 30 itself (the slot is mandatory);
 `MAX_CREDENTIAL_BYTES_V1` (16 KiB) is a published constant.
 
+### Retry
+
+`session_control->rollback_for_retry(session, request_json, out_result_json,
+out_error)` (extension profile, offset 176) is the history half of the CLI's
+`/retry`, through the same `Conversation.rollbackToLastUser`: it keeps the last
+record whose role is user, whatever wrote it (a prompt, a tool result, Host
+text), and drops everything after it, clamping the compact boundary as
+`/retry` does. The request is `{}`; the result is `{"message_count"}`. The Host
+then calls `run_input` with `RUN_INPUT_CONTINUE_HISTORY`: the provider request
+is byte for byte the one that produced the dropped answer, and a tool whose
+result is that last record does not run again. A history without a user
+record is `no_user_message` (`INVALID_STATE`) and changes nothing; it is an
+idle mutation, BUSY otherwise. The must-read-first record is kept, as `/retry`
+keeps it: only assistant records follow the kept one. The durable usage is
+re-measured and a persisted transcript rewritten.
+
+### Aside queries
+
+`session_control->ephemeral_query(session, request_json, out_result_json,
+out_error)` (extension profile, offset 160) is the CLI's `/btw` and `/recap`,
+through the same `ephemeral_query.buildPrompt` and `ephemeral_query.run`. The
+request is `{"kind":"side_question","question"}` or `{"kind":"recap"}`; the
+result is `{"text"}`. The Session's in-memory Conversation is flattened (Host
+text labelled `Host`) under the CLI's prompt, and one sub-agent turn
+(`max_turns` 1, agent depth 1, no system prompt or first-turn context of the
+Session's own) answers it with the Session's provider, tool definitions and
+permission context, the inputs the CLI passes. A tool call that needs
+approval is denied, as for a background sub-agent: the turn has no Host UI.
+
+Nothing is recorded: the Conversation, `message_count`, transcript,
+checkpoint state and `last_run_id` are unchanged, no event is delivered, and
+the turn's usage is not added to the Session's, as the CLI does not add it. It
+is an idle mutation: BUSY while a Run, compact, checkpoint or other mutation is
+in progress. An empty question is `empty_question` (`INVALID_ARGUMENT`), a
+recap of fewer than two records `not_enough_conversation` (`INVALID_STATE`);
+neither sends a request. A turn that does not finish is `query_failed` with
+its `cause`.
+
+`session_control->abort_ephemeral_query(session, request_json,
+out_result_json, out_error)` (offset 168) stops the query in progress, from any
+thread, as Ctrl+C stops `/btw`: it signals the turn and cancels the provider
+request. The request is `{}`; the result `{"aborted"}` is false when no query
+was running. The stopped query returns `query_failed`.
+
 ### Edit and rerun
 
 Revision 27 adds `session_control->rewind_to_user_message(session, position,
@@ -3379,12 +3423,15 @@ item stays opaque). Messages before `compact_boundary` were summarized into
 
 The explicit extension discovery profile exposes optional
 `session_control->initialize(runtime, config, callbacks, out_session,
-out_restore_report_json, out_error)` at offset 144 of the 160-byte Session
+out_restore_report_json, out_error)` at offset 144 of the 184-byte Session
 Control table. Discovery argument 1 still exposes exactly 144 bytes; an old
 library can omit the new slot. Probe its size before reading it. The original
 64-byte `SessionRestoreConfigV1` and default restore's lack of transcript writes
-are unchanged. The other optional tail slot is `export_state`, at offset 152,
-with the existing checkpoint export signature, config, result and sink ownership.
+are unchanged. The other optional tail slots are `export_state`, at offset 152,
+with the existing checkpoint export signature, config, result and sink
+ownership, and the JSON slots `ephemeral_query` (160),
+`abort_ephemeral_query` (168) and `rollback_for_retry` (176) described in
+"Aside queries" and "Retry".
 
 `export_checkpoint` retains schema 1 byte for byte: it deliberately saves the
 model projection, folding the compact summary into a message and omitting hidden

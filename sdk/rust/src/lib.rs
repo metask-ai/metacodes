@@ -397,6 +397,36 @@ impl SessionControlApi {
         }
         unsafe { ptr::addr_of!((*self.raw.as_ptr()).export_state).read() }
     }
+
+    pub fn ephemeral_query(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        if (self.table().struct_size as usize)
+            < std::mem::offset_of!(raw::metask_agentcore_session_control_api_v1, ephemeral_query)
+                + size_of::<raw::metask_agentcore_session_json_request_fn_v1>()
+        {
+            return None;
+        }
+        unsafe { ptr::addr_of!((*self.raw.as_ptr()).ephemeral_query).read() }
+    }
+
+    pub fn abort_ephemeral_query(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        if (self.table().struct_size as usize)
+            < std::mem::offset_of!(raw::metask_agentcore_session_control_api_v1, abort_ephemeral_query)
+                + size_of::<raw::metask_agentcore_session_json_request_fn_v1>()
+        {
+            return None;
+        }
+        unsafe { ptr::addr_of!((*self.raw.as_ptr()).abort_ephemeral_query).read() }
+    }
+
+    pub fn rollback_for_retry(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        if (self.table().struct_size as usize)
+            < std::mem::offset_of!(raw::metask_agentcore_session_control_api_v1, rollback_for_retry)
+                + size_of::<raw::metask_agentcore_session_json_request_fn_v1>()
+        {
+            return None;
+        }
+        unsafe { ptr::addr_of!((*self.raw.as_ptr()).rollback_for_retry).read() }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1508,7 +1538,7 @@ mod tests {
         );
         assert_eq!(
             size_of::<raw::metask_agentcore_session_control_api_v1>(),
-            160
+            184
         );
         assert_eq!(size_of::<SessionControlPrefixV1>(), 144);
         assert_eq!(

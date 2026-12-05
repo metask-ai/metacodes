@@ -30,8 +30,12 @@ empty `### Migration`.
   known empty strings from fields missing in old libraries; SDK consumers
   preserve missing fields as unknown. Finished jobs retain their last action.
 
-- The Session Control table (160 bytes in the negotiated extension profile)
-  adds optional `initialize` and `export_state` slots. A strict, independent
+- The Session Control table (184 bytes in the negotiated extension profile)
+  adds optional `initialize`, `export_state`, `ephemeral_query`,
+  `abort_ephemeral_query` and `rollback_for_retry` slots. The last three are
+  the CLI's `/btw` and `/recap` (one unrecorded sub-agent turn over the
+  conversation) and `/retry`'s history step (keep the last user record, drop
+  what follows). A strict, independent
   48-byte initialization descriptor reuses creation/restoration and accepts a
   complete canonical Goal document. Full-state export preserves raw history
   and compact/rewind positions in schema 2; optional restored recording binds

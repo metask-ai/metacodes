@@ -1,4 +1,4 @@
-agentcore.h sha256 2866edd657a3140ba0289efe64b021aa64b2f08b1c77ec30bf06fa6d1fe70bf0
+agentcore.h sha256 d4bd72a0e02ee880c1e4b0a7049a5fb24576920421f60bee8419d32fa898e459
 
 opaque metask_agentcore_runtime
 
@@ -677,7 +677,7 @@ struct metask_agentcore_session_api_v1 size 80 align 8
     64   8 request_background: metask_agentcore_session_abort_compact_fn_v1
     72   8 run_input_constrained: metask_agentcore_session_run_input_constrained_fn_v1
 
-struct metask_agentcore_session_control_api_v1 size 160 align 8
+struct metask_agentcore_session_control_api_v1 size 184 align 8
      0   4 struct_size: u32
      4   4 reserved0: u32
      8   8 restore: metask_agentcore_session_restore_fn_v1
@@ -699,6 +699,9 @@ struct metask_agentcore_session_control_api_v1 size 160 align 8
    136   8 append_input: metask_agentcore_session_append_input_fn_v1
    144   8 initialize: metask_agentcore_session_initialize_fn_v1
    152   8 export_state: metask_agentcore_session_export_checkpoint_fn_v1
+   160   8 ephemeral_query: metask_agentcore_session_json_request_fn_v1
+   168   8 abort_ephemeral_query: metask_agentcore_session_json_request_fn_v1
+   176   8 rollback_for_retry: metask_agentcore_session_json_request_fn_v1
 
 struct metask_agentcore_skill_api_v1 size 40 align 8
      0   4 struct_size: u32

@@ -320,6 +320,19 @@ pub const Conversation = struct {
     /// 请求只剩 compact_summary、无 user 消息;其后追加的消息也一直隐形到 len 重新超过
     /// stale boundary。钳到 user_idx(而非 len)保证重发消息本身在窗口内;它与 summary 的
     /// 内容重叠是可接受的冗余(模型必须逐字看到要重答的 user 消息)。
+    pub fn lastUserIndex(self: *const Conversation) ?usize {
+        var i = self.messages.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.messages.items[i].role == .user) return i;
+        }
+        return null;
+    }
+
+    pub fn rollbackToLastUser(self: *Conversation) error{NoUserMessage}!void {
+        self.rollbackForRetry(self.lastUserIndex() orelse return error.NoUserMessage);
+    }
+
     pub fn rollbackForRetry(self: *Conversation, user_idx: usize) void {
         _ = self.snapshot_mutex.lock();
         defer _ = self.snapshot_mutex.unlock();
