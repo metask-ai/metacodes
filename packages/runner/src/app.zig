@@ -142,6 +142,7 @@ const ReadState = @import("metacodes-internal").core.read_state.ReadState;
 const transcript = @import("metacodes-internal").core.transcript;
 const pricing = @import("metacodes-internal").util.pricing;
 const agent_loop = @import("metacodes-internal").core.agent_loop;
+const model_switch = @import("metacodes-internal").core.model_switch;
 const api_stream = @import("metacodes-internal").api.stream;
 const JobRegistry = @import("metacodes-internal").core.job_registry.JobRegistry;
 const TaskStore = @import("metacodes-internal").core.task_store.TaskStore;
@@ -382,6 +383,12 @@ pub const MetaskKeyRoute = struct {
     }
 };
 
+const PendingModelSwitchCompact = struct {
+    previous_model: []u8,
+    previous_context_window: u32,
+    current_context_window: u32,
+};
+
 pub const App = struct {
     const HandedKey = struct { secret: []const u8, route: teammate_route.KeyRoute };
 
@@ -566,9 +573,7 @@ pub const App = struct {
     model_tiers_table: ?@import("metacodes-internal").api.model_tiers.TierTable = null,
     /// `config.json` `model_prices`, installed for every cost meter while this App lives.
     model_prices: ?[]@import("metacodes-internal").util.pricing.ModelPrice = null,
-    pending_previous_model_for_compact: ?[]u8 = null,
-    pending_previous_model_context_window: ?u32 = null,
-    pending_current_model_context_window: ?u32 = null,
+    pending_model_switch_compact: ?PendingModelSwitchCompact = null,
     // ── 会话身份(M6)──────────────────────────────────────────────────────
     /// 本 App 实例的会话标识。**cc-zig 的多 Session 模型 = 多个 App 实例,各为一个
     /// SessionContext(见下分区注释),共享一个进程。**
@@ -2753,7 +2758,7 @@ pub const App = struct {
             pricing.freeConfigured(app.allocator, prices);
             app.allocator.free(prices);
         }
-        if (app.pending_previous_model_for_compact) |m| app.allocator.free(m);
+        if (app.pending_model_switch_compact) |pending| app.allocator.free(pending.previous_model);
         if (app.openai_client) |*oc| oc.deinit();
         if (app.gemini_client) |*gc| gc.deinit();
         if (app.bedrock_client) |*bc| bc.deinit();
@@ -4312,20 +4317,27 @@ pub const App = struct {
     pub fn switchModel(app: *App, model_id: []const u8) !void {
         // U3:运行时当前 model 读 activeModel()(活跃 client),非 config.model(仅启动快照)。
         // 必须在更新 client 前读——此刻 activeModel() 返回旧 model(client 未更新)。
-        const previous_model = app.activeModel();
-        const previous_window = app.api_client.resolveMaxInputTokens();
-        const current_window = app.api_client.resolveMaxInputTokensFor(model_id);
-        const sized_for_model = app.pending_previous_model_for_compact orelse previous_model;
-        const sized_for_window = app.pending_previous_model_context_window orelse previous_window;
-        const needs_previous_model_compact = shouldQueueModelSwitchCompact(sized_for_model, model_id, sized_for_window, current_window);
+        const queued: ?model_switch.Queued = if (app.pending_model_switch_compact) |pending| .{
+            .sized_for = .{ .model = pending.previous_model, .context_window = pending.previous_context_window },
+        } else null;
+        const plan = model_switch.plan(
+            queued,
+            .{ .model = app.activeModel(), .context_window = app.api_client.resolveMaxInputTokens() },
+            .{ .model = model_id, .context_window = app.api_client.resolveMaxInputTokensFor(model_id) },
+            false,
+        );
 
         const model = try app.allocator.dupe(u8, model_id);
         errdefer app.allocator.free(model);
-        const previous_model_copy = if (needs_previous_model_compact)
-            try app.allocator.dupe(u8, sized_for_model)
-        else
-            null;
-        errdefer if (previous_model_copy) |m| app.allocator.free(m);
+        const replacement: ?PendingModelSwitchCompact = switch (plan) {
+            .replace => |r| .{
+                .previous_model = try app.allocator.dupe(u8, r.sized_for.model),
+                .previous_context_window = r.sized_for.context_window,
+                .current_context_window = r.current_context_window,
+            },
+            .clear, .keep => null,
+        };
+        errdefer if (replacement) |pending| app.allocator.free(pending.previous_model);
 
         // U3:先同步全部 model 值镜像(seam,不含 config.model=启动快照/system_prompt=派生重建/
         // usage anchor=作废重建),**再** free 旧 model_switch_owned。
@@ -4351,10 +4363,14 @@ pub const App = struct {
         // → 作废,下一轮新模型的 usage 自动重建。
         app.conversation.invalidateUsageAnchor();
 
-        if (app.pending_previous_model_for_compact) |old| app.allocator.free(old);
-        app.pending_previous_model_for_compact = previous_model_copy;
-        app.pending_previous_model_context_window = if (needs_previous_model_compact) sized_for_window else null;
-        app.pending_current_model_context_window = if (needs_previous_model_compact) current_window else null;
+        switch (plan) {
+            .clear => app.clearPendingModelSwitchCompact(),
+            .keep => |window| app.pending_model_switch_compact.?.current_context_window = window,
+            .replace => {
+                app.clearPendingModelSwitchCompact();
+                app.pending_model_switch_compact = replacement;
+            },
+        }
 
         // U4:model 单写侧 emit(syncModelMirrors 后,activeModel() 已是新值)。
         app.emitConfig(.{ .model = app.activeModel() });
@@ -4405,19 +4421,17 @@ pub const App = struct {
     }
 
     pub fn pendingModelSwitchCompact(app: *const App) ?agent_loop.ModelSwitchCompact {
-        const previous_model = app.pending_previous_model_for_compact orelse return null;
+        const pending = app.pending_model_switch_compact orelse return null;
         return .{
-            .previous_model = previous_model,
-            .previous_context_window = app.pending_previous_model_context_window orelse return null,
-            .current_context_window = app.pending_current_model_context_window orelse return null,
+            .previous_model = pending.previous_model,
+            .previous_context_window = pending.previous_context_window,
+            .current_context_window = pending.current_context_window,
         };
     }
 
     pub fn clearPendingModelSwitchCompact(app: *App) void {
-        if (app.pending_previous_model_for_compact) |old| app.allocator.free(old);
-        app.pending_previous_model_for_compact = null;
-        app.pending_previous_model_context_window = null;
-        app.pending_current_model_context_window = null;
+        if (app.pending_model_switch_compact) |pending| app.allocator.free(pending.previous_model);
+        app.pending_model_switch_compact = null;
     }
 
     pub fn setReasoningEffort(app: *App, effort: types.ReasoningEffort) !void {
@@ -7062,15 +7076,6 @@ fn onTerminate() void {
 
 extern "kernel32" fn Sleep(milliseconds: u32) callconv(.winapi) void;
 
-pub fn shouldQueueModelSwitchCompact(
-    previous_model: []const u8,
-    current_model: []const u8,
-    previous_context_window: u32,
-    current_context_window: u32,
-) bool {
-    return !std.mem.eql(u8, previous_model, current_model) and previous_context_window > current_context_window;
-}
-
 /// `--add-dir` values (NUL-separated, as `parseArgs` accumulates them) as
 /// absolute paths resolved against `cwd`. Claude Code loads each directory's
 /// `.claude/skills`; the Skill catalog reads the same directories.
@@ -7451,13 +7456,6 @@ test "U3 syncModelMirrors: 所有 model 镜像同步(含 swarm.model,Linus U3 �
     try std.testing.expectEqualStrings("model-B", client.model);
     try std.testing.expectEqualStrings("model-B", jobs.model); // agent_jobs 内部 dupe
     try std.testing.expectEqualStrings("model-B", swarm.model); // 第7镜像:teammate provider 用它
-}
-
-test "model switch compact is queued only when switching to smaller context window" {
-    try std.testing.expect(shouldQueueModelSwitchCompact("large", "small", 200_000, 80_000));
-    try std.testing.expect(!shouldQueueModelSwitchCompact("same", "same", 200_000, 80_000));
-    try std.testing.expect(!shouldQueueModelSwitchCompact("small", "large", 80_000, 200_000));
-    try std.testing.expect(!shouldQueueModelSwitchCompact("a", "b", 200_000, 200_000));
 }
 
 fn stringField(value: ?std.json.Value) ?[]const u8 {

@@ -23,6 +23,7 @@ const tools_mod = @import("../tools.zig");
 const tools_common = @import("metacodes-guard").tools.common;
 const permission_mod = @import("metacodes-guard").permission_root;
 const message_repair_mod = @import("message_repair.zig");
+const model_switch = @import("model_switch.zig");
 const hooks_mod = @import("metacodes-guard").permission.hooks;
 const kernel = @import("metacodes-kernel");
 const msg = kernel.message;
@@ -3080,7 +3081,11 @@ const TurnDriver = struct {
         const model_switch_compact = if (turns == 0) opts.model_switch_compact else null;
         var previous_model_compact_outcome: AutoCompactOutcome = .not_needed;
         if (fast_action == null) if (model_switch_compact) |msc| {
-            if ((msc.previous_provider != null or !std.mem.eql(u8, msc.previous_model, provider.model())) and msc.previous_context_window > msc.current_context_window) {
+            if (model_switch.needsCompact(
+                .{ .model = msc.previous_model, .context_window = msc.previous_context_window },
+                .{ .model = provider.model(), .context_window = msc.current_context_window },
+                msc.previous_provider != null,
+            )) {
                 previous_model_compact_outcome = try runAutoCompactControlled(
                     conversation,
                     provider,

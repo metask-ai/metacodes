@@ -30,6 +30,7 @@ const CoreEvent = ui_backend.CoreEvent;
 const UiEvent = ui_backend.UiEvent;
 const SessionId = ui_backend.SessionId;
 const agent_loop = @import("metacodes-coding").core.agent_loop;
+const model_switch_mod = @import("metacodes-coding").core.model_switch;
 const secure = @import("metacodes-base").util.secure;
 const tool_catalog = @import("metacodes-coding").core.tool_catalog;
 const plugin_contract = @import("metacodes-coding").plugin.contract;
@@ -4035,18 +4036,20 @@ pub const AgentSession = struct {
     }
 
     fn planModelSwitch(self: *AgentSession, next_model: []const u8, next_window: u32, route_changes: bool) error{OutOfMemory}!ModelSwitchPlan {
-        const pending: ?*PendingModelSwitch = if (self.pending_model_switch) |*p| p else null;
-        const sized_for_model: []const u8 = if (pending) |p| p.previous_model else self.model;
-        const sized_for_window = if (pending) |p| p.previous_context_window else self.provider.provider().maxInputTokens();
-        const leaves_route = route_changes or (pending != null and pending.?.previous_route != null);
-        if (sized_for_window <= next_window) return .clear;
-        if (!leaves_route and std.mem.eql(u8, sized_for_model, next_model)) return .clear;
-        if (pending) |p| if (p.previous_route != null or !route_changes) return .{ .keep = next_window };
-        return .{ .replace = .{
-            .previous_model = try self.allocator.dupe(u8, sized_for_model),
-            .previous_context_window = sized_for_window,
-            .current_context_window = next_window,
-        } };
+        const queued: ?model_switch_mod.Queued = if (self.pending_model_switch) |*p| .{
+            .sized_for = .{ .model = p.previous_model, .context_window = p.previous_context_window },
+            .previous_route = p.previous_route != null,
+        } else null;
+        const current: model_switch_mod.Sizing = .{ .model = self.model, .context_window = self.provider.provider().maxInputTokens() };
+        return switch (model_switch_mod.plan(queued, current, .{ .model = next_model, .context_window = next_window }, route_changes)) {
+            .clear => .clear,
+            .keep => |window| .{ .keep = window },
+            .replace => |r| .{ .replace = .{
+                .previous_model = try self.allocator.dupe(u8, r.sized_for.model),
+                .previous_context_window = r.sized_for.context_window,
+                .current_context_window = r.current_context_window,
+            } },
+        };
     }
 
     fn capturePreviousRoute(self: *AgentSession, model: []const u8) !PreviousRoute {
