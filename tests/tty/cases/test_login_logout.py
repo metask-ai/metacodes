@@ -1301,7 +1301,7 @@ def test_cli_auth_write_failure_restores_both_login_files_and_does_not_revoke(bi
         os.chmod(auth_path, 0o600)
         with open(session_path, "rb") as f:
             before_session = f.read()
-        code, out = _cli(os.path.abspath(bin_path), ["login", "--provider", "metask", "--no-browser"], _cli_env(env), [
+        code, out = _cli(os.path.abspath(bin_path), ["login", "--provider", "metask", "--no-browser", "--reauth"], _cli_env(env), [
             ("Select model:", "1\r"),
             ("Select reasoning effort:", "1\r"),
         ], before_exec=limit_auth_write)
