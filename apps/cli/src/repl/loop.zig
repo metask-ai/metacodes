@@ -1847,7 +1847,7 @@ fn idleLeadReport(allocator: std.mem.Allocator, session: *abi_session.Session) ?
 
 fn scheduledPromptDue(allocator: std.mem.Allocator, session: *abi_session.Session) bool {
     var client: scheduled.Client = .{ .session = session };
-    return client.hasDue(allocator, @divTrunc(util_time.nowMs(), 1000)) catch false;
+    return client.hasDue(allocator, util_time.nowUnix()) catch false;
 }
 
 pub fn watchCommandOutput(region: *render_region_mod.RenderRegion) void {
