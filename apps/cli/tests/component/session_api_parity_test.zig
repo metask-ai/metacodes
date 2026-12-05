@@ -103,6 +103,63 @@ test "U11 parity: 意图表与 dispatch 分类一致(service 动词必被 servic
     try std.testing.expect(session_intent.parse("/definitely-not-a-verb x") == .skill);
 }
 
+test "parity: `/` 菜单与 BUILTIN_VERBS 逐项一致" {
+    const complete = cc.repl_complete;
+    var mismatches: usize = 0;
+    for (complete.SLASH_COMMAND_TABLE) |cmd| {
+        const verb = std.meta.stringToEnum(session_intent.Verb, cmd.name[1..]) orelse {
+            std.debug.print("{s} is in the / menu but not in BUILTIN_VERBS\n", .{cmd.name});
+            mismatches += 1;
+            continue;
+        };
+        const spec = session_intent.verbSpec(verb);
+        if (spec.test_only or !spec.terminal) {
+            std.debug.print("{s} is in the / menu but BUILTIN_VERBS keeps it out of the terminal\n", .{cmd.name});
+            mismatches += 1;
+        }
+        if (spec.hidden != cmd.hidden) {
+            std.debug.print("{s}: hidden is {} in the / menu and {} in BUILTIN_VERBS\n", .{ cmd.name, cmd.hidden, spec.hidden });
+            mismatches += 1;
+        }
+        if (cmd.takes_args and !spec.takes_args) {
+            std.debug.print("{s} takes arguments in the / menu but not in BUILTIN_VERBS\n", .{cmd.name});
+            mismatches += 1;
+        }
+    }
+    for (session_intent.BUILTIN_VERBS) |spec| {
+        if (spec.test_only or !spec.terminal) continue;
+        var buf: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "/{s}", .{spec.name});
+        if (!complete.isBuiltinCommand(name)) {
+            std.debug.print("{s} is in BUILTIN_VERBS but not in the / menu\n", .{name});
+            mismatches += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), mismatches);
+}
+
+test "parity: web/daemon 对终端命令 /status 回答 unsupported,不当作 Skill" {
+    var fx: AppFixture = undefined;
+    try fx.setup();
+    defer fx.deinit();
+    const a = std.testing.allocator;
+    var journal = core.event_journal.EventJournal.init(a);
+    defer journal.deinit();
+    var wb = cc.web_backend.WebBackend.init(a, &journal);
+    defer wb.deinit();
+
+    for ([_][]const u8{ "/status", "/login", "/logout", "/teamwork", "/transcript", "/alias", "/providers" }) |line| {
+        const intent = session_intent.parse(line);
+        try std.testing.expect(intent == .command);
+        try std.testing.expectEqual(session_intent.VerbClass.local, intent.command.class);
+        var svc = session_service.SessionService.init(fx.app);
+        try std.testing.expectEqual(session_service.CommandOutcome.Kind.unhandled, session_service.execLine(&svc, fx.arena.allocator(), line).outcome.kind);
+        var batch: cc.web_session.CommandBatch = .{};
+        defer batch.deinit(a);
+        try std.testing.expect(cc.web_session.execCommand(fx.app, &wb, a, line, &batch) == null);
+    }
+}
+
 test "U11 parity: execLine 在真 App 上的 config mutation 语义(mode/vim/compact)" {
     var fx: AppFixture = undefined;
     try fx.setup();

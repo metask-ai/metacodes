@@ -479,12 +479,8 @@ pub fn dispatchIntent(svc: *SessionService, alloc: std.mem.Allocator, intent: se
             if (c.class == .local) return .{ .outcome = .{ .kind = .unhandled, .ok = true } };
             const eql = std.mem.eql;
             // 无参动词带参 → 拒绝(fail-closed):web/daemon 不静默吞参执行("/compact now"
-            // 不是 /compact);TUI 链对这些动词只做精确匹配(带参落 skill 兜底),两侧一致
-            // 地"带参不执行"。
-            const argless = eql(u8, c.verb, "compact") or eql(u8, c.verb, "vim") or
-                eql(u8, c.verb, "retry") or eql(u8, c.verb, "commit") or
-                eql(u8, c.verb, "review") or eql(u8, c.verb, "init");
-            if (argless and c.args.len > 0) {
+            // 不是 /compact);TUI 对无参动词同样报 takes no arguments,两侧一致地"带参不执行"。
+            if (!session_intent.verbSpec(c.id()).takes_args and c.args.len > 0) {
                 return .{ .outcome = .{ .kind = .err, .ok = false, .data = .{ .text = "command takes no arguments" } } };
             }
             if (eql(u8, c.verb, "commit")) return svc.submitMacro(COMMIT_PROMPT);
