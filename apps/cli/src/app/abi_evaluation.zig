@@ -137,6 +137,9 @@ const Record = struct {
                 break;
             }
         }
+        owner.runtime.appendEvaluation(&self.backend) catch |err| {
+            @import("metacodes-base").util.log.warn("eval", "evaluation artifact write failed: {s}", .{@errorName(err)});
+        };
         self.backend.deinit();
         self.identities.deinit(owner.allocator);
         self.arena.deinit();

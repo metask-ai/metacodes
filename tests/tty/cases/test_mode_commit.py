@@ -86,3 +86,38 @@ def test_T13_commit_echoes_user_input(bin_path):
     if echo is None:
         a._fail("the /help echo is missing from the scrollback")
     a.assert_line_contains(echo + 1, "⎿  Help dialog dismissed")
+
+
+def test_a_disallowed_tool_is_refused_even_in_bypass_mode(bin_path):
+    import json
+    import os
+    from tty_driver import case_tmpdir
+    from slow_mock_server import SlowMockServer, text_then_tool, text_turn
+    work = case_tmpdir("cc-tty-deny-")
+    marker = os.path.join(work, "ran.txt")
+    command = json.dumps({"command": f"touch {marker}"})
+    with SlowMockServer([text_then_tool("running it", "Bash", command), text_turn("DENY-DONE")]) as srv:
+        raw = run(bin_path, [READY, "type:go", "key:enter", wait_for("DENY-DONE", 15)],
+                  base_url=srv.url, cwd=work, extra_args=["--disallowedTools", "Bash"])
+        requests = [r.decode("utf-8", "replace") for r in srv.requests]
+    a = TTYAssert(raw)
+    if os.path.exists(marker):
+        a._fail("a Bash call denied by --disallowedTools ran in bypass mode")
+    if len(requests) < 2 or "tool_result" not in requests[-1]:
+        a._fail("the model should get a tool result for the refused call")
+
+
+def test_a_mode_chosen_during_compact_is_in_force_once_it_ends(bin_path):
+    from slow_mock_server import SlowMockServer, slow_text_then_end
+    with SlowMockServer([slow_text_then_end(n_chunks=10, delay=0.3)]) as srv:
+        raw = run(bin_path, submit("/compact-stress-test", "[compact-stress-test] injected") + [
+            "type:/compact", "key:enter", wait_for("Compacting", 10),
+            "key:shift_tab", wait_for("once this turn ends", 5),
+            wait_for("Compacted the conversation", 15), "sleep:0.5"],
+            base_url=srv.url, env={"METACODES_TEST_HOOKS": "1"})
+    a = TTYAssert(raw)
+    a.assert_prose_contains("Compacted the conversation")
+    if not a.screens_with("bypass permissions → default once this turn ends"):
+        a._fail("during /compact the footer should show the mode in force and the one waiting")
+    if a.final.find_row("once this turn ends") is not None or a.final.find_row("bypass permissions on") is not None:
+        a._fail("the mode chosen during /compact is not in force after it ended")

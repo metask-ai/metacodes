@@ -87,6 +87,7 @@ pub const Config = struct {
     additional_directories: []const []const u8 = &.{},
     callback_flags: u64 = 0,
     persist_transcript: bool = true,
+    permission_rules: ?*const wire.PermissionRuleSetV1 = null,
 };
 
 pub const Route = struct {
@@ -200,6 +201,7 @@ pub const Session = struct {
         host_config.protocol_kind_code = config.protocol_kind_code;
         host_config.run_journal_mode_code = config.run_journal_mode_code;
         host_config.team = config.team;
+        host_config.permission_rules = config.permission_rules;
         if (tools.len > 0) {
             host_config.allowed_tools = tools.ptr;
             host_config.allowed_tool_count = tools.len;
@@ -491,6 +493,12 @@ pub const Session = struct {
         const status = self.api.sessionControl().setModel()(self.handle, sdk.bytesView(model), &diagnostic);
         try self.settle(status, &diagnostic);
         try self.refresh();
+    }
+
+    pub fn updatePermissionRules(self: *Session, rules: *const wire.PermissionRuleSetV1) Error!void {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const status = self.api.sessionControl().updatePermissionRules()(self.handle, rules, &diagnostic);
+        try self.settle(status, &diagnostic);
     }
 
     pub fn setPermissionMode(self: *Session, code: u32) Error!void {

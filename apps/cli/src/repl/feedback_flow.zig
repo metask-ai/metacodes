@@ -86,7 +86,6 @@ pub const Flow = struct {
     }
 
     fn preview(self: *Flow, app: *app_mod.App) void {
-        app.persistTranscript();
         const dir = app.sessionDir() orelse {
             cmd_output.print("{s}This session has nothing saved yet; sending the report without it.{s}\n", .{ session_theme.theme.dim, session_theme.theme.reset });
             return self.sendBug(app, false);

@@ -17,6 +17,7 @@ const Conversation = @import("metacodes-internal").core.conversation.Conversatio
 const tools = @import("metacodes-internal").tools_root;
 const agent_loop = @import("metacodes-internal").core.agent_loop;
 const side_query = @import("side_query.zig");
+const permission_rules = @import("permission_rules.zig");
 const input = @import("input.zig");
 const copy_select = @import("tui/copy_select.zig");
 const complete = @import("complete.zig");
@@ -161,6 +162,9 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     // any rollout can be mistaken for comparable evidence.
     var eval_runtime = try run_policy.EvaluationRuntime.fromEnvironment(allocator);
     defer if (eval_runtime) |*runtime| runtime.deinit();
+    const evaluation: ?*abi_run_policy.Evaluation = if (eval_runtime) |runtime| try abi_run_policy.Evaluation.create(allocator, runtime) else null;
+    if (evaluation != null) eval_runtime = null;
+    defer if (evaluation) |owner| owner.release();
 
     // 启动 prompt 建议:基于 git 最近改动的文件给一条灰色提示(对齐 Claude Code)。它的 git log
     // 先在后台跑起来,与 banner 并行;首个输入框至多等它 STARTUP_SUGGESTION_WAIT_MS。
@@ -271,6 +275,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         .mcp = &mcp_client,
         .route_notice = &route_notice,
         .mode = &abi_mode,
+        .evaluation = evaluation,
         .start = &abi_start,
         .loop_remaining = &loop_remaining,
         .allocator = allocator,
@@ -280,7 +285,6 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         .msg_queue = &msg_queue,
         .unsent_draft = &unsent_draft,
         .history = &history,
-        .eval_runtime = &eval_runtime,
         .spawn_tick = spawn_tick,
         .feedback = &feedback_flow,
     };
@@ -815,7 +819,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             // Code shows bash mode.
             if (tty) beginCommandBlock("");
             defer if (tty) cmd_output.end();
-            try handleShellMode(app, allocator, std.mem.trim(u8, trimmed[1..], " \t"));
+            try handleShellMode(frontend.session(), allocator, std.mem.trim(u8, trimmed[1..], " \t"));
             continue;
         }
         // /commit 和 /review：把预置 prompt 注入为 user message，走正常 agent_loop 路径
@@ -966,8 +970,10 @@ const AbiStart = struct {
     policy_json: []u8,
     team: sdk.types.TeamConfigV1,
     mode: ?*AbiMode = null,
+    rules: *permission_rules.Rules,
 
     fn deinit(self: *AbiStart, gpa: std.mem.Allocator) void {
+        self.rules.destroy(gpa);
         gpa.free(self.policy_json);
     }
 
@@ -990,6 +996,7 @@ const AbiStart = struct {
             .provider_kind_code = route.provider_kind_code,
             .protocol_kind_code = route.protocol_kind_code,
             .permission_mode_code = abiPermissionCode(if (self.mode) |mode| AbiMode.read(mode) else app.permMode()),
+            .permission_rules = &self.rules.set,
             .api_key = route.api_key,
             .base_url = route.base_url,
             .workspace_root = if (project_dir.len > 0) project_dir else app.cwdAbs(),
@@ -1110,7 +1117,9 @@ fn startAbi(app: *app_mod.App, gpa: std.mem.Allocator) error{OutOfMemory}!AbiSta
     var team = std.mem.zeroes(sdk.types.TeamConfigV1);
     team.struct_size = @sizeOf(sdk.types.TeamConfigV1);
     team.role_code = sdk.types.TEAM_ROLE_LEAD;
-    return .{ .policy_json = try abiRunPolicyJson(app, gpa, true), .team = team };
+    const rules = try permission_rules.Rules.fromApp(gpa, app);
+    errdefer rules.destroy(gpa);
+    return .{ .policy_json = try abiRunPolicyJson(app, gpa, true), .team = team, .rules = rules };
 }
 
 fn printAbiNotice(_: *anyopaque, message: []const u8) void {
@@ -1144,29 +1153,28 @@ const AbiMode = struct {
     const none: u8 = 0xff;
 
     fn source(self: *AbiMode) render_region_mod.ModeSource {
-        return .{ .ctx = self, .read = read, .cycle = cycle };
+        return .{ .ctx = self, .read = effective, .pending = pendingMode, .cycle = cycle };
     }
 
-    fn current(self: *AbiMode) sdk.protocol.PermissionMode {
-        const pending = self.pending.load(.acquire);
-        if (pending != none) return @enumFromInt(pending);
-        return self.frontend.session().permission_mode;
+    fn read(self: *AbiMode) types_mod.PermissionMode {
+        return pendingMode(self) orelse effective(self);
     }
 
-    fn read(ctx: *anyopaque) types_mod.PermissionMode {
+    fn effective(ctx: *anyopaque) types_mod.PermissionMode {
         const self: *AbiMode = @ptrCast(@alignCast(ctx));
-        return switch (self.current()) {
-            .default => .default,
-            .accept_edits => .accept_edits,
-            .auto => .auto,
-            .dont_ask => .dont_ask,
-            .full_access => .bypass_permissions,
-        };
+        return internalMode(self.frontend.session().permission_mode);
+    }
+
+    fn pendingMode(ctx: *anyopaque) ?types_mod.PermissionMode {
+        const self: *AbiMode = @ptrCast(@alignCast(ctx));
+        const pending = self.pending.load(.acquire);
+        if (pending == none) return null;
+        return internalMode(@enumFromInt(pending));
     }
 
     fn cycle(ctx: *anyopaque) void {
         const self: *AbiMode = @ptrCast(@alignCast(ctx));
-        self.set(app_mod.App.nextPermMode(read(ctx)));
+        self.set(app_mod.App.nextPermMode(self.read()));
     }
 
     fn set(self: *AbiMode, mode: types_mod.PermissionMode) void {
@@ -1230,6 +1238,7 @@ const TurnHost = struct {
     mcp: *mcp_status.Client,
     route_notice: *RouteNotice,
     mode: *AbiMode,
+    evaluation: ?*abi_run_policy.Evaluation,
     start: *const AbiStart,
     loop_remaining: *u32,
     allocator: std.mem.Allocator,
@@ -1239,7 +1248,6 @@ const TurnHost = struct {
     msg_queue: *msg_queue_mod.MsgQueue,
     unsent_draft: *?input.LineEditor,
     history: *history_mod.History,
-    eval_runtime: *?run_policy.EvaluationRuntime,
     spawn_tick: ?*const fn (u64, []const u8) void,
     feedback: *feedback_flow_mod.Flow,
 };
@@ -1394,6 +1402,8 @@ fn nextStepFor(app: *app_mod.App, arena: std.mem.Allocator, failure: ?sdk.protoc
 fn compactAbi(host: *const TurnHost) history_commands.CompactError!history_commands.Compacted {
     const app = host.app;
     var job = history_commands.Compaction.begin(host.frontend.session());
+    host.mode.beginRun();
+    defer host.mode.applyPending();
     const worker = @import("platform").thread.spawn(.full, history_commands.Compaction.run, .{&job}) catch {
         job.run();
         return job.outcome;
@@ -1458,7 +1468,7 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     defer integrity_report.deinit();
     var prepared = try abi_run_policy.Prepared.init(allocator, abiPolicySource(kind), app.config, .{
         .journal_available = true,
-        .evaluation = null,
+        .evaluation = host.evaluation,
         .model = abiModelContext(app, AbiMode.read(host.mode)),
         .abort = &app.abort,
         .integrity_report = &integrity_report,
@@ -5933,19 +5943,20 @@ fn stopSelectedAgent(app: *app_mod.App, region: *render_region_mod.RenderRegion)
 }
 
 /// ! shell mode:执行 shell 命令,实时输出 + 加入对话上下文(不经模型审批/解释)。
-fn handleShellMode(app: *app_mod.App, allocator: std.mem.Allocator, command: []const u8) !void {
+fn handleShellMode(session: *abi_session.Session, allocator: std.mem.Allocator, command: []const u8) !void {
     if (command.len == 0) return;
-    // U11:业务核(Bash execute + 输出进对话上下文)经 SessionService.shellExec
-    // (用户显式 ! = 授权;web/daemon 同源),stdout/stderr 渲染留此。
-    var svc = session_service.SessionService.init(app);
-    const result = svc.shellExec(allocator, command) catch |err| {
-        cmd_output.print("\x1b[31m! error: {s}\x1b[0m\n", .{@errorName(err)});
+    const response = session.runShell(allocator, command) catch |err| {
+        const why = session.lastRefusal();
+        cmd_output.print("\x1b[31m! error: {s}\x1b[0m\n", .{if (why.len > 0) why else @errorName(err)});
         return;
     };
-    defer allocator.free(result);
-
-    // 显示 stdout/stderr(与回放的会话同一份排版,见 cmd_output.shellOutputText)。
-    const text = try cmd_output.shellOutputText(allocator, session_theme.theme.dim, session_theme.theme.reset, result);
+    defer allocator.free(response);
+    const parsed = std.json.parseFromSlice(struct { result: []const u8 }, allocator, response, .{ .ignore_unknown_fields = true }) catch {
+        cmd_output.print("\x1b[31m! error: InvalidResponse\x1b[0m\n", .{});
+        return;
+    };
+    defer parsed.deinit();
+    const text = try cmd_output.shellOutputText(allocator, session_theme.theme.dim, session_theme.theme.reset, parsed.value.result);
     defer allocator.free(text);
     cmd_output.print("{s}", .{text});
 }

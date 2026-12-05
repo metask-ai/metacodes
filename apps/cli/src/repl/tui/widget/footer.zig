@@ -13,6 +13,7 @@ pub const View = struct {
     agents: Agents,
     newline_hint: []const u8,
     notice: ?Notice,
+    pending_mode: ?PermissionMode = null,
 };
 
 pub fn draw(w: *std.Io.Writer, cols: usize, th: Theme, view: View) void {
@@ -28,12 +29,14 @@ pub fn draw(w: *std.Io.Writer, cols: usize, th: Theme, view: View) void {
     }
     const title = modeTitle(view.mode);
     const paste_placeholder = !view.generating and std.mem.indexOf(u8, view.editor, "[Pasted text #") != null;
-    const show_mode = title.len != 0 and !paste_placeholder;
-    var mode_buf: [96]u8 = undefined;
-    const mode_plain = if (show_mode)
-        (std.fmt.bufPrint(&mode_buf, " {s} {s} on (shift+tab to cycle)", .{ modeSymbol(view.mode), title }) catch "")
+    const show_mode = (title.len != 0 or view.pending_mode != null) and !paste_placeholder;
+    var mode_buf: [128]u8 = undefined;
+    const mode_plain = if (!show_mode)
+        ""
+    else if (view.pending_mode) |pending|
+        (std.fmt.bufPrint(&mode_buf, " {s} {s} → {s} once this turn ends", .{ modeSymbol(view.mode), if (title.len != 0) title else "default", pendingTitle(pending) }) catch "")
     else
-        "";
+        (std.fmt.bufPrint(&mode_buf, " {s} {s} on (shift+tab to cycle)", .{ modeSymbol(view.mode), title }) catch "");
     var hint_buf: [96]u8 = undefined;
     const hint: []const u8 = blk: {
         if (view.generating) {
@@ -84,6 +87,11 @@ pub fn nativeMode(m: anytype) PermissionMode {
         .dont_ask => .dont_ask,
         .bypass_permissions, .bypass => .full_access,
     };
+}
+
+fn pendingTitle(m: PermissionMode) []const u8 {
+    const title = modeTitle(m);
+    return if (title.len != 0) title else "default";
 }
 
 pub fn modeTitle(m: PermissionMode) []const u8 {

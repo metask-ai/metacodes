@@ -307,3 +307,44 @@ def test_an_unbound_resume_opens_the_saved_session_itself_and_leaves_no_other_re
         assert f.read() == meta_before, "an unbound resume rewrote the saved session's meta.json"
     assert _sessions(env) == [sid], f"an unbound resume left another session: {_sessions(env)}"
     _assert_hint(raw, sid)
+
+
+def test_an_evaluation_run_keeps_its_tool_allowlist_and_writes_evidence(bin_path):
+    import json
+    from slow_mock_server import text_then_tool, text_turn
+    env, cwd = _workspace()
+    marker = os.path.join(cwd, "ran.txt")
+    metadata = json.dumps({
+        "schema_version": 3, "events_path": "events.jsonl", "run_id": "repl-eval", "trial": 1,
+        "suite_id": "repl", "task_id": "allowlist", "task_fingerprint": "task", "model_provider": "anthropic",
+        "model_id": "claude-sonnet-4-20250514", "model_fingerprint": "model", "harness_config_id": "test",
+        "harness_revision": "test", "harness_fingerprint": "harness", "permission_mode": "bypassPermissions",
+        "environment_fingerprint": "env", "grader_fingerprint": "grader", "allowed_tools": ["Read"],
+        "max_metered_tokens": 1000000000, "max_cost_usd": 1000000,
+    }).encode()
+    meta_path = os.path.join(case_tmpdir("cc-tty-eval-meta-"), "metadata.json")
+    with open(meta_path, "wb") as f:
+        f.write(metadata)
+    meta_r = os.open(meta_path, os.O_RDONLY)
+    os.unlink(meta_path)
+    events_path = os.path.join(cwd, "events.jsonl")
+    events_fd = os.open(events_path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        command = json.dumps({"command": f"touch {marker}"})
+        with SlowMockServer([text_then_tool("running", "Bash", command), text_turn("EVAL-DONE")]) as srv:
+            full_env, _ = _build_env(srv.url, env)
+            full_env["METACODES_EVAL_METADATA_FD"] = str(meta_r)
+            full_env["METACODES_EVAL_FD"] = str(events_fd)
+            proc = subprocess.run(
+                [os.path.abspath(bin_path), "--permission", "bypassPermissions", "--base-url", srv.url],
+                input=b"go\n", capture_output=True, env=full_env, cwd=cwd, timeout=60, pass_fds=(meta_r, events_fd),
+            )
+    finally:
+        os.close(meta_r)
+        os.close(events_fd)
+    out = (proc.stdout + proc.stderr).decode("utf-8", "replace")
+    assert proc.returncode == 0, out[-2000:]
+    assert not os.path.exists(marker), "a tool outside the evaluation allowlist ran"
+    with open(events_path, encoding="utf-8") as f:
+        events = [json.loads(line) for line in f if line.strip()]
+    assert events, "the evaluation run should write its evidence"

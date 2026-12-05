@@ -70,6 +70,7 @@ pub const PanelSource = abi_panels.Source;
 pub const ModeSource = struct {
     ctx: *anyopaque,
     read: *const fn (ctx: *anyopaque) types.PermissionMode,
+    pending: *const fn (ctx: *anyopaque) ?types.PermissionMode,
     cycle: *const fn (ctx: *anyopaque) void,
 };
 
@@ -1369,6 +1370,11 @@ pub const RenderRegion = struct {
         return app.permMode();
     }
 
+    pub fn pendingPermissionMode(self: *const RenderRegion) ?types.PermissionMode {
+        const source = self.mode_source orelse return null;
+        return source.pending(source.ctx);
+    }
+
     pub fn cyclePermissionMode(self: *RenderRegion, app: *app_mod.App) void {
         if (self.mode_source) |source| return source.cycle(source.ctx);
         app.cyclePermMode();
@@ -1679,6 +1685,7 @@ pub const RenderRegion = struct {
         var notice_buf: [96]u8 = undefined;
         const mcp_startup = @import("metacodes-runner").app.mcp_startup;
         const notice = mcp_startup.notice(self.mcpSnapshot(app), &notice_buf);
+
         footer_widget.draw(w, self.cols, self.theme, .{
             .mode = footer_widget.nativeMode(mode),
             .generating = self.inGeneration(),
@@ -1686,6 +1693,7 @@ pub const RenderRegion = struct {
             .exit_hint = null,
             .agents = agents,
             .newline_hint = input.newlineHint(),
+            .pending_mode = if (self.pendingPermissionMode()) |pending| footer_widget.nativeMode(pending) else null,
             .notice = if (notice) |n| .{ .text = n.text, .tone = switch (n.tone) {
                 .progress => .progress,
                 .warning => .warning,

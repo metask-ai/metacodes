@@ -86,6 +86,7 @@ fn applyConfig(entry: *Entry, config: abi_session.Config) Error!void {
     try session.setRoute(target.route);
     try session.setReasoningEffort(target.effort);
     entry.route.store(target) catch entry.route.forget();
+    if (config.permission_rules) |rules| try session.updatePermissionRules(rules);
     try session.setPermissionMode(config.permission_mode_code);
     try session.setAdditionalDirectories(config.additional_directories);
     try session.setRunPolicy(config.run_policy_json);
