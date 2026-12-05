@@ -3311,7 +3311,7 @@ read); without it only the user's files count.
 | `mcp->submit_login_input(login, input, out_error)` | the address the browser ended on | none |
 | `mcp->cancel_login(login, out_error)`, `mcp->release_login(login)` | none | none |
 | `mcp->logout(runtime, request_json, out_result_json, out_error)` | `{"name","workspace_root"}` | `{"name","login_path","removed"}` |
-| `mcp->connect_configured(runtime, request_json, out_result_json, out_error)` | `{"workspace_root","cwd","server"}` | the `configured` object below |
+| `mcp->connect_configured(runtime, request_json, out_result_json, out_error)` | `{"workspace_root","cwd","server","mode","additional_directories","reconnect_command"}` | the `configured` object below |
 | `skill->set_overrides(runtime, request_json, out_result_json, out_error)` | `{"workspace_root","changes":[{"name","state"}],"names":[…]}` | `{"settings_path","states":[{"name","state","model_invocable","user_invocable"}]}` |
 | `agents->list(runtime, request_json, out_result_json, out_error)` | `{"workspace_root"}` | `{"agents":[{"name","description","origin","source_path","model","effort","permission_mode","tools","disallowed_tools","background","color","missing_description"}],"load_failures":[{"path","reason"}]}` |
 
@@ -3353,8 +3353,46 @@ The project root cannot change within a Runtime. Unchanged connected servers
 are reused, including their state. A Run retains its entire connection and
 tool snapshot: changes become available only to subsequent Runs, and old
 connections close after their last Run or background user releases them.
-Destroying the Runtime closes its remaining connections. Configuration watching
-and automatic `tools/list_changed` relisting are not enabled by this operation.
+Destroying the Runtime closes its remaining connections.
+
+`mode` is `"reconnect"` (the default, everything above) or `"auto"`, the
+follow-up the CLI makes before each request, for a Host to call before each
+Run. AgentCore watches nothing itself: an `auto` call compares the
+configuration and the stored logins with what the last generation read. A
+first call, with no generation yet, is the same as the explicit connect: it
+connects every configured server, as the CLI does at start; the rule below
+for the working directories applies to what changes after that.
+When nothing changed it starts nothing and returns the current description,
+`"state":"ready"`, at once. Otherwise:
+
+- a server added or changed in a file outside the working directories
+  connects (a changed one anew), as does one that needed a login and now has
+  one stored;
+- a server added or changed in a file inside them is not connected
+  automatically: an added one is `not_loaded`, a changed one keeps its
+  current connection, until the Host reconnects it by name (mode
+  `reconnect` with `server`). This keeps a configuration the model itself
+  wrote in the workspace from taking effect by itself;
+- a removed server is disconnected and its process reaped once no Run uses
+  it;
+- a connected server that announced `notifications/tools/list_changed` has
+  its tools listed again over the same connection; its process and state
+  stay.
+
+The working directories are `workspace_root`, `cwd` and
+`additional_directories`, absolute paths; `connect_configured` belongs to the
+Runtime, so the Host passes the Session's additional directories here.
+`server` is refused in `auto` mode. Each Session that uses configured
+servers is told, at the start of its next Run, what the new generation did,
+in the CLI's words: `'<name>' connected (<n> tools).`, `'<name>' was removed
+from the configuration; its tools are gone.`, `'<name>' changed its tools.`,
+and `'<name>' was added in <file>, inside this session's working
+directories, so it was not connected automatically; the user loads it with
+`<reconnect_command> <name>`.` (`changed in` for a changed one).
+`reconnect_command` is the Host's own command for that, `/mcp reconnect` in
+the CLI; without it the notice ends after "automatically". A Session without
+`ToolSearch` gets these lines too, in the same `MCP tools changed during this
+session.` reminder.
 These servers do not enter the catalog of `apply_configuration`:
 their tools carry the CLI's names (`mcp__<server>__<tool>`), schemas and
 `enabled_tools`/`disabled_tools`, and a permission rule names them as it
@@ -4093,6 +4131,7 @@ CLI's behavior asks for it:
 | The date | each Run's `currentDate` block | the session's start date in the first message, a notice on a later day | `set_run_policy` `session_start_date` |
 | MCP tools beyond 30 | all in the request | deferred behind `ToolSearch` and `CallTool` | `set_run_policy` `defer_mcp_tools`, offering both tools |
 | MCP servers in the configuration files | not connected | connected at start | `mcp->connect_configured`, then `set_run_policy` `configured_mcp` |
+| Following configuration, login and `tools/list_changed` changes | not followed | before every request, between the requests of one Run too | `mcp->connect_configured` with `"mode":"auto"` before each Run; it takes effect from the next Run, since a Run keeps the connections and tools it started with |
 | HarnessMM and procedural-skill RSI | off | per `--harnessmm`, `--rsi`, `--rsi-policy` | `set_run_policy` `harnessmm`, `rsi`, `rsi_policy` |
 | A call matching an explicit `ask` rule after "always allow" for its Tool | asks: the rule decides first, as for `allow_session` | allowed by the remembered answer | none by design: a standing ask rule is not overridden by one answer; a Host drops or narrows the rule instead |
 

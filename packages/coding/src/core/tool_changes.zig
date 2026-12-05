@@ -110,7 +110,7 @@ pub fn notice(
     catalog: []const json.ToolDefinition,
     events: []const []const u8,
 ) !?[]u8 {
-    if (!hasTool(catalog, "ToolSearch")) return null;
+    if (!hasTool(catalog, "ToolSearch")) return serversNotice(allocator, events);
     var announced = try announcedNames(allocator, prompt, active);
     defer announced.deinit(allocator);
     var index: usize = 0;
@@ -152,7 +152,27 @@ pub fn notice(
     return try std.mem.concat(allocator, u8, &.{ NOTICE_LEAD, body, NOTICE_END });
 }
 
+/// Without ToolSearch there are no deferred tools to announce; what
+/// happened to the servers is still told.
+fn serversNotice(allocator: std.mem.Allocator, events: []const []const u8) !?[]u8 {
+    if (events.len == 0) return null;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try out.writer.print("{s}\n", .{SERVERS_HEADER});
+    for (events) |line| try out.writer.print("- {s}\n", .{line});
+    return try std.mem.concat(allocator, u8, &.{ NOTICE_LEAD, out.written(), NOTICE_END });
+}
+
 const testing = std.testing;
+
+test "without ToolSearch only the servers' changes are told, and nothing when there are none" {
+    const a = testing.allocator;
+    const catalog = [_]json.ToolDefinition{mcpDef("mcp__a__one", "first")};
+    try testing.expect((try notice(a, null, &.{}, &catalog, &.{})) == null);
+    const text = (try notice(a, null, &.{}, &catalog, &.{"'a' connected (1 tools)."})).?;
+    defer a.free(text);
+    try testing.expectEqualStrings(NOTICE_LEAD ++ SERVERS_HEADER ++ "\n- 'a' connected (1 tools).\n" ++ NOTICE_END, text);
+}
 
 const tool_search = json.ToolDefinition{ .name = "ToolSearch", .description = "search", .input_schema = .{} };
 

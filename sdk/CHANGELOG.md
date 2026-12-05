@@ -22,6 +22,14 @@ empty `### Migration`.
   read; a Host polls an idle member and runs it when there is input. The lead
   may `SendMessage` (or `deliver_message`) to a name it has asked for and that
   has not joined yet; the member takes it once it joins.
+- `mcp->connect_configured` takes `"mode":"auto"`, the CLI's per-request
+  MCP follow-up for a Host to call before each Run: nothing changed returns
+  at once; servers added or changed outside the working directories, and ones
+  whose login is now stored, connect; ones added or changed inside them
+  (`workspace_root`, `cwd`, `additional_directories`) wait for an explicit
+  reconnect; removed ones are closed; a `tools/list_changed` server is listed
+  again over its connection. The next Run of each Session is told, in the
+  CLI's words, with the Host's `reconnect_command`.
 - `SkillPolicyV1.granted_skill_states` (offset 24, from a reserved word; the
   struct stays 56 bytes): one `SKILL_STATE_*` per granted Skill, the CLI's
   `skillOverrides` states. `name_only` lists a Skill's name without its
