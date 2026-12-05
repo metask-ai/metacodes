@@ -1318,8 +1318,8 @@ budget's value.
 `session_compact` runs the canonical default compact policy as a best-effort
 Conversation maintenance operation. Revision 31 has no Host-supplied target
 token budget and does not guarantee that the result fits the context window of
-the current or a future model. `session_set_model` and `session_compact` are
-independent primitives, not a compound model-migration transaction.
+the current or a future model. A Host does not call it before `session_set_model`:
+the next Run compacts for a smaller window itself, with the previous model.
 
 From Revision 31 it acts only when the context is past the manual compact
 threshold, half the model's input window, the rule the CLI's `/compact` uses.
@@ -4141,7 +4141,6 @@ CLI's behavior asks for it:
 | Preview features | none | per `--preview` | `RuntimeConfigV1.preview` |
 | Team tools | not admitted | with `--agent-teams` | `RuntimeConfigV1.enable_teams` |
 | Cron tools | not admitted | offered | naming them in `builtin_tools` |
-| Compaction after switching to a smaller context window | none | with the previous model before the next request | `session_control->compact` before `set_model` |
 | The date | each Run's `currentDate` block | the session's start date in the first message, a notice on a later day | `set_run_policy` `session_start_date` |
 | MCP tools beyond 30 | all in the request | deferred behind `ToolSearch` and `CallTool` | `set_run_policy` `defer_mcp_tools`, offering both tools |
 | MCP servers in the configuration files | not connected | connected at start | `mcp->connect_configured`, then `set_run_policy` `configured_mcp` |
@@ -4157,8 +4156,11 @@ share this address-based rule, regardless of the provider profile's name;
 a Session that offers `Task`, `Agent` or `TaskBatch` lists the custom agents
 of the workspace, the home and the state directory as the CLI does; file changes are
 the `file_changes` observation; the CLI's `/loop` steering is the Host's next
-Run; and `WebSearch` uses the same backend on both paths, the server-side
-`web_search` tool of the Session's own route.
+Run; `WebSearch` uses the same backend on both paths, the server-side
+`web_search` tool of the Session's own route; and after `set_model` moves to
+a model with a smaller input window, the next Run compacts with the previous
+model before its first request when the context is past the new model's
+automatic threshold, as the CLI does (`set_route` drops that pending step).
 
 The CLI's Run takes ten prompt options. This is what each is on an ABI
 Session:
@@ -4169,7 +4171,7 @@ Session:
 | `synthetic_user_input` | the knowledge graph's recall for the prompt; the CLI's `/loop` steering is a Host Run |
 | `model_tiers` | `set_run_policy` `model_tiers` |
 | `metask_ledger_protocol` | the same rule as `metacodes -p`: enabled when `base_url` is under the Metask gateway, with the protocol name selected by provider kind |
-| `model_switch_compact` | `session_control->compact` before `set_model` |
+| `model_switch_compact` | set by `set_model` to a smaller window, used by the next Run |
 | `hide_deferred_tools` | `set_run_policy` `defer_mcp_tools` |
 | `harnessmm`, `rsi`, `rsi_policy` | `set_run_policy` `harnessmm`, `rsi`, `rsi_policy` |
 | `verbose` | removed from the Run's options: nothing read it |

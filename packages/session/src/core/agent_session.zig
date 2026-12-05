@@ -1895,6 +1895,7 @@ pub const AgentSession = struct {
     /// The effort last applied to `provider`; reapplied to a replacement
     /// provider by `setModel`.
     reasoning_effort: ?types.ReasoningEffort = null,
+    pending_model_switch_compact: ?agent_loop.ModelSwitchCompact = null,
     conversation: Conversation,
     workspace: workspace_mod.WorkspacePolicy,
     working_root: std.atomic.Value(?*const WorkingRoot) = .init(null),
@@ -2698,6 +2699,7 @@ pub const AgentSession = struct {
         allocator.free(self.earlier_run_journal_root);
         if (self.base_url) |url| allocator.free(url);
         freeAuthScheme(allocator, self.auth_scheme);
+        self.clearPendingModelSwitchCompact();
         allocator.free(self.model);
         // After every provider that read it: `provider` above, and each tool
         // provider, which lives within a Run.
@@ -2848,11 +2850,29 @@ pub const AgentSession = struct {
             };
         };
         errdefer replacement_provider.deinit();
+        const sized_for_model: []const u8 = if (self.pending_model_switch_compact) |pending| pending.previous_model else self.model;
+        const sized_for_window = if (self.pending_model_switch_compact) |pending| pending.previous_context_window else self.provider.provider().maxInputTokens();
+        const current_window = replacement_provider.provider().maxInputTokens();
+        const queued_previous_model: ?[]u8 = if (!std.mem.eql(u8, sized_for_model, replacement_model) and sized_for_window > current_window)
+            self.allocator.dupe(u8, sized_for_model) catch {
+                self.cancelMutation();
+                return error.OutOfMemory;
+            }
+        else
+            null;
+        errdefer if (queued_previous_model) |m| self.allocator.free(m);
         self.rerouteAgentJobs(self.agentJobEndpoint(replacement_model, self.base_url, provider_kind, self.openai_protocol, self.auth_scheme, replacement_dialect)) catch |err| {
             self.cancelMutation();
             return err;
         };
 
+        self.clearPendingModelSwitchCompact();
+        if (queued_previous_model) |previous| self.pending_model_switch_compact = .{
+            .previous_model = previous,
+            .previous_context_window = sized_for_window,
+            .current_context_window = current_window,
+        };
+        self.conversation.invalidateUsageAnchor();
         self.mutex.lock();
         std.debug.assert(self.state == .mutating);
         const previous_model = self.model;
@@ -3939,6 +3959,7 @@ pub const AgentSession = struct {
         errdefer provider.deinit();
         try self.rerouteAgentJobs(self.agentJobEndpoint(model, base_url, route.provider_kind, route.openai_protocol, auth_scheme, route.dialect));
 
+        self.clearPendingModelSwitchCompact();
         self.mutex.lock();
         std.debug.assert(self.state == .mutating);
         const previous_provider = self.provider;
@@ -3967,6 +3988,12 @@ pub const AgentSession = struct {
         std.debug.assert(self.state == .mutating);
         self.state = .idle;
         self.mutex.unlock();
+    }
+
+    fn clearPendingModelSwitchCompact(self: *AgentSession) void {
+        const pending = self.pending_model_switch_compact orelse return;
+        self.allocator.free(pending.previous_model);
+        self.pending_model_switch_compact = null;
     }
 
     fn cancelMutation(self: *AgentSession) void {
@@ -4356,6 +4383,7 @@ pub const AgentSession = struct {
             },
         };
         defer if (run_control) |control| control.deinit();
+        defer self.clearPendingModelSwitchCompact();
         // The Run's input enters the Conversation once the Run may go on.
         self.appendRunInput(input) catch |err| {
             if (run_control) |control| control.finishRun(@errorName(err)) catch {};
@@ -4463,6 +4491,7 @@ pub const AgentSession = struct {
             .jev = kg_inputs.jev,
             .inject_user_context = kg_context,
             .synthetic_user_input = kg_recall,
+            .model_switch_compact = self.pending_model_switch_compact,
         };
         const run_provider = provider_override orelse self.provider.provider();
         var native_result = (switch (input) {

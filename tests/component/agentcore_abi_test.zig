@@ -25903,3 +25903,45 @@ test "L2 Revision 31 describe reports the context in use, the model's window and
     try std.testing.expectEqual(@as(u64, 0), compact_result.input_tokens);
     try std.testing.expectEqual(@as(usize, 1), server.requestCount());
 }
+
+test "L2 Revision 31 set_model to a smaller window compacts with the previous model before the next Run's first request" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.toml", .data = "[models]\n\"big-model\" = 1000000\n\"small-model\" = 40000\n" });
+    core.util_state_root.resetForTest();
+    defer core.util_state_root.resetForTest();
+    const root_z = try a.dupeZ(u8, root);
+    defer a.free(root_z);
+    ppaths.setEnv(core.util_state_root.env_variable, root_z);
+    defer ppaths.unsetEnv(core.util_state_root.env_variable);
+
+    const bodies = [_][]const u8{FINAL_SSE} ** 8;
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture = try PublicSessionFixture.init(root, url, "big-model");
+    defer fixture.deinit();
+    const old_context = try a.alloc(u8, 200_000);
+    defer a.free(old_context);
+    @memset(old_context, 'A');
+    var result = try fixture.runText(1, old_context);
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    for (2..7) |run_id| {
+        result = try fixture.runText(run_id, "recent context");
+        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    }
+
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().setModel()(fixture.session, sdk.bytesView("small-model"), &fixture.diagnostic));
+    result = try fixture.runText(7, "continue on the smaller model");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 8), server.requestCount());
+    const compaction = server.requestAt(6) orelse return error.NoRequestCaptured;
+    try std.testing.expectEqualStrings("\"big-model\"", compaction.jsonField("model").?);
+    const turn = server.requestAt(7) orelse return error.NoRequestCaptured;
+    try std.testing.expectEqualStrings("\"small-model\"", turn.jsonField("model").?);
+    try std.testing.expect(std.mem.indexOf(u8, turn.body(), old_context[0..1024]) == null);
+}

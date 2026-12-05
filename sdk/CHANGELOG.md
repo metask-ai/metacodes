@@ -23,7 +23,11 @@ empty `### Migration`.
   acts only past the threshold, half the model's input window, as the CLI's
   `/compact` does; below it the outcome is `COMPACT_NO_CHANGE` with no
   provider request. A Runtime reads the model windows from
-  `<state root>/models.toml`, as the CLI does.
+  `<state root>/models.toml`, as the CLI does. After `set_model` moves to a
+  model with a smaller window, the next Run compacts with the previous model
+  before its first request when the context is past the new model's
+  automatic threshold, as the CLI does; a Host no longer calls `compact`
+  before `set_model`, and `set_route` drops the pending step.
 - `team->poll` takes a member's mail too: the lead's and other members' plain
   messages, the lead's first, as the input for the member's next Run, marked
   read; a Host polls an idle member and runs it when there is input. The lead

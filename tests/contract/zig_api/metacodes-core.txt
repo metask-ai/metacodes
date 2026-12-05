@@ -820,6 +820,7 @@ metacodes-core.agent_session.AgentSession.dialect: @import("vendor.zig").Declara
 metacodes-core.agent_session.AgentSession.model_capabilities: image_capability.Declarations = .{}
 metacodes-core.agent_session.AgentSession.provider: provider_factory.OwnedProvider
 metacodes-core.agent_session.AgentSession.reasoning_effort: ?types.ReasoningEffort = null
+metacodes-core.agent_session.AgentSession.pending_model_switch_compact: ?agent_loop.ModelSwitchCompact = null
 metacodes-core.agent_session.AgentSession.conversation: Conversation
 metacodes-core.agent_session.AgentSession.workspace: workspace_mod.WorkspacePolicy
 metacodes-core.agent_session.AgentSession.working_root: std.atomic.Value(?*const WorkingRoot) = .init(null)
