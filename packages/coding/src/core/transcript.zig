@@ -256,6 +256,10 @@ pub const Writer = struct {
         const lock_path = try std.fmt.bufPrint(&lock_buf, "{s}/transcript.jsonl", .{self.dir});
         var lock = try file_lock.acquire(lock_path, .{});
         defer lock.release();
+        defer if (self.fd != FD_UNSET) {
+            _ = pfs.close(self.fd);
+            self.fd = FD_UNSET;
+        };
         // A previous flush may have opened the old inode. Another process can
         // atomically replace the pathname while this writer is idle; reopen
         // under the inter-process lock so appends always target the current
@@ -1815,6 +1819,7 @@ test "flushWithOutcome reports written, permission_denied, path_not_found, and r
     defer conv.deinit();
     try conv.appendText(.user, "first");
     try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+    try std.testing.expectEqual(Writer.FD_UNSET, writer.fd);
 
     const is_windows = @import("builtin").os.tag == .windows;
     if (!is_windows and std.c.geteuid() != 0) {
@@ -1826,6 +1831,7 @@ test "flushWithOutcome reports written, permission_denied, path_not_found, and r
         try std.testing.expectEqual(FlushOutcome{ .failed = .permission_denied }, writer.flushWithOutcome(&conv));
         try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(dir_z.ptr, 0o700));
         try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+        try std.testing.expectEqual(Writer.FD_UNSET, writer.fd);
     }
 
     try deleteSession(a, root, "/dummy/cwd", sid);
@@ -1848,6 +1854,7 @@ test "deleteSession removes saved session and refuses missing or symlink" {
     defer conv.deinit();
     try conv.appendText(.user, "delete me");
     try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+    try std.testing.expectEqual(Writer.FD_UNSET, writer.fd);
 
     const before = try listSessions("/dummy/cwd", root, a);
     defer freeSessionList(before, a);

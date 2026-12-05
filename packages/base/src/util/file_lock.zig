@@ -85,10 +85,13 @@ pub fn acquire(target_path: []const u8, opts: Options) LockError!Lock {
 
     var attempt: u32 = 0;
     var backoff: u64 = opts.min_backoff_ms;
+    var last_access_denied = false;
     while (attempt <= opts.retries) : (attempt += 1) {
         if (tryCreate(&lock)) return lock;
         if (pfs.lastErrnoIs(.NOENT) or pfs.lastErrnoIs(.NOTDIR)) return error.NoParentDir;
-        if (!is_windows and (pfs.lastErrnoIs(.ACCES) or pfs.lastErrnoIs(.PERM) or pfs.lastErrnoIs(.ROFS)))
+        const is_access_denied = pfs.lastErrnoIs(.ACCES) or pfs.lastErrnoIs(.PERM) or pfs.lastErrnoIs(.ROFS);
+        last_access_denied = is_access_denied;
+        if (!is_windows and is_access_denied)
             return error.AccessDenied;
         if (pfs.lastErrnoIs(.NOSPC) or (if (comptime @hasField(std.c.E, "DQUOT")) pfs.lastErrnoIs(.DQUOT) else false))
             return error.NoSpace;
@@ -119,7 +122,7 @@ pub fn acquire(target_path: []const u8, opts: Options) LockError!Lock {
         });
     }
     lock.lock_path_len = 0; // 未持锁,防误 release
-    if (is_windows and pfs.lastErrnoIs(.ACCES) and observe(lock.pathZ()) == null)
+    if (is_windows and last_access_denied and observe(lock.pathZ()) == null)
         return error.AccessDenied;
     return error.LockBusy;
 }
