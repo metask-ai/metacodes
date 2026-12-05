@@ -93,7 +93,7 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(library.api.abi_revision, metacodes.ABI_REVISION)
         self.assertEqual(library.api.struct_size, 144)
 
-    def test_revision_30_layouts_and_permission_mode_names(self) -> None:
+    def test_revision_31_layouts_and_permission_mode_names(self) -> None:
         self.assertEqual(ctypes.sizeof(_native.SessionCreateConfig), 80)
         self.assertEqual(_native.SessionCreateConfig.new_session_id.offset, 64)
         self.assertEqual(ctypes.sizeof(_native.RuntimeConfig), 96)

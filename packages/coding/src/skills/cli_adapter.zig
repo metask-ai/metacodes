@@ -994,13 +994,7 @@ fn formatSkillResult(
     forked: bool,
 ) ![]u8 {
     if (forked) return runtime.model_tool.formatResult(allocator, skill, body, true);
-    const with_base = try std.fmt.allocPrint(
-        allocator,
-        "Base directory for this skill: {s}\n\n{s}",
-        .{ activation.tree.path(), body },
-    );
-    defer allocator.free(with_base);
-    return runtime.model_tool.formatResult(allocator, skill, with_base, false);
+    return runtime.model_tool.formatInlineResult(allocator, skill, activation.tree.path(), body);
 }
 
 /// A forked Skill's outcome: the child's final text (owned by `ctx.allocator`)
@@ -1104,11 +1098,7 @@ fn executeFork(
     const task = if (sealed != null)
         try ctx.allocator.dupe(u8, activation.rendered_body)
     else
-        try std.fmt.allocPrint(
-            ctx.allocator,
-            "Base directory for this skill: {s}\n\n{s}",
-            .{ activation.tree.path(), activation.rendered_body },
-        );
+        try runtime.model_tool.bodyWithBaseDirectory(ctx.allocator, activation.tree.path(), activation.rendered_body);
     defer ctx.allocator.free(task);
     const child_provider = if (sealed) |remote|
         remote.provider()

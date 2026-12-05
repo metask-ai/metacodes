@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #if !defined(UINTPTR_MAX) || !defined(UINT64_MAX) || UINTPTR_MAX != UINT64_MAX
-#error "AgentCore ABI v1 revision 30 requires a 64-bit pointer ABI"
+#error "AgentCore ABI v1 revision 31 requires a 64-bit pointer ABI"
 #endif
 
 #ifdef __cplusplus
@@ -13,12 +13,12 @@ extern "C" {
 #endif
 
 /* sdk/zig/types.zig is the normative fixed-layout schema. This header is its
- * Revision 30 C projection; sdk/rust/src/raw.rs is generated from this file.
+ * Revision 31 C projection; sdk/rust/src/raw.rs is generated from this file.
  * AgentCore ABI v1 remains experimental. Consumers pin an exact bundle and
  * must validate the exact root and mandatory child-table layouts together. */
 #define METASK_AGENTCORE_ABI_V1 1u
 #define METASK_AGENTCORE_ABI_V1_EXTENSIONS 0x00010001u
-#define METASK_AGENTCORE_ABI_REVISION 30u
+#define METASK_AGENTCORE_ABI_REVISION 31u
 
 #define METASK_AGENTCORE_STATUS_OK 0u
 #define METASK_AGENTCORE_STATUS_INVALID_ARGUMENT 1u
@@ -283,6 +283,10 @@ extern "C" {
 #define METASK_AGENTCORE_PROMPT_OP_REMOVE 3u
 #define METASK_AGENTCORE_SKILL_SOURCE_USER 1u
 #define METASK_AGENTCORE_SKILL_SOURCE_WORKSPACE 2u
+#define METASK_AGENTCORE_SKILL_STATE_ON 0u
+#define METASK_AGENTCORE_SKILL_STATE_NAME_ONLY 1u
+#define METASK_AGENTCORE_SKILL_STATE_USER_INVOCABLE_ONLY 2u
+#define METASK_AGENTCORE_SKILL_STATE_OFF 3u
 #define METASK_AGENTCORE_COMPACT_COMPACTED 1u
 #define METASK_AGENTCORE_COMPACT_NO_CHANGE 2u
 #define METASK_AGENTCORE_COMPACT_DEGRADED 3u
@@ -715,7 +719,9 @@ typedef struct {
     uint32_t reserved0;
     const metask_agentcore_bytes_view_v1 *granted_skill_ids;
     uint64_t granted_skill_id_count;
-    uint64_t reserved[4];
+    /* NULL, or one METASK_AGENTCORE_SKILL_STATE_* per granted id. */
+    const uint32_t *granted_skill_states;
+    uint64_t reserved[3];
 } metask_agentcore_skill_policy_v1;
 
 typedef struct {
@@ -939,7 +945,8 @@ typedef struct {
     metask_agentcore_bytes_view_v1 source_instance_id;
     int32_t priority;
     uint32_t reserved0;
-    uint64_t reserved[2];
+    /* Empty, or the prefix of every Skill's invocation name: "<namespace>:<name>". */
+    metask_agentcore_bytes_view_v1 skill_namespace;
 } metask_agentcore_skill_source_v1;
 
 /* Resolves one complete Workspace authority. The raw function-table slot keeps
@@ -1342,7 +1349,7 @@ typedef uint32_t (*metask_agentcore_json_keyed_request_fn_v1)(
 typedef void (*metask_agentcore_buffer_release_fn_v1)(
     metask_agentcore_owned_bytes_v1 *);
 
-/* Function-table order is fixed within Revision 30. No earlier revision layout
+/* Function-table order is fixed within Revision 31. No earlier revision layout
  * is accepted, probed, aliased, or dispatched. */
 typedef struct metask_agentcore_runtime_api_v1 {
     uint32_t struct_size;
@@ -1813,8 +1820,8 @@ metask_agentcore_owned_bytes_v1_release(
 #define METASK_AGENTCORE_ASSERT_OFFSET(type, field, offset) \
     METASK_AGENTCORE_STATIC_ASSERT(offsetof(type, field) == (offset), #type "." #field " offset")
 
-METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_ABI_REVISION == 30u,
-                               "AgentCore revision 30");
+METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_ABI_REVISION == 31u,
+                               "AgentCore revision 31");
 METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_MCP_NEGOTIATION_AUTO == 1u,
                                "MCP auto code");
 METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_MCP_NEGOTIATION_MODERN_ONLY == 2u,
@@ -1987,7 +1994,7 @@ METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_skill_catalog_query_v1, default_
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_skill_catalog_query_v1, default_workspace_source_priority, 76);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_skill_source_v1, priority, 40);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_skill_source_v1, reserved0, 44);
-METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_skill_source_v1, reserved, 48);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_skill_source_v1, skill_namespace, 48);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_mcp_selector_v1, tool_name, 40);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_input_part_v1, text, 8);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_input_part_v1, media_type, 24);

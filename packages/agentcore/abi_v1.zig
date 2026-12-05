@@ -4424,11 +4424,11 @@ const MaterializedSkillRun = struct {
             break :blk owned_invocation.?;
         };
 
-        const body_record = core.skills_runtime.model_tool.formatResult(
+        const body_record = core.skills_runtime.model_tool.formatInlineResult(
             allocator,
             &plan.skill.definition,
+            self.activation.tree.path(),
             self.activation.rendered_body,
-            false,
         ) catch |body_error| {
             _ = try self.finishWithoutConversation();
             return body_error;
@@ -5900,15 +5900,20 @@ fn parseSkillPolicy(
         return .{ .default_state = .disabled, .exceptions = &.{} };
     }
     const ids = (raw.granted_skill_ids orelse return error.InvalidArgument)[0..count];
+    const states: ?[]const u32 = if (raw.granted_skill_states) |values| values[0..count] else null;
     const exceptions = try scratch.alloc(skill_availability.Exception, count);
     for (ids, 0..) |id, index| {
         if (id.len != 64) return error.InvalidArgument;
         const execution_id = try text(id);
         const record = snapshot.findByExecutionId(execution_id) orelse
             return error.ForeignSkillId;
-        exceptions[index] = .{
-            .skill_id = &record.skill_id,
-            .state = .enabled,
+        const state = if (states) |values| values[index] else wire.SKILL_STATE_ON;
+        exceptions[index] = switch (state) {
+            wire.SKILL_STATE_ON => .{ .skill_id = &record.skill_id, .state = .enabled },
+            wire.SKILL_STATE_NAME_ONLY => .{ .skill_id = &record.skill_id, .state = .enabled, .listing = .name_only },
+            wire.SKILL_STATE_USER_INVOCABLE_ONLY => .{ .skill_id = &record.skill_id, .state = .enabled, .listing = .hidden },
+            wire.SKILL_STATE_OFF => .{ .skill_id = &record.skill_id, .state = .disabled, .listing = .hidden },
+            else => return error.InvalidArgument,
         };
     }
     return .{
@@ -5930,8 +5935,7 @@ fn parseAdditionalSkillSources(
     const sources = try scratch.alloc(skill_catalog_handles.AdditionalSource, count);
     for (raw_sources, sources) |raw, *source| {
         if (raw.struct_size != @sizeOf(wire.SkillSourceV1) or
-            raw.reserved0 != 0 or
-            !allZero(raw.reserved)) return error.InvalidArgument;
+            raw.reserved0 != 0) return error.InvalidArgument;
         const scope: skill_catalog_handles.AuthorityScope = switch (raw.scope_code) {
             wire.SKILL_SOURCE_USER => .user,
             wire.SKILL_SOURCE_WORKSPACE => .workspace,
@@ -5947,9 +5951,16 @@ fn parseAdditionalSkillSources(
             raw.source_instance_id.len,
             wire.MAX_SESSION_METADATA_BYTES_V1,
         );
+        try addMetadata(
+            metadata_total,
+            raw.skill_namespace.len,
+            wire.MAX_SESSION_METADATA_BYTES_V1,
+        );
         const root = try text(raw.root);
         const source_instance_id = try text(raw.source_instance_id);
-        if (root.len == 0 or !skill_catalog_handles.validSourceInstanceId(source_instance_id))
+        const namespace = try text(raw.skill_namespace);
+        if (root.len == 0 or !skill_catalog_handles.validSourceInstanceId(source_instance_id) or
+            !skill_catalog_handles.validNamespace(namespace))
             return error.InvalidArgument;
         const canonical = skill_catalog_handles.CanonicalWorkspace.init(
             scratch,
@@ -5964,6 +5975,7 @@ fn parseAdditionalSkillSources(
             .scope = scope,
             .source_instance_id = source_instance_id,
             .priority = raw.priority,
+            .namespace = namespace,
         };
         // `scratch` is an Arena in every caller; the canonical strings remain
         // live through the synchronous query and are released with the Arena.
@@ -10728,7 +10740,7 @@ test "ABI discovery is versioned" {
     try std.testing.expect(metask_agentcore_get_api(0) == null);
     const raw = metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api: *const wire.ApiV1 = @ptrCast(@alignCast(raw));
-    try std.testing.expectEqual(@as(u32, 30), api.abi_revision);
+    try std.testing.expectEqual(@as(u32, 31), api.abi_revision);
     try std.testing.expectEqual(@as(usize, 144), api.struct_size);
     try std.testing.expectEqual(@as(u32, 40), api.teamwork.?.struct_size);
     try std.testing.expectEqual(@as(u32, 40), api.team.?.struct_size);

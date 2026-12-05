@@ -1,4 +1,4 @@
-agentcore.h sha256 c50d1a3ecab5636b03f0a75872cac989cc433d40fdaf5cbab2ef9954bf457d8c
+agentcore.h sha256 0da0d282c3d1f9f9aab01dfe9dfe98a65e90e29b498ece81b829dcac05ba788e
 
 opaque metask_agentcore_runtime
 
@@ -241,7 +241,8 @@ struct metask_agentcore_skill_policy_v1 size 56 align 8
      4   4 reserved0: u32
      8   8 granted_skill_ids: [*c]const metask_agentcore_bytes_view_v1
     16   8 granted_skill_id_count: u64
-    24  32 reserved: [4]u64
+    24   8 granted_skill_states: [*c]const u32
+    32  24 reserved: [3]u64
 
 struct metask_agentcore_permission_rule_set_v1 size 88 align 8
      0   4 struct_size: u32
@@ -377,7 +378,7 @@ struct metask_agentcore_skill_source_v1 size 64 align 8
     24  16 source_instance_id: metask_agentcore_bytes_view_v1
     40   4 priority: i32
     44   4 reserved0: u32
-    48  16 reserved: [2]u64
+    48  16 skill_namespace: metask_agentcore_bytes_view_v1
 
 struct metask_agentcore_skill_catalog_query_v1 size 80 align 8
      0   4 struct_size: u32
@@ -847,7 +848,7 @@ fn metask_agentcore_owned_bytes_v1_release: fn ([*c]const metask_agentcore_api_v
 const METASK_AGENTCORE_H: *const [0]u8
 const METASK_AGENTCORE_ABI_V1 = 1
 const METASK_AGENTCORE_ABI_V1_EXTENSIONS = 65537
-const METASK_AGENTCORE_ABI_REVISION = 30
+const METASK_AGENTCORE_ABI_REVISION = 31
 const METASK_AGENTCORE_STATUS_OK = 0
 const METASK_AGENTCORE_STATUS_INVALID_ARGUMENT = 1
 const METASK_AGENTCORE_STATUS_OUT_OF_MEMORY = 2
@@ -1039,6 +1040,10 @@ const METASK_AGENTCORE_PROMPT_OP_REPLACE = 2
 const METASK_AGENTCORE_PROMPT_OP_REMOVE = 3
 const METASK_AGENTCORE_SKILL_SOURCE_USER = 1
 const METASK_AGENTCORE_SKILL_SOURCE_WORKSPACE = 2
+const METASK_AGENTCORE_SKILL_STATE_ON = 0
+const METASK_AGENTCORE_SKILL_STATE_NAME_ONLY = 1
+const METASK_AGENTCORE_SKILL_STATE_USER_INVOCABLE_ONLY = 2
+const METASK_AGENTCORE_SKILL_STATE_OFF = 3
 const METASK_AGENTCORE_COMPACT_COMPACTED = 1
 const METASK_AGENTCORE_COMPACT_NO_CHANGE = 2
 const METASK_AGENTCORE_COMPACT_DEGRADED = 3

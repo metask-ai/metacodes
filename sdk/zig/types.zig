@@ -5,11 +5,11 @@
 /// semantics may change incompatibly between commits. Pin an exact bundle.
 pub const ABI_VERSION_V1: u32 = 1;
 pub const ABI_V1_EXTENSIONS: u32 = 0x00010001;
-pub const ABI_REVISION: u32 = 30;
+pub const ABI_REVISION: u32 = 31;
 
 comptime {
     if (@sizeOf(usize) != 8)
-        @compileError("AgentCore ABI v1 revision 30 requires a 64-bit pointer ABI");
+        @compileError("AgentCore ABI v1 revision 31 requires a 64-bit pointer ABI");
 }
 
 pub const Status = enum(u32) {
@@ -912,8 +912,14 @@ pub const SkillPolicyV1 = extern struct {
     reserved0: u32,
     granted_skill_ids: ?[*]const BytesViewV1,
     granted_skill_id_count: u64,
-    reserved: [4]u64,
+    granted_skill_states: ?[*]const u32 = null,
+    reserved: [3]u64,
 };
+
+pub const SKILL_STATE_ON: u32 = 0;
+pub const SKILL_STATE_NAME_ONLY: u32 = 1;
+pub const SKILL_STATE_USER_INVOCABLE_ONLY: u32 = 2;
+pub const SKILL_STATE_OFF: u32 = 3;
 
 /// Borrowed canonical Tool(specifier) rules. AgentCore validates, copies, and
 /// compiles the complete replacement before publishing it.
@@ -1124,7 +1130,7 @@ pub const SkillSourceV1 = extern struct {
     source_instance_id: BytesViewV1,
     priority: i32,
     reserved0: u32,
-    reserved: [2]u64,
+    skill_namespace: BytesViewV1 = .{ .ptr = null, .len = 0 },
 };
 
 /// Resolves the complete effective Catalog for one Workspace authority.
@@ -2092,6 +2098,7 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 112), @offsetOf(SessionControlApiV1, "set_route"));
     try std.testing.expectEqual(@as(usize, 120), @offsetOf(SessionControlApiV1, "set_additional_directories"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(SkillPolicyV1, "granted_skill_ids"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(SkillPolicyV1, "granted_skill_states"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(PermissionRuleSetV1, "allow"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(PermissionRuleSetV1, "ask"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(PermissionRuleSetV1, "deny"));
@@ -2116,8 +2123,8 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 72), @offsetOf(SkillCatalogQueryV1, "default_user_source_priority"));
     try std.testing.expectEqual(@as(usize, 76), @offsetOf(SkillCatalogQueryV1, "default_workspace_source_priority"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(SkillSourceV1, "priority"));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(SkillSourceV1, "skill_namespace"));
     try std.testing.expectEqual(@as(usize, 44), @offsetOf(SkillSourceV1, "reserved0"));
-    try std.testing.expectEqual(@as(usize, 48), @offsetOf(SkillSourceV1, "reserved"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(RunInputPartV1, "text"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(RunInputPartV1, "media_type"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(RunInputPartV1, "data"));
@@ -2195,9 +2202,9 @@ test "permission mode names parse to their codes" {
     try std.testing.expect(PermissionMode.fromCode(0) == null);
 }
 
-test "Revision 30 keeps MCP wire codes stable" {
+test "Revision 31 keeps MCP wire codes stable" {
     const std = @import("std");
-    try std.testing.expectEqual(@as(u32, 30), ABI_REVISION);
+    try std.testing.expectEqual(@as(u32, 31), ABI_REVISION);
     try std.testing.expectEqual(@as(u32, 1), MCP_NEGOTIATION_AUTO);
     try std.testing.expectEqual(@as(u32, 2), MCP_NEGOTIATION_MODERN_ONLY);
     try std.testing.expectEqual(@as(u32, 3), MCP_NEGOTIATION_LEGACY_ONLY);

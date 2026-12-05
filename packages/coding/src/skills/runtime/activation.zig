@@ -209,6 +209,8 @@ fn finishPrepare(
     const skill = snapshot.findById(skill_id) orelse return error.SkillNotFound;
     if (!options.availability.isEnabled(snapshot, skill))
         return error.SkillDisabled;
+    if (options.context == .model_tool and options.availability.listingOf(snapshot, skill) == .hidden)
+        return error.SkillDisabled;
     const model_selection = try resolveModelSelection(
         skill.definition.context,
         skill.definition.model,
