@@ -318,6 +318,7 @@ const cli_cases = [_]CliCase{
     .{ .name = "teamwork-help", .args = &.{ "teamwork", "--help" } },
     .{ .name = "terminal-setup-help", .args = &.{ "terminal-setup", "--help" } },
     .{ .name = "update-help", .args = &.{ "update", "--help" } },
+    .{ .name = "uninstall-help", .args = &.{ "uninstall", "--help" } },
     .{ .name = "error-unknown-flag", .args = &.{"--no-such-flag"} },
     .{ .name = "error-missing-value", .args = &.{"--model"} },
     .{ .name = "error-bad-permission", .args = &.{ "--permission", "sometimes", "-p", "x" } },
