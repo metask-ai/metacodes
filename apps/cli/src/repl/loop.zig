@@ -1127,13 +1127,24 @@ fn awaitMcpConnects(host: *const TurnHost, wait: McpWait) !bool {
 
 /// Run one model turn on the conversation as it stands (the caller appended
 /// the user side) through the interactive generation path.
-fn waitForAbiMcp(host: *const TurnHost) void {
-    while (true) {
-        var status = host.mcp.read(host.allocator) catch return;
-        defer status.deinit();
-        if (status.ready()) return;
-        @import("platform").sync.sleepMs(50);
-    }
+fn abiMcpSettled(host: *const TurnHost) bool {
+    var status = host.mcp.read(host.allocator) catch return true;
+    defer status.deinit();
+    return status.ready();
+}
+
+fn waitForAbiMcp(host: *const TurnHost, tb: ?*tui_backend_mod.TuiBackend) bool {
+    const app = host.app;
+    if (abiMcpSettled(host)) return !app.abort.isAborted();
+    cmd_output.flushEcho();
+    const previous_verb: ?[]const u8 = if (host.region) |r| r.setSpinnerVerb(MCP_WAIT_VERB) else null;
+    defer if (host.region) |r| {
+        _ = r.setSpinnerVerb(previous_verb.?);
+    };
+    if (host.tty) if (tb) |b| b.startInput(host.stdin_fd, app, host.allocator) catch {};
+    defer if (tb) |b| b.stopInput();
+    while (!abiMcpSettled(host) and !app.abort.isAborted()) util_time.sleepMs(MCP_WAIT_POLL_MS);
+    return !app.abort.isAborted();
 }
 
 fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request) !void {
@@ -1149,7 +1160,12 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     defer if (gen_raw_orig) |o| input.restoreMode(host.stdin_fd, o);
     var tui_be: ?tui_backend_mod.TuiBackend = if (gen_region) |r| turnBackend(host, r) else null;
     defer if (tui_be) |*tb| tb.deinit();
-    waitForAbiMcp(host);
+    if (!waitForAbiMcp(host, if (tui_be) |*tb| tb else null)) {
+        if (gen_region) |r| leaveGenerationRegion(app, r);
+        app.abort.reset();
+        cmd_output.print("Interrupted · MCP servers are still connecting (see /mcp)\n", .{});
+        return;
+    }
 
     var integrity_report = run_policy.IntegrityReport.init(allocator);
     defer integrity_report.deinit();
