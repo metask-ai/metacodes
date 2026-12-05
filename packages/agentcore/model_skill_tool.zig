@@ -106,9 +106,8 @@ pub const Environment = struct {
         var invocation_names: std.ArrayList([]const u8) = .empty;
         defer invocation_names.deinit(options.allocator);
         for (options.snapshot.skills, 0..) |skill, index| {
-            if (!options.availability.isEnabledAt(options.snapshot, index) or
-                skill.definition.disable_model_invocation or
-                options.availability.listingOf(options.snapshot, &options.snapshot.skills[index]) == .hidden)
+            if (!options.availability.visibilityAt(options.snapshot, index).modelInvocable() or
+                skill.definition.disable_model_invocation)
                 continue;
             invocation_names.append(
                 options.allocator,

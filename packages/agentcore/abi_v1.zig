@@ -5907,18 +5907,25 @@ fn parseSkillPolicy(
         const execution_id = try text(id);
         const record = snapshot.findByExecutionId(execution_id) orelse
             return error.ForeignSkillId;
-        const state = if (states) |values| values[index] else wire.SKILL_STATE_ON;
-        exceptions[index] = switch (state) {
-            wire.SKILL_STATE_ON => .{ .skill_id = &record.skill_id, .state = .enabled },
-            wire.SKILL_STATE_NAME_ONLY => .{ .skill_id = &record.skill_id, .state = .enabled, .listing = .name_only },
-            wire.SKILL_STATE_USER_INVOCABLE_ONLY => .{ .skill_id = &record.skill_id, .state = .enabled, .listing = .hidden },
-            wire.SKILL_STATE_OFF => .{ .skill_id = &record.skill_id, .state = .disabled, .listing = .hidden },
-            else => return error.InvalidArgument,
+        const code = if (states) |values| values[index] else wire.SKILL_STATE_ON;
+        exceptions[index] = .{
+            .skill_id = &record.skill_id,
+            .visibility = skillVisibility(code) orelse return error.InvalidArgument,
         };
     }
     return .{
         .default_state = .disabled,
         .exceptions = exceptions,
+    };
+}
+
+fn skillVisibility(code: u32) ?skill_availability.Visibility {
+    return switch (code) {
+        wire.SKILL_STATE_ON => .on,
+        wire.SKILL_STATE_NAME_ONLY => .name_only,
+        wire.SKILL_STATE_USER_INVOCABLE_ONLY => .user_invocable_only,
+        wire.SKILL_STATE_OFF => .off,
+        else => null,
     };
 }
 
@@ -15755,7 +15762,7 @@ test "Session Skill selection update is explicit atomic and selection-only" {
 
     const foreign_id = [_]u8{'f'} ** 64;
     const invalid_exceptions = [_]skill_availability.Exception{
-        .{ .skill_id = &foreign_id, .state = .disabled },
+        .{ .skill_id = &foreign_id, .visibility = .off },
     };
     try std.testing.expectError(error.ResourceLimit, session.updateSkills(null, .{
         .default_state = .enabled,
@@ -17782,4 +17789,23 @@ test "issue #430: cancelling during compaction keeps tools, pairing, permission 
         fixture.tmp.dir.statFile(std.testing.io, "ledger.txt", .{ .follow_symlinks = false }),
     );
     try expectToolPairing(&fixture.session.core_session.conversation);
+}
+
+test "SKILL_STATE codes and skillOverrides settings name the same Skill visibility" {
+    const overrides = @import("metacodes-coding").skills.overrides;
+    const cases = [_]struct { code: u32, setting: []const u8 }{
+        .{ .code = wire.SKILL_STATE_ON, .setting = "on" },
+        .{ .code = wire.SKILL_STATE_NAME_ONLY, .setting = "name-only" },
+        .{ .code = wire.SKILL_STATE_USER_INVOCABLE_ONLY, .setting = "user-invocable-only" },
+        .{ .code = wire.SKILL_STATE_OFF, .setting = "off" },
+    };
+    for (cases) |case| {
+        const from_abi = skillVisibility(case.code).?;
+        const from_cli = overrides.State.parse(case.setting).?;
+        try std.testing.expectEqual(from_cli, from_abi);
+        try std.testing.expectEqual(from_cli.listing(), from_abi.listing());
+        try std.testing.expectEqual(from_cli.modelInvocable(), from_abi.modelInvocable());
+        try std.testing.expectEqual(from_cli.userInvocable(), from_abi.userInvocable());
+    }
+    try std.testing.expect(skillVisibility(wire.SKILL_STATE_OFF + 1) == null);
 }
