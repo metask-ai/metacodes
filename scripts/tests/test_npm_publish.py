@@ -201,6 +201,15 @@ class NpmPublishTest(unittest.TestCase):
                 self.fail(f"{sent.name} sent to the launcher did not reach the CLI")
             self.assertEqual(process.stdout.readline().strip(), sent.name[3:])
 
+    def test_stage_takes_only_the_product_this_tag_releases(self):
+        fake_dist(self.dist)
+        for path in self.dist.glob("metacodes-node-*"):
+            path.unlink()
+        packages = npm.stage(self.dist, self.work, ROOT, ("metacodes",))
+        self.assertEqual([package.name for package in packages], npm.all_package_names()[5:])
+        with self.assertRaisesRegex(npm.NpmError, "no agentcore asset"):
+            npm.stage(self.dist, Path(self.tmp.name) / "work-agentcore", ROOT, ("agentcore",))
+
     def test_stage_refuses_a_missing_platform(self):
         fake_dist(self.dist)
         (self.dist / f"metacodes-{CLI_VERSION}-aarch64-linux-gnu.tar.gz").unlink()

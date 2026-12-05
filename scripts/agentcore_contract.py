@@ -7,7 +7,8 @@ Design: doc/RELEASE_AUTOMATION_DESIGN.md §2a. AgentCore has its own SemVer
 apart from the main project's. `sdk/agentcore-releases.json` is the ledger the
 release cut appends to: the explicit mapping from a release version to the
 binary ABI it implements, to a digest of the inputs it was built from, and to
-the main-project releases that carry it. The ABI revision is read from
+the tag that built it (`agentcore-vX.Y.Z`; the releases made with the main
+project before AgentCore had its own tags name that main-project tag). The ABI revision is read from
 `sdk/zig/types.zig` at the cut and never written here by hand, so a later bump
 needs no change to these scripts.
 
@@ -19,7 +20,7 @@ from __future__ import annotations
 import json
 import re
 import sys
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -36,7 +37,9 @@ LEDGER = "sdk/agentcore-releases.json"
 # regenerates each of them and compares bytes, so a new one belongs here.
 GENERATED = (SDK_VERSION, PY_PROJECT, PY_INIT, NODE_PACKAGE, SDK_CHANGELOG, LEDGER)
 
-LEDGER_SCHEMA = "metacodes.agentcore-releases/v1"
+LEDGER_SCHEMA = "metacodes.agentcore-releases/v2"
+LEDGER_SCHEMA_V1 = "metacodes.agentcore-releases/v1"
+TAG_PREFIX = "agentcore-v"
 # `Migration` is what a Host must change. A release that moves the ABI revision
 # has to fill it (agentcore_release.apply_cut).
 SDK_SUBSECTIONS = ("Added", "Changed", "Deprecated", "Removed", "Fixed", "Security", "Migration")
@@ -58,6 +61,7 @@ BARE_RE = re.compile(rf"^{_BARE}$")
 SOURCE_VERSION_RE = re.compile(rf"^({_BARE})(-dev)?$")
 # What `scripts/agentcore_manifest.zig` packageVersion produces.
 BUILT_DEV_RE = re.compile(rf"^({_BARE})-dev\+([0-9a-f]{{12}})(\.dirty)?$")
+RELEASE_TAG_RE = re.compile(rf"^{TAG_PREFIX}({_BARE})$")
 PY_PROJECT_VERSION_RE = re.compile(r'^(version = ")([^"]+)(")$', re.M)
 PY_INIT_VERSION_RE = re.compile(r'^(__version__ = ")([^"]+)(")$', re.M)
 NODE_VERSION_RE = re.compile(r'^(  "version": ")([^"]+)(",?)$', re.M)
@@ -172,18 +176,18 @@ def abi_version(root: Path) -> int:
 
 @dataclass(frozen=True)
 class Release:
-    """One AgentCore release. It is built once, for `main_releases[0]`; every
-    later main release in the tuple reuses those artifacts byte for byte."""
+    """One AgentCore release and the tag that built it: `agentcore-vX.Y.Z`, or,
+    for the releases made with the main project, that main-project tag."""
 
     version: str
     abi_version: int
     abi_revision: int
     input_digest: str
-    main_releases: Tuple[str, ...]
+    tag: str
 
-    @property
-    def built_by(self) -> str:
-        return self.main_releases[0]
+
+def release_tag(version: str) -> str:
+    return f"{TAG_PREFIX}{version}"
 
 
 @dataclass(frozen=True)
@@ -196,16 +200,6 @@ class Ledger:
 
     def by_version(self, version: str) -> Optional[Release]:
         return next((r for r in self.releases if r.version == version), None)
-
-    def by_main_release(self, main_version: str) -> Optional[Release]:
-        return next((r for r in self.releases if main_version in r.main_releases), None)
-
-    def carrying(self, release: Release, main_version: str) -> "Ledger":
-        """This ledger with `main_version` added to `release`, its latest."""
-        if self.latest != release:
-            raise CutError(f"only the latest AgentCore release can be reused, not {release.version}")
-        updated = replace(release, main_releases=release.main_releases + (main_version,))
-        return validated(Ledger(self.releases[:-1] + (updated,)))
 
     def appended(self, release: Release) -> "Ledger":
         return validated(Ledger(self.releases + (release,)))
@@ -220,6 +214,7 @@ def validated(ledger: Ledger) -> Ledger:
     appends can only produce a valid ledger."""
     previous: Optional[Release] = None
     last_main: Optional[Tuple[int, int, int]] = None
+    own_tags = False
     digests = set()
     for entry in ledger.releases:
         if not BARE_RE.match(entry.version):
@@ -231,15 +226,15 @@ def validated(ledger: Ledger) -> Ledger:
         if entry.input_digest in digests:
             raise CutError(f"{LEDGER}: {entry.version} has the input digest of an earlier release; unchanged AgentCore keeps its version")
         digests.add(entry.input_digest)
-        if not entry.main_releases:
-            raise CutError(f"{LEDGER}: {entry.version} names no main-project release")
-        for main in entry.main_releases:
-            if not isinstance(main, str) or not BARE_RE.match(main):
-                raise CutError(f"{LEDGER}: {entry.version} names main-project release {main!r}, not a final X.Y.Z")
-            parts = parse(main)
+        if entry.tag == release_tag(entry.version):
+            own_tags = True
+        elif isinstance(entry.tag, str) and BARE_RE.match(entry.tag) and not own_tags:
+            parts = parse(entry.tag)
             if last_main is not None and parts <= last_main:
-                raise CutError(f"{LEDGER}: main-project release {main} is out of order under {entry.version}")
+                raise CutError(f"{LEDGER}: main-project release {entry.tag} is out of order under {entry.version}")
             last_main = parts
+        else:
+            raise CutError(f"{LEDGER}: {entry.version} is tagged {entry.tag!r}, not {release_tag(entry.version)}")
         if previous is not None:
             if parse(entry.version) <= parse(previous.version):
                 raise CutError(f"{LEDGER}: {entry.version} does not follow {previous.version}")
@@ -254,21 +249,29 @@ def validated(ledger: Ledger) -> Ledger:
     return ledger
 
 
+def _v1_tag(item: dict) -> object:
+    mains = item["main_releases"]
+    if not isinstance(mains, list) or len(mains) != 1:
+        raise CutError(f"{LEDGER}: a {LEDGER_SCHEMA_V1} entry names exactly one main-project release")
+    return mains[0]
+
+
 def parse_ledger(text: str) -> Ledger:
     try:
         data = json.loads(text)
     except json.JSONDecodeError as exc:
         raise CutError(f"{LEDGER}: not JSON: {exc}") from None
-    if not isinstance(data, dict) or data.get("schema") != LEDGER_SCHEMA or set(data) != {"schema", "releases"} or not isinstance(data["releases"], list):
+    schemas = {LEDGER_SCHEMA: "tag", LEDGER_SCHEMA_V1: "main_releases"}
+    if not isinstance(data, dict) or data.get("schema") not in schemas or set(data) != {"schema", "releases"} or not isinstance(data["releases"], list):
         raise CutError(f"{LEDGER}: expected schema {LEDGER_SCHEMA} with a releases array")
-    keys = {"version", "abi_version", "abi_revision", "input_digest", "main_releases"}
+    source = schemas[data["schema"]]
+    keys = {"version", "abi_version", "abi_revision", "input_digest", source}
     releases = []
     for item in data["releases"]:
-        if not isinstance(item, dict) or set(item) != keys or not isinstance(item["main_releases"], list):
+        if not isinstance(item, dict) or set(item) != keys:
             raise CutError(f"{LEDGER}: an entry must have exactly {sorted(keys)}")
-        releases.append(
-            Release(item["version"], item["abi_version"], item["abi_revision"], item["input_digest"], tuple(item["main_releases"]))
-        )
+        tag = item["tag"] if source == "tag" else _v1_tag(item)
+        releases.append(Release(item["version"], item["abi_version"], item["abi_revision"], item["input_digest"], tag))
     return validated(Ledger(tuple(releases)))
 
 
@@ -283,7 +286,7 @@ def dump_ledger(ledger: Ledger) -> str:
                         "abi_version": r.abi_version,
                         "abi_revision": r.abi_revision,
                         "input_digest": r.input_digest,
-                        "main_releases": list(r.main_releases),
+                        "tag": r.tag,
                     }
                     for r in ledger.releases
                 ],
@@ -299,14 +302,11 @@ def load_ledger(root: Path) -> Ledger:
 
 
 def is_prefix_of(older: Ledger, newer: Ledger) -> Optional[str]:
-    """The ledger only grows: a finding when `newer` rewrote history in `older`.
-    The last entry of `older` may gain main-project releases (a reuse)."""
+    """The ledger only grows: a finding when `newer` rewrote history in `older`."""
     if len(newer.releases) < len(older.releases):
         return f"{LEDGER} dropped a release"
-    for index, (old, new) in enumerate(zip(older.releases, newer.releases)):
-        last = index == len(older.releases) - 1
-        same_identity = replace(old, main_releases=()) == replace(new, main_releases=())
-        if not same_identity or (new.main_releases[: len(old.main_releases)] != old.main_releases if last else new.main_releases != old.main_releases):
+    for old, new in zip(older.releases, newer.releases):
+        if old != new:
             return f"{LEDGER} changed the released entry {old.version}"
     return None
 
