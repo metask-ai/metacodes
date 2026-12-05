@@ -12768,6 +12768,7 @@ metacodes-core.sandbox_exec.ShellWrap.allocator: std.mem.Allocator
 metacodes-core.sandbox_exec.ShellWrap.detached: bool = false
 metacodes-core.sandbox_exec.ShellWrap.deinit: fn deinit(self: *ShellWrap) void
 metacodes-core.sandbox_exec.linkedWorktreeGitDir: fn linkedWorktreeGitDir(alloc: std.mem.Allocator, dir: []const u8) ?[]u8
+metacodes-core.sandbox_exec.checkoutGitDir: fn checkoutGitDir(alloc: std.mem.Allocator, dir: []const u8) ?[]u8
 metacodes-core.protocol: struct
 metacodes-core.protocol.ui_backend: file
 metacodes-core.protocol.ui_backend.CoreEvent: union(enum)

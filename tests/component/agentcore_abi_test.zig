@@ -26109,3 +26109,89 @@ test "L2 Revision 31 set_route to a smaller window compacts on the previous rout
     try std.testing.expect(std.mem.indexOf(u8, turn.raw, "second-key") != null);
     try std.testing.expect(std.mem.indexOf(u8, turn.body(), old_context[0..1024]) == null);
 }
+
+test "L2 Revision 31 a Session in a linked worktree binds the Skill catalog of its repository's main checkout and runs its Skill; a Session outside the repository cannot" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    try tmp.dir.createDirPath(std.testing.io, "lead/.git/worktrees/member");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "lead/.git/worktrees/member/commondir", .data = "../..\n" });
+    try tmp.dir.createDirPath(std.testing.io, "member");
+    try tmp.dir.createDirPath(std.testing.io, "elsewhere");
+    const lead_root = try std.fs.path.join(a, &.{ root, "lead" });
+    defer a.free(lead_root);
+    const member_root = try std.fs.path.join(a, &.{ root, "member" });
+    defer a.free(member_root);
+    const elsewhere_root = try std.fs.path.join(a, &.{ root, "elsewhere" });
+    defer a.free(elsewhere_root);
+    const pointer = try std.fmt.allocPrint(a, "gitdir: {s}/.git/worktrees/member\n", .{lead_root});
+    defer a.free(pointer);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "member/.git", .data = pointer });
+    try writeSkillFixture(a, lead_root, "lead-skill", "---\nname: Lead skill\ndescription: Checked in on the lead's checkout\n---\nLEAD_CHECKOUT_SKILL_SENTINEL");
+
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var member = try PublicSessionFixture.init(member_root, url, "test-model");
+    defer member.deinit();
+
+    var query = wire.SkillCatalogQueryV1{
+        .struct_size = @sizeOf(wire.SkillCatalogQueryV1),
+        .reserved0 = 0,
+        .workspace_root = sdk.bytesView(lead_root),
+        .workspace_home = sdk.bytesView(member_root),
+        .workspace_epoch = sdk.bytesView("lead-checkout-epoch"),
+        .additional_sources = null,
+        .additional_source_count = 0,
+        .default_user_source_priority = 0,
+        .default_workspace_source_priority = 0,
+    };
+    var catalog: ?*wire.SkillCatalogHandle = null;
+    var descriptor = std.mem.zeroes(wire.OwnedBytesV1);
+    defer member.api.bufferRelease()(&descriptor);
+    try std.testing.expectEqual(wire.STATUS_OK, member.api.skill().resolveCatalog()(member.runtime, &query, &catalog, &descriptor, &member.diagnostic));
+    defer if (catalog) |handle| {
+        _ = member.api.skill().releaseCatalog()(handle, &member.diagnostic);
+    };
+    const descriptor_bytes = try sdk.borrowedBytes(.{ .ptr = descriptor.ptr, .len = descriptor.len });
+    var policy = try DecodedSkillPolicy.init(a, descriptor_bytes);
+    defer policy.deinit();
+    const ids = try extractCatalogIdentities(a, descriptor_bytes, "lead-skill");
+    defer a.free(ids.revision);
+    defer a.free(ids.skill_id);
+    try std.testing.expectEqual(wire.STATUS_OK, member.api.skill().bindPolicy()(member.session, catalog, &policy.policy, &member.diagnostic));
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 1;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, member.api.session().runSkill(
+        member.session,
+        1,
+        sdk.bytesView(ids.skill_id),
+        sdk.bytesView(ids.revision),
+        sdk.bytesView(""),
+        &options,
+        &result,
+        &member.diagnostic,
+    ));
+    const request = (server.requestAt(0) orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(std.mem.indexOf(u8, request, "LEAD_CHECKOUT_SKILL_SENTINEL") != null);
+
+    var outsider = try PublicSessionFixture.init(elsewhere_root, url, "test-model");
+    defer outsider.deinit();
+    var outsider_catalog: ?*wire.SkillCatalogHandle = null;
+    var outsider_descriptor = std.mem.zeroes(wire.OwnedBytesV1);
+    defer outsider.api.bufferRelease()(&outsider_descriptor);
+    query.workspace_home = sdk.bytesView(elsewhere_root);
+    try std.testing.expectEqual(wire.STATUS_OK, outsider.api.skill().resolveCatalog()(outsider.runtime, &query, &outsider_catalog, &outsider_descriptor, &outsider.diagnostic));
+    defer if (outsider_catalog) |handle| {
+        _ = outsider.api.skill().releaseCatalog()(handle, &outsider.diagnostic);
+    };
+    const outsider_bytes = try sdk.borrowedBytes(.{ .ptr = outsider_descriptor.ptr, .len = outsider_descriptor.len });
+    var outsider_policy = try DecodedSkillPolicy.init(a, outsider_bytes);
+    defer outsider_policy.deinit();
+    try std.testing.expect(outsider.api.skill().bindPolicy()(outsider.session, outsider_catalog, &outsider_policy.policy, &outsider.diagnostic) != wire.STATUS_OK);
+}
