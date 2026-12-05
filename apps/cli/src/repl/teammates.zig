@@ -16,7 +16,7 @@ pub const ForegroundTeam = union(enum) { unknown, none, named: []const u8 };
 
 pub const Placement = union(enum) {
     shared,
-    worktree: struct { state_root: []const u8, repo_root: []const u8, run_policy_json: []const u8 },
+    worktree: struct { state_root: []const u8, repo_root: []const u8 },
 };
 
 pub const Launch = struct {
@@ -170,9 +170,6 @@ const Member = struct {
                 try git(a, where.repo_root, &.{ "worktree", "add", "-b", worktree.branch, worktree.path, "HEAD" }, reason);
                 self.worktree = worktree;
                 config.workspace_root = worktree.path;
-                config.skill_catalog = null;
-                config.skill_policy = null;
-                config.run_policy_json = where.run_policy_json;
             },
         }
         errdefer if (self.worktree) |worktree| removeWorktree(a, worktree);

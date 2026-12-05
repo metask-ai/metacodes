@@ -384,3 +384,31 @@ def test_a_message_the_lead_sends_after_the_teammate_reported_starts_its_next_tu
     assert "SECOND-QUESTION" not in json.dumps(teammate_bodies[0]["messages"])
     assert "SECOND-QUESTION" in json.dumps(teammate_bodies[-1]["messages"]), "the teammate's next request lacks the later message"
     assert len(lead) >= 6, "the lead was not woken by the second report: %d requests" % len(lead)
+
+
+def test_a_process_teammate_in_its_worktree_has_the_leads_skills_and_configured_mcp(bin_path):
+    if os.name == "nt":
+        raise SkipTest("process teammates are POSIX-only")
+    mock_mcp = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+                            "zig-out", "bin", "mock_mcp_server")
+    if not os.path.exists(mock_mcp):
+        raise SkipTest("no mock_mcp_server (zig build test:harness first)")
+    with _Providers(LEAD_TURNS) as providers:
+        env, project = _workspace(providers.origin, True)
+        config_path = os.path.join(env["HOME"], ".metacodes", "config.json")
+        with open(config_path) as f:
+            config = json.load(f)
+        config["mcpServers"] = {"wt": {"command": mock_mcp}}
+        with open(config_path, "w") as f:
+            json.dump(config, f)
+        skill = os.path.join(project, ".claude", "skills", "lead-only-skill")
+        os.makedirs(skill)
+        with open(os.path.join(skill, "SKILL.md"), "w") as f:
+            f.write("---\nname: lead-only-skill\ndescription: LEAD_ONLY_SKILL_DESCRIPTION\n---\nDo it.\n")
+        _worktree_run(bin_path, env, project, providers)
+        bodies = list(providers.teammate_bodies)
+    assert bodies, "the process teammate sent no request"
+    first = json.dumps(bodies[0])
+    assert "mcp__wt__echo" in first, "the teammate in its worktree has no configured MCP tool"
+    assert "LEAD_ONLY_SKILL_DESCRIPTION" in first, "the teammate in its worktree does not see the lead's skills"
+    _assert_worktree_gone(env, project)
