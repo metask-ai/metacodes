@@ -1971,6 +1971,11 @@ pub fn applyStartupOutcome(
             // Ownership of the two strings transfers into Config; the display
             // name is not consumed here.
             config.base_url = route.endpoint_url;
+            if (route.web_search_url) |url| {
+                if (allocator.dupe(u8, route.request_model_id)) |model| {
+                    config.web_search = .{ .url = url, .model = model };
+                } else |_| allocator.free(url);
+            }
             config.model = route.request_model_id;
             // The route *is* the model decision, so a stored Metask selection
             // must not overwrite it later in startup.

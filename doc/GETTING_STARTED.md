@@ -252,7 +252,9 @@ Set `METASK_SITE_URL` for a local control plane (`http://localhost:3000`);
 `METASK_GATEWAY_URL` overrides the gateway origin for local development.
 `METACODES_OAUTH_DIR` changes the OAuth store.
 
-Gateway requests use both Anthropic Messages and OpenAI Chat routes. A sign-in
+Gateway requests use both Anthropic Messages and OpenAI Chat routes. On the
+Chat route, WebSearch searches through the gateway's Messages endpoint when the
+gateway serves the model there too. A sign-in
 token within two minutes of its expiry is refreshed before the session's next
 request, however long the turn has run, and before each subagent's and
 teammate's request too. A request

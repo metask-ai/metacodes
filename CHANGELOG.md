@@ -12,6 +12,18 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **WebSearch on OpenAI Chat Completions and Responses routes (#1164).** A
+  route on the OpenAI wire offers WebSearch while its provider also serves the
+  same model over Anthropic Messages at the same scheme, host and port with
+  the same account, on the same channel or another: the Metask sign-in's Chat
+  route, and
+  a relay defined with both `--protocol openai_chat` and
+  `--protocol anthropic_messages`. The search runs as before, as an isolated
+  Messages request with the server-side `web_search` tool, and its sources
+  reach the model in the tool result. A route with no such Messages offer, a
+  `--base-url` that moves the OpenAI channel to another host, or a model
+  switched to without rebinding the route still leaves WebSearch out of the
+  request.
 - **AgentCore: `set_route` carries the route's authentication header and
   dialect, `rollback_for_retry` gives a Host the CLI's `/retry`, a Session
   can run on Amazon Bedrock (`PROVIDER_BEDROCK`), and the run policy carries

@@ -47,8 +47,8 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     } else null;
     defer if (owned_provider) |owned| owned.deinit();
     const client = if (owned_provider) |*owned|
-        owned.anthropicClient() orelse {
-            setDetail(ctx, allocator, "web search requires an Anthropic-compatible provider", .{});
+        owned.webSearchClient() orelse {
+            setDetail(ctx, allocator, "web search requires a route whose provider also serves the model over Anthropic Messages", .{});
             return error.WebSearchUnavailable;
         }
     else

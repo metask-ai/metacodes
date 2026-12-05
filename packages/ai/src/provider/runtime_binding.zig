@@ -90,6 +90,7 @@ pub const RuntimeBinding = struct {
     /// it from the model name at the transport.
     dialect: profile_mod.DialectDeclaration,
     endpoint_url: []const u8,
+    web_search_url: ?[]const u8 = null,
     /// The exact string the request body (or URL) must carry.
     request_model_id: []const u8,
     /// Grouping identity for display; never sent on the wire.
@@ -126,7 +127,10 @@ pub fn bind(
     ref_id_buffer: []u8,
 ) BindError!RuntimeBinding {
     const resolution = try selection_mod.resolve(catalog, selection);
-    return bindOffer(registry, resolution.primary(), sources, ref_id_buffer, resolution.revision_changed);
+    const offer = resolution.primary();
+    var binding = try bindOffer(registry, offer, sources, ref_id_buffer, resolution.revision_changed);
+    binding.web_search_url = catalog.webSearchEndpoint(offer, offer.request_model_id);
+    return binding;
 }
 
 pub fn bindOffer(

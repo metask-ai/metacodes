@@ -47,6 +47,8 @@ pub const StartupRoute = struct {
     protocol_id: []const u8,
     /// Owned.
     endpoint_url: []u8,
+    /// Owned.
+    web_search_url: ?[]u8,
     /// Owned. Exactly what goes on the wire.
     request_model_id: []u8,
     /// Owned. Display identity only.
@@ -67,6 +69,7 @@ pub const StartupRoute = struct {
 
     pub fn deinit(self: *StartupRoute) void {
         self.allocator.free(self.endpoint_url);
+        if (self.web_search_url) |value| self.allocator.free(value);
         self.allocator.free(self.request_model_id);
         self.allocator.free(self.display_name);
         if (self.region) |value| self.allocator.free(value);
@@ -248,7 +251,7 @@ pub fn resolve(
                 .requested_channel = wanted,
             } } };
         }
-        return ownOrFail(allocator, profile, found, false);
+        return ownOrFail(allocator, &catalog, profile, found, false);
     }
 
     if (request.model) |model| {
@@ -273,23 +276,25 @@ pub fn resolve(
             }
             if (only == null) only = candidate;
         }
-        if (matches == 1) return ownOrFail(allocator, profile, only.?, false);
+        if (matches == 1) return ownOrFail(allocator, &catalog, profile, only.?, false);
         if (matches > 1) {
             // A listed model on several channels takes the profile's declared
             // default channel: the rule a bare `--provider` and an unlisted
             // model already follow. Only a choice the default channel cannot
             // settle (two wires there) is still reported instead of guessed.
             if (channel_filter == null) {
-                if (onDefaultChannel(&catalog, profile, model)) |chosen| return ownOrFail(allocator, profile, chosen, false);
+                if (onDefaultChannel(&catalog, profile, model)) |chosen| return ownOrFail(allocator, &catalog, profile, chosen, false);
             }
             return .{ .failure = .{ .ambiguous_model = ambiguity } };
         }
         // Unlisted model: keep the user's exact string on a declared channel.
         const base = try defaultOffer(&catalog, profile, channel_filter) orelse
             return .{ .failure = .no_route };
-        const owned = try ownOrFail(allocator, profile, base, true);
+        const owned = try ownOrFail(allocator, &catalog, profile, base, true);
         if (owned == .failure) return owned;
         var route = owned.route;
+        if (route.web_search_url) |value| allocator.free(value);
+        route.web_search_url = null;
         allocator.free(route.request_model_id);
         route.request_model_id = try allocator.dupe(u8, model);
         allocator.free(route.display_name);
@@ -301,7 +306,7 @@ pub fn resolve(
 
     const base = try defaultOffer(&catalog, profile, channel_filter) orelse
         return .{ .failure = .no_route };
-    return ownOrFail(allocator, profile, base, false);
+    return ownOrFail(allocator, &catalog, profile, base, false);
 }
 
 /// Which profile declares `text`. Built without endpoint overrides on purpose:
@@ -346,7 +351,7 @@ pub fn resolveSelection(
     const chosen = resolution.primary();
     const profile = registry.findById(chosen.provider_id) orelse
         return .{ .failure = .no_route };
-    return ownOrFail(allocator, profile, chosen, false);
+    return ownOrFail(allocator, &catalog, profile, chosen, false);
 }
 
 fn wireProtocol(wire: profile_mod.Protocol.Wire) profile_mod.Protocol {
@@ -361,11 +366,12 @@ fn wireProtocol(wire: profile_mod.Protocol.Wire) profile_mod.Protocol {
 
 fn ownOrFail(
     allocator: std.mem.Allocator,
+    catalog: *const registry_mod.OfferCatalog,
     profile: *const profile_mod.ProviderProfile,
     offer: *const offer_mod.ModelOffer,
     model_from_user: bool,
 ) ResolveError!Outcome {
-    const route = own(allocator, profile, offer, model_from_user) catch |err| switch (err) {
+    const route = own(allocator, profile, offer, catalog.webSearchEndpoint(offer, offer.request_model_id), model_from_user) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.UnsupportedProtocolTransport => return .{
             .failure = .{ .unsupported_protocol = offer.protocol },
@@ -450,6 +456,7 @@ fn own(
     allocator: std.mem.Allocator,
     profile: *const profile_mod.ProviderProfile,
     offer: *const offer_mod.ModelOffer,
+    web_search_endpoint: ?[]const u8,
     model_from_user: bool,
 ) OwnError!StartupRoute {
     // No silent fallback: a protocol without a built-in transport must surface
@@ -468,6 +475,8 @@ fn own(
 
     const endpoint = try allocator.dupe(u8, offer.endpoint_ref);
     errdefer allocator.free(endpoint);
+    const web_search_url = if (web_search_endpoint) |value| try allocator.dupe(u8, value) else null;
+    errdefer if (web_search_url) |value| allocator.free(value);
     const model = try allocator.dupe(u8, offer.request_model_id);
     errdefer allocator.free(model);
     const display = try allocator.dupe(u8, offer.display_name);
@@ -485,6 +494,7 @@ fn own(
         .openai_protocol = openai_protocol,
         .protocol_id = offer.protocol,
         .endpoint_url = endpoint,
+        .web_search_url = web_search_url,
         .request_model_id = model,
         .display_name = display,
         .region = region,
@@ -873,4 +883,96 @@ test "a stored auto selection resolves through the route policy" {
     defer route.deinit();
     try std.testing.expectEqualStrings("glm-5.3", route.request_model_id);
     try std.testing.expect(route.provider_id.eqlText("zai-coding-plan"));
+}
+
+test "an OpenAI route takes its channel's Messages endpoint for web search only when the model is served there" {
+    const a = std.testing.allocator;
+    var registry = ProviderRegistry.init(a);
+    defer registry.deinit();
+    const chat_only = [_]profile_mod.Protocol{.openai_chat};
+    const models = [_]profile_mod.ModelEntry{
+        .{ .request_model_id = "both-wires", .display_name = "Both" },
+        .{ .request_model_id = "chat-only", .display_name = "Chat only", .protocols = &chat_only },
+    };
+    const routes = [_]profile_mod.ProtocolRoute{
+        .{ .protocol = .anthropic_messages },
+        .{ .protocol = .openai_chat, .path_suffix = "/v1/chat/completions" },
+        .{ .protocol = .openai_responses, .path_suffix = "/v1/responses" },
+    };
+    const channels = [_]profile_mod.ChannelDescriptor{.{
+        .id = Slug.lit("default"),
+        .display_name = "Gateway",
+        .base_url = "https://gateway.example",
+        .routes = &routes,
+    }};
+    try registry.register(.{
+        .id = Slug.lit("gateway"),
+        .implementation_id = Slug.lit("gateway"),
+        .display_name = "Gateway",
+        .channels = &channels,
+        .models = &models,
+        .accepted_credential_kinds = &.{.api_key},
+        .auth = .bearer,
+        .default_channel = Slug.lit("default"),
+    });
+    var catalog = try registry.buildCatalog(a, .{});
+    defer catalog.deinit();
+
+    var checked: usize = 0;
+    for (catalog.items()) |*offer| {
+        const rendered = offer.offer_id.render();
+        const outcome = try resolve(a, &registry, .{ .offer_id = &rendered });
+        var route = outcome.route;
+        defer route.deinit();
+        const wire = offer.wire.?;
+        if (wire != .anthropic_messages and std.mem.eql(u8, offer.request_model_id, "both-wires")) {
+            try std.testing.expectEqualStrings("https://gateway.example/v1/messages", route.web_search_url.?);
+        } else {
+            try std.testing.expect(route.web_search_url == null);
+        }
+        checked += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 4), checked);
+}
+
+test "a relay's OpenAI channel searches through the Messages channel on its own origin, never another host" {
+    const a = std.testing.allocator;
+    var registry = ProviderRegistry.init(a);
+    defer registry.deinit();
+    const models = [_]profile_mod.ModelEntry{.{ .request_model_id = "relay-model", .display_name = "Relay model" }};
+    const chat = [_]profile_mod.ProtocolRoute{.{ .protocol = .openai_chat }};
+    const messages = [_]profile_mod.ProtocolRoute{.{ .protocol = .anthropic_messages }};
+    const channels = [_]profile_mod.ChannelDescriptor{
+        .{ .id = Slug.lit("cn-openai"), .display_name = "CN OpenAI", .base_url = "https://relay.example/v1", .region = "cn", .routes = &chat },
+        .{ .id = Slug.lit("intl-anthropic"), .display_name = "Intl Anthropic", .base_url = "https://intl.relay.example", .region = "intl", .routes = &messages },
+        .{ .id = Slug.lit("cn-anthropic"), .display_name = "CN Anthropic", .base_url = "https://relay.example", .region = "cn", .routes = &messages },
+        .{ .id = Slug.lit("intl-openai"), .display_name = "Intl OpenAI", .base_url = "https://intl.relay.example/v1", .region = "intl", .routes = &chat },
+    };
+    try registry.register(.{
+        .id = Slug.lit("relay"),
+        .implementation_id = Slug.lit("relay"),
+        .display_name = "Relay",
+        .channels = &channels,
+        .models = &models,
+        .accepted_credential_kinds = &.{.api_key},
+        .auth = .bearer,
+        .default_channel = Slug.lit("cn-openai"),
+    });
+
+    const cases = [_]struct { channel: []const u8, search: []const u8 }{
+        .{ .channel = "cn-openai", .search = "https://relay.example/v1/messages" },
+        .{ .channel = "intl-openai", .search = "https://intl.relay.example/v1/messages" },
+    };
+    for (cases) |case| {
+        const outcome = try resolve(a, &registry, .{ .provider = "relay", .channel = case.channel, .model = "relay-model" });
+        var route = outcome.route;
+        defer route.deinit();
+        try std.testing.expectEqualStrings(case.search, route.web_search_url.?);
+    }
+
+    const overridden = try resolve(a, &registry, .{ .provider = "relay", .channel = "cn-openai", .model = "relay-model", .base_url = "http://127.0.0.1:9/v1" });
+    var route = overridden.route;
+    defer route.deinit();
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", route.endpoint_url);
+    try std.testing.expect(route.web_search_url == null);
 }
