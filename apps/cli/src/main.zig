@@ -16,7 +16,7 @@ const providerIsMetask = startup.providerIsMetask;
 const applyAuthPrecedenceEnv = startup.applyAuthPrecedenceEnv;
 const argsIter = startup.argsIter;
 const helpRequestedFirst = startup.helpRequestedFirst;
-const applyStoredSelection = startup.applyStoredSelection;
+const applyStoredDefault = startup.applyStoredDefault;
 pub const fetchMissingOpenRouterListing = startup.fetchMissingOpenRouterListing;
 const localConfigAllowlist = startup.localConfigAllowlist;
 pub const storedDefaultOn = startup.storedDefaultOn;
@@ -149,7 +149,7 @@ pub fn parseArgsForTest(argv: []const [*:0]const u8, allocator: std.mem.Allocato
 /// than the one the user chose, which is the exact substitution the offer model
 /// exists to prevent.
 pub fn applyPersistedGlobalSelection(config: *types.Config, allocator: std.mem.Allocator) bool {
-    return applyStoredSelection(config, allocator, null);
+    return applyStoredDefault(config, allocator, null);
 }
 
 /// Level 4 of the startup order, judged before it is applied (#485).
@@ -696,12 +696,12 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
                     std.debug.print("error: unknown logout argument '{s}'\n", .{more});
                     return 2;
                 }
-                return logoutThroughKernel(allocator, state_dir, name);
+                return logoutThroughKernel(allocator, init.io, state_dir, name);
             }
             std.debug.print("error: unknown logout argument '{s}'\n", .{extra});
             return 2;
         }
-        return logoutThroughKernel(allocator, state_dir, "metask");
+        return logoutThroughKernel(allocator, init.io, state_dir, "metask");
     }
     if (!std.mem.eql(u8, cmd, "login")) return null;
 
@@ -726,6 +726,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     var key_page: ?[]const u8 = null;
     var key_from_stdin = false;
     var check_key = true;
+    var reauth = false;
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--key-page")) {
             key_page = args.next() orelse {
@@ -761,6 +762,8 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
             };
         } else if (std.mem.eql(u8, arg, "--no-browser")) {
             open_browser = false;
+        } else if (std.mem.eql(u8, arg, "--reauth")) {
+            reauth = true;
         } else if (std.mem.eql(u8, arg, "--device-code")) {
             login_method = .device_code;
         } else if (std.mem.eql(u8, arg, "--client-id")) {
@@ -798,6 +801,15 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
             return 2;
         }
     }
+
+    const signs_in_to_metask = mode == .browser and key_page == null and !key_from_stdin and check_key and
+        (provider_name == null or providerIsMetask(allocator, provider_name.?));
+    if (reauth and !signs_in_to_metask and mode != .help) {
+        std.debug.print("error: --reauth goes with the Metask sign-in in the browser or with a code: login --reauth, or login --provider metask --reauth\n", .{});
+        return 2;
+    }
+    const at_terminal = platform_term.isatty(0) and platform_term.isatty(2);
+    if (signs_in_to_metask and !reauth and at_terminal and printedStoredMetaskSignIn(allocator)) return 0;
 
     if (provider_name) |name| {
         var sign_ins = readSignIns(allocator);
@@ -883,7 +895,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
                 std.debug.print("This looks like an SSH session: signing in with a code you confirm on any device. (--no-browser keeps the browser sign-in.)\n", .{});
                 return runMetaskDeviceLogin(allocator, false);
             }
-            return runMetaskBrowserLogin(allocator, open_browser);
+            return runMetaskBrowserLogin(allocator, open_browser, reauth);
         },
         .help => {
             printLoginHelp();
@@ -912,11 +924,20 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     }
 }
 
+fn printedStoredMetaskSignIn(allocator: std.mem.Allocator) bool {
+    if (!kernel_auth.metaskSignedIn(allocator)) return false;
+    const command = invokedCommand(allocator);
+    std.debug.print("A Metask sign-in is already stored here; `{s} login status` shows what a start uses.\n", .{command});
+    std.debug.print("`{s} login --reauth` signs in again, also when the stored one no longer works: it ends the stored sign-in at Metask and moves other metacodes windows on this machine to the new one. `{s} logout` signs out.\n", .{ command, command });
+    return true;
+}
+
 fn printLoginHelp() void {
     dumpWrite(
         \\Usage:
         \\  metacodes login
         \\  metacodes login --no-browser
+        \\  metacodes login --reauth
         \\  metacodes login status
         \\  metacodes login --oauth-token-json <token-response.json>
         \\  metacodes login --provider <id> [--client-id <client>] [--device-code] [--no-browser]
@@ -945,6 +966,11 @@ fn printLoginHelp() void {
         \\`login --provider metask` signs in to Metask with a code confirmed on any
         \\device; at a terminal it then asks for the model and reasoning level, as
         \\the browser sign-in does.
+        \\
+        \\At a terminal with a Metask sign-in stored, `login` and `login --provider
+        \\metask` say so and change nothing. --reauth signs in again: that ends the
+        \\stored sign-in at Metask, and other metacodes windows on this machine move
+        \\to the new one. Without a terminal they behave as before.
         \\
         \\A provider that signs in with an API key (the GLM Coding Plan) opens the
         \\page the key is created on, reads the pasted key without showing it,
@@ -1134,7 +1160,7 @@ fn finishMetaskSignIn(allocator: std.mem.Allocator, login: kernel_auth.Login, se
     return 0;
 }
 
-fn runMetaskBrowserLogin(allocator: std.mem.Allocator, open_browser: bool) u8 {
+fn runMetaskBrowserLogin(allocator: std.mem.Allocator, open_browser: bool, reauth: bool) u8 {
     const timeout_ms = terminal_prompt.loginWaitMs();
     const login = beginMetask(allocator, .{
         .method = "browser",
@@ -1154,7 +1180,7 @@ fn runMetaskBrowserLogin(allocator: std.mem.Allocator, open_browser: bool) u8 {
         const failure = settled.poll.failure orelse settled.poll.state;
         if (std.mem.eql(u8, failure, "CallbackTimedOut")) {
             var wait_buf: [48]u8 = undefined;
-            std.debug.print("No answer from the browser in {s}; nothing was stored. Signing in on another computer? Run `metacodes login --provider metask`.\n", .{terminal_prompt.waitText(&wait_buf, timeout_ms orelse 0)});
+            std.debug.print("No answer from the browser in {s}; nothing was stored. Signing in on another computer? Run `metacodes login --provider metask{s}`.\n", .{ terminal_prompt.waitText(&wait_buf, timeout_ms orelse 0), if (reauth) " --reauth" else "" });
             return 1;
         }
         std.debug.print("OAuth browser login failed: {s}\n", .{failure});
@@ -1669,11 +1695,12 @@ const readLine = terminal_prompt.readLine;
 /// refresh token and all — and a stored default that is Metask's, and say
 /// which were there. A key in `.env` or the shell is not a sign-in: it is
 /// named, never removed.
-fn logoutThroughKernel(allocator: std.mem.Allocator, state_dir: []const u8, provider: []const u8) u8 {
+fn logoutThroughKernel(allocator: std.mem.Allocator, io: std.Io, state_dir: []const u8, provider: []const u8) u8 {
     if (std.ascii.eqlIgnoreCase(provider, "metask") and state_dir.len == 0 and std.c.getenv("METACODES_AUTH_FILE") == null and std.c.getenv("METACODES_OAUTH_DIR") == null) {
         std.debug.print("No state root (set HOME or --state-dir); no credentials cleared.\n", .{});
         return 1;
     }
+    const gateway_default = if (std.ascii.eqlIgnoreCase(provider, "metask")) startup.metaskGatewayDefault(allocator, io, state_dir) else null;
     var answer = kernel_auth.logout(allocator, provider) catch |err| {
         std.debug.print("Logout failed: {s}\n", .{@errorName(err)});
         return 1;
@@ -1691,7 +1718,7 @@ fn logoutThroughKernel(allocator: std.mem.Allocator, state_dir: []const u8, prov
     printHostNotices(result.notices);
     return switch (result.outcome) {
         .unknown => @import("app/providers_cli.zig").logoutLeftover(allocator, state_dir, provider),
-        .metask => |value| printMetaskLogout(allocator, state_dir, value),
+        .metask => |value| printMetaskLogout(allocator, state_dir, value, gateway_default),
         .provider => |value| printProviderLogout(value),
     };
 }
@@ -1711,7 +1738,7 @@ fn printHostNotices(notices: auth_sdk.AuthHostNotices) void {
     };
 }
 
-fn printMetaskLogout(allocator: std.mem.Allocator, state_dir: []const u8, result: auth_sdk.AuthMetaskLogout) u8 {
+fn printMetaskLogout(allocator: std.mem.Allocator, state_dir: []const u8, result: auth_sdk.AuthMetaskLogout, gateway_default: ?[]const u8) u8 {
     if (result.default_error) |why| std.debug.print("warning: the stored default could not be checked ({s})\n", .{why});
     const key_removed = result.removed.key;
     const session_removed = result.removed.session;
@@ -1721,7 +1748,9 @@ fn printMetaskLogout(allocator: std.mem.Allocator, state_dir: []const u8, result
     if (auth_file_removed) std.debug.print("Removed {s} (an older browser sign-in, a key, or the model choice).\n", .{result.auth_file_path});
     if (key_removed) std.debug.print("Removed the stored key for Metask.\n", .{});
     if (!session_removed and !auth_file_removed and !key_removed) std.debug.print("No Metask sign-in was stored.\n", .{});
-    if (result.default_cleared) std.debug.print("Forgot the default model, which was a Metask one.\n", .{});
+    const default_cleared = result.default_cleared or
+        (if (gateway_default) |pin| startup.forgetStoredDefault(allocator, state_dir, pin) else false);
+    if (default_cleared) std.debug.print("Forgot the default model, which was a Metask one.\n", .{});
     printRemainingMetaskKeys(allocator, state_dir);
     std.debug.print("Logged out. No secret was printed.\n", .{});
     return 0;
@@ -2263,6 +2292,7 @@ test {
     _ = &@import("app/terminal_setup/cli.zig");
     _ = &@import("session_service.zig");
     _ = &@import("kernel_runtime.zig");
+    _ = &@import("kernel_auth.zig");
     _ = &@import("runner_forward.zig");
     _ = &@import("host_shutdown.zig");
     _ = &@import("permission_names.zig");

@@ -92,6 +92,53 @@ pub fn status(gpa: std.mem.Allocator) Error!Answer {
     }.slot);
 }
 
+pub fn metaskSessionStored(answer: *const Answer) bool {
+    if (!answer.ok() or answer.value != .object) return false;
+    const metask = answer.value.object.get("metask") orelse return false;
+    if (metask != .object) return false;
+    const session = metask.object.get("session") orelse return false;
+    return session == .object;
+}
+
+pub fn metaskSignedIn(gpa: std.mem.Allocator) bool {
+    var answer = status(gpa) catch return false;
+    defer answer.deinit();
+    return metaskSessionStored(&answer);
+}
+
+fn statusAnswer(code: u32, json: []const u8) !Answer {
+    var answer: Answer = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .code = code };
+    errdefer answer.deinit();
+    answer.value = try std.json.parseFromSliceLeaky(std.json.Value, answer.arena.allocator(), json, .{});
+    return answer;
+}
+
+test "a Metask session in the status is a stored sign-in" {
+    var answer = try statusAnswer(sdk.types.STATUS_OK,
+        \\{"state_root":"/s","metask":{"session":{"path":"/s/oauth/metask.json","gateway":"https://gw.example","expires_at":1},
+        \\"auth_file":{"path":"/s/auth.json","state":"stored","model":"glm-5","effort":"low","api_key":false,"browser_sign_in":false},
+        \\"api_key_env":false},"providers":[]}
+    );
+    defer answer.deinit();
+    try std.testing.expect(metaskSessionStored(&answer));
+}
+
+test "no Metask session, a key alone in auth.json, or a refused status is no stored sign-in" {
+    var key_only = try statusAnswer(sdk.types.STATUS_OK,
+        \\{"state_root":"/s","metask":{"session":null,
+        \\"auth_file":{"path":"/s/auth.json","state":"stored","model":"glm-5","effort":null,"api_key":true,"browser_sign_in":false},
+        \\"api_key_env":true},"providers":[]}
+    );
+    defer key_only.deinit();
+    try std.testing.expect(!metaskSessionStored(&key_only));
+
+    var refused = try statusAnswer(sdk.types.STATUS_INVALID_STATE,
+        \\{"metask":{"session":{"path":"/s/oauth/metask.json","gateway":"https://gw.example","expires_at":1}}}
+    );
+    defer refused.deinit();
+    try std.testing.expect(!metaskSessionStored(&refused));
+}
+
 pub fn TypedAnswer(comptime T: type) type {
     return struct {
         arena: std.heap.ArenaAllocator,

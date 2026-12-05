@@ -1186,6 +1186,67 @@ test "L2 credential scope: a session started on another provider never asks for 
     try std.testing.expect(sentBearer(relay, 0, RELAY_KEY));
 }
 
+test "L2 credential scope: /models is offered only on the Metask route with an account key list" {
+    var gateway = try harness.MockServer.startCassette(&.{GATEWAY_MODELS}, 0);
+    defer gateway.stop();
+    var relay = try harness.MockServer.startCassette(&.{KEYS_BODY}, 0);
+    defer relay.stop();
+
+    var setup = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer setup.deinit();
+    const config_json = try std.fmt.allocPrint(setup.allocator(), "{{\"custom_providers\": {{{s}}}}}", .{try relayDefinition(setup.allocator(), "relay", "RELAY_TOKEN", try originOf(setup.allocator(), relay), "relay-model")});
+    var case: Case = undefined;
+    try case.init(config_json);
+    defer case.deinit();
+    try case.setEnv("RELAY_TOKEN", RELAY_KEY);
+    const allocator = case.arena.allocator();
+
+    const gateway_url = try allocator.dupeZ(u8, try gateway.urlOwned(allocator));
+    const argv = [_][*:0]const u8{ "metacodes", "--base-url", gateway_url.ptr, "--model", "glm-5.3-flash" };
+    const config = try case.config(&argv);
+    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+    defer io_runtime.deinit();
+    const app = try App.init(std.testing.allocator, io_runtime.io(), config, SESSION_KEY);
+    defer app.deinit();
+
+    try std.testing.expect(app.onMetaskKeyRoute());
+    try std.testing.expect(!app.hasAccountKeyList());
+    try case.setEnv("METACODE_API_KEYS_URL", "http://127.0.0.1:9/api/v1/keys");
+    try std.testing.expect(app.hasAccountKeyList());
+    try case.setEnv("METACODE_API_KEYS_URL", null);
+    try std.testing.expect(!app.hasAccountKeyList());
+    try case.storeMetaskLogin();
+    try std.testing.expect(app.hasAccountKeyList());
+
+    try std.testing.expect(cc.repl_picker_host.useSelector(app, "relay-model") == .switched);
+    try std.testing.expect(!app.hasAccountKeyList());
+    const metask_offer = try offerIdText(app, "metask", "glm-5.3-flash", null);
+    try std.testing.expect(cc.repl_picker_host.useSelector(app, &metask_offer) == .switched);
+    try std.testing.expect(app.hasAccountKeyList());
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.requestCount());
+    try std.testing.expectEqual(@as(usize, 0), relay.requestCount());
+}
+
+test "L2 credential scope: with the startup probe off /models has no account key list to offer" {
+    var case: Case = undefined;
+    try case.init("{}");
+    defer case.deinit();
+    try case.storeMetaskLogin();
+    try case.setEnv("METACODES_NO_PROBE", "1");
+    const allocator = case.arena.allocator();
+
+    const argv = [_][*:0]const u8{ "metacodes", "--base-url", "http://127.0.0.1:9/v1/messages", "--model", "glm-5.3-flash" };
+    const config = try case.config(&argv);
+    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+    defer io_runtime.deinit();
+    const app = try App.init(std.testing.allocator, io_runtime.io(), config, SESSION_KEY);
+    defer app.deinit();
+
+    try std.testing.expect(app.onMetaskKeyRoute());
+    try std.testing.expect(!app.hasAccountKeyList());
+}
+
 // ── a Metask offer at another Metask gateway ────────────────────────────────
 
 test "L2 credential scope: the key list follows the session onto another Metask gateway" {

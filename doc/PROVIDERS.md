@@ -48,6 +48,13 @@ In the terminal UI, `/login` and `/login metask` do the same. A Metask API key
 works too: `METASK_API_KEY` in your shell or in `<state root>/.env`, or
 `metacodes login --api-key <key>`.
 
+**Signed in already?** Then `metacodes login` at a terminal says so and changes
+nothing, and `/login` says so and keeps the sign-in unless you choose *Sign in
+again*.
+`metacodes login --reauth` (or `/login --reauth`) signs in again directly:
+that ends the stored sign-in at Metask, and other metacodes windows on this
+machine move to the new one.
+
 **Where it is stored.** `<state root>/oauth/metask.json` holds the session
 and its refresh token; `<state root>/auth.json` holds the model and reasoning
 level you chose, or a key from `login --api-key`. Both are readable by you

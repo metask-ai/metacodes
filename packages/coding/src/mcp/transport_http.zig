@@ -433,6 +433,7 @@ pub const HttpTransport = struct {
         var redirect: [1024]u8 = undefined;
         exchange.response = try http_connection.receiveHead(&exchange.request, &redirect);
         exchange.has_response = true;
+        if (exchange.request.connection) |connection| connection.closing = true;
     }
 
     fn appendCommonHeaders(self: *HttpTransport, list: *std.ArrayList(std.http.Header), meta: SendMeta) !void {
