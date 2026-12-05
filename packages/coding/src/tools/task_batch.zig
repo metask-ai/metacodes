@@ -263,6 +263,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         .env = ctx.childEnv(),
         .dyn_registry = ctx.dyn_registry,
         .resource_lease = ctx.resource_lease,
+        .request_gate = ctx.request_gate,
         .skills_set = ctx.skills,
         .tool_defs_override = sub_tool_defs, // 始终 override(含剥 TaskBatch);spawnAgentSink 内 override 赢
         .execution_policy = child_tool_policy.executionPolicy(),

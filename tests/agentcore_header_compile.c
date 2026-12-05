@@ -53,14 +53,20 @@ _Static_assert(offsetof(metask_agentcore_runtime_api_v1, lock_process_spawn) == 
                "Runtime table lock_process_spawn moved");
 _Static_assert(offsetof(metask_agentcore_runtime_api_v1, unlock_process_spawn) == 32,
                "Runtime table unlock_process_spawn moved");
-_Static_assert(sizeof(metask_agentcore_session_api_v1) == 72,
+_Static_assert(sizeof(metask_agentcore_session_api_v1) == 80,
                "Session table layout changed");
 _Static_assert(METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1 == 16384ULL,
                "credential byte limit changed");
-_Static_assert(sizeof(metask_agentcore_session_control_api_v1) == 144 &&
+_Static_assert(sizeof(metask_agentcore_session_control_api_v1) == 160 &&
                    offsetof(metask_agentcore_session_control_api_v1, poll_events) == 128 &&
-                   offsetof(metask_agentcore_session_control_api_v1, append_input) == 136,
+                   offsetof(metask_agentcore_session_control_api_v1, append_input) == 136 &&
+                   offsetof(metask_agentcore_session_control_api_v1, initialize) == 144 &&
+                   offsetof(metask_agentcore_session_control_api_v1, export_state) == 152,
                "Session Control table layout changed");
+_Static_assert(sizeof(metask_agentcore_session_initialize_config_v1) == 48 &&
+                   offsetof(metask_agentcore_session_initialize_config_v1, initial_goal_json) == 24 &&
+                   offsetof(metask_agentcore_session_initialize_config_v1, restore_transcript) == 40,
+               "Session initialization layout changed");
 _Static_assert(sizeof(metask_agentcore_skill_api_v1) == 40,
                "Skill table layout changed");
 _Static_assert(sizeof(metask_agentcore_mcp_api_v1) == 112 &&

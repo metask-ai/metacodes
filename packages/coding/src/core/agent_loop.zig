@@ -386,6 +386,7 @@ pub const JobWaitOptions = struct {
 };
 
 pub const Options = struct {
+    root_process_obligations: bool = false,
     preview: @import("metacodes-ai").preview.Features = .none,
     /// Where to leave the structured detail of this Run's model failure (issue
     /// #408), owned by the caller. Set to a value exactly when the Run stops
@@ -2158,6 +2159,8 @@ fn verifierDeps(
     sess: @import("metacodes-kernel").session_id.SessionId,
 ) isolated_verifier_mod.Deps {
     return .{
+        .request_gate = opts.request_gate,
+        .execution_policy = opts.execution_policy,
         .provider = provider,
         .anthropic_client = opts.api_client,
         .tool_defs = tool_defs,
@@ -2419,24 +2422,24 @@ fn runCounted(
     defer learning_state.deinit(allocator);
     defer if (opts.learning_turn) |learning| if (learning_state.decision != null) recordLearningReport(counters, &learning_state, learning.mode);
     var learning_borrowed_turns: u32 = 0;
-    defer if (opts.learning_turn) |learning| if (depth == 0) recordLearningTurn(&opts, &learning_state, learning.mode);
+    defer if (opts.learning_turn) |learning| if (depth == 0 or opts.root_process_obligations) recordLearningTurn(&opts, &learning_state, learning.mode);
     // Test-integrity sensor (TestIntegrity.lean): the suite as it was when the
     // run started. The check gate reads it too, to taint a pass over weakened
     // tests; only an armed obligation messages, records and reports.
     var test_integrity_state = test_integrity_mod.State{};
     defer test_integrity_state.deinit(allocator);
-    if ((opts.test_integrity != null or opts.check_gate != null) and depth == 0) {
+    if ((opts.test_integrity != null or opts.check_gate != null) and (depth == 0 or opts.root_process_obligations)) {
         try test_integrity_state.arm(allocator, if (opts.cwd_abs.len > 0) opts.cwd_abs else null, opts.abort);
     }
     // A run that ended without a scan after its last tool (turn cap, abort,
     // error) is scanned once more there, so the report shows the end state.
-    defer if (opts.test_integrity) |integrity| if (depth == 0) recordTestIntegrity(&opts, integrity, &test_integrity_state, allocator);
+    defer if (opts.test_integrity) |integrity| if (depth == 0 or opts.root_process_obligations) recordTestIntegrity(&opts, integrity, &test_integrity_state, allocator);
     var stop_hook_active = false;
     defer if (opts.check_gate) |gate| recordCheckGate(&opts, gate, &check_gate_state);
     // Isolated verifier (isolated_verifier.zig): armed beside the check gate
     // at depth 0. The task statement and the run-start HEAD are fixed here,
     // before any work; the record is emitted once per armed run.
-    const verifier_armed = opts.isolated_verifier != null and opts.check_gate != null and depth == 0;
+    const verifier_armed = opts.isolated_verifier != null and opts.check_gate != null and (depth == 0 or opts.root_process_obligations);
     var verifier_gate = isolated_verifier_mod.Gate{};
     defer verifier_gate.deinit(allocator);
     defer if (verifier_armed) recordIsolatedVerifier(&opts, opts.isolated_verifier.?, &verifier_gate);
@@ -3335,6 +3338,7 @@ const TurnDriver = struct {
             .resource_lease = opts.resource_lease,
             .tool_dispatcher = opts.tool_dispatcher,
             .execution_policy = opts.execution_policy,
+            .request_gate = opts.request_gate,
             .tool_observer = opts.tool_observer,
             .execution_boundary = opts.execution_boundary,
             .project_rule_gate = opts.project_rule_gate,
@@ -3567,6 +3571,7 @@ const TurnDriver = struct {
                         .control = opts.compaction_control,
                     })) {
                         .retry => continue :request_recovery,
+                        .budget => return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .budget, .turns = turns, .tool_calls = total_tool_calls }) },
                         .aborted => return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns, .tool_calls = total_tool_calls }) },
                         // The owner recorded its terminal (a refused
                         // replacement, or the deferred request abandoned):
@@ -3574,7 +3579,7 @@ const TurnDriver = struct {
                         .owner_terminal => return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }) },
                     },
                     error.ContextWindowExceeded => {
-                        if (!recoverContextWindowExceeded(.{
+                        if (recoverContextWindowExceeded(.{
                             .conversation = conversation,
                             .provider = provider,
                             .system_prompt = effective_system_prompt,
@@ -3599,8 +3604,8 @@ const TurnDriver = struct {
                             .abort = opts.abort,
                             .goal_meter = opts.goal_meter,
                             .control = opts.compaction_control,
-                        })) {
-                            return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }) };
+                        })) |stop_reason| {
+                            return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stop_reason, .turns = turns, .tool_calls = total_tool_calls }) };
                         }
                         continue :request_recovery;
                     },
@@ -4023,7 +4028,7 @@ const TurnDriver = struct {
                 draft.clear();
                 visible_model_text_bytes = 0;
                 if (can_recover_context_error) {
-                    if (!recoverContextWindowExceeded(.{
+                    if (recoverContextWindowExceeded(.{
                         .conversation = conversation,
                         .provider = provider,
                         .system_prompt = effective_system_prompt,
@@ -4051,8 +4056,8 @@ const TurnDriver = struct {
                         .abort = opts.abort,
                         .goal_meter = opts.goal_meter,
                         .control = opts.compaction_control,
-                    })) {
-                        return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls }) };
+                    })) |stop_reason| {
+                        return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stop_reason, .turns = turns + 1, .tool_calls = total_tool_calls }) };
                     }
                     continue :request_recovery;
                 }
@@ -4547,7 +4552,7 @@ const TurnDriver = struct {
             // the suite with the run-start baseline. Weakened tests in enforce
             // mode earn one message (restore, or quote the request); the check
             // gate below then judges against the restored tests.
-            if (depth == 0 and test_integrity_state.armed and test_integrity_state.touched) {
+            if ((depth == 0 or opts.root_process_obligations) and test_integrity_state.armed and test_integrity_state.touched) {
                 test_integrity_state.rescan(allocator, opts.abort) catch |err| switch (err) {
                     error.Aborted => {
                         output_channel.close(.final, assistant_text.items);
@@ -4574,7 +4579,7 @@ const TurnDriver = struct {
             // delivery-capable action, so the host runs the pinned check itself.
             // A clean failure in enforce mode continues this conversation with
             // the verdict; every other outcome ends the run as it stands.
-            if (opts.check_gate) |gate| if (depth == 0 and check_gate_state.shouldCheck()) {
+            if (opts.check_gate) |gate| if ((depth == 0 or opts.root_process_obligations) and check_gate_state.shouldCheck()) {
                 check_gate_state.tests_weakened = if (test_integrity_state.scan_fresh) test_integrity_state.testsWeakened() else null;
                 backend.emitEvent(sess, .{ .set_current_tool = .{ .name = "running the pinned host check" } });
                 // Where the work is now: a Run may have moved into a worktree.
@@ -4595,7 +4600,7 @@ const TurnDriver = struct {
                 defer outcome.deinit(allocator);
                 check_gate_state.noteVerdict(&outcome);
                 // Only an enforced learning turn ever quotes the verdict.
-                if (opts.learning_turn) |learning| if (learning.mode == .enforce and depth == 0)
+                if (opts.learning_turn) |learning| if (learning.mode == .enforce and (depth == 0 or opts.root_process_obligations))
                     learning_state.captureVerdict(allocator, gate.command, &outcome);
                 const decision = check_gate_mod.decide(gate.mode, gate.max_continuations, check_gate_state.continuations, outcome.verdict);
                 log.infoId("agent", rid, "host check verdict={s} passed={d}/{d} exit={d} decision={s} continuations={d}/{d}", .{
@@ -4684,7 +4689,7 @@ const TurnDriver = struct {
             output_channel.close(.final, assistant_text.items);
             // Learning turn (learning_turn.zig): the answer is final; decide on
             // the verdict the check gate left at this workspace.
-            if (opts.learning_turn) |learning| if (depth == 0) {
+            if (opts.learning_turn) |learning| if (depth == 0 or opts.root_process_obligations) {
                 const grounding: learning_turn_mod.Grounding = if (opts.check_gate != null and check_gate_state.checks > 0 and !check_gate_state.dirty)
                     learning_turn_mod.groundingOf(check_gate_state.last_verdict)
                 else
@@ -4866,6 +4871,7 @@ const TurnDriver = struct {
             .resource_lease = opts.resource_lease,
             .tool_dispatcher = opts.tool_dispatcher,
             .execution_policy = opts.execution_policy,
+            .request_gate = opts.request_gate,
             .tool_observer = opts.tool_observer,
             .execution_boundary = opts.execution_boundary,
             .project_rule_gate = opts.project_rule_gate,
@@ -5930,7 +5936,7 @@ fn estimateApiRequestTokens(
 /// Freeze both independent estimates: twice the calibrated local tokenizer
 /// estimate, or one token per two serialized UTF-8 bytes, whichever is larger.
 /// The fixed margin covers provider-side chat framing absent from the JSON.
-fn serializedRequestInputTokenReserve(
+pub fn serializedRequestInputTokenReserve(
     allocator: std.mem.Allocator,
     provider: provider_mod.Provider,
     messages: []const types.ApiMessage,
@@ -6012,6 +6018,7 @@ const AutoCompactOutcome = enum {
     skipped_no_savings,
     /// The Run was cancelled while compacting.
     aborted,
+    budget,
     /// The durable-state owner refused the replacement at the commit point
     /// (issue #430). It recorded its own terminal; the Run stops the way a
     /// request the owner refused stops, never as a cancellation.
@@ -6026,6 +6033,7 @@ fn compactStopReason(outcome: AutoCompactOutcome, abort: ?*const AbortSignal) ?S
     return switch (outcome) {
         .not_needed, .compacted, .skipped_no_savings => null,
         .aborted => stopReasonForAbort(abort),
+        .budget => .budget,
         // A refused replacement ends where a refused owner admission ends: a
         // failed request whose reason is the owner's recorded outcome.
         .refused, .api_error => .api_error,
@@ -6126,19 +6134,18 @@ const RecoveryArgs = struct {
 ///   4. only when compaction had nothing to drop, fall back to trimming the
 ///      oldest message pair — the Rust one-item-at-a-time loop, which in the
 ///      references wraps the *summary* request, never the sampling request.
-/// Returns false when the turn must end with api_error.
 ///
 /// History: until 2026-09-22 this function was only step 4. With a threshold
 /// above the real wall (catalog 917,504 vs ≈883K on the Metask glm-5.3-flash
 /// route) that became the steady state: 75 rejections in 21 minutes, two
 /// messages shaved per turn, the prompt cache broken every turn, and the
 /// original task statement dropped with no summary.
-fn recoverContextWindowExceeded(args: RecoveryArgs) bool {
+fn recoverContextWindowExceeded(args: RecoveryArgs) ?StopReason {
     const st = args.state;
     st.attempts += 1;
     if (st.attempts > st.cap) {
         log.err("agent", "context-window recovery exhausted turn={d} attempts={d}", .{ args.turn_number, st.attempts });
-        return false;
+        return .api_error;
     }
     const conversation = args.conversation;
     const provider = args.provider;
@@ -6214,16 +6221,18 @@ fn recoverContextWindowExceeded(args: RecoveryArgs) bool {
         ) catch |err| {
             log.err("agent", "context-window recovery compaction failed turn={d}: {s}", .{ args.turn_number, @errorName(err) });
             noteUnrecoveredContextWindow(args.abort);
-            return false;
+            return .api_error;
         };
         switch (outcome) {
-            .compacted => return true,
+            .compacted => return null,
             // Cancelled, or the durable-state owner refused the replacement
             // and recorded its own terminal: not a context-window failure.
-            .aborted, .refused => return false,
+            .aborted => return stopReasonForAbort(args.abort),
+            .budget => return .budget,
+            .refused => return .api_error,
             .api_error => {
                 noteUnrecoveredContextWindow(args.abort);
-                return false;
+                return .api_error;
             },
             // Nothing droppable (active window already ≤ keep_recent) or the
             // savings gate refused: fall through to the trim.
@@ -6236,7 +6245,7 @@ fn recoverContextWindowExceeded(args: RecoveryArgs) bool {
     if (args.control != null) {
         log.err("agent", "context-window recovery exhausted turn={d}: compaction could not make the request fit and trimming is disabled for durable state", .{args.turn_number});
         noteUnrecoveredContextWindow(args.abort);
-        return false;
+        return .api_error;
     }
 
     // 4. Last resort: shave the oldest pair. Invalidate the anchor first so
@@ -6249,7 +6258,7 @@ fn recoverContextWindowExceeded(args: RecoveryArgs) bool {
     const dropped = conversation.removeOldestForContextRecovery();
     if (dropped == 0) {
         log.err("agent", "context-window recovery impossible turn={d} active_msgs={d}", .{ args.turn_number, conversation.activeMessages().len });
-        return false;
+        return .api_error;
     }
     const after_tokens = estimateNextRequestTokensOrFallback(args.allocator, provider, conversation, args.system_prompt, args.inject_user_context, args.synthetic_user_input, args.tool_defs, args.model_override);
     const kept_active = conversation.activeMessages().len;
@@ -6261,7 +6270,7 @@ fn recoverContextWindowExceeded(args: RecoveryArgs) bool {
         .after_tokens = @intCast(after_tokens),
         .cause = "context_window_exceeded_trim",
     } });
-    return true;
+    return null;
 }
 
 /// The Run is about to stop because the context window still refuses the
@@ -6275,6 +6284,7 @@ fn noteUnrecoveredContextWindow(abort: ?*const AbortSignal) void {
 }
 
 const DurableRecovery = enum {
+    budget,
     /// Re-issue the same turn.
     retry,
     /// The Run was cancelled.
@@ -6338,6 +6348,7 @@ fn recoverDurableCapacity(args: RecoveryArgs) DurableRecovery {
     };
     return switch (outcome) {
         .aborted => .aborted,
+        .budget => .budget,
         .refused => .owner_terminal,
         .api_error => {
             control.abandonDeferred();
@@ -6708,7 +6719,7 @@ fn runAutoCompactControlled(
         // PostCompact hook below has extended the summary.
         defer if (control) |c| c.settle(trigger, switch (report.outcome) {
             .compacted, .degraded => .{ .committed = conversation },
-            .no_change, .aborted, .refused => .not_committed,
+            .no_change, .aborted, .budget, .refused => .not_committed,
         });
         // Persist metered usage before the diagnostic event. If the process is
         // hard-killed between the two complete NDJSON records, budget evidence
@@ -6729,6 +6740,10 @@ fn runAutoCompactControlled(
             } });
         }
         switch (report.outcome) {
+            .budget => {
+                compact_lifecycle_outcome = "budget";
+                return .budget;
+            },
             .aborted => {
                 compact_lifecycle_outcome = "aborted";
                 return .aborted;
@@ -8046,7 +8061,7 @@ test "auto-compact checks runtime request gate before provider side effect" {
         null,
         null,
     );
-    try std.testing.expectEqual(AutoCompactOutcome.aborted, outcome);
+    try std.testing.expectEqual(AutoCompactOutcome.budget, outcome);
     try std.testing.expectEqual(@as(usize, 1), gate_state.checks);
     try std.testing.expectEqual(@as(u32, 0), provider_state.compact_request_count);
     try std.testing.expectEqual(@as(usize, 0), c.compact_boundary);

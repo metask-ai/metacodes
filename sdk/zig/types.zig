@@ -4,6 +4,7 @@
 /// doc/AGENTCORE_BINARY_ABI.md, Status). No stability promise: layouts and
 /// semantics may change incompatibly between commits. Pin an exact bundle.
 pub const ABI_VERSION_V1: u32 = 1;
+pub const ABI_V1_EXTENSIONS: u32 = 0x00010001;
 pub const ABI_REVISION: u32 = 30;
 
 comptime {
@@ -1331,6 +1332,16 @@ pub const SessionRestoreConfigV1 = extern struct {
     reserved: [4]u64,
 };
 
+pub const SessionInitializeConfigV1 = extern struct {
+    struct_size: u32,
+    reserved0: u32,
+    create_config: ?*const SessionCreateConfigV1,
+    restore_config: ?*const SessionRestoreConfigV1,
+    initial_goal_json: BytesViewV1,
+    restore_transcript: u32,
+    reserved1: u32,
+};
+
 /// The final OwnedBytesV1 pointer on each AgentCore operation is an optional,
 /// write-only diagnostic output. Release a prior diagnostic before reusing
 /// its variable. Diagnostic allocation is best-effort and never changes the
@@ -1368,6 +1379,7 @@ pub const RuntimeApplyMcpConfigurationFnV1 = *const fn (
     out_diagnostic: ?*OwnedBytesV1,
 ) callconv(.c) u32;
 pub const SessionCreateFnV1 = *const fn (?*RuntimeHandle, ?*const SessionCreateConfigV1, ?*const SessionCallbacksV1, ?*?*SessionHandle, ?*OwnedBytesV1) callconv(.c) u32;
+pub const SessionInitializeFnV1 = *const fn (?*RuntimeHandle, ?*const SessionInitializeConfigV1, ?*const SessionCallbacksV1, ?*?*SessionHandle, ?*OwnedBytesV1, ?*OwnedBytesV1) callconv(.c) u32;
 pub const SessionRestoreFnV1 = *const fn (
     runtime: ?*RuntimeHandle,
     config: ?*const SessionRestoreConfigV1,
@@ -1687,7 +1699,36 @@ pub const SessionApiV1 = extern struct {
     update_credential: ?SessionUpdateCredentialFnV1,
     run_shell: ?SessionJsonRequestFnV1,
     request_background: ?SessionRequestBackgroundFnV1,
+    run_input_constrained: ?SessionRunInputConstrainedFnV1 = null,
 };
+
+pub const REQUEST_GATE_DENY: u32 = 0;
+pub const REQUEST_GATE_ALLOW: u32 = 1;
+pub const REQUEST_GATE_FAILED: u32 = 2;
+
+pub const RequestBoundV1 = extern struct {
+    struct_size: u32,
+    reserved0: u32,
+    max_input_tokens: u64,
+    max_output_tokens: u64,
+};
+
+pub const OnRequestGateFnV1 = *const fn (?*anyopaque, ?*const RunContextV1, ?*const RequestBoundV1) callconv(.c) u32;
+pub const ConstraintRetainFnV1 = *const fn (?*anyopaque) callconv(.c) u32;
+pub const ConstraintReleaseFnV1 = *const fn (?*anyopaque) callconv(.c) void;
+
+pub const RunConstraintsV1 = extern struct {
+    struct_size: u32,
+    reserved0: u32,
+    policy_json: BytesViewV1,
+    ctx: ?*anyopaque,
+    on_request: ?OnRequestGateFnV1,
+    retain: ?ConstraintRetainFnV1,
+    release: ?ConstraintReleaseFnV1,
+    reserved: [2]u64,
+};
+
+pub const SessionRunInputConstrainedFnV1 = *const fn (?*SessionHandle, u64, ?*const RunInputV1, ?*const RunOptionsV1, ?*const RunConstraintsV1, ?*RunResultV1, ?*OwnedBytesV1) callconv(.c) u32;
 
 pub const SessionControlApiV1 = extern struct {
     struct_size: u32,
@@ -1709,6 +1750,8 @@ pub const SessionControlApiV1 = extern struct {
     set_additional_directories: ?SessionJsonRequestFnV1,
     poll_events: ?SessionPollEventsFnV1,
     append_input: ?SessionAppendInputFnV1,
+    initialize: ?SessionInitializeFnV1 = null,
+    export_state: ?SessionExportCheckpointFnV1 = null,
 };
 
 pub const SkillApiV1 = extern struct {
@@ -1908,8 +1951,17 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(RuntimeApiV1));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(RuntimeApiV1, "lock_process_spawn"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(RuntimeApiV1, "unlock_process_spawn"));
-    try std.testing.expectEqual(@as(usize, 72), @sizeOf(SessionApiV1));
-    try std.testing.expectEqual(@as(usize, 144), @sizeOf(SessionControlApiV1));
+    try std.testing.expectEqual(@as(usize, 80), @sizeOf(SessionApiV1));
+    try std.testing.expectEqual(@as(usize, 72), @offsetOf(SessionApiV1, "run_input_constrained"));
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(RunConstraintsV1));
+    try std.testing.expectEqual(@as(usize, 24), @sizeOf(RequestBoundV1));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(RunConstraintsV1, "on_request"));
+    try std.testing.expectEqual(@as(usize, 160), @sizeOf(SessionControlApiV1));
+    try std.testing.expectEqual(@as(usize, 152), @offsetOf(SessionControlApiV1, "export_state"));
+    try std.testing.expectEqual(@as(usize, 144), @offsetOf(SessionControlApiV1, "initialize"));
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(SessionInitializeConfigV1));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(SessionInitializeConfigV1, "initial_goal_json"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(SessionInitializeConfigV1, "restore_transcript"));
     try std.testing.expectEqual(@as(usize, 128), @offsetOf(SessionControlApiV1, "poll_events"));
     try std.testing.expectEqual(@as(usize, 136), @offsetOf(SessionControlApiV1, "append_input"));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(SkillApiV1));

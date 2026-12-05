@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import ctypes
 import csv
+import json
 import os
 import shutil
 import subprocess
@@ -129,6 +130,81 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(result.segments[-1]["disposition"], "final")
         # The prompt reached the provider as the user's message.
         self.assertIn("say hello", str(provider.requests[0]["messages"]))
+
+    def test_state_initialization_imports_usage_and_rejects_invalid_goal_without_consuming_the_id(self):
+        goal = {"id": "0123456789abcdef01234567", "objective": "imported goal", "status": "active",
+                "token_budget": None, "tokens_used": 10, "time_used_ms": 42, "created_at_ms": 1, "updated_at_ms": 2}
+        events = []
+        with MockProvider([("text", "continued")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                invalid = dict(goal, tokens_used=-1)
+                with self.assertRaises(metacodes.AgentCoreError):
+                    self.session(runtime, provider, new_session_id=goal["id"], initial_goal_json=json.dumps({"goal": invalid}))
+                session = self.session(runtime, provider, new_session_id=goal["id"], initial_goal_json=json.dumps({"goal": goal}))
+                result = session.run("continue", on_event=events.append)
+                self.assertEqual(session.describe()["session_id"], goal["id"])
+        updated = [event["goal_updated"] for event in events if "goal_updated" in event][-1]
+        self.assertEqual(updated["id"], goal["id"])
+        self.assertEqual(updated["created_at_ms"], 1)
+        self.assertEqual(updated["tokens_used"], 10 + result.usage["input_tokens"] + result.usage["output_tokens"] - result.usage["cache_read_input_tokens"])
+        self.assertGreaterEqual(updated["time_used_ms"], 42)
+        self.assertEqual(len(provider.requests), 1)
+
+    def test_run_constraints_gate_is_synchronous_and_run_scoped(self):
+        bounds = []
+        with MockProvider([("text", "allowed")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                result = session.run("budget", request_gate=lambda bound: bounds.append(bound) or False)
+                self.assertEqual(result.stop_reason, "budget")
+                self.assertEqual(provider.requests, [])
+                self.assertEqual(bounds[0]["run_id"], 1)
+                self.assertGreater(bounds[0]["max_input_tokens"], 0)
+                self.assertGreater(bounds[0]["max_output_tokens"], 0)
+                self.assertEqual(session.run("ordinary", constraints={}).text, "allowed")
+                self.assertEqual(len(provider.requests), 1)
+                self.assertEqual(len(session._constraint_contexts), 0)
+
+    def test_run_constraints_callback_failure_poison_and_cleanup(self):
+        with MockProvider([]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                with self.assertRaises(TypeError):
+                    session.run("invalid callback", request_gate=lambda _: None)
+                self.assertEqual(provider.requests, [])
+                self.assertEqual(len(session._constraint_contexts), 0)
+                with self.assertRaises(metacodes.AgentCoreError):
+                    session.run("poisoned")
+
+    def test_run_constraints_background_lease_is_drained_by_stop(self):
+        with MockProvider([("tool", "Task", {"description": "leased", "prompt": "child", "run_in_background": True})]) as provider:
+            with metacodes.Runtime(tools=("Task",)) as runtime:
+                session = self.session(runtime, provider, permission_mode="full_access")
+                bounds = []
+                def gate(bound):
+                    bounds.append(bound)
+                    return len(bounds) == 1
+                session.run("delegate", max_turns=1, request_gate=gate)
+                session.stop_background_work()
+                self.assertGreaterEqual(len(bounds), 2)
+                self.assertTrue(all(bound["run_id"] == 1 for bound in bounds))
+                self.assertEqual(len(session._constraint_contexts), 0)
+                self.assertEqual(len(provider.requests), 1)
+
+    def test_run_constraints_failed_retain_is_not_admitted_and_keeps_the_session_usable(self):
+        class Unavailable(dict):
+            def __setitem__(self, key, value):
+                raise MemoryError("retain unavailable")
+
+        with MockProvider([("text", "still usable")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                session._constraint_contexts = Unavailable()
+                with self.assertRaisesRegex(MemoryError, "retain unavailable"):
+                    session.run("refused", request_gate=lambda _: True)
+                self.assertEqual(session.describe()["last_run_id"], 0)
+                self.assertEqual(provider.requests, [])
+                self.assertEqual(session.run("ordinary").text, "still usable")
 
     def test_host_selects_a_new_session_id(self) -> None:
         session_id = "1234567890abcdef12345678"

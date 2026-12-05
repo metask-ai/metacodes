@@ -223,8 +223,8 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 12 | `reserved0` | zero |
 | 16 | `buffer_release` | non-null function |
 | 24 | `runtime` | non-null 40-byte table |
-| 32 | `session` | non-null 72-byte table |
-| 40 | `session_control` | non-null 144-byte table |
+| 32 | `session` | non-null 72-byte default table; 80-byte negotiated extension |
+| 40 | `session_control` | non-null 144-byte default table; 160-byte negotiated extension |
 | 48 | `skill` | non-null 40-byte table |
 | 56 | `mcp` | non-null 112-byte table |
 | 64 | `goal` | non-null 40-byte table |
@@ -809,7 +809,13 @@ unobserved, or unavailable executions do not emit write-class references.
 
 ## Contract
 
-`metask_agentcore_get_api(1)` is the only discovery symbol. ABI v1 exposes
+`metask_agentcore_get_api` is the only discovery symbol. Argument 1 preserves
+the original Revision 30 tables, including the exact 72-byte Session table.
+Argument `METASK_AGENTCORE_ABI_V1_EXTENSIONS` (`0x00010001`) explicitly requests
+optional table tails. Both roots retain ABI version 1 and revision 30. A new SDK
+tries the extension profile first, then falls back to argument 1 if unavailable;
+an unmodified older SDK continues to discover argument 1 and run normally.
+ABI v1 exposes
 opaque Runtime, Session, and Skill-catalog handles, synchronous typed Runs,
 abort, built-in and synchronous Host tools, tagged CoreEvent JSON, and
 synchronous Host UI JSON.
@@ -3345,6 +3351,98 @@ string), `tool_result` (`tool_use_id`, `content`, `is_error`), `thinking`,
 item stays opaque). Messages before `compact_boundary` were summarized into
 `compact_summary` for the model and are still listed.
 
+### State initialization and restored recording
+
+The explicit extension discovery profile exposes optional
+`session_control->initialize(runtime, config, callbacks, out_session,
+out_restore_report_json, out_error)` at offset 144 of the 160-byte Session
+Control table. Discovery argument 1 still exposes exactly 144 bytes; an old
+library can omit the new slot. Probe its size before reading it. The original
+64-byte `SessionRestoreConfigV1` and default restore's lack of transcript writes
+are unchanged. The other optional tail slot is `export_state`, at offset 152,
+with the existing checkpoint export signature, config, result and sink ownership.
+
+`export_checkpoint` retains schema 1 byte for byte: it deliberately saves the
+model projection, folding the compact summary into a message and omitting hidden
+raw history. `export_state` uses the same bounded streaming codec with schema 2:
+it saves every committed message and the separate compact boundary/summary.
+Model, Goal, authority sections, logical IDs and run/compact IDs are unchanged.
+Both exporters share the active-work BUSY barrier and all sink/limit validation.
+Full history must fit both the caller's limits and the existing Session profile;
+oversized exports are refused before any sink write. The ordinary Run budget
+continues to measure the canonical model projection; exporting an archive does
+not change that accounting representation. New libraries read both schemas;
+older libraries refuse schema 2 as unsupported. Hosts still store opaque bytes.
+
+`SessionInitializeConfigV1` is a separate, strict 48-byte descriptor:
+
+| Offset | Field | Contract |
+|---|---|---|
+| 0 | `struct_size`, `reserved0` | 48; zero reserved word |
+| 8 | `create_config` | Existing SessionCreateConfigV1, or null |
+| 16 | `restore_config` | Existing SessionRestoreConfigV1, or null |
+| 24 | `initial_goal_json` | BytesViewV1; empty inherits existing state |
+| 40 | `restore_transcript` | 0 or 1; creation requires 0 |
+| 44 | `reserved1` | zero |
+
+Exactly one config pointer is non-null. Both paths use the original internal
+create/restore implementation and its current Host permission, tool, workspace,
+provider and resource validation. Creation keeps `create_config.persist_transcript`;
+restoration binds recording only when `restore_transcript` is 1. Such binding
+requires schema 2 from `export_state`; schema 1 is `CHECKPOINT_UNSUPPORTED`,
+because its hidden history/positions cannot be recovered reliably. It never
+silently rewrites full recording files from a projection. Non-recording restore
+continues to accept schema 1. Creation leaves
+an optional report output empty; restoration requires it and returns the existing
+restore report. Descriptor, config, source and input bytes are borrowed until the
+synchronous call returns. The Session owns a validated copy of the initial Goal.
+The original Session callback lifetime still applies; initialization adds no
+background callback or borrowed Goal storage.
+
+Nonempty `initial_goal_json` is the public `{"goal":{...}}` document, with every
+Goal field present: `id`, `objective`, `status`, `token_budget`, `tokens_used`,
+`time_used_ms`, `created_at_ms`, `updated_at_ms`. ID is 24 lowercase hex digits;
+objective is already trimmed, nonempty UTF-8, at most 4000 code points; status is
+one of the existing six values; budget is null or positive; usage is unsigned
+64-bit and timestamps signed 64-bit. Unknown/duplicate/missing fields, a null
+Goal and invalid values are refused. The document is bounded by
+`MAX_METADATA_STRING_BYTES_V1`. No ID is generated for the Goal and no usage or
+timestamp is reset. If a checkpoint already has a Goal, an explicit initial Goal
+must match every field; otherwise initialization is refused. Use the normal Goal
+update operations after restoring to edit it. The Host discovers, reads and
+converts old App files; this descriptor accepts no product file path or format.
+
+Malformed descriptors/Goals or conflicting initial state return `INVALID_ARGUMENT`;
+limits/budget return `RESOURCE_LIMIT`, allocation failure `OUT_OF_MEMORY`, an
+already-open logical ID `LOGICAL_SESSION_CONFLICT`, and initial recording-directory
+binding failure `CHECKPOINT_IO`. Checkpoint source, schema, corruption and authority
+refusals retain restore's existing statuses. Refusal publishes no Session handle,
+rolls back its ID registration and leaves existing recording contents unchanged;
+a caller can retry with a fresh checkpoint source. No alternative ID is tried.
+
+Recording binds the restored committed Conversation, logical Session ID and
+compact/rewind positions to the existing Writer and transcript paging service.
+Validation, durable accounting and report allocation precede recording writes.
+The initial flush replaces the Writer baseline from the canonical snapshot,
+including records not yet on disk; it does not assume the restored length was
+already written. It attempts the flush before publication; after a successful
+flush an idle close loses no pending records. Later Runs append to that same service: two original messages followed
+by another ordinary Run produce four, with no extra model request or input.
+Writer flush errors keep its existing warning/`needs_repair` retry behavior;
+they do not turn executed tools into rolled-back effects. Transcript/meta writes
+are not a cross-file transaction or a cross-process recording lock.
+
+Full checkpoint export still refuses active background work. Initialization,
+reading and saving do not stop other Sessions' work. A Host closing an active
+Session still awaits Run/abort, explicitly stops/joins work, then saves and destroys.
+Zig exposes `sessionControl().initialize()`, Rust `session_control().initialize()`;
+both return an absent function for the original table; `exportState()` /
+`export_state()` likewise probes the optional full-state exporter. Python declares the raw
+descriptor/slot and accepts creation `initial_goal_json`; Node's C binding and
+creation `initialGoalJson` use the same slot. Those two high-level SDKs retain
+their existing lack of a checkpoint convenience API; the opaque checkpoint
+control surface remains available to low-level hosts.
+
 ### Background jobs
 
 `jobs->stop_all(session, out_error)` stops and joins this Session's background
@@ -3399,11 +3497,34 @@ event projection.
 
 A `shell` job is `{"kind":"shell","id","monitor","status","exit_code","started_ms","ended_ms","command"}`
 with `status` `running`, `exited`, `killed` or `failed`; a `scheduled` job is
-`{"kind":"scheduled","id","next_fire_unix","recurring"}`, `recurring` being
-its cron expression or null for a one-shot job; an `agent` job is
-`{"kind":"agent","id","status","description","agent_type","foreground","turns","tool_calls","tokens","started_ms"}`
+`{"kind":"scheduled","id","next_fire_unix","recurring","dynamic_wakeup"}`,
+`recurring` being its cron expression or null for a one-shot job.
+`dynamic_wakeup` is always a boolean in this library, copied from the scheduler:
+true only for the current `ScheduleWakeup` job, false for ordinary one-shot and
+recurring jobs. The same projection appears in list, describe and cancel results;
+it exposes no prompt. Cancel that ID through the existing `jobs->cancel` slot.
+Replacement, cancellation and due collection update the list digest normally.
+An older library can omit the field: preserve that as unknown, never false or
+proof that no wakeup exists. The Zig `protocol.ScheduledJob` codec uses `?bool`
+with null for unknown; raw Rust, Python and Node JSON consumers must likewise
+preserve absence (`Option<bool>`, `None`, or `undefined`). An `agent` job is
+`{"kind":"agent","id","status","description","agent_type","foreground","turns","tool_calls","tokens","started_ms","current_tool","current_tool_input"}`
 with `status` `running`, `done`, `failed` or `killed`, and its `output` is
-what the sub-agent wrote so far. `revision` is a digest of the
+what the sub-agent wrote so far. `current_tool` and `current_tool_input` are
+the registry's bounded, UTF-8-safe snapshots (32 and 96 bytes). This library
+always supplies strings, including empty strings before a known first action.
+The input is a preview and can be truncated JSON. A finished job retains its
+last action; renderers must use status before showing a running action. List,
+describe and cancel share this projection, and action changes affect revision.
+Older libraries omit these fields; preserve absence as unknown rather than an
+empty action or proof that initialization is underway. Zig's
+`protocol.decodeAgentJob` uses optional strings; raw Rust, Python and Node
+consumers likewise preserve absence. Session-scoped snapshots retain their
+existing locking and ownership, with no new prompt or event correlation.
+Cancelling an agent requests its existing nonblocking abort; the worker publishes
+`killed` at its next checkpoint. The returned snapshot can still be `running`;
+poll status or use the existing `stop_all` operation when joining is required.
+`revision` is a digest of the
 listed jobs below 2^53: a Host polls `list` with the last `revision` and
 redraws only when `changed`. Shell jobs are listed and stopped while a Run is
 in progress; cron jobs belong to the Session's Run, so while one runs
@@ -3422,6 +3543,12 @@ returns the prompts due now, oldest job first, at most `limit` (1 to 256), and
 reschedules a recurring job or removes a one-shot one; the Host then runs each
 prompt as a Run, as `metacodes` does between turns. A prompt beyond `limit`
 stays due for the next call.
+
+Scheduled cancellation prepares its complete response before removing the job.
+Due collection prepares all selected prompts and the complete response before
+removing one-shots or rescheduling recurring jobs under the Session lock.
+BUSY, invalid input and allocation/response preparation failures leave those jobs
+unchanged. This preparation is internal serialization, not a Host callback.
 
 ### Sub-agents and tasks
 
@@ -3513,6 +3640,98 @@ except `request_background`, writes a JSON result; a refusal writes
 | `session_control->reload_hooks(session, request_json, out_result_json, out_error)` | `{}` | `{"pre_tool_use","post_tool_use","stop","pre_compact","post_compact","problems":[{"kind","source","location","message"}]}` |
 | `session->run_shell(session, request_json, out_result_json, out_error)` | `{"command"}` | `{"result","message_position"}` |
 | `session->request_background(session, run_id, out_error)` | none | none |
+
+### Per-Run constraints (Revision 30)
+
+`session->run_input_constrained(session, run_id, input, options, constraints,
+out_result, out_error)` adds an optional descriptor to the same execution path
+as `run_input`. `RunOptionsV1` remains 40 bytes and `SessionCallbacksV1` remains
+88 bytes. `SessionApiV1` is 80 bytes: its original 72-byte prefix is required,
+and the optional `run_input_constrained` pointer is at offset 72. Consumers
+check the table size before reading this tail. A null descriptor has the old
+entry's behavior. Source names such as prompt, Skill and macro stay in the Host.
+
+Existing callers keep the original entry, table size and input layouts through
+discovery argument 1. The explicit extension discovery profile exposes this
+80-byte table. Current SDKs negotiate that profile and accept the original
+72-byte Revision 30 table on fallback, reporting the extension unavailable.
+Revision checks remain strict.
+
+`RunConstraintsV1` is 72 bytes: `struct_size`, zero `reserved0`,
+`policy_json` at 8, `ctx` at 24, `on_request` at 32, `retain` at 40,
+`release` at 48, and two zero reserved words at 56. The JSON bytes are copied
+and validated before Run admission. Empty bytes mean `{}`. Invalid layout,
+JSON, callbacks, tools or policy return `INVALID_ARGUMENT` before consuming a
+Run id; size/count limits return `RESOURCE_LIMIT`. Ordinary BUSY/STALE_RUN,
+input reconciliation, transcript, restore and permission contracts still apply.
+
+The JSON object has only these optional fields:
+
+| Field | Omitted or null | Explicit value |
+|---|---|---|
+| `policy` | inherit the Session policy | merge the supplied fields into a copied policy for this Run |
+| `journal` | use the Session journal mode | enable/disable the journal for this Run |
+| `project_rules` | inherit the Session flag | enforce/ignore project rules for this Run |
+| `progress_updates` | inherit the Runtime flag | enable/disable progress obligations for this Run |
+| `allowed_tools` | no additional ceiling | exact, case-sensitive tool names; `[]` denies every tool |
+
+`policy` accepts only `cost_budget_usd`, `check_gate`, `isolated_verifier`,
+`learning_turn`, `test_integrity`, `stall_gate`, `delivery_cadence` and
+`progress_updates_observe`, using `set_run_policy`'s field shapes. An omitted
+field inherits; null clears a nullable gate or cost budget, and false disables
+`progress_updates_observe`. Dependencies are validated after merging. Account,
+routing, project context, MCP configuration and research selections are not
+accepted here. The canonical Session policy never changes, so the next Run
+inherits the original settings. A journal cannot be enabled in an ephemeral
+Session, and effective project rules require a journal. The existing refusal
+of enforced project rules for an isolated/fork Skill Run still applies.
+
+The tool list is an execution ceiling, intersected with plugin, Skill/MCP and
+permission policy. It grants no permission. Agent, TaskBatch and in-process
+teammate children inherit the ceiling and request gate. ABI Sessions do not
+select the CLI's out-of-process teammate backend. Process obligations remain
+root-Run policy; model-tool children retain their existing defaults.
+
+`on_request(ctx, run_context, request_bound)` runs at the existing Gate's real
+provider boundary, including retries, compaction and context recovery.
+`RequestBoundV1` is 24 bytes: size, zero reserved word, then the two u64 token
+bounds (`max_input_tokens`, `max_output_tokens`). These are the serializer's
+reservation and model output ceiling, rather than actual usage. Inputs are
+read-only borrows valid only during the callback. Identity is the originating
+Session/Run, also for background children. Return `REQUEST_GATE_ALLOW` (1),
+`REQUEST_GATE_DENY` (0, original budget stop before network), or
+`REQUEST_GATE_FAILED` (2); every other return is also callback failure. Failure
+poisons the Session under the existing callback-failed contract. A background
+failure after its parent returns poisons later operations rather than silently
+allowing another request.
+
+The callback may run on any core worker, serialized per retained descriptor,
+without holding the Session lifecycle mutex. Blocking re-entry into that
+Session is unsupported; the existing abort and credential callback exceptions
+remain. `retain(ctx)` must return `STATUS_OK` and acquire one context reference;
+a failed retain acquires nothing and has no paired release. After a successful
+retain, `release(ctx)` runs exactly once, possibly on a worker, after the parent
+and all leased background work release their references. No host callback
+means all context/retain/release fields must be null. Core-owned copies and
+ResourceLease forks keep policies alive through cancellation, stop/join and
+Session destruction; descriptors and JSON may be freed after the entry returns,
+but a raw C context must survive until release. Constraints are not checkpointed.
+Retain/release perform reference ownership work without re-entering the Session
+or Runtime. The Zig lease takes ownership of its `ctx` through the supplied
+destroy function; that context and allocator remain valid until final release.
+
+Zig `RequestGateLease` and Rust `RunConstraints` own the context lease; keep the
+Zig lease/Rust descriptor owner until the entry returns, then release/drop it.
+Zig context destruction is explicit and its allocator must support worker
+threads. Rust closures are `Send + Sync + 'static`; an error or panic returns
+callback failure. Python `request_gate` and Node `requestGate` must return a
+synchronous bool; exceptions and other values fail closed. Python runs them
+with the GIL; Node marshals them to the JS event loop. For Node background
+callbacks use `await session.stopBackgroundWorkAsync()` or
+`await session.closeAsync()` to keep that event loop available during join.
+Synchronous lifecycle calls with outstanding callback leases return BUSY.
+Other Session calls during an asynchronous lifecycle operation also return
+BUSY; the handle remains protected until the worker has joined.
 
 `set_run_policy` replaces the whole policy (`{}` clears it) and holds for every
 later Run until the next call. Each gate is off when its field is absent or

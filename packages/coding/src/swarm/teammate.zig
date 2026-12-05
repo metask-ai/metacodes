@@ -276,6 +276,7 @@ pub const SpawnTeammateParams = struct {
     // 借用(App 生命周期):
     dyn_registry: ?*const @import("../tools/dynamic.zig").DynRegistry = null,
     resource_lease: ?@import("../tools/context.zig").ResourceLease = null,
+    request_gate: ?@import("../core/request_gate.zig").Gate = null,
     host_services: ?@import("../tools/context.zig").HostServices = null,
 };
 
@@ -299,6 +300,7 @@ const TeammateInput = struct {
     max_turns_per_run: u32,
     dyn_registry: ?*const @import("../tools/dynamic.zig").DynRegistry,
     resource_lease: ?@import("../tools/context.zig").ResourceLease,
+    request_gate: ?@import("../core/request_gate.zig").Gate = null,
     host_services: ?@import("../tools/context.zig").HostServices,
     memdir_owned: []u8,
     mcp_sessions_owned: []@import("../core/mcp_session.zig").McpSessionEntry,
@@ -878,6 +880,7 @@ pub const TeammateRegistry = struct {
             .max_turns_per_run = p.max_turns_per_run,
             .dyn_registry = p.dyn_registry,
             .resource_lease = resource_lease,
+            .request_gate = p.request_gate,
             .host_services = p.host_services,
             .memdir_owned = memdir_owned,
             .mcp_sessions_owned = mcp_sessions_owned,
@@ -1462,6 +1465,7 @@ fn teammateThreadMain(input: *TeammateInput) void {
                     .agent_depth = 1, // teammate 不得再 spawn teammate(扁平 roster);Task 深度守卫沿用
                     .dyn_registry = input.dyn_registry,
                     .resource_lease = input.resource_lease,
+                    .request_gate = input.request_gate,
                     .execution_policy = child_tool_policy.executionPolicy(),
                     .host_services = input.host_services,
                     .agent_jobs = null, // SW1 登记:teammate 无嵌套后台 job

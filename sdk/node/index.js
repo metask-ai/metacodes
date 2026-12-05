@@ -14,6 +14,7 @@ const BUILTIN_TOOLS = [
   'ListMcpResourcesTool', 'ReadMcpResourceTool',
   'EnterWorktree', 'ExitWorktree',
   'ToolSearch', 'CallTool',
+  'Agent', 'Task', 'TaskBatch',
   'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet', 'TaskStop',
 ];
 const DEFAULT_TOOLS = ['Read'];
@@ -300,6 +301,7 @@ class Session {
       workspace = '.',
       workspaceHome = '',
       newSessionId = '',
+      initialGoalJson = '',
       diagnosticEvents = false,
       extendedEvents = false,
       hasPendingInput,
@@ -350,6 +352,8 @@ class Session {
     this._nextRunId = 1;
     this._nextInputId = 1;
     this._active = null;
+    this._constraintCallbacks = new Map();
+    this._nextConstraintId = 1;
     this._handle = this._native.sessionCreate(
       runtime._handle,
       {
@@ -362,6 +366,7 @@ class Session {
         workspaceRoot: path.resolve(workspace),
         workspaceHome: workspaceHome ? path.resolve(workspaceHome) : '',
         newSessionId,
+        initialGoalJson,
         callbackFlags: (diagnosticEvents ? 1 : 0) | (extendedEvents ? 2 : 0),
         pendingInputEnabled: hasPendingInput ? 1 : 0,
         model,
@@ -381,6 +386,24 @@ class Session {
       this._uiRequest(a, b);
     } else if (kind === 'done') {
       this._done(a);
+    } else if (kind === 'constraint_release') {
+      this._constraintCallbacks.delete(a);
+    } else if (kind === 'request_gate') {
+      const finish = once(a, 2);
+      try {
+        const callback = this._constraintCallbacks.get(b.constraintId);
+        if (!callback) throw new Error('request gate context is unavailable');
+        const allowed = callback(b);
+        if (typeof allowed !== 'boolean') {
+          if (allowed && typeof allowed.then === 'function') Promise.resolve(allowed).catch(() => {});
+          throw new TypeError('requestGate must return a synchronous boolean');
+        }
+        finish(allowed ? 1 : 0, '');
+      } catch (error) {
+        if (this._active && this._active.runId === b.runId) this._active.error = this._active.error || error;
+        else this._idleCallbackError = this._idleCallbackError || error;
+        finish(2, '');
+      }
     } else if (kind === 'pending_input') {
       const finish = once(a, 2);
       try {
@@ -474,15 +497,19 @@ class Session {
    * `thinking_discarded` event and is announced by `retry_notice`.
    * @returns {Promise<{text: string, stopReason: string, turns: number, toolCalls: number, usage: object, segments: object[]}>}
    */
-  run(prompt, { maxTurns, streamRetryBudget = 0, onEvent } = {}) {
-    return this._runInput(prompt, 1, { maxTurns, streamRetryBudget, onEvent });
+  run(prompt, options = {}) {
+    return this._runInput(prompt, 1, options);
   }
 
   continueHistory(options = {}) {
     return this._runInput('', 5, options);
   }
 
-  _runInput(prompt, kindCode, { maxTurns, streamRetryBudget = 0, onEvent } = {}) {
+  _runInput(prompt, kindCode, { maxTurns, streamRetryBudget = 0, onEvent, constraints, requestGate } = {}) {
+    if (this._idleCallbackError) {
+      const error = this._idleCallbackError; this._idleCallbackError = null;
+      return Promise.reject(error);
+    }
     if (!this._handle) return Promise.reject(new Error('session is closed'));
     if (this._active) return Promise.reject(new Error('a Run is already active on this session'));
     const turns = maxTurns === undefined ? DEFAULT_MAX_TURNS : Number(maxTurns);
@@ -497,7 +524,16 @@ class Session {
       const runId = this._nextRunId++;
       this._active = { runId, state: new RunState(), onEvent, resolve, reject, error: null };
       try {
-        this._native.sessionRun(this._handle, runId, String(prompt), turns, budget, kindCode);
+        let json;
+        let token = 0;
+        if (constraints != null || requestGate != null) {
+          if (constraints != null && (typeof constraints !== 'object' || Array.isArray(constraints))) throw new TypeError('constraints must be an object');
+          if (requestGate != null && typeof requestGate !== 'function') throw new TypeError('requestGate must be a function');
+          json = JSON.stringify(constraints || {});
+          if (requestGate) { token = this._nextConstraintId++; this._constraintCallbacks.set(token, requestGate); }
+        }
+        try { this._native.sessionRun(this._handle, runId, String(prompt), turns, budget, kindCode, json, token, requestGate ? 1 : 0); }
+        catch (error) { if (token) this._constraintCallbacks.delete(token); throw error; }
       } catch (error) {
         this._active = null;
         reject(error);
@@ -612,9 +648,24 @@ class Session {
     this._native.sessionRewindToUserMessage(this._handle, position);
   }
 
+  async stopBackgroundWorkAsync() {
+    if (!this._handle) return;
+    await this._native.sessionStopBackgroundAsync(this._handle);
+    this._constraintCallbacks.clear();
+  }
+
+  async closeAsync() {
+    if (!this._handle) return;
+    await this._native.sessionDestroyAsync(this._handle);
+    this._handle = null;
+    this._constraintCallbacks.clear();
+    this.runtime.sessions.delete(this);
+  }
+
   close() {
     if (!this._handle) return;
     this._native.sessionDestroy(this._handle);
+    this._constraintCallbacks.clear();
     this._handle = null;
     this.runtime.sessions.delete(this);
   }

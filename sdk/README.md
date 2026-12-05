@@ -3,6 +3,36 @@
 This directory contains source-free host bindings for the experimental AgentCore
 C ABI v1 revision 30.
 
+The negotiated Session Control tail provides optional `initialize`, with a
+separate 48-byte SessionInitializeConfigV1 referencing exactly one existing
+create/restore config. It can copy the full public Goal document without changing
+identity or usage. `restore_transcript: 1` binds a checkpoint's committed history
+to the existing recording/paging service. Recording restore requires the optional
+`export_state` slot's schema-2 complete conversation snapshot; legacy schema-1
+model projections are refused for binding. Original export/restore semantics and
+Run budget accounting remain unchanged.
+The original discovery profile retains its 144-byte Control table. Probe the tail
+before calling it. Python and Node creation accept a canonical document string as
+`initial_goal_json` and `initialGoalJson`; empty uses their existing creation path.
+Product files are read and converted by the host. See the normative ABI's
+"State initialization and restored recording" for validation, ownership and I/O.
+
+Scheduled `jobs.list` / `describe` / `cancel` JSON includes `dynamic_wakeup`:
+true for a dynamic wakeup, false for ordinary one-shot and recurring tasks.
+Use the existing cancel slot with that ID. Older libraries omit the field;
+retain unknown rather than defaulting to false. Zig provides
+`protocol.decodeScheduledJob` with `?bool`. Rust raw JSON consumers should use
+`Option<bool>`; Python `row.get("dynamic_wakeup")` retains `None`, and Node
+`row.dynamic_wakeup` retains `undefined`. No ABI layout or table slot changes.
+
+Agent job JSON likewise includes `current_tool` and `current_tool_input`, the
+existing bounded UTF-8 snapshots. Empty strings mean a known empty action;
+missing fields from an old library remain unknown. Zig's `decodeAgentJob`
+uses optional strings; Rust raw JSON uses `Option<String>`, Python uses
+`row.get(...)`, and Node preserves `undefined`. Finished jobs keep their last
+action, so renderers check status before displaying activity. The input is a
+96-byte preview and may be truncated JSON.
+
 The Session task ledger is available through `jobs.list_tasks` (Zig
 `api.jobs().listTasks()`, Rust `api.jobs().list_tasks()`, Python
 `session.list_tasks()`, Node `session.listTasks()`). It returns an owned
@@ -209,3 +239,27 @@ zig build agentcore:gate -Dtarget=<native-target> -Doptimize=ReleaseSafe
 
 Normative semantics and the support matrix are in
 [`doc/AGENTCORE_BINARY_ABI.md`](../doc/AGENTCORE_BINARY_ABI.md).
+
+## Per-Run host policy
+
+Revision 30's optional `session.run_input_constrained` tail accepts an owned
+policy overlay and request gate without changing the 40-byte RunOptions or
+88-byte callbacks. Missing fields inherit; nullable policy fields clear with
+null; explicit false disables boolean flags. `allowed_tools` only narrows the
+existing tool/permission policy. Session policy and checkpoint state stay intact.
+
+Python: `session.run("task", constraints={"allowed_tools": ["Read"]},
+request_gate=lambda bound: bound["max_input_tokens"] < remaining)`.
+Node: `session.run('task', { constraints: { allowed_tools: ['Read'] },
+requestGate: bound => bound.maxInputTokens < remaining })` (token bounds are
+bigints). The callbacks must return synchronous bools. Exceptions fail closed.
+For leased Node background work, await `stopBackgroundWorkAsync`/`closeAsync`
+before closing the Runtime, allowing JS to answer callbacks during join.
+
+Zig `RequestGateLease` and Rust `RunConstraints::with_request_gate` retain a
+heap/Arc context for background children; release/drop the caller's owner after
+the synchronous entry returns. A raw C context must live until its paired
+release. See the [binary contract](../doc/AGENTCORE_BINARY_ABI.md#per-run-constraints-revision-30)
+for exact field, validation and thread semantics. Sources and evaluation budget
+accounting remain Host choices; the kernel applies the existing request gate
+and tool ceilings at their original execution boundaries.

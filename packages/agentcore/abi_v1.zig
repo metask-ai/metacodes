@@ -1,6 +1,7 @@
 //! Thin C ABI v1 facade over AgentRuntime and AgentSession.
 
 const std = @import("std");
+pub const run_constraints = @import("run_constraints.zig");
 pub const session_checkpoint = @import("session_checkpoint.zig");
 pub const session_budget = @import("session_budget.zig");
 pub const session_authority = @import("session_authority.zig");
@@ -679,14 +680,16 @@ const RunResources = struct {
     skills: ?core.skill_projection.SkillSet = null,
     skills_view: ?*const core.skill_projection.SkillSet = null,
     parent: ?*RunResources = null,
+    constraints: ?*run_constraints.Owned = null,
     permission_snapshot: ?core.permission.PermissionContext = null,
     settings_arena: ?std.heap.ArenaAllocator = null,
     settings_snapshot: ?core.permission_settings.MergedSettings = null,
 
-    fn create(facade: *AbiSession, servers: ?*core.mcp_configured.Servers, binding: ?*const SkillBinding) !*RunResources {
+    fn create(facade: *AbiSession, servers: ?*core.mcp_configured.Servers, binding: ?*const SkillBinding, constraints: ?*run_constraints.Owned) !*RunResources {
         const self = try allocator.create(RunResources);
         if (servers) |configured| configured.retain();
-        self.* = .{ .facade = facade, .servers = servers };
+        self.* = .{ .facade = facade, .servers = servers, .constraints = constraints };
+        if (self.constraints) |owned_constraints| owned_constraints.retain();
         errdefer self.release();
         if (binding) |value| {
             self.skills = core.skill_projection.SkillSet.init(allocator);
@@ -746,6 +749,7 @@ const RunResources = struct {
 
     fn release(self: *RunResources) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        if (self.constraints) |constraints| constraints.release();
         if (self.servers) |servers| servers.release();
         if (self.skills) |*skills| skills.deinit();
         if (self.settings_arena) |*arena| arena.deinit();
@@ -755,7 +759,7 @@ const RunResources = struct {
 
     fn fork(raw: *anyopaque, permission: *core.permission.PermissionContext) !core.tool_context.ResourceLease {
         const parent: *RunResources = @ptrCast(@alignCast(raw));
-        const self = try create(parent.facade, parent.servers, null);
+        const self = try create(parent.facade, parent.servers, null, parent.constraints);
         errdefer self.release();
         _ = parent.refs.fetchAdd(1, .monotonic);
         self.parent = parent;
@@ -1012,8 +1016,16 @@ fn encodePublicEventJson(
 }
 
 const AbiSession = struct {
+    fn constraintFailed(raw: *anyopaque) void {
+        const self: *AbiSession = @ptrCast(@alignCast(raw));
+        self.recordCallbackStatus(wire.STATUS_CALLBACK_FAILED);
+        self.facade_poisoned.store(true, .release);
+        self.core_session.noteCallbackFailure();
+    }
+
     const CallState = enum { idle, running, compacting, mutating, checkpointing, destroying };
 
+    active_constraints: ?*run_constraints.Owned = null,
     callbacks: wire.SessionCallbacksV1,
     task_fingerprint: u64 = std.hash.Wyhash.hash(0, "[]"),
     callback_status: std.atomic.Value(u32),
@@ -2996,6 +3008,15 @@ const AbiSession = struct {
         limits: session_checkpoint.Limits,
         sink: session_checkpoint.Sink,
     ) !session_checkpoint.ExportReport {
+        return self.exportCheckpointWithMode(limits, sink, .projected);
+    }
+
+    fn exportCheckpointWithMode(
+        self: *AbiSession,
+        limits: session_checkpoint.Limits,
+        sink: session_checkpoint.Sink,
+        conversation_mode: session_checkpoint.ConversationMode,
+    ) !session_checkpoint.ExportReport {
         if (self.facade_poisoned.load(.acquire))
             return error.InvalidSessionState;
         const runtime = self.runtime orelse return error.InvalidSessionState;
@@ -3043,7 +3064,7 @@ const AbiSession = struct {
             1,
         ) catch return error.ResourceLimit;
         const terminal = self.terminalForCheckpoint(&lease);
-        const report = try session_checkpoint.exportToSink(.{
+        const snapshot = session_checkpoint.Snapshot{
             .session_id = lease.session_id,
             .checkpoint_generation = next_generation,
             .last_run_id = lease.last_run_id,
@@ -3061,9 +3082,14 @@ const AbiSession = struct {
             },
             .prompt_profile = self.prompt_checkpoint_section,
             .goal = goal_section,
-        }, bounded_limits, sink);
+            .conversation_mode = conversation_mode,
+        };
+        var canonical = snapshot;
+        canonical.conversation_mode = .projected;
+        const canonical_usage = if (conversation_mode == .full) try session_checkpoint.measureSnapshot(canonical, bounded_limits) else null;
+        const report = try session_checkpoint.exportToSink(snapshot, bounded_limits, sink);
         self.commitCheckpointGeneration(next_generation);
-        self.budget_state.commitVerifiedUsage(report.total_bytes);
+        self.budget_state.commitVerifiedUsage(if (canonical_usage) |usage| usage.total_bytes else report.total_bytes);
         return report;
     }
 
@@ -4094,6 +4120,7 @@ const AbiSession = struct {
         var admitted = try self.core_session.admitRun(run_id, .{ .ctx = self, .emit = AbiSession.emit });
         errdefer _ = admitted.finishWithoutConversation() catch {};
         admitted.stream_retry_budget = stream_retry_budget;
+        if (self.active_constraints) |constraints| admitted.constraints = constraints.native();
         if (!self.startRunState(identity.session_id, run_id)) return error.CallbackFailed;
         const configured_servers = self.configuredMcpServers(admitted.abortSignal()) catch |err| {
             const completion = try admitted.finishWithoutConversation();
@@ -4112,7 +4139,7 @@ const AbiSession = struct {
         defer if (configured_surface) |*value| value.deinit();
         self.active_configured_surface = if (configured_surface) |*value| value else null;
         defer self.active_configured_surface = null;
-        const resources = if (configured_servers != null or binding != null) try RunResources.create(self, configured_servers, binding) else null;
+        const resources = if (configured_servers != null or binding != null or self.active_constraints != null) try RunResources.create(self, configured_servers, binding, self.active_constraints) else null;
         defer if (resources) |value| value.release();
         var resource_scope: ?RunResources.Scope = if (resources) |value| value.enter() else null;
         defer if (resource_scope) |*scope| scope.deinit();
@@ -4143,6 +4170,8 @@ const AbiSession = struct {
                 .mcp_view = if (has_mcp) &mcp_run_view.? else null,
                 .configured_servers = configured_servers,
                 .budget_controller = &budget_controller,
+                .request_gate = if (self.active_constraints) |constraints| constraints.native().request_gate else null,
+                .ceiling = if (self.active_constraints) |constraints| constraints.native().execution_policy else null,
                 .permission_owner = self.permissionForkOwner(),
             });
         } else null;
@@ -4284,6 +4313,7 @@ const AbiSession = struct {
             run_id,
             .{ .ctx = self, .emit = AbiSession.emit },
         );
+        if (self.active_constraints) |constraints| admitted.constraints = constraints.native();
         if (!self.startRunState(self.core_session.session_id, run_id)) {
             _ = admitted.finishWithoutConversation() catch {};
             return error.CallbackFailed;
@@ -4295,7 +4325,7 @@ const AbiSession = struct {
         };
         defer if (configured_servers) |servers| servers.release();
         const binding = if (self.skill_binding) |*value| value else null;
-        const resources = if (configured_servers != null or binding != null) RunResources.create(self, configured_servers, binding) catch |err| {
+        const resources = if (configured_servers != null or binding != null or self.active_constraints != null) RunResources.create(self, configured_servers, binding, self.active_constraints) catch |err| {
             _ = try admitted.finishWithoutConversation();
             return err;
         } else null;
@@ -4503,6 +4533,8 @@ const MaterializedSkillRun = struct {
                     .mcp_view = if (has_mcp) &self.mcp_view.? else null,
                     .configured_servers = configured_servers,
                     .budget_controller = budget_controller,
+                    .request_gate = if (self.facade.active_constraints) |constraints| constraints.native().request_gate else null,
+                    .ceiling = if (self.facade.active_constraints) |constraints| constraints.native().execution_policy else null,
                     .permission_owner = self.facade.permissionForkOwner(),
                 }) catch |environment_error| {
                     _ = try self.finishWithoutConversation();
@@ -4801,6 +4833,8 @@ const ForkExecutorContext = struct {
                     .mcp_view = if (has_mcp) self.mcp_view else null,
                     .configured_servers = self.configured_servers,
                     .budget_controller = self.budget_controller,
+                    .request_gate = if (self.facade.active_constraints) |constraints| constraints.native().request_gate else null,
+                    .ceiling = if (self.facade.active_constraints) |constraints| constraints.native().execution_policy else null,
                     .permission_owner = self.facade.permissionForkOwner(),
                 })
             else
@@ -4845,6 +4879,12 @@ const ForkExecutorContext = struct {
             mcp_env.executionPolicy()
         else
             self.activation.frame.executionPolicy();
+
+        var constraint_intersection: core.agent_session.ExecutionPolicyIntersection = undefined;
+        const effective_execution_policy = if (evidence.execution_policy) |ceiling| blk: {
+            constraint_intersection = .{ .plugin = ceiling, .facade = execution_policy };
+            break :blk constraint_intersection.policy();
+        } else execution_policy;
 
         self.facade.active_mcp_environment = if (mcp_environment) |*mcp_env| mcp_env else null;
         defer self.facade.active_mcp_environment = null;
@@ -4908,12 +4948,17 @@ const ForkExecutorContext = struct {
                 .agent_depth = child_depth,
                 .tool_dispatcher = child_surface.dispatcher,
                 .resource_lease = self.session.run_resources_lease,
+                .request_gate = if (self.facade.active_constraints) |constraints| constraints.native().request_gate else null,
                 .skills_set = self.session.run_skills,
                 .dyn_registry = if (self.configured_servers) |servers| &servers.registry else null,
                 .mcp_sessions = if (self.configured_servers) |servers| &servers.sessions_view else null,
-                .execution_policy = execution_policy,
+                .execution_policy = effective_execution_policy,
                 .tool_observer = evidence.tool_observer,
                 .execution_boundary = evidence.execution_boundary,
+                .run_gates = switch (mode) {
+                    .external_run_root => evidence.run_gates,
+                    .model_tool => null,
+                },
                 .cost_budget_usd = switch (mode) {
                     .external_run_root => evidence.cost_budget_usd,
                     .model_tool => null,
@@ -7045,6 +7090,7 @@ const SessionBuildConfig = struct {
     team: ?core.agent_session.TeamConfig = null,
     transcript: ?TranscriptPersistence = null,
     new_session_id: ?core.session_id.SessionId = null,
+    initial_goal: ?*const core.goal.Goal = null,
 };
 
 const TranscriptPersistence = struct {
@@ -7094,6 +7140,8 @@ const RestoreHostConfig = struct {
     /// Revision 24: team membership; the Host re-supplies it at restore, as
     /// with model_capabilities — checkpoints carry none (issue #277).
     team: ?core.agent_session.TeamConfig = null,
+    transcript: ?TranscriptPersistence = null,
+    initial_goal: ?*const core.goal.Goal = null,
 };
 
 const InternalRestoreResult = struct {
@@ -7445,20 +7493,13 @@ fn buildAbiSession(
         try runtime.core_runtime.createSession(core_config);
     self.lifecycle_session = self.core_session;
     errdefer self.core_session.destroy() catch unreachable;
-    if (config.transcript) |persistence| {
-        self.transcript_model = try allocator.dupe(u8, config.model);
-        self.transcript_writer = if (saved_dir) |dir| blk: {
-            saved_dir = null;
-            break :blk core.transcript.Writer.openExisting(allocator, dir, self.transcript_model, saved_conversation.len());
-        } else try core.transcript.Writer.init(allocator, config.workspace.root, persistence.state_root, self.transcript_model, self.core_session.session_id);
+    if (config.initial_goal) |initial| {
+        if (self.core_session.currentGoal()) |current| {
+            if (!goal_checkpoint.equal(current, initial)) return error.GoalStateConflict;
+        } else {
+            self.core_session.goal_state.current = try initial.clone(allocator);
+        }
     }
-    errdefer {
-        if (self.transcript_writer) |*writer| writer.deinit();
-        self.transcript_writer = null;
-        allocator.free(self.transcript_model);
-        self.transcript_model = &.{};
-    }
-    self.core_session.recordSpansIn(if (self.transcript_writer) |*writer| writer.dir else null);
     // AgentCore owns its Session rules. Disconnect the product-level
     // name-only memory and install the optional, otherwise inert shared seam.
     self.core_session.permission_ctx.session_rules = null;
@@ -7487,6 +7528,25 @@ fn buildAbiSession(
     errdefer if (self.policy_root) |root| root.release();
     const initial_usage = try self.measureDurableUsage();
     try self.budget_state.updateUsage(initial_usage.total_bytes);
+    errdefer {
+        if (self.transcript_writer) |*writer| writer.deinit();
+        self.transcript_writer = null;
+        allocator.free(self.transcript_model);
+        self.transcript_model = &.{};
+    }
+    if (config.transcript) |persistence| {
+        self.transcript_model = try allocator.dupe(u8, config.model);
+        self.transcript_writer = if (saved_dir) |dir| blk: {
+            saved_dir = null;
+            break :blk core.transcript.Writer.openExisting(allocator, dir, self.transcript_model, saved_conversation.len());
+        } else core.transcript.Writer.init(allocator, config.workspace.root, persistence.state_root, self.transcript_model, self.core_session.session_id) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (config.restored != null) return error.TranscriptBindingFailed;
+            return err;
+        };
+        if (config.restored != null) self.transcript_writer.?.rewriteOnNextFlush();
+    }
+    self.core_session.recordSpansIn(if (self.transcript_writer) |*writer| writer.dir else null);
     // Session materialization proves that the restored state is encodable.
     // Capacity for a future Run is a separate admission question; requiring a
     // full Run reserve here would make a valid near-full checkpoint impossible
@@ -7512,6 +7572,8 @@ fn restoreCheckpoint(
         limits,
     );
     defer decoded.deinit();
+    if (config.transcript != null and decoded.descriptor.conversation_mode != .full)
+        return error.ProjectionOnlyCheckpoint;
     // The checkpoint's profile, not the Host's: a restored Session renders the
     // system prompt it rendered before.
     var restored_prompt_profile = prompt_checkpoint.decode(
@@ -7776,6 +7838,8 @@ fn restoreCheckpoint(
         .prompt_profile = restored_prompt_profile.profile(),
         .model_capabilities = config.model_capabilities,
         .team = config.team,
+        .transcript = config.transcript,
+        .initial_goal = config.initial_goal,
     });
     keep_binding = true;
     return .{
@@ -8099,6 +8163,10 @@ fn encodeRestoreReport(
 }
 
 fn sessionCreate(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const wire.SessionCreateConfigV1, callbacks_ptr: ?*const wire.SessionCallbacksV1, out_session: ?*?*wire.SessionHandle, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    return sessionCreateWithState(runtime_handle, config_ptr, callbacks_ptr, out_session, out_error, null);
+}
+
+fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const wire.SessionCreateConfigV1, callbacks_ptr: ?*const wire.SessionCallbacksV1, out_session: ?*?*wire.SessionHandle, out_error: ?*wire.OwnedBytesV1, initial_goal: ?*const core.goal.Goal) u32 {
     if (out_session) |out| out.* = null;
     emptyError(out_error);
     const runtime = runtimeFrom(runtime_handle orelse return fail(wire.STATUS_INVALID_ARGUMENT, "runtime is required", out_error));
@@ -8248,6 +8316,7 @@ fn sessionCreate(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const wire.
         .team = team_config,
         .transcript = transcript_persistence,
         .new_session_id = new_session_id,
+        .initial_goal = initial_goal,
     }) catch |err| {
         return failError(
             if (err == error.OutOfMemory)
@@ -8255,6 +8324,8 @@ fn sessionCreate(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const wire.
             else if (err == error.ResourceLimit)
                 wire.STATUS_RESOURCE_LIMIT
             else if (err == error.InvalidPolicy)
+                wire.STATUS_INVALID_ARGUMENT
+            else if (err == error.GoalStateConflict)
                 wire.STATUS_INVALID_ARGUMENT
             else
                 sessionCreateErrorStatus(err),
@@ -8275,6 +8346,19 @@ fn sessionRestore(
     out_report: ?*wire.OwnedBytesV1,
     out_error: ?*wire.OwnedBytesV1,
 ) callconv(.c) u32 {
+    return sessionRestoreWithState(runtime_handle, config_ptr, callbacks_ptr, out_session, out_report, out_error, null, null);
+}
+
+fn sessionRestoreWithState(
+    runtime_handle: ?*wire.RuntimeHandle,
+    config_ptr: ?*const wire.SessionRestoreConfigV1,
+    callbacks_ptr: ?*const wire.SessionCallbacksV1,
+    out_session: ?*?*wire.SessionHandle,
+    out_report: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+    initial_goal: ?*const core.goal.Goal,
+    transcript: ?TranscriptPersistence,
+) u32 {
     if (out_session) |out| out.* = null;
     if (out_report) |out| out.* = .{ .ptr = null, .len = 0 };
     emptyError(out_error);
@@ -8428,6 +8512,8 @@ fn sessionRestore(
             .run_journal = run_journal,
             .model_capabilities = model_capabilities,
             .team = team_config,
+            .initial_goal = initial_goal,
+            .transcript = transcript,
         },
         &current_skill_binding,
         source.interface(),
@@ -8435,14 +8521,16 @@ fn sessionRestore(
     ) catch |err| return failError(switch (err) {
         error.OutOfMemory => wire.STATUS_OUT_OF_MEMORY,
         error.ResourceLimit => wire.STATUS_RESOURCE_LIMIT,
-        error.InvalidBudget, error.InvalidProfile, error.InvalidSkillBinding => wire.STATUS_INVALID_ARGUMENT,
+        error.InvalidBudget, error.InvalidProfile, error.InvalidSkillBinding, error.GoalStateConflict => wire.STATUS_INVALID_ARGUMENT,
         error.Corrupt, error.InvalidState => wire.STATUS_CHECKPOINT_CORRUPT,
         error.UnsupportedSchema,
         error.PermissionStateUnsupported,
+        error.ProjectionOnlyCheckpoint,
         error.McpStateUnsupported,
         => wire.STATUS_CHECKPOINT_UNSUPPORTED,
         error.IncompatibleAbi => wire.STATUS_CHECKPOINT_INCOMPATIBLE,
         error.SourceFailed => wire.STATUS_CHECKPOINT_IO,
+        error.TranscriptBindingFailed => wire.STATUS_CHECKPOINT_IO,
         error.SessionAlreadyOpen => wire.STATUS_LOGICAL_SESSION_CONFLICT,
         error.RuntimeUnavailable => wire.STATUS_INVALID_STATE,
         else => wire.STATUS_CORE_ERROR,
@@ -8455,6 +8543,42 @@ fn sessionRestore(
     };
     report_out.* = .{ .ptr = encoded_report.ptr, .len = encoded_report.len };
     session_out.* = restored.session.handle();
+    return wire.STATUS_OK;
+}
+
+fn sessionInitialize(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const wire.SessionInitializeConfigV1, callbacks: ?*const wire.SessionCallbacksV1, out_session: ?*?*wire.SessionHandle, out_report: ?*wire.OwnedBytesV1, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    if (out_session) |out| out.* = null;
+    if (out_report) |out| out.* = .{ .ptr = null, .len = 0 };
+    emptyError(out_error);
+    const runtime = runtimeFrom(runtime_handle orelse return fail(wire.STATUS_INVALID_ARGUMENT, "runtime is required", out_error));
+    var runtime_call = runtime.catalogs.enterCall() catch |err| return failError(catalogLifecycleStatus(err), err, out_error);
+    defer runtime_call.deinit();
+    const config = config_ptr orelse return fail(wire.STATUS_INVALID_ARGUMENT, "initialization config is required", out_error);
+    const session_out = out_session orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_session is required", out_error);
+    if (config.struct_size != @sizeOf(wire.SessionInitializeConfigV1) or config.reserved0 != 0 or config.reserved1 != 0 or
+        (config.create_config == null) == (config.restore_config == null) or config.restore_transcript > 1 or
+        (config.create_config != null and config.restore_transcript != 0))
+        return fail(wire.STATUS_INVALID_ARGUMENT, "invalid Session initialization config", out_error);
+    if (config.initial_goal_json.len > wire.MAX_METADATA_STRING_BYTES_V1)
+        return fail(wire.STATUS_RESOURCE_LIMIT, "initial Goal exceeds the ABI metadata limit", out_error);
+    const json = text(config.initial_goal_json) catch |err| return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
+    var initial_goal = goal_checkpoint.decodeInitialJson(allocator, json) catch |err| return failError(inputErrorStatus(err), err, out_error);
+    defer if (initial_goal) |*goal| goal.deinit(allocator);
+    const goal = if (initial_goal) |*value| value else null;
+    var session: ?*wire.SessionHandle = null;
+    const status = if (config.create_config) |create_config|
+        sessionCreateWithState(runtime_handle, create_config, callbacks, &session, out_error, goal)
+    else blk: {
+        const transcript: ?TranscriptPersistence = if (config.restore_transcript == 1) persistence: {
+            const root = core.state_root.resolve() catch return fail(wire.STATUS_INVALID_STATE, "transcript binding requires a state root", out_error);
+            break :persistence .{ .state_root = .{ .path = root.path } };
+        } else null;
+        break :blk sessionRestoreWithState(runtime_handle, config.restore_config, callbacks, &session, out_report, out_error, goal, transcript);
+    };
+    if (status != wire.STATUS_OK) return status;
+    const self = sessionFrom(session.?);
+    self.persistTranscript();
+    session_out.* = session;
     return wire.STATUS_OK;
 }
 
@@ -8973,6 +9097,22 @@ fn sessionRunInput(
     out_result: ?*wire.RunResultV1,
     out_error: ?*wire.OwnedBytesV1,
 ) callconv(.c) u32 {
+    return sessionRunInputImpl(handle, run_id, input_ptr, options_ptr, null, out_result, out_error);
+}
+
+fn sessionRunInputConstrained(handle: ?*wire.SessionHandle, run_id: u64, input_ptr: ?*const wire.RunInputV1, options_ptr: ?*const wire.RunOptionsV1, constraints_ptr: ?*const wire.RunConstraintsV1, out_result: ?*wire.RunResultV1, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    return sessionRunInputImpl(handle, run_id, input_ptr, options_ptr, constraints_ptr, out_result, out_error);
+}
+
+fn sessionRunInputImpl(
+    handle: ?*wire.SessionHandle,
+    run_id: u64,
+    input_ptr: ?*const wire.RunInputV1,
+    options_ptr: ?*const wire.RunOptionsV1,
+    constraints_ptr: ?*const wire.RunConstraintsV1,
+    out_result: ?*wire.RunResultV1,
+    out_error: ?*wire.OwnedBytesV1,
+) u32 {
     // Defensive hygiene only. ABI v1 defines RunResult fields only on OK.
     if (out_result) |out| out.* = std.mem.zeroes(wire.RunResultV1);
     emptyError(out_error);
@@ -9025,6 +9165,14 @@ fn sessionRunInput(
             input.parts != null or input.part_count != 0 or
             options.context_blocks != null or options.context_block_count != 0))
         return fail(wire.STATUS_INVALID_ARGUMENT, "ContinueHistory has no input or context blocks", out_error);
+    var constraints: ?*run_constraints.Owned = null;
+    defer if (constraints) |owned| owned.release();
+    if (constraints_ptr) |descriptor| {
+        var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+        constraints = run_constraints.Owned.create(descriptor, self.core_session.runPolicy(), self.core_session.run_journal_root.len != 0, self.core_session.run_control.project_rules == .enforced, .{ .session_id = self.core_session.session_id, .run_id = run_id }, self.handle(), self, AbiSession.constraintFailed, &failure) catch return fail(failure.status, failure.message, out_error);
+    }
+    self.active_constraints = constraints;
+    defer self.active_constraints = null;
     // Host context blocks become one <system-reminder> text part leading the
     // Run's user record: conversation content, so later requests keep it in
     // their cached prefix and checkpoints keep it byte for byte.
@@ -9506,7 +9654,7 @@ fn sessionCompact(
             .degraded => wire.COMPACT_DEGRADED,
             // A budget refusal of the replacement reports as the frozen v1
             // ABORTED code; the budget outcome carries the reason.
-            .aborted, .refused => wire.COMPACT_ABORTED,
+            .aborted, .budget, .refused => wire.COMPACT_ABORTED,
         },
         .before_context_tokens = @intCast(report.before_tokens),
         .after_context_tokens = @intCast(report.after_tokens),
@@ -9547,6 +9695,14 @@ fn sessionExportCheckpoint(
     out_result: ?*wire.CheckpointExportResultV1,
     out_error: ?*wire.OwnedBytesV1,
 ) callconv(.c) u32 {
+    return sessionExportWithMode(handle, config_ptr, out_result, out_error, .projected);
+}
+
+fn sessionExportState(handle: ?*wire.SessionHandle, config_ptr: ?*const wire.CheckpointExportConfigV1, out_result: ?*wire.CheckpointExportResultV1, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    return sessionExportWithMode(handle, config_ptr, out_result, out_error, .full);
+}
+
+fn sessionExportWithMode(handle: ?*wire.SessionHandle, config_ptr: ?*const wire.CheckpointExportConfigV1, out_result: ?*wire.CheckpointExportResultV1, out_error: ?*wire.OwnedBytesV1, mode: session_checkpoint.ConversationMode) u32 {
     if (out_result) |out| out.* = std.mem.zeroes(wire.CheckpointExportResultV1);
     emptyError(out_error);
     const self = sessionFrom(handle orelse
@@ -9568,7 +9724,7 @@ fn sessionExportCheckpoint(
     const limits = parseCheckpointLimits(limits_raw) catch |err|
         return failError(inputErrorStatus(err), err, out_error);
     var sink = AbiCheckpointSink{ .descriptor = sink_raw.* };
-    const report = self.exportCheckpoint(limits, sink.interface()) catch |err|
+    const report = self.exportCheckpointWithMode(limits, sink.interface(), mode) catch |err|
         return failError(switch (err) {
             error.OutOfMemory => wire.STATUS_OUT_OF_MEMORY,
             error.InvalidBudget => wire.STATUS_INVALID_ARGUMENT,
@@ -9615,11 +9771,19 @@ const session_api_v1 = wire.SessionApiV1{
     .create = sessionCreate,
     .destroy = sessionDestroy,
     .run_input = sessionRunInput,
+    .run_input_constrained = sessionRunInputConstrained,
     .abort = sessionAbort,
     .submit_input = sessionSubmitInput,
     .update_credential = sessionUpdateCredential,
     .run_shell = SessionJsonCall(sessionRunShell).run,
     .request_background = sessionRequestBackground,
+};
+
+const legacy_session_api_v1 = blk: {
+    var value = session_api_v1;
+    value.struct_size = @offsetOf(wire.SessionApiV1, "run_input_constrained");
+    value.run_input_constrained = null;
+    break :blk value;
 };
 
 const session_control_api_v1 = wire.SessionControlApiV1{
@@ -9642,6 +9806,16 @@ const session_control_api_v1 = wire.SessionControlApiV1{
     .set_additional_directories = SessionJsonCall(sessionSetAdditionalDirectories).run,
     .poll_events = sessionPollEvents,
     .append_input = sessionAppendInput,
+    .initialize = sessionInitialize,
+    .export_state = sessionExportState,
+};
+
+const legacy_session_control_api_v1 = blk: {
+    var value = session_control_api_v1;
+    value.struct_size = @offsetOf(wire.SessionControlApiV1, "initialize");
+    value.initialize = null;
+    value.export_state = null;
+    break :blk value;
 };
 
 const skill_api_v1 = wire.SkillApiV1{
@@ -10318,9 +10492,19 @@ const api_v1 = wire.ApiV1{
     .teamwork = &teamwork_api_v1,
 };
 
+const legacy_api_v1 = blk: {
+    var value = api_v1;
+    value.session = &legacy_session_api_v1;
+    value.session_control = &legacy_session_control_api_v1;
+    break :blk value;
+};
+
 pub export fn metask_agentcore_get_api(requested_abi: u32) callconv(.c) ?*const anyopaque {
-    if (requested_abi != wire.ABI_VERSION_V1) return null;
-    return @ptrCast(&api_v1);
+    return switch (requested_abi) {
+        wire.ABI_VERSION_V1 => @ptrCast(&legacy_api_v1),
+        wire.ABI_V1_EXTENSIONS => @ptrCast(&api_v1),
+        else => null,
+    };
 }
 
 const TestCheckpointBuffer = struct {
@@ -10526,6 +10710,9 @@ test "ABI discovery is versioned" {
     try std.testing.expect(api.jobs.?.stop_all != null);
     try std.testing.expectEqual(@as(u32, 32), api.kg.?.struct_size);
     try std.testing.expectEqual(@as(u32, 72), api.session.?.struct_size);
+    const extended: *const wire.ApiV1 = @ptrCast(@alignCast(metask_agentcore_get_api(wire.ABI_V1_EXTENSIONS).?));
+    try std.testing.expectEqual(@as(u32, 80), extended.session.?.struct_size);
+    try std.testing.expect(extended.session.?.run_input_constrained != null);
     try std.testing.expect(api.session.?.update_credential != null);
     try std.testing.expect(api.runtime != null);
     try std.testing.expect(api.session != null);

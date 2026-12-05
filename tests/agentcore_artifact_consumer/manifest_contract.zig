@@ -106,6 +106,7 @@ pub const fixed_artifact_files = [_][]const u8{
     "bindings/zig/build.zig",
     "bindings/zig/build.zig.zon",
     "bindings/zig/src/root.zig",
+    "bindings/zig/src/request_gate.zig",
     "bindings/zig/src/protocol.zig",
     "bindings/zig/src/types.zig",
     "bindings/rust/Cargo.toml",
@@ -113,6 +114,7 @@ pub const fixed_artifact_files = [_][]const u8{
     "bindings/rust/link.cfg",
     "bindings/rust/build.rs",
     "bindings/rust/src/lib.rs",
+    "bindings/rust/src/constraints.rs",
     "bindings/rust/src/raw.rs",
     "bindings/rust/examples/link_probe.rs",
     "README.md",
@@ -585,6 +587,21 @@ test "manifest file set validates dynamic library name hashes and exact entries"
     missing_rg[1] = valid_files[1];
     for (valid_files[3..], 0..) |entry, index| missing_rg[index + 2] = entry;
     try std.testing.expectError(error.MissingFile, validateManifestFiles(&missing_rg, macos_library_path, macos_shared_path, posix_ripgrep_path));
+}
+
+test "leased request modules are mandatory pinned bundle inputs" {
+    inline for (.{ "bindings/zig/src/request_gate.zig", "bindings/rust/src/constraints.rs" }) |required| {
+        const index = for (valid_files, 0..) |entry, i| {
+            if (std.mem.eql(u8, entry.path, required)) break i;
+        } else return error.RequestLeaseModuleNotPinned;
+        var missing: [valid_files.len - 1]FileEntry = undefined;
+        @memcpy(missing[0..index], valid_files[0..index]);
+        @memcpy(missing[index..], valid_files[index + 1 ..]);
+        try std.testing.expectError(error.MissingFile, validateManifestFiles(&missing, macos_library_path, macos_shared_path, posix_ripgrep_path));
+        var invalid = valid_files;
+        invalid[index].sha256 = "invalid";
+        try std.testing.expectError(error.InvalidSha256, validateManifestFiles(&invalid, macos_library_path, macos_shared_path, posix_ripgrep_path));
+    }
 }
 
 test "runtime assets must pin exactly the staged ripgrep executable" {
