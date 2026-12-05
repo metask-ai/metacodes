@@ -402,3 +402,68 @@ test "L2 REPL agent panel: known vectors preserve native bytes, folding and unkn
     try std.testing.expect(std.mem.indexOf(u8, named, "Read") != null);
     try std.testing.expect(std.mem.indexOf(u8, named, "Read:") == null);
 }
+
+const SkillSwitch = struct {
+    off: []const u8 = "",
+
+    const State = enum { on, name_only, user_invocable_only, off };
+
+    pub fn overrideState(self: *const SkillSwitch, name: []const u8) State {
+        return if (std.mem.eql(u8, name, self.off)) .off else .on;
+    }
+};
+
+test "L2 REPL a Skill policy binds while a background sub-agent of the Session is still running" {
+    const task = try toolSse("t1", "Task", .{ .description = "slow child", .prompt = "answer", .run_in_background = true });
+    defer a.free(task);
+    var server = try harness.MockServer.startCassette(&.{ task, answer, answer, answer }, 0);
+    defer server.stop();
+    server.gateResponseAt(1);
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    for ([_][]const u8{ "kept-skill", "gone-skill" }) |name| {
+        const dir = try std.fs.path.join(a, &.{ ".agents", "skills", name });
+        defer a.free(dir);
+        try fx.tmp.dir.createDirPath(std.testing.io, dir);
+        const file = try std.fs.path.join(a, &.{ dir, "SKILL.md" });
+        defer a.free(file);
+        const body = try std.fmt.allocPrint(a, "---\nname: {s}\ndescription: {s} description\n---\nSteps.\n", .{ name, name });
+        defer a.free(body);
+        try fx.tmp.dir.writeFile(std.testing.io, .{ .sub_path = file, .data = body });
+    }
+    var switches: SkillSwitch = .{};
+    const catalog = try cc.repl_skill_catalog.Catalog.resolve(a, fx.api, fx.runtime, .{
+        .workspace_root = fx.root,
+        .workspace_home = fx.root,
+        .cwd = fx.root,
+        .repo_root = fx.root,
+        .state_root = "",
+    }, &switches);
+    defer catalog.destroy(a);
+    try std.testing.expect(catalog.find("gone-skill") != null);
+
+    var config = try bearer(try fx.sessionConfig(server, "00112233445566778899acd9", "", null));
+    config.skill_catalog = catalog.handle;
+    config.skill_policy = &catalog.policy;
+    config.skill_policy_version = catalog.version;
+    var frontend = try cc.repl_foreground.Frontend.open(a, fx.api, fx.runtime, config, .{ .ctx = &fx, .send = Fixture.notice });
+    defer frontend.close() catch unreachable;
+    try std.testing.expectEqual(wire.STOP_MAX_TURNS, (try run(&frontend, "delegate and wait", 1)).stop_reason_code);
+    try server.waitUntilResponseGated();
+
+    switches.off = "gone-skill";
+    catalog.regrant(&switches);
+    var reason: cc.repl_skill_catalog.Reason = .{};
+    const bound = frontend.syncSkills(catalog, &reason);
+    if (!bound) std.debug.print("refused while the sub-agent runs: {s}\n", .{reason.text()});
+    try std.testing.expect(bound);
+
+    server.releaseGatedResponse();
+    var done = try waitAction(&frontend, .done, "");
+    defer done.deinit();
+    _ = try run(&frontend, "after the child", 1);
+    const last = (server.lastRequest() orelse return error.MissingRequest).body();
+    try std.testing.expect(std.mem.indexOf(u8, last, "kept-skill") != null);
+    try std.testing.expect(std.mem.indexOf(u8, last, "gone-skill") == null);
+}
