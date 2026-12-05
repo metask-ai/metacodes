@@ -1572,7 +1572,7 @@ pub const GoalClearFnV1 = *const fn (
 ) callconv(.c) u32;
 /// Revision 24 (issue #277). Writes this Session's team as JSON:
 /// `{"team":null}` or `{"team":{"name","role","members":[{name,session_id,
-/// lease_id,status}],"pending_spawns":[{name,prompt,agent_type,effort}]}}`.
+/// lease_id,status}],"pending_spawns":[{name,prompt,agent_type,effort,model}]}}`.
 /// BUSY like `describe` while a Run, compact, checkpoint or mutation runs.
 pub const TeamDescribeFnV1 = *const fn (
     session: ?*SessionHandle,
@@ -1832,6 +1832,9 @@ pub const TeamApiV1 = extern struct {
     poll: ?TeamPollFnV1,
     deliver_message: ?SessionJsonRequestFnV1,
     read_inbox: ?SessionJsonRequestFnV1,
+    /// Revision 31: takes the lead's oldest pending spawn request,
+    /// `{"spawn":null}` or `{"spawn":{name,prompt,agent_type,effort,model}}`.
+    take_spawn: ?SessionJsonRequestFnV1,
 };
 
 pub const AuthApiV1 = extern struct {
@@ -1978,8 +1981,9 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(SkillApiV1));
     try std.testing.expectEqual(@as(usize, 112), @sizeOf(McpApiV1));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(GoalApiV1));
-    try std.testing.expectEqual(@as(usize, 40), @sizeOf(TeamApiV1));
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(TeamApiV1));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(TeamApiV1, "read_inbox"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(TeamApiV1, "take_spawn"));
     try std.testing.expectEqual(@as(usize, 88), @sizeOf(TeamConfigV1));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(GoalSetV1));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(GoalUpdateV1));

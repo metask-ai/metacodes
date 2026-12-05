@@ -21,6 +21,14 @@ status, compatibility boundaries, and entry points are defined by
   plugin's in the CLI. These take ABI revision 31; a Host rebuilds against
   one revision-31 bundle
   ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore: one Run lease per saved session, and a Host can take a
+  teammate spawn request.** A saved Session keeps its journal and Run lease
+  where the CLI does, so a turn from a CLI, `metacodes -p` or another Host on
+  the same session is refused, naming the other process's pid, instead of both
+  writing the transcript unaware of each other; that refusal no longer makes
+  the Session unusable. `team->take_spawn` hands the Host a pending teammate
+  request and forgets it, and the request carries the `Task` model
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **WebSearch on OpenAI Chat Completions and Responses routes (#1164).** A
   route on the OpenAI wire offers WebSearch while its provider also serves the
   same model over Anthropic Messages at the same scheme, host and port with

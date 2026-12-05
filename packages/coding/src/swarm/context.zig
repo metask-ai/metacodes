@@ -48,12 +48,15 @@ pub const SpawnRequest = struct {
     prompt: []u8,
     agent_type: ?[]u8 = null,
     effort: ?[]u8 = null,
+    /// The model `Task(model=…)` resolved to; null inherits the lead's.
+    model: ?[]u8 = null,
 
     pub fn deinit(self: *SpawnRequest, a: std.mem.Allocator) void {
         a.free(self.name);
         a.free(self.prompt);
         if (self.agent_type) |v| a.free(v);
         if (self.effort) |v| a.free(v);
+        if (self.model) |v| a.free(v);
         self.* = undefined;
     }
 };
@@ -241,7 +244,7 @@ pub const SwarmContext = struct {
     /// for the same name replaces the first: the lead re-delegating to a name
     /// supersedes an unfulfilled request rather than queuing a duplicate.
     /// The strings are copied.
-    pub fn requestSpawn(self: *SwarmContext, name: []const u8, prompt: []const u8, agent_type: ?[]const u8, effort: ?[]const u8) !void {
+    pub fn requestSpawn(self: *SwarmContext, name: []const u8, prompt: []const u8, agent_type: ?[]const u8, effort: ?[]const u8, model: ?[]const u8) !void {
         var req = SpawnRequest{
             .name = try self.allocator.dupe(u8, name),
             .prompt = try self.allocator.dupe(u8, prompt),
@@ -249,6 +252,7 @@ pub const SwarmContext = struct {
         errdefer req.deinit(self.allocator);
         if (agent_type) |v| req.agent_type = try self.allocator.dupe(u8, v);
         if (effort) |v| req.effort = try self.allocator.dupe(u8, v);
+        if (model) |v| req.model = try self.allocator.dupe(u8, v);
         for (self.pending_spawns.items) |*existing| {
             if (std.mem.eql(u8, existing.name, name)) {
                 existing.deinit(self.allocator);
@@ -336,19 +340,21 @@ test "host scheduler records, supersedes and clears pending spawn requests (#277
     var sw = SwarmContext{ .allocator = testing.allocator, .scheduler = .host };
     defer sw.deinit();
 
-    try sw.requestSpawn("solver", "fix the parser", "general-purpose", "high");
-    try sw.requestSpawn("writer", "write the docs", null, null);
+    try sw.requestSpawn("solver", "fix the parser", "general-purpose", "high", "claude-opus-4-5");
+    try sw.requestSpawn("writer", "write the docs", null, null, null);
     try testing.expectEqual(@as(usize, 2), sw.pending_spawns.items.len);
     try testing.expectEqualStrings("fix the parser", sw.pending_spawns.items[0].prompt);
     try testing.expectEqualStrings("high", sw.pending_spawns.items[0].effort.?);
+    try testing.expectEqualStrings("claude-opus-4-5", sw.pending_spawns.items[0].model.?);
     try testing.expect(sw.pending_spawns.items[1].agent_type == null);
 
     // Re-delegating to a name replaces the request in place, not a duplicate.
-    try sw.requestSpawn("solver", "fix the parser again", "explore", null);
+    try sw.requestSpawn("solver", "fix the parser again", "explore", null, null);
     try testing.expectEqual(@as(usize, 2), sw.pending_spawns.items.len);
     try testing.expectEqualStrings("fix the parser again", sw.pending_spawns.items[0].prompt);
     try testing.expectEqualStrings("explore", sw.pending_spawns.items[0].agent_type.?);
     try testing.expect(sw.pending_spawns.items[0].effort == null);
+    try testing.expect(sw.pending_spawns.items[0].model == null);
 
     try testing.expect(sw.clearPendingSpawn("solver"));
     try testing.expect(!sw.clearPendingSpawn("solver"));

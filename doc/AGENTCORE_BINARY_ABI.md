@@ -88,8 +88,12 @@ Revision 30 shipped in AgentCore 0.19.0 and 0.20.0. Revision 31 gives
 `SkillPolicyV1` per-Skill states (`granted_skill_states`, offset 24) and
 `SkillSourceV1` a `skill_namespace` (offset 48), both from reserved words,
 and starts an inline Skill's body record with a `Base directory for this
-skill:` line (see "Skill catalog and typed input"). No table, struct, or descriptor
-changes size.
+skill:` line (see "Skill catalog and typed input"). It grows the Team table
+from 40 to 48 bytes with `take_spawn` and adds `model` to a spawn request
+(see "Teams"), keeps a saved Session's durable journal and Run
+lease in the saved session's directory, and refuses only the Run, `BUSY`,
+when another process holds that lease (see "Active-Run intent/result
+journal"). No other table, struct, or descriptor changes size.
 Revision 16 stays
 skipped: it named the withdrawn first-class PDF input on `main`, and a
 revision keeps a single meaning. The independent public Completion facade
@@ -111,9 +115,9 @@ optional-capability negotiation, or compatibility shim:
 - `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 31`;
 - Runtime, Session, Session Control, Skill, MCP, Goal, Team, Auth, Provider,
   Models, Agents, Transcript, Jobs, Kg, and Teamwork tables are respectively
-  40, 72, 144, 40, 104, 40, 40, 80, 56, 40, 16, 40, 56, 32, and 40 bytes;
-- the root plus child tables expose 91 functions: root `buffer_release` and
-  90 domain slots;
+  40, 72, 144, 40, 104, 40, 48, 80, 56, 40, 16, 40, 56, 32, and 40 bytes;
+- the root plus child tables expose 92 functions: root `buffer_release` and
+  91 domain slots;
 - `MAX_CREDENTIAL_BYTES_V1` (16 KiB) bounds one `update_credential` candidate,
   one `auth->submit_login_input` input and one imported token response,
   `MAX_AUTH_REQUEST_BYTES_V1` (4 KiB) one auth request JSON,
@@ -235,7 +239,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 48 | `skill` | non-null 40-byte table |
 | 56 | `mcp` | non-null 112-byte table |
 | 64 | `goal` | non-null 40-byte table |
-| 72 | `team` | non-null 40-byte table |
+| 72 | `team` | non-null 48-byte table |
 | 80 | `auth` | non-null 80-byte table |
 | 88 | `provider` | non-null 56-byte table |
 | 96 | `models` | non-null 40-byte table |
@@ -256,7 +260,7 @@ these mandatory slots in this order:
 | Skill | `resolve_catalog`, `release_catalog`, `bind_policy`, `set_overrides` |
 | MCP | `apply_configuration`, `refresh`, `describe`, `update_selection`, `list_configuration`, `edit_configuration`, `begin_login`, `poll_login`, `submit_login_input`, `cancel_login`, `release_login`, `logout`, `connect_configured` |
 | Goal | `get`, `set`, `update`, `clear` |
-| Team | `describe`, `poll`, `deliver_message`, `read_inbox` |
+| Team | `describe`, `poll`, `deliver_message`, `read_inbox`, `take_spawn` |
 | Auth | `status`, `begin_login`, `poll_login`, `submit_login_input`, `complete_login`, `cancel_login`, `release_login`, `logout`, `import_token_response` |
 | Provider | `list`, `describe`, `add_custom`, `remove_custom`, `set_default`, `probe` |
 | Models | `list_offers`, `validate_selection`, `resolve_selection`, `usage_quota` |
@@ -292,9 +296,10 @@ Runtime table is 16 bytes short of Revision 30's 40, which ends with
 `auth`, `provider`, `models`, `agents`, `transcript`, `jobs`, `kg` and
 `teamwork` tables is 64 bytes short of Revision 30's 144, and an MCP, Skill,
 Team, Session or Session Control table without the slots Revision 30 added is
-64, 8, 16, 16 or 16 bytes short. A Revision 30 root has Revision 31's sizes;
-a Revision 30 library rejects a nonzero `SkillPolicyV1.granted_skill_states`
-or `SkillSourceV1.skill_namespace` as nonzero reserved words. Equal sizes never waive the
+64, 8, 16, 16 or 16 bytes short. A Revision 30 Team table is 8 bytes short
+of Revision 31's 48, which ends with `take_spawn`, and a Revision 30 library
+rejects a nonzero `SkillPolicyV1.granted_skill_states` or
+`SkillSourceV1.skill_namespace` as nonzero reserved words. Equal sizes never waive the
 exact revision check.
 
 A future stability freeze first requires closure of the open items tracked in
@@ -1628,12 +1633,22 @@ like `describe`:
 {"team":{"name":"crew","role":"lead","members":[{"name":"solver",
  "session_id":"…","lease_id":"…","status":"active"}],
  "pending_spawns":[{"name":"solver","prompt":"fix the parser",
- "agent_type":null,"effort":null}]}}
+ "agent_type":null,"effort":null,"model":null}]}}
 ```
 
 It is `{"team":null}` when the Session has no team, a fresh lead before its
-`TeamCreate` included. `pending_spawns` are the `SpawnTeammate` requests the
-lead has recorded and the Host has not yet fulfilled.
+`TeamCreate` included. `pending_spawns` are the `SpawnTeammate` and
+`Task(name=…)` requests the lead has recorded and the Host has not yet taken,
+oldest first; `model` is the model `Task(model=…)` resolved to, null to
+inherit the lead's. A second request for a pending name replaces it in place.
+
+`team->take_spawn(session, request_json, out_result_json, out_error)`
+(Revision 31) is how the Host says it has started one: it takes the oldest
+pending request and forgets it, writing `{"spawn":null}` or
+`{"spawn":{"name","prompt","agent_type","effort","model"}}`. `describe` no
+longer lists it, and a later request for the same name, the same prompt
+included, is a new pending request. `request_json` is `{}`. It is refused BUSY
+like a mutation and `no_team` without a team.
 
 `team->poll(session, out_input_json, out_error)` is the lead's side of the
 mailbox: it takes the lead's pending inbox as the model input for its next Run,
@@ -1919,7 +1934,15 @@ wire contract and accepts only:
 - `METASK_AGENTCORE_RUN_JOURNAL_DURABLE_WORKSPACE` (`1`): append and fsync the
   unified journal under `<workspace state root>/agentcore/sessions/<session_id>/`.
   The root is an explicit `RuntimeSettingsV1.state_dir`, or
-  `<workspace_home>/.metacodes` without that override.
+  `<workspace_home>/.metacodes` without that override. A saved Session
+  (`persist_transcript = 1`) keeps it, from Revision 31, in the saved
+  session's own directory, `<state root>/projects/<hash>/<session_id>/`,
+  beside `transcript.jsonl`, where the CLI and `metacodes -p` keep theirs: one
+  Run lease then guards a saved session whichever process runs it. A journal
+  such a Session left at the earlier location is opened once more before its
+  next Run, so a Run left open there is settled as below and a process still
+  running there refuses the Run, then renamed aside to
+  `tool-observations.<run_id>.moved.jsonl`.
 
 The durable profile writes the Run start before provider/tool execution, one
 intent/result pair for every physical provider attempt and actual tool
@@ -1937,7 +1960,12 @@ The journal is outside Conversation and provider request projection. Enabling
 it therefore does not insert prompt bytes, reorder history, or invalidate a
 warm prompt-cache prefix. An unfinished pair fails closed, and so does a Run
 whose process exited before its terminal record (the next Run reports
-`UnfinishedRun`; a Run still held by a live process reports `JournalBusy`);
+`UnfinishedRun`). A Run lease another live process holds, a CLI, `metacodes -p`
+or another Host running the same saved session, refuses only this Run:
+`STATUS_BUSY`, its diagnostic the CLI's own words with that process's pid and
+since when (`Another metacodes process (pid N) has been running a turn in this
+session since …`), no provider request made and the Session still usable; the
+next Run after that process finishes goes ahead;
 revision 31 does **not** expose in-place active-Run resume, automatic
 tool replay, or exactly-once external effects. It provides durable evidence
 and deterministic recovery classification for a later explicit recovery API,

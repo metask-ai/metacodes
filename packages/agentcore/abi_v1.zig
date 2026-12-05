@@ -1863,6 +1863,8 @@ const AbiSession = struct {
         if (phase == .poisoned) self.facade_poisoned.store(true, .release);
         if (!self.emitTerminalRunStateIfOpen(session_id, run_id, phase))
             return self.failOnRecordedCallbackFailure(out_error);
+        if (err == error.JournalBusy) if (self.core_session.run_refusal_notice) |notice|
+            return fail(status, notice, out_error);
         return failError(status, err, out_error);
     }
 
@@ -5749,7 +5751,7 @@ fn sessionCreateErrorStatus(err: anyerror) u32 {
 fn runErrorStatus(self: *const AbiSession, err: anyerror) u32 {
     return switch (err) {
         error.OutOfMemory => wire.STATUS_OUT_OF_MEMORY,
-        error.SessionBusy => wire.STATUS_BUSY,
+        error.SessionBusy, error.JournalBusy => wire.STATUS_BUSY,
         error.StaleRun => wire.STATUS_STALE_RUN,
         error.InvalidSessionState => wire.STATUS_INVALID_STATE,
         error.CallbackFailed => self.callbackFailureStatus(),
@@ -7448,7 +7450,10 @@ fn buildAbiSession(
         .kg_service_executable = runtime_settings.kgServiceExecutable(),
         .metask_ledger = usesMetaskGateway(config.base_url),
         .artifact_store = .session_under_workspace_home,
-        .run_journal = config.run_journal,
+        .run_journal = if (config.transcript) |persistence| switch (config.run_journal) {
+            .session_under_workspace_home => .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = config.workspace.root } },
+            else => config.run_journal,
+        } else config.run_journal,
         .run_control = config.run_control,
         .allowed_tools = config.allowed_tools,
         // Always attach the AgentCore requester. A missing Host callback is a
@@ -9921,6 +9926,7 @@ const team_api_v1 = wire.TeamApiV1{
     .poll = teamPoll,
     .deliver_message = SessionJsonCall(teamDeliverMessage).run,
     .read_inbox = SessionJsonCall(teamReadInbox).run,
+    .take_spawn = SessionJsonCall(teamTakeSpawn).run,
 };
 
 fn sessionBusy(failure: *auth_login.Failure) auth_login.Error {
@@ -9943,6 +9949,14 @@ fn teamReadInbox(self: *AbiSession, request: []const u8, failure: *auth_login.Fa
     if (!self.tryBeginCheckpoint()) return sessionBusy(failure);
     defer self.finishCheckpoint();
     return team_mail.readInbox(if (self.core_session.swarm) |*sw| sw else null, failure);
+}
+
+fn teamTakeSpawn(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    _ = request;
+    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    defer self.finishMutation();
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    return team_mail.takeSpawn(if (self.core_session.swarm) |*sw| sw else null, failure);
 }
 
 fn sessionSetRunPolicy(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
@@ -10743,8 +10757,9 @@ test "ABI discovery is versioned" {
     try std.testing.expectEqual(@as(u32, 31), api.abi_revision);
     try std.testing.expectEqual(@as(usize, 144), api.struct_size);
     try std.testing.expectEqual(@as(u32, 40), api.teamwork.?.struct_size);
-    try std.testing.expectEqual(@as(u32, 40), api.team.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 48), api.team.?.struct_size);
     try std.testing.expect(api.team.?.read_inbox != null);
+    try std.testing.expect(api.team.?.take_spawn != null);
     try std.testing.expectEqual(@as(u32, 40), api.transcript.?.struct_size);
     try std.testing.expectEqual(@as(u32, 56), api.jobs.?.struct_size);
     try std.testing.expect(api.jobs.?.stop_all != null);

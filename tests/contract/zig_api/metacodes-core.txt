@@ -656,6 +656,10 @@ metacodes-core.agent_session.RunJournalConfig: union(enum)
 metacodes-core.agent_session.RunJournalConfig.ephemeral
 metacodes-core.agent_session.RunJournalConfig.exact_root: []const u8
 metacodes-core.agent_session.RunJournalConfig.session_under_workspace_home
+metacodes-core.agent_session.RunJournalConfig.saved_session: SavedSessionDir
+metacodes-core.agent_session.RunJournalConfig.SavedSessionDir: struct
+metacodes-core.agent_session.RunJournalConfig.SavedSessionDir.state_root: transcript_mod.StateRoot
+metacodes-core.agent_session.RunJournalConfig.SavedSessionDir.cwd: []const u8
 metacodes-core.agent_session.RunJournalConfig.enabled: fn enabled(self: RunJournalConfig) bool
 metacodes-core.agent_session.AbandonedRunPolicy: enum
 metacodes-core.agent_session.AbandonedRunPolicy.fail_closed
@@ -817,6 +821,7 @@ metacodes-core.agent_session.AgentSession.worktree_history: ?std.heap.ArenaAlloc
 metacodes-core.agent_session.AgentSession.worktree_stack: std.ArrayList(WorktreeFrame) = .empty
 metacodes-core.agent_session.AgentSession.artifact_root: []u8
 metacodes-core.agent_session.AgentSession.run_journal_root: []u8
+metacodes-core.agent_session.AgentSession.earlier_run_journal_root: []u8
 metacodes-core.agent_session.AgentSession.run_control: RunControlConfig
 metacodes-core.agent_session.AgentSession.tool_result_metrics: @import("tool_result_metrics.zig").Metrics = .{}
 metacodes-core.agent_session.AgentSession.tools: tool_catalog.Selection
@@ -838,6 +843,7 @@ metacodes-core.agent_session.AgentSession.lsp: ?*@import("service.zig").Service 
 metacodes-core.agent_session.AgentSession.agents: ?AgentSet = null
 metacodes-core.agent_session.AgentSession.session_start: i64 = 0
 metacodes-core.agent_session.AgentSession.abandoned_run_notice: ?[]u8 = null
+metacodes-core.agent_session.AgentSession.run_refusal_notice: ?[]u8 = null
 metacodes-core.agent_session.AgentSession.session_zone: time_context.Zone = time_context.Zone.utc_unknown
 metacodes-core.agent_session.AgentSession.announcer: ?time_context.Announcer = null
 metacodes-core.agent_session.AgentSession.telemetry: ?telemetry_mod.RunTelemetry = null
@@ -5182,6 +5188,7 @@ metacodes-core.swarm_context.SpawnRequest.name: []u8
 metacodes-core.swarm_context.SpawnRequest.prompt: []u8
 metacodes-core.swarm_context.SpawnRequest.agent_type: ?[]u8 = null
 metacodes-core.swarm_context.SpawnRequest.effort: ?[]u8 = null
+metacodes-core.swarm_context.SpawnRequest.model: ?[]u8 = null
 metacodes-core.swarm_context.SpawnRequest.deinit: fn deinit(self: *SpawnRequest, a: std.mem.Allocator) void
 metacodes-core.swarm_context.SwarmContext: struct
 metacodes-core.swarm_context.SwarmContext.preview: @import("preview.zig").Features = .none
@@ -5212,7 +5219,7 @@ metacodes-core.swarm_context.SwarmContext.reapDeadProcessTeammates: fn reapDeadP
 metacodes-core.swarm_context.SwarmContext.terminateProcessTeammates: fn terminateProcessTeammates(self: *SwarmContext, grace_ms: u64) void
 metacodes-core.swarm_context.SwarmContext.hasUntrackedProcessMember: fn hasUntrackedProcessMember(self: *SwarmContext) bool
 metacodes-core.swarm_context.SwarmContext.deinit: fn deinit(self: *SwarmContext) void
-metacodes-core.swarm_context.SwarmContext.requestSpawn: fn requestSpawn(self: *SwarmContext, name: []const u8, prompt: []const u8, agent_type: ?[]const u8, effort: ?[]const u8) !void
+metacodes-core.swarm_context.SwarmContext.requestSpawn: fn requestSpawn(self: *SwarmContext, name: []const u8, prompt: []const u8, agent_type: ?[]const u8, effort: ?[]const u8, model: ?[]const u8) !void
 metacodes-core.swarm_context.SwarmContext.popPendingSpawn: fn popPendingSpawn(self: *SwarmContext) ?SpawnRequest
 metacodes-core.swarm_context.SwarmContext.clearPendingSpawn: fn clearPendingSpawn(self: *SwarmContext, name: []const u8) bool
 metacodes-core.swarm_context.SwarmContext.detachTeam: fn detachTeam(self: *SwarmContext) void
@@ -5317,6 +5324,7 @@ metacodes-core.swarm_tools.executeTeamDelete: fn executeTeamDelete(ctx: *const T
 metacodes-core.swarm_tools.executeSendMessage: fn executeSendMessage(ctx: *const ToolContext, args: []const u8) anyerror![]u8
 metacodes-core.swarm_tools.sendMessage: fn sendMessage(allocator: std.mem.Allocator, sw: *SwarmContext, to: []const u8, message: []const u8, summary: ?[]const u8) ![]u8
 metacodes-core.swarm_tools.writeTeamDescription: fn writeTeamDescription(allocator: std.mem.Allocator, sw: *const SwarmContext) ![]u8
+metacodes-core.swarm_tools.writeSpawnRequest: fn writeSpawnRequest(w: *std.Io.Writer, req: *const SpawnRequest) !void
 metacodes-core.swarm_tools.executeSpawnTeammate: fn executeSpawnTeammate(ctx: *const ToolContext, args: []const u8) anyerror![]u8
 metacodes-core.swarm_tools.pollLeadInbox: fn pollLeadInbox(allocator: std.mem.Allocator, sw: *SwarmContext) !?[]u8
 metacodes-core.swarm_tools.removeMemberFromConfig: fn removeMemberFromConfig( a: std.mem.Allocator, config_path: []const u8, name_sanitized: []const u8, session: []const u8, lease: []const u8, ) bool

@@ -298,7 +298,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             var name_buf: [64]u8 = undefined;
             const name_s = @import("../swarm/team.zig").sanitizeAgentName(name, &name_buf);
             if (name_s.len == 0) return error.BadName;
-            try sw.requestSpawn(name_s, prompt, subagent_type_raw, if (child_effort) |e| @tagName(e) else null);
+            try sw.requestSpawn(name_s, prompt, subagent_type_raw, if (child_effort) |e| @tagName(e) else null, model_override);
             return std.fmt.allocPrint(ctx.allocator, "{{\"teammate\":\"{s}\",\"backend\":\"host\",\"status\":\"requested\"}}", .{name_s});
         }
         if (sw.teammates == null) return error.NoActiveTeam; // lead 无 registry(不该发生)
