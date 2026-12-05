@@ -15,6 +15,8 @@ empty `### Migration`.
 
 ## Unreleased
 
+## 0.20.0 — 2026-12-05
+
 ### Fixed
 
 - 0.19.0 was never released. Its tag, `agentcore-v0.19.0`, is on a commit
