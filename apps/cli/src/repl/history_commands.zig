@@ -62,12 +62,15 @@ pub const Compacted = union(enum) {
     aborted,
 };
 
-pub fn compact(session: *Session, operation_id: u64) error{ OutOfMemory, Busy, Refused, InvalidResult }!Compacted {
+pub const CompactError = error{ OutOfMemory, Busy, Refused, InvalidResult };
+
+pub fn compact(session: *Session, operation_id: u64) CompactError!Compacted {
     const result = session.compact(operation_id) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Busy => error.Busy,
         else => error.Refused,
     };
+    session.refresh() catch {};
     return switch (result.outcome_code) {
         wire.COMPACT_COMPACTED => .{ .compacted = .{ .before_tokens = result.before_context_tokens, .after_tokens = result.after_context_tokens } },
         wire.COMPACT_NO_CHANGE => .no_change,
@@ -76,3 +79,27 @@ pub fn compact(session: *Session, operation_id: u64) error{ OutOfMemory, Busy, R
         else => error.InvalidResult,
     };
 }
+
+pub const Compaction = struct {
+    session: *Session,
+    operation_id: u64,
+    outcome: CompactError!Compacted = error.Refused,
+    done: std.atomic.Value(bool) = .init(false),
+
+    pub fn begin(session: *Session) Compaction {
+        return .{ .session = session, .operation_id = session.last_compact_id +| 1 };
+    }
+
+    pub fn run(self: *Compaction) void {
+        self.outcome = compact(self.session, self.operation_id);
+        self.done.store(true, .release);
+    }
+
+    pub fn finished(self: *const Compaction) bool {
+        return self.done.load(.acquire);
+    }
+
+    pub fn abort(self: *Compaction) void {
+        self.session.abortCompact(self.operation_id);
+    }
+};

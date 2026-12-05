@@ -189,3 +189,39 @@ test "L2 REPL /compact on a short history reports no change and sends nothing to
     try std.testing.expectEqual(@as(usize, 1), server.requestCount());
     try std.testing.expectEqual(@as(u64, 2), frontend.session().message_count);
 }
+
+test "L2 REPL /compact waiting on the model's summary stops when the user interrupts, and says nothing changed" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var bodies: [8][]const u8 = undefined;
+    for (&bodies) |*body| body.* = reply("ok");
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    var frontend = try fixture.open(server, "compact-model");
+    defer frontend.close() catch unreachable;
+    const old_context = [_]u8{'A'} ** 8192;
+    _ = try runText(&frontend, &old_context);
+    for (0..5) |_| _ = try runText(&frontend, "recent context");
+    const before = frontend.session().message_count;
+
+    server.gateNextResponse();
+    var job = history.Compaction.begin(frontend.session());
+    try std.testing.expectEqual(frontend.session().last_compact_id + 1, job.operation_id);
+    const worker = try std.Thread.spawn(.{}, history.Compaction.run, .{&job});
+    var joined = false;
+    defer if (!joined) {
+        server.releaseGatedResponse();
+        worker.join();
+    };
+    try server.waitUntilResponseGated();
+    try std.testing.expect(!job.finished());
+    job.abort();
+    server.releaseGatedResponse();
+    worker.join();
+    joined = true;
+    try std.testing.expect(job.finished());
+    try std.testing.expect((try job.outcome) == .aborted);
+    try std.testing.expectEqual(before, frontend.session().message_count);
+}

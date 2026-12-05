@@ -254,7 +254,6 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     if (app.unbound() != null and first_id == .new) frontend.standInFor(first_id.new);
 
     var route_notice: RouteNotice = .{};
-    var compact_ops: u64 = 0;
 
     var loop_remaining: u32 = 0;
     const turn_host: TurnHost = .{
@@ -552,8 +551,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         if (std.mem.eql(u8, trimmed, "/compact")) {
             const messages = frontend.session().message_count;
             if (messages > 0 and refusedUnbound(app)) continue;
-            compact_ops += 1;
-            const outcome = history_commands.compact(frontend.session(), compact_ops) catch |err| {
+            const outcome = compactAbi(&turn_host) catch |err| {
                 const why = frontend.session().lastRefusal();
                 cmd_output.print("\x1b[31m/compact failed: {s}\x1b[0m\n", .{if (why.len > 0) why else @errorName(err)});
                 continue;
@@ -1278,6 +1276,42 @@ fn nextStepFor(app: *app_mod.App, arena: std.mem.Allocator, failure: ?sdk.protoc
         .retry_after_ms = known.retry_after_ms,
     });
 }
+
+fn compactAbi(host: *const TurnHost) history_commands.CompactError!history_commands.Compacted {
+    const app = host.app;
+    var job = history_commands.Compaction.begin(host.frontend.session());
+    const worker = @import("platform").thread.spawn(.full, history_commands.Compaction.run, .{&job}) catch {
+        job.run();
+        return job.outcome;
+    };
+    cmd_output.flushEcho();
+    const region = host.region;
+    if (region) |r| r.enterGenerating(app, host.msg_queue);
+    defer if (region) |r| leaveGenerationRegion(app, r);
+    const previous_verb: ?[]const u8 = if (region) |r| r.setSpinnerVerb(COMPACT_VERB) else null;
+    defer if (region) |r| {
+        _ = r.setSpinnerVerb(previous_verb.?);
+    };
+    const raw = if (host.tty) input.enterRawMode(host.stdin_fd) else null;
+    defer if (raw) |o| input.restoreMode(host.stdin_fd, o);
+    var tui_be: ?tui_backend_mod.TuiBackend = if (region) |r| turnBackend(host, r) else null;
+    defer if (tui_be) |*tb| tb.deinit();
+    if (host.tty) if (tui_be) |*tb| tb.startInput(host.stdin_fd, app, host.allocator) catch {};
+    var abort_sent = false;
+    while (!job.finished()) {
+        if (!abort_sent and app.abort.isAborted()) {
+            job.abort();
+            abort_sent = true;
+        }
+        util_time.sleepMs(MCP_WAIT_POLL_MS);
+    }
+    worker.join();
+    if (tui_be) |*tb| tb.stopInput();
+    app.abort.reset();
+    return job.outcome;
+}
+
+const COMPACT_VERB = "Compacting";
 
 fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request) !void {
     const app = host.app;

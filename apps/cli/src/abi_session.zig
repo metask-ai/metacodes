@@ -158,6 +158,7 @@ pub const Session = struct {
     permission_mode: sdk.protocol.PermissionMode = .default,
     message_count: u64 = 0,
     last_run_id: u64 = 0,
+    last_compact_id: u64 = 0,
     usage: [4]std.atomic.Value(u64) = .{ .init(0), .init(0), .init(0), .init(0) },
     refusal: [512]u8 = undefined,
     refusal_len: usize = 0,
@@ -543,6 +544,12 @@ pub const Session = struct {
         self.directories_json = response;
     }
 
+    pub fn abortCompact(self: *Session, operation_id: u64) void {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        _ = self.api.sessionControl().abortCompact()(self.handle, operation_id, &diagnostic);
+        self.api.bufferRelease()(&diagnostic);
+    }
+
     pub fn compact(self: *Session, operation_id: u64) Error!wire.CompactResultV1 {
         var result = std.mem.zeroes(wire.CompactResultV1);
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
@@ -635,6 +642,7 @@ pub const Session = struct {
         self.permission_mode = parsed.value.permission_mode;
         self.message_count = parsed.value.conversation.message_count;
         self.last_run_id = parsed.value.last_run_id;
+        self.last_compact_id = parsed.value.last_compact_id;
     }
 
     fn settle(self: *Session, status: u32, diagnostic: *wire.OwnedBytesV1) Error!void {
