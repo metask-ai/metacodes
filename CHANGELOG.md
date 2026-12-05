@@ -49,6 +49,56 @@ status, compatibility boundaries, and entry points are defined by
   `transcript->import_session` is `metacodes import` for a Host
   ([doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md#saved-sessions)).
 
+- **Feedback from the TUI, and reproducing it.** `/feedback` sends a
+  suggestion and `/bug` a bug report to `https://support.metask-ai.com`,
+  with the version, commit, platform, terminal, model and provider labels.
+  `/bug` can attach the session's transcript, metadata and spans after a
+  preview of each file, its size and the lines where secrets were masked; a
+  refused upload is offered as a local zip. A turn that ends in a model
+  failure sends its structured diagnostics in the background, without any
+  message or session content, and says once per session that `/bug` can send
+  the session too; `METACODES_ERROR_REPORTS=off` turns that off.
+  `metacodes feedback reproduce <FB-id|zip>` restores a report's session as a
+  new local session and resumes it ([doc/API.md](doc/API.md#feedback)).
+
+- **Every `main` commit has a lockable AgentCore bundle.** Each push to `main`
+  or to a `release/X.Y` maintenance branch publishes that commit's AgentCore
+  development bundle for Linux x86_64, macOS ARM64 and Windows x86_64 as a
+  90-day workflow artifact. `scripts/agentcore_release.py lock` prints a lock
+  entry (commit or version, target, ABI revision, SHA-256) and `fetch-bundle`
+  downloads, verifies and unpacks the bundle it pins. The compatibility and
+  maintenance rules are in `doc/RELEASE_AUTOMATION_DESIGN.md` §2b and §4.
+- **AgentCore Hosts can turn on progress updates (#1046).** ABI revision 30
+  adds `RuntimeConfigV1.progress_updates` (offset 80, taking one reserved
+  word; 0 or 1, default 0). With 1, a Run whose tool rounds stay silent for
+  three rounds and ten seconds gets the same bounded `[progress update]`
+  reminder the streaming CLI sends, so a Host that shows commentary hears from
+  the model during long multi-step work instead of only at the final answer.
+  The Zig, Rust, Python and Node bindings speak revision 30.
+- **`metacodes-runner`, a headless runner without the terminal UI.** `zig
+  build runner` installs `bin/metacodes-runner`. It takes the
+  print-mode options of `metacodes` (`-p`, `-` for stdin, `--json
+  --stream-json`, `--provider`, `--model`, `--permission`, `--preview`,
+  `teamwork run`, `--version`) and runs the same startup code, now in the
+  `runner` package below `cli`; an interactive session, `--web` and `serve`
+  are refused with exit code 2. The contract tests run every fixed headless
+  scenario through both executables against the same snapshots
+  ([doc/HEADLESS_RUNNER.md](doc/HEADLESS_RUNNER.md)).
+- **Release units ship `bin/metacodes-runner`, and Bench can run it.** `zig
+  build` and every release unit now carry the runner beside the CLI
+  (release/LAYOUT.md); `release:verify` checks that both executables report
+  the same `--version --json`. The Harbor agent takes
+  `--ak executable=metacodes-runner` (or `METACODES_HARBOR_EXECUTABLE`) to run
+  trials on it; the default stays `metacodes`.
+- **`metacodes-runner` has the kernel's own subcommands.** `doctor`, `kg`,
+  `kgd`, `ledger`, `sealed` and `teamwork run|status|resume` now live in the
+  `runner` package, and `metacodes-runner <subcommand>` takes the same
+  arguments and prints the same output and exit code as
+  `metacodes <subcommand>`, which calls the same entry. Contract tests run
+  every case through both executables, including Bench's
+  `--preview=teamwork teamwork run --request-file … --approve`
+  ([doc/HEADLESS_RUNNER.md](doc/HEADLESS_RUNNER.md#kernel-subcommands)).
+
 ### Changed
 
 - **A bare `/mode` reports the permission mode instead of changing it
@@ -100,8 +150,11 @@ status, compatibility boundaries, and entry points are defined by
   and stderr policy, the state root, model prices, the install layout and the
   SIGPIPE policy into the library's own process state, and
   `RuntimeConfigV1.preview` becomes one bit per preview feature. Hosts that
-  passed `preview = 1` for every feature pass `METASK_AGENTCORE_PREVIEW_ALL`
-  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+  passed `preview = 1` for every feature pass `METASK_AGENTCORE_PREVIEW_ALL`.
+  The Runtime table adds `lock_process_spawn` and `unlock_process_spawn`, the
+  library's child-process serial lock, so a Host that creates its own child
+  processes never leaks a pipe into one of the library's children or the
+  other way round ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **AgentCore ABI revision 30: a Host signs the user in through the library.**
   The new `auth` table reports what the state root stores, runs the Metask and
   provider sign-ins (browser with PKCE, device code, pasted key) behind a
@@ -230,65 +283,6 @@ status, compatibility boundaries, and entry points are defined by
   Below that it says how full the context is and that metacodes compacts on
   its own, with a summary, nearer the limit; when it acts, it says it dropped
   the older half of the conversation without a summary.
-
-### Added
-
-- **Feedback from the TUI, and reproducing it.** `/feedback` sends a
-  suggestion and `/bug` a bug report to `https://support.metask-ai.com`,
-  with the version, commit, platform, terminal, model and provider labels.
-  `/bug` can attach the session's transcript, metadata and spans after a
-  preview of each file, its size and the lines where secrets were masked; a
-  refused upload is offered as a local zip. A turn that ends in a model
-  failure sends its structured diagnostics in the background, without any
-  message or session content, and says once per session that `/bug` can send
-  the session too; `METACODES_ERROR_REPORTS=off` turns that off.
-  `metacodes feedback reproduce <FB-id|zip>` restores a report's session as a
-  new local session and resumes it ([doc/API.md](doc/API.md#feedback)).
-
-- **Every `main` commit has a lockable AgentCore bundle.** Each push to `main`
-  or to a `release/X.Y` maintenance branch publishes that commit's AgentCore
-  development bundle for Linux x86_64, macOS ARM64 and Windows x86_64 as a
-  90-day workflow artifact. `scripts/agentcore_release.py lock` prints a lock
-  entry (commit or version, target, ABI revision, SHA-256) and `fetch-bundle`
-  downloads, verifies and unpacks the bundle it pins. The compatibility and
-  maintenance rules are in `doc/RELEASE_AUTOMATION_DESIGN.md` §2b and §4.
-- **AgentCore Hosts can turn on progress updates (#1046).** ABI revision 30
-  adds `RuntimeConfigV1.progress_updates` (offset 80, taking one reserved
-  word; 0 or 1, default 0). With 1, a Run whose tool rounds stay silent for
-  three rounds and ten seconds gets the same bounded `[progress update]`
-  reminder the streaming CLI sends, so a Host that shows commentary hears from
-  the model during long multi-step work instead of only at the final answer.
-  The Zig, Rust, Python and Node bindings speak revision 30.
-  passed `preview = 1` for every feature pass `METASK_AGENTCORE_PREVIEW_ALL`.
-  The Runtime table adds `lock_process_spawn` and `unlock_process_spawn`, the
-  library's child-process serial lock, so a Host that creates its own child
-  processes never leaks a pipe into one of the library's children or the
-  other way round ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
-- **`metacodes-runner`, a headless runner without the terminal UI.** `zig
-  build runner` installs `bin/metacodes-runner`. It takes the
-  print-mode options of `metacodes` (`-p`, `-` for stdin, `--json
-  --stream-json`, `--provider`, `--model`, `--permission`, `--preview`,
-  `teamwork run`, `--version`) and runs the same startup code, now in the
-  `runner` package below `cli`; an interactive session, `--web` and `serve`
-  are refused with exit code 2. The contract tests run every fixed headless
-  scenario through both executables against the same snapshots
-  ([doc/HEADLESS_RUNNER.md](doc/HEADLESS_RUNNER.md)).
-- **Release units ship `bin/metacodes-runner`, and Bench can run it.** `zig
-  build` and every release unit now carry the runner beside the CLI
-  (release/LAYOUT.md); `release:verify` checks that both executables report
-  the same `--version --json`. The Harbor agent takes
-  `--ak executable=metacodes-runner` (or `METACODES_HARBOR_EXECUTABLE`) to run
-  trials on it; the default stays `metacodes`.
-- **`metacodes-runner` has the kernel's own subcommands.** `doctor`, `kg`,
-  `kgd`, `ledger`, `sealed` and `teamwork run|status|resume` now live in the
-  `runner` package, and `metacodes-runner <subcommand>` takes the same
-  arguments and prints the same output and exit code as
-  `metacodes <subcommand>`, which calls the same entry. Contract tests run
-  every case through both executables, including Bench's
-  `--preview=teamwork teamwork run --request-file … --approve`
-  ([doc/HEADLESS_RUNNER.md](doc/HEADLESS_RUNNER.md#kernel-subcommands)).
-
-### Changed
 
 - **`/model list`, `/model group` and `/model capability` are gone (#1074).**
   The group and capability selectors listed a built-in table of 13 old model
