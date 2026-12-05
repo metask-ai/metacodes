@@ -81,22 +81,6 @@ const skill_cli_adapter = @import("metacodes-internal").skills.cli_adapter;
 const teamwork = @import("teamwork.zig");
 const feedback_flow_mod = @import("feedback_flow.zig");
 
-fn hasPendingRunInput(ctx: *anyopaque) bool {
-    const queue: *msg_queue_mod.MsgQueue = @ptrCast(@alignCast(ctx));
-    return queue.len() > 0;
-}
-
-/// 把 CoreEvent 的字节写到 stderr——非 TTY 的生成期 backend。
-/// 对齐旧 DebugWriter.print 行为。
-fn debugSink(_: *anyopaque, bytes: []const u8) void {
-    cmd_output.print("{s}", .{bytes});
-}
-
-/// 建一个走 std.debug.print 的 WriterBackend(着色复刻旧 DebugWriter 继承的默认,TERM=dumb 时不着色)。
-fn debugBackend(verbose: bool, show_retry: bool, usage_acc: ?*@import("metacodes-internal").core.usage.UsageTotals) writer_backend_mod.WriterBackend {
-    return .{ .sink_ctx = undefined, .sink = debugSink, .colorize = !dumbTerm(termName()), .verbose = verbose, .show_retry = show_retry, .usage_acc = usage_acc };
-}
-
 fn termName() ?[]const u8 {
     return if (std.c.getenv("TERM")) |name| std.mem.span(name) else null;
 }
@@ -303,7 +287,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         app.adoptModelCatalogRefresh();
 
         // 检查到期的 cron 任务 —— 把它们的 prompt 作为 user message 注入并跑一轮
-        try fireDueCrons(&turn_host);
+        try fireDueCronsAbi(&turn_host);
 
         // Swarm lead 邮箱轮询(turn 边界):teammate 的回复/idle 通知在两轮之间拉进来,
         // 入队当作下一轮 user input(idle→立即;有 draft→排在队尾)。
@@ -320,12 +304,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         }
         const queued_count = msg_queue.len() + @intFromBool(lead_reports.items.len > 0);
 
-        if (app.unbound() == null) {
-            if (nextLoopRemaining(app, loop_remaining, queued_count)) |remaining_after| {
-                try runLoopContinuation(&turn_host, remaining_after);
-                continue;
-            }
-        }
+        if (app.unbound() == null and try runLoopContinuationAbi(&turn_host, queued_count)) continue;
 
         // tty:输入框(含状态/footer)由 readLineRaw 内的 RenderRegion 自画(钉底)。
         // 非 tty:保留裸 "> " prompt 供 pipe 模式可读。
@@ -576,44 +555,36 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         }
         if (std.mem.eql(u8, trimmed, "/goal") or std.mem.startsWith(u8, trimmed, "/goal ")) {
             const rest = std.mem.trim(u8, trimmed[5..], " \t");
-            try handleGoal(app, rest);
+            handleGoalAbi(&turn_host, rest);
             continue;
         }
         if (std.mem.eql(u8, trimmed, "/loop") or std.mem.startsWith(u8, trimmed, "/loop ")) {
             const rest = std.mem.trim(u8, trimmed[5..], " \t");
-            handleLoop(app, &loop_remaining, rest);
+            handleLoopAbi(&turn_host, rest);
             continue;
         }
         if (std.mem.eql(u8, trimmed, "/retry")) {
-            if (refusedUnbound(app)) continue;
-            // U11:回卷(丢弃最后 user 之后的回合)经 service;run 提交留宿主。
-            if (svc.prepareRetry().run != null) {
-                try runTurn(&turn_host, .macro, null);
-            } else {
-                cmd_output.print("\x1b[33mNo user message to retry\x1b[0m\n", .{});
-            }
+            printUnavailable("/retry");
             continue;
         }
         if (std.mem.eql(u8, trimmed, "/edit") or std.mem.startsWith(u8, trimmed, "/edit ")) {
             // Issue #432: edit one of the user's messages and rerun from it.
-            // Rewinding the conversation is the service's; the run is ours.
             const rest = std.mem.trim(u8, trimmed["/edit".len..], " \t");
             if (rest.len == 0) {
-                var listing: std.Io.Writer.Allocating = .init(allocator);
-                defer listing.deinit();
-                session_service.writeEditableMessages(&listing.writer, &app.conversation) catch {};
-                cmd_output.print("{s}", .{listing.written()});
+                printEditableAbi(&turn_host);
                 continue;
             }
             if (refusedUnbound(app)) continue;
-            const d = svc.prepareEdit(rest);
-            if (d.run != null) {
-                cmd_output.print("\x1b[2mRewound to your message {s}; rerunning with the edited text.\x1b[0m\n", .{rest[0 .. std.mem.indexOfAny(u8, rest, " \t") orelse rest.len]});
-                try runTurn(&turn_host, .prompt, null);
-            } else {
-                var buf: [256]u8 = undefined;
-                cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{d.outcome.render(&buf)});
-            }
+            const edit = history_commands.Edit.parse(rest) catch |err| {
+                cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{history_commands.editRefusal(err)});
+                continue;
+            };
+            history_commands.rewind(frontend.session(), edit.position) catch |err| {
+                cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{history_commands.editRefusal(err)});
+                continue;
+            };
+            cmd_output.print("\x1b[2mRewound to your message {d}; rerunning with the edited text.\x1b[0m\n", .{edit.position});
+            try runTurnAbi(&turn_host, .prompt, .{ .text = &.{edit.text} });
             continue;
         }
         if (std.mem.eql(u8, trimmed, "/kg") or std.mem.startsWith(u8, trimmed, "/kg ")) {
@@ -747,13 +718,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         if (std.mem.eql(u8, trimmed, "/init")) {
             if (refusedUnbound(app)) continue;
             // 对齐 cc:prompt 型命令——注入指令让模型扫码库写 CLAUDE.md(走正常 agent_loop)。
-            const d = svc.submitMacro(session_service.INIT_PROMPT);
-            if (d.run != null) {
-                try runTurn(&turn_host, .macro, null);
-            } else {
-                var obuf: [96]u8 = undefined;
-                cmd_output.print("\x1b[31m/init failed: {s}\x1b[0m\n", .{d.outcome.render(&obuf)});
-            }
+            try runTurnAbi(&turn_host, .macro, .{ .text = &.{session_service.INIT_PROMPT} });
             continue;
         }
         if (std.mem.eql(u8, trimmed, "/mcp") or std.mem.startsWith(u8, trimmed, "/mcp ")) {
@@ -835,24 +800,12 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         // (U11:注入经 service.submitMacro,prompt 常量归 session_service——web/daemon 同源)
         if (std.mem.eql(u8, trimmed, "/commit")) {
             if (refusedUnbound(app)) continue;
-            const d = svc.submitMacro(session_service.COMMIT_PROMPT);
-            if (d.run != null) {
-                try runTurn(&turn_host, .macro, null);
-            } else {
-                var obuf: [96]u8 = undefined;
-                cmd_output.print("\x1b[31m/commit failed: {s}\x1b[0m\n", .{d.outcome.render(&obuf)});
-            }
+            try runTurnAbi(&turn_host, .macro, .{ .text = &.{session_service.COMMIT_PROMPT} });
             continue;
         }
         if (std.mem.eql(u8, trimmed, "/review")) {
             if (refusedUnbound(app)) continue;
-            const d = svc.submitMacro(session_service.REVIEW_PROMPT);
-            if (d.run != null) {
-                try runTurn(&turn_host, .macro, null);
-            } else {
-                var obuf: [96]u8 = undefined;
-                cmd_output.print("\x1b[31m/review failed: {s}\x1b[0m\n", .{d.outcome.render(&obuf)});
-            }
+            try runTurnAbi(&turn_host, .macro, .{ .text = &.{session_service.REVIEW_PROMPT} });
             continue;
         }
         // 用户显式 /<skill-name> [args] 触发。所有内建 Command 已先消费，
@@ -896,7 +849,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .run => {
-                    try runTurn(&turn_host, .skill, null);
+                    printUnavailable("Skill invocation");
                     continue;
                 },
                 .unknown_command => {
@@ -1108,14 +1061,6 @@ const MCP_WAIT_VERB = "Connecting to MCP servers";
 const MCP_RECONNECT_VERB = "Reconnecting MCP servers";
 const KG_WAIT_VERB = "Starting TinyKG";
 
-/// Wait, inside a generating phase, until every MCP server and TinyKG have
-/// reported. On a tty the spinner names the wait and the input watcher keeps
-/// Esc, Ctrl+C and queued typing working; elsewhere SIGINT interrupts it.
-/// False when the user interrupted (the startups go on).
-fn waitForMcpServers(host: *const TurnHost, tb: ?*tui_backend_mod.TuiBackend) bool {
-    return waitForMcpConnects(host, tb, MCP_WAIT_VERB);
-}
-
 fn waitForMcpConnects(host: *const TurnHost, tb: ?*tui_backend_mod.TuiBackend, verb: []const u8) bool {
     const app = host.app;
     if (app.startupSettled()) return !app.abort.isAborted();
@@ -1264,463 +1209,147 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     }
 }
 
-fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const u8) !void {
-    const app = host.app;
-    const allocator = host.allocator;
-    // Every way into a turn checks first; this is the last line (#484).
-    if (refusedUnbound(app)) return;
-    // A `/v1/models` refresh that finished while the prompt was typed sets
-    // this turn's limits.
-    app.adoptModelCatalogRefresh();
-    // The model streams to the terminal unshaped; a command that started the
-    // turn has its echo written first.
-    cmd_output.end();
-    // 生成期间底部状态栏(spinner + 实时 token/cost)。仅 tty。
-    // RenderRegion 在生成期维护一个底部 spinner 行;agent_loop 的文本输出经
-    // RegionWriter 与 spinner 协调(文本来时擦 spinner,tick 在文本下方重画)。
-    const gen_region = host.region;
-    if (gen_region) |r| {
-        r.enterGenerating(app, host.msg_queue);
-        // A queued message starts this reply without an input phase in
-        // between, so the picker the last reply left open comes here.
-        if (app.pending_overlay == .model_picker_kept) {
-            app.pending_overlay = .none;
-            picker_host.keep(app, &r.ui, .of(r));
-        }
+fn printUnavailable(what: []const u8) void {
+    cmd_output.print("\x1b[33m{s} is not available on this path yet.\x1b[0m\n", .{what});
+}
+
+fn printEditableAbi(host: *const TurnHost) void {
+    const kernel = kernel_runtime.started() orelse return;
+    const session = host.frontend.session();
+    var snapshot = saved_transcript.Snapshot.read(host.allocator, kernel.api, kernel.runtime, session.workspace_root, session.session_id, 200) catch |err| {
+        cmd_output.print("\x1b[31m/edit failed: {s}\x1b[0m\n", .{@errorName(err)});
+        return;
+    };
+    defer snapshot.deinit();
+    var listed: usize = 0;
+    for (snapshot.messages) |message| {
+        if (message.role != .user or message.origin != .participant) continue;
+        const text = for (message.blocks) |block| switch (block) {
+            .text => |t| if (!t.host_injected) break t.text,
+            else => {},
+        } else continue;
+        listed += 1;
+        const body = std.mem.trim(u8, text, " \t\r\n");
+        const first_line = body[0 .. std.mem.indexOfScalar(u8, body, '\n') orelse body.len];
+        const end = @import("metacodes-base").util.utf8.prefixEnd(first_line, 72);
+        cmd_output.print("  {d: >4}  {s}{s}", .{ message.index + 1, first_line[0..end], if (end < first_line.len or first_line.len < body.len) " …" else "" });
+        if (message.index < snapshot.compact_boundary) cmd_output.print("  (compacted; cannot be edited)", .{});
+        cmd_output.print("\n", .{});
     }
-    // The region is shared by the whole session: an exit from this
-    // iteration that skips leaveGenerating (a refused run's `continue`,
-    // an error before the run) would leave it generating and the input
-    // box would never draw again. The explicit calls after stopInput
-    // below keep their ordering; this fallback is a no-op after them.
-    defer if (gen_region) |r| leaveGenerationRegion(app, r);
-    if (host.tty) terminal_title.setFromApp(app, .working); // tab:生成中
+    if (listed == 0) {
+        cmd_output.print("No messages of yours to edit yet.\n", .{});
+    } else cmd_output.print("{s}\n", .{history_commands.edit_usage});
+}
 
-    var region_writer: ?render_region_mod.RegionWriter =
-        if (gen_region) |r| .{ .region = r } else null;
+fn fireDueCronsAbi(host: *const TurnHost) !void {
+    if (host.app.unbound() != null) return;
+    var client: scheduled.Client = .{ .session = host.frontend.session() };
+    var due = client.takeDue(host.allocator, 16) catch return;
+    defer due.deinit();
+    for (due.value.prompts) |prompt| {
+        cmd_output.print("\x1b[2m[cron fired]\x1b[0m {s}\n", .{prompt});
+        try runTurnAbi(host, .macro, .{ .text = &.{prompt} });
+    }
+}
 
-    // 生成期间也要 raw mode:readLineRaw 返回时已 restoreMode(回 cooked),
-    // cooked 下内核按行缓冲,未按 Enter 的键不会被 watcher 的 read 读到 → 边等边打字被吞。
-    // 重进 raw 让 watcher 能逐字节读到输入(编辑 / 回车入队 / Esc 中断)。
-    const gen_raw_orig = if (host.tty) input.enterRawMode(host.stdin_fd) else null; // ?platform.terminal.SavedMode
-    defer if (gen_raw_orig) |o| input.restoreMode(host.stdin_fd, o);
+fn runLoopContinuationAbi(host: *const TurnHost, queued_count: usize) !bool {
+    const remaining = host.loop_remaining;
+    const aborted = host.app.abort.isAborted();
+    if (!loop_control.inputReady(remaining.*, queued_count, aborted)) return false;
+    const client: loop_control.Client = .{ .session = host.frontend.session(), .remaining = remaining };
+    const gate = client.gate(host.allocator, queued_count, aborted) catch return false;
+    if (gate.goal_state == .budget_limited) {
+        remaining.* = 0;
+        cmd_output.print("\x1b[2m[goal budget reached]\x1b[0m\n", .{});
+        return false;
+    }
+    remaining.* = gate.nextRemaining() orelse return false;
+    cmd_output.print("\x1b[2m[loop continuation: {d} remaining]\x1b[0m\n", .{remaining.*});
+    try runTurnAbi(host, .macro, .goal_continuation);
+    if (host.frontend.lastGoalStatus() == .budget_limited) {
+        remaining.* = 0;
+        cmd_output.print("\x1b[2m[goal budget reached]\x1b[0m\n", .{});
+    } else if (remaining.* == 0) cmd_output.print("\x1b[2m[loop continuation stopped: limit reached]\x1b[0m\n", .{});
+    return true;
+}
 
-    // UI backend:TUI 路径用 TuiBackend(包 region,渲染工具卡 + 颜色 + owns 生成期键盘输入);
-    // 非 TTY 用 WriterBackend(走 std.debug.print)。两者实现同一 UiBackend vtable。
-    // 阶段 C:生成期 stdin watcher 线程归 TuiBackend(startInput/stopInput),loop 不再硬编码。
-    //
-    // 生命周期约束(隐式但必须守):`tui_be` 必须在整个生成期(直到 stopInput 返回)保持
-    // 栈存活且**地址不被移动**。`ui_be.ctx` = `@ptrCast(&tui_be.?)`(经 `if(tui_be)|*tb|`
-    // capture,指向 optional payload 在 tui_be 内部的稳定地址),watcher 线程的 `self` 也是
-    // 同一地址——agent_loop(emit)与 watcher(键盘)共享这一个 TuiBackend 实例。
-    // 不要把 tui_be 重新赋值 / 搬移 / 放进会 realloc 的容器,否则两个指针指向坟墓。
-    var tui_be: ?tui_backend_mod.TuiBackend = if (region_writer) |*rw| turnBackend(host, rw.region) else null;
-    // The reply's draft lives in the backend across dialog restarts of the watcher;
-    // any exit from here stops the watcher before the draft is freed.
-    defer if (tui_be) |*tb| tb.deinit();
-    var fallback_be = debugBackend(app.config.verbose, true, &app.usage);
-    const ui_be: ui_backend_mod.UiBackend = if (tui_be) |*tb| tb.backend() else fallback_be.backend();
-
-    // MCP servers connect in the background while the prompt is up. Nothing
-    // provider-visible exists until every one has reported: wait here (the
-    // spinner says so; Esc or Ctrl+C stops waiting and the turn does not
-    // start), then register them and build the tool list and system prompt
-    // once, so the bytes a provider sees never depend on the timing.
-    if (!app.toolSurfaceReady()) {
-        const settled = waitForMcpServers(host, if (tui_be) |*tb| tb else null);
-        const published = if (settled) app.publishMcpServers() else error.Interrupted;
-        published catch |err| {
-            if (gen_region) |r| leaveGenerationRegion(app, r);
-            if (host.tty) terminal_title.setFromApp(app, .idle);
-            if (err == error.Interrupted) {
-                app.abort.reset();
-                printInterrupted();
-            } else {
-                cmd_output.print("\x1b[31mError: {s}\x1b[0m\n", .{@errorName(err)});
-            }
+fn handleGoalAbi(host: *const TurnHost, rest: []const u8) void {
+    const command = goal_commands.parse(rest);
+    var client: goal_commands.Client = .{ .session = host.frontend.session() };
+    switch (command) {
+        .help => return printGoalHelp(),
+        .invalid => {
+            cmd_output.print("usage: /goal [view|set <objective>|edit <objective>|budget <tokens|none>|pause|resume|complete|blocked|clear]\n", .{});
             return;
-        };
-    }
-    // A turn is where the user looks next: the footer's MCP failure notice has done its job.
-    app.mcp_status.acknowledged.store(true, .release);
-
-    // L4:METACODES_TRACE 开启时,旁挂 DiagnosticsBackend(经 TeeBackend 转发)收集结构化
-    // trace,run 结束后 dump 成 NDJSON 到 stderr。关闭时直接用 ui_be,零开销。
-    const trace_on = std.c.getenv("METACODES_TRACE") != null;
-    var diag_be = diagnostics_backend_mod.DiagnosticsBackend.init(allocator);
-    defer diag_be.deinit();
-    var diag_ui = diag_be.backend();
-    var tee = tee_backend_mod.TeeBackend{ .primary = &ui_be, .secondary = &diag_ui };
-    const tee_ui = tee.backend();
-    const traced_be: *const ui_backend_mod.UiBackend = if (trace_on) &tee_ui else &ui_be;
-    defer if (trace_on) {
-        const jsonl = diag_be.toJsonl(allocator) catch null;
-        if (jsonl) |j| {
-            defer allocator.free(j);
-            cmd_output.print("{s}", .{j});
-        }
-    };
-
-    // Actual dispatch evidence is a product-level session artifact, not a
-    // UI projection and not an evaluation-only stream. Open and validate it
-    // before the provider can run; corruption or durability failure ends
-    // the run fail-closed.
-    // A session another process is running, or whose last Run left evidence
-    // unpublished, refuses this turn and says why; the REPL stays up. A Run
-    // whose process died is closed as abandoned first, and said so.
-    var lease_report: run_journal.OpenReport = .{};
-    const run_control = kind.openProject(
-        allocator,
-        app.sessionDir(),
-        app.session_id,
-        if (app.project_dir_or_empty().len > 0) app.project_dir_or_empty() else app.cwdAbs(),
-        &app.abort,
-        &lease_report,
-    ) catch |err| {
-        var text_buf: [512]u8 = undefined;
-        const text = run_journal.describeRefusal(&text_buf, err, &lease_report) orelse
-            std.fmt.bufPrint(&text_buf, "This turn could not start: the session's run journal failed to open ({s}).", .{@errorName(err)}) catch @errorName(err);
-        if (gen_region) |r| leaveGenerationRegion(app, r);
-        if (host.tty) terminal_title.setFromApp(app, .idle);
-        printNotice(session_theme.theme.danger, text);
-        return;
-    };
-    defer if (run_control) |control| control.deinit();
-    if (run_control != null) if (lease_report.unfinished) |abandoned| {
-        var text_buf: [512]u8 = undefined;
-        printNotice(session_theme.theme.warn, run_journal.describeAbandoned(&text_buf, &abandoned));
-    };
-    if (run_control) |control| control.requireDetachedIdle(
-        (if (app.jobs) |*jobs| jobs.runningCountForOwner(app.session_id) else 0) +|
-            (if (app.agent_jobs) |*jobs| jobs.runningCountForSession(app.session_id) else 0),
-        app.swarm.hasTeam(),
-    ) catch |err| {
-        try control.finishRun(@errorName(err));
-        cmd_output.print("\x1b[31mThe project rules refused to start this turn: {s}\x1b[0m\n", .{@errorName(err)});
-        return;
-    };
-
-    // Native evaluation events are a second decorator over the normal UI
-    // (and optional diagnostics decorator). Each user submission is one
-    // invocation inside the execution-grounded scenario rollout.
-    const evaluation_runtime = kind.evaluationRuntime(if (host.eval_runtime.*) |*runtime| runtime else null);
-    var eval_be: ?run_policy.EvaluationBackend = if (evaluation_runtime) |runtime| blk: {
-        const active_provider = app.provider();
-        break :blk try run_policy.beginEvaluation(allocator, runtime, .{
-            .max_input_tokens = active_provider.maxInputTokens(),
-            .max_output_tokens = active_provider.maxTokens(),
-            .model = app.activeModel(),
-            .provider = @tagName(app.config.provider_kind),
-            .permission_mode = @tagName(app.permission_ctx.modeValue()),
-        });
-    } else null;
-    defer if (eval_be) |*evaluation| {
-        if (host.eval_runtime.*) |*runtime| {
-            runtime.appendEvaluation(evaluation) catch |err| {
-                cmd_output.print("evaluation artifact write failed: {s}\n", .{@errorName(err)});
-            };
-        }
-        evaluation.deinit();
-    };
-    var eval_ui: ui_backend_mod.UiBackend = if (eval_be) |*evaluation| evaluation.backend() else ui_be;
-    var eval_tee = tee_backend_mod.TeeBackend{ .primary = traced_be, .secondary = &eval_ui };
-    const eval_tee_ui = eval_tee.backend();
-    const effective_be: *const ui_backend_mod.UiBackend = if (eval_be != null) &eval_tee_ui else traced_be;
-
-    // 生成期键盘监听:仅 tty + 有 TuiBackend 时启动(回车入队 / Esc 中断 / 超时 tickSpinner)。
-    if (host.tty) {
-        if (tui_be) |*tb| try tb.startInput(host.stdin_fd, app, allocator);
-    }
-    // 权限弹窗 UI runner:有 TuiBackend 时注入到 per-session permission_ctx(终端接管路径:
-    // 停 watcher+持锁,不抢 fd0)。生成期结束统一清(defer),避免悬垂指向 tui_be 栈实例。
-    if (tui_be) |*tb| {
-        app.permission_ctx.ui_requester = .{ .ctx = @ptrCast(tb), .requestFn = &tui_backend_mod.TuiBackend.uiRequestTrampoline };
-    }
-    defer if (tui_be != null) {
-        app.permission_ctx.ui_requester = null;
-    };
-    // scoped 自动召回(一等公民 P1):按用户请求自动装配相关记忆到尾部(cache-safe,有命中才注入)。
-    const scoped_recall = if (!kind.primary()) null else if (app.kg) |*k| (scoped_recall_mod.build(allocator, k, &app.conversation, &app.abort, .{ .advisor = app.jevAdvisor() }) catch null) else null;
-    defer if (scoped_recall) |s| allocator.free(s);
-    // 会话根目录跟着改名走:这里是唯一向用户说一句的地方(buildRunOptions 里的再次调用是 no-op)。
-    switch (app.refreshWorkspaceRoot()) {
-        .unchanged => {},
-        .renamed => |now| cmd_output.print("working directory was renamed; now {s}\n", .{now}),
-        .missing => if (!app.root_missing_warned) {
-            app.root_missing_warned = true;
-            cmd_output.print("working directory {s} no longer exists; shell commands will fail until it is restored\n", .{app.cwdAbs()});
+        },
+        .view => {},
+        else => client.apply(command) catch |err| {
+            const why = client.lastRefusal();
+            cmd_output.print("\x1b[31m/goal failed: {s}\x1b[0m\n", .{if (why.len > 0) why else @errorName(err)});
+            return;
         },
     }
-    // U11:App 可导出字段统一走 canonical buildRunOptions(五处前端装配漂移的收敛点);
-    // 宿主专属字段(eval gate/policy、run_control 三件套、预算、UI requester、心跳)在此补。
-    var run_opts = session_service.buildHostedOptions(app, kind.userContext(scoped_recall, synthetic_user_input));
-    run_opts.signals.pending_input = .{ .ctx = @ptrCast(host.msg_queue), .hasPendingFn = &hasPendingRunInput };
-    // 宿主契约:主 REPL 是唯一消化 .backgrounded(下方尾声)并复位 flag 的宿主,
-    // 故 background_request 在此接——canonical 不带(见 buildRunOptions 注)。
-    run_opts.signals.background_request = &app.background_request;
-    var integrity_report = run_policy.IntegrityReport.init(allocator);
-    defer integrity_report.deinit();
-    const constraints = run_policy.assemble(kind, app.config, .{
-        .project = run_control,
-        .evaluation = evaluation_runtime,
-        .abort = &app.abort,
-        .integrity_report = &integrity_report,
-        .limits = .{ .max_turns = maxTurnsFromEnv(), .cost_budget_usd = costBudgetFromEnv() },
-    });
-    constraints.apply(&run_opts);
-    run_opts.ui_requester = if (tui_be) |*tb| .{ .ctx = @as(*anyopaque, @ptrCast(tb)), .requestFn = &tui_backend_mod.TuiBackend.uiRequestTrampoline } else null;
-    run_opts.signals.spawn_tick_fn = host.spawn_tick;
-    // issue #16:turn 边界刷新 OAuth access token。commit 时拷的是当时有效的
-    // 那个;会话跑过期后继续用它就会开始 401——看起来像密钥坏了。单飞在
-    // provider/oauth.zig 里,并发 turn 仍只换一次。
-    _ = app.refreshRouteCredential() catch |err| blk: {
-        if (err == error.RefreshRejected and
-            std.ascii.eqlIgnoreCase(app.config.provider_profile orelse "", "metask"))
-        {
-            cmd_output.print(
-                "\x1b[33mwarning: the provider OAuth refresh was rejected; " ++
-                    "run `metacodes login --provider metask` to log in again\x1b[0m\n",
-                .{},
-            );
-        } else {
-            cmd_output.print(
-                "\x1b[33mwarning: could not refresh the provider credential ({s}); " ++
-                    "continuing with the current one\x1b[0m\n",
-                .{@errorName(err)},
-            );
-        }
-        break :blk false;
-    };
+    switch (command) {
+        .clear => return cmd_output.print("Goal cleared.\n", .{}),
+        .set => cmd_output.print("Goal set.\n", .{}),
+        .edit => cmd_output.print("Goal updated.\n", .{}),
+        else => {},
+    }
+    printGoalAbi(host);
+}
 
-    // Why the model failed, for the next step the `.api_error` notice below gives.
-    var model_failure: ?@import("metacodes-internal").api.model_error.Detail = null;
-    run_opts.model_error_out = &model_failure;
-    var bridge = session_service.BackendBridge{ .backend = effective_be };
-    const result = session_service.runHosted(
-        app,
-        run_opts,
-        bridge.sink(),
-        bridge.input(),
-        allocator,
-    ) catch |err| {
-        if (run_control) |control| try control.finishRun(@errorName(err));
-        // 停 watcher + 清 stdin 缓冲
-        if (tui_be) |*tb| tb.stopInput();
-        if (gen_region) |r| leaveGenerationRegion(app, r);
-        if (host.tty) terminal_title.setFromApp(app, .idle); // tab:回空闲
-        if (host.tty) drainStdin(host.stdin_fd);
-        app.clearPendingModelSwitchCompact();
-        cmd_output.print("\x1b[31mError: {s}\x1b[0m\n", .{@errorName(err)});
+fn printGoalAbi(host: *const TurnHost) void {
+    var client: goal_commands.Client = .{ .session = host.frontend.session() };
+    var snapshot = client.read(host.allocator) catch |err| {
+        cmd_output.print("\x1b[31m/goal failed: {s}\x1b[0m\n", .{@errorName(err)});
         return;
     };
-    if (run_control) |control| try control.finishRun(@tagName(result.stop_reason));
-    app.clearPendingModelSwitchCompact();
-    stopLoopIfGoalLimited(app, host.loop_remaining);
-    // 停 watcher + 清 stdin 缓冲（生成期间用户可能误按的键，别污染下一轮）
-    if (tui_be) |*tb| tb.stopInput();
-    if (gen_region) |r| leaveGenerationRegion(app, r);
-    if (host.tty) terminal_title.setFromApp(app, .idle); // tab:回空闲
-    if (host.tty) drainStdin(host.stdin_fd);
-
-    // 每轮结束 flush transcript（含错误 / abort 路径；只要有变动都想落盘）
-    app.persistTranscript();
-
-    // Test integrity: tests that existed before the run were rewritten,
-    // deleted or disabled — the user hears it from the host, not only
-    // from the model's own account.
-    if (integrity_report.renderNotice(allocator) catch null) |notice| {
-        defer allocator.free(notice);
-        cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{notice});
-    }
-
-    // issue #16:把本轮新增的控制面**决策**投影进 TinyKG 审计面。turn 边界,
-    // 不在请求路径上;审计面不可用只记账,不影响路由。
-    _ = app.auditProviderDecisions();
-
-    // L3:挂起 → 落 suspend.json + 提示恢复方式。释放 suspend_info(owned)。
-    if (result.suspend_info) |si| {
-        defer si.deinit();
-        if (app.sessionDir()) |dir| {
-            const suspend_state = @import("metacodes-internal").core.suspend_state;
-            suspend_state.writeFromSuspendInfo(dir, si, allocator) catch {};
-            cmd_output.print("\x1b[36m⏸ Suspended (kind={s}) — resume from: {s}\x1b[0m\n", .{ si.kind, dir });
-        }
-    }
-
-    // U2 S2:删掉 config←ctx sync-back hack。permission_mode 单一源=permission_ctx.mode,
-    // footer/border/statusline 都读 app.permMode()(=ctx),工具改 ctx 即时反映,无需回同步。
-    // (旧版双存储靠此 hack 补,web 侧漏了它→/state 陈旧 bug task#14;单一源后根治。)
-
-    if (app.abort.reason() == .evaluation_budget)
-        return error.EvaluationBudgetExhausted;
-
-    if (result.stop_reason == .aborted) printInterrupted();
-    // 无条件复位,不看 stop_reason:标志由 SIGINT/Esc 在生成期置位,run 一结束就该清。
-    // 只在 .aborted 时复位的旧逻辑在"^C 被归为 api_error"时留下残留标志,下一次 run
-    // (排队消息)开跑即被吞掉。evaluation_budget 在上面已经 return,不会走到这里。
-    app.abort.reset();
-
-    // 撞 backstop(防呆兜底,非防跑飞主闸):非静默 + 续接出口,不自动续(把"是否失控"
-    // 交给唯一持全局意图的人——对齐 codex 只在有 pending 输入才续)。
-    if (result.stop_reason == .max_turns) {
-        const bd = toolCallBreakdown(app, allocator);
-        defer if (bd) |b| allocator.free(b);
-        cmd_output.print("\x1b[33mStopped after {d} turns ({d} tool calls); the task may be unfinished.\x1b[0m\n", .{ result.turns, result.tool_calls });
-        if (bd) |b| cmd_output.print("\x1b[33m  Tool calls: {s}\x1b[0m\n", .{b});
-        cmd_output.print("\x1b[33mType your next step to continue, or change direction.\x1b[0m\n", .{});
-    }
-    // 熔断停止(环境故障累计达 MAX_ENVIRONMENT_FAULTS,或插件契约 fail-closed):原因已在
-    // 上方逐条打印,这里只说明"为什么停、怎么续",不再复述。
-    if (result.stop_reason == .tool_loop) {
-        cmd_output.print("\x1b[33mStopped: repeated tool failures (see above). Fix the cause, then type your next step.\x1b[0m\n", .{});
-    }
-    // 无进展停止(stall gate):连续几轮工具调用没带回任何新结果。说清证据和续接方式;
-    // 对话完整保留,下一句输入即续接。
-    if (result.stall) |report| {
-        if (run_policy.renderStallStopNotice(allocator, report)) |notice| {
-            defer allocator.free(notice);
-            cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{notice});
-        } else |_| cmd_output.print("\x1b[33mStopped: several turns of tool calls brought back nothing new. Type your next step to continue.\x1b[0m\n", .{});
-    }
-    // 模型 API 撞墙:带真实错误现场告知(HTTP 状态 + body 摘要),不许塌缩成猜谜文案——
-    // 2026-07-12 NUL 字节 bug 排障靠抓包才看到 "Failed to parse request body" 的教训。
-    // The last line is the next step. A rejected sign-in or key, or a balance
-    // that ran out, says what helps instead of /retry (next_step.zig).
-    if (result.stop_reason == .api_error) {
-        const last_error = @import("metacodes-internal").api.last_error;
-        const next_step = @import("metacodes-runner").next_step;
-        const next_owned: ?[]u8 = if (model_failure) |*failure|
-            next_step.forFailure(allocator, app, failure, .interactive) catch null
-        else
-            null;
-        defer if (next_owned) |line| allocator.free(line);
-        const next = next_owned orelse "Retry with /retry, or switch models or compact the context first.";
-        var detail_buf: [last_error.SUMMARY_BUF_LEN]u8 = undefined;
-        if (last_error.take(&detail_buf)) |detail| {
-            cmd_output.print("\x1b[31mAPI request failed; the turn stopped.\n  {s}\n{s}\x1b[0m\n", .{ detail, next });
-        } else {
-            cmd_output.print("\x1b[31mAPI request failed (retries exhausted, server error, or context too long); the turn stopped.\n{s}\x1b[0m\n", .{next});
-        }
-        host.feedback.reportError(app, @tagName(result.stop_reason), if (model_failure) |*failure| failure else null);
-    }
-    // 工具不可恢复错误撞墙:明确告知,非静默。
-    if (result.stop_reason == .tool_error) {
-        cmd_output.print("\x1b[31mA tool failed in a way that cannot be retried; the turn stopped. See the error above.\x1b[0m\n", .{});
-    }
-    // 续写预算耗尽后仍被 token 上限截断(#394):上方可见正文只是没写完的前缀,明确告知,
-    // 不让它读起来像完整回答。对话完整保留,下一句输入即续接。
-    if (result.stop_reason == .max_tokens_exhausted) {
-        cmd_output.print("\x1b[33mStopped: the reply was still cut off at the output token limit after {d} continuations, so it is incomplete.\nType your next step to continue.\x1b[0m\n", .{result.continuations});
-    }
-    // 成本预算撞墙(次闸):明确告知累计成本,非静默,不自动续——由用户决定是否继续烧钱。
-    if (result.stop_reason == .budget) {
-        cmd_output.print("\x1b[33mCost budget reached (${d:.4} this session); the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET.\x1b[0m\n", .{app.usage.costUsd(app.activeModel())});
-    }
-
-    // Ctrl+B 转后台:turn 边界返回 .backgrounded。深拷贝当前对话 → spawnBackground 续跑 →
-    // 成功才 reset 前台开新会话。顺序铁律:先 clone 再 spawn 再 reset(失败不 reset,保留对话重试)。
-    if (result.stop_reason == .backgrounded) {
-        app.background_request.store(false, .monotonic); // 复位信号(否则下一轮 run 立即又转后台)
-        if (run_control != null and run_control.?.project_gate != null) {
-            cmd_output.print("\x1b[33mProject rules are active; a governed turn cannot move to the background.\x1b[0m\n", .{});
-        } else {
-            backgroundCurrentSession(app) catch |err| {
-                cmd_output.print("\x1b[31mCould not move to the background: {s}. The conversation stays here.\x1b[0m\n", .{@errorName(err)});
-            };
-        }
-    }
+    defer snapshot.deinit();
+    const g = snapshot.goal orelse {
+        cmd_output.print("No goal set. Use /goal set <objective>.\n", .{});
+        return;
+    };
+    cmd_output.print("\x1b[1mGoal\x1b[0m [{s}]\n", .{@tagName(g.status)});
+    cmd_output.print("  id:      {s}\n", .{g.id});
+    cmd_output.print("  target:  {s}\n", .{g.objective});
+    if (g.token_budget) |budget| {
+        const left: u64 = if (g.tokens_used >= budget) 0 else budget - g.tokens_used;
+        cmd_output.print("  budget:  {d} tokens ({d} used, {d} left)\n", .{ budget, g.tokens_used, left });
+    } else cmd_output.print("  budget:  none ({d} tokens used)\n", .{g.tokens_used});
 }
 
-/// Ctrl+B:把当前主对话深拷贝转后台续跑,成功后 reset 前台开新会话。
-/// 顺序铁律:① clone(registry allocator)② spawnBackground(成功后 copy 所有权转移)③ reset 前台。
-/// 任一步失败 → 不 reset 前台(保留对话让用户重试),copy 在失败路径释放。
-///
-/// **隐性契约(D)**:后台 job 借用 app.agents/skills/dyn_registry(只读,App 生命周期)。agents
-/// 在后台 job 存活期间(可数分钟)**必须保持不可变**——前台若有运行时写入路径(注册 agent),
-/// 与后台读并发就是竞争;新增前需重新评估。skills 按代际发布(`App.currentSkills`):热加载另建
-/// 新一代,job 借用的那一代不再改、会话结束才释放。dyn_registry 有运行时写入(MCP 热插拔):
-/// 它自己加锁,条目只退役不释放。
-/// conversation 是深拷贝(零共享);Client/io_runtime/abort 后台专属;故唯一隐患就是上述借用集。
-///
-/// **MVP 简化(E)**:单击即转后台,不可逆(无 foreground-back),无双击防抖。误触代价=对话被搬走、
-/// 前台清空;靠转后台后的明确提示("⤳ 已转后台续跑")让用户知道发生了什么 + 去 agent switcher 找回。
-/// 双击防抖 / foreground-back 列后续增强。
-fn backgroundCurrentSession(app: *app_mod.App) !void {
-    const reg = if (app.agent_jobs) |*aj| aj else return error.NoBackgroundRegistry;
-    if (app.conversation.len() == 0) return; // 空对话无意义,静默忽略
-
-    // Before the job exists: once it is spawned, failing to record the
-    // hand-off would leave a running conversation the new foreground cannot
-    // see or stop (#219).
-    try app.prepareHandOff();
-
-    // ① 深拷贝到 registry allocator(后台线程独立持有,与前台 0 共享)。
-    const copy = try app.conversation.cloneInto(reg.allocator);
-    // 注:spawnBackground 是 consume-on-call —— 成败都接管 copy 所有权,故此处**不**加 errdefer,
-    // 也不在成功后置空(传值进去后本地 copy 只是个失效别名,不再 deinit)。
-
-    // desc = 对话首个 text block 首句(agent tree 标题);空兜底 "main session"。
-    const desc = firstUserLine(&app.conversation);
-
-    // ② spawnBackground(prebuilt=copy)。consume 语义:成功转移给 job,失败它自己释放 copy。
-    _ = try reg.spawnBackground(.{
-        .preview = app.config.preview.features(),
-        .harnessmm = app.config.harnessmm,
-        .rsi = app.config.rsi,
-        .rsi_policy = if (app.rsi_policy) |*policy| &policy.parsed.value else null,
-        .prompt = "", // 忽略(prebuilt 非 null)
-        .system_prompt = app.system_prompt orelse "",
-        .session = app.session_id,
-        .tool_defs = app.tool_defs,
-        .permission_ctx = app.permission_ctx,
-        .agents = &app.agents,
-        .dyn_registry = &app.dyn_registry,
-        .skills = app.currentSkills(),
-        .agent_depth = 0,
-        .parent_model = app.activeModel(),
-        .desc = desc,
-        .agent_type = "main",
-        // It shares the App with the foreground, and EnterWorktree would chdir the
-        // whole process under it: it keeps the root it was handed.
-        .host_services = app.backgroundSessionServices(),
-        // task#12(Linus review 第四处):Ctrl+B 转后台的是**主会话**(全权限+Bash),更不能丢 sandbox。
-        // 前台 agent_loop 有 sandbox,转后台若不透传则主会话 Bash 突然脱离 sandbox。
-        .sandbox = app.sandboxPtr(),
-        .cwd_abs = app.cwdAbs(),
-        .home_dir = app.homeDir(),
-        .state_root = app.stateRoot(),
-        .artifact_root = app.sessionDir() orelse "",
-        .tool_result_metrics = &app.tool_result_metrics,
-        .file_change_journal = &app.file_change_journal,
-        .additional_dirs = app.additionalDirs(),
-        .prebuilt_conversation = copy,
-    });
-
-    // ③ reset 前台开新空会话(对齐 cc:转后台后前台清空)。后台拿的是副本,前台 deinit 不影响它。
-    app.conversation.deinit();
-    app.conversation = Conversation.init(app.allocator);
-    // R3-1:前台同步换会话身份 + transcript writer——旧 writer 复用会让下一次 flush
-    // 把旧历史的 transcript 毁掉重写成新会话(见 App.rotateSessionIdentity doc)。
-    // The job stays in the old session; the new foreground keeps it in its
-    // agent scope (App.completeHandOff, #219).
-    app.completeHandOff();
-    cmd_output.print("\x1b[36m⤳ Running in the background (see the agent list); this is a new session.\x1b[0m\n", .{});
-}
-
-/// 取对话首个 user text block 首句(截断 80),供 agent tree 标题。空对话返 "main session"。
-fn firstUserLine(conv: *const Conversation) []const u8 {
-    for (conv.messages.items) |m| {
-        for (m.blocks) |b| switch (b) {
-            .text => |t| {
-                const trimmed = std.mem.trim(u8, t, " \t\r\n");
-                if (trimmed.len == 0) continue;
-                const end = std.mem.indexOfScalar(u8, trimmed, '\n') orelse trimmed.len;
-                return trimmed[0..@min(end, 80)];
-            },
-            else => {},
-        };
+fn handleLoopAbi(host: *const TurnHost, rest: []const u8) void {
+    const command = loop_control.parse(rest);
+    if (command == .invalid) {
+        cmd_output.print("usage: /loop [status|on [max-continuations]|off]\n", .{});
+        return;
     }
-    return "main session";
+    const client: loop_control.Client = .{ .session = host.frontend.session(), .remaining = host.loop_remaining };
+    client.apply(host.allocator, command) catch |err| {
+        switch (err) {
+            error.MissingGoal => cmd_output.print("Set a goal first: /goal set <objective>\n", .{}),
+            error.GoalNotActive => cmd_output.print("Goal must be active before loop continuation can start.\n", .{}),
+            else => cmd_output.print("\x1b[31m/loop failed: {s}\x1b[0m\n", .{@errorName(err)}),
+        }
+        return;
+    };
+    if (command == .off) return cmd_output.print("Loop continuation stopped.\n", .{});
+    const remaining = host.loop_remaining.*;
+    cmd_output.print("Loop continuation: {s}", .{if (remaining > 0) "on" else "off"});
+    if (remaining > 0) cmd_output.print(" ({d} remaining)", .{remaining});
+    var jobs_client: scheduled.Client = .{ .session = host.frontend.session() };
+    if (jobs_client.list(host.allocator)) |listing| {
+        var owned = listing;
+        defer owned.deinit();
+        if (owned.value.dynamicWakeup() catch null) |job| cmd_output.print(" (next wakeup at unix {d})", .{job.next_fire_unix});
+    } else |_| {}
+    cmd_output.print("\n", .{});
+    var goal_client: goal_commands.Client = .{ .session = host.frontend.session() };
+    if (goal_client.read(host.allocator)) |snapshot| {
+        var owned = snapshot;
+        defer owned.deinit();
+        if (owned.goal) |g| cmd_output.print("Goal status: {s}\n", .{@tagName(g.status)}) else cmd_output.print("No goal set.\n", .{});
+    } else |_| {}
 }
 
 /// Drain stdin buffer: 非阻塞丢弃剩余输入。生成结束后调用，避免用户在 LLM 输出时
@@ -4895,45 +4524,6 @@ fn costBudgetFromEnv() ?f64 {
     return if (b > 0) b else null;
 }
 
-/// 统计对话里工具调用分类("31×Read · 13×Bash · 5×Grep"),撞 backstop 时展示,
-/// 让用户一眼判"合法长任务"(动作多样)vs"原地打转"(某工具霸榜)。owned;空→null。
-fn toolCallBreakdown(app: *app_mod.App, allocator: std.mem.Allocator) ?[]u8 {
-    const Pair = struct { name: []const u8, n: u32 };
-    var counts = std.StringHashMap(u32).init(allocator);
-    defer counts.deinit();
-    for (app.conversation.messages.items) |m| {
-        for (m.blocks) |b| {
-            switch (b) {
-                .tool_use => |tu| {
-                    const gop = counts.getOrPut(tu.name) catch continue;
-                    if (!gop.found_existing) gop.value_ptr.* = 0;
-                    gop.value_ptr.* += 1;
-                },
-                else => {},
-            }
-        }
-    }
-    if (counts.count() == 0) return null;
-    var list: std.ArrayList(Pair) = .empty;
-    defer list.deinit(allocator);
-    var it = counts.iterator();
-    while (it.next()) |e| list.append(allocator, .{ .name = e.key_ptr.*, .n = e.value_ptr.* }) catch return null;
-    std.mem.sort(Pair, list.items, {}, struct {
-        fn lt(_: void, a: Pair, c: Pair) bool {
-            return a.n > c.n;
-        }
-    }.lt);
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    for (list.items, 0..) |e, i| {
-        if (i > 0) out.appendSlice(allocator, " · ") catch return null;
-        const seg = std.fmt.allocPrint(allocator, "{d}×{s}", .{ e.n, e.name }) catch return null;
-        defer allocator.free(seg);
-        out.appendSlice(allocator, seg) catch return null;
-    }
-    return out.toOwnedSlice(allocator) catch null;
-}
-
 const scoped_recall_mod = @import("metacodes-internal").kg.scoped_recall;
 
 /// 打印某个 root(kg_root/kg_inbox)的 frontier。返回是否显示了内容(供"全空"提示)。
@@ -4974,97 +4564,6 @@ fn printKgRootFrontier(allocator: std.mem.Allocator, kg: anytype, projects_dir: 
     return true;
 }
 
-fn handleGoal(app: *app_mod.App, rest: []const u8) !void {
-    switch (parseGoalCommand(rest)) {
-        .view => {
-            printGoal(app);
-            return;
-        },
-        .help => {
-            printGoalHelp();
-            return;
-        },
-        .clear => {
-            app.goal_state.clearInMemory();
-            app.persistGoal();
-            cmd_output.print("Goal cleared.\n", .{});
-            return;
-        },
-        .set => |objective| {
-            app.goal_state.setNew(objective, null) catch |err| {
-                printGoalError(err);
-                return;
-            };
-            app.persistGoal();
-            cmd_output.print("Goal set.\n", .{});
-            printGoal(app);
-            return;
-        },
-        .edit => |objective| {
-            app.goal_state.editObjective(objective) catch |err| {
-                printGoalError(err);
-                return;
-            };
-            app.persistGoal();
-            cmd_output.print("Goal updated.\n", .{});
-            printGoal(app);
-            return;
-        },
-        .budget => |budget| {
-            app.goal_state.setBudget(budget) catch |err| {
-                printGoalError(err);
-                return;
-            };
-            app.persistGoal();
-            printGoal(app);
-            return;
-        },
-        .pause => {
-            applyGoalAction(app, .pause);
-            return;
-        },
-        .resume_goal => {
-            applyGoalAction(app, .activate);
-            return;
-        },
-        .complete => {
-            applyGoalAction(app, .complete);
-            return;
-        },
-        .blocked => {
-            applyGoalAction(app, .block);
-            return;
-        },
-        .invalid => {},
-    }
-    cmd_output.print("usage: /goal [view|set <objective>|edit <objective>|budget <tokens|none>|pause|resume|complete|blocked|clear]\n", .{});
-}
-
-fn applyGoalAction(app: *app_mod.App, action: goal_mod.Action) void {
-    app.goal_state.apply(action) catch |err| {
-        printGoalError(err);
-        return;
-    };
-    app.persistGoal();
-    printGoal(app);
-}
-
-fn printGoal(app: *const app_mod.App) void {
-    const g = app.goal_state.current orelse {
-        cmd_output.print("No goal set. Use /goal set <objective>.\n", .{});
-        return;
-    };
-    cmd_output.print("\x1b[1mGoal\x1b[0m [{s}]\n", .{@tagName(g.status)});
-    cmd_output.print("  id:      {s}\n", .{g.id[0..]});
-    cmd_output.print("  target:  {s}\n", .{g.objective});
-    if (g.token_budget) |budget| {
-        const remaining: u64 = if (g.tokens_used >= budget) 0 else budget - g.tokens_used;
-        cmd_output.print("  budget:  {d} tokens ({d} used, {d} left)\n", .{ budget, g.tokens_used, remaining });
-    } else {
-        cmd_output.print("  budget:  none ({d} tokens used)\n", .{g.tokens_used});
-    }
-}
-
 fn printGoalHelp() void {
     cmd_output.print(
         \\Goal commands:
@@ -5079,92 +4578,8 @@ fn printGoalHelp() void {
     , .{});
 }
 
-fn printGoalError(err: anyerror) void {
-    const msg = switch (err) {
-        error.EmptyObjective => "empty objective",
-        error.ObjectiveTooLong => "objective is longer than 4000 characters",
-        error.InvalidObjective => "objective is not valid UTF-8",
-        error.NoGoal => "no goal set",
-        error.InvalidBudget => "invalid budget",
-        error.GoalNotActive => "only an active goal can be paused",
-        error.BudgetExhausted => "the token budget is used up; raise it with /goal budget <tokens> or clear it with /goal budget none",
-        error.GoalComplete => "the goal is complete; /goal resume reopens it",
-        else => @errorName(err),
-    };
-    cmd_output.print("\x1b[31m/goal failed: {s}\x1b[0m\n", .{msg});
-}
-
 pub const LoopCommand = loop_control.Command;
 pub const parseLoopCommand = loop_control.parse;
-
-fn handleLoop(app: *app_mod.App, loop_remaining: *u32, rest: []const u8) void {
-    switch (parseLoopCommand(rest)) {
-        .status => {
-            printLoopStatus(app, loop_remaining.*);
-            return;
-        },
-        .off => {
-            loop_remaining.* = 0;
-            _ = app.cron_registry.stopWakeup();
-            cmd_output.print("Loop continuation stopped.\n", .{});
-            return;
-        },
-        .on => |n| {
-            if (app.goal_state.current == null) {
-                cmd_output.print("Set a goal first: /goal set <objective>\n", .{});
-                return;
-            }
-            if (app.goal_state.current.?.status != .active) {
-                cmd_output.print("Goal must be active before loop continuation can start.\n", .{});
-                return;
-            }
-            loop_remaining.* = n;
-            printLoopStatus(app, loop_remaining.*);
-            return;
-        },
-        .invalid => {},
-    }
-    cmd_output.print("usage: /loop [status|on [max-continuations]|off]\n", .{});
-}
-
-fn printLoopStatus(app: *const app_mod.App, loop_remaining: u32) void {
-    cmd_output.print("Loop continuation: {s}", .{if (loop_remaining > 0) "on" else "off"});
-    if (loop_remaining > 0) cmd_output.print(" ({d} remaining)", .{loop_remaining});
-    if (app.cron_registry.pendingWakeup()) |job| cmd_output.print(" (next wakeup at unix {d})", .{job.next_fire_unix});
-    cmd_output.print("\n", .{});
-    if (app.goal_state.current) |g| {
-        cmd_output.print("Goal status: {s}\n", .{@tagName(g.status)});
-    } else {
-        cmd_output.print("No goal set.\n", .{});
-    }
-}
-
-fn nextLoopRemaining(app: *const app_mod.App, loop_remaining: u32, queued_count: usize) ?u32 {
-    const goal_status = if (app.goal_state.current) |g| g.status else null;
-    return nextLoopRemainingInput(.{
-        .loop_enabled = loop_remaining > 0,
-        .loop_remaining = loop_remaining,
-        .queued_count = queued_count,
-        .goal_status = goal_status,
-        .aborted = app.abort.isAborted(),
-        .wakeup_pending = app.cron_registry.pendingWakeup() != null,
-    });
-}
-
-fn runLoopContinuation(host: *const TurnHost, remaining_after: u32) !void {
-    const app = host.app;
-    const allocator = host.allocator;
-    const g = if (app.goal_state.current) |*g| g else return;
-    const remaining = host.loop_remaining;
-    remaining.* = remaining_after;
-    const prompt = try goal_mod.continuationPrompt(allocator, g);
-    defer allocator.free(prompt);
-    cmd_output.print("\x1b[2m[loop continuation: {d} remaining]\x1b[0m\n", .{remaining.*});
-    try runTurn(host, .macro, prompt);
-    if (remaining.* == 0) {
-        cmd_output.print("\x1b[2m[loop continuation stopped: limit reached]\x1b[0m\n", .{});
-    }
-}
 
 pub const LoopGateInput = struct {
     loop_enabled: bool,
@@ -5191,15 +4606,6 @@ fn nextLoopRemainingInput(input_state: LoopGateInput) ?u32 {
         .aborted = input_state.aborted,
         .wakeup_pending = input_state.wakeup_pending,
     }).nextRemaining();
-}
-
-/// The agent loop charged the goal (`App.goal_meter`); a budget it used up
-/// ends `/loop` continuation.
-fn stopLoopIfGoalLimited(app: *app_mod.App, loop_remaining: *u32) void {
-    const g = app.goal_state.current orelse return;
-    if (g.status != .budget_limited or loop_remaining.* == 0) return;
-    loop_remaining.* = 0;
-    cmd_output.print("\x1b[2m[goal budget reached]\x1b[0m\n", .{});
 }
 
 fn runEphemeral(app: *app_mod.App, allocator: std.mem.Allocator, prompt: []const u8) ![]u8 {
@@ -6237,14 +5643,6 @@ const StartupSuggestionGit = struct {
     }
 };
 
-/// 取终端行数(失败回退 24)。
-fn termRows() usize {
-    if (platform_term.windowSize(1)) |sz| {
-        if (sz.rows > 0) return sz.rows;
-    }
-    return 24;
-}
-
 /// Ctrl+G:把当前 buffer 写临时文件,开 $VISUAL/$EDITOR 编辑,读回。
 /// 实现移到 input.externalEdit(与 AskUserQuestion preview note 共用),此处转发。
 fn externalEdit(allocator: std.mem.Allocator, current: []const u8) ![]u8 {
@@ -6272,50 +5670,6 @@ fn stopSelectedAgent(app: *app_mod.App, region: *render_region_mod.RenderRegion)
     cmd_output.print("\r\x1b[2K\x1b[33m[stopped agent {s}]\x1b[0m\n", .{snaps[sel - 1].desc});
 }
 
-fn printTaskList(app: *app_mod.App) void {
-    const tasks = app.tasks.tasks.items;
-    cmd_output.print("\r\x1b[2K", .{}); // 清当前行
-    if (tasks.len == 0) {
-        cmd_output.print("\x1b[2m(no tasks)\x1b[0m\n", .{});
-    } else {
-        cmd_output.print("\x1b[1mTasks ({d}):\x1b[0m\n", .{tasks.len});
-        var shown: usize = 0;
-        for (tasks) |t| {
-            if (t.status == .deleted) continue;
-            if (shown >= 5) {
-                cmd_output.print("  \x1b[2m... more\x1b[0m\n", .{});
-                break;
-            }
-            const icon = switch (t.status) {
-                .pending => "\x1b[90m○\x1b[0m", // 灰圈
-                .in_progress => "\x1b[33m◐\x1b[0m", // 黄半
-                .completed => "\x1b[32m✓\x1b[0m", // 绿勾:完成
-                .deleted => unreachable,
-            };
-            cmd_output.print("  {s} {s}\n", .{ icon, t.subject });
-            shown += 1;
-        }
-    }
-
-    // 后台 subagent jobs(独立于 todo 任务):running/done/failed/killed。
-    if (app.agent_jobs) |*reg| {
-        const snaps = reg.snapshotJobsInScope(app.allocator, app.agentJobScope()) catch return;
-        defer @import("metacodes-internal").core.agent_job_registry.AgentJobRegistry.freeSnapshots(app.allocator, snaps);
-        if (snaps.len == 0) return;
-        cmd_output.print("\x1b[1mSubagents ({d}):\x1b[0m\n", .{snaps.len});
-        for (snaps) |s| {
-            const icon = switch (s.status) {
-                .running => "\x1b[33m◐\x1b[0m", // 黄半:跑
-                .done => "\x1b[32m●\x1b[0m", // 绿实:完成
-                .failed => "\x1b[31m✗\x1b[0m", // 红叉:失败
-                .killed => "\x1b[90m○\x1b[0m", // 灰:终止
-            };
-            const label = if (s.desc.len > 0) s.desc else s.id;
-            cmd_output.print("  {s} {s} \x1b[2m({d} turns, {d} tool calls)\x1b[0m\n", .{ icon, label, s.turns, s.tool_calls });
-        }
-    }
-}
-
 /// ! shell mode:执行 shell 命令,实时输出 + 加入对话上下文(不经模型审批/解释)。
 fn handleShellMode(app: *app_mod.App, allocator: std.mem.Allocator, command: []const u8) !void {
     if (command.len == 0) return;
@@ -6334,26 +5688,6 @@ fn handleShellMode(app: *app_mod.App, allocator: std.mem.Allocator, command: []c
     cmd_output.print("{s}", .{text});
 }
 
-/// 检查到期 cron,逐个把其 prompt 作为 user message 注入并跑一轮 agent_loop。
-fn fireDueCrons(host: *const TurnHost) !void {
-    const app = host.app;
-    const allocator = host.allocator;
-    // Without a model a due prompt stays due (#484).
-    if (app.unbound() != null) return;
-    const due = app.cron_registry.collectDue(allocator, std.math.maxInt(usize)) catch return;
-    defer {
-        for (due) |p| allocator.free(p);
-        allocator.free(due);
-    }
-    for (due) |prompt| {
-        cmd_output.print("\x1b[2m[cron fired]\x1b[0m {s}\n", .{prompt});
-        try app.conversation.appendText(.user, prompt);
-        try runTurn(host, .macro, null);
-    }
-}
-
-/// An interrupted turn, as Claude Code marks it: `⎿  Interrupted · What
-/// should metacodes do instead?`, dim.
 fn printInterrupted() void {
     const th = session_theme.theme;
     cmd_output.print("  {s}{s}  Interrupted · What should metacodes do instead?{s}\n", .{ th.dim, th.gutter, th.reset });
