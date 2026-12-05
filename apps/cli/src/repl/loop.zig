@@ -990,6 +990,9 @@ const AbiStart = struct {
 
 const AbiSessionId = union(enum) { new: []const u8, saved: []const u8 };
 
+const unbound_credential = "none";
+const unbound_model = "unbound";
+
 fn abiRoute(app: *app_mod.App) error{ProviderNotOnAbi}!abi_session.Route {
     const provider_code: u32, const base_url: []const u8 = switch (app.config.provider_kind) {
         .anthropic => .{ sdk.types.PROVIDER_ANTHROPIC, app.api_client.base_url },
@@ -997,12 +1000,13 @@ fn abiRoute(app: *app_mod.App) error{ProviderNotOnAbi}!abi_session.Route {
         .gemini => .{ sdk.types.PROVIDER_GEMINI, app.gemini_client.?.base_url },
         .bedrock => return error.ProviderNotOnAbi,
     };
+    const unbound = app.unbound() != null;
     return .{
         .provider_kind_code = provider_code,
         .protocol_kind_code = if (app.config.provider_kind == .openai and app.config.openai_protocol == .responses) sdk.types.OPENAI_PROTOCOL_RESPONSES else sdk.types.PROTOCOL_DEFAULT,
         .base_url = base_url,
-        .api_key = app.api_key,
-        .model = app.activeModel(),
+        .api_key = if (unbound or app.api_key.len == 0) unbound_credential else app.api_key,
+        .model = if (unbound or app.activeModel().len == 0) unbound_model else app.activeModel(),
     };
 }
 
