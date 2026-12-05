@@ -16,6 +16,7 @@ const SwarmContext = @import("context.zig").SwarmContext;
 const SpawnRequest = @import("context.zig").SpawnRequest;
 const team_mod = @import("team.zig");
 const mailbox = @import("mailbox.zig");
+const member_mail = @import("member_mail.zig");
 const teammate_mod = @import("teammate.zig");
 const model_tiers_mod = @import("metacodes-ai").api.model_tiers;
 const types_mod = @import("metacodes-ai").types;
@@ -488,26 +489,12 @@ pub fn pollMemberInbox(allocator: std.mem.Allocator, sw: *SwarmContext) !?[]u8 {
     const inbox = team_mod.inboxPath(sw.state_root, sw.team_sanitized, sw.self_name, &inbox_buf);
     var unread = mailbox.readUnread(allocator, inbox) catch return null;
     defer unread.deinit();
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(allocator);
-    var consumed: std.ArrayList(mailbox.Message) = .empty;
-    defer consumed.deinit(allocator);
-    for ([_]bool{ true, false }) |from_lead| {
-        for (unread.items.items) |*m| {
-            if (std.mem.eql(u8, m.from, team_mod.TEAM_LEAD_NAME) != from_lead) continue;
-            if (mailbox.classify(allocator, m.text) != .plain) continue;
-            try consumed.append(allocator, m.*);
-            if (!plainMessageMatchesCurrentMember(allocator, sw, m)) continue;
-            const wire = try mailbox.formatForModel(allocator, m);
-            defer allocator.free(wire);
-            if (out.items.len > 0) try out.appendSlice(allocator, "\n\n");
-            try out.appendSlice(allocator, wire);
-        }
-    }
-    if (consumed.items.len == 0) return null;
-    try mailbox.markReadAt(allocator, inbox, consumed.items);
-    if (out.items.len == 0) return null;
-    return try out.toOwnedSlice(allocator);
+    var cfg_buf: [std.fs.max_path_bytes]u8 = undefined;
+    return member_mail.takePlainMail(allocator, inbox, &unread, mailRecipient(sw, &cfg_buf));
+}
+
+fn mailRecipient(sw: *const SwarmContext, cfg_buf: []u8) member_mail.Recipient {
+    return .{ .team_session = sw.session, .self_name = sw.self_name, .config_path = sw.configPath(cfg_buf) };
 }
 
 pub fn pollLeadInbox(allocator: std.mem.Allocator, sw: *SwarmContext) !?[]u8 {
@@ -528,6 +515,8 @@ pub fn pollLeadInbox(allocator: std.mem.Allocator, sw: *SwarmContext) !?[]u8 {
     defer out.deinit(allocator);
     var consumed: std.ArrayList(mailbox.Message) = .empty;
     defer consumed.deinit(allocator);
+    var cfg_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const recipient = mailRecipient(sw, &cfg_buf);
 
     for (unread.items.items) |*m| {
         const kind = mailbox.classify(allocator, m.text);
@@ -536,7 +525,7 @@ pub fn pollLeadInbox(allocator: std.mem.Allocator, sw: *SwarmContext) !?[]u8 {
                 // Plain messages are routed work products too. Reject old
                 // mailbox entries and delayed same-name senders unless their
                 // persisted session+lease still names the current member.
-                if (!plainMessageMatchesCurrentMember(allocator, sw, m)) {
+                if (!member_mail.plainSenderMatches(allocator, recipient, m)) {
                     consumed.append(allocator, m.*) catch {};
                     continue;
                 }
@@ -652,31 +641,6 @@ fn idleNotificationMatchesCurrentMember(allocator: std.mem.Allocator, sw: *const
     const cfg = sw.configPath(&cfg_buf);
     var tf = team_mod.load(allocator, cfg) orelse return false;
     defer tf.deinit();
-    const member = tf.findMember(name) orelse return false;
-    const member_session = member.session_id orelse return false;
-    const member_lease = member.lease_id orelse return false;
-    return std.mem.eql(u8, member_session, session.asSlice()) and
-        std.mem.eql(u8, member_lease, lease.asSlice());
-}
-
-fn plainMessageMatchesCurrentMember(allocator: std.mem.Allocator, sw: *const SwarmContext, m: *const mailbox.Message) bool {
-    const raw_session = m.session_id orelse return false;
-    const raw_lease = m.lease_id orelse return false;
-    const session = @import("metacodes-kernel").session_id.SessionId.fromSlice(raw_session) orelse return false;
-    const lease = @import("metacodes-kernel").session_id.SessionId.fromSlice(raw_lease) orelse return false;
-    if (!std.mem.eql(u8, session.asSlice(), sw.session.asSlice())) return false;
-
-    var name_buf: [64]u8 = undefined;
-    const name = team_mod.sanitizeAgentName(m.from, &name_buf);
-    var cfg_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const cfg = sw.configPath(&cfg_buf);
-    var tf = team_mod.load(allocator, cfg) orelse return false;
-    defer tf.deinit();
-    if (std.mem.eql(u8, name, team_mod.TEAM_LEAD_NAME)) {
-        const lead_session = tf.lead_session_id orelse return false;
-        return std.mem.eql(u8, lead_session, session.asSlice()) and
-            std.mem.eql(u8, lease.asSlice(), session.asSlice());
-    }
     const member = tf.findMember(name) orelse return false;
     const member_session = member.session_id orelse return false;
     const member_lease = member.lease_id orelse return false;

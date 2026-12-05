@@ -35,6 +35,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const agent_loop = @import("../core/agent_loop.zig");
 const mailbox = @import("mailbox.zig");
+const member_mail = @import("member_mail.zig");
 const team_mod = @import("team.zig");
 const swarm_ctx = @import("context.zig");
 const util_time = @import("metacodes-base").util.time;
@@ -274,7 +275,7 @@ fn waitForWork(
             for (unread.items.items) |*m| {
                 if (mailbox.classify(a, m.text) != .shutdown_request) continue;
                 if (!std.mem.eql(u8, m.from, team_mod.TEAM_LEAD_NAME) or
-                    !leadMessageMatchesCurrentSession(m, session))
+                    !member_mail.leadMessageMatchesSession(m, session))
                 {
                     const bad = [1]mailbox.Message{m.*};
                     mailbox.markReadAt(a, inbox, &bad) catch {};
@@ -284,70 +285,11 @@ fn waitForWork(
                 mailbox.markReadAt(a, inbox, &one) catch {};
                 return null; // 优雅退出
             }
-            // plain:lead 优先 + peer FIFO。
-            var out: std.ArrayList(u8) = .empty;
-            defer out.deinit(a);
-            var consumed: std.ArrayList(mailbox.Message) = .empty;
-            defer consumed.deinit(a);
-            for ([_]bool{ true, false }) |lead_pass| {
-                for (unread.items.items) |*m| {
-                    const is_lead = std.mem.eql(u8, m.from, team_mod.TEAM_LEAD_NAME);
-                    if (is_lead != lead_pass) continue;
-                    if (mailbox.classify(a, m.text) != .plain) continue;
-                    if (!plainMessageMatchesCurrentMember(a, config_path, self_name, session, m)) {
-                        consumed.append(a, m.*) catch {};
-                        continue;
-                    }
-                    const wire = mailbox.formatForModel(a, m) catch continue;
-                    defer a.free(wire);
-                    if (out.items.len > 0) out.appendSlice(a, "\n\n") catch {};
-                    out.appendSlice(a, wire) catch {};
-                    consumed.append(a, m.*) catch {};
-                }
-            }
-            if (consumed.items.len > 0) {
-                mailbox.markReadAt(a, inbox, consumed.items) catch {};
-                return out.toOwnedSlice(a) catch null;
-            }
+            const recipient: member_mail.Recipient = .{ .team_session = session, .self_name = self_name, .config_path = config_path };
+            if (member_mail.takePlainMail(a, inbox, &unread, recipient) catch null) |prompt| return prompt;
         }
         util_time.sleepMs(POLL_MS);
     }
-}
-
-fn leadMessageMatchesCurrentSession(m: *const mailbox.Message, session: SessionId) bool {
-    const raw_session = m.session_id orelse return false;
-    const raw_lease = m.lease_id orelse return false;
-    const sender_session = SessionId.fromSlice(raw_session) orelse return false;
-    const sender_lease = SessionId.fromSlice(raw_lease) orelse return false;
-    return std.mem.eql(u8, sender_session.asSlice(), session.asSlice()) and
-        std.mem.eql(u8, sender_lease.asSlice(), session.asSlice());
-}
-
-fn plainMessageMatchesCurrentMember(
-    a: std.mem.Allocator,
-    config_path: []const u8,
-    self_name: []const u8,
-    session: SessionId,
-    m: *const mailbox.Message,
-) bool {
-    const raw_session = m.session_id orelse return false;
-    const raw_lease = m.lease_id orelse return false;
-    const sender_session = SessionId.fromSlice(raw_session) orelse return false;
-    const sender_lease = SessionId.fromSlice(raw_lease) orelse return false;
-    if (!std.mem.eql(u8, sender_session.asSlice(), session.asSlice())) return false;
-    var name_buf: [64]u8 = undefined;
-    const sender = team_mod.sanitizeAgentName(m.from, &name_buf);
-    if (std.mem.eql(u8, sender, team_mod.TEAM_LEAD_NAME)) {
-        return std.mem.eql(u8, sender_lease.asSlice(), session.asSlice());
-    }
-    if (std.mem.eql(u8, sender, self_name)) return false;
-    var tf = team_mod.load(a, config_path) orelse return false;
-    defer tf.deinit();
-    const member = tf.findMember(sender) orelse return false;
-    const member_session = member.session_id orelse return false;
-    const member_lease = member.lease_id orelse return false;
-    return std.mem.eql(u8, member_session, sender_session.asSlice()) and
-        std.mem.eql(u8, member_lease, sender_lease.asSlice());
 }
 
 fn sendNotice(

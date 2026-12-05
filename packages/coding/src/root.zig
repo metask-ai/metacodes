@@ -220,6 +220,7 @@ pub const skills = struct {
 pub const swarm = struct {
     pub const context = @import("swarm/context.zig");
     pub const mailbox = @import("swarm/mailbox.zig");
+    pub const member_mail = @import("swarm/member_mail.zig");
     pub const team = @import("swarm/team.zig");
     pub const teammate = @import("swarm/teammate.zig");
     pub const teammate_process = @import("swarm/teammate_process.zig");
