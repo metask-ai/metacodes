@@ -2000,11 +2000,13 @@ fn startTeammates(host: *const TurnHost) void {
     const config = host.start.config(app, .{ .new = "" }) catch return;
     const project = app.project_dir_or_empty();
     const worktrees = app.config.teammate_out_of_process and project.len > 0;
+    const worktree_policy = if (worktrees) abiRunPolicyJson(app, host.allocator, false) catch return else "";
+    defer if (worktrees) host.allocator.free(worktree_policy);
     host.team.fulfil(.{
         .lead = host.frontend.session(),
         .config = config,
         .placement = if (worktrees)
-            .{ .worktree = .{ .state_root = app.stateRoot(), .repo_root = project } }
+            .{ .worktree = .{ .state_root = app.stateRoot(), .repo_root = project, .run_policy_json = worktree_policy } }
         else
             .shared,
         .max_turns = maxTurnsFromEnv(),

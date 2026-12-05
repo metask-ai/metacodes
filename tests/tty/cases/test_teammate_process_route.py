@@ -386,7 +386,7 @@ def test_a_message_the_lead_sends_after_the_teammate_reported_starts_its_next_tu
     assert len(lead) >= 6, "the lead was not woken by the second report: %d requests" % len(lead)
 
 
-def test_a_process_teammate_in_its_worktree_has_the_leads_skills_and_configured_mcp(bin_path):
+def test_a_process_teammate_in_its_worktree_has_the_leads_skills_but_not_the_mcp_servers_started_in_the_leads_checkout(bin_path):
     if os.name == "nt":
         raise SkipTest("process teammates are POSIX-only")
     mock_mcp = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
@@ -409,6 +409,6 @@ def test_a_process_teammate_in_its_worktree_has_the_leads_skills_and_configured_
         bodies = list(providers.teammate_bodies)
     assert bodies, "the process teammate sent no request"
     first = json.dumps(bodies[0])
-    assert "mcp__wt__echo" in first, "the teammate in its worktree has no configured MCP tool"
+    assert "mcp__wt__echo" not in first, "the teammate in its worktree was given MCP servers that run in the lead's checkout"
     assert "LEAD_ONLY_SKILL_DESCRIPTION" in first, "the teammate in its worktree does not see the lead's skills"
     _assert_worktree_gone(env, project)
