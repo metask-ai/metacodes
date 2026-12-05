@@ -128,8 +128,11 @@ pub const InputControl = struct {
     background: *const fn (*anyopaque) void,
 };
 
+pub const KG_WAIT_VERB = "Starting TinyKG";
+
 pub const TuiBackend = struct {
     region: *RenderRegion,
+    verb_before_wait: ?[]const u8 = null,
     /// 工具卡渲染所需(renderStart/renderResult)。null → 卡渲染跳过(等价无 theme)。
     theme: ?*const Theme = null,
     alloc: ?std.mem.Allocator = null,
@@ -449,9 +452,20 @@ pub const TuiBackend = struct {
             .environment_fault => |f| self.noteEnvironmentFault(f),
             .output_segment_end => |e| self.endSegment(e),
             .stream_done => self.endStream(),
-            .progress, .usage, .file_changes, .thinking_discarded, .input_adopted, .run_state, .model_error, .permission_provenance, .prompt_manifest, .goal_updated, .notification => {},
+            .run_state => |state| self.noteRunState(state),
+            .progress, .usage, .file_changes, .thinking_discarded, .input_adopted, .model_error, .permission_provenance, .prompt_manifest, .goal_updated, .notification => {},
             .stream_begin, .ui_request_pending, .ui_request_resolved, .config_changed, .session_lifecycle, .agent_lifecycle, .tasks_changed => {},
             .diag_turn_begin, .diag_turn_end, .diag_model_request, .diag_compact_request, .diag_compact_begin, .diag_compact_end, .diag_tool_stage, .diag_breaker_tripped, .diag_cache_break, .diag_continuation, .context_projection, .policy_decision, .diag_run_end => {},
+        }
+    }
+
+    fn noteRunState(self: *TuiBackend, state: sdk.protocol.RunState) void {
+        const waiting_on_graph = state.phase == .waiting and state.waiting_for == .knowledge_graph;
+        if (waiting_on_graph and self.verb_before_wait == null) {
+            self.verb_before_wait = self.region.setSpinnerVerb(KG_WAIT_VERB);
+        } else if (!waiting_on_graph) {
+            if (self.verb_before_wait) |previous| _ = self.region.setSpinnerVerb(previous);
+            self.verb_before_wait = null;
         }
     }
 

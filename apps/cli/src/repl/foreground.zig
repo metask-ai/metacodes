@@ -337,13 +337,6 @@ pub const Frontend = struct {
         return true;
     }
 
-    pub fn syncPermissionRules(self: *Frontend, rules: *const sdk.types.PermissionRuleSetV1, version: u64) Error!void {
-        const entry = self.current;
-        if (entry.permission_rules_version == version) return;
-        try entry.session.updatePermissionRules(rules);
-        entry.permission_rules_version = version;
-    }
-
     pub fn standsIn(self: *const Frontend) StandIn {
         return self.current.stands_in;
     }
@@ -441,7 +434,6 @@ const Entry = struct {
     route: model_switch.Synced,
     stands_in: StandIn = .none,
     skill_policy_version: u64 = 0,
-    permission_rules_version: u64 = 0,
     main_label: [80]u8 = undefined,
     main_label_len: usize = 0,
     main_started_ms: i64 = 0,
@@ -455,7 +447,6 @@ const Entry = struct {
             .diagnostics = config.callback_flags & sdk.types.CALLBACK_FLAG_DIAGNOSTIC_EVENTS != 0,
             .route = .{ .gpa = gpa },
             .skill_policy_version = config.skill_policy_version,
-            .permission_rules_version = config.permission_rules_version,
         };
         self.route.store(openedTarget(config)) catch |err| {
             gpa.destroy(self);

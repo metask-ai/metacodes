@@ -155,7 +155,6 @@ pub fn questionResponse(gpa: std.mem.Allocator, questions: []const sdk.protocol.
 fn askPermission(backend: *TuiBackend, request: sdk.protocol.PermissionRequest) PermissionChoice {
     const tool = request.tool.name;
     const app = backend.currentApp() orelse return backend.askPermission(tool, request.arguments_json, request.hard_to_undo, false);
-    if (permission_rules.deniedForSession(app, tool)) return .deny_tool_session;
     const choice = backend.askPermission(tool, request.arguments_json, request.hard_to_undo, TuiBackend.alwaysComesBack(app));
     switch (choice) {
         .allow_always => permission_rules.rememberAllow(app, tool),
@@ -165,10 +164,16 @@ fn askPermission(backend: *TuiBackend, request: sdk.protocol.PermissionRequest) 
     return choice;
 }
 
+fn offered(request: sdk.protocol.PermissionRequest, response: sdk.protocol.PermissionChoice) bool {
+    return std.mem.indexOfScalar(sdk.protocol.PermissionChoice, request.responses, response) != null;
+}
+
 pub fn permissionResponse(request: sdk.protocol.PermissionRequest, choice: PermissionChoice) !sdk.protocol.PermissionResponse {
     const selected: sdk.protocol.PermissionChoice = switch (choice) {
-        .allow_once, .allow_always => .allow_once,
-        .deny_once, .deny_tool_session => .deny_once,
+        .allow_once => .allow_once,
+        .deny_once => .deny_once,
+        .allow_always => if (offered(request, .allow_tool)) .allow_tool else .allow_once,
+        .deny_tool_session => if (offered(request, .deny_tool)) .deny_tool else .deny_once,
     };
     return .{ .permission = selected, .request_id = request.request_id, .policy_generation = request.policy_generation };
 }

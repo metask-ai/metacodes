@@ -88,7 +88,6 @@ pub const Config = struct {
     callback_flags: u64 = 0,
     persist_transcript: bool = true,
     permission_rules: ?*const wire.PermissionRuleSetV1 = null,
-    permission_rules_version: u64 = 0,
     auth_scheme: AuthScheme = .{},
     dialect: ?Dialect = null,
     skill_catalog: ?*wire.SkillCatalogHandle = null,
@@ -549,12 +548,6 @@ pub const Session = struct {
         const status = self.api.sessionControl().updatePermissionMode()(self.handle, code, &diagnostic);
         try self.settle(status, &diagnostic);
         try self.refresh();
-    }
-
-    pub fn updatePermissionRules(self: *Session, rules: *const wire.PermissionRuleSetV1) Error!void {
-        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
-        const status = self.api.sessionControl().updatePermissionRules()(self.handle, rules, &diagnostic);
-        try self.settle(status, &diagnostic);
     }
 
     pub fn pollEvents(self: *Session) Error!void {

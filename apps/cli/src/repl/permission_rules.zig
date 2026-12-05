@@ -30,14 +30,9 @@ pub fn rememberDeny(app: *app_mod.App, tool: []const u8) void {
     app.session_rules.rememberDeny(tool);
 }
 
-pub fn deniedForSession(app: *app_mod.App, tool: []const u8) bool {
-    return app.session_rules.isDenied(tool);
-}
-
 pub const Rules = struct {
     arena: std.heap.ArenaAllocator,
     set: sdk.types.PermissionRuleSetV1,
-    version: u64 = 1,
     remembered: usize = 0,
 
     pub fn create(gpa: std.mem.Allocator, lists: Lists) error{OutOfMemory}!*Rules {
