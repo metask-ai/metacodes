@@ -252,11 +252,18 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     var frontend = try foreground.Frontend.open(allocator, kernel.api, kernel.runtime, try abi_start.config(app, first_id), .{ .ctx = &abi_start, .send = printAbiNotice });
     defer frontend.close() catch {};
 
+    var synced_route: model_switch.Synced = .{ .gpa = allocator };
+    defer synced_route.deinit();
+    synced_route.store(abiRouteTarget(app) catch unreachable) catch {
+        synced_route.pending = true;
+    };
+
     var loop_remaining: u32 = 0;
     const turn_host: TurnHost = .{
         .app = app,
         .frontend = &frontend,
         .mcp = &mcp_client,
+        .route = &synced_route,
         .loop_remaining = &loop_remaining,
         .allocator = allocator,
         .tty = tty,
@@ -285,6 +292,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
 
         // Idle point: nothing reads the model catalog between turns.
         app.adoptModelCatalogRefresh();
+        _ = syncAbiRoute(&turn_host);
 
         // 检查到期的 cron 任务 —— 把它们的 prompt 作为 user message 注入并跑一轮
         try fireDueCronsAbi(&turn_host);
@@ -949,22 +957,17 @@ const AbiStart = struct {
     }
 
     fn config(self: *const AbiStart, app: *app_mod.App, session_id: AbiSessionId) error{ProviderNotOnAbi}!abi_session.Config {
-        const provider_code: u32, const base_url: []const u8 = switch (app.config.provider_kind) {
-            .anthropic => .{ sdk.types.PROVIDER_ANTHROPIC, app.api_client.base_url },
-            .openai => .{ sdk.types.PROVIDER_OPENAI, app.openai_client.?.base_url orelse "" },
-            .gemini => .{ sdk.types.PROVIDER_GEMINI, app.gemini_client.?.base_url },
-            .bedrock => return error.ProviderNotOnAbi,
-        };
+        const route = try abiRoute(app);
         const project_dir = app.project_dir_or_empty();
         return .{
-            .provider_kind_code = provider_code,
-            .protocol_kind_code = if (app.config.provider_kind == .openai and app.config.openai_protocol == .responses) sdk.types.OPENAI_PROTOCOL_RESPONSES else sdk.types.PROTOCOL_DEFAULT,
+            .provider_kind_code = route.provider_kind_code,
+            .protocol_kind_code = route.protocol_kind_code,
             .permission_mode_code = abiPermissionCode(app.permMode()),
-            .api_key = app.api_key,
-            .base_url = base_url,
+            .api_key = route.api_key,
+            .base_url = route.base_url,
             .workspace_root = if (project_dir.len > 0) project_dir else app.cwdAbs(),
             .workspace_home = app.homeDir(),
-            .model = app.activeModel(),
+            .model = route.model,
             .allowed_tools = if (app.config.agent_teams) &team_tools else &host_tools.builtin,
             .saved_session_id = switch (session_id) {
                 .saved => |id| id,
@@ -986,6 +989,50 @@ const AbiStart = struct {
 };
 
 const AbiSessionId = union(enum) { new: []const u8, saved: []const u8 };
+
+fn abiRoute(app: *app_mod.App) error{ProviderNotOnAbi}!abi_session.Route {
+    const provider_code: u32, const base_url: []const u8 = switch (app.config.provider_kind) {
+        .anthropic => .{ sdk.types.PROVIDER_ANTHROPIC, app.api_client.base_url },
+        .openai => .{ sdk.types.PROVIDER_OPENAI, app.openai_client.?.base_url orelse "" },
+        .gemini => .{ sdk.types.PROVIDER_GEMINI, app.gemini_client.?.base_url },
+        .bedrock => return error.ProviderNotOnAbi,
+    };
+    return .{
+        .provider_kind_code = provider_code,
+        .protocol_kind_code = if (app.config.provider_kind == .openai and app.config.openai_protocol == .responses) sdk.types.OPENAI_PROTOCOL_RESPONSES else sdk.types.PROTOCOL_DEFAULT,
+        .base_url = base_url,
+        .api_key = app.api_key,
+        .model = app.activeModel(),
+    };
+}
+
+fn abiRouteTarget(app: *app_mod.App) error{ProviderNotOnAbi}!model_switch.Target {
+    return .{
+        .route = try abiRoute(app),
+        .effort = if (app.config.reasoning_effort) |effort| effort.name() else null,
+    };
+}
+
+fn syncAbiRoute(host: *const TurnHost) bool {
+    const synced = host.route;
+    const target = abiRouteTarget(host.app) catch {
+        synced.pending = true;
+        cmd_output.print("\x1b[33mBedrock is not available on this path yet; the session stays on its previous model.\x1b[0m\n", .{});
+        return false;
+    };
+    if (!synced.pending and synced.matches(target)) return true;
+    model_switch.apply(host.frontend.session(), target) catch |err| {
+        synced.pending = true;
+        const why = host.frontend.session().lastRefusal();
+        cmd_output.print("\x1b[33mThe model change has not reached the session yet ({s}); it is retried before the next turn.\x1b[0m\n", .{if (why.len > 0) why else @errorName(err)});
+        return false;
+    };
+    synced.store(target) catch {
+        synced.pending = true;
+        return false;
+    };
+    return true;
+}
 
 fn startAbi(app: *app_mod.App, gpa: std.mem.Allocator) error{OutOfMemory}!AbiStart {
     var team = std.mem.zeroes(sdk.types.TeamConfigV1);
@@ -1021,6 +1068,7 @@ const TurnHost = struct {
     app: *app_mod.App,
     frontend: *foreground.Frontend,
     mcp: *mcp_status.Client,
+    route: *model_switch.Synced,
     loop_remaining: *u32,
     allocator: std.mem.Allocator,
     tty: bool,
@@ -1160,6 +1208,10 @@ fn refreshAbiCredential(host: *const TurnHost) void {
     if (!refreshed) return;
     host.frontend.updateCredential(app.api_key) catch |err| {
         cmd_output.print("\x1b[33mwarning: the refreshed credential could not be handed to every session ({s})\x1b[0m\n", .{@errorName(err)});
+        return;
+    };
+    host.route.storeCredential(app.api_key) catch {
+        host.route.pending = true;
     };
 }
 
@@ -1184,6 +1236,11 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     }
 
     refreshAbiCredential(host);
+    if (!syncAbiRoute(host)) {
+        if (gen_region) |r| leaveGenerationRegion(app, r);
+        cmd_output.print("\x1b[31mThis turn did not start: the session is not on the selected model yet.\x1b[0m\n", .{});
+        return;
+    }
 
     var integrity_report = run_policy.IntegrityReport.init(allocator);
     defer integrity_report.deinit();

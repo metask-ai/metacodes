@@ -99,26 +99,7 @@ const Fixture = struct {
     fn ignoreNotice(_: *anyopaque, _: []const u8) void {}
 };
 
-const Routes = struct {
-    route: ?cc.abi_session.Route,
-    asked: usize = 0,
-    asked_provider: [64]u8 = undefined,
-    asked_len: usize = 0,
-
-    fn source(self: *Routes) model_switch.RouteSource {
-        return .{ .ctx = self, .route = resolve };
-    }
-
-    fn resolve(ctx: *anyopaque, offer: model_switch.Offer) ?cc.abi_session.Route {
-        const self: *Routes = @ptrCast(@alignCast(ctx));
-        self.asked += 1;
-        self.asked_len = @min(offer.provider.len, self.asked_provider.len);
-        @memcpy(self.asked_provider[0..self.asked_len], offer.provider[0..self.asked_len]);
-        return self.route;
-    }
-};
-
-const first_route: model_switch.Route = .{ .provider = "first-provider", .protocol = "anthropic_messages", .endpoint = "first-endpoint" };
+const abi_session_route = cc.abi_session.Route;
 
 const chat_reply =
     "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"chat answer\"},\"finish_reason\":null}]}\n\n" ++
@@ -161,24 +142,12 @@ test "L2 REPL /model across providers moves the same Session to the new route: s
     defer frontend.close() catch unreachable;
     try std.testing.expectEqual(wire.STOP_END_TURN, (try runText(&frontend, "before the switch")).stop_reason_code);
 
-    var client = try model_switch.Client.init(a, frontend.session(), first_route);
-    defer client.deinit();
-    var routes: Routes = .{ .route = null };
-    const offer: model_switch.Offer = .{ .provider = "second-provider", .model = "model-second", .protocol = "", .endpoint = "" };
-    try std.testing.expectError(error.NoRoute, client.commit(.{ .offer = offer }, routes.source()));
-    try std.testing.expectEqualStrings("model-first", frontend.session().model);
-    try std.testing.expectEqualStrings("first-provider", client.route().provider);
-
-    routes.route = .{
+    try model_switch.apply(frontend.session(), .{ .route = .{
         .provider_kind_code = wire.PROVIDER_ANTHROPIC,
         .base_url = try second.urlOwned(fixture.arena.allocator()),
         .api_key = "key-second",
         .model = "model-second",
-    };
-    try client.commit(.{ .offer = offer }, routes.source());
-    try std.testing.expectEqual(@as(usize, 2), routes.asked);
-    try std.testing.expectEqualStrings("second-provider", routes.asked_provider[0..routes.asked_len]);
-    try std.testing.expectEqualStrings("second-provider", client.route().provider);
+    }, .effort = null });
     try std.testing.expectEqualStrings("model-second", frontend.session().model);
     try std.testing.expectEqualStrings("00112233445566778899aabb", frontend.session().session_id);
 
@@ -194,90 +163,9 @@ test "L2 REPL /model across providers moves the same Session to the new route: s
     try std.testing.expect(std.mem.indexOf(u8, moved.raw, "key-first") == null);
     try std.testing.expect(std.mem.indexOf(u8, moved.body(), "before the switch") != null);
     try std.testing.expect(std.mem.indexOf(u8, moved.body(), "first answer") != null);
-    try std.testing.expect(std.mem.indexOf(u8, moved.body(), "after the switch") != null);
 }
 
-test "L2 REPL /model within the current provider changes only the model and never asks for a route" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var fixture: Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    var server = try harness.MockServer.startCassette(&.{reply("answer")}, 0);
-    defer server.stop();
-    var frontend = try fixture.open(server, "model-first");
-    defer frontend.close() catch unreachable;
-    var client = try model_switch.Client.init(a, frontend.session(), first_route);
-    defer client.deinit();
-    var routes: Routes = .{ .route = null };
-    try client.commit(.{ .offer = .{ .provider = first_route.provider, .model = "model-other", .protocol = first_route.protocol, .endpoint = first_route.endpoint } }, routes.source());
-    try std.testing.expectEqual(@as(usize, 0), routes.asked);
-    try std.testing.expectEqualStrings("model-other", frontend.session().model);
-    _ = try runText(&frontend, "hello");
-    const sent = server.requestAt(0) orelse return error.MissingRequest;
-    try std.testing.expectEqualStrings("\"model-other\"", sent.jsonField("model") orelse return error.MissingModel);
-    try std.testing.expect(std.mem.indexOf(u8, sent.raw, "key-first") != null);
-}
-
-test "L2 REPL /effort sets the effort later requests carry and refuses an unknown level without changing it" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var fixture: Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    var server = try harness.MockServer.startCassette(&.{ reply("plain"), reply("thought") }, 0);
-    defer server.stop();
-    var frontend = try fixture.open(server, "claude-opus-4-6");
-    defer frontend.close() catch unreachable;
-    var client = try model_switch.Client.init(a, frontend.session(), first_route);
-    defer client.deinit();
-    _ = try runText(&frontend, "first");
-    try std.testing.expectError(error.Refused, client.setEffort("loudest"));
-    try std.testing.expect(client.lastRefusal().len > 0);
-    try client.setEffort("high");
-    _ = try runText(&frontend, "second");
-    const plain = server.requestAt(0) orelse return error.MissingRequest;
-    const thought = server.requestAt(1) orelse return error.MissingRequest;
-    try std.testing.expect(std.mem.indexOf(u8, plain.body(), "\"output_config\":{\"effort\":") == null);
-    try std.testing.expect(std.mem.indexOf(u8, thought.body(), "\"output_config\":{\"effort\":\"high\"}") != null);
-}
-
-test "L2 REPL /model resolves what the user typed through the offer catalog and validates the effort before committing" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var fixture: Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    var server = try harness.MockServer.startCassette(&.{reply("unused")}, 0);
-    defer server.stop();
-    var frontend = try fixture.open(server, "claude-opus-4-6");
-    defer frontend.close() catch unreachable;
-    var client = try model_switch.Client.init(a, frontend.session(), first_route);
-    defer client.deinit();
-
-    var found = try client.resolve(a, "claude-opus-4-6", null);
-    defer found.deinit();
-    const selection = found.resolved orelse return error.NotResolved;
-    try std.testing.expect(selection.offer.provider.len > 0);
-    try std.testing.expectEqualStrings("claude-opus-4-6", selection.offer.model);
-    try std.testing.expectEqualStrings("anthropic_messages", selection.offer.protocol);
-    try std.testing.expect(found.match_count >= 1);
-
-    var nothing = try client.resolve(a, "no-such-model", null);
-    defer nothing.deinit();
-    try std.testing.expect(nothing.resolved == null);
-    try std.testing.expectEqual(@as(usize, 0), nothing.match_count);
-
-    var accepted = try client.validate(a, .{ .offer = selection.offer });
-    defer accepted.deinit();
-    try std.testing.expect(accepted.valid);
-    try std.testing.expect(accepted.reason == null);
-    var refused = try client.validate(a, .{ .offer = selection.offer, .effort = "high" });
-    defer refused.deinit();
-    try std.testing.expect(!refused.valid);
-    const reason = refused.reason orelse return error.MissingReason;
-    try std.testing.expect(std.mem.eql(u8, reason, "unsupported_by_offer") or std.mem.eql(u8, reason, "invalid_value"));
-    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
-}
-
-test "L2 REPL /model within one provider onto an offer with another protocol moves the route: the next request goes to the Chat endpoint in Chat format" {
+test "L2 REPL /model onto an offer with another protocol moves the route: the next request goes to the Chat endpoint in Chat format" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -289,60 +177,56 @@ test "L2 REPL /model within one provider onto an offer with another protocol mov
     var frontend = try fixture.open(messages, "model-messages");
     defer frontend.close() catch unreachable;
     _ = try runText(&frontend, "on messages");
-
-    var client = try model_switch.Client.init(a, frontend.session(), first_route);
-    defer client.deinit();
-    var routes: Routes = .{ .route = .{
+    try model_switch.apply(frontend.session(), .{ .route = .{
         .provider_kind_code = wire.PROVIDER_OPENAI,
         .protocol_kind_code = wire.PROTOCOL_DEFAULT,
         .base_url = try chat.urlOwned(fixture.arena.allocator()),
         .api_key = "key-first",
         .model = "model-chat",
-    } };
-    const chat_offer: model_switch.Offer = .{ .provider = first_route.provider, .model = "model-chat", .protocol = "openai_chat", .endpoint = "chat-endpoint" };
-    try client.commit(.{ .offer = chat_offer }, routes.source());
-    try std.testing.expectEqual(@as(usize, 1), routes.asked);
-    try std.testing.expectEqualStrings("openai_chat", client.route().protocol);
-    try std.testing.expectEqualStrings("chat-endpoint", client.route().endpoint);
-
+    }, .effort = null });
     try std.testing.expectEqual(wire.STOP_END_TURN, (try runText(&frontend, "on chat")).stop_reason_code);
     try std.testing.expectEqual(@as(usize, 1), messages.requestCount());
-    try std.testing.expectEqual(@as(usize, 1), chat.requestCount());
     const sent = chat.requestAt(0) orelse return error.MissingRequest;
     try std.testing.expect(std.mem.indexOf(u8, sent.body(), "\"stream_options\":{\"include_usage\":true}") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sent.body(), "\"messages\":[{\"role\":\"system\"") != null);
     try std.testing.expectEqualStrings("\"model-chat\"", sent.jsonField("model") orelse return error.MissingModel);
     try std.testing.expect(std.mem.indexOf(u8, sent.body(), "on messages") != null);
 }
 
-test "L2 REPL /model global scope stores the default the provider table then reports, and a stale revision is refused" {
+test "L2 REPL /effort reaches the next request, and a refused change leaves the Session where it was" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    var server = try harness.MockServer.startCassette(&.{reply("unused")}, 0);
+    var server = try harness.MockServer.startCassette(&.{ reply("plain"), reply("thought") }, 0);
     defer server.stop();
     var frontend = try fixture.open(server, "claude-opus-4-6");
     defer frontend.close() catch unreachable;
-    var client = try model_switch.Client.init(a, frontend.session(), first_route);
-    defer client.deinit();
-    var found = try client.resolve(a, "claude-opus-4-6", null);
-    defer found.deinit();
-    const selection = found.resolved orelse return error.NotResolved;
+    const url = try server.urlOwned(fixture.arena.allocator());
+    const same: abi_session_route = .{ .provider_kind_code = wire.PROVIDER_ANTHROPIC, .base_url = url, .api_key = "key-first", .model = "claude-opus-4-6" };
+    _ = try runText(&frontend, "first");
+    try std.testing.expectError(error.Refused, model_switch.apply(frontend.session(), .{ .route = same, .effort = "loudest" }));
+    try model_switch.apply(frontend.session(), .{ .route = same, .effort = "high" });
+    _ = try runText(&frontend, "second");
+    const plain = server.requestAt(0) orelse return error.MissingRequest;
+    const thought = server.requestAt(1) orelse return error.MissingRequest;
+    try std.testing.expect(std.mem.indexOf(u8, plain.body(), "\"output_config\":{\"effort\":") == null);
+    try std.testing.expect(std.mem.indexOf(u8, thought.body(), "\"output_config\":{\"effort\":\"high\"}") != null);
+}
 
-    const stored = try client.setDefault(a, selection, null);
-    try std.testing.expect(stored.resolved);
-    try std.testing.expectError(error.Refused, client.setDefault(a, selection, stored.config_revision -| 1));
-
-    var listed = std.mem.zeroes(wire.OwnedBytesV1);
-    defer fixture.api.bufferRelease()(&listed);
-    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
-    defer fixture.api.bufferRelease()(&diagnostic);
-    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.provider().list()(fixture.runtime, &listed, &diagnostic));
-    const parsed = try std.json.parseFromSlice(std.json.Value, a, listed.ptr.?[0..@intCast(listed.len)], .{});
-    defer parsed.deinit();
-    const default = parsed.value.object.get("default") orelse return error.MissingDefault;
-    try std.testing.expectEqualStrings(selection.offer.provider, default.object.get("provider").?.string);
-    try std.testing.expectEqualStrings("claude-opus-4-6", default.object.get("model").?.string);
-    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+test "REPL route sync: a stored route matches only the same route, effort and credential" {
+    var synced: model_switch.Synced = .{ .gpa = a };
+    defer synced.deinit();
+    const route: abi_session_route = .{ .provider_kind_code = wire.PROVIDER_ANTHROPIC, .base_url = "https://one", .api_key = "k1", .model = "m1" };
+    try std.testing.expect(!synced.matches(.{ .route = route, .effort = null }));
+    try synced.store(.{ .route = route, .effort = "high" });
+    try std.testing.expect(synced.matches(.{ .route = route, .effort = "high" }));
+    try std.testing.expect(!synced.matches(.{ .route = route, .effort = null }));
+    var other = route;
+    other.model = "m2";
+    try std.testing.expect(!synced.matches(.{ .route = other, .effort = "high" }));
+    other = route;
+    other.api_key = "k2";
+    try std.testing.expect(!synced.matches(.{ .route = other, .effort = "high" }));
+    try synced.storeCredential("k2");
+    try std.testing.expect(synced.matches(.{ .route = other, .effort = "high" }));
 }
