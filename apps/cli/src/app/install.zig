@@ -281,7 +281,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
     if (options.self_check) try selfCheck(arena, outcome, log);
     if (switch_from_legacy) {
         const old_root = try std.fs.path.join(arena, &.{ prefix, "state" });
-        try log.print("shared state: {s}\nprevious state: {s} (use a leading --state-dir with that path to resume its sessions)\n", .{ resolved_root, old_root });
+        try log.print("shared state: {s}\nprevious state: {s} (config, credentials and sessions remain there; use a leading --state-dir to reopen them)\n", .{ resolved_root, old_root });
     }
     return outcome;
 }

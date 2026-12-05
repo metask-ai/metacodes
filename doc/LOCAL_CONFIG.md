@@ -44,10 +44,11 @@ metacodes --state-dir "$HOME/.local/opt/metacodes/state" --resume <session-id>
 ```
 
 On Windows, use the original `%LOCALAPPDATA%\Programs\metacodes\state`
-path with the same leading flag. Use the flag with an interactive start to find the ID with
-`/resume`. The old directory remains part of the install prefix. Back it up
-before uninstalling. An explicit install-time `--state-dir` is kept on
-subsequent upgrades.
+path with the same leading flag. Use the flag with an interactive start to find
+the ID with `/resume`. On macOS/Linux, `install.sh --uninstall` refuses to remove
+a prefix that still contains old state after switching to an outside root.
+Move the old directory outside the prefix first. An explicit install-time
+`--state-dir` is kept on subsequent upgrades.
 
 `metacodes doctor` shows the state root and the file. `metacodes install` and
 `metacodes update` write a template, `.env.example`, beside it, with one line

@@ -301,6 +301,15 @@ uninstall() {
     awk 'ENVIRON["P"] != "" && index($0, ENVIRON["P"]) {print $1}' | tr '\n' ' ')
   [ -z "$running" ] || die "processes still run from $phys (pids: $running); stop them first (its \`kgd\`, open sessions)"
   recorded=$(sed -n 's/.*"state_root": *"\([^"]*\)".*/\1/p' "$record" | head -n 1)
+  outside_state=0
+  case "$recorded" in
+    "$phys"|"$phys/"*|"$prefix"|"$prefix/"*) ;;
+    /*) outside_state=1 ;;
+  esac
+  if [ "$outside_state" = 1 ] && [ -d "$phys/state" ] && [ ! -L "$phys/state" ]; then
+    legacy_entries=$(ls -A "$phys/state") || die "cannot inspect previous state in $phys/state; not removing the install"
+    [ -z "$legacy_entries" ] || die "previous state remains in $phys/state; move it outside the install prefix or back it up and remove the original before uninstalling"
+  fi
   if [ -n "$link" ]; then
     launcher="$link/$link_name"
     if [ -f "$launcher" ] && [ ! -L "$launcher" ] &&
@@ -313,10 +322,11 @@ uninstall() {
     fi
   fi
   rm -rf "$phys"
-  case "$recorded" in
-    /*) note "removed $phys; its state root $recorded is outside it and kept" ;;
-    *) note "removed $phys, including its state root" ;;
-  esac
+  if [ "$outside_state" = 1 ]; then
+    note "removed $phys; its state root $recorded is outside it and kept"
+  else
+    note "removed $phys, including its state root"
+  fi
 }
 
 main() {

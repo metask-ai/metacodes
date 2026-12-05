@@ -166,6 +166,30 @@ class InstallShTest(unittest.TestCase):
         argv = argv_file.read_text(encoding="utf-8").splitlines() if argv_file.exists() else None
         return completed.returncode, completed.stderr, argv
 
+    def test_uninstall_protects_previous_state_after_switch_to_shared_state(self):
+        prefix = self.prefix("0.6.0")
+        shared = self.tmp / "home" / ".metacodes"
+        shared.mkdir()
+        shared_session = shared / "shared-session"
+        shared_session.touch()
+        record = prefix / "etc" / "metacodes" / "install.json"
+        record.write_text(record.read_text(encoding="utf-8").replace('"state_root": "state"', f'"state_root": "{shared}"'), encoding="utf-8")
+        legacy = prefix / "state"
+        legacy.mkdir()
+        old_session = legacy / ".old-session"
+        old_session.write_text("history", encoding="utf-8")
+
+        code, err, _ = self.install(None, prefix, "--uninstall")
+        self.assertNotEqual(code, 0, err)
+        self.assertIn(f"previous state remains in {legacy.resolve()}", err)
+        self.assertEqual(old_session.read_text(encoding="utf-8"), "history")
+
+        old_session.rename(self.tmp / "saved-session")
+        code, err, _ = self.install(None, prefix, "--uninstall")
+        self.assertEqual(code, 0, err)
+        self.assertFalse(prefix.exists())
+        self.assertTrue(shared_session.is_file())
+
     def test_only_standard_releases_with_support_receive_shared_state(self):
         home = self.tmp / "home"
         prefix = home / ".local" / "opt" / "metacodes"

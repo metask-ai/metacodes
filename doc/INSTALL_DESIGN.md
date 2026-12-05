@@ -149,7 +149,9 @@ home directory's `.metacodes` instead. Other fresh installs use
 `--state-dir` on CLI invocations. Rerun the installer script to switch an
 existing standard install to this default. `metacodes update` uses the
 recorded root. CI runs both scripts on the verified release unit, and
-release.yml on the archives it publishes.
+release.yml on the archives it publishes. For an isolated install with no
+local config or stored credentials, `install.sh` suggests how to reuse an
+existing authenticated home state directory.
 
 `install.sh` obtains the unit one of three ways:
 
@@ -193,8 +195,10 @@ got the unit — `--release-base <the base it downloaded from>`, or with `--dev`
 selection) removes an install: only a prefix holding this product's install
 record, never while a process runs from it, together with its launcher when
 that launcher is this install's own. A state root inside the prefix goes with
-it, including an old `<prefix>/state` directory. An outside root such as
-`~/.metacodes` is kept.
+it when it is still the active state root. An outside root such as
+`~/.metacodes` is kept. With an outside root, uninstall refuses to remove the
+prefix while its old `state` directory still has files. Move the old state
+outside the prefix before uninstalling.
 
 ## 5. Kernels in release builds
 
