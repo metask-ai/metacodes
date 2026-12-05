@@ -26,6 +26,7 @@ const ephemeral_query = @import("metacodes-internal").core.ephemeral_query;
 const input = @import("input.zig");
 const copy_select = @import("tui/copy_select.zig");
 const complete = @import("complete.zig");
+const session_intent = @import("../session_intent.zig");
 const paste_mod = @import("paste.zig");
 const history_mod = @import("history.zig");
 const user_echo = @import("user_echo.zig");
@@ -366,24 +367,6 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         if (shaped) beginCommandBlock(trimmed);
         defer if (shaped) cmd_output.end();
 
-        // 命令派发（不走多行累加）
-        if (std.mem.eql(u8, trimmed, "/exit") or std.mem.eql(u8, trimmed, "exit")) {
-            cmd_output.print("Goodbye!\n", .{});
-            break;
-        }
-        if (std.mem.eql(u8, trimmed, "/help")) {
-            if (shaped) {
-                var arena = std.heap.ArenaAllocator.init(allocator);
-                defer arena.deinit();
-                const catalog = slashCatalog(arena.allocator(), app);
-                var help: dialogs.HelpDialog = .{ .catalog = catalog, .term_rows = terminalRows() };
-                runDialog(dialogs.HelpDialog, &help, app);
-                printDismissed("Help dialog dismissed");
-            } else {
-                printReport(app, writeHelpReport);
-            }
-            continue;
-        }
         // 行首单独 `?` → 快捷键帮助(对齐 CC `?` for shortcuts)。仅整行 trim 后 == "?" 触发,
         // 不拦截含 ? 的正常句子。
         // 注:tty 下 `?` 由 dispatch 即时拦截 → 非模态 footer 区展开(help_open,见 ui.zig),
@@ -392,347 +375,366 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             printReport(app, writeShortcutsReport);
             continue;
         }
-        if (std.mem.eql(u8, trimmed, "/clear")) {
-            // Claude Code: a new session with empty context. The old one stays
-            // on disk under its id (/resume); background work keeps running.
-            app.clearConversation();
-            if (shaped) {
-                // The screen restarts at the banner with the command under it.
-                cmd_output.dropEcho();
-                cmd_output.end();
-                turn_host.region.?.resetScreen();
-                printBanner(app);
-                if (renderEcho(trimmed)) |echo| {
-                    defer std.heap.c_allocator.free(echo);
-                    turn_host.region.?.emitScrollback(echo);
-                }
-            } else {
-                cmd_output.print("Started a new session with empty context.\n", .{});
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/tools")) {
-            // Servers that have all reported are registered first, so their tools are listed.
-            if (app.startupSettled()) app.publishMcpServers() catch |err| {
-                cmd_output.print("{s}MCP tools could not be registered: {s}{s}\n", .{ session_theme.theme.danger, @errorName(err), session_theme.theme.reset });
-            };
-            var builtin_tools = app.builtinTools();
-            while (builtin_tools.next()) |t| {
-                cmd_output.print("  \x1b[32m{s}\x1b[0m - {s}\n", .{ t.name, t.description });
-            }
-            // 动态工具（Skill / MCP）
-            for (app.dyn_registry.entries.items) |e| {
-                cmd_output.print("  \x1b[36m{s}\x1b[0m - {s}\n", .{ e.name, e.description });
-            }
-            if (app.mcpStartupInFlight() != null) {
-                const progress_now = app.mcp_status.snapshot();
-                cmd_output.print("  \x1b[2m(MCP tools load with your first message: {d} of {d} servers still connecting; see /mcp)\x1b[0m\n", .{ progress_now.total - progress_now.settled, progress_now.total });
-            }
-            continue;
-        }
-        if (test_hooks.handle(app, allocator, &msg_queue, tty, trimmed)) continue;
-        if (std.mem.eql(u8, trimmed, "/skills")) {
-            if (shaped) {
-                runSkillsDialog(app);
-            } else {
-                printReport(app, writeSkillsReport);
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/hooks")) {
-            printReport(app, writeHooksReport);
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/compact")) {
-            // U11:经 SessionService.compact(canonical 命令面),渲染留此。
-            // 投影:len() 不变(原始不删),真正收缩的是活跃窗口 → 显示活跃计数,否则 N→N 误导用户。
-            printCompactReport(app, svc.compact().data.compact);
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/goal") or std.mem.startsWith(u8, trimmed, "/goal ")) {
-            const rest = std.mem.trim(u8, trimmed[5..], " \t");
-            try handleGoal(app, rest);
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/loop") or std.mem.startsWith(u8, trimmed, "/loop ")) {
-            const rest = std.mem.trim(u8, trimmed[5..], " \t");
-            handleLoop(app, rest);
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/retry")) {
-            if (refusedUnbound(app)) continue;
-            // U11:回卷(丢弃最后 user 之后的回合)经 service;run 提交留宿主。
-            if (svc.prepareRetry().run != null) {
-                try runTurn(&turn_host, .macro, null);
-            } else {
-                cmd_output.print("\x1b[33mNo user message to retry\x1b[0m\n", .{});
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/edit") or std.mem.startsWith(u8, trimmed, "/edit ")) {
-            // Issue #432: edit one of the user's messages and rerun from it.
-            // Rewinding the conversation is the service's; the run is ours.
-            const rest = std.mem.trim(u8, trimmed["/edit".len..], " \t");
-            if (rest.len == 0) {
-                var listing: std.Io.Writer.Allocating = .init(allocator);
-                defer listing.deinit();
-                session_service.writeEditableMessages(&listing.writer, &app.conversation) catch {};
-                cmd_output.print("{s}", .{listing.written()});
-                continue;
-            }
-            if (refusedUnbound(app)) continue;
-            const d = svc.prepareEdit(rest);
-            if (d.run != null) {
-                cmd_output.print("\x1b[2mRewound to your message {s}; rerunning with the edited text.\x1b[0m\n", .{rest[0 .. std.mem.indexOfAny(u8, rest, " \t") orelse rest.len]});
-                try runTurn(&turn_host, .prompt, null);
-            } else {
-                var buf: [256]u8 = undefined;
-                cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{d.outcome.render(&buf)});
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/kg") or std.mem.startsWith(u8, trimmed, "/kg ")) {
-            const rest = std.mem.trim(u8, trimmed[3..], " \t");
-            try handleKg(app, allocator, rest);
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/status")) {
-            printStatus(app);
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/feedback") or std.mem.startsWith(u8, trimmed, "/feedback ")) {
-            feedback_flow.startSuggestion(app, std.mem.trim(u8, trimmed["/feedback".len..], " \t"));
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/bug") or std.mem.startsWith(u8, trimmed, "/bug ")) {
-            feedback_flow.startBug(std.mem.trim(u8, trimmed["/bug".len..], " \t"));
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/cost")) {
-            const u = app.usage;
-            cmd_output.print(
-                \\Total cost:  ${d:.4}
-                \\Usage:       {d} input, {d} output, {d} cache read, {d} cache write
-                \\Model:       {s}
-                \\
-            , .{ u.costUsd(app.activeModel()), u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens, app.displayModel() });
-            continue;
-        }
-        // issue #16:`/models` 选的是**凭证**(账号 API key),不是路由。路由选择归
-        // `/model` / Ctrl+O 的跨 UI picker;两者是不同的问题,合并会让"换账号"和
-        // "换模型"互相顶掉。picker 的 credential 阶段尚未落地(见架构文档未实现清单)。
-        if (std.mem.eql(u8, trimmed, "/models")) {
-            if (app.hasAccountKeyList()) {
-                cmd_output.print("/models is an interactive account-key picker: type it and use the menu. Use /model (or Ctrl+O) to choose a provider, model, and channel.\n", .{});
-            } else {
-                cmd_output.print("/models chooses one of the Metask account's API keys, and this session has no account key list. Use /model (or Ctrl+O) to choose a provider, model, and channel.\n", .{});
-            }
-            continue;
-        }
-        // /model [name] —— 无参开 picker;有参走文本选择器(向后兼容)
-        if (std.mem.eql(u8, trimmed, "/model") or std.mem.startsWith(u8, trimmed, "/model ")) {
-            const rest = std.mem.trim(u8, trimmed[6..], " \t");
-            if (rest.len == 0) {
-                app.pending_overlay = .model_picker;
-                continue;
-            }
-            try handleModel(app, allocator, rest);
-            continue;
-        }
-        // issue #16:transcript 查看器从 Ctrl+O 移到 Ctrl+X Ctrl+O,`/transcript`
-        // 是等价的可发现入口——绑定变了,可达性不能变。
-        // issue #33:`/login <provider>` 调内核 OAuth 流程(loopback PKCE 或设备码),
-        // 登录落到 `metacodes login --provider` 写的同一个 store。流程期间 REPL 阻塞,
-        // 与 CLI 阻塞终端一样。
-        if (std.mem.eql(u8, trimmed, "/login") or std.mem.startsWith(u8, trimmed, "/login ")) {
-            const rest = std.mem.trim(u8, trimmed[6..], " \t");
-            if (shaped) try handleLoginDialog(app, rest) else try handleLogin(app, allocator, rest);
-            continue;
-        }
-        // #485: `/logout` signs out of Metask (both sign-ins) and moves the
-        // session to the provider `.env` configures, or to none;
-        // `/logout <provider>` forgets the key `/login <provider>` stored.
-        if (std.mem.eql(u8, trimmed, "/logout") or std.mem.startsWith(u8, trimmed, "/logout ")) {
-            handleLogout(app, std.mem.trim(u8, trimmed["/logout".len..], " \t"));
-            continue;
-        }
-        // issue #16:`/providers` 列出当前所有路由;`/providers refresh` 重新拉取
-        // 配置里声明的 provider catalog(失败保留旧 catalog——陈旧目录远好过空目录)。
-        if (std.mem.eql(u8, trimmed, "/providers") or std.mem.startsWith(u8, trimmed, "/providers ")) {
-            const rest = std.mem.trim(u8, trimmed[10..], " \t");
-            try handleProviders(app, allocator, rest);
-            continue;
-        }
-        // issue #16:`/alias` 是本地路由别名。pinned 跨 catalog 刷新恒指同一条路由;
-        // floating 在新 catalog 上重解析,并记下落到了哪里。
-        if (std.mem.eql(u8, trimmed, "/alias") or std.mem.startsWith(u8, trimmed, "/alias ")) {
-            const rest = std.mem.trim(u8, trimmed[6..], " \t");
-            try handleAlias(app, rest);
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/transcript")) {
-            app.pending_overlay = .transcript;
-            continue;
-        }
-        // /effort [level] —— 无参显示当前 reasoning_effort 与当前路由可选的档位;有参切换(只收路由声明的档位)
-        if (std.mem.eql(u8, trimmed, "/effort") or std.mem.startsWith(u8, trimmed, "/effort ")) {
-            const rest = std.mem.trim(u8, trimmed[7..], " \t");
-            try handleEffort(app, allocator, rest);
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/mode") or std.mem.startsWith(u8, trimmed, "/mode ")) {
-            handleModeCmd(&svc, std.mem.trim(u8, trimmed["/mode".len..], " \t"));
-            continue;
-        }
-        // /resume [id] —— 无参列最近 10 个 session；有参加载
-        if (std.mem.eql(u8, trimmed, "/resume") or std.mem.startsWith(u8, trimmed, "/resume ")) {
-            const rest = std.mem.trim(u8, trimmed[7..], " \t");
-            if (try handleResume(app, allocator, rest)) |resumed| {
-                if (shaped) {
-                    // Claude Code redraws the screen as the resumed session:
-                    // the banner and its conversation, then this command and
-                    // what it restored.
-                    cmd_output.dropEcho();
-                    cmd_output.end();
-                    turn_host.region.?.resetScreen();
-                    printBanner(app);
-                    replayConversation(app, allocator, turn_host.region.?);
-                    beginCommandBlock(trimmed);
-                }
-                printResumed(app, resumed);
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/doctor")) {
-            try handleDoctor(app, allocator);
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/config") or std.mem.startsWith(u8, trimmed, "/config ")) {
-            const rest = std.mem.trim(u8, trimmed[7..], " \t");
-            try handleConfigCmd(app, allocator, rest);
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/init")) {
-            if (refusedUnbound(app)) continue;
-            // 对齐 cc:prompt 型命令——注入指令让模型扫码库写 CLAUDE.md(走正常 agent_loop)。
-            const d = svc.submitMacro(session_service.INIT_PROMPT);
-            if (d.run != null) {
-                try runTurn(&turn_host, .macro, null);
-            } else {
-                var obuf: [96]u8 = undefined;
-                cmd_output.print("\x1b[31m/init failed: {s}\x1b[0m\n", .{d.outcome.render(&obuf)});
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/mcp") or std.mem.startsWith(u8, trimmed, "/mcp ")) {
-            const rest = std.mem.trim(u8, trimmed["/mcp".len..], " \t");
-            if (rest.len == 0) {
-                try handleMcp(app);
-            } else if (parseMcpReconnect(rest)) |target| {
-                try handleMcpReconnect(&turn_host, target);
-            } else {
-                cmd_output.print("usage: /mcp [reconnect [<server>]]\n", .{});
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/teamwork") or std.mem.startsWith(u8, trimmed, "/teamwork ") or std.mem.startsWith(u8, trimmed, "/teamwork\n")) {
-            teamwork.handle(app, allocator, &teamwork_session, std.mem.trim(u8, trimmed["/teamwork".len..], " \t\r\n"), teamwork_reader.reader());
-            continue;
-        }
-        // /btw <question>:侧问,不进对话历史(用临时 conversation 跑一次)
-        if (std.mem.eql(u8, trimmed, "/btw") or std.mem.startsWith(u8, trimmed, "/btw ")) {
-            const question = std.mem.trim(u8, trimmed["/btw".len..], " \t");
-            if (refusedUnbound(app)) continue;
-            if (question.len > 0 and !try awaitMcpServers(&turn_host)) continue;
-            try handleBtw(app, allocator, question);
-            continue;
-        }
-        // /recap:生成会话一行总结(不进历史)
-        if (std.mem.eql(u8, trimmed, "/recap")) {
-            if (refusedUnbound(app)) continue;
-            if (app.conversation.len() >= 2 and !try awaitMcpServers(&turn_host)) continue;
-            try handleRecap(app, allocator);
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/agents")) {
-            printReport(app, writeAgentsReport);
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/permissions")) {
-            handlePermissions(app);
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/theme") or std.mem.startsWith(u8, trimmed, "/theme ")) {
-            const rest = std.mem.trim(u8, trimmed[6..], " \t");
-            handleTheme(app, rest);
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/terminal-setup") or std.mem.startsWith(u8, trimmed, "/terminal-setup ")) {
-            handleTerminalSetup(app, allocator, std.mem.trim(u8, trimmed["/terminal-setup".len..], " \t"));
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/add-dir") or std.mem.startsWith(u8, trimmed, "/add-dir ")) {
-            const rest = std.mem.trim(u8, trimmed[8..], " \t");
-            if (rest.len == 0) {
-                cmd_output.print("Usage: /add-dir <path>\n", .{});
-            } else {
-                const o = svc.addDirectory(rest); // U11:经 service
-                if (o.ok) {
-                    cmd_output.print("Added working directory {s}\n", .{rest});
-                } else {
-                    cmd_output.print("{s}Could not add {s}: {s}{s}\n", .{ session_theme.theme.danger, rest, o.data.err_name, session_theme.theme.reset });
-                }
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/memory") or std.mem.startsWith(u8, trimmed, "/memory ")) {
-            const rest = std.mem.trim(u8, trimmed[7..], " \t");
-            try handleMemory(app, allocator, rest);
-            continue;
-        }
-
+        const intent = session_intent.parse(trimmed);
         // ! shell mode:直接执行 shell 命令,输出加入对话上下文(不走模型)
-        if (trimmed.len > 1 and trimmed[0] == '!') {
+        if (intent == .shell and intent.shell.len > 0) {
             // The command's output hangs off `⎿` under its echo, as Claude
             // Code shows bash mode.
             if (tty) beginCommandBlock("");
             defer if (tty) cmd_output.end();
-            try handleShellMode(app, allocator, std.mem.trim(u8, trimmed[1..], " \t"));
+            try handleShellMode(app, allocator, intent.shell);
             continue;
         }
-        // /commit 和 /review：把预置 prompt 注入为 user message，走正常 agent_loop 路径
-        // (U11:注入经 service.submitMacro,prompt 常量归 session_service——web/daemon 同源)
-        if (std.mem.eql(u8, trimmed, "/commit")) {
-            if (refusedUnbound(app)) continue;
-            const d = svc.submitMacro(session_service.COMMIT_PROMPT);
-            if (d.run != null) {
-                try runTurn(&turn_host, .macro, null);
-            } else {
-                var obuf: [96]u8 = undefined;
-                cmd_output.print("\x1b[31m/commit failed: {s}\x1b[0m\n", .{d.outcome.render(&obuf)});
+        command: {
+            if (intent != .command) break :command;
+            const command = intent.command;
+            const spec = session_intent.verbSpec(command.id());
+            if (!spec.terminal) break :command;
+            if (spec.test_only) {
+                if (test_hooks.handle(app, allocator, &msg_queue, tty, trimmed)) continue;
+                break :command;
             }
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/review")) {
-            if (refusedUnbound(app)) continue;
-            const d = svc.submitMacro(session_service.REVIEW_PROMPT);
-            if (d.run != null) {
-                try runTurn(&turn_host, .macro, null);
-            } else {
-                var obuf: [96]u8 = undefined;
-                cmd_output.print("\x1b[31m/review failed: {s}\x1b[0m\n", .{d.outcome.render(&obuf)});
+            if (!spec.takes_args and command.args.len > 0) {
+                cmd_output.print("/{s} takes no arguments\n", .{command.verb});
+                continue;
             }
-            continue;
+            switch (command.id()) {
+                .exit => {
+                    cmd_output.print("Goodbye!\n", .{});
+                    break;
+                },
+                .help => {
+                    if (shaped) {
+                        var arena = std.heap.ArenaAllocator.init(allocator);
+                        defer arena.deinit();
+                        const catalog = slashCatalog(arena.allocator(), app);
+                        var help: dialogs.HelpDialog = .{ .catalog = catalog, .term_rows = terminalRows() };
+                        runDialog(dialogs.HelpDialog, &help, app);
+                        printDismissed("Help dialog dismissed");
+                    } else {
+                        printReport(app, writeHelpReport);
+                    }
+                    continue;
+                },
+                .clear => {
+                    // Claude Code: a new session with empty context. The old one stays
+                    // on disk under its id (/resume); background work keeps running.
+                    app.clearConversation();
+                    if (shaped) {
+                        // The screen restarts at the banner with the command under it.
+                        cmd_output.dropEcho();
+                        cmd_output.end();
+                        turn_host.region.?.resetScreen();
+                        printBanner(app);
+                        if (renderEcho(trimmed)) |echo| {
+                            defer std.heap.c_allocator.free(echo);
+                            turn_host.region.?.emitScrollback(echo);
+                        }
+                    } else {
+                        cmd_output.print("Started a new session with empty context.\n", .{});
+                    }
+                    continue;
+                },
+                .tools => {
+                    // Servers that have all reported are registered first, so their tools are listed.
+                    if (app.startupSettled()) app.publishMcpServers() catch |err| {
+                        cmd_output.print("{s}MCP tools could not be registered: {s}{s}\n", .{ session_theme.theme.danger, @errorName(err), session_theme.theme.reset });
+                    };
+                    var builtin_tools = app.builtinTools();
+                    while (builtin_tools.next()) |t| {
+                        cmd_output.print("  \x1b[32m{s}\x1b[0m - {s}\n", .{ t.name, t.description });
+                    }
+                    // 动态工具（Skill / MCP）
+                    for (app.dyn_registry.entries.items) |e| {
+                        cmd_output.print("  \x1b[36m{s}\x1b[0m - {s}\n", .{ e.name, e.description });
+                    }
+                    if (app.mcpStartupInFlight() != null) {
+                        const progress_now = app.mcp_status.snapshot();
+                        cmd_output.print("  \x1b[2m(MCP tools load with your first message: {d} of {d} servers still connecting; see /mcp)\x1b[0m\n", .{ progress_now.total - progress_now.settled, progress_now.total });
+                    }
+                    continue;
+                },
+                .skills => {
+                    if (shaped) {
+                        runSkillsDialog(app);
+                    } else {
+                        printReport(app, writeSkillsReport);
+                    }
+                    continue;
+                },
+                .hooks => {
+                    printReport(app, writeHooksReport);
+                    continue;
+                },
+                .compact => {
+                    // U11:经 SessionService.compact(canonical 命令面),渲染留此。
+                    // 投影:len() 不变(原始不删),真正收缩的是活跃窗口 → 显示活跃计数,否则 N→N 误导用户。
+                    printCompactReport(app, svc.compact().data.compact);
+                    continue;
+                },
+                .goal => {
+                    try handleGoal(app, command.args);
+                    continue;
+                },
+                .loop => {
+                    handleLoop(app, command.args);
+                    continue;
+                },
+                .retry => {
+                    if (refusedUnbound(app)) continue;
+                    // U11:回卷(丢弃最后 user 之后的回合)经 service;run 提交留宿主。
+                    if (svc.prepareRetry().run != null) {
+                        try runTurn(&turn_host, .macro, null);
+                    } else {
+                        cmd_output.print("\x1b[33mNo user message to retry\x1b[0m\n", .{});
+                    }
+                    continue;
+                },
+                .edit => {
+                    // Issue #432: edit one of the user's messages and rerun from it.
+                    // Rewinding the conversation is the service's; the run is ours.
+                    const rest = command.args;
+                    if (rest.len == 0) {
+                        var listing: std.Io.Writer.Allocating = .init(allocator);
+                        defer listing.deinit();
+                        session_service.writeEditableMessages(&listing.writer, &app.conversation) catch {};
+                        cmd_output.print("{s}", .{listing.written()});
+                        continue;
+                    }
+                    if (refusedUnbound(app)) continue;
+                    const d = svc.prepareEdit(rest);
+                    if (d.run != null) {
+                        cmd_output.print("\x1b[2mRewound to your message {s}; rerunning with the edited text.\x1b[0m\n", .{rest[0 .. std.mem.indexOfAny(u8, rest, " \t") orelse rest.len]});
+                        try runTurn(&turn_host, .prompt, null);
+                    } else {
+                        var buf: [256]u8 = undefined;
+                        cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{d.outcome.render(&buf)});
+                    }
+                    continue;
+                },
+                .kg => {
+                    try handleKg(app, allocator, command.args);
+                    continue;
+                },
+                .status => {
+                    printStatus(app);
+                    continue;
+                },
+                .feedback => {
+                    feedback_flow.startSuggestion(app, command.args);
+                    continue;
+                },
+                .bug => {
+                    feedback_flow.startBug(command.args);
+                    continue;
+                },
+                .cost => {
+                    const u = app.usage;
+                    cmd_output.print(
+                        \\Total cost:  ${d:.4}
+                        \\Usage:       {d} input, {d} output, {d} cache read, {d} cache write
+                        \\Model:       {s}
+                        \\
+                    , .{ u.costUsd(app.activeModel()), u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens, app.displayModel() });
+                    continue;
+                },
+                // issue #16:`/models` 选的是**凭证**(账号 API key),不是路由。路由选择归
+                // `/model` / Ctrl+O 的跨 UI picker;两者是不同的问题,合并会让"换账号"和
+                // "换模型"互相顶掉。picker 的 credential 阶段尚未落地(见架构文档未实现清单)。
+                .models => {
+                    if (app.hasAccountKeyList()) {
+                        cmd_output.print("/models is an interactive account-key picker: type it and use the menu. Use /model (or Ctrl+O) to choose a provider, model, and channel.\n", .{});
+                    } else {
+                        cmd_output.print("/models chooses one of the Metask account's API keys, and this session has no account key list. Use /model (or Ctrl+O) to choose a provider, model, and channel.\n", .{});
+                    }
+                    continue;
+                },
+                // /model [name] —— 无参开 picker;有参走文本选择器(向后兼容)
+                .model => {
+                    const rest = command.args;
+                    if (rest.len == 0) {
+                        app.pending_overlay = .model_picker;
+                        continue;
+                    }
+                    try handleModel(app, allocator, rest);
+                    continue;
+                },
+                // issue #16:transcript 查看器从 Ctrl+O 移到 Ctrl+X Ctrl+O,`/transcript`
+                // 是等价的可发现入口——绑定变了,可达性不能变。
+                // issue #33:`/login <provider>` 调内核 OAuth 流程(loopback PKCE 或设备码),
+                // 登录落到 `metacodes login --provider` 写的同一个 store。流程期间 REPL 阻塞,
+                // 与 CLI 阻塞终端一样。
+                .login => {
+                    const rest = command.args;
+                    if (shaped) try handleLoginDialog(app, rest) else try handleLogin(app, allocator, rest);
+                    continue;
+                },
+                // #485: `/logout` signs out of Metask (both sign-ins) and moves the
+                // session to the provider `.env` configures, or to none;
+                // `/logout <provider>` forgets the key `/login <provider>` stored.
+                .logout => {
+                    handleLogout(app, command.args);
+                    continue;
+                },
+                // issue #16:`/providers` 列出当前所有路由;`/providers refresh` 重新拉取
+                // 配置里声明的 provider catalog(失败保留旧 catalog——陈旧目录远好过空目录)。
+                .providers => {
+                    try handleProviders(app, allocator, command.args);
+                    continue;
+                },
+                // issue #16:`/alias` 是本地路由别名。pinned 跨 catalog 刷新恒指同一条路由;
+                // floating 在新 catalog 上重解析,并记下落到了哪里。
+                .alias => {
+                    try handleAlias(app, command.args);
+                    continue;
+                },
+                .transcript => {
+                    app.pending_overlay = .transcript;
+                    continue;
+                },
+                // /effort [level] —— 无参显示当前 reasoning_effort 与当前路由可选的档位;有参切换(只收路由声明的档位)
+                .effort => {
+                    try handleEffort(app, allocator, command.args);
+                    continue;
+                },
+                .mode => {
+                    handleModeCmd(&svc, command.args);
+                    continue;
+                },
+                // /resume [id] —— 无参列最近 10 个 session；有参加载
+                .@"resume" => {
+                    const rest = command.args;
+                    if (try handleResume(app, allocator, rest)) |resumed| {
+                        if (shaped) {
+                            // Claude Code redraws the screen as the resumed session:
+                            // the banner and its conversation, then this command and
+                            // what it restored.
+                            cmd_output.dropEcho();
+                            cmd_output.end();
+                            turn_host.region.?.resetScreen();
+                            printBanner(app);
+                            replayConversation(app, allocator, turn_host.region.?);
+                            beginCommandBlock(trimmed);
+                        }
+                        printResumed(app, resumed);
+                    }
+                    continue;
+                },
+                .doctor => {
+                    try handleDoctor(app, allocator);
+                    continue;
+                },
+                .config => {
+                    try handleConfigCmd(app, allocator, command.args);
+                    continue;
+                },
+                .init => {
+                    if (refusedUnbound(app)) continue;
+                    // 对齐 cc:prompt 型命令——注入指令让模型扫码库写 CLAUDE.md(走正常 agent_loop)。
+                    const d = svc.submitMacro(session_service.INIT_PROMPT);
+                    if (d.run != null) {
+                        try runTurn(&turn_host, .macro, null);
+                    } else {
+                        var obuf: [96]u8 = undefined;
+                        cmd_output.print("\x1b[31m/init failed: {s}\x1b[0m\n", .{d.outcome.render(&obuf)});
+                    }
+                    continue;
+                },
+                .mcp => {
+                    const rest = command.args;
+                    if (rest.len == 0) {
+                        try handleMcp(app);
+                    } else if (parseMcpReconnect(rest)) |target| {
+                        try handleMcpReconnect(&turn_host, target);
+                    } else {
+                        cmd_output.print("usage: /mcp [reconnect [<server>]]\n", .{});
+                    }
+                    continue;
+                },
+                .teamwork => {
+                    teamwork.handle(app, allocator, &teamwork_session, command.args, teamwork_reader.reader());
+                    continue;
+                },
+                // /btw <question>:侧问,不进对话历史(用临时 conversation 跑一次)
+                .btw => {
+                    const question = command.args;
+                    if (refusedUnbound(app)) continue;
+                    if (question.len > 0 and !try awaitMcpServers(&turn_host)) continue;
+                    try handleBtw(app, allocator, question);
+                    continue;
+                },
+                // /recap:生成会话一行总结(不进历史)
+                .recap => {
+                    if (refusedUnbound(app)) continue;
+                    if (app.conversation.len() >= 2 and !try awaitMcpServers(&turn_host)) continue;
+                    try handleRecap(app, allocator);
+                    continue;
+                },
+                .agents => {
+                    printReport(app, writeAgentsReport);
+                    continue;
+                },
+                .permissions => {
+                    handlePermissions(app);
+                    continue;
+                },
+                .theme => {
+                    handleTheme(app, command.args);
+                    continue;
+                },
+                .@"terminal-setup" => {
+                    handleTerminalSetup(app, allocator, command.args);
+                    continue;
+                },
+                .@"add-dir" => {
+                    const rest = command.args;
+                    if (rest.len == 0) {
+                        cmd_output.print("Usage: /add-dir <path>\n", .{});
+                    } else {
+                        const o = svc.addDirectory(rest); // U11:经 service
+                        if (o.ok) {
+                            cmd_output.print("Added working directory {s}\n", .{rest});
+                        } else {
+                            cmd_output.print("{s}Could not add {s}: {s}{s}\n", .{ session_theme.theme.danger, rest, o.data.err_name, session_theme.theme.reset });
+                        }
+                    }
+                    continue;
+                },
+                .memory => {
+                    try handleMemory(app, allocator, command.args);
+                    continue;
+                },
+                // /commit 和 /review：把预置 prompt 注入为 user message，走正常 agent_loop 路径
+                // (U11:注入经 service.submitMacro,prompt 常量归 session_service——web/daemon 同源)
+                .commit => {
+                    if (refusedUnbound(app)) continue;
+                    const d = svc.submitMacro(session_service.COMMIT_PROMPT);
+                    if (d.run != null) {
+                        try runTurn(&turn_host, .macro, null);
+                    } else {
+                        var obuf: [96]u8 = undefined;
+                        cmd_output.print("\x1b[31m/commit failed: {s}\x1b[0m\n", .{d.outcome.render(&obuf)});
+                    }
+                    continue;
+                },
+                .review => {
+                    if (refusedUnbound(app)) continue;
+                    const d = svc.submitMacro(session_service.REVIEW_PROMPT);
+                    if (d.run != null) {
+                        try runTurn(&turn_host, .macro, null);
+                    } else {
+                        var obuf: [96]u8 = undefined;
+                        cmd_output.print("\x1b[31m/review failed: {s}\x1b[0m\n", .{d.outcome.render(&obuf)});
+                    }
+                    continue;
+                },
+                .vim, .@"task-test", .@"task-test-done", .@"agent-test", .@"agent-test-multi", .@"agent-churn-test", .@"md-test", .@"compact-stress-test" => unreachable,
+            }
         }
+
         // 用户显式 /<skill-name> [args] 触发。所有内建 Command 已先消费，
         // 因而同名 Skill 不会劫持 /review、/commit 等产品路由。
         if (trimmed.len > 0 and trimmed[0] == '/') {
-            if (std.mem.indexOfScalar(u8, trimmed, ' ')) |head_end| {
-                if (complete.isBuiltinCommand(trimmed[0..head_end])) {
-                    cmd_output.print("{s} takes no arguments\n", .{trimmed[0..head_end]});
-                    continue;
-                }
-            }
             // A Skill run streams the model's reply straight to the terminal:
             // the echo goes first and the block closes. An unknown name gets
             // the unknown-command report in place of the echo.
