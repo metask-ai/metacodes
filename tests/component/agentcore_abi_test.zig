@@ -23914,6 +23914,49 @@ test "L2 session: a Bedrock route creates a Session that sends Converse requests
     _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), session, responses), wire.STATUS_INVALID_ARGUMENT, "unknown_protocol");
 }
 
+test "L2 run policy: request_overrides set temperature, top_p, max_tokens, prompt_cache_key, parallel_tool_calls and response_format on the Session's requests; cleared, the requests are as before" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const set_policy = fixture.api.sessionControl().setRunPolicy();
+
+    var anthropic = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer anthropic.stop();
+    const anthropic_url = try anthropic.urlOwned(a);
+    defer a.free(anthropic_url);
+    var claude: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, createControlSession(&fixture, fixture.runtime, wire.PROVIDER_ANTHROPIC, anthropic_url, fixture.settings.root, &.{}, wire.RUN_JOURNAL_EPHEMERAL, 0, &claude));
+    defer destroyTranscriptSession(&fixture, &claude);
+    try runControlText(&fixture, claude, 1, "plain");
+    const echoed = try expectProviderOk(&fixture, try sessionJson(&fixture, set_policy, claude, "{\"request_overrides\":{\"max_tokens\":1234,\"temperature\":0.5}}"));
+    try std.testing.expectEqual(@as(i64, 1234), echoed.get("request_overrides").?.object.get("max_tokens").?.integer);
+    try runControlText(&fixture, claude, 2, "overridden");
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, set_policy, claude, "{}"));
+    try runControlText(&fixture, claude, 3, "cleared");
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(anthropic, 0), "\"max_tokens\":32000,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(anthropic, 1), "\"max_tokens\":1234,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(anthropic, 2), "\"max_tokens\":32000,") != null);
+
+    var openai = try harness.MockServer.startCassette(&.{ OPENAI_FINAL_SSE, OPENAI_FINAL_SSE }, 0);
+    defer openai.stop();
+    const openai_url = try openai.urlOwned(a);
+    defer a.free(openai_url);
+    var gpt: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, createControlSession(&fixture, fixture.runtime, wire.PROVIDER_OPENAI, openai_url, fixture.settings.root, &.{}, wire.RUN_JOURNAL_EPHEMERAL, 0, &gpt));
+    defer destroyTranscriptSession(&fixture, &gpt);
+    try runControlText(&fixture, gpt, 1, "plain");
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, set_policy, gpt, "{\"request_overrides\":{\"top_p\":0.25,\"prompt_cache_key\":\"cache-kiwi\",\"parallel_tool_calls\":false,\"response_format\":\"json_object\"}}"));
+    try runControlText(&fixture, gpt, 2, "overridden");
+    const before = try requestBody(openai, 0);
+    const after = try requestBody(openai, 1);
+    try std.testing.expect(std.mem.indexOf(u8, before, "\"top_p\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, before, "\"response_format\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, after, "\"top_p\":0.25,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, after, "\"response_format\":{\"type\":\"json_object\"}") != null);
+    _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, set_policy, gpt, "{\"request_overrides\":{\"temperature\":3}}"), wire.STATUS_INVALID_ARGUMENT, "invalid_run_policy");
+}
+
 fn continueHistory(fixture: *AuthFixture, session: ?*wire.SessionHandle, run_id: u64) !void {
     var input = std.mem.zeroes(wire.RunInputV1);
     input.struct_size = @sizeOf(wire.RunInputV1);

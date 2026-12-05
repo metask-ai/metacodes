@@ -3660,7 +3660,7 @@ except `request_background`, writes a JSON result; a refusal writes
 
 | Slot | Request | Result |
 |---|---|---|
-| `session_control->set_run_policy(session, request_json, out_result_json, out_error)` | `{"cost_budget_usd","check_gate":{"command","mode","max_continuations","timeout_ms"},"isolated_verifier":{"mode","model"},"learning_turn":{"mode","task_hint"},"test_integrity":{"mode"},"stall_gate":{"mode","repeat_rounds","repeat_calls","stale_rounds"},"delivery_cadence":{"observe","first","second"},"progress_updates_observe","background_job_notifications","project_instructions","session_start_date","defer_mcp_tools","harnessmm","rsi","rsi_policy","model_tiers":{"low","mid","high"},"configured_mcp"}` | the policy in effect, every field present |
+| `session_control->set_run_policy(session, request_json, out_result_json, out_error)` | `{"cost_budget_usd","check_gate":{"command","mode","max_continuations","timeout_ms"},"isolated_verifier":{"mode","model"},"learning_turn":{"mode","task_hint"},"test_integrity":{"mode"},"stall_gate":{"mode","repeat_rounds","repeat_calls","stale_rounds"},"delivery_cadence":{"observe","first","second"},"progress_updates_observe","background_job_notifications","project_instructions","session_start_date","defer_mcp_tools","harnessmm","rsi","rsi_policy","model_tiers":{"low","mid","high"},"configured_mcp","request_overrides":{"temperature","top_p","max_tokens","prompt_cache_key","parallel_tool_calls","response_format"}}` | the policy in effect, every field present |
 | `session_control->reload_hooks(session, request_json, out_result_json, out_error)` | `{}` | `{"pre_tool_use","post_tool_use","stop","pre_compact","post_compact","problems":[{"kind","source","location","message"}]}` |
 | `session->run_shell(session, request_json, out_result_json, out_error)` | `{"command"}` | `{"result","message_position"}` |
 | `session->request_background(session, run_id, out_error)` | none | none |
@@ -3810,6 +3810,18 @@ before that call it is `invalid_run_policy` with `problem`
 Enabling it for a Session with a different workspace root is
 `invalid_run_policy`. It is mutually exclusive with a nonempty catalog MCP
 selection, whichever is set first; neither path can extend the other's authority.
+
+`request_overrides` carries the CLI's request parameter flags
+(`--temperature`, `--top-p`, `--max-tokens`, `--prompt-cache-key`,
+`--parallel-tool-calls`, `--response-format`), each null by default, which
+sends what it sent before. `temperature` is 0 to 2, `top_p` 0 to 1,
+`max_tokens` positive, `prompt_cache_key` non-empty, `response_format`
+`json_object` or `json_schema`; anything else is `invalid_run_policy` with
+`problem` `request_overrides`. They reach the Session's provider through the
+same client fields the CLI sets, so each provider dialect sends the ones it
+takes, as the CLI does (OpenAI Chat Completions sends no `max_tokens`). A change
+rebuilds the Session's provider while idle; a later `set_model` or `set_route`
+and the Session's sub-agents keep them.
 
 `harnessmm`, `rsi` and `rsi_policy` are the CLI's `--harnessmm`, `--rsi` and
 `--rsi-policy`: `rsi_policy` is the absolute path of a frozen procedural-skill

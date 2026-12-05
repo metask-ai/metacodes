@@ -19,6 +19,9 @@ empty `### Migration`.
 - `PROVIDER_BEDROCK` (4): a Session, a restored one and `set_route` can use
   Amazon Bedrock with a Bedrock API key, as the CLI does. The Python and Node
   clients take `provider="bedrock"` and read `AWS_BEARER_TOKEN_BEDROCK`.
+- The run policy takes `request_overrides` (`temperature`, `top_p`,
+  `max_tokens`, `prompt_cache_key`, `parallel_tool_calls`,
+  `response_format`), the CLI's request parameter flags.
 - `set_route` takes `auth_scheme` and `dialect`: a route's credential can be
   presented in a named header and its vendor dialect declared; a request
   without them is unchanged. `buffer_release` zeroes what it frees.

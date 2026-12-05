@@ -2175,7 +2175,7 @@ test "typed provider kind validates every public code" {
         try std.testing.expectEqual(value, try ProviderKind.fromCode(field.value));
     }
     try std.testing.expectError(error.UnknownProviderKind, ProviderKind.fromCode(0));
-    try std.testing.expectError(error.UnknownProviderKind, ProviderKind.fromCode(4));
+    try std.testing.expectError(error.UnknownProviderKind, ProviderKind.fromCode(5));
     try std.testing.expectError(
         error.UnknownProviderKind,
         ProviderKind.fromCode(std.math.maxInt(u32)),

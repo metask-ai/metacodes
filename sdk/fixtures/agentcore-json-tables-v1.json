@@ -676,6 +676,14 @@
     "rsi": false,
     "rsi_policy": null,
     "configured_mcp": false,
+    "request_overrides": {
+      "temperature": null,
+      "top_p": null,
+      "max_tokens": null,
+      "prompt_cache_key": null,
+      "parallel_tool_calls": null,
+      "response_format": null
+    },
     "model_tiers": null
   },
   "session_run_shell": {
