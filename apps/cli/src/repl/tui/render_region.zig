@@ -64,6 +64,12 @@ pub fn flushPendingOnPanic() bool {
     return region.flushForPanic();
 }
 
+pub const ModeSource = struct {
+    ctx: *anyopaque,
+    read: *const fn (ctx: *anyopaque) types.PermissionMode,
+    cycle: *const fn (ctx: *anyopaque) void,
+};
+
 pub const RenderRegion = struct {
     /// 生成期重画的合并窗口(#328,见 frame_scheduler.zig)。`merge` 非 null 时生效。
     pub const MergeWindow = struct {
@@ -212,6 +218,7 @@ pub const RenderRegion = struct {
     resize_settles_at: ?i64 = null,
     clock_ms: *const fn () i64 = util_time.nowMs,
     teamwork_board: ?*teamwork_board.Board = null,
+    mode_source: ?ModeSource = null,
     teamwork_revision: u64 = 0,
     input_marks: bool = false,
 
@@ -1166,7 +1173,7 @@ pub const RenderRegion = struct {
         const rows_start = self.scratch.writer.end;
 
         const inner_w: usize = self.innerWidth();
-        const border_color = self.borderColor(app.permMode());
+        const border_color = self.borderColor(self.permissionMode(app));
 
         // shell 模式(对齐 cc DIFF#3):buffer 以 `!` 开头 → 前缀 `!`(替 ❯),内容去掉 `!`、footer
         // 变 `! for shell mode`、placeholder 变。`! ` 与 `❯ ` 同宽(2 列),layout 用 body 不偏移。
@@ -1318,6 +1325,16 @@ pub const RenderRegion = struct {
     }
 
     /// 边框色:恒 accent(bash 模式留待 → danger)。
+    pub fn permissionMode(self: *const RenderRegion, app: *const app_mod.App) types.PermissionMode {
+        if (self.mode_source) |source| return source.read(source.ctx);
+        return app.permMode();
+    }
+
+    pub fn cyclePermissionMode(self: *RenderRegion, app: *app_mod.App) void {
+        if (self.mode_source) |source| return source.cycle(source.ctx);
+        app.cyclePermMode();
+    }
+
     fn borderColor(self: *RenderRegion, mode: types.PermissionMode) []const u8 {
         // cc 输入框边框色恒为 promptBorder,不随 permission mode 变(仅 bash 模式例外,cc-zig 暂无)。
         // mode 的视觉区分全交给 footer 的 mode part(drawFooter + status_bar.modeColor)。
@@ -1609,7 +1626,7 @@ pub const RenderRegion = struct {
             });
             return;
         }
-        const live = app.permission_ctx.modeValue();
+        const live = self.permissionMode(app);
         const mode = if (live != .default) live else self.ui.footer.mode;
         var agents: footer_widget.Agents = .{ .running = 0, .total = 0 };
         if (app.agentJobsPtr()) |reg| {
@@ -2636,7 +2653,7 @@ pub const RenderRegion = struct {
         const rows_start = self.scratch.writer.end;
 
         const inner_w: usize = self.innerWidth();
-        const border_color = self.borderColor(app.permMode());
+        const border_color = self.borderColor(self.permissionMode(app));
         const content = g.interaction.editor.view;
 
         var vlines = VisualLines.init();

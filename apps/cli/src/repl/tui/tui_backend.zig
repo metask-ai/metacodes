@@ -930,7 +930,7 @@ pub const TuiBackend = struct {
         switch (eff.action) {
             .pass_to_editor => {}, // 落下面 key switch(生成期编辑/入队/中断)
             .cycle_perm_mode => {
-                app.cyclePermMode();
+                self.region.cyclePermissionMode(app);
                 self.region.redrawGen(app);
                 return;
             },

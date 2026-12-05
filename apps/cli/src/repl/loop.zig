@@ -255,6 +255,9 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     followForeground(app, &frontend);
 
     var route_notice: RouteNotice = .{};
+    var abi_mode: AbiMode = .{ .frontend = &frontend };
+    abi_start.mode = &abi_mode;
+    if (tui_region) |*r| r.mode_source = abi_mode.source();
 
     var loop_remaining: u32 = 0;
     const turn_host: TurnHost = .{
@@ -262,6 +265,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         .frontend = &frontend,
         .mcp = &mcp_client,
         .route_notice = &route_notice,
+        .mode = &abi_mode,
         .start = &abi_start,
         .loop_remaining = &loop_remaining,
         .allocator = allocator,
@@ -699,7 +703,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         // (default|accept-edits|auto|dont-ask|bypass)。U11 新增:与 web/daemon 同一命令面。
         if (std.mem.eql(u8, trimmed, "/mode") or std.mem.startsWith(u8, trimmed, "/mode ")) {
             const rest = std.mem.trim(u8, trimmed[5..], " \t");
-            const o = if (rest.len == 0) svc.cyclePermMode() else svc.setPermModeNamed(rest);
+            const o = setModeCommand(&svc, &abi_mode, rest);
             var obuf: [128]u8 = undefined;
             cmd_output.print("{s}\n", .{o.render(&obuf)});
             continue;
@@ -735,7 +739,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         }
         if (std.mem.startsWith(u8, trimmed, "/config")) {
             const rest = std.mem.trim(u8, trimmed[7..], " \t");
-            try handleConfigCmd(app, allocator, rest);
+            try handleConfigCmd(app, allocator, rest, AbiMode.read(&abi_mode));
             continue;
         }
         if (std.mem.eql(u8, trimmed, "/init")) {
@@ -966,6 +970,7 @@ const team_tools = host_tools.builtin ++ [_][]const u8{ "TeamCreate", "TeamDelet
 const AbiStart = struct {
     policy_json: []u8,
     team: sdk.types.TeamConfigV1,
+    mode: ?*AbiMode = null,
 
     fn deinit(self: *AbiStart, gpa: std.mem.Allocator) void {
         gpa.free(self.policy_json);
@@ -989,7 +994,7 @@ const AbiStart = struct {
         return .{
             .provider_kind_code = route.provider_kind_code,
             .protocol_kind_code = route.protocol_kind_code,
-            .permission_mode_code = abiPermissionCode(app.permMode()),
+            .permission_mode_code = abiPermissionCode(if (self.mode) |mode| AbiMode.read(mode) else app.permMode()),
             .api_key = route.api_key,
             .base_url = route.base_url,
             .workspace_root = if (project_dir.len > 0) project_dir else app.cwdAbs(),
@@ -1125,15 +1130,103 @@ fn abiPolicySource(kind: TurnKind) run_policy.Source {
     };
 }
 
-fn abiModelContext(app: *app_mod.App) run_policy.ModelContext {
+fn abiModelContext(app: *app_mod.App, mode: types_mod.PermissionMode) run_policy.ModelContext {
     const provider = app.provider();
     return .{
         .provider = @tagName(app.config.provider_kind),
         .model = app.activeModel(),
-        .permission_mode = @tagName(app.permMode()),
+        .permission_mode = @tagName(mode),
         .max_input_tokens = provider.maxInputTokens(),
         .max_output_tokens = provider.maxTokens(),
     };
+}
+
+const AbiMode = struct {
+    frontend: *foreground.Frontend,
+    pending: std.atomic.Value(u8) = .init(none),
+    running: std.atomic.Value(bool) = .init(false),
+
+    const none: u8 = 0xff;
+
+    fn source(self: *AbiMode) render_region_mod.ModeSource {
+        return .{ .ctx = self, .read = read, .cycle = cycle };
+    }
+
+    fn current(self: *AbiMode) sdk.protocol.PermissionMode {
+        const pending = self.pending.load(.acquire);
+        if (pending != none) return @enumFromInt(pending);
+        return self.frontend.session().permission_mode;
+    }
+
+    fn read(ctx: *anyopaque) types_mod.PermissionMode {
+        const self: *AbiMode = @ptrCast(@alignCast(ctx));
+        return switch (self.current()) {
+            .default => .default,
+            .accept_edits => .accept_edits,
+            .auto => .auto,
+            .dont_ask => .dont_ask,
+            .full_access => .bypass_permissions,
+        };
+    }
+
+    fn cycle(ctx: *anyopaque) void {
+        const self: *AbiMode = @ptrCast(@alignCast(ctx));
+        self.set(app_mod.App.nextPermMode(read(ctx)));
+    }
+
+    fn set(self: *AbiMode, mode: types_mod.PermissionMode) void {
+        if (!self.running.load(.acquire)) {
+            if (self.frontend.session().setPermissionMode(abiPermissionCode(mode))) |_| {
+                self.pending.store(none, .release);
+                return;
+            } else |_| {}
+        }
+        self.pending.store(@intFromEnum(sdkMode(mode)), .release);
+    }
+
+    fn beginRun(self: *AbiMode) void {
+        self.running.store(true, .release);
+    }
+
+    fn applyPending(self: *AbiMode) void {
+        self.running.store(false, .release);
+        const pending = self.pending.load(.acquire);
+        if (pending == none) return;
+        const mode: sdk.protocol.PermissionMode = @enumFromInt(pending);
+        self.frontend.session().setPermissionMode(abiPermissionCode(internalMode(mode))) catch return;
+        self.pending.store(none, .release);
+    }
+
+    fn sdkMode(mode: types_mod.PermissionMode) sdk.protocol.PermissionMode {
+        return switch (mode) {
+            .default, .prompt => .default,
+            .accept_edits => .accept_edits,
+            .auto => .auto,
+            .dont_ask => .dont_ask,
+            .bypass_permissions, .bypass => .full_access,
+        };
+    }
+
+    fn internalMode(mode: sdk.protocol.PermissionMode) types_mod.PermissionMode {
+        return switch (mode) {
+            .default => .default,
+            .accept_edits => .accept_edits,
+            .auto => .auto,
+            .dont_ask => .dont_ask,
+            .full_access => .bypass_permissions,
+        };
+    }
+};
+
+fn setModeCommand(svc: *session_service.SessionService, mode: *AbiMode, name: []const u8) session_service.CommandOutcome {
+    const target = if (name.len == 0)
+        app_mod.App.nextPermMode(AbiMode.read(mode))
+    else
+        @import("../permission_names.zig").parseName(name) orelse
+            return .{ .kind = .err, .ok = false, .data = .{ .text = "unknown mode (try: default, accept-edits, auto, dont-ask, bypass)" } };
+    if (svc.checkPermMode(target)) |refusal| return refusal;
+    mode.set(target);
+    return .{ .kind = .mode_changed, .ok = true, .data = .{ .mode = AbiMode.read(mode) } };
 }
 
 const TurnHost = struct {
@@ -1141,6 +1234,7 @@ const TurnHost = struct {
     frontend: *foreground.Frontend,
     mcp: *mcp_status.Client,
     route_notice: *RouteNotice,
+    mode: *AbiMode,
     start: *const AbiStart,
     loop_remaining: *u32,
     allocator: std.mem.Allocator,
@@ -1370,7 +1464,7 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     var prepared = try abi_run_policy.Prepared.init(allocator, abiPolicySource(kind), app.config, .{
         .journal_available = true,
         .evaluation = null,
-        .model = abiModelContext(app),
+        .model = abiModelContext(app, AbiMode.read(host.mode)),
         .abort = &app.abort,
         .integrity_report = &integrity_report,
         .limits = .{ .max_turns = maxTurnsFromEnv(), .cost_budget_usd = costBudgetFromEnv() },
@@ -1381,6 +1475,8 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     options.max_turns = prepared.max_turns;
 
     if (host.tty) if (tui_be) |*tb| try tb.startInput(host.stdin_fd, app, allocator);
+    host.mode.beginRun();
+    defer host.mode.applyPending();
     const result = host.frontend.run(request, options, host.msg_queue, .{
         .backend = if (tui_be) |*tb| tb else null,
         .policy = &prepared,
@@ -2484,7 +2580,7 @@ fn readLineRaw(
                     continue;
                 },
                 .cycle_perm_mode => {
-                    app.cyclePermMode();
+                    region.cyclePermissionMode(app);
                     redraw(region, &editor, app);
                     continue;
                 },
@@ -4332,7 +4428,7 @@ fn injectCompactStressHistory(app: *app_mod.App, allocator: std.mem.Allocator) !
     }
 }
 
-fn handleConfigCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
+fn handleConfigCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8, mode: types_mod.PermissionMode) !void {
     if (app.stateRoot().len == 0) {
         cmd_output.print("No state root: HOME is not set.\n", .{});
         return;
@@ -4345,7 +4441,7 @@ fn handleConfigCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []cons
         // dump would echo whatever was hand-written into it.
         const theme_mod = @import("tui/theme.zig");
         cmd_output.print("Model:            {s}\n", .{app.displayModel()});
-        cmd_output.print("Permission mode:  {s}\n", .{modeName(app.permMode())});
+        cmd_output.print("Permission mode:  {s}\n", .{modeName(mode)});
         cmd_output.print("Theme:            {s}\n", .{theme_mod.variantName(session_theme.variant)});
         cmd_output.print("Verbose output:   {}\n", .{app.config.verbose});
         cmd_output.print("Skills:           {d}\n", .{app.currentSkills().len()});
