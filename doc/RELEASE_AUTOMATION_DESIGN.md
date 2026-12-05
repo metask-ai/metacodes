@@ -407,10 +407,11 @@ ended in `startup_failure` (META-374). A push run executes the workflow file
 at the pushed commit, which is `main` itself, so a PR that edits
 `release-tag.yml` still cannot run its own edit with the write token below
 before it is reviewed and merged — the same guarantee `pull_request_target`
-gave, without a repository policy exception. The job **checks out nothing**:
-every input is read through the API. It has `permissions: contents: write,
-actions: write, pull-requests: read` (tag creation, `workflow_dispatch`, and
-the commit-to-PR lookup; nothing else) and `GH_TOKEN: ${{ github.token }}` in
+gave, without a repository policy exception. The job reads the PR and the
+version through the API and checks out only the merge commit of an AgentCore
+release (below). It has `permissions: contents: write, actions: write,
+pull-requests: write` (tag creation, `workflow_dispatch`, the commit-to-PR
+lookup and the comment on a stale AgentCore release; nothing else) and `GH_TOKEN: ${{ github.token }}` in
 `env`. Every push to `main` starts the job: no commit message is a reliable
 filter, because a release PR rebase-merged after a review fix ends on that
 fix's commit (`docs: correct release notes`). The job lists
@@ -431,6 +432,29 @@ exists it must peel to that same SHA (a hand-made tag at the right commit is
 fine); a tag at another commit **fails the job** with both SHAs in the log, it
 is never silently accepted. A merge made with a workflow's own `GITHUB_TOKEN`
 fires no push run (recursion guard); release PRs are merged by a maintainer.
+
+**A stale AgentCore release is tagged but not built.** The release PR's CI
+takes about 30 minutes, and nothing makes the PR catch up with `main` before
+it merges, so a merge in between can change the AgentCore inputs: 0.19.0
+merged with #1169 inside, was tagged, and its build was cancelled by hand.
+After tagging `agentcore-vX.Y.Z` the job checks out the merge commit and runs
+`agentcore_release.py release-check --version X.Y.Z`, which recomputes the
+input digest and compares it, the version and the ABI revision with the
+ledger entry. On a mismatch it comments on the PR and fails before starting
+`release.yml`. The tag stays, because the AgentCore reopen
+(`release_cut.py --agentcore --reopen`) requires the released version's tag;
+the version is not released and the next cut takes the following one.
+
+**`agentcore-release-base.yml` says so before the merge.** On every push to
+`main` it lists the open PRs from this repository with the `release` label and
+a `release(agentcore): X.Y.Z` title, merges each head into the pushed commit
+in a scratch worktree (a blobless full clone, so the merge base is present),
+and runs the same `release-check` against the merge with the scripts of
+`main`, never the PR's. It sets the commit status `agentcore-release-base` on
+the PR head, `success` or `failure`, and on the first failure for that head
+comments with the findings: close the PR and cut again from the new `main`
+without waiting for CI. A conflict with `main` is a failure too. The status is
+not a required check; it does not change the branch rules.
 
 A tag created with `GITHUB_TOKEN` does not fire `release.yml`'s `push: tags`
 trigger (recursion guard), so the job then starts stage C explicitly:
@@ -699,7 +723,8 @@ further PRs. The branch is kept, not deleted, so its commits stay reachable.
 | `sdk/agentcore-releases.json`, `sdk/CHANGELOG.md` (new, §2a) | the ledger; AgentCore's own release notes |
 | `scripts/check_version_state.py` (new, wired into `doc:check`) | a bare version is legal only on the tagged commit or a `release/<version>` head; closes the reopen window |
 | `scripts/tests/test_release_cut.py` (new) | level table, floor rule, changelog rewrite idempotence, refusal cases |
-| `.github/workflows/release-tag.yml` (new) | stage B: `push` to `main` (was `pull_request_target: closed` until GitHub blocked it by default), API-only PR lookup, tag at the merge commit, dispatch `release.yml` |
+| `.github/workflows/release-tag.yml` (new) | stage B: `push` to `main` (was `pull_request_target: closed` until GitHub blocked it by default), API PR lookup, tag at the merge commit, `release-check` of an AgentCore merge, dispatch `release.yml` |
+| `.github/workflows/agentcore-release-base.yml` (new, stage B) | on every `main` push, merge each open AgentCore release PR with `main`, `release-check` it, set the `agentcore-release-base` status and comment once when it went stale |
 | `.github/workflows/release.yml` | tag trigger, event-aware `RELEASE_REF`/`DRY_RUN` replacing every `inputs.tag`, publish only for bare tags, rerun-safe draft handling, notes from changelog |
 | `release/LAYOUT.md` | fix "ReleaseSafe" (the executable is `ReleaseSmall`, `build.zig`), publish flow with stages A–D |
 | `README.md` | Lean kernels are not in the release unit (matches `release/LAYOUT.md`) |
