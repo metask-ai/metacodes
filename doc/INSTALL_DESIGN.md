@@ -138,9 +138,15 @@ run from an extracted release unit or one staged from source (`release:verify`):
 `scripts/install.sh` (macOS/Linux; default prefix `~/.local/opt/metacodes`,
 launcher in `~/.local/bin`) and `scripts/install.ps1` (Windows; default prefix
 `%LOCALAPPDATA%\Programs\metacodes`, `<prefix>\bin` added to the user PATH
-unless `-NoPath`) only obtain a unit, check its digests, unpack it, and call
-steps 1–6 with `--upgrade`, so the install logic exists once, in Zig and a
-rerun upgrades. CI runs both scripts on the verified release unit, and
+unless `-NoPath`) obtain a unit, check its digests, unpack it, and call
+steps 1–6 with `--upgrade`.
+For the standard release at `~/.local/opt/metacodes` with the `metacodes`
+launcher name, `install.sh` passes `--state-dir "$HOME/.metacodes"` on a fresh
+install and when the old record names the relative root `state`. This shares
+the home state directory with MetaWork. The old directory remains available
+with a leading `--state-dir` on CLI invocations. Rerun the shell installer to
+switch an existing standard install to this default. `metacodes update`
+uses the recorded root. Explicit roots take precedence at install time. CI runs both scripts on the verified release unit, and
 release.yml on the archives it publishes.
 
 `install.sh` obtains the unit one of three ways:
@@ -182,10 +188,8 @@ got the unit — `--release-base <the base it downloaded from>`, or with `--dev`
 selection) removes an install: only a prefix holding this product's install
 record, never while a process runs from it, together with its launcher when
 that launcher is this install's own. A state root inside the prefix goes with
-it; an outside `--state-dir` root is kept. Neither imports an existing
-`~/.metacodes`; when one exists and the new root is empty, the script says how
-to reuse it (`--state-dir ~/.metacodes`, or copying `config.json`, `auth.json`
-and `models.toml`).
+it, including an old `<prefix>/state` directory. An outside root such as
+`~/.metacodes` is kept.
 
 ## 5. Kernels in release builds
 

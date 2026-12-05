@@ -93,11 +93,13 @@ and the state root.
 
 ### Isolated installs
 
-Each install is self-contained and isolated: it keeps its state (config,
-credentials, TinyKG store, sessions, plans, Lean rules) in its own state root,
-`<prefix>/state` unless `--state-dir` says otherwise, recorded in
-`<prefix>/etc/metacodes/install.json`. Several installs coexist on one machine;
-give each its own `--prefix` and launcher name (`--link-name`). `--sdk` adds the
+The standard macOS/Linux release installed with `scripts/install.sh` shares
+`~/.metacodes` with MetaWork. For side-by-side installs, give each its own
+`--prefix` and launcher name (`--link-name`). These installs default to
+`<prefix>/state`. The installer records the chosen root in
+`<prefix>/etc/metacodes/install.json`. For access to sessions in the old
+release default, see [Local configuration](LOCAL_CONFIG.md#where-the-file-is).
+`--sdk` adds the
 AgentCore SDK under `<prefix>/sdk/agentcore/` (`include/metask/agentcore.h`,
 `lib/`, Zig and Rust bindings).
 

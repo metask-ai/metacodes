@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install metacodes on macOS or Linux: the TUI, TinyKG (CLI + daemon) and both
-# Lean kernels as one isolated install with its own state root, the AgentCore
-# SDK, and a launcher on PATH. Rerunning upgrades in place and keeps the state.
+# Lean kernels, the AgentCore SDK, and a launcher on PATH. The standard
+# release shares the home state root with MetaWork. Rerunning upgrades in place.
 #
 #   curl -fsSL https://raw.githubusercontent.com/metask-ai/metacodes/main/scripts/install.sh | sh
 #   curl -fsSL https://raw.githubusercontent.com/metask-ai/metacodes/main/scripts/install.sh | sh -s -- --version 0.3.0
@@ -43,8 +43,8 @@ What to do:
 Where it goes:
   --prefix DIR        install directory (default ~/.local/opt/<launcher name>; with
                       --dev ~/.local/opt/metacodes-dev[-<worktree directory>])
-  --state-dir DIR     state root (default: the one the install already records,
-                      else <prefix>/state)
+  --state-dir DIR     state root (standard release: ~/.metacodes; other
+                      installs: <prefix>/state; explicit roots are retained)
   --link DIR          directory for the launcher (default ~/.local/bin)
   --link-name NAME    launcher name (default: the name this install's launcher
                       already has; else metacodes, and with --dev metacodes-dev
@@ -462,6 +462,19 @@ main() {
     fi
   fi
 
+  legacy_state=""
+  if [ -z "$state_dir" ] && [ "$dev" = 0 ] && [ "$link_name" = metacodes ] &&
+     [ "$prefix" = "$HOME/.local/opt/metacodes" ]; then
+    record="$prefix/etc/metacodes/install.json"
+    if [ ! -e "$record" ]; then
+      state_dir="$HOME/.metacodes"
+    elif [ -f "$record" ] &&
+         grep -Eq '^[[:space:]]*"state_root": "state",?[[:space:]]*$' "$record"; then
+      state_dir="$HOME/.metacodes"
+      legacy_state="$prefix/state"
+    fi
+  fi
+
   set -- install --prefix "$prefix" --upgrade
   [ -n "$state_dir" ] && set -- "$@" --state-dir "$state_dir"
   [ -n "$sdk_root" ] && set -- "$@" --sdk "$sdk_root"
@@ -484,6 +497,11 @@ main() {
   fi
 
   "$root/bin/metacodes" "$@" </dev/null
+
+  if [ -n "$legacy_state" ] && [ -d "$legacy_state" ]; then
+    note "this install now shares $state_dir with MetaWork."
+    note "your previous state is still in $legacy_state; use --state-dir with that path to resume its sessions."
+  fi
 
   # An existing default state (from a development build or an older install)
   # is never merged in silently; say how to reuse it.
