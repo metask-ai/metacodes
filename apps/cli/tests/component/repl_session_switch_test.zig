@@ -514,3 +514,38 @@ test "L2 REPL a refreshed credential for the foreground route never reaches a ba
     try std.testing.expect(std.mem.indexOf(u8, front.raw, "token-two") != null);
     try std.testing.expect(std.mem.indexOf(u8, front.raw, "key-first") == null);
 }
+
+test "L2 REPL a saved session reopened on a placeholder route runs with its history once the real route is synced" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ reply("first answer"), reply("second answer") }, 0);
+    defer server.stop();
+    {
+        var first = try fixture.open(server, "model-first");
+        _ = try runText(&first, "first question");
+        try first.close();
+    }
+    var placeholder = try fixture.config(server, "unbound", "", first_id);
+    placeholder.api_key = "none";
+    var frontend = try cc.repl_foreground.Frontend.open(a, fixture.api, fixture.runtime, placeholder, .{ .ctx = &fixture, .send = Fixture.ignoreNotice });
+    defer frontend.close() catch unreachable;
+    try std.testing.expectEqualStrings(first_id, frontend.session().session_id);
+    try std.testing.expectEqual(@as(u64, 2), frontend.session().message_count);
+    try frontend.syncForeground(.{ .route = .{
+        .provider_kind_code = wire.PROVIDER_ANTHROPIC,
+        .base_url = try server.urlOwned(fixture.arena.allocator()),
+        .api_key = "key-real",
+        .model = "model-real",
+    }, .effort = null });
+    _ = try runText(&frontend, "second question");
+    try std.testing.expectEqualStrings(first_id, frontend.session().session_id);
+    const sent = server.requestAt(1) orelse return error.MissingRequest;
+    try std.testing.expectEqualStrings("\"model-real\"", sent.jsonField("model") orelse return error.MissingModel);
+    try std.testing.expect(std.mem.indexOf(u8, sent.raw, "key-real") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent.raw, "x-api-key: none") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sent.body(), "first question") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent.body(), "first answer") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent.body(), "second question") != null);
+}

@@ -283,14 +283,27 @@ def test_an_unbound_resume_opens_the_saved_session_itself_and_leaves_no_other_re
     # names the same id with no second session on disk.
     env, cwd = _workspace()
     sid, _ = _seed(bin_path, env, cwd)
+    (meta_path,) = glob.glob(os.path.join(env["METACODES_HOME"], "projects", "*", sid, "meta.json"))
+    with open(meta_path, "rb") as f:
+        meta_before = f.read()
     unbound = dict(env)
     unbound["METASK_API_KEY"] = None
     with SlowMockServer([simple_text("NEVER_SENT")]) as srv:
-        raw = run(bin_path, [wait_for("Resumed session (2 messages)"), "type:hello", "key:enter", "sleep:1.0",
-                             "key:ctrl_c", "key:ctrl_c", wait_for(HINT)],
+        raw = run(bin_path, [wait_for("Resumed session (2 messages)"), "type:hello", "key:enter", "sleep:1.0"]
+                  + [READY, "type:/edit ", "key:enter", wait_for("usage: /edit <message number>", 10)]
+                  + [step for command in ("/compact", "/init", "/commit", "/review", "/retry", "/edit 1 changed")
+                     for step in (READY, f"type:{command}", "key:esc", "key:enter", "sleep:1.0")]
+                  + ["key:ctrl_c", "key:ctrl_c", wait_for(HINT)],
                   env=unbound, cwd=cwd, base_url=srv.url, extra_args=["--resume", sid])
         assert len(srv.requests) == 0, "an unbound session sent a request"
     assert b"Resumed session (2 messages)" in raw
     assert b"not set" in raw, "the resume should have started without a credential"
+    a = TTYAssert(raw)
+    screen = "\n".join(a.final.line_text(r) for r in range(a.final.rows))
+    assert re.search(r"\b1  " + re.escape(SEED_PROMPT), raw.decode("utf-8", "replace")) or \
+        re.search(r"\b1  " + re.escape(SEED_PROMPT), screen), screen
+    assert raw.count(b"No model is set up.") >= 7, "each command that would ask the model should be refused"
+    with open(meta_path, "rb") as f:
+        assert f.read() == meta_before, "an unbound resume rewrote the saved session's meta.json"
     assert _sessions(env) == [sid], f"an unbound resume left another session: {_sessions(env)}"
     _assert_hint(raw, sid)
