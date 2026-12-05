@@ -6,6 +6,7 @@ const deadline_race = @import("metacodes-internal").api.deadline_race;
 const model_error = @import("metacodes-internal").api.model_error;
 const oauth = @import("metacodes-internal").provider.oauth;
 const metask_oauth = @import("metacodes-internal").api.metask_oauth;
+const url_util = @import("metacodes-internal").util.url;
 const provider_ids = @import("metacodes-internal").provider.ids;
 const platform = @import("metacodes-internal").platform;
 const util_time = @import("metacodes-internal").util.time;
@@ -162,7 +163,7 @@ pub const Sender = struct {
     }
 
     pub fn prepareFor(gpa: std.mem.Allocator, endpoint: Endpoint, state_root: []const u8) Sender {
-        const ours = metask_oauth.sameOrigin(endpoint.origin, default_origin);
+        const ours = url_util.sameOrigin(endpoint.origin, default_origin);
         return .{ .endpoint = endpoint, .bearer = if (ours) unexpiredMetaskToken(gpa, state_root) else null };
     }
 

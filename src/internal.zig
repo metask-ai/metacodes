@@ -436,6 +436,7 @@ pub const util = struct {
     pub const time = @import("metacodes-base").util.time;
     pub const toml = @import("metacodes-base").util.toml;
     pub const toolchain = @import("metacodes-base").util.toolchain;
+    pub const url = @import("metacodes-base").util.url;
 };
 
 test {

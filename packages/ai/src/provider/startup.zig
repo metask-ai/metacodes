@@ -935,6 +935,34 @@ test "an OpenAI route takes its channel's Messages endpoint for web search only 
     try std.testing.expectEqual(@as(usize, 4), checked);
 }
 
+test "a relay's OpenAI channel finds its Messages channel whether or not the default port is written" {
+    const a = std.testing.allocator;
+    var registry = ProviderRegistry.init(a);
+    defer registry.deinit();
+    const models = [_]profile_mod.ModelEntry{.{ .request_model_id = "relay-model", .display_name = "Relay model" }};
+    const chat = [_]profile_mod.ProtocolRoute{.{ .protocol = .openai_chat }};
+    const messages = [_]profile_mod.ProtocolRoute{.{ .protocol = .anthropic_messages }};
+    const channels = [_]profile_mod.ChannelDescriptor{
+        .{ .id = Slug.lit("openai"), .display_name = "OpenAI", .base_url = "https://relay.example/v1", .routes = &chat },
+        .{ .id = Slug.lit("anthropic"), .display_name = "Anthropic", .base_url = "https://relay.example:443/anthropic", .routes = &messages },
+    };
+    try registry.register(.{
+        .id = Slug.lit("relay"),
+        .implementation_id = Slug.lit("relay"),
+        .display_name = "Relay",
+        .channels = &channels,
+        .models = &models,
+        .accepted_credential_kinds = &.{.api_key},
+        .auth = .bearer,
+        .default_channel = Slug.lit("openai"),
+    });
+
+    const outcome = try resolve(a, &registry, .{ .provider = "relay", .channel = "openai", .model = "relay-model" });
+    var route = outcome.route;
+    defer route.deinit();
+    try std.testing.expectEqualStrings("https://relay.example:443/anthropic/v1/messages", route.web_search_url.?);
+}
+
 test "a relay's OpenAI channel searches through the Messages channel on its own origin, never another host" {
     const a = std.testing.allocator;
     var registry = ProviderRegistry.init(a);

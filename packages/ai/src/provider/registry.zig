@@ -20,6 +20,7 @@ const offer_mod = @import("offer.zig");
 const profile_mod = @import("profile.zig");
 const credential = @import("credential.zig");
 const types = @import("../types.zig");
+const url_util = @import("metacodes-base").util.url;
 
 pub const Slug = ids.Slug;
 pub const OfferId = ids.OfferId;
@@ -432,25 +433,12 @@ pub const OfferCatalog = struct {
             if ((candidate.wire orelse continue) != .anthropic_messages) continue;
             if (!candidate.provider_id.eql(offer.provider_id)) continue;
             if (!sameCredential(candidate.credential_ref, offer.credential_ref)) continue;
-            if (!sameOrigin(candidate.endpoint_ref, offer.endpoint_ref)) continue;
+            if (!url_util.sameOrigin(candidate.endpoint_ref, offer.endpoint_ref)) continue;
             if (!std.mem.eql(u8, candidate.request_model_id, request_model_id)) continue;
             if (candidate.channel_id.eql(offer.channel_id)) return candidate.endpoint_ref;
             if (other_channel == null) other_channel = candidate.endpoint_ref;
         }
         return other_channel;
-    }
-
-    fn sameOrigin(left: []const u8, right: []const u8) bool {
-        const l = origin(left) orelse return false;
-        const r = origin(right) orelse return false;
-        return std.ascii.eqlIgnoreCase(l, r);
-    }
-
-    fn origin(url: []const u8) ?[]const u8 {
-        const authority = (std.mem.indexOf(u8, url, "://") orelse return null) + 3;
-        const end = std.mem.indexOfAnyPos(u8, url, authority, "/?#") orelse url.len;
-        if (end == authority) return null;
-        return url[0..end];
     }
 
     fn sameCredential(left: ?Slug, right: ?Slug) bool {

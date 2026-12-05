@@ -19,6 +19,7 @@ const http_connection = @import("http_connection.zig");
 const util_time = @import("metacodes-base").util.time;
 const util_json = @import("metacodes-base").util.json;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
+const sameOrigin = @import("metacodes-base").util.url.sameOrigin;
 const provider_ids = @import("../provider/ids.zig");
 const catalog_fetch = @import("catalog_fetch.zig");
 
@@ -500,27 +501,6 @@ fn storesRefreshToken(allocator: std.mem.Allocator, token_json: []const u8, refr
     return std.mem.eql(u8, outcome.refresh_token orelse return true, refresh_token);
 }
 
-/// Whether `a` and `b` are the same http(s) origin: the scheme and host
-/// without regard to case, the port with the scheme's default filled in; a
-/// path is ignored.
-pub fn sameOrigin(a: []const u8, b: []const u8) bool {
-    const left = std.Uri.parse(std.mem.trimEnd(u8, a, "/")) catch return false;
-    const right = std.Uri.parse(std.mem.trimEnd(u8, b, "/")) catch return false;
-    if (!std.ascii.eqlIgnoreCase(left.scheme, right.scheme)) return false;
-    var left_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-    var right_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-    const left_host = left.getHost(&left_buf) catch return false;
-    const right_host = right.getHost(&right_buf) catch return false;
-    if (!std.ascii.eqlIgnoreCase(left_host.bytes, right_host.bytes)) return false;
-    return (left.port orelse defaultPort(left.scheme)) == (right.port orelse defaultPort(right.scheme));
-}
-
-fn defaultPort(scheme: []const u8) ?u16 {
-    if (std.ascii.eqlIgnoreCase(scheme, "https")) return 443;
-    if (std.ascii.eqlIgnoreCase(scheme, "http")) return 80;
-    return null;
-}
-
 /// The Metask session a sign-in is about to replace: read before the sign-in
 /// stores its own, revoked once it has (`revoke`). For the sign-ins that
 /// keep no snapshot of their own (the command line, the device-code flow);
@@ -847,16 +827,6 @@ test "a sign-in sends no revocation when it replaced nothing, stored the same se
     var nothing: Replaced = .none;
     defer nothing.deinit();
     try std.testing.expectEqual(ReplacedOutcome.nothing_replaced, nothing.revoke(testTokenResponse("mrt-new"), site, 1000));
-}
-
-test "the site a replaced session may be revoked at is its gateway's origin (#560)" {
-    try std.testing.expect(sameOrigin("https://www.metask-ai.com", "https://www.metask-ai.com/"));
-    try std.testing.expect(sameOrigin("https://WWW.Metask-AI.com", "https://www.metask-ai.com:443"));
-    try std.testing.expect(sameOrigin("http://127.0.0.1:3000", "http://127.0.0.1:3000/prefix"));
-    try std.testing.expect(!sameOrigin("http://127.0.0.1:3000", "http://127.0.0.1:9000"));
-    try std.testing.expect(!sameOrigin("http://www.metask-ai.com", "https://www.metask-ai.com"));
-    try std.testing.expect(!sameOrigin("https://napi.metask-ai.com", "https://www.metask-ai.com"));
-    try std.testing.expect(!sameOrigin("not a url", "https://www.metask-ai.com"));
 }
 
 test "what a sign-in says about the session it replaced: sign-out's words, a warning unless it was revoked (#560)" {
