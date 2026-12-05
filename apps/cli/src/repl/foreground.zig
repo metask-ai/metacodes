@@ -8,6 +8,7 @@ const MsgQueue = @import("msg_queue.zig").MsgQueue;
 const TuiBackend = @import("tui/tui_backend.zig").TuiBackend;
 pub const footer = @import("footer.zig");
 const scheduled = @import("scheduled.zig");
+const model_switch = @import("model_switch.zig");
 pub const agent_panel = @import("agent_panel.zig");
 pub const run_policy = @import("../app/abi_run_policy.zig");
 
@@ -51,19 +52,36 @@ fn stopScheduled(gpa: std.mem.Allocator, session: *abi_session.Session) Error!vo
     };
 }
 
-fn applyConfig(session: *abi_session.Session, config: abi_session.Config) Error!void {
+fn targetOf(config: abi_session.Config) model_switch.Target {
+    return .{
+        .route = .{
+            .provider_kind_code = config.provider_kind_code,
+            .protocol_kind_code = config.protocol_kind_code,
+            .base_url = config.base_url,
+            .api_key = config.api_key,
+            .model = config.model,
+        },
+        .effort = config.reasoning_effort,
+    };
+}
+
+fn applyConfig(entry: *Entry, config: abi_session.Config) Error!void {
+    const session = entry.session;
+    entry.route.forget();
+    const target = targetOf(config);
     try session.setReasoningEffort(null);
-    try session.setRoute(.{
-        .provider_kind_code = config.provider_kind_code,
-        .protocol_kind_code = config.protocol_kind_code,
-        .base_url = config.base_url,
-        .api_key = config.api_key,
-        .model = config.model,
-    });
-    try session.setReasoningEffort(config.reasoning_effort);
+    try session.setRoute(target.route);
+    try session.setReasoningEffort(target.effort);
+    entry.route.store(target) catch entry.route.forget();
     try session.setPermissionMode(config.permission_mode_code);
     try session.setAdditionalDirectories(config.additional_directories);
     try session.setRunPolicy(config.run_policy_json);
+}
+
+fn updateEntryCredential(entry: *Entry, route: abi_session.Route, credential: []const u8) Error!void {
+    if (!entry.route.sameEndpoint(route)) return;
+    try entry.session.updateCredential(credential);
+    entry.route.storeCredential(credential) catch entry.route.forget();
 }
 
 fn hasRunningWork(gpa: std.mem.Allocator, session: *abi_session.Session) bool {
@@ -215,7 +233,7 @@ pub const Frontend = struct {
         try self.retired.ensureUnusedCapacity(self.gpa, 1);
         const target = try self.acquire(config);
         errdefer if (target.origin == .opened) target.entry.close() catch target.entry.session.deferClose();
-        if (target.origin != .opened) try applyConfig(target.entry.session, config);
+        if (target.origin != .opened) try applyConfig(target.entry, config);
         const keep_old = hasRunningWork(self.gpa, old.session);
         if (keep_old) try stopScheduled(self.gpa, old.session);
         switch (target.origin) {
@@ -253,16 +271,25 @@ pub const Frontend = struct {
         return .{ .entry = try Entry.open(self.gpa, self.api, self.runtime, config, self.notifications), .origin = .opened };
     }
 
-    pub fn updateCredential(self: *Frontend, credential: []const u8) Error!void {
+    pub fn syncForeground(self: *Frontend, target: model_switch.Target) model_switch.Error!void {
+        std.debug.assert(!self.closed);
+        const entry = self.current;
+        if (entry.route.matches(target)) return;
+        entry.route.forget();
+        try model_switch.apply(entry.session, target);
+        entry.route.store(target) catch entry.route.forget();
+    }
+
+    pub fn updateCredential(self: *Frontend, route: abi_session.Route, credential: []const u8) Error!void {
         std.debug.assert(!self.closed);
         var first: ?Error = null;
-        self.current.session.updateCredential(credential) catch |err| {
+        updateEntryCredential(self.current, route, credential) catch |err| {
             first = first orelse err;
         };
-        for (self.backgrounds.items) |entry| entry.session.updateCredential(credential) catch |err| {
+        for (self.backgrounds.items) |entry| updateEntryCredential(entry, route, credential) catch |err| {
             first = first orelse err;
         };
-        for (self.retired.items) |entry| entry.session.updateCredential(credential) catch |err| {
+        for (self.retired.items) |entry| updateEntryCredential(entry, route, credential) catch |err| {
             first = first orelse err;
         };
         if (first) |err| return err;
@@ -349,6 +376,7 @@ const Entry = struct {
     finished: std.atomic.Value(bool) = .init(false),
     outcome: Background = .running,
     retired: bool = false,
+    route: model_switch.Synced,
 
     fn open(gpa: std.mem.Allocator, api: sdk.Api, runtime: *sdk.types.RuntimeHandle, config: abi_session.Config, notifications: abi_host.Notifications) Error!*Entry {
         const self = try gpa.create(Entry);
@@ -357,6 +385,11 @@ const Entry = struct {
             .session = undefined,
             .adapter = .{ .notifications = notifications },
             .diagnostics = config.callback_flags & sdk.types.CALLBACK_FLAG_DIAGNOSTIC_EVENTS != 0,
+            .route = .{ .gpa = gpa },
+        };
+        self.route.store(targetOf(config)) catch |err| {
+            gpa.destroy(self);
+            return err;
         };
         var host = self.adapter.host();
         host.ctx = self;
@@ -436,6 +469,7 @@ const Entry = struct {
         std.debug.assert(self.worker == null and self.pending == null);
         if (self.policy) |*policy| policy.deinit();
         if (self.evaluation.load(.acquire)) |owner| owner.release();
+        self.route.deinit();
         self.gpa.destroy(self);
     }
 

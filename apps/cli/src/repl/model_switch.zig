@@ -32,7 +32,6 @@ pub const Synced = struct {
     api_key: []u8 = &.{},
     model: []u8 = &.{},
     effort: ?[]u8 = null,
-    pending: bool = false,
 
     pub fn matches(self: *const Synced, target: Target) bool {
         const route = target.route;
@@ -42,6 +41,17 @@ pub const Synced = struct {
             std.mem.eql(u8, self.api_key, route.api_key) and
             std.mem.eql(u8, self.model, route.model) and
             optionalEql(self.effort, target.effort);
+    }
+
+    pub fn sameEndpoint(self: *const Synced, route: abi_session.Route) bool {
+        return self.provider_kind_code == route.provider_kind_code and
+            self.protocol_kind_code == route.protocol_kind_code and
+            std.mem.eql(u8, self.base_url, route.base_url);
+    }
+
+    pub fn forget(self: *Synced) void {
+        self.release();
+        self.* = .{ .gpa = self.gpa };
     }
 
     pub fn store(self: *Synced, target: Target) error{OutOfMemory}!void {

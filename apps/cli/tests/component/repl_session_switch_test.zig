@@ -452,7 +452,12 @@ test "L2 REPL a refreshed credential reaches the foreground Session and a backgr
     try server.waitUntilResponseGated();
     try std.testing.expect(std.mem.indexOf(u8, (server.requestAt(0) orelse return error.MissingRequest).raw, "key-first") != null);
 
-    try frontend.updateCredential("refreshed-key");
+    try frontend.updateCredential(.{
+        .provider_kind_code = wire.PROVIDER_ANTHROPIC,
+        .base_url = try server.urlOwned(fixture.arena.allocator()),
+        .api_key = "refreshed-key",
+        .model = "model-first",
+    }, "refreshed-key");
     server.releaseGatedResponse();
     try waitBackground(&frontend);
     _ = try runText(&frontend, "in front");
@@ -462,4 +467,50 @@ test "L2 REPL a refreshed credential reaches the foreground Session and a backgr
         try std.testing.expect(std.mem.indexOf(u8, sent.raw, "refreshed-key") != null);
         try std.testing.expect(std.mem.indexOf(u8, sent.raw, "key-first") == null);
     }
+}
+
+test "L2 REPL a refreshed credential for the foreground route never reaches a background Session left on another route" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const echo = try toolSse("b1", "Bash", .{ .command = "echo hi", .description = "echo" });
+    defer a.free(echo);
+    var first = try harness.MockServer.startCassette(&.{ echo, reply("background done") }, 0);
+    defer first.stop();
+    var second = try harness.MockServer.startCassette(&.{reply("foreground done")}, 0);
+    defer second.stop();
+    var frontend = try fixture.open(first, "model-first");
+    defer frontend.close() catch unreachable;
+    defer first.releaseGatedResponse();
+    try backgroundRun(&frontend, &fixture, "work in the background");
+    first.gateResponseAt(0);
+    try frontend.handoff(try fixture.config(first, "model-first", cleared_id, ""), options());
+    try first.waitUntilResponseGated();
+
+    const route_two: cc.abi_session.Route = .{
+        .provider_kind_code = wire.PROVIDER_ANTHROPIC,
+        .base_url = try second.urlOwned(fixture.arena.allocator()),
+        .api_key = "key-two",
+        .model = "model-two",
+    };
+    try frontend.syncForeground(.{ .route = route_two, .effort = null });
+    var refreshed = route_two;
+    refreshed.api_key = "token-two";
+    try frontend.updateCredential(refreshed, "token-two");
+
+    first.releaseGatedResponse();
+    try waitBackground(&frontend);
+    _ = try runText(&frontend, "in front");
+    try std.testing.expectEqual(@as(usize, 2), first.requestCount());
+    for (0..2) |index| {
+        const sent = first.requestAt(index) orelse return error.MissingRequest;
+        try std.testing.expect(std.mem.indexOf(u8, sent.raw, "key-first") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sent.raw, "token-two") == null);
+        try std.testing.expect(std.mem.indexOf(u8, sent.raw, "key-two") == null);
+    }
+    try std.testing.expectEqual(@as(usize, 1), second.requestCount());
+    const front = second.requestAt(0) orelse return error.MissingRequest;
+    try std.testing.expect(std.mem.indexOf(u8, front.raw, "token-two") != null);
+    try std.testing.expect(std.mem.indexOf(u8, front.raw, "key-first") == null);
 }

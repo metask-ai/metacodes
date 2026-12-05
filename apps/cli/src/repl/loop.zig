@@ -252,18 +252,14 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     var frontend = try foreground.Frontend.open(allocator, kernel.api, kernel.runtime, try abi_start.config(app, first_id), .{ .ctx = &abi_start, .send = printAbiNotice });
     defer frontend.close() catch {};
 
-    var synced_route: model_switch.Synced = .{ .gpa = allocator };
-    defer synced_route.deinit();
-    synced_route.store(abiRouteTarget(app) catch unreachable) catch {
-        synced_route.pending = true;
-    };
+    var route_notice: RouteNotice = .{};
 
     var loop_remaining: u32 = 0;
     const turn_host: TurnHost = .{
         .app = app,
         .frontend = &frontend,
         .mcp = &mcp_client,
-        .route = &synced_route,
+        .route_notice = &route_notice,
         .loop_remaining = &loop_remaining,
         .allocator = allocator,
         .tty = tty,
@@ -1017,24 +1013,35 @@ fn abiRouteTarget(app: *app_mod.App) error{ProviderNotOnAbi}!model_switch.Target
     };
 }
 
+const RouteNotice = struct {
+    text: [256]u8 = undefined,
+    len: usize = 0,
+
+    fn say(self: *RouteNotice, comptime fmt: []const u8, args: anytype) void {
+        var buf: [256]u8 = undefined;
+        const line = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..];
+        if (std.mem.eql(u8, line, self.text[0..self.len])) return;
+        self.len = line.len;
+        @memcpy(self.text[0..line.len], line);
+        cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{line});
+    }
+
+    fn clear(self: *RouteNotice) void {
+        self.len = 0;
+    }
+};
+
 fn syncAbiRoute(host: *const TurnHost) bool {
-    const synced = host.route;
     const target = abiRouteTarget(host.app) catch {
-        synced.pending = true;
-        cmd_output.print("\x1b[33mBedrock is not available on this path yet; the session stays on its previous model.\x1b[0m\n", .{});
+        host.route_notice.say("Bedrock is not available on this path yet; the session stays on its previous model.", .{});
         return false;
     };
-    if (!synced.pending and synced.matches(target)) return true;
-    model_switch.apply(host.frontend.session(), target) catch |err| {
-        synced.pending = true;
+    host.frontend.syncForeground(target) catch |err| {
         const why = host.frontend.session().lastRefusal();
-        cmd_output.print("\x1b[33mThe model change has not reached the session yet ({s}); it is retried before the next turn.\x1b[0m\n", .{if (why.len > 0) why else @errorName(err)});
+        host.route_notice.say("The model change has not reached the session yet ({s}); it is retried before the next turn.", .{if (why.len > 0) why else @errorName(err)});
         return false;
     };
-    synced.store(target) catch {
-        synced.pending = true;
-        return false;
-    };
+    host.route_notice.clear();
     return true;
 }
 
@@ -1072,7 +1079,7 @@ const TurnHost = struct {
     app: *app_mod.App,
     frontend: *foreground.Frontend,
     mcp: *mcp_status.Client,
-    route: *model_switch.Synced,
+    route_notice: *RouteNotice,
     loop_remaining: *u32,
     allocator: std.mem.Allocator,
     tty: bool,
@@ -1210,12 +1217,9 @@ fn refreshAbiCredential(host: *const TurnHost) void {
         return;
     };
     if (!refreshed) return;
-    host.frontend.updateCredential(app.api_key) catch |err| {
-        cmd_output.print("\x1b[33mwarning: the refreshed credential could not be handed to every session ({s})\x1b[0m\n", .{@errorName(err)});
-        return;
-    };
-    host.route.storeCredential(app.api_key) catch {
-        host.route.pending = true;
+    const route = abiRoute(app) catch return;
+    host.frontend.updateCredential(route, app.api_key) catch |err| {
+        cmd_output.print("\x1b[33mwarning: the refreshed credential could not be handed to every session on this route ({s})\x1b[0m\n", .{@errorName(err)});
     };
 }
 
