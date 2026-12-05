@@ -17,19 +17,11 @@ empty `### Migration`.
 
 ### Added
 
-- ABI revision 31. The Transcript table grows from 40 to 48 bytes and appends
-  `delete_session` (offset 40), which removes a saved session directory for
-  `{"cwd","session_id"}` using the same strict 24-hex id validation as
-  `read_messages`, refuses symlinks without following them, and rejects
-  deletion of a session currently open in the Runtime with
-  `LOGICAL_SESSION_CONFLICT` (`session_open`).
-- `RunResultV1` (offsets 48/52), `CompactResultV1` (offsets 72/76) and
-  `session_control->describe`'s `transcript` object report each transcript
-  flush's outcome (`written`/`failed`) and error category
-  (`permission_denied`, `no_space`, `path_not_found`, `path_too_long`,
-  `lock_busy`, `out_of_memory`, `io_error`), covering `run_input`,
-  `run_input_constrained`, `compact`, `rewind_to_user_message`,
-  `rollback_for_retry`, `append_input`, `run_shell`, and `initialize`.
+- A Session whose workspace is a git worktree of another checkout's
+  repository can use that checkout's configured MCP servers
+  (`set_run_policy` `configured_mcp`) and bind its Skill catalog
+  (`bind_policy`); both still refuse any other workspace. Not on Windows yet:
+  there the workspace roots must still be the same.
 - `session_control->update_permission_mode` is accepted during a Run, from any
   thread including the Run's callbacks, as the CLI's Shift+Tab is: the next
   Tool call the Run decides uses the new mode, under a new policy generation
@@ -89,6 +81,19 @@ empty `### Migration`.
   explicit deny, Core safety, active Skill narrowing and explicit ask. The
   Zig protocol, Python (`allow_tool()`, `deny_tool()`) and Node
   (`allowTool()`, `denyTool()`) helpers speak them.
+- ABI revision 31. The Transcript table grows from 40 to 48 bytes and appends
+  `delete_session` (offset 40), which removes a saved session directory for
+  `{"cwd","session_id"}` using the same strict 24-hex id validation as
+  `read_messages`, refuses symlinks without following them, and rejects
+  deletion of a session currently open in the Runtime with
+  `LOGICAL_SESSION_CONFLICT` (`session_open`).
+- `RunResultV1` (offsets 48/52), `CompactResultV1` (offsets 72/76) and
+  `session_control->describe`'s `transcript` object report each transcript
+  flush's outcome (`written`/`failed`) and error category
+  (`permission_denied`, `no_space`, `path_not_found`, `path_too_long`,
+  `lock_busy`, `out_of_memory`, `io_error`), covering `run_input`,
+  `run_input_constrained`, `compact`, `rewind_to_user_message`,
+  `rollback_for_retry`, `append_input`, `run_shell`, and `initialize`.
 
 ### Changed
 

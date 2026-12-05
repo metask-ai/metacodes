@@ -12,16 +12,12 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
-- **AgentCore (ABI revision 31) reports shared-session transcript write outcomes and supports deleting saved sessions.**
-  `RunResultV1` and `CompactResultV1` report `transcript_outcome_code` (`none`,
-  `written`, `failed`) and `transcript_error_code` (`permission_denied`,
-  `no_space`, `path_not_found`, `path_too_long`, `lock_busy`, `out_of_memory`,
-  `io_error`), and `session_control->describe` exposes the latest write status
-  under `transcript` (covering `rewind_to_user_message`, `rollback_for_retry`,
-  `compact`, `run_input`, `append_input`, `run_shell`, and `initialize`).
-  `transcript->delete_session` grows the Transcript table from 40 to 48 bytes,
-  deletes a saved session for `{"cwd","session_id"}`, and rejects deletion of a
-  session open in the current Runtime with `LOGICAL_SESSION_CONFLICT`.
+- **AgentCore: a teammate in its own worktree has the lead's skills and
+  configured MCP servers.** A Session opened in a git worktree of the lead's
+  repository can bind the lead's Skill catalog and use the lead's configured
+  MCP connections, as a CLI teammate in a worktree loads both (not yet on
+  Windows)
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **AgentCore: the permission mode can change during a Run.** A Host calls
   `update_permission_mode` while the agent works, as Shift+Tab does in the CLI,
   and the next tool call is decided under the new mode; tightening to
@@ -66,6 +62,16 @@ status, compatibility boundaries, and entry points are defined by
   refuses them under every mode. Neither is cleared by a rule or mode change,
   so a Host no longer re-sends its remembered Tools as rules mid-Session
   ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore (ABI revision 31) reports shared-session transcript write outcomes and supports deleting saved sessions.**
+  `RunResultV1` and `CompactResultV1` report `transcript_outcome_code` (`none`,
+  `written`, `failed`) and `transcript_error_code` (`permission_denied`,
+  `no_space`, `path_not_found`, `path_too_long`, `lock_busy`, `out_of_memory`,
+  `io_error`), and `session_control->describe` exposes the latest write status
+  under `transcript` (covering `rewind_to_user_message`, `rollback_for_retry`,
+  `compact`, `run_input`, `append_input`, `run_shell`, and `initialize`).
+  `transcript->delete_session` grows the Transcript table from 40 to 48 bytes,
+  deletes a saved session for `{"cwd","session_id"}`, and rejects deletion of a
+  session open in the current Runtime with `LOGICAL_SESSION_CONFLICT`.
 
 ### Changed
 

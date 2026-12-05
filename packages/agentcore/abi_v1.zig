@@ -909,6 +909,7 @@ const SkillBinding = struct {
 fn createInitialSkillBinding(
     runtime: *AbiRuntime,
     workspace_scope_id: *const [64]u8,
+    repository_scope_id: ?*const [64]u8,
     optional_host: ?*const skill_catalog_handles.HostCatalog,
     optional_spec: ?*const skill_availability.Spec,
 ) !?SkillBinding {
@@ -921,6 +922,7 @@ fn createInitialSkillBinding(
     const cell = try runtime.catalogs.retainForSession(
         host,
         workspace_scope_id,
+        repository_scope_id,
     );
     errdefer runtime.catalogs.releaseSession(cell);
     return .{
@@ -1035,6 +1037,7 @@ const AbiSession = struct {
     lifecycle_session: ?*core.agent_session.AgentSession = null,
     runtime: ?*AbiRuntime = null,
     workspace_scope_id: [64]u8 = [_]u8{0} ** 64,
+    repository_scope_id: ?[64]u8 = null,
     skill_binding: ?SkillBinding = null,
     mcp_selection: ?mcp_session.Selection = null,
     mcp_residency: core.tools_dynamic.McpResidency = .{},
@@ -3330,6 +3333,7 @@ const AbiSession = struct {
             const replacement_cell = try runtime.catalogs.retainForSession(
                 host,
                 &self.workspace_scope_id,
+                if (self.repository_scope_id) |*id| id else null,
             );
             errdefer runtime.catalogs.releaseSession(replacement_cell);
             var replacement_selection = try skill_availability.Selection.init(
@@ -7234,6 +7238,7 @@ const SessionBuildConfig = struct {
     workspace: core.agent_session.WorkspaceConfig,
     allowed_tools: []const []const u8,
     workspace_scope_id: [64]u8,
+    repository_scope_id: ?[64]u8 = null,
     skill_binding: ?SkillBinding,
     restored: ?*const session_checkpoint.Decoded = null,
     skill_summary: session_authority.AuthoritySummary = .{},
@@ -7300,6 +7305,7 @@ const RestoreHostConfig = struct {
     allowed_tools: []const []const u8,
     mcp_selectors: []const mcp_session.Selector = &.{},
     workspace_scope_id: [64]u8,
+    repository_scope_id: ?[64]u8 = null,
     budget_profile: session_budget.Profile = .{},
     run_journal: core.agent_session.RunJournalConfig = .ephemeral,
     /// Revision 21: current Host declarations; checkpoints carry none.
@@ -7537,6 +7543,7 @@ fn buildAbiSession(
         .core_session = undefined,
         .runtime = runtime,
         .workspace_scope_id = config.workspace_scope_id,
+        .repository_scope_id = config.repository_scope_id,
         .skill_binding = config.skill_binding,
         .mcp_selection = initial_mcp_selection,
         .checkpoint_generation = if (config.restored) |decoded|
@@ -7997,6 +8004,7 @@ fn restoreCheckpoint(
         .workspace = config.workspace,
         .allowed_tools = config.allowed_tools,
         .workspace_scope_id = config.workspace_scope_id,
+        .repository_scope_id = config.repository_scope_id,
         .skill_binding = binding,
         .restored = &decoded,
         .skill_summary = skill_summary,
@@ -8441,9 +8449,12 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
         null;
     const workspace_scope_id = runtime.catalogs.scopeId(&workspace) catch |err|
         return failError(catalogLifecycleStatus(err), err, out_error);
+    const repository_scope_id = runtime.catalogs.repositoryScopeId(&workspace) catch |err|
+        return failError(catalogLifecycleStatus(err), err, out_error);
     var initial_binding = createInitialSkillBinding(
         runtime,
         &workspace_scope_id,
+        if (repository_scope_id) |*id| id else null,
         initial_catalog,
         if (initial_selection) |*selection| selection else null,
     ) catch |err| return failError(
@@ -8501,6 +8512,7 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
         .workspace = .{ .root = workspace.root, .home = workspace.home, .shell = shell },
         .allowed_tools = allowed,
         .workspace_scope_id = workspace_scope_id,
+        .repository_scope_id = repository_scope_id,
         .skill_binding = initial_binding,
         .mcp_selectors = initial_mcp_selection,
         .budget_profile = budget_profile,
@@ -8676,9 +8688,12 @@ fn sessionRestoreWithState(
         );
     const workspace_scope_id = runtime.catalogs.scopeId(&workspace) catch |err|
         return failError(catalogLifecycleStatus(err), err, out_error);
+    const repository_scope_id = runtime.catalogs.repositoryScopeId(&workspace) catch |err|
+        return failError(catalogLifecycleStatus(err), err, out_error);
     var current_skill_binding = createInitialSkillBinding(
         runtime,
         &workspace_scope_id,
+        if (repository_scope_id) |*id| id else null,
         current_catalog,
         if (parsed_skill_policy) |*selection| selection else null,
     ) catch |err| return failError(
@@ -8706,6 +8721,7 @@ fn sessionRestoreWithState(
             .allowed_tools = allowed,
             .mcp_selectors = mcp_selectors,
             .workspace_scope_id = workspace_scope_id,
+            .repository_scope_id = repository_scope_id,
             .budget_profile = budget_profile,
             .run_journal = run_journal,
             .model_capabilities = model_capabilities,
@@ -10202,6 +10218,14 @@ fn teamTakeSpawn(self: *AbiSession, request: []const u8, failure: *auth_login.Fa
     return team_mail.takeSpawn(if (self.core_session.swarm) |*sw| sw else null, failure);
 }
 
+fn sameRepository(first: []const u8, second: []const u8) bool {
+    const first_git = core.sandbox_exec.checkoutGitDir(allocator, first) orelse return false;
+    defer allocator.free(first_git);
+    const second_git = core.sandbox_exec.checkoutGitDir(allocator, second) orelse return false;
+    defer allocator.free(second_git);
+    return std.mem.eql(u8, first_git, second_git);
+}
+
 fn sessionSetRunPolicy(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
     if (!self.tryBeginMutation()) return sessionBusy(failure);
     defer self.finishMutation();
@@ -10213,7 +10237,8 @@ fn sessionSetRunPolicy(self: *AbiSession, request: []const u8, failure: *auth_lo
     const policy = try run_controls.parsePolicy(scratch.allocator(), request, failure);
     if (policy.configured_mcp) {
         if (servers) |configured| {
-            if (!std.mem.eql(u8, configured.workspace_root, self.core_session.workspace.root))
+            if (!std.mem.eql(u8, configured.workspace_root, self.core_session.workspace.root) and
+                !sameRepository(configured.workspace_root, self.core_session.workspace.root))
                 return provider_config.reject(failure, wire.STATUS_INVALID_ARGUMENT, "configured MCP workspace differs from the Session workspace", "invalid_run_policy", &.{.{ .key = "problem", .value = "configured_mcp" }});
         }
         if (self.mcp_selection) |selection| if (selection.selectors.len != 0)
@@ -15110,6 +15135,7 @@ test "Revision 12 AgentCore restore uses execution identity and degrades unavail
     var changed_binding = try createInitialSkillBinding(
         &runtime,
         &scope_id,
+        null,
         changed_host,
         &all_enabled,
     );
@@ -15235,6 +15261,7 @@ test "Revision 12 AgentCore restore uses execution identity and degrades unavail
     var idle_changed_binding = try createInitialSkillBinding(
         &runtime,
         &scope_id,
+        null,
         idle_changed_host,
         &all_enabled,
     );
@@ -16120,10 +16147,12 @@ test "Session Skill selection update is explicit atomic and selection-only" {
         &scope_id,
         null,
         null,
+        null,
     )) == null);
     try std.testing.expectError(error.InvalidSkillBinding, createInitialSkillBinding(
         &runtime,
         &scope_id,
+        null,
         first_host,
         null,
     ));
@@ -16131,11 +16160,13 @@ test "Session Skill selection update is explicit atomic and selection-only" {
         &runtime,
         &scope_id,
         null,
+        null,
         &all_enabled,
     ));
     const initial_binding = (try createInitialSkillBinding(
         &runtime,
         &scope_id,
+        null,
         first_host,
         &all_enabled,
     )).?;
