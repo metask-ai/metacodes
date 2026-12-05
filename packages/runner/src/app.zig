@@ -6195,7 +6195,7 @@ pub const App = struct {
         app.skill_watch = watch;
     }
 
-    fn pollSkillChanges(app: *App) void {
+    pub fn pollSkillChanges(app: *App) void {
         const watch = if (app.skill_watch) |*watch| watch else return;
         const now = util_time_mod.nowMs();
         if (now - app.skill_reload_ms < MCP_RELOAD_INTERVAL_MS) return;

@@ -446,13 +446,10 @@ test "L2 REPL C3 source: prompt real Skill due macro prompt restore gates, tools
     defer history.deinit();
     try std.testing.expectEqual(@as(usize, 17), history.messages.len);
     try std.testing.expectEqualStrings("first prompt", history.messages[0].blocks[0].text.text);
-    const invocation = try std.json.parseFromSlice(std.json.Value, a, history.messages[4].blocks[0].text.text, .{});
-    defer invocation.deinit();
-    try std.testing.expectEqualStrings("metask.skill-invocation/v1", invocation.value.object.get("type").?.string);
-    try std.testing.expectEqualStrings("alpha", invocation.value.object.get("invocation_name").?.string);
-    try std.testing.expectEqualStrings(skill.id, invocation.value.object.get("skill_id").?.string);
-    try std.testing.expectEqualStrings(skill.revision, invocation.value.object.get("catalog_revision").?.string);
+    try std.testing.expectEqualStrings("/alpha", history.messages[4].blocks[0].text.text);
+    try std.testing.expect(!history.messages[4].blocks[0].text.host_injected);
     try std.testing.expect(std.mem.indexOf(u8, history.messages[5].blocks[0].text.text, "SCHEDULE_IN_SKILL") != null);
+    try std.testing.expect(history.messages[5].blocks[0].text.host_injected);
     try std.testing.expectEqualStrings("scheduled macro", history.messages[9].blocks[0].text.text);
     try std.testing.expectEqualStrings("last prompt", history.messages[13].blocks[0].text.text);
     const events = try fx.tmp.dir.readFileAlloc(std.testing.io, "events.jsonl", a, .limited(1024 * 1024));

@@ -34,6 +34,7 @@ pub const Snapshot = struct {
         const id = try scratch.dupe(u8, session_id);
         var messages: std.ArrayList(Message) = .empty;
         var first: ?Page = null;
+        var after_invocation = false;
         while (true) {
             const request = try std.json.Stringify.valueAlloc(scratch, .{
                 .cwd = cwd,
@@ -59,7 +60,17 @@ pub const Snapshot = struct {
             if (first == null) first = page;
             for (page.messages) |message| {
                 const blocks = try scratch.alloc(Block, message.blocks.len);
-                for (message.blocks, blocks) |block, *slot| slot.* = try block.decode();
+                var invocation = false;
+                for (message.blocks, blocks) |block, *slot| {
+                    slot.* = try block.decode();
+                    if (message.role != .user or slot.* != .text) continue;
+                    if (after_invocation) slot.text.host_injected = true;
+                    if (try skillInvocationLine(scratch, slot.text.text)) |line| {
+                        slot.text.text = line;
+                        invocation = true;
+                    }
+                }
+                after_invocation = invocation;
                 try messages.append(scratch, .{
                     .index = message.index,
                     .role = message.role,
@@ -83,6 +94,33 @@ pub const Snapshot = struct {
         self.* = undefined;
     }
 };
+
+const skill_invocation_type = "metask.skill-invocation/v1";
+
+pub fn skillInvocationLine(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]const u8 {
+    if (std.mem.indexOf(u8, text, skill_invocation_type) == null) return null;
+    const record = std.json.parseFromSliceLeaky(struct {
+        type: []const u8,
+        invocation_name: []const u8,
+        arguments: struct { values: []const []const u8 = &.{} } = .{},
+    }, arena, text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+    if (!std.mem.eql(u8, record.type, skill_invocation_type)) return null;
+    var line: std.Io.Writer.Allocating = .init(arena);
+    line.writer.print("/{s}", .{record.invocation_name}) catch return error.OutOfMemory;
+    for (record.arguments.values) |value| {
+        const plain = value.len > 0 and std.mem.indexOfAny(u8, value, " \t\n\"'\\") == null;
+        if (plain) {
+            line.writer.print(" {s}", .{value}) catch return error.OutOfMemory;
+        } else {
+            line.writer.writeByte(' ') catch return error.OutOfMemory;
+            std.json.Stringify.encodeJsonString(value, .{}, &line.writer) catch return error.OutOfMemory;
+        }
+    }
+    return line.written();
+}
 
 const RawBlock = struct {
     type: enum { text, thinking, image, tool_use, tool_result, reasoning_item },

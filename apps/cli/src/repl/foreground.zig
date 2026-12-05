@@ -10,6 +10,7 @@ const TuiBackend = @import("tui/tui_backend.zig").TuiBackend;
 pub const footer = @import("footer.zig");
 const scheduled = @import("scheduled.zig");
 const model_switch = @import("model_switch.zig");
+const skill_catalog = @import("skill_catalog.zig");
 pub const agent_panel = @import("agent_panel.zig");
 pub const run_policy = @import("../app/abi_run_policy.zig");
 
@@ -327,6 +328,15 @@ pub const Frontend = struct {
         self.current.stands_in = stand_in;
     }
 
+    pub fn syncSkills(self: *Frontend, catalog: *const skill_catalog.Catalog, reason: *skill_catalog.Reason) bool {
+        reason.len = 0;
+        const entry = self.current;
+        if (entry.skill_policy_version == catalog.version) return true;
+        if (!catalog.bindPolicy(entry.session.handle, reason)) return false;
+        entry.skill_policy_version = catalog.version;
+        return true;
+    }
+
     pub fn standsIn(self: *const Frontend) StandIn {
         return self.current.stands_in;
     }
@@ -423,6 +433,7 @@ const Entry = struct {
     retired: bool = false,
     route: model_switch.Synced,
     stands_in: StandIn = .none,
+    skill_policy_version: u64 = 0,
     main_label: [80]u8 = undefined,
     main_label_len: usize = 0,
     main_started_ms: i64 = 0,
@@ -435,6 +446,7 @@ const Entry = struct {
             .adapter = .{ .notifications = notifications },
             .diagnostics = config.callback_flags & sdk.types.CALLBACK_FLAG_DIAGNOSTIC_EVENTS != 0,
             .route = .{ .gpa = gpa },
+            .skill_policy_version = config.skill_policy_version,
         };
         self.route.store(openedTarget(config)) catch |err| {
             gpa.destroy(self);

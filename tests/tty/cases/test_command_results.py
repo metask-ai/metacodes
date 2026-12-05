@@ -195,3 +195,71 @@ def test_request_flags_reach_the_request_the_session_sends(bin_path):
         requests = list(srv.requests)
     assert requests, "the turn should reach the model"
     assert b'"max_tokens":1234' in requests[0], requests[0][:400]
+
+
+def test_a_skill_turned_off_mid_session_leaves_the_next_request(bin_path):
+    from slow_mock_server import SlowMockServer, text_turn
+    home = _home_with_skills()
+    project = _project_dir()
+    with SlowMockServer([text_turn("BEFORE-ANSWER"), text_turn("AFTER-ANSWER")]) as srv:
+        run(bin_path, [READY, "type:hello", "key:enter", wait_for("BEFORE-ANSWER", 15),
+                       "type:/skills", "key:enter", wait_for("Search skills", 10),
+                       "key:down", "strictsleep:0.3",
+                       "key:enter", "strictsleep:0.3", "key:enter", "strictsleep:0.3", "key:enter",
+                       wait_for("off        beta-skill", 10),
+                       "key:esc", wait_for("Updated 1 skill override", 10),
+                       "type:again", "key:enter", wait_for("AFTER-ANSWER", 15)],
+            env={"HOME": home}, cwd=project, base_url=srv.url)
+        requests = list(srv.requests)
+    assert len(requests) == 2, f"expected two turns, got {len(requests)}"
+    assert b"beta-skill" in requests[0], "the first request should offer beta-skill"
+    assert b"beta-skill" not in requests[1], "a Skill turned off in /skills is still offered to the model"
+    assert b"alpha-skill" in requests[1], "the Skill left on should still be offered"
+
+
+def test_a_skill_call_reads_as_the_line_the_user_typed_in_edit_ctrl_o_and_resume(bin_path):
+    import re
+    from slow_mock_server import SlowMockServer, text_turn
+    home = _home_with_skills()
+    project = _project_dir()
+    with SlowMockServer([text_turn("SKILL-DONE")]) as srv:
+        raw = run(bin_path, [READY, "type:/alpha-skill one two", "key:enter", wait_for("SKILL-DONE", 15),
+                             "type:/edit ", "key:enter", wait_for("1  /alpha-skill one two", 10), "strictsleep:0.3",
+                             "key:ctrl_x", "key:ctrl_o", wait_for("Showing detailed transcript", 10), "strictsleep:0.3",
+                             "key:ctrl_o", "strictsleep:0.5",
+                             "type:/clear", "key:enter", "strictsleep:1.0",
+                             "type:/resume 1", "key:enter", wait_for("SKILL-DONE", 10), "strictsleep:0.5"],
+                  env={"HOME": home}, cwd=project, base_url=srv.url, term_size=(40, 120))
+    text = re.sub(rb"\x1b\[[0-9;?>]*[A-Za-z]", b"", raw).decode("utf-8", "replace")
+    assert "metask.skill-invocation" not in text, "a Skill call record is shown as JSON"
+    assert "# Skill:" not in text, "the Skill body is shown as if the user typed it"
+    viewer = text[text.index("Showing detailed transcript") - 400:text.index("Showing detailed transcript")]
+    assert "❯ /alpha-skill one two" in viewer, "Ctrl+O should show the Skill call as the line the user typed"
+    assert text.count("/alpha-skill one two") >= 4, "the /edit list and the resumed replay should show the Skill call as typed"
+
+
+def test_a_skill_added_mid_session_is_offered_on_the_next_turn(bin_path):
+    import threading
+    from slow_mock_server import SlowMockServer, text_turn
+    home = _home_with_skills()
+    project = _project_dir()
+
+    def add_skill():
+        path = os.path.join(home, ".claude", "skills", "gamma-skill")
+        os.makedirs(path)
+        with open(os.path.join(path, "SKILL.md"), "w") as f:
+            f.write("---\nname: gamma-skill\ndescription: Gamma arrived mid-session\n---\nDo it.\n")
+
+    timer = threading.Timer(3.0, add_skill)
+    with SlowMockServer([text_turn("FIRST-ANSWER"), text_turn("SECOND-ANSWER")]) as srv:
+        timer.start()
+        try:
+            run(bin_path, [READY, "type:hello", "key:enter", wait_for("FIRST-ANSWER", 15),
+                           "strictsleep:5", "type:again", "key:enter", wait_for("SECOND-ANSWER", 15)],
+                env={"HOME": home}, cwd=project, base_url=srv.url)
+        finally:
+            timer.cancel()
+        requests = list(srv.requests)
+    assert len(requests) == 2, f"expected two turns, got {len(requests)}"
+    assert b"gamma-skill" not in requests[0], "gamma-skill did not exist yet"
+    assert b"gamma-skill" in requests[1], "a Skill added mid-session is not offered on the next turn"

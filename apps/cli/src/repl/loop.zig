@@ -254,7 +254,9 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         return;
     };
     var mcp_client: mcp_status.Client = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = first_config.workspace_root };
-    abi_start.skills = try resolveSkills(app, allocator, kernel, first_config);
+    abi_start.skill_workspace_root = first_config.workspace_root;
+    abi_start.skill_workspace_home = first_config.workspace_home;
+    abi_start.skills = try resolveSkills(app, allocator, kernel, first_config.workspace_root, first_config.workspace_home);
     mcp_client.connect(allocator, null) catch {
         allocator.free(abi_start.policy_json);
         abi_start.policy_json = try abiRunPolicyJson(app, allocator, false);
@@ -310,6 +312,8 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         // Idle point: nothing reads the model catalog between turns.
         app.adoptModelCatalogRefresh();
         _ = syncAbiRoute(&turn_host);
+        var idle_skill_reason: skill_catalog.Reason = .{};
+        _ = syncAbiSkills(&turn_host, &idle_skill_reason);
 
         // 检查到期的 cron 任务 —— 把它们的 prompt 作为 user message 注入并跑一轮
         try fireDueCronsAbi(&turn_host);
@@ -490,7 +494,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 .skills => {
                     if (shaped) {
                         runSkillsDialog(app);
-                        regrantSkills(app, abi_start.skills, &frontend);
+                        regrantSkills(app, abi_start.skills);
                     } else {
                         printReport(app, writeSkillsReport);
                     }
@@ -927,6 +931,8 @@ const AbiStart = struct {
     mode: ?*AbiMode = null,
     rules: *permission_rules.Rules,
     skills: ?*skill_catalog.Catalog = null,
+    skill_workspace_root: []const u8 = "",
+    skill_workspace_home: []const u8 = "",
 
     fn deinit(self: *AbiStart, gpa: std.mem.Allocator) void {
         if (self.skills) |skills| skills.destroy(gpa);
@@ -960,6 +966,7 @@ const AbiStart = struct {
             .dialect = route.dialect,
             .skill_catalog = if (self.skills) |skills| skills.handle else null,
             .skill_policy = if (self.skills) |skills| &skills.policy else null,
+            .skill_policy_version = if (self.skills) |skills| skills.version else 0,
             .workspace_root = if (project_dir.len > 0) project_dir else app.cwdAbs(),
             .workspace_home = app.homeDir(),
             .model = route.model,
@@ -1101,13 +1108,13 @@ fn syncAbiRoute(host: *const TurnHost) bool {
     return true;
 }
 
-fn resolveSkills(app: *app_mod.App, gpa: std.mem.Allocator, kernel: anytype, config: abi_session.Config) error{OutOfMemory}!*skill_catalog.Catalog {
+fn resolveSkills(app: *app_mod.App, gpa: std.mem.Allocator, kernel: anytype, workspace_root: []const u8, workspace_home: []const u8) error{OutOfMemory}!*skill_catalog.Catalog {
     const cwd = app.cwdAbs();
     const repo_root = @import("metacodes-base").util.path.findRepoRoot(gpa, cwd) catch try gpa.dupe(u8, cwd);
     defer gpa.free(repo_root);
     return skill_catalog.Catalog.resolve(gpa, kernel.api, kernel.runtime, .{
-        .workspace_root = config.workspace_root,
-        .workspace_home = config.workspace_home,
+        .workspace_root = workspace_root,
+        .workspace_home = workspace_home,
         .cwd = cwd,
         .repo_root = repo_root,
         .state_root = app.stateRoot(),
@@ -1245,7 +1252,7 @@ const TurnHost = struct {
     route_notice: *RouteNotice,
     mode: *AbiMode,
     evaluation: ?*abi_run_policy.Evaluation,
-    start: *const AbiStart,
+    start: *AbiStart,
     loop_remaining: *u32,
     allocator: std.mem.Allocator,
     tty: bool,
@@ -1476,6 +1483,13 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
         cmd_output.print("\x1b[31mThis turn did not start: the session is not on the selected model yet.\x1b[0m\n", .{});
         return;
     }
+    var skill_reason: skill_catalog.Reason = .{};
+    if (!syncAbiSkills(host, &skill_reason)) {
+        if (gen_region) |r| leaveGenerationRegion(app, r);
+        const why = skill_reason.text();
+        cmd_output.print("\x1b[31mThis turn did not start: the session's Skill settings could not be updated ({s}).\x1b[0m\n", .{if (why.len > 0) why else "refused"});
+        return;
+    }
 
     var integrity_report = run_policy.IntegrityReport.init(allocator);
     defer integrity_report.deinit();
@@ -1591,15 +1605,30 @@ fn backgroundLabel(request: foreground.Request) []const u8 {
     return line[0..end];
 }
 
-fn regrantSkills(app: *app_mod.App, skills: ?*skill_catalog.Catalog, frontend: *foreground.Frontend) void {
+fn regrantSkills(app: *app_mod.App, skills: ?*skill_catalog.Catalog) void {
     const catalog = skills orelse return;
     catalog.regrant(&app.skill_runtime) catch {
         cmd_output.print("{s}The Skill grants could not be updated: out of memory{s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
-        return;
     };
-    if (!catalog.bindPolicy(frontend.session().handle)) {
-        cmd_output.print("{s}The session keeps its previous Skill grants until it is idle; the change applies to sessions opened from now on.{s}\n", .{ session_theme.theme.warn, session_theme.theme.reset });
-    }
+}
+
+fn refreshSkillCatalog(host: *const TurnHost) void {
+    const app = host.app;
+    const before = app.currentSkills();
+    app.pollSkillChanges();
+    if (app.currentSkills() == before) return;
+    const previous = host.start.skills orelse return;
+    const kernel = kernel_runtime.started() orelse return;
+    const next = resolveSkills(app, host.allocator, kernel, host.start.skill_workspace_root, host.start.skill_workspace_home) catch return;
+    next.version = previous.version + 1;
+    previous.destroy(host.allocator);
+    host.start.skills = next;
+}
+
+fn syncAbiSkills(host: *const TurnHost, reason: *skill_catalog.Reason) bool {
+    refreshSkillCatalog(host);
+    const catalog = host.start.skills orelse return true;
+    return host.frontend.syncSkills(catalog, reason);
 }
 
 fn runCatalogSkill(host: *const TurnHost, skills: ?*skill_catalog.Catalog, rest: []const u8) !bool {

@@ -549,3 +549,83 @@ test "L2 REPL a saved session reopened on a placeholder route runs with its hist
     try std.testing.expect(std.mem.indexOf(u8, sent.body(), "first answer") != null);
     try std.testing.expect(std.mem.indexOf(u8, sent.body(), "second question") != null);
 }
+
+const SkillSwitch = struct {
+    off: []const u8 = "",
+
+    const State = struct {
+        on: bool,
+
+        pub fn modelInvocable(self: State) bool {
+            return self.on;
+        }
+    };
+
+    pub fn overrideState(self: *const SkillSwitch, name: []const u8) State {
+        return .{ .on = !std.mem.eql(u8, name, self.off) };
+    }
+};
+
+test "L2 REPL a Session taken back after a Skill was turned off elsewhere does not offer it to the model" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    for ([_][]const u8{ "kept-skill", "gone-skill" }) |name| {
+        const dir = try std.fs.path.join(a, &.{ ".agents", "skills", name });
+        defer a.free(dir);
+        try fixture.tmp.dir.createDirPath(std.testing.io, dir);
+        const file = try std.fs.path.join(a, &.{ dir, "SKILL.md" });
+        defer a.free(file);
+        const body = try std.fmt.allocPrint(a, "---\nname: {s}\ndescription: {s} description\n---\nSteps.\n", .{ name, name });
+        defer a.free(body);
+        try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = file, .data = body });
+    }
+    var switches: SkillSwitch = .{};
+    const catalog = try cc.repl_skill_catalog.Catalog.resolve(a, fixture.api, fixture.runtime, .{
+        .workspace_root = fixture.root,
+        .workspace_home = fixture.root,
+        .cwd = fixture.root,
+        .repo_root = fixture.root,
+        .state_root = "",
+    }, &switches);
+    defer catalog.destroy(a);
+    try std.testing.expect(catalog.find("gone-skill") != null);
+
+    const start_job = try toolSse("b1", "Bash", .{ .command = "sleep 30", .run_in_background = true, .description = "long job" });
+    defer a.free(start_job);
+    var server = try harness.MockServer.startCassette(&.{ start_job, reply("job started"), reply("cleared answer"), reply("back again") }, 0);
+    defer server.stop();
+    var first_config = try fixture.config(server, "model-first", first_id, "");
+    first_config.skill_catalog = catalog.handle;
+    first_config.skill_policy = &catalog.policy;
+    first_config.skill_policy_version = catalog.version;
+    var frontend = try cc.repl_foreground.Frontend.open(a, fixture.api, fixture.runtime, first_config, .{ .ctx = &fixture, .send = Fixture.ignoreNotice });
+    defer frontend.close() catch unreachable;
+    _ = try runText(&frontend, "start a long job");
+    try std.testing.expect(std.mem.indexOf(u8, (server.requestAt(0) orelse return error.MissingRequest).body(), "gone-skill") != null);
+
+    var cleared = try fixture.config(server, "model-first", cleared_id, "");
+    cleared.skill_catalog = catalog.handle;
+    cleared.skill_policy = &catalog.policy;
+    cleared.skill_policy_version = catalog.version;
+    try frontend.replace(cleared);
+    try std.testing.expectEqual(@as(usize, 1), frontend.retiredCount());
+    switches.off = "gone-skill";
+    try catalog.regrant(&switches);
+    var reason: cc.repl_skill_catalog.Reason = .{};
+    try std.testing.expect(frontend.syncSkills(catalog, &reason));
+    _ = try runText(&frontend, "while cleared");
+
+    var resumed = try fixture.config(server, "model-first", "", first_id);
+    resumed.skill_catalog = catalog.handle;
+    resumed.skill_policy = &catalog.policy;
+    resumed.skill_policy_version = catalog.version;
+    try frontend.replace(resumed);
+    try std.testing.expectEqualStrings(first_id, frontend.session().session_id);
+    try std.testing.expect(frontend.syncSkills(catalog, &reason));
+    _ = try runText(&frontend, "after resume");
+    const back = (server.requestAt(3) orelse return error.MissingRequest).body();
+    try std.testing.expect(std.mem.indexOf(u8, back, "kept-skill") != null);
+    try std.testing.expect(std.mem.indexOf(u8, back, "gone-skill") == null);
+}

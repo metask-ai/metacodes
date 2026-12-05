@@ -4,6 +4,15 @@ const pfs = @import("platform").fs;
 const catalog_mod = @import("metacodes-internal").skills.runtime.catalog;
 const wire = sdk.types;
 
+pub const Reason = struct {
+    buffer: [256]u8 = undefined,
+    len: usize = 0,
+
+    pub fn text(self: *const Reason) []const u8 {
+        return self.buffer[0..self.len];
+    }
+};
+
 pub const Inputs = struct {
     workspace_root: []const u8,
     workspace_home: []const u8,
@@ -29,6 +38,7 @@ pub const Catalog = struct {
     skills: []const Skill,
     grants: []wire.BytesViewV1,
     policy: wire.SkillPolicyV1,
+    version: u64 = 1,
 
     pub fn resolve(gpa: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle, inputs: Inputs, overrides: anytype) error{OutOfMemory}!*Catalog {
         const self = try gpa.create(Catalog);
@@ -103,13 +113,19 @@ pub const Catalog = struct {
         self.grants = try grants.toOwnedSlice(a);
         self.policy.granted_skill_ids = if (self.grants.len > 0) self.grants.ptr else null;
         self.policy.granted_skill_id_count = self.grants.len;
+        self.version += 1;
     }
 
-    pub fn bindPolicy(self: *const Catalog, session: ?*wire.SessionHandle) bool {
+    pub fn bindPolicy(self: *const Catalog, session: ?*wire.SessionHandle, reason: *Reason) bool {
+        reason.len = 0;
         if (self.handle == null) return true;
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         defer self.api.bufferRelease()(&diagnostic);
-        return self.api.skill().bindPolicy()(session, null, &self.policy, &diagnostic) == wire.STATUS_OK;
+        if (self.api.skill().bindPolicy()(session, self.handle, &self.policy, &diagnostic) == wire.STATUS_OK) return true;
+        const text = if (diagnostic.ptr) |ptr| ptr[0..@intCast(diagnostic.len)] else "";
+        reason.len = @min(text.len, reason.buffer.len);
+        @memcpy(reason.buffer[0..reason.len], text[0..reason.len]);
+        return false;
     }
 
     pub fn find(self: *const Catalog, name: []const u8) ?Skill {

@@ -92,6 +92,7 @@ pub const Config = struct {
     dialect: ?Dialect = null,
     skill_catalog: ?*wire.SkillCatalogHandle = null,
     skill_policy: ?*const wire.SkillPolicyV1 = null,
+    skill_policy_version: u64 = 0,
 };
 
 pub const Dialect = struct {
