@@ -20,9 +20,9 @@ empty `### Migration`.
 - 0.19.0 was never released. Its tag, `agentcore-v0.19.0`, is on a commit
   whose AgentCore inputs differ from what the ledger records for 0.19.0: a
   change merged between the cut and the merge of its release PR, so the
-  release workflow refused to draft it. 0.19.1 carries the changes listed
-  under 0.19.0 and that later change; a Host moving from 0.18.0 follows the
-  0.19.0 notes, migration included.
+  release workflow refused to draft it. This release carries the changes
+  listed under 0.19.0 together with the later ones; a Host moving from 0.18.0
+  follows the 0.19.0 notes, migration included.
 
 ## 0.19.0 — 2026-12-05
 
