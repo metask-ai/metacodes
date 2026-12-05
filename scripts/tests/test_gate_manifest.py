@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from shutil import copyfile
+from shutil import copyfile, which
 
 import yaml
 
@@ -94,6 +94,7 @@ SCRIPT_SUITES_RUN_ELSEWHERE = {
 
 
 class GateManifestTest(unittest.TestCase):
+    @unittest.skipIf(which("zig") is None, "zig is not installed")
     def test_artifact_consumer_runs_preserve_the_source_tree(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
