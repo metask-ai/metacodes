@@ -39,6 +39,10 @@ const Fixture = struct {
     runtime: *wire.RuntimeHandle,
 
     fn init(self: *Fixture) !void {
+        return self.initWith(false);
+    }
+
+    fn initWith(self: *Fixture, teams: bool) !void {
         state_root.resetForTest();
         abi.runtime_settings.resetForTest();
         self.* = .{
@@ -63,6 +67,7 @@ const Fixture = struct {
         const tools = [_]wire.BytesViewV1{ sdk.bytesView("Bash"), sdk.bytesView("CronCreate") };
         runtime_config.builtin_tools = &tools;
         runtime_config.builtin_tool_count = tools.len;
+        runtime_config.enable_teams = @intFromBool(teams);
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         defer self.api.bufferRelease()(&diagnostic);
         var runtime: ?*wire.RuntimeHandle = null;
@@ -689,4 +694,41 @@ test "L2 REPL a turn refused because another process holds the Run lease leaves 
     }
     _ = try runText(&frontend, "now it is free");
     try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+}
+
+test "L2 REPL a teammate the kernel refuses to open is recorded with the kernel's reason, and nothing runs" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.initWith(true);
+    defer fixture.deinit();
+    const create = try toolSse("t1", "TeamCreate", .{ .name = "crew", .description = "x" });
+    defer a.free(create);
+    const spawn = try toolSse("t2", "SpawnTeammate", .{ .name = "worker", .prompt = "do the work" });
+    defer a.free(spawn);
+    var server = try harness.MockServer.startCassette(&.{ create, spawn, reply("delegated") }, 0);
+    defer server.stop();
+    var config = try fixture.config(server, "model-first", first_id, "");
+    var lead_team = std.mem.zeroes(wire.TeamConfigV1);
+    lead_team.struct_size = @sizeOf(wire.TeamConfigV1);
+    lead_team.role_code = wire.TEAM_ROLE_LEAD;
+    config.team = &lead_team;
+    config.allowed_tools = &.{ "Bash", "TeamCreate", "SendMessage", "SpawnTeammate" };
+    var frontend = try cc.repl_foreground.Frontend.open(a, fixture.api, fixture.runtime, config, .{ .ctx = &fixture, .send = Fixture.ignoreNotice });
+    defer frontend.close() catch unreachable;
+    _ = try runText(&frontend, "make a team and delegate");
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+
+    var team: cc.repl_teammates.Team = .{ .gpa = a, .api = fixture.api, .runtime = fixture.runtime };
+    defer team.close();
+    var refused = config;
+    refused.team = null;
+    refused.provider_kind_code = 9999;
+    try team.fulfil(.{ .lead = frontend.session(), .config = refused, .placement = .shared, .max_turns = 3 });
+    const failures = try team.takeFailures();
+    defer team.freeFailures(failures);
+    try std.testing.expectEqual(@as(usize, 1), failures.len);
+    try std.testing.expectEqualStrings("worker", failures[0].name);
+    try std.testing.expect(failures[0].reason.len > 0);
+    try std.testing.expect(!std.mem.eql(u8, failures[0].reason, "Refused"));
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
 }

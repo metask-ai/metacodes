@@ -293,10 +293,11 @@ def _assert_worktree_gone(env, project):
     assert not branches.strip(), "leaving kept the teammate's empty branch: %s" % branches
 
 
-def test_a_teammate_that_cannot_start_is_reported_to_the_lead_with_the_reason(bin_path):
+def test_a_teammate_whose_worktree_cannot_be_made_works_in_the_leads_directory_and_says_why(bin_path):
     if os.name == "nt":
         raise SkipTest("process teammates are POSIX-only")
-    with _Providers(LEAD_TURNS_WITHOUT_A_MESSAGE) as providers:
+    writes = _sse([("text", "writing"), ("tool", ("Write", {"file_path": "member.txt", "content": "shared"}))])
+    with _Providers(LEAD_TURNS_WITHOUT_A_MESSAGE, (writes, TEAMMATE_TURN)) as providers:
         env, project = _workspace(providers.origin, True)
         with open(os.path.join(env["HOME"], ".metacodes", "worktrees"), "w") as f:
             f.write("not a directory")
@@ -304,14 +305,12 @@ def test_a_teammate_that_cannot_start_is_reported_to_the_lead_with_the_reason(bi
                              wait_for("LEAD-SAW-TEAMMATE", 30), "sleep:0.5"],
                   term_size=(ROWS, COLS), env=env, base_url=None, cwd=project, per_key_drain=0.05,
                   extra_args=["--preset", "a", "--agent-teams", "--teammate-mode", "process"])
-        bodies = list(providers.lead_bodies)
-        teammate = list(providers.teammate)
-    assert not teammate, "a teammate whose worktree failed ran anyway: %r" % teammate
-    screen = raw.decode("utf-8", "replace")
-    assert "Teammate worker was not started:" in screen, "the screen does not say the teammate did not start"
-    told = json.dumps(bodies[-1]["messages"][-1])
-    assert 'state=\\"failed\\"' in told and "teammate was not started" in told, "the lead was not told: %s" % told
-    assert "worktrees" in told, "the lead was not told why: %s" % told
+        bodies = list(providers.teammate_bodies)
+    assert len(bodies) >= 2, "the teammate did not run in the lead's directory: %d requests" % len(bodies)
+    assert os.path.exists(os.path.join(project, "member.txt")), "the teammate did not work in the lead's directory"
+    screen = " ".join(raw.decode("utf-8", "replace").split())
+    assert "Teammate worker works in this directory: its git worktree could not be created" in screen, "the screen does not say why"
+    assert "fatal:" in screen or "worktrees" in screen, "the notice lacks git's reason"
 
 
 def test_a_teammate_of_a_cleared_session_is_not_reused_by_the_next_lead(bin_path):

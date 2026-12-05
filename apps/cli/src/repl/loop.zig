@@ -2015,6 +2015,9 @@ fn keepTeammates(host: *const TurnHost, lead_reports: *std.ArrayList(u8)) void {
     const team_name = lead.teamName(host.allocator) catch null;
     defer if (team_name) |name| host.allocator.free(name);
     host.team.retain(lead.session_id, team_name);
+    const shared = host.team.takeShared() catch return;
+    defer host.team.freeFailures(shared);
+    for (shared) |note| cmd_output.print("{s}Teammate {s} works in this directory: its git worktree could not be created ({s}).{s}\n", .{ session_theme.theme.warn, note.name, note.reason, session_theme.theme.reset });
     const failures = host.team.takeFailures() catch return;
     defer host.team.freeFailures(failures);
     for (failures) |failure| {
