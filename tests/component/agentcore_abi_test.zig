@@ -25705,3 +25705,147 @@ test "L2 Revision 31 a forked Skill Run waiting for TinyKG says so in run_state,
     try std.testing.expectEqual(wire.STOP_ABORTED, run.result.stop_reason_code);
     try std.testing.expectEqual(@as(usize, 0), server.requestCount());
 }
+
+fn teamPollInput(api: sdk.Api, session: ?*wire.SessionHandle) !?[]u8 {
+    var out = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer api.bufferRelease()(&out);
+    var diagnostic = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, api.team().poll()(session, &out, &diagnostic));
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, try sdk.borrowedBytes(.{ .ptr = out.ptr, .len = out.len }), .{});
+    defer parsed.deinit();
+    return switch (parsed.value.object.get("input").?) {
+        .null => null,
+        .string => |text| try std.testing.allocator.dupe(u8, text),
+        else => error.UnexpectedInput,
+    };
+}
+
+test "L2 Revision 31 a member takes the lead's mail with team->poll, including a message sent in the Run that asked for it before it joined" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer api.bufferRelease()(&diagnostic);
+
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.enable_teams = 1;
+    const builtins = [_]wire.BytesViewV1{sdk.bytesView("Task")};
+    runtime_config.builtin_tools = &builtins;
+    runtime_config.builtin_tool_count = builtins.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, api.runtime().create()(&runtime_config, null, &runtime, &diagnostic));
+    defer if (runtime) |h| {
+        _ = api.runtime().destroy()(h, &diagnostic);
+    };
+
+    const lead_bodies = [_][]const u8{
+        teamToolSse("t1", "TeamCreate", "{\\\"name\\\":\\\"crew\\\"}"),
+        teamToolSse("t2", "Task", "{\\\"name\\\":\\\"worker\\\",\\\"prompt\\\":\\\"start the build\\\"}"),
+        teamToolSse("t3", "SendMessage", "{\\\"to\\\":\\\"worker\\\",\\\"message\\\":\\\"also run the tests\\\",\\\"summary\\\":\\\"tests\\\"}"),
+        teamTextSse("delegated"),
+        teamToolSse("t4", "SendMessage", "{\\\"to\\\":\\\"worker\\\",\\\"message\\\":\\\"and update the changelog\\\",\\\"summary\\\":\\\"changelog\\\"}"),
+        teamTextSse("sent"),
+    };
+    var lead_srv = try harness.MockServer.startCassette(&lead_bodies, 0);
+    defer lead_srv.stop();
+    const lead_url = try lead_srv.urlOwned(a);
+    defer a.free(lead_url);
+
+    var lead_team = std.mem.zeroes(wire.TeamConfigV1);
+    lead_team.struct_size = @sizeOf(wire.TeamConfigV1);
+    lead_team.role_code = wire.TEAM_ROLE_LEAD;
+    lead_team.team_name = sdk.bytesView("");
+    const lead_allowed = [_]wire.BytesViewV1{ sdk.bytesView("TeamCreate"), sdk.bytesView("Task"), sdk.bytesView("SendMessage") };
+    var lead_host = std.mem.zeroes(wire.SessionHostConfigV1);
+    lead_host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    lead_host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    lead_host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    lead_host.shell_policy_code = wire.SHELL_DISABLED;
+    lead_host.api_key = sdk.bytesView("test-key");
+    lead_host.base_url = sdk.bytesView(lead_url);
+    lead_host.workspace_root = sdk.bytesView(root);
+    lead_host.workspace_home = sdk.bytesView(root);
+    lead_host.allowed_tools = &lead_allowed;
+    lead_host.allowed_tool_count = lead_allowed.len;
+    lead_host.team = &lead_team;
+    var lead_create = sessionCreateConfig(&lead_host, "test-model");
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptEvent;
+    var lead_session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().create()(runtime, &lead_create, &callbacks, &lead_session, &diagnostic));
+    defer if (lead_session) |h| {
+        _ = api.session().destroy()(h, &diagnostic);
+    };
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 6;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(lead_session, 1, sdk.bytesView("form a team and delegate"), &options, &result, &diagnostic));
+    const after_send = (lead_srv.requestAt(3) orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(std.mem.indexOf(u8, after_send, "\\\"to\\\":\\\"worker\\\",\\\"delivered\\\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, after_send, "unknown_recipient") == null and std.mem.indexOf(u8, after_send, "UnknownRecipient") == null);
+    const taken = try takeSpawn(api, lead_session);
+    defer a.free(taken);
+    try std.testing.expect(std.mem.startsWith(u8, taken, "{\"spawn\":{\"name\":\"worker\""));
+
+    var lead_desc = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer api.bufferRelease()(&lead_desc);
+    try std.testing.expectEqual(wire.STATUS_OK, api.sessionControl().describe()(lead_session, &lead_desc, &diagnostic));
+    const decoded_lead = try sdk.decodeSessionDescription(a, try sdk.borrowedBytes(.{ .ptr = lead_desc.ptr, .len = lead_desc.len }));
+    defer decoded_lead.deinit();
+
+    const member_bodies = [_][]const u8{ teamTextSse("building"), teamTextSse("tests run"), teamTextSse("changelog updated") };
+    var member_srv = try harness.MockServer.startCassette(&member_bodies, 0);
+    defer member_srv.stop();
+    const member_url = try member_srv.urlOwned(a);
+    defer a.free(member_url);
+    const lease = core.session_id.gen();
+    var member_team = std.mem.zeroes(wire.TeamConfigV1);
+    member_team.struct_size = @sizeOf(wire.TeamConfigV1);
+    member_team.role_code = wire.TEAM_ROLE_MEMBER;
+    member_team.team_name = sdk.bytesView("crew");
+    member_team.member_name = sdk.bytesView("worker");
+    member_team.lead_session_id = sdk.bytesView(decoded_lead.value.session_id);
+    member_team.member_lease = sdk.bytesView(lease.asSlice());
+    const member_allowed = [_]wire.BytesViewV1{sdk.bytesView("SendMessage")};
+    var member_host = lead_host;
+    member_host.base_url = sdk.bytesView(member_url);
+    member_host.allowed_tools = &member_allowed;
+    member_host.allowed_tool_count = member_allowed.len;
+    member_host.team = &member_team;
+    var member_create = sessionCreateConfig(&member_host, "test-model");
+    var member_session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().create()(runtime, &member_create, &callbacks, &member_session, &diagnostic));
+    defer if (member_session) |h| {
+        _ = api.session().destroy()(h, &diagnostic);
+    };
+
+    var member_options = std.mem.zeroes(wire.RunOptionsV1);
+    member_options.struct_size = @sizeOf(wire.RunOptionsV1);
+    member_options.max_turns = 3;
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(member_session, 1, sdk.bytesView("start the build"), &member_options, &result, &diagnostic));
+
+    const early = (try teamPollInput(api, member_session)) orelse return error.NoMail;
+    defer a.free(early);
+    try std.testing.expect(std.mem.indexOf(u8, early, "also run the tests") != null);
+    try std.testing.expect((try teamPollInput(api, member_session)) == null);
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(member_session, 2, sdk.bytesView(early), &member_options, &result, &diagnostic));
+    try std.testing.expect(std.mem.indexOf(u8, (member_srv.requestAt(1) orelse return error.NoRequestCaptured).body(), "also run the tests") != null);
+
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(lead_session, 2, sdk.bytesView("one more thing for the worker"), &options, &result, &diagnostic));
+    const later = (try teamPollInput(api, member_session)) orelse return error.NoMail;
+    defer a.free(later);
+    try std.testing.expect(std.mem.indexOf(u8, later, "and update the changelog") != null);
+    try std.testing.expect(std.mem.indexOf(u8, later, "also run the tests") == null);
+    try std.testing.expect((try teamPollInput(api, member_session)) == null);
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(member_session, 3, sdk.bytesView(later), &member_options, &result, &diagnostic));
+    try std.testing.expect(std.mem.indexOf(u8, (member_srv.requestAt(2) orelse return error.NoRequestCaptured).body(), "and update the changelog") != null);
+}

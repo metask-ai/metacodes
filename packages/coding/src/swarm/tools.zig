@@ -254,7 +254,10 @@ pub fn sendMessage(allocator: std.mem.Allocator, sw: *SwarmContext, to: []const 
     var name_buf: [64]u8 = undefined;
     const to_s = team_mod.sanitizeAgentName(to, &name_buf);
     // 收件人存在性校验:必须是 lead 或在 roster。
-    if (!std.mem.eql(u8, to_s, team_mod.TEAM_LEAD_NAME)) {
+    const requested = sw.is_lead and for (sw.pending_spawns.items) |*request| {
+        if (std.mem.eql(u8, request.name, to_s)) break true;
+    } else false;
+    if (!std.mem.eql(u8, to_s, team_mod.TEAM_LEAD_NAME) and !requested) {
         var cfgbuf: [std.fs.max_path_bytes]u8 = undefined;
         var tf = team_mod.load(allocator, sw.configPath(&cfgbuf)) orelse return error.NoActiveTeam;
         defer tf.deinit();
@@ -282,6 +285,7 @@ pub fn sendMessage(allocator: std.mem.Allocator, sw: *SwarmContext, to: []const 
     }
     var inbox_buf: [std.fs.max_path_bytes]u8 = undefined;
     const inbox = team_mod.inboxPath(sw.state_root, sw.team_sanitized, to_s, &inbox_buf);
+    if (requested) try mailbox.ensureInbox(inbox);
     const sender_lease = sw.senderLease();
     try mailbox.deliverWithIdentity(
         allocator,
@@ -472,6 +476,40 @@ fn broadcast(allocator: std.mem.Allocator, sw: *SwarmContext, message: []const u
 /// 拉取 lead 邮箱里的消息,组装成注入对话的文本(owned;空 = 无新消息 → null)。
 /// 消费:plain(teammate 回复)+ idle 通知(转可读提示)+ shutdown_approved(SW4:摘牌 +
 /// 提示"队友已关闭")。plan/permission 回执留未读(SW4 审批代理消费)。选择性标读只标消费的。
+/// A host-scheduled member's unread mail as the model input for its next
+/// Run, marked read: the lead's messages first, then the others in file
+/// order, each as `formatForModel` writes it, as a CLI teammate takes its
+/// mail. A message whose sender identity does not match the roster is
+/// consumed and dropped; protocol messages stay unread. Null when there is
+/// nothing to run.
+pub fn pollMemberInbox(allocator: std.mem.Allocator, sw: *SwarmContext) !?[]u8 {
+    if (!sw.hasTeam() or sw.is_lead) return null;
+    var inbox_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const inbox = team_mod.inboxPath(sw.state_root, sw.team_sanitized, sw.self_name, &inbox_buf);
+    var unread = mailbox.readUnread(allocator, inbox) catch return null;
+    defer unread.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    var consumed: std.ArrayList(mailbox.Message) = .empty;
+    defer consumed.deinit(allocator);
+    for ([_]bool{ true, false }) |from_lead| {
+        for (unread.items.items) |*m| {
+            if (std.mem.eql(u8, m.from, team_mod.TEAM_LEAD_NAME) != from_lead) continue;
+            if (mailbox.classify(allocator, m.text) != .plain) continue;
+            try consumed.append(allocator, m.*);
+            if (!plainMessageMatchesCurrentMember(allocator, sw, m)) continue;
+            const wire = try mailbox.formatForModel(allocator, m);
+            defer allocator.free(wire);
+            if (out.items.len > 0) try out.appendSlice(allocator, "\n\n");
+            try out.appendSlice(allocator, wire);
+        }
+    }
+    if (consumed.items.len == 0) return null;
+    try mailbox.markReadAt(allocator, inbox, consumed.items);
+    if (out.items.len == 0) return null;
+    return try out.toOwnedSlice(allocator);
+}
+
 pub fn pollLeadInbox(allocator: std.mem.Allocator, sw: *SwarmContext) !?[]u8 {
     if (!sw.hasTeam()) return null;
     // Reap exited process teammates before evaluating shutdown approvals. A

@@ -1662,23 +1662,30 @@ longer lists it, and a later request for the same name, the same prompt
 included, is a new pending request. `request_json` is `{}`. It is refused BUSY
 like a mutation and `no_team` without a team.
 
-`team->poll(session, out_input_json, out_error)` is the lead's side of the
-mailbox: it takes the lead's pending inbox as the model input for its next Run,
-marks it read, and writes `{"input":null}` or `{"input":"<text>"}`. It is
-idle-only; a non-lead or team-less Session always writes `{"input":null}`. The
-Host drives a team by creating the member Sessions `describe` lists as pending,
-running them, and feeding each lead Run the `poll` input until the inbox is
+`team->poll(session, out_input_json, out_error)` takes this Session's pending
+inbox as the model input for its next Run, marks it read, and writes
+`{"input":null}` or `{"input":"<text>"}`. It is idle-only; a team-less Session
+always writes `{"input":null}`. On the lead it is the lead's mailbox. On a
+member (Revision 31) it takes the member's plain messages, the lead's first
+and then the others in the order they arrived, each in the form a CLI
+teammate receives; a message whose sender is not the current lead or member
+of that name is dropped, and protocol messages (a shutdown request, say) stay
+unread. The Host drives a team by creating the member Sessions `describe`
+lists as pending, running them, and feeding each Session's next Run its
+`poll` input, a member's included whenever it is idle, until the inbox is
 empty.
 
 `team->deliver_message(session, request_json, out_result_json, out_error)`
 sends `{"to","text","summary"}` from this Session to a teammate's inbox,
 checked and written as the `SendMessage` tool does: `to` is a member of the
 Session's own team, `team-lead`, or `*` for every member. It writes
-`{"to","delivered"}`. `team->read_inbox(session, request_json,
+`{"to","delivered"}`. From Revision 31 the lead may also send to a name it has
+asked for and that has not joined yet (one in `pending_spawns`, the
+`Task(name=…)` of the same Run included); the member finds the message in its
+`poll` once it has joined. `team->read_inbox(session, request_json,
 out_result_json, out_error)` writes this Session's unread mail,
 `{"owner","messages":[{"from","text","summary","timestamp","session_id","lease_id"}]}`,
-without marking it read: the lead's `poll` and a member's next Run still take
-it. `session_id` and `lease_id` are the sender's team session and per-spawn
+without marking it read: `poll` still takes it. `session_id` and `lease_id` are the sender's team session and per-spawn
 lease (null in mail older than them): mail from an earlier spawn of a member
 with the same name carries an older lease.
 `deliver_message` waits for no Run and is refused BUSY like a mutation;
