@@ -1504,9 +1504,36 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
             } else cmd_output.print("\x1b[31mAPI request failed (retries exhausted, server error, or context too long); the turn stopped.\n{s}\x1b[0m\n", .{next});
         },
         sdk.types.STOP_BUDGET => cmd_output.print("\x1b[33mCost budget reached; the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET.\x1b[0m\n", .{}),
-        sdk.types.STOP_BACKGROUNDED => cmd_output.print("\x1b[33mMoving a turn to the background is not available on this path yet.\x1b[0m\n", .{}),
+        sdk.types.STOP_BACKGROUNDED => handOffToBackground(host, options, request),
         else => {},
     }
+}
+
+fn handOffToBackground(host: *const TurnHost, options: sdk.types.RunOptionsV1, request: foreground.Request) void {
+    const app = host.app;
+    const config = host.start.config(app, .{ .new = "" }) catch {
+        cmd_output.print("\x1b[31mThe turn stopped but could not move to the background: no session can be opened for this provider.\x1b[0m\n", .{});
+        return;
+    };
+    host.frontend.handoff(config, options, backgroundLabel(request)) catch |err| {
+        const why = host.frontend.session().lastRefusal();
+        cmd_output.print("\x1b[31mThe turn stopped but could not move to the background: {s}\x1b[0m\n", .{if (why.len > 0) why else @errorName(err)});
+        return;
+    };
+    followForeground(app, host.frontend);
+    cmd_output.print("\x1b[36m⤳ Running in the background (see the agent list); this is a new session.\x1b[0m\n", .{});
+}
+
+fn backgroundLabel(request: foreground.Request) []const u8 {
+    const text = switch (request) {
+        .text => |parts| if (parts.len > 0) parts[0] else "",
+        else => "",
+    };
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    const line = trimmed[0 .. std.mem.indexOfScalar(u8, trimmed, '\n') orelse trimmed.len];
+    var end = @min(line.len, 80);
+    while (end > 0 and end < line.len and (line[end] & 0xC0) == 0x80) end -= 1;
+    return line[0..end];
 }
 
 fn printUnavailable(what: []const u8) void {

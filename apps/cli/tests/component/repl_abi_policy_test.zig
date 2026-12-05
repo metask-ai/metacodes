@@ -306,7 +306,7 @@ test "L2 REPL loop driver: Ctrl+B keeps history continuation and the next step r
         .reload_hooks = false,
         .callback_flags = wire.CALLBACK_FLAGS_ALL,
     };
-    try frontend.handoff(next, options);
+    try frontend.handoff(next, options, "");
     try server.waitUntilResponseGated();
     try std.testing.expect(try driver.step(&frontend, &queue, config, bindings, options, .{}) == null);
     try std.testing.expectEqual(@as(u32, 1), remaining);
@@ -579,7 +579,7 @@ test "L2 REPL C3 source: Ctrl+B keeps the leased evaluation after caller policy 
         .reload_hooks = false,
         .callback_flags = wire.CALLBACK_FLAGS_ALL,
     };
-    try frontend.handoff(config, options);
+    try frontend.handoff(config, options, "");
     try server.waitUntilResponseGated();
     try expectTools(server, 0, true);
     try std.testing.expectEqual(@as(usize, 1), (try frontend.footerSnapshot(a)).agents.running);

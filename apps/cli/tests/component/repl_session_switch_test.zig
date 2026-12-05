@@ -291,7 +291,7 @@ test "L2 REPL Ctrl+B cancels the scheduled tasks of the Session it sends to the 
         .start_input = .{ .ctx = &fixture, .start = Control.background },
     });
     try std.testing.expectEqual(wire.STOP_BACKGROUNDED, stopped.stop_reason_code);
-    try frontend.handoff(try fixture.config(server, "model-first", cleared_id, ""), options());
+    try frontend.handoff(try fixture.config(server, "model-first", cleared_id, ""), options(), "");
     try std.testing.expectEqual(@as(usize, 1), frontend.backgroundCount());
     try std.testing.expectEqual(@as(usize, 0), try scheduledCount(old));
     try std.testing.expectEqual(@as(usize, 0), try scheduledCount(frontend.session()));
@@ -398,7 +398,7 @@ test "L2 REPL /resume of a Session sent to the background with Ctrl+B: refused w
     try backgroundRun(&frontend, &fixture, "long background question");
     const old = frontend.session();
     server.gateResponseAt(0);
-    try frontend.handoff(try fixture.config(server, "model-first", cleared_id, ""), options());
+    try frontend.handoff(try fixture.config(server, "model-first", cleared_id, ""), options(), "");
     try server.waitUntilResponseGated();
     const foreground = frontend.session();
 
@@ -448,7 +448,7 @@ test "L2 REPL a refreshed credential reaches the foreground Session and a backgr
     defer server.releaseGatedResponse();
     try backgroundRun(&frontend, &fixture, "work in the background");
     server.gateResponseAt(0);
-    try frontend.handoff(try fixture.config(server, "model-first", cleared_id, ""), options());
+    try frontend.handoff(try fixture.config(server, "model-first", cleared_id, ""), options(), "");
     try server.waitUntilResponseGated();
     try std.testing.expect(std.mem.indexOf(u8, (server.requestAt(0) orelse return error.MissingRequest).raw, "key-first") != null);
 
@@ -485,7 +485,7 @@ test "L2 REPL a refreshed credential for the foreground route never reaches a ba
     defer first.releaseGatedResponse();
     try backgroundRun(&frontend, &fixture, "work in the background");
     first.gateResponseAt(0);
-    try frontend.handoff(try fixture.config(first, "model-first", cleared_id, ""), options());
+    try frontend.handoff(try fixture.config(first, "model-first", cleared_id, ""), options(), "");
     try first.waitUntilResponseGated();
 
     const route_two: cc.abi_session.Route = .{

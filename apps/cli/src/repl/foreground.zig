@@ -1,6 +1,7 @@
 const std = @import("std");
 const sdk = @import("agentcore-sdk");
 const thread = @import("platform").thread;
+const util_time = @import("metacodes-base").util.time;
 const abi_session = @import("../abi_session.zig");
 const abi_host = @import("abi_host.zig");
 const run_inputs = @import("run_inputs.zig");
@@ -32,6 +33,12 @@ pub const Binding = struct {
         ctx: *anyopaque,
         start: *const fn (*anyopaque, *abi_host.RunControl) anyerror!void,
     } = null,
+};
+
+pub const Main = struct {
+    label: []const u8,
+    started_ms: i64,
+    state: Background,
 };
 
 pub const Background = union(enum) {
@@ -210,7 +217,7 @@ pub const Frontend = struct {
         try self.current.recoverInputs();
     }
 
-    pub fn handoff(self: *Frontend, config: abi_session.Config, options: sdk.types.RunOptionsV1) Error!void {
+    pub fn handoff(self: *Frontend, config: abi_session.Config, options: sdk.types.RunOptionsV1, label: []const u8) Error!void {
         std.debug.assert(!self.closed);
         const old = self.current;
         if (old.pending != null) return error.InputRecoveryPending;
@@ -222,6 +229,9 @@ pub const Frontend = struct {
         if (old.policy) |*policy| try policy.bind(&old.identity, id);
         old.control = .{ .session = old.session, .id = id };
         old.background_options = options;
+        old.main_label_len = @min(label.len, old.main_label.len);
+        @memcpy(old.main_label[0..old.main_label_len], label[0..old.main_label_len]);
+        old.main_started_ms = util_time.nowMs();
         old.background_mode = true;
         errdefer old.background_mode = false;
         try stopScheduled(self.gpa, old.session);
@@ -345,6 +355,15 @@ pub const Frontend = struct {
         return snapshot;
     }
 
+    pub fn backgroundMain(self: *const Frontend, index: usize) Main {
+        const entry = self.backgrounds.items[index];
+        return .{
+            .label = entry.main_label[0..entry.main_label_len],
+            .started_ms = entry.main_started_ms,
+            .state = self.background(index),
+        };
+    }
+
     pub fn background(self: *const Frontend, index: usize) Background {
         const entry = self.backgrounds.items[index];
         return if (entry.finished.load(.acquire)) entry.outcome else .running;
@@ -393,6 +412,9 @@ const Entry = struct {
     retired: bool = false,
     route: model_switch.Synced,
     stands_in: StandIn = .none,
+    main_label: [80]u8 = undefined,
+    main_label_len: usize = 0,
+    main_started_ms: i64 = 0,
 
     fn open(gpa: std.mem.Allocator, api: sdk.Api, runtime: *sdk.types.RuntimeHandle, config: abi_session.Config, notifications: abi_host.Notifications) Error!*Entry {
         const self = try gpa.create(Entry);

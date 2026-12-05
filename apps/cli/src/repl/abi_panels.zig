@@ -20,6 +20,8 @@ pub const Source = struct {
 
 pub const max_output_bytes: u32 = 16384;
 
+const main_prefix = "main-session-";
+
 pub const Panels = struct {
     gpa: std.mem.Allocator,
     frontend: *foreground.Frontend,
@@ -100,6 +102,7 @@ pub const Panels = struct {
         defer snapshot.deinit();
         if (index >= snapshot.jobs.len) return null;
         const job = snapshot.jobs[index];
+        if (std.mem.startsWith(u8, job.id, main_prefix)) return null;
         if (!self.isFixture(job.id)) self.frontend.session().cancelJob(gpa, "agent", job.id) catch return null;
         return gpa.dupe(u8, job.description) catch null;
     }
@@ -116,13 +119,19 @@ pub const Panels = struct {
         var snapshot = self.frontend.agentSnapshot(gpa) catch return null;
         self.lock();
         defer self.unlock();
-        if (self.fixture_jobs.items.len == 0) return snapshot;
-        const merged = snapshot.arena.allocator().alloc(Job, snapshot.jobs.len + self.fixture_jobs.items.len) catch {
+        const mains = self.frontend.backgroundCount();
+        if (self.fixture_jobs.items.len == 0 and mains == 0) return snapshot;
+        const a = snapshot.arena.allocator();
+        const merged = a.alloc(Job, mains + snapshot.jobs.len + self.fixture_jobs.items.len) catch {
             snapshot.deinit();
             return null;
         };
-        @memcpy(merged[0..snapshot.jobs.len], snapshot.jobs);
-        for (self.fixture_jobs.items, merged[snapshot.jobs.len..]) |job, *slot| slot.* = copyJob(snapshot.arena.allocator(), job) catch {
+        for (merged[0..mains], 0..) |*slot, index| slot.* = mainJob(a, self.frontend.backgroundMain(index), index) catch {
+            snapshot.deinit();
+            return null;
+        };
+        @memcpy(merged[mains..][0..snapshot.jobs.len], snapshot.jobs);
+        for (self.fixture_jobs.items, merged[mains + snapshot.jobs.len ..]) |job, *slot| slot.* = copyJob(a, job) catch {
             snapshot.deinit();
             return null;
         };
@@ -161,6 +170,7 @@ pub const Panels = struct {
 
     fn agentOutput(ctx: *anyopaque, gpa: std.mem.Allocator, id: []const u8) ?[]u8 {
         const self: *Panels = @ptrCast(@alignCast(ctx));
+        if (std.mem.startsWith(u8, id, main_prefix)) return null;
         if (self.isFixture(id)) {
             self.lock();
             defer self.unlock();
@@ -204,6 +214,25 @@ pub const Panels = struct {
             killed += 1;
         }
         return killed;
+    }
+
+    fn mainJob(a: std.mem.Allocator, main: foreground.Main, index: usize) error{OutOfMemory}!Job {
+        return .{
+            .kind = "agent",
+            .id = try std.fmt.allocPrint(a, "{s}{d}", .{ main_prefix, index }),
+            .status = switch (main.state) {
+                .running => .running,
+                .completed => .done,
+                .failed => .failed,
+            },
+            .description = try a.dupe(u8, if (main.label.len > 0) main.label else "main session"),
+            .agent_type = "main",
+            .foreground = false,
+            .turns = 0,
+            .tool_calls = 0,
+            .tokens = 0,
+            .started_ms = main.started_ms,
+        };
     }
 
     fn copyJob(a: std.mem.Allocator, job: Job) error{OutOfMemory}!Job {
