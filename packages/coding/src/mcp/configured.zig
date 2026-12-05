@@ -7,6 +7,7 @@ const McpClient = @import("client.zig").McpClient;
 const mcp_config = @import("config.zig");
 const mcp_session = @import("../core/mcp_session.zig");
 const watch = @import("watch.zig");
+const follow = @import("follow.zig");
 const McpSession = @import("registry_bridge.zig").McpSession;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 
@@ -158,7 +159,7 @@ pub const Manager = struct {
         const sa = scratch.allocator();
         const environment = try mcp_config.Environment.fromProcess(sa);
         const resolved = try mcp_config.load(sa, startup.Startup.loadInputs(inputs, environment));
-        const plan = try Plan.decide(sa, previous, resolved.servers, auto, inputs.state_root);
+        const plan = try decide(sa, previous, resolved.servers, auto, inputs.state_root);
         if (plan.empty()) return null;
         var connecting: std.ArrayList([]const u8) = .empty;
         var decisions = plan.decisions.iterator();
@@ -219,113 +220,41 @@ pub const Auto = struct {
     reconnect_command: []const u8 = "",
 };
 
-const Decision = union(enum) {
-    connect,
-    relist,
-    reuse,
-    hold: startup.ServerStatus,
-};
+const Plan = follow.Plan;
 
-const Plan = struct {
-    decisions: std.StringHashMapUnmanaged(Decision) = .empty,
-    events: std.ArrayList([]const u8) = .empty,
-    removed: bool = false,
-
-    fn empty(self: *const Plan) bool {
-        if (self.removed or self.events.items.len != 0) return false;
-        var it = self.decisions.valueIterator();
-        while (it.next()) |decision| switch (decision.*) {
-            .connect, .relist => return false,
-            .reuse, .hold => {},
-        };
-        return true;
+fn decide(arena: std.mem.Allocator, previous: *const Servers, servers: []const mcp_config.Server, auto: Auto, state_root: []const u8) !Plan {
+    var known: std.ArrayList(follow.Known) = .empty;
+    var names = previous.known.iterator();
+    while (names.next()) |entry| {
+        const name = entry.key_ptr.*;
+        const connection = previous.findConnection(name);
+        try known.append(arena, .{
+            .name = name,
+            .key = entry.value_ptr.*,
+            .connected = connection != null,
+            .status = previousStatus(previous, name),
+            .login = previous.logins.get(name),
+            .tools_changed = if (connection) |kept| kept.sessions.items[0].client.tools_changed.load(.acquire) else false,
+        });
     }
-
-    fn decide(arena: std.mem.Allocator, previous: *const Servers, servers: []const mcp_config.Server, auto: Auto, state_root: []const u8) !Plan {
-        var plan: Plan = .{};
-        for (servers) |server| {
-            const key = try configKey(arena, server);
-            const old_status = previousStatus(previous, server.name);
-            const connection = previous.findConnection(server.name);
-            const decision: Decision = if (previous.known.get(server.name)) |known| decision: {
-                if (!std.mem.eql(u8, &known, &key)) {
-                    if (watch.withinAny(server.origin_path, auto.working_roots)) {
-                        try plan.events.append(arena, try heldEvent(arena, server, "changed", auto.reconnect_command));
-                        break :decision if (connection != null) .reuse else .{ .hold = old_status orelse notConnected(server) };
-                    }
-                    break :decision .connect;
-                }
-                if (connection) |kept| {
-                    if (kept.sessions.items[0].client.tools_changed.load(.acquire)) break :decision .relist;
-                    break :decision .reuse;
-                }
-                const status = old_status orelse notConnected(server);
-                if (status.state == .needs_auth and loginStored(arena, previous, server, state_root)) break :decision .connect;
-                break :decision .{ .hold = status };
-            } else decision: {
-                if (watch.withinAny(server.origin_path, auto.working_roots)) {
-                    try plan.events.append(arena, try heldEvent(arena, server, "added", auto.reconnect_command));
-                    break :decision .{ .hold = .{
-                        .name = server.name,
-                        .origin = server.origin,
-                        .origin_path = server.origin_path,
-                        .state = .not_loaded,
-                        .detail = if (auto.reconnect_command.len != 0)
-                            try std.fmt.allocPrint(arena, "added during this session inside the working directories; `{s} {s}` connects it", .{ auto.reconnect_command, server.name })
-                        else
-                            "added during this session inside the working directories; reconnecting it explicitly connects it",
-                    } };
-                }
-                break :decision .connect;
-            };
-            try plan.decisions.put(arena, server.name, decision);
-        }
-        var known = previous.known.keyIterator();
-        while (known.next()) |name| {
-            if (!plan.decisions.contains(name.*)) plan.removed = true;
-        }
-        return plan;
-    }
-
-    fn previousStatus(previous: *const Servers, name: []const u8) ?startup.ServerStatus {
-        for (previous.report.servers) |status| {
-            if (std.mem.eql(u8, status.name, name)) return status;
-        }
-        return null;
-    }
-
-    fn notConnected(server: mcp_config.Server) startup.ServerStatus {
-        return .{ .name = server.name, .origin = server.origin, .origin_path = server.origin_path, .state = .not_loaded, .detail = "not connected; reconnect this server explicitly" };
-    }
-
-    fn loginStored(arena: std.mem.Allocator, previous: *const Servers, server: mcp_config.Server, state_root: []const u8) bool {
-        const seen = loginObservation(arena, server, state_root) orelse return false;
-        if (!seen.present) return false;
-        const before = previous.logins.get(server.name) orelse return true;
-        return !before.eql(seen);
-    }
-
-    fn heldEvent(arena: std.mem.Allocator, server: mcp_config.Server, change: []const u8, reconnect_command: []const u8) ![]const u8 {
-        if (reconnect_command.len == 0)
-            return std.fmt.allocPrint(arena, "'{s}' was {s} in {s}, inside this session's working directories, so it was not connected automatically.", .{ server.name, change, server.origin_path });
-        return std.fmt.allocPrint(arena, "'{s}' was {s} in {s}, inside this session's working directories, so it was not connected automatically; the user loads it with `{s} {s}`.", .{ server.name, change, server.origin_path, reconnect_command, server.name });
-    }
-};
-
-fn configKey(arena: std.mem.Allocator, server: mcp_config.Server) ![32]u8 {
-    const encoded = try std.json.Stringify.valueAlloc(arena, server, .{});
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(encoded, &digest, .{});
-    return digest;
+    return follow.decide(arena, .{
+        .known = known.items,
+        .servers = servers,
+        .working_roots = auto.working_roots,
+        .reconnect_command = auto.reconnect_command,
+        .state_root = state_root,
+    });
 }
 
-fn loginObservation(arena: std.mem.Allocator, server: mcp_config.Server, state_root: []const u8) ?watch.Observation {
-    const http = switch (server.transport) {
-        .http => |http| http,
-        .stdio => return null,
-    };
-    const path = @import("oauth.zig").storePath(arena, state_root, server.name, http.url) catch return null;
-    return watch.observe(path);
+fn previousStatus(previous: *const Servers, name: []const u8) ?startup.ServerStatus {
+    for (previous.report.servers) |status| {
+        if (std.mem.eql(u8, status.name, name)) return status;
+    }
+    return null;
+}
+
+fn notConnected(server: mcp_config.Server) startup.ServerStatus {
+    return .{ .name = server.name, .origin = server.origin, .origin_path = server.origin_path, .state = .not_loaded, .detail = "not connected; reconnect this server explicitly" };
 }
 
 pub const Servers = struct {
@@ -351,7 +280,7 @@ pub const Servers = struct {
     /// Each configured server's configuration as this generation read it,
     /// and each HTTP server's stored login as last seen: what the next
     /// `connectAuto` compares against.
-    known: std.StringHashMapUnmanaged([32]u8) = .empty,
+    known: std.StringHashMapUnmanaged(follow.Key) = .empty,
     logins: std.StringHashMapUnmanaged(watch.Observation) = .empty,
     held: std.StringHashMapUnmanaged(startup.ServerStatus) = .empty,
     relists: std.ArrayList(*Relist) = .empty,
@@ -410,29 +339,26 @@ pub const Servers = struct {
             if (!remains) try self.events.append(self.arena.allocator(), try startup.removedEvent(self.arena.allocator(), name));
         };
         for (self.startup.jobs) |*job| {
-            try self.known.put(arena, job.server.name, try configKey(arena, job.server));
-            if (loginObservation(arena, job.server, stable_inputs.state_root)) |seen| try self.logins.put(arena, job.server.name, seen);
+            try self.known.put(arena, job.server.name, try follow.configKey(arena, job.server));
+            if (follow.loginObservation(arena, job.server, stable_inputs.state_root)) |seen| try self.logins.put(arena, job.server.name, seen);
         }
         if (plan) |chosen| {
             for (chosen.events.items) |event| try self.events.append(arena, try arena.dupe(u8, event));
             for (self.startup.jobs) |*job| {
-                switch (chosen.decisions.get(job.server.name) orelse .connect) {
+                switch (chosen.decisions.get(job.server.name) orelse follow.Decision{ .connect = .added }) {
                     .connect => continue,
                     .relist => {
                         try self.relists.ensureUnusedCapacity(gpa, 1);
                         self.relists.appendAssumeCapacity(try Relist.start(gpa, previous.?.findConnection(job.server.name).?, job.server));
                     },
-                    .reuse => if (previous.?.findConnection(job.server.name)) |connection| {
+                    .keep => if (previous.?.findConnection(job.server.name)) |connection| {
                         connection.retain();
                         self.connections.appendAssumeCapacity(connection);
+                    } else {
+                        const status = previousStatus(previous.?, job.server.name) orelse notConnected(job.server);
+                        try self.hold(job.server, status.state, status.detail);
                     },
-                    .hold => |status| try self.held.put(arena, job.server.name, .{
-                        .name = job.server.name,
-                        .origin = job.server.origin,
-                        .origin_path = job.server.origin_path,
-                        .state = status.state,
-                        .detail = try arena.dupe(u8, status.detail),
-                    }),
+                    .not_loaded => |detail| try self.hold(job.server, .not_loaded, detail),
                 }
                 if (job.result != .kept) self.startup.connecting -= 1;
                 job.result = .kept;
@@ -598,6 +524,17 @@ pub const Servers = struct {
         const count = try self.appendConnection(connection);
         self.connections.appendAssumeCapacity(connection);
         return count;
+    }
+
+    fn hold(self: *Servers, server: mcp_config.Server, state: @FieldType(startup.ServerStatus, "state"), detail: []const u8) !void {
+        const arena = self.arena.allocator();
+        try self.held.put(arena, server.name, .{
+            .name = server.name,
+            .origin = server.origin,
+            .origin_path = server.origin_path,
+            .state = state,
+            .detail = try arena.dupe(u8, detail),
+        });
     }
 
     fn findConnection(self: *const Servers, name: []const u8) ?*Connection {

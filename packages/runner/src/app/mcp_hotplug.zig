@@ -1,6 +1,7 @@
 const std = @import("std");
 const pfs = @import("metacodes-internal").platform.fs;
 const mcp_config = @import("metacodes-internal").mcp.config;
+const configKey = @import("metacodes-internal").mcp.follow.configKey;
 
 pub fn deepCopy(arena: std.mem.Allocator, comptime T: type, value: T) error{OutOfMemory}!T {
     switch (@typeInfo(T)) {
@@ -30,39 +31,6 @@ pub fn deepCopy(arena: std.mem.Allocator, comptime T: type, value: T) error{OutO
         .int, .float, .bool, .@"enum", .void => return value,
         else => @compileError("deepCopy cannot copy " ++ @typeName(T)),
     }
-}
-
-pub fn hashValue(hasher: *std.hash.Wyhash, comptime T: type, value: T) void {
-    switch (@typeInfo(T)) {
-        .pointer => |pointer| {
-            if (pointer.size != .slice) @compileError("hashValue hashes slices only");
-            hasher.update(std.mem.asBytes(&value.len));
-            if (pointer.child == u8) {
-                hasher.update(value);
-            } else for (value) |item| hashValue(hasher, pointer.child, item);
-        },
-        .optional => |optional| {
-            hasher.update(&.{@intFromBool(value != null)});
-            if (value) |inner| hashValue(hasher, optional.child, inner);
-        },
-        .@"struct" => |info| inline for (info.fields) |field| hashValue(hasher, field.type, @field(value, field.name)),
-        .@"union" => switch (value) {
-            inline else => |payload, tag| {
-                hasher.update(@tagName(tag));
-                hashValue(hasher, @FieldType(T, @tagName(tag)), payload);
-            },
-        },
-        .@"enum" => hasher.update(@tagName(value)),
-        .int, .bool => hasher.update(std.mem.asBytes(&value)),
-        .void => {},
-        else => @compileError("hashValue cannot hash " ++ @typeName(T)),
-    }
-}
-
-pub fn serverKey(server: mcp_config.Server) u64 {
-    var hasher = std.hash.Wyhash.init(0);
-    hashValue(&hasher, mcp_config.Server, server);
-    return hasher.final();
 }
 
 const shared = @import("metacodes-internal").mcp.watch;
@@ -142,7 +110,7 @@ fn sampleServer(arena: std.mem.Allocator) !mcp_config.Server {
 test "a deep copy owns every byte and keeps the server's identity" {
     var source_arena = std.heap.ArenaAllocator.init(testing.allocator);
     const original = try sampleServer(source_arena.allocator());
-    const key = serverKey(original);
+    const key = try configKey(source_arena.allocator(), original);
     var copy_arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer copy_arena.deinit();
     const copy = try deepCopy(copy_arena.allocator(), mcp_config.Server, original);
@@ -150,21 +118,22 @@ test "a deep copy owns every byte and keeps the server's identity" {
     try testing.expectEqualStrings("npx", copy.transport.stdio.command);
     try testing.expectEqualStrings("pkg", copy.transport.stdio.args[1]);
     try testing.expectEqualStrings("V", copy.transport.stdio.env[0].value);
-    try testing.expectEqual(key, serverKey(copy));
+    try testing.expectEqual(key, try configKey(copy_arena.allocator(), copy));
 }
 
 test "the server key moves with any connection field and not otherwise" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const base = try sampleServer(arena.allocator());
-    var same = try sampleServer(arena.allocator());
-    try testing.expectEqual(serverKey(base), serverKey(same));
+    const a = arena.allocator();
+    const base = try configKey(a, try sampleServer(a));
+    var same = try sampleServer(a);
+    try testing.expectEqual(base, try configKey(a, same));
     const other_args = [_][]const u8{ "-y", "other" };
     same.transport.stdio.args = &other_args;
-    try testing.expect(serverKey(base) != serverKey(same));
-    var timeout = try sampleServer(arena.allocator());
+    try testing.expect(!std.mem.eql(u8, &base, &try configKey(a, same)));
+    var timeout = try sampleServer(a);
     timeout.tool_timeout_ms = 5;
-    try testing.expect(serverKey(base) != serverKey(timeout));
+    try testing.expect(!std.mem.eql(u8, &base, &try configKey(a, timeout)));
 }
 
 test "a path is within a root only at a separator boundary" {

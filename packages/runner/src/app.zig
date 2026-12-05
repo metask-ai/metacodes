@@ -156,6 +156,7 @@ const path_util = @import("metacodes-internal").util.path;
 const McpClient = @import("metacodes-internal").mcp.client.McpClient;
 const mcp_startup = @import("metacodes-internal").mcp.startup;
 const mcp_hotplug = @import("app/mcp_hotplug.zig");
+const mcp_follow = @import("metacodes-internal").mcp.follow;
 const mcp_config_mod = @import("metacodes-internal").mcp.config;
 const tool_changes_mod = @import("metacodes-internal").core.tool_changes;
 const util_time_mod = @import("metacodes-internal").util.time;
@@ -782,7 +783,7 @@ pub const App = struct {
     mcp_watch: ?mcp_hotplug.Watch = null,
     mcp_watch_dirty: bool = false,
     mcp_reload_ms: i64 = 0,
-    mcp_known: std.StringHashMapUnmanaged(u64) = .empty,
+    mcp_known: std.StringHashMapUnmanaged(mcp_follow.Key) = .empty,
     mcp_known_mutex: sync.Mutex = .{},
     mcp_logins_tried: std.StringHashMapUnmanaged(mcp_hotplug.Observation) = .empty,
     mcp_reload_blocked: bool = false,
@@ -6316,52 +6317,59 @@ pub const App = struct {
         defer scratch.deinit();
         const sa = scratch.allocator();
         var connect: std.ArrayList(mcp_config_mod.Server) = .empty;
+        var following: std.ArrayList(mcp_config_mod.Server) = .empty;
         for (resolved.servers) |server| {
-            const is_forced = for (forced) |chosen| {
-                if (std.mem.eql(u8, chosen.name, server.name)) break true;
-            } else false;
-            if (is_forced) {
+            if (isForcedMcp(forced, server.name)) {
                 app.retireMcpServer(server.name);
                 try connect.append(sa, server);
-                continue;
-            }
-            {
-                const key = mcp_hotplug.serverKey(server);
-                const change: enum { added, changed, logged_in } = if (app.mcp_known.get(server.name)) |known|
-                    (if (known != key) .changed else if (app.mcpAwaitsLogin(server)) .logged_in else continue)
-                else
-                    .added;
-                if (change != .logged_in and app.mcpDefinedInWorkingArea(server.origin_path)) {
-                    try app.noteMcpEvent("'{s}' was {s} in {s}, inside this session's working directories, so it was not connected automatically; the user loads it with `/mcp reconnect {s}`.", .{
-                        server.name,
-                        if (change == .added) "added" else "changed",
-                        server.origin_path,
-                        server.name,
-                    });
-                    if (change == .added) try app.setMcpStatus(.{
-                        .name = server.name,
-                        .origin = server.origin,
-                        .origin_path = server.origin_path,
-                        .state = .not_loaded,
-                        .detail = try std.fmt.allocPrint(sa, "added during this session inside the working directories; `/mcp reconnect {s}` connects it", .{server.name}),
-                    });
-                    continue;
-                }
-                if (change == .changed) app.retireMcpServer(server.name);
-                try connect.append(sa, server);
-            }
+            } else try following.append(sa, server);
         }
-        var known_it = app.mcp_known.keyIterator();
-        while (known_it.next()) |name| {
-            const still = for (resolved.servers) |server| {
-                if (std.mem.eql(u8, server.name, name.*)) break true;
-            } else false;
-            if (still) continue;
-            const was_connected = app.mcpServerConnected(name.*);
-            app.retireMcpServer(name.*);
-            app.dropMcpStatus(name.*);
+        var known: std.ArrayList(mcp_follow.Known) = .empty;
+        var known_it = app.mcp_known.iterator();
+        while (known_it.next()) |entry| {
+            const name = entry.key_ptr.*;
+            if (isForcedMcp(forced, name)) continue;
+            try known.append(sa, .{
+                .name = name,
+                .key = entry.value_ptr.*,
+                .connected = app.mcpServerConnected(name),
+                .status = previousMcpStatus(app.mcp_report.servers, name),
+                .login = app.mcp_logins_tried.get(name),
+            });
+        }
+        var roots: [64][]const u8 = undefined;
+        const plan = try mcp_follow.decide(sa, .{
+            .known = known.items,
+            .servers = following.items,
+            .working_roots = app.mcpWorkingRoots(&roots),
+            .reconnect_command = "/mcp reconnect",
+            .state_root = app.stateRoot(),
+        });
+        for (plan.events.items) |event| try app.noteMcpEvent("{s}", .{event});
+        for (following.items) |server| switch (plan.decisions.get(server.name).?) {
+            .connect => |reason| {
+                switch (reason) {
+                    .added => {},
+                    .changed => app.retireMcpServer(server.name),
+                    .logged_in => |seen| app.rememberMcpLogin(server.name, seen),
+                }
+                try connect.append(sa, server);
+            },
+            .relist, .keep => {},
+            .not_loaded => |detail| try app.setMcpStatus(.{
+                .name = server.name,
+                .origin = server.origin,
+                .origin_path = server.origin_path,
+                .state = .not_loaded,
+                .detail = detail,
+            }),
+        };
+        for (plan.removed.items) |name| {
+            const was_connected = app.mcpServerConnected(name);
+            app.retireMcpServer(name);
+            app.dropMcpStatus(name);
             if (was_connected) {
-                const event = try mcp_startup.removedEvent(app.allocator, name.*);
+                const event = try mcp_startup.removedEvent(app.allocator, name);
                 errdefer app.allocator.free(event);
                 try app.mcp_events.append(app.allocator, event);
             }
@@ -6372,48 +6380,33 @@ pub const App = struct {
         if (connect.items.len != 0) try app.startHotMcp(connect.items);
     }
 
-    fn mcpAwaitsLogin(app: *App, server: mcp_config_mod.Server) bool {
-        const status = previousMcpStatus(app.mcp_report.servers, server.name) orelse return false;
-        if (status.state != .needs_auth) return false;
-        const http = switch (server.transport) {
-            .http => |http| http,
-            .stdio => return false,
-        };
-        var scratch = std.heap.ArenaAllocator.init(app.allocator);
-        defer scratch.deinit();
-        const path = @import("metacodes-internal").mcp.oauth.storePath(scratch.allocator(), app.stateRoot(), server.name, http.url) catch return false;
-        const seen = mcp_hotplug.observe(path);
-        if (!seen.present) return false;
-        const gop = app.mcp_logins_tried.getOrPut(app.allocator, server.name) catch return false;
-        if (gop.found_existing) {
-            if (gop.value_ptr.eql(seen)) return false;
-        } else {
-            gop.key_ptr.* = app.allocator.dupe(u8, server.name) catch {
-                app.mcp_logins_tried.removeByPtr(gop.key_ptr);
-                return false;
-            };
+    fn isForcedMcp(forced: []const mcp_config_mod.Server, name: []const u8) bool {
+        for (forced) |chosen| {
+            if (std.mem.eql(u8, chosen.name, name)) return true;
         }
+        return false;
+    }
+
+    fn rememberMcpLogin(app: *App, name: []const u8, seen: mcp_hotplug.Observation) void {
+        const gop = app.mcp_logins_tried.getOrPut(app.allocator, name) catch return;
+        if (!gop.found_existing) gop.key_ptr.* = app.allocator.dupe(u8, name) catch {
+            app.mcp_logins_tried.removeByPtr(gop.key_ptr);
+            return;
+        };
         gop.value_ptr.* = seen;
-        return true;
     }
 
     fn noteMcpLoginSeen(app: *App, server: mcp_config_mod.Server) void {
         const status = previousMcpStatus(app.mcp_report.servers, server.name) orelse return;
         if (status.state != .needs_auth) return;
-        const http = switch (server.transport) {
-            .http => |http| http,
-            .stdio => return,
-        };
         if (app.mcp_logins_tried.contains(server.name)) return;
         var scratch = std.heap.ArenaAllocator.init(app.allocator);
         defer scratch.deinit();
-        const path = @import("metacodes-internal").mcp.oauth.storePath(scratch.allocator(), app.stateRoot(), server.name, http.url) catch return;
-        const key = app.allocator.dupe(u8, server.name) catch return;
-        app.mcp_logins_tried.put(app.allocator, key, mcp_hotplug.observe(path)) catch app.allocator.free(key);
+        const seen = mcp_follow.loginObservation(scratch.allocator(), server, app.stateRoot()) orelse return;
+        app.rememberMcpLogin(server.name, seen);
     }
 
-    fn mcpDefinedInWorkingArea(app: *const App, origin_path: []const u8) bool {
-        var roots: [64][]const u8 = undefined;
+    fn mcpWorkingRoots(app: *const App, roots: *[64][]const u8) []const []const u8 {
         var count: usize = 0;
         roots[count] = app.cwdAbs();
         count += 1;
@@ -6427,7 +6420,7 @@ pub const App = struct {
             roots[count] = dir;
             count += 1;
         };
-        return mcp_hotplug.withinAny(origin_path, roots[0..count]);
+        return roots[0..count];
     }
 
     fn mcpSourceWasBad(app: *const App, path: []const u8) bool {
@@ -6448,8 +6441,10 @@ pub const App = struct {
         var watch = try mcp_hotplug.Watch.init(app.allocator, paths.items);
         errdefer watch.deinit();
 
-        var known: std.StringHashMapUnmanaged(u64) = .empty;
+        var known: std.StringHashMapUnmanaged(mcp_follow.Key) = .empty;
         errdefer freeStringKeys(app.allocator, &known);
+        var scratch = std.heap.ArenaAllocator.init(app.allocator);
+        defer scratch.deinit();
         for (servers) |server| {
             const gop = try known.getOrPut(app.allocator, server.name);
             if (gop.found_existing) continue;
@@ -6457,7 +6452,7 @@ pub const App = struct {
                 known.removeByPtr(gop.key_ptr);
                 return err;
             };
-            gop.value_ptr.* = mcp_hotplug.serverKey(server);
+            gop.value_ptr.* = try mcp_follow.configKey(scratch.allocator(), server);
         }
 
         var bad: std.ArrayList([]const u8) = .empty;
@@ -6479,7 +6474,7 @@ pub const App = struct {
         app.mcp_bad_sources = bad;
     }
 
-    fn freeStringKeys(allocator: std.mem.Allocator, map: *std.StringHashMapUnmanaged(u64)) void {
+    fn freeStringKeys(allocator: std.mem.Allocator, map: *std.StringHashMapUnmanaged(mcp_follow.Key)) void {
         var it = map.keyIterator();
         while (it.next()) |key| allocator.free(key.*);
         map.deinit(allocator);

@@ -236,6 +236,7 @@ pub const mcp = struct {
     pub const catalog = @import("metacodes-coding").mcp.catalog;
     pub const client = @import("metacodes-coding").mcp.client;
     pub const config = @import("metacodes-coding").mcp.config;
+    pub const follow = @import("metacodes-coding").mcp.follow;
     pub const watch = @import("metacodes-coding").mcp.watch;
     pub const configured = @import("metacodes-coding").mcp.configured;
     pub const conformance = @import("metacodes-coding").mcp.conformance;
