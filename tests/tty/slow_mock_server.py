@@ -101,6 +101,18 @@ def simple_text(text="SHOULD_NOT_REACH"):
     )
 
 
+class HeldText:
+    def __init__(self, text):
+        self.body = text_turn(text)
+        self.release = threading.Event()
+
+    def chunks(self):
+        end = self.body.index(b'data: {"type":"content_block_stop"')
+        yield self.body[:end]
+        self.release.wait()
+        yield self.body[end:]
+
+
 def text_turn(text, stop_reason="end_turn"):
     """One text block, ended with `stop_reason` (e.g. "max_tokens" to make the loop ask to continue)."""
     return (
@@ -201,7 +213,8 @@ class SlowMockServer:
                 self.send_header('content-type', 'text/event-stream')
                 self.end_headers()
                 # 逐段写,遇 __DELAY__ 标记 sleep。
-                for chunk in _split_delays(body):
+                chunks = body.chunks() if isinstance(body, HeldText) else _split_delays(body)
+                for chunk in chunks:
                     if isinstance(chunk, float):
                         time.sleep(chunk)
                     else:
@@ -223,9 +236,13 @@ class SlowMockServer:
         return "http://127.0.0.1:%d/v1/messages" % self.port
 
     def __exit__(self, *a):
+        for turn in self.turns:
+            if isinstance(turn, HeldText):
+                turn.release.set()
         if self._srv:
             self._srv.shutdown()
             self._srv.server_close()
+            self._thr.join()
 
 
 def _split_delays(body):

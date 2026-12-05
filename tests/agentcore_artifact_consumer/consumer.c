@@ -829,7 +829,10 @@ int main(int argc, char **argv) {
         return 9;
     }
     const metask_agentcore_api_v1 *discovered =
-        (const metask_agentcore_api_v1 *)agentcore_get_api(METASK_AGENTCORE_ABI_V1);
+        (const metask_agentcore_api_v1 *)agentcore_get_api(METASK_AGENTCORE_ABI_V1_EXTENSIONS);
+    if (discovered == NULL) {
+        discovered = (const metask_agentcore_api_v1 *)agentcore_get_api(METASK_AGENTCORE_ABI_V1);
+    }
     const metask_agentcore_api_v1 *api =
         metask_agentcore_api_v1_is_compatible(discovered) ? discovered : NULL;
 #else
@@ -842,7 +845,19 @@ int main(int argc, char **argv) {
     }
     const metask_agentcore_api_v1 *raw_api =
         (const metask_agentcore_api_v1 *)agentcore_get_api(
-            METASK_AGENTCORE_ABI_V1);
+            METASK_AGENTCORE_ABI_V1_EXTENSIONS);
+    const metask_agentcore_api_v1 *legacy_api =
+        (const metask_agentcore_api_v1 *)agentcore_get_api(METASK_AGENTCORE_ABI_V1);
+    if (raw_api == NULL || legacy_api == NULL ||
+        legacy_api->session->struct_size != offsetof(metask_agentcore_session_api_v1, run_input_constrained) ||
+        legacy_api->session_control->struct_size != offsetof(metask_agentcore_session_control_api_v1, initialize) ||
+        raw_api->session->struct_size != sizeof(*raw_api->session) ||
+        raw_api->session_control->struct_size != sizeof(*raw_api->session_control) ||
+        raw_api->session->run_input_constrained == NULL ||
+        raw_api->session_control->initialize == NULL ||
+        raw_api->session_control->export_state == NULL) {
+        return 10;
+    }
     if (raw_api != api || api->buffer_release != raw_api->buffer_release ||
         api->runtime->create != raw_api->runtime->create ||
         api->runtime->destroy != raw_api->runtime->destroy ||
@@ -872,6 +887,9 @@ int main(int argc, char **argv) {
         api->session->request_background != raw_api->session->request_background ||
         api->session_control->set_run_policy != raw_api->session_control->set_run_policy ||
         api->session_control->reload_hooks != raw_api->session_control->reload_hooks ||
+        api->session_control->set_reasoning_effort != raw_api->session_control->set_reasoning_effort ||
+        api->session_control->set_route != raw_api->session_control->set_route ||
+        api->session_control->set_additional_directories != raw_api->session_control->set_additional_directories ||
         api->mcp->begin_login != raw_api->mcp->begin_login ||
         api->skill->set_overrides != raw_api->skill->set_overrides ||
         api->session->create != raw_api->session->create ||

@@ -176,7 +176,21 @@ The model is `"judges": {"gaia2-cli": {"model": "<id>"}}` in
 `workbench.json`, default `glm-5.3-flash` (the gateway's bare model id; a
 `metask/` prefix is dropped); a launch is refused when the account's model
 directory does not list it. The run record and the job view show the judge
-(`judge: {"model", "via": "metask"}`). Scores judged this way are not
+(`judge: {"model", "via": "metask"}`). An imported agent model defaults to
+using that same imported model as judge. To choose a separate imported judge,
+set `judges.<suite id>.model` to `<provider>/<model>`; for example:
+
+```json
+{"judges": {"workbuddy-web": {"model": "my-provider/my-model"}}}
+```
+
+This works for GAIA2, WorkBuddy Web and Office, in either authentication mode.
+The imported judge must offer `openai_chat`. Its upstream URL, authentication
+and key are independent of the agent's; the verifier still sees only its own
+placeholder. A judge using Metask is selected explicitly as `metask/<model>`
+(including `metask/<vendor>/<model>` for gateway model ids containing `/`).
+Imported judges are shown as `judge: {"model": "<provider>/<model>", "via": "provider"}`.
+Scores judged this way are not
 directly comparable with Harbor's published GAIA2 CLI numbers, which use
 `openai/gpt-4o-mini`. With provider authentication the judge keeps the
 external route: `OPENAI_API_KEY` (and optionally `OPENAI_BASE_URL`, default
@@ -674,9 +688,12 @@ metacodes-bench provider remove --id gw
 
 - **Base URL**: `http(s)://host`, `http(s)://host/v1`, or a prefixed
   `http(s)://host/prefix/v1` (a pasted
-  `/chat/completions`, `/responses` or `/messages` URL is trimmed).
+  `/v1/chat/completions`, `/v1/responses`, `/v1/messages` or `/v1/models`
+  URL is trimmed to its base).
   Anthropic also accepts its displayed canonical `http(s)://host/prefix`
-  address when editing an entry. Other OpenAI paths, encoded path segments,
+  address when editing an entry, including prefixes ending in `messages`,
+  `responses`, `chat/completions` or `models`. Reimporting the displayed
+  address preserves the route revision and probe results. Other OpenAI paths, encoded path segments,
   empty segments and relative segments are refused. The credential relay
   forwards only the supported API endpoints
   under the configured prefix; a provider's channels must share one origin
@@ -732,11 +749,14 @@ metacodes-bench provider remove --id gw
   relay would read it as the executor itself. The check runs when a
   dataset is queued, at launch on the exact route written to the run, and on the
   executor against its own resolution before the relay connects. Import an
-  address both machines reach for the same gateway instead. A suite with an LLM judge (GAIA2, WorkBuddy Web and Office)
-  refuses them under Metask authentication, where the judge would go
-  through the run's relay to the imported upstream; under `--auth provider`
-  its judge reads the execution host's variables as for `--provider-config`
-  and the run is allowed.
+  address both machines reach for the same gateway instead. The same checks
+  apply to imported LLM judges. GAIA2, WorkBuddy Web and Office can use an
+  imported model as judge through `judges.<suite id>.model`; in Metask mode
+  an imported agent model also defaults to judging itself. Both routes are
+  pinned when queued, and changing either imported Provider before launch
+  refuses the queued item. The worker reads each key only at its pinned
+  revision. Without an explicit judge, GAIA2 under `--auth provider` keeps
+  using the execution host's judge environment variables.
 - HTTP: `GET /api/providers`,
   `POST /api/providers` (`id`, `base_url`, `api_key`, optional `name`,
   `protocol`, `auth`, `models`, `replace`, `probe`),
@@ -1551,8 +1571,51 @@ ca_cert_path = "/etc/metacodes-gateway/ca.pem"   # Kubernetes: ca_secret_name, k
   that `https://pypi.org/simple/pip/` is fetched through an authenticated
   tunnel. The 缓存网关 block shows the port and how many requests came from
   sandboxes; 需要重新配置 appears when the running port, certificate names or
-  allowed addresses differ from the configuration. The `OpenSandbox-Sandbox-Id` header is not used yet: every
-  holder of the token gets the same access.
+  allowed addresses differ from the configuration.
+
+#### Sandbox policies
+
+The trusted sandbox orchestrator registers a policy before creating a sandbox,
+then its egress sidecar sends that sandbox's `OpenSandbox-Sandbox-Id` in the
+authenticated CONNECT request. IDs use 1–128 ASCII letters, digits, `_` or `-`.
+Clients without an ID and IDs without a registered policy retain `open` access
+for compatibility. The shared proxy credential belongs to the orchestrator and
+sidecars: a holder can claim an ID or omit it, so these policies do not isolate
+mutually untrusted credential holders. Never put that credential inside a task.
+
+The registration API accepts `PUT /sandbox-policies/<id>` on the gateway's
+stats port (3144), with `Authorization` containing the existing complete Bearer
+value. Both loopback origin and that credential are required; invoke it on
+4090 with `docker exec` over SSH. There is no public registration endpoint.
+`DELETE` removes a registration and restores the compatibility default.
+
+| JSON body | Sandbox access |
+|---|---|
+| `{"mode":"open"}` | Existing name routing and private-address restrictions |
+| `{"mode":"deny"}` | Refuse every new tunnel, including explicitly allowed relay addresses |
+| `{"mode":"allow","domains":["pypi.org",".pythonhosted.org"]}` | Exact `pypi.org`, plus `pythonhosted.org` and its subdomains |
+
+Policies are stored atomically in the existing gateway volume at
+`forward/sandbox-policies.json` and survive setup or restart. A missing or
+invalid registry while serving requests refuses access rather than granting
+it. Domain rules cannot contain IP addresses, ports or wildcard `*` characters.
+Private-address checks still apply. An explicitly allowed `IP:port` tunnel
+requires an `open` policy because it has no domain name to check.
+
+Squid binds the authenticated identity to the client connection and checks
+each HTTP request against the current registry, including HTTP keepalive,
+pipelining and requests inside decrypted TLS. It strips the internal identity
+header before sending requests upstream. TLS that is passed through encrypted
+is checked by SNI when its tunnel opens; updating a policy does not terminate
+existing opaque tunnels. Register before creation and close/recreate a sandbox
+when changing its policy. The API returns 204 on success, 400 for invalid input,
+403 for failed registration authorization, and 503 when the registry cannot be
+read or saved. Connecting this API to sandbox creation belongs to the
+OpenSandbox executor integration.
+
+Squid's DNS servers are explicitly generated from the gateway container's
+`/etc/resolv.conf` at setup. This preserves the container's working resolver
+instead of allowing an unrelated gateway address to become its resolver.
 
 ### Colima on Apple Silicon
 

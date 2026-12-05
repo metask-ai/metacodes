@@ -28,14 +28,40 @@ accepts `outline=true` for one file. For captured output, page with ReadArtifact
 using the returned artifact ID and next offset. Embedded hosts can opt in to
 Bash for workspace searches. The minimal profile provides Read.
 
+Embedded Sessions can select `ListMcpResourcesTool` and `ReadMcpResourceTool`
+in their existing tool lists. They share the CLI resource implementation; a
+Host-connector Session reaches resources only on its selected MCP servers.
+An unoffered tool returns `unknown_tool` before asking for permission, including
+`Write` when the Host offers only `ApplyPatch`.
+A sealed Skill gateway forwards remote tool calls to the client, whose tool
+directory and permission rules remain authoritative.
+
 The CLI's `/tools` listing uses the session's teams, TinyKG and preview
 switches. Zig callers can use `tools.ToolEntry.offeredIn(tools.ToolOffer)`
 to apply these built-in offer gates, including platform registration.
 ToolSearch additionally applies the request, policy and provider capability
 filters; name resolution keeps teams and TinyKG names available.
 
-On Windows, when the Bash tool runs PowerShell or cmd because Git Bash is not
-installed, the CLI and the Zig `AgentRuntime`'s default `coding` and
+Zig source callers share the CLI's `/btw` and `/recap` construction from an
+idle Conversation through `ephemeral_query.buildPrompt`: a
+`Query.side_question` carries its question,
+and `Query.recap` requires at least two Conversation records. The returned
+prompt labels injected user-role text as `Host` and preserves the CLI's bytes.
+`ephemeral_query.run` executes that prompt in one child turn using the supplied
+provider, tools, permission context and abort signal, without adding a system
+prompt or initial context. Free both returned byte slices with their allocator.
+
+ABI interactive hosts append idle text/image input through
+`session_control.append_input` and continue existing history with
+`RUN_INPUT_CONTINUE_HISTORY`, preserving the shared Run pipeline without a
+placeholder message. Optional `on_pending_input` peeks at pending Host commands
+inside the synchronous Run's background completion wait. A positive result
+ends the wait normally and leaves both input and completion notifications
+unconsumed. Successful shell history is saved after budget acceptance when
+transcript persistence is enabled.
+
+On Windows, when the Bash tool runs PowerShell or cmd because neither Git
+Bash nor the BusyBox shipped beside the executable is available, the CLI and the Zig `AgentRuntime`'s default `coding` and
 `offline-coding` profiles add `Grep` and `Glob`, provided ripgrep resolves.
 They run the bundled ripgrep, are read tools like Read (no approval inside the
 workspace), return `No matches found` for an empty search and report a ripgrep
@@ -46,6 +72,13 @@ ripgrep resolves. After `RG_BIN`, the resolver looks beside the loaded
 AgentCore library before `PATH`, so the ripgrep that the Python wheel, the
 Node prebuild and the AgentCore bundle (`bin/rg`) carry is used even when the
 user has another on `PATH`; `RG_BIN` selects a different one.
+
+Per-Run host policy uses the optional Session table tail
+`run_input_constrained`. Its owned descriptor overlays process gates and tool
+ceilings for one Run, and carries a retained callback at the real request
+boundary. It preserves the old RunOptions/callback layouts and Session state.
+See [Per-Run constraints](AGENTCORE_BINARY_ABI.md#per-run-constraints-revision-30)
+for inheritance, background ownership and the four SDK adapters.
 
 ## Compatibility matrix
 
@@ -250,6 +283,13 @@ Completed and failed requests are appended as one NDJSON record to
 `$HOME/.metacodes/ledger/metask.ndjson` (or `METACODES_LEDGER_DIR`), with
 server-reported usage only, local/server request ids, HTTP status, retry
 attempt, outcome, and elapsed time. `metacodes ledger metask` prints the file.
+AgentCore Sessions and `metacodes -p` enable this ledger with the shared
+`api_metask_oauth.usesGateway(allocator, state_root, base_url)` Zig helper:
+the address must equal the Metask gateway origin or start with that origin
+followed by `/`. `METASK_GATEWAY_URL` takes precedence over the stored Metask
+sign-in's gateway. The provider profile's name does not select the ledger;
+`metask_ledger.protocolFor` still selects the protocol name. The interactive
+CLI keeps its provider-name rule until its migration to AgentCore.
 The schema-1 keys are `ts` (unix milliseconds), `session_id`, `provider_id`,
 `protocol`, `model`, `local_request_id`, `server_request_id`, `http_status`,
 `outcome`, `retry_attempt`, `input_tokens`, `output_tokens`,
@@ -1383,6 +1423,19 @@ control is the socket file's mode 0600 (owner only).
 
 ## Zig source embedding
 
+`ToolContext.childEnv()` captures the inherited execution environment. Pass it
+as `subagent.SpawnOptions.env`, `agent_job_registry.SpawnParams.env`, or the
+Skill activation's `ExecuteOptions.env`. These replace the separate sandbox,
+path, artifact, journal, metrics, knowledge-graph and model-tier fields on those spawn options.
+`ChildEnvironment.with(.{ .cwd_abs = worktree_path, .resolve_relative_paths = true })`
+overrides a worktree's location while preserving the other inherited fields.
+Background jobs and in-process teammates copy environment paths into their own
+storage and borrow session-owned sandbox, journal, metrics and model-tier pointers.
+The environment carries the parent knowledge-graph client as a source; the child
+run clones it into a separate client with the same store and project identity.
+This is a Zig source API migration; tool schemas, wire formats and the C ABI
+retain their existing layouts.
+
 `src/lib.zig` exports the UI-neutral core. In a consumer, these types are reached
 through the module namespaces `mc.agent_session.AgentRuntime`,
 `mc.agent_session.RuntimeHost`, and `mc.agent_session.AgentSession` (where
@@ -1886,7 +1939,8 @@ leaving every Host to rebuild them:
   `snapshot().cron_jobs` lists them oldest first, each a
   `session_host.CronJob`: `id` (a `CronJobId`, the 12 hex digits
   `CronCreate` gave the model), `next_fire_unix` (unix seconds) and
-  `schedule`, `.once` or `.recurring` with its cron expression; the prompt
+  `schedule`, `.once` or `.recurring` with its cron expression, and
+  `dynamic_wakeup`, true only for the current dynamically scheduled wakeup; the prompt
   stays with the model. The list is as of the last time the Session was
   between Runs: a job a Run creates or deletes shows from its `run_done` on,
   and a one-shot job is gone once it fired. `command(.{ .cancel_cron_job =
@@ -2103,6 +2157,15 @@ See [LIB_API.md](LIB_API.md) for the dependency/build wiring and
 
 ## AgentCore binary embedding
 
+Hosts explicitly connect configuration MCP with `mcp->connect_configured` and
+enable the Session's `configured_mcp` policy. Repeated calls retry connections,
+optionally forcing one `server`; Runs retain immutable connection snapshots.
+Sessions of one Runtime share server state. `EnterWorktree` and `ExitWorktree`
+switch only the calling Session's working root, including relative file and
+Bash operations. The [ABI behavior table](AGENTCORE_BINARY_ABI.md#defaults-compared-with-the-cli)
+also records the retained differences: background approval requests are denied,
+and a Teamwork interview cannot yet be cancelled through the ABI.
+
 Zig hosts decode auth logout and token-import JSON with
 `decodeAuthLogoutResult` and `decodeAuthImportResult`. Their owned results
 expose typed outcomes, notices and enums; missing required fields and unknown
@@ -2117,12 +2180,28 @@ The source-free bundle is one coordinate root: `sdk/metask/agentcore.h`
 (C11/C++17), the `sdk/zig` and `sdk/rust` bindings, one target-specific static
 library, the manifest-pinned ripgrep runtime asset, and a manifest whose file
 allow-list and SHA-256 values are mandatory. Consumers call only
-`metask_agentcore_get_api(METASK_AGENTCORE_ABI_V1)` and must validate ABI revision 30,
+`metask_agentcore_get_api`: argument `METASK_AGENTCORE_ABI_V1` preserves the
+original table sizes; `METASK_AGENTCORE_ABI_V1_EXTENSIONS` negotiates optional
+table tails with fallback to the original profile. Both require ABI revision 30,
 the exact 144-byte root, all fifteen mandatory typed tables, reserved zeros, function
 slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.
-What the fifteen tables cover, signing in and out through the `auth` table, provider configuration through the `provider` table, model offers through the `models` table, MCP, Skill and agent management, saved sessions through the `transcript` table, background jobs through the `jobs` table, team mail, the knowledge graph through the `kg` table, Teamwork runs, the run policy, shell commands, background requests and hooks, provider protocol selection, the `on_event`
-observation stream and its visible-output tags, input submitted to an active
+Agent job list/describe/cancel include the existing bounded `current_tool` and
+`current_tool_input` snapshots. New libraries supply strings, including known
+empty values; missing fields from older libraries remain unknown. Finished jobs
+retain the last action, so Hosts consider status before rendering activity.
+
+The extension profile's optional `session_control.initialize` accepts an independent
+state descriptor over the existing create/restore configs, imports canonical Goal
+identity and usage, and can bind restored committed history to transcript recording.
+Its optional `export_state` companion saves raw history and compact positions as
+opaque schema-2 bytes; the old exporter retains its bounded model projection.
+The original restore config remains 64 bytes and its default still writes no files.
+What the fifteen tables cover, signing in and out through the `auth` table, provider configuration through the `provider` table, model offers through the `models` table, MCP, Skill and agent management, fresh sessions under a Host-chosen `new_session_id`, saved sessions through the `transcript` table, background jobs and the Session task ledger (`list_tasks`) through the `jobs` table, team mail, the knowledge graph through the `kg` table, Teamwork runs, the run policy, shell commands, background requests and hooks, provider protocol selection, the `on_event`
+observation stream and its visible-output tags, stopping and joining background
+work while retaining the readable Session (`jobs->stop_all`), independent
+diagnostic/extended observation flags and idle event pumping
+(`session_control->poll_events`), input submitted to an active
 Run (`session->submit_input`, the `input_adopted` event and the `RunResultV1`
 input counts), automatic compaction inside a Run (the model window, a
 provider's context-window refusal and checkpoint capacity each compact the

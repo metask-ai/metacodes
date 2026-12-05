@@ -18,6 +18,7 @@ const render_mod = @import("../skills/render.zig");
 const log = @import("metacodes-base").util.log;
 
 pub const ContextOptions = struct {
+    env: @import("../core/child_environment.zig").ChildEnvironment = .{},
     cwd: []const u8 = "",
     project_dir: []const u8 = "",
     parent_model: []const u8 = "",
@@ -27,14 +28,6 @@ pub const ContextOptions = struct {
     skip_codebase_context: bool = false,
     /// AbortSignal 透传给 skill 渲染时的 bash 注入
     abort: ?*const @import("metacodes-base").util.abort.AbortSignal = null,
-    /// 沙箱上下文:preload 的 skill body 也含 `!cmd` 注入 shell,同样须沙箱包裹(task#25)。
-    sandbox: ?*const @import("metacodes-guard").sandbox.config.SandboxSettings = null,
-    cwd_abs: []const u8 = "",
-    home_dir: []const u8 = "",
-    /// Host state root: `<state_root>/CLAUDE.md` is the user tier after
-    /// `~/.claude/CLAUDE.md`. "" skips it.
-    state_root: []const u8 = "",
-    additional_dirs: []const []const u8 = &.{},
     /// AgentDef.memory 解析后的专属目录。为空表示 memory 未启用。
     memory_dir: []const u8 = "",
     /// AgentDef 白名单经过父运行时能力门与永久禁用集后的真实快照。
@@ -116,10 +109,10 @@ pub fn buildSubagentContext(
                 .shell = skill.shell,
                 .abort = opts.abort,
                 // task#25:preload skill 注入 shell 也走沙箱
-                .sandbox = opts.sandbox,
-                .cwd_abs = opts.cwd_abs,
-                .home_dir = opts.home_dir,
-                .additional_dirs = opts.additional_dirs,
+                .sandbox = opts.env.sandbox,
+                .cwd_abs = opts.env.cwd_abs,
+                .home_dir = opts.env.home_dir,
+                .additional_dirs = opts.env.additional_dirs,
             };
             const rendered = render_mod.renderBody(allocator, skill.body, ropts) catch |err| {
                 log.warn("agent.preload", "render failed for {s}: {s}", .{ skill_name, @errorName(err) });
@@ -139,8 +132,8 @@ fn injectClaudeMd(allocator: std.mem.Allocator, out: *std.Io.Writer.Allocating, 
     if (@import("platform").paths.homeDir()) |home| {
         try injectFile(allocator, out, home, ".claude/CLAUDE.md", "User CLAUDE.md");
     }
-    if (opts.state_root.len > 0) {
-        try injectFile(allocator, out, opts.state_root, "CLAUDE.md", "User cc-zig CLAUDE.md");
+    if (opts.env.state_root.len > 0) {
+        try injectFile(allocator, out, opts.env.state_root, "CLAUDE.md", "User cc-zig CLAUDE.md");
     }
     if (opts.project_dir.len > 0) {
         try injectFile(allocator, out, opts.project_dir, "CLAUDE.md", "Project CLAUDE.md");

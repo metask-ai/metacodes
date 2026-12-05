@@ -239,6 +239,19 @@ class InputDigestTest(Tree):
         for version_record in (contract.SDK_VERSION, contract.LEDGER, contract.SDK_CHANGELOG, common.VERSION_ZIG):
             self.assertNotIn(version_record, paths)
 
+    def test_runner_runtime_bytes_and_staging_change_the_release_input_digest(self) -> None:
+        for rel in ("vendor/tinykg/manifest.json", "vendor/tinykg/bin/tinykg", "vendor/tinykg/LICENSE",
+                    "vendor/busybox/manifest.json", "vendor/busybox/bin/busybox", "vendor/busybox/LICENSE",
+                    "scripts/stage_tinykg_binary.py", "scripts/stage_busybox_binary.py"):
+            with self.subTest(path=rel):
+                path = self.root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"initial\0payload")
+                git(self.root, "add", rel)
+                before = release.input_digest(self.root)
+                path.write_bytes(b"changed\0payload")
+                self.assertNotEqual(release.input_digest(self.root), before)
+
 
 class PlanTest(Tree):
     def test_the_first_release_is_the_floor(self) -> None:
@@ -1288,6 +1301,7 @@ class LockedBundleTest(unittest.TestCase):
         self.assertEqual(bundle, self.tmp / "out" / f"metask-agentcore-0.1.0-dev+0123456789ab-{TARGET}")
         release_archive.load_bundle(bundle, "agentcore")
         self.assertTrue(os.access(bundle / "lib" / "libmetask_agentcore.so", os.X_OK))
+        self.assertFalse(os.access(bundle / "lib" / "libmetask_agentcore.a", os.X_OK))
         self.assertFalse(os.access(bundle / "README.md", os.X_OK))
         self.assertEqual(release.fetch_bundle(release.parse_lock(entry), self.tmp / "out", self.candidates(self.archive)), bundle)
 
@@ -1464,21 +1478,46 @@ class IntelReleaseWorkflowTest(unittest.TestCase):
             with self.subTest(job=job):
                 steps = self.jobs[job]["steps"]
                 suite, = [s for s in steps if s.get("run", "").startswith("zig build test ")]
-                clean, = [s for s in steps if "git status --porcelain" in s.get("run", "")]
+                cleans = [s for s in steps if "git status --porcelain" in s.get("run", "")]
+                self.assertTrue(cleans)
+                clean = cleans[0]
                 self.assertIn("-Doptimize=ReleaseSafe", suite["run"])
                 self.assertIn("--test-timeout 5m", suite["run"])
                 self.assertIn("-Dlean-kernels=on", suite["run"])
                 self.assertNotIn("continue-on-error", suite)
-                self.assertNotIn("if", clean)
+                for each in cleans:
+                    self.assertNotIn("if", each)
                 if job == "build-posix":
                     self.assertEqual(suite["if"], "matrix.runner != 'macos-15-intel'")
                     self.assertEqual(sum(row["runner"] == "macos-15-intel"
                                          for row in posix["strategy"]["matrix"]["include"]), 1)
                 else:
                     self.assertNotIn("if", suite)
+                if job != "test-macos-intel":
+                    gate, = [s for s in steps if "agentcore:gate" in s.get("run", "")]
+                    archive, = [s for s in steps if s.get("name") == "Archive (CLI unit)"]
+                    clean_positions = [i for i, step in enumerate(steps) if step in cleans]
+                    self.assertTrue(any(steps.index(gate) < i < steps.index(archive) for i in clean_positions))
                 if job == "test-macos-intel":
                     self.assertLess(steps.index(suite), steps.index(clean))
                     self.assertIn("--summary all", suite["run"])
+
+    def test_windows_arm64_sdk_checks_remain_a_release_gate(self) -> None:
+        job = self.jobs["windows-arm-cross"]
+        self.assertEqual(job["strategy"]["matrix"]["target"], [
+            "aarch64-windows-gnu", "aarch64-windows-msvc",
+        ])
+        self.assertNotIn("if", job)
+        self.assertNotIn("continue-on-error", job)
+        build, = [s for s in job["steps"] if s.get("run", "").startswith("zig build ")]
+        self.assertIn("agentcore:sdk-check", build["run"])
+        self.assertIn("-Dtarget=${{ matrix.target }}", build["run"])
+        self.assertIn("-Doptimize=ReleaseSafe", build["run"])
+        self.assertNotIn("if", build)
+        self.assertNotIn("continue-on-error", build)
+        self.assertIn("windows-arm-cross", self.jobs["publish"]["needs"])
+        self.assertFalse(any(s.get("uses", "").startswith("actions/upload-artifact@")
+                             for s in job["steps"]))
 
     def test_only_the_packaging_leg_produces_intel_release_archives(self) -> None:
         tests = self.jobs["test-macos-intel"]["steps"]

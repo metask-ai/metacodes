@@ -18,9 +18,6 @@ pub const Mode = enum {
     model_tool,
 };
 
-/// Whether the model's tool call `name`/`input` is the call the permission
-/// path asks about: the call itself, or the tool a `CallTool` call names
-/// (agent_loop admits `CallTool` as its target).
 pub fn isToolCall(
     allocator: std.mem.Allocator,
     id: []const u8,

@@ -19,6 +19,7 @@ const ToolContext = @import("context.zig").ToolContext;
 const ToolResultBody = @import("context.zig").ToolResultBody;
 const util_json = @import("metacodes-base").util.json;
 const McpSessionEntry = @import("../core/mcp_session.zig").McpSessionEntry;
+const resource_clients = @import("../mcp/resources.zig");
 const artifact_store = @import("metacodes-guard").core.tool_result_artifact;
 const result_budget = @import("metacodes-kernel").result_budget;
 const result_spool = @import("result_spool.zig");
@@ -35,26 +36,34 @@ fn extractDecodedField(a: std.mem.Allocator, args: []const u8, field: []const u8
 /// 本 session 连接的 MCP session 列表。宿主没接 MCP(null)或一个 server 都没连(空)都是
 /// `NoMcpSessions`——空数组 `{"resources":[]}` 会让模型以为"server 在,只是没资源",
 /// 然后去猜工具名(实测:模型把 mecode/Claude Code 的 mcp_server.py 进程当成本 session 的)。
-fn connectedSessions(ctx: *const ToolContext) ![]McpSessionEntry {
-    const sessions = ctx.mcp_sessions orelse {
+fn sources(ctx: *const ToolContext) !resource_clients.Sources {
+    if (ctx.mcp_resources) |servers| return .{ .resources = servers };
+    if (ctx.mcp_sessions) |sessions| return .{ .sessions = sessions.* };
+    return error.NoMcpSessions;
+}
+
+fn connectedSessions(ctx: *const ToolContext) !resource_clients.Sources {
+    const sessions = sources(ctx) catch {
         common.setErrorDetail(ctx.error_detail, ctx.allocator, NO_MCP_SESSIONS_DETAIL, .{});
         return error.NoMcpSessions;
     };
-    if (sessions.len == 0) {
+    if (sessions.len() == 0) {
         common.setErrorDetail(ctx.error_detail, ctx.allocator, NO_MCP_SESSIONS_DETAIL, .{});
         return error.NoMcpSessions;
     }
-    return sessions.*;
+    return sessions;
 }
 
 /// `server` 过滤值必须是已连接的 server 名;否则报 McpServerNotFound 并列出已连接的名字。
-fn requireServer(ctx: *const ToolContext, sessions: []McpSessionEntry, filter: ?[]const u8) !void {
+fn requireServer(ctx: *const ToolContext, sessions: resource_clients.Sources, filter: ?[]const u8) !void {
     const wanted = filter orelse return;
-    for (sessions) |*entry| if (std.mem.eql(u8, wanted, entry.name)) return;
+    var selected = sessions.iterator();
+    while (selected.next()) |entry| if (std.mem.eql(u8, wanted, entry.name)) return;
     var names: std.ArrayList(u8) = .empty;
     defer names.deinit(ctx.allocator);
-    for (sessions, 0..) |*entry, i| {
-        if (i > 0) try names.appendSlice(ctx.allocator, ", ");
+    var iterator = sessions.iterator();
+    while (iterator.next()) |entry| {
+        if (names.items.len > 0) try names.appendSlice(ctx.allocator, ", ");
         try names.appendSlice(ctx.allocator, entry.name);
     }
     common.setErrorDetail(ctx.error_detail, ctx.allocator, "MCP server \"{s}\" is not connected in this session. Connected servers: {s}. Omit \"server\" to list resources across all of them.", .{ wanted, names.items });
@@ -78,9 +87,10 @@ pub fn listExecuteBody(ctx: *const ToolContext, args: []const u8) anyerror!ToolR
     var output = result_spool.CaptureWriter.init(&capture);
     try output.writer.writeAll("{\"resources\":[");
     var first = true;
-    for (sessions) |*entry| {
+    var iterator = sessions.iterator();
+    while (iterator.next()) |entry| {
         if (server_filter) |filter| if (!std.mem.eql(u8, filter, entry.name)) continue;
-        var body = entry.client.listResourcesBodyAbortable(ctx.artifact_root, ctx.result_budget, ctx.abort) catch |err| {
+        var body = entry.client.listBody(allocator, ctx.artifact_root, ctx.result_budget, ctx.abort) catch |err| {
             @import("metacodes-base").util.log.warn("mcp", "list_resources failed for {s}: {s}", .{ entry.name, @errorName(err) });
             continue;
         };
@@ -143,7 +153,7 @@ fn readExecuteBodyInto(out: *ToolResultBody, ctx: *const ToolContext, args: []co
         return;
     }
     const allocator = ctx.allocator;
-    const sessions = ctx.mcp_sessions orelse return error.NoMcpSessions;
+    const sessions = try sources(ctx);
     const uri = (try extractDecodedField(allocator, args, "uri")) orelse return error.MissingUri;
     defer allocator.free(uri);
     if (uri.len == 0) return error.EmptyUri;
@@ -151,8 +161,9 @@ fn readExecuteBodyInto(out: *ToolResultBody, ctx: *const ToolContext, args: []co
     defer if (server_hint) |hint| allocator.free(hint);
 
     if (server_hint) |hint| {
-        for (sessions.*) |*entry| if (std.mem.eql(u8, hint, entry.name)) {
-            out.* = entry.client.readResourceBodyAbortable(uri, ctx.artifact_root, ctx.result_budget, ctx.abort) catch |err| blk: {
+        var iterator = sessions.iterator();
+        while (iterator.next()) |entry| if (std.mem.eql(u8, hint, entry.name)) {
+            out.* = entry.client.readBody(allocator, uri, ctx.artifact_root, ctx.result_budget, ctx.abort) catch |err| blk: {
                 var failed: std.Io.Writer.Allocating = .init(allocator);
                 errdefer failed.deinit();
                 try failed.writer.writeAll("{\"error\":\"read_failed\",\"server\":");
@@ -176,8 +187,9 @@ fn readExecuteBodyInto(out: *ToolResultBody, ctx: *const ToolContext, args: []co
     var last_error: ?[]const u8 = null;
     var last_error_detail: ?[]u8 = null;
     defer if (last_error_detail) |detail| allocator.free(detail);
-    for (sessions.*) |*entry| {
-        var body = entry.client.readResourceBodyAbortable(uri, ctx.artifact_root, ctx.result_budget, ctx.abort) catch |err| {
+    var iterator = sessions.iterator();
+    while (iterator.next()) |entry| {
+        var body = entry.client.readBody(allocator, uri, ctx.artifact_root, ctx.result_budget, ctx.abort) catch |err| {
             if (last_error_detail) |detail| {
                 allocator.free(detail);
                 last_error_detail = null;
@@ -260,11 +272,12 @@ pub fn listExecute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     try out.writer.writeAll("{\"resources\":[");
 
     var first = true;
-    for (sessions) |*entry| {
+    var iterator = sessions.iterator();
+    while (iterator.next()) |entry| {
         if (server_filter) |sf| {
             if (!std.mem.eql(u8, sf, entry.name)) continue;
         }
-        const list_json = entry.client.listResources() catch |err| {
+        const list_json = entry.client.list(a, ctx.abort) catch |err| {
             @import("metacodes-base").util.log.warn("mcp", "list_resources failed for {s}: {s}", .{ entry.name, @errorName(err) });
             continue;
         };
@@ -294,7 +307,7 @@ pub fn listExecute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
 
 pub fn readExecute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     const a = ctx.allocator;
-    const sessions = ctx.mcp_sessions orelse return error.NoMcpSessions;
+    const sessions = try sources(ctx);
     const uri = (try extractDecodedField(a, args, "uri")) orelse return error.MissingUri;
     defer a.free(uri);
     if (uri.len == 0) return error.EmptyUri;
@@ -303,9 +316,10 @@ pub fn readExecute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
 
     // 优先查 hint 的 server
     if (server_hint) |sh| {
-        for (sessions.*) |*entry| {
+        var iterator = sessions.iterator();
+        while (iterator.next()) |entry| {
             if (std.mem.eql(u8, sh, entry.name)) {
-                return entry.client.readResource(uri) catch |err| {
+                return entry.client.read(a, uri, ctx.abort) catch |err| {
                     var out: std.Io.Writer.Allocating = .init(a);
                     defer out.deinit();
                     try out.writer.writeAll("{\"error\":\"read_failed\",\"server\":");
@@ -327,8 +341,9 @@ pub fn readExecute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
 
     // 无 hint:依次尝试所有 server,第一个成功的
     var last_err: ?[]const u8 = null;
-    for (sessions.*) |*entry| {
-        const res = entry.client.readResource(uri) catch |err| {
+    var iterator = sessions.iterator();
+    while (iterator.next()) |entry| {
+        const res = entry.client.read(a, uri, ctx.abort) catch |err| {
             last_err = @errorName(err);
             continue;
         };

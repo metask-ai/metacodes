@@ -327,6 +327,7 @@ fn dupeUtf8Preview(a: std.mem.Allocator, bytes: []const u8, max: usize) ![]u8 {
 /// 启动后台 job 所需的全部参数。调用方(agent.zig)填好后交给 spawnBackground,
 /// 由 registry 内部 dupe 进堆分配的 JobInput。
 pub const SpawnParams = struct {
+    env: @import("child_environment.zig").ChildEnvironment = .{},
     preview: @import("metacodes-ai").preview.Features = .none,
     harnessmm: bool = false,
     rsi: bool = false,
@@ -341,12 +342,12 @@ pub const SpawnParams = struct {
     /// App 生命周期稳定,借用不拷贝。
     agents: ?*const AgentSet = null,
     dyn_registry: ?*const DynRegistry = null,
+    resource_lease: ?@import("../tools/context.zig").ResourceLease = null,
+    request_gate: ?@import("request_gate.zig").Gate = null,
     skills: ?*const SkillSet = null,
     agent_depth: u8 = 1,
     max_turns: u32 = 0, // 0 = 用 SpawnOptions 默认
     model_override: ?[]const u8 = null,
-    /// 档位表借用指针(App 生命周期只读表;worker 线程读安全,不 dupe)。
-    model_tiers: ?*const @import("metacodes-ai").api.model_tiers.ProviderTiers = null,
     reasoning_effort_override: ?@import("metacodes-ai").types.ReasoningEffort = null,
     overrides_override: ?@import("metacodes-ai").api.request_overrides.RequestOverrides = null,
     perm_override: ?@import("metacodes-ai").types.PermissionMode = null,
@@ -357,24 +358,6 @@ pub const SpawnParams = struct {
     agent_type: []const u8 = "",
     /// L5:后台 subagent 的宿主能力(通常 skillOnly 投影)。见 HostServices。
     host_services: ?@import("../tools/context.zig").HostServices = null,
-    /// KG 透传(subagent 参与任务 DAG:claim/闭合;真模型 e2e 抓过缺席=KgUnavailable)。
-    /// App 生命周期稳定,借用;KgClient 内部 detail 锁护并发。
-    kg: ?*@import("../kg/client.zig").KgClient = null,
-    kg_projects_dir: []const u8 = "",
-    /// **task#12(安全):sandbox 透传到后台 subagent**——否则后台 Bash 绕过父 sandbox(Linus review
-    /// 抓:同步路径修了、后台路径漏了,同 KG 字段的两构造点陷阱)。sandbox 指针借 App 生命周期(稳定,
-    /// App.deinit 先 join jobs);cwd_abs/home_dir/additional_dirs 由 JobInput 深拷贝(additional_dirs 会被
-    /// /add-dir realloc,借用悬挂 → 快照)。
-    sandbox: ?*const @import("metacodes-guard").sandbox.config.SandboxSettings = null,
-    cwd_abs: []const u8 = "",
-    resolve_relative_paths: bool = false,
-    home_dir: []const u8 = "",
-    /// Host state root; job-owned copy in JobInput (survives the parent turn).
-    state_root: []const u8 = "",
-    artifact_root: []const u8 = "",
-    tool_result_metrics: ?*@import("tool_result_metrics.zig").Metrics = null,
-    file_change_journal: ?*@import("metacodes-guard").core.file_change.Journal = null,
-    additional_dirs: []const []const u8 = &.{},
     /// AgentDef.mcpServers 过滤后的 session 视图；registry 复制外层 slice，entry 本体借 App。
     mcp_sessions: []const @import("mcp_session.zig").McpSessionEntry = &.{},
     /// AgentDef.isolation=worktree 所有权；spawnBackground consume-on-call。
@@ -386,6 +369,7 @@ pub const SpawnParams = struct {
 
 /// 线程拥有的输入。线程结束时自行 cleanup(free dupe + client/io deinit + destroy)。
 const JobInput = struct {
+    env: @import("child_environment.zig").ChildEnvironment,
     allocator: std.mem.Allocator,
     entry: *JobEntry,
     session: SessionId,
@@ -399,7 +383,6 @@ const JobInput = struct {
     project_dir: []u8,
     parent_model: []u8,
     model_override: ?[]u8,
-    model_tiers: ?*const @import("metacodes-ai").api.model_tiers.ProviderTiers,
     reasoning_effort_override: ?@import("metacodes-ai").types.ReasoningEffort,
     // 值拷贝:
     permission_ctx: permission_mod.PermissionContext,
@@ -413,21 +396,10 @@ const JobInput = struct {
     // 借用(App 生命周期):
     agents: ?*const AgentSet,
     dyn_registry: ?*const DynRegistry,
+    resource_lease: ?@import("../tools/context.zig").ResourceLease,
+    request_gate: ?@import("request_gate.zig").Gate = null,
     skills: ?*const SkillSet,
     host_services: ?@import("../tools/context.zig").HostServices,
-    kg: ?*@import("../kg/client.zig").KgClient,
-    kg_projects_dir: []const u8,
-    // task#12:sandbox 借 App 生命周期(App.deinit 先 join jobs,指针稳定);cwd_abs/home_dir/additional_dirs
-    // 深拷贝(job-owned;additional_dirs 深拷贝外层+每条,防 /add-dir realloc 悬挂)。cleanup 释放。
-    sandbox: ?*const @import("metacodes-guard").sandbox.config.SandboxSettings,
-    cwd_abs: []u8,
-    resolve_relative_paths: bool,
-    home_dir: []u8,
-    state_root: []u8,
-    artifact_root: []u8,
-    tool_result_metrics: ?*@import("tool_result_metrics.zig").Metrics,
-    file_change_journal: ?*@import("metacodes-guard").core.file_change.Journal,
-    additional_dirs: [][]u8,
     memdir_owned: []u8,
     mcp_sessions_owned: []@import("mcp_session.zig").McpSessionEntry,
     worktree: ?@import("../agents/isolation.zig").Worktree,
@@ -456,6 +428,8 @@ const JobInput = struct {
 
     fn cleanup(self: *JobInput) void {
         const a = self.allocator;
+        defer a.destroy(self);
+        defer if (self.resource_lease) |lease| lease.release();
         a.free(self.prompt);
         a.free(self.system_prompt);
         for (self.desc_copies) |d| a.free(d);
@@ -463,12 +437,7 @@ const JobInput = struct {
         a.free(self.tool_defs_owned);
         a.free(self.project_dir);
         a.free(self.parent_model);
-        a.free(self.cwd_abs); // task#12
-        a.free(self.home_dir);
-        a.free(self.state_root);
-        a.free(self.artifact_root);
-        for (self.additional_dirs) |d| a.free(d);
-        a.free(self.additional_dirs);
+        self.env.deinit(a);
         a.free(self.memdir_owned);
         a.free(self.mcp_sessions_owned);
         if (self.worktree) |*wt| {
@@ -479,7 +448,6 @@ const JobInput = struct {
         if (self.prebuilt_conversation) |*c| c.deinit(); // 仅 spawn 失败回滚命中(jobThreadMain 成功路径已 move 置 null)
         if (self.active_skill_owned) |*skill| skill.deinit();
         self.owned.deinit();
-        a.destroy(self);
     }
 };
 
@@ -925,23 +893,8 @@ pub const AgentJobRegistry = struct {
         errdefer if (!committed) a.free(pmodel_owned);
         const mover_owned: ?[]u8 = if (p.model_override) |m| try a.dupe(u8, m) else null;
         errdefer if (!committed) if (mover_owned) |m| a.free(m);
-        // task#12:sandbox 快照(cwd_abs/home_dir dupe;additional_dirs 深拷贝防 /add-dir realloc 悬挂)。
-        const cwd_owned = try a.dupe(u8, p.cwd_abs);
-        errdefer if (!committed) a.free(cwd_owned);
-        const home_owned = try a.dupe(u8, p.home_dir);
-        errdefer if (!committed) a.free(home_owned);
-        const state_root_owned = try a.dupe(u8, p.state_root);
-        errdefer if (!committed) a.free(state_root_owned);
-        const artifact_root_owned = try a.dupe(u8, p.artifact_root);
-        errdefer if (!committed) a.free(artifact_root_owned);
-        const adirs_owned = try a.alloc([]u8, p.additional_dirs.len);
-        errdefer if (!committed) a.free(adirs_owned);
-        var nad: usize = 0;
-        errdefer if (!committed) for (adirs_owned[0..nad]) |d| a.free(d);
-        for (p.additional_dirs, 0..) |d, di| {
-            adirs_owned[di] = try a.dupe(u8, d);
-            nad = di + 1;
-        }
+        var env_owned = try p.env.clone(a);
+        errdefer if (!committed) env_owned.deinit(a);
         const memdir_owned = try a.dupe(u8, p.permission_ctx.memdir_abs);
         errdefer if (!committed) a.free(memdir_owned);
         const mcp_sessions_owned = try a.dupe(@import("mcp_session.zig").McpSessionEntry, p.mcp_sessions);
@@ -951,12 +904,14 @@ pub const AgentJobRegistry = struct {
         permission_owned.allocator = a;
         permission_owned.session = p.session;
         permission_owned.memdir_abs = memdir_owned;
-        permission_owned.match_ctx.cwd = cwd_owned;
+        permission_owned.match_ctx.cwd = env_owned.cwd_abs;
         permission_owned.match_ctx.project_root = pdir_owned;
-        permission_owned.match_ctx.home = home_owned;
-        permission_owned.match_ctx.additional_dirs = adirs_owned;
+        permission_owned.match_ctx.home = env_owned.home_dir;
+        permission_owned.match_ctx.additional_dirs = env_owned.additional_dirs;
         permission_owned.match_ctx.alloc = a;
         if (!self.ask_host_off_run_thread) permission_owned.ui_requester = null;
+        const resource_lease = if (p.resource_lease) |lease| try lease.fork(&permission_owned) else null;
+        errdefer if (!committed) if (resource_lease) |lease| lease.release();
 
         var active_skill_owned: ?ActiveSkillState = if (p.permission_ctx.active_skill) |skill|
             try ActiveSkillState.initFromPolicyFrame(a, skill.skill_name, skill.policy_frame)
@@ -965,6 +920,7 @@ pub const AgentJobRegistry = struct {
         errdefer if (!committed) if (active_skill_owned) |*skill| skill.deinit();
 
         input.* = .{
+            .env = env_owned,
             .allocator = a,
             .entry = entry,
             .session = p.session,
@@ -975,7 +931,6 @@ pub const AgentJobRegistry = struct {
             .project_dir = pdir_owned,
             .parent_model = pmodel_owned,
             .model_override = mover_owned,
-            .model_tiers = p.model_tiers,
             .reasoning_effort_override = p.reasoning_effort_override,
             .permission_ctx = permission_owned,
             .perm_override = p.perm_override,
@@ -987,19 +942,10 @@ pub const AgentJobRegistry = struct {
             .max_turns = p.max_turns,
             .agents = p.agents,
             .dyn_registry = p.dyn_registry,
+            .resource_lease = resource_lease,
+            .request_gate = p.request_gate,
             .skills = p.skills,
             .host_services = p.host_services,
-            .kg = p.kg,
-            .kg_projects_dir = p.kg_projects_dir,
-            .sandbox = p.sandbox, // task#12:borrow(App-lifetime)
-            .cwd_abs = cwd_owned,
-            .resolve_relative_paths = p.resolve_relative_paths,
-            .home_dir = home_owned,
-            .state_root = state_root_owned,
-            .artifact_root = artifact_root_owned,
-            .tool_result_metrics = p.tool_result_metrics,
-            .file_change_journal = p.file_change_journal,
-            .additional_dirs = adirs_owned,
             .memdir_owned = memdir_owned,
             .mcp_sessions_owned = mcp_sessions_owned,
             .worktree = p.worktree,
@@ -1781,6 +1727,7 @@ fn jobThreadMain(input: *JobInput) void {
     };
 
     const opts = subagent.SpawnOptions{
+        .env = input.env,
         .max_turns = if (input.max_turns > 0) input.max_turns else 20,
         .session = input.session,
         .system_prompt = if (input.system_prompt.len > 0) input.system_prompt else null,
@@ -1790,27 +1737,17 @@ fn jobThreadMain(input: *JobInput) void {
         .rsi = input.rsi,
         .rsi_policy = input.rsi_policy,
         .dyn_registry = input.dyn_registry,
+        .resource_lease = input.resource_lease,
+        .request_gate = input.request_gate,
+        .skills_set = input.skills,
         .tool_defs_override = input.tool_defs_owned,
         .execution_policy = child_tool_policy.executionPolicy(),
         .permission_mode_override = input.perm_override,
         .model_override = input.model_override,
-        .model_tiers = input.model_tiers,
         .reasoning_effort_override = input.reasoning_effort_override,
         .host_services = input.host_services,
         .project_dir = input.project_dir,
         .agent_jobs = input.registry, // 允许嵌套后台
-        .kg = input.kg,
-        .kg_projects_dir = input.kg_projects_dir,
-        // task#12:后台 subagent 继承父 sandbox(否则 Bash 绕过用户 sandbox 配置)。
-        .sandbox = input.sandbox,
-        .cwd_abs = input.cwd_abs,
-        .resolve_relative_paths = input.resolve_relative_paths,
-        .home_dir = input.home_dir,
-        .state_root = input.state_root,
-        .artifact_root = input.artifact_root,
-        .tool_result_metrics = input.tool_result_metrics,
-        .file_change_journal = input.file_change_journal,
-        .additional_dirs = input.additional_dirs,
         .mcp_sessions = &input.mcp_sessions_owned,
         // Ctrl+B 转后台:move 预建对话给 spawnAgentSink(它 defer deinit)。**move 后立即置 null**:
         // 单一所有者不变式——此后只有 opts/spawnAgentSink 持有,input.cleanup 不再 deinit(防 double-free)。
@@ -2087,9 +2024,11 @@ test "spawnBackground committed-flag:input.* 建好后失败也无泄漏(Failing
             .desc = "main",
             .agent_type = "main",
             // task#12:非空 additional_dirs → 驱动深拷贝循环中途失败,验 nad 计数回滚无泄漏。
-            .cwd_abs = "/cwd",
-            .home_dir = "/home",
-            .additional_dirs = &.{ "/dir/a", "/dir/b" },
+            .env = .{
+                .cwd_abs = "/cwd",
+                .home_dir = "/home",
+                .additional_dirs = &.{ "/dir/a", "/dir/b" },
+            },
             .prebuilt_conversation = copy,
         });
         // **硬警报**(Linus):本扫描区间(1..13)按设计 fail_index 永远落在 Thread.spawn 之前 → 必失败。

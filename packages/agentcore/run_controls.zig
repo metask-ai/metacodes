@@ -85,10 +85,22 @@ const PolicyRequest = struct {
     rsi: bool = false,
     rsi_policy: ?[]const u8 = null,
     model_tiers: ?TiersRequest = null,
+    configured_mcp: bool = false,
 };
 
 pub fn parsePolicy(arena: std.mem.Allocator, request_json: []const u8, failure: *Failure) Error!run_policy.RunPolicy {
+    const policy = try decodePolicy(arena, request_json, failure);
+    if (run_policy.firstProblem(policy)) |problem|
+        return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "the run policy is not valid", "invalid_run_policy", &.{.{ .key = "problem", .value = problem.field() }});
+    return policy;
+}
+
+fn decodePolicy(arena: std.mem.Allocator, request_json: []const u8, failure: *Failure) Error!run_policy.RunPolicy {
     const request = try provider.parse(PolicyRequest, arena, request_json, failure);
+    return policyFromRequest(request);
+}
+
+fn policyFromRequest(request: PolicyRequest) run_policy.RunPolicy {
     const policy: run_policy.RunPolicy = .{
         .cost_budget_usd = request.cost_budget_usd,
         .check_gate = if (request.check_gate) |gate| .{
@@ -114,6 +126,7 @@ pub fn parsePolicy(arena: std.mem.Allocator, request_json: []const u8, failure: 
         .project_instructions = request.project_instructions,
         .session_start_date = request.session_start_date,
         .defer_mcp_tools = request.defer_mcp_tools,
+        .configured_mcp = request.configured_mcp,
         .harnessmm = request.harnessmm,
         .rsi = request.rsi,
         .rsi_policy = request.rsi_policy,
@@ -123,15 +136,39 @@ pub fn parsePolicy(arena: std.mem.Allocator, request_json: []const u8, failure: 
             .high = TierRequest.spec(tiers.high),
         } else null,
     };
-    if (run_policy.firstProblem(policy)) |problem|
-        return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "the run policy is not valid", "invalid_run_policy", &.{.{ .key = "problem", .value = problem.field() }});
     return policy;
 }
 
-pub fn setRunPolicy(session: *agent_session.AgentSession, request_json: []const u8, failure: *Failure) Error![]u8 {
+pub fn patchPolicy(arena: std.mem.Allocator, value: std.json.Value, base: run_policy.RunPolicy, failure: *Failure) Error!run_policy.RunPolicy {
+    if (value != .object) return provider.invalid(failure, "invalid_run_policy_patch", &.{});
+    var result = base;
+    const fields = .{ "cost_budget_usd", "check_gate", "isolated_verifier", "learning_turn", "test_integrity", "stall_gate", "delivery_cadence", "progress_updates_observe" };
+    for (value.object.keys()) |key| {
+        var found = false;
+        inline for (fields) |field| {
+            if (std.mem.eql(u8, key, field)) found = true;
+        }
+        if (!found) return provider.invalid(failure, "invalid_run_policy_patch", &.{});
+    }
+    const request = std.json.parseFromValueLeaky(PolicyRequest, arena, value, .{}) catch |err| return switch (err) {
+        error.OutOfMemory => auth.outOfMemory(failure),
+        else => provider.invalid(failure, "invalid_run_policy_patch", &.{}),
+    };
+    const patch = policyFromRequest(request);
+    inline for (fields) |field| {
+        if (value.object.contains(field)) @field(result, field) = @field(patch, field);
+    }
+    if (run_policy.firstProblem(result)) |problem|
+        return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "the run policy is not valid", "invalid_run_policy", &.{.{ .key = "problem", .value = problem.field() }});
+    return result;
+}
+
+pub fn setRunPolicy(session: *agent_session.AgentSession, request_json: []const u8, configured_available: bool, failure: *Failure) Error![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const policy = try parsePolicy(arena_state.allocator(), request_json, failure);
+    if (policy.configured_mcp and !configured_available)
+        return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "configured MCP servers need mcp->connect_configured on the Runtime first", "invalid_run_policy", &.{.{ .key = "problem", .value = "configured_mcp" }});
     if (policy.defer_mcp_tools and !(session.tools.contains("ToolSearch") and session.tools.contains("CallTool")))
         return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "deferred MCP tools need the Session to offer ToolSearch and CallTool", "invalid_run_policy", &.{.{ .key = "problem", .value = "defer_mcp_tools" }});
     session.setRunPolicy(policy) catch |err| return switch (err) {
@@ -222,6 +259,8 @@ pub fn writePolicy(out: *Writer, policy: run_policy.RunPolicy) !void {
     try out.boolean(policy.rsi);
     try out.raw(",\"rsi_policy\":");
     try out.optionalString(policy.rsi_policy);
+    try out.raw(",\"configured_mcp\":");
+    try out.boolean(policy.configured_mcp);
     try out.raw(",\"model_tiers\":");
     if (policy.model_tiers) |tiers| {
         try out.raw("{\"low\":");
@@ -274,6 +313,7 @@ pub fn runShell(session: *agent_session.AgentSession, request_json: []const u8, 
         error.InvalidSessionState => auth.refuse(failure, wire.STATUS_INVALID_STATE, "the session can no longer be used"),
     };
     errdefer allocator.free(tool_result.result_json);
+    errdefer session.discardShellRecord(tool_result) catch {};
     var out = Writer.init();
     defer out.deinit();
     writeShell(&out, tool_result.result_json, tool_result.message_count_before + 1) catch return auth.outOfMemory(failure);

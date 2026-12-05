@@ -7,6 +7,80 @@
 
 const std = @import("std");
 
+pub const AgentJob = struct {
+    kind: []const u8,
+    id: []const u8,
+    status: enum { running, done, failed, killed },
+    description: []const u8,
+    agent_type: []const u8,
+    foreground: bool,
+    turns: u32,
+    tool_calls: u32,
+    tokens: u64,
+    started_ms: i64,
+    current_tool: ?[]const u8 = null,
+    current_tool_input: ?[]const u8 = null,
+};
+
+pub fn decodeAgentJob(allocator: std.mem.Allocator, encoded: []const u8) DecodeError!std.json.Parsed(AgentJob) {
+    const parsed = std.json.parseFromSlice(AgentJob, allocator, encoded, .{
+        .allocate = .alloc_always,
+        .ignore_unknown_fields = true,
+        .duplicate_field_behavior = .@"error",
+    }) catch |err| return normalizeDecodeError(err);
+    errdefer parsed.deinit();
+    if (!std.mem.eql(u8, parsed.value.kind, "agent") or parsed.value.id.len == 0) return error.InvalidPayload;
+    return parsed;
+}
+
+test "agent action projection preserves unknown old fields and known empty actions" {
+    const a = std.testing.allocator;
+    const prefix = "{\"kind\":\"agent\",\"id\":\"agent_1\",\"status\":\"running\",\"description\":\"probe\",\"agent_type\":\"Explore\",\"foreground\":false,\"turns\":0,\"tool_calls\":0,\"tokens\":0,\"started_ms\":1";
+    var legacy = try decodeAgentJob(a, prefix ++ "}");
+    defer legacy.deinit();
+    try std.testing.expect(legacy.value.current_tool == null);
+    try std.testing.expect(legacy.value.current_tool_input == null);
+    var empty = try decodeAgentJob(a, prefix ++ ",\"current_tool\":\"\",\"current_tool_input\":\"\"}");
+    defer empty.deinit();
+    try std.testing.expectEqualStrings("", empty.value.current_tool.?);
+    try std.testing.expectEqualStrings("", empty.value.current_tool_input.?);
+    try std.testing.expectError(error.InvalidPayload, decodeAgentJob(a, prefix ++ ",\"current_tool\":false}"));
+}
+
+pub const ScheduledJob = struct {
+    kind: []const u8,
+    id: []const u8,
+    next_fire_unix: i64,
+    recurring: ?[]const u8,
+    dynamic_wakeup: ?bool = null,
+};
+
+pub fn decodeScheduledJob(allocator: std.mem.Allocator, encoded: []const u8) DecodeError!std.json.Parsed(ScheduledJob) {
+    const parsed = std.json.parseFromSlice(ScheduledJob, allocator, encoded, .{
+        .allocate = .alloc_always,
+        .ignore_unknown_fields = true,
+        .duplicate_field_behavior = .@"error",
+    }) catch |err| return normalizeDecodeError(err);
+    errdefer parsed.deinit();
+    if (!std.mem.eql(u8, parsed.value.kind, "scheduled") or parsed.value.id.len != 12) return error.InvalidPayload;
+    for (parsed.value.id) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return error.InvalidPayload;
+    return parsed;
+}
+
+test "scheduled job decoder preserves unknown dynamic wakeup identity from old libraries" {
+    const a = std.testing.allocator;
+    const prefix = "{\"kind\":\"scheduled\",\"id\":\"0123456789ab\",\"next_fire_unix\":42,\"recurring\":null";
+    var legacy = try decodeScheduledJob(a, prefix ++ "}");
+    defer legacy.deinit();
+    try std.testing.expect(legacy.value.dynamic_wakeup == null);
+    inline for (.{ false, true }) |dynamic| {
+        var parsed = try decodeScheduledJob(a, prefix ++ ",\"dynamic_wakeup\":" ++ (if (dynamic) "true" else "false") ++ "}");
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(?bool, dynamic), parsed.value.dynamic_wakeup);
+    }
+    try std.testing.expectError(error.InvalidPayload, decodeScheduledJob(a, prefix ++ ",\"dynamic_wakeup\":\"false\"}"));
+}
+
 pub const PermissionChoice = enum {
     deny_once,
     deny_session,
@@ -76,6 +150,7 @@ pub const PermissionRequest = struct {
     session_id: []const u8,
     run_id: u64,
     tool_call_id: []const u8,
+    hard_to_undo: bool,
     tool: PermissionTool,
     canonical_arguments_digest: []const u8,
     policy_generation: u64,
@@ -442,6 +517,66 @@ pub const CoreEvent = union(enum) {
     /// out (`budget_limited`), or the Run ended and its usage and time are on
     /// the goal.
     goal_updated: Goal,
+    /// The model asked the Host to notify the user with `PushNotification`.
+    notification: struct {
+        message: []const u8,
+    },
+    stream_begin: ?struct {},
+    clear_current_tool: ?struct {},
+    ui_request_resolved: ?struct {},
+    config_changed: struct { mode: []const u8 },
+    session_lifecycle: union(enum) { created: []const u8, closed: []const u8 },
+    agent_lifecycle: union(enum) {
+        spawned: struct { id: []const u8, agent_type: []const u8, desc: []const u8, foreground: bool },
+        status: struct { id: []const u8, state: []const u8, turns: u32, tool_calls: u32 },
+        done: struct { id: []const u8, state: []const u8, turns: u32, tool_calls: u32, tokens: u64 },
+    },
+    tasks_changed: union(enum) {
+        invalidated,
+        task: struct { id: []const u8, state: []const u8, claimed_by: []const u8 },
+    },
+    diag_turn_begin: struct { trace_id: [12]u8, depth: u8, turn: u32 },
+    diag_turn_end: struct { trace_id: [12]u8, depth: u8, turn: u32, tool_calls: u32 },
+    diag_model_request: struct { trace_id: [12]u8, depth: u8, turn: u32, attempt: u32, elapsed_ms: u64, outcome: []const u8 },
+    diag_compact_request: struct { trace_id: [12]u8, depth: u8, turn: u32, elapsed_ms: u64, outcome: []const u8, cause: []const u8 },
+    diag_compact_begin: struct { trace_id: [12]u8, depth: u8, turn: u32, cause: []const u8 },
+    diag_compact_end: struct { trace_id: [12]u8, depth: u8, turn: u32, elapsed_ms: u64, outcome: []const u8, cause: []const u8 },
+    diag_tool_stage: struct { trace_id: [12]u8, depth: u8, turn: u32, tool_calls: u32, elapsed_ms: u64 },
+    diag_breaker_tripped: struct { trace_id: [12]u8, depth: u8, same_err_count: u32 },
+    diag_cache_break: struct { trace_id: [12]u8, depth: u8, cache_read: u64, cache_creation: u64 },
+    diag_continuation: struct { trace_id: [12]u8, depth: u8, n: u32, max: u32 },
+    diag_run_end: struct { trace_id: [12]u8, depth: u8, turns: u32, tool_calls: u32, stop_reason_name: []const u8 },
+    context_projection: struct {
+        kind: []const u8,
+        changed_items: u32,
+        bytes_before: u64,
+        bytes_after: u64,
+        active_messages: u32,
+        cause: []const u8,
+    },
+    policy_decision: struct {
+        trace_id: [12]u8,
+        depth: u8,
+        id: []const u8,
+        tool: []const u8,
+        decision: []const u8,
+        source: []const u8,
+        allowed: bool,
+    },
+    environment_fault: struct {
+        tool: []const u8,
+        code: []const u8,
+        detail: []const u8,
+        count: u32,
+        limit: u32,
+    },
+    ui_request_pending: struct {
+        tool_use_id: []const u8,
+        request_json: []const u8,
+    },
+    set_current_tool: struct {
+        name: []const u8,
+    },
     stream_done,
 };
 
@@ -684,6 +819,7 @@ pub const SessionDescription = struct {
     run_control: struct {
         project_rules: ProjectRules,
         abandoned_run: AbandonedRun,
+        abandoned_notice: ?[]const u8 = null,
     },
     session_id: []const u8,
     origin: LogicalSessionOrigin,
@@ -859,6 +995,7 @@ pub fn decodeCoreEvent(allocator: std.mem.Allocator, encoded: []const u8) Decode
                 return error.InvalidPayload,
             .model_error => |value| if (value.run_id == 0 or value.message.len == 0 or value.attempts == 0)
                 return error.InvalidPayload,
+            .notification => |value| if (value.message.len == 0) return error.InvalidPayload,
             else => {},
         }
         return .{ .arena = arena, .value = .{ .known = known } };
@@ -1895,6 +2032,7 @@ fn testPermissionRequest() PermissionRequest {
         .session_id = "000000000000000000000001",
         .run_id = 9,
         .tool_call_id = "tool-9",
+        .hard_to_undo = false,
         .tool = .{
             .namespace = .builtin,
             .name = "Bash",
@@ -1934,13 +2072,43 @@ test "CoreEvent decoder covers every ABI v1 tag" {
         "{\"permission_provenance\":{\"decision\":\"allow\",\"source\":\"explicit_allow\",\"matched_rule_id\":null,\"session_id\":\"000000000000000000000001\",\"run_id\":1,\"tool_call_id\":\"tool-1\",\"request_id\":null,\"tool\":{\"namespace\":\"builtin\",\"name\":\"Read\",\"binding\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"canonical_arguments_digest\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"policy_generation\":1,\"used_session_rule\":false,\"callback_outcome\":null,\"response\":null}}",
         "{\"prompt_manifest\":{\"sha256\":\"" ++ "a" ** 64 ++ "\",\"sections\":[{\"id\":\"metacodes:identity\",\"order\":-1000,\"origin\":\"host\",\"class\":\"replaceable\",\"sha256\":\"" ++ "b" ** 64 ++ "\"},{\"id\":\"metacodes:safety-policy\",\"order\":-900,\"origin\":\"kernel\",\"class\":\"locked\",\"sha256\":\"" ++ "c" ** 64 ++ "\"}]}}",
         "{\"goal_updated\":{\"id\":\"0123456789abcdef01234567\",\"objective\":\"ship it\",\"status\":\"budget_limited\",\"token_budget\":100,\"tokens_used\":120,\"time_used_ms\":5,\"created_at_ms\":1,\"updated_at_ms\":2}}",
+        "{\"notification\":{\"message\":\"done\"}}",
         "{\"stream_done\":{}}",
+        "{\"stream_begin\":null}",
+        "{\"set_current_tool\":{\"name\":\"Read\"}}",
+        "{\"clear_current_tool\":null}",
+        "{\"config_changed\":{\"mode\":\"default\"}}",
+        "{\"session_lifecycle\":{\"created\":\"0123456789abcdef01234567\"}}",
+        "{\"agent_lifecycle\":{\"spawned\":{\"id\":\"job_1\",\"agent_type\":\"Explore\",\"desc\":\"look around\",\"foreground\":true}}}",
+        "{\"tasks_changed\":{\"invalidated\":{}}}",
+        "{\"context_projection\":{\"kind\":\"large_tool_result_truncation\",\"changed_items\":1,\"bytes_before\":10,\"bytes_after\":5,\"active_messages\":3,\"cause\":\"pressure\"}}",
+        "{\"environment_fault\":{\"tool\":\"Bash\",\"code\":\"working_directory_unavailable\",\"detail\":\"gone\",\"count\":1,\"limit\":3}}",
+        "{\"ui_request_pending\":{\"tool_use_id\":\"tu_3\",\"request_json\":\"{\\\"kind\\\":\\\"video_timeline\\\"}\"}}",
+        "{\"ui_request_resolved\":null}",
+        "{\"diag_turn_begin\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"turn\":1}}",
+        "{\"diag_turn_end\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"turn\":1,\"tool_calls\":2}}",
+        "{\"diag_model_request\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"turn\":1,\"attempt\":1,\"elapsed_ms\":30,\"outcome\":\"ok\"}}",
+        "{\"diag_compact_request\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"turn\":2,\"elapsed_ms\":40,\"outcome\":\"ok\",\"cause\":\"threshold\"}}",
+        "{\"diag_compact_begin\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"turn\":2,\"cause\":\"threshold\"}}",
+        "{\"diag_compact_end\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"turn\":2,\"elapsed_ms\":41,\"outcome\":\"ok\",\"cause\":\"threshold\"}}",
+        "{\"diag_tool_stage\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"turn\":1,\"tool_calls\":2,\"elapsed_ms\":7}}",
+        "{\"diag_breaker_tripped\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"same_err_count\":3}}",
+        "{\"diag_cache_break\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"cache_read\":10,\"cache_creation\":20}}",
+        "{\"diag_continuation\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"n\":1,\"max\":3}}",
+        "{\"policy_decision\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"id\":\"tu_1\",\"tool\":\"Bash\",\"decision\":\"allow\",\"source\":\"mode\",\"allowed\":true}}",
+        "{\"diag_run_end\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"turns\":2,\"tool_calls\":3,\"stop_reason_name\":\"end_turn\"}}",
     };
     try std.testing.expectEqual(std.meta.fields(std.meta.Tag(CoreEvent)).len, cases.len);
+    var seen = std.EnumSet(std.meta.Tag(CoreEvent)).initEmpty();
     for (cases) |encoded| {
         const parsed = try decodeCoreEvent(std.testing.allocator, encoded);
-        parsed.deinit();
+        defer parsed.deinit();
+        switch (parsed.value) {
+            .known => |event| seen.insert(std.meta.activeTag(event)),
+            .unknown => return error.UnexpectedUnknownEvent,
+        }
     }
+    try std.testing.expectEqual(std.meta.fields(std.meta.Tag(CoreEvent)).len, seen.count());
 }
 
 test "auto_compact carries the cause of a compaction inside a Run (issue #430)" {
@@ -2014,14 +2182,30 @@ test "known payloads accept additive fields" {
         .unknown => return error.UnexpectedUnknownEvent,
     }
 
-    var ui = try decodeUiRequest(std.testing.allocator, "{\"type\":\"permission\",\"request_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"session_id\":\"000000000000000000000001\",\"run_id\":9,\"tool_call_id\":\"tool-9\",\"tool\":{\"namespace\":\"builtin\",\"name\":\"Bash\",\"binding\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"canonical_arguments_digest\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"policy_generation\":7,\"arguments_json\":\"{\\\"command\\\":\\\"git status\\\"}\",\"responses\":[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\"],\"candidate\":{\"rule_id\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"scope\":\"exact_arguments\",\"target\":null},\"future_hint\":true}");
+    var ui = try decodeUiRequest(std.testing.allocator, "{\"type\":\"permission\",\"request_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"session_id\":\"000000000000000000000001\",\"run_id\":9,\"tool_call_id\":\"tool-9\",\"hard_to_undo\":false,\"tool\":{\"namespace\":\"builtin\",\"name\":\"Bash\",\"binding\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"canonical_arguments_digest\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"policy_generation\":7,\"arguments_json\":\"{\\\"command\\\":\\\"git status\\\"}\",\"responses\":[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\"],\"candidate\":{\"rule_id\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"scope\":\"exact_arguments\",\"target\":null},\"future_hint\":true}");
     defer ui.deinit();
     try std.testing.expectEqualStrings("Bash", ui.value.permission.tool.name);
 }
 
+test "a permission request says whether the call is hard to undo, and one that does not say is refused" {
+    const a = std.testing.allocator;
+    const head = "{\"type\":\"permission\",\"request_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"session_id\":\"000000000000000000000001\",\"run_id\":9,\"tool_call_id\":\"tool-9\",";
+    const tail = "\"tool\":{\"namespace\":\"builtin\",\"name\":\"Bash\",\"binding\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"canonical_arguments_digest\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"policy_generation\":7,\"arguments_json\":\"{\\\"command\\\":\\\"rm -rf build\\\"}\",\"responses\":[\"deny_once\",\"allow_once\"],\"candidate\":null}";
+    for ([_]bool{ true, false }) |hard| {
+        const encoded = try std.mem.concat(a, u8, &.{ head, if (hard) "\"hard_to_undo\":true," else "\"hard_to_undo\":false,", tail });
+        defer a.free(encoded);
+        var parsed = try decodeUiRequest(a, encoded);
+        defer parsed.deinit();
+        try std.testing.expectEqual(hard, parsed.value.permission.hard_to_undo);
+    }
+    const missing = try std.mem.concat(a, u8, &.{ head, tail });
+    defer a.free(missing);
+    try std.testing.expectError(error.InvalidPayload, decodeUiRequest(a, missing));
+}
+
 test "permission candidates name their scope and only file_target names a file" {
     const a = std.testing.allocator;
-    const prefix = "{\"type\":\"permission\",\"request_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"session_id\":\"000000000000000000000001\",\"run_id\":9,\"tool_call_id\":\"tool-9\",\"tool\":{\"namespace\":\"builtin\",\"name\":\"";
+    const prefix = "{\"type\":\"permission\",\"request_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"session_id\":\"000000000000000000000001\",\"run_id\":9,\"tool_call_id\":\"tool-9\",\"hard_to_undo\":false,\"tool\":{\"namespace\":\"builtin\",\"name\":\"";
     const middle = "\",\"binding\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"canonical_arguments_digest\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"policy_generation\":7,\"arguments_json\":\"{\\\"file_path\\\":\\\"a.txt\\\",\\\"content\\\":\\\"x\\\"}\",\"responses\":[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\"],\"candidate\":{\"rule_id\":\"2222222222222222222222222222222222222222222222222222222222222222\",";
     const Case = struct { tool: []const u8, candidate: []const u8 };
     const accepted = [_]Case{
@@ -2206,7 +2390,7 @@ test "UiRequest decoder covers every tag and response encoder enforces pairing" 
     const a = std.testing.allocator;
     const requests = [_][]const u8{
         "{\"ask_question\":[{\"question\":\"Continue?\",\"header\":\"Choice\",\"multi\":false,\"options\":[{\"label\":\"Yes\",\"description\":\"Proceed\",\"preview\":\"\"}]}]}",
-        "{\"type\":\"permission\",\"request_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"session_id\":\"000000000000000000000001\",\"run_id\":9,\"tool_call_id\":\"tool-9\",\"tool\":{\"namespace\":\"builtin\",\"name\":\"Bash\",\"binding\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"canonical_arguments_digest\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"policy_generation\":7,\"arguments_json\":\"{\\\"command\\\":\\\"git status\\\"}\",\"responses\":[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\"],\"candidate\":{\"rule_id\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"scope\":\"exact_arguments\",\"target\":null}}",
+        "{\"type\":\"permission\",\"request_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"session_id\":\"000000000000000000000001\",\"run_id\":9,\"tool_call_id\":\"tool-9\",\"hard_to_undo\":false,\"tool\":{\"namespace\":\"builtin\",\"name\":\"Bash\",\"binding\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"canonical_arguments_digest\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"policy_generation\":7,\"arguments_json\":\"{\\\"command\\\":\\\"git status\\\"}\",\"responses\":[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\"],\"candidate\":{\"rule_id\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"scope\":\"exact_arguments\",\"target\":null}}",
     };
     try std.testing.expectEqual(std.meta.fields(std.meta.Tag(UiRequest)).len, requests.len);
     try std.testing.expectEqual(@as(usize, 2), std.meta.fields(std.meta.Tag(UiResponse)).len);

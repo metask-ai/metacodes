@@ -373,6 +373,7 @@ pub const SessionPromptInput = struct {
     memdir_abs: []const u8 = "",
     kg_ready: bool = false,
     agents: ?*const @import("../agents/set.zig").AgentSet = null,
+    skills: ?*const @import("../skills/skill.zig").SkillSet = null,
 };
 
 pub fn renderSessionPrompt(allocator: std.mem.Allocator, input: SessionPromptInput) !prompt_sections.Rendered {
@@ -380,7 +381,7 @@ pub fn renderSessionPrompt(allocator: std.mem.Allocator, input: SessionPromptInp
     var generated = try GeneratedSections.init(
         allocator,
         input.model,
-        null,
+        input.skills,
         input.agents,
         input.enabled_tool_names,
         input.memdir_abs,

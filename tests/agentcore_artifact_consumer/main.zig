@@ -627,12 +627,36 @@ fn verifyRuntimeSettingsInFreshProcess(init: std.process.Init, a: std.mem.Alloca
     }
 }
 
+const ArtifactRequestGate = struct {
+    calls: usize = 0,
+    destroyed: bool = false,
+
+    fn allows(raw: *anyopaque, request: sdk.RequestGateRequest) !bool {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (request.run_id != 3 or request.session_id.len == 0 or request.max_input_tokens == 0 or request.max_output_tokens == 0)
+            return error.InvalidRequestBound;
+        self.calls += 1;
+        return true;
+    }
+
+    fn destroy(raw: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.destroyed = true;
+    }
+};
+
 pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const argv = try init.minimal.args.toSlice(a);
     if (argv.len == 3 and std.mem.eql(u8, argv[1], settings_child_flag)) return runtimeSettingsChild(argv[2]);
     const api = try sdk.Api.discover();
     if (api.raw.abi_revision != wire.ABI_REVISION) return error.UnexpectedRevision;
+    const legacy = try sdk.Api.validate(sdk.metask_agentcore_get_api(wire.ABI_VERSION_V1));
+    if (legacy.raw.session.?.struct_size != 72 or legacy.raw.session_control.?.struct_size != 144 or
+        legacy.session().runInputConstrained() != null or legacy.sessionControl().initialize() != null or
+        legacy.sessionControl().exportState() != null) return error.UnexpectedLegacySurface;
+    if (api.session().runInputConstrained() == null or api.sessionControl().initialize() == null or api.sessionControl().exportState() == null)
+        return error.MissingExtensions;
     if (sdk.metask_agentcore_get_api(2) != null) return error.UnexpectedAbi;
     try verifyRevisionMismatchRejection(api);
 
@@ -890,8 +914,9 @@ pub fn main(init: std.process.Init) !void {
         .model = sdk.bytesView("artifact-model"),
         .prompt_profile = &prompt_profile,
         .persist_transcript = 0,
-        .reserved1 = 0,
+        .run_control_flags = 0,
         .saved_session_id = .{ .ptr = null, .len = 0 },
+        .new_session_id = .{ .ptr = null, .len = 0 },
     };
     var callbacks = wire.SessionCallbacksV1{
         .struct_size = @sizeOf(wire.SessionCallbacksV1),
@@ -1084,7 +1109,7 @@ pub fn main(init: std.process.Init) !void {
     var export_result = std.mem.zeroes(wire.CheckpointExportResultV1);
     try expectStatus(
         .ok,
-        api.sessionControl().exportCheckpoint()(
+        api.sessionControl().exportState().?(
             session,
             &export_config,
             &export_result,
@@ -1148,9 +1173,13 @@ pub fn main(init: std.process.Init) !void {
     restore_config.limits = &checkpoint_limits;
     var restore_report = std.mem.zeroes(wire.OwnedBytesV1);
     defer api.bufferRelease()(&restore_report);
-    try expectStatus(.ok, api.sessionControl().restore()(
+    var initialize_config = std.mem.zeroes(wire.SessionInitializeConfigV1);
+    initialize_config.struct_size = @sizeOf(wire.SessionInitializeConfigV1);
+    initialize_config.restore_config = &restore_config;
+    initialize_config.initial_goal_json = sdk.bytesView(try std.json.Stringify.valueAlloc(a, .{ .goal = goal_before }, .{}));
+    try expectStatus(.ok, api.sessionControl().initialize().?(
         runtime,
-        &restore_config,
+        &initialize_config,
         &callbacks,
         &session,
         &restore_report,
@@ -1201,14 +1230,25 @@ pub fn main(init: std.process.Init) !void {
     );
 
     try probe.beginRun(3);
-    try expectStatus(.ok, api.session().runText(
+    var request_gate: ArtifactRequestGate = .{};
+    const request_lease = try sdk.RequestGateLease.create(a, &request_gate, ArtifactRequestGate.allows, ArtifactRequestGate.destroy);
+    var constraints = request_lease.descriptor("");
+    var continued = std.mem.zeroes(wire.RunInputV1);
+    continued.struct_size = @sizeOf(wire.RunInputV1);
+    continued.kind_code = wire.RUN_INPUT_TEXT;
+    continued.text = sdk.bytesView("continue through Responses after source-free restore");
+    const continued_status = api.session().runInputConstrained().?(
         session,
         3,
-        sdk.bytesView("continue through Responses after source-free restore"),
+        &continued,
         &options,
+        &constraints,
         &result,
         &diagnostic,
-    ), diagnostic);
+    );
+    request_lease.release();
+    try expectStatus(.ok, continued_status, diagnostic);
+    if (request_gate.calls == 0 or !request_gate.destroyed) return error.RequestLeaseContractFailed;
     try probe.endRun(3);
     if (try sdk.StopReason.fromCode(result.stop_reason_code) != .end_turn)
         return error.UnexpectedRunResult;

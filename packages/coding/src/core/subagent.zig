@@ -94,7 +94,25 @@ pub fn captureTranscript(allocator: std.mem.Allocator, messages: []const msg.Mes
     out.* = .{ .last_text = last_text, .bash_commands = owned_commands };
 }
 
+pub const RunGates = struct {
+    progress_updates: @FieldType(agent_loop.Options, "progress_updates") = false,
+    progress_updates_observe: @FieldType(agent_loop.Options, "progress_updates_observe") = false,
+    check_gate: @FieldType(agent_loop.Options, "check_gate") = null,
+    isolated_verifier: @FieldType(agent_loop.Options, "isolated_verifier") = null,
+    learning_turn: @FieldType(agent_loop.Options, "learning_turn") = null,
+    test_integrity: @FieldType(agent_loop.Options, "test_integrity") = null,
+    stall_gate: @FieldType(agent_loop.Options, "stall_gate") = null,
+    stall_gate_thresholds: @FieldType(agent_loop.Options, "stall_gate_thresholds") = .{},
+    delivery_cadence: @FieldType(agent_loop.Options, "delivery_cadence") = false,
+    delivery_cadence_observe: @FieldType(agent_loop.Options, "delivery_cadence_observe") = false,
+    delivery_cadence_thresholds: @FieldType(agent_loop.Options, "delivery_cadence_thresholds") = .{},
+};
+
+pub const ChildEnvironment = @import("child_environment.zig").ChildEnvironment;
+
 pub const SpawnOptions = struct {
+    env: ChildEnvironment = .{},
+    run_gates: ?RunGates = null,
     preview: @import("metacodes-ai").preview.Features = .none,
     /// Explicit host selections, also used when continuing a prebuilt root
     /// conversation. Fresh child calls leave them disabled by default.
@@ -132,6 +150,9 @@ pub const SpawnOptions = struct {
     agent_depth: u8 = 1,
     /// 父 agent 的 dyn_registry，子 agent 共享同一套 Skill/MCP 工具。
     dyn_registry: ?*const @import("../tools/dynamic.zig").DynRegistry = null,
+    resource_lease: ?@import("../tools/context.zig").ResourceLease = null,
+    request_gate: ?@import("request_gate.zig").Gate = null,
+    skills_set: ?*const @import("../skills/skill.zig").SkillSet = null,
     /// 子 agent 可见的工具白名单(空 = 继承父全部)。已经应用永久禁用集 + def 过滤。
     /// 注意:此处覆盖 tool_defs 参数本身;子 agent_loop 用这个 tool_defs 跑。
     tool_defs_override: ?[]const json_mod.ToolDefinition = null,
@@ -140,8 +161,6 @@ pub const SpawnOptions = struct {
     /// per-spawn model 覆盖(用 AgentDef.model 解析后的具体 model 名;"inherit" 父端
     /// 自己已经解析过,这里只接受具体 model 名或 null)。
     model_override: ?[]const u8 = null,
-    /// 档位表透传(嵌套 Task:子 agent 里再 spawn 时仍能解析 low/mid/high)。
-    model_tiers: ?*const @import("metacodes-ai").api.model_tiers.ProviderTiers = null,
     /// AgentDef.effort override。Anthropic client 在本 isolated run 期间临时覆盖，结束恢复。
     reasoning_effort_override: ?@import("metacodes-ai").types.ReasoningEffort = null,
     /// AgentDef.overrides override(per-subagent 方言字段:temperature/top_p/prompt_cache_key/
@@ -169,10 +188,6 @@ pub const SpawnOptions = struct {
     /// 后台 subagent registry(允许嵌套后台:子 agent 也能 Task(run_in_background)注册进同一 root)。
     /// null = 子 agent 不能再开后台(同步路径恒 null)。
     agent_jobs: ?*@import("agent_job_registry.zig").AgentJobRegistry = null,
-    /// KG 能力来源。spawnAgentSink 会克隆 child-owned 客户端再传给 agent_loop；
-    /// 父子不共享 allocator/cache/detail/abort。null = 子 agent 无图。
-    kg: ?*@import("../kg/client.zig").KgClient = null,
-    kg_projects_dir: []const u8 = "",
     /// 本 subagent loop 的对外身份(KG claim 租约)。null = spawn 时自动 gen 一个
     /// 全局唯一 id——**身份由程序赋予**,每个独立 agent loop 一个,进程内并发 subagent
     /// 互相防撞、跨进程靠 gen()(ms 时戳+monotonic ns)天然不撞。
@@ -182,23 +197,6 @@ pub const SpawnOptions = struct {
     /// 而非从空 conversation + appendText(prompt) 起。**所有权转移给 spawnAgentSink**(它 defer deinit)。
     /// 普通 subagent 恒 null(从 prompt 起新对话)。
     prebuilt_conversation: ?Conversation = null,
-    /// **Sandbox 透传(task#12,安全)**:subagent 的 Bash 必须继承父的 sandbox,否则 subagent 成为
-    /// 绕过用户 sandbox 配置的后门。调用方(agent_tool)从 ctx.sandbox/cwd_abs/home_dir/additional_dirs 传入。
-    /// 默认 null/空 = 无 sandbox(与 agent_loop.Options 默认一致)。
-    sandbox: ?*const @import("metacodes-guard").sandbox.config.SandboxSettings = null,
-    cwd_abs: []const u8 = "",
-    resolve_relative_paths: bool = false,
-    path_aliases: []const @import("metacodes-guard").tools.common.PathAlias = &.{},
-    home_dir: []const u8 = "",
-    /// Host state root, propagated to the child's ToolContext and KG clone.
-    state_root: []const u8 = "",
-    /// Parent session-owned content-addressed result store. Synchronous
-    /// children borrow it for the duration of the run; background callers
-    /// must pass a job-owned copy.
-    artifact_root: []const u8 = "",
-    tool_result_metrics: ?*@import("tool_result_metrics.zig").Metrics = null,
-    file_change_journal: ?*@import("metacodes-guard").core.file_change.Journal = null,
-    additional_dirs: []const []const u8 = &.{},
     /// AgentDef.mcpServers 过滤后的 session 视图。
     mcp_sessions: ?*const []@import("mcp_session.zig").McpSessionEntry = null,
     mcp_unavailable: []const @import("mcp_session.zig").McpUnavailable = &.{},
@@ -298,77 +296,83 @@ pub fn spawnAgentSink(
     // 不同 allocator 间 alloc/free。clone 失败是 spawn 失败，不能静默把已广告的 KG 工具
     // 变成“未配置”；版本/环境不就绪则保留 degraded clone，让工具返回结构化原因。
     var child_kg: ?@import("../kg/client.zig").KgClient = null;
-    if (opts.kg) |parent_kg| {
-        child_kg = try parent_kg.cloneForThread(allocator, opts.state_root);
+    if (opts.env.kg) |parent_kg| {
+        child_kg = try parent_kg.cloneForThread(allocator, opts.env.state_root);
         child_kg.?.ensureReady();
     }
     defer if (child_kg) |*kg| kg.deinit();
     const child_kg_ptr: ?*@import("../kg/client.zig").KgClient = if (child_kg) |*kg| kg else null;
 
+    const run_gates = opts.run_gates orelse RunGates{};
     const result = try agent_loop.run(
         &conv,
         prov,
         effective_tool_defs,
         ctx_to_use,
-        .{
-            .max_turns = opts.max_turns,
-            .preview = opts.preview,
-            .harnessmm = opts.harnessmm,
-            .rsi = opts.rsi,
-            .rsi_policy = opts.rsi_policy,
-            .retractable_stream_retries = opts.retractable_stream_retries,
-            .model_error_out = opts.model_error_out,
-            .cost_budget_usd = opts.cost_budget_usd,
-            .background_request = opts.background_request,
-            .goal_meter = opts.goal_meter,
-            .system_prompt = opts.system_prompt,
-            .inject_user_context = opts.inject_user_context,
-            .synthetic_user_input = opts.synthetic_user_input,
-            .session = opts.session,
-            .abort = abort,
-            .api_client = anthropic_client,
-            .tool_defs = effective_tool_defs,
-            .agent_depth = opts.agent_depth,
-            .dyn_registry = opts.dyn_registry,
-            .tool_dispatcher = opts.tool_dispatcher,
-            .execution_policy = opts.execution_policy,
-            .tool_observer = opts.tool_observer,
-            .execution_boundary = opts.execution_boundary,
-            .project_rule_gate = opts.project_rule_gate,
-            .host_services = opts.host_services,
-            .host_run = opts.host_run,
-            .ui_requester = opts.ui_requester,
-            .read_state = opts.read_state,
-            .jobs = opts.jobs,
-            .job_notifications = opts.jobs,
-            .agent_jobs = opts.agent_jobs,
-            .project_dir = opts.project_dir,
-            .session_id = opts.session.asSlice(),
-            .model_override = opts.model_override,
-            .model_tiers = opts.model_tiers,
-            .tasks = &sub_tasks,
-            .kg = child_kg_ptr,
-            .kg_projects_dir = opts.kg_projects_dir,
-            // 每个 subagent loop 一个程序生成的全局唯一对外身份(claim 租约)。
-            .agent_ident = opts.agent_ident orelse @import("metacodes-kernel").session_id.gen(),
-            // 后台 subagent 不应往父 stdout 喷 ANSI 着色(final_text/output 会混入 \x1b[32m)。
-            // sink 是 NullWriter(同步)或 SinkWriter(后台)时都非交互终端 → 关着色。
-            .colorize = false,
-            .event_projection = opts.event_projection,
-            // task#12:sandbox 透传——subagent Bash 继承父 sandbox(否则绕过用户配置的后门)。
-            .sandbox = opts.sandbox,
-            .cwd_abs = opts.cwd_abs,
-            .resolve_relative_paths = opts.resolve_relative_paths,
-            .path_aliases = opts.path_aliases,
-            .home_dir = opts.home_dir,
-            .state_root = opts.state_root,
-            .artifact_root = opts.artifact_root,
-            .tool_result_metrics = opts.tool_result_metrics,
-            .file_change_journal = opts.file_change_journal,
-            .additional_dirs = opts.additional_dirs,
-            .mcp_sessions = opts.mcp_sessions,
-            .mcp_unavailable = opts.mcp_unavailable,
-            .mcp_late = opts.mcp_late,
+        blk: {
+            var loop_options: agent_loop.Options = .{
+                .max_turns = opts.max_turns,
+                .root_process_obligations = opts.run_gates != null,
+                .progress_updates = run_gates.progress_updates,
+                .progress_updates_observe = run_gates.progress_updates_observe,
+                .check_gate = run_gates.check_gate,
+                .isolated_verifier = run_gates.isolated_verifier,
+                .learning_turn = run_gates.learning_turn,
+                .test_integrity = run_gates.test_integrity,
+                .stall_gate = run_gates.stall_gate,
+                .stall_gate_thresholds = run_gates.stall_gate_thresholds,
+                .delivery_cadence = run_gates.delivery_cadence,
+                .delivery_cadence_observe = run_gates.delivery_cadence_observe,
+                .delivery_cadence_thresholds = run_gates.delivery_cadence_thresholds,
+                .preview = opts.preview,
+                .harnessmm = opts.harnessmm,
+                .rsi = opts.rsi,
+                .rsi_policy = opts.rsi_policy,
+                .retractable_stream_retries = opts.retractable_stream_retries,
+                .model_error_out = opts.model_error_out,
+                .cost_budget_usd = opts.cost_budget_usd,
+                .background_request = opts.background_request,
+                .goal_meter = opts.goal_meter,
+                .system_prompt = opts.system_prompt,
+                .inject_user_context = opts.inject_user_context,
+                .synthetic_user_input = opts.synthetic_user_input,
+                .session = opts.session,
+                .abort = abort,
+                .api_client = anthropic_client,
+                .tool_defs = effective_tool_defs,
+                .agent_depth = opts.agent_depth,
+                .dyn_registry = opts.dyn_registry,
+                .resource_lease = opts.resource_lease,
+                .request_gate = opts.request_gate,
+                .skills_set = opts.skills_set,
+                .tool_dispatcher = opts.tool_dispatcher,
+                .execution_policy = opts.execution_policy,
+                .tool_observer = opts.tool_observer,
+                .execution_boundary = opts.execution_boundary,
+                .project_rule_gate = opts.project_rule_gate,
+                .host_services = opts.host_services,
+                .host_run = opts.host_run,
+                .ui_requester = opts.ui_requester,
+                .read_state = opts.read_state,
+                .jobs = opts.jobs,
+                .job_notifications = opts.jobs,
+                .agent_jobs = opts.agent_jobs,
+                .project_dir = opts.project_dir,
+                .session_id = opts.session.asSlice(),
+                .model_override = opts.model_override,
+                .tasks = &sub_tasks,
+                // 每个 subagent loop 一个程序生成的全局唯一对外身份(claim 租约)。
+                .agent_ident = opts.agent_ident orelse @import("metacodes-kernel").session_id.gen(),
+                // 后台 subagent 不应往父 stdout 喷 ANSI 着色(final_text/output 会混入 \x1b[32m)。
+                // sink 是 NullWriter(同步)或 SinkWriter(后台)时都非交互终端 → 关着色。
+                .colorize = false,
+                .event_projection = opts.event_projection,
+                .mcp_sessions = opts.mcp_sessions,
+                .mcp_unavailable = opts.mcp_unavailable,
+                .mcp_late = opts.mcp_late,
+            };
+            opts.env.with(.{ .kg = child_kg_ptr }).apply(&loop_options);
+            break :blk loop_options;
         },
         backend,
         allocator,

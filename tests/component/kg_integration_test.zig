@@ -3351,8 +3351,10 @@ test "L2 KG: general-purpose child gets read tools and an isolated KgClient" {
             .max_turns = 3,
             .tool_defs_override = filtered,
             .execution_policy = child_policy.executionPolicy(),
-            .kg = &kg,
-            .home_dir = "/tmp",
+            .env = .{
+                .kg = &kg,
+                .home_dir = "/tmp",
+            },
         },
     );
     defer result.deinit();

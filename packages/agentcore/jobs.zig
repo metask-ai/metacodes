@@ -104,11 +104,14 @@ pub fn cancel(session: *AgentSession, request_json: []const u8, failure: *Failur
         },
         .scheduled => {
             const view = try findScheduled(session, arena, request, failure);
-            const removed = session.cancelCronJob(view.id) catch |err| return cronFailed(failure, err);
-            if (!removed) return notFound(failure, request);
             out.raw("{\"job\":") catch return auth.outOfMemory(failure);
             writeScheduled(&out, view) catch return auth.outOfMemory(failure);
             out.raw("}") catch return auth.outOfMemory(failure);
+            const encoded = out.finish() catch return auth.outOfMemory(failure);
+            errdefer allocator.free(encoded);
+            const removed = session.cancelCronJob(view.id) catch |err| return cronFailed(failure, err);
+            if (!removed) return notFound(failure, request);
+            return encoded;
         },
         .agent => {
             const before = try findAgent(session, arena, request, failure);
@@ -137,11 +140,20 @@ pub fn takeDue(session: *AgentSession, request_json: []const u8, failure: *Failu
     const request = try provider.parse(TakeDueRequest, arena, request_json, failure);
     const limit = request.limit orelse DEFAULT_DUE_PROMPTS;
     if (limit == 0 or limit > MAX_DUE_PROMPTS) return provider.invalid(failure, "invalid_limit", &.{});
-    const prompts = session.takeDueCronPrompts(arena, limit) catch |err| return cronFailed(failure, err);
-    var out = Writer.init();
-    defer out.deinit();
-    writeDue(&out, prompts) catch return auth.outOfMemory(failure);
-    return out.finish() catch auth.outOfMemory(failure);
+    const Prepared = struct {
+        encoded: ?[]u8 = null,
+
+        fn prepare(raw: *anyopaque, prompts: []const []const u8) error{OutOfMemory}!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var out = Writer.init();
+            defer out.deinit();
+            writeDue(&out, prompts) catch return error.OutOfMemory;
+            self.encoded = out.finish() catch return error.OutOfMemory;
+        }
+    };
+    var prepared = Prepared{};
+    _ = session.takeDueCronPromptsPrepared(arena, limit, .{ .ctx = &prepared, .prepare_fn = Prepared.prepare }) catch |err| return cronFailed(failure, err);
+    return prepared.encoded.?;
 }
 
 fn writeDue(out: *Writer, prompts: []const []const u8) !void {
@@ -243,6 +255,10 @@ fn writeAgent(out: *Writer, job: AgentSnapshot) !void {
     try out.number(job.tokens);
     try out.raw(",\"started_ms\":");
     try out.number(job.started_ms);
+    try out.raw(",\"current_tool\":");
+    try out.string(job.current_tool);
+    try out.raw(",\"current_tool_input\":");
+    try out.string(job.current_tool_input);
     try out.raw("}");
 }
 
@@ -289,6 +305,8 @@ fn writeScheduled(out: *Writer, view: cron_registry.JobView) !void {
         .once => try out.raw("null"),
         .recurring => |expression| try out.string(expression),
     }
+    try out.raw(",\"dynamic_wakeup\":");
+    try out.boolean(view.dynamic_wakeup);
     try out.raw("}");
 }
 

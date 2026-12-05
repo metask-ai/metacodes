@@ -233,6 +233,8 @@ class CatalogTest(unittest.TestCase):
                "ca_file": "SSL_CERT_FILE"}
         self.assertEqual(suites.judge(suite, {}), {"model": "glm-5.3-flash", "env": env})
         self.assertEqual(suites.judge(suite, {"judges": {"gaia2-cli": {"model": "metask/glm-9"}}})["model"], "glm-9")
+        self.assertEqual(suites.judge(suite, {"judges": {"gaia2-cli": {"model": "vendor/glm-9"}}},
+                                     root=self.root)["model"], "vendor/glm-9")
         self.assertIsNone(suites.judge(suite, {"auth_mode": "provider"}))
         self.assertIsNone(suites.judge(suites.get("aime"), {}))
         for bad in ({"model": "x y"}, {"model": 3}, {"model": "m", "key": "k"}, "glm"):

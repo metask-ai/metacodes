@@ -25,7 +25,8 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     // 截断到 200 字符(对齐 Claude Code 建议)
     const truncated = if (message.len > 200) message[0..200] else message;
 
-    const sent = sendNotification(a, truncated, ctx.abort) catch false;
+    const to_host = if (ctx.event_reporter) |reporter| reporter.notify(truncated) else false;
+    const sent = to_host or (sendNotification(a, truncated, ctx.abort) catch false);
 
     return try std.fmt.allocPrint(a, "{{\"sent\":{},\"message\":\"(notification dispatched)\"}}", .{sent});
 }

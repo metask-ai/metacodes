@@ -266,7 +266,8 @@ git diff --check
 `zig build gate:static` runs only the guards that read the source:
 `zig fmt --check build.zig build src apps packages tests`, the scans of `http-status:gate`,
 `subsystem:boundary` and `layer:check` (their self-tests run in `test:units`), the
-`scripts/tests/test_*_discipline.py` scans and `git diff --check`. It takes seconds, and it comes first because the build
+`scripts/tests/test_*_discipline.py` scans, the `py-scripts-tests` counts of
+`tests/test_ids/linux-sources.tsv` (`test-ids:inventory`) and `git diff --check`. It takes seconds, and it comes first because the build
 runner has no fail-fast: inside the full gate a failed guard is reported
 only when everything else has finished (#587). Every CI gate leg runs it
 first too.
@@ -325,9 +326,9 @@ subject logs diagnostics on expected error paths trip this on every run;
 
 - Keep secrets, personal paths, generated evaluation runs, binaries, and local
   TinyKG stores out of Git. The manifest-pinned release assets under
-  `vendor/tinykg/bin/` and `vendor/ripgrep/bin/` are the only binary
-  exceptions; both are manually reviewed upstream artifacts pinned by SHA-256
-  and inventoried by their verify scripts.
+  `vendor/tinykg/bin/`, `vendor/ripgrep/bin/` and `vendor/busybox/bin/` are
+  the only binary exceptions; all are manually reviewed upstream artifacts
+  pinned by SHA-256 and inventoried by their verify scripts.
 - Use `rg`/`rg --files` for discovery and `apply_patch` for source edits.
 - Do not overwrite unrelated worktree changes. Destructive Git commands require
   explicit authorization.

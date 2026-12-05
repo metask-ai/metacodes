@@ -232,26 +232,6 @@ fn nonEmptyEnv(name: [*:0]const u8) bool {
     return std.mem.span(value).len > 0;
 }
 
-pub fn metaskGateway(arena: std.mem.Allocator, root: []const u8) ?[]const u8 {
-    var stored: ?[]const u8 = null;
-    if (provider_oauth.Session.initHome(arena, root, Slug.lit("metask"))) |opened| {
-        var session = opened;
-        defer session.deinit();
-        if (session.load() catch false) {
-            if (session.tokens) |tokens| if (tokens.gateway_url) |url| {
-                stored = arena.dupe(u8, url) catch null;
-            };
-        }
-    } else |_| {}
-    return metask_oauth.modelGateway(stored) catch null;
-}
-
-pub fn underGateway(base_url: []const u8, gateway: []const u8) bool {
-    const base = std.mem.trimEnd(u8, base_url, "/");
-    if (!std.mem.startsWith(u8, base, gateway)) return false;
-    return base.len == gateway.len or base[gateway.len] == '/';
-}
-
 fn writeSession(out: *Writer, arena: std.mem.Allocator, root: []const u8, id: Slug, with_gateway: bool) !void {
     var session = provider_oauth.Session.initHome(arena, root, id) catch return out.raw("null");
     defer session.deinit();

@@ -32,7 +32,7 @@ import urllib.request
 from pathlib import Path
 
 from bench.harbor.bench import data
-from bench.harbor.profiling import manager_tls, upstream_prefix
+from bench.harbor.profiling import channel_base, manager_tls, upstream_root
 from bench.harbor.bench.account import NoRedirect, private_json, refresh_lock
 
 PROTOCOLS = {"openai_chat": "OpenAI Chat Completions", "openai_responses": "OpenAI Responses",
@@ -70,17 +70,18 @@ def normalize_base_url(value, protocol):
         raise ValueError("Base URL 不能带用户名、密码、查询参数或片段；API Key 单独填写")
     path = parts.path.rstrip("/")
     for suffix in ENDPOINT_SUFFIXES:
-        if path.endswith(suffix):
+        if path.endswith("/v1" + suffix):
             path = path[: -len(suffix)].rstrip("/")
             break
-    if protocol != "anthropic_messages" and path and not path.endswith("/v1"):
+    required_suffix = channel_base("", protocol)
+    if required_suffix and path and not path.endswith(required_suffix):
         raise ValueError("Base URL 路径必须以 /v1 结尾，支持 /路径前缀/v1")
     origin = parts.scheme + "://" + parts.netloc
     try:
-        prefix = upstream_prefix(origin + path)
+        root = upstream_root(origin + path)
     except ValueError:
         raise ValueError("Base URL 路径前缀不能含编码、空段或相对路径") from None
-    return origin + prefix + ("" if protocol == "anthropic_messages" else "/v1")
+    return channel_base(root, protocol)
 
 
 def check_models(models):
@@ -102,9 +103,7 @@ def entry_protocols(entry):
 
 
 def protocol_base(entry, protocol):
-    parts = urllib.parse.urlsplit(entry["base_url"])
-    return parts.scheme + "://" + parts.netloc + upstream_prefix(entry["base_url"]) + (
-        "" if protocol == "anthropic_messages" else "/v1")
+    return channel_base(upstream_root(entry["base_url"]), protocol)
 
 
 def auth_headers(entry, key):
@@ -114,8 +113,7 @@ def auth_headers(entry, key):
 
 
 def endpoint(entry, path):
-    base = entry["base_url"]
-    return base + ("/v1" + path if entry["protocol"] == "anthropic_messages" else path)
+    return upstream_root(entry["base_url"]) + "/v1" + path
 
 
 def call(entry, key, path, body=None, timeout=PROBE_TIMEOUT, opener=None):

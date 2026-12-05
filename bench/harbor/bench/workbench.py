@@ -664,6 +664,15 @@ class Workbench:
         latest, _ = latest_results(record, views)
         value["summary"] = group_summary({key: group for key, (_, _, group) in latest.items()})
         value["by_model"], value["common_tasks"] = model_comparison(latest)
+        value["by_suite"] = []
+        suite_names = {item["suite"]: item.get("suite_name") or item["suite"] for item in value["items"]}
+        for suite, name in sorted(suite_names.items()):
+            scoped = {key: result for key, result in latest.items() if key[0] == suite}
+            value["by_suite"].append({
+                "suite": suite, "suite_name": name,
+                "summary": group_summary({key: group for key, (_, _, group) in scoped.items()}),
+                "by_model": model_comparison(scoped)[0],
+            })
         value["progress"] = {"done": done, "planned": planned} if planned else None
         value["models"] = sorted({i.get("model") for i in value["items"] if i.get("model")})
         value["suites"] = sorted({i["suite"] for i in value["items"]})

@@ -415,6 +415,29 @@ class Runtime:
         self._sessions.append(session)
         return session
 
+    def connect_configured(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        if not self._handle:
+            raise RuntimeError("the Runtime is closed")
+        arena = n.ViewArena()
+        output = n.OwnedBytes()
+        diagnostic = n.OwnedBytes()
+        status = self._lib.api.mcp.contents.connect_configured(
+            self._handle, arena.view(json.dumps(request)), ctypes.byref(output), ctypes.byref(diagnostic)
+        )
+        data = self._lib.take_bytes(output)
+        self._lib.check("mcp.connect_configured", status, diagnostic)
+        return json.loads(data.decode("utf-8"))
+
+    def describe_mcp(self) -> Dict[str, Any]:
+        if not self._handle:
+            raise RuntimeError("the Runtime is closed")
+        output = n.OwnedBytes()
+        diagnostic = n.OwnedBytes()
+        status = self._lib.api.mcp.contents.describe(self._handle, ctypes.byref(output), ctypes.byref(diagnostic))
+        data = self._lib.take_bytes(output)
+        self._lib.check("mcp.describe", status, diagnostic)
+        return json.loads(data.decode("utf-8"))
+
     def close(self, timeout: Optional[float] = None) -> None:
         """Close every Session (see :meth:`Session.close`; ``timeout`` applies
         to each), then destroy the Runtime. The handle is kept when AgentCore
@@ -434,6 +457,60 @@ class Runtime:
 
     def __exit__(self, *_: Any) -> None:
         self.close()
+
+
+class _ConstraintBridge:
+    def __init__(self, session, callback):
+        self.session = session
+        self.callback = callback
+        self.gate_fn = n.OnRequestGateFn(self._gate)
+        self.retain_fn = n.ConstraintRetainFn(self._retain)
+        self.release_fn = n.ConstraintReleaseFn(self._release)
+
+    def _record_error(self, error, run_id=None):
+        if run_id == self.session._active_run_id:
+            if self.session._callback_error is None:
+                self.session._callback_error = error
+        elif self.session._idle_callback_error is None:
+            self.session._idle_callback_error = error
+
+    def _retain(self, _):
+        try:
+            with self.session._constraint_lock:
+                self.session._constraint_contexts[id(self)] = self
+            return n.STATUS_OK
+        except BaseException as error:
+            self._record_error(error, self.session._active_run_id)
+            return n.STATUS_CALLBACK_FAILED
+
+    def _release(self, _):
+        try:
+            with self.session._constraint_lock:
+                self.session._constraint_contexts.pop(id(self), None)
+        except BaseException as error:
+            self._record_error(error)
+
+    def _gate(self, _, context, bound):
+        run_id = None
+        try:
+            with _InCallback(self.session._handle.value):
+                identity = context.contents
+                run_id = identity.run_id
+                limit = bound.contents
+                answer = self.callback({
+                    "session_id": n.view_bytes(identity.session_id).decode("utf-8"),
+                    "run_id": run_id,
+                    "max_input_tokens": limit.max_input_tokens,
+                    "max_output_tokens": limit.max_output_tokens,
+                })
+                if not isinstance(answer, bool):
+                    if hasattr(answer, "close") and hasattr(answer, "__await__"):
+                        answer.close()
+                    raise TypeError("request_gate must return a synchronous bool")
+                return int(answer)
+        except BaseException as error:
+            self._record_error(error, run_id)
+            return 2
 
 
 class Session:
@@ -461,6 +538,11 @@ class Session:
         base_url: Optional[str] = None,
         workspace: str = ".",
         workspace_home: Optional[str] = None,
+        new_session_id: str = "",
+        initial_goal_json: str = "",
+        diagnostic_events: bool = False,
+        extended_events: bool = False,
+        has_pending_input: Optional[Callable[[Dict[str, Any]], bool]] = None,
         tools: Optional[Sequence[str]] = None,
         permission_mode: str = "default",
         shell: str = "disabled",
@@ -471,6 +553,10 @@ class Session:
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_ui_request: Optional[Callable[[UiRequest], Optional[Dict[str, Any]]]] = None,
     ) -> None:
+        if not isinstance(diagnostic_events, bool) or not isinstance(extended_events, bool):
+            raise TypeError("diagnostic_events and extended_events must be booleans")
+        if has_pending_input is not None and not callable(has_pending_input):
+            raise TypeError("has_pending_input must be callable")
         if provider not in n.PROVIDERS:
             raise ValueError("provider must be one of %s" % ", ".join(n.PROVIDERS))
         permission_code = n.permission_mode_code(permission_mode)
@@ -509,6 +595,10 @@ class Session:
         self._state: Optional[_RunState] = None
         self._run_on_event: Optional[Callable[[Dict[str, Any]], None]] = None
         self._callback_error: Optional[BaseException] = None
+        self._idle_callback_error: Optional[BaseException] = None
+        self._has_pending_input = has_pending_input
+        self._constraint_lock = threading.Lock()
+        self._constraint_contexts = {}
         self._responses: Dict[int, Any] = {}
         self._responses_lock = threading.Lock()
 
@@ -535,6 +625,7 @@ class Session:
         config = n.SessionCreateConfig(struct_size=ctypes.sizeof(n.SessionCreateConfig))
         config.host = ctypes.pointer(host)
         config.model = arena.view(model)
+        config.new_session_id = arena.view(new_session_id)
 
         self._event_fn = n.OnEventFn(self._event)
         self._ui_fn = n.OnUiRequestFn(self._ui_request)
@@ -543,15 +634,31 @@ class Session:
         callbacks.on_event = self._event_fn
         callbacks.on_ui_request = self._ui_fn
         callbacks.release_response = self._release_fn
+        self._pending_fn = n.OnPendingInputFn(self._pending_input) if has_pending_input is not None else None
+        if self._pending_fn is not None:
+            callbacks.on_pending_input = self._pending_fn
+        callbacks.flags = (
+            (n.CALLBACK_FLAG_DIAGNOSTIC_EVENTS if diagnostic_events else 0)
+            | (n.CALLBACK_FLAG_EXTENDED_EVENTS if extended_events else 0)
+        )
         handle = ctypes.c_void_p()
         diagnostic = n.OwnedBytes()
-        status = self._lib.api.session.contents.create(
-            runtime._handle,
-            ctypes.byref(config),
-            ctypes.byref(callbacks),
-            ctypes.byref(handle),
-            ctypes.byref(diagnostic),
-        )
+        if initial_goal_json:
+            control = self._lib.api.session_control.contents
+            if control.struct_size < n.SessionControlApi.initialize.offset + ctypes.sizeof(ctypes.c_void_p) or not control.initialize:
+                raise RuntimeError("Session initialization is unavailable in this library")
+            initialize = n.SessionInitializeConfig(struct_size=ctypes.sizeof(n.SessionInitializeConfig))
+            initialize.create_config = ctypes.pointer(config)
+            initialize.initial_goal_json = arena.view(initial_goal_json)
+            status = control.initialize(runtime._handle, ctypes.byref(initialize), ctypes.byref(callbacks), ctypes.byref(handle), None, ctypes.byref(diagnostic))
+        else:
+            status = self._lib.api.session.contents.create(
+                runtime._handle,
+                ctypes.byref(config),
+                ctypes.byref(callbacks),
+                ctypes.byref(handle),
+                ctypes.byref(diagnostic),
+            )
         self._lib.check("session.create", status, diagnostic)
         self._handle = handle
 
@@ -559,25 +666,49 @@ class Session:
 
     def _event(self, _ctx: Any, _run: Any, view: n.BytesView) -> int:
         with _InCallback(self._handle.value):
-            return self._dispatch_event(view)
+            return self._dispatch_event(view, bool(_run))
 
-    def _dispatch_event(self, view: n.BytesView) -> int:
+    def _dispatch_event(self, view: n.BytesView, is_run_event: bool = True) -> int:
         try:
             event = json.loads(n.view_bytes(view).decode("utf-8"))
             if isinstance(event, dict) and len(event) == 1:
                 tag, payload = next(iter(event.items()))
-                if self._state is not None:
+                if is_run_event and self._state is not None:
                     self._state.observe(tag, payload)
-            for listener in (self._on_event, self._run_on_event):
+            for listener in (self._on_event, self._run_on_event if is_run_event else None):
                 if listener is not None:
                     listener(event)
         except BaseException as error:
             # A broken listener must not poison the Session: stop the Run and
             # re-raise from run() once AgentCore has returned.
-            if self._callback_error is None:
-                self._callback_error = error
-            self._abort_active()
+            if is_run_event:
+                if self._callback_error is None:
+                    self._callback_error = error
+                self._abort_active()
+            elif self._idle_callback_error is None:
+                self._idle_callback_error = error
         return n.EVENT_CONTINUE
+
+    def _pending_input(self, _ctx: Any, run: Any) -> int:
+        with _InCallback(self._handle.value):
+            try:
+                identity = run.contents
+                pending = self._has_pending_input({
+                    "session_id": n.view_bytes(identity.session_id).decode("utf-8"),
+                    "run_id": identity.run_id,
+                })
+                if not isinstance(pending, bool):
+                    raise TypeError("has_pending_input must return a bool")
+                return int(pending)
+            except BaseException as error:
+                if self._callback_error is None:
+                    self._callback_error = error
+                return 2
+
+    def _raise_idle_callback_error(self) -> None:
+        error, self._idle_callback_error = self._idle_callback_error, None
+        if error is not None:
+            raise error
 
     def _ui_request(self, _ctx: Any, _run: Any, view: n.BytesView, out: Any) -> int:
         with _InCallback(self._handle.value):
@@ -642,6 +773,8 @@ class Session:
         max_turns: Optional[int] = None,
         stream_retry_budget: int = 0,
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        constraints: Optional[Dict[str, Any]] = None,
+        request_gate: Optional[Callable[[Dict[str, Any]], bool]] = None,
     ) -> RunResult:
         """Run one prompt to completion and return the final answer.
 
@@ -659,6 +792,16 @@ class Session:
         Run and waits for it to end before it propagates; a second interrupt
         stops the wait, and the Session stays busy until the Run ends.
         """
+        return self._run_input(prompt, n.RUN_INPUT_TEXT, max_turns, stream_retry_budget, on_event, constraints, request_gate)
+
+    def continue_history(
+        self, *, max_turns: Optional[int] = None, stream_retry_budget: int = 0,
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        constraints: Optional[dict] = None, request_gate: Optional[Callable] = None,
+    ) -> RunResult:
+        return self._run_input(None, n.RUN_INPUT_CONTINUE_HISTORY, max_turns, stream_retry_budget, on_event, constraints, request_gate)
+
+    def _run_input(self, prompt, kind_code, max_turns, stream_retry_budget, on_event, constraints=None, request_gate=None) -> RunResult:
         if not self._handle:
             raise RuntimeError("session is closed")
         if not self._run_lock.acquire(blocking=False):
@@ -666,8 +809,9 @@ class Session:
         started = False
         try:
             arena = n.ViewArena()
-            run_input = n.RunInput(struct_size=ctypes.sizeof(n.RunInput), kind_code=n.RUN_INPUT_TEXT)
-            run_input.text = arena.view(prompt)
+            run_input = n.RunInput(struct_size=ctypes.sizeof(n.RunInput), kind_code=kind_code)
+            if kind_code == n.RUN_INPUT_TEXT:
+                run_input.text = arena.view(prompt)
             options = n.RunOptions(struct_size=ctypes.sizeof(n.RunOptions))
             turns = DEFAULT_MAX_TURNS if max_turns is None else int(max_turns)
             if not 1 <= turns <= n.MAX_TURNS:
@@ -677,6 +821,23 @@ class Session:
             if not 0 <= budget <= n.MAX_STREAM_RETRY_BUDGET:
                 raise ValueError("stream_retry_budget must be between 0 and %d" % n.MAX_STREAM_RETRY_BUDGET)
             options.stream_retry_budget = budget
+            descriptor = None
+            bridge = None
+            if constraints is not None or request_gate is not None:
+                table = self._lib.api.session.contents
+                if table.struct_size < ctypes.sizeof(n.SessionApi) or not table.run_input_constrained:
+                    raise RuntimeError("the AgentCore library has no per-Run constraints extension")
+                if constraints is not None and not isinstance(constraints, dict):
+                    raise TypeError("constraints must be a dict")
+                descriptor = n.RunConstraints(struct_size=ctypes.sizeof(n.RunConstraints))
+                descriptor.policy_json = arena.view(json.dumps(constraints or {}))
+                if request_gate is not None:
+                    if not callable(request_gate):
+                        raise TypeError("request_gate must be callable")
+                    bridge = _ConstraintBridge(self, request_gate)
+                    descriptor.on_request = bridge.gate_fn
+                    descriptor.retain = bridge.retain_fn
+                    descriptor.release = bridge.release_fn
             result = n.RunResult(struct_size=ctypes.sizeof(n.RunResult))
             diagnostic = n.OwnedBytes()
             run_id = self._next_run_id
@@ -691,17 +852,16 @@ class Session:
                 self._lib.take_diagnostic(diagnostic)  # nobody reads this Run's result
                 self._finish_run()
 
+            def invoke():
+                args = (handle, run_id, ctypes.byref(run_input), ctypes.byref(options))
+                tail = (ctypes.byref(result), ctypes.byref(diagnostic))
+                if descriptor is None:
+                    return self._lib.api.session.contents.run_input(*args, *tail)
+                return self._lib.api.session.contents.run_input_constrained(*args, ctypes.byref(descriptor), *tail)
+
             call = _RunThread(
-                lambda: self._lib.api.session.contents.run_input(
-                    handle,
-                    run_id,
-                    ctypes.byref(run_input),
-                    ctypes.byref(options),
-                    ctypes.byref(result),
-                    ctypes.byref(diagnostic),
-                ),
-                close_interrupted,
-                keep=(arena, run_input, options, result, diagnostic),
+                invoke, close_interrupted,
+                keep=(arena, run_input, options, descriptor, bridge, result, diagnostic),
             )
             call.start()
             started = True
@@ -736,7 +896,8 @@ class Session:
         )
 
     def stream(
-        self, prompt: str, *, max_turns: Optional[int] = None, stream_retry_budget: int = 0
+        self, prompt: str, *, max_turns: Optional[int] = None, stream_retry_budget: int = 0,
+        constraints: Optional[dict] = None, request_gate: Optional[Callable] = None,
     ) -> "EventStream":
         """Run ``prompt`` on a background thread and iterate over its events.
 
@@ -744,7 +905,7 @@ class Session:
         ``stream.result`` holds the :class:`RunResult`. ``stream_retry_budget``
         is :meth:`run`'s.
         """
-        return EventStream(self, prompt, max_turns, stream_retry_budget)
+        return EventStream(self, prompt, max_turns, stream_retry_budget, constraints, request_gate)
 
     def abort(self) -> None:
         """Ask the active Run to stop; it returns with stop_reason 'aborted'."""
@@ -801,6 +962,20 @@ class Session:
         self._lib.check("session.describe", status, diagnostic)
         return json.loads(self._lib.take_bytes(output).decode("utf-8"))
 
+    def set_run_policy(self, policy: Dict[str, Any]) -> Dict[str, Any]:
+        arena = n.ViewArena()
+        output = n.OwnedBytes()
+        diagnostic = n.OwnedBytes()
+        with self._handle_lock:
+            if not self._handle:
+                raise RuntimeError("the Session is closed")
+            status = self._lib.api.session_control.contents.set_run_policy(
+                self._handle, arena.view(json.dumps(policy)), ctypes.byref(output), ctypes.byref(diagnostic)
+            )
+        data = self._lib.take_bytes(output)
+        self._lib.check("session.set_run_policy", status, diagnostic)
+        return json.loads(data.decode("utf-8"))
+
     def set_model(self, model: str) -> None:
         arena = n.ViewArena()
         diagnostic = n.OwnedBytes()
@@ -809,6 +984,65 @@ class Session:
         )
         self._lib.check("session.set_model", status, diagnostic)
         self.model = model
+
+    def poll_events(self) -> None:
+        diagnostic = n.OwnedBytes()
+        status = self._lib.api.session_control.contents.poll_events(self._handle, ctypes.byref(diagnostic))
+        self._lib.check("session.poll_events", status, diagnostic)
+        self._raise_idle_callback_error()
+
+    def append_input(self, value) -> None:
+        arena = n.ViewArena()
+        record = n.RunInput(struct_size=ctypes.sizeof(n.RunInput))
+        if isinstance(value, str):
+            record.kind_code = n.RUN_INPUT_TEXT
+            record.text = arena.view(value)
+        else:
+            if not isinstance(value, (list, tuple)) or not 1 <= len(value) <= 64:
+                raise ValueError("input must be text or 1..64 ordered parts")
+            record.kind_code = 3
+            parts = (n.RunInputPart * len(value))()
+            for target, source in zip(parts, value):
+                target.struct_size = ctypes.sizeof(n.RunInputPart)
+                kind = source.get("kind")
+                if kind == "text":
+                    target.kind_code = 1
+                    target.text = arena.view(source["text"])
+                elif kind == "image":
+                    target.kind_code = 2
+                    target.media_type = arena.view(source["media_type"])
+                    target.data = arena.view(source["data"])
+                else:
+                    raise ValueError("input part kind must be text or image")
+            record.parts = ctypes.cast(parts, ctypes.c_void_p)
+            record.part_count = len(parts)
+        diagnostic = n.OwnedBytes()
+        status = self._lib.api.session_control.contents.append_input(
+            self._handle, ctypes.byref(record), ctypes.byref(diagnostic)
+        )
+        self._lib.check("session.append_input", status, diagnostic)
+
+    def stop_background_work(self) -> None:
+        diagnostic = n.OwnedBytes()
+        with self._handle_lock:
+            if not self._handle:
+                raise RuntimeError("the Session is closed")
+            status = self._lib.api.jobs.contents.stop_all(self._handle, ctypes.byref(diagnostic))
+        self._lib.check("jobs.stop_all", status, diagnostic)
+
+    def list_tasks(self) -> Dict[str, Any]:
+        arena = n.ViewArena()
+        output = n.OwnedBytes()
+        diagnostic = n.OwnedBytes()
+        with self._handle_lock:
+            if not self._handle:
+                raise RuntimeError("the Session is closed")
+            call = self._lib.api.jobs.contents.list_tasks
+            status = call(self._handle, arena.view("{}"), ctypes.byref(output), ctypes.byref(diagnostic))
+        if status != n.STATUS_OK:
+            self._lib.take_bytes(output)
+        self._lib.check("jobs.list_tasks", status, diagnostic)
+        return json.loads(self._lib.take_bytes(output).decode("utf-8"))
 
     def set_permission_mode(self, mode: str) -> None:
         permission_code = n.permission_mode_code(mode)
@@ -819,6 +1053,7 @@ class Session:
             self._handle, permission_code, ctypes.byref(diagnostic)
         )
         self._lib.check("session.update_permission_mode", status, diagnostic)
+        self._raise_idle_callback_error()
 
     def rewind_to_user_message(self, position: int) -> None:
         """Drop the user message at ``position`` and everything after it.
@@ -901,7 +1136,8 @@ class EventStream:
     """Iterator over one Run's events; ``result`` is set when it ends."""
 
     def __init__(
-        self, session: Session, prompt: str, max_turns: Optional[int], stream_retry_budget: int = 0
+        self, session: Session, prompt: str, max_turns: Optional[int], stream_retry_budget: int = 0,
+        constraints: Optional[dict] = None, request_gate: Optional[Callable] = None,
     ) -> None:
         self.result: Optional[RunResult] = None
         self._queue: "queue.Queue[Any]" = queue.Queue()
@@ -915,6 +1151,7 @@ class EventStream:
                     max_turns=max_turns,
                     stream_retry_budget=stream_retry_budget,
                     on_event=self._queue.put,
+                    constraints=constraints, request_gate=request_gate,
                 )
             except BaseException as error:
                 self._error = error
