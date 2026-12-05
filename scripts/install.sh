@@ -307,7 +307,7 @@ uninstall() {
     /*) outside_state=1 ;;
   esac
   if [ "$outside_state" = 1 ] && [ -d "$phys/state" ] && [ ! -L "$phys/state" ]; then
-    legacy_entries=$(ls -A "$phys/state") || die "cannot inspect previous state in $phys/state; not removing the install"
+    legacy_entries=$(ls -Aq "$phys/state") || die "cannot inspect previous state in $phys/state; not removing the install"
     [ -z "$legacy_entries" ] || die "previous state remains in $phys/state; move it outside the install prefix or back it up and remove the original before uninstalling"
   fi
   if [ -n "$link" ]; then

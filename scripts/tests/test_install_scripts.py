@@ -185,6 +185,13 @@ class InstallShTest(unittest.TestCase):
         self.assertEqual(old_session.read_text(encoding="utf-8"), "history")
 
         old_session.rename(self.tmp / "saved-session")
+        unprintable = legacy / "\n"
+        unprintable.touch()
+        code, err, _ = self.install(None, prefix, "--uninstall")
+        self.assertNotEqual(code, 0, err)
+        self.assertTrue(unprintable.is_file())
+
+        unprintable.rename(self.tmp / "saved-other-file")
         code, err, _ = self.install(None, prefix, "--uninstall")
         self.assertEqual(code, 0, err)
         self.assertFalse(prefix.exists())
