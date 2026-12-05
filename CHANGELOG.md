@@ -10,6 +10,8 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+## 0.16.0 — 2026-12-05
+
 ### Added
 
 - **AgentCore: a Skill policy carries each Skill's visibility, and an inline
