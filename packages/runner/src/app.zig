@@ -960,6 +960,7 @@ pub const App = struct {
         if (config.provider_kind == .openai) {
             app.openai_client = openai_mod.OpenAIClient.init(allocator, io, api_key, config.model, config.base_url);
             app.openai_client.?.protocol = config.openai_protocol;
+            app.openai_client.?.web_search_url = config.web_search_url;
             app.openai_client.?.auth_scheme = config.auth_scheme;
             app.openai_client.?.reasoning_effort = config.reasoning_effort;
             app.openai_client.?.overrides = buildOverridesFromConfig(config);
@@ -1300,6 +1301,7 @@ pub const App = struct {
                 .openai_protocol = app.config.openai_protocol,
                 .auth_scheme = config.auth_scheme,
                 .dialect = config.dialect,
+                .web_search_url = config.web_search_url,
             },
             .dialect_resolver = app_dialect_resolver,
             .limits = model_limits,
@@ -4009,6 +4011,8 @@ pub const App = struct {
         const origin = bindingOrigin(host, binding, oauth_token, if (stored_key.entry()) |entry| entry.secret else null);
         const endpoint = try app.allocator.dupe(u8, binding.endpoint_url);
         errdefer app.allocator.free(endpoint);
+        const web_search_url: ?[]u8 = if (binding.web_search_url) |url| try app.allocator.dupe(u8, url) else null;
+        errdefer if (web_search_url) |url| app.allocator.free(url);
         const secret = try app.allocator.dupe(u8, binding.secret);
         errdefer {
             std.crypto.secureZero(u8, secret);
@@ -4023,6 +4027,7 @@ pub const App = struct {
         // failure here leaves the previous route intact.
         const previous_key = app.api_key;
         const previous_url = app.config.base_url;
+        const previous_web_search_url = app.config.web_search_url;
         const previous_kind = app.config.provider_kind;
         const previous_protocol = app.config.openai_protocol;
         const previous_scheme = app.config.auth_scheme;
@@ -4035,6 +4040,7 @@ pub const App = struct {
             if (app.agent_jobs) |*jobs| jobs.setRoute(.{
                 .credential = .{ .fixed = previous_key },
                 .base_url = previous_url,
+                .web_search_url = previous_web_search_url,
                 .model = app.activeModel(),
                 .provider_kind = previous_kind,
                 .openai_protocol = previous_protocol,
@@ -4046,6 +4052,7 @@ pub const App = struct {
             try jobs.setRoute(.{
                 .credential = .{ .fixed = secret },
                 .base_url = endpoint,
+                .web_search_url = web_search_url,
                 .model = binding.request_model_id,
                 .provider_kind = binding.transport,
                 .openai_protocol = binding.openai_protocol,
@@ -4114,6 +4121,7 @@ pub const App = struct {
         // old_len}` read of a freed buffer is out of bounds. One retained
         // generation makes the worst case a wrong-but-in-bounds string.
         app.route_strings.install(endpoint, secret);
+        app.route_strings.installWebSearch(web_search_url);
 
         {
             // Published under the lock that built the client it selects.
@@ -4128,6 +4136,7 @@ pub const App = struct {
         // from, so it has to move with the route or a spawned worker would dial
         // the previous provider's endpoint.
         app.config.base_url = endpoint;
+        app.config.web_search_url = web_search_url;
         app.api_key = secret;
         app.api_client.credential = .{ .fixed = secret };
         app.api_client.base_url = endpoint;
@@ -4136,6 +4145,7 @@ pub const App = struct {
         if (app.openai_client) |*client| {
             client.credential = .{ .fixed = secret };
             client.base_url = endpoint;
+            client.web_search_url = web_search_url;
             client.protocol = binding.openai_protocol;
             client.auth_scheme = binding.auth_scheme;
             client.declared_dialect = binding.dialect;
@@ -4854,6 +4864,7 @@ pub const App = struct {
             try jobs.setRoute(.{
                 .credential = .{ .fixed = token },
                 .base_url = app.config.base_url,
+                .web_search_url = app.config.web_search_url,
                 .model = app.activeModel(),
                 .provider_kind = app.config.provider_kind,
                 .openai_protocol = app.config.openai_protocol,

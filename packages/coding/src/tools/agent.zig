@@ -489,7 +489,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     const call_prov: @import("metacodes-ai").api.provider.Provider =
         if (owned_prov) |*o| o.provider() else (ctx.provider orelse api_client.?.provider());
     const call_anthropic: ?*@import("metacodes-ai").client.Client =
-        if (owned_prov) |*o| o.anthropicClient() else api_client;
+        if (owned_prov) |*o| o.webSearchClient() else api_client;
 
     // L1:前台进度/token/流式 text 走 JobEntry backend(取代旧 progress_reporter/usage_sink
     // 两通道)。无 fg_entry(无 registry/headless)→ null-writer backend(丢弃流式输出)。

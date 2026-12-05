@@ -388,6 +388,11 @@ metacodes providers add my-relay --display-name "My relay" \
 metacodes login --provider my-relay
 ```
 
+On the OpenAI channel, WebSearch sends its search to the Anthropic channel's
+`/v1/messages` with the same key and model, so the relay has to serve the
+server-side `web_search` tool there. A provider with no Messages channel for
+the model, in the same region, does not offer WebSearch on its OpenAI routes.
+
 **Ollama on this machine.** It wants no key: press Enter when the probe asks
 for one, and the placeholder `none` is stored in its place. Plain `http` to
 `127.0.0.1` is allowed.

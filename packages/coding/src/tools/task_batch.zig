@@ -86,7 +86,7 @@ fn runBatchJob(job: *BatchJob) void {
     var wb = writer_backend.WriterBackend.initNull();
     const be = wb.backend();
     // 用 per-item abort_sig(watchdog 据 deadline/父 abort 触发),而非共享 ctx.abort。
-    const r = subagent.spawnAgentSink(a, owned.provider(), owned.anthropicClient(), job.tool_defs, job.perm, &job.abort_sig, job.prompt, job.opts, &be) catch |e| {
+    const r = subagent.spawnAgentSink(a, owned.provider(), owned.webSearchClient(), job.tool_defs, job.perm, &job.abort_sig, job.prompt, job.opts, &be) catch |e| {
         job.err_name = @errorName(e);
         return;
     };
