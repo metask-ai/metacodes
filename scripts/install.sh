@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install metacodes on macOS or Linux: the TUI, TinyKG (CLI + daemon) and both
-# Lean kernels as one isolated install with its own state root, the AgentCore
-# SDK, and a launcher on PATH. Rerunning upgrades in place and keeps the state.
+# Lean kernels, the AgentCore SDK, and a launcher on PATH. The standard
+# release shares the home state root with MetaWork. Rerunning upgrades in place.
 #
 #   curl -fsSL https://raw.githubusercontent.com/metask-ai/metacodes/main/scripts/install.sh | sh
 #   curl -fsSL https://raw.githubusercontent.com/metask-ai/metacodes/main/scripts/install.sh | sh -s -- --version 0.3.0
@@ -43,8 +43,8 @@ What to do:
 Where it goes:
   --prefix DIR        install directory (default ~/.local/opt/<launcher name>; with
                       --dev ~/.local/opt/metacodes-dev[-<worktree directory>])
-  --state-dir DIR     state root (default: the one the install already records,
-                      else <prefix>/state)
+  --state-dir DIR     state root (standard release: ~/.metacodes; other
+                      installs: <prefix>/state; explicit roots are retained)
   --link DIR          directory for the launcher (default ~/.local/bin)
   --link-name NAME    launcher name (default: the name this install's launcher
                       already has; else metacodes, and with --dev metacodes-dev
@@ -301,6 +301,15 @@ uninstall() {
     awk 'ENVIRON["P"] != "" && index($0, ENVIRON["P"]) {print $1}' | tr '\n' ' ')
   [ -z "$running" ] || die "processes still run from $phys (pids: $running); stop them first (its \`kgd\`, open sessions)"
   recorded=$(sed -n 's/.*"state_root": *"\([^"]*\)".*/\1/p' "$record" | head -n 1)
+  outside_state=0
+  case "$recorded" in
+    "$phys"|"$phys/"*|"$prefix"|"$prefix/"*) ;;
+    /*) outside_state=1 ;;
+  esac
+  if [ "$outside_state" = 1 ] && [ -d "$phys/state" ] && [ ! -L "$phys/state" ]; then
+    legacy_entries=$(ls -Aq "$phys/state") || die "cannot inspect previous state in $phys/state; not removing the install"
+    [ -z "$legacy_entries" ] || die "previous state remains in $phys/state; move it outside the install prefix or back it up and remove the original before uninstalling"
+  fi
   if [ -n "$link" ]; then
     launcher="$link/$link_name"
     if [ -f "$launcher" ] && [ ! -L "$launcher" ] &&
@@ -313,10 +322,11 @@ uninstall() {
     fi
   fi
   rm -rf "$phys"
-  case "$recorded" in
-    /*) note "removed $phys; its state root $recorded is outside it and kept" ;;
-    *) note "removed $phys, including its state root" ;;
-  esac
+  if [ "$outside_state" = 1 ]; then
+    note "removed $phys; its state root $recorded is outside it and kept"
+  else
+    note "removed $phys, including its state root"
+  fi
 }
 
 main() {
@@ -463,7 +473,11 @@ main() {
   fi
 
   set -- install --prefix "$prefix" --upgrade
-  [ -n "$state_dir" ] && set -- "$@" --state-dir "$state_dir"
+  if [ -n "$state_dir" ]; then
+    set -- "$@" --state-dir "$state_dir"
+  elif [ "$dev" = 0 ] && [ "$link_name" = metacodes ] && [ "$prefix" = "$HOME/.local/opt/metacodes" ]; then
+    case "$unit_help" in *--shared-state*) set -- "$@" --shared-state ;; esac
+  fi
   [ -n "$sdk_root" ] && set -- "$@" --sdk "$sdk_root"
   if [ -n "$link" ]; then
     set -- "$@" --link "$link" --link-name "$link_name"

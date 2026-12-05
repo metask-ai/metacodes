@@ -93,11 +93,14 @@ and the state root.
 
 ### Isolated installs
 
-Each install is self-contained and isolated: it keeps its state (config,
-credentials, TinyKG store, sessions, plans, Lean rules) in its own state root,
-`<prefix>/state` unless `--state-dir` says otherwise, recorded in
-`<prefix>/etc/metacodes/install.json`. Several installs coexist on one machine;
-give each its own `--prefix` and launcher name (`--link-name`). `--sdk` adds the
+Standard release installs with `scripts/install.sh` (macOS/Linux) or
+`scripts/install.ps1` (Windows) share the home `.metacodes` directory with
+MetaWork. For side-by-side installs, give each its own
+`--prefix` and launcher name (`--link-name`). These installs default to
+`<prefix>/state`. The installer records the chosen root in
+`<prefix>/etc/metacodes/install.json`. For access to sessions in the old
+release default, see [Local configuration](LOCAL_CONFIG.md#where-the-file-is).
+`--sdk` adds the
 AgentCore SDK under `<prefix>/sdk/agentcore/` (`include/metask/agentcore.h`,
 `lib/`, Zig and Rust bindings).
 
@@ -135,7 +138,7 @@ differences, sources) are the header of `packages/ai/src/api/dialects/<vendor>.z
 `MOONSHOT_API_KEY` only.
 
 Instead of exporting a key in your shell, you can put it in the install's own
-configuration file, `.env` in its state root (`~/.local/opt/metacodes/state/.env`
+configuration file, `.env` in its state root (`~/.metacodes/.env`
 for a release install), and start metacodes again: a file holding one
 provider's key uses that provider, and `METACODES_PROVIDER` and
 `METACODES_MODEL` in it choose among several. `metacodes install` writes a
