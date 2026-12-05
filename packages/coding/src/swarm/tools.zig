@@ -254,6 +254,7 @@ pub fn sendMessage(allocator: std.mem.Allocator, sw: *SwarmContext, to: []const 
     // 单点投递。收件人 = to(或字面 "team-lead")。
     var name_buf: [64]u8 = undefined;
     const to_s = team_mod.sanitizeAgentName(to, &name_buf);
+    if (!sw.is_lead and std.mem.eql(u8, to_s, sw.self_name)) return error.CannotMessageSelf;
     // 收件人存在性校验:必须是 lead 或在 roster。
     const requested = sw.is_lead and for (sw.pending_spawns.items) |*request| {
         if (std.mem.eql(u8, request.name, to_s)) break true;
@@ -800,6 +801,12 @@ test "SendMessage 无 team → NoActiveTeam;非 lead TeamCreate → NotTeamLead"
     defer sw2.deinit();
     const ctx2 = leadCtx(a, &sw2);
     try testing.expectError(error.NotTeamLead, executeTeamCreate(&ctx2, "{\"name\":\"x\"}"));
+}
+
+test "sendMessage: a member cannot message itself, because its own mail would be dropped when taken" {
+    var sw = SwarmContext{ .allocator = testing.allocator, .state_root = "", .is_lead = false, .self_name = "bob" };
+    defer sw.deinit();
+    try testing.expectError(error.CannotMessageSelf, sendMessage(testing.allocator, &sw, "bob", "x", null));
 }
 
 test "pollLeadInbox: plain + idle_notification 消费,协议回执留未读" {
