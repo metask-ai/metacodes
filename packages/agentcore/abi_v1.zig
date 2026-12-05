@@ -1077,6 +1077,8 @@ const AbiSession = struct {
     permission_audit: ?session_permission.AuditTrail = null,
     permission_request_sequence: u64 = 0,
     pending_permission: ?PendingPermission = null,
+    mode_changed_during_run_from: ?core.types.PermissionMode = null,
+    run_thread: ?std.Thread.Id = null,
     // Keep narrow ABI fixtures safe by default as well as production sessions.
     // An omitted projector must still be a valid empty projector; otherwise
     // ReleaseSafe on Windows can interpret stack garbage as ArrayList state
@@ -1172,6 +1174,10 @@ const AbiSession = struct {
     }
 
     fn permissionDecisionFor(self: *AbiSession, tool_name: []const u8, arguments_json: []const u8, imported: core.permission.ImportedPermissionDecision, configured: ?*const core.mcp_configured.Servers) ?core.permission.PermissionResult {
+        self.publishModeChangedDuringRun() catch |err| {
+            self.recordCallbackStatus(if (err == error.OutOfMemory) wire.STATUS_OUT_OF_MEMORY else wire.STATUS_RESOURCE_LIMIT);
+            return .deny;
+        };
         self.pending_permission = null;
         const mcp_entry = if (self.active_mcp_environment) |mcp_bound|
             mcp_bound.findModelTool(tool_name)
@@ -2013,6 +2019,10 @@ const AbiSession = struct {
         req: *const ui_request.UiRequest,
         out: *ui_request.UiResponse,
     ) anyerror!ui_request.RequestOutcome {
+        self.publishModeChangedDuringRun() catch |err| {
+            self.recordCallbackStatus(if (err == error.OutOfMemory) wire.STATUS_OUT_OF_MEMORY else wire.STATUS_RESOURCE_LIMIT);
+            return err;
+        };
         const tool_name = req.permission.tool;
         const arguments_json = req.permission.args;
         const tool = self.permissionToolIdentity(tool_name) catch |err| {
@@ -2462,14 +2472,60 @@ const AbiSession = struct {
         defer self.call_mutex.unlock();
         if (self.call_state != .idle) return false;
         self.call_state = .running;
+        self.run_thread = std.Thread.getCurrentId();
         return true;
     }
 
     fn finishRun(self: *AbiSession) void {
         self.call_mutex.lock();
-        defer self.call_mutex.unlock();
         std.debug.assert(self.call_state == .running);
-        self.call_state = .idle;
+        self.run_thread = null;
+        const changed_from = self.mode_changed_during_run_from;
+        self.mode_changed_during_run_from = null;
+        if (changed_from == null or self.facade_poisoned.load(.acquire)) {
+            self.call_state = .idle;
+            self.call_mutex.unlock();
+            return;
+        }
+        self.call_state = .mutating;
+        const mode = self.core_session.permission_ctx.modeValue();
+        self.call_mutex.unlock();
+        self.replacePermissionPolicy(changed_from.?, mode, .admit) catch
+            self.core_session.permission_ctx.setMode(changed_from.?);
+        self.finishMutation();
+    }
+
+    fn updatePermissionModeDuringRun(self: *AbiSession, mode: core.types.PermissionMode) error{ NotRunning, PermissionModeDisabled }!void {
+        const context = &self.core_session.permission_ctx;
+        {
+            self.call_mutex.lock();
+            defer self.call_mutex.unlock();
+            if (self.call_state != .running) return error.NotRunning;
+            if (!context.modeAllowed(mode)) return error.PermissionModeDisabled;
+            const current = context.modeValue();
+            if (current == mode) return;
+            const changed_from = self.mode_changed_during_run_from orelse current;
+            self.mode_changed_during_run_from = if (changed_from == mode) null else changed_from;
+            context.mode.store(mode, .release);
+        }
+        if (context.event_sink) |sink| sink.emit(.{ .mode = mode });
+    }
+
+    fn publishModeChangedDuringRun(self: *AbiSession) !void {
+        const changed_from, const mode = blk: {
+            self.call_mutex.lock();
+            defer self.call_mutex.unlock();
+            if (self.run_thread == null or self.run_thread.? != std.Thread.getCurrentId()) return;
+            const changed_from = self.mode_changed_during_run_from orelse return;
+            self.mode_changed_during_run_from = null;
+            break :blk .{ changed_from, self.core_session.permission_ctx.modeValue() };
+        };
+        self.replacePermissionPolicy(changed_from, mode, .measured_when_run_ends) catch |err| {
+            self.call_mutex.lock();
+            defer self.call_mutex.unlock();
+            if (self.mode_changed_during_run_from == null) self.mode_changed_during_run_from = changed_from;
+            return err;
+        };
     }
 
     fn persistTranscript(self: *AbiSession) void {
@@ -3569,6 +3625,17 @@ const AbiSession = struct {
             return error.PermissionModeDisabled;
         const current_mode = self.core_session.permission_ctx.modeValue();
         if (current_mode == mode) return;
+        try self.replacePermissionPolicy(current_mode, mode, .admit);
+        self.core_session.permission_ctx.setMode(mode);
+    }
+
+    fn replacePermissionPolicy(
+        self: *AbiSession,
+        current_mode: core.types.PermissionMode,
+        mode: core.types.PermissionMode,
+        durable_budget: enum { admit, measured_when_run_ends },
+    ) !void {
+        if (current_mode == mode) return;
         const next_generation = std.math.add(
             u64,
             self.policy_generation,
@@ -3630,11 +3697,10 @@ const AbiSession = struct {
             null;
         var next_root_live = next_root != null;
         defer if (next_root_live) next_root.?.release();
-        const projected = try self.admitDurableReplacement(
-            current_state.len,
-            replacement_state.len,
-        );
-        try self.core_session.setPermissionMode(mode);
+        const projected: ?u64 = switch (durable_budget) {
+            .admit => try self.admitDurableReplacement(current_state.len, replacement_state.len),
+            .measured_when_run_ends => null,
+        };
         self.permission_state.replaceGeneration(next_generation) catch
             unreachable;
         self.policy_generation = next_generation;
@@ -3643,7 +3709,7 @@ const AbiSession = struct {
         self.policy_root = next_root;
         next_root_live = false;
         if (previous_root) |root| root.release();
-        self.commitDurableReplacement(projected);
+        if (projected) |bytes| self.commitDurableReplacement(bytes);
     }
 
     /// Replace the Session's value-only MCP selection at the common idle
@@ -3891,6 +3957,8 @@ const AbiSession = struct {
         const binding = if (self.skill_binding) |*value| value else return error.SkillCatalogNotBound;
         const root_frame = self.policy_root orelse
             return error.InvalidSessionState;
+        try root_frame.retain();
+        defer root_frame.release();
         if (!skill_catalog.isLowerHex64(catalog_revision))
             return error.InvalidCatalogRevision;
         if (!std.mem.eql(u8, &binding.snapshot().revision, catalog_revision))
@@ -4180,8 +4248,11 @@ const AbiSession = struct {
         defer self.core_session.run_tool_changes = null;
         const configured_base = if (configured_surface) |*value| value.surface() else base_surface;
 
+        const run_root_frame: ?*policy_frame.PolicyFrame = if (has_model_skill) self.policy_root orelse return error.InvalidSessionState else null;
+        if (run_root_frame) |frame| try frame.retain();
+        defer if (run_root_frame) |frame| frame.release();
         var skill_environment: ?model_skill_tool.Environment = if (has_model_skill) blk: {
-            const root_frame = self.policy_root orelse return error.InvalidSessionState;
+            const root_frame = run_root_frame.?;
             const value = binding.?;
             break :blk try model_skill_tool.Environment.init(.{
                 .allocator = allocator,
@@ -9056,13 +9127,19 @@ fn sessionUpdatePermissionMode(
     emptyError(out_error);
     const self = sessionFrom(handle orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "session is required", out_error));
+    const mode = permissionMode(permission_mode_code) orelse
+        return fail(wire.STATUS_INVALID_ARGUMENT, "unknown permission mode", out_error);
+    if (self.facade_poisoned.load(.acquire))
+        return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
+    if (self.updatePermissionModeDuringRun(mode)) |_| {
+        return wire.STATUS_OK;
+    } else |err| switch (err) {
+        error.PermissionModeDisabled => return failError(sessionMutationStatus(err), err, out_error),
+        error.NotRunning => {},
+    }
     if (!self.tryBeginMutation())
         return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
     defer self.finishMutation();
-    if (self.facade_poisoned.load(.acquire))
-        return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
-    const mode = permissionMode(permission_mode_code) orelse
-        return fail(wire.STATUS_INVALID_ARGUMENT, "unknown permission mode", out_error);
     self.updatePermissionModeAdmitted(mode) catch |err|
         return failError(sessionMutationStatus(err), err, out_error);
     if (self.facade_poisoned.load(.acquire)) return self.failOnRecordedCallbackFailure(out_error);

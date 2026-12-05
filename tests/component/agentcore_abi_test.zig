@@ -11891,6 +11891,11 @@ const PublicModeUpdateProbe = struct {
     ui_releases: u32 = 0,
     request_generation: u64 = 0,
     nested_update_status: u32 = wire.STATUS_OK,
+    nested_restore_status: u32 = wire.STATUS_OK,
+    round_trip_in_ui: bool = true,
+    tighten_after_first_write: bool = false,
+    tighten_status: u32 = wire.STATUS_OK,
+    write_generations: [4]u64 = [_]u64{0} ** 4,
     write_decisions: u32 = 0,
     last_decision: ?sdk.protocol.PermissionDecision = null,
     last_used_session_rule: bool = false,
@@ -11918,7 +11923,14 @@ const PublicModeUpdateProbe = struct {
         switch (known) {
             .permission_provenance => |provenance| {
                 if (!std.mem.eql(u8, provenance.tool.name, "Write")) return wire.EVENT_CONTINUE;
+                if (self.write_decisions < self.write_generations.len)
+                    self.write_generations[self.write_decisions] = provenance.policy_generation;
                 self.write_decisions += 1;
+                if (self.tighten_after_first_write and self.write_decisions == 1) {
+                    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+                    self.tighten_status = self.api.sessionControl().updatePermissionMode()(self.session, wire.PERMISSION_DEFAULT, &diagnostic);
+                    self.api.bufferRelease()(&diagnostic);
+                }
                 self.last_decision = provenance.decision;
                 self.last_used_session_rule = provenance.used_session_rule;
                 self.last_policy_generation = provenance.policy_generation;
@@ -11945,15 +11957,21 @@ const PublicModeUpdateProbe = struct {
         };
         const candidate = request.candidate orelse return wire.UI_FATAL;
         if (!std.mem.eql(u8, request.tool.name, "Write")) return wire.UI_FATAL;
-        // The Run is suspended here: the facade is busy, so the mode update
-        // is refused and must change nothing.
-        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
-        self.nested_update_status = self.api.sessionControl().updatePermissionMode()(
-            self.session,
-            wire.PERMISSION_DONT_ASK,
-            &diagnostic,
-        );
-        self.api.bufferRelease()(&diagnostic);
+        if (self.round_trip_in_ui) {
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            self.nested_update_status = self.api.sessionControl().updatePermissionMode()(
+                self.session,
+                wire.PERMISSION_DONT_ASK,
+                &diagnostic,
+            );
+            self.api.bufferRelease()(&diagnostic);
+            self.nested_restore_status = self.api.sessionControl().updatePermissionMode()(
+                self.session,
+                wire.PERMISSION_DEFAULT,
+                &diagnostic,
+            );
+            self.api.bufferRelease()(&diagnostic);
+        }
         self.request_generation = request.policy_generation;
         const response_json = sdk.encodeUiResponse(
             std.heap.c_allocator,
@@ -11996,6 +12014,87 @@ fn expectDescribedPermission(
     defer described.deinit();
     try std.testing.expectEqual(mode, described.value.permission_mode);
     try std.testing.expectEqual(generation, described.value.policy_generation);
+}
+
+test "L2 Revision 31 permission mode tightened during a Run governs the next tool call, under a new generation" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const bodies = [_][]const u8{ WRITE_SSE, WRITE_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse
+        return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+
+    const builtins = [_]wire.BytesViewV1{sdk.bytesView("Write")};
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.builtin_tools = &builtins;
+    runtime_config.builtin_tool_count = builtins.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.runtime().create()(&runtime_config, null, &runtime, &diagnostic),
+    );
+    defer if (runtime) |handle| {
+        _ = api.runtime().destroy()(handle, &diagnostic);
+    };
+
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host_config.shell_policy_code = wire.SHELL_DISABLED;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(url);
+    host_config.workspace_root = sdk.bytesView(root);
+    host_config.workspace_home = sdk.bytesView(root);
+    host_config.allowed_tools = &builtins;
+    host_config.allowed_tool_count = builtins.len;
+    var config = sessionCreateConfig(&host_config, "test-model");
+    var probe = PublicModeUpdateProbe{ .api = api, .round_trip_in_ui = false, .tighten_after_first_write = true };
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &probe;
+    callbacks.on_event = PublicModeUpdateProbe.event;
+    callbacks.on_ui_request = PublicModeUpdateProbe.ui;
+    callbacks.release_response = PublicModeUpdateProbe.releaseUi;
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.session().create()(runtime, &config, &callbacks, &session, &diagnostic),
+    );
+    probe.session = session;
+    defer if (session) |handle| {
+        _ = api.session().destroy()(handle, &diagnostic);
+    };
+    const written_path = try std.fs.path.join(a, &.{ root, "blocked.txt" });
+    defer a.free(written_path);
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 3;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try expectDescribedPermission(api, session, .full_access, 1);
+    probe.expected_run_id = 1;
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(session, 1, sdk.bytesView("write it twice"), &options, &result, &diagnostic));
+    try std.testing.expectEqual(wire.STATUS_OK, probe.tighten_status);
+    try std.testing.expectEqual(@as(u32, 2), probe.write_decisions);
+    try std.testing.expectEqual(@as(u64, 1), probe.write_generations[0]);
+    try std.testing.expectEqual(@as(u64, 2), probe.write_generations[1]);
+    try std.testing.expectEqual(@as(u32, 1), probe.ui_calls);
+    try std.testing.expectEqual(@as(u64, 2), probe.request_generation);
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+    try expectDescribedPermission(api, session, .default, 2);
+    try std.Io.Dir.cwd().access(std.testing.io, written_path, .{});
 }
 
 test "L2 Revision 19 permission mode update governs the next Run in place and revokes Session grants (#236)" {
@@ -12088,9 +12187,10 @@ test "L2 Revision 19 permission mode update governs the next Run in place and re
     try std.testing.expectEqual(@as(u32, 1), probe.ui_calls);
     try std.testing.expectEqual(@as(u32, 1), probe.ui_releases);
     try std.testing.expectEqual(@as(u64, 2), probe.request_generation);
-    // Asked from inside the suspended Run, the update was refused and
-    // changed nothing.
-    try std.testing.expectEqual(wire.STATUS_BUSY, probe.nested_update_status);
+    // Changed and changed back from inside the suspended Run: both are
+    // accepted, and the round trip keeps the generation and the grant.
+    try std.testing.expectEqual(wire.STATUS_OK, probe.nested_update_status);
+    try std.testing.expectEqual(wire.STATUS_OK, probe.nested_restore_status);
     try expectDescribedPermission(api, session, .default, 2);
     try cwd.access(std.testing.io, written_path, .{});
     try cwd.deleteFile(std.testing.io, written_path);
