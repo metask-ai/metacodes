@@ -20,6 +20,22 @@ pub fn loadConfigDocument(allocator: std.mem.Allocator, state_root: []const u8) 
     return store.load() catch null;
 }
 
+/// Materialize `provider_id`'s configured credential pool.
+///
+/// Takes the document by pointer and **does not own it**: the returned
+/// entries borrow the account label out of it, so a version of this that
+/// loaded and freed the document internally would hand back dangling
+/// slices. The caller keeps the document alive for as long as it uses the
+/// pool.
+///
+/// Only that provider's `providers.<id>.credentials[]`: a key is one
+/// vendor's, and another provider's members would otherwise be offered
+/// to this one's routes whenever its profile accepts their kind.
+///
+/// Secrets come from the named environment variables, never from the
+/// document: that document is read by several tools and is not mode 0600.
+/// A variable the process environment leaves unset is read from
+/// `env_fallback`, the host's layer below it (`<state root>/.env`, #486).
 pub fn poolFrom(
     document: *const config_doc.Document,
     provider_id: Slug,
@@ -28,6 +44,8 @@ pub fn poolFrom(
 ) []const credential.PoolEntry {
     const env = credential.EnvLookup.process();
     var len: usize = 0;
+    // Iterated by pointer, so `slice()` reads the stored entry rather than
+    // a loop-local copy that dies at the end of the iteration.
     for (document.providers.items) |*entry| {
         if (!entry.enabled) continue;
         if (!entry.id.eql(provider_id)) continue;
@@ -42,6 +60,9 @@ pub fn poolFrom(
                 .secret = secret,
                 .priority = member.priority,
                 .account_or_plan = if (member.account_or_plan) |*label| label.slice() else null,
+                // Learned state from previous runs: a cooldown recorded
+                // here is why the next process skips the credential instead
+                // of rediscovering the same rate limit by hitting it.
                 .cooldown_until = member.cooldown_until,
                 .status = if (member.invalid) .invalid else .active,
             };
@@ -51,6 +72,9 @@ pub fn poolFrom(
     return buffer[0..len];
 }
 
+/// The configured credential pool as a binding reads it: one provider's
+/// members (`poolFrom`). The document outlives the pool: its entries
+/// borrow their account labels from it.
 pub const CredentialPool = struct {
     document: ?config_doc.Document = null,
     buffer: [config_doc.MAX_POOL_CREDENTIALS]credential.PoolEntry = undefined,
@@ -61,6 +85,7 @@ pub const CredentialPool = struct {
         pool.scopeTo(provider_id, env_fallback);
     }
 
+    /// `provider_id`'s members of the loaded document; none for null.
     pub fn scopeTo(pool: *CredentialPool, provider_id: ?Slug, env_fallback: credential.EnvLookup) void {
         pool.len = 0;
         const id = provider_id orelse return;
@@ -76,9 +101,18 @@ pub const CredentialPool = struct {
     }
 };
 
+/// The key stored for one provider: the one `login --provider` stored in
+/// its own file, else, for Metask, the key `metacodes login` stored in
+/// `auth.json` (#488) when `metask_login` allows it. The caller passes
+/// `metask_login` true when the session runs neither on Metask's API-key
+/// route (whose key the caller supplies itself) nor on its device login. A
+/// session started on another provider then still has the sign-in it
+/// would have started on, as the startup order reads it: behind
+/// `METASK_API_KEY`, which outranks `auth.json` there too.
 pub const StoredKey = struct {
     allocator: std.mem.Allocator,
     file: ?api_key_store.Stored = null,
+    /// Owned; wiped by `deinit`.
     metask_login: ?[]u8 = null,
 
     pub const Report = enum { warn, quiet };
@@ -112,6 +146,7 @@ pub const StoredKey = struct {
     }
 };
 
+/// The API key `metacodes login` stored in `auth.json` (owned), or null.
 pub fn metaskLoginKey(allocator: std.mem.Allocator, state_root: []const u8) ?[]u8 {
     const path = auth.authFilePath(allocator, state_root) catch return null;
     defer allocator.free(path);
@@ -129,6 +164,10 @@ pub fn servesOAuth(built: *const ProviderProfile) bool {
     return false;
 }
 
+/// The kind an OAuth token for `built` is presented as: the profile's
+/// own, not a constant. A profile that accepts only `openai_codex_oauth`
+/// would reject a token labelled `openai_oauth`, and the failure would
+/// look like a missing credential rather than a mislabelled one.
 pub fn oauthKindOf(built: *const ProviderProfile) credential.CredentialKind {
     for (built.accepted_credential_kinds) |kind| {
         if (oauth.servesKind(kind)) return kind;
@@ -144,12 +183,19 @@ pub fn exchangeAccessToken(
     now_seconds: i64,
     timeout_ms: u32,
 ) ![]u8 {
+    // Metask's control plane is JSON-only and intentionally rejects the
+    // generic form-encoded RFC 6749 request, so every caller that may refresh
+    // a Metask session goes through this branch.
     if (built.id.eqlText("metask")) return oauth_exchange.metaskAccessToken(session, io, now_seconds, timeout_ms);
     var exchange = oauth_exchange.HttpExchange{
         .allocator = allocator,
         .io = io,
         .endpoint = .{
             .token_url = built.oauth_token_url orelse return error.NoTokens,
+            // The refresh grant must present the same OAuth client the
+            // authorization grant was issued to. The login records it; the
+            // profile supplies it when it declares one; the provider id is the
+            // historical last resort for a login persisted before either existed.
             .client_id = session.clientIdFor(built.oauth_client_id),
         },
         .timeout_ms = timeout_ms,
