@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Print one release's section of CHANGELOG.md (`## <version> — <date>` up to
-the next `## ` heading) as the GitHub release notes.
+the next `## ` heading), or of sdk/CHANGELOG.md for an `agentcore-vX.Y.Z` tag,
+as the GitHub release notes.
 
 `release.yml`'s publish job pipes this into `gh release create --notes-file`;
 doc/RELEASE_AUTOMATION_DESIGN.md stage C. A section over GitHub's release body
 limit is cut after the last whole entry that fits and ends with a pointer to
-the full text. The notes lead with the AgentCore this release includes: its
-version, ABI revision and package versions, then its changes and migration steps
-from `sdk/CHANGELOG.md`, or the release that built it when it is reused. A main
-release the ledger does not map to an AgentCore has no notes.
+the full text. AgentCore's own release (`agentcore-vX.Y.Z`) prints its version,
+ABI revision and package versions, then its changes and migration steps from
+`sdk/CHANGELOG.md`.
 Python 3.9, stdlib only.
 """
 from __future__ import annotations
@@ -23,9 +23,6 @@ import release_cut  # noqa: E402
 # GitHub refuses a longer release body (125,000 characters); measured in UTF-8
 # bytes like release_cut.PR_BODY_LIMIT, which never undercounts it.
 RELEASE_BODY_LIMIT = 125000
-# AgentCore's block goes first and may take this much; the main section keeps
-# the rest, however long AgentCore's changes run.
-AGENTCORE_NOTES_LIMIT = 40000
 
 
 def fit_notes(section: str, version: str, limit: int = RELEASE_BODY_LIMIT, tail_for=None) -> str:
@@ -53,49 +50,42 @@ def pointer(version: str, dropped: int) -> str:
     )
 
 
-def agentcore_notes(root: Path, main_version: str) -> str:
-    """What this release includes of AgentCore, ahead of the main section."""
-    ledger = agentcore_contract.load_ledger(root)
-    entry = ledger.by_main_release(main_version)
+def agentcore_notes(root: Path, version: str) -> str:
+    entry = agentcore_contract.load_ledger(root).by_version(version)
     if entry is None:
-        raise release_cut.CutError(f"{agentcore_contract.LEDGER} does not say which AgentCore release {main_version} carries")
+        raise release_cut.CutError(f"{agentcore_contract.LEDGER} has no AgentCore {version}")
     lines = [
         f"## AgentCore {entry.version}",
         "",
-        f"This release includes AgentCore **{entry.version}**, binary ABI v{entry.abi_version} revision {entry.abi_revision}: "
-        f"`metacodes` {agentcore_contract.python_version(entry.version)} on Python, `metacodes` {agentcore_contract.node_version(entry.version)} on Node, "
-        f"and the `metask-agentcore-{entry.version}-*` archives for C, C++, Zig and Rust.",
+        f"AgentCore **{entry.version}** is the C ABI library, binary ABI v{entry.abi_version} revision {entry.abi_revision}: "
+        f"the `metask-agentcore-{entry.version}-*` archives (library, `metask/agentcore.h` and the Zig and Rust bindings) for C, C++, Zig and Rust, "
+        f"`metacodes` {agentcore_contract.python_version(entry.version)} on Python and `metacodes` {agentcore_contract.node_version(entry.version)} on Node.",
         "",
     ]
-    if entry.built_by != main_version:
-        lines.append(
-            f"AgentCore is unchanged since metacodes {entry.built_by}: it keeps its version and these are the same artifacts, byte for byte. "
-            f"Its changes and migration steps are in the notes of metacodes {entry.built_by}. No migration is needed for this release."
-        )
-        return "\n".join(lines) + "\n\n"
     section = release_cut.release_section(
         release_cut.read(root, agentcore_contract.SDK_CHANGELOG), entry.version, agentcore_contract.SDK_CHANGELOG
     ).rstrip("\n").splitlines()[1:]
     if "### Migration" not in section:
         section += ["", "### Migration", "", "- No migration steps."]
     body = "\n".join(line if not line.startswith("### ") else "#" + line for line in section).strip("\n")
-    block = "\n".join(lines) + "\n" + body + "\n\n"
-    return fit_notes(block, entry.version, AGENTCORE_NOTES_LIMIT, sdk_pointer)
+    block = "\n".join(lines) + "\n" + body + "\n"
+    return fit_notes(block, entry.version, RELEASE_BODY_LIMIT, sdk_pointer)
 
 
 def sdk_pointer(version: str, dropped: int) -> str:
     return f"\n_{dropped} more lines of AgentCore's notes do not fit here. The full section is in `{agentcore_contract.SDK_CHANGELOG}` at this tag, under `## {version}`._\n\n"
 
 
-def release_notes(root: Path, version: str) -> str:
-    block = agentcore_notes(root, version)
-    section = release_cut.release_section(release_cut.read(root, release_cut.CHANGELOG), version)
-    return block + fit_notes(section, version, RELEASE_BODY_LIMIT - release_cut.body_size(block))
+def release_notes(root: Path, tag: str) -> str:
+    match = agentcore_contract.RELEASE_TAG_RE.match(tag)
+    if match:
+        return agentcore_notes(root, match.group(1))
+    return fit_notes(release_cut.release_section(release_cut.read(root, release_cut.CHANGELOG), tag), tag)
 
 
 def main(argv: list) -> int:
-    if len(argv) != 2 or not release_cut.TAG_RE.match(argv[1]):
-        print("usage: release_notes.py X.Y.Z", file=sys.stderr)
+    if len(argv) != 2 or not (release_cut.TAG_RE.match(argv[1]) or agentcore_contract.RELEASE_TAG_RE.match(argv[1])):
+        print("usage: release_notes.py X.Y.Z|agentcore-vX.Y.Z", file=sys.stderr)
         return 2
     root = Path(__file__).resolve().parents[1]
     try:

@@ -1,5 +1,8 @@
 const std = @import("std");
 const root = @import("../build.zig");
+const link_probes = @import("../tests/agentcore_artifact_consumer/link_probes.zig");
+const manifest_contract = @import("../tests/agentcore_artifact_consumer/manifest_contract.zig");
+const bundle_sources = @import("agentcore_bundle_sources.zig");
 
 const addNestedBuildCacheArgs = root.addNestedBuildCacheArgs;
 const addPlatform = root.addPlatform;
@@ -29,7 +32,7 @@ pub const Outputs = struct {
     agentcore_sdk_mod: *std.Build.Module,
     agentcore_package_test_step: *std.Build.Step,
     agentcore_shared_lib: *std.Build.Step.Compile,
-    install_agentcore_header: *std.Build.Step.InstallFile,
+    install_agentcore_sources: *std.Build.Step,
     agentcore_install_root_abs: []const u8,
     agentcore_target_is_native: bool,
     host_agentcore_triple: []const u8,
@@ -139,6 +142,16 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .optimize = .ReleaseSafe,
     });
     agentcore_manifest_tool_mod.addImport("metask_agentcore_types", agentcore_manifest_types_mod);
+    agentcore_manifest_tool_mod.addImport("agentcore_manifest_contract", b.createModule(.{
+        .root_source_file = b.path("tests/agentcore_artifact_consumer/manifest_contract.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    }));
+    agentcore_manifest_tool_mod.addImport("agentcore_bundle_sources", b.createModule(.{
+        .root_source_file = b.path("build/agentcore_bundle_sources.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    }));
     const agentcore_manifest_tool = b.addExecutable(.{
         .name = "agentcore-manifest",
         .root_module = agentcore_manifest_tool_mod,
@@ -329,59 +342,6 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         runner_runtime_step.dependOn(&busybox.step);
         runner_runtime_step.dependOn(&license.step);
     }
-    const install_agentcore_header = b.addInstallFileWithDir(
-        b.path("sdk/metask/agentcore.h"),
-        .prefix,
-        b.fmt("{s}/include/metask/agentcore.h", .{agentcore_bundle_rel}),
-    );
-    const install_agentcore_sdk = b.addInstallFileWithDir(
-        b.path("sdk/zig/root.zig"),
-        .prefix,
-        b.fmt("{s}/bindings/zig/src/root.zig", .{agentcore_bundle_rel}),
-    );
-    const install_agentcore_request_gate = b.addInstallFileWithDir(b.path("sdk/zig/request_gate.zig"), .prefix, b.fmt("{s}/bindings/zig/src/request_gate.zig", .{agentcore_bundle_rel}));
-    const install_agentcore_rust_constraints = b.addInstallFileWithDir(b.path("sdk/rust/src/constraints.rs"), .prefix, b.fmt("{s}/bindings/rust/src/constraints.rs", .{agentcore_bundle_rel}));
-    const install_agentcore_protocol = b.addInstallFileWithDir(
-        b.path("sdk/zig/protocol.zig"),
-        .prefix,
-        b.fmt("{s}/bindings/zig/src/protocol.zig", .{agentcore_bundle_rel}),
-    );
-    const install_agentcore_types = b.addInstallFileWithDir(
-        b.path("sdk/zig/types.zig"),
-        .prefix,
-        b.fmt("{s}/bindings/zig/src/types.zig", .{agentcore_bundle_rel}),
-    );
-    const install_agentcore_zig_build = b.addInstallFileWithDir(
-        b.path("sdk/zig/build.zig"),
-        .prefix,
-        b.fmt("{s}/bindings/zig/build.zig", .{agentcore_bundle_rel}),
-    );
-    const install_agentcore_rust_build = b.addInstallFileWithDir(
-        b.path("sdk/rust/build.rs"),
-        .prefix,
-        b.fmt("{s}/bindings/rust/build.rs", .{agentcore_bundle_rel}),
-    );
-    const install_agentcore_rust_lib = b.addInstallFileWithDir(
-        b.path("sdk/rust/src/lib.rs"),
-        .prefix,
-        b.fmt("{s}/bindings/rust/src/lib.rs", .{agentcore_bundle_rel}),
-    );
-    const install_agentcore_rust_raw = b.addInstallFileWithDir(
-        b.path("sdk/rust/src/raw.rs"),
-        .prefix,
-        b.fmt("{s}/bindings/rust/src/raw.rs", .{agentcore_bundle_rel}),
-    );
-    const install_agentcore_rust_link_probe = b.addInstallFileWithDir(
-        b.path("sdk/rust/examples/link_probe.rs"),
-        .prefix,
-        b.fmt("{s}/bindings/rust/examples/link_probe.rs", .{agentcore_bundle_rel}),
-    );
-    // rg 是再分发的 MIT OR Unlicense 上游二进制:许可文本随资产同行。
-    const install_agentcore_ripgrep_license = b.addInstallFileWithDir(
-        b.path("vendor/ripgrep/LICENSE-MIT"),
-        .prefix,
-        b.fmt("{s}/bin/ripgrep-LICENSE-MIT", .{agentcore_bundle_rel}),
-    );
     // Glob/Grep 的运行期依赖随包分发:按 target 从 vendor/ripgrep manifest 选
     // 二进制,SHA-256 校验后 staging 为 bundle 内 bin/rg[.exe],再进 manifest
     // 的 files allowlist 与 runtime_assets 声明。无对应 vendored 二进制的
@@ -399,13 +359,19 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         null
     else
         b.addFail("AgentCore bundle requires explicit -Dtarget=<triple>");
+    const sdk_check_step = addSdkLinkChecks(b, target, optimize, agentcore_sdk_mod, agentcore_lib);
+    if (missing_agentcore_target) |failure| sdk_check_step.dependOn(&failure.step);
+    sdk_check_step.dependOn(&agentcore_symbol_gate_cmd.step);
+    sdk_check_step.dependOn(&agentcore_shared_gate_cmd.step);
+    sdk_check_step.dependOn(&agentcore_header_obj.step);
+    sdk_check_step.dependOn(&agentcore_cpp_header_obj.step);
+    const install_agentcore_sources = b.step("agentcore:sources", "Install the AgentCore bundle's SDK sources and license texts");
+    for (bundle_sources.installed_files) |file| {
+        const install = b.addInstallFileWithDir(b.path(file.source), .prefix, b.fmt("{s}/{s}", .{ agentcore_bundle_rel, file.bundle_path }));
+        install_agentcore_sources.dependOn(&install.step);
+    }
     const manifest_cmd = b.addRunArtifact(agentcore_manifest_tool);
-    const install_agentcore_quickjs_license = b.addInstallFileWithDir(
-        b.path("vendor/quickjs/LICENSE"),
-        .prefix,
-        b.fmt("{s}/licenses/quickjs-LICENSE", .{agentcore_bundle_rel}),
-    );
-    manifest_cmd.step.dependOn(&install_agentcore_quickjs_license.step);
+    manifest_cmd.step.dependOn(install_agentcore_sources);
     manifest_cmd.addArgs(&.{
         agentcore_install_root,
         resolved_agentcore_target,
@@ -426,19 +392,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     manifest_cmd.step.dependOn(&install_agentcore_sandbox_helper.step);
     manifest_cmd.step.dependOn(&install_agentcore_runner.step);
     manifest_cmd.step.dependOn(runner_runtime_step);
-    manifest_cmd.step.dependOn(&install_agentcore_header.step);
-    manifest_cmd.step.dependOn(&install_agentcore_sdk.step);
-    manifest_cmd.step.dependOn(&install_agentcore_request_gate.step);
-    manifest_cmd.step.dependOn(&install_agentcore_rust_constraints.step);
-    manifest_cmd.step.dependOn(&install_agentcore_protocol.step);
-    manifest_cmd.step.dependOn(&install_agentcore_types.step);
-    manifest_cmd.step.dependOn(&install_agentcore_zig_build.step);
-    manifest_cmd.step.dependOn(&install_agentcore_rust_build.step);
-    manifest_cmd.step.dependOn(&install_agentcore_rust_lib.step);
-    manifest_cmd.step.dependOn(&install_agentcore_rust_raw.step);
-    manifest_cmd.step.dependOn(&install_agentcore_rust_link_probe.step);
     manifest_cmd.step.dependOn(&stage_agentcore_ripgrep.step);
-    manifest_cmd.step.dependOn(&install_agentcore_ripgrep_license.step);
     const consumer_link_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "build" });
     addNestedBuildCacheArgs(b, consumer_link_cmd);
     consumer_link_cmd.addArgs(&.{
@@ -622,10 +576,44 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .agentcore_sdk_mod = agentcore_sdk_mod,
         .agentcore_package_test_step = agentcore_package_test_step,
         .agentcore_shared_lib = agentcore_shared_lib,
-        .install_agentcore_header = install_agentcore_header,
+        .install_agentcore_sources = install_agentcore_sources,
         .agentcore_install_root_abs = agentcore_install_root_abs,
         .agentcore_target_is_native = agentcore_target_is_native,
         .host_agentcore_triple = host_agentcore_triple,
         .resolved_agentcore_target = resolved_agentcore_target,
     };
+}
+
+fn addSdkLinkChecks(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    sdk: *std.Build.Module,
+    library: *std.Build.Step.Compile,
+) *std.Build.Step {
+    const step = b.step("agentcore:sdk-check", "Compile AgentCore libraries and link Zig, C and C++ SDK consumers");
+    const probes = link_probes.addLinkProbes(b, .{
+        .target = target,
+        .optimize = optimize,
+        .name_prefix = "agentcore-sdk",
+        .probe_dir = b.path("tests/agentcore_artifact_consumer"),
+        .include_dir = b.path("sdk"),
+        .zig_sdk = sdk,
+        .static_library = library.getEmittedBin(),
+        .link = manifest_contract.expectedLinkInputs(@tagName(target.result.os.tag)),
+    });
+    step.dependOn(&probes.zig.step);
+    step.dependOn(&probes.c.step);
+    step.dependOn(&probes.cpp.step);
+    step.dependOn(&probes.dynamic.step);
+    const contract_test = addRecordedTest(b, .{
+        .name = "agentcore-sdk-manifest-contract",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/agentcore_artifact_consumer/manifest_contract.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    step.dependOn(&b.addRunArtifact(contract_test).step);
+    return step;
 }

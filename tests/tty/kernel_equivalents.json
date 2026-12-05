@@ -247,6 +247,17 @@
     "test_mode_commit": {
       "kind": "tui"
     },
+    "test_model_family_fixes": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/runner_metask_key_catalog_test.zig: runner /effort: a route offers the reasoning levels its catalog entry declares, and none on a model that takes no level",
+        "tests/component/runner_metask_key_catalog_test.zig: runner /effort: a route with no catalog entry declares no levels of its own",
+        "tests/component/runner_metask_key_catalog_test.zig: runner /models: a Metask key route has an account key list only once a key endpoint is named or a browser sign-in is stored",
+        "tests/component/runner_metask_key_catalog_test.zig: runner /models: with the startup probe off a stored browser sign-in has no account key list to offer",
+        "tests/component/runner_metask_key_catalog_test.zig: runner key menu: picking another account key lists that key's models and sends the turn with that key and model, without thinking",
+        "tests/component/provider_offer_test.zig: L2: a session-scoped commit never reaches config.json, and a global one does"
+      ]
+    },
     "test_model_menu": {
       "kind": "mixed",
       "kernel_tests": [
@@ -365,10 +376,24 @@
     "test_shrink_jitter": {
       "kind": "tui"
     },
+    "test_slash_command_fixes": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/runner_add_dir_test.zig: runner /add-dir: a missing path and a file are refused, and nothing is added",
+        "tests/component/runner_add_dir_test.zig: runner /add-dir: a directory is added by its absolute path, read against the working directory or a leading ~"
+      ]
+    },
     "test_slash_menu": {
       "kind": "mixed",
       "kernel_tests": [
         "packages/coding/src/tools.zig: Glob and Grep are registered only when the Bash tool runs PowerShell or cmd and ripgrep resolves"
+      ]
+    },
+    "test_slash_menu_trim": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "packages/runner/src/app.zig: compactWindow drops the older half only past the threshold it is given",
+        "tests/component/goal_state_test.zig: L2 goal: set active goal, account tokens, cross budget, persist and reload"
       ]
     },
     "test_startup_splash": {

@@ -12,6 +12,24 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **WebSearch on OpenAI Chat Completions and Responses routes (#1164).** A
+  route on the OpenAI wire offers WebSearch while its provider also serves the
+  same model over Anthropic Messages at the same scheme, host and port with
+  the same account, on the same channel or another: the Metask sign-in's Chat
+  route, and
+  a relay defined with both `--protocol openai_chat` and
+  `--protocol anthropic_messages`. The search runs as before, as an isolated
+  Messages request with the server-side `web_search` tool, and its sources
+  reach the model in the tool result. A route with no such Messages offer, a
+  `--base-url` that moves the OpenAI channel to another host, or a model
+  switched to without rebinding the route still leaves WebSearch out of the
+  request.
+- **AgentCore: `set_route` carries the route's authentication header and
+  dialect, `rollback_for_retry` gives a Host the CLI's `/retry`, a Session
+  can run on Amazon Bedrock (`PROVIDER_BEDROCK`), and the run policy carries
+  the CLI's request parameter overrides.** The
+  retry step keeps the last user record and drops what follows, through the
+  CLI's own code ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - Zig source callers can use `ephemeral_query` for the CLI's side-question
   and recap prompts and one-turn child execution. Host-injected text keeps
   its `Host` label, and the CLI's provider request bytes are preserved.
@@ -49,7 +67,87 @@ status, compatibility boundaries, and entry points are defined by
   `transcript->import_session` is `metacodes import` for a Host
   ([doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md#saved-sessions)).
 
+- **Feedback from the TUI, and reproducing it.** `/feedback` sends a
+  suggestion and `/bug` a bug report to `https://support.metask-ai.com`,
+  with the version, commit, platform, terminal, model and provider labels.
+  `/bug` can attach the session's transcript, metadata and spans after a
+  preview of each file, its size and the lines where secrets were masked; a
+  refused upload is offered as a local zip. A turn that ends in a model
+  failure sends its structured diagnostics in the background, without any
+  message or session content, and says once per session that `/bug` can send
+  the session too; `METACODES_ERROR_REPORTS=off` turns that off.
+  `metacodes feedback reproduce <FB-id|zip>` restores a report's session as a
+  new local session and resumes it ([doc/API.md](doc/API.md#feedback)).
+
+- **Every `main` commit has a lockable AgentCore bundle.** Each push to `main`
+  or to a `release/X.Y` maintenance branch publishes that commit's AgentCore
+  development bundle for Linux x86_64, macOS ARM64 and Windows x86_64 as a
+  90-day workflow artifact. `scripts/agentcore_release.py lock` prints a lock
+  entry (commit or version, target, ABI revision, SHA-256) and `fetch-bundle`
+  downloads, verifies and unpacks the bundle it pins. The compatibility and
+  maintenance rules are in `doc/RELEASE_AUTOMATION_DESIGN.md` §2b and §4.
+- **AgentCore Hosts can turn on progress updates (#1046).** ABI revision 30
+  adds `RuntimeConfigV1.progress_updates` (offset 80, taking one reserved
+  word; 0 or 1, default 0). With 1, a Run whose tool rounds stay silent for
+  three rounds and ten seconds gets the same bounded `[progress update]`
+  reminder the streaming CLI sends, so a Host that shows commentary hears from
+  the model during long multi-step work instead of only at the final answer.
+  The Zig, Rust, Python and Node bindings speak revision 30.
+- **`metacodes-runner`, a headless runner without the terminal UI.** `zig
+  build runner` installs `bin/metacodes-runner`. It takes the
+  print-mode options of `metacodes` (`-p`, `-` for stdin, `--json
+  --stream-json`, `--provider`, `--model`, `--permission`, `--preview`,
+  `teamwork run`, `--version`) and runs the same startup code, now in the
+  `runner` package below `cli`; an interactive session, `--web` and `serve`
+  are refused with exit code 2. The contract tests run every fixed headless
+  scenario through both executables against the same snapshots
+  ([doc/HEADLESS_RUNNER.md](doc/HEADLESS_RUNNER.md)).
+- **Release units ship `bin/metacodes-runner`, and Bench can run it.** `zig
+  build` and every release unit now carry the runner beside the CLI
+  (release/LAYOUT.md); `release:verify` checks that both executables report
+  the same `--version --json`. The Harbor agent takes
+  `--ak executable=metacodes-runner` (or `METACODES_HARBOR_EXECUTABLE`) to run
+  trials on it; the default stays `metacodes`.
+- **`metacodes-runner` has the kernel's own subcommands.** `doctor`, `kg`,
+  `kgd`, `ledger`, `sealed` and `teamwork run|status|resume` now live in the
+  `runner` package, and `metacodes-runner <subcommand>` takes the same
+  arguments and prints the same output and exit code as
+  `metacodes <subcommand>`, which calls the same entry. Contract tests run
+  every case through both executables, including Bench's
+  `--preview=teamwork teamwork run --request-file … --approve`
+  ([doc/HEADLESS_RUNNER.md](doc/HEADLESS_RUNNER.md#kernel-subcommands)).
+
 ### Changed
+
+- Linux symbol archives include both `metacodes.debug` and
+  `metacodes-runner.debug`, validated against their respective executables.
+  Both executables share release build settings and process initialization.
+- **AgentCore and metacodes are released separately.** A metacodes `X.Y.Z`
+  release carries the CLI units only; AgentCore, the C ABI library with its
+  header, bindings, Python wheels and Node packages, has its own release
+  tagged `agentcore-vX.Y.Z`. `python3 scripts/release_cut.py --agentcore`
+  opens an AgentCore release PR (`release(agentcore): X.Y.Z`) and `--agentcore
+  --reopen` reopens it, without touching the main project's version, and the
+  plain cut and reopen no longer touch AgentCore. `release.yml` on each tag
+  builds and drafts that product alone, and `install.sh` installs the CLI
+  without an SDK unless `--sdk` names an AgentCore archive.
+- **A bare `/mode` reports the permission mode instead of changing it
+  (#1073).** In the TUI and through `POST /command` on `--web` and `serve`,
+  `/mode` alone answers `permission mode: <mode>` and changes nothing;
+  `/mode <name>` still sets the mode, and Shift+Tab still cycles it in the
+  TUI. Before, each bare `/mode` switched between `default` and
+  `acceptEdits`, and from any other mode dropped to `default`. The TUI's
+  answers and its unknown-mode hint spell modes as `/status` and
+  `/permissions` do (`acceptEdits`, `dontAsk`, `bypassPermissions`); the
+  `command_result` of `--web` and `serve` keeps `accept_edits`. The web UI's
+  mode chip still cycles, by sending the next mode by name.
+- **`metacodes -p` and AgentCore use one Metask ledger routing rule.** A
+  request is recorded only when its `base_url` is the configured Metask
+  gateway or a path under it, using the stored sign-in or `METASK_GATEWAY_URL`.
+  `--provider metask --base-url <another relay>` no longer writes a Metask
+  record; a custom provider pointing at the gateway now does. Ledger records
+  and protocol names are unchanged. The interactive CLI retains its provider
+  name rule until it moves to AgentCore.
 
 - **TUI, Web and daemon retain their current App integration for this candidate.**
   They build from this repository and keep their existing product entry points.
@@ -82,8 +180,11 @@ status, compatibility boundaries, and entry points are defined by
   and stderr policy, the state root, model prices, the install layout and the
   SIGPIPE policy into the library's own process state, and
   `RuntimeConfigV1.preview` becomes one bit per preview feature. Hosts that
-  passed `preview = 1` for every feature pass `METASK_AGENTCORE_PREVIEW_ALL`
-  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+  passed `preview = 1` for every feature pass `METASK_AGENTCORE_PREVIEW_ALL`.
+  The Runtime table adds `lock_process_spawn` and `unlock_process_spawn`, the
+  library's child-process serial lock, so a Host that creates its own child
+  processes never leaks a pipe into one of the library's children or the
+  other way round ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **AgentCore ABI revision 30: a Host signs the user in through the library.**
   The new `auth` table reports what the state root stores, runs the Metask and
   provider sign-ins (browser with PKCE, device code, pasted key) behind a
@@ -181,65 +282,47 @@ status, compatibility boundaries, and entry points are defined by
   ships the bench package to SSH nodes; a node set up earlier keeps working
   until setup replaces it. Bench depends on metacodes only through a release
   bundle, published or built from a git revision of `source_repo`.
-### Added
+- **The `/` menu leaves out three developer commands (#1075).** `/tools`,
+  `/providers` and `/alias` are no longer listed in the menu, in `/help` or
+  as a "Did you mean" suggestion. Typed in full, each is listed and runs as
+  before.
+- **`/teamwork` is listed only when its preview is on (#1075).** With the
+  `teamwork` preview off, the `/` menu, `/help` and "Did you mean" no longer
+  offer a command whose only answer is that it is off. Typed in full it still
+  says how to turn the preview on, and `/teamwork status` works as before.
+- **`/status` also shows the permission mode, Skills, MCP servers and the
+  config file, and `/config` prints the same (#1075).** `/config` leaves the
+  `/` menu and no longer prints its own summary (theme, verbose output and
+  subagent count included); `/config path` still prints where `config.json`
+  is.
+- **`/doctor` no longer repeats `/status` (#1075).** Its model, permission
+  mode, credential and Skill lines are gone; `/status` shows them. It still
+  ends by pointing to `metacodes doctor` for the full installation check.
+- **`/goal run [n]` and `/goal stop` continue toward the goal and stop
+  (#1075).** They do what `/loop on [n]` and `/loop off` did, 10 turns by
+  default. `/loop` leaves the `/` menu but still works, `status` included.
+- **`/agents` and `/kg` speak to the user (#1075).** `/agents` ends by saying
+  the model calls these agents through its `Task` tool, instead of printing
+  the call written for the model. `/kg`'s usage line lists `mem`, `plan` and
+  `sync`; the maintenance subcommands still work. The reason `/kg` gives when
+  the local TinyKG daemon is not configured is now in English.
+- **`/compact` acts past half of the model's window and says what it did
+  (#1075).** It used to act only above a fixed 100K estimated tokens, so on a
+  model with a smaller window it never could. It now acts once the context,
+  counted as `/status` counts it, passes half of the model's input window.
+  Below that it says how full the context is and that metacodes compacts on
+  its own, with a summary, nearer the limit; when it acts, it says it dropped
+  the older half of the conversation without a summary.
 
-- **Feedback from the TUI, and reproducing it.** `/feedback` sends a
-  suggestion and `/bug` a bug report to `https://support.metask-ai.com`,
-  with the version, commit, platform, terminal, model and provider labels.
-  `/bug` can attach the session's transcript, metadata and spans after a
-  preview of each file, its size and the lines where secrets were masked; a
-  refused upload is offered as a local zip. A turn that ends in a model
-  failure sends its structured diagnostics in the background, without any
-  message or session content, and says once per session that `/bug` can send
-  the session too; `METACODES_ERROR_REPORTS=off` turns that off.
-  `metacodes feedback reproduce <FB-id|zip>` restores a report's session as a
-  new local session and resumes it ([doc/API.md](doc/API.md#feedback)).
-
-- **Every `main` commit has a lockable AgentCore bundle.** Each push to `main`
-  or to a `release/X.Y` maintenance branch publishes that commit's AgentCore
-  development bundle for Linux x86_64, macOS ARM64 and Windows x86_64 as a
-  90-day workflow artifact. `scripts/agentcore_release.py lock` prints a lock
-  entry (commit or version, target, ABI revision, SHA-256) and `fetch-bundle`
-  downloads, verifies and unpacks the bundle it pins. The compatibility and
-  maintenance rules are in `doc/RELEASE_AUTOMATION_DESIGN.md` §2b and §4.
-- **AgentCore Hosts can turn on progress updates (#1046).** ABI revision 30
-  adds `RuntimeConfigV1.progress_updates` (offset 80, taking one reserved
-  word; 0 or 1, default 0). With 1, a Run whose tool rounds stay silent for
-  three rounds and ten seconds gets the same bounded `[progress update]`
-  reminder the streaming CLI sends, so a Host that shows commentary hears from
-  the model during long multi-step work instead of only at the final answer.
-  The Zig, Rust, Python and Node bindings speak revision 30.
-  passed `preview = 1` for every feature pass `METASK_AGENTCORE_PREVIEW_ALL`.
-  The Runtime table adds `lock_process_spawn` and `unlock_process_spawn`, the
-  library's child-process serial lock, so a Host that creates its own child
-  processes never leaks a pipe into one of the library's children or the
-  other way round ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
-- **`metacodes-runner`, a headless runner without the terminal UI.** `zig
-  build runner` installs `bin/metacodes-runner`. It takes the
-  print-mode options of `metacodes` (`-p`, `-` for stdin, `--json
-  --stream-json`, `--provider`, `--model`, `--permission`, `--preview`,
-  `teamwork run`, `--version`) and runs the same startup code, now in the
-  `runner` package below `cli`; an interactive session, `--web` and `serve`
-  are refused with exit code 2. The contract tests run every fixed headless
-  scenario through both executables against the same snapshots
-  ([doc/HEADLESS_RUNNER.md](doc/HEADLESS_RUNNER.md)).
-- **Release units ship `bin/metacodes-runner`, and Bench can run it.** `zig
-  build` and every release unit now carry the runner beside the CLI
-  (release/LAYOUT.md); `release:verify` checks that both executables report
-  the same `--version --json`. The Harbor agent takes
-  `--ak executable=metacodes-runner` (or `METACODES_HARBOR_EXECUTABLE`) to run
-  trials on it; the default stays `metacodes`.
-- **`metacodes-runner` has the kernel's own subcommands.** `doctor`, `kg`,
-  `kgd`, `ledger`, `sealed` and `teamwork run|status|resume` now live in the
-  `runner` package, and `metacodes-runner <subcommand>` takes the same
-  arguments and prints the same output and exit code as
-  `metacodes <subcommand>`, which calls the same entry. Contract tests run
-  every case through both executables, including Bench's
-  `--preview=teamwork teamwork run --request-file … --approve`
-  ([doc/HEADLESS_RUNNER.md](doc/HEADLESS_RUNNER.md#kernel-subcommands)).
-
-### Changed
-
+- **`/model list`, `/model group` and `/model capability` are gone (#1074).**
+  The group and capability selectors listed a built-in table of 13 old model
+  ids that the picker does not offer, and `/model list` already answered
+  "unknown /model selector"; a bare group or capability name such as
+  `/model sonnet` no longer lists models either. Choose a model in the picker
+  (`/model` or Ctrl+O), or switch by name with `/model <id>` or
+  `/model use <id|offer-id>` as before. When the server's model list is
+  unavailable, the model level of `/models` no longer suggests local model
+  groups.
 - **The kernel no longer keeps display state for the TUI.** The edit card
   highlights the new side of each hunk in the `gitDiff` it is given, so
   `agent_loop.Options.edit_hl_cache`, `ToolContext.edit_hl_cache` and the
@@ -248,6 +331,16 @@ status, compatibility boundaries, and entry points are defined by
   instead. `writeAtomicPrivate`, `findRepoRoot` and the stdout capture behind
   `spawnCaptureStdoutAbortableTimed` now live in `base` (`util.fs`,
   `util.path`, `util.spawn`); the old names still point there.
+
+### Removed
+
+- **`/history` and `/overrides` (#1075).** `/history` listed the prompts sent
+  to the model but not the commands, so a session of commands read `History
+  (0 entries)`; ↑ and Ctrl+R reach the history anyway. `/overrides` set
+  request dialect fields that the default Metask route rejects. Both are now
+  unknown commands, and `App.setRequestOverrides` and
+  `App.clearRequestOverrides`, left without callers, are gone.
+
 ### Fixed
 
 - Unix CLI and AgentCore archives assign executable modes from the payload
@@ -305,6 +398,44 @@ status, compatibility boundaries, and entry points are defined by
   go away above the box now stay as blank rows under the spinner and the tool
   cards until new output fills them, so the box moves down only when the
   history needs the room (#1042).
+- **`/btw` and `/recap` no longer offer the model any tool (#1073).** Each
+  sends one request without tools, whose system prompt says none are
+  available, instead of starting a one-turn agent with the session's tools and
+  permissions. Before, a side question could run `Bash`: silently under
+  bypassPermissions, behind a plain-text `Allow? [y/N]` prompt otherwise, and
+  the answer then stayed empty.
+- **Test-only slash commands no longer run in user sessions (#1073).**
+  `/task-test`, `/task-test-done`, `/agent-test`, `/agent-test-multi`,
+  `/agent-churn-test` and `/md-test` now run only when `METACODES_TEST_HOOKS`
+  is set, as `/compact-stress-test` already did. Otherwise they are unknown
+  commands, and a user Skill with one of these names runs. Before, `/md-test`
+  added a made-up exchange that the next request sent to the model, and the
+  others left tasks and agents on screen that never finished.
+- **`/btw` without a question prints its usage (#1073).** Typing `/btw` alone,
+  or choosing it in the menu and pressing Enter twice, reported
+  `Unknown command: /btw`.
+- **A built-in command given an argument it does not take says so (#1073).**
+  `/status now` prints `/status takes no arguments`, as web and daemon
+  already answer for commands without arguments. Before, the TUI reported
+  such a line as an unknown command, and `/tools all` even suggested
+  `/hooks`.
+- **`/themes`, `/configx`, `/resumex` and `/add-directory` are unknown
+  commands (#1073).** `/resume`, `/config`, `/theme` and `/add-dir` matched
+  any line that started with their name, so `/add-directory` added a working
+  directory named `ectory` and `/themes` answered `Unknown theme 's'`. They
+  now match their name alone or followed by a space, like the other
+  commands.
+- **`/add-dir` adds only an existing directory (#1073).** A relative path is
+  read from the session's working directory, `~` and `~/…` from the home
+  directory, and the directory is recorded by its absolute path, which is
+  also what `config_changed` reports. A
+  missing path or a file is refused (`FileNotFound`, `NotDir`) and the
+  settings stay as they were. This holds in the TUI and in web and daemon,
+  where such an `/add-dir` used to succeed and now answers an error.
+- **`/memory edit` creates no file when no editor is set (#1073).** With
+  `$VISUAL` and `$EDITOR` unset it prints the file's path and stops. Before,
+  it first created the file, so `/memory edit project` left an empty
+  `CLAUDE.md` in the repository.
 - **A Host that cancels a permission request no longer poisons the AgentCore
   Session (#1024).** `UI_CANCELLED` on a permission request now denies only
   that tool call: the model receives the recoverable "did not run, cancelled
@@ -312,6 +443,31 @@ status, compatibility boundaries, and entry points are defined by
   `user_cancelled`, the Run ends normally and the Session takes its next Run.
   Before, the Run failed with `CALLBACK_FAILED` and the Session refused every
   later Run.
+- **A stored model selection no longer makes metacodes exit at startup
+  (#1089).** A default chosen with `/model` on a model only the Metask
+  gateway serves stopped every start, the terminal UI included, whenever the
+  gateway's list could not be fetched: offline, or while `/v1/models` failed
+  and requests still worked. A start now uses the copy of that list kept on
+  this machine (#995) when the current one cannot be fetched, and looks in
+  Metask's list before it downloads OpenRouter's: with an OpenRouter key set
+  and no OpenRouter list kept, a default on a model Metask's list has no
+  longer waits up to 30 s for that download and then stops. A preset that pins
+  a gateway model is looked up the same way instead of always stopping. When
+  no list has the model, the terminal UI starts anyway: it passes a default
+  over for the levels below, opens without a model on a preset, and says why
+  in one red line under its banner that points to `/model`. `-p`, `serve`,
+  `--web` and a piped REPL stop with exit code 2 and say what to do.
+  `metacodes logout` now forgets a default on a gateway model, as `/logout`
+  does, so later starts no longer stop on it, and `metacodes login status`
+  says which of these a start will do.
+- **An offline start on a Metask sign-in whose access token has expired no
+  longer exits (#1089).** The token lasts about an hour, so this was the usual
+  offline case: the terminal UI printed `error: RefreshFailed`, and `-p`
+  stopped with `Metask OAuth refresh failed: RefreshFailed`. When Metask
+  cannot be reached or does not answer, the terminal UI now opens on the
+  stored sign-in and says so in one red line, and the session renews the token
+  before its first request, as it does at every turn. `-p` and the other modes
+  that stop say what to do.
 - **The Bash tool can run the bundled ripgrep.** When `rg` resolves beside the
   executable or library (the release layout, AgentCore bundle or SDK package),
   its directory is appended to `PATH` for Bash tool commands, so `rg` works in
@@ -324,6 +480,9 @@ status, compatibility boundaries, and entry points are defined by
   still refused with `STATUS_IMAGE_INPUT_UNSUPPORTED`, and an
   `ImageInputUnsupported` request failure is now classified as
   `invalid_request` instead of `unknown` (#988).
+- **Leaving no longer hangs on a Classic HTTP MCP server that sends the
+  session DELETE answer's head and not its body.** The unread body was
+  drained without the close deadline.
 - **Bench detects cache gateway configuration drift consistently.** Setup and
   monitoring share the gateway specification, including forward certificate
   names, allowed destinations and cache capacity. Older gateways without a
@@ -331,6 +490,25 @@ status, compatibility boundaries, and entry points are defined by
 - **WorkBuddy rejects unregistered harnesses before launch.** Each supported
   harness has an explicit settings builder; unknown names no longer receive
   Pi settings. Model protocols follow the shared Bench harness registry.
+- **Typing `/model` shows the command menu, and `/models` is offered only
+  with an account key list (#1074).** With the prompt reading `/model`, the
+  space under it showed the `/models` key menu while ↑/↓/Enter moved the
+  command menu hidden behind it, so ↓ then Enter ran `/models`, and typing
+  `/model` asked the account endpoint for its key list. The command menu
+  shows there now. `/models` is listed only on the Metask API-key route with
+  an account key list (a stored sign-in token, or `METACODE_API_KEYS_URL`).
+  Elsewhere the `/` menu leaves it out, and a submitted `/models` says what
+  it is for and points to `/model` (Ctrl+O) instead of a key menu that could
+  not be used.
+- **`/effort` takes only the levels the current route declares (#1074).** It
+  accepted any of its words and sent it, so `/effort high` on a model the
+  picker shows with no level to choose went out as adaptive thinking at high
+  effort. It now takes the levels the route's catalog entry declares (the
+  ones `/model` offers), refuses with a sentence on a model that takes none,
+  and lists the route's levels in its usage, `max` included. With no catalog
+  entry for the route, as with `--base-url` and no gateway answer, it takes
+  any level as before. An unset level reads "not set (the route's default)".
+  The web and daemon `effort` verb applies the same check.
 
 - **Large subprocess input no longer blocks capture deadlines or output.**
   Hooks and other capture callers feed stdin while collecting stdout and
@@ -372,6 +550,25 @@ status, compatibility boundaries, and entry points are defined by
   already holds, so the answer is immediate and the PID cannot be reused
   before `taskkill`. A command line it cannot read still leaves the process
   running.
+- **The model picker no longer leaves an old input box behind in a narrow
+  terminal (#1078).** At 48 columns the picker's key hints, its next-turn
+  line, the "no level to choose" line, a reasoning level's cost note and long
+  route rows were wider than the terminal; the terminal wrapped them while
+  the picker counted one row each, so closing the picker left the top of the
+  previous frame above the input box. Every row now fits: the key hints, the
+  two sentences and a level's note wrap; a route row drops its region and
+  plan before its account; the "All models" row and the title row, where a
+  long filter shows its end, are cut at the edge.
+- **A version skipped in one terminal stays skipped (#1079).** The background update
+  check wrote back the skipped version it had read at start, so with two
+  terminals open, "Skip until the next version" answered in one could be
+  undone by the other and the notice came back at the next start. The check
+  now keeps the skipped version on disk.
+- **`/login`'s provider list says which `/login <id>` each row is (#1027).**
+  Each row shows the provider's id, its name and how it signs in, in aligned
+  columns, matching the `/login <id>` rows of the `/` menu. A pane too narrow
+  for the three drops the id column first, then lists each provider as
+  `Name · way`, so the way of signing in stays on screen.
 
 - **The SessionHost cron ordering tests no longer depend on thread timing.**
   The #445 and #493 tests check that a due cron prompt waits for work queued
@@ -383,6 +580,21 @@ status, compatibility boundaries, and entry points are defined by
   the queue before it checks cron, under the lock `submit` takes. Each test
   now holds Run 1's last provider response until the queued work is in place,
   so the ordering it checks no longer depends on scheduling.
+
+- **`/login` no longer starts a new Metask sign-in over one that is stored
+  (#1053).** `/login` and `/login metask` used to open the browser (or ask
+  for a device code) at once, and a finished sign-in revoked the working one
+  at Metask, moved every other metacodes window on the machine onto the new
+  one and forgot the `/model` default. With a Metask session stored they now
+  say so, with the model and reasoning level of a session running on it, and
+  offer *Keep this sign-in* (selected; Esc also keeps it), *Sign in again*
+  and *Sign out*; after Metask refused the sign-in, the step says so and
+  selects *Sign in again*. At a terminal, `metacodes login` and `metacodes
+  login --provider metask` say so, point to `metacodes login status`, and
+  change nothing; without a terminal (the Bench workbench's sign-in) they
+  behave as before.
+  `--reauth` (`/login --reauth`, `metacodes login --reauth`) signs in again
+  directly.
 
 ## 0.15.0 — 2026-12-01
 

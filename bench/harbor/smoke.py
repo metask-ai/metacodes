@@ -33,7 +33,7 @@ from typing import Any, Dict, List, Optional
 
 from bench.harbor import command as cmd
 from bench.harbor import smoke_provider as sp
-from bench.harbor.profiling import TimingRelay, agent_relay_argv
+from bench.harbor.profiling import TimingRelay, relay_wiring
 
 REPO = Path(__file__).resolve().parents[2]
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "smoke-task"
@@ -72,10 +72,8 @@ def harbor_command(
         "--yes",
         "--quiet",
     ]
-    if metrics_proxy:
-        argv += agent_relay_argv(metrics_proxy)
-    if metrics_ca:
-        argv += ["--ak", "metrics_ca=" + metrics_ca]
+    relay_argv, _ = relay_wiring(metrics_proxy, metrics_ca)
+    argv += relay_argv
     return argv
 
 

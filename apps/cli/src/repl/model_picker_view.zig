@@ -37,7 +37,7 @@ pub fn render(picker: *const Picker, w: *std.Io.Writer, th: Theme, cols: usize) 
     if (visible.len == 0) {
         var text_buf: [picker_mod.MAX_LOCAL_CONFIG_PATH + 128]u8 = undefined;
         rows += writeWrapped(w, th.dim, th.reset, emptyText(picker, &text_buf), cols);
-        return rows + footer(picker, w, th, !noneConfigured(picker));
+        return rows + footer(picker, w, th, !noneConfigured(picker), cols);
     }
 
     const window = @max(picker.page_rows, 1);
@@ -73,7 +73,7 @@ pub fn render(picker: *const Picker, w: *std.Io.Writer, th: Theme, cols: usize) 
         rows += 1;
     }
     if (picker.stage == .list) rows += controls(picker, w, th, cols);
-    return rows + footer(picker, w, th, true);
+    return rows + footer(picker, w, th, true, cols);
 }
 
 fn drawSticky(picker: *const Picker, w: *std.Io.Writer, th: Theme, layout: Layout, heading: Row, window: []const Row) u16 {
@@ -148,8 +148,38 @@ pub const FilterCaret = struct { row: u16, col: u16 };
 
 pub fn filterCaret(picker: *const Picker, cols: usize) ?FilterCaret {
     if (picker.stage != .list) return null;
-    const col = 2 + list_title.len + filter_prefix.len + term.displayWidth(picker.filter());
+    const col = 2 + list_title.len + filter_prefix.len + shownFilter(picker, cols).width();
     return .{ .row = 0, .col = @intCast(@min(col, cols -| 1)) };
+}
+
+const ShownFilter = struct {
+    cut: bool,
+    text: []const u8,
+
+    fn width(self: ShownFilter) usize {
+        return @intFromBool(self.cut) + textWidth(self.text);
+    }
+};
+
+fn shownFilter(picker: *const Picker, cols: usize) ShownFilter {
+    const before = 2 + list_title.len + filter_prefix.len + textWidth(statusText(picker));
+    const room = (cols -| 1) -| before;
+    const filter = picker.filter();
+    if (textWidth(filter) <= room) return .{ .cut = false, .text = filter };
+    if (room == 0) return .{ .cut = false, .text = "" };
+    return .{ .cut = true, .text = clipStart(filter, room - 1) };
+}
+
+fn statusText(picker: *const Picker) []const u8 {
+    return switch (picker.status) {
+        // A stale or failed list must say so on the line the user is reading,
+        // not only in a log: committing to a route that no longer exists is
+        // the failure this warning prevents.
+        .stale => " (stale — refreshing)",
+        .failed => " (catalog unavailable)",
+        .loading => " (loading)",
+        else => "",
+    };
 }
 
 fn header(picker: *const Picker, w: *std.Io.Writer, th: Theme, cols: usize) u16 {
@@ -168,18 +198,11 @@ fn header(picker: *const Picker, w: *std.Io.Writer, th: Theme, cols: usize) u16 
         used += 1 + state.len;
     };
     if (picker.filter_len > 0 and picker.stage != .setup) {
-        w.print("{s}{s}{s}{s}{s}", .{ filter_prefix[0..2], th.dim, filter_prefix[2..], picker.filter(), th.reset }) catch {};
-        used += filter_prefix.len + term.displayWidth(picker.filter());
+        const shown = shownFilter(picker, cols);
+        w.print("{s}{s}{s}{s}{s}{s}", .{ filter_prefix[0..2], th.dim, filter_prefix[2..], if (shown.cut) "…" else "", shown.text, th.reset }) catch {};
+        used += filter_prefix.len + shown.width();
     }
-    const status: []const u8 = switch (picker.status) {
-        // A stale or failed list must say so on the line the user is reading,
-        // not only in a log: committing to a route that no longer exists is
-        // the failure this warning prevents.
-        .stale => " (stale — refreshing)",
-        .failed => " (catalog unavailable)",
-        .loading => " (loading)",
-        else => "",
-    };
+    const status = clip(statusText(picker), (cols -| 1) -| used);
     if (status.len > 0) {
         const color = switch (picker.status) {
             .stale => th.warn,
@@ -316,7 +339,7 @@ const Layout = struct {
         const room = (cols -| 1) -| (5 + after);
         return .{
             .cols = cols,
-            .name_width = @min(longest + 2, @max(room, 16)),
+            .name_width = @min(longest + 2, room),
             .priced = shows_price,
             .channel_width = @min(channel, 24) + 2,
         };
@@ -334,6 +357,9 @@ fn afterName(picker: *const Picker, group: picker_mod.Group, priced: bool) usize
     if (group.offer_count > 1) width += std.fmt.count("   {d} routes", .{group.offer_count});
     return width;
 }
+
+const marker_width = 5;
+const route_indent = marker_width + 4;
 
 fn drawRow(picker: *const Picker, w: *std.Io.Writer, th: Theme, layout: Layout, row: Row, selected: bool) u16 {
     line(w);
@@ -367,25 +393,20 @@ fn drawRow(picker: *const Picker, w: *std.Io.Writer, th: Theme, layout: Layout, 
             const offer = picker.offers.items[route.offer_index];
             paint(w, th, selected, route.is_current);
             w.print("{s}{s}  {s} ", .{ th.reset, th.dim, if (route.last) "└" else "├" }) catch {};
-            writePadded(w, offer.channel_id.slice(), layout.channel_width);
-            w.print("{s}", .{protocolName(offer.protocol)}) catch {};
-            if (offer.region) |region| w.print(" · {s}", .{region}) catch {};
-            if (offer.plan) |plan| w.print(" · {s}", .{plan}) catch {};
-            // The credential is part of the route identity, so two accounts on
-            // one endpoint are two rows and the row has to say which is which.
-            if (offer.credential_ref) |ref| w.print(" · account {s}", .{ref.slice()}) catch {};
-            if (route.preferred) w.writeAll("   preferred") catch {};
-            w.print("{s}", .{th.reset}) catch {};
+            const room = (layout.cols -| 1) -| route_indent;
+            const channel_width = @min(layout.channel_width, room);
+            var channel_buf: [64]u8 = undefined;
+            writePadded(w, clipMarked(&channel_buf, offer.channel_id.slice(), channel_width -| 2), channel_width);
+            var tail_buf: [512]u8 = undefined;
+            w.print("{s}{s}", .{ routeTail(&tail_buf, offer, route.preferred, room -| channel_width), th.reset }) catch {};
         },
         .more => |more| {
             paint(w, th, selected, false);
-            w.print("All models{s}{s} · {d} more · enter to {s}{s}", .{
-                th.reset,
-                th.dim,
-                more.hidden,
-                if (more.open) "hide" else "show",
-                th.reset,
-            }) catch {};
+            var tail_buf: [64]u8 = undefined;
+            const tail = std.fmt.bufPrint(&tail_buf, " · {d} more · enter to {s}", .{ more.hidden, if (more.open) "hide" else "show" }) catch "";
+            const room = (layout.cols -| 1) -| marker_width;
+            const label = clip("All models", room);
+            w.print("{s}{s}{s}{s}{s}", .{ label, th.reset, th.dim, clip(tail, room -| textWidth(label)), th.reset }) catch {};
         },
         .vendor => |vendor| {
             const name = vendorName(picker.offers.items[vendor.offer_index]);
@@ -394,6 +415,47 @@ fn drawRow(picker: *const Picker, w: *std.Io.Writer, th: Theme, layout: Layout, 
     }
     newline(w);
     return 1;
+}
+
+const RouteDetail = struct { protocol: bool, region: bool, plan: bool };
+
+fn routeTail(buf: []u8, offer: picker_mod.OfferSummary, preferred: bool, width: usize) []const u8 {
+    const details = [_]RouteDetail{
+        .{ .protocol = true, .region = true, .plan = true },
+        .{ .protocol = true, .region = true, .plan = false },
+        .{ .protocol = true, .region = false, .plan = false },
+        .{ .protocol = false, .region = false, .plan = false },
+    };
+    const half = buf.len / 2;
+    var text: []const u8 = "";
+    for (details) |detail| {
+        if (!detail.protocol and offer.credential_ref == null) break;
+        text = writeRouteTail(buf[0..half], offer, preferred, detail);
+        if (textWidth(text) <= width) return text;
+    }
+    return clipMarked(buf[half..], text, width);
+}
+
+fn writeRouteTail(buf: []u8, offer: picker_mod.OfferSummary, preferred: bool, detail: RouteDetail) []const u8 {
+    var out: std.Io.Writer = .fixed(buf);
+    var gap: []const u8 = "";
+    if (detail.protocol) {
+        out.writeAll(protocolName(offer.protocol)) catch {};
+        gap = " · ";
+    }
+    if (detail.region) if (offer.region) |region| {
+        out.print("{s}{s}", .{ gap, region }) catch {};
+        gap = " · ";
+    };
+    if (detail.plan) if (offer.plan) |plan| {
+        out.print("{s}{s}", .{ gap, plan }) catch {};
+        gap = " · ";
+    };
+    // The credential is part of the route identity, so two accounts on
+    // one endpoint are two rows and the row has to say which is which.
+    if (offer.credential_ref) |ref| out.print("{s}account {s}", .{ gap, ref.slice() }) catch {};
+    if (preferred) out.writeAll("   preferred") catch {};
+    return out.buffered();
 }
 
 fn vendorName(offer: picker_mod.OfferSummary) []const u8 {
@@ -410,8 +472,10 @@ fn vendorName(offer: picker_mod.OfferSummary) []const u8 {
 fn controls(picker: *const Picker, w: *std.Io.Writer, th: Theme, cols: usize) u16 {
     const offer = picker.focusedOffer() orelse return 0;
     if (offer.controls.len == 0) {
+        const no_level = "Reasoning effort   — this model takes no level to choose";
+        if (2 + textWidth(no_level) >= cols) return writeWrapped(w, th.dim, th.reset, no_level, cols);
         line(w);
-        w.print("  {s}Reasoning effort   — this model takes no level to choose{s}", .{ th.dim, th.reset }) catch {};
+        w.print("  {s}{s}{s}", .{ th.dim, no_level, th.reset }) catch {};
         newline(w);
         return 1;
     }
@@ -465,30 +529,40 @@ const ChoiceRow = struct {
     /// overflow, indented under the first choice, or at the margin when
     /// that leaves too little room. A row that holds nothing yet takes the
     /// item even when it is too wide (it would only leave empty rows).
-    fn room(self: *ChoiceRow, width: usize) void {
+    fn room(self: *ChoiceRow, width: usize) bool {
         defer self.fresh = false;
-        if (self.at + width <= self.limit or self.fresh) return;
+        if (self.at + width <= self.limit or self.fresh) return false;
         newline(self.w);
         line(self.w);
         const margin: usize = if (self.indent + width <= self.limit) self.indent else 2;
         writeSpaces(self.w, margin);
         self.at = margin;
         self.more += 1;
+        return true;
     }
 
     fn choice(self: *ChoiceRow, th: Theme, text: []const u8, chosen: bool) void {
         // " [x]" and "  x " are both three columns more than the word.
         const width = textWidth(text) + 3;
-        self.room(width);
+        _ = self.room(width);
         writeChoice(self.w, th, text, chosen);
         self.at += width;
     }
 
     fn note(self: *ChoiceRow, th: Theme, before: []const u8, text: []const u8, after: []const u8) void {
-        const width = 2 + textWidth(before) + textWidth(text) + textWidth(after);
-        self.room(width);
-        self.w.print("  {s}{s}{s}{s}{s}", .{ th.dim, before, text, after, th.reset }) catch {};
-        self.at += width;
+        var whole_buf: [256]u8 = undefined;
+        const whole = std.fmt.bufPrint(&whole_buf, "{s}{s}{s}", .{ before, text, after }) catch text;
+        var words = std.mem.tokenizeScalar(u8, whole, ' ');
+        var first = true;
+        while (words.next()) |word| {
+            const wrapped = self.room(2 + textWidth(word));
+            const gap: usize = if (first or wrapped) 2 else 1;
+            const shown = clip(word, self.limit -| (self.at + gap));
+            writeSpaces(self.w, gap);
+            self.w.print("{s}{s}{s}", .{ th.dim, shown, th.reset }) catch {};
+            self.at += gap + textWidth(shown);
+            first = false;
+        }
     }
 };
 
@@ -502,29 +576,53 @@ fn writeChoice(w: *std.Io.Writer, th: Theme, text: []const u8, chosen: bool) voi
 
 /// The keys, then the next-turn rule. A list no provider is configured for
 /// has nothing to apply, and names only the ways out (#488).
-fn footer(picker: *const Picker, w: *std.Io.Writer, th: Theme, applies: bool) u16 {
-    line(w);
-    const esc: []const u8 = if (picker.filter_len > 0) "esc clear filter" else "esc cancel";
-    if (!applies) {
-        w.print("  {s}{s}{s}", .{ th.dim, esc, th.reset }) catch {};
-    } else {
+fn footer(picker: *const Picker, w: *std.Io.Writer, th: Theme, applies: bool, cols: usize) u16 {
+    var keys_buf: [5][]const u8 = undefined;
+    var keys: usize = 0;
+    if (applies) {
         const reasoning = if (picker.focusedOffer()) |offer| picker_mod.firstEnumeration(offer.controls) != null else false;
-        w.print("  {s}enter apply{s} · tab scope{s} · {s}{s}", .{
-            th.dim,
-            if (reasoning) " · ←/→ reasoning" else "",
-            if (picker.filter_len == 0) " · type to filter" else "",
-            esc,
-            th.reset,
-        }) catch {};
+        const shown = [_]struct { []const u8, bool }{
+            .{ "enter apply", true },
+            .{ "←/→ reasoning", reasoning },
+            .{ "tab scope", true },
+            .{ "type to filter", picker.filter_len == 0 },
+        };
+        for (shown) |key| if (key[1]) {
+            keys_buf[keys] = key[0];
+            keys += 1;
+        };
     }
-    newline(w);
+    keys_buf[keys] = if (picker.filter_len > 0) "esc clear filter" else "esc cancel";
+    keys += 1;
+    const rows = writeKeys(w, th, keys_buf[0..keys], cols);
+    return rows + writeWrapped(w, th.dim, th.reset, "a change during a reply takes effect on the next turn", cols);
+}
+
+fn writeKeys(w: *std.Io.Writer, th: Theme, keys: []const []const u8, cols: usize) u16 {
+    const limit = cols -| 1;
     line(w);
-    w.print(
-        "  {s}a change during a reply takes effect on the next turn{s}",
-        .{ th.dim, th.reset },
-    ) catch {};
+    w.print("  {s}", .{th.dim}) catch {};
+    var at: usize = 2;
+    var rows: u16 = 1;
+    for (keys, 0..) |key, index| {
+        const width = textWidth(key);
+        if (index > 0 and at + 3 + width <= limit) {
+            w.writeAll(" · ") catch {};
+            at += 3;
+        } else if (index > 0) {
+            w.print("{s}", .{th.reset}) catch {};
+            newline(w);
+            line(w);
+            w.print("  {s}· ", .{th.dim}) catch {};
+            at = 4;
+            rows += 1;
+        }
+        w.writeAll(key) catch {};
+        at += width;
+    }
+    w.print("{s}", .{th.reset}) catch {};
     newline(w);
-    return 2;
+    return rows;
 }
 
 /// The command that signs in to `setup`'s provider: `/login` alone for
@@ -641,6 +739,27 @@ fn clip(text: []const u8, width: usize) []const u8 {
         index = next;
     }
     return text;
+}
+
+fn clipMarked(buf: []u8, text: []const u8, width: usize) []const u8 {
+    if (textWidth(text) <= width) return text;
+    if (width == 0) return "";
+    const head = clip(text, width - 1);
+    return std.fmt.bufPrint(buf, "{s}…", .{head}) catch head;
+}
+
+fn clipStart(text: []const u8, width: usize) []const u8 {
+    var start = text.len;
+    var columns: usize = 0;
+    while (start > 0) {
+        var previous = start - 1;
+        while (previous > 0 and text[previous] & 0xC0 == 0x80) previous -= 1;
+        const cell = term.displayWidth(text[previous..start]);
+        if (columns + cell > width) break;
+        columns += cell;
+        start = previous;
+    }
+    return text[start..];
 }
 
 fn textWidth(text: []const u8) usize {
@@ -849,6 +968,22 @@ const ALL_LEVELS = [_]ControlSpec{.{
     .allowed_values = &.{ "none", "minimal", "low", "medium", "high", "xhigh", "max" },
 }};
 
+const NOTED_LEVELS = [_]ControlSpec{.{
+    .id = "reasoning_effort",
+    .label = "Reasoning effort",
+    .kind = .enumeration,
+    .allowed_values = &.{ "low", "medium", "high", "xhigh" },
+    .cost_latency_warning = "xhigh uses more of the plan and answers slower",
+}};
+
+const NOTED_SEVEN_LEVELS = [_]ControlSpec{.{
+    .id = "reasoning_effort",
+    .label = "Reasoning effort",
+    .kind = .enumeration,
+    .allowed_values = &.{ "none", "minimal", "low", "medium", "high", "xhigh", "max" },
+    .cost_latency_warning = "xhigh and max cost more and answer slower",
+}};
+
 test "a heading per provider says where its key comes from and who bills it; a row per model shows its window and routes" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -1038,6 +1173,8 @@ test "the filter caret stands after the typed text, counted in columns, and a wi
     try testing.expect(std.mem.indexOf(u8, wide, "Model  /中文") != null);
     try testing.expectEqual(term.displayWidth(narrow), term.displayWidth(wide));
     try testing.expectEqual(FilterCaret{ .row = 0, .col = 11 }, filterCaret(&picker, 12).?);
+    const tiny = (try visibleRows(arena, drawAt(&picker, try arena.alloc(u8, 32 * 1024), 12)))[0];
+    try testing.expectEqualStrings("  Model  /…", tiny);
 }
 
 test "a provider with no credential is not drawn, and a filter does not find it (#488)" {
@@ -1503,6 +1640,151 @@ test "all seven reasoning levels and a note fit an 80-column terminal, and the r
             _ = picker.onKey(.down);
         }
     }
+}
+
+test "on a narrow terminal every row stays inside the width and every row drawn is counted" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var picker = Picker.init(testing.allocator);
+    defer picker.deinit();
+    var reasoning = offerOf("metask", "default", "glm-5.3", "anthropic_messages");
+    reasoning.controls = &REASONING;
+    var routed = offerOf("deepseek", "global-anthropic-compatible", "deepseek-v4-pro", "anthropic_messages");
+    routed.region = "international";
+    routed.plan = "pay-as-you-go";
+    routed.credential_ref = picker_mod.Slug.lit("work-account");
+    var codex = offerOf("chatgpt-codex", "default", "gpt-6.2-codex", "openai_responses");
+    codex.controls = &NOTED_LEVELS;
+    var gpt = offerOf("openai", "default", "gpt-6", "openai_chat");
+    gpt.controls = &NOTED_SEVEN_LEVELS;
+    const offers = [_]picker_mod.OfferSummary{
+        reasoning,
+        offerOf("metask", "default", "a-model-with-no-levels-to-choose", "anthropic_messages"),
+        offerOf("deepseek", "default", "deepseek-v4-pro", "openai_chat"),
+        routed,
+        codex,
+        gpt,
+    };
+    const notes = [_]picker_mod.ProviderNote{
+        picker_mod.ProviderNote.init(picker_mod.Slug.lit("metask"), "Metask", .signed_in),
+        picker_mod.ProviderNote.init(picker_mod.Slug.lit("deepseek"), "DeepSeek", .environment),
+        picker_mod.ProviderNote.init(picker_mod.Slug.lit("chatgpt-codex"), "ChatGPT (Codex)", .signed_in),
+        picker_mod.ProviderNote.init(picker_mod.Slug.lit("openai"), "OpenAI", .environment),
+    };
+    var fits = true;
+    for ([_]bool{ false, true }) |stale| {
+        try seed(&picker, &offers, offers[0].offer_id);
+        try picker.setReadiness(&.{ true, true, true, true, true, true }, &notes);
+        if (stale) picker.markStale();
+        for ([_]usize{ 30, 36, 40, 48, 56, 64, 79 }) |cols| {
+            for ([_][]const u8{ "", "deep", "deepseek-v4-pro-and-a-much-longer-filter" }) |typed| {
+                picker.restart();
+                for (typed) |byte| _ = picker.onKey(.{ .char = byte });
+                for (0..9) |_| {
+                    if (try tooWideRow(arena, &picker, cols)) |row| {
+                        std.debug.print("too wide at {d} ({d}): {s}\n", .{ cols, textWidth(row), row });
+                        fits = false;
+                    }
+                    _ = picker.onKey(.down);
+                }
+            }
+        }
+    }
+
+    var names: [44][32]u8 = undefined;
+    var long: [46]picker_mod.OfferSummary = undefined;
+    long[0] = offerOf("openrouter", "auto", "~anthropic/claude-sonnet-latest", "openai_chat");
+    long[1] = offerOf("openrouter", "auto", "~z-ai/glm-latest", "openai_chat");
+    for (long[2..], 0..) |*slot, index| {
+        slot.* = offerOf("openrouter", "auto", std.fmt.bufPrint(&names[index], "qwen/model-{d:0>3}", .{index}) catch unreachable, "openai_chat");
+    }
+    try seed(&picker, &long, null);
+    var ready: [46]bool = undefined;
+    @memset(&ready, true);
+    try picker.setReadiness(&ready, &.{picker_mod.ProviderNote.init(picker_mod.Slug.lit("openrouter"), "OpenRouter", .environment)});
+    picker.page_rows = 40;
+    try testing.expect(std.mem.indexOf(u8, try screen(arena, &picker, 100), "All models · 44 more · enter to show") != null);
+    for ([_]usize{ 30, 36, 40, 48 }) |cols| {
+        if (try tooWideRow(arena, &picker, cols)) |row| {
+            std.debug.print("too wide at {d} ({d}): {s}\n", .{ cols, textWidth(row), row });
+            fits = false;
+        }
+    }
+    if (!fits) return error.RowTooWide;
+}
+
+test "on a narrow terminal a level's note wraps whole, a route keeps its account, and a long filter shows its end" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var picker = Picker.init(testing.allocator);
+    defer picker.deinit();
+    var codex = offerOf("chatgpt-codex", "default", "gpt-6.2-codex", "openai_responses");
+    codex.controls = &NOTED_LEVELS;
+    var routed = offerOf("deepseek", "global", "deepseek-v4-pro", "anthropic_messages");
+    routed.region = "international";
+    routed.plan = "pay-as-you-go";
+    routed.credential_ref = picker_mod.Slug.lit("work-account");
+    var long_channel = offerOf("kimi", "global-anthropic-compatible", "kimi-k3.1-pro", "anthropic_messages");
+    long_channel.credential_ref = picker_mod.Slug.lit("team");
+    const offers = [_]picker_mod.OfferSummary{
+        codex,
+        offerOf("deepseek", "default", "deepseek-v4-pro", "openai_chat"),
+        routed,
+        offerOf("kimi", "cn-openai", "kimi-k3.1-pro", "openai_chat"),
+        long_channel,
+    };
+    try seed(&picker, &offers, null);
+
+    for ("codex") |byte| _ = picker.onKey(.{ .char = byte });
+    for ([_]usize{ 48, 60 }) |cols| {
+        const rows = try visibleRows(arena, drawAt(&picker, try arena.alloc(u8, 32 * 1024), cols));
+        var joined: std.ArrayList(u8) = .empty;
+        for (rows) |row| {
+            try testing.expect(textWidth(row) < cols);
+            try joined.appendSlice(arena, std.mem.trim(u8, row, " "));
+            try joined.append(arena, ' ');
+        }
+        try testing.expect(std.mem.indexOf(u8, joined.items, "xhigh uses more of the plan and answers slower") != null);
+    }
+
+    picker.restart();
+    for ("deepseek") |byte| _ = picker.onKey(.{ .char = byte });
+    const narrow = try screen(arena, &picker, 48);
+    try testing.expect(std.mem.indexOf(u8, narrow, "└ global   account work-account") != null);
+    try testing.expect(std.mem.indexOf(u8, narrow, "international") == null);
+    const middle = try screen(arena, &picker, 64);
+    try testing.expect(std.mem.indexOf(u8, middle, "└ global   Anthropic Messages API · account work-account") != null);
+    const common = try screen(arena, &picker, 80);
+    try testing.expect(std.mem.indexOf(u8, common, "└ global   Anthropic Messages API · international · account work-account") != null);
+    const wide = try screen(arena, &picker, 120);
+    try testing.expect(std.mem.indexOf(u8, wide, "└ global   Anthropic Messages API · international · pay-as-you-go · account work-account") != null);
+
+    picker.restart();
+    for ("kimi") |byte| _ = picker.onKey(.{ .char = byte });
+    try testing.expect(std.mem.indexOf(u8, try screen(arena, &picker, 80), "└ global-anthropic-compat…  Anthropic Messages API · account team") != null);
+
+    picker.restart();
+    const typed = "deepseek-v4-pro-and-a-much-longer-filter";
+    for (typed) |byte| _ = picker.onKey(.{ .char = byte });
+    const title = (try visibleRows(arena, drawAt(&picker, try arena.alloc(u8, 32 * 1024), 40)))[0];
+    try testing.expect(std.mem.startsWith(u8, title, "  Model  /…"));
+    try testing.expect(std.mem.endsWith(u8, title, "longer-filter"));
+    try testing.expect(textWidth(title) < 40);
+    try testing.expectEqual(FilterCaret{ .row = 0, .col = @intCast(textWidth(title)) }, filterCaret(&picker, 40).?);
+}
+
+fn tooWideRow(arena: std.mem.Allocator, picker: *const Picker, cols: usize) !?[]const u8 {
+    const buffer = try arena.alloc(u8, 64 * 1024);
+    var writer = std.Io.Writer.fixed(buffer);
+    const counted = render(picker, &writer, theme_mod.dark, cols);
+    const drawn = writer.buffered();
+    try testing.expectEqual(@as(usize, counted), std.mem.count(u8, drawn, "\r\n"));
+    for (try visibleRows(arena, drawn)) |row| {
+        if (textWidth(row) >= cols) return row;
+    }
+    return null;
 }
 
 test "a notice of several lines is drawn a row per line, every row inside the width (#483)" {

@@ -4,6 +4,7 @@ exit: 0
 Usage:
   metacodes login
   metacodes login --no-browser
+  metacodes login --reauth
   metacodes login status
   metacodes login --oauth-token-json <token-response.json>
   metacodes login --provider <id> [--client-id <client>] [--device-code] [--no-browser]
@@ -32,6 +33,11 @@ the registered OAuth client when the profile declares none.
 `login --provider metask` signs in to Metask with a code confirmed on any
 device; at a terminal it then asks for the model and reasoning level, as
 the browser sign-in does.
+
+At a terminal with a Metask sign-in stored, `login` and `login --provider
+metask` say so and change nothing. --reauth signs in again: that ends the
+stored sign-in at Metask, and other metacodes windows on this machine move
+to the new one. Without a terminal they behave as before.
 
 A provider that signs in with an API key (the GLM Coding Plan) opens the
 page the key is created on, reads the pasted key without showing it,

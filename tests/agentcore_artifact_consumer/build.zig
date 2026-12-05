@@ -1,6 +1,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const manifest_contract = @import("manifest_contract.zig");
+const consumer_run = @import("run.zig");
+const link_probes = @import("link_probes.zig");
 
 const Manifest = manifest_contract.Manifest;
 
@@ -63,14 +65,6 @@ fn verifyPackageProjection(
     if (std.mem.indexOf(u8, cargo, "links = \"metask_agentcore\"") == null) @panic("AgentCore Rust package links key mismatch");
 }
 
-fn applySystemLinkInputs(module: *std.Build.Module, manifest: Manifest) void {
-    module.link_libc = manifest.link.requires_c_runtime;
-    for (manifest.link.system_libraries) |library|
-        module.linkSystemLibrary(library, .{ .use_pkg_config = .no });
-    for (manifest.link.system_frameworks) |framework|
-        module.linkFramework(framework, .{});
-}
-
 fn rustTarget(arch: std.Target.Cpu.Arch, os: std.Target.Os.Tag, abi: std.Target.Abi) []const u8 {
     if (arch == .x86_64 and os == .windows and abi == .msvc) return "x86_64-pc-windows-msvc";
     if (arch == .x86_64 and os == .windows and abi == .gnu) return "x86_64-pc-windows-gnu";
@@ -98,19 +92,11 @@ pub fn build(b: *std.Build) void {
     const lib_path = b.pathJoin(&.{ bundle_root, "lib", library_file });
     const shared_library_rel_path = b.fmt("lib/{s}", .{shared_library_file});
     const shared_library_path = b.pathJoin(&.{ bundle_root, "lib", shared_library_file });
-    const header_path = b.pathJoin(&.{ bundle_root, "include", "metask", "agentcore.h" });
-    const zig_build_path = b.pathJoin(&.{ bundle_root, "bindings", "zig", "build.zig" });
     const zig_zon_path = b.pathJoin(&.{ bundle_root, "bindings", "zig", "build.zig.zon" });
     const sdk_path = b.pathJoin(&.{ bundle_root, "bindings", "zig", "src", "root.zig" });
     const protocol_path = b.pathJoin(&.{ bundle_root, "bindings", "zig", "src", "protocol.zig" });
     const types_path = b.pathJoin(&.{ bundle_root, "bindings", "zig", "src", "types.zig" });
     const cargo_path = b.pathJoin(&.{ bundle_root, "bindings", "rust", "Cargo.toml" });
-    const cargo_lock_path = b.pathJoin(&.{ bundle_root, "bindings", "rust", "Cargo.lock" });
-    const rust_link_config_path = b.pathJoin(&.{ bundle_root, "bindings", "rust", "link.cfg" });
-    const rust_build_path = b.pathJoin(&.{ bundle_root, "bindings", "rust", "build.rs" });
-    const rust_lib_path = b.pathJoin(&.{ bundle_root, "bindings", "rust", "src", "lib.rs" });
-    const rust_raw_path = b.pathJoin(&.{ bundle_root, "bindings", "rust", "src", "raw.rs" });
-    const rust_link_probe_path = b.pathJoin(&.{ bundle_root, "bindings", "rust", "examples", "link_probe.rs" });
     const readme_path = b.pathJoin(&.{ bundle_root, "README.md" });
     const manifest_path = b.pathJoin(&.{ bundle_root, "manifest.json" });
     const manifest_bytes = std.Io.Dir.cwd().readFileAlloc(b.graph.io, manifest_path, b.allocator, .limited(1024 * 1024)) catch
@@ -155,25 +141,9 @@ pub fn build(b: *std.Build) void {
     verifySha256(b, lib_path, manifest_contract.fileSha256(manifest.value.files, library_rel_path).?);
     verifySha256(b, shared_library_path, manifest_contract.fileSha256(manifest.value.files, shared_library_rel_path).?);
     verifySha256(b, ripgrep_path, manifest_contract.fileSha256(manifest.value.files, ripgrep_rel).?);
-    verifyTextArtifact(
-        b,
-        b.pathJoin(&.{ bundle_root, "bin", "ripgrep-LICENSE-MIT" }),
-        manifest_contract.fileSha256(manifest.value.files, "bin/ripgrep-LICENSE-MIT").?,
-    );
-    verifyTextArtifact(b, header_path, manifest_contract.fileSha256(manifest.value.files, "include/metask/agentcore.h").?);
-    verifyTextArtifact(b, zig_build_path, manifest_contract.fileSha256(manifest.value.files, "bindings/zig/build.zig").?);
-    verifyTextArtifact(b, zig_zon_path, manifest_contract.fileSha256(manifest.value.files, "bindings/zig/build.zig.zon").?);
-    verifyTextArtifact(b, sdk_path, manifest_contract.fileSha256(manifest.value.files, "bindings/zig/src/root.zig").?);
-    verifyTextArtifact(b, protocol_path, manifest_contract.fileSha256(manifest.value.files, "bindings/zig/src/protocol.zig").?);
-    verifyTextArtifact(b, types_path, manifest_contract.fileSha256(manifest.value.files, "bindings/zig/src/types.zig").?);
-    verifyTextArtifact(b, cargo_path, manifest_contract.fileSha256(manifest.value.files, "bindings/rust/Cargo.toml").?);
-    verifyTextArtifact(b, cargo_lock_path, manifest_contract.fileSha256(manifest.value.files, "bindings/rust/Cargo.lock").?);
-    verifyTextArtifact(b, rust_link_config_path, manifest_contract.fileSha256(manifest.value.files, "bindings/rust/link.cfg").?);
-    verifyTextArtifact(b, rust_build_path, manifest_contract.fileSha256(manifest.value.files, "bindings/rust/build.rs").?);
-    verifyTextArtifact(b, rust_lib_path, manifest_contract.fileSha256(manifest.value.files, "bindings/rust/src/lib.rs").?);
-    verifyTextArtifact(b, rust_raw_path, manifest_contract.fileSha256(manifest.value.files, "bindings/rust/src/raw.rs").?);
-    verifyTextArtifact(b, rust_link_probe_path, manifest_contract.fileSha256(manifest.value.files, "bindings/rust/examples/link_probe.rs").?);
-    verifyTextArtifact(b, readme_path, manifest_contract.fileSha256(manifest.value.files, "README.md").?);
+    for (manifest_contract.fixed_artifact_files) |relative| {
+        verifyTextArtifact(b, b.pathJoin(&.{ bundle_root, relative }), manifest_contract.fileSha256(manifest.value.files, relative).?);
+    }
     for (manifest_contract.runnerRuntimeFiles(os)) |relative| {
         verifySha256(b, b.pathJoin(&.{ bundle_root, relative }), manifest_contract.fileSha256(manifest.value.files, relative).?);
     }
@@ -193,38 +163,17 @@ pub fn build(b: *std.Build) void {
     sdk.addImport("metask_agentcore_types", types);
     sdk.addImport("metask_agentcore_protocol", protocol);
 
-    const zig_link_probe = b.createModule(.{
-        .root_source_file = b.path("link_probe.zig"),
+    const probes = link_probes.addLinkProbes(b, .{
         .target = target,
         .optimize = optimize,
+        .name_prefix = "agentcore-artifact",
+        .probe_dir = b.path("."),
+        .include_dir = .{ .cwd_relative = b.pathJoin(&.{ bundle_root, "include" }) },
+        .zig_sdk = sdk,
+        .static_library = .{ .cwd_relative = lib_path },
+        .link = manifest.value.link,
     });
-    zig_link_probe.addImport("metask_agentcore", sdk);
-    zig_link_probe.addObjectFile(.{ .cwd_relative = lib_path });
-    applySystemLinkInputs(zig_link_probe, manifest.value);
-    const zig_link_exe = b.addExecutable(.{ .name = "agentcore-artifact-zig-link-probe", .root_module = zig_link_probe });
-    _ = zig_link_exe.getEmittedBin();
-
-    const c_link_probe = b.createModule(.{
-        .target = target,
-        .optimize = optimize,
-    });
-    c_link_probe.addCSourceFile(.{ .file = b.path("link_probe.c"), .flags = &.{"-std=c11"} });
-    c_link_probe.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ bundle_root, "include" }) });
-    c_link_probe.addObjectFile(.{ .cwd_relative = lib_path });
-    applySystemLinkInputs(c_link_probe, manifest.value);
-    const c_link_exe = b.addExecutable(.{ .name = "agentcore-artifact-c-link-probe", .root_module = c_link_probe });
-    _ = c_link_exe.getEmittedBin();
-
-    const cpp_link_probe = b.createModule(.{
-        .target = target,
-        .optimize = optimize,
-    });
-    cpp_link_probe.addCSourceFile(.{ .file = b.path("link_probe.cpp"), .flags = &.{"-std=c++17"} });
-    cpp_link_probe.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ bundle_root, "include" }) });
-    cpp_link_probe.addObjectFile(.{ .cwd_relative = lib_path });
-    applySystemLinkInputs(cpp_link_probe, manifest.value);
-    const cpp_link_exe = b.addExecutable(.{ .name = "agentcore-artifact-cpp-link-probe", .root_module = cpp_link_probe });
-    const cpp_run = b.addRunArtifact(cpp_link_exe);
+    const cpp_run = consumer_run.add(b, probes.cpp);
 
     const app = b.createModule(.{
         .root_source_file = b.path("main.zig"),
@@ -243,9 +192,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }));
     app.addObjectFile(.{ .cwd_relative = lib_path });
-    applySystemLinkInputs(app, manifest.value);
+    link_probes.applySystemLinkInputs(app, manifest.value.link);
     const exe = b.addExecutable(.{ .name = "agentcore-artifact-consumer", .root_module = app });
-    const run = b.addRunArtifact(exe);
+    const run = consumer_run.add(b, exe);
 
     const c_app = b.createModule(.{
         .target = target,
@@ -254,40 +203,22 @@ pub fn build(b: *std.Build) void {
     c_app.addCSourceFile(.{ .file = b.path("consumer.c"), .flags = &.{"-std=c11"} });
     c_app.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ bundle_root, "include" }) });
     c_app.addObjectFile(.{ .cwd_relative = lib_path });
-    applySystemLinkInputs(c_app, manifest.value);
+    link_probes.applySystemLinkInputs(c_app, manifest.value.link);
     // The C test's loopback mock server uses Winsock directly. This is a test
     // dependency, not an AgentCore library link input recorded in the manifest.
     if (target.result.os.tag == .windows)
         c_app.linkSystemLibrary("ws2_32", .{ .use_pkg_config = .no });
     const c_exe = b.addExecutable(.{ .name = "agentcore-artifact-c-consumer", .root_module = c_app });
-    const c_run = b.addRunArtifact(c_exe);
+    const c_run = consumer_run.add(b, c_exe);
 
-    // The same C consumer against the shared library (#182): no AgentCore
-    // link input at all; the API comes from dlopen/LoadLibrary of the pinned
-    // file, the way a ctypes or FFI Host obtains it.
-    const c_dynamic_app = b.createModule(.{
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    c_dynamic_app.addCSourceFile(.{
-        .file = b.path("consumer.c"),
-        .flags = &.{ "-std=c11", "-DMETASK_AGENTCORE_CONSUMER_DYNAMIC=1" },
-    });
-    c_dynamic_app.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ bundle_root, "include" }) });
-    if (target.result.os.tag == .windows)
-        c_dynamic_app.linkSystemLibrary("ws2_32", .{ .use_pkg_config = .no });
-    if (target.result.os.tag == .linux)
-        c_dynamic_app.linkSystemLibrary("dl", .{ .use_pkg_config = .no });
-    const c_dynamic_exe = b.addExecutable(.{ .name = "agentcore-artifact-c-dynamic-consumer", .root_module = c_dynamic_app });
-    const c_dynamic_run = b.addRunArtifact(c_dynamic_exe);
-    c_dynamic_run.addArg(shared_library_path);
+    const c_dynamic_run = consumer_run.add(b, probes.dynamic);
+    c_dynamic_run.addFileArg(.{ .cwd_relative = shared_library_path });
 
     const link_step = b.step("link", "Link source-free Zig, C and C++ consumers");
-    link_step.dependOn(&zig_link_exe.step);
-    link_step.dependOn(&c_link_exe.step);
-    link_step.dependOn(&cpp_link_exe.step);
-    link_step.dependOn(&c_dynamic_exe.step);
+    link_step.dependOn(&probes.zig.step);
+    link_step.dependOn(&probes.c.step);
+    link_step.dependOn(&probes.cpp.step);
+    link_step.dependOn(&probes.dynamic.step);
 
     const test_step = b.step("test", "Run consumers against the installed AgentCore bundle");
     test_step.dependOn(&run.step);

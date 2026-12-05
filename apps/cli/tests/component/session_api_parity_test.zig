@@ -103,6 +103,63 @@ test "U11 parity: 意图表与 dispatch 分类一致(service 动词必被 servic
     try std.testing.expect(session_intent.parse("/definitely-not-a-verb x") == .skill);
 }
 
+test "parity: `/` 菜单与 BUILTIN_VERBS 逐项一致" {
+    const complete = cc.repl_complete;
+    var mismatches: usize = 0;
+    for (complete.SLASH_COMMAND_TABLE) |cmd| {
+        const verb = std.meta.stringToEnum(session_intent.Verb, cmd.name[1..]) orelse {
+            std.debug.print("{s} is in the / menu but not in BUILTIN_VERBS\n", .{cmd.name});
+            mismatches += 1;
+            continue;
+        };
+        const spec = session_intent.verbSpec(verb);
+        if (spec.test_only or !spec.terminal) {
+            std.debug.print("{s} is in the / menu but BUILTIN_VERBS keeps it out of the terminal\n", .{cmd.name});
+            mismatches += 1;
+        }
+        if (spec.hidden != cmd.hidden) {
+            std.debug.print("{s}: hidden is {} in the / menu and {} in BUILTIN_VERBS\n", .{ cmd.name, cmd.hidden, spec.hidden });
+            mismatches += 1;
+        }
+        if (cmd.takes_args and !spec.takes_args) {
+            std.debug.print("{s} takes arguments in the / menu but not in BUILTIN_VERBS\n", .{cmd.name});
+            mismatches += 1;
+        }
+    }
+    for (session_intent.BUILTIN_VERBS) |spec| {
+        if (spec.test_only or !spec.terminal) continue;
+        var buf: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "/{s}", .{spec.name});
+        if (!complete.isBuiltinCommand(name)) {
+            std.debug.print("{s} is in BUILTIN_VERBS but not in the / menu\n", .{name});
+            mismatches += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), mismatches);
+}
+
+test "parity: web/daemon 对终端命令 /status 回答 unsupported,不当作 Skill" {
+    var fx: AppFixture = undefined;
+    try fx.setup();
+    defer fx.deinit();
+    const a = std.testing.allocator;
+    var journal = core.event_journal.EventJournal.init(a);
+    defer journal.deinit();
+    var wb = cc.web_backend.WebBackend.init(a, &journal);
+    defer wb.deinit();
+
+    for ([_][]const u8{ "/status", "/login", "/logout", "/teamwork", "/transcript", "/alias", "/providers" }) |line| {
+        const intent = session_intent.parse(line);
+        try std.testing.expect(intent == .command);
+        try std.testing.expectEqual(session_intent.VerbClass.local, intent.command.class);
+        var svc = session_service.SessionService.init(fx.app);
+        try std.testing.expectEqual(session_service.CommandOutcome.Kind.unhandled, session_service.execLine(&svc, fx.arena.allocator(), line).outcome.kind);
+        var batch: cc.web_session.CommandBatch = .{};
+        defer batch.deinit(a);
+        try std.testing.expect(cc.web_session.execCommand(fx.app, &wb, a, line, &batch) == null);
+    }
+}
+
 test "U11 parity: execLine 在真 App 上的 config mutation 语义(mode/vim/compact)" {
     var fx: AppFixture = undefined;
     try fx.setup();
@@ -131,6 +188,7 @@ test "U11 parity: execLine 在真 App 上的 config mutation 语义(mode/vim/com
     // /compact 结构化载荷(TUI/web 各自渲染同一份数据)。
     const d_compact = session_service.execLine(&svc, alloc, "/compact");
     try std.testing.expectEqual(session_service.CommandOutcome.Kind.compacted, d_compact.outcome.kind);
+    try std.testing.expectEqual(@as(usize, app.api_client.resolveMaxInputTokens() / 2), d_compact.outcome.data.compact.threshold);
 
     // 终端表达类(.local)动词在 service 层 unhandled——web/daemon 报 unsupported,
     // TUI 自渲染;它们**不产生**任何会话 mutation。
@@ -139,6 +197,100 @@ test "U11 parity: execLine 在真 App 上的 config mutation 语义(mode/vim/com
     try std.testing.expectEqual(session_service.CommandOutcome.Kind.unhandled, d_local.outcome.kind);
     try std.testing.expect(d_local.run == null);
     try std.testing.expectEqual(before_len, app.conversation.messages.items.len);
+}
+
+test "parity: /add-dir refuses a missing path and a file and keeps the settings; a directory is added by its absolute path (#1073)" {
+    var fx: AppFixture = undefined;
+    try fx.setup();
+    defer fx.deinit();
+    const app = fx.app;
+    var svc = session_service.SessionService.init(app);
+    const alloc = fx.arena.allocator();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try fx.tmp.dir.realPath(std.testing.io, &root_buffer)];
+    try fx.tmp.dir.createDirPath(std.testing.io, "extra");
+    try fx.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "plain.txt", .data = "" });
+    const dirs_before = app.additionalDirs().len;
+    try std.testing.expect(app.config.add_dirs == null);
+
+    const refused = [_]struct { path: []const u8, err_name: []const u8 }{
+        .{ .path = "missing", .err_name = "FileNotFound" },
+        .{ .path = "plain.txt", .err_name = "NotDir" },
+    };
+    for (refused) |case| {
+        const line = try std.fmt.allocPrint(alloc, "/add-dir {s}/{s}", .{ root, case.path });
+        const d = session_service.execLine(&svc, alloc, line);
+        try std.testing.expectEqual(session_service.CommandOutcome.Kind.err, d.outcome.kind);
+        try std.testing.expect(!d.outcome.ok);
+        try std.testing.expectEqualStrings(case.err_name, d.outcome.data.err_name);
+        try std.testing.expect(app.config.add_dirs == null);
+        try std.testing.expectEqual(dirs_before, app.additionalDirs().len);
+    }
+
+    const extra = try std.fs.path.join(alloc, &.{ root, "extra" });
+    const line = try std.fmt.allocPrint(alloc, "/add-dir {s}/./extra", .{root});
+    const d = session_service.execLine(&svc, alloc, line);
+    try std.testing.expectEqual(session_service.CommandOutcome.Kind.dirs_changed, d.outcome.kind);
+    try std.testing.expectEqualStrings(extra, app.config.add_dirs.?);
+    try std.testing.expectEqual(dirs_before + 1, app.additionalDirs().len);
+}
+
+test "parity: /add-dir reads a leading ~ as the home directory (#1073)" {
+    var fx: AppFixture = undefined;
+    try fx.setup();
+    defer fx.deinit();
+    const app = fx.app;
+    var svc = session_service.SessionService.init(app);
+    const alloc = fx.arena.allocator();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try fx.tmp.dir.realPath(std.testing.io, &root_buffer)];
+    try fx.tmp.dir.createDirPath(std.testing.io, "proj");
+    const proj = try std.fs.path.join(alloc, &.{ root, "proj" });
+
+    const d_proj = session_service.execLine(&svc, alloc, "/add-dir ~/proj");
+    try std.testing.expectEqual(session_service.CommandOutcome.Kind.dirs_changed, d_proj.outcome.kind);
+    try std.testing.expectEqualStrings(proj, app.config.add_dirs.?);
+
+    const d_home = session_service.execLine(&svc, alloc, "/add-dir ~");
+    try std.testing.expectEqual(session_service.CommandOutcome.Kind.dirs_changed, d_home.outcome.kind);
+    var entries = std.mem.splitScalar(u8, app.config.add_dirs.?, 0);
+    try std.testing.expectEqualStrings(proj, entries.next().?);
+    try std.testing.expectEqualStrings(root, entries.next().?);
+    try std.testing.expect(entries.next() == null);
+}
+
+test "parity: a bare /mode reports the mode in force, changes nothing and is worded apart from a change (#1073)" {
+    var fx: AppFixture = undefined;
+    try fx.setup();
+    defer fx.deinit();
+    const app = fx.app;
+    var svc = session_service.SessionService.init(app);
+    const alloc = fx.arena.allocator();
+    var buf: [128]u8 = undefined;
+    const Mode = core.types_mod.PermissionMode;
+
+    const starts = [_]struct { set: ?[]const u8, mode: Mode, shown: []const u8 }{
+        .{ .set = null, .mode = .bypass_permissions, .shown = "permission mode: bypass_permissions" },
+        .{ .set = "/mode default", .mode = .default, .shown = "permission mode: default" },
+        .{ .set = "/mode accept-edits", .mode = .accept_edits, .shown = "permission mode: accept_edits" },
+        .{ .set = "/mode dontAsk", .mode = .dont_ask, .shown = "permission mode: dont_ask" },
+    };
+    for (starts) |start| {
+        if (start.set) |line| {
+            const set = session_service.execLine(&svc, alloc, line);
+            try std.testing.expectEqual(session_service.CommandOutcome.Kind.mode_changed, set.outcome.kind);
+            try std.testing.expect(!std.mem.eql(u8, start.shown, set.outcome.render(&buf)));
+        }
+        for (0..2) |_| {
+            const shown = session_service.execLine(&svc, alloc, "/mode");
+            try std.testing.expect(shown.run == null);
+            try std.testing.expectEqual(session_service.CommandOutcome.Kind.noop, shown.outcome.kind);
+            try std.testing.expect(shown.outcome.ok);
+            try std.testing.expectEqual(start.mode, shown.outcome.data.mode);
+            try std.testing.expectEqualStrings(start.shown, shown.outcome.render(&buf));
+            try std.testing.expectEqual(start.mode, app.permMode());
+        }
+    }
 }
 
 test "U11 parity: prompt/宏/retry/shell 的对话 mutation 全在 service 层" {

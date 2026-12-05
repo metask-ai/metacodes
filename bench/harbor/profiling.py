@@ -34,8 +34,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from bench.harbor.command import HARNESSES
-
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]*$")
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "host", "content-length"}
 
@@ -50,6 +48,16 @@ def upstream_prefix(target):
     if not re.fullmatch(r"(?:/[A-Za-z0-9._~-]+)*", path) or any(p in (".", "..") for p in path.split("/")):
         raise ValueError("invalid profiling upstream path")
     return path[:-3] if path.endswith("/v1") else path
+
+
+def upstream_root(target):
+    prefix = upstream_prefix(target)
+    parts = urlsplit(target)
+    return parts.scheme + "://" + parts.netloc + prefix
+
+
+def channel_base(root, protocol):
+    return root.rstrip("/") + ("" if protocol == "anthropic_messages" else "/v1")
 
 
 def count(value):
@@ -276,6 +284,23 @@ def judge_argv(judge, relay_url):
             raise ValueError("invalid judge environment name")
         argv += ["--ve", name + "=" + value]
     return argv
+
+
+def relay_wiring(relay_url=None, ca_path=None, judge=None, key_env=None):
+    argv = agent_relay_argv(relay_url) if relay_url else []
+    if ca_path:
+        argv += ["--ak", "metrics_ca=" + str(ca_path)]
+    if judge and relay_url:
+        argv += judge_argv(judge, relay_url)
+    drop_env = {judge["env"][role] for role in ("api_key", "base_url", "model")} - {key_env} if judge else set()
+
+    def apply_env(env):
+        for name in drop_env:
+            env.pop(name, None)
+        if judge and ca_path:
+            env["SSL_CERT_FILE"] = str(host_trust_bundle(Path(ca_path)))
+
+    return argv, apply_env
 
 
 def placeholder(run):
@@ -823,7 +848,8 @@ def route_problem(spec):
         except ValueError:
             return f"Provider {provider} 的 base_url 必须是有效的 http(s) 地址，路径前缀不能含编码、空段或相对路径，才能经凭据代理转发"
         parts = urlsplit(target)
-        if channel["protocol"] != "anthropic_messages" and parts.path.rstrip("/") and not parts.path.rstrip("/").endswith("/v1"):
+        required_suffix = channel_base("", channel["protocol"])
+        if required_suffix and parts.path.rstrip("/") and not parts.path.rstrip("/").endswith(required_suffix):
             return f"Provider {provider} 的 OpenAI base_url 路径必须以 /v1 结尾，才能经凭据代理转发"
         routes.add((parts.scheme, parts.netloc, prefix))
     if len(routes) != 1:
@@ -832,6 +858,8 @@ def route_problem(spec):
 
 
 def harness_problem(harness, native, provider):
+    from bench.harbor.command import HARNESSES
+
     entry = HARNESSES[harness]
     config = ((native or {}).get("custom_providers") or {}).get(provider)
     if not isinstance(config, dict):
@@ -869,5 +897,5 @@ def auth_for(spec):
 def routed_config(config, provider, proxy, trial):
     result = json.loads(json.dumps(config))
     for channel in result.get("custom_providers", {}).get(provider, {}).get("channels", []):
-        channel["base_url"] = proxy.rstrip("/") + "/" + trial + ("" if channel["protocol"] == "anthropic_messages" else "/v1")
+        channel["base_url"] = channel_base(proxy.rstrip("/") + "/" + trial, channel["protocol"])
     return result

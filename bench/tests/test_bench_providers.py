@@ -124,6 +124,16 @@ class HelpersTest(unittest.TestCase):
                 with self.subTest(path=path, protocol=protocol), self.assertRaises(ValueError):
                     normalize_base_url('https://api.x.com' + path, protocol)
 
+    def test_normalizing_displayed_and_pasted_endpoints_preserves_every_prefix(self):
+        for protocol in providers.PROTOCOLS:
+            for prefix in ('/gateway/messages', '/proxy/responses', '/x/chat/completions', '/m/models', '/h200-glm'):
+                for suffix in ('', '/models', '/messages', '/responses', '/chat/completions'):
+                    with self.subTest(protocol=protocol, prefix=prefix, suffix=suffix):
+                        value = 'https://api.x.com' + prefix + '/v1' + suffix
+                        expected = 'https://api.x.com' + prefix + ('' if protocol == 'anthropic_messages' else '/v1')
+                        self.assertEqual(normalize_base_url(value, protocol), expected)
+                        self.assertEqual(normalize_base_url(expected, protocol), expected)
+
     def test_echo_must_be_the_exact_string(self):
         self.assertTrue(echoed('mc-echo-ab12', 'mc-echo-ab12'))
         for extra in ('"mc-echo-ab12"', 'mc-echo-ab12.', '`mc-echo-ab12`', 'mc-echo-ab12。', "'mc-echo-ab12'",
@@ -220,6 +230,32 @@ class ProviderStoreTest(unittest.TestCase):
         self.assertEqual(updated['base_url'], self.url + '/h200-glm')
         self.assertEqual(self.store.find('claude')['revision'], revision)
         self.assertEqual(self.store.secret('claude', revision), KEY)
+
+    def test_reimporting_anthropic_displayed_prefix_keeps_revision_probes_and_request_paths(self):
+        for prefix in ('/gateway/messages', '/proxy/responses', '/x/chat/completions', '/m/models', '/h200-glm'):
+            upstream, calls = fake_provider(prefix)
+            self.addCleanup(upstream.server_close)
+            self.addCleanup(upstream.shutdown)
+            base = f'http://127.0.0.1:{upstream.server_port}' + prefix
+            for protocols in (['anthropic_messages'], ['anthropic_messages', 'openai_chat', 'openai_responses']):
+                with self.subTest(prefix=prefix, protocols=protocols):
+                    request = {'id': 'claude', 'base_url': base + '/v1', 'api_key': KEY,
+                               'protocols': protocols, 'models': ['echo'], 'replace': True}
+                    added = self.store.add(request)
+                    self.assertTrue(self.store.probe('claude', 'echo')['ok'])
+                    before = self.store.find('claude')
+                    config = self.store.run_route('claude/echo')['config']
+                    updated = self.store.add({**request, 'base_url': added['base_url'], 'api_key': ''})
+                    after = self.store.find('claude')
+                    self.assertEqual(updated['base_url'], base)
+                    self.assertEqual(after['revision'], before['revision'])
+                    self.assertEqual(after['probes'], before['probes'])
+                    self.assertEqual(self.store.run_route('claude/echo')['config'], config)
+                    self.assertTrue(self.store.probe('claude', 'echo')['ok'])
+                    self.assertEqual([call[1] for call in calls[-len(protocols):]],
+                                     [prefix + '/v1' + path for path in
+                                      (['/messages'] if len(protocols) == 1 else
+                                       ['/messages', '/chat/completions', '/responses'])])
 
     def test_models_are_discovered_and_the_key_stays_in_a_private_file(self):
         added = self.store.add({'id': 'gw', 'name': 'Gateway', 'base_url': self.url + '/v1', 'api_key': KEY})

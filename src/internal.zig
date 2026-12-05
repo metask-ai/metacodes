@@ -57,6 +57,7 @@ pub const api = struct {
     pub const openai_client = @import("metacodes-ai").api.openai_client;
     pub const openrouter_catalog = @import("metacodes-ai").api.openrouter_catalog;
     pub const openrouter_login = @import("metacodes-ai").api.openrouter_login;
+    pub const selection_credentials = @import("metacodes-ai").api.selection_credentials;
     pub const provider = @import("metacodes-ai").api.provider;
     pub const provider_factory = @import("metacodes-ai").api.provider_factory;
     pub const provider_login = @import("metacodes-ai").api.provider_login;

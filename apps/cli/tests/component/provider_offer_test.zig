@@ -229,6 +229,10 @@ test "L2: a globally committed selection routes the next process, model inferenc
         if (config.selected_offer_id) |value| a.free(value);
         if (config.resolved_provider_id) |value| a.free(value);
         if (config.base_url) |value| a.free(value);
+        if (config.web_search) |search| {
+            a.free(search.url);
+            a.free(search.model);
+        }
         a.free(config.model);
     }
 

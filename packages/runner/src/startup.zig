@@ -17,6 +17,7 @@ const route_state_mod = app_route_state;
 const app_startup_order = @import("app/startup_order.zig");
 const startup_order = app_startup_order;
 const app_presets = @import("app/presets.zig");
+const metask_session_list = @import("app/metask_session_list.zig");
 const presets_mod = app_presets;
 const fs_util = @import("metacodes-internal").util.fs;
 const provider_offer = @import("metacodes-internal").provider.offer;
@@ -320,9 +321,26 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
     // that path looks (the sign-in check, the legacy route, credential
     // resolution), or nowhere — never only some of them (localSignInKey).
     const local_metask_key = localSignInKey(allocator, &local_config, &preset_facts);
-    const startup_facts = startupFacts(allocator, config, &local_config, local_metask_key, &preset_facts);
-    const startup_decision = startup_order.decide(startup_facts);
+    var startup_facts = startupFacts(allocator, config, &local_config, local_metask_key, &preset_facts);
     const metask_legacy_requested = startup_facts.metask_key_requested or teammate_key != null;
+    var startup_metask: ?provider_oauth_mod.Session = null;
+    defer if (startup_metask) |*session| session.deinit();
+    const metask_search: ?MetaskSearch = if (startup_facts.metask_session and !metask_legacy_requested) .{
+        .io = init.io,
+        .gpa = init.gpa,
+        .session = &startup_metask,
+    } else null;
+    const stops_unbound = !(config.dump_prompt or config.dump_plugins) and !(interactiveRepl(config) and platform_term.isatty(0));
+    var stored_list: ?MetaskList = null;
+    if (startup_facts.stored_default == .unresolved) if (lookUpStoredDefault(allocator, config, metask_search)) |stored| switch (stored.lookup) {
+        .found => |list| stored_list = list,
+        .missing => |missing| {
+            const unavailable: StoredDefault.Unavailable = .{ .pin = stored.pin, .why = missing.why, .sign_in_again = missing.sign_in_again };
+            if (stops_unbound) failUnavailableDefault(allocator, unavailable, stored.config_path, metask_search != null);
+            startup_facts.stored_default = .{ .unavailable = unavailable };
+        },
+    };
+    const startup_decision = startup_order.decide(startup_facts);
     // Level 4 (#485): a stored default counts only while its provider has a
     // credential; one that lacks it is passed over for the levels below, and
     // the start says so once (`skipped_default_notice`).
@@ -365,10 +383,14 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
     // would, so everything below treats it as a named provider. A preset
     // config.json does not define decides nothing (`presetNotice`).
     const preset_notice = presetNotice(allocator, config, &preset_facts, startup_order.unknownPresets(startup_facts, startup_decision), local_config.path);
-    const preset_applied = applyDecidedPreset(&config, allocator, &local_config, &preset_facts, startup_decision);
-    if (startup_decision == .directory_unchosen and !(config.dump_prompt or config.dump_plugins) and
-        !(interactiveRepl(config) and platform_term.isatty(0)))
-    {
+    const preset_outcome = applyDecidedPreset(&config, allocator, &local_config, &preset_facts, startup_decision, metask_search);
+    const preset_applied = preset_outcome == .applied;
+    const preset_unavailable: ?UnavailablePreset = switch (preset_outcome) {
+        .unavailable => |unavailable| unavailable,
+        else => null,
+    };
+    if (preset_unavailable) |unavailable| if (stops_unbound) failUnavailablePreset(allocator, unavailable);
+    if (startup_decision == .directory_unchosen and stops_unbound) {
         std.debug.print("{s}", .{unchosenDirectoryError(allocator, &preset_facts)});
         std.process.exit(2);
     }
@@ -380,8 +402,6 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
             log.debug("auth", "stored model selection unavailable: {s}", .{@errorName(err)});
         };
     }
-    var startup_metask: ?provider_oauth_mod.Session = null;
-    defer if (startup_metask) |*session| session.deinit();
     const requested_base_url = config.base_url;
     const infer_metask_gateway = requested_base_url == null and !metask_legacy_requested;
     if (infer_metask_gateway and std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask")) {
@@ -397,11 +417,7 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
         // An offer id names its own provider; requiring `--provider` beside it
         // would make a copied offer id unusable on its own.
         applyProviderRoute(&config, allocator, null);
-    } else if (stored_default.consulted() and applyStoredSelection(&config, allocator, if (startup_facts.metask_session and !metask_legacy_requested) .{
-        .io = init.io,
-        .gpa = init.gpa,
-        .session = &startup_metask,
-    } else null)) {
+    } else if (stored_default.consulted() and applyStoredSelection(&config, allocator, stored_list)) {
         stored_default_applied = true;
     } else {
         config.provider_kind = inferProviderKind(config.model);
@@ -515,7 +531,13 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
         .config_path = preset_facts.config_path,
         .presets = preset_facts.defined,
         .unreadable = preset_facts.unreadable,
+    } } else if (preset_unavailable != null and !introspection_only) .{ .preset_unavailable = .{
+        .name = preset_unavailable.?.name,
+        .config_path = preset_unavailable.?.config_path,
+        .why = preset_unavailable.?.why,
+        .sign_in_again = preset_unavailable.?.sign_in_again,
     } } else null;
+    var renewal_failed = false;
     const resolves_credential = !introspection_only and unbound == null;
     const runtime_key_named = startup_decision == .named and std.c.getenv(auth.RUNTIME_API_KEY_FD_ENV) != null;
     if (resolves_credential and metask_scope and config.provider_profile != null and
@@ -545,8 +567,15 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
                 unbound = .{ .missing_credential = provider_ids_mod.Slug.lit("metask") };
                 break :blk null;
             }
+            if (err == error.RefreshFailed and may_open_unbound) if (session.tokens) |tokens| {
+                renewal_failed = true;
+                break :blk try init.gpa.dupe(u8, tokens.access_token);
+            };
             if (no_sign_in) {
                 std.debug.print(metask_session_hint, .{ .command = invokedCommand(allocator) });
+            } else if (err == error.RefreshFailed) {
+                std.debug.print("error: the Metask sign-in could not be renewed: Metask cannot be reached or did not answer. Check the connection and start again, or pass --provider/--model to use another provider.\n", .{});
+                std.process.exit(2);
             } else {
                 std.debug.print("Metask OAuth refresh failed: {s}\n", .{@errorName(err)});
             }
@@ -657,6 +686,18 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
         else => null,
     };
     if (skipped_default_notice) |notice| if (!interactive_tui) std.debug.print("warning: {s}\n", .{notice});
+    const startup_alert: ?[]const u8 = joinNotices(allocator, &.{
+        if (preset_unavailable) |unavailable| unavailablePresetAlert(allocator, unavailable) else null,
+        switch (stored_default) {
+            .unavailable => |unavailable| unavailableDefaultAlert(allocator, unavailable, if (unbound != null) null else .{
+                .model = config.model,
+                .origin = credential_origin,
+            }),
+            else => null,
+        },
+        if (renewal_failed) renewal_failed_alert else null,
+    });
+    if (startup_alert) |alert| if (!interactive_tui) std.debug.print("warning: {s}\n", .{alert});
     // A subscription plan is licensed for a person in a coding tool
     // (`ProviderProfile.subscription_plan`). Said once when nobody is at the
     // keyboard: `-p`, `serve`, a resumed suspension, the REPL reading a pipe.
@@ -713,6 +754,7 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
         // decided by.
         .local_route = local_route,
         .startup_notice = startup_notice,
+        .startup_alert = startup_alert,
         .command_name = invokedCommand(allocator),
         .command_line_base_url = if (baseUrlFollowsFlag(config.base_url, command_line_base_url)) command_line_base_url else null,
         .handed_key = if (start_key_from_flag and unbound == null) api_key else null,
@@ -816,15 +858,37 @@ pub const parseArgsForTest = arguments.parseArgsForTest;
 pub const argsIter = arguments.argsIter;
 
 pub const routing = @import("routing.zig");
-const MetaskListing = routing.MetaskListing;
+pub const MetaskSearch = routing.MetaskSearch;
+pub const MetaskList = routing.MetaskList;
+pub const PinOutlook = routing.PinOutlook;
 const MetaskSessionError = routing.MetaskSessionError;
+pub fn lookUpStoredDefault(allocator: std.mem.Allocator, config: types.Config, metask: ?MetaskSearch) ?routing.StoredLookup {
+    return routing.lookUpStoredDefault(allocator, config, metask, invokedCommand);
+}
+pub const keptMetaskList = routing.keptMetaskList;
+pub const metaskGatewayDefault = routing.metaskGatewayDefault;
+pub const forgetStoredDefault = routing.forgetStoredDefault;
+const UnavailablePreset = routing.UnavailablePreset;
+const unavailableDefaultAlert = routing.unavailableDefaultAlert;
+const unavailablePresetAlert = routing.unavailablePresetAlert;
+const renewal_failed_alert = routing.renewal_failed_alert;
+pub fn applyStoredDefault(config: *types.Config, allocator: std.mem.Allocator, metask: ?MetaskSearch) bool {
+    return routing.applyStoredDefault(config, allocator, metask, invokedCommand);
+}
+pub fn storedPinOutlook(arena: std.mem.Allocator, config: types.Config, metask_session: bool) PinOutlook {
+    return routing.storedPinOutlook(arena, config, metask_session, invokedCommand);
+}
+fn failUnavailableDefault(allocator: std.mem.Allocator, unavailable: StoredDefault.Unavailable, config_path: []const u8, metask_session: bool) noreturn {
+    routing.failUnavailableDefault(allocator, unavailable, config_path, metask_session, invokedCommand);
+}
+fn failUnavailablePreset(allocator: std.mem.Allocator, unavailable: UnavailablePreset) noreturn {
+    routing.failUnavailablePreset(allocator, unavailable, invokedCommand);
+}
 pub const MissingListing = routing.MissingListing;
 pub const MISSING_LISTING_WAIT_MS = routing.MISSING_LISTING_WAIT_MS;
 const presetFactsOutOfMemory = routing.presetFactsOutOfMemory;
 const applyProviderRoute = routing.applyProviderRoute;
-pub fn applyStoredSelection(config: *types.Config, allocator: std.mem.Allocator, metask: ?MetaskListing) bool {
-    return routing.applyStoredSelection(config, allocator, metask, invokedCommand);
-}
+pub const applyStoredSelection = routing.applyStoredSelection;
 pub fn fetchMissingOpenRouterListing(allocator: std.mem.Allocator, config: types.Config) MissingListing {
     return routing.fetchMissingOpenRouterListing(allocator, config, invokedCommand);
 }
@@ -844,7 +908,9 @@ pub fn startupFacts(allocator: std.mem.Allocator, config: types.Config, local: *
 }
 pub const presetFacts = routing.presetFacts;
 const unchosenDirectoryError = routing.unchosenDirectoryError;
-const applyDecidedPreset = routing.applyDecidedPreset;
+fn applyDecidedPreset(config: *types.Config, allocator: std.mem.Allocator, local: *const state_env_mod.Loaded, facts: *const presets_mod.Facts, decision: startup_order.Decision, metask: ?MetaskSearch) routing.PresetOutcome {
+    return routing.applyDecidedPreset(config, allocator, local, facts, decision, metask, invokedCommand);
+}
 const browserSignInKey = routing.browserSignInKey;
 const skippedDefaultNotice = routing.skippedDefaultNotice;
 const loadStartupMetask = routing.loadStartupMetask;
@@ -1412,6 +1478,35 @@ pub const resolveWebSurface = web_surface.resolve;
 /// `--version` prints for `GET /health`.
 pub const webSurface = web_surface.fromConfig;
 
+test "the red lines for a pin no model list has say why, what the session uses instead and what to do" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const pin = "offer offer-46ba33844a6b37c91ac2c46a2039a211";
+    try std.testing.expectEqualStrings(
+        "The default model stored with /model (offer offer-46ba33844a6b37c91ac2c46a2039a211) cannot be used: no model list on this machine has it; choose another default with /model.",
+        unavailableDefaultAlert(a, .{ .pin = pin, .why = "no model list on this machine has it" }, null) orelse return error.NoAlert,
+    );
+    try std.testing.expectEqualStrings(
+        "The default model stored with /model (offer offer-46ba33844a6b37c91ac2c46a2039a211) cannot be used: Metask's model list could not be fetched (the Metask sign-in has expired), and none is kept on this machine. This session uses deepseek-v4-pro · from .env; sign in again with /login, or choose another default with /model.",
+        unavailableDefaultAlert(a, .{
+            .pin = pin,
+            .why = "Metask's model list could not be fetched (the Metask sign-in has expired), and none is kept on this machine",
+            .sign_in_again = .metask,
+        }, .{ .model = "deepseek-v4-pro", .origin = .local_config }) orelse return error.NoAlert,
+    );
+    try std.testing.expectEqualStrings(
+        "The preset work (offer offer-46ba33844a6b37c91ac2c46a2039a211) cannot be used: OpenRouter refused its key when its model list was requested; sign in again with /login openrouter, choose a model with /model, or edit the preset in /Users/you/.metacodes/config.json.",
+        unavailablePresetAlert(a, .{
+            .name = "work",
+            .config_path = "/Users/you/.metacodes/config.json",
+            .pin = pin,
+            .why = "OpenRouter refused its key when its model list was requested",
+            .sign_in_again = .openrouter,
+        }) orelse return error.NoAlert,
+    );
+}
+
 test "a stored Metask default takes the browser sign-in's key without the blanks around it (#485)" {
     // The variable would point the read at the developer's own auth.json.
     if (std.c.getenv(auth.AUTH_FILE_ENV) != null) return error.SkipZigTest;
@@ -1492,4 +1587,20 @@ test "the sign-in hints name the command that was run, the default sign-in first
         \\No token value was printed.
         \\
     , dev);
+}
+
+pub fn initializeProcess(init: std.process.Init, release_layout: ?bool, print_help: *const fn () void) void {
+    @import("metacodes-internal").platform.signal.ignoreBrokenPipe();
+    platform_term.initConsoleUtf8();
+    if (release_layout) |release| {
+        @import("metacodes-internal").util.toolchain.setLayout(if (release) .release else .development);
+    }
+    if (helpRequestedFirst(init)) {
+        print_help();
+        std.process.exit(0);
+    }
+}
+
+pub fn restoreProcess() void {
+    platform_term.restoreConsoleCp();
 }

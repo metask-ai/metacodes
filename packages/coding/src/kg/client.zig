@@ -921,7 +921,7 @@ pub const KgClient = struct {
         }
         switch (self.transport) {
             .unconfigured => {
-                self.setDegraded(self.unconfigured_kind, "Metacodes 本地 TinyKG daemon 未配置或配置不可用", .{});
+                self.setDegraded(self.unconfigured_kind, "the local TinyKG daemon for metacodes is not configured, or its configuration is unusable", .{});
                 return;
             },
             .daemon => |*daemon| {
@@ -1385,7 +1385,7 @@ pub const KgClient = struct {
         if (self.ready) return;
         switch (self.transport) {
             .daemon => self.ensureReady(),
-            .unconfigured => self.setDegraded(self.unconfigured_kind, "Metacodes 本地 TinyKG daemon 未配置或配置不可用", .{}),
+            .unconfigured => self.setDegraded(self.unconfigured_kind, "the local TinyKG daemon for metacodes is not configured, or its configuration is unusable", .{}),
             .exclusive_cli => {
                 const bin = self.bin_path orelse {
                     self.setDegraded(.cli_bin_missing, "tinykg 二进制未找到", .{});

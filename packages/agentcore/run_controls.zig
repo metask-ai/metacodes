@@ -86,6 +86,7 @@ const PolicyRequest = struct {
     rsi_policy: ?[]const u8 = null,
     model_tiers: ?TiersRequest = null,
     configured_mcp: bool = false,
+    request_overrides: run_policy.RequestOverrides = .{},
 };
 
 pub fn parsePolicy(arena: std.mem.Allocator, request_json: []const u8, failure: *Failure) Error!run_policy.RunPolicy {
@@ -127,6 +128,7 @@ fn policyFromRequest(request: PolicyRequest) run_policy.RunPolicy {
         .session_start_date = request.session_start_date,
         .defer_mcp_tools = request.defer_mcp_tools,
         .configured_mcp = request.configured_mcp,
+        .request_overrides = request.request_overrides,
         .harnessmm = request.harnessmm,
         .rsi = request.rsi,
         .rsi_policy = request.rsi_policy,
@@ -261,6 +263,20 @@ pub fn writePolicy(out: *Writer, policy: run_policy.RunPolicy) !void {
     try out.optionalString(policy.rsi_policy);
     try out.raw(",\"configured_mcp\":");
     try out.boolean(policy.configured_mcp);
+    const overrides = policy.request_overrides;
+    try out.raw(",\"request_overrides\":{\"temperature\":");
+    try out.optionalNumber(overrides.temperature);
+    try out.raw(",\"top_p\":");
+    try out.optionalNumber(overrides.top_p);
+    try out.raw(",\"max_tokens\":");
+    try out.optionalNumber(overrides.max_tokens);
+    try out.raw(",\"prompt_cache_key\":");
+    try out.optionalString(overrides.prompt_cache_key);
+    try out.raw(",\"parallel_tool_calls\":");
+    if (overrides.parallel_tool_calls) |value| try out.boolean(value) else try out.raw("null");
+    try out.raw(",\"response_format\":");
+    try out.optionalString(if (overrides.response_format) |format| @tagName(format) else null);
+    try out.raw("}");
     try out.raw(",\"model_tiers\":");
     if (policy.model_tiers) |tiers| {
         try out.raw("{\"low\":");

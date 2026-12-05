@@ -125,7 +125,7 @@ fn nativeApply(state: *native_goal.State, command: commands.Command) !void {
         .complete => try state.apply(.complete),
         .blocked => try state.apply(.block),
         .clear => state.clearInMemory(),
-        .help, .invalid => return error.InvalidCommand,
+        .help, .invalid, .run, .stop => return error.InvalidCommand,
     }
 }
 

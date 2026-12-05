@@ -1,18 +1,21 @@
 name: Release tag
 
 # Stage B of doc/RELEASE_AUTOMATION_DESIGN.md: when a release PR (opened by
-# `scripts/release_cut.py`, label `release`, title `release: X.Y.Z`) merges,
-# tag its merge commit and start release.yml.
+# `scripts/release_cut.py`, label `release`, title `release: X.Y.Z` for the
+# main project or `release(agentcore): X.Y.Z` for AgentCore) merges, tag its
+# merge commit (`X.Y.Z` or `agentcore-vX.Y.Z`) and start release.yml.
 #
 # `push` to main, not `pull_request_target`: since 2026-12-02 GitHub blocks
 # `pull_request_target` on public repositories unless an Actions policy allows
 # it, and every run here ended in startup_failure. A push run executes the
 # workflow file at the pushed commit, which is main itself (only merged PRs
 # get there), so a PR that edits this file still cannot run its edit with the
-# write token below before it is reviewed and merged. The job checks out
-# nothing: the PR is found through the API by its merge commit. Every merge
-# starts the job, because no commit message is a reliable filter: a release
-# PR rebase-merged after a review fix ends on that fix's commit.
+# write token below before it is reviewed and merged. The PR is found through
+# the API by its merge commit. Only an AgentCore release checks out the merge
+# commit: when main changed its inputs after the cut, the tag is still made
+# (the reopen needs it) but release.yml is not started. Every merge starts the
+# job, because no commit message is a reliable filter: a release PR
+# rebase-merged after a review fix ends on that fix's commit.
 on:
   push:
     branches: [main]
@@ -28,7 +31,7 @@ jobs:
     permissions:
       contents: write # create the tag through the git-data API
       actions: write # dispatch release.yml
-      pull-requests: read # find the PR merged as this commit
+      pull-requests: write # find the PR merged as this commit, say why it was not tagged
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }} # no checkout: gh needs the repository named explicitly
@@ -49,41 +52,63 @@ jobs:
             if [ "$attempt" -lt 3 ]; then sleep 10; fi
           done
           # The release PR: merged into main from this repository, with the
-          # `release` label and a `release: ` title.
-          title=$(printf '%s' "$merged" | jq -r '[.[] | select(.base.ref == "main" and .head.repo.full_name == env.GITHUB_REPOSITORY
-                   and any(.labels[]; .name == "release") and (.title | startswith("release: ")))] | first // empty | .title')
-          if [ -z "$title" ]; then
+          # `release` label and a `release: ` or `release(agentcore): ` title.
+          release=$(printf '%s' "$merged" | jq -r '[.[] | select(.base.ref == "main" and .head.repo.full_name == env.GITHUB_REPOSITORY
+                   and any(.labels[]; .name == "release") and (.title | startswith("release: ") or startswith("release(agentcore): ")))] | first // empty | "\(.number) \(.title)"')
+          if [ -z "$release" ]; then
             echo "$MERGE_SHA is not the merge commit of a labelled release PR; nothing to tag"
             exit 0
           fi
-          echo "title=$title" >> "$GITHUB_OUTPUT"
-      - name: Version from build.zig.zon at the merge commit must match the title
+          {
+            echo "title=${release#* }"
+            echo "number=${release%% *}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Version at the merge commit must match the title
         id: version
         if: steps.pr.outputs.title != ''
         env:
           PR_TITLE: ${{ steps.pr.outputs.title }}
         run: |
           set -euo pipefail
-          version="${PR_TITLE#release: }"
+          if [[ "$PR_TITLE" == "release(agentcore): "* ]]; then
+            version="${PR_TITLE#release(agentcore): }"
+            source=sdk/VERSION
+            tag="agentcore-v$version"
+            message="metask-agentcore $version"
+          else
+            version="${PR_TITLE#release: }"
+            source=build.zig.zon
+            tag="$version"
+            message="metacodes $version"
+          fi
           if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo "title version '$version' is not a bare X.Y.Z" >&2; exit 1
           fi
-          zon=$(gh api "repos/${GITHUB_REPOSITORY}/contents/build.zig.zon?ref=${MERGE_SHA}" --jq .content | base64 -d)
-          declared=$(printf '%s' "$zon" | sed -nE 's/.*\.version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' | head -1)
-          if [ "$declared" != "$version" ]; then
-            echo "build.zig.zon at $MERGE_SHA declares '$declared', PR title says '$version'" >&2; exit 1
+          content=$(gh api "repos/${GITHUB_REPOSITORY}/contents/${source}?ref=${MERGE_SHA}" --jq .content | base64 -d)
+          if [ "$source" = sdk/VERSION ]; then
+            declared=$(printf '%s' "$content" | tr -d '\r\n')
+          else
+            declared=$(printf '%s' "$content" | sed -nE 's/.*\.version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' | head -1)
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$declared" != "$version" ]; then
+            echo "$source at $MERGE_SHA declares '$declared', PR title says '$version'" >&2; exit 1
+          fi
+          {
+            echo "tag=$tag"
+            echo "message=$message"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
       - name: Create the annotated tag at the merge commit (fail on a mismatched existing tag)
         if: steps.pr.outputs.title != ''
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+          MESSAGE: ${{ steps.version.outputs.message }}
         run: |
           set -euo pipefail
           # matching-refs answers 200 with [] when the tag is absent. The
           # single-ref endpoint answers 404 instead, and gh prints that error
           # body on stdout, which the 0.2.0 run read as an existing tag.
-          ref=$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/${VERSION}" --jq ".[] | select(.ref == \"refs/tags/${VERSION}\") | \"\(.object.type) \(.object.sha)\"")
+          ref=$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/${TAG}" --jq ".[] | select(.ref == \"refs/tags/${TAG}\") | \"\(.object.type) \(.object.sha)\"")
           if [ -n "$ref" ]; then
             type=${ref%% *}
             existing=${ref#* }
@@ -91,19 +116,40 @@ jobs:
               existing=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${existing}" --jq .object.sha)
             fi
             if [ "$existing" != "$MERGE_SHA" ]; then
-              echo "tag $VERSION already exists at $existing, but the release PR merged as $MERGE_SHA; refusing" >&2; exit 1
+              echo "tag $TAG already exists at $existing, but the release PR merged as $MERGE_SHA; refusing" >&2; exit 1
             fi
-            echo "tag $VERSION already points at $MERGE_SHA; nothing to create"
+            echo "tag $TAG already points at $MERGE_SHA; nothing to create"
             exit 0
           fi
-          tag_sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags" -f tag="$VERSION" -f message="metacodes $VERSION" -f object="$MERGE_SHA" -f type=commit --jq .sha)
-          gh api "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${VERSION}" -f sha="$tag_sha" >/dev/null
-          echo "created tag $VERSION -> $MERGE_SHA"
+          tag_sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags" -f tag="$TAG" -f message="$MESSAGE" -f object="$MERGE_SHA" -f type=commit --jq .sha)
+          gh api "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${TAG}" -f sha="$tag_sha" >/dev/null
+          echo "created tag $TAG -> $MERGE_SHA"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: startsWith(steps.version.outputs.tag, 'agentcore-v')
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: AgentCore inputs at the merge commit must match the ledger
+        if: startsWith(steps.version.outputs.tag, 'agentcore-v')
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          set -euo pipefail
+          if findings=$(python3 scripts/agentcore_release.py --repo-root . release-check --version "$VERSION" 2>&1); then
+            printf '%s\n' "$findings"
+            exit 0
+          fi
+          printf '%s\n' "$findings" >&2
+          body=$(printf 'Tagged, not released: `main` changed the AgentCore inputs while this PR waited, so the merge commit %s is not the AgentCore %s that `sdk/agentcore-releases.json` records.\n\n```\n%s\n```\n\n`release.yml` was not started and %s stays unreleased; the tag is kept so the reopen can find it. Reopen (`python3 scripts/release_cut.py --agentcore --reopen`) and cut the next version from `main`.\n' \
+            "$MERGE_SHA" "$VERSION" "$findings" "$VERSION")
+          gh pr comment "$PR_NUMBER" --repo "$GH_REPO" --body "$body"
+          exit 1
       - name: Start release.yml for the tag
         # A tag created with the repository token does not fire release.yml's
         # push trigger (recursion guard); workflow_dispatch is the documented
         # exception. The run uses the workflow file at the tag.
         if: steps.pr.outputs.title != ''
         env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: gh workflow run release.yml --repo "$GH_REPO" --ref "$VERSION" -f tag="$VERSION" -f dry_run=false
+          TAG: ${{ steps.version.outputs.tag }}
+        run: gh workflow run release.yml --repo "$GH_REPO" --ref "$TAG" -f tag="$TAG" -f dry_run=false

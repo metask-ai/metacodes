@@ -269,7 +269,9 @@ test "L2 runner: on the Metask provider each completed request leaves one ledger
     defer server.stop();
 
     const a = scratch.arena();
-    const out = try scratch.run(&.{}, &.{ "--state-dir", scratch.state, "--provider", "metask", "--api-key", "sk-ledger", "--base-url", try server.urlOwned(a), "--model", "ledger-model", "-p", "say hi" });
+    const url = try server.urlOwned(a);
+    const origin = url[0 .. std.mem.indexOf(u8, url, "/v1/") orelse url.len];
+    const out = try scratch.run(&.{try std.fmt.allocPrint(a, "METASK_GATEWAY_URL={s}", .{origin})}, &.{ "--state-dir", scratch.state, "--provider", "metask", "--api-key", "sk-ledger", "--base-url", url, "--model", "ledger-model", "-p", "say hi" });
     try std.testing.expectEqual(@as(i32, 0), out.exit_code);
     try std.testing.expectEqual(@as(usize, 1), server.requestCount());
 
@@ -287,7 +289,7 @@ test "L2 runner: on the Metask provider each completed request leaves one ledger
     try std.testing.expect(record.get("output_tokens").?.integer > 0);
 }
 
-test "L2 runner: a provider other than Metask writes no Metask ledger" {
+test "L2 runner: a route without a Metask gateway writes no Metask ledger" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var scratch: Scratch = undefined;
     try scratch.init();
@@ -300,4 +302,51 @@ test "L2 runner: a provider other than Metask writes no Metask ledger" {
     try std.testing.expectEqual(@as(i32, 0), out.exit_code);
     const path = try std.fs.path.join(a, &.{ scratch.state, "ledger", "metask.ndjson" });
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
+}
+
+test "L2 runner: the Metask provider routed outside its gateway writes no Metask ledger" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var scratch: Scratch = undefined;
+    try scratch.init();
+    defer scratch.deinit();
+    var server = try harness.MockServer.startCassette(&.{QUICK_REPLY}, 0);
+    defer server.stop();
+
+    const a = scratch.arena();
+    const out = try scratch.run(&.{"METASK_GATEWAY_URL=https://gw.example.com"}, &.{ "--state-dir", scratch.state, "--provider", "metask", "--api-key", "sk-ledger", "--base-url", try server.urlOwned(a), "--model", "ledger-model", "-p", "say hi" });
+    try std.testing.expectEqual(@as(i32, 0), out.exit_code);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    const path = try std.fs.path.join(a, &.{ scratch.state, "ledger", "metask.ndjson" });
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
+}
+
+test "L2 runner: a custom provider under the Metask gateway writes a Metask ledger record" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var scratch: Scratch = undefined;
+    try scratch.init();
+    defer scratch.deinit();
+    var server = try harness.MockServer.startCassette(&.{QUICK_REPLY}, 0);
+    defer server.stop();
+
+    const a = scratch.arena();
+    const url = try server.urlOwned(a);
+    const origin = url[0 .. std.mem.indexOf(u8, url, "/v1/") orelse url.len];
+    const config = try std.fmt.allocPrint(a,
+        \\{{"custom_providers": {{"house-relay": {{
+        \\  "credential_kinds": ["api_key"],
+        \\  "channels": [{{"id":"messages","base_url":"{s}","protocol":"anthropic_messages"}}],
+        \\  "models": [{{"request_model_id":"ledger-model"}}]}}}}}}
+    , .{origin});
+    try scratch.tmp.dir.writeFile(io, .{ .sub_path = "state/config.json", .data = config });
+    const out = try scratch.run(&.{try std.fmt.allocPrint(a, "METASK_GATEWAY_URL={s}", .{origin})}, &.{ "--state-dir", scratch.state, "--provider", "house-relay", "--api-key", "sk-ledger", "--model", "ledger-model", "-p", "say hi" });
+    try std.testing.expectEqual(@as(i32, 0), out.exit_code);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    const ledger = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ scratch.state, "ledger", "metask.ndjson" }), a, .limited(1 << 20));
+    var lines = std.mem.tokenizeScalar(u8, ledger, '\n');
+    const line = lines.next() orelse return error.NoLedgerRecord;
+    try std.testing.expect(lines.next() == null);
+    const record = (try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{})).object;
+    try std.testing.expectEqualStrings("metask", record.get("provider_id").?.string);
+    try std.testing.expectEqualStrings("anthropic_messages", record.get("protocol").?.string);
+    try std.testing.expectEqualStrings("completed", record.get("outcome").?.string);
 }

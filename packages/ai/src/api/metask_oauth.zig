@@ -59,6 +59,73 @@ pub fn modelGateway(stored: ?[]const u8) Error!?[]const u8 {
     return origin;
 }
 
+pub fn usesGateway(allocator: std.mem.Allocator, state_root: []const u8, base_url: ?[]const u8) bool {
+    const base = std.mem.trimEnd(u8, base_url orelse return false, "/");
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var stored: ?[]const u8 = null;
+    if (oauth.Session.initHome(scratch, state_root, provider_ids.Slug.lit("metask"))) |opened| {
+        var session = opened;
+        defer session.deinit();
+        if (session.load() catch false) {
+            if (session.tokens) |tokens| if (tokens.gateway_url) |url| {
+                stored = scratch.dupe(u8, url) catch null;
+            };
+        }
+    } else |_| {}
+    const gateway = (modelGateway(stored) catch null) orelse return false;
+    if (!std.mem.startsWith(u8, base, gateway)) return false;
+    return base.len == gateway.len or base[gateway.len] == '/';
+}
+
+test "Metask ledger routing follows the stored gateway and environment override" {
+    const a = std.testing.allocator;
+    const paths = @import("platform").paths;
+    const names = [_][*:0]const u8{ "METASK_GATEWAY_URL", "METACODES_OAUTH_DIR" };
+    var saved: [names.len]?[:0]u8 = @splat(null);
+    for (names, 0..) |name, i| {
+        if (std.c.getenv(name)) |raw| saved[i] = try a.dupeZ(u8, std.mem.span(raw));
+    }
+    defer for (names, saved) |name, value| {
+        if (value) |previous| {
+            paths.setEnv(name, previous.ptr);
+            a.free(previous);
+        } else paths.unsetEnv(name);
+    };
+    for (names) |name| paths.unsetEnv(name);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(std.testing.io, &root);
+    const state_root = root[0..len];
+    try std.testing.expect(!usesGateway(a, state_root, "https://gw.example.com/v1/messages"));
+
+    var session = try oauth.Session.initHome(a, state_root, provider_ids.Slug.lit("metask"));
+    defer session.deinit();
+    try session.importOutcome(.{
+        .access_token = "test-access",
+        .refresh_token = "test-refresh",
+        .expires_in_seconds = 600,
+        .gateway_url = "https://gw.example.com/",
+    }, 0);
+    for ([_][]const u8{ "https://gw.example.com", "https://gw.example.com/", "https://gw.example.com/v1/messages" }) |url| {
+        try std.testing.expect(usesGateway(a, state_root, url));
+    }
+    for ([_][]const u8{ "https://gw.example.comX", "https://gw.example.com.evil/v1/messages", "https://relay.example.com/v1/messages" }) |url| {
+        try std.testing.expect(!usesGateway(a, state_root, url));
+    }
+    try std.testing.expect(!usesGateway(a, state_root, null));
+
+    paths.setEnv("METASK_GATEWAY_URL", "https://override.example.com/");
+    try std.testing.expect(!usesGateway(a, state_root, "https://gw.example.com/v1/messages"));
+    try std.testing.expect(usesGateway(a, state_root, "https://override.example.com/v1/messages"));
+    try std.testing.expect(usesGateway(a, "", "https://override.example.com"));
+    paths.setEnv("METASK_GATEWAY_URL", "https://override.example.com/v1/messages");
+    try std.testing.expect(!usesGateway(a, state_root, "https://override.example.com/v1/messages"));
+}
+
 pub fn deviceCodeUrl(site: []const u8, buffer: []u8) ![]const u8 {
     return std.fmt.bufPrint(buffer, "{s}/api/oauth/device/code", .{std.mem.trimEnd(u8, site, "/")});
 }

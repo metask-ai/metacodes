@@ -1,4 +1,4 @@
-agentcore.h sha256 d4a619df1986457d4438a065dec2a6c76015e9d0678657a01d0da70131d3ccac
+agentcore.h sha256 c50d1a3ecab5636b03f0a75872cac989cc433d40fdaf5cbab2ef9954bf457d8c
 
 opaque metask_agentcore_runtime
 
@@ -677,7 +677,7 @@ struct metask_agentcore_session_api_v1 size 80 align 8
     64   8 request_background: metask_agentcore_session_abort_compact_fn_v1
     72   8 run_input_constrained: metask_agentcore_session_run_input_constrained_fn_v1
 
-struct metask_agentcore_session_control_api_v1 size 160 align 8
+struct metask_agentcore_session_control_api_v1 size 168 align 8
      0   4 struct_size: u32
      4   4 reserved0: u32
      8   8 restore: metask_agentcore_session_restore_fn_v1
@@ -699,6 +699,7 @@ struct metask_agentcore_session_control_api_v1 size 160 align 8
    136   8 append_input: metask_agentcore_session_append_input_fn_v1
    144   8 initialize: metask_agentcore_session_initialize_fn_v1
    152   8 export_state: metask_agentcore_session_export_checkpoint_fn_v1
+   160   8 rollback_for_retry: metask_agentcore_session_json_request_fn_v1
 
 struct metask_agentcore_skill_api_v1 size 40 align 8
      0   4 struct_size: u32
@@ -884,6 +885,7 @@ const METASK_AGENTCORE_STATUS_CONFIG_CONFLICT = 34
 const METASK_AGENTCORE_PROVIDER_ANTHROPIC = 1
 const METASK_AGENTCORE_PROVIDER_OPENAI = 2
 const METASK_AGENTCORE_PROVIDER_GEMINI = 3
+const METASK_AGENTCORE_PROVIDER_BEDROCK = 4
 const METASK_AGENTCORE_PROTOCOL_DEFAULT = 0
 const METASK_AGENTCORE_OPENAI_PROTOCOL_RESPONSES = 1
 const METASK_AGENTCORE_PERMISSION_DEFAULT = 1

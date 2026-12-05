@@ -25,6 +25,18 @@ pub const RouteStrings = struct {
     /// The generation before, still readable.
     retired_endpoint: ?[]u8 = null,
     retired_secret: ?[]u8 = null,
+    web_search: ?OwnedWebSearch = null,
+    retired_web_search: ?OwnedWebSearch = null,
+
+    pub const OwnedWebSearch = struct {
+        url: []u8,
+        model: []u8,
+
+        fn free(self: OwnedWebSearch, allocator: std.mem.Allocator) void {
+            allocator.free(self.url);
+            allocator.free(self.model);
+        }
+    };
 
     pub fn init(allocator: std.mem.Allocator) RouteStrings {
         return .{ .allocator = allocator };
@@ -44,6 +56,12 @@ pub const RouteStrings = struct {
         self.releaseRetiredSecret();
         self.retired_secret = self.secret;
         self.secret = secret;
+    }
+
+    pub fn installWebSearch(self: *RouteStrings, web_search: ?OwnedWebSearch) void {
+        if (self.retired_web_search) |old| old.free(self.allocator);
+        self.retired_web_search = self.web_search;
+        self.web_search = web_search;
     }
 
     fn retire(self: *RouteStrings) void {
@@ -69,6 +87,8 @@ pub const RouteStrings = struct {
     pub fn deinit(self: *RouteStrings) void {
         if (self.endpoint) |value| self.allocator.free(value);
         if (self.retired_endpoint) |value| self.allocator.free(value);
+        if (self.web_search) |value| value.free(self.allocator);
+        if (self.retired_web_search) |value| value.free(self.allocator);
         for ([_]?[]u8{ self.secret, self.retired_secret }) |value| {
             if (value) |owned| {
                 std.crypto.secureZero(u8, owned);

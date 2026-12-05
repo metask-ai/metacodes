@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
-"""AgentCore's half of a main-project release: choose and finalize its version,
-decide whether its artifacts are built or reused, package its language SDKs, and
-refuse a release whose deliverables are not one consistent AgentCore.
+"""AgentCore's own release: choose and finalize its version, package its
+language SDKs, and refuse a release whose deliverables are not one consistent
+AgentCore, or a main-project release that carries any of them.
 
-Design: doc/RELEASE_AUTOMATION_DESIGN.md §2a. The cut (`release_cut.py`) calls
-`plan_cut` and `apply_cut`, the reopen `apply_reopen`, and the fast path
-(`release_fast_path.py`) `apply_cut` / `apply_reopen` again to regenerate the same
-bytes from the base. `release.yml` drives the subcommands:
+Design: doc/RELEASE_AUTOMATION_DESIGN.md §2a. The AgentCore cut
+(`release_cut.py --agentcore`) calls `plan_cut` and `apply_cut`, its reopen
+`apply_reopen`, and the fast path (`release_fast_path.py`) `apply_cut` /
+`apply_reopen` again to regenerate the same bytes from the base. `release.yml`
+drives the subcommands:
 
-  release-mode            AGENTCORE_REUSE_FROM for the later steps
   package-languages       wheel, and the Node package on POSIX, from a built bundle
-  fetch-reused            the built main release's artifacts for one target
   fetch-published-sums    every published release's SHA256SUMS
   verify-dist             the door: nothing is drafted unless this passes
 
 `agentcore-dev.yml` and AgentCore's consumers use the locked-bundle commands
 (§2b): `lock` prints the lock entry of an archive or a published bundle, and
 `fetch-bundle` downloads the bundle a lock entry pins, verifies it and unpacks it.
-`check_version_state.py` calls `state_findings` on every PR; `rehearse` builds and
+`check_version_state.py` calls `state_findings` on every PR; `release-check`
+refuses a tree whose inputs moved past the ledger entry of a release, before
+`release-tag.yml` tags it and on every open AgentCore release PR merged with a
+new `main` (`agentcore-release-base.yml`); `rehearse` builds and
 checks a formal release of the current tree in a scratch worktree, tagged locally
 and never pushed. Python 3.9, stdlib only; every external command is an argv list.
 Tests: scripts/tests/test_agentcore_release.py.
@@ -66,6 +68,7 @@ INPUT_FILES = {
     "scripts/stage_ripgrep_binary.py",
     "scripts/stage_tinykg_binary.py",
     "scripts/stage_busybox_binary.py",
+    "tests/agentcore_artifact_consumer/manifest_contract.zig",
 }
 INPUT_PREFIXES = ("build/", "src/", "packages/", "lib/", "sdk/", "vendor/ripgrep/", "vendor/quickjs/", "vendor/tinykg/", "vendor/busybox/", "deps/")
 # What moves on every release without changing what AgentCore is: its own version
@@ -82,6 +85,7 @@ VERSION_LINES = {
     common.ZON: common.ZON_VERSION_RE,
 }
 MIGRATION_HEADING = "### Migration"
+PRODUCTS = ("agentcore", "metacodes")
 
 CHECKSUM_SUFFIX = ".sha256"
 
@@ -127,10 +131,6 @@ def input_digest(root: Path) -> str:
 
 @dataclass(frozen=True)
 class CutPlan:
-    """What the cut will do for AgentCore. `built` builds `version` for this main
-    release; `reused` keeps the latest release's version and artifacts."""
-
-    kind: str
     version: str
     abi_revision: int
     level: str
@@ -143,10 +143,10 @@ def changed_abi(ledger: contract.Ledger, revision: int) -> bool:
 
 
 def plan_cut(root: Path, level_arg: str = "auto", force: bool = False, messages: Optional[Callable[[str], Sequence[str]]] = None) -> CutPlan:
-    """Select the version. `messages(main_tag)` returns the commits touching the
-    inputs since that main release; the level comes from them as it does for the
-    main project, and a change no commit type explains is still a patch, because
-    new bytes may never reuse an old version."""
+    """Select the version. `messages(tag)` returns the commits touching the
+    inputs since the tag that built the latest release; the level comes from them
+    as it does for the main project, and a change no commit type explains is still
+    a patch, because new bytes may never reuse an old version."""
     ledger = contract.load_ledger(root)
     revision = contract.abi_revision(root)
     floor_text = contract.sdk_version(root)
@@ -157,28 +157,25 @@ def plan_cut(root: Path, level_arg: str = "auto", force: bool = False, messages:
     if latest is None:
         if level_arg != "auto" and not force:
             raise CutError(f"no AgentCore release yet: the first one is the {floor_text} floor; --agentcore-level needs --force-level")
-        return CutPlan("built", common.fmt(floor), revision, "first", "first formal release, at the -dev floor")
+        return CutPlan(common.fmt(floor), revision, "first", "first formal release, at the -dev floor")
     if input_digest(root) == latest.input_digest:
-        if level_arg != "auto":
-            raise CutError(f"AgentCore is unchanged since {latest.version}, so it keeps that version; drop --agentcore-level")
-        return CutPlan("reused", latest.version, revision, "none", f"inputs unchanged since {latest.version}")
-    derived, _ = common.derive_level(list(messages(latest.built_by)) if messages else [])
+        raise CutError(f"AgentCore is unchanged since {latest.version}; there is nothing to release")
+    derived, _ = common.derive_level(list(messages(latest.tag)) if messages else [])
     if common.LEVELS.index(derived) < common.LEVELS.index("patch"):
         derived = "patch"
     if changed_abi(ledger, revision) and common.LEVELS.index(derived) < common.LEVELS.index("minor"):
         derived = "minor"
     level = derived if level_arg == "auto" else level_arg
     if level_arg != "auto" and not force and common.LEVELS.index(level_arg) < common.LEVELS.index(derived):
-        raise CutError(f"--agentcore-level {level_arg} is below the derived level {derived}; add --force-level to override")
+        raise CutError(f"--level {level_arg} is below the derived level {derived}; add --force-level to override")
     version = common.fmt(max(common.bump(contract.parse(latest.version), level), floor))
-    return CutPlan("built", version, revision, level, f"inputs changed since {latest.version}")
+    return CutPlan(version, revision, level, f"inputs changed since {latest.version}")
 
 
-def apply_cut(root: Path, version: str, main_version: str, date: str) -> str:
+def apply_cut(root: Path, version: str, date: str) -> None:
     """Finalize AgentCore in a checkout that carries `-dev`: the packages, the
-    ledger and, for a built release, its changelog. Refuses every version the
-    rules forbid, so a hand-made bump cannot regenerate through the fast path.
-    Returns `built` or `reused`."""
+    ledger and its changelog. Refuses every version the rules forbid, so a
+    hand-made bump cannot regenerate through the fast path."""
     if not contract.BARE_RE.match(version):
         raise CutError(f"a formal AgentCore release needs a final X.Y.Z, not {version!r}")
     floor_text = contract.sdk_version(root)
@@ -189,31 +186,25 @@ def apply_cut(root: Path, version: str, main_version: str, date: str) -> str:
     digest = input_digest(root)
     latest = ledger.latest
     if latest is not None and digest == latest.input_digest:
-        if version != latest.version:
-            raise CutError(f"AgentCore is unchanged since {latest.version}, so it keeps that version, not {version}")
-        updated = ledger.carrying(latest, main_version)
-        kind = "reused"
-    else:
-        if ledger.by_version(version) is not None:
-            raise CutError(f"AgentCore {version} is already released with other inputs; a changed AgentCore needs a new version")
-        if contract.parse(version) < contract.parse(floor_text):
-            raise CutError(f"AgentCore {version} is below the {floor_text} floor")
-        release = contract.Release(version, contract.abi_version(root), revision, digest, (main_version,))
-        updated = ledger.appended(release)
-        text, section = common.rewrite_changelog(
-            common.read(root, contract.SDK_CHANGELOG), version, date, contract.SDK_CHANGELOG, contract.SDK_SUBSECTIONS
+        raise CutError(f"AgentCore is unchanged since {latest.version}; there is nothing to release")
+    if ledger.by_version(version) is not None:
+        raise CutError(f"AgentCore {version} is already released with other inputs; a changed AgentCore needs a new version")
+    if contract.parse(version) < contract.parse(floor_text):
+        raise CutError(f"AgentCore {version} is below the {floor_text} floor")
+    release = contract.Release(version, contract.abi_version(root), revision, digest, contract.release_tag(version))
+    updated = ledger.appended(release)
+    text, section = common.rewrite_changelog(
+        common.read(root, contract.SDK_CHANGELOG), version, date, contract.SDK_CHANGELOG, contract.SDK_SUBSECTIONS
+    )
+    if changed_abi(ledger, revision) and not has_migration(section):
+        raise CutError(
+            f"{contract.SDK_CHANGELOG}: AgentCore {version} moves the ABI revision "
+            f"({latest.abi_revision} -> {revision}), so its '{common.UNRELEASED}' block needs a "
+            f"'{MIGRATION_HEADING}' entry telling Hosts what to change"
         )
-        if changed_abi(ledger, revision) and not has_migration(section):
-            raise CutError(
-                f"{contract.SDK_CHANGELOG}: AgentCore {version} moves the ABI revision "
-                f"({latest.abi_revision} -> {revision}), so its '{common.UNRELEASED}' block needs a "
-                f"'{MIGRATION_HEADING}' entry telling Hosts what to change"
-            )
-        common.write(root, contract.SDK_CHANGELOG, text)
-        kind = "built"
+    common.write(root, contract.SDK_CHANGELOG, text)
     contract.set_sdk_version(root, version)
     common.write(root, contract.LEDGER, contract.dump_ledger(updated))
-    return kind
 
 
 def has_migration(section: str) -> bool:
@@ -253,10 +244,11 @@ def ledger_at(root: Path, rev: str) -> Optional[contract.Ledger]:
     return contract.parse_ledger(proc.stdout.decode("utf-8"))
 
 
-def state_findings(root: Path, main_version: str, last_tag: Optional[str]) -> List[str]:
+def state_findings(root: Path, last_tags: Sequence[str]) -> List[str]:
     """The AgentCore half of the version state, on every PR: the same facts a
     release needs, checked long before one is cut. The ABI revision is read, not
-    pinned, so a bump on `main` is legal until the cut records it."""
+    pinned, so a bump on `main` is legal until the cut records it. The ledger at
+    each of `last_tags` must be a prefix of this one."""
     try:
         ledger = contract.load_ledger(root)
         version = contract.sdk_version(root)
@@ -264,41 +256,47 @@ def state_findings(root: Path, main_version: str, last_tag: Optional[str]) -> Li
         findings = contract.package_version_findings(root)
     except CutError as exc:
         return [str(exc)]
-    main_dev = main_version.endswith("-dev")
-    if main_dev != contract.is_dev(version):
-        findings.append(f"build.zig.zon is {main_version} but {contract.SDK_VERSION} is {version}: AgentCore is finalized and reopened with the main project")
     if contract.is_dev(version):
         latest = ledger.latest
         if latest is not None and contract.parse(version) <= contract.parse(latest.version):
             findings.append(f"{contract.SDK_VERSION} {version} is not above the released AgentCore {latest.version}")
     else:
-        findings.extend(release_state_findings(root, ledger, version, main_version))
-    if last_tag:
+        findings.extend(release_state_findings(root, ledger, version))
+    for tag in last_tags:
         try:
-            older = ledger_at(root, last_tag)
+            older = ledger_at(root, tag)
         except CutError as exc:
             older = None
-            findings.append(f"at tag {last_tag}: {exc}")
+            findings.append(f"at tag {tag}: {exc}")
         if older is not None:
             rewritten = contract.is_prefix_of(older, ledger)
             if rewritten:
-                findings.append(f"{rewritten} (since tag {last_tag}); released entries are immutable")
+                findings.append(f"{rewritten} (since tag {tag}); released entries are immutable")
     return findings
 
 
-def release_state_findings(root: Path, ledger: contract.Ledger, version: str, main_version: str) -> List[str]:
-    entry = ledger.by_main_release(main_version)
+def release_state_findings(root: Path, ledger: contract.Ledger, version: str) -> List[str]:
+    entry = ledger.by_version(version)
     if entry is None:
-        return [f"{contract.LEDGER} does not say which AgentCore main-project release {main_version} carries"]
+        return [f"{contract.LEDGER} has no AgentCore {version}, which {contract.SDK_VERSION} says this release is"]
     findings = []
-    if entry.version != version:
-        findings.append(f"{contract.LEDGER} says release {main_version} carries AgentCore {entry.version}, but {contract.SDK_VERSION} is {version}")
     revision = contract.abi_revision(root)
     if entry.abi_revision != revision:
         findings.append(f"{contract.LEDGER} maps AgentCore {entry.version} to ABI revision {entry.abi_revision}, but {contract.ABI_AUTHORITY} says {revision}")
     if input_digest(root) != entry.input_digest:
         findings.append(f"the AgentCore inputs differ from what {contract.LEDGER} records for {entry.version}: a changed AgentCore needs a new version")
     return findings
+
+
+def tag_findings(root: Path, version: str) -> List[str]:
+    try:
+        declared = contract.sdk_version(root)
+        ledger = contract.load_ledger(root)
+    except CutError as exc:
+        return [str(exc)]
+    if declared != version:
+        return [f"{contract.SDK_VERSION} says {declared}, not the released {version}"]
+    return release_state_findings(root, ledger, version)
 
 
 # ---------------------------------------------------------------- language packages
@@ -440,22 +438,11 @@ def package_languages(sdk_prefix: Path, dist: Path, node: bool, formal: bool, ro
     return made
 
 
-# ---------------------------------------------------------------- reuse
+# ---------------------------------------------------------------- published releases
 
 
-def release_mode(root: Path, main_version: str) -> str:
-    """The main release that built this AgentCore, when that is an earlier one;
-    empty when this release builds it (or this is a development build)."""
-    if main_version.endswith("-dev"):
-        return ""
-    entry = contract.load_ledger(root).by_main_release(main_version)
-    if entry is None:
-        raise CutError(f"{contract.LEDGER} does not say which AgentCore main-project release {main_version} carries")
-    return "" if entry.built_by == main_version else entry.built_by
-
-
-def sums_name(main_version: str) -> str:
-    return f"metacodes-{main_version}-SHA256SUMS"
+def sums_name(tag: str) -> str:
+    return f"metacodes-{tag}-SHA256SUMS"
 
 
 def parse_sums(text: str) -> Dict[str, str]:
@@ -473,48 +460,6 @@ Downloader = Callable[[str, str, Path], None]
 
 def gh_download(release: str, name: str, directory: Path) -> None:
     subprocess.run(["gh", "release", "download", release, "--pattern", name, "--dir", str(directory), "--clobber"], check=True)
-
-
-def fetch_reused(root: Path, main_version: str, target_id: str, dist: Path, download: Downloader = gh_download) -> List[Path]:
-    """Copy this target's artifacts of the reused AgentCore from the release that
-    built it, each proven against that release's SHA256SUMS. Absent means fail:
-    a reused AgentCore is delivered whole or the release stops here."""
-    entry = contract.load_ledger(root).by_main_release(main_version)
-    if entry is None or entry.built_by == main_version:
-        raise CutError(f"release {main_version} does not reuse an AgentCore")
-    with tempfile.TemporaryDirectory() as scratch:
-        work = Path(scratch)
-        name = sums_name(entry.built_by)
-        download(entry.built_by, name, work)
-        sums = parse_sums((work / name).read_text(encoding="ascii"))
-    dist.mkdir(parents=True, exist_ok=True)
-    made = []
-
-    def fetch(asset: str) -> Path:
-        digest = sums.get(asset)
-        if digest is None:
-            raise CutError(f"release {entry.built_by} has no {asset} to reuse for AgentCore {entry.version}")
-        download(entry.built_by, asset, dist)
-        path = dist / asset
-        if release_archive.sha256_file(path) != digest:
-            path.unlink()
-            raise CutError(f"{asset} downloaded from release {entry.built_by} is not the file its SHA256SUMS names")
-        write_sidecar(path)
-        made.append(path)
-        return path
-
-    suffix = ".zip" if "-windows-" in target_id else ".tar.gz"
-    archive = fetch(f"metask-agentcore-{entry.version}-{target_id}{suffix}")
-    members = read_archive(archive)
-    manifest = json.loads(members[f"metask-agentcore-{entry.version}-{target_id}/manifest.json"].decode("utf-8"))
-    tag = load_build_wheel().platform_tag(manifest["target"])
-    fetch(f"metacodes-{contract.python_version(entry.version)}-py3-none-{tag}.whl")
-    node = node_package_name(entry.version, target_id)
-    if node in sums:
-        fetch(node)
-    elif "-windows-" not in target_id:
-        raise CutError(f"release {entry.built_by} has no {node} to reuse for AgentCore {entry.version}")
-    return made
 
 
 def gh_json(argv: Sequence[str]):
@@ -627,7 +572,7 @@ def gh_candidates(pin: Pin, work: Path, root: Path = ROOT) -> Iterable[Path]:
         if entry is None:
             raise CutError(f"{contract.LEDGER} has no AgentCore {pin.version}")
         name = f"metask-agentcore-{pin.version}-{pin.target}{archive_suffix(pin.target)}"
-        subprocess.run(["gh", "release", "download", entry.built_by, "-R", pin.repository, "--pattern", name, "--dir", str(work), "--clobber"], check=True)
+        subprocess.run(["gh", "release", "download", entry.tag, "-R", pin.repository, "--pattern", name, "--dir", str(work), "--clobber"], check=True)
         yield work / name
         return
     query = f"repos/{pin.repository}/actions/workflows/{DEV_WORKFLOW}/runs?head_sha={pin.commit}&per_page=100"
@@ -818,7 +763,7 @@ def assets_in(dist: Path) -> List[Path]:
 def check_published(dist: Path, published_sums: Iterable[Path]) -> List[str]:
     """A published artifact keeps its bytes: the same asset name with another
     digest anywhere in the published history is a conflict. Covers every asset,
-    so a rebuilt AgentCore under a reused version cannot get past it."""
+    so a rebuilt AgentCore under a released version cannot get past it."""
     published: Dict[str, Tuple[str, str]] = {}
     for sums_path in published_sums:
         for name, digest in parse_sums(sums_path.read_text(encoding="ascii")).items():
@@ -865,7 +810,7 @@ def _check_agentcore_archive(path: Path, entry: contract.Release, expected_commi
     if manifest["source"]["dirty"] is not False:
         findings.append(f"{path.name} was built from a dirty tree")
     if expected_commit is not None and manifest["source"]["commit"] != expected_commit:
-        findings.append(f"{path.name} was built from {manifest['source']['commit']}, but AgentCore {entry.version} is built by {entry.built_by} at {expected_commit}")
+        findings.append(f"{path.name} was built from {manifest['source']['commit']}, but AgentCore {entry.version} is built by {entry.tag} at {expected_commit}")
     return manifest, members, findings
 
 
@@ -928,28 +873,29 @@ def _check_packaged_library(asset: str, members: Dict[str, bytes], prefix: str, 
     return []
 
 
+def is_agentcore_asset(path: Path) -> bool:
+    return path.name.startswith(("metask-agentcore-", "metacodes-node-")) or path.name.endswith(".whl")
+
+
 def verify_dist(
     root: Path,
     dist: Path,
-    main_version: str,
+    version: str,
     commit_of: Callable[[str], Optional[str]],
     published_sums: Iterable[Path] = (),
-    sdk_only: bool = False,
     platform_tag: Optional[Callable[[dict], str]] = None,
 ) -> List[str]:
-    """Every deliverable of a formal release, read back from the files about to
-    be drafted: no development identifier, one AgentCore version with one ABI
-    across every archive and package, each package around the very library of its
-    archive, the source the ledger names, and nothing that contradicts a published
-    artifact. Returns the findings; `sdk_only` skips what only the main-project
-    units provide (the rehearsal)."""
-    findings = []
-    if not contract.BARE_RE.match(main_version):
-        return [f"main-project version {main_version!r} is not a final X.Y.Z; development builds are never drafted"]
-    ledger = contract.load_ledger(root)
-    entry = ledger.by_main_release(main_version)
+    """Every deliverable of a formal AgentCore release, read back from the files
+    about to be drafted: no development identifier, one AgentCore version with one
+    ABI across every archive and package, each package around the very library of
+    its archive, the source the ledger names, nothing of the main project, and
+    nothing that contradicts a published artifact. Returns the findings."""
+    if not contract.BARE_RE.match(version):
+        return [f"AgentCore version {version!r} is not a final X.Y.Z; development builds are never drafted"]
+    entry = contract.load_ledger(root).by_version(version)
     if entry is None:
-        return [f"{contract.LEDGER} does not say which AgentCore main-project release {main_version} carries"]
+        return [f"{contract.LEDGER} has no AgentCore {version}"]
+    findings = []
     for rel, problem in ((contract.SDK_VERSION, contract.sdk_version(root) != entry.version), (contract.ABI_AUTHORITY, contract.abi_revision(root) != entry.abi_revision)):
         if problem:
             findings.append(f"{rel} disagrees with the ledger entry of AgentCore {entry.version}")
@@ -960,12 +906,14 @@ def verify_dist(
     for path in assets:
         if "-dev" in path.name or ".dev0" in path.name or "+" in path.name:
             findings.append(f"{path.name} carries a development version or a commit hash; a formal release does not")
+        if not is_agentcore_asset(path):
+            findings.append(f"{path.name} is not an AgentCore deliverable; an AgentCore release carries nothing else")
     sdk_archives = [p for p in assets if p.name.startswith("metask-agentcore-")]
     if not sdk_archives:
         findings.append("this release has no AgentCore archive")
-    expected_commit = commit_of(entry.built_by)
+    expected_commit = commit_of(entry.tag)
     if expected_commit is None:
-        findings.append(f"no tag {entry.built_by}, the main release that builds AgentCore {entry.version}")
+        findings.append(f"no tag {entry.tag}, the release that builds AgentCore {entry.version}")
     tag_of = platform_tag or load_build_wheel().platform_tag
     wheel_libraries: Dict[str, str] = {}
     node_libraries: Dict[str, str] = {}
@@ -990,31 +938,36 @@ def verify_dist(
     node_targets = {p.name[len(f"metacodes-node-{entry.version}-") : -len(".tgz")] for p in nodes}
     for target in sorted(t for t in sdk_targets - node_targets if "-windows-" not in t):
         findings.append(f"this release has no Node package for {target}")
-    if not sdk_only:
-        findings.extend(_check_main_units(assets, main_version, entry, sdk_targets))
     findings.extend(check_published(dist, published_sums))
     return findings
 
 
-def _check_main_units(assets: Sequence[Path], main_version: str, entry: contract.Release, sdk_targets: Set[str]) -> List[str]:
+def verify_main_dist(root: Path, dist: Path, main_version: str, published_sums: Iterable[Path] = ()) -> List[str]:
+    if not contract.BARE_RE.match(main_version):
+        return [f"main-project version {main_version!r} is not a final X.Y.Z; development builds are never drafted"]
+    revision = contract.abi_revision(root)
     findings = []
     prefix = f"metacodes-{main_version}-"
+    assets = assets_in(dist)
+    for path in assets:
+        if is_agentcore_asset(path):
+            findings.append(f"{path.name} is an AgentCore deliverable; AgentCore is released under its own tag")
+        elif not path.name.startswith(prefix):
+            findings.append(f"{path.name} is not a metacodes {main_version} deliverable")
     units = [p for p in assets if p.name.startswith(prefix) and p.name.endswith((".tar.gz", ".zip")) and not p.name.endswith("-debug.tar.gz")]
     if not units:
         findings.append(f"this release has no metacodes {main_version} unit")
     for path in units:
         coordinate = path.name[: -len(".zip" if path.name.endswith(".zip") else ".tar.gz")]
-        target = coordinate[len(prefix) :]
-        if target not in sdk_targets:
-            findings.append(f"this release has no AgentCore archive for {target}")
         manifest_bytes = read_archive(path).get(f"{coordinate}/manifest.json")
         if manifest_bytes is None:
             findings.append(f"{path.name} has no manifest.json at its root")
             continue
         manifest = json.loads(manifest_bytes.decode("utf-8"))
-        revision = (manifest.get("contract") or {}).get("binary_abi_revision")
-        if revision != entry.abi_revision:
-            findings.append(f"{path.name} states ABI revision {revision}, but it ships with AgentCore {entry.version} at {entry.abi_revision}")
+        stated = (manifest.get("contract") or {}).get("binary_abi_revision")
+        if stated != revision:
+            findings.append(f"{path.name} states ABI revision {stated}, but {contract.ABI_AUTHORITY} at this release says {revision}")
+    findings.extend(check_published(dist, published_sums))
     return findings
 
 
@@ -1066,23 +1019,23 @@ def rehearse(root: Path, target: str, work: Path, zig: str = "zig", optimize: st
     build the stable archive through the real `agentcore:archive`, package the
     languages, and pass the door. Nothing leaves the scratch directory, and the
     worktree and the local tag are removed. Returns what happened: a tree that is
-    already a release, or would reuse one, has nothing to build."""
+    already a release, or whose AgentCore is unchanged, has nothing to build."""
     if not contract.is_dev(contract.sdk_version(root)):
         return f"nothing to rehearse: this tree already carries AgentCore {contract.sdk_version(root)}"
     tree = work / "tree"
     dist = work / "dist"
-    main_version = main_version_of(root).replace("-dev", "")
-    tagged = False
+    tag = None
     common.run(["git", "worktree", "add", "--detach", "--quiet", str(tree), "HEAD"], root)
     try:
+        ledger = contract.load_ledger(tree)
+        if ledger.latest is not None and input_digest(tree) == ledger.latest.input_digest:
+            return f"nothing to rehearse: AgentCore is unchanged since {ledger.latest.version}"
         plan = plan_cut(tree)
-        if plan.kind != "built":
-            return f"nothing to rehearse: this tree would reuse AgentCore {plan.version}"
-        _seed_rehearsal_changelog(tree, changed_abi(contract.load_ledger(tree), plan.abi_revision))
-        apply_cut(tree, plan.version, main_version, "2000-01-01")
+        _seed_rehearsal_changelog(tree, changed_abi(ledger, plan.abi_revision))
+        apply_cut(tree, plan.version, "2000-01-01")
         common.run(["git", "-c", "user.name=rehearsal", "-c", "user.email=rehearsal@metacodes.invalid", "commit", "-q", "-am", "rehearsal: formal AgentCore"], tree)
-        common.run(["git", "tag", main_version], tree)
-        tagged = True
+        tag = contract.release_tag(plan.version)
+        common.run(["git", "tag", tag], tree)
         prefix = work / "sdk"
         subprocess.run(
             [zig, "build", "agentcore:archive", f"-Dtarget={target}", f"-Doptimize={optimize}", "--prefix", str(prefix), f"-Dagentcore-archive-dir={dist}"],
@@ -1093,17 +1046,16 @@ def rehearse(root: Path, target: str, work: Path, zig: str = "zig", optimize: st
         findings = verify_dist(
             tree,
             dist,
-            main_version,
-            lambda tag: common.run(["git", "rev-parse", f"{tag}^{{commit}}"], tree).strip(),
-            sdk_only=True,
+            plan.version,
+            lambda name: common.run(["git", "rev-parse", f"{name}^{{commit}}"], tree).strip(),
         )
         if findings:
             raise CutError("the rehearsed release was refused:\n  " + "\n  ".join(findings))
         return f"rehearsed a formal AgentCore {plan.version} for {target}: {len(assets_in(dist))} deliverables passed"
     finally:
         subprocess.run(["git", "-C", str(root), "worktree", "remove", "--force", str(tree)], capture_output=True, check=False)
-        if tagged:
-            subprocess.run(["git", "-C", str(root), "tag", "-d", main_version], capture_output=True, check=False)
+        if tag is not None:
+            subprocess.run(["git", "-C", str(root), "tag", "-d", tag], capture_output=True, check=False)
 
 
 # ---------------------------------------------------------------- command line
@@ -1120,24 +1072,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo-root", type=Path, default=ROOT)
     commands = parser.add_subparsers(dest="command", required=True)
-    mode = commands.add_parser("release-mode", help="print the main release this one reuses AgentCore from, if any")
-    mode.add_argument("--github-env", type=Path)
     package = commands.add_parser("package-languages")
     package.add_argument("--sdk-prefix", type=Path, required=True)
     package.add_argument("--dist", type=Path, required=True)
     package.add_argument("--node", action="store_true")
-    fetch = commands.add_parser("fetch-reused")
-    fetch.add_argument("--target", required=True)
-    fetch.add_argument("--dist", type=Path, required=True)
     sums = commands.add_parser("fetch-published-sums")
     sums.add_argument("--out", type=Path, required=True)
+    sums.add_argument("--skip", required=True, help="the tag being released, whose draft is not yet published")
     door = commands.add_parser("verify-dist")
+    door.add_argument("--product", choices=PRODUCTS, required=True)
     door.add_argument("--dist", type=Path, required=True)
     door.add_argument("--published-sums", type=Path)
     run_it = commands.add_parser("rehearse")
     run_it.add_argument("--target", required=True)
     run_it.add_argument("--work", type=Path, required=True)
     commands.add_parser("digest", help="print the AgentCore input digest of this tree")
+    tagged = commands.add_parser("release-check", help="refuse a tree whose AgentCore inputs or version are not the ledger's entry for --version")
+    tagged.add_argument("--version", required=True)
     locked = commands.add_parser("fetch-bundle", help="download the bundle a lock entry pins, verify it and unpack it")
     locked.add_argument("--lock", type=Path, required=True)
     locked.add_argument("--out", type=Path, required=True)
@@ -1155,32 +1106,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         if args.command == "digest":
             print(input_digest(root))
-        elif args.command == "release-mode":
-            source = release_mode(root, main_version_of(root))
-            print(f"AGENTCORE_REUSE_FROM={source}")
-            if args.github_env:
-                with args.github_env.open("a", encoding="utf-8") as handle:
-                    handle.write(f"AGENTCORE_REUSE_FROM={source}\n")
+        elif args.command == "release-check":
+            findings = tag_findings(root, args.version)
+            if findings:
+                for finding in findings:
+                    print(f"agentcore_release: {finding}", file=sys.stderr)
+                return 1
+            print(f"the AgentCore inputs are what {contract.LEDGER} records for {args.version}")
         elif args.command == "package-languages":
             args.dist.mkdir(parents=True, exist_ok=True)
-            version = main_version_of(root)
-            for path in package_languages(args.sdk_prefix, args.dist, args.node, formal=not version.endswith("-dev"), root=root):
-                print(path)
-        elif args.command == "fetch-reused":
-            for path in fetch_reused(root, main_version_of(root), args.target, args.dist):
+            formal = not contract.is_dev(contract.sdk_version(root))
+            for path in package_languages(args.sdk_prefix, args.dist, args.node, formal=formal, root=root):
                 print(path)
         elif args.command == "fetch-published-sums":
-            for path in fetch_published_sums(args.out, main_version_of(root)):
+            for path in fetch_published_sums(args.out, args.skip):
                 print(path)
         elif args.command == "verify-dist":
             published = sorted(args.published_sums.glob("*-SHA256SUMS")) if args.published_sums else []
-            findings = verify_dist(
-                root,
-                args.dist,
-                main_version_of(root),
-                lambda tag: common.run(["git", "rev-parse", "--verify", "--quiet", f"{tag}^{{commit}}"], root, check=False).strip() or None,
-                published,
-            )
+            if args.product == "agentcore":
+                findings = verify_dist(
+                    root,
+                    args.dist,
+                    contract.sdk_version(root),
+                    lambda tag: common.run(["git", "rev-parse", "--verify", "--quiet", f"{tag}^{{commit}}"], root, check=False).strip() or None,
+                    published,
+                )
+            else:
+                findings = verify_main_dist(root, args.dist, main_version_of(root), published)
             if findings:
                 for finding in findings:
                     print(f"agentcore_release: {finding}", file=sys.stderr)

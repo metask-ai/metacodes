@@ -1021,6 +1021,43 @@ test "L2 web: without that setting the same message and /mode apply; disableAuto
     stopped = true;
 }
 
+test "L2 web: a bare /mode reports the mode in force and changes nothing (#1073)" {
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    var stopped = false;
+    defer if (!stopped) web.stop() catch {};
+
+    const requests_before = fx.mock.requestCount();
+    for (0..2) |_| {
+        var from = try getState(a, web.port);
+        defer from.deinit();
+        try std.testing.expectEqualStrings("default", from.str("permission_mode"));
+        try postCommand(a, web.port, "/mode");
+        const sse = try eventsFrom(a, web.port, &from, "\"command_result\"");
+        defer a.free(sse);
+        const lines = try dataLines(a, sse);
+        defer a.free(lines);
+        try std.testing.expectEqualStrings(
+            "{\"v\":1,\"type\":\"command_result\",\"data\":{\"command\":\"mode\",\"ok\":true,\"error_name\":null,\"message\":\"permission mode: default\"}}",
+            lines[try expectLine(lines, "\"command_result\"")],
+        );
+        try std.testing.expectEqual(@as(usize, 0), countLines(lines, "\"type\":\"config_changed\""));
+    }
+    var after = try getState(a, web.port);
+    defer after.deinit();
+    try std.testing.expectEqualStrings("default", after.str("permission_mode"));
+    try std.testing.expectEqual(requests_before, fx.mock.requestCount());
+
+    try web.stop();
+    stopped = true;
+    try std.testing.expectEqual(core.types_mod.PermissionMode.default, fx.app.permMode());
+}
+
 // ── the daemon driver: SessionHost + app_driver, over HTTP and UDS ───────────
 
 const SessionHost = cc.daemon_registry.SessionHost;
@@ -1368,7 +1405,7 @@ test "L2 web ABI events: idle task invalidation follows the completed Run withou
     try std.testing.expectEqual(@as(usize, 2), fx.mock.requestCount());
 }
 
-test "L2 web ABI events: unchanged and cycled modes are each announced once before acknowledgement without a Run" {
+test "L2 web ABI events: unchanged and changed modes are each announced once before acknowledgement without a Run" {
     const a = std.testing.allocator;
     var fx: AppFixture = undefined;
     try fx.setup(&.{TEXT_SSE});
@@ -1383,7 +1420,7 @@ test "L2 web ABI events: unchanged and cycled modes are each announced once befo
     try std.testing.expectEqual(@as(usize, 0), countLines(lines, "\"type\":\"user_message\""));
     try std.testing.expectEqual(@as(usize, 0), countLines(lines, "\"type\":\"run_done\""));
     try std.testing.expectEqual(@as(usize, 0), fx.mock.requestCount());
-    try postCommand(a, daemon.srv.port, "/mode");
+    try postCommand(a, daemon.srv.port, "/mode accept-edits");
     const cycled = try daemon.linesUntil(a, 0, "permission mode \xe2\x86\x92 accept_edits");
     defer freeLines(a, cycled);
     const changed = try expectLine(cycled, "{\"v\":1,\"type\":\"config_changed\",\"data\":{\"mode\":\"accept_edits\"}}");

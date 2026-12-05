@@ -139,7 +139,6 @@ test "L2 overrides: provider.setRequestOverrides → 后续请求 body 含字段
     var client = openai.OpenAIClient.init(a, io_rt.io(), "test-key", "gpt-4o", url);
     defer client.deinit();
 
-    // 模拟 /overrides top_p 0.8 命令
     var prov = client.provider();
     try prov.setRequestOverrides(.{ .top_p = 0.8 });
 

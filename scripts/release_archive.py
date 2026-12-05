@@ -10,8 +10,9 @@ manifest identity:
   cli        `metacodes-<version>-<target-id>`        from the CLI release manifest
              (release/manifest.schema.json)
   symbols    `metacodes-<version>-<target-id>-debug`  a Linux CLI unit's debug
-             symbols (`--debug-file`, from `-Drelease-symbols`), held as
-             `bin/metacodes.debug`. The unit's `bin/metacodes` must name it:
+             symbols (`--debug-file` and `--runner-debug-file`, from
+             `-Drelease-symbols`), held as `bin/metacodes.debug` and
+             `bin/metacodes-runner.debug`. Each executable must name its file:
              the same GNU build ID, and a `.gnu_debuglink` whose file name
              and CRC-32 match. The symbols are never part of the unit itself.
 
@@ -48,18 +49,13 @@ import unittest
 import zipfile
 import zlib
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path, PurePosixPath
 
 SAFE_COORDINATE = re.compile(r"^[0-9A-Za-z._+-]+$")
 ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 ZIP_COMPRESSION_LEVEL = 9
 KINDS = ("agentcore", "cli")
-EXECUTABLE_PATHS = frozenset({
-    "bin/metacodes", "bin/metacodes-runner", "bin/metacodes-fs-helper", "bin/rg", "bin/busybox",
-    "lib/libmetask_agentcore.so", "lib/libmetask_agentcore.dylib",
-    "vendor/tinykg/tinykg", "vendor/tinykg/tinykgd",
-    "libexec/metacodes/metacodes-formal-kernel", "libexec/metacodes/metacodes-project-kernel",
-})
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agentcore_contract  # noqa: E402  (same directory, stdlib only)
@@ -73,7 +69,24 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def sanitized_tar_info(info: tarfile.TarInfo) -> tarfile.TarInfo:
+def is_program(path: Path) -> bool:
+    with path.open("rb") as source:
+        header = source.read(18)
+    if header.startswith(b"#!"):
+        return True
+    if len(header) >= 18 and header[:4] == b"\x7fELF":
+        byte_order = {1: "little", 2: "big"}.get(header[5])
+        return byte_order is not None and int.from_bytes(header[16:18], byte_order) in (2, 3)
+    byte_order = {
+        b"\xfe\xed\xfa\xce": "big", b"\xce\xfa\xed\xfe": "little",
+        b"\xfe\xed\xfa\xcf": "big", b"\xcf\xfa\xed\xfe": "little",
+    }.get(header[:4])
+    if byte_order is not None:
+        return len(header) >= 16 and int.from_bytes(header[12:16], byte_order) in (2, 6)
+    return header[:4] in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca")
+
+
+def sanitized_tar_info(info: tarfile.TarInfo, mode: int = 0o644) -> tarfile.TarInfo:
     """Remove build-host identity and timestamps from a tar member."""
     info.uid = 0
     info.gid = 0
@@ -81,8 +94,7 @@ def sanitized_tar_info(info: tarfile.TarInfo) -> tarfile.TarInfo:
     info.gname = ""
     info.mtime = 0
     info.pax_headers = {}
-    relative = PurePosixPath(*PurePosixPath(info.name).parts[1:]).as_posix()
-    info.mode = 0o755 if info.isdir() or relative in EXECUTABLE_PATHS else 0o644
+    info.mode = 0o755 if info.isdir() else mode
     return info
 
 
@@ -103,8 +115,8 @@ class GitFacts:
 
     head_tag: str | None
     head_commit: str | None = None
-    # The main-project release the ledger says builds this AgentCore version.
-    agentcore_built_by: str | None = None
+    # The tag the ledger says builds this AgentCore version.
+    agentcore_tag: str | None = None
 
 
 def collect_git_facts(repo_root: Path, agentcore_version: str | None = None) -> GitFacts:
@@ -119,14 +131,14 @@ def collect_git_facts(repo_root: Path, agentcore_version: str | None = None) -> 
             return None
         return completed.stdout.strip() or None
 
-    built_by = None
+    agentcore_tag = None
     if agentcore_version is not None:
         entry = agentcore_contract.load_ledger(repo_root).by_version(agentcore_version)
-        built_by = None if entry is None else entry.built_by
+        agentcore_tag = None if entry is None else entry.tag
     return GitFacts(
         head_tag=git("describe", "--tags", "--exact-match", "HEAD"),
         head_commit=git("rev-parse", "HEAD"),
-        agentcore_built_by=built_by,
+        agentcore_tag=agentcore_tag,
     )
 
 
@@ -237,10 +249,10 @@ def enforce_channel(bundle: Bundle, git_facts: GitFacts | None) -> None:
     from a clean, tagged tree."""
     if bundle.channel == "pre":
         head_tag = None if git_facts is None else git_facts.head_tag
-        if bundle.kind == "agentcore" and head_tag is not None and agentcore_contract.BARE_RE.match(head_tag):
+        if bundle.kind == "agentcore" and head_tag is not None and agentcore_contract.RELEASE_TAG_RE.match(head_tag):
             raise ValueError(
                 f"AgentCore development version {bundle.version} on release tag {head_tag}: "
-                "a formal release carries a final AgentCore version (scripts/release_cut.py finalizes it)"
+                "a formal release carries a final AgentCore version (scripts/release_cut.py --agentcore finalizes it)"
             )
         return
     source = bundle.manifest.get("source") or {}
@@ -249,18 +261,18 @@ def enforce_channel(bundle: Bundle, git_facts: GitFacts | None) -> None:
     head_tag = None if git_facts is None else git_facts.head_tag
     if bundle.kind == "agentcore":
         head_commit = None if git_facts is None else git_facts.head_commit
-        built_by = None if git_facts is None else git_facts.agentcore_built_by
+        agentcore_tag = None if git_facts is None else git_facts.agentcore_tag
         if dirty is not False or not isinstance(commit, str) or commit != head_commit:
             raise ValueError(
                 f"stable AgentCore archives require a clean source tree at the manifest's commit "
                 f"(tree dirty={dirty!r}, manifest commit={commit!r}, HEAD={head_commit!r})"
             )
-        if head_tag is None or not agentcore_contract.BARE_RE.match(head_tag):
-            raise ValueError(f"stable AgentCore {bundle.version} archives only from a tagged main-project release (HEAD tag={head_tag!r})")
-        if built_by != head_tag:
+        if agentcore_tag is None:
+            raise ValueError(f"{agentcore_contract.LEDGER} has no AgentCore {bundle.version}; a stable archive is a released version")
+        if head_tag != agentcore_tag:
             raise ValueError(
-                f"AgentCore {bundle.version} is built by main-project release {built_by!r} according to "
-                f"{agentcore_contract.LEDGER}, not by {head_tag}: same version, same artifacts, so reuse them"
+                f"stable AgentCore {bundle.version} archives only at its tag {agentcore_tag} "
+                f"(the ledger's), not at HEAD tag {head_tag!r}"
             )
         return
     if dirty is not False or head_tag != bundle.version:
@@ -318,10 +330,8 @@ def gnu_build_id(sections: dict[str, bytes], label: str) -> str:
     return note[name_end:name_end + descsz].hex()
 
 
-def write_symbols_archive(bundle_root: Path, debug_file: Path, output_dir: Path, git_facts: GitFacts | None) -> tuple[Path, Path]:
-    """`metacodes-<version>-<target-id>-debug.tar.gz` holding the unit's
-    `bin/metacodes.debug`, refused unless the unit's executable names that
-    exact file (build ID, and .gnu_debuglink name and CRC-32)."""
+def write_symbols_archive(bundle_root: Path, debug_file: Path, output_dir: Path, git_facts: GitFacts | None,
+                          runner_debug_file: Path | None = None) -> tuple[Path, Path]:
     bundle_root = bundle_root.resolve()
     output_dir = output_dir.resolve()
     if output_dir == bundle_root or bundle_root in output_dir.parents:
@@ -330,31 +340,39 @@ def write_symbols_archive(bundle_root: Path, debug_file: Path, output_dir: Path,
     if bundle.target_os != "linux":
         raise ValueError(f"debug symbols are archived for Linux units only, not {bundle.target_os}")
     enforce_channel(bundle, git_facts)
-    executable = bundle_root / "bin" / "metacodes"
+    files = [("metacodes", debug_file), ("metacodes-runner", runner_debug_file or debug_file.with_name("metacodes-runner.debug"))]
+    for name, symbols in files:
+        validate_symbols(bundle_root, name, symbols)
+    return write_immutable(output_dir, f"{bundle.coordinate}-debug",
+                           [(symbols, f"bin/{name}.debug") for name, symbols in files], as_zip=False, file_mode=0o644)
+
+
+def validate_symbols(bundle_root: Path, name: str, debug_file: Path) -> None:
+    executable = bundle_root / "bin" / name
     exe_sections = elf_sections(executable)
     debug_sections = elf_sections(debug_file)
     if any(name.startswith(".debug_") for name in exe_sections):
-        raise ValueError("bin/metacodes still carries DWARF; the unit must ship the stripped executable")
+        raise ValueError(f"bin/{name} still carries DWARF; the unit must ship the stripped executable")
     if ".debug_info" not in debug_sections:
         raise ValueError(f"{debug_file.name} carries no .debug_info")
-    exe_id = gnu_build_id(exe_sections, "bin/metacodes")
+    exe_id = gnu_build_id(exe_sections, f"bin/{name}")
     debug_id = gnu_build_id(debug_sections, debug_file.name)
     if exe_id != debug_id:
-        raise ValueError(f"build ID mismatch: bin/metacodes {exe_id}, {debug_file.name} {debug_id}")
+        raise ValueError(f"build ID mismatch: bin/{name} {exe_id}, {debug_file.name} {debug_id}")
     link = exe_sections.get(".gnu_debuglink")
     if link is None:
-        raise ValueError("bin/metacodes has no .gnu_debuglink")
+        raise ValueError(f"bin/{name} has no .gnu_debuglink")
     link_name = link[:link.index(b"\0")].decode("ascii", "replace")
     link_crc, = struct.unpack_from("<I", link, len(link) - 4)
-    if link_name != "metacodes.debug":
-        raise ValueError(f"bin/metacodes links to {link_name!r}, not metacodes.debug")
+    if link_name != f"{name}.debug":
+        raise ValueError(f"bin/{name} links to {link_name!r}, not {name}.debug")
     actual_crc = zlib.crc32(debug_file.read_bytes()) & 0xFFFFFFFF
     if link_crc != actual_crc:
-        raise ValueError(f"{debug_file.name} CRC-32 {actual_crc:08x} is not the {link_crc:08x} bin/metacodes links to")
-    return write_immutable(output_dir, f"{bundle.coordinate}-debug", [(debug_file, "bin/metacodes.debug")], as_zip=False)
+        raise ValueError(f"{debug_file.name} CRC-32 {actual_crc:08x} is not the {link_crc:08x} bin/{name} links to")
 
 
-def write_immutable(output_dir: Path, coordinate: str, members: list[tuple[Path, str]], as_zip: bool) -> tuple[Path, Path]:
+def write_immutable(output_dir: Path, coordinate: str, members: list[tuple[Path, str]], as_zip: bool,
+                    file_mode: int | None = None) -> tuple[Path, Path]:
     """`<coordinate>.zip|.tar.gz` holding each (file, path) under
     `<coordinate>/`, plus its `.sha256` sidecar; never replaced once written."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -377,7 +395,8 @@ def write_immutable(output_dir: Path, coordinate: str, members: list[tuple[Path,
                 filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=ZIP_COMPRESSION_LEVEL
             ) as compressed, tarfile.open(fileobj=compressed, mode="w", format=tarfile.PAX_FORMAT) as archive:
                 for path, relative in members:
-                    archive.add(path, arcname=f"{coordinate}/{relative}", recursive=False, filter=sanitized_tar_info)
+                    mode = file_mode if file_mode is not None else (0o755 if path.is_file() and is_program(path) else 0o644)
+                    archive.add(path, arcname=f"{coordinate}/{relative}", recursive=False, filter=partial(sanitized_tar_info, mode=mode))
 
         digest = sha256_file(temporary)
         if archive_path.exists() or checksum_path.exists():
@@ -420,7 +439,7 @@ COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
 
 def _sdk_fixture(root: Path, target_os: str, target_id: str, version: str = "0.1.0-dev+0123456789ab", revision: int = 26,
-                 commit: str = COMMIT, overrides: dict[str, str] | None = None, architecture: str = "x86_64", abi: str = "gnu") -> Path:
+                 commit: str = COMMIT, overrides: dict[str, str | bytes] | None = None, architecture: str = "x86_64", abi: str = "gnu") -> Path:
     """A bundle whose every member describes one release; `overrides` replaces a
     member's text afterwards, with the manifest digest following it, so a test
     states exactly which file disagrees."""
@@ -435,14 +454,14 @@ def _sdk_fixture(root: Path, target_os: str, target_id: str, version: str = "0.1
         "bindings/rust/Cargo.toml": f'[package]\nversion = "{version}"\n',
         "bindings/rust/Cargo.lock": f'version = 4\n\n[[package]]\nversion = "{version}"\n',
         "README.md": f"# metask-agentcore {version}\n\nRevision {revision} exposes the tables.\n",
-        f"lib/{library}": f"library {version} {target_id}\n",
+        f"lib/{library}": _program_fixture(target_os, shared=True),
     }
     members.update(overrides or {})
     files = []
-    for relative, text in members.items():
+    for relative, content in members.items():
         payload = bundle.joinpath(*PurePosixPath(relative).parts)
         payload.parent.mkdir(parents=True, exist_ok=True)
-        payload.write_bytes(text.encode("utf-8"))
+        payload.write_bytes(content.encode("utf-8") if isinstance(content, str) else content)
         files.append({"path": relative, "sha256": sha256_file(payload)})
     manifest = {
         "schema_version": 1,
@@ -460,11 +479,11 @@ def _sdk_fixture(root: Path, target_os: str, target_id: str, version: str = "0.1
 
 
 def _cli_fixture(root: Path, target_os: str, target_id: str, version: str, channel: str, dirty: bool = False,
-                 executable_bytes: bytes = b"metacodes") -> Path:
+                 executable_bytes: bytes | None = None) -> Path:
     bundle = root / "cli-bundle"
     executable = bundle / "bin" / ("metacodes.exe" if target_os == "windows" else "metacodes")
     executable.parent.mkdir(parents=True)
-    executable.write_bytes(executable_bytes)
+    executable.write_bytes(_program_fixture(target_os) if executable_bytes is None else executable_bytes)
     manifest = {
         "schema_version": 2,
         "vendor": "metask",
@@ -478,8 +497,8 @@ def _cli_fixture(root: Path, target_os: str, target_id: str, version: str, chann
     return bundle
 
 
-def _elf(sections: dict[str, bytes]) -> bytes:
-    """A 64-bit little-endian ELF holding exactly `sections` (plus the null
+def _elf(sections: dict[str, bytes], elf_type: int = 2, byte_order: str = "<") -> bytes:
+    """A 64-bit ELF holding exactly `sections` (plus the null
     section and .shstrtab), enough for elf_sections()."""
     names = list(sections) + [".shstrtab"]
     shstrtab = b"\0" + b"".join(name.encode() + b"\0" for name in names)
@@ -489,14 +508,25 @@ def _elf(sections: dict[str, bytes]) -> bytes:
         offsets.append((cursor + len(body), len(content)))
         body += content
     shoff = 64 + len(body)
-    headers = struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    headers = struct.pack(f"{byte_order}IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     name_offset = 1
     for name, (offset, size) in zip(names, offsets):
-        headers += struct.pack("<IIQQQQIIQQ", name_offset, 3 if name == ".shstrtab" else 1, 0, 0, offset, size, 0, 0, 1, 0)
+        headers += struct.pack(f"{byte_order}IIQQQQIIQQ", name_offset, 3 if name == ".shstrtab" else 1, 0, 0, offset, size, 0, 0, 1, 0)
         name_offset += len(name) + 1
-    ident = b"\x7fELF" + bytes([2, 1, 1]) + bytes(9)
-    header = ident + struct.pack("<HHIQQQIHHHHHH", 2, 62, 1, 0, 0, shoff, 0, 64, 0, 0, 64, len(names) + 1, len(names))
+    ident = b"\x7fELF" + bytes([2, 1 if byte_order == "<" else 2, 1]) + bytes(9)
+    header = ident + struct.pack(f"{byte_order}HHIQQQIHHHHHH", elf_type, 62, 1, 0, 0, shoff, 0, 64, 0, 0, 64, len(names) + 1, len(names))
     return header + body + headers
+
+
+def _macho(filetype: int = 2, byte_order: str = "<", is_64: bool = True) -> bytes:
+    return struct.pack(f"{byte_order}7I", 0xFEEDFACF if is_64 else 0xFEEDFACE,
+                       0x0100000C if is_64 else 12, 0, filetype, 0, 0, 0) + (bytes(4) if is_64 else b"")
+
+
+def _program_fixture(target_os: str, shared: bool = False) -> bytes:
+    if target_os == "windows":
+        return b"MZfixture"
+    return _macho(filetype=6 if shared else 2) if target_os == "macos" else _elf({}, elf_type=3 if shared else 2)
 
 
 def _build_id_note(build_id: bytes) -> bytes:
@@ -521,10 +551,74 @@ def _symbols_fixture(root: Path, target_os: str = "linux", channel: str = "pre",
     debug_file = root / "split" / "metacodes.debug"
     debug_file.parent.mkdir(parents=True)
     debug_file.write_bytes(debug)
+    runner_debug = debug_file.with_name("metacodes-runner.debug")
+    runner_id = b"\x33" * 20
+    runner_symbols = _elf({".note.gnu.build-id": _build_id_note(runner_id), ".debug_info": b"runner dwarf"})
+    runner_debug.write_bytes(runner_symbols)
+    (bundle / "bin" / "metacodes-runner").write_bytes(_elf({
+        ".note.gnu.build-id": _build_id_note(runner_id),
+        ".gnu_debuglink": _debuglink(runner_debug.name, zlib.crc32(runner_symbols)),
+    }))
     return bundle, debug_file
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_tar_modes_follow_contents_at_new_paths_independently_of_host_modes(self) -> None:
+        cases = {
+            "new-tool": (_elf({}), 0o755),
+            "script": (b"#!/bin/sh\nexit 0\n", 0o755),
+            "static-library": (b"!<arch>\n", 0o644),
+            "text": (b"release notes\n", 0o644),
+            "empty": (b"", 0o644),
+            "pe": (b"MZfixture", 0o644),
+            "short-elf": (_elf({})[:17], 0o644),
+            "short-macho": (_macho()[:15], 0o644),
+            "invalid-elf-endian": (b"\x7fELF\x02\x00" + _elf({})[6:], 0o644),
+        }
+        for byte_order in ("<", ">"):
+            endian = "little" if byte_order == "<" else "big"
+            for elf_type in (1, 2, 3):
+                cases[f"elf-{endian}-{elf_type}"] = (_elf({}, elf_type, byte_order), 0o644 if elf_type == 1 else 0o755)
+            for is_64 in (False, True):
+                for filetype in (1, 2, 6, 10):
+                    cases[f"macho-{endian}-{is_64}-{filetype}"] = (
+                        _macho(filetype, byte_order, is_64), 0o755 if filetype in (2, 6) else 0o644,
+                    )
+                thin = _macho()
+                fat = struct.pack(f"{byte_order}II", 0xCAFEBABF if is_64 else 0xCAFEBABE, 1)
+                fat += (struct.pack(f"{byte_order}IIQQII", 0x0100000C, 0, 40, len(thin), 0, 0) if is_64 else
+                        struct.pack(f"{byte_order}IIIII", 0x0100000C, 0, 28, len(thin), 0))
+                cases[f"fat-{endian}-{is_64}"] = (fat + thin, 0o755)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bundle = _cli_fixture(root, "linux", "x86_64-linux-gnu", "0.2.0-dev+0123456789ab", "pre")
+            manifest_path = bundle / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            for name, (content, _) in cases.items():
+                path = bundle / "bin" / name
+                path.write_bytes(content)
+                manifest["files"].append({"path": f"bin/{name}", "sha256": sha256_file(path)})
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            archives = []
+            coordinate = load_bundle(bundle, "cli").coordinate
+            for host_mode in (0o644, 0o755):
+                for path in bundle.rglob("*"):
+                    if path.is_file():
+                        path.chmod(host_mode)
+                archive, _ = write_archive(bundle, root / str(host_mode), "cli", None)
+                archives.append(archive.read_bytes())
+                with tarfile.open(archive, "r:gz") as opened:
+                    for name, (content, mode) in cases.items():
+                        with self.subTest(name=name, host_mode=host_mode):
+                            member = opened.getmember(f"{coordinate}/bin/{name}")
+                            self.assertEqual(member.mode, mode)
+                            self.assertEqual(opened.extractfile(member).read(), content)
+            self.assertEqual(*archives)
+            directory = tarfile.TarInfo(f"{coordinate}/bin")
+            directory.type = tarfile.DIRTYPE
+            directory.mode = 0o700
+            self.assertEqual(sanitized_tar_info(directory).mode, 0o755)
+
     def test_sdk_runner_runtime_is_archived_with_hashes_and_executable_modes(self) -> None:
         for target_os, target in (("windows", "x86_64-windows-gnu"), ("linux", "x86_64-linux-gnu"), ("macos", "aarch64-macos")):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as temporary:
@@ -533,13 +627,13 @@ class ArchiveTests(unittest.TestCase):
                 library = ("metask_agentcore.dll" if target_os == "windows" else
                            "libmetask_agentcore.dylib" if target_os == "macos" else "libmetask_agentcore.so")
                 binaries = [f"bin/metacodes-runner{suffix}", f"vendor/tinykg/tinykg{suffix}", f"vendor/tinykg/tinykgd{suffix}", f"lib/{library}"]
-                members = {name: f"{name} from {COMMIT}\n" for name in binaries}
+                members = {name: _program_fixture(target_os, shared=name.startswith("lib/")) for name in binaries}
                 members.update({"vendor/tinykg/tinykg.provenance.json": "client receipt\n",
                                 "vendor/tinykg/tinykgd.provenance.json": "daemon receipt\n",
                                 "licenses/tinykg-LICENSE": "license\n"})
                 if target_os in ("windows", "linux"):
                     binaries.append(f"bin/busybox{suffix}")
-                    members[binaries[-1]] = "busybox\n"
+                    members[binaries[-1]] = _program_fixture(target_os)
                     members["licenses/busybox-LICENSE"] = "license\n"
                 bundle = _sdk_fixture(root, target_os, target, overrides=members)
                 for name in binaries:
@@ -551,11 +645,11 @@ class ArchiveTests(unittest.TestCase):
                 if target_os == "windows":
                     with zipfile.ZipFile(archive) as opened:
                         for name, content in members.items():
-                            self.assertEqual(opened.read(f"{coordinate}/{name}"), content.encode())
+                            self.assertEqual(opened.read(f"{coordinate}/{name}"), content.encode() if isinstance(content, str) else content)
                 else:
                     with tarfile.open(archive, "r:gz") as opened:
                         for name, content in members.items():
-                            self.assertEqual(opened.extractfile(f"{coordinate}/{name}").read(), content.encode())
+                            self.assertEqual(opened.extractfile(f"{coordinate}/{name}").read(), content.encode() if isinstance(content, str) else content)
                         for name in members:
                             self.assertEqual(opened.getmember(f"{coordinate}/{name}").mode, 0o755 if name in binaries else 0o644)
                 runner = bundle / binaries[0]
@@ -576,14 +670,42 @@ class ArchiveTests(unittest.TestCase):
             self.assertEqual(first.read_bytes(), second.read_bytes())
             self.assertEqual(checksum.read_text(encoding="ascii"), f"{sha256_file(first)}  {first.name}\n")
             with tarfile.open(first, "r:gz") as opened:
-                self.assertEqual(opened.getnames(), ["metacodes-0.2.0-dev+0123456789ab-x86_64-linux-gnu-debug/bin/metacodes.debug"])
+                self.assertEqual(opened.getnames(), [f"metacodes-0.2.0-dev+0123456789ab-x86_64-linux-gnu-debug/bin/{name}.debug"
+                                                     for name in ("metacodes", "metacodes-runner")])
                 member = opened.getmembers()[0]
+                self.assertEqual(member.mode, 0o644)
                 self.assertEqual((member.uid, member.gid, member.uname, member.gname, member.mtime), (0, 0, "", "", 0))
                 self.assertEqual(opened.extractfile(member).read(), debug_file.read_bytes())
             # The CLI archive of the same unit is untouched by the symbols.
             cli, _ = write_archive(bundle, root / "one", "cli", None)
             with tarfile.open(cli, "r:gz") as opened:
                 self.assertFalse(any(name.endswith(".debug") for name in opened.getnames()))
+
+    def test_symbols_archive_requires_both_debug_files(self) -> None:
+        for name in ("metacodes", "metacodes-runner"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                bundle, debug_file = _symbols_fixture(root)
+                debug_file.with_name(f"{name}.debug").unlink()
+                with self.assertRaises(OSError):
+                    write_symbols_archive(bundle, debug_file, root / "out", None)
+
+    def test_symbols_archive_checks_runner_crc(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bundle, debug_file = _symbols_fixture(root)
+            runner = debug_file.with_name("metacodes-runner.debug")
+            runner.write_bytes(runner.read_bytes() + b"changed")
+            with self.assertRaisesRegex(ValueError, "CRC-32"):
+                write_symbols_archive(bundle, debug_file, root / "out", None)
+
+    def test_symbols_archive_rejects_cli_symbols_for_runner(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bundle, debug_file = _symbols_fixture(root)
+            debug_file.with_name("metacodes-runner.debug").write_bytes(debug_file.read_bytes())
+            with self.assertRaisesRegex(ValueError, "build ID mismatch: bin/metacodes-runner"):
+                write_symbols_archive(bundle, debug_file, root / "out", None)
 
     def test_symbols_archive_refuses_a_debug_file_the_executable_does_not_name(self) -> None:
         cases = (
@@ -672,29 +794,30 @@ class ArchiveTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "dirty=True"):
                 write_archive(dirty, root / "out-dirty", "cli", GitFacts(head_tag="0.2.0"))
 
-    def test_stable_sdk_archives_only_from_the_main_release_that_builds_it(self) -> None:
+    def test_stable_sdk_archives_only_at_its_own_tag(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             bundle = _sdk_fixture(root, "linux", "x86_64-linux-gnu", version="0.13.0")
             for facts, message in (
                 (None, "clean source tree"),
-                (GitFacts(head_tag="0.10.0", head_commit="f" * 40, agentcore_built_by="0.10.0"), "clean source tree"),
-                (GitFacts(head_tag=None, head_commit=COMMIT, agentcore_built_by="0.10.0"), "tagged main-project release"),
-                (GitFacts(head_tag="0.10.0", head_commit=COMMIT, agentcore_built_by=None), "reuse them"),
-                (GitFacts(head_tag="0.10.1", head_commit=COMMIT, agentcore_built_by="0.10.0"), "reuse them"),
+                (GitFacts(head_tag="agentcore-v0.13.0", head_commit="f" * 40, agentcore_tag="agentcore-v0.13.0"), "clean source tree"),
+                (GitFacts(head_tag=None, head_commit=COMMIT, agentcore_tag="agentcore-v0.13.0"), "only at its tag"),
+                (GitFacts(head_tag="agentcore-v0.13.0", head_commit=COMMIT, agentcore_tag=None), "released version"),
+                (GitFacts(head_tag="0.10.0", head_commit=COMMIT, agentcore_tag="agentcore-v0.13.0"), "only at its tag"),
             ):
                 with self.assertRaisesRegex(ValueError, message):
                     write_archive(bundle, root / "out", "agentcore", facts)
-            archive, _ = write_archive(bundle, root / "out", "agentcore", GitFacts(head_tag="0.10.0", head_commit=COMMIT, agentcore_built_by="0.10.0"))
+            archive, _ = write_archive(bundle, root / "out", "agentcore", GitFacts(head_tag="agentcore-v0.13.0", head_commit=COMMIT, agentcore_tag="agentcore-v0.13.0"))
             self.assertEqual(archive.name, "metask-agentcore-0.13.0-x86_64-linux-gnu.tar.gz")
 
-    def test_a_development_sdk_refuses_a_release_tag(self) -> None:
+    def test_a_development_sdk_refuses_an_agentcore_release_tag(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             bundle = _sdk_fixture(root, "linux", "x86_64-linux-gnu")
             with self.assertRaisesRegex(ValueError, "development version"):
-                write_archive(bundle, root / "out", "agentcore", GitFacts(head_tag="0.10.0"))
-            write_archive(bundle, root / "out", "agentcore", GitFacts(head_tag=None))
+                write_archive(bundle, root / "out", "agentcore", GitFacts(head_tag="agentcore-v0.13.0"))
+            write_archive(bundle, root / "out", "agentcore", GitFacts(head_tag="0.10.0"))
+            write_archive(bundle, root / "out2", "agentcore", GitFacts(head_tag=None))
 
     def test_rejects_payload_hash_mismatch_and_wrong_identity(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -716,6 +839,7 @@ def main() -> int:
     parser.add_argument("output_dir", nargs="?", type=Path)
     parser.add_argument("--kind", choices=KINDS + ("symbols",), default="cli")
     parser.add_argument("--debug-file", type=Path, help="--kind symbols: the unit's split symbol file (metacodes.debug)")
+    parser.add_argument("--runner-debug-file", type=Path, help="--kind symbols: metacodes-runner.debug")
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[1], help="repository the channel gate asks git about")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
@@ -726,11 +850,13 @@ def main() -> int:
         parser.error("bundle_root and output_dir are required")
     if (args.kind == "symbols") != (args.debug_file is not None):
         parser.error("--debug-file goes with --kind symbols, and only with it")
+    if args.runner_debug_file is not None and args.kind != "symbols":
+        parser.error("--runner-debug-file goes with --kind symbols only")
     try:
         bundle = load_bundle(args.bundle_root.resolve(), "cli" if args.kind == "symbols" else args.kind)
         git_facts = collect_git_facts(args.repo_root, bundle.version if args.kind == "agentcore" and bundle.channel == "stable" else None)
         if args.kind == "symbols":
-            archive, checksum = write_symbols_archive(args.bundle_root.resolve(), args.debug_file.resolve(), args.output_dir.resolve(), git_facts)
+            archive, checksum = write_symbols_archive(args.bundle_root.resolve(), args.debug_file.resolve(), args.output_dir.resolve(), git_facts, args.runner_debug_file)
         else:
             archive, checksum = write_archive(args.bundle_root.resolve(), args.output_dir.resolve(), args.kind, git_facts)
     except (FileExistsError, OSError, ValueError) as error:

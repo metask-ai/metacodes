@@ -22,6 +22,12 @@ pub const SharedLibrary = struct {
     needed: []const []const u8,
 };
 
+pub const LinkInputs = struct {
+    requires_c_runtime: bool,
+    system_libraries: []const []const u8,
+    system_frameworks: []const []const u8,
+};
+
 pub const Manifest = struct {
     schema_version: u32,
     vendor: []const u8,
@@ -44,11 +50,7 @@ pub const Manifest = struct {
         optimize: []const u8,
         strip: bool,
     },
-    link: struct {
-        requires_c_runtime: bool,
-        system_libraries: []const []const u8,
-        system_frameworks: []const []const u8,
-    },
+    link: LinkInputs,
     contract: struct {
         binary_abi_status: []const u8,
         binary_abi_version: u32,
@@ -104,6 +106,7 @@ pub const fixed_artifact_files = [_][]const u8{
     "bindings/zig/build.zig",
     "bindings/zig/build.zig.zon",
     "bindings/zig/src/root.zig",
+    "bindings/zig/src/request_gate.zig",
     "bindings/zig/src/protocol.zig",
     "bindings/zig/src/types.zig",
     "bindings/rust/Cargo.toml",
@@ -111,6 +114,7 @@ pub const fixed_artifact_files = [_][]const u8{
     "bindings/rust/link.cfg",
     "bindings/rust/build.rs",
     "bindings/rust/src/lib.rs",
+    "bindings/rust/src/constraints.rs",
     "bindings/rust/src/raw.rs",
     "bindings/rust/examples/link_probe.rs",
     "README.md",
@@ -118,6 +122,14 @@ pub const fixed_artifact_files = [_][]const u8{
 
 pub const default_system_link_inputs = [_][]const u8{};
 pub const windows_system_link_inputs = [_][]const u8{ "advapi32", "crypt32", "ws2_32" };
+
+pub fn expectedLinkInputs(os: []const u8) LinkInputs {
+    return .{
+        .requires_c_runtime = true,
+        .system_libraries = if (std.mem.eql(u8, os, "windows")) &windows_system_link_inputs else &default_system_link_inputs,
+        .system_frameworks = &.{},
+    };
+}
 
 pub fn validateManifest(manifest: Manifest, expected: Expected) Error!void {
     if (manifest.schema_version != 1) return error.InvalidSchema;
@@ -139,12 +151,10 @@ pub fn validateManifest(manifest: Manifest, expected: Expected) Error!void {
         manifest.contract.binary_abi_table_size != 144)
         return error.AbiMismatch;
     if (!std.mem.eql(u8, manifest.contract.binary_abi_status, "experimental")) return error.AbiStatusMismatch;
-    const expected_link_inputs: []const []const u8 = if (std.mem.eql(u8, expected.os, "windows"))
-        &windows_system_link_inputs
-    else
-        &default_system_link_inputs;
-    if (!manifest.link.requires_c_runtime or !equalStrings(manifest.link.system_libraries, expected_link_inputs) or
-        manifest.link.system_frameworks.len != 0)
+    const expected_link_inputs = expectedLinkInputs(expected.os);
+    if (manifest.link.requires_c_runtime != expected_link_inputs.requires_c_runtime or
+        !equalStrings(manifest.link.system_libraries, expected_link_inputs.system_libraries) or
+        !equalStrings(manifest.link.system_frameworks, expected_link_inputs.system_frameworks))
         return error.LinkInputsMismatch;
 }
 
@@ -423,7 +433,7 @@ test "manifest requires target-specific system link inputs" {
     windows.target.architecture = "x86_64";
     windows.target.os = "windows";
     windows.target.abi = "gnu";
-    windows.link.system_libraries = &windows_system_link_inputs;
+    windows.link.system_libraries = &.{ "advapi32", "crypt32", "ws2_32" };
     var expected = valid_expected;
     expected.target_id = windows.target.id;
     expected.resolved_target = windows.target.zig_target;
@@ -433,6 +443,12 @@ test "manifest requires target-specific system link inputs" {
     expected.abi = windows.target.abi;
     try validateManifest(windows, expected);
 
+    windows.link.requires_c_runtime = false;
+    try std.testing.expectError(error.LinkInputsMismatch, validateManifest(windows, expected));
+    windows.link.requires_c_runtime = true;
+    windows.link.system_frameworks = &.{"Security"};
+    try std.testing.expectError(error.LinkInputsMismatch, validateManifest(windows, expected));
+    windows.link.system_frameworks = &.{};
     windows.link.system_libraries = &default_system_link_inputs;
     try std.testing.expectError(error.LinkInputsMismatch, validateManifest(windows, expected));
     const extra = [_][]const u8{ "advapi32", "crypt32", "ws2_32", "user32" };
@@ -571,6 +587,21 @@ test "manifest file set validates dynamic library name hashes and exact entries"
     missing_rg[1] = valid_files[1];
     for (valid_files[3..], 0..) |entry, index| missing_rg[index + 2] = entry;
     try std.testing.expectError(error.MissingFile, validateManifestFiles(&missing_rg, macos_library_path, macos_shared_path, posix_ripgrep_path));
+}
+
+test "every fixed bundle file is a mandatory pinned bundle input" {
+    for (fixed_artifact_files) |required| {
+        const index = for (valid_files, 0..) |entry, i| {
+            if (std.mem.eql(u8, entry.path, required)) break i;
+        } else return error.FixedFileNotPinned;
+        var missing: [valid_files.len - 1]FileEntry = undefined;
+        @memcpy(missing[0..index], valid_files[0..index]);
+        @memcpy(missing[index..], valid_files[index + 1 ..]);
+        try std.testing.expectError(error.MissingFile, validateManifestFiles(&missing, macos_library_path, macos_shared_path, posix_ripgrep_path));
+        var invalid = valid_files;
+        invalid[index].sha256 = "invalid";
+        try std.testing.expectError(error.InvalidSha256, validateManifestFiles(&invalid, macos_library_path, macos_shared_path, posix_ripgrep_path));
+    }
 }
 
 test "runtime assets must pin exactly the staged ripgrep executable" {

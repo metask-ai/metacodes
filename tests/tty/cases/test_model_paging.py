@@ -40,16 +40,19 @@ class _ManyModels(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def _run(bin_path, events, rows=40, cols=120):
+def _run(bin_path, events, rows=40, cols=120, key_list=False):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ManyModels)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = {"METACODES_NO_PROBE": None, **{name: None for name in VENDOR_KEYS}}
+    if key_list:
+        env["METACODE_API_KEYS_URL"] = f"http://127.0.0.1:{server.server_port}/api/v1/keys"
     try:
         raw = run(
             bin_path,
             events,
             term_size=(rows, cols),
             base_url=f"http://127.0.0.1:{server.server_port}/v1/messages",
-            env={"METACODES_NO_PROBE": None, **{name: None for name in VENDOR_KEYS}},
+            env=env,
             startup_drain=1.0,
             per_key_drain=0.08,
         )
@@ -93,7 +96,8 @@ def test_picker_page_down_moves_a_page(bin_path):
 def test_models_menu_reaches_the_last_of_many_models(bin_path):
     # `/models`: the key list (one fallback key here), then the model list.
     text = _run(bin_path, [READY, "type:/models", wait_for("API keys for this account (1)"), "key:enter",
-                           wait_for(f"Models for selected API key ({COUNT})"), "key:end", wait_for(f"[{COUNT}/{COUNT}]")])
+                           wait_for(f"Models for selected API key ({COUNT})"), "key:end", wait_for(f"[{COUNT}/{COUNT}]")],
+                key_list=True)
     assert f"Models for selected API key ({COUNT})" in text, text
     assert f"> m-{COUNT}" in text.replace(">  ", "> "), "/models 选不到最后一个模型:\n" + text
     assert "more from server" not in text, "/models 仍在第 8 项截断:\n" + text

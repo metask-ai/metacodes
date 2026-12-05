@@ -4,6 +4,9 @@ const auth = @import("auth.zig");
 const provider = @import("provider.zig");
 const agent_session = @import("metacodes-session").core.agent_session;
 const types = @import("metacodes-ai").types;
+const custom_admin = @import("metacodes-ai").provider.custom_admin;
+const AuthScheme = @import("metacodes-ai").provider.credential.AuthScheme;
+pub const Dialect = @import("metacodes-ai").provider.vendor.Declaration;
 
 const allocator = std.heap.c_allocator;
 const Failure = auth.Failure;
@@ -42,7 +45,19 @@ pub const RouteRequest = struct {
     base_url: ?[]const u8 = null,
     api_key: []const u8,
     model: []const u8,
+    auth_scheme: ?[]const u8 = null,
+    dialect: ?Dialect = null,
 };
+
+const signed_prefix = "signed:";
+
+pub fn parseAuthScheme(text: []const u8) ?AuthScheme {
+    if (std.mem.startsWith(u8, text, signed_prefix)) {
+        const name = text[signed_prefix.len..];
+        return if (name.len == 0) null else .{ .signed_adapter = name };
+    }
+    return custom_admin.parseAuth(text);
+}
 
 pub fn parseRoute(arena: std.mem.Allocator, request_json: []const u8, failure: *Failure) Error!RouteRequest {
     return provider.parse(RouteRequest, arena, request_json, failure);
@@ -75,6 +90,18 @@ fn writeRouteFields(out: *Writer, request: RouteRequest) !void {
     try out.optionalString(request.base_url);
     try out.raw(",\"model\":");
     try out.string(request.model);
+    try out.raw(",\"auth_scheme\":");
+    try out.optionalString(request.auth_scheme);
+    try out.raw(",\"dialect\":");
+    if (request.dialect) |dialect| {
+        try out.raw("{\"route\":");
+        try out.optionalString(if (dialect.route) |vendor| @tagName(vendor) else null);
+        try out.raw(",\"model\":");
+        try out.optionalString(if (dialect.model) |vendor| @tagName(vendor) else null);
+        try out.raw(",\"request_profile\":");
+        try out.optionalString(if (dialect.request_profile) |profile| @tagName(profile) else null);
+        try out.raw("}");
+    } else try out.raw("null");
     try out.raw("}");
 }
 

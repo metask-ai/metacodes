@@ -283,7 +283,9 @@ class ThrowawayRepoTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         _git("init", "-q", "-b", "main", cwd=self.root)
         (self.root / "build.zig.zon").write_text('.{ .version = "0.2.0-dev" }\n', encoding="utf-8")
-        _git("add", "build.zig.zon", cwd=self.root)
+        (self.root / "sdk").mkdir()
+        (self.root / "sdk" / "VERSION").write_text("0.13.0-dev\n", encoding="utf-8")
+        _git("add", "build.zig.zon", "sdk/VERSION", cwd=self.root)
         _git("commit", "-q", "-m", "chore: init", cwd=self.root)
         _git("tag", "0.1.0", cwd=self.root)
 
@@ -316,17 +318,17 @@ class ThrowawayRepoTest(unittest.TestCase):
         _git("checkout", "-q", "-b", "release/0.2.0", cwd=self.root)
         self._set_version("0.2.0", "release: 0.2.0")
         ci = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request"}
-        self.assertFalse(check_version_state.rehearsable(self.root, "0.2.0", "release/0.2.0", ci))
-        self.assertFalse(check_version_state.rehearsable(self.root, "0.2.0", "release/0.2.0", dict(ci, RELEASE_PR_TITLE="release: 0.2.0")))
-        self.assertFalse(check_version_state.rehearsable(self.root, "0.2.0", "release/0.2.0", dict(ci, RELEASE_PR_TITLE="release: 0.2.0", RELEASE_PR_LABELS="bug")))
-        self.assertTrue(check_version_state.rehearsable(self.root, "0.2.0", "release/0.2.0", dict(ci, RELEASE_PR_TITLE="release: 0.2.0", RELEASE_PR_LABELS="bug,release")))
-        self.assertTrue(check_version_state.rehearsable(self.root, "0.2.0", "release/0.2.0", {}))  # maintainer checkout
+        self.assertFalse(check_version_state.rehearsable(self.root, check_version_state.metacodes("0.2.0"), "release/0.2.0", ci))
+        self.assertFalse(check_version_state.rehearsable(self.root, check_version_state.metacodes("0.2.0"), "release/0.2.0", dict(ci, RELEASE_PR_TITLE="release: 0.2.0")))
+        self.assertFalse(check_version_state.rehearsable(self.root, check_version_state.metacodes("0.2.0"), "release/0.2.0", dict(ci, RELEASE_PR_TITLE="release: 0.2.0", RELEASE_PR_LABELS="bug")))
+        self.assertTrue(check_version_state.rehearsable(self.root, check_version_state.metacodes("0.2.0"), "release/0.2.0", dict(ci, RELEASE_PR_TITLE="release: 0.2.0", RELEASE_PR_LABELS="bug,release")))
+        self.assertTrue(check_version_state.rehearsable(self.root, check_version_state.metacodes("0.2.0"), "release/0.2.0", {}))  # maintainer checkout
         # the merge-subject exception only on push runs
         _git("checkout", "-q", "main", cwd=self.root)
         _git("merge", "-q", "--no-ff", "-m", "Merge pull request #7 from metask-ai/release/0.2.0", "release/0.2.0", cwd=self.root)
-        self.assertTrue(check_version_state.rehearsable(self.root, "0.2.0", "main", {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "push"}))
-        self.assertFalse(check_version_state.rehearsable(self.root, "0.2.0", "feature/x", {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request"}))
-        self.assertFalse(check_version_state.rehearsable(self.root, "0.2.0", "main", {"GITHUB_ACTIONS": "true"}))  # no event name: not a push
+        self.assertTrue(check_version_state.rehearsable(self.root, check_version_state.metacodes("0.2.0"), "main", {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "push"}))
+        self.assertFalse(check_version_state.rehearsable(self.root, check_version_state.metacodes("0.2.0"), "feature/x", {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request"}))
+        self.assertFalse(check_version_state.rehearsable(self.root, check_version_state.metacodes("0.2.0"), "main", {"GITHUB_ACTIONS": "true"}))  # no event name: not a push
         # end to end through check(): the CI environment must not leak into a fixture
         ci_ok = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request", "RELEASE_PR_TITLE": "release: 0.2.0", "RELEASE_PR_LABELS": "release"}
         _git("checkout", "-q", "release/0.2.0", cwd=self.root)
@@ -343,6 +345,43 @@ class ThrowawayRepoTest(unittest.TestCase):
         _git("tag", "-d", "0.2.0", cwd=self.root)
         _commit(self.root, "fix: unrelated on a bare version")
         self.assertEqual(check_version_state.rehearse(self.root, "some/other-branch", LOCAL), "")
+
+    def _set_sdk_version(self, version: str, subject: str) -> None:
+        (self.root / "sdk" / "VERSION").write_text(f"{version}\n", encoding="utf-8")
+        _git("add", "sdk/VERSION", cwd=self.root)
+        _git("commit", "-q", "-m", subject, cwd=self.root)
+
+    def test_agentcore_releases_under_its_own_tag_and_branch(self):
+        _git("checkout", "-q", "-b", "release/agentcore-0.13.0", cwd=self.root)
+        self._set_sdk_version("0.13.0", "release(agentcore): 0.13.0")
+        self.assertEqual(check_version_state.check(self.root, "release/agentcore-0.13.0", LOCAL), "")
+        for head_ref in ("main", "release/0.13.0", "release/0.2.0"):
+            with self.subTest(head_ref):
+                self.assertIn("agentcore is 0.13.0 (no -dev)", check_version_state.check(self.root, head_ref, LOCAL))
+        ci = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request", "RELEASE_PR_LABELS": "release"}
+        product = check_version_state.agentcore("0.13.0")
+        self.assertFalse(check_version_state.rehearsable(self.root, product, "release/agentcore-0.13.0", dict(ci, RELEASE_PR_TITLE="release: 0.13.0")))
+        self.assertTrue(check_version_state.rehearsable(self.root, product, "release/agentcore-0.13.0", dict(ci, RELEASE_PR_TITLE="release(agentcore): 0.13.0")))
+        self.assertIn("tagged HEAD as agentcore-v0.13.0 locally", check_version_state.rehearse(self.root, "release/agentcore-0.13.0", LOCAL))
+        self.assertEqual(check_version_state.check(self.root, "main", LOCAL), "")
+        _git("tag", "-d", "agentcore-v0.13.0", cwd=self.root)
+        _git("checkout", "-q", "main", cwd=self.root)
+        _git("merge", "-q", "--no-ff", "-m", "Merge pull request #8 from metask-ai/release/agentcore-0.13.0", "release/agentcore-0.13.0", cwd=self.root)
+        self.assertEqual(check_version_state.check(self.root, "main", LOCAL), "")
+        _commit(self.root, "fix: landed in the window")
+        self.assertIn("python3 scripts/release_cut.py --agentcore --reopen", check_version_state.check(self.root, "main", LOCAL))
+
+    def test_the_two_products_are_gated_apart(self):
+        self._set_version("0.2.0", "release: 0.2.0")
+        _git("tag", "0.2.0", cwd=self.root)
+        self.assertEqual(check_version_state.check(self.root, "main", LOCAL), "")
+        self._set_sdk_version("0.13.0", "release(agentcore): 0.13.0")
+        found = check_version_state.check(self.root, "main", LOCAL)
+        self.assertIn("metacodes is 0.2.0", found)
+        self.assertIn("agentcore is 0.13.0", found)
+        _git("tag", "agentcore-v0.13.0", cwd=self.root)
+        self.assertIn("metacodes is 0.2.0", check_version_state.check(self.root, "main", LOCAL))
+        self.assertNotIn("agentcore", check_version_state.check(self.root, "main", LOCAL))
 
     def test_commit_messages_and_merge_discipline(self):
         _git("checkout", "-q", "-b", "topic", cwd=self.root)
@@ -512,7 +551,14 @@ elif path.startswith("git/tags/"):
         not_found()
     print(tag["peeled"])
 elif path == "git/tags":
+    with open(os.environ["FAKE_GH_LOG"], "a", encoding="utf-8") as log:
+        log.write(json.dumps({"created": fields}) + "\n")
     print("f" * 40)
+elif path.startswith("contents/"):
+    import base64
+    name, _, ref = path[len("contents/"):].partition("?ref=")
+    assert jq == ".content" and ref == os.environ["MERGE_SHA"], (jq, ref)
+    print(base64.b64encode(state["files"][name].encode("utf-8")).decode("ascii"))
 elif path != "git/refs":
     sys.exit("unexpected path " + path)
 '''
@@ -527,25 +573,31 @@ class ReleaseTagStepTest(unittest.TestCase):
     MERGE = "a" * 40
     STEP = "Create the annotated tag at the merge commit (fail on a mismatched existing tag)"
 
-    def run_step(self, tag):
+    def run_step(self, tag, step=None, files=None, **env_extra):
         try:
             import yaml
         except ImportError:  # requirements-dev.txt
             self.skipTest("PyYAML is not installed")
         workflow = yaml.safe_load((ROOT / ".github/workflows/release-tag.yml").read_text(encoding="utf-8"))
-        script = next(s["run"] for s in workflow["jobs"]["tag"]["steps"] if s.get("name") == self.STEP)
+        script = next(s["run"] for s in workflow["jobs"]["tag"]["steps"] if s.get("name") == (step or self.STEP))
         with tempfile.TemporaryDirectory() as tmp:
             bindir = Path(tmp) / "bin"
             bindir.mkdir()
             (bindir / "gh").write_text(FAKE_GH, encoding="utf-8")
             (bindir / "gh").chmod(0o755)
-            (Path(tmp) / "state.json").write_text(json.dumps({"tag": tag}), encoding="utf-8")
+            (Path(tmp) / "state.json").write_text(json.dumps({"tag": tag, "files": files or {}}), encoding="utf-8")
+            output = Path(tmp) / "output"
+            output.write_text("", encoding="utf-8")
             env = dict(os.environ, PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}", FAKE_GH_STATE=str(Path(tmp) / "state.json"),
-                       FAKE_GH_LOG=str(Path(tmp) / "calls.jsonl"), GITHUB_REPOSITORY="o/r", VERSION="0.2.0", MERGE_SHA=self.MERGE)
+                       FAKE_GH_LOG=str(Path(tmp) / "calls.jsonl"), GITHUB_REPOSITORY="o/r", TAG="0.2.0", MESSAGE="metacodes 0.2.0",
+                       MERGE_SHA=self.MERGE, GITHUB_OUTPUT=str(output))
+            env.update(env_extra)
             proc = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
             log = Path(tmp) / "calls.jsonl"
             calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
-        writes = [c[1] for c in calls if "-f" in c]
+            self.outputs = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+        self.created = [c["created"] for c in calls if isinstance(c, dict)]
+        writes = [c[1] for c in calls if isinstance(c, list) and "-f" in c]
         return proc, writes
 
     def test_an_absent_tag_is_created_at_the_merge_commit(self):
@@ -553,6 +605,33 @@ class ReleaseTagStepTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn(f"created tag 0.2.0 -> {self.MERGE}", proc.stdout)
         self.assertEqual(writes, ["repos/o/r/git/tags", "repos/o/r/git/refs"])
+
+    def test_an_agentcore_tag_is_created_with_its_own_name_and_message(self):
+        proc, writes = self.run_step(None, TAG="agentcore-v0.19.0", MESSAGE="metask-agentcore 0.19.0")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(f"created tag agentcore-v0.19.0 -> {self.MERGE}", proc.stdout)
+        self.assertEqual(self.created, [{"tag": "agentcore-v0.19.0", "message": "metask-agentcore 0.19.0", "object": self.MERGE, "type": "commit"}])
+
+    def test_the_title_names_the_product_its_version_file_and_its_tag(self):
+        step = "Version at the merge commit must match the title"
+        files = {"build.zig.zon": '.{\n    .version = "0.16.0",\n}\n', "sdk/VERSION": "0.19.0\n"}
+        for title, tag, message in (
+            ("release: 0.16.0", "0.16.0", "metacodes 0.16.0"),
+            ("release(agentcore): 0.19.0", "agentcore-v0.19.0", "metask-agentcore 0.19.0"),
+        ):
+            with self.subTest(title):
+                proc, _ = self.run_step(None, step, files, PR_TITLE=title)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(self.outputs, {"tag": tag, "message": message, "version": title.split(": ", 1)[1]})
+        for title, finding in (
+            ("release(agentcore): 0.16.0", "sdk/VERSION at"),
+            ("release: 0.19.0", "build.zig.zon at"),
+            ("release(agentcore): v0.19.0", "not a bare X.Y.Z"),
+        ):
+            with self.subTest(title):
+                proc, _ = self.run_step(None, step, files, PR_TITLE=title)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(finding, proc.stderr)
 
     def test_a_tag_already_at_the_merge_commit_is_accepted(self):
         proc, writes = self.run_step({"name": "0.2.0", "type": "tag", "sha": "b" * 40, "peeled": self.MERGE})
@@ -580,8 +659,16 @@ class ReleaseTagTriggerTest(unittest.TestCase):
         workflow = yaml.safe_load((ROOT / ".github/workflows/release-tag.yml").read_text(encoding="utf-8"))
         self.assertEqual(workflow[True], {"push": {"branches": ["main"]}})  # PyYAML reads `on:` as True
         job = workflow["jobs"]["tag"]
-        self.assertEqual(job["permissions"], {"contents": "write", "actions": "write", "pull-requests": "read"})
-        self.assertNotIn("actions/checkout", json.dumps(job))
+        self.assertEqual(job["permissions"], {"contents": "write", "actions": "write", "pull-requests": "write"})
+        names = [step.get("name") or step.get("uses") for step in job["steps"]]
+        checkouts = [i for i, step in enumerate(job["steps"]) if "actions/checkout" in step.get("uses", "")]
+        ledger = names.index("AgentCore inputs at the merge commit must match the ledger")
+        self.assertEqual(len(checkouts), 1)
+        self.assertEqual(job["steps"][checkouts[0]]["if"], "startsWith(steps.version.outputs.tag, 'agentcore-v')")
+        self.assertEqual(job["steps"][checkouts[0]]["with"], {"ref": "${{ github.sha }}", "persist-credentials": False})
+        self.assertLess(names.index("Create the annotated tag at the merge commit (fail on a mismatched existing tag)"), checkouts[0])
+        self.assertEqual(checkouts[0] + 1, ledger)
+        self.assertEqual(names.index("Start release.yml for the tag"), ledger + 1)
         # Every merge starts the job: a rebase-merged release PR can end on a
         # review fix such as `docs: correct release notes`, so no commit
         # message may gate it.
@@ -601,7 +688,7 @@ class ReleaseTagLookupStepTest(unittest.TestCase):
           'exec jq -r "$4" "$FAKE_GH_PULLS"\n')
 
     def pr(self, **changes):
-        pr = {"title": "release: 0.16.0", "merged_at": "2026-12-03T00:00:00Z", "merge_commit_sha": self.MERGE,
+        pr = {"number": 1168, "title": "release: 0.16.0", "merged_at": "2026-12-03T00:00:00Z", "merge_commit_sha": self.MERGE,
               "base": {"ref": "main"}, "head": {"repo": {"full_name": "o/r"}}, "labels": [{"name": "release"}]}
         pr.update(changes)
         return pr
@@ -635,14 +722,14 @@ class ReleaseTagLookupStepTest(unittest.TestCase):
     def test_the_labelled_release_pr_merged_as_this_commit_is_found(self):
         proc, output, calls = self.run_step([self.pr(title="docs: unrelated", merge_commit_sha="b" * 40), self.pr()])
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(output, "title=release: 0.16.0\n")
+        self.assertEqual(output, "title=release: 0.16.0\nnumber=1168\n")
         self.assertEqual(len([c for c in calls if c.startswith("api ")]), 1)  # found first time, no retry
 
     def test_a_rebase_merged_release_pr_is_found_by_its_last_commit(self):
         # GitHub reports the last rebased commit as merge_commit_sha; its
         # message (here a review fix) plays no part.
         proc, output, _ = self.run_step([self.pr()])
-        self.assertEqual((proc.returncode, output), (0, "title=release: 0.16.0\n"), proc.stderr)
+        self.assertEqual((proc.returncode, output), (0, "title=release: 0.16.0\nnumber=1168\n"), proc.stderr)
 
     def test_a_pr_merged_as_this_commit_that_is_not_a_release_stops_at_once(self):
         for name, pr in (("other base", self.pr(base={"ref": "release-0.15"})),

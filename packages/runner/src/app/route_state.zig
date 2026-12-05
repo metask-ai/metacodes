@@ -19,6 +19,7 @@ const std = @import("std");
 const credential = @import("metacodes-internal").provider.credential;
 const profile_mod = @import("metacodes-internal").provider.profile;
 const ids = @import("metacodes-internal").provider.ids;
+const startup_order = @import("startup_order.zig");
 
 /// Where the credential of the route a session runs on came from: who bills
 /// the session (第十节第 2 条 of the login/logout design, #484). The banner
@@ -71,6 +72,14 @@ pub const Unbound = union(enum) {
     /// `/logout` (#485) left nothing to fall back to: no `.env` provider.
     signed_out,
     directory_unchosen: DirectoryUnchosen,
+    preset_unavailable: PresetUnavailable,
+};
+
+pub const PresetUnavailable = struct {
+    name: []const u8 = "",
+    config_path: []const u8 = "",
+    why: []const u8 = "",
+    sign_in_again: ?startup_order.SignIn = null,
 };
 
 pub const DirectoryUnchosen = struct {
@@ -151,6 +160,7 @@ pub fn writeReminder(w: *std.Io.Writer, r: Reminder) std.Io.Writer.Error!void {
         .signed_out => try w.writeAll("No model is set up: you signed out of Metask.\n"),
         .missing_credential => return writeMissingReminder(w, r),
         .directory_unchosen => |unchosen| return writeDirectoryReminder(w, r, unchosen),
+        .preset_unavailable => |preset| return writePresetReminder(w, r, preset),
     }
     try w.writeAll("  Sign in to Metask:            /login\n");
     if (r.unchosen_local.len > 0 and r.env_path.len > 0) {
@@ -235,6 +245,17 @@ fn writeDirectoryReminder(w: *std.Io.Writer, r: Reminder, unchosen: DirectoryUnc
         try std.json.Stringify.encodeJsonString(unchosen.directory, .{}, w);
         try w.print(": \"<name>\" under directory_presets in {s}\n", .{config_path});
     }
+    try w.print("  How to: {s}\n", .{r.guide_url});
+}
+
+fn writePresetReminder(w: *std.Io.Writer, r: Reminder, preset: PresetUnavailable) std.Io.Writer.Error!void {
+    try w.print("No model is set up: the preset {s} cannot be used ({s}).\n", .{ preset.name, preset.why });
+    if (preset.sign_in_again) |sign_in| try w.writeAll(switch (sign_in) {
+        .metask => "  Sign in to Metask again:      /login\n",
+        .openrouter => "  Sign in to OpenRouter again:  /login openrouter\n",
+    });
+    try w.writeAll("  Choose one for this session:  /model\n");
+    try w.print("  Or edit the preset in {s}, then restart\n", .{if (preset.config_path.len > 0) preset.config_path else "config.json"});
     try w.print("  How to: {s}\n", .{r.guide_url});
 }
 
@@ -445,6 +466,45 @@ test "environment keys: declared aliases the environment sets, once each, Metask
     try testing.expect(std.mem.indexOf(u8, joined.items, "METASK_API_KEY") == null);
     // Each name once, however many profiles declare it.
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, joined.items, "DEEPSEEK_API_KEY "));
+}
+
+test "the reminder for a preset no model list has names /model, the preset's file and the sign-in it needs" {
+    const text = try reminderText(.{
+        .reason = .{ .preset_unavailable = .{
+            .name = "work",
+            .config_path = "/Users/you/.metacodes/config.json",
+            .why = "Metask's model list does not have it",
+        } },
+        .env_path = "/Users/you/.metacodes/.env",
+        .template = true,
+        .guide_url = "https://guide#presets",
+    });
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(
+        \\No model is set up: the preset work cannot be used (Metask's model list does not have it).
+        \\  Choose one for this session:  /model
+        \\  Or edit the preset in /Users/you/.metacodes/config.json, then restart
+        \\  How to: https://guide#presets
+        \\
+    , text);
+
+    const expired = try reminderText(.{
+        .reason = .{ .preset_unavailable = .{ .name = "work", .why = "the Metask sign-in has expired", .sign_in_again = .metask } },
+        .env_path = "",
+        .template = false,
+        .guide_url = "https://guide#presets",
+    });
+    defer testing.allocator.free(expired);
+    try testing.expect(std.mem.indexOf(u8, expired, "  Sign in to Metask again:      /login\n  Choose one for this session:  /model\n  Or edit the preset in config.json, then restart\n") != null);
+
+    const refused = try reminderText(.{
+        .reason = .{ .preset_unavailable = .{ .name = "work", .why = "OpenRouter refused its key when its model list was requested", .sign_in_again = .openrouter } },
+        .env_path = "",
+        .template = false,
+        .guide_url = "https://guide#presets",
+    });
+    defer testing.allocator.free(refused);
+    try testing.expect(std.mem.indexOf(u8, refused, "  Sign in to OpenRouter again:  /login openrouter\n") != null);
 }
 
 test "the reminder for a directory global_default leaves unchosen names /model, the presets and where to remember one (#489)" {

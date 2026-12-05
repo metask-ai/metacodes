@@ -8,7 +8,7 @@ pub const Query = union(enum) {
     recap,
 };
 
-pub const Error = abi_session.Error || error{ EmptyQuestion, NotEnoughConversation, NoAnswer };
+pub const Error = error{ OutOfMemory, EmptyQuestion, NotEnoughConversation };
 
 pub fn buildPrompt(gpa: std.mem.Allocator, messages: []const transcript.Message, query: Query) Error![]u8 {
     switch (query) {
@@ -37,55 +37,3 @@ pub fn buildPrompt(gpa: std.mem.Allocator, messages: []const transcript.Message,
         .recap => std.fmt.allocPrint(gpa, "Summarize this session in ONE concise line (what was worked on, current state):\n\n{s}", .{flat.items}),
     };
 }
-
-pub fn ask(gpa: std.mem.Allocator, api: sdk.Api, runtime: *sdk.types.RuntimeHandle, config: abi_session.Config, prompt: []const u8) Error![]u8 {
-    const collector = try gpa.create(Collector);
-    collector.* = .{ .gpa = gpa };
-    var ephemeral = config;
-    ephemeral.saved_session_id = "";
-    ephemeral.new_session_id = "";
-    ephemeral.persist_transcript = false;
-    ephemeral.run_journal_mode_code = sdk.types.RUN_JOURNAL_EPHEMERAL;
-    ephemeral.run_control_flags = 0;
-    const session = try abi_session.Session.open(gpa, api, runtime, ephemeral, .{
-        .callbacks = .{ .ctx = collector, .on_event = Collector.onEvent, .on_ui_request = Collector.onUiRequest },
-        .release = Collector.release,
-    });
-    defer session.close() catch session.deferClose();
-    var options = std.mem.zeroes(sdk.types.RunOptionsV1);
-    options.struct_size = @sizeOf(sdk.types.RunOptionsV1);
-    options.max_turns = 1;
-    _ = try session.runText(1, prompt, options);
-    const answer = std.mem.trim(u8, collector.text.items, " \t\r\n");
-    if (answer.len == 0) return error.NoAnswer;
-    return gpa.dupe(u8, answer);
-}
-
-const Collector = struct {
-    gpa: std.mem.Allocator,
-    text: std.ArrayList(u8) = .empty,
-
-    fn onEvent(ctx: *anyopaque, run_id: u64, event: *const sdk.CoreEvent, event_json: []const u8) void {
-        _ = run_id;
-        _ = event_json;
-        const self: *Collector = @ptrCast(@alignCast(ctx));
-        switch (event.*) {
-            .text_chunk => |chunk| self.text.appendSlice(self.gpa, chunk) catch {},
-            else => {},
-        }
-    }
-
-    fn onUiRequest(ctx: *anyopaque, run_id: u64, request: *const sdk.UiRequest, gpa: std.mem.Allocator) abi_session.UiResult {
-        _ = ctx;
-        _ = run_id;
-        _ = request;
-        _ = gpa;
-        return .cancelled;
-    }
-
-    fn release(ctx: *anyopaque) void {
-        const self: *Collector = @ptrCast(@alignCast(ctx));
-        self.text.deinit(self.gpa);
-        self.gpa.destroy(self);
-    }
-};

@@ -14,8 +14,8 @@ from pathlib import Path
 from bench.harbor import live_concurrency
 from bench.harbor.command import HARNESSES, harness_agent_kwargs, split_model, without_host_credentials
 from bench.harbor.bench.runner import acquire_worker_lock, atomic_json, now, release_worker_lock, runtime_env
-from bench.harbor.profiling import (JUDGE_TOKEN_ENV, TimingRelay, agent_relay_argv, auth_for, host_trust_bundle, judge_argv, placeholder,
-                                           route_problem, upstream_for)
+from bench.harbor.profiling import (JUDGE_TOKEN_ENV, TimingRelay, auth_for, placeholder, relay_wiring,
+                                    route_problem, upstream_for)
 from bench.harbor.bench import credentials
 from bench.harbor.store.ingest import WorkerSync
 from bench.harbor.bench.executors import RemoteRun, signal_group, tunnel_unbound
@@ -73,13 +73,8 @@ def command(spec, path_arg=path_argument):
         argv += ["--verifier", options["verifier"]]
     for name, value in (options.get("verifier_env") or {}).items():
         argv += ["--ve", name + "=" + value]
-    if spec.get("metrics_proxy"):
-        argv += agent_relay_argv(spec["metrics_proxy"])
-    if spec.get("metrics_ca"):
-        argv += ["--ak", "metrics_ca=" + spec["metrics_ca"]]
-    if spec.get("judge") and spec.get("metrics_proxy"):
-        # The verifier's LLM judge: relay route, placeholder *name*, model.
-        argv += judge_argv(spec["judge"], spec["metrics_proxy"])
+    relay_argv, _ = relay_wiring(spec.get("metrics_proxy"), spec.get("metrics_ca"), spec.get("judge"), spec["key_env"])
+    argv += relay_argv
     if spec.get("compose_overlay"):
         argv += ["--extra-docker-compose", path_arg(spec["compose_overlay"])]
     filters = spec.get("task_filters") or ["terminal-bench/" + task for task in spec["tasks"]]
@@ -92,8 +87,9 @@ def child_process(spec, env):
     """(argv, cwd, env) of the evaluation child for this spec's runner."""
     if spec.get("harness"):
         env = without_host_credentials(env, [spec["key_env"], JUDGE_TOKEN_ENV, *(spec.get("forward_env") or ())])
-    if spec.get("judge") and spec.get("metrics_ca"):
-        env = {**env, "SSL_CERT_FILE": str(host_trust_bundle(Path(spec["metrics_ca"])))}
+    env = dict(env)
+    _, apply_env = relay_wiring(spec.get("metrics_proxy"), spec.get("metrics_ca"), spec.get("judge"), spec["key_env"])
+    apply_env(env)
     return command(spec), None, {**env, "TZ": "UTC"}
 
 
@@ -131,10 +127,8 @@ def prepare(spec, env):
         judge_token = placeholder(spec["name"] + "judge")
         # Harbor resolves `${JUDGE_TOKEN_ENV}` for the verifier; a real
         # judge key in the service environment never reaches Harbor.
-        for role in ("api_key", "base_url", "model"):
-            name = spec["judge"]["env"][role]
-            if name != spec["key_env"]:
-                env.pop(name, None)
+        _, apply_env = relay_wiring(judge=spec["judge"], key_env=spec["key_env"])
+        apply_env(env)
         env[JUDGE_TOKEN_ENV] = judge_token
     record = bool(spec.get("metrics_enabled", True))
     if (spec.get("executor") or {}).get("kind") == "ssh":

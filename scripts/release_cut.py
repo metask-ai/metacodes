@@ -12,15 +12,19 @@ Cut (`release_cut.py [--level auto|patch|minor|major] [--force-level]`):
      types of every non-merge commit since it (unknown types count nothing);
   3. version = max(bump(last tag), dev floor), strictly greater than the tag;
   4. rewrite build.zig.zon, packages/base/src/version.zig and CHANGELOG.md (`## Unreleased`
-     -> `## <version> — <date>`, empty `## Unreleased` reinserted), finalize
-     AgentCore with its own version (agentcore_release.py: built when its inputs
-     changed, reused when not; `--agentcore-level` to raise it), repin the
+     -> `## <version> — <date>`, empty `## Unreleased` reinserted), repin the
      implementation fingerprint last;
   5. commit on `release/<version>`, push `--force-with-lease`, `gh pr create`
      with title `release: <version>` and the `release` label.
 
-Reopen (`release_cut.py --reopen [--reopen-level patch|minor]`): the mirror
-image after the release PR merged and stage B tagged it, for AgentCore too.
+AgentCore cut (`release_cut.py --agentcore [--level ...] [--force-level]`): the
+same for AgentCore alone, from `sdk/VERSION` and the commits touching its inputs
+since the tag that built its latest release (agentcore_release.plan_cut), on
+`release/agentcore-<version>` with title `release(agentcore): <version>`; stage B
+tags it `agentcore-v<version>`. The main project's version is left alone.
+
+Reopen (`release_cut.py [--agentcore] --reopen [--reopen-level patch|minor]`):
+the mirror image after the release PR merged and stage B tagged it.
 
 Maintenance (`release_cut.py --maintenance X.Y`): a local `release/X.Y` branch
 from the tag that built AgentCore X.Y's newest patch, reopened at the next
@@ -113,12 +117,10 @@ def body_size(text: str) -> int:
 
 
 def agentcore_summary(plan: agentcore_release.CutPlan) -> str:
-    """The AgentCore half of the release PR, so a reviewer can dispute it too."""
-    if plan.kind == "reused":
-        what = f"AgentCore **{plan.version}** is reused: {plan.reason}, so this release delivers the artifacts of the main release that built it."
-    else:
-        what = f"AgentCore **{plan.version}** is built by this release ({plan.reason}; level {plan.level})."
-    return f"{what} It implements ABI revision {plan.abi_revision}.\n\n"
+    return (
+        f"AgentCore **{plan.version}** ({plan.reason}; level {plan.level}) implements ABI revision {plan.abi_revision}. "
+        f"Merging this PR tags it `{agentcore_contract.release_tag(plan.version)}` and starts its own release.\n\n"
+    )
 
 
 def pr_body(version: str, level: str, section: str, drivers: Dict[str, List[str]], unknown: List[str], squashed: Optional[List[str]] = None, limit: int = PR_BODY_LIMIT) -> str:
@@ -221,7 +223,7 @@ def first_parent_is_conventional(root: Path, tag: str) -> List[str]:
     offenders = []
     for line in out.splitlines():
         parents, _, subject = line.partition("\x1f")
-        if len(parents.split()) < 2 and SUBJECT_RE.match(subject) and not subject.startswith("chore: reopen") and not subject.startswith("release:"):
+        if len(parents.split()) < 2 and SUBJECT_RE.match(subject) and not subject.startswith(("chore: reopen", "release:", "release(agentcore):")):
             offenders.append(subject)
     return offenders
 
@@ -334,7 +336,7 @@ def open_pr(root: Path, branch: str, title: str, body: str, label: Optional[str]
 # ---------------------------------------------------------------- commands
 
 
-def cmd_cut(root: Path, level_arg: str, force: bool, dry_run: bool, agentcore_level: str = "auto") -> int:
+def cmd_cut(root: Path, level_arg: str, force: bool, dry_run: bool) -> int:
     require_clean_main(root)
     dev_version, _ = current_versions(root)
     tag = last_tag(root)
@@ -357,16 +359,13 @@ def cmd_cut(root: Path, level_arg: str, force: bool, dry_run: bool, agentcore_le
             drivers.setdefault(commit_level, []).append(subject)
     date = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d")
     new_changelog, section = rewrite_changelog(read(root, CHANGELOG), version, date)
-    plan = agentcore_release.plan_cut(root, agentcore_level, force, lambda since: agentcore_messages(root, since))
-    summary = agentcore_summary(plan)
-    body = summary + pr_body(version, level, section, drivers, unknown, squashed, PR_BODY_LIMIT - body_size(summary))
+    body = pr_body(version, level, section, drivers, unknown, squashed)
     print(f"last tag {tag}, derived level {derived}, cutting {version}")
-    print(f"AgentCore: {plan.kind} {plan.version} ({plan.reason}), ABI revision {plan.abi_revision}")
     if squashed:
         print(f"{len(squashed)} first-parent commit(s) are not merge commits (squash/rebase merges); their PR-internal commit types are not visible, only their subjects counted")
     if unknown:
         print(f"{len(unknown)} commit(s) with a non-conventional subject contributed nothing (listed in the PR body)")
-    if not body.startswith(summary + section):
+    if not body.startswith(section):
         print(f"the changelog section ({body_size(section):,} bytes) is too long for a PR body; the PR points to its {CHANGELOG} diff instead")
     if dry_run:
         print(section)
@@ -374,41 +373,79 @@ def cmd_cut(root: Path, level_arg: str, force: bool, dry_run: bool, agentcore_le
         return 0
     apply_version(root, version)
     write(root, CHANGELOG, new_changelog)
-    agentcore_release.apply_cut(root, plan.version, version, date)
     repin_fingerprint(root)
     open_pr(root, f"release/{version}", f"release: {version}", body, "release", dry_run=False)
     print(f"after the PR merges and release-tag.yml has tagged {version}: python3 scripts/release_cut.py --reopen")
     return 0
 
 
-def cmd_reopen(root: Path, reopen_level: str, dry_run: bool, agentcore_reopen_level: str = "patch") -> int:
+def cmd_cut_agentcore(root: Path, level_arg: str, force: bool, dry_run: bool) -> int:
+    require_clean_main(root)
+    plan = agentcore_release.plan_cut(root, level_arg, force, lambda since: agentcore_messages(root, since))
+    date = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d")
+    print(f"AgentCore: cutting {plan.version} ({plan.reason}, level {plan.level}), ABI revision {plan.abi_revision}")
+    if dry_run:
+        print("[dry-run] no files written")
+        return 0
+    agentcore_release.apply_cut(root, plan.version, date)
+    section = release_section(read(root, agentcore_contract.SDK_CHANGELOG), plan.version, agentcore_contract.SDK_CHANGELOG)
+    body = agentcore_summary(plan) + section
+    if body_size(body) > PR_BODY_LIMIT:
+        body = agentcore_summary(plan) + section_pointer(plan.version, section).replace(CHANGELOG, agentcore_contract.SDK_CHANGELOG)
+    repin_fingerprint(root)
+    open_pr(root, f"release/agentcore-{plan.version}", f"release(agentcore): {plan.version}", body, "release", dry_run=False)
+    print(f"after the PR merges and release-tag.yml has tagged {agentcore_contract.release_tag(plan.version)}: python3 scripts/release_cut.py --agentcore --reopen")
+    return 0
+
+
+def require_remote_tag(root: Path, tag: str) -> None:
+    """The tag must exist on the remote (stage B creates it there) and point at
+    a commit main already contains: a local tag with the right name is not
+    evidence, and a remote tag elsewhere means a different release happened."""
+    remote = run(["git", "ls-remote", "--tags", "origin", f"{tag}^{{}}", tag], root)
+    shas = [line.split()[0] for line in remote.splitlines() if line.strip()]
+    if not shas:
+        raise CutError(f"tag {tag} does not exist on origin yet; let release-tag.yml tag the merge commit first")
+    peeled = shas[0]
+    ancestor = subprocess.run(["git", "merge-base", "--is-ancestor", peeled, "HEAD"], cwd=str(root), capture_output=True)
+    if ancestor.returncode != 0:
+        raise CutError(f"tag {tag} on origin points at {peeled[:8]}, which is not on this main")
+
+
+def cmd_reopen(root: Path, reopen_level: str, dry_run: bool) -> int:
     require_clean_main(root)
     released, _ = current_versions(root)
     if released.endswith("-dev"):
         raise CutError(f"{ZON} already carries {released}; nothing to reopen")
-    # The tag must exist on the remote (stage B creates it there) and point at
-    # a commit main already contains: a local tag with the right name is not
-    # evidence, and a remote tag elsewhere means a different release happened.
-    remote = run(["git", "ls-remote", "--tags", "origin", f"{released}^{{}}", released], root)
-    shas = [line.split()[0] for line in remote.splitlines() if line.strip()]
-    if not shas:
-        raise CutError(f"tag {released} does not exist on origin yet; let release-tag.yml tag the merge commit first")
-    peeled = shas[0]
-    ancestor = subprocess.run(["git", "merge-base", "--is-ancestor", peeled, "HEAD"], cwd=str(root), capture_output=True)
-    if ancestor.returncode != 0:
-        raise CutError(f"tag {released} on origin points at {peeled[:8]}, which is not on this main")
+    require_remote_tag(root, released)
     target = next_dev(released, reopen_level)
-    agentcore_target = agentcore_release.reopen_target(root, agentcore_reopen_level)
-    print(f"reopening development at {target}, AgentCore at {agentcore_target}")
+    print(f"reopening development at {target}")
     if dry_run:
         print("[dry-run] no files written")
         return 0
     apply_version(root, target)
     write(root, CHANGELOG, ensure_unreleased(read(root, CHANGELOG)))
-    agentcore_release.apply_reopen(root, agentcore_target)
     repin_fingerprint(root)
-    body = f"Reopen development after {released}: version files to `{target}`, AgentCore to `{agentcore_target}`, `{UNRELEASED}` restored, fingerprint repinned.\n"
+    body = f"Reopen development after {released}: version files to `{target}`, `{UNRELEASED}` restored, fingerprint repinned.\n"
     open_pr(root, f"chore/reopen-{target}", f"chore: reopen {target}", body, None, dry_run=False)
+    return 0
+
+
+def cmd_reopen_agentcore(root: Path, reopen_level: str, dry_run: bool) -> int:
+    require_clean_main(root)
+    released = agentcore_contract.sdk_version(root)
+    if agentcore_contract.is_dev(released):
+        raise CutError(f"{agentcore_contract.SDK_VERSION} already carries {released}; nothing to reopen")
+    require_remote_tag(root, agentcore_contract.release_tag(released))
+    target = agentcore_release.reopen_target(root, reopen_level)
+    print(f"reopening AgentCore at {target}")
+    if dry_run:
+        print("[dry-run] no files written")
+        return 0
+    agentcore_release.apply_reopen(root, target)
+    repin_fingerprint(root)
+    body = f"Reopen AgentCore after {released}: `{agentcore_contract.SDK_VERSION}` and its packages to `{target}`, `{UNRELEASED}` restored in `{agentcore_contract.SDK_CHANGELOG}`, fingerprint repinned.\n"
+    open_pr(root, f"chore/reopen-agentcore-{target}", f"chore: reopen agentcore {target}", body, None, dry_run=False)
     return 0
 
 
@@ -422,17 +459,20 @@ def maintenance_base(root: Path, minor: str) -> Tuple[str, str]:
     line = [entry for entry in agentcore_contract.load_ledger(root).releases if entry.version.rsplit(".", 1)[0] == minor]
     if not line:
         raise CutError(f"{agentcore_contract.LEDGER} has no AgentCore {minor}.Z release to maintain")
-    return line[-1].built_by, line[-1].version
+    return line[-1].tag, line[-1].version
 
 
 def open_maintenance(root: Path, tag: str, agentcore: str, workflow: str, repin: Callable[[Path], None] = repin_fingerprint) -> Tuple[str, str]:
     latest = agentcore_contract.load_ledger(root).latest
     if latest is None or latest.version != agentcore:
         raise CutError(f"tag {tag} does not carry AgentCore {agentcore} as its newest release")
-    target = next_dev(tag, "patch")
     agentcore_target = agentcore_release.reopen_target(root, "patch")
-    apply_version(root, target)
-    write(root, CHANGELOG, ensure_unreleased(read(root, CHANGELOG)))
+    if TAG_RE.match(tag):
+        target = next_dev(tag, "patch")
+        apply_version(root, target)
+        write(root, CHANGELOG, ensure_unreleased(read(root, CHANGELOG)))
+    else:
+        target = current_versions(root)[0]
     agentcore_release.apply_reopen(root, agentcore_target)
     (root / DEV_WORKFLOW).parent.mkdir(parents=True, exist_ok=True)
     write(root, DEV_WORKFLOW, workflow)
@@ -466,8 +506,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--force-level", action="store_true", help="release even without feat/fix/perf commits, or below the derived level")
     parser.add_argument("--reopen", action="store_true", help="stage D: bump to the next -dev after a release was tagged")
     parser.add_argument("--reopen-level", choices=("patch", "minor"), default="patch")
-    parser.add_argument("--agentcore-level", choices=("auto", "patch", "minor", "major"), default="auto", help="raise AgentCore's derived level; refused when it is unchanged")
-    parser.add_argument("--agentcore-reopen-level", choices=("patch", "minor"), default="patch")
+    parser.add_argument("--agentcore", action="store_true", help="cut or reopen AgentCore alone, under its own agentcore-vX.Y.Z tag")
     parser.add_argument("--maintenance", metavar="X.Y", help="open release/X.Y for AgentCore X.Y from the tag that built its newest patch")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--repo-root", default=str(ROOT))
@@ -482,9 +521,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         if args.maintenance:
             return cmd_maintenance(root, args.maintenance, args.dry_run)
+        if args.agentcore:
+            if args.reopen:
+                return cmd_reopen_agentcore(root, args.reopen_level, args.dry_run)
+            return cmd_cut_agentcore(root, args.level, args.force_level, args.dry_run)
         if args.reopen:
-            return cmd_reopen(root, args.reopen_level, args.dry_run, args.agentcore_reopen_level)
-        return cmd_cut(root, args.level, args.force_level, args.dry_run, args.agentcore_level)
+            return cmd_reopen(root, args.reopen_level, args.dry_run)
+        return cmd_cut(root, args.level, args.force_level, args.dry_run)
     except (CutError, OSError) as exc:
         print(f"release_cut: {exc}", file=sys.stderr)
         return 2

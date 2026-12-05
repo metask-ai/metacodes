@@ -822,14 +822,17 @@ pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_allo
         },
         .command => |command| {
             if (std.mem.eql(u8, command.verb, "mode")) {
-                const mode: std.meta.Child(@FieldType(Submission, "permission_mode")) = if (command.args.len == 0)
-                    app_mod.App.nextPermMode(app.permMode())
-                else
-                    @import("../permission_names.zig").parseName(command.args) orelse {
-                        _ = execCommand(app, wb, web_alloc, trimmed, batch);
-                        return;
-                    };
                 var svc = session_service_mod.SessionService.init(app);
+                if (command.args.len == 0) {
+                    const shown = svc.showPermMode();
+                    var shown_buffer: [256]u8 = undefined;
+                    wb.journalHost(.{ .command_result = .{ .command = "mode", .ok = true, .message = shown.render(&shown_buffer) } });
+                    return;
+                }
+                const mode: std.meta.Child(@FieldType(Submission, "permission_mode")) = @import("../permission_names.zig").parseName(command.args) orelse {
+                    _ = execCommand(app, wb, web_alloc, trimmed, batch);
+                    return;
+                };
                 const outcome = svc.checkPermMode(mode) orelse blk: {
                     abi.setPermissionMode(app, wb, mode) catch |err| {
                         abiCommandFailed(abi, wb, "mode", err);

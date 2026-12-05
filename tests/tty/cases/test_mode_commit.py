@@ -50,10 +50,10 @@ def test_T08c_each_shift_tab_encoding_cycles_once_at_the_prompt(bin_path):
 def test_T08e_mode_set_on_the_session_carries_into_a_cleared_session(bin_path):
     raw = run(bin_path, ["sleep:0.8", "key:shift_tab", "sleep:0.2", "key:shift_tab", "sleep:0.3",
                          "type:/clear", "key:enter", "sleep:1.0",
-                         "type:/config", "key:enter", wait_for("Permission mode:", 10)])
+                         "type:/config", "key:enter", wait_for("Permissions:", 10)])
     a = TTYAssert(raw)
     a.assert_footer_mode("accept edits")
-    a.assert_prose_contains("Permission mode:  acceptEdits")
+    a.assert_prose_contains("Permissions: acceptEdits")
 
 
 def test_T10_submit_local_command(bin_path):

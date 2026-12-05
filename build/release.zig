@@ -11,6 +11,7 @@ pub const Inputs = struct {
     tfilter: ?[]const u8,
     release_mod: *std.Build.Module,
     cli_install_debug_file: ?std.Build.LazyPath,
+    runner_install_debug_file: ?std.Build.LazyPath,
     release_stage_step: *std.Build.Step,
     agentcore_manifest_types_mod: *std.Build.Module,
 };
@@ -150,9 +151,6 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     release_archive_cmd.step.dependOn(if (release_target_is_native) release_verify_step else release_check_step);
     const release_archive_step = b.step("release:archive", "Create the immutable CLI release archive plus .sha256 (after release:verify, or release:check for a cross target)");
     release_archive_step.dependOn(&release_archive_cmd.step);
-    // With -Drelease-symbols the split's symbol file becomes its own archive
-    // beside the unit's, `metacodes-<version>-<target-id>-debug.tar.gz`; the
-    // packager refuses it unless the unit's bin/metacodes names that file.
     if (cli_install_debug_file) |debug_file| {
         const symbols_archive_cmd = b.addSystemCommand(&.{
             release_python,
@@ -164,6 +162,8 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
             "--debug-file",
         });
         symbols_archive_cmd.addFileArg(debug_file);
+        symbols_archive_cmd.addArg("--runner-debug-file");
+        symbols_archive_cmd.addFileArg(inputs.runner_install_debug_file orelse unreachable);
         symbols_archive_cmd.setCwd(b.path("."));
         symbols_archive_cmd.has_side_effects = true;
         symbols_archive_cmd.step.dependOn(&release_archive_test_cmd.step);

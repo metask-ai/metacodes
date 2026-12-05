@@ -1692,7 +1692,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("aarch64-macos.13.0", baseline["run"])
         arm = release["jobs"]["windows-arm-cross"]
         self.assertEqual(arm["strategy"]["matrix"]["target"], ["aarch64-windows-gnu", "aarch64-windows-msvc"])
-        self.assertIn("agentcore:bundle", arm["steps"][-1]["run"])
+        self.assertIn("agentcore:sdk-check", arm["steps"][-1]["run"])
         self.assertIn("windows-arm-cross", release["jobs"]["publish"]["needs"])
         self.assertTrue(any("tinykg:stage -Dtarget=aarch64-linux-musl" in s.get("run", "")
                             for s in release["jobs"]["build-posix"]["steps"]))

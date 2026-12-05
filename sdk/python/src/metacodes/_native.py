@@ -59,7 +59,7 @@ STATUS_NAMES = {
 STATUS_OK = 0
 STATUS_CALLBACK_FAILED = 8
 
-PROVIDERS = {"anthropic": 1, "openai": 2, "gemini": 3}
+PROVIDERS = {"anthropic": 1, "openai": 2, "gemini": 3, "bedrock": 4}
 PROTOCOL_DEFAULT = 0
 OPENAI_PROTOCOL_RESPONSES = 1
 PERMISSION_MODE_NAMES = {
@@ -566,6 +566,7 @@ class SessionControlApi(ctypes.Structure):
         ("append_input", SessionAppendInputFn),
         ("initialize", SessionInitializeFn),
         ("export_state", ctypes.c_void_p),
+        ("rollback_for_retry", ctypes.c_void_p),
     ]
 
 
@@ -651,7 +652,7 @@ assert SessionApi.run_input_constrained.offset == 72
 assert ctypes.sizeof(RunConstraints) == 72
 assert RunConstraints.on_request.offset == 32
 assert ctypes.sizeof(RequestBound) == 24
-assert ctypes.sizeof(SessionControlApi) == 160, "AgentCore extended Session Control table is 160 bytes"
+assert ctypes.sizeof(SessionControlApi) == 168, "AgentCore extended Session Control table is 168 bytes"
 assert SessionControlApi.export_state.offset == 152
 assert SessionControlApi.initialize.offset == 144
 assert ctypes.sizeof(SessionInitializeConfig) == 48
@@ -766,7 +767,7 @@ class Library:
             for field, _ in layout._fields_[2:]:
                 if name == "session" and field == "run_input_constrained":
                     continue
-                if name == "session_control" and field in ("initialize", "export_state"):
+                if name == "session_control" and field in ("initialize", "export_state", "rollback_for_retry"):
                     continue
                 slot = getattr(table, field)
                 if not slot:

@@ -4,7 +4,7 @@
 //! - tty 输入：raw mode + LineEditor（↑↓←→/Home/End/Ctrl+A/E/U/K）+ History + Markdown 渲染
 //! - 非 tty 输入（pipe / 重定向 / CI）：退化到行缓冲模式（保持 M0 行为，便于自动化测试）
 //! - 多行：行尾 `\` 续行；独占 `"""` 切换块模式（M4.4 Accumulator）
-//! - 命令：/help /clear /tools /exit /retry /compact /history
+//! - 命令：/help /clear /tools /exit /retry /compact
 //! - Ctrl+C：输入阶段 → 清 buffer（ISIG=false 让字节 0x03 落到 LineEditor）；生成阶段 → SIGINT → app.abort
 
 const std = @import("std");
@@ -21,6 +21,7 @@ const permission_rules = @import("permission_rules.zig");
 const input = @import("input.zig");
 const copy_select = @import("tui/copy_select.zig");
 const complete = @import("complete.zig");
+const session_intent = @import("../session_intent.zig");
 const paste_mod = @import("paste.zig");
 const history_mod = @import("history.zig");
 const user_echo = @import("user_echo.zig");
@@ -44,6 +45,7 @@ const abi_panels = @import("abi_panels.zig");
 const resize_wake = @import("tui/resize_wake.zig");
 const agent_job_registry_mod = @import("metacodes-internal").core.agent_job_registry;
 const msg_queue_mod = @import("msg_queue.zig");
+const test_hooks = @import("test_hooks.zig");
 const tui_term_root = @import("tui/term.zig");
 const tui_theme = @import("tui/theme.zig");
 const session_theme = @import("tui/session_theme.zig");
@@ -175,6 +177,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
 
     printStartupBanner(app, allocator, splash);
     splash = .off; // ended (and freed) by the banner
+    if (app.startup_alert) |alert| cmd_output.print("{s}{s}{s}\n\n", .{ session_theme.theme.danger, alert, session_theme.theme.reset });
     // A stored default passed over for want of a credential (#485): once.
     if (app.startup_notice) |notice| cmd_output.print("{s}{s}{s}\n\n", .{ session_theme.theme.warn, notice, session_theme.theme.reset });
     if (app.startsUnconfigured()) printFirstStartNotice(app);
@@ -385,24 +388,6 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         if (shaped) beginCommandBlock(trimmed);
         defer if (shaped) cmd_output.end();
 
-        // 命令派发（不走多行累加）
-        if (std.mem.eql(u8, trimmed, "/exit") or std.mem.eql(u8, trimmed, "exit")) {
-            cmd_output.print("Goodbye!\n", .{});
-            break;
-        }
-        if (std.mem.eql(u8, trimmed, "/help")) {
-            if (shaped) {
-                var arena = std.heap.ArenaAllocator.init(allocator);
-                defer arena.deinit();
-                const catalog = slashCatalog(arena.allocator(), app);
-                var help: dialogs.HelpDialog = .{ .catalog = catalog, .term_rows = terminalRows() };
-                runDialog(dialogs.HelpDialog, &help, app);
-                printDismissed("Help dialog dismissed");
-            } else {
-                printReport(app, writeHelpReport);
-            }
-            continue;
-        }
         // 行首单独 `?` → 快捷键帮助(对齐 CC `?` for shortcuts)。仅整行 trim 后 == "?" 触发,
         // 不拦截含 ? 的正常句子。
         // 注:tty 下 `?` 由 dispatch 即时拦截 → 非模态 footer 区展开(help_open,见 ui.zig),
@@ -411,429 +396,368 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             printReport(app, writeShortcutsReport);
             continue;
         }
-        if (std.mem.eql(u8, trimmed, "/clear")) {
-            // Claude Code: a new session with empty context. The old one stays
-            // on disk under its id (/resume); background work keeps running.
-            const cleared = abi_start.config(app, .{ .new = "" }) catch {
-                cmd_output.print("\x1b[33mBedrock is not available on this path yet.\x1b[0m\n", .{});
-                continue;
-            };
-            frontend.replace(cleared) catch |err| {
-                const why = frontend.session().lastRefusal();
-                cmd_output.print("\x1b[31m/clear failed: {s}\x1b[0m\n", .{if (why.len > 0) why else @errorName(err)});
-                continue;
-            };
-            if (app.unbound() != null) frontend.standIn(.kernel_id);
-            followForeground(app, &frontend);
-            if (shaped) {
-                // The screen restarts at the banner with the command under it.
-                cmd_output.dropEcho();
-                cmd_output.end();
-                turn_host.region.?.resetScreen();
-                printBanner(app);
-                if (renderEcho(trimmed)) |echo| {
-                    defer std.heap.c_allocator.free(echo);
-                    turn_host.region.?.emitScrollback(echo);
-                }
-            } else {
-                cmd_output.print("Started a new session with empty context.\n", .{});
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/tools")) {
-            // Servers that have all reported are registered first, so their tools are listed.
-            if (app.startupSettled()) app.publishMcpServers() catch |err| {
-                cmd_output.print("{s}MCP tools could not be registered: {s}{s}\n", .{ session_theme.theme.danger, @errorName(err), session_theme.theme.reset });
-            };
-            var builtin_tools = app.builtinTools();
-            while (builtin_tools.next()) |t| {
-                cmd_output.print("  \x1b[32m{s}\x1b[0m - {s}\n", .{ t.name, t.description });
-            }
-            // 动态工具（Skill / MCP）
-            for (app.dyn_registry.entries.items) |e| {
-                cmd_output.print("  \x1b[36m{s}\x1b[0m - {s}\n", .{ e.name, e.description });
-            }
-            if (app.mcpStartupInFlight() != null) {
-                const progress_now = app.mcp_status.snapshot();
-                cmd_output.print("  \x1b[2m(MCP tools load with your first message: {d} of {d} servers still connecting; see /mcp)\x1b[0m\n", .{ progress_now.total - progress_now.settled, progress_now.total });
-            }
-            continue;
-        }
-        // /task-test[:label] —— 测试专用:造一个 in_progress 任务驱动 TaskTab 渲染。
-        // 无网/离线即可验证 TaskTab(任务通常靠模型 TaskCreate 产生,离线无从触发)。
-        if (std.mem.eql(u8, trimmed, "/task-test") or std.mem.startsWith(u8, trimmed, "/task-test:")) {
-            const label = if (trimmed.len > 11) trimmed[11..] else "test task running";
-            panels.addFixtureTask(label, .in_progress, util_time.nowMs()) catch cmd_output.print("[task-test] create failed\n", .{});
-            continue;
-        }
-        // /task-test-done[:label] —— 测试专用:造一个 completed 任务,离线驱动完成态图标(✓)渲染。
-        if (std.mem.eql(u8, trimmed, "/task-test-done") or std.mem.startsWith(u8, trimmed, "/task-test-done:")) {
-            const label = if (trimmed.len > 16) trimmed[16..] else "test task done";
-            panels.addFixtureTask(label, .completed, util_time.nowMs()) catch cmd_output.print("[task-test-done] create failed\n", .{});
-            continue;
-        }
-        // /agent-test[:desc] —— 测试专用:注册一个假 running subagent(无线程/无网络),
-        // 离线驱动 agent 进度树渲染。
-        if (std.mem.eql(u8, trimmed, "/agent-test") or std.mem.startsWith(u8, trimmed, "/agent-test:")) {
-            const desc = if (trimmed.len > 12) trimmed[12..] else "inspect repo";
-            panels.addFixtureJob(fixtureJob(desc, 1, 17300, "Read", "{\"file_path\":\"/Users/x/mod0.py\"}", .running)) catch cmd_output.print("[agent-test] push failed\n", .{});
-            continue;
-        }
-        // /agent-test-multi —— 测试专用:造 3 个不同状态 Explore agent(驱动完整进度树
-        // 三态 + 标题分组 + switcher)。① mid-tool(有 tokens) ② Initializing(0 tool) ③ Done。
-        if (std.mem.eql(u8, trimmed, "/agent-test-multi")) {
-            panels.addFixtureJob(fixtureJob("Summarize mod0.py", 1, 17300, "Read", "{\"file_path\":\"/Users/x/mod0.py\"}", .running)) catch {};
-            panels.addFixtureJob(fixtureJob("Summarize mod1.py", 0, 0, "", "", .running)) catch {};
-            panels.addFixtureJob(fixtureJob("Summarize mod2.py", 3, 17700, "", "", .done)) catch {};
-            panels.setFixtureOutput(
-                \\⏺ 我来分析 mod0.py 的结构。
-                \\  ⎿ Read: /Users/x/mod0.py
-                \\⏺ 这是一个数据处理模块,核心是 transform 函数。
-                \\  ⎿ Bash: rg -n transform src
-                \\⏺ transform 在第 42 行,负责把原始记录归一化。
-                \\
-            ) catch {};
-            continue;
-        }
-        // /agent-churn-test —— 测试专用:**离线确定性复现 bug#2**(生成期 spinner 遗留进 scrollback)。
-        // 真模型才触发的条件 = subagent 树在生成期**动态变行数** + spinner tick + emit 交替。这里用
-        // 临时 RenderRegion 离线驱动:enterGenerating → 循环{tickSpinner + 增 agent(树长高)+ 偶尔
-        // writeGenText emit} → leaveGenerating。无网络/无真模型。若固定区 erase 几何在树长高时失准,
-        // spinner 行会漏擦遗留进 scrollback(tty 测试数最终屏 spinner 行数 >1 = bug)。
-        if (std.mem.eql(u8, trimmed, "/agent-churn-test") and tty) {
-            {
-                var creg = render_region_mod.RenderRegion.init(allocator, 2, session_theme.theme, tui_term_root.detectFromEnv(1));
-                defer creg.deinit();
-                creg.panel_source = panels.source();
-                var added: usize = 0;
-                creg.enterGenerating(app, &msg_queue);
-                var i: usize = 0;
-                while (i < 12) : (i += 1) {
-                    // 每 3 轮加一个 running agent → 进度树行数递增(模拟 subagent 陆续 spawn)。
-                    if (i % 3 == 0 and added < 4) {
-                        var nbuf: [32]u8 = undefined;
-                        const desc = std.fmt.bufPrint(&nbuf, "subagent task {d}", .{added}) catch "task";
-                        panels.addFixtureJob(fixtureJob(desc, @intCast(i), @intCast(i * 100), "Bash", "{\"command\":\"x\"}", .running)) catch {};
-                        added += 1;
-                    }
-                    creg.tickSpinner(app); // 重画固定区(spinner + 当前高度的进度树)
-                    // 偶尔 emit 一行进 scrollback(模拟主 agent 产文本/工具卡)。
-                    if (i % 2 == 1) creg.writeGenText("⏺ main agent step\n");
-                }
-                creg.leaveGenerating(app);
-                // 清掉测试 agent(不污染后续)。
-                panels.clearFixtureJobs();
-            }
-            cmd_output.print("\x1b[2m[agent-churn-test] done\x1b[0m\n", .{});
-            continue;
-        }
-        // 供离线 tty 验证 Ctrl+O transcript 渲染等效(markdown 渲染、无 ▶/◀ 角色头、进出无源码残留)。
-        if (std.mem.eql(u8, trimmed, "/md-test")) {
-            panels.addFixtureMessage(.user, "你是谁") catch {};
-            panels.addFixtureMessage(.assistant, "我是 **MetaCode**,一个本地 `CLI` 编程助手。\n- 阅读代码\n- 调试 bug") catch {};
-            cmd_output.print("\x1b[2m[md-test] injected 1 user + 1 assistant message (markdown)\x1b[0m\n", .{});
-            continue;
-        }
-        if (std.c.getenv("METACODES_TEST_HOOKS") != null and std.mem.eql(u8, trimmed, "/compact-stress-test")) {
-            try injectCompactStressHistory(frontend.session(), allocator);
-            cmd_output.print("\x1b[2m[compact-stress-test] injected large history\x1b[0m\n", .{});
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/skills")) {
-            if (shaped) {
-                runSkillsDialog(app);
-            } else {
-                printReport(app, writeSkillsReport);
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/hooks")) {
-            printReport(app, writeHooksReport);
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/history")) {
-            printHistory(&history);
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/compact")) {
-            const messages = frontend.session().message_count;
-            if (messages > 0 and refusedUnbound(app)) continue;
-            const outcome = compactAbi(&turn_host) catch |err| {
-                const why = frontend.session().lastRefusal();
-                cmd_output.print("\x1b[31m/compact failed: {s}\x1b[0m\n", .{if (why.len > 0) why else @errorName(err)});
-                continue;
-            };
-            switch (outcome) {
-                .no_change => cmd_output.print("Nothing to compact: {d} messages, under the threshold.\n", .{messages}),
-                .compacted => |tokens| cmd_output.print("Compacted the conversation: {d} → {d} context tokens.\n", .{ tokens.before_tokens, tokens.after_tokens }),
-                .degraded => cmd_output.print("\x1b[33mCompaction fell back to dropping older messages; the summary could not be made.\x1b[0m\n", .{}),
-                .aborted => cmd_output.print("Compaction was interrupted; nothing changed.\n", .{}),
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/goal") or std.mem.startsWith(u8, trimmed, "/goal ")) {
-            const rest = std.mem.trim(u8, trimmed[5..], " \t");
-            handleGoalAbi(&turn_host, rest);
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/loop") or std.mem.startsWith(u8, trimmed, "/loop ")) {
-            const rest = std.mem.trim(u8, trimmed[5..], " \t");
-            handleLoopAbi(&turn_host, rest);
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/retry")) {
-            if (refusedUnbound(app)) continue;
-            printUnavailable("/retry");
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/edit") or std.mem.startsWith(u8, trimmed, "/edit ")) {
-            // Issue #432: edit one of the user's messages and rerun from it.
-            const rest = std.mem.trim(u8, trimmed["/edit".len..], " \t");
-            if (rest.len == 0) {
-                printEditableAbi(&turn_host);
-                continue;
-            }
-            if (refusedUnbound(app)) continue;
-            const edit = history_commands.Edit.parse(rest) catch |err| {
-                cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{history_commands.editRefusal(err)});
-                continue;
-            };
-            history_commands.rewind(frontend.session(), edit.position) catch |err| {
-                cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{history_commands.editRefusal(err)});
-                continue;
-            };
-            cmd_output.print("\x1b[2mRewound to your message {d}; rerunning with the edited text.\x1b[0m\n", .{edit.position});
-            try runTurnAbi(&turn_host, .prompt, .{ .text = &.{edit.text} });
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/kg") or std.mem.startsWith(u8, trimmed, "/kg ")) {
-            const rest = std.mem.trim(u8, trimmed[3..], " \t");
-            try handleKg(app, allocator, rest);
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/status")) {
-            printStatus(app);
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/feedback") or std.mem.startsWith(u8, trimmed, "/feedback ")) {
-            feedback_flow.startSuggestion(app, std.mem.trim(u8, trimmed["/feedback".len..], " \t"));
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/bug") or std.mem.startsWith(u8, trimmed, "/bug ")) {
-            feedback_flow.startBug(std.mem.trim(u8, trimmed["/bug".len..], " \t"));
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/cost")) {
-            const session = frontend.session();
-            const used = session.usageTotals();
-            const u: @import("metacodes-internal").core.usage.UsageTotals = .{
-                .input_tokens = used.input_tokens,
-                .output_tokens = used.output_tokens,
-                .cache_read_input_tokens = used.cache_read_input_tokens,
-                .cache_creation_input_tokens = used.cache_creation_input_tokens,
-            };
-            cmd_output.print(
-                \\Total cost:  ${d:.4}
-                \\Usage:       {d} input, {d} output, {d} cache read, {d} cache write
-                \\Model:       {s}
-                \\
-            , .{ u.costUsd(session.model), u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens, app.displayModel() });
-            continue;
-        }
-        // issue #16:`/models` 选的是**凭证**(账号 API key),不是路由。路由选择归
-        // `/model` / Ctrl+O 的跨 UI picker;两者是不同的问题,合并会让"换账号"和
-        // "换模型"互相顶掉。picker 的 credential 阶段尚未落地(见架构文档未实现清单)。
-        if (std.mem.eql(u8, trimmed, "/models")) {
-            cmd_output.print("/models is an interactive account-key picker: type it and use the menu. Use /model (or Ctrl+O) to choose a provider, model, and channel.\n", .{});
-            continue;
-        }
-        // /model [name] —— 无参开 picker;有参走文本选择器(向后兼容)
-        if (std.mem.eql(u8, trimmed, "/model") or std.mem.startsWith(u8, trimmed, "/model ")) {
-            const rest = std.mem.trim(u8, trimmed[6..], " \t");
-            if (rest.len == 0) {
-                app.pending_overlay = .model_picker;
-                continue;
-            }
-            try handleModel(app, allocator, rest);
-            continue;
-        }
-        // issue #16:transcript 查看器从 Ctrl+O 移到 Ctrl+X Ctrl+O,`/transcript`
-        // 是等价的可发现入口——绑定变了,可达性不能变。
-        // issue #33:`/login <provider>` 调内核 OAuth 流程(loopback PKCE 或设备码),
-        // 登录落到 `metacodes login --provider` 写的同一个 store。流程期间 REPL 阻塞,
-        // 与 CLI 阻塞终端一样。
-        if (std.mem.eql(u8, trimmed, "/login") or std.mem.startsWith(u8, trimmed, "/login ")) {
-            const rest = std.mem.trim(u8, trimmed[6..], " \t");
-            if (shaped) try handleLoginDialog(app, rest) else try handleLogin(app, allocator, rest);
-            continue;
-        }
-        // #485: `/logout` signs out of Metask (both sign-ins) and moves the
-        // session to the provider `.env` configures, or to none;
-        // `/logout <provider>` forgets the key `/login <provider>` stored.
-        if (std.mem.eql(u8, trimmed, "/logout") or std.mem.startsWith(u8, trimmed, "/logout ")) {
-            handleLogout(app, std.mem.trim(u8, trimmed["/logout".len..], " \t"));
-            continue;
-        }
-        // issue #16:`/providers` 列出当前所有路由;`/providers refresh` 重新拉取
-        // 配置里声明的 provider catalog(失败保留旧 catalog——陈旧目录远好过空目录)。
-        if (std.mem.eql(u8, trimmed, "/providers") or std.mem.startsWith(u8, trimmed, "/providers ")) {
-            const rest = std.mem.trim(u8, trimmed[10..], " \t");
-            try handleProviders(app, allocator, rest);
-            continue;
-        }
-        // issue #16:`/alias` 是本地路由别名。pinned 跨 catalog 刷新恒指同一条路由;
-        // floating 在新 catalog 上重解析,并记下落到了哪里。
-        if (std.mem.eql(u8, trimmed, "/alias") or std.mem.startsWith(u8, trimmed, "/alias ")) {
-            const rest = std.mem.trim(u8, trimmed[6..], " \t");
-            try handleAlias(app, rest);
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/transcript")) {
-            app.pending_overlay = .transcript;
-            continue;
-        }
-        // /effort [level] —— 无参显示当前 reasoning_effort;有参切换(none|minimal|low|medium|high|xhigh)
-        if (std.mem.eql(u8, trimmed, "/effort") or std.mem.startsWith(u8, trimmed, "/effort ")) {
-            const rest = std.mem.trim(u8, trimmed[7..], " \t");
-            try handleEffort(app, allocator, rest);
-            continue;
-        }
-        // /mode [name] —— 无参轮换权限模式(同 Shift+Tab);有参命名设置
-        // (default|accept-edits|auto|dont-ask|bypass)。U11 新增:与 web/daemon 同一命令面。
-        if (std.mem.eql(u8, trimmed, "/mode") or std.mem.startsWith(u8, trimmed, "/mode ")) {
-            const rest = std.mem.trim(u8, trimmed[5..], " \t");
-            const o = setModeCommand(&svc, &abi_mode, rest);
-            var obuf: [128]u8 = undefined;
-            cmd_output.print("{s}\n", .{o.render(&obuf)});
-            continue;
-        }
-        // /overrides [field value | clear] —— 查看/清/单字段设方言覆盖
-        if (std.mem.eql(u8, trimmed, "/overrides") or std.mem.startsWith(u8, trimmed, "/overrides ")) {
-            const rest = std.mem.trim(u8, trimmed[10..], " \t");
-            try handleOverridesCmd(app, allocator, rest);
-            continue;
-        }
-        // /resume [id] —— 无参列最近 10 个 session；有参加载
-        if (std.mem.startsWith(u8, trimmed, "/resume")) {
-            const rest = std.mem.trim(u8, trimmed[7..], " \t");
-            if (try handleResume(app, allocator, rest, &frontend, &abi_start)) |resumed| {
-                if (shaped) {
-                    // Claude Code redraws the screen as the resumed session:
-                    // the banner and its conversation, then this command and
-                    // what it restored.
-                    cmd_output.dropEcho();
-                    cmd_output.end();
-                    turn_host.region.?.resetScreen();
-                    printBanner(app);
-                    replayConversation(app, allocator, turn_host.region.?, frontend.session().session_id);
-                    beginCommandBlock(trimmed);
-                }
-                printResumed(app, resumed);
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/doctor")) {
-            try handleDoctor(app, allocator);
-            continue;
-        }
-        if (std.mem.startsWith(u8, trimmed, "/config")) {
-            const rest = std.mem.trim(u8, trimmed[7..], " \t");
-            try handleConfigCmd(app, allocator, rest, AbiMode.read(&abi_mode));
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/init")) {
-            if (refusedUnbound(app)) continue;
-            // 对齐 cc:prompt 型命令——注入指令让模型扫码库写 CLAUDE.md(走正常 agent_loop)。
-            try runTurnAbi(&turn_host, .macro, .{ .text = &.{session_service.INIT_PROMPT} });
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/mcp") or std.mem.startsWith(u8, trimmed, "/mcp ")) {
-            const rest = std.mem.trim(u8, trimmed["/mcp".len..], " \t");
-            if (rest.len == 0) {
-                handleMcp(&turn_host);
-            } else if (parseMcpReconnect(rest)) |target| {
-                try handleMcpReconnect(&turn_host, target);
-            } else {
-                cmd_output.print("usage: /mcp [reconnect [<server>]]\n", .{});
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/teamwork") or std.mem.startsWith(u8, trimmed, "/teamwork ") or std.mem.startsWith(u8, trimmed, "/teamwork\n")) {
-            teamwork.handle(app, allocator, &teamwork_session, std.mem.trim(u8, trimmed["/teamwork".len..], " \t\r\n"), teamwork_reader.reader());
-            continue;
-        }
-        // /btw <question>:侧问,不进对话历史(用临时 conversation 跑一次)
-        if (std.mem.startsWith(u8, trimmed, "/btw ")) {
-            if (refusedUnbound(app)) continue;
-            if (!try awaitMcpServers(&turn_host)) continue;
-            askSideQuery(&turn_host, .{ .side_question = std.mem.trim(u8, trimmed[5..], " \t") });
-            continue;
-        }
-        // /recap:生成会话一行总结(不进历史)
-        if (std.mem.eql(u8, trimmed, "/recap")) {
-            if (refusedUnbound(app)) continue;
-            if (frontend.session().message_count >= 2 and !try awaitMcpServers(&turn_host)) continue;
-            askSideQuery(&turn_host, .recap);
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/agents")) {
-            printReport(app, writeAgentsReport);
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/permissions")) {
-            handlePermissions(app);
-            continue;
-        }
-        if (std.mem.startsWith(u8, trimmed, "/theme")) {
-            const rest = std.mem.trim(u8, trimmed[6..], " \t");
-            handleTheme(app, rest);
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/terminal-setup") or std.mem.startsWith(u8, trimmed, "/terminal-setup ")) {
-            handleTerminalSetup(app, allocator, std.mem.trim(u8, trimmed["/terminal-setup".len..], " \t"));
-            continue;
-        }
-        if (std.mem.startsWith(u8, trimmed, "/add-dir")) {
-            const rest = std.mem.trim(u8, trimmed[8..], " \t");
-            if (rest.len == 0) {
-                cmd_output.print("Usage: /add-dir <path>\n", .{});
-            } else {
-                const o = svc.addDirectory(rest); // U11:经 service
-                if (o.ok) {
-                    cmd_output.print("Added working directory {s}\n", .{rest});
-                } else {
-                    cmd_output.print("{s}Could not add {s}: {s}{s}\n", .{ session_theme.theme.danger, rest, o.data.err_name, session_theme.theme.reset });
-                }
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, trimmed, "/memory") or std.mem.startsWith(u8, trimmed, "/memory ")) {
-            const rest = std.mem.trim(u8, trimmed[7..], " \t");
-            try handleMemory(app, allocator, rest);
-            continue;
-        }
-
+        const intent = session_intent.parse(trimmed);
         // ! shell mode:直接执行 shell 命令,输出加入对话上下文(不走模型)
-        if (trimmed.len > 1 and trimmed[0] == '!') {
+        if (intent == .shell and intent.shell.len > 0) {
             // The command's output hangs off `⎿` under its echo, as Claude
             // Code shows bash mode.
             if (tty) beginCommandBlock("");
             defer if (tty) cmd_output.end();
-            try handleShellMode(frontend.session(), allocator, std.mem.trim(u8, trimmed[1..], " \t"));
+            try handleShellMode(frontend.session(), allocator, intent.shell);
             continue;
         }
-        // /commit 和 /review：把预置 prompt 注入为 user message，走正常 agent_loop 路径
-        // (U11:注入经 service.submitMacro,prompt 常量归 session_service——web/daemon 同源)
-        if (std.mem.eql(u8, trimmed, "/commit")) {
-            if (refusedUnbound(app)) continue;
-            try runTurnAbi(&turn_host, .macro, .{ .text = &.{session_service.COMMIT_PROMPT} });
-            continue;
+        command: {
+            if (intent != .command) break :command;
+            const command = intent.command;
+            const spec = session_intent.verbSpec(command.id());
+            if (!spec.terminal) break :command;
+            if (spec.test_only) {
+                if (test_hooks.handle(app, allocator, &msg_queue, tty, trimmed, .{ .panels = &panels, .session = frontend.session() })) continue;
+                break :command;
+            }
+            if (!spec.takes_args and command.args.len > 0) {
+                cmd_output.print("/{s} takes no arguments\n", .{command.verb});
+                continue;
+            }
+            switch (command.id()) {
+                .exit => {
+                    cmd_output.print("Goodbye!\n", .{});
+                    break;
+                },
+                .help => {
+                    if (shaped) {
+                        var arena = std.heap.ArenaAllocator.init(allocator);
+                        defer arena.deinit();
+                        const catalog = slashCatalog(arena.allocator(), app);
+                        var help: dialogs.HelpDialog = .{ .catalog = catalog, .term_rows = terminalRows() };
+                        runDialog(dialogs.HelpDialog, &help, app);
+                        printDismissed("Help dialog dismissed");
+                    } else {
+                        printReport(app, writeHelpReport);
+                    }
+                    continue;
+                },
+                .clear => {
+                    // Claude Code: a new session with empty context. The old one stays
+                    // on disk under its id (/resume); background work keeps running.
+                    const cleared = abi_start.config(app, .{ .new = "" }) catch {
+                        cmd_output.print("\x1b[33mBedrock is not available on this path yet.\x1b[0m\n", .{});
+                        continue;
+                    };
+                    frontend.replace(cleared) catch |err| {
+                        const why = frontend.session().lastRefusal();
+                        cmd_output.print("\x1b[31m/clear failed: {s}\x1b[0m\n", .{if (why.len > 0) why else @errorName(err)});
+                        continue;
+                    };
+                    if (app.unbound() != null) frontend.standIn(.kernel_id);
+                    followForeground(app, &frontend);
+                    if (shaped) {
+                        // The screen restarts at the banner with the command under it.
+                        cmd_output.dropEcho();
+                        cmd_output.end();
+                        turn_host.region.?.resetScreen();
+                        printBanner(app);
+                        if (renderEcho(trimmed)) |echo| {
+                            defer std.heap.c_allocator.free(echo);
+                            turn_host.region.?.emitScrollback(echo);
+                        }
+                    } else {
+                        cmd_output.print("Started a new session with empty context.\n", .{});
+                    }
+                    continue;
+                },
+                .tools => {
+                    // Servers that have all reported are registered first, so their tools are listed.
+                    if (app.startupSettled()) app.publishMcpServers() catch |err| {
+                        cmd_output.print("{s}MCP tools could not be registered: {s}{s}\n", .{ session_theme.theme.danger, @errorName(err), session_theme.theme.reset });
+                    };
+                    var builtin_tools = app.builtinTools();
+                    while (builtin_tools.next()) |t| {
+                        cmd_output.print("  \x1b[32m{s}\x1b[0m - {s}\n", .{ t.name, t.description });
+                    }
+                    // 动态工具（Skill / MCP）
+                    for (app.dyn_registry.entries.items) |e| {
+                        cmd_output.print("  \x1b[36m{s}\x1b[0m - {s}\n", .{ e.name, e.description });
+                    }
+                    if (app.mcpStartupInFlight() != null) {
+                        const progress_now = app.mcp_status.snapshot();
+                        cmd_output.print("  \x1b[2m(MCP tools load with your first message: {d} of {d} servers still connecting; see /mcp)\x1b[0m\n", .{ progress_now.total - progress_now.settled, progress_now.total });
+                    }
+                    continue;
+                },
+                .skills => {
+                    if (shaped) {
+                        runSkillsDialog(app);
+                    } else {
+                        printReport(app, writeSkillsReport);
+                    }
+                    continue;
+                },
+                .hooks => {
+                    printReport(app, writeHooksReport);
+                    continue;
+                },
+                .compact => {
+                    const messages = frontend.session().message_count;
+                    if (messages > 0 and refusedUnbound(app)) continue;
+                    const outcome = compactAbi(&turn_host) catch |err| {
+                        const why = frontend.session().lastRefusal();
+                        cmd_output.print("\x1b[31m/compact failed: {s}\x1b[0m\n", .{if (why.len > 0) why else @errorName(err)});
+                        continue;
+                    };
+                    switch (outcome) {
+                        .no_change => cmd_output.print("Nothing to compact: {d} messages, under the threshold.\n", .{messages}),
+                        .compacted => |tokens| cmd_output.print("Compacted the conversation: {d} → {d} context tokens.\n", .{ tokens.before_tokens, tokens.after_tokens }),
+                        .degraded => cmd_output.print("\x1b[33mCompaction fell back to dropping older messages; the summary could not be made.\x1b[0m\n", .{}),
+                        .aborted => cmd_output.print("Compaction was interrupted; nothing changed.\n", .{}),
+                    }
+                    continue;
+                },
+                .goal => {
+                    const rest = std.mem.trim(u8, trimmed[5..], " \t");
+                    handleGoalAbi(&turn_host, rest);
+                    continue;
+                },
+                .loop => {
+                    const rest = std.mem.trim(u8, trimmed[5..], " \t");
+                    handleLoopAbi(&turn_host, rest);
+                    continue;
+                },
+                .retry => {
+                    if (refusedUnbound(app)) continue;
+                    printUnavailable("/retry");
+                    continue;
+                },
+                .edit => {
+                    // Issue #432: edit one of the user's messages and rerun from it.
+                    const rest = std.mem.trim(u8, trimmed["/edit".len..], " \t");
+                    if (rest.len == 0) {
+                        printEditableAbi(&turn_host);
+                        continue;
+                    }
+                    if (refusedUnbound(app)) continue;
+                    const edit = history_commands.Edit.parse(rest) catch |err| {
+                        cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{history_commands.editRefusal(err)});
+                        continue;
+                    };
+                    history_commands.rewind(frontend.session(), edit.position) catch |err| {
+                        cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{history_commands.editRefusal(err)});
+                        continue;
+                    };
+                    cmd_output.print("\x1b[2mRewound to your message {d}; rerunning with the edited text.\x1b[0m\n", .{edit.position});
+                    try runTurnAbi(&turn_host, .prompt, .{ .text = &.{edit.text} });
+                    continue;
+                },
+                .kg => {
+                    try handleKg(app, allocator, command.args);
+                    continue;
+                },
+                .status => {
+                    printStatus(app, .{ .mode = AbiMode.read(&abi_mode), .mcp = &mcp_client });
+                    continue;
+                },
+                .feedback => {
+                    feedback_flow.startSuggestion(app, command.args);
+                    continue;
+                },
+                .bug => {
+                    feedback_flow.startBug(command.args);
+                    continue;
+                },
+                .cost => {
+                    const session = frontend.session();
+                    const used = session.usageTotals();
+                    const u: @import("metacodes-internal").core.usage.UsageTotals = .{
+                        .input_tokens = used.input_tokens,
+                        .output_tokens = used.output_tokens,
+                        .cache_read_input_tokens = used.cache_read_input_tokens,
+                        .cache_creation_input_tokens = used.cache_creation_input_tokens,
+                    };
+                    cmd_output.print(
+                        \\Total cost:  ${d:.4}
+                        \\Usage:       {d} input, {d} output, {d} cache read, {d} cache write
+                        \\Model:       {s}
+                        \\
+                    , .{ u.costUsd(session.model), u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens, app.displayModel() });
+                    continue;
+                },
+                // issue #16:`/models` 选的是**凭证**(账号 API key),不是路由。路由选择归
+                // `/model` / Ctrl+O 的跨 UI picker;两者是不同的问题,合并会让"换账号"和
+                // "换模型"互相顶掉。picker 的 credential 阶段尚未落地(见架构文档未实现清单)。
+                .models => {
+                    if (app.hasAccountKeyList()) {
+                        cmd_output.print("/models is an interactive account-key picker: type it and use the menu. Use /model (or Ctrl+O) to choose a provider, model, and channel.\n", .{});
+                    } else {
+                        cmd_output.print("/models chooses one of the Metask account's API keys, and this session has no account key list. Use /model (or Ctrl+O) to choose a provider, model, and channel.\n", .{});
+                    }
+                    continue;
+                },
+                // /model [name] —— 无参开 picker;有参走文本选择器(向后兼容)
+                .model => {
+                    const rest = command.args;
+                    if (rest.len == 0) {
+                        app.pending_overlay = .model_picker;
+                        continue;
+                    }
+                    try handleModel(app, allocator, rest);
+                    continue;
+                },
+                // issue #16:transcript 查看器从 Ctrl+O 移到 Ctrl+X Ctrl+O,`/transcript`
+                // 是等价的可发现入口——绑定变了,可达性不能变。
+                // issue #33:`/login <provider>` 调内核 OAuth 流程(loopback PKCE 或设备码),
+                // 登录落到 `metacodes login --provider` 写的同一个 store。流程期间 REPL 阻塞,
+                // 与 CLI 阻塞终端一样。
+                .login => {
+                    const rest = command.args;
+                    if (shaped) try handleLoginDialog(app, rest) else try handleLogin(app, allocator, rest);
+                    continue;
+                },
+                // #485: `/logout` signs out of Metask (both sign-ins) and moves the
+                // session to the provider `.env` configures, or to none;
+                // `/logout <provider>` forgets the key `/login <provider>` stored.
+                .logout => {
+                    handleLogout(app, command.args);
+                    continue;
+                },
+                // issue #16:`/providers` 列出当前所有路由;`/providers refresh` 重新拉取
+                // 配置里声明的 provider catalog(失败保留旧 catalog——陈旧目录远好过空目录)。
+                .providers => {
+                    try handleProviders(app, allocator, command.args);
+                    continue;
+                },
+                // issue #16:`/alias` 是本地路由别名。pinned 跨 catalog 刷新恒指同一条路由;
+                // floating 在新 catalog 上重解析,并记下落到了哪里。
+                .alias => {
+                    try handleAlias(app, command.args);
+                    continue;
+                },
+                .transcript => {
+                    app.pending_overlay = .transcript;
+                    continue;
+                },
+                // /effort [level] —— 无参显示当前 reasoning_effort 与当前路由可选的档位;有参切换(只收路由声明的档位)
+                .effort => {
+                    try handleEffort(app, allocator, command.args);
+                    continue;
+                },
+                .mode => {
+                    handleModeCmd(&svc, &abi_mode, command.args);
+                    continue;
+                },
+                // /resume [id] —— 无参列最近 10 个 session；有参加载
+                .@"resume" => {
+                    const rest = std.mem.trim(u8, trimmed[7..], " \t");
+                    if (try handleResume(app, allocator, rest, &frontend, &abi_start)) |resumed| {
+                        if (shaped) {
+                            // Claude Code redraws the screen as the resumed session:
+                            // the banner and its conversation, then this command and
+                            // what it restored.
+                            cmd_output.dropEcho();
+                            cmd_output.end();
+                            turn_host.region.?.resetScreen();
+                            printBanner(app);
+                            replayConversation(app, allocator, turn_host.region.?, frontend.session().session_id);
+                            beginCommandBlock(trimmed);
+                        }
+                        printResumed(app, resumed);
+                    }
+                    continue;
+                },
+                .doctor => {
+                    try handleDoctor(app, allocator);
+                    continue;
+                },
+                .config => {
+                    const rest = std.mem.trim(u8, trimmed[7..], " \t");
+                    try handleConfigCmd(app, allocator, rest, .{ .mode = AbiMode.read(&abi_mode), .mcp = &mcp_client });
+                    continue;
+                },
+                .init => {
+                    if (refusedUnbound(app)) continue;
+                    // 对齐 cc:prompt 型命令——注入指令让模型扫码库写 CLAUDE.md(走正常 agent_loop)。
+                    try runTurnAbi(&turn_host, .macro, .{ .text = &.{session_service.INIT_PROMPT} });
+                    continue;
+                },
+                .mcp => {
+                    const rest = std.mem.trim(u8, trimmed["/mcp".len..], " \t");
+                    if (rest.len == 0) {
+                        handleMcp(&turn_host);
+                    } else if (parseMcpReconnect(rest)) |target| {
+                        try handleMcpReconnect(&turn_host, target);
+                    } else {
+                        cmd_output.print("usage: /mcp [reconnect [<server>]]\n", .{});
+                    }
+                    continue;
+                },
+                .teamwork => {
+                    teamwork.handle(app, allocator, &teamwork_session, command.args, teamwork_reader.reader());
+                    continue;
+                },
+                // /btw <question>:侧问,不进对话历史(用临时 conversation 跑一次)
+                .btw => {
+                    const question = command.args;
+                    if (refusedUnbound(app)) continue;
+                    if (question.len > 0 and !try awaitMcpServers(&turn_host)) continue;
+                    askSideQuery(&turn_host, .{ .side_question = question });
+                    continue;
+                },
+                // /recap:生成会话一行总结(不进历史)
+                .recap => {
+                    if (refusedUnbound(app)) continue;
+                    if (frontend.session().message_count >= 2 and !try awaitMcpServers(&turn_host)) continue;
+                    askSideQuery(&turn_host, .recap);
+                    continue;
+                },
+                .agents => {
+                    printReport(app, writeAgentsReport);
+                    continue;
+                },
+                .permissions => {
+                    handlePermissions(app);
+                    continue;
+                },
+                .theme => {
+                    handleTheme(app, command.args);
+                    continue;
+                },
+                .@"terminal-setup" => {
+                    handleTerminalSetup(app, allocator, command.args);
+                    continue;
+                },
+                .@"add-dir" => {
+                    const rest = command.args;
+                    if (rest.len == 0) {
+                        cmd_output.print("Usage: /add-dir <path>\n", .{});
+                    } else {
+                        const o = svc.addDirectory(rest); // U11:经 service
+                        if (o.ok) {
+                            cmd_output.print("Added working directory {s}\n", .{rest});
+                        } else {
+                            cmd_output.print("{s}Could not add {s}: {s}{s}\n", .{ session_theme.theme.danger, rest, o.data.err_name, session_theme.theme.reset });
+                        }
+                    }
+                    continue;
+                },
+                .memory => {
+                    try handleMemory(app, allocator, command.args);
+                    continue;
+                },
+                // /commit 和 /review：把预置 prompt 注入为 user message，走正常 agent_loop 路径
+                // (U11:注入经 service.submitMacro,prompt 常量归 session_service——web/daemon 同源)
+                .commit => {
+                    if (refusedUnbound(app)) continue;
+                    try runTurnAbi(&turn_host, .macro, .{ .text = &.{session_service.COMMIT_PROMPT} });
+                    continue;
+                },
+                .review => {
+                    if (refusedUnbound(app)) continue;
+                    try runTurnAbi(&turn_host, .macro, .{ .text = &.{session_service.REVIEW_PROMPT} });
+                    continue;
+                },
+                .vim, .@"task-test", .@"task-test-done", .@"agent-test", .@"agent-test-multi", .@"agent-churn-test", .@"md-test", .@"compact-stress-test" => unreachable,
+            }
         }
-        if (std.mem.eql(u8, trimmed, "/review")) {
-            if (refusedUnbound(app)) continue;
-            try runTurnAbi(&turn_host, .macro, .{ .text = &.{session_service.REVIEW_PROMPT} });
-            continue;
-        }
+
         // 用户显式 /<skill-name> [args] 触发。所有内建 Command 已先消费，
         // 因而同名 Skill 不会劫持 /review、/commit 等产品路由。
         if (trimmed.len > 0 and trimmed[0] == '/') {
@@ -1235,17 +1159,6 @@ const AbiMode = struct {
     }
 };
 
-fn setModeCommand(svc: *session_service.SessionService, mode: *AbiMode, name: []const u8) session_service.CommandOutcome {
-    const target = if (name.len == 0)
-        app_mod.App.nextPermMode(AbiMode.read(mode))
-    else
-        @import("../permission_names.zig").parseName(name) orelse
-            return .{ .kind = .err, .ok = false, .data = .{ .text = "unknown mode (try: default, accept-edits, auto, dont-ask, bypass)" } };
-    if (svc.checkPermMode(target)) |refusal| return refusal;
-    mode.set(target);
-    return .{ .kind = .mode_changed, .ok = true, .data = .{ .mode = AbiMode.read(mode) } };
-}
-
 const TurnHost = struct {
     app: *app_mod.App,
     frontend: *foreground.Frontend,
@@ -1383,7 +1296,7 @@ fn refreshAbiCredential(host: *const TurnHost) void {
     const app = host.app;
     const refreshed = app.refreshRouteCredential() catch |err| {
         if (err == error.RefreshRejected and std.ascii.eqlIgnoreCase(app.config.provider_profile orelse "", "metask")) {
-            cmd_output.print("\x1b[33mwarning: the provider OAuth refresh was rejected; run `metacodes login --provider metask` to log in again\x1b[0m\n", .{});
+            cmd_output.print("\x1b[33mwarning: the provider OAuth refresh was rejected; run `metacodes login --provider metask --reauth` to log in again\x1b[0m\n", .{});
         } else {
             cmd_output.print("\x1b[33mwarning: could not refresh the provider credential ({s}); continuing with the current one\x1b[0m\n", .{@errorName(err)});
         }
@@ -1394,6 +1307,13 @@ fn refreshAbiCredential(host: *const TurnHost) void {
     host.frontend.updateCredential(route, app.api_key) catch |err| {
         cmd_output.print("\x1b[33mwarning: the refreshed credential could not be handed to every session on this route ({s})\x1b[0m\n", .{@errorName(err)});
     };
+}
+
+fn credentialRejected(failure: ?sdk.protocol.ModelError) bool {
+    const next_step = @import("metacodes-runner").next_step;
+    const known = failure orelse return false;
+    const category = std.meta.stringToEnum(@FieldType(next_step.Input, "category"), @tagName(known.category)) orelse return false;
+    return next_step.situation(category, known.code) == .credential_rejected;
 }
 
 fn nextStepFor(app: *app_mod.App, arena: std.mem.Allocator, failure: ?sdk.protocol.ModelError) error{OutOfMemory}!?[]u8 {
@@ -1522,6 +1442,9 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
         cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{notice});
     }
     switch (result.stop_reason_code) {
+        sdk.types.STOP_END_TURN => if (onMetaskSignIn(app)) {
+            g_metask_sign_in_refused = false;
+        },
         sdk.types.STOP_ABORTED => printInterrupted(),
         sdk.types.STOP_MAX_TURNS => {
             cmd_output.print("\x1b[33mStopped after {d} turns; the task may be unfinished.\x1b[0m\n", .{result.turns});
@@ -1531,6 +1454,7 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
             var scratch = std.heap.ArenaAllocator.init(allocator);
             defer scratch.deinit();
             const failure = host.frontend.session().lastModelError(scratch.allocator());
+            if (credentialRejected(failure) and onMetaskSignIn(app)) g_metask_sign_in_refused = true;
             const advice = nextStepFor(app, scratch.allocator(), failure) catch null;
             const next = advice orelse "Retry with /retry, or switch models or compact the context first.";
             if (failure) |known| {
@@ -1657,8 +1581,10 @@ fn handleGoalAbi(host: *const TurnHost, rest: []const u8) void {
     var client: goal_commands.Client = .{ .session = host.frontend.session() };
     switch (command) {
         .help => return printGoalHelp(),
+        .run => |n| return applyLoopAbi(host, .{ .on = n }),
+        .stop => return applyLoopAbi(host, .off),
         .invalid => {
-            cmd_output.print("usage: /goal [view|set <objective>|edit <objective>|budget <tokens|none>|pause|resume|complete|blocked|clear]\n", .{});
+            cmd_output.print("usage: /goal [view|set <objective>|edit <objective>|budget <tokens|none>|pause|resume|run [n]|stop|complete|blocked|clear]\n", .{});
             return;
         },
         .view => {},
@@ -1703,6 +1629,10 @@ fn handleLoopAbi(host: *const TurnHost, rest: []const u8) void {
         cmd_output.print("usage: /loop [status|on [max-continuations]|off]\n", .{});
         return;
     }
+    applyLoopAbi(host, command);
+}
+
+fn applyLoopAbi(host: *const TurnHost, command: loop_control.Command) void {
     const client: loop_control.Client = .{ .session = host.frontend.session(), .remaining = host.loop_remaining };
     client.apply(host.allocator, command) catch |err| {
         switch (err) {
@@ -1965,7 +1895,9 @@ fn slashCatalog(arena: std.mem.Allocator, app: *const app_mod.App) complete.Slas
     const base = complete.buildSlashCatalog(arena, slash_skills) catch return .builtin;
     var entries = std.ArrayList(complete.SlashCmd).initCapacity(arena, base.entries.len) catch return base;
     for (base.entries) |cmd| {
+        if (std.mem.eql(u8, cmd.name, "/models") and !app.hasAccountKeyList()) continue;
         var entry = cmd;
+        if (!app.config.preview.features().teamwork and std.mem.eql(u8, cmd.name, "/teamwork")) continue;
         if (entry.kind == .skill) {
             const name = entry.name[1..];
             // A Skill `skillOverrides` turns off leaves the menu (Claude Code).
@@ -2043,14 +1975,45 @@ fn refusedUnbound(app: *app_mod.App) bool {
     return true;
 }
 
-fn printStatus(app: *app_mod.App) void {
+const StatusView = struct {
+    mode: types_mod.PermissionMode,
+    mcp: *mcp_status.Client,
+};
+
+fn printStatus(app: *app_mod.App, view: StatusView) void {
     var out: std.Io.Writer.Allocating = .init(app.allocator);
     defer out.deinit();
-    app.writeStatus(&out.writer) catch {
+    writeSessionStatus(app, &out.writer, view) catch {
         cmd_output.print("{s}(out of memory rendering the status){s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
         return;
     };
     cmd_output.print("{s}", .{out.written()});
+}
+
+fn writeSessionStatus(app: *app_mod.App, w: *std.Io.Writer, view: StatusView) !void {
+    var route: std.Io.Writer.Allocating = .init(app.allocator);
+    defer route.deinit();
+    try app.writeStatus(&route.writer);
+    var lines = std.mem.splitScalar(u8, route.written(), '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0 or std.mem.startsWith(u8, line, "  Context:")) continue;
+        try w.print("{s}\n", .{line});
+    }
+    try w.print("  Permissions: {s}\n", .{modeName(view.mode)});
+    try w.print("  Skills:      {d}\n", .{app.currentSkills().len()});
+    if (view.mcp.read(app.allocator)) |status| {
+        var owned = status;
+        defer owned.deinit();
+        const configured = owned.configured;
+        if (owned.ready()) {
+            try w.print("  MCP servers: {d}\n", .{configured.servers.len});
+        } else try w.print("  MCP servers: {d} connecting (see /mcp)\n", .{configured.total -| configured.settled});
+    } else |_| try w.writeAll("  MCP servers: unavailable (see /mcp)\n");
+    const root = app.stateRoot();
+    if (root.len == 0) return w.writeAll("  Config file: none, HOME is not set\n");
+    const path = try std.fs.path.joinZ(app.allocator, &.{ root, "config.json" });
+    defer app.allocator.free(path);
+    try w.print("  Config file: {s}{s}\n", .{ path, if (pfs.exists(path.ptr)) "" else " (not created yet)" });
 }
 
 fn printFirstStartNotice(app: *app_mod.App) void {
@@ -2075,7 +2038,7 @@ fn printUnboundReminder(app: *app_mod.App) void {
     while (lines.next()) |line| cmd_output.print("{s}{s}{s}\n", .{ session_theme.theme.danger, line, session_theme.theme.reset });
 }
 
-/// `⏺ Unknown command: /foo. Did you mean /loop?` in place of the command's
+/// `⏺ Unknown command: /hlep. Did you mean /help?` in place of the command's
 /// echo (Claude Code).
 fn reportUnknownCommand(app: *const app_mod.App, line: []const u8) void {
     const th = session_theme.theme;
@@ -2230,9 +2193,10 @@ fn readLineRaw(
     // 重画当前输入框(替代旧 redrawLine):同步 editor 状态 → 重画固定区。
     const redraw = struct {
         fn call(r: *render_region_mod.RenderRegion, ed: *input.LineEditor, a: *app_mod.App) void {
-            if (!complete.modelsMenuOpen(ed.view())) a.models_picker_key_index = null;
+            const key_menu = r.modelsMenuOpen(ed.view());
+            if (!key_menu) a.models_picker_key_index = null;
             // The key menu draws the account's key list, loaded on first sight.
-            if (complete.modelsPickerLine(ed.view())) a.ensureApiKeyCatalog();
+            if (key_menu) a.ensureApiKeyCatalog();
             r.setInput(ed.view(), ed.cursor);
             r.render(a);
         }
@@ -2467,42 +2431,6 @@ fn readLineRaw(
                         try editor.setLine(cmd.name);
                     }
                     region.ui.phase.input.slash_sel = 0;
-                    region.setInput("", 0);
-                    region.clear();
-                    echoUserSubmission(editor.view(), region);
-                    return try allocator.dupe(u8, editor.view());
-                },
-                .model_nav => {
-                    // /model 服务端 catalog 菜单 ↑↓:只在已 probe 到服务端模型时移动选择。
-                    const n = @min(app.api_client.catalog.entries.items.len, complete.MODEL_MENU_MAX_ROWS);
-                    if (n > 0) {
-                        if (region.ui.phase.input.slash_sel >= n) region.ui.phase.input.slash_sel = n - 1;
-                        if (eff.at_nav_dir) {
-                            region.ui.phase.input.slash_sel = (region.ui.phase.input.slash_sel + 1) % n;
-                        } else {
-                            region.ui.phase.input.slash_sel = if (region.ui.phase.input.slash_sel == 0) n - 1 else region.ui.phase.input.slash_sel - 1;
-                        }
-                    }
-                    redraw(region, &editor, app);
-                    continue;
-                },
-                .model_complete, .model_select => {
-                    // Tab 填入 `/model use <id>` 继续编辑;Enter 直接提交同一条命令。
-                    const entries = app.api_client.catalog.entries.items;
-                    if (entries.len == 0) {
-                        redraw(region, &editor, app);
-                        continue;
-                    }
-                    const visible_n = @min(entries.len, complete.MODEL_MENU_MAX_ROWS);
-                    const idx = @min(region.ui.phase.input.slash_sel, visible_n - 1);
-                    const line = try std.fmt.allocPrint(allocator, "/model use {s}", .{entries[idx].model_id});
-                    defer allocator.free(line);
-                    try editor.setLine(line);
-                    region.ui.phase.input.slash_sel = 0;
-                    if (eff.action == .model_complete) {
-                        redraw(region, &editor, app);
-                        continue;
-                    }
                     region.setInput("", 0);
                     region.clear();
                     echoUserSubmission(editor.view(), region);
@@ -3073,14 +3001,6 @@ test "shellQuoteSingle: 元字符被单引号包死,不被 shell 拆(Linus #1)" 
     try testing.expectEqualStrings("'/home/u/.claude/CLAUDE.md'", q3);
 }
 
-fn printHistory(history: *const history_mod.History) void {
-    cmd_output.print("History ({d} entries):\n", .{history.entries.items.len});
-    const start: usize = if (history.entries.items.len > 20) history.entries.items.len - 20 else 0;
-    for (history.entries.items[start..], start..) |entry, i| {
-        cmd_output.print("  {d}  {s}\n", .{ i + 1, entry });
-    }
-}
-
 fn historyPath(allocator: std.mem.Allocator, state_root: []const u8) ![]u8 {
     if (state_root.len == 0) return error.NoHome;
     return std.fs.path.join(allocator, &.{ state_root, "history" });
@@ -3092,116 +3012,51 @@ fn historyPath(allocator: std.mem.Allocator, state_root: []const u8) ![]u8 {
 
 // COMMIT/REVIEW/INIT 宏 prompt 常量已归 session_service(U11:web/daemon 同源注入)。
 
-/// /model：按分组/能力浏览模型，或切换当前 provider 内的模型。
 fn handleEffort(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
     _ = allocator;
+    const levels = app.routeReasoningLevels();
     if (rest.len == 0) {
         // 无参:显示当前
         const cur = app.provider().reasoningEffort();
-        const cur_str = if (cur) |e| @tagName(e) else "default (none)";
+        const cur_str = if (cur) |e| @tagName(e) else "not set (the route's default)";
         cmd_output.print("Current reasoning effort: {s}\n", .{cur_str});
-        cmd_output.print("Usage: /effort <none|minimal|low|medium|high|xhigh>\n", .{});
+        printEffortChoices(levels orelse .initFull());
         return;
     }
     const effort = types_mod.ReasoningEffort.parse(rest) orelse {
-        cmd_output.print("\x1b[31minvalid effort '{s}'. Valid: none|minimal|low|medium|high|xhigh\x1b[0m\n", .{rest});
+        cmd_output.print("\x1b[31minvalid effort '{s}'\x1b[0m\n", .{rest});
+        printEffortChoices(levels orelse .initFull());
         return;
     };
     // U11:设置经 service,渲染留此。
     var svc = session_service.SessionService.init(app);
     const o = svc.setReasoningEffort(effort);
     if (!o.ok) {
-        cmd_output.print("\x1b[31m/effort failed: {s}\x1b[0m\n", .{o.data.err_name});
+        const why = switch (o.data) {
+            .err_name => |name| name,
+            .text => |text| text,
+            else => "",
+        };
+        cmd_output.print("\x1b[31m/effort failed: {s}\x1b[0m\n", .{why});
+        if (levels) |set| if (set.count() > 0) printEffortChoices(set);
         return;
     }
     cmd_output.print("reasoning effort set to {s}\n", .{@tagName(effort)});
 }
 
-fn handleOverridesCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
-    _ = allocator;
-    if (rest.len == 0) {
-        // 无参:显示当前所有 overrides
-        const o = app.provider().requestOverrides();
-        cmd_output.print("Request overrides:\n", .{});
-        cmd_output.print("  temperature: {s}\n", .{fmtOptF32(o.temperature)});
-        cmd_output.print("  top_p:       {s}\n", .{fmtOptF32(o.top_p)});
-        cmd_output.print("  prompt_cache_key: {s}\n", .{fmtOptStr(o.prompt_cache_key)});
-        cmd_output.print("  parallel_tool_calls: {s}\n", .{fmtOptBool(o.parallel_tool_calls)});
-        const rf_str = if (o.response_format) |rf| switch (rf.kind) {
-            .json_object => "json_object",
-            .json_schema => "json_schema",
-            .none => "none",
-        } else "(none)";
-        cmd_output.print("  response_format: {s}\n", .{rf_str});
-        cmd_output.print("Usage: /overrides <field> <value> | clear\n", .{});
-        cmd_output.print("  fields: temperature, top_p, prompt_cache_key, parallel_tool_calls, response_format\n", .{});
+fn printEffortChoices(levels: std.EnumSet(types_mod.ReasoningEffort)) void {
+    if (levels.count() == 0) {
+        cmd_output.print("The current model takes no reasoning level to choose.\n", .{});
         return;
     }
-    if (std.mem.eql(u8, rest, "clear")) {
-        app.clearRequestOverrides();
-        cmd_output.print("All overrides cleared.\n", .{});
-        return;
+    var buf: [96]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var it = levels.iterator();
+    while (it.next()) |level| {
+        if (w.end > 0) w.writeByte('|') catch {};
+        w.writeAll(level.name()) catch {};
     }
-    // /overrides <field> <value>
-    const space = std.mem.indexOfScalar(u8, rest, ' ') orelse {
-        cmd_output.print("\x1b[31musage: /overrides <field> <value>\x1b[0m\n", .{});
-        return;
-    };
-    const field = rest[0..space];
-    const value = std.mem.trim(u8, rest[space + 1 ..], " \t");
-    var ov = app.provider().requestOverrides();
-    if (std.mem.eql(u8, field, "temperature")) {
-        ov.temperature = std.fmt.parseFloat(f32, value) catch {
-            cmd_output.print("\x1b[31minvalid float: {s}\x1b[0m\n", .{value});
-            return;
-        };
-    } else if (std.mem.eql(u8, field, "top_p")) {
-        ov.top_p = std.fmt.parseFloat(f32, value) catch {
-            cmd_output.print("\x1b[31minvalid float: {s}\x1b[0m\n", .{value});
-            return;
-        };
-    } else if (std.mem.eql(u8, field, "prompt_cache_key")) {
-        ov.prompt_cache_key = value;
-    } else if (std.mem.eql(u8, field, "parallel_tool_calls")) {
-        if (std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "1")) {
-            ov.parallel_tool_calls = true;
-        } else if (std.mem.eql(u8, value, "false") or std.mem.eql(u8, value, "0")) {
-            ov.parallel_tool_calls = false;
-        } else {
-            cmd_output.print("\x1b[31minvalid bool: {s} (true|false)\x1b[0m\n", .{value});
-            return;
-        }
-    } else if (std.mem.eql(u8, field, "response_format")) {
-        const rf: @typeInfo(@TypeOf(ov.response_format)).optional.child = if (std.mem.eql(u8, value, "json_object"))
-            .{ .kind = .json_object, .schema = null }
-        else if (std.mem.eql(u8, value, "json_schema"))
-            .{ .kind = .json_schema, .schema = null }
-        else {
-            cmd_output.print("\x1b[31minvalid response_format: {s} (json_object|json_schema)\x1b[0m\n", .{value});
-            return;
-        };
-        ov.response_format = rf;
-    } else {
-        cmd_output.print("\x1b[31munknown field: {s}. Valid: temperature, top_p, prompt_cache_key, parallel_tool_calls, response_format\x1b[0m\n", .{field});
-        return;
-    }
-    app.setRequestOverrides(ov) catch |err| {
-        cmd_output.print("\x1b[31m/overrides failed (provider may not support dialect fields): {s}\x1b[0m\n", .{@errorName(err)});
-        return;
-    };
-    cmd_output.print("{s} set to {s}\n", .{ field, value });
-}
-
-fn fmtOptF32(v: ?f32) []const u8 {
-    return if (v) |_| "(set)" else "(none)";
-}
-
-fn fmtOptStr(v: ?[]const u8) []const u8 {
-    return if (v) |s| s else "(none)";
-}
-
-fn fmtOptBool(v: ?bool) []const u8 {
-    return if (v) |b| if (b) "true" else "false" else "(none)";
+    cmd_output.print("Usage: /effort <{s}>\n", .{w.buffered()});
 }
 
 fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
@@ -3209,24 +3064,8 @@ fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
     defer allocator.free(candidates);
 
     switch (model_command.parseQuery(rest)) {
-        .list => {
-            printModelList(app, candidates, null, null);
-            return;
-        },
         .help => {
             printModelHelp();
-            return;
-        },
-        .group => |group| {
-            if (group.len == 0) {
-                cmd_output.print("usage: /model group <anthropic|opus|sonnet|haiku|openai|gemini>\n", .{});
-                return;
-            }
-            printModelList(app, candidates, group, null);
-            return;
-        },
-        .capability => |cap| {
-            printModelList(app, candidates, null, cap);
             return;
         },
         .unknown => |value| {
@@ -3435,13 +3274,16 @@ fn reportAliasAmbiguity(app: *app_mod.App, store: *const aliases.Store, name: []
 
 fn printLoginUsage() void {
     cmd_output.print(
-        \\Usage: /login [--no-browser]
+        \\Usage: /login [--no-browser] [--reauth]
         \\       /login <provider> [--device-code] [--no-browser] [--client-id <id>]
         \\With no provider, sign in to Metask in the browser, as `metacodes login`
         \\does, and choose a model and a reasoning level; the session and new
         \\sessions use it. /login metask does the same with a code confirmed on
         \\any device; in an SSH session /login asks which way, the code first
-        \\(--no-browser keeps the browser there). A browser on another computer
+        \\(--no-browser keeps the browser there). Signed in to Metask already,
+        \\/login and /login metask say so and keep the sign-in unless you choose
+        \\to sign in again (--reauth goes straight there): that ends the current
+        \\sign-in at Metask. A browser on another computer
         \\ends on a page that does not load: paste that page's address into the
         \\pane to finish the sign-in here. With another provider, sign in to that provider; the login
         \\is stored where `metacodes login --provider <id>` stores it. A provider
@@ -3452,7 +3294,7 @@ fn printLoginUsage() void {
     , .{});
 }
 
-const LoginArgs = struct { provider: ?[]const u8, options: LoginOptions };
+const LoginArgs = struct { provider: ?[]const u8, options: LoginOptions, reauth: bool = false };
 const LoginParse = union(enum) { usage, unknown: []const u8, ok: LoginArgs };
 
 /// `/login` takes the CLI's flags with the CLI's rule: an argument it does not
@@ -3461,10 +3303,13 @@ const LoginParse = union(enum) { usage, unknown: []const u8, ok: LoginArgs };
 fn parseLoginArgs(rest: []const u8) LoginParse {
     var provider_name: ?[]const u8 = null;
     var options: LoginOptions = .{};
+    var reauth = false;
     var parts = std.mem.tokenizeAny(u8, rest, " \t");
     while (parts.next()) |arg| {
         if (std.mem.eql(u8, arg, "--device-code")) {
             options.method = .device_code;
+        } else if (std.mem.eql(u8, arg, "--reauth")) {
+            reauth = true;
         } else if (std.mem.eql(u8, arg, "--no-browser")) {
             options.open_browser = false;
         } else if (std.mem.eql(u8, arg, "--client-id")) {
@@ -3475,7 +3320,59 @@ fn parseLoginArgs(rest: []const u8) LoginParse {
             provider_name = arg;
         }
     }
-    return .{ .ok = .{ .provider = provider_name, .options = options } };
+    return .{ .ok = .{ .provider = provider_name, .options = options, .reauth = reauth } };
+}
+
+var g_metask_sign_in_refused = false;
+
+fn keptMetaskSignIn(app: *app_mod.App) bool {
+    if (!kernel_auth.metaskSignedIn(app.allocator)) return false;
+    const refused = g_metask_sign_in_refused or startedWithoutMetaskSignIn(app);
+    var line_buf: [192]u8 = undefined;
+    var dialog: dialogs.MetaskSignedInDialog = .{
+        .model_and_level = if (refused) "" else sessionModelAndLevel(app, &line_buf),
+        .refused = refused,
+        .sel = if (refused) 1 else 0,
+    };
+    runDialog(dialogs.MetaskSignedInDialog, &dialog, app);
+    switch (dialog.outcome) {
+        .keep => cmd_output.print("{s}\n", .{if (refused)
+            "Kept the stored Metask sign-in · /login --reauth signs in again"
+        else
+            "Still signed in to Metask · /model to change the model"}),
+        .sign_out => handleLogout(app, ""),
+        .sign_in_again => return false,
+    }
+    return true;
+}
+
+fn startedWithoutMetaskSignIn(app: *const app_mod.App) bool {
+    const why = app.unbound() orelse return false;
+    return switch (why) {
+        .missing_credential => |id| id.eqlText("metask"),
+        else => false,
+    };
+}
+
+fn onMetaskSignIn(app: *const app_mod.App) bool {
+    if (!app.config.metask_oauth_selected) return false;
+    if (app.live_route) |live| return live.provider.eqlText("metask");
+    return true;
+}
+
+fn sessionModelAndLevel(app: *const app_mod.App, buffer: []u8) []const u8 {
+    if (!onMetaskSignIn(app)) return "";
+    const model = app.activeModel();
+    const effort = app.config.reasoning_effort orelse return model;
+    if (!effort.active()) return model;
+    return std.fmt.bufPrint(buffer, "{s} · reasoning {s}", .{ model, effort.name() }) catch model;
+}
+
+fn printedStoredMetaskSignIn(app: *app_mod.App) bool {
+    if (!kernel_auth.metaskSignedIn(app.allocator)) return false;
+    cmd_output.print("A Metask sign-in is already stored here.\n", .{});
+    cmd_output.print("/login metask --reauth signs in again, also when the stored one no longer works: it ends the stored sign-in at Metask and moves other metacodes windows on this machine to the new one. /logout signs out.\n", .{});
+    return true;
 }
 
 /// Terminal rows, for sizing a dialog's lists.
@@ -3573,6 +3470,7 @@ fn saveSkillOverrides(app: *app_mod.App, arena: std.mem.Allocator, dialog: *cons
 fn handleLoginDialog(app: *app_mod.App, rest: []const u8) !void {
     const th = session_theme.theme;
     var named: ?[]const u8 = null;
+    var reauth = false;
     const options: LoginOptions = switch (parseLoginArgs(rest)) {
         .usage => return printLoginUsage(),
         .unknown => |arg| {
@@ -3581,6 +3479,7 @@ fn handleLoginDialog(app: *app_mod.App, rest: []const u8) !void {
         },
         .ok => |value| blk: {
             named = value.provider;
+            reauth = value.reauth;
             break :blk value.options;
         },
     };
@@ -3588,6 +3487,7 @@ fn handleLoginDialog(app: *app_mod.App, rest: []const u8) !void {
     // `metacodes login` runs (#485); over SSH it asks which way, the device
     // code first (#722); the provider list is `/login <provider>`.
     if (named == null and options.method == .loopback and options.client_id == null) {
+        if (!reauth and keptMetaskSignIn(app)) return;
         const over_ssh = options.open_browser and terminal_prompt.sshSession();
         return handleMetaskSignIn(app, options.open_browser, false, over_ssh);
     }
@@ -3601,8 +3501,17 @@ fn handleLoginDialog(app: *app_mod.App, rest: []const u8) !void {
     // level (#527). Without them a start on the sign-in would run the
     // compiled default, which the gateway does not serve.
     if (named) |name| if (options.client_id == null) {
-        if (signed.status.find(name)) |provider| if (provider.isMetask()) return handleMetaskSignIn(app, options.open_browser, true, false);
+        if (signed.status.find(name)) |provider| {
+            if (provider.isMetask()) {
+                if (!reauth and keptMetaskSignIn(app)) return;
+                return handleMetaskSignIn(app, options.open_browser, true, false);
+            }
+        }
     };
+    if (reauth) {
+        cmd_output.print("{s}--reauth goes with the Metask sign-in: /login --reauth, or /login metask --reauth{s}\n", .{ th.danger, th.reset });
+        return;
+    }
 
     var dialog: dialogs.LoginDialog = .{
         .allocator = app.allocator,
@@ -3895,6 +3804,7 @@ fn handleMetaskSignIn(app: *app_mod.App, open_browser: bool, device_code: bool, 
         cmd_output.print("{s}Login completion failed: {s}{s}\n", .{ th.danger, finished.diagnostic, th.reset });
         return;
     }
+    g_metask_sign_in_refused = false;
     const committed = finished.decode(Completed) catch Completed{};
     if (committed.default_forgotten) app.adoptMetaskDefault();
     cmd_output.print("Signed in to Metask", .{});
@@ -4108,6 +4018,12 @@ fn handleLogin(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
         cmd_output.print("\x1b[31mUnknown provider '{s}'\x1b[0m\n", .{name});
         return;
     };
+    if (provider.isMetask()) {
+        if (!args.reauth and printedStoredMetaskSignIn(app)) return;
+    } else if (args.reauth) {
+        cmd_output.print("\x1b[31m--reauth goes with the Metask sign-in: /login metask --reauth\x1b[0m\n", .{});
+        return;
+    }
     const device_code = options.method == .device_code;
     const method = if (provider.isMetask()) (if (options.client_id == null) dialogs.LoginDialog.Method.browser else null) else loginMethod(provider, options, true);
     const chosen = method orelse return printCannotSignIn(app, provider, options);
@@ -4346,8 +4262,6 @@ fn printModelHelp() void {
     cmd_output.print(
         \\usage:
         \\  /model                      open the picker (same as Ctrl+O)
-        \\  /model group <anthropic|opus|sonnet|haiku|openai|gemini>
-        \\  /model capability <web_search|thinking|prompt_cache|structured_output|server_tool>
         \\  /model use <model-id|offer-id>
         \\  /model <model-id>
         \\
@@ -4360,65 +4274,10 @@ fn printModelHelp() void {
     , .{});
 }
 
-fn printModelList(
-    app: *app_mod.App,
-    candidates: []const model_command.Candidate,
-    group_filter: ?[]const u8,
-    cap_filter: ?model_command.Capability,
-) void {
-    cmd_output.print("current model: \x1b[36m{s}\x1b[0m  provider={s}\n", .{ app.displayModel(), @tagName(app.config.provider_kind) });
-    if (group_filter) |g| cmd_output.print("filter group: {s}\n", .{g});
-    if (cap_filter) |cap| cmd_output.print("filter capability: {s}\n", .{model_command.capabilityLabel(cap)});
-
-    var listed: usize = 0;
-    var last_group: []const u8 = "";
-    for (candidates) |c| {
-        if (group_filter) |g| if (!model_command.matchesGroup(c, g)) continue;
-        if (cap_filter) |cap| if (!model_command.supports(app, c.id, cap)) continue;
-        if (!std.mem.eql(u8, last_group, c.group)) {
-            last_group = c.group;
-            cmd_output.print("\n{s}:\n", .{c.group});
-        }
-        printModelCandidate(app, c, std.mem.eql(u8, c.id, app.activeModel()));
-        listed += 1;
-    }
-
-    if (listed == 0) {
-        cmd_output.print("  no models match this selector for provider {s}\n", .{@tagName(app.config.provider_kind)});
-    }
-    cmd_output.print("\nusage: /model use <model-id>  |  /model group <name>  |  /model capability <name>\n", .{});
-}
-
-fn printModelCandidate(app: *app_mod.App, c: model_command.Candidate, current: bool) void {
-    if (current) {
-        cmd_output.print("  \x1b[36m*{s}\x1b[0m", .{c.id});
-    } else {
-        cmd_output.print("   {s}", .{c.id});
-    }
-    cmd_output.print("  [{s}/{s} {s}]", .{ @tagName(c.provider), c.group, @tagName(c.source) });
-    if (c.max_input_tokens) |v| cmd_output.print(" context={d}", .{v});
-    if (c.max_tokens) |v| cmd_output.print(" max_output={d}", .{v});
-    cmd_output.print(" capabilities=", .{});
-    printCapabilities(app, c.id);
-    cmd_output.print("\n", .{});
-}
-
 fn reasoningOptionCount(app: *const app_mod.App) usize {
     const idx = app.models_picker_model_index orelse return 0;
     if (idx >= app.api_client.catalog.entries.items.len) return 0;
     return app.api_client.catalog.entries.items[idx].reasoningLevels().len;
-}
-
-fn printCapabilities(app: *app_mod.App, model: []const u8) void {
-    const caps = [_]model_command.Capability{ .web_search, .server_tool, .extended_thinking, .prompt_cache, .structured_output };
-    var first = true;
-    for (caps) |cap| {
-        if (!model_command.supports(app, model, cap)) continue;
-        if (!first) cmd_output.print(",", .{});
-        cmd_output.print("{s}", .{model_command.capabilityLabel(cap)});
-        first = false;
-    }
-    if (first) cmd_output.print("none", .{});
 }
 
 fn switchModel(
@@ -4463,16 +4322,8 @@ fn handleDoctor(app: *app_mod.App, allocator: std.mem.Allocator) !void {
     const th = session_theme.theme;
     var problems_buf: [160]u8 = undefined;
     const problems = formatConfigProblems(&problems_buf, app.configProblems());
-    cmd_output.print("Model:            {s}\n", .{app.displayModel()});
-    cmd_output.print("Permission mode:  {s}\n", .{modeName(app.permission_ctx.modeValue())});
-    if (app.api_key.len > 0) {
-        cmd_output.print("Credential:       set\n", .{});
-    } else {
-        cmd_output.print("Credential:       {s}missing · /login or set an API key{s}\n", .{ th.danger, th.reset });
-    }
     cmd_output.print("Transcript:       {s}\n", .{if (app.transcript_writer != null) "on" else "off"});
     cmd_output.print("Background jobs:  {s}\n", .{if (app.jobs != null) "on" else "off"});
-    cmd_output.print("Skills:           {d}\n", .{app.currentSkills().len()});
     cmd_output.print("Permission rules: {d}\n", .{if (app.rule_set) |r| r.rules.items.len else 0});
     if (problems.len != 0) {
         cmd_output.print("Config problems:  {s}{s}{s}\n", .{ th.warn, problems[CONFIG_PROBLEMS_PREFIX.len..], th.reset });
@@ -4490,54 +4341,33 @@ fn handleDoctor(app: *app_mod.App, allocator: std.mem.Allocator) !void {
     cmd_output.print("{s}Run `metacodes doctor` in a shell for the full installation check.{s}\n", .{ th.dim, th.reset });
 }
 
-fn injectCompactStressHistory(session: *abi_session.Session, allocator: std.mem.Allocator) !void {
-    var i: usize = 0;
-    while (i < 12) : (i += 1) {
-        const text = try allocator.alloc(u8, 12_000);
-        defer allocator.free(text);
-        @memset(text, 'x');
-        try session.appendText(text);
+fn handleConfigCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8, view: StatusView) !void {
+    if (rest.len == 0 or std.mem.eql(u8, rest, "show")) {
+        printStatus(app, view);
+        return;
     }
-}
-
-fn handleConfigCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8, mode: types_mod.PermissionMode) !void {
+    if (!std.mem.eql(u8, rest, "path")) {
+        cmd_output.print("Usage: /config [show|path]\n", .{});
+        return;
+    }
     if (app.stateRoot().len == 0) {
         cmd_output.print("No state root: HOME is not set.\n", .{});
         return;
     }
     const cfg_path = try std.fs.path.join(allocator, &.{ app.stateRoot(), "config.json" });
     defer allocator.free(cfg_path);
-
-    if (rest.len == 0 or std.mem.eql(u8, rest, "show")) {
-        // The summary only: the file itself is the user's to open, and a raw
-        // dump would echo whatever was hand-written into it.
-        const theme_mod = @import("tui/theme.zig");
-        cmd_output.print("Model:            {s}\n", .{app.displayModel()});
-        cmd_output.print("Permission mode:  {s}\n", .{modeName(mode)});
-        cmd_output.print("Theme:            {s}\n", .{theme_mod.variantName(session_theme.variant)});
-        cmd_output.print("Verbose output:   {}\n", .{app.config.verbose});
-        cmd_output.print("Skills:           {d}\n", .{app.currentSkills().len()});
-        cmd_output.print("Subagents:        {d}\n", .{app.agents.len()});
-        if (app.mcpStartupInFlight()) |startup| {
-            cmd_output.print("MCP servers:      {d} connecting (see /mcp)\n", .{startup.connecting});
-        } else {
-            cmd_output.print("MCP servers:      {d}\n", .{app.mcp_sessions.items.len});
-        }
-        const cfg_z = try allocator.dupeZ(u8, cfg_path);
-        defer allocator.free(cfg_z);
-        const exists = pfs.exists(cfg_z.ptr);
-        cmd_output.print("Config file:      {s}{s}\n", .{ cfg_path, if (exists) "" else " (not created yet)" });
-        return;
-    }
-    if (std.mem.eql(u8, rest, "path")) {
-        cmd_output.print("{s}\n", .{cfg_path});
-        return;
-    }
-    cmd_output.print("Usage: /config [show|path]\n", .{});
+    cmd_output.print("{s}\n", .{cfg_path});
 }
 
 pub const GoalCommand = goal_commands.Command;
 pub const parseGoalCommand = goal_commands.parse;
+
+fn parseContinuations(raw: []const u8) ?u32 {
+    const text = std.mem.trim(u8, raw, " \t");
+    if (text.len == 0) return 10;
+    const n = std.fmt.parseInt(u32, text, 10) catch return null;
+    return if (n == 0) null else n;
+}
 
 /// /kg —— KG 用户面(设计 v3-final §7:状态/记忆列表/删除/导出)。
 /// 无参=状态;`mem`=最近记忆;`forget <id>`=删除(投毒自救);`export`=导出 markdown。
@@ -4871,7 +4701,7 @@ fn handleKg(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !
         return;
     }
 
-    cmd_output.print("Usage: /kg [mem | plan | projects | sync | gc[!] | merge <from> <to> | forget[!] <id> | refs <task> | confirm <task> <rel> <concept> | correct <task> <rel> <old> <new-name>]\n", .{});
+    cmd_output.print("Usage: /kg [mem | plan | sync]\n", .{});
 }
 
 /// ref 关系白名单(改动二的 3+1)。confirm/correct 只作用于分类性引用边。
@@ -4957,6 +4787,8 @@ fn printGoalHelp() void {
         \\  /goal edit <objective>        Edit the current objective
         \\  /goal budget <tokens|none>    Set or clear token budget
         \\  /goal pause|resume            Pause the goal, or make it active again
+        \\  /goal run [n]                 Keep working toward the goal for up to n turns (10 by default)
+        \\  /goal stop                    Stop working toward the goal
         \\  /goal complete|blocked        Mark final status
         \\  /goal clear                   Remove the goal
         \\
@@ -4993,6 +4825,60 @@ fn nextLoopRemainingInput(input_state: LoopGateInput) ?u32 {
     }).nextRemaining();
 }
 
+const EPHEMERAL_SYSTEM = "You answer one request about a conversation that the user quotes. " ++
+    "No tools are available in this request: answer from the quoted conversation alone, in plain text.";
+
+fn runEphemeral(app: *app_mod.App, allocator: std.mem.Allocator, prompt: []const u8) ![]u8 {
+    if (app.abort.isAborted()) return error.Aborted;
+    const messages = [_]types_mod.ApiMessage{.{
+        .role = .user,
+        .content = &[_]types_mod.ApiContent{.{ .text = prompt }},
+    }};
+    const stream = app.provider().sendStream(&messages, EPHEMERAL_SYSTEM, null, &app.abort, null, null, "") catch |err| {
+        if (app.abort.isAborted()) return error.Aborted;
+        return err;
+    };
+    defer stream.deinit();
+    const stream_owner = app.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(allocator);
+    while (true) {
+        if (app.abort.isAborted()) return error.Aborted;
+        const event = stream.next() catch |err| {
+            if (app.abort.isAborted()) return error.Aborted;
+            return err;
+        } orelse break;
+        switch (event) {
+            .text => |bytes| {
+                defer stream_owner.free(bytes);
+                try text.appendSlice(allocator, bytes);
+            },
+            .thinking, .reasoning_item, .web_search_query => |bytes| stream_owner.free(bytes),
+            .tool_use_start => |tool| {
+                stream_owner.free(tool.id);
+                stream_owner.free(tool.name);
+                stream_owner.free(tool.input_json);
+            },
+            .web_search_result => |result| {
+                stream_owner.free(result.ui_text);
+                stream_owner.free(result.content_json);
+            },
+            .usage, .done => {},
+        }
+    }
+    if (app.abort.isAborted()) return error.Aborted;
+    return try text.toOwnedSlice(allocator);
+}
+
+fn reportEphemeralFailure(app: *app_mod.App, command: []const u8, err: anyerror) void {
+    if (err == error.Aborted) {
+        app.abort.reset();
+        printInterrupted();
+        return;
+    }
+    cmd_output.print("\x1b[31m{s} failed: {s}\x1b[0m\n", .{ command, @errorName(err) });
+}
+
 fn askSideQuery(host: *const TurnHost, query: side_query.Query) void {
     const name = switch (query) {
         .side_question => "/btw",
@@ -5014,12 +4900,8 @@ fn askSideQuery(host: *const TurnHost, query: side_query.Query) void {
         return;
     };
     defer gpa.free(prompt);
-    const config = host.start.config(host.app, .{ .new = "" }) catch {
-        cmd_output.print("\x1b[31m{s} failed: no session can be opened for this provider\x1b[0m\n", .{name});
-        return;
-    };
-    const answer = side_query.ask(gpa, session.api, session.runtime, config, prompt) catch |err| {
-        cmd_output.print("\x1b[31m{s} failed: {s}\x1b[0m\n", .{ name, @errorName(err) });
+    const answer = runEphemeral(host.app, gpa, prompt) catch |err| {
+        reportEphemeralFailure(host.app, name, err);
         return;
     };
     defer gpa.free(answer);
@@ -5045,6 +4927,23 @@ fn printReport(app: *const app_mod.App, comptime write: fn (*std.Io.Writer, *con
 /// historic aliases folded in.
 fn modeName(m: types_mod.PermissionMode) []const u8 {
     return @import("../permission_names.zig").canonicalName(m);
+}
+
+fn handleModeCmd(svc: *session_service.SessionService, mode: *AbiMode, name: []const u8) void {
+    const current = AbiMode.read(mode);
+    if (name.len == 0) return cmd_output.print("permission mode: {s}\n", .{modeName(current)});
+    const target = @import("../permission_names.zig").parseName(name) orelse {
+        cmd_output.print("unknown mode (try: default, acceptEdits, auto, dontAsk, bypassPermissions)\n", .{});
+        return;
+    };
+    if (svc.checkPermMode(target)) |refusal| {
+        var buf: [128]u8 = undefined;
+        cmd_output.print("{s}\n", .{refusal.render(&buf)});
+        return;
+    }
+    if (target == current) return cmd_output.print("permission mode: {s}\n", .{modeName(current)});
+    mode.set(target);
+    cmd_output.print("permission mode → {s}\n", .{modeName(AbiMode.read(mode))});
 }
 
 /// `/help` as text (non-interactive sessions, and the source the dialog's
@@ -5092,14 +4991,14 @@ fn writeCommandList(w: *std.Io.Writer, catalog: complete.SlashCatalog, kind: com
     var width: usize = 0;
     var any = false;
     for (catalog.entries) |cmd| {
-        if (cmd.kind != kind) continue;
+        if (cmd.kind != kind or cmd.hidden) continue;
         any = true;
         width = @max(width, tui_term_root.displayWidth(cmd.name) + (if (cmd.hint.len != 0) 1 + tui_term_root.displayWidth(cmd.hint) else 0));
     }
     if (!any) return;
     try w.print("{s}\n", .{title});
     for (catalog.entries) |cmd| {
-        if (cmd.kind != kind) continue;
+        if (cmd.kind != kind or cmd.hidden) continue;
         try w.print("  {s}", .{cmd.name});
         var used = tui_term_root.displayWidth(cmd.name);
         if (cmd.hint.len != 0) {
@@ -5110,6 +5009,21 @@ fn writeCommandList(w: *std.Io.Writer, catalog: complete.SlashCatalog, kind: com
         try w.print("{s}\n", .{cmd.desc});
     }
     try w.writeAll("\n");
+}
+
+test "/help as text leaves out the hidden commands" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeCommandList(&out.writer, .builtin, .builtin, "Commands");
+    const text = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, text, "/add-dir <path>") != null);
+    var hidden: usize = 0;
+    for (complete.SLASH_COMMAND_TABLE) |cmd| {
+        if (!cmd.hidden) continue;
+        hidden += 1;
+        try std.testing.expect(std.mem.indexOf(u8, text, cmd.name) == null);
+    }
+    try std.testing.expect(hidden > 0);
 }
 
 /// /skills:列出已加载 skill(来源 scope + 根目录)、加载失败的 skill(issue)、被跳过的根目录,
@@ -5477,7 +5391,7 @@ pub fn writeAgentsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writ
 
     try w.writeAll(
         \\
-        \\Use via the `Task` tool: `Task(subagent_type="<name>", description="...", prompt="...")`.
+        \\The model calls these agents through its `Task` tool.
         \\
     );
 }
@@ -5659,6 +5573,11 @@ fn editMemorySlot(app: *app_mod.App, allocator: std.mem.Allocator, home: []const
         }
     };
 
+    const editor = std.c.getenv("VISUAL") orelse std.c.getenv("EDITOR") orelse {
+        cmd_output.print("$VISUAL/$EDITOR not set. File is at:\n  {s}\n", .{path});
+        return;
+    };
+
     // mkdir 父目录(~/.claude 等可能不存在);创建空文件(保留已存在,wx 语义)。
     if (std.fs.path.dirname(path)) |d| @import("metacodes-base").util.fs.mkdirParents(d) catch {};
     {
@@ -5672,10 +5591,6 @@ fn editMemorySlot(app: *app_mod.App, allocator: std.mem.Allocator, home: []const
         }
     }
 
-    const editor = std.c.getenv("VISUAL") orelse std.c.getenv("EDITOR") orelse {
-        cmd_output.print("$VISUAL/$EDITOR not set. File is at:\n  {s}\n", .{path});
-        return;
-    };
     const ed = std.mem.span(editor);
     // 安全(Linus #1):path 含 cwd/home,目录名可合法含 shell 元字符(空格/;/$/`/&&/$(...))。
     // 未引用直接进 system() 的 /bin/sh -c 就是命令注入(`/tmp/a;rm -rf ~` 这种目录名触发)。
@@ -6202,6 +6117,16 @@ test "/login parses the CLI's flags and fails closed on an argument it does not 
     try std.testing.expectEqualStrings("--device-cod", typo.unknown);
 }
 
+test "/login --reauth goes to the Metask sign-in without the signed-in step, with or without the name" {
+    const bare = parseLoginArgs("--reauth");
+    try std.testing.expect(bare == .ok and bare.ok.provider == null and bare.ok.reauth);
+    const named = parseLoginArgs("metask --reauth --no-browser");
+    try std.testing.expect(named == .ok and named.ok.reauth and !named.ok.options.open_browser);
+    try std.testing.expectEqualStrings("metask", named.ok.provider.?);
+    try std.testing.expect(!parseLoginArgs("metask").ok.reauth);
+    try std.testing.expect(parseLoginArgs("--reauth metask extra") == .unknown);
+}
+
 test "/loop gate: requires active goal, no queued input, non-aborted run" {
     const base = LoopGateInput{
         .loop_enabled = true,
@@ -6264,6 +6189,25 @@ test "/goal command parser covers user input command surface" {
     try std.testing.expectEqual(@as(std.meta.Tag(GoalCommand), .complete), std.meta.activeTag(parseGoalCommand("complete")));
     try std.testing.expectEqual(@as(std.meta.Tag(GoalCommand), .blocked), std.meta.activeTag(parseGoalCommand("block")));
     try std.testing.expectEqual(@as(std.meta.Tag(GoalCommand), .invalid), std.meta.activeTag(parseGoalCommand("budget nope")));
+}
+
+test "/goal run and /goal stop parse as /loop on and /loop off do" {
+    try std.testing.expectEqual(@as(u32, 10), parseGoalCommand("run").run);
+    try std.testing.expectEqual(@as(u32, 3), parseGoalCommand(" run  3 ").run);
+    try std.testing.expectEqual(@as(std.meta.Tag(GoalCommand), .stop), std.meta.activeTag(parseGoalCommand("stop")));
+    for ([_][]const u8{ "run 0", "run nope", "run -1", "running", "stop now" }) |rest| {
+        try std.testing.expectEqual(@as(std.meta.Tag(GoalCommand), .invalid), std.meta.activeTag(parseGoalCommand(rest)));
+    }
+    for ([_][]const u8{ "", "3", "0", "x", " 12 " }) |count| {
+        var goal_buf: [16]u8 = undefined;
+        var loop_buf: [16]u8 = undefined;
+        const goal = parseGoalCommand(try std.fmt.bufPrint(&goal_buf, "run {s}", .{count}));
+        const loop = parseLoopCommand(try std.fmt.bufPrint(&loop_buf, "on {s}", .{count}));
+        switch (loop) {
+            .on => |n| try std.testing.expectEqual(n, goal.run),
+            else => try std.testing.expectEqual(@as(std.meta.Tag(GoalCommand), .invalid), std.meta.activeTag(goal)),
+        }
+    }
 }
 
 test "/loop command parser covers user input command surface" {
@@ -6332,80 +6276,4 @@ test "vim INSERT mode dispatches every key but its Esc; NORMAL mode runs vim's k
     for ([_]input.Key{ .ctrl_c, .ctrl_d, .shift_tab, .ctrl_o, .ctrl_r, .ctrl_t, .ctrl_g, .ctrl_x, .ctrl_k, .ctrl_l, .tab, .backspace, .shift_enter, .paste_begin }) |key| {
         try std.testing.expect(vimRoute(.normal, key, false) == .dispatch);
     }
-}
-
-const LeadInboxFixture = struct {
-    home_buf: [256]u8 = undefined,
-    home: []const u8 = "",
-    swarm: @import("metacodes-internal").swarm.context.SwarmContext = undefined,
-    lease: @import("metacodes-internal").core.session_id.SessionId = undefined,
-
-    fn init(self: *LeadInboxFixture) !void {
-        const internal = @import("metacodes-internal");
-        const a = testing.allocator;
-        self.home = @import("metacodes-base").util.fs.testing.uniqueDir(&self.home_buf, "cc-zig-lead-wake");
-        try @import("metacodes-base").util.fs.mkdirParents(self.home);
-        self.swarm = .{ .allocator = a, .state_root = self.home, .api_key = "k", .model = "m" };
-        const ctx = internal.tools.context.ToolContext{ .allocator = a, .swarm = &self.swarm };
-        a.free(try internal.swarm.tools.executeTeamCreate(&ctx, "{\"name\":\"proj\"}"));
-        var cfg_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const cfg_path = self.swarm.configPath(&cfg_buf);
-        var seeded = internal.swarm.team.load(a, cfg_path) orelse return error.NoTeamConfig;
-        defer seeded.deinit();
-        self.lease = internal.core.session_id.gen();
-        try seeded.addMember(.{
-            .agent_id = "bob@proj",
-            .name = "bob",
-            .cwd = "/tmp",
-            .session_id = self.swarm.session.asSlice(),
-            .lease_id = self.lease.asSlice(),
-        });
-        try internal.swarm.team.save(a, &seeded, cfg_path);
-    }
-
-    fn deinit(self: *LeadInboxFixture) void {
-        self.swarm.deinit();
-        @import("metacodes-base").util.fs.testing.rmrfBestEffort(self.home);
-    }
-
-    fn deliver(self: *LeadInboxFixture, text: []const u8) !void {
-        var inbox_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const inbox = @import("metacodes-internal").swarm.team.inboxPath(self.home, "proj", "team-lead", &inbox_buf);
-        try @import("metacodes-internal").swarm.mailbox.deliverWithIdentity(testing.allocator, inbox, "bob", text, null, null, self.swarm.session.asSlice(), self.lease.asSlice());
-    }
-
-    fn unread(self: *LeadInboxFixture) !usize {
-        var inbox_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const inbox = @import("metacodes-internal").swarm.team.inboxPath(self.home, "proj", "team-lead", &inbox_buf);
-        var list = try @import("metacodes-internal").swarm.mailbox.readUnread(testing.allocator, inbox);
-        defer list.deinit();
-        return list.items.items.len;
-    }
-};
-
-test "an idle prompt takes a teammate's report from the lead inbox; a prompt being typed in leaves it there" {
-    var fx: LeadInboxFixture = .{};
-    try fx.init();
-    defer fx.deinit();
-    try fx.deliver("here is my result");
-
-    try testing.expect(idleLeadReport(testing.allocator, &fx.swarm, false) == null);
-    try testing.expectEqual(@as(usize, 1), try fx.unread());
-
-    const report = idleLeadReport(testing.allocator, &fx.swarm, true) orelse return error.NoReport;
-    defer testing.allocator.free(report);
-    try testing.expect(std.mem.indexOf(u8, report, "here is my result") != null);
-    try testing.expectEqual(@as(usize, 0), try fx.unread());
-    try testing.expect(idleLeadReport(testing.allocator, &fx.swarm, true) == null);
-}
-
-test "a protocol message left unread in the lead inbox does not wake the idle prompt" {
-    var fx: LeadInboxFixture = .{};
-    try fx.init();
-    defer fx.deinit();
-    try fx.deliver("{\"type\":\"permission_request\",\"request_id\":\"r1\"}");
-
-    try testing.expect(idleLeadReport(testing.allocator, &fx.swarm, true) == null);
-    try testing.expect(idleLeadReport(testing.allocator, &fx.swarm, true) == null);
-    try testing.expectEqual(@as(usize, 1), try fx.unread());
 }

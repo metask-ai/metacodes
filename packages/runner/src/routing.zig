@@ -1,29 +1,56 @@
 const std = @import("std");
+
 const types = @import("metacodes-internal").types;
+
 pub const configuration = @import("configuration.zig");
+
 const buildProviderHost = configuration.buildProviderHost;
+
 const hostRoot = configuration.hostRoot;
+
 const providerSignInStored = configuration.providerSignInStored;
+
 const route_state_mod = @import("app/route_state.zig");
+
 const state_env_mod = @import("app/state_env.zig");
+
 const startup_order = @import("app/startup_order.zig");
+
 const presets_mod = @import("app/presets.zig");
+const metask_session_list = @import("app/metask_session_list.zig");
+
 pub const StoredDefault = startup_order.StoredDefault;
+
 const model_name = @import("metacodes-internal").api.model_name;
+
 const auth = @import("metacodes-internal").core.auth;
+
 const openrouter_catalog = @import("metacodes-internal").api.openrouter_catalog;
+
 const metask_oauth_mod = @import("metacodes-internal").api.metask_oauth;
+
 const oauth_exchange_mod = @import("metacodes-internal").api.oauth_exchange;
+
 const provider_oauth_mod = @import("metacodes-internal").provider.oauth;
+
 const provider_ids_mod = @import("metacodes-internal").provider.ids;
+
 const provider_registry = @import("metacodes-internal").provider.registry;
+
 const provider_selection = @import("metacodes-internal").provider.selection;
+
 const provider_config_doc = @import("metacodes-internal").provider.config_doc;
+
 const provider_config_store = @import("metacodes-internal").provider.config_store;
+
 const provider_startup = @import("metacodes-internal").provider.startup;
+
 const provider_host = @import("metacodes-internal").provider.host;
+
 const api_catalog_fetch = @import("metacodes-internal").api.catalog_fetch;
+
 const util_time = @import("metacodes-internal").util.time;
+
 const models_cache = @import("metacodes-internal").api.models_cache;
 
 pub fn metaskGatewayOrigin(messages_url: []const u8) ?[]const u8 {
@@ -67,13 +94,316 @@ pub fn applyProviderRoute(
     applyStartupOutcome(config, allocator, outcome);
 }
 
-pub const MetaskListing = struct {
+pub const MetaskSearch = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
     session: *?provider_oauth_mod.Session,
 };
 
-pub fn applyStoredSelection(config: *types.Config, allocator: std.mem.Allocator, metask: ?MetaskListing, command_name: configuration.CommandName) bool {
+pub const MetaskList = struct {
+    gateway: []const u8,
+    body: []const u8,
+};
+
+pub const PinMissing = struct {
+    why: []const u8,
+    sign_in_again: ?startup_order.SignIn = null,
+};
+
+pub const PinLookup = union(enum) {
+    found: ?MetaskList,
+    missing: PinMissing,
+};
+
+pub const StoredLookup = struct {
+    pin: []const u8,
+    config_path: []const u8,
+    lookup: PinLookup,
+};
+
+pub fn applyStoredDefault(config: *types.Config, allocator: std.mem.Allocator, metask: ?MetaskSearch, command_name: configuration.CommandName) bool {
+    var scratch_state = std.heap.ArenaAllocator.init(allocator);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    const stored = lookUpStoredDefault(scratch, config.*, metask, command_name) orelse return applyStoredSelection(config, allocator, null);
+    return switch (stored.lookup) {
+        .found => |list| applyStoredSelection(config, allocator, list),
+        .missing => |missing| failUnavailableDefault(scratch, .{ .pin = stored.pin, .why = missing.why, .sign_in_again = missing.sign_in_again }, stored.config_path, metask != null, command_name),
+    };
+}
+
+pub fn lookUpStoredDefault(allocator: std.mem.Allocator, config: types.Config, metask: ?MetaskSearch, command_name: configuration.CommandName) ?StoredLookup {
+    var store = provider_config_store.Store.initHome(allocator, config.state_root) catch return null;
+    defer store.deinit();
+    var document = store.load() catch return null;
+    defer document.deinit();
+    const selection = document.global_selection orelse return null;
+    return .{
+        .pin = storedPin(allocator, selection.target) catch "it",
+        .config_path = allocator.dupe(u8, store.path) catch "config.json",
+        .lookup = lookUpPin(allocator, config, selection, metask, command_name),
+    };
+}
+
+pub const PinOutlook = union(enum) {
+    kept: []const u8,
+    looks_up: LookUp,
+    unavailable,
+
+    pub const LookUp = struct { metask: bool, openrouter: bool };
+};
+
+pub fn storedPinOutlook(arena: std.mem.Allocator, config: types.Config, metask_session: bool, command_name: configuration.CommandName) PinOutlook {
+    var store = provider_config_store.Store.initHome(arena, config.state_root) catch return .unavailable;
+    defer store.deinit();
+    var document = store.load() catch return .unavailable;
+    defer document.deinit();
+    const selection = document.global_selection orelse return .unavailable;
+    const host = buildProviderHost(arena) orelse return .unavailable;
+    defer host.destroy();
+    if (metask_session) if (keptMetaskList(arena, config.state_root)) |list| {
+        host.ingestMetask(list.gateway, list.body, .messages_and_chat) catch {};
+        if (routeLabel(arena, host, selection)) |label| return .{ .kept = label };
+    };
+    const openrouter = std.c.getenv("METACODES_NO_PROBE") == null and
+        openrouter_catalog.keptAge(arena, config.state_root) == .none and openRouterKeyPresent(arena, config, command_name);
+    if (!metask_session and !openrouter) return .unavailable;
+    return .{ .looks_up = .{ .metask = metask_session, .openrouter = openrouter } };
+}
+
+pub fn keptMetaskList(arena: std.mem.Allocator, state_root: []const u8) ?MetaskList {
+    var session = provider_oauth_mod.Session.initHome(arena, state_root, provider_ids_mod.Slug.lit("metask")) catch return null;
+    defer session.deinit();
+    if (!(session.load() catch false)) return null;
+    const tokens = session.tokens orelse return null;
+    const stored_gateway = (metask_oauth_mod.modelGateway(tokens.gateway_url) catch null) orelse return null;
+    const gateway = arena.dupe(u8, stored_gateway) catch return null;
+    const url = metask_session_list.modelsUrl(arena, gateway) catch return null;
+    return .{ .gateway = gateway, .body = metask_session_list.kept(arena, state_root, url) orelse return null };
+}
+
+pub fn routeLabel(arena: std.mem.Allocator, host: *provider_host.Host, selection: provider_selection.RuntimeSelection) ?[]const u8 {
+    const outcome = provider_startup.resolveSelection(arena, &host.registry, selection) catch return null;
+    const route = switch (outcome) {
+        .route => |value| value,
+        .failure => return null,
+    };
+    const provider_name = if (host.registry.findById(route.provider_id)) |profile| profile.display_name else route.provider_id.slice();
+    return std.fmt.allocPrint(arena, "{s} · {s}", .{ provider_name, route.request_model_id }) catch null;
+}
+
+pub fn openRouterKeyPresent(arena: std.mem.Allocator, config: types.Config, command_name: configuration.CommandName) bool {
+    const credential = configuration.resolveProviderScopedCredentialReporting(arena, config, "openrouter", .keys_only, command_name) catch return false;
+    std.crypto.secureZero(u8, credential.secret);
+    arena.free(credential.secret);
+    return true;
+}
+
+pub fn metaskGatewayDefault(allocator: std.mem.Allocator, io: std.Io, state_root: []const u8) ?[]const u8 {
+    var store = provider_config_store.Store.initHome(allocator, state_root) catch return null;
+    defer store.deinit();
+    var document = store.load() catch return null;
+    defer document.deinit();
+    const selection = document.global_selection orelse return null;
+    const host = buildProviderHost(allocator) orelse return null;
+    defer host.destroy();
+    if (!unresolvedIn(allocator, host, selection)) return null;
+    if (keptMetaskList(allocator, state_root)) |list| if (host.ingestMetask(list.gateway, list.body, .messages_and_chat)) |_| {
+        if (!unresolvedIn(allocator, host, selection)) return storedPin(allocator, selection.target) catch null;
+    } else |_| {};
+    var session: ?provider_oauth_mod.Session = null;
+    defer if (session) |*value| value.deinit();
+    return switch (lookInMetask(allocator, host, state_root, selection, .{ .io = io, .gpa = allocator, .session = &session })) {
+        .found => storedPin(allocator, selection.target) catch null,
+        .missing, .no_session => null,
+    };
+}
+
+pub fn forgetStoredDefault(allocator: std.mem.Allocator, state_root: []const u8, pin: []const u8) bool {
+    var store = provider_config_store.Store.initHome(allocator, state_root) catch return false;
+    defer store.deinit();
+    var document = store.load() catch return false;
+    defer document.deinit();
+    const selection = document.global_selection orelse return false;
+    if (!std.mem.eql(u8, storedPin(allocator, selection.target) catch return false, pin)) return false;
+    const outcome = provider_config_store.clearGlobalSelection(&store, null) catch return false;
+    return outcome.cleared;
+}
+
+pub fn lookUpPin(allocator: std.mem.Allocator, config: types.Config, selection: provider_selection.RuntimeSelection, metask: ?MetaskSearch, command_name: configuration.CommandName) PinLookup {
+    const host = buildProviderHost(allocator) orelse return .{ .found = null };
+    defer host.destroy();
+    if (!unresolvedIn(allocator, host, selection)) return .{ .found = null };
+    var looked: std.ArrayList([]const u8) = .empty;
+    var sign_in_again: ?startup_order.SignIn = null;
+    if (metask) |search| switch (lookInMetask(allocator, host, config.state_root, selection, search)) {
+        .found => |list| return .{ .found = list },
+        .missing => |missing| {
+            looked.append(allocator, missing.why) catch {};
+            sign_in_again = missing.sign_in_again;
+        },
+        .no_session => {},
+    };
+    switch (fetchMissingOpenRouterListing(allocator, config, command_name)) {
+        .skipped => {},
+        .kept => {
+            _ = openrouter_catalog.adoptKept(host, allocator, config.state_root);
+            if (!unresolvedIn(allocator, host, selection)) return .{ .found = null };
+            looked.append(allocator, "OpenRouter's model list does not have it") catch {};
+        },
+        .failed => |failure| if (failure == .refused) {
+            looked.append(allocator, "OpenRouter refused its key when its model list was requested") catch {};
+            sign_in_again = sign_in_again orelse .openrouter;
+        } else {
+            looked.append(allocator, std.fmt.allocPrint(allocator, "OpenRouter's model list could not be downloaded ({s})", .{missingListingWords(failure)}) catch "OpenRouter's model list could not be downloaded") catch {};
+        },
+        .timed_out => looked.append(allocator, std.fmt.comptimePrint("OpenRouter's model list could not be downloaded (no answer within {d} s)", .{MISSING_LISTING_WAIT_MS / 1000})) catch {},
+    }
+    if (looked.items.len == 0) return .{ .missing = .{ .why = "no model list on this machine has it" } };
+    return .{ .missing = .{ .why = std.mem.join(allocator, "; ", looked.items) catch looked.items[0], .sign_in_again = sign_in_again } };
+}
+
+pub fn unresolvedIn(allocator: std.mem.Allocator, host: *provider_host.Host, selection: provider_selection.RuntimeSelection) bool {
+    const outcome = provider_startup.resolveSelection(allocator, &host.registry, selection) catch return false;
+    switch (outcome) {
+        .route => |route| {
+            var owned = route;
+            owned.deinit();
+            return false;
+        },
+        .failure => |failure| return failure == .unresolved_selection,
+    }
+}
+
+pub const MetaskLookup = union(enum) {
+    found: MetaskList,
+    missing: PinMissing,
+    no_session,
+};
+
+pub fn lookInMetask(allocator: std.mem.Allocator, host: *provider_host.Host, state_root: []const u8, selection: provider_selection.RuntimeSelection, search: MetaskSearch) MetaskLookup {
+    const session = loadStartupMetask(search.session, search.gpa, state_root) catch return .no_session;
+    const tokens = session.tokens orelse return .no_session;
+    const stored_gateway = (metask_oauth_mod.modelGateway(tokens.gateway_url) catch null) orelse
+        return .{ .missing = .{ .why = "the Metask session names no model gateway", .sign_in_again = .metask } };
+    const gateway = allocator.dupe(u8, stored_gateway) catch return .{ .missing = .{ .why = "out of memory" } };
+    const url = metask_session_list.modelsUrl(allocator, gateway) catch return .{ .missing = .{ .why = "out of memory" } };
+    const unfetched: PinMissing = switch (fetchCurrentMetaskList(allocator, session, search.io, url)) {
+        .body => |body| listed: {
+            host.ingestMetask(gateway, body, .messages_and_chat) catch break :listed .{ .why = "its answer was not a model list" };
+            if (unresolvedIn(allocator, host, selection)) return .{ .missing = .{ .why = "Metask's model list does not have it" } };
+            return .{ .found = .{ .gateway = gateway, .body = body } };
+        },
+        .failed => |missing| missing,
+    };
+    const kept = metask_session_list.kept(allocator, state_root, url) orelse return .{ .missing = .{
+        .why = std.fmt.allocPrint(allocator, "Metask's model list could not be fetched ({s}), and none is kept on this machine", .{unfetched.why}) catch unfetched.why,
+        .sign_in_again = unfetched.sign_in_again,
+    } };
+    const kept_lacks = if (host.ingestMetask(gateway, kept, .messages_and_chat)) |_| unresolvedIn(allocator, host, selection) else |_| true;
+    if (!kept_lacks) return .{ .found = .{ .gateway = gateway, .body = kept } };
+    return .{ .missing = .{
+        .why = std.fmt.allocPrint(allocator, "Metask's model list could not be fetched ({s}), and the copy kept on this machine does not have it", .{unfetched.why}) catch unfetched.why,
+        .sign_in_again = unfetched.sign_in_again,
+    } };
+}
+
+pub const MetaskListFetch = union(enum) {
+    body: []u8,
+    failed: PinMissing,
+};
+
+pub fn fetchCurrentMetaskList(allocator: std.mem.Allocator, session: *provider_oauth_mod.Session, io: std.Io, url: []const u8) MetaskListFetch {
+    const bearer = resolveMetaskBearer(session, io) catch |err| return .{ .failed = sessionMiss(err) };
+    defer provider_oauth_mod.secureFree(session.allocator, bearer);
+    var fetched = fetchMetaskListing(allocator, io, url, bearer);
+    if (fetched == .refused) {
+        var site_buf: [1024]u8 = undefined;
+        const token_url = metask_oauth_mod.tokenUrl(metask_oauth_mod.siteUrl(), &site_buf) catch
+            return .{ .failed = .{ .why = "the Metask sign-in was refused", .sign_in_again = .metask } };
+        var exchange = oauth_exchange_mod.MetaskHttpExchange{ .allocator = session.allocator, .io = io, .token_url = token_url };
+        const renewed = session.refreshIfStale(util_time.nowUnix(), exchange.exchange(), bearer) catch |err| return .{ .failed = sessionMiss(err) };
+        defer provider_oauth_mod.secureFree(session.allocator, renewed);
+        fetched = fetchMetaskListing(allocator, io, url, renewed);
+    }
+    return switch (fetched) {
+        .body => |body| .{ .body = body },
+        .refused => .{ .failed = .{ .why = "the Metask sign-in was refused", .sign_in_again = .metask } },
+        .failed => |reason| .{ .failed = .{ .why = reason } },
+    };
+}
+
+pub fn failUnavailableDefault(allocator: std.mem.Allocator, unavailable: StoredDefault.Unavailable, config_path: []const u8, metask_session: bool, command_name: configuration.CommandName) noreturn {
+    const command = command_name(allocator);
+    std.debug.print("error: the default model stored with /model ({s}) cannot be used: {s}.\n", .{ unavailable.pin, unavailable.why });
+    if (unavailable.sign_in_again) |sign_in| {
+        std.debug.print("Sign in again with `{s} login{s}`, pass --provider/--model to choose another route, or remove \"global_selection\" from {s}\n", .{ command, sign_in.loginArguments(), config_path });
+    } else if (metask_session) {
+        std.debug.print("Pass --provider/--model to choose another route (`{s} --provider metask` starts on your Metask sign-in without it), choose another default with /model in `{s}`, or remove \"global_selection\" from {s}\n", .{ command, command, config_path });
+    } else {
+        std.debug.print("Pass --provider/--model to choose another route, choose another default with /model in `{s}`, or remove \"global_selection\" from {s}\n", .{ command, config_path });
+    }
+    std.process.exit(2);
+}
+
+pub fn unavailableDefaultAlert(arena: std.mem.Allocator, unavailable: StoredDefault.Unavailable, instead: ?StartRoute) ?[]const u8 {
+    const next = if (unavailable.sign_in_again) |sign_in|
+        std.fmt.allocPrint(arena, "sign in again with {s}, or choose another default with /model", .{sign_in.slashCommand()}) catch return null
+    else
+        "choose another default with /model";
+    const route = instead orelse return std.fmt.allocPrint(arena, "The default model stored with /model ({s}) cannot be used: {s}; {s}.", .{ unavailable.pin, unavailable.why, next }) catch null;
+    var buf: [256]u8 = undefined;
+    const line = route_state_mod.modelLine(&buf, .{ .bound = route.origin }, route.model);
+    return std.fmt.allocPrint(arena, "The default model stored with /model ({s}) cannot be used: {s}. This session uses {s}; {s}.", .{ unavailable.pin, unavailable.why, line, next }) catch null;
+}
+
+pub const renewal_failed_alert = "The Metask sign-in could not be renewed: Metask cannot be reached or did not answer. Requests fail until it can be renewed.";
+
+pub const PresetOutcome = union(enum) {
+    none,
+    applied,
+    unavailable: UnavailablePreset,
+};
+
+pub const UnavailablePreset = struct {
+    name: []const u8,
+    config_path: []const u8,
+    pin: []const u8,
+    why: []const u8,
+    sign_in_again: ?startup_order.SignIn = null,
+};
+
+pub fn presetUnresolved(outcome: anytype) bool {
+    return switch (outcome) {
+        .refused => |why| switch (why) {
+            .unresolved => |failure| failure == .unresolved_selection,
+            else => false,
+        },
+        .applied => false,
+    };
+}
+
+pub fn failUnavailablePreset(allocator: std.mem.Allocator, unavailable: UnavailablePreset, command_name: configuration.CommandName) noreturn {
+    std.debug.print("error: the preset {s} in {s} names {s}, which cannot be used: {s}.\n", .{ unavailable.name, unavailable.config_path, unavailable.pin, unavailable.why });
+    if (unavailable.sign_in_again) |sign_in| {
+        std.debug.print("Sign in again with `{s} login{s}`, edit or remove the preset there, or pass --provider/--model\n", .{ command_name(allocator), sign_in.loginArguments() });
+    } else {
+        std.debug.print("Edit or remove the preset there, or pass --provider/--model\n", .{});
+    }
+    std.process.exit(2);
+}
+
+pub fn unavailablePresetAlert(arena: std.mem.Allocator, unavailable: UnavailablePreset) ?[]const u8 {
+    const sign_in = if (unavailable.sign_in_again) |provider|
+        std.fmt.allocPrint(arena, "sign in again with {s}, ", .{provider.slashCommand()}) catch return null
+    else
+        "";
+    return std.fmt.allocPrint(arena, "The preset {s} ({s}) cannot be used: {s}; {s}choose a model with /model, or edit the preset in {s}.", .{
+        unavailable.name, unavailable.pin, unavailable.why, sign_in, unavailable.config_path,
+    }) catch null;
+}
+
+pub fn applyStoredSelection(config: *types.Config, allocator: std.mem.Allocator, list: ?MetaskList) bool {
     var store = provider_config_store.Store.initHome(allocator, config.state_root) catch return false;
     defer store.deinit();
 
@@ -95,60 +425,10 @@ pub fn applyStoredSelection(config: *types.Config, allocator: std.mem.Allocator,
         std.process.exit(2);
     };
     defer host.destroy();
-
-    var outcome = resolveStoredSelection(allocator, host, selection);
-    if (outcome == .failure and outcome.failure == .unresolved_selection) {
-        switch (fetchMissingOpenRouterListing(allocator, config.*, command_name)) {
-            .skipped => {},
-            .kept => {
-                _ = openrouter_catalog.adoptKept(host, allocator, config.state_root);
-                outcome = resolveStoredSelection(allocator, host, selection);
-            },
-            .failed => |failure| failMissingOpenRouterListing(allocator, failure, command_name),
-            .timed_out => failMissingOpenRouterListing(allocator, null, command_name),
-        }
-    }
-    if (outcome == .failure and outcome.failure == .unresolved_selection) if (metask) |listing| {
-        if (adoptMetaskListing(allocator, host, config.state_root, listing)) |why| failMissingMetaskDefault(allocator, selection, store.path, why, command_name);
-        outcome = resolveStoredSelection(allocator, host, selection);
-        if (outcome == .failure and outcome.failure == .unresolved_selection) failMissingMetaskDefault(allocator, selection, store.path, null, command_name);
-    };
-    applyStartupOutcome(config, allocator, outcome);
+    if (list) |found| host.ingestMetask(found.gateway, found.body, .messages_and_chat) catch {};
+    if (unresolvedIn(allocator, host, selection)) _ = openrouter_catalog.adoptKept(host, allocator, config.state_root);
+    applyStartupOutcome(config, allocator, resolveStoredSelection(allocator, host, selection));
     return true;
-}
-
-pub const ListingMiss = struct {
-    reason: []const u8,
-    sign_in_again: bool = false,
-};
-
-pub fn adoptMetaskListing(allocator: std.mem.Allocator, host: *provider_host.Host, state_root: []const u8, listing: MetaskListing) ?ListingMiss {
-    const session = loadStartupMetask(listing.session, listing.gpa, state_root) catch
-        return .{ .reason = "the Metask session cannot be read", .sign_in_again = true };
-    const bearer = resolveMetaskBearer(session, listing.io) catch |err| return sessionMiss(err);
-    defer provider_oauth_mod.secureFree(listing.gpa, bearer);
-    const stored_gateway = (metask_oauth_mod.modelGateway(session.tokens.?.gateway_url) catch null) orelse
-        return .{ .reason = "the Metask session names no model gateway", .sign_in_again = true };
-    const gateway = allocator.dupe(u8, stored_gateway) catch return .{ .reason = "out of memory" };
-    const url = std.fmt.allocPrint(allocator, "{s}/v1/models", .{gateway}) catch return .{ .reason = "out of memory" };
-    var fetched = fetchMetaskListing(allocator, listing.io, url, bearer);
-    if (fetched == .refused) {
-        var site_buf: [1024]u8 = undefined;
-        const token_url = metask_oauth_mod.tokenUrl(metask_oauth_mod.siteUrl(), &site_buf) catch
-            return .{ .reason = "the Metask sign-in was refused", .sign_in_again = true };
-        var exchange = oauth_exchange_mod.MetaskHttpExchange{ .allocator = session.allocator, .io = listing.io, .token_url = token_url };
-        const renewed = session.refreshIfStale(@import("metacodes-internal").util.time.nowUnix(), exchange.exchange(), bearer) catch |err| return sessionMiss(err);
-        defer provider_oauth_mod.secureFree(session.allocator, renewed);
-        fetched = fetchMetaskListing(allocator, listing.io, url, renewed);
-    }
-    const body = switch (fetched) {
-        .body => |value| value,
-        .refused => return .{ .reason = "the Metask sign-in was refused", .sign_in_again = true },
-        .failed => |reason| return .{ .reason = reason },
-    };
-    defer allocator.free(body);
-    host.ingestMetask(gateway, body, .messages_and_chat) catch return .{ .reason = "the answer was not a model list" };
-    return null;
 }
 
 const MetaskListingFetch = union(enum) {
@@ -173,31 +453,15 @@ pub fn fetchMetaskListing(allocator: std.mem.Allocator, io: std.Io, url: []const
     return .{ .body = fetched.body };
 }
 
-pub fn sessionMiss(err: MetaskSessionError) ListingMiss {
+pub fn sessionMiss(err: MetaskSessionError) PinMissing {
     return switch (err) {
-        error.NoSession, error.NoTokens => .{ .reason = "the Metask session holds no token", .sign_in_again = true },
-        error.RefreshRejected => .{ .reason = "the Metask sign-in has expired", .sign_in_again = true },
-        error.GatewayChanged => .{ .reason = "Metask's model gateway changed; start again to use the saved session" },
-        error.RefreshFailed => .{ .reason = "no connection while renewing the Metask session" },
-        error.MalformedTokenResponse => .{ .reason = "Metask's answer to renewing the session was not understood" },
-        error.OutOfMemory, error.PersistFailed, error.NoHome, error.PathTooLong => .{ .reason = "the renewed Metask session could not be saved" },
+        error.NoSession, error.NoTokens => .{ .why = "the Metask session holds no token", .sign_in_again = .metask },
+        error.RefreshRejected => .{ .why = "the Metask sign-in has expired", .sign_in_again = .metask },
+        error.GatewayChanged => .{ .why = "Metask's model gateway changed; start again to use the saved session" },
+        error.RefreshFailed => .{ .why = "no connection while renewing the Metask session" },
+        error.MalformedTokenResponse => .{ .why = "Metask's answer to renewing the session was not understood" },
+        error.OutOfMemory, error.PersistFailed, error.NoHome, error.PathTooLong => .{ .why = "the renewed Metask session could not be saved" },
     };
-}
-
-pub fn failMissingMetaskDefault(allocator: std.mem.Allocator, selection: provider_selection.RuntimeSelection, config_path: []const u8, miss: ?ListingMiss, command_name: configuration.CommandName) noreturn {
-    const pin = storedPin(allocator, selection.target) catch "it";
-    const command = command_name(allocator);
-    if (miss) |why| {
-        std.debug.print("error: the default model stored with /model ({s}) is not among the built-in models, and Metask's model list could not be fetched: {s}.\n", .{ pin, why.reason });
-        if (why.sign_in_again) {
-            std.debug.print("Sign in again with `{s} login`, pass --provider/--model to choose another route, or remove \"global_selection\" from {s}\n", .{ command, config_path });
-            std.process.exit(2);
-        }
-    } else {
-        std.debug.print("error: the default model stored with /model ({s}) is in neither the built-in models nor Metask's model list.\n", .{pin});
-    }
-    std.debug.print("Pass --provider/--model to choose another route (`{s} --provider metask` starts on your Metask sign-in without it), or remove \"global_selection\" from {s}\n", .{ command, config_path });
-    std.process.exit(2);
 }
 
 pub fn resolveStoredSelection(
@@ -243,25 +507,8 @@ pub fn fetchMissingOpenRouterListing(allocator: std.mem.Allocator, config: types
     return if (refresh.kept()) .kept else .{ .failed = refresh.failureReason() };
 }
 
-pub fn failMissingOpenRouterListing(allocator: std.mem.Allocator, failure: ?openrouter_catalog.Failure, command_name: configuration.CommandName) noreturn {
-    const command = command_name(allocator);
-    if (failure != null and failure.? == .refused) {
-        std.debug.print(
-            "error: the stored default model was not found, and OpenRouter refused the key when its model list was requested; sign in again: {s} login --provider openrouter\n",
-            .{command},
-        );
-        std.process.exit(2);
-    }
-    std.debug.print(
-        "error: the stored default model was not found, and OpenRouter's model list, which is not on this machine, could not be downloaded ({s}); `{s} --provider openrouter` starts without that model and downloads the list, or pass --provider/--model to choose another route\n",
-        .{ missingListingWords(failure), command },
-    );
-    std.process.exit(2);
-}
-
-pub fn missingListingWords(failure: ?openrouter_catalog.Failure) []const u8 {
-    const known = failure orelse return "no answer within 30 s";
-    return switch (known) {
+pub fn missingListingWords(failure: openrouter_catalog.Failure) []const u8 {
+    return switch (failure) {
         .connection => "no connection",
         .interrupted => "answer cut off",
         .refused => "key refused",
@@ -455,17 +702,17 @@ pub fn unchosenDirectoryError(arena: std.mem.Allocator, facts: *const presets_mo
 /// Levels 2, 3 and 6 (#489): the preset that decided names the route the
 /// way `--provider`, `--channel`, `--model` (or `--offer`) and
 /// `--reasoning-effort` would; a flag the start was given keeps its field.
-/// A preset whose route does not resolve stops the start, as a stored
-/// default's does. Returns whether a preset decided.
 pub fn applyDecidedPreset(
     config: *types.Config,
     allocator: std.mem.Allocator,
     local: *const state_env_mod.Loaded,
     facts: *const presets_mod.Facts,
     decision: startup_order.Decision,
-) bool {
-    const found = facts.decided(decision) orelse return false;
-    const selection = facts.selection(found.name) orelse return false;
+    metask: ?MetaskSearch,
+    command_name: configuration.CommandName,
+) PresetOutcome {
+    const found = facts.decided(decision) orelse return .none;
+    const selection = facts.selection(found.name) orelse return .none;
     // `.env`'s METACODES_MODEL is `--model` for the file's own choice.
     if (decision == .local_preset and !config.model_explicit) if (local.get(state_env_mod.model_variable)) |model| {
         config.model = model;
@@ -476,7 +723,24 @@ pub fn applyDecidedPreset(
         std.process.exit(2);
     };
     defer host.destroy();
-    const outcome = presets_mod.apply(allocator, &host.registry, selection.*, config) catch presetFactsOutOfMemory();
+    var outcome = presets_mod.apply(allocator, &host.registry, selection.*, config) catch presetFactsOutOfMemory();
+    if (presetUnresolved(outcome)) switch (lookUpPin(allocator, config.*, selection.*, metask, command_name)) {
+        .found => |list| {
+            if (list) |listed| {
+                host.ingestMetask(listed.gateway, listed.body, .messages_and_chat) catch {};
+            } else {
+                _ = openrouter_catalog.adoptKept(host, allocator, config.state_root);
+            }
+            outcome = presets_mod.apply(allocator, &host.registry, selection.*, config) catch presetFactsOutOfMemory();
+        },
+        .missing => |missing| return .{ .unavailable = .{
+            .name = found.name,
+            .config_path = facts.config_path,
+            .pin = storedPin(allocator, selection.target) catch "it",
+            .why = missing.why,
+            .sign_in_again = missing.sign_in_again,
+        } },
+    };
     switch (outcome) {
         .refused => |why| {
             std.debug.print("error: {s}\n", .{why.message(allocator, found.name, facts.config_path) catch "the preset cannot be applied"});
@@ -484,7 +748,7 @@ pub fn applyDecidedPreset(
         },
         .applied => |applied| @import("metacodes-internal").util.log.info("config", "preset {s}: provider {s}", .{ found.name, applied.provider }),
     }
-    return true;
+    return .applied;
 }
 
 /// The API key a browser sign-in (`metacodes login`, `/login`) stored in
@@ -691,6 +955,11 @@ pub fn applyStartupOutcome(
             // Ownership of the two strings transfers into Config; the display
             // name is not consumed here.
             config.base_url = route.endpoint_url;
+            if (route.web_search_url) |url| {
+                if (allocator.dupe(u8, route.request_model_id)) |model| {
+                    config.web_search = .{ .url = url, .model = model };
+                } else |_| allocator.free(url);
+            }
             config.model = route.request_model_id;
             // The route *is* the model decision, so a stored Metask selection
             // must not overwrite it later in startup.

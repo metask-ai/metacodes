@@ -844,6 +844,8 @@ metacodes-core.agent_session.AgentSession.telemetry: ?telemetry_mod.RunTelemetry
 metacodes-core.agent_session.AgentSession.metask_ledger: bool = false
 metacodes-core.agent_session.AgentSession.run_policy: run_policy_mod.Owned
 metacodes-core.agent_session.AgentSession.tier_tables: std.heap.ArenaAllocator
+metacodes-core.agent_session.AgentSession.request_overrides: run_policy_mod.RequestOverrides = .{}
+metacodes-core.agent_session.AgentSession.override_strings: std.heap.ArenaAllocator
 metacodes-core.agent_session.AgentSession.model_tiers: ?*const model_tiers_mod.ProviderTiers = null
 metacodes-core.agent_session.AgentSession.rsi_policies: std.ArrayList(*rsi_mod.Loaded) = .empty
 metacodes-core.agent_session.AgentSession.rsi_policy: ?*const rsi_mod.Policy = null
@@ -958,6 +960,8 @@ metacodes-core.agent_session.AgentSession.ShellRecord: struct
 metacodes-core.agent_session.AgentSession.ShellRecord.result_json: []u8
 metacodes-core.agent_session.AgentSession.ShellRecord.message_count_before: usize
 metacodes-core.agent_session.AgentSession.runShell: fn runShell(self: *AgentSession, allocator: std.mem.Allocator, command: []const u8) ShellError!ShellRecord
+metacodes-core.agent_session.AgentSession.RetryRollbackError: const = error{ SessionBusy, InvalidSessionState, NoUserMessage }
+metacodes-core.agent_session.AgentSession.rollbackForRetry: fn rollbackForRetry(self: *AgentSession) RetryRollbackError!void
 metacodes-core.agent_session.AgentSession.discardShellRecord: fn discardShellRecord(self: *AgentSession, record: ShellRecord) RewindMutationError!void
 metacodes-core.agent_session.AgentSession.rewindToUserMessage: fn rewindToUserMessage(self: *AgentSession, position: conversation_mod.MessagePosition) RewindMutationError!void
 metacodes-core.agent_session.AgentSession.lastPromptManifest: fn lastPromptManifest(self: *const AgentSession) ?prompt_sections.Manifest
@@ -1120,6 +1124,8 @@ metacodes-core.conversation.Conversation.appendText: fn appendText(self: *Conver
 metacodes-core.conversation.Conversation.appendHostText: fn appendHostText(self: *Conversation, text: []const u8) !void
 metacodes-core.conversation.Conversation.appendUserParts: fn appendUserParts(self: *Conversation, parts: []const msg.UserContentPart) !void
 metacodes-core.conversation.Conversation.len: fn len(self: *const Conversation) usize
+metacodes-core.conversation.Conversation.lastUserIndex: fn lastUserIndex(self: *const Conversation) ?usize
+metacodes-core.conversation.Conversation.rollbackToLastUser: fn rollbackToLastUser(self: *Conversation) error{NoUserMessage}!void
 metacodes-core.conversation.Conversation.rollbackForRetry: fn rollbackForRetry(self: *Conversation, user_idx: usize) void
 metacodes-core.conversation.Conversation.rewindTarget: fn rewindTarget(self: *Conversation, position: MessagePosition) RewindError!usize
 metacodes-core.conversation.Conversation.rewindTo: fn rewindTo(self: *Conversation, position: MessagePosition) RewindError!void
@@ -1338,7 +1344,27 @@ metacodes-core.subagent.RunGates.stall_gate_thresholds: @FieldType(agent_loop.Op
 metacodes-core.subagent.RunGates.delivery_cadence: @FieldType(agent_loop.Options, "delivery_cadence") = false
 metacodes-core.subagent.RunGates.delivery_cadence_observe: @FieldType(agent_loop.Options, "delivery_cadence_observe") = false
 metacodes-core.subagent.RunGates.delivery_cadence_thresholds: @FieldType(agent_loop.Options, "delivery_cadence_thresholds") = .{}
+metacodes-core.subagent.ChildEnvironment: struct
+metacodes-core.subagent.ChildEnvironment.sandbox: ?*const @import("config.zig").SandboxSettings = null
+metacodes-core.subagent.ChildEnvironment.cwd_abs: []const u8 = ""
+metacodes-core.subagent.ChildEnvironment.resolve_relative_paths: bool = false
+metacodes-core.subagent.ChildEnvironment.path_aliases: []const @import("common.zig").PathAlias = &.{}
+metacodes-core.subagent.ChildEnvironment.home_dir: []const u8 = ""
+metacodes-core.subagent.ChildEnvironment.additional_dirs: []const []const u8 = &.{}
+metacodes-core.subagent.ChildEnvironment.state_root: []const u8 = ""
+metacodes-core.subagent.ChildEnvironment.artifact_root: []const u8 = ""
+metacodes-core.subagent.ChildEnvironment.tool_result_metrics: ?*@import("tool_result_metrics.zig").Metrics = null
+metacodes-core.subagent.ChildEnvironment.file_change_journal: ?*@import("file_change.zig").Journal = null
+metacodes-core.subagent.ChildEnvironment.kg: ?*@import("client.zig").KgClient = null
+metacodes-core.subagent.ChildEnvironment.kg_projects_dir: []const u8 = ""
+metacodes-core.subagent.ChildEnvironment.model_tiers: ?*const @import("model_tiers.zig").ProviderTiers = null
+metacodes-core.subagent.ChildEnvironment.from: fn from(source: anytype) ChildEnvironment
+metacodes-core.subagent.ChildEnvironment.apply: fn apply(self: ChildEnvironment, target: anytype) void
+metacodes-core.subagent.ChildEnvironment.with: fn with(self: ChildEnvironment, overrides: anytype) ChildEnvironment
+metacodes-core.subagent.ChildEnvironment.clone: fn clone(self: ChildEnvironment, allocator: std.mem.Allocator) !ChildEnvironment
+metacodes-core.subagent.ChildEnvironment.deinit: fn deinit(self: *ChildEnvironment, allocator: std.mem.Allocator) void
 metacodes-core.subagent.SpawnOptions: struct
+metacodes-core.subagent.SpawnOptions.env: ChildEnvironment = .{}
 metacodes-core.subagent.SpawnOptions.run_gates: ?RunGates = null
 metacodes-core.subagent.SpawnOptions.preview: @import("preview.zig").Features = .none
 metacodes-core.subagent.SpawnOptions.harnessmm: bool = false
@@ -1362,7 +1388,6 @@ metacodes-core.subagent.SpawnOptions.skills_set: ?*const @import("skill.zig").Sk
 metacodes-core.subagent.SpawnOptions.tool_defs_override: ?[]const json_mod.ToolDefinition = null
 metacodes-core.subagent.SpawnOptions.permission_mode_override: ?@import("types.zig").PermissionMode = null
 metacodes-core.subagent.SpawnOptions.model_override: ?[]const u8 = null
-metacodes-core.subagent.SpawnOptions.model_tiers: ?*const @import("model_tiers.zig").ProviderTiers = null
 metacodes-core.subagent.SpawnOptions.reasoning_effort_override: ?@import("types.zig").ReasoningEffort = null
 metacodes-core.subagent.SpawnOptions.overrides_override: ?@import("request_overrides.zig").RequestOverrides = null
 metacodes-core.subagent.SpawnOptions.host_services: ?@import("context.zig").HostServices = null
@@ -1378,20 +1403,8 @@ metacodes-core.subagent.SpawnOptions.jobs: ?*@import("job_registry.zig").JobRegi
 metacodes-core.subagent.SpawnOptions.event_projection: agent_loop.EventProjection = .legacy
 metacodes-core.subagent.SpawnOptions.project_dir: []const u8 = ""
 metacodes-core.subagent.SpawnOptions.agent_jobs: ?*@import("agent_job_registry.zig").AgentJobRegistry = null
-metacodes-core.subagent.SpawnOptions.kg: ?*@import("client.zig").KgClient = null
-metacodes-core.subagent.SpawnOptions.kg_projects_dir: []const u8 = ""
 metacodes-core.subagent.SpawnOptions.agent_ident: ?@import("session_id.zig").SessionId = null
 metacodes-core.subagent.SpawnOptions.prebuilt_conversation: ?Conversation = null
-metacodes-core.subagent.SpawnOptions.sandbox: ?*const @import("config.zig").SandboxSettings = null
-metacodes-core.subagent.SpawnOptions.cwd_abs: []const u8 = ""
-metacodes-core.subagent.SpawnOptions.resolve_relative_paths: bool = false
-metacodes-core.subagent.SpawnOptions.path_aliases: []const @import("common.zig").PathAlias = &.{}
-metacodes-core.subagent.SpawnOptions.home_dir: []const u8 = ""
-metacodes-core.subagent.SpawnOptions.state_root: []const u8 = ""
-metacodes-core.subagent.SpawnOptions.artifact_root: []const u8 = ""
-metacodes-core.subagent.SpawnOptions.tool_result_metrics: ?*@import("tool_result_metrics.zig").Metrics = null
-metacodes-core.subagent.SpawnOptions.file_change_journal: ?*@import("file_change.zig").Journal = null
-metacodes-core.subagent.SpawnOptions.additional_dirs: []const []const u8 = &.{}
 metacodes-core.subagent.SpawnOptions.mcp_sessions: ?*const []@import("mcp_session.zig").McpSessionEntry = null
 metacodes-core.subagent.SpawnOptions.mcp_unavailable: []const @import("mcp_session.zig").McpUnavailable = &.{}
 metacodes-core.subagent.SpawnOptions.mcp_late: ?@import("mcp_session.zig").McpLateProbe = null
@@ -4201,6 +4214,7 @@ metacodes-core.agent_job_registry.JobEntry.unlockPublic: fn unlockPublic(self: *
 metacodes-core.agent_job_registry.JobEntry.waitForOutputOrTerminal: fn waitForOutputOrTerminal(self: *JobEntry, since: ?usize, timeout_ns: u64) bool
 metacodes-core.agent_job_registry.JobEntry.backend: fn backend(self: *JobEntry) @import("ui_backend.zig").UiBackend
 metacodes-core.agent_job_registry.SpawnParams: struct
+metacodes-core.agent_job_registry.SpawnParams.env: @import("child_environment.zig").ChildEnvironment = .{}
 metacodes-core.agent_job_registry.SpawnParams.preview: @import("preview.zig").Features = .none
 metacodes-core.agent_job_registry.SpawnParams.harnessmm: bool = false
 metacodes-core.agent_job_registry.SpawnParams.rsi: bool = false
@@ -4218,7 +4232,6 @@ metacodes-core.agent_job_registry.SpawnParams.skills: ?*const SkillSet = null
 metacodes-core.agent_job_registry.SpawnParams.agent_depth: u8 = 1
 metacodes-core.agent_job_registry.SpawnParams.max_turns: u32 = 0
 metacodes-core.agent_job_registry.SpawnParams.model_override: ?[]const u8 = null
-metacodes-core.agent_job_registry.SpawnParams.model_tiers: ?*const @import("model_tiers.zig").ProviderTiers = null
 metacodes-core.agent_job_registry.SpawnParams.reasoning_effort_override: ?@import("types.zig").ReasoningEffort = null
 metacodes-core.agent_job_registry.SpawnParams.overrides_override: ?@import("request_overrides.zig").RequestOverrides = null
 metacodes-core.agent_job_registry.SpawnParams.perm_override: ?@import("types.zig").PermissionMode = null
@@ -4227,17 +4240,6 @@ metacodes-core.agent_job_registry.SpawnParams.parent_model: []const u8 = ""
 metacodes-core.agent_job_registry.SpawnParams.desc: []const u8 = ""
 metacodes-core.agent_job_registry.SpawnParams.agent_type: []const u8 = ""
 metacodes-core.agent_job_registry.SpawnParams.host_services: ?@import("context.zig").HostServices = null
-metacodes-core.agent_job_registry.SpawnParams.kg: ?*@import("client.zig").KgClient = null
-metacodes-core.agent_job_registry.SpawnParams.kg_projects_dir: []const u8 = ""
-metacodes-core.agent_job_registry.SpawnParams.sandbox: ?*const @import("config.zig").SandboxSettings = null
-metacodes-core.agent_job_registry.SpawnParams.cwd_abs: []const u8 = ""
-metacodes-core.agent_job_registry.SpawnParams.resolve_relative_paths: bool = false
-metacodes-core.agent_job_registry.SpawnParams.home_dir: []const u8 = ""
-metacodes-core.agent_job_registry.SpawnParams.state_root: []const u8 = ""
-metacodes-core.agent_job_registry.SpawnParams.artifact_root: []const u8 = ""
-metacodes-core.agent_job_registry.SpawnParams.tool_result_metrics: ?*@import("tool_result_metrics.zig").Metrics = null
-metacodes-core.agent_job_registry.SpawnParams.file_change_journal: ?*@import("file_change.zig").Journal = null
-metacodes-core.agent_job_registry.SpawnParams.additional_dirs: []const []const u8 = &.{}
 metacodes-core.agent_job_registry.SpawnParams.mcp_sessions: []const @import("mcp_session.zig").McpSessionEntry = &.{}
 metacodes-core.agent_job_registry.SpawnParams.worktree: ?@import("isolation.zig").Worktree = null
 metacodes-core.agent_job_registry.SpawnParams.prebuilt_conversation: ?Conversation = null
@@ -4250,6 +4252,8 @@ metacodes-core.agent_job_registry.AgentJobRegistry.starting: usize = 0
 metacodes-core.agent_job_registry.AgentJobRegistry.index: std.AutoHashMap([16]u8, *JobEntry)
 metacodes-core.agent_job_registry.AgentJobRegistry.api_key: []u8
 metacodes-core.agent_job_registry.AgentJobRegistry.base_url: ?[]u8
+metacodes-core.agent_job_registry.AgentJobRegistry.web_search_url: ?[]u8 = null
+metacodes-core.agent_job_registry.AgentJobRegistry.web_search_model: ?[]u8 = null
 metacodes-core.agent_job_registry.AgentJobRegistry.model: []u8
 metacodes-core.agent_job_registry.AgentJobRegistry.provider_kind: types_mod.ProviderKind = .anthropic
 metacodes-core.agent_job_registry.AgentJobRegistry.openai_protocol: types_mod.OpenAIProtocol = .chat_completions
@@ -4273,6 +4277,7 @@ metacodes-core.agent_job_registry.AgentJobRegistry.Endpoint.provider_kind: types
 metacodes-core.agent_job_registry.AgentJobRegistry.Endpoint.openai_protocol: types_mod.OpenAIProtocol = .chat_completions
 metacodes-core.agent_job_registry.AgentJobRegistry.Endpoint.auth_scheme: ?@import("credential.zig").AuthScheme = null
 metacodes-core.agent_job_registry.AgentJobRegistry.Endpoint.dialect: dialect_mod.DialectDeclaration = .{}
+metacodes-core.agent_job_registry.AgentJobRegistry.Endpoint.web_search: ?types_mod.WebSearchRoute = null
 metacodes-core.agent_job_registry.AgentJobRegistry.Route: struct
 metacodes-core.agent_job_registry.AgentJobRegistry.Route.endpoint: Endpoint
 metacodes-core.agent_job_registry.AgentJobRegistry.Route.dialect_resolver: dialect_mod.Resolver = .builtin()
@@ -8328,14 +8333,18 @@ metacodes-core.api_provider_factory.OwnedRoute: struct
 metacodes-core.api_provider_factory.OwnedRoute.secret: []u8
 metacodes-core.api_provider_factory.OwnedRoute.model: []u8
 metacodes-core.api_provider_factory.OwnedRoute.base_url: ?[]u8
+metacodes-core.api_provider_factory.OwnedRoute.web_search_url: ?[]u8
+metacodes-core.api_provider_factory.OwnedRoute.web_search_model: ?[]u8
 metacodes-core.api_provider_factory.OwnedProvider: struct
 metacodes-core.api_provider_factory.OwnedProvider.io: *std.Io.Threaded
 metacodes-core.api_provider_factory.OwnedProvider.allocator: std.mem.Allocator
 metacodes-core.api_provider_factory.OwnedProvider.client: OwnedClient
+metacodes-core.api_provider_factory.OwnedProvider.web_search: ?*client_mod.Client = null
 metacodes-core.api_provider_factory.OwnedProvider.route: ?OwnedRoute = null
 metacodes-core.api_provider_factory.OwnedProvider.kind: fn kind(self: *const OwnedProvider) types.ProviderKind
 metacodes-core.api_provider_factory.OwnedProvider.provider: fn provider(self: *OwnedProvider) provider_mod.Provider
 metacodes-core.api_provider_factory.OwnedProvider.anthropicClient: fn anthropicClient(self: *OwnedProvider) ?*client_mod.Client
+metacodes-core.api_provider_factory.OwnedProvider.webSearchClient: fn webSearchClient(self: *OwnedProvider) ?*client_mod.Client
 metacodes-core.api_provider_factory.OwnedProvider.deinit: fn deinit(self: OwnedProvider) void
 metacodes-core.api_provider_factory.Factory: struct
 metacodes-core.api_provider_factory.Factory.ctx: *anyopaque
@@ -8350,6 +8359,7 @@ metacodes-core.api_provider_factory.Options.stream_idle_timeout_ms: ?u64 = null
 metacodes-core.api_provider_factory.Options.stream_body_idle_timeout_ms: ?u64 = null
 metacodes-core.api_provider_factory.Options.capability_declarations: image_capability.Declarations = .{}
 metacodes-core.api_provider_factory.Options.token_renewal: client_mod.TokenRenewal = .{}
+metacodes-core.api_provider_factory.Options.web_search: ?types.WebSearchRoute = null
 metacodes-core.api_provider_factory.makeProviderWithDialectResolver: fn makeProviderWithDialectResolver( a: std.mem.Allocator, kind: types.ProviderKind, api_key: []const u8, model: []const u8, base_url: ?[]const u8, openai_protocol: types.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, ) !OwnedProvider
 metacodes-core.api_provider_factory.makeProviderOwningRoute: fn makeProviderOwningRoute( a: std.mem.Allocator, kind: types.ProviderKind, secret: []const u8, model: []const u8, base_url: ?[]const u8, openai_protocol: types.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, options: Options, ) !OwnedProvider
 metacodes-core.api_provider_factory.makeProviderOwningRouteFor: fn makeProviderOwningRouteFor( a: std.mem.Allocator, kind: types.ProviderKind, credential: credential_mod.Credential, model: []const u8, base_url: ?[]const u8, openai_protocol: types.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, options: Options, ) !OwnedProvider
@@ -8397,6 +8407,7 @@ metacodes-core.api_metask_oauth.DeviceCode.expires_at: ?i64 = null
 metacodes-core.api_metask_oauth.Error: const = error{ InvalidUrl, RequestFailed, MalformedResponse, AuthorizationPending, SlowDown, ExpiredToken, AccessDenied, InvalidGrant, TimedOut, }
 metacodes-core.api_metask_oauth.siteUrl: fn siteUrl() []const u8
 metacodes-core.api_metask_oauth.modelGateway: fn modelGateway(stored: ?[]const u8) Error!?[]const u8
+metacodes-core.api_metask_oauth.usesGateway: fn usesGateway(allocator: std.mem.Allocator, state_root: []const u8, base_url: ?[]const u8) bool
 metacodes-core.api_metask_oauth.deviceCodeUrl: fn deviceCodeUrl(site: []const u8, buffer: []u8) ![]const u8
 metacodes-core.api_metask_oauth.tokenUrl: fn tokenUrl(site: []const u8, buffer: []u8) ![]const u8
 metacodes-core.api_metask_oauth.revokeUrl: fn revokeUrl(site: []const u8, buffer: []u8) ![]const u8
@@ -8663,6 +8674,7 @@ metacodes-core.api_openai.OpenAIClient.RefreshFn: const = *const fn (ctx: *anyop
 metacodes-core.api_openai.OpenAIClient.allocator: std.mem.Allocator
 metacodes-core.api_openai.OpenAIClient.credential: credential_mod.Credential
 metacodes-core.api_openai.OpenAIClient.base_url: ?[]const u8
+metacodes-core.api_openai.OpenAIClient.web_search: ?types.WebSearchRoute = null
 metacodes-core.api_openai.OpenAIClient.model: []const u8
 metacodes-core.api_openai.OpenAIClient.http_client: http.Client
 metacodes-core.api_openai.OpenAIClient.abort_registry: provider_mod.RequestAbortRegistry = .{}
@@ -9329,6 +9341,7 @@ metacodes-core.types.Config.plugin_dirs: ?[]const u8 = null
 metacodes-core.types.Config.process_plugin_dirs: ?[]const u8 = null
 metacodes-core.types.Config.answers_file: ?[]const u8 = null
 metacodes-core.types.Config.base_url: ?[]const u8 = null
+metacodes-core.types.Config.web_search: ?WebSearchRoute = null
 metacodes-core.types.Config.auth_precedence: AuthPrecedence = .api_key_first
 metacodes-core.types.Config.record_dir: ?[]const u8 = null
 metacodes-core.types.Config.state_dir: ?[]const u8 = null
@@ -9367,6 +9380,9 @@ metacodes-core.types.ProviderKind.anthropic
 metacodes-core.types.ProviderKind.openai
 metacodes-core.types.ProviderKind.gemini
 metacodes-core.types.ProviderKind.bedrock
+metacodes-core.types.WebSearchRoute: struct
+metacodes-core.types.WebSearchRoute.url: []const u8
+metacodes-core.types.WebSearchRoute.model: []const u8
 metacodes-core.types.OpenAIProtocol: enum
 metacodes-core.types.OpenAIProtocol.chat_completions
 metacodes-core.types.OpenAIProtocol.responses
@@ -9570,6 +9586,7 @@ metacodes-core.tools.kg_tools.SUPERSEDED_WITHDRAWN_TEXT: const = "[withdrawn by 
 metacodes-core.tools.kg_tools.appendRecallHitRow: fn appendRecallHitRow( out: *std.ArrayList(u8), allocator: std.mem.Allocator, hit: kg_mod.RecallHit, seen_before: bool, include_seen: bool, max_text_bytes: usize, superseded_symbols: []const []const u8, ) !void
 metacodes-core.tools.kg_tools.executeContext: fn executeContext(ctx: *const ToolContext, args: []const u8) anyerror![]u8
 metacodes-core.tools.ToolContext: struct
+metacodes-core.tools.ToolContext.childEnv: fn childEnv(self: *const ToolContext) @import("child_environment.zig").ChildEnvironment
 metacodes-core.tools.ToolContext.preview: @import("preview.zig").Features = .none
 metacodes-core.tools.ToolContext.allocator: std.mem.Allocator
 metacodes-core.tools.ToolContext.abort: ?*const AbortSignal = null
@@ -10857,15 +10874,12 @@ metacodes-core.skills_runtime.activation.ActivationPlan.context: Context
 metacodes-core.skills_runtime.activation.ActivationPlan.model_selection: ModelSelection
 metacodes-core.skills_runtime.activation.ActivationPlan.deinit: fn deinit(self: *ActivationPlan) void
 metacodes-core.skills_runtime.activation.ExecuteOptions: struct
+metacodes-core.skills_runtime.activation.ExecuteOptions.env: @import("child_environment.zig").ChildEnvironment = .{}
 metacodes-core.skills_runtime.activation.ExecuteOptions.materializations: ?*materialization.Manager
 metacodes-core.skills_runtime.activation.ExecuteOptions.parent_frame: *policy_frame.PolicyFrame
 metacodes-core.skills_runtime.activation.ExecuteOptions.abort: *const AbortSignal
 metacodes-core.skills_runtime.activation.ExecuteOptions.project_dir: []const u8
 metacodes-core.skills_runtime.activation.ExecuteOptions.session_id: []const u8
-metacodes-core.skills_runtime.activation.ExecuteOptions.sandbox: ?*const sandbox_config.SandboxSettings
-metacodes-core.skills_runtime.activation.ExecuteOptions.cwd_abs: []const u8
-metacodes-core.skills_runtime.activation.ExecuteOptions.home_dir: []const u8
-metacodes-core.skills_runtime.activation.ExecuteOptions.additional_dirs: []const []const u8 = &.{}
 metacodes-core.skills_runtime.activation.ExecuteOptions.parent_agent_depth: u8 = 0
 metacodes-core.skills_runtime.activation.SkillTree: union(enum)
 metacodes-core.skills_runtime.activation.SkillTree.materialized: materialization.WorkingTree

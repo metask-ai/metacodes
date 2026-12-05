@@ -123,7 +123,7 @@ Plugin Skills are not watched: their package is a fixed generation. An
 activation already running keeps the Skill it started with, and a background
 agent or teammate keeps the Skill list it started with; nothing they hold is
 freed before the session ends. Completion of `/` commands, `/skills` and
-`/doctor` show the Skills as they are now.
+`/status` show the Skills as they are now.
 
 ### `skillOverrides`
 

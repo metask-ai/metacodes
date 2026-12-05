@@ -266,11 +266,10 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             .skip_codebase_context = preload_mod.shouldSkipCodebaseContext(d.name),
             .abort = ctx.abort,
             // task#25:preload skill 注入 shell 走沙箱
-            .sandbox = ctx.sandbox,
-            .cwd_abs = effective_cwd,
-            .home_dir = ctx.home_dir,
-            .state_root = ctx.state_root,
-            .additional_dirs = effective_additional_dirs,
+            .env = ctx.childEnv().with(.{
+                .cwd_abs = effective_cwd,
+                .additional_dirs = effective_additional_dirs,
+            }),
             .memory_dir = memory_dir,
             // def.tools 是意图白名单；真正可用集合还受父 arm/capability 与永久禁用集约束。
             .allowed_tool_names = if (d.tools.len > 0) effective_tool_names.? else null,
@@ -344,26 +343,20 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             .permission_ctx = effective_perm,
             .agent_type = subagent_type_raw,
             .model_override = model_override,
-            .model_tiers = ctx.model_tiers,
+            .env = ctx.childEnv().with(.{
+                .cwd_abs = effective_cwd,
+                .resolve_relative_paths = teammate_worktree != null or ctx.resolve_relative_paths,
+                .additional_dirs = effective_additional_dirs,
+            }),
             .reasoning_effort_override = child_effort,
             .perm_override = perm_override,
             .project_dir = effective_project_dir,
-            .cwd = effective_cwd,
-            // task#12(Linus review):teammate 也透传父 sandbox(cwd 已传,补 sandbox/home/dirs)。
-            .sandbox = ctx.sandbox,
-            .home_dir = ctx.home_dir,
-            .artifact_root = ctx.artifact_root,
-            .tool_result_metrics = ctx.tool_result_metrics,
-            .file_change_journal = ctx.file_change_journal,
-            .additional_dirs = effective_additional_dirs,
             .mcp_sessions = if (effective_mcp_sessions) |sessions| sessions.* else &.{},
             .worktree = teammate_worktree,
             .dyn_registry = ctx.dyn_registry,
             .resource_lease = ctx.resource_lease,
             .request_gate = ctx.request_gate,
             .host_services = if (ctx.host_services) |hs| hs.skillOnly() else null,
-            .kg = ctx.kg,
-            .kg_projects_dir = ctx.kg_projects_dir,
         }) catch |err| return err;
         var teammate_out: std.Io.Writer.Allocating = .init(ctx.allocator);
         defer teammate_out.deinit();
@@ -404,7 +397,11 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             .preview = ctx.preview,
             .max_turns = max_turns,
             .model_override = model_override,
-            .model_tiers = ctx.model_tiers,
+            .env = ctx.childEnv().with(.{
+                .cwd_abs = effective_cwd,
+                .resolve_relative_paths = background_worktree != null or ctx.resolve_relative_paths,
+                .additional_dirs = effective_additional_dirs,
+            }),
             .reasoning_effort_override = child_effort,
             .overrides_override = if (def_opt) |d| d.overrides else null,
             .perm_override = perm_override,
@@ -416,20 +413,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             .agent_type = subagent_type_raw,
             // subagent 只接 skill 激活(skillOnly 投影:不碰父 worktree 栈/ToolSearch 集)。
             .host_services = if (ctx.host_services) |hs| hs.skillOnly() else null,
-            // KG 透传:后台 subagent 参与任务 DAG(claim/闭合)。缺席=KgUnavailable
-            // (真模型 e2e 实锤:同步路径修了、后台路径漏了——两条 SpawnOptions 构造)。
-            .kg = ctx.kg,
-            .kg_projects_dir = ctx.kg_projects_dir,
-            // task#12(Linus review):后台 subagent 也透传父 sandbox(此前只同步路径修了,后台漏了)。
-            .sandbox = ctx.sandbox,
-            .cwd_abs = effective_cwd,
-            .resolve_relative_paths = background_worktree != null or ctx.resolve_relative_paths,
-            .home_dir = ctx.home_dir,
-            .state_root = ctx.state_root,
-            .artifact_root = ctx.artifact_root,
-            .tool_result_metrics = ctx.tool_result_metrics,
-            .file_change_journal = ctx.file_change_journal,
-            .additional_dirs = effective_additional_dirs,
+
             .mcp_sessions = if (effective_mcp_sessions) |sessions| sessions.* else &.{},
             .worktree = background_worktree,
         });
@@ -505,7 +489,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     const call_prov: @import("metacodes-ai").api.provider.Provider =
         if (owned_prov) |*o| o.provider() else (ctx.provider orelse api_client.?.provider());
     const call_anthropic: ?*@import("metacodes-ai").client.Client =
-        if (owned_prov) |*o| o.anthropicClient() else api_client;
+        if (owned_prov) |*o| o.webSearchClient() else api_client;
 
     // L1:前台进度/token/流式 text 走 JobEntry backend(取代旧 progress_reporter/usage_sink
     // 两通道)。无 fg_entry(无 registry/headless)→ null-writer backend(丢弃流式输出)。
@@ -544,23 +528,16 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             .project_rule_gate = ctx.project_rule_gate,
             .permission_mode_override = perm_override,
             .model_override = model_override,
-            .model_tiers = ctx.model_tiers,
+            .env = ctx.childEnv().with(.{
+                .cwd_abs = effective_cwd,
+                .resolve_relative_paths = agent_worktree != null or ctx.resolve_relative_paths,
+                .additional_dirs = effective_additional_dirs,
+            }),
             .reasoning_effort_override = child_effort,
             .overrides_override = if (def_opt) |d| d.overrides else null,
             .host_services = if (ctx.host_services) |hs| hs.skillOnly() else null,
             .project_dir = effective_project_dir,
-            .kg = ctx.kg,
-            .kg_projects_dir = ctx.kg_projects_dir,
-            // task#12:透传父 sandbox 到 subagent(Bash 继承,不给绕过后门)。
-            .sandbox = ctx.sandbox,
-            .cwd_abs = effective_cwd,
-            .resolve_relative_paths = agent_worktree != null or ctx.resolve_relative_paths,
-            .home_dir = ctx.home_dir,
-            .state_root = ctx.state_root,
-            .artifact_root = ctx.artifact_root,
-            .tool_result_metrics = ctx.tool_result_metrics,
-            .file_change_journal = ctx.file_change_journal,
-            .additional_dirs = effective_additional_dirs,
+
             .mcp_sessions = effective_mcp_sessions,
             .mcp_unavailable = ctx.mcp_unavailable,
             .mcp_late = ctx.mcp_late,

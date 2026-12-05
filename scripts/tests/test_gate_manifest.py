@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from shutil import copyfile, which
 
 import yaml
 
@@ -93,6 +94,63 @@ SCRIPT_SUITES_RUN_ELSEWHERE = {
 
 
 class GateManifestTest(unittest.TestCase):
+    @unittest.skipIf(which("zig") is None, "zig is not installed")
+    def test_artifact_consumer_runs_preserve_the_source_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".gitignore").write_text(".zig-cache/\nzig-out/\n", encoding="utf-8")
+            (root / "pinned payload.txt").write_text("pinned bytes", encoding="utf-8")
+            copyfile(ROOT / "tests/agentcore_artifact_consumer/run.zig", root / "run.zig")
+            (root / "build.zig").write_text(
+                'const std = @import("std");\n'
+                'const consumer = @import("run.zig");\n'
+                'pub fn build(b: *std.Build) void {\n'
+                '    const exe = b.addExecutable(.{ .name = "probe", .root_module = b.createModule(.{\n'
+                '        .root_source_file = b.path("main.zig"), .target = b.graph.host,\n'
+                '    }) });\n'
+                '    const run = consumer.add(b, exe);\n'
+                '    run.addFileArg(.{ .cwd_relative = "pinned payload.txt" });\n'
+                '    if (b.args) |args| run.addArgs(args);\n'
+                '    b.step("probe", "Run the fixture").dependOn(&run.step);\n'
+                '}\n', encoding="utf-8",
+            )
+            (root / "main.zig").write_text(
+                'const std = @import("std");\n'
+                'pub fn main(init: std.process.Init) !void {\n'
+                '    var file = try std.Io.Dir.cwd().createFile(init.io, "held.log", .{});\n'
+                '    try file.writeStreamingAll(init.io, "consumer log");\n'
+                '    const cwd = try std.process.currentPathAlloc(init.io, init.arena.allocator());\n'
+                '    std.debug.print("workspace={s}\\n", .{cwd});\n'
+                '    const args = try init.minimal.args.toSlice(init.arena.allocator());\n'
+                '    const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[1], init.arena.allocator(), .limited(1024));\n'
+                '    if (!std.mem.eql(u8, bytes, "pinned bytes")) return error.WrongInput;\n'
+                '    if (args.len > 2)\n'
+                '        return error.ProbeFailed;\n'
+                '}\n', encoding="utf-8",
+            )
+            for command in (
+                ["git", "init", "-q"], ["git", "add", "."],
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "-qm", "fixture"],
+            ):
+                subprocess.run(command, cwd=root, check=True, capture_output=True)
+            for fail in (False, True):
+                with self.subTest(fail=fail):
+                    result = subprocess.run(
+                        ["zig", "build", "probe", *(["--", "fail"] if fail else [])],
+                        cwd=root, capture_output=True, text=True, timeout=120,
+                    )
+                    self.assertEqual(result.returncode == 0, not fail, result.stderr)
+                    match = re.search(r"^workspace=(.+)$", result.stderr, re.M)
+                    self.assertIsNotNone(match, result.stderr)
+                    workspace = Path(match[1].strip())
+                    self.assertNotEqual(workspace, root)
+                    status = subprocess.check_output(
+                        ["git", "status", "--porcelain=v1", "--untracked-files=normal"],
+                        cwd=root, text=True,
+                    )
+                    self.assertEqual(status, "")
+
     @unittest.skipIf(os.name == "nt", "WorkBuddy provisioning runs on Linux and macOS")
     def test_workbuddy_provisioning_isolates_repeated_jobs_with_stale_runner_temp(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))

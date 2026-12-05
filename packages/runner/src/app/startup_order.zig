@@ -65,6 +65,13 @@ pub const StoredDefault = union(enum) {
     /// Stored, but its provider has no credential: passed over. Its name.
     lacks_credential: []const u8,
     unresolved: []const u8,
+    unavailable: Unavailable,
+
+    pub const Unavailable = struct {
+        pin: []const u8,
+        why: []const u8,
+        sign_in_again: ?SignIn = null,
+    };
 
     /// A `usable` default: its name (`DeepSeek · deepseek-v4-pro`) and the id
     /// of its provider, both null when its route cannot be built. The provider's key
@@ -78,6 +85,25 @@ pub const StoredDefault = union(enum) {
     /// Whether the start consults it (`applyStoredSelection`).
     pub fn consulted(self: StoredDefault) bool {
         return self == .usable or self == .unreadable or self == .unresolved;
+    }
+};
+
+pub const SignIn = enum {
+    metask,
+    openrouter,
+
+    pub fn slashCommand(self: SignIn) []const u8 {
+        return switch (self) {
+            .metask => "/login",
+            .openrouter => "/login openrouter",
+        };
+    }
+
+    pub fn loginArguments(self: SignIn) []const u8 {
+        return switch (self) {
+            .metask => "",
+            .openrouter => " --provider openrouter",
+        };
     }
 };
 
@@ -248,6 +274,14 @@ test "a stored default no model list has still decides level 4, above a Metask s
     try testing.expect(pin.consulted());
     try testing.expectEqual(Decision.stored_default, decide(factsWith(.{ .stored_default = pin, .metask_session = true })));
     try testing.expectEqual(Decision.stored_default, decide(factsWith(.{ .stored_default = pin, .metask_key = true, .local = deepseek_file })));
+}
+
+test "a stored default no list the start looked in has is passed over for the levels below" {
+    const missing: StoredDefault = .{ .unavailable = .{ .pin = "offer offer-46ba33844a6b37c91ac2c46a2039a211", .why = "no connection" } };
+    try testing.expect(!missing.consulted());
+    try testing.expectEqual(Decision.metask_session, decide(factsWith(.{ .stored_default = missing, .metask_session = true })));
+    try testing.expectEqual(Decision.local_provider, decide(factsWith(.{ .stored_default = missing, .local = deepseek_file })));
+    try testing.expectEqual(Decision.nothing, decide(factsWith(.{ .stored_default = missing })));
 }
 
 test "asking for the historical path sets the session aside, but not the file's provider" {

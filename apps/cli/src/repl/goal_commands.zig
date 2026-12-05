@@ -14,6 +14,8 @@ pub const Command = union(enum) {
     resume_goal,
     complete,
     blocked,
+    run: u32,
+    stop,
     invalid,
 };
 
@@ -33,6 +35,13 @@ pub fn parse(rest_raw: []const u8) Command {
     if (std.mem.eql(u8, rest, "resume")) return .resume_goal;
     if (std.mem.eql(u8, rest, "complete")) return .complete;
     if (std.mem.eql(u8, rest, "blocked") or std.mem.eql(u8, rest, "block")) return .blocked;
+    if (std.mem.eql(u8, rest, "run") or std.mem.startsWith(u8, rest, "run ")) {
+        const text = std.mem.trim(u8, rest["run".len..], " \t");
+        if (text.len == 0) return .{ .run = 10 };
+        const n = std.fmt.parseInt(u32, text, 10) catch return .invalid;
+        return if (n == 0) .invalid else .{ .run = n };
+    }
+    if (std.mem.eql(u8, rest, "stop")) return .stop;
     return .invalid;
 }
 
@@ -82,7 +91,7 @@ pub const Client = struct {
         defer self.session.api.bufferRelease()(&diagnostic);
         const status = switch (command) {
             .view => return,
-            .help, .invalid => {
+            .help, .invalid, .run, .stop => {
                 self.last_status = wire.STATUS_INVALID_ARGUMENT;
                 return error.InvalidCommand;
             },

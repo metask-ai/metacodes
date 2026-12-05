@@ -1,0 +1,32 @@
+name: Release latest
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  latest:
+    name: Keep the newest CLI release latest
+    if: startsWith(github.event.release.tag_name, 'agentcore-v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Mark the newest published metacodes release latest
+        run: |
+          set -euo pipefail
+          tag=$(gh release list --exclude-drafts --exclude-pre-releases --limit 1000 --json tagName \
+            --jq '[.[] | .tagName | select(test("^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"))] | sort_by(split(".") | map(tonumber)) | last // empty')
+          if [ -z "$tag" ]; then
+            echo "::error::no published metacodes X.Y.Z release to mark latest"
+            exit 1
+          fi
+          gh release edit "$tag" --latest
+          echo "marked $tag latest"

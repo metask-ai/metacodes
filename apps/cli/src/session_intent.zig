@@ -10,7 +10,7 @@
 
 const std = @import("std");
 
-/// 内建动词表(与 loop.zig 派发链一一对应;新增命令必须先登记于此)。
+/// 内建动词表(loop.zig 按它生成的 Verb 穷举派发;新增命令必须先登记于此)。
 /// 分类只描述"谁负责":`.service` 走 SessionService.dispatch(全前端等价),
 /// `.local` 是纯展示/终端专属(渲染归各 UI;web/daemon 对 .local 报 unsupported)。
 pub const VerbClass = enum { service, local };
@@ -21,20 +21,24 @@ pub const VerbSpec = struct {
     /// `verb:payload` 冒号形式(仅离线测试钩子用;普通命令禁用,否则会劫持
     /// `pkg:skill` 的 Skill 调用语法)。
     colon_payload: bool = false,
+    takes_args: bool = false,
+    hidden: bool = false,
+    test_only: bool = false,
+    terminal: bool = true,
 };
 
 /// 完整动词表。**次序无关**(精确匹配);展示类动词的渲染留在各 UI,但解析归一。
 pub const BUILTIN_VERBS = [_]VerbSpec{
     // ── service:config/会话 mutation 与 run 计划(全前端等价) ──
-    .{ .name = "model", .class = .service },
-    .{ .name = "mode", .class = .service },
+    .{ .name = "model", .class = .service, .takes_args = true },
+    .{ .name = "mode", .class = .service, .takes_args = true },
     .{ .name = "compact", .class = .service },
-    .{ .name = "add-dir", .class = .service },
-    .{ .name = "theme", .class = .service },
-    .{ .name = "vim", .class = .service },
-    .{ .name = "effort", .class = .service },
+    .{ .name = "add-dir", .class = .service, .takes_args = true },
+    .{ .name = "theme", .class = .service, .takes_args = true },
+    .{ .name = "vim", .class = .service, .terminal = false },
+    .{ .name = "effort", .class = .service, .takes_args = true },
     .{ .name = "retry", .class = .service },
-    .{ .name = "edit", .class = .service }, // edit user message n and rerun from it (issue #432)
+    .{ .name = "edit", .class = .service, .takes_args = true }, // edit user message n and rerun from it (issue #432)
     .{ .name = "commit", .class = .service },
     .{ .name = "review", .class = .service },
     .{ .name = "init", .class = .service },
@@ -42,37 +46,56 @@ pub const BUILTIN_VERBS = [_]VerbSpec{
     .{ .name = "exit", .class = .local },
     .{ .name = "help", .class = .local },
     .{ .name = "clear", .class = .local },
-    .{ .name = "tools", .class = .local },
+    .{ .name = "tools", .class = .local, .hidden = true },
     .{ .name = "skills", .class = .local },
-    .{ .name = "history", .class = .local },
-    .{ .name = "goal", .class = .local }, // 状态迁移 + 调度耦合,迁移列 deferred(issue #3 回复)
-    .{ .name = "loop", .class = .local },
-    .{ .name = "kg", .class = .local },
+    .{ .name = "hooks", .class = .local },
+    .{ .name = "goal", .class = .local, .takes_args = true }, // 状态迁移 + 调度耦合,迁移列 deferred(issue #3 回复)
+    .{ .name = "loop", .class = .local, .takes_args = true, .hidden = true },
+    .{ .name = "kg", .class = .local, .takes_args = true },
+    .{ .name = "status", .class = .local },
     .{ .name = "cost", .class = .local },
     .{ .name = "models", .class = .local },
-    .{ .name = "overrides", .class = .local }, // 方言覆盖含 per-provider 校验展示,deferred
-    .{ .name = "resume", .class = .local }, // 会话轴(U5/U8),显式排除见 U2 §1.5
+    .{ .name = "login", .class = .local, .takes_args = true },
+    .{ .name = "logout", .class = .local, .takes_args = true },
+    .{ .name = "providers", .class = .local, .takes_args = true, .hidden = true },
+    .{ .name = "alias", .class = .local, .takes_args = true, .hidden = true },
+    .{ .name = "transcript", .class = .local },
+    .{ .name = "resume", .class = .local, .takes_args = true }, // 会话轴(U5/U8),显式排除见 U2 §1.5
     .{ .name = "doctor", .class = .local },
-    .{ .name = "config", .class = .local },
-    .{ .name = "mcp", .class = .local },
-    .{ .name = "btw", .class = .local },
+    .{ .name = "config", .class = .local, .takes_args = true, .hidden = true },
+    .{ .name = "mcp", .class = .local, .takes_args = true },
+    .{ .name = "teamwork", .class = .local, .takes_args = true },
+    .{ .name = "btw", .class = .local, .takes_args = true },
     .{ .name = "recap", .class = .local },
     .{ .name = "agents", .class = .local },
-    .{ .name = "feedback", .class = .local },
-    .{ .name = "bug", .class = .local },
-    .{ .name = "hooks", .class = .local },
+    .{ .name = "feedback", .class = .local, .takes_args = true },
+    .{ .name = "bug", .class = .local, .takes_args = true },
     .{ .name = "permissions", .class = .local },
-    .{ .name = "memory", .class = .local }, // edit 走 $EDITOR(tty),终端宏
-    .{ .name = "terminal-setup", .class = .local }, // 改的是本机终端的配置,只对终端前端有意义
+    .{ .name = "memory", .class = .local, .takes_args = true }, // edit 走 $EDITOR(tty),终端宏
+    .{ .name = "terminal-setup", .class = .local, .takes_args = true }, // 改的是本机终端的配置,只对终端前端有意义
     // 离线渲染测试钩子(终端专属)
-    .{ .name = "task-test", .class = .local, .colon_payload = true },
-    .{ .name = "task-test-done", .class = .local, .colon_payload = true },
-    .{ .name = "agent-test", .class = .local, .colon_payload = true },
-    .{ .name = "agent-test-multi", .class = .local },
-    .{ .name = "agent-churn-test", .class = .local },
-    .{ .name = "md-test", .class = .local },
-    .{ .name = "compact-stress-test", .class = .local },
+    .{ .name = "task-test", .class = .local, .colon_payload = true, .test_only = true },
+    .{ .name = "task-test-done", .class = .local, .colon_payload = true, .test_only = true },
+    .{ .name = "agent-test", .class = .local, .colon_payload = true, .test_only = true },
+    .{ .name = "agent-test-multi", .class = .local, .test_only = true },
+    .{ .name = "agent-churn-test", .class = .local, .test_only = true },
+    .{ .name = "md-test", .class = .local, .test_only = true },
+    .{ .name = "compact-stress-test", .class = .local, .test_only = true },
 };
+
+pub const Verb = blk: {
+    var names: [BUILTIN_VERBS.len][]const u8 = undefined;
+    var values: [BUILTIN_VERBS.len]u8 = undefined;
+    for (BUILTIN_VERBS, 0..) |spec, i| {
+        names[i] = spec.name;
+        values[i] = i;
+    }
+    break :blk @Enum(u8, .exhaustive, &names, &values);
+};
+
+pub fn verbSpec(verb: Verb) VerbSpec {
+    return BUILTIN_VERBS[@intFromEnum(verb)];
+}
 
 /// typed 输入意图。所有 slice 均**借 caller 的 raw 输入**(零拷贝;宿主在
 /// dispatch/append 完成前保持 raw 存活——三个前端的输入缓冲都满足)。
@@ -89,7 +112,15 @@ pub const InputIntent = union(enum) {
     /// 解析;不可用时按现契约回落 unknown/文本)。
     skill: Skill,
 
-    pub const Command = struct { verb: []const u8, args: []const u8, class: VerbClass };
+    pub const Command = struct {
+        verb: []const u8,
+        args: []const u8,
+        class: VerbClass,
+
+        pub fn id(command: Command) Verb {
+            return std.meta.stringToEnum(Verb, command.verb).?;
+        }
+    };
     pub const Skill = struct { head: []const u8, rest: []const u8 };
 };
 
@@ -103,7 +134,7 @@ fn lookupVerb(name: []const u8) ?VerbClass {
 /// 解析一条 raw 输入(caller 已/未 trim 均可)。总函数:任何输入恰好落一个意图。
 /// 特例对齐 loop.zig:裸 `exit` 与 `/exit` 等价;整行 `?` = shortcuts 帮助(local)。
 /// `/task-test:label` 这类 `verb:payload` 形式:冒号前缀匹配表内动词时归 command,
-/// args = 冒号后原文(与 loop.zig startsWith 派发一致)。
+/// args = 冒号后原文。
 pub fn parse(raw: []const u8) InputIntent {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return .empty;
@@ -119,7 +150,7 @@ pub fn parse(raw: []const u8) InputIntent {
     const body = trimmed[1..];
     if (body.len == 0) return .{ .prompt = trimmed }; // 裸 "/" 不是命令
     // `verb:payload` 测试钩子形式(/task-test:my label):冒号后整段(含空格)是
-    // payload,须在空格切分**之前**识别——对齐 loop.zig 的 startsWith 派发。
+    // payload,须在空格切分**之前**识别。
     // 仅 colon_payload 动词参与:普通动词的 `x:y` 形式留给 Skill 语法(pkg:skill)。
     for (BUILTIN_VERBS) |spec| {
         if (spec.colon_payload and
@@ -134,10 +165,9 @@ pub fn parse(raw: []const u8) InputIntent {
             } };
         }
     }
-    var head_end: usize = 0;
-    while (head_end < body.len and body[head_end] != ' ' and body[head_end] != '\t') : (head_end += 1) {}
+    const head_end = std.mem.indexOfAny(u8, body, " \t\r\n") orelse body.len;
     const head = body[0..head_end];
-    const args = std.mem.trim(u8, body[head_end..], " \t");
+    const args = std.mem.trim(u8, body[head_end..], " \t\r\n");
     if (lookupVerb(head)) |class| {
         return .{ .command = .{ .verb = head, .args = args, .class = class } };
     }
@@ -210,4 +240,17 @@ test "parse: task-test 冒号 payload 形式" {
     // 普通空格形式不受影响
     const t2 = parse("/task-test running").command;
     try testing.expectEqualStrings("running", t2.args);
+}
+
+test "parse: 命令名后的换行也分隔参数" {
+    const t = parse("/teamwork\nbuild the thing").command;
+    try testing.expectEqualStrings("teamwork", t.verb);
+    try testing.expectEqualStrings("build the thing", t.args);
+}
+
+test "Command.id 与 verbSpec 回到登记的那一项" {
+    for (BUILTIN_VERBS) |spec| {
+        const command: InputIntent.Command = .{ .verb = spec.name, .args = "", .class = spec.class };
+        try testing.expectEqualStrings(spec.name, verbSpec(command.id()).name);
+    }
 }
