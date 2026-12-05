@@ -12,6 +12,13 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **AgentCore follows MCP configuration changes between Runs.**
+  `mcp->connect_configured` with `"mode":"auto"`, called before each Run,
+  applies what changed in the MCP configuration and stored logins the way the
+  CLI does between requests, including keeping servers a model could have
+  written inside the workspace from connecting by themselves, and tells the
+  model at the next Run; a server that changes its tool list is listed again
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **AgentCore: one Run lease per saved session, and a Host can take a
   teammate spawn request.** A saved Session keeps its journal and Run lease
   where the CLI does, so a turn from a CLI, `metacodes -p` or another Host on
