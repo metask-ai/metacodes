@@ -891,6 +891,7 @@ pub const TuiBackend = struct {
             if (self.input_abort) |ab| ab.abort(.user_ctrl_c);
             control.abort(control.ctx);
             self.cancel_sent = true;
+            self.region.cancelRunningAgents();
             return;
         }
         if (self.input_abort) |ab| {
@@ -899,12 +900,7 @@ pub const TuiBackend = struct {
             app.provider().cancel(ab);
             self.cancel_sent = true;
         }
-        // 多 agent:esc 还要 abort 所有 running agent job——前台 Task 的 subagent 走 app.abort
-        // 已被打断,但**后台/嵌套** agent job 持自己的 entry.abort,app.abort 不触达,否则 esc 后
-        // 它们继续跑(用户实测 bug:启动多 agent 后 esc 不终止)。非阻塞 abort,不 join。
-        if (app.agent_jobs) |*reg| {
-            _ = reg.abortAllRunningForSession(app.session_id);
-        }
+        self.region.cancelRunningAgents();
     }
 
     /// 处理一个已解析出的 Key(feed 出的 or flushEsc 出的孤立 ESC)。
@@ -947,7 +943,7 @@ pub const TuiBackend = struct {
                 return;
             },
             .kill_background => {
-                _ = app.killAllBackground();
+                _ = self.region.killBackground();
                 self.region.redrawGen(app);
                 return;
             },

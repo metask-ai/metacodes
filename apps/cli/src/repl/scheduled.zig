@@ -59,6 +59,15 @@ pub const Client = struct {
         return self.call(Listing, gpa, self.session.api.jobs().list(), "{}");
     }
 
+    pub fn hasDue(self: *Client, gpa: std.mem.Allocator, now_unix: i64) Error!bool {
+        var listing = try self.list(gpa);
+        defer listing.deinit();
+        for (listing.value.scheduled orelse return false) |job| {
+            if (job.next_fire_unix <= now_unix) return true;
+        }
+        return false;
+    }
+
     pub fn listSince(self: *Client, gpa: std.mem.Allocator, revision: u64) Error!Response(Listing) {
         const encoded = try std.json.Stringify.valueAlloc(gpa, .{ .if_changed_from = revision }, .{});
         defer gpa.free(encoded);

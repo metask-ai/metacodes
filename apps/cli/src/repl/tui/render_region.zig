@@ -38,7 +38,9 @@ const agent_tree = @import("widget/agent_tree.zig");
 const task_list = @import("widget/task_list.zig");
 const footer_widget = @import("widget/footer.zig");
 const teamwork_board = @import("../teamwork_board.zig");
-const agent_job_registry = @import("metacodes-internal").core.agent_job_registry;
+const abi_panels = @import("../abi_panels.zig");
+const agent_panel = @import("../agent_panel.zig");
+const task_panel = @import("../task_panel.zig");
 const task_store = @import("metacodes-internal").core.task_store;
 const ui_mod = @import("ui.zig");
 const frame_scheduler = @import("frame_scheduler.zig");
@@ -63,6 +65,8 @@ pub fn flushPendingOnPanic() bool {
     const region = panic_target.load(.acquire) orelse return false;
     return region.flushForPanic();
 }
+
+pub const PanelSource = abi_panels.Source;
 
 pub const ModeSource = struct {
     ctx: *anyopaque,
@@ -219,6 +223,7 @@ pub const RenderRegion = struct {
     clock_ms: *const fn () i64 = util_time.nowMs,
     teamwork_board: ?*teamwork_board.Board = null,
     mode_source: ?ModeSource = null,
+    panel_source: ?PanelSource = null,
     teamwork_revision: u64 = 0,
     input_marks: bool = false,
 
@@ -1043,13 +1048,13 @@ pub const RenderRegion = struct {
     /// 末尾把光标停在 content 供编辑,并记 anchor。
     /// TaskTab:输入框上方的面板(drawPanel):后台 subagent 进度树 + Task 清单。
     /// 无内容 → 不画,返回 0 行。
-    fn drawTaskTab(self: *RenderRegion, w: *std.Io.Writer, app: *const app_mod.App) u16 {
-        return self.drawPanel(w, app);
+    fn drawTaskTab(self: *RenderRegion, w: *std.Io.Writer) u16 {
+        return self.drawPanel(w);
     }
 
     /// 输入框上方的多行面板(对齐 cc):agent 进度树(上)+ Task 清单(下)。
     /// 返回画出的行数。无内容 → 0 行。height_budget 限制总行数,绝不挤掉输入框。
-    fn drawPanel(self: *RenderRegion, w: *std.Io.Writer, app: *const app_mod.App) u16 {
+    fn drawPanel(self: *RenderRegion, w: *std.Io.Writer) u16 {
         // 行预算:终端高度留给 spinner/队列/边框/输入/footer(~8 行)后剩余给面板。
         const reserved: u16 = 8;
         const budget: u16 = if (self.rows > reserved) @min(self.rows - reserved, 12) else 0;
@@ -1062,47 +1067,40 @@ pub const RenderRegion = struct {
         // 扣死 框(3) + footer(1) + switcher(空行1+main1+agent_count) + 分隔头(1) + 余量后,剩给视口。
         if (self.agentView() == .viewing) {
             // viewing 时回写 agent_count(供 dispatch ↑↓ 钳制 + 下面预算计算)。
-            if (app.agentJobsPtr()) |reg| {
-                const snaps = reg.snapshotJobsInScope(self.allocator, app.agentJobScope()) catch null;
-                if (snaps) |s| {
-                    self.ui.agent_count = s.len;
-                    agent_job_registry.AgentJobRegistry.freeSnapshots(self.allocator, s);
-                }
+            if (self.readAgents()) |snapshot| {
+                var owned = snapshot;
+                self.ui.agent_count = owned.jobs.len;
+                owned.deinit();
             }
             // viewing 视口预算:总行 rows - 框3 - footer1 - switcher(2+agent_count) - 分隔头1 - 余量1。
             const switcher_rows: u16 = 2 + @as(u16, @intCast(@min(self.ui.agent_count, 200)));
             const fixed_below: u16 = 3 + 1 + switcher_rows + 1 + 1; // 框+footer+switcher+分隔头+余量
             const view_budget: u16 = if (self.rows > fixed_below) self.rows - fixed_below else 0;
-            used += self.drawAgentViewing(w, app, view_budget);
+            used += self.drawAgentViewing(w, view_budget);
             return used;
         }
 
         used += self.drawTeamwork(w, budget - used);
 
         // ---- agent 进度树 ----
-        // 用 App.agentJobsPtr()(指向 App 字段本身),不要 `if (app.agent_jobs) |reg|`
-        // 捕获——那是值拷贝,listLock 会锁栈副本的 mutex 而非真 registry 的(race)。
-        if (app.agentJobsPtr()) |reg| {
-            const snaps = reg.snapshotJobsInScope(self.allocator, app.agentJobScope()) catch null;
-            if (snaps) |s| {
-                defer agent_job_registry.AgentJobRegistry.freeSnapshots(self.allocator, s);
-                // agent_count 镜像回写(dispatch ↓/← 入口 + 选择钳制用,switcher 关闭时也更新)。
-                self.ui.agent_count = s.len;
-                if (s.len > 0) {
-                    const tree = agent_tree.render(self.allocator, self.theme, s, util_time.nowMs()) catch null;
-                    if (tree) |t| {
-                        defer self.allocator.free(t);
-                        used += self.writePanelLines(w, t, budget - used);
-                    }
+        if (self.readAgents()) |snapshot| {
+            var owned = snapshot;
+            defer owned.deinit();
+            self.ui.agent_count = owned.jobs.len;
+            if (owned.jobs.len > 0) {
+                const tree = owned.render(self.allocator, self.theme, util_time.nowMs()) catch null;
+                if (tree) |t| {
+                    defer self.allocator.free(t);
+                    used += self.writePanelLines(w, t, budget - used);
                 }
-            } else {
-                self.ui.agent_count = 0;
             }
+        } else {
+            self.ui.agent_count = 0;
         }
 
         // ---- Task 清单 ----
         if (used < budget) {
-            used += self.drawTaskList(w, app, budget - used);
+            used += self.drawTaskList(w, budget - used);
         }
         return used;
     }
@@ -1144,9 +1142,32 @@ pub const RenderRegion = struct {
 
     /// Task 清单(◼ in_progress / ◻ pending / ✓ completed,completed 过 TTL 不显)。
     /// 超预算折叠为 `… +N more`,折叠时按 pickTaskRows 的优先级挑行。返回行数。
-    fn drawTaskList(self: *RenderRegion, w: *std.Io.Writer, app: *const app_mod.App, max_lines: u16) u16 {
+    fn drawTaskList(self: *RenderRegion, w: *std.Io.Writer, max_lines: u16) u16 {
         if (!self.ui.panel.task_list_visible) return 0;
-        return task_list.draw(w, app.tasks.tasks.items, util_time.nowMs(), max_lines, self.cols, self.theme, self.use_unicode);
+        const panels = self.panel_source orelse return 0;
+        var snapshot = panels.tasks(panels.ctx, self.allocator) orelse return 0;
+        defer snapshot.deinit();
+        return snapshot.draw(w, util_time.nowMs(), max_lines, self.cols, self.theme, self.use_unicode);
+    }
+
+    fn readAgents(self: *RenderRegion) ?agent_panel.Snapshot {
+        const panels = self.panel_source orelse return null;
+        return panels.agents(panels.ctx, self.allocator);
+    }
+
+    pub fn stopAgent(self: *RenderRegion, gpa: std.mem.Allocator, index: usize) ?[]u8 {
+        const panels = self.panel_source orelse return null;
+        return panels.stop_agent(panels.ctx, gpa, index);
+    }
+
+    pub fn killBackground(self: *RenderRegion) usize {
+        const panels = self.panel_source orelse return 0;
+        return panels.kill_background(panels.ctx);
+    }
+
+    pub fn cancelRunningAgents(self: *RenderRegion) void {
+        const panels = self.panel_source orelse return;
+        panels.cancel_running_agents(panels.ctx);
     }
 
     fn renderFrameInner(self: *RenderRegion, app: *const app_mod.App, content: []const u8, cursor: usize) void {
@@ -1186,7 +1207,7 @@ pub const RenderRegion = struct {
         var new_rows: u16 = 0;
 
         // -- TaskTab(可选,输入框上方 1 行)--
-        const task_tab_rows = self.drawTaskTab(w, app);
+        const task_tab_rows = self.drawTaskTab(w);
         new_rows += task_tab_rows;
 
         // -- 框上方右对齐提示(对齐 cc):`Esc again to clear` / DIFF#9 `Ctrl+Y to paste deleted text`--
@@ -1289,7 +1310,7 @@ pub const RenderRegion = struct {
         }
 
         // Agent switcher(区域2):footer 下方,占额外行。
-        new_rows += self.drawAgentSwitcher(w, app);
+        new_rows += self.drawAgentSwitcher(w);
         const padded = self.padAboveBox(rows_start, drop, 0, new_rows);
         // 此刻光标在 footer 行末 = 区内最后一行(行号 new_rows+padded-1)。比上一帧矮时下方的旧行
         // 已由开头的 ED 0 清掉。
@@ -1629,10 +1650,13 @@ pub const RenderRegion = struct {
         const live = self.permissionMode(app);
         const mode = if (live != .default) live else self.ui.footer.mode;
         var agents: footer_widget.Agents = .{ .running = 0, .total = 0 };
-        if (app.agentJobsPtr()) |reg| {
-            const scope = app.agentJobScope();
-            agents.running = reg.runningCountInScope(scope);
-            agents.total = reg.totalCountInScope(scope);
+        if (self.readAgents()) |snapshot| {
+            var owned = snapshot;
+            defer owned.deinit();
+            for (owned.jobs) |job| {
+                if (job.status == .running) agents.running += 1;
+            }
+            agents.total = owned.jobs.len;
         }
         var notice_buf: [96]u8 = undefined;
         const mcp_startup = @import("metacodes-runner").app.mcp_startup;
@@ -1668,16 +1692,17 @@ pub const RenderRegion = struct {
     /// 可 PageUp/Dn 滚)。对齐真 cc v2.1.169/170 实拍金标准:viewing 主区整体换成被查看 subagent
     /// 的对话(prompt + 助手文本 + 工具行)。被查看对象由 viewing_id 解析(Enter 提交,↑↓ 不动)。
     /// viewing_committed=false 时落定 viewing_id;view_top_at_bottom/越界由本函数 clamp。返回画的行数。
-    fn drawAgentViewing(self: *RenderRegion, w: *std.Io.Writer, app: *const app_mod.App, budget: u16) u16 {
+    fn drawAgentViewing(self: *RenderRegion, w: *std.Io.Writer, budget: u16) u16 {
         const ix = self.ui.interaction() orelse return 0;
         const ag = &ix.agents;
         if (ag.view != .viewing) return 0;
         if (budget == 0) return 0;
-        const reg = app.agentJobsPtr() orelse return 0;
+        const panels = self.panel_source orelse return 0;
         const sel = ag.sel;
         const th = self.theme;
-        const snaps = reg.snapshotJobsInScope(self.allocator, app.agentJobScope()) catch return 0;
-        defer agent_job_registry.AgentJobRegistry.freeSnapshots(self.allocator, snaps);
+        var snapshot = panels.agents(panels.ctx, self.allocator) orelse return 0;
+        defer snapshot.deinit();
+        const snaps = snapshot.jobs;
 
         // viewing_id 落定(Enter 触发的 reconcile):未 committed 时把当前 sel 对应 agent 的 id 拷入。
         if (!ag.viewing_committed and sel > 0 and sel - 1 < snaps.len) {
@@ -1690,7 +1715,7 @@ pub const RenderRegion = struct {
         var found = false;
         for (snaps) |s| {
             if (std.mem.eql(u8, s.id, vid)) {
-                desc = s.desc;
+                desc = s.description;
                 found = true;
                 break;
             }
@@ -1716,7 +1741,7 @@ pub const RenderRegion = struct {
         const view_rows: u16 = if (budget > 1) budget - 1 else 0;
         if (view_rows == 0) return rows;
 
-        const out = (reg.copyOutputBufInScope(vid, self.allocator, app.agentJobScope()) catch null) orelse {
+        const out = panels.agent_output(panels.ctx, self.allocator, vid) orelse {
             // 无 output_buf(刚起未产出)→ 占位一行。
             w.writeAll(ansi.clear.line) catch {};
             w.print("  {s}(no output yet){s}", .{ th.dim, th.reset }) catch {};
@@ -1744,13 +1769,13 @@ pub const RenderRegion = struct {
     ///   ◯ Explore  Summarize mod0.py                                  3s
     /// 仅当 ui.agents.view != .closed 时画。返回画的行数(供 new_rows 累加)。
     /// 每行前置 `\r\n` + clear(承接 footer 行末光标);caller 据返回行数算几何。
-    fn drawAgentSwitcher(self: *RenderRegion, w: *std.Io.Writer, app: *const app_mod.App) u16 {
+    fn drawAgentSwitcher(self: *RenderRegion, w: *std.Io.Writer) u16 {
         const ix = self.ui.interaction() orelse return 0;
         if (ix.agents.view == .closed) return 0;
-        const reg = app.agentJobsPtr() orelse return 0;
         const th = self.theme;
-        const snaps = reg.snapshotJobsInScope(self.allocator, app.agentJobScope()) catch return 0;
-        defer agent_job_registry.AgentJobRegistry.freeSnapshots(self.allocator, snaps);
+        var snapshot = self.readAgents() orelse return 0;
+        defer snapshot.deinit();
+        const snaps = snapshot.jobs;
 
         const cols: usize = if (self.ui.cols > 4) self.ui.cols else 80;
         const ag = &ix.agents;
@@ -1817,8 +1842,8 @@ pub const RenderRegion = struct {
             const es = std.fmt.bufPrint(&es_buf, "{d}s", .{elapsed_s}) catch "0s";
             // 左侧文本宽度估算(marker 2 + cursor 2 + type + 2sp + desc)。
             const type_w = displayWidth(s.agent_type);
-            const desc_w = displayWidth(s.desc);
-            w.print("{s}{s}{s}  {s}", .{ th.accent, s.agent_type, th.reset, s.desc }) catch {};
+            const desc_w = displayWidth(s.description);
+            w.print("{s}{s}{s}  {s}", .{ th.accent, s.agent_type, th.reset, s.description }) catch {};
             const left_w: usize = 2 + 2 + type_w + 2 + desc_w;
             const es_w = displayWidth(es);
             if (cols > left_w + es_w + 1) {
@@ -2691,7 +2716,7 @@ pub const RenderRegion = struct {
         const live_rows = R;
 
         // -- agent 进度树 + Task 清单面板(输入框上方)--
-        R += self.drawPanel(w, app);
+        R += self.drawPanel(w);
 
         // -- 上边框 --
         w.writeAll(ansi.clear.line) catch {};
@@ -2747,7 +2772,7 @@ pub const RenderRegion = struct {
         }
 
         // Agent switcher(区域2):footer 下方,占额外行(生成期 `↓ to manage` 进入)。
-        R += self.drawAgentSwitcher(w, app);
+        R += self.drawAgentSwitcher(w);
         const padded = self.padAboveBox(gap_at, drop, live_rows, R);
 
         // 光标在 footer 行末 = 区最后一行(第 R+padded-1 行)。区下方的陈旧尾行已由开头的 ESC[0J 清净

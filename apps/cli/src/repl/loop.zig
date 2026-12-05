@@ -39,6 +39,7 @@ const terminal_prompt = @import("../app/terminal_prompt.zig");
 const sdk = @import("agentcore-sdk");
 const progress = @import("progress.zig");
 const render_region_mod = @import("tui/render_region.zig");
+const abi_panels = @import("abi_panels.zig");
 const resize_wake = @import("tui/resize_wake.zig");
 const agent_job_registry_mod = @import("metacodes-internal").core.agent_job_registry;
 const msg_queue_mod = @import("msg_queue.zig");
@@ -257,6 +258,9 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     var route_notice: RouteNotice = .{};
     var abi_mode: AbiMode = .{ .frontend = &frontend };
     abi_start.mode = &abi_mode;
+    var panels = abi_panels.Panels.init(allocator, &frontend);
+    defer panels.deinit();
+    if (tui_region) |*r| r.panel_source = panels.source();
     if (tui_region) |*r| r.mode_source = abi_mode.source();
 
     var loop_remaining: u32 = 0;
@@ -307,11 +311,9 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             defer allocator.free(report);
             appendLeadReport(allocator, &lead_reports, report) catch {};
         }
-        if (app.swarm.hasTeam()) {
-            if (@import("metacodes-internal").swarm.tools.pollLeadInbox(allocator, &app.swarm) catch null) |pulled| {
-                defer allocator.free(pulled);
-                appendLeadReport(allocator, &lead_reports, pulled) catch {};
-            }
+        if (frontend.session().pollLeadInput(allocator) catch null) |pulled| {
+            defer allocator.free(pulled);
+            appendLeadReport(allocator, &lead_reports, pulled) catch {};
         }
         const queued_count = msg_queue.len() + @intFromBool(lead_reports.items.len > 0);
 
@@ -334,7 +336,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         } else if (lead_reports.items.len > 0)
             lead_reports.toOwnedSlice(allocator) catch continue
         else if (tty)
-            readLineRaw(stdin_fd, allocator, &history, app, &tui_region.?, &unsent_draft, true) catch |err| switch (err) {
+            readLineRaw(stdin_fd, allocator, &history, app, &tui_region.?, &unsent_draft, frontend.session()) catch |err| switch (err) {
                 // The double-press exits leave quietly, as Claude Code does;
                 // only `/exit` says goodbye.
                 error.Eof, error.ExitRequested, error.TerminateRequested => break,
@@ -456,54 +458,36 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         // 无网/离线即可验证 TaskTab(任务通常靠模型 TaskCreate 产生,离线无从触发)。
         if (std.mem.eql(u8, trimmed, "/task-test") or std.mem.startsWith(u8, trimmed, "/task-test:")) {
             const label = if (trimmed.len > 11) trimmed[11..] else "test task running";
-            const t = app.tasks.create(label, "test", label) catch {
-                cmd_output.print("[task-test] create failed\n", .{});
-                continue;
-            };
-            app.tasks.updateStatus(t.id, .in_progress) catch {};
+            panels.addFixtureTask(label, .in_progress, util_time.nowMs()) catch cmd_output.print("[task-test] create failed\n", .{});
             continue;
         }
         // /task-test-done[:label] —— 测试专用:造一个 completed 任务,离线驱动完成态图标(✓)渲染。
         if (std.mem.eql(u8, trimmed, "/task-test-done") or std.mem.startsWith(u8, trimmed, "/task-test-done:")) {
             const label = if (trimmed.len > 16) trimmed[16..] else "test task done";
-            const t = app.tasks.create(label, "test", label) catch {
-                cmd_output.print("[task-test-done] create failed\n", .{});
-                continue;
-            };
-            app.tasks.updateStatus(t.id, .completed) catch {};
+            panels.addFixtureTask(label, .completed, util_time.nowMs()) catch cmd_output.print("[task-test-done] create failed\n", .{});
             continue;
         }
         // /agent-test[:desc] —— 测试专用:注册一个假 running subagent(无线程/无网络),
         // 离线驱动 agent 进度树渲染。
         if (std.mem.eql(u8, trimmed, "/agent-test") or std.mem.startsWith(u8, trimmed, "/agent-test:")) {
             const desc = if (trimmed.len > 12) trimmed[12..] else "inspect repo";
-            if (app.agent_jobs) |*aj| {
-                aj.pushTestEntryFull(app.session_id, "Explore", desc, 1, 17300, "Read", "{\"file_path\":\"/Users/x/mod0.py\"}", .running) catch {
-                    cmd_output.print("[agent-test] push failed\n", .{});
-                };
-            }
+            panels.addFixtureJob(fixtureJob(desc, 1, 17300, "Read", "{\"file_path\":\"/Users/x/mod0.py\"}", .running)) catch cmd_output.print("[agent-test] push failed\n", .{});
             continue;
         }
         // /agent-test-multi —— 测试专用:造 3 个不同状态 Explore agent(驱动完整进度树
         // 三态 + 标题分组 + switcher)。① mid-tool(有 tokens) ② Initializing(0 tool) ③ Done。
         if (std.mem.eql(u8, trimmed, "/agent-test-multi")) {
-            if (app.agent_jobs) |*aj| {
-                aj.pushTestEntryFull(app.session_id, "Explore", "Summarize mod0.py", 1, 17300, "Read", "{\"file_path\":\"/Users/x/mod0.py\"}", .running) catch {};
-                aj.pushTestEntryFull(app.session_id, "Explore", "Summarize mod1.py", 0, 0, "", "", .running) catch {};
-                aj.pushTestEntryFull(app.session_id, "Explore", "Summarize mod2.py", 3, 17700, "", "", .done) catch {};
-                // 给首个 agent 填假 output_buf,使 viewing 它时能看到对话视口(离线 tty 测试用)。
-                if (aj.entries.items.len > 0) {
-                    const e0 = aj.entries.items[0];
-                    e0.output_buf.appendSlice(aj.allocator,
-                        \\⏺ 我来分析 mod0.py 的结构。
-                        \\  ⎿ Read: /Users/x/mod0.py
-                        \\⏺ 这是一个数据处理模块,核心是 transform 函数。
-                        \\  ⎿ Bash: rg -n transform src
-                        \\⏺ transform 在第 42 行,负责把原始记录归一化。
-                        \\
-                    ) catch {};
-                }
-            }
+            panels.addFixtureJob(fixtureJob("Summarize mod0.py", 1, 17300, "Read", "{\"file_path\":\"/Users/x/mod0.py\"}", .running)) catch {};
+            panels.addFixtureJob(fixtureJob("Summarize mod1.py", 0, 0, "", "", .running)) catch {};
+            panels.addFixtureJob(fixtureJob("Summarize mod2.py", 3, 17700, "", "", .done)) catch {};
+            panels.setFixtureOutput(
+                \\⏺ 我来分析 mod0.py 的结构。
+                \\  ⎿ Read: /Users/x/mod0.py
+                \\⏺ 这是一个数据处理模块,核心是 transform 函数。
+                \\  ⎿ Bash: rg -n transform src
+                \\⏺ transform 在第 42 行,负责把原始记录归一化。
+                \\
+            ) catch {};
             continue;
         }
         // /agent-churn-test —— 测试专用:**离线确定性复现 bug#2**(生成期 spinner 遗留进 scrollback)。
@@ -512,17 +496,20 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         // writeGenText emit} → leaveGenerating。无网络/无真模型。若固定区 erase 几何在树长高时失准,
         // spinner 行会漏擦遗留进 scrollback(tty 测试数最终屏 spinner 行数 >1 = bug)。
         if (std.mem.eql(u8, trimmed, "/agent-churn-test") and tty) {
-            if (app.agent_jobs) |*aj| {
+            {
                 var creg = render_region_mod.RenderRegion.init(allocator, 2, session_theme.theme, tui_term_root.detectFromEnv(1));
                 defer creg.deinit();
+                creg.panel_source = panels.source();
+                var added: usize = 0;
                 creg.enterGenerating(app, &msg_queue);
                 var i: usize = 0;
                 while (i < 12) : (i += 1) {
                     // 每 3 轮加一个 running agent → 进度树行数递增(模拟 subagent 陆续 spawn)。
-                    if (i % 3 == 0 and aj.entries.items.len < 4) {
+                    if (i % 3 == 0 and added < 4) {
                         var nbuf: [32]u8 = undefined;
-                        const desc = std.fmt.bufPrint(&nbuf, "subagent task {d}", .{aj.entries.items.len}) catch "task";
-                        aj.pushTestEntryFull(app.session_id, "Explore", desc, @intCast(i), @intCast(i * 100), "Bash", "{\"command\":\"x\"}", .running) catch {};
+                        const desc = std.fmt.bufPrint(&nbuf, "subagent task {d}", .{added}) catch "task";
+                        panels.addFixtureJob(fixtureJob(desc, @intCast(i), @intCast(i * 100), "Bash", "{\"command\":\"x\"}", .running)) catch {};
+                        added += 1;
                     }
                     creg.tickSpinner(app); // 重画固定区(spinner + 当前高度的进度树)
                     // 偶尔 emit 一行进 scrollback(模拟主 agent 产文本/工具卡)。
@@ -530,7 +517,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 }
                 creg.leaveGenerating(app);
                 // 清掉测试 agent(不污染后续)。
-                aj.clearTestEntries();
+                panels.clearFixtureJobs();
             }
             cmd_output.print("\x1b[2m[agent-churn-test] done\x1b[0m\n", .{});
             continue;
@@ -1804,9 +1791,13 @@ var g_last_ws: ?platform_term.TermSize = null;
 
 var g_idle_lead_report: ?[]u8 = null;
 
-fn idleLeadReport(allocator: std.mem.Allocator, swarm: *@import("metacodes-internal").swarm.context.SwarmContext, prompt_idle: bool) ?[]u8 {
-    if (!prompt_idle or !swarm.hasTeam()) return null;
-    return @import("metacodes-internal").swarm.tools.pollLeadInbox(allocator, swarm) catch null;
+fn idleLeadReport(allocator: std.mem.Allocator, session: *abi_session.Session) ?[]u8 {
+    return session.pollLeadInput(allocator) catch null;
+}
+
+fn scheduledPromptDue(allocator: std.mem.Allocator, session: *abi_session.Session) bool {
+    var client: scheduled.Client = .{ .session = session };
+    return client.hasDue(allocator, @divTrunc(util_time.nowMs(), 1000)) catch false;
 }
 
 pub fn watchCommandOutput(region: *render_region_mod.RenderRegion) void {
@@ -2061,7 +2052,7 @@ const TeamworkReader = struct {
     fn read(ctx: *anyopaque) ?[]u8 {
         const self: *TeamworkReader = @ptrCast(@alignCast(ctx));
         const host = self.host;
-        if (host.region) |region| return readLineRaw(host.stdin_fd, host.allocator, host.history, host.app, region, host.unsent_draft, false) catch null;
+        if (host.region) |region| return readLineRaw(host.stdin_fd, host.allocator, host.history, host.app, region, host.unsent_draft, null) catch null;
         return readLineBuffered(host.allocator, host.stdin_fd) catch null;
     }
 };
@@ -2079,7 +2070,7 @@ fn readLineRaw(
     app: *app_mod.App,
     region: *render_region_mod.RenderRegion,
     unsent_draft: *?input.LineEditor,
-    wake_for_timers: bool,
+    idle_session: ?*abi_session.Session,
 ) ![]u8 {
     const orig = input.enterRawMode(fd) orelse {
         // 无法进 raw mode：退化
@@ -2195,12 +2186,14 @@ fn readLineRaw(
             // 一个周期没有输入 = 输入静默过:此后的 Ctrl+O 不再算上一串的连发(Ctrl+O 去抖)。
             if (rc == 0) {
                 region.noteInputIdle();
-                const prompt_idle = wake_for_timers and app.unbound() == null and
+                const prompt_idle = idle_session != null and app.unbound() == null and
                     !parser.pendingEsc() and editor.view().len == 0 and !region.escapeClosesOverlay();
-                if (prompt_idle and app.cron_registry.count() != 0 and app.cron_registry.dueCount() != 0) return error.ScheduledPromptDue;
-                if (idleLeadReport(allocator, &app.swarm, prompt_idle)) |report| {
-                    g_idle_lead_report = report;
-                    return error.LeadReportArrived;
+                if (prompt_idle) {
+                    if (scheduledPromptDue(allocator, idle_session.?)) return error.ScheduledPromptDue;
+                    if (idleLeadReport(allocator, idle_session.?)) |report| {
+                        g_idle_lead_report = report;
+                        return error.LeadReportArrived;
+                    }
                 }
             }
             // A double-press window that ran out takes its hint with it.
@@ -2611,7 +2604,7 @@ fn readLineRaw(
                 },
                 .kill_background => {
                     region.clear();
-                    const killed = app.killAllBackground();
+                    const killed = region.killBackground();
                     region.emitTerminalFmt("\x1b[33m[killed {d} background task(s)]\x1b[0m\n", .{killed});
                     redraw(region, &editor, app);
                     continue;
@@ -5962,25 +5955,29 @@ fn externalEdit(allocator: std.mem.Allocator, current: []const u8) ![]u8 {
     return input.externalEdit(allocator, current);
 }
 
-/// 杀所有 running 后台任务,返回杀掉的数量。
-/// 停止选中 agent(registry.kill)。region.ui.phase.input.interaction.agents.sel 是 1-based agent index。
+fn fixtureJob(description: []const u8, tool_calls: u32, tokens: u64, tool: []const u8, tool_input: []const u8, status: @FieldType(abi_panels.Job, "status")) abi_panels.Job {
+    return .{
+        .kind = "agent",
+        .id = "",
+        .status = status,
+        .description = description,
+        .agent_type = "Explore",
+        .foreground = true,
+        .turns = 0,
+        .tool_calls = tool_calls,
+        .tokens = tokens,
+        .started_ms = util_time.nowMs(),
+        .current_tool = tool,
+        .current_tool_input = tool_input,
+    };
+}
+
 fn stopSelectedAgent(app: *app_mod.App, region: *render_region_mod.RenderRegion) !void {
-    const reg = app.agentJobsPtr() orelse return;
     const sel = region.ui.phase.input.interaction.agents.sel;
     if (sel == 0) return;
-    const allocator = app.allocator;
-    // The switcher lists `agentJobScope()`, so stopping by its index must use
-    // the same scope: a main session handed off with Ctrl+B is stoppable here.
-    const scope = app.agentJobScope();
-    const snaps = reg.snapshotJobsInScope(allocator, scope) catch return;
-    defer agent_job_registry_mod.AgentJobRegistry.freeSnapshots(allocator, snaps);
-    if (sel - 1 >= snaps.len) return;
-    if (snaps[sel - 1].foreground) {
-        reg.abortInScope(snaps[sel - 1].id, scope) catch {};
-    } else {
-        reg.killInScope(snaps[sel - 1].id, scope) catch {};
-    }
-    cmd_output.print("\r\x1b[2K\x1b[33m[stopped agent {s}]\x1b[0m\n", .{snaps[sel - 1].desc});
+    const description = region.stopAgent(app.allocator, sel - 1) orelse return;
+    defer app.allocator.free(description);
+    cmd_output.print("\r\x1b[2K\x1b[33m[stopped agent {s}]\x1b[0m\n", .{description});
 }
 
 /// ! shell mode:执行 shell 命令,实时输出 + 加入对话上下文(不经模型审批/解释)。

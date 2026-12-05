@@ -571,6 +571,20 @@ pub const Session = struct {
         return self.jsonResponse(gpa, self.api.jobs().list(), "{}");
     }
 
+    pub fn describeJob(self: *Session, gpa: std.mem.Allocator, kind: []const u8, id: []const u8, max_output_bytes: u32) Error![]u8 {
+        if (self.handle == null) return error.Refused;
+        const request = try std.json.Stringify.valueAlloc(gpa, .{ .kind = kind, .id = id, .max_output_bytes = max_output_bytes }, .{});
+        defer gpa.free(request);
+        return self.jsonResponse(gpa, self.api.jobs().describe(), request);
+    }
+
+    pub fn cancelJob(self: *Session, gpa: std.mem.Allocator, kind: []const u8, id: []const u8) Error!void {
+        if (self.handle == null) return error.Refused;
+        const request = try std.json.Stringify.valueAlloc(gpa, .{ .kind = kind, .id = id }, .{});
+        defer gpa.free(request);
+        return self.jsonRequest(self.api.jobs().cancel(), request);
+    }
+
     pub fn readTasks(self: *Session, gpa: std.mem.Allocator) Error![]u8 {
         if (self.handle == null) return error.Refused;
         return self.jsonResponse(gpa, self.api.jobs().listTasks(), "{}");
