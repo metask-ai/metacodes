@@ -187,6 +187,7 @@ test "canonical resource and coverage" {
     try testing.expect(resourceCovers("https://a.example", "https://a.example/mcp"));
     try testing.expect(!resourceCovers("https://a.example/mc", "https://a.example/mcp"));
     try testing.expect(!resourceCovers("https://evil.example/mcp", "https://a.example/mcp"));
+    try testing.expect(!resourceCovers("https://victim.example\\@a.example/mcp", "https://a.example/mcp"));
     try testing.expect(isSecureEndpoint("https://as.example/token"));
     try testing.expect(isSecureEndpoint("http://127.0.0.1:9/token"));
     try testing.expect(isSecureEndpoint("http://localhost/token"));
