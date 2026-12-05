@@ -75,7 +75,9 @@ Each platform runs the repository's own gates in release configuration:
 `verify_tinykg_binary.py`, `verify_ripgrep_binary.py`, `zig build test
 -Doptimize=ReleaseSafe`, `zig build release:verify` (the seven-point acceptance
 of #47 §5.4 on the staged prefix, from outside it), `zig build agentcore:gate`
-for the native target, then `release:archive` and `agentcore:archive`.
+for the native target, then `release:archive` on a main-project tag (`X.Y.Z`)
+or `agentcore:archive` and the language packages on an AgentCore tag
+(`agentcore-vX.Y.Z`); a dry run on a branch or commit builds both.
 On Intel macOS, the full suite and its clean-tree check run in parallel with
 the job that builds, verifies, and uploads the release archives. Both jobs
 check out the same source commit and must succeed before a draft can be created.

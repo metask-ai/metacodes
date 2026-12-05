@@ -3,13 +3,14 @@
 AgentCore's own release notes, apart from the main project's `CHANGELOG.md`. It
 versions independently (`sdk/VERSION`, SemVer `MAJOR.MINOR.PATCH`), and
 `sdk/agentcore-releases.json` maps each release to its binary ABI revision and to
-the main-project releases that carry it.
+the tag that built it. AgentCore is released on its own: `scripts/release_cut.py
+--agentcore` opens its release PR and the release is tagged `agentcore-vX.Y.Z`.
 
 Note a change a Host can see under `## Unreleased`, in `### Added`, `### Changed`,
 `### Deprecated`, `### Removed`, `### Fixed` or `### Security`, and what a Host
-must do about it under `### Migration`. `scripts/release_cut.py` turns the block
-into the release's section and the release notes print it. A cut whose AgentCore
-changed refuses an empty block, and one that moves the ABI revision refuses an
+must do about it under `### Migration`. `scripts/release_cut.py --agentcore` turns the block
+into the release's section and the release notes print it. A cut refuses an
+empty block, and one that moves the ABI revision refuses an
 empty `### Migration`.
 
 ## Unreleased
@@ -309,6 +310,12 @@ empty `### Migration`.
 
 ### Changed
 
+- AgentCore is released on its own, under `agentcore-vX.Y.Z` tags: the GitHub
+  release of that tag carries the `metask-agentcore-X.Y.Z-*` archives (the C ABI
+  library, `metask/agentcore.h`, the Zig and Rust bindings), the Python wheels
+  and the Node packages, and the metacodes `X.Y.Z` releases no longer do.
+  `agentcore_release.py lock --version` and `fetch-bundle` find each version
+  at the tag the ledger names, so a lock on 0.13.0 to 0.18.0 keeps working.
 - Python and Node Session creation and mode updates accept the canonical,
   underscore, hyphenated and historical names their public permission lookup
   accepts, preserving `full_access`. Shared permission cases cover all SDKs,
