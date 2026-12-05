@@ -10,6 +10,8 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+## 0.16.0 — 2026-12-05
+
 ### Added
 
 - **WebSearch on OpenAI Chat Completions and Responses routes (#1164).** A
