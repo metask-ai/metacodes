@@ -69,7 +69,7 @@
     "treatment_executable": "scripts/eval/fixtures/plugin_candidate.py",
     "treatment_executable_sha256": "1a80f4f240e80df798521cb4cacd9a59d12d494cbee06468412b4fe751f28a61",
     "single_factor": "one namespaced Skill data package",
-    "implementation_fingerprint": "ae7adff50164592f8ac59891ab975855f3c9e624670f5d90d87da8ba0dc16253",
+    "implementation_fingerprint": "06aa478fa0f32e50e076ef29f2eeb670de9de1ef6e224c5cbcca290e0cd5a009",
     "runtime_binary_sha256": "fd330c2e4c4120a129fb8148091011f014d29d2c496f4a24ffdd8232c5cce054",
     "evaluation_contract_version": 4,
     "model": {
