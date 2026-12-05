@@ -80,13 +80,14 @@ fn targetOf(config: abi_session.Config) model_switch.Target {
 
 fn applyConfig(entry: *Entry, config: abi_session.Config) Error!void {
     const session = entry.session;
-    entry.route.forget();
     const target = targetOf(config);
-    try session.setReasoningEffort(null);
-    try session.setRoute(target.route);
-    try session.setReasoningEffort(target.effort);
-    entry.route.store(target) catch entry.route.forget();
-    if (config.permission_rules) |rules| try session.updatePermissionRules(rules);
+    if (!entry.route.matches(target)) {
+        entry.route.forget();
+        try session.setReasoningEffort(null);
+        try session.setRoute(target.route);
+        try session.setReasoningEffort(target.effort);
+        entry.route.store(target) catch entry.route.forget();
+    }
     try session.setPermissionMode(config.permission_mode_code);
     try session.setAdditionalDirectories(config.additional_directories);
     try session.setRunPolicy(config.run_policy_json);

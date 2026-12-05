@@ -1,6 +1,9 @@
 const std = @import("std");
 const sdk = @import("agentcore-sdk");
 const app_mod = @import("metacodes-runner").app_root;
+const permission_settings = @import("metacodes-internal").permission.settings;
+
+pub const Error = permission_settings.RuleSetError;
 
 pub const Lists = struct {
     allow: []const []const u8 = &.{},
@@ -38,7 +41,7 @@ pub const Rules = struct {
         return self;
     }
 
-    pub fn fromApp(gpa: std.mem.Allocator, app: *const app_mod.App) error{OutOfMemory}!*Rules {
+    pub fn fromApp(gpa: std.mem.Allocator, app: *const app_mod.App) Error!*Rules {
         var scratch = std.heap.ArenaAllocator.init(gpa);
         defer scratch.deinit();
         const s = scratch.allocator();
@@ -58,7 +61,10 @@ pub const Rules = struct {
                 .deny => try deny.add(s, rule.tool),
             }
         };
-        return create(gpa, .{ .allow = allow.items.items, .ask = ask.items.items, .deny = deny.items.items });
+        const lists: Lists = .{ .allow = allow.items.items, .ask = ask.items.items, .deny = deny.items.items };
+        var compiled = try permission_settings.buildRuleSet(gpa, .{ .allow = lists.allow, .ask = lists.ask, .deny = lists.deny }, .{});
+        compiled.deinit();
+        return create(gpa, lists);
     }
 
     pub fn destroy(self: *Rules, gpa: std.mem.Allocator) void {

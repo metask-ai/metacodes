@@ -495,12 +495,6 @@ pub const Session = struct {
         try self.refresh();
     }
 
-    pub fn updatePermissionRules(self: *Session, rules: *const wire.PermissionRuleSetV1) Error!void {
-        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
-        const status = self.api.sessionControl().updatePermissionRules()(self.handle, rules, &diagnostic);
-        try self.settle(status, &diagnostic);
-    }
-
     pub fn setPermissionMode(self: *Session, code: u32) Error!void {
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         const status = self.api.sessionControl().updatePermissionMode()(self.handle, code, &diagnostic);

@@ -121,3 +121,32 @@ def test_a_mode_chosen_during_compact_is_in_force_once_it_ends(bin_path):
         a._fail("during /compact the footer should show the mode in force and the one waiting")
     if a.final.find_row("once this turn ends") is not None or a.final.find_row("bypass permissions on") is not None:
         a._fail("the mode chosen during /compact is not in force after it ended")
+
+
+def test_a_mode_chosen_before_ctrl_b_governs_the_backgrounded_turn(bin_path):
+    import json
+    import os
+    import time
+    from tty_driver import case_tmpdir
+    from slow_mock_server import SlowMockServer, slow_text_then_tooluse, text_then_tool, text_turn
+    work = case_tmpdir("cc-tty-bg-mode-")
+    readable = os.path.join(work, "read.txt")
+    with open(readable, "w") as f:
+        f.write("hi\n")
+    marker = os.path.join(work, "ran.txt")
+    turns = [
+        slow_text_then_tooluse(n_chunks=12, delay=0.4, tool_input=json.dumps({"file_path": readable})),
+        text_then_tool("in the background", "Bash", json.dumps({"command": f"touch {marker}"})),
+        text_turn("BACKGROUND-DONE"),
+    ]
+    with SlowMockServer(turns) as srv:
+        run(bin_path, [READY, "type:do it", "key:enter", wait_for("esc to interrupt"),
+                       "key:shift_tab", wait_for("once this turn ends", 5), "raw:\\x02",
+                       wait_for("Running in the background", 30), "sleep:4"],
+            base_url=srv.url, cwd=work, startup_drain=0.8, per_key_drain=0.15)
+        deadline = time.monotonic() + 10
+        while len(srv.requests) < 3 and time.monotonic() < deadline:
+            time.sleep(0.2)
+        requests = len(srv.requests)
+    assert requests >= 3, f"the backgrounded turn should reach its Bash call ({requests} requests)"
+    assert not os.path.exists(marker), "the backgrounded turn ran Bash in the mode the user left"

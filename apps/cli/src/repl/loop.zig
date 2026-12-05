@@ -1113,11 +1113,21 @@ fn syncAbiRoute(host: *const TurnHost) bool {
     return true;
 }
 
-fn startAbi(app: *app_mod.App, gpa: std.mem.Allocator) error{OutOfMemory}!AbiStart {
+fn startAbi(app: *app_mod.App, gpa: std.mem.Allocator) error{ OutOfMemory, InvalidPermissionRules }!AbiStart {
     var team = std.mem.zeroes(sdk.types.TeamConfigV1);
     team.struct_size = @sizeOf(sdk.types.TeamConfigV1);
     team.role_code = sdk.types.TEAM_ROLE_LEAD;
-    const rules = try permission_rules.Rules.fromApp(gpa, app);
+    const rules = permission_rules.Rules.fromApp(gpa, app) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidRule => {
+            cmd_output.print("{s}A permission rule in your settings or --allowedTools/--disallowedTools cannot be parsed; fix it and start again.{s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
+            return error.InvalidPermissionRules;
+        },
+        error.ResourceLimit => {
+            cmd_output.print("{s}Your permission rules exceed the limit (at most 1024 rules, 64 KiB each, 1 MiB in total); trim them and start again.{s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
+            return error.InvalidPermissionRules;
+        },
+    };
     errdefer rules.destroy(gpa);
     return .{ .policy_json = try abiRunPolicyJson(app, gpa, true), .team = team, .rules = rules };
 }
@@ -1193,10 +1203,14 @@ const AbiMode = struct {
 
     fn applyPending(self: *AbiMode) void {
         self.running.store(false, .release);
+        self.commitPending() catch {};
+    }
+
+    fn commitPending(self: *AbiMode) abi_session.Error!void {
         const pending = self.pending.load(.acquire);
         if (pending == none) return;
         const mode: sdk.protocol.PermissionMode = @enumFromInt(pending);
-        self.frontend.session().setPermissionMode(abiPermissionCode(internalMode(mode))) catch return;
+        try self.frontend.session().setPermissionMode(abiPermissionCode(internalMode(mode)));
         self.pending.store(none, .release);
     }
 
@@ -1544,6 +1558,11 @@ fn printReply(host: *const TurnHost, messages_before: u64) void {
 
 fn handOffToBackground(host: *const TurnHost, options: sdk.types.RunOptionsV1, request: foreground.Request) void {
     const app = host.app;
+    host.mode.commitPending() catch |err| {
+        const why = host.frontend.session().lastRefusal();
+        cmd_output.print("\x1b[31mThe turn stopped but did not move to the background: the permission mode you chose could not be applied ({s}).\x1b[0m\n", .{if (why.len > 0) why else @errorName(err)});
+        return;
+    };
     const config = host.start.config(app, .{ .new = "" }) catch {
         cmd_output.print("\x1b[31mThe turn stopped but could not move to the background: no session can be opened for this provider.\x1b[0m\n", .{});
         return;

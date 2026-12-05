@@ -82,7 +82,11 @@ const Fixture = struct {
     }
 
     fn open(self: *Fixture, server: *harness.MockServer, id: []const u8) !cc.repl_foreground.Frontend {
-        return cc.repl_foreground.Frontend.open(a, self.api, self.runtime, .{
+        return cc.repl_foreground.Frontend.open(a, self.api, self.runtime, try self.sessionConfig(server, id, "", null), .{ .ctx = self, .send = notice });
+    }
+
+    fn sessionConfig(self: *Fixture, server: *harness.MockServer, new_id: []const u8, saved_id: []const u8, rules: ?*const wire.PermissionRuleSetV1) !cc.abi_session.Config {
+        return .{
             .provider_kind_code = wire.PROVIDER_ANTHROPIC,
             .permission_mode_code = wire.PERMISSION_FULL_ACCESS,
             .api_key = "test-key",
@@ -91,10 +95,12 @@ const Fixture = struct {
             .workspace_home = self.root,
             .model = "test-model",
             .allowed_tools = &.{ "Task", "Bash", "PushNotification" },
-            .new_session_id = id,
+            .new_session_id = new_id,
+            .saved_session_id = saved_id,
             .reload_hooks = false,
             .callback_flags = wire.CALLBACK_FLAGS_ALL,
-        }, .{ .ctx = self, .send = notice });
+            .permission_rules = rules,
+        };
     }
 
     fn notice(ctx: *anyopaque, _: []const u8) void {
@@ -311,6 +317,35 @@ test "L2 REPL agent panel: notification reads own their payload through close wi
     const kept = try fx.during.?.render(a, cc.tui_theme.monochrome, 0);
     defer a.free(kept);
     try std.testing.expect(std.mem.indexOf(u8, kept, "Done") != null);
+}
+
+test "L2 REPL /resume takes back a Session kept alive by a running sub-agent, opened with permission rules" {
+    const task = try toolSse("t1", "Task", .{ .description = "slow child", .prompt = "answer", .run_in_background = true });
+    defer a.free(task);
+    var server = try harness.MockServer.startCassette(&.{ task, answer, answer, answer }, 0);
+    defer server.stop();
+    server.gateResponseAt(1);
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const deny = [_]wire.BytesViewV1{sdk.bytesView("PushNotification")};
+    var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
+    rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
+    rules.deny = &deny;
+    rules.deny_count = deny.len;
+    const first = "00112233445566778899acd7";
+    var frontend = try cc.repl_foreground.Frontend.open(a, fx.api, fx.runtime, try fx.sessionConfig(server, first, "", &rules), .{ .ctx = &fx, .send = Fixture.notice });
+    defer frontend.close() catch unreachable;
+    try std.testing.expectEqual(wire.STOP_MAX_TURNS, (try run(&frontend, "delegate and wait", 1)).stop_reason_code);
+    try server.waitUntilResponseGated();
+    try frontend.replace(try fx.sessionConfig(server, "00112233445566778899acd8", "", &rules));
+    try std.testing.expectEqual(@as(usize, 1), frontend.retiredCount());
+    try frontend.replace(try fx.sessionConfig(server, "", first, &rules));
+    try std.testing.expectEqualStrings(first, frontend.session().session_id);
+    try std.testing.expectEqual(@as(usize, 0), frontend.retiredCount());
+    server.releaseGatedResponse();
+    var done = try waitAction(&frontend, .done, "");
+    defer done.deinit();
 }
 
 test "L2 REPL agent panel: known vectors preserve native bytes, folding and unknown activity semantics" {
