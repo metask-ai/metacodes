@@ -254,6 +254,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     if (app.unbound() != null and first_id == .new) frontend.standInFor(first_id.new);
 
     var route_notice: RouteNotice = .{};
+    var compact_ops: u64 = 0;
 
     var loop_remaining: u32 = 0;
     const turn_host: TurnHost = .{
@@ -549,13 +550,19 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             continue;
         }
         if (std.mem.eql(u8, trimmed, "/compact")) {
-            // U11:经 SessionService.compact(canonical 命令面),渲染留此。
-            // 投影:len() 不变(原始不删),真正收缩的是活跃窗口 → 显示活跃计数,否则 N→N 误导用户。
-            const r = svc.compact().data.compact;
-            if (r.dropped == 0) {
-                cmd_output.print("Nothing to compact: {d} messages, under the threshold.\n", .{r.after});
-            } else {
-                cmd_output.print("Compacted {d} old messages; {d} remain in context.\n", .{ r.dropped, r.after });
+            const messages = frontend.session().message_count;
+            if (messages > 0 and refusedUnbound(app)) continue;
+            compact_ops += 1;
+            const outcome = history_commands.compact(frontend.session(), compact_ops) catch |err| {
+                const why = frontend.session().lastRefusal();
+                cmd_output.print("\x1b[31m/compact failed: {s}\x1b[0m\n", .{if (why.len > 0) why else @errorName(err)});
+                continue;
+            };
+            switch (outcome) {
+                .no_change => cmd_output.print("Nothing to compact: {d} messages, under the threshold.\n", .{messages}),
+                .compacted => |tokens| cmd_output.print("Compacted the conversation: {d} → {d} context tokens.\n", .{ tokens.before_tokens, tokens.after_tokens }),
+                .degraded => cmd_output.print("\x1b[33mCompaction fell back to dropping older messages; the summary could not be made.\x1b[0m\n", .{}),
+                .aborted => cmd_output.print("Compaction was interrupted; nothing changed.\n", .{}),
             }
             continue;
         }
@@ -570,6 +577,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             continue;
         }
         if (std.mem.eql(u8, trimmed, "/retry")) {
+            if (refusedUnbound(app)) continue;
             printUnavailable("/retry");
             continue;
         }
