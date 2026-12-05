@@ -104,6 +104,17 @@ jobs:
         run: |
           zig version
           zig build agentcore:gate -Dtarget=x86_64-windows-msvc -Doptimize=ReleaseSafe --test-timeout 5m
+      - name: Native AgentCore gate preserves the release source
+        if: steps.scope.outputs.relevant == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dirty=$(git status --porcelain=v1 --untracked-files=normal -- .)
+          if [ -n "$dirty" ]; then
+            printf '%s\n' "$dirty"
+            echo "::error::the AgentCore gate changed the working tree"
+            exit 1
+          fi
       - name: Native Windows platform gate
         if: steps.scope.outputs.relevant == 'true'
         shell: cmd

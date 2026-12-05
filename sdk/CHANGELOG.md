@@ -29,6 +29,8 @@ empty `### Migration`.
   adds optional `initialize`, `export_state` and `rollback_for_retry` slots;
   the last is `/retry`'s history step (keep the last user record, drop what
   follows) before a `RUN_INPUT_CONTINUE_HISTORY` Run. A strict, independent
+- The Session Control table (160 bytes in the negotiated extension profile)
+  adds optional `initialize` and `export_state` slots. A strict, independent
   48-byte initialization descriptor reuses creation/restoration and accepts a
   complete canonical Goal document. Full-state export preserves raw history
   and compact/rewind positions in schema 2; optional restored recording binds
