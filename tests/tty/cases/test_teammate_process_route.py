@@ -250,9 +250,17 @@ def test_a_process_teammate_starts_again_under_the_same_name_in_the_same_reposit
         env, project = _workspace(first.origin, True)
         _worktree_run(bin_path, env, project, first)
         assert first.teammate, "the first teammate never ran"
+        first_bodies = list(first.teammate_bodies)
+    first_path = re.search(r"/worktrees/route-team-worker-[0-9a-f]{8}/", json.dumps(first_bodies[1]["messages"])).group(0)
+    with open(os.path.join(project, "fresh.txt"), "w") as f:
+        f.write("FRESH-AT-HEAD\n")
+    subprocess.run(["git", "-C", project, "add", "fresh.txt"], check=True)
+    subprocess.run(["git", "-C", project, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                    "commit", "-q", "-m", "after the first teammate"], check=True)
+    reads = _sse([("text", "reading"), ("tool", ("Read", {"file_path": "fresh.txt"}))])
     with open(os.path.join(env["HOME"], ".metacodes", "config.json")) as f:
         config = json.load(f)
-    with _Providers(LEAD_TURNS_WITHOUT_A_MESSAGE, (writes, TEAMMATE_TURN)) as second:
+    with _Providers(LEAD_TURNS_WITHOUT_A_MESSAGE, (writes, reads, TEAMMATE_TURN)) as second:
         for provider in config["custom_providers"].values():
             for channel in provider["channels"]:
                 channel["base_url"] = second.origin + channel["base_url"][channel["base_url"].rindex("/"):]
@@ -263,7 +271,13 @@ def test_a_process_teammate_starts_again_under_the_same_name_in_the_same_reposit
     assert len(bodies) >= 2, "the teammate did not start again under the same name: %d requests" % len(bodies)
     results = [block for message in bodies[1]["messages"] if isinstance(message.get("content"), list)
                for block in message["content"] if block.get("type") == "tool_result"]
-    assert results and re.search(r"/worktrees/route-team-worker-[0-9a-f]{8}/member\.txt", json.dumps(results[-1])), results
+    written = re.search(r"/worktrees/route-team-worker-[0-9a-f]{8}/", json.dumps(results[-1]) if results else "")
+    assert written, results
+    assert written.group(0) != first_path, "the second teammate reused the first one's worktree"
+    assert len(bodies) >= 3, "the second teammate never read the new commit: %d requests" % len(bodies)
+    read = [block for message in bodies[2]["messages"] if isinstance(message.get("content"), list)
+            for block in message["content"] if block.get("type") == "tool_result"]
+    assert read and "FRESH-AT-HEAD" in json.dumps(read[-1]), "the second teammate's worktree is not at the current HEAD: %r" % read
     _assert_worktree_gone(env, project)
 
 
