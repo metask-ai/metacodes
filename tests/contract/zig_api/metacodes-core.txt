@@ -8,6 +8,11 @@ metacodes-core.util_fs.mkdirBestEffort: fn mkdirBestEffort(dir: []const u8, mode
 metacodes-core.util_fs.mkdirParentsOf: fn mkdirParentsOf(path: []const u8) error{PathTooLong}!void
 metacodes-core.util_fs.GetCwdError: const = error{ GetCwdFailed, OutOfMemory }
 metacodes-core.util_fs.getCwd: fn getCwd(allocator: std.mem.Allocator) GetCwdError![]u8
+metacodes-core.util_fs.RemoveTreeError: const = error{ AccessDenied, RemoveFailed, OutOfMemory, }
+metacodes-core.util_fs.RemoveTreeOptions: struct
+metacodes-core.util_fs.RemoveTreeOptions.skip_name: ?[]const u8 = null
+metacodes-core.util_fs.RemoveTreeOptions.max_depth: u32 = 64
+metacodes-core.util_fs.removeTreeNoFollow: fn removeTreeNoFollow( allocator: std.mem.Allocator, path: []const u8, opts: RemoveTreeOptions, ) RemoveTreeError!void
 metacodes-core.util_fs.removeTeamDirTree: fn removeTeamDirTree(state_root: []const u8, path: []const u8) void
 metacodes-core.util_fs.testing: struct
 metacodes-core.util_fs.testing.rmrfBestEffort: fn rmrfBestEffort(path: []const u8) void

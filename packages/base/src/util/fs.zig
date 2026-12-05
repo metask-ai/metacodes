@@ -133,10 +133,101 @@ pub fn getCwd(allocator: std.mem.Allocator) GetCwdError![]u8 {
 // 生产安全递归删除(swarm team 目录清理:orphan cleanup / TeamDelete)。
 // ============================================================================
 
-/// 一个路径是否 symlink(不跟随,防 symlink 逃逸)。跨平台走 platform/fs（linux statx /
-/// macOS fstatat / Windows REPARSE），替代旧的 std.c.Stat（linux 下 void）自声明 extern。
-fn isSymlink(path_z: [*:0]const u8) bool {
-    return @import("platform").fs.isSymlink(path_z);
+pub const RemoveTreeError = error{
+    AccessDenied,
+    RemoveFailed,
+    OutOfMemory,
+};
+
+pub const RemoveTreeOptions = struct {
+    skip_name: ?[]const u8 = null,
+    max_depth: u32 = 64,
+};
+
+fn isAccessErrno() bool {
+    return pfs.lastErrnoIs(.ACCES) or pfs.lastErrnoIs(.PERM) or pfs.lastErrnoIs(.ROFS);
+}
+
+fn isNotFoundErrno() bool {
+    return pfs.lastErrnoIs(.NOENT) or pfs.lastErrnoIs(.NOTDIR);
+}
+
+fn unlinkLeafNoFollow(path_z: [*:0]const u8, kind: pfs.PathStat.Kind) RemoveTreeError!void {
+    pfs.unlinkPath(path_z) catch |err| switch (err) {
+        error.NotFound => {},
+        error.UnlinkFailed => {
+            if (@import("builtin").os.tag == .windows and kind == .symlink) {
+                if (pfs.rmdir(path_z) == 0 or pfs.lastErrnoIs(.NOENT)) return;
+            }
+            return if (isAccessErrno()) error.AccessDenied else error.RemoveFailed;
+        },
+    };
+}
+
+pub fn removeTreeNoFollow(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    opts: RemoveTreeOptions,
+) RemoveTreeError!void {
+    if (path.len == 0) return;
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+
+    const st = pfs.statNoFollow(path_z.ptr) catch |err| switch (err) {
+        error.NotFound => return,
+        error.Unavailable => return if (isAccessErrno()) error.AccessDenied else error.RemoveFailed,
+    };
+    if (st.kind != .directory) {
+        if (opts.skip_name != null) return error.RemoveFailed;
+        return unlinkLeafNoFollow(path_z.ptr, st.kind);
+    }
+    try removeDirNoFollow(allocator, path, opts.skip_name, 0, opts.max_depth);
+}
+
+fn removeDirNoFollow(
+    allocator: std.mem.Allocator,
+    dir: []const u8,
+    skip_name: ?[]const u8,
+    depth: u32,
+    max_depth: u32,
+) RemoveTreeError!void {
+    if (depth > max_depth) return error.RemoveFailed;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const dir_z = try arena.dupeZ(u8, dir);
+    var it = pdir.open(dir_z.ptr) orelse {
+        if (isNotFoundErrno()) return;
+        if (isAccessErrno()) return error.AccessDenied;
+        return error.RemoveFailed;
+    };
+    var names = std.ArrayList([]const u8).empty;
+    while (pdir.next(&it)) |ent| {
+        if (std.mem.eql(u8, ent.name, ".") or std.mem.eql(u8, ent.name, "..")) continue;
+        if (skip_name) |skip| if (std.mem.eql(u8, ent.name, skip)) continue;
+        try names.append(arena, try arena.dupe(u8, ent.name));
+    }
+    pdir.close(&it);
+
+    for (names.items) |name| {
+        const child = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ dir, name }, 0);
+        const st = pfs.statNoFollow(child.ptr) catch |err| switch (err) {
+            error.NotFound => continue,
+            error.Unavailable => return if (isAccessErrno()) error.AccessDenied else error.RemoveFailed,
+        };
+        if (st.kind == .directory) {
+            try removeDirNoFollow(allocator, child, null, depth + 1, max_depth);
+        } else {
+            try unlinkLeafNoFollow(child.ptr, st.kind);
+        }
+    }
+
+    if (skip_name == null) {
+        if (pfs.rmdir(dir_z.ptr) != 0 and !pfs.lastErrnoIs(.NOENT)) {
+            return if (isAccessErrno()) error.AccessDenied else error.RemoveFailed;
+        }
+    }
 }
 
 /// **生产安全**递归删除 swarm team 目录。**双重护栏**:
@@ -152,55 +243,7 @@ pub fn removeTeamDirTree(state_root: []const u8, path: []const u8) void {
     var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
     const prefix = std.fmt.bufPrint(&prefix_buf, "{s}/teams/", .{std.mem.trimEnd(u8, state_root, "/")}) catch return;
     if (!std.mem.startsWith(u8, path, prefix) or path.len == prefix.len) return; // 护栏①:必须在 teams 下
-    rmrfSafeImpl(path, 64);
-}
-
-/// 递归实现(symlink-aware):先收集子项名 + closedir,再逐个 lstat 分类——symlink→unlink 链接、
-/// 目录→递归、其它→unlink。fd 只占当前 readdir 一个(同 testing 版)。
-fn rmrfSafeImpl(path: []const u8, depth_left: u32) void {
-    if (depth_left == 0) return;
-    var pbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    if (path.len >= pbuf.len) return;
-    @memcpy(pbuf[0..path.len], path);
-    pbuf[path.len] = 0;
-    // 目录本身若是 symlink,只 unlink 链接、不进入。
-    if (isSymlink(@ptrCast(&pbuf))) {
-        pfs.unlinkPath(@ptrCast(&pbuf)) catch {};
-        return;
-    }
-    var it = pdir.open(@ptrCast(&pbuf)) orelse {
-        pfs.unlinkPath(@ptrCast(&pbuf)) catch {};
-        return;
-    };
-    const MAX_CHILDREN = 512;
-    const MAX_NAME = 256;
-    var names: [MAX_CHILDREN][MAX_NAME]u8 = undefined;
-    var name_lens: [MAX_CHILDREN]usize = undefined;
-    var count: usize = 0;
-    while (pdir.next(&it)) |ent| {
-        const name = ent.name;
-        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-        if (count >= MAX_CHILDREN) break;
-        if (name.len >= MAX_NAME) continue;
-        @memcpy(names[count][0..name.len], name);
-        name_lens[count] = name.len;
-        count += 1;
-    }
-    pdir.close(&it);
-    var k: usize = 0;
-    while (k < count) : (k += 1) {
-        const name = names[k][0..name_lens[k]];
-        var child_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-        const child = std.fmt.bufPrint(&child_buf, "{s}/{s}", .{ path, name }) catch continue;
-        if (child.len >= child_buf.len) continue;
-        child_buf[child.len] = 0;
-        if (isSymlink(@ptrCast(&child_buf))) {
-            pfs.unlinkPath(@ptrCast(&child_buf)) catch {}; // symlink:删链接不跟随
-        } else {
-            rmrfSafeImpl(child, depth_left - 1); // 目录递归 / 文件在其内部 unlink
-        }
-    }
-    _ = pfs.rmdir(@ptrCast(&pbuf));
+    removeTreeNoFollow(std.heap.page_allocator, path, .{ .max_depth = 64 }) catch {};
 }
 
 /// 测试专用 helpers。放在命名空间里，避免 pub API 鼓励生产误用。
@@ -536,6 +579,64 @@ test "removeTeamDirTree: a `..` inside a name is not traversal" {
     try std.testing.expect(pfs.exists(teamdir.ptr));
     removeTeamDirTree(root, teamdir);
     try std.testing.expect(!pfs.exists(teamdir.ptr));
+}
+
+test "removeTreeNoFollow removes directories with more than 512 entries" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    const target = try std.fmt.allocPrintSentinel(a, "{s}/many", .{root}, 0);
+    defer a.free(target);
+    try mkdirParents(target);
+
+    var i: usize = 0;
+    while (i < 550) : (i += 1) {
+        var fbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const fpath = try std.fmt.bufPrintZ(&fbuf, "{s}/f_{d:0>4}.txt", .{ target, i });
+        const fd = pfs.open(fpath.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        try std.testing.expect(fd >= 0);
+        pfs.close(fd);
+    }
+
+    try removeTreeNoFollow(a, target, .{});
+    try std.testing.expect(!pfs.exists(target.ptr));
+}
+
+test "removeTreeNoFollow does not follow symlinks pointing outside the directory" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    const outside = try std.fmt.allocPrintSentinel(a, "{s}/outside", .{root}, 0);
+    defer a.free(outside);
+    try mkdirParents(outside);
+    const keep_file = try std.fmt.allocPrintSentinel(a, "{s}/keep.txt", .{outside}, 0);
+    defer a.free(keep_file);
+    const kfd = pfs.open(keep_file.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+    try std.testing.expect(kfd >= 0);
+    pfs.close(kfd);
+
+    const target = try std.fmt.allocPrintSentinel(a, "{s}/target", .{root}, 0);
+    defer a.free(target);
+    try mkdirParents(target);
+    const link_path = try std.fmt.allocPrint(a, "{s}/escape", .{target});
+    defer a.free(link_path);
+    std.Io.Dir.cwd().symLink(std.testing.io, outside, link_path, .{ .is_directory = true }) catch |err| switch (err) {
+        error.PermissionDenied, error.AccessDenied => return error.SkipZigTest,
+        else => return err,
+    };
+
+    try removeTreeNoFollow(a, target, .{});
+    try std.testing.expect(!pfs.exists(target.ptr));
+    try std.testing.expect(pfs.exists(outside.ptr));
+    try std.testing.expect(pfs.exists(keep_file.ptr));
 }
 
 test "mkdirParents creates nested dirs" {

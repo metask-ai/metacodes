@@ -9165,6 +9165,13 @@ fn sessionRunInputImpl(
         self.clearStagedPermission();
         self.finishRun();
     }
+    // Input reconciliation (#270) is defined on every return, OK or not, so a
+    // Host can tell which submitted inputs reached the Conversation even after
+    // a poisoning failure. Declared after the gate defer, so it runs before
+    // the gate is released. Zero when this call admitted no Run — including a
+    // call that reuses the last admitted id and is refused before admission,
+    // which must not report that earlier Run's counts. The gate is held, so no
+    // other call can admit a Run in between.
     const admitted_before = self.core_session.lastAdmittedRunId();
     defer {
         const admitted_here = admitted_before != run_id and self.core_session.lastAdmittedRunId() == run_id;
@@ -9175,7 +9182,7 @@ fn sessionRunInputImpl(
                 out.transcript_error_code = transcriptErrorCode(persist_outcome);
             }
         }
-        if (out_result) |out| writeInputReconciliation(self, run_id, admitted_before, out);
+        if (out_result) |out| writeInputReconciliation(self, run_id, admitted_here, out);
     }
     if (self.facade_poisoned.load(.acquire))
         return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
@@ -9501,8 +9508,7 @@ fn transcriptErrorCode(outcome: session_authority.TranscriptPersistOutcome) u32 
     };
 }
 
-fn writeInputReconciliation(self: *AbiSession, run_id: u64, admitted_before: u64, out: *wire.RunResultV1) void {
-    const admitted_here = admitted_before != run_id and self.core_session.lastAdmittedRunId() == run_id;
+fn writeInputReconciliation(self: *AbiSession, run_id: u64, admitted_here: bool, out: *wire.RunResultV1) void {
     const counts = (if (admitted_here) self.core_session.runInputReconciliation(run_id) else null) orelse
         core.run_input.Reconciliation{};
     out.input_accepted_count = counts.accepted;

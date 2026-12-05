@@ -1097,7 +1097,14 @@ pub fn deleteSession(
     var lock_held = true;
     defer if (lock_held) lock.release();
 
-    try removeDirEntries(allocator, dir, "transcript.jsonl.lock", 0);
+    util_fs.removeTreeNoFollow(allocator, dir, .{
+        .skip_name = "transcript.jsonl.lock",
+        .max_depth = 8,
+    }) catch |err| return switch (err) {
+        error.AccessDenied => error.AccessDenied,
+        error.RemoveFailed => error.DeleteFailed,
+        error.OutOfMemory => error.OutOfMemory,
+    };
 
     lock.release();
     lock_held = false;
@@ -1106,46 +1113,6 @@ pub fn deleteSession(
         if (pfs.lastErrnoIs(.NOENT)) return;
         if (isAccessErrno()) return error.AccessDenied;
         return error.DeleteFailed;
-    }
-}
-
-fn removeDirEntries(allocator: std.mem.Allocator, dir: []const u8, skip_name: ?[]const u8, depth: u8) DeleteError!void {
-    if (depth > 8) return error.DeleteFailed;
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const dir_z = try arena.dupeZ(u8, dir);
-    var it = pdir.open(dir_z.ptr) orelse {
-        if (isNotFoundErrno()) return;
-        if (isAccessErrno()) return error.AccessDenied;
-        return error.DeleteFailed;
-    };
-    var names = std.ArrayList([]const u8).empty;
-    while (pdir.next(&it)) |ent| {
-        if (std.mem.eql(u8, ent.name, ".") or std.mem.eql(u8, ent.name, "..")) continue;
-        if (skip_name) |skip| if (std.mem.eql(u8, ent.name, skip)) continue;
-        try names.append(arena, try arena.dupe(u8, ent.name));
-    }
-    pdir.close(&it);
-
-    for (names.items) |name| {
-        const child = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ dir, name }, 0);
-        const st = pfs.statNoFollow(child.ptr) catch |err| switch (err) {
-            error.NotFound => continue,
-            error.Unavailable => return if (isAccessErrno()) error.AccessDenied else error.DeleteFailed,
-        };
-        if (st.kind == .directory) {
-            try removeDirEntries(allocator, child, null, depth + 1);
-            if (pfs.rmdir(child.ptr) != 0 and !pfs.lastErrnoIs(.NOENT)) {
-                return if (isAccessErrno()) error.AccessDenied else error.DeleteFailed;
-            }
-        } else {
-            pfs.unlinkPath(child.ptr) catch |err| switch (err) {
-                error.NotFound => {},
-                error.UnlinkFailed => return if (isAccessErrno()) error.AccessDenied else error.DeleteFailed,
-            };
-        }
     }
 }
 
