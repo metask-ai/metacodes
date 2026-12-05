@@ -8441,7 +8441,6 @@ metacodes-core.api_metask_oauth.ReplacedOutcome.failed
 metacodes-core.api_metask_oauth.ReplacedOutcome.timed_out
 metacodes-core.api_metask_oauth.ReplacedOutcome.other_site
 metacodes-core.api_metask_oauth.revokeReplaced: fn revokeReplaced( allocator: std.mem.Allocator, replaced: ?[]const u8, token_json: []const u8, site: []const u8, wait_ms: u64, ) ReplacedOutcome
-metacodes-core.api_metask_oauth.sameOrigin: fn sameOrigin(a: []const u8, b: []const u8) bool
 metacodes-core.api_metask_oauth.Replaced: struct
 metacodes-core.api_metask_oauth.Replaced.snapshot: ?oauth.StoredSnapshot = null
 metacodes-core.api_metask_oauth.Replaced.none: const Replaced = .{}
@@ -12592,7 +12591,6 @@ metacodes-core.mcp_url.Parts.path: []const u8
 metacodes-core.mcp_url.Parts.query: []const u8
 metacodes-core.mcp_url.split: fn split(url: []const u8) ?Parts
 metacodes-core.mcp_url.origin: fn origin(arena: std.mem.Allocator, url: []const u8) ![]const u8
-metacodes-core.mcp_url.sameOrigin: fn sameOrigin(a: []const u8, b: []const u8) bool
 metacodes-core.mcp_url.isLoopbackHost: fn isLoopbackHost(url: []const u8) bool
 metacodes-core.mcp_url.isSecureEndpoint: fn isSecureEndpoint(url: []const u8) bool
 metacodes-core.mcp_url.canonicalResource: fn canonicalResource(arena: std.mem.Allocator, url: []const u8) ![]const u8
