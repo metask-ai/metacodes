@@ -283,6 +283,10 @@ extern "C" {
 #define METASK_AGENTCORE_PROMPT_OP_REMOVE 3u
 #define METASK_AGENTCORE_SKILL_SOURCE_USER 1u
 #define METASK_AGENTCORE_SKILL_SOURCE_WORKSPACE 2u
+#define METASK_AGENTCORE_SKILL_STATE_ON 0u
+#define METASK_AGENTCORE_SKILL_STATE_NAME_ONLY 1u
+#define METASK_AGENTCORE_SKILL_STATE_USER_INVOCABLE_ONLY 2u
+#define METASK_AGENTCORE_SKILL_STATE_OFF 3u
 #define METASK_AGENTCORE_COMPACT_COMPACTED 1u
 #define METASK_AGENTCORE_COMPACT_NO_CHANGE 2u
 #define METASK_AGENTCORE_COMPACT_DEGRADED 3u
@@ -715,7 +719,9 @@ typedef struct {
     uint32_t reserved0;
     const metask_agentcore_bytes_view_v1 *granted_skill_ids;
     uint64_t granted_skill_id_count;
-    uint64_t reserved[4];
+    /* NULL, or one METASK_AGENTCORE_SKILL_STATE_* per granted id. */
+    const uint32_t *granted_skill_states;
+    uint64_t reserved[3];
 } metask_agentcore_skill_policy_v1;
 
 typedef struct {

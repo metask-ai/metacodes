@@ -4424,11 +4424,11 @@ const MaterializedSkillRun = struct {
             break :blk owned_invocation.?;
         };
 
-        const body_record = core.skills_runtime.model_tool.formatResult(
+        const body_record = core.skills_runtime.model_tool.formatInlineResult(
             allocator,
             &plan.skill.definition,
+            self.activation.tree.path(),
             self.activation.rendered_body,
-            false,
         ) catch |body_error| {
             _ = try self.finishWithoutConversation();
             return body_error;
@@ -5900,15 +5900,20 @@ fn parseSkillPolicy(
         return .{ .default_state = .disabled, .exceptions = &.{} };
     }
     const ids = (raw.granted_skill_ids orelse return error.InvalidArgument)[0..count];
+    const states: ?[]const u32 = if (raw.granted_skill_states) |values| values[0..count] else null;
     const exceptions = try scratch.alloc(skill_availability.Exception, count);
     for (ids, 0..) |id, index| {
         if (id.len != 64) return error.InvalidArgument;
         const execution_id = try text(id);
         const record = snapshot.findByExecutionId(execution_id) orelse
             return error.ForeignSkillId;
-        exceptions[index] = .{
-            .skill_id = &record.skill_id,
-            .state = .enabled,
+        const state = if (states) |values| values[index] else wire.SKILL_STATE_ON;
+        exceptions[index] = switch (state) {
+            wire.SKILL_STATE_ON => .{ .skill_id = &record.skill_id, .state = .enabled },
+            wire.SKILL_STATE_NAME_ONLY => .{ .skill_id = &record.skill_id, .state = .enabled, .listing = .name_only },
+            wire.SKILL_STATE_USER_INVOCABLE_ONLY => .{ .skill_id = &record.skill_id, .state = .enabled, .listing = .hidden },
+            wire.SKILL_STATE_OFF => .{ .skill_id = &record.skill_id, .state = .disabled, .listing = .hidden },
+            else => return error.InvalidArgument,
         };
     }
     return .{

@@ -15,6 +15,26 @@ empty `### Migration`.
 
 ## Unreleased
 
+### Added
+
+- `SkillPolicyV1.granted_skill_states` (offset 24, from a reserved word; the
+  struct stays 56 bytes): one `SKILL_STATE_*` per granted Skill, the CLI's
+  `skillOverrides` states. `name_only` lists a Skill's name without its
+  description, `user_invocable_only` hides it from the model and runs it only
+  as `RUN_INPUT_SKILL`, `off` runs it neither way. Null keeps today's behavior.
+
+### Changed
+
+- An inline Skill's body record now starts with `Base directory for this
+  skill: <dir>` and a blank line, as the CLI's does, so relative paths in a
+  Skill resolve.
+
+### Migration
+
+- Model-visible bytes change for inline Skills: the body record gains the
+  base-directory line. A Host that compared or cached that record re-baselines
+  it; nothing else changes.
+
 ### Fixed
 
 - 0.19.0 was never released. Its tag, `agentcore-v0.19.0`, is on a commit

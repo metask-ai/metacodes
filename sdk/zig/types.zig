@@ -912,8 +912,14 @@ pub const SkillPolicyV1 = extern struct {
     reserved0: u32,
     granted_skill_ids: ?[*]const BytesViewV1,
     granted_skill_id_count: u64,
-    reserved: [4]u64,
+    granted_skill_states: ?[*]const u32 = null,
+    reserved: [3]u64,
 };
+
+pub const SKILL_STATE_ON: u32 = 0;
+pub const SKILL_STATE_NAME_ONLY: u32 = 1;
+pub const SKILL_STATE_USER_INVOCABLE_ONLY: u32 = 2;
+pub const SKILL_STATE_OFF: u32 = 3;
 
 /// Borrowed canonical Tool(specifier) rules. AgentCore validates, copies, and
 /// compiles the complete replacement before publishing it.
@@ -2092,6 +2098,7 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 112), @offsetOf(SessionControlApiV1, "set_route"));
     try std.testing.expectEqual(@as(usize, 120), @offsetOf(SessionControlApiV1, "set_additional_directories"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(SkillPolicyV1, "granted_skill_ids"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(SkillPolicyV1, "granted_skill_states"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(PermissionRuleSetV1, "allow"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(PermissionRuleSetV1, "ask"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(PermissionRuleSetV1, "deny"));

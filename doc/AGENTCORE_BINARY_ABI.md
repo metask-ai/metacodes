@@ -2220,7 +2220,23 @@ succeeds. A catalog must belong to the same Runtime and canonical Workspace
 binding.
 
 `SkillPolicyV1` is default-deny and lists only granted concrete `skill_id`
-values. Empty means deny all. Session create/restore require Catalog and Policy
+values. Empty means deny all. `granted_skill_states` (offset 24, the first
+former reserved word) is null or points at one state per granted id, the
+CLI's `skillOverrides` states; null grants every listed Skill
+`METASK_AGENTCORE_SKILL_STATE_ON`:
+
+| State | Model listing | Model `Skill` call | `RUN_INPUT_SKILL` |
+|---|---|---|---|
+| `SKILL_STATE_ON` (0) | name and description | yes | yes |
+| `SKILL_STATE_NAME_ONLY` (1) | name only | yes | yes |
+| `SKILL_STATE_USER_INVOCABLE_ONLY` (2) | not listed | refused | yes |
+| `SKILL_STATE_OFF` (3) | not listed | refused | refused |
+
+Any other value is `INVALID_ARGUMENT`. The `Skill` tool's description and the
+system prompt's `# Available skills` section are built by the same functions
+the CLI uses for `skillOverrides`, so one state gives the model the same text
+on both. The Host still reads the settings files; AgentCore takes only each
+Skill's state. Session create/restore require Catalog and Policy
 to be both present or both absent. The raw `session_update_skills` slot (safe
 SDK alias `sessionBindSkillPolicy`) jointly validates the replacement Catalog
 and Policy and atomically commits them only while idle. Any failure preserves
@@ -2346,6 +2362,12 @@ optional, `origin` and all other fields are invalid, and names resolve only in
 the snapshot pinned by that Session. The tool schema and description omit
 `disable-model-invocation` Skills. Guessing such a name still fails closed as
 an ordinary tool result and never falls back to prompt text.
+
+An inline Skill's body record, from the `Skill` tool or `RUN_INPUT_SKILL`,
+starts with `Base directory for this skill: <dir>` and a blank line, as the
+CLI's and a fork's do, so relative paths in the body (`scripts/`, references)
+resolve. `<dir>` is the activation's materialized tree, which lives until the
+Run ends.
 
 Inline and fork calls reuse the same typed activation, materialization, and
 immutable PolicyFrame lineage as explicit input. Nested activation starts

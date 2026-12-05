@@ -29,6 +29,7 @@ const protocol = @import("protocol.zig");
 const credentials = @import("credentials.zig");
 const disclosure = @import("disclosure.zig");
 const definition = @import("../runtime/definition.zig");
+const model_tool = @import("../runtime/model_tool.zig");
 const render = @import("../render.zig");
 const provider_mod = @import("metacodes-ai").api.provider;
 const provider_factory = @import("metacodes-ai").api.provider_factory;
@@ -432,7 +433,7 @@ pub const Gateway = struct {
             .disable_shell_execution = true,
         }) catch return error.InvalidParams;
         var out: std.ArrayList(u8) = .empty;
-        out.print(arena, "Base directory for this skill: {s}\n\n{s}", .{ base_dir, rendered }) catch return error.OutOfMemory;
+        out.appendSlice(arena, model_tool.bodyWithBaseDirectory(arena, base_dir, rendered) catch return error.OutOfMemory) catch return error.OutOfMemory;
         if (package.sealed_files.len != 0) {
             out.appendSlice(arena, "\n\nSealed reference files of this Skill:\n") catch return error.OutOfMemory;
             for (package.sealed_files) |path| {

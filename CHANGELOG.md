@@ -12,6 +12,12 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **AgentCore: a Skill policy carries each Skill's visibility, and an inline
+  Skill names its base directory.** `SkillPolicyV1.granted_skill_states` gives
+  every granted Skill one of the CLI's `skillOverrides` states (`on`,
+  `name-only`, `user-invocable-only`, `off`); an inline Skill's body starts with
+  `Base directory for this skill: <dir>` as in the CLI
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **WebSearch on OpenAI Chat Completions and Responses routes (#1164).** A
   route on the OpenAI wire offers WebSearch while its provider also serves the
   same model over Anthropic Messages at the same scheme, host and port with

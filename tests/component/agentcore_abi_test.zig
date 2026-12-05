@@ -22604,6 +22604,124 @@ test "L2 teamwork prepare: a skip-interview request needs no interviewer, and a 
     _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, teamwork.prepare(), plain.session, "{\"request\":\"Add feature.txt\"}"), wire.STATUS_INVALID_STATE, "preview_disabled");
 }
 
+const USER_SKILL_CALL_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_user_skill\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_user_skill\",\"name\":\"Skill\",\"input\":{}}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"name\\\":\\\"user-skill\\\",\\\"values\\\":[]}\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+fn skillStateFor(invocation_name: []const u8) u32 {
+    if (std.mem.eql(u8, invocation_name, "brief-skill")) return wire.SKILL_STATE_NAME_ONLY;
+    if (std.mem.eql(u8, invocation_name, "user-skill")) return wire.SKILL_STATE_USER_INVOCABLE_ONLY;
+    if (std.mem.eql(u8, invocation_name, "off-skill")) return wire.SKILL_STATE_OFF;
+    return wire.SKILL_STATE_ON;
+}
+
+test "L2 skill policy states: on lists name and description, name-only lists the name, user-invocable-only runs only as RUN_INPUT_SKILL, off never runs; an inline Skill body names its base directory" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const root = fixture.settings.root;
+    try writeSkillFixture(a, root, "full-skill", "---\nname: Full Skill\ndescription: Full description shown\n---\nFull body.");
+    try writeSkillFixture(a, root, "brief-skill", "---\nname: Brief Skill\ndescription: Brief description withheld\n---\nBrief body.");
+    try writeSkillFixture(a, root, "user-skill", "---\nname: User Skill\ndescription: User description withheld\n---\nRun scripts/run.sh from this Skill.");
+    try writeSkillFixture(a, root, "off-skill", "---\nname: Off Skill\ndescription: Off description withheld\n---\nOff body.");
+    const script_dir = try std.fs.path.join(a, &.{ root, ".agents", "skills", "user-skill", "scripts" });
+    defer a.free(script_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, script_dir);
+    const script_path = try std.fs.path.join(a, &.{ script_dir, "run.sh" });
+    defer a.free(script_path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = script_path, .data = "echo skill script\n" });
+
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, USER_SKILL_CALL_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, root, &.{}, null, &callbacks, null);
+    defer host.deinit();
+
+    var query = wire.SkillCatalogQueryV1{
+        .struct_size = @sizeOf(wire.SkillCatalogQueryV1),
+        .reserved0 = 0,
+        .workspace_root = sdk.bytesView(root),
+        .workspace_home = sdk.bytesView(root),
+        .workspace_epoch = sdk.bytesView("skill-states-epoch"),
+        .additional_sources = null,
+        .additional_source_count = 0,
+        .default_user_source_priority = 0,
+        .default_workspace_source_priority = 0,
+    };
+    var catalog: ?*wire.SkillCatalogHandle = null;
+    var descriptor = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&descriptor);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.skill().resolveCatalog()(host.runtime, &query, &catalog, &descriptor, &diagnostic));
+    defer if (catalog) |handle| {
+        _ = fixture.api.skill().releaseCatalog()(handle, &diagnostic);
+    };
+    const descriptor_bytes = try sdk.borrowedBytes(.{ .ptr = descriptor.ptr, .len = descriptor.len });
+    var policy = try DecodedSkillPolicy.init(a, descriptor_bytes);
+    defer policy.deinit();
+    const states = try a.alloc(u32, policy.catalog.value.skills.len);
+    defer a.free(states);
+    for (policy.catalog.value.skills, states) |skill, *state| state.* = skillStateFor(skill.invocation_name);
+
+    var invalid = policy.policy;
+    const bad_states = try a.alloc(u32, states.len);
+    defer a.free(bad_states);
+    @memset(bad_states, 9);
+    invalid.granted_skill_states = bad_states.ptr;
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, fixture.api.skill().bindPolicy()(host.session, catalog, &invalid, &diagnostic));
+    fixture.api.bufferRelease()(&diagnostic);
+
+    policy.policy.granted_skill_states = states.ptr;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.skill().bindPolicy()(host.session, catalog, &policy.policy, &diagnostic));
+
+    try runControlText(&fixture, host.session, 1, "which skills?");
+    const listed = try requestBody(server, 0);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "- full-skill: Full description shown\\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "- brief-skill\\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "Brief description withheld") == null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "user-skill") == null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "off-skill") == null);
+
+    try runControlText(&fixture, host.session, 2, "use the user skill");
+    const refused = try requestBody(server, 2);
+    try std.testing.expect(std.mem.indexOf(u8, refused, "\"tool_use_id\":\"tu_user_skill\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, refused, "\"is_error\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, refused, "Run scripts/run.sh from this Skill.") == null);
+
+    const user_ids = try extractCatalogIdentities(a, descriptor_bytes, "user-skill");
+    defer a.free(user_ids.revision);
+    defer a.free(user_ids.skill_id);
+    host.next_run_id = 3;
+    const ran = try runForkSkill(&fixture, &host, user_ids.skill_id, user_ids.revision);
+    try std.testing.expectEqual(wire.STOP_END_TURN, ran.stop_reason_code);
+    const inline_body = try requestBody(server, 3);
+    const marker = "Base directory for this skill: ";
+    const at = std.mem.indexOf(u8, inline_body, marker) orelse return error.MissingBaseDirectory;
+    const rest = inline_body[at + marker.len ..];
+    const base_dir = rest[0 .. std.mem.indexOf(u8, rest, "\\n") orelse return error.MissingBaseDirectory];
+    try std.testing.expect(std.fs.path.isAbsolute(base_dir));
+    try std.testing.expect(std.mem.indexOf(u8, rest, "\\n\\nRun scripts/run.sh from this Skill.") != null);
+
+    const off_ids = try extractCatalogIdentities(a, descriptor_bytes, "off-skill");
+    defer a.free(off_ids.revision);
+    defer a.free(off_ids.skill_id);
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 2;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expect(fixture.api.session().runSkill(host.session, 4, sdk.bytesView(off_ids.skill_id), sdk.bytesView(off_ids.revision), sdk.bytesView(""), &options, &result, &diagnostic) != wire.STATUS_OK);
+    try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+}
+
 const ForkSkillIds = struct { skill_id: []const u8, revision: []const u8 };
 
 fn bindForkSkill(fixture: *AuthFixture, host: *SessionHost, root: []const u8, ids_out: *ForkSkillIds) !void {

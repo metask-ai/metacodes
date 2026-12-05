@@ -198,6 +198,10 @@ pub const METASK_AGENTCORE_PROMPT_OP_REPLACE: u32 = 2;
 pub const METASK_AGENTCORE_PROMPT_OP_REMOVE: u32 = 3;
 pub const METASK_AGENTCORE_SKILL_SOURCE_USER: u32 = 1;
 pub const METASK_AGENTCORE_SKILL_SOURCE_WORKSPACE: u32 = 2;
+pub const METASK_AGENTCORE_SKILL_STATE_ON: u32 = 0;
+pub const METASK_AGENTCORE_SKILL_STATE_NAME_ONLY: u32 = 1;
+pub const METASK_AGENTCORE_SKILL_STATE_USER_INVOCABLE_ONLY: u32 = 2;
+pub const METASK_AGENTCORE_SKILL_STATE_OFF: u32 = 3;
 pub const METASK_AGENTCORE_COMPACT_COMPACTED: u32 = 1;
 pub const METASK_AGENTCORE_COMPACT_NO_CHANGE: u32 = 2;
 pub const METASK_AGENTCORE_COMPACT_DEGRADED: u32 = 3;
@@ -1114,7 +1118,8 @@ pub struct metask_agentcore_skill_policy_v1 {
     pub reserved0: u32,
     pub granted_skill_ids: *const metask_agentcore_bytes_view_v1,
     pub granted_skill_id_count: u64,
-    pub reserved: [u64; 4usize],
+    pub granted_skill_states: *const u32,
+    pub reserved: [u64; 3usize],
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -1132,8 +1137,10 @@ const _: () = {
         metask_agentcore_skill_policy_v1,
         granted_skill_id_count
     ) - 16usize];
+    ["Offset of field: metask_agentcore_skill_policy_v1::granted_skill_states"]
+        [::std::mem::offset_of!(metask_agentcore_skill_policy_v1, granted_skill_states) - 24usize];
     ["Offset of field: metask_agentcore_skill_policy_v1::reserved"]
-        [::std::mem::offset_of!(metask_agentcore_skill_policy_v1, reserved) - 24usize];
+        [::std::mem::offset_of!(metask_agentcore_skill_policy_v1, reserved) - 32usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

@@ -12,9 +12,12 @@ pub const State = enum(u8) {
     enabled,
 };
 
+pub const Listing = enum { full, name_only, hidden };
+
 pub const Exception = struct {
     skill_id: []const u8,
     state: State,
+    listing: Listing = .full,
 };
 
 pub const Spec = struct {
@@ -34,6 +37,7 @@ pub const Selection = struct {
     allocator: std.mem.Allocator,
     snapshot: *const catalog.Snapshot,
     states: []State,
+    listings: []Listing,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -46,6 +50,10 @@ pub const Selection = struct {
             return error.OutOfMemory;
         errdefer allocator.free(states);
         @memset(states, spec.default_state);
+        const listings = allocator.alloc(Listing, snapshot.skills.len) catch
+            return error.OutOfMemory;
+        errdefer allocator.free(listings);
+        @memset(listings, .full);
 
         const seen = allocator.alloc(bool, snapshot.skills.len) catch
             return error.OutOfMemory;
@@ -60,16 +68,19 @@ pub const Selection = struct {
             if (seen[index]) return error.DuplicateSkillId;
             seen[index] = true;
             states[index] = exception.state;
+            listings[index] = exception.listing;
         }
         return .{
             .allocator = allocator,
             .snapshot = snapshot,
             .states = states,
+            .listings = listings,
         };
     }
 
     pub fn deinit(self: *Selection) void {
         self.allocator.free(self.states);
+        self.allocator.free(self.listings);
         self.* = undefined;
     }
 
@@ -125,6 +136,25 @@ pub const View = union(enum) {
             .all => index < snapshot.skills.len,
             .selected => |selection| selection.isEnabledAt(snapshot, index),
         };
+    }
+
+    pub fn listings(self: View) ?[]const Listing {
+        return switch (self) {
+            .all => null,
+            .selected => |selection| selection.listings,
+        };
+    }
+
+    pub fn listingOf(
+        self: View,
+        snapshot: *const catalog.Snapshot,
+        skill: *const catalog.SkillRecord,
+    ) Listing {
+        const values = self.listings() orelse return .full;
+        for (snapshot.skills, 0..) |*candidate, index| {
+            if (candidate == skill) return if (index < values.len) values[index] else .full;
+        }
+        return .full;
     }
 };
 

@@ -107,7 +107,8 @@ pub const Environment = struct {
         defer invocation_names.deinit(options.allocator);
         for (options.snapshot.skills, 0..) |skill, index| {
             if (!options.availability.isEnabledAt(options.snapshot, index) or
-                skill.definition.disable_model_invocation)
+                skill.definition.disable_model_invocation or
+                options.availability.listingOf(options.snapshot, &options.snapshot.skills[index]) == .hidden)
                 continue;
             invocation_names.append(
                 options.allocator,
