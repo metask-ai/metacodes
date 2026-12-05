@@ -54,6 +54,9 @@ empty `### Migration`.
 - A Run lease another process holds refuses only that Run with `STATUS_BUSY`
   and the CLI's message naming that process's pid; the Session stays usable.
   It used to poison the Session.
+
+### Changed
+
 - An inline Skill's body record now starts with `Base directory for this
   skill: <dir>` and a blank line, as the CLI's does, so relative paths in a
   Skill resolve.
@@ -65,6 +68,7 @@ empty `### Migration`.
   nonzero reserved words, and its Team table is 8 bytes shorter. A Host that
   fulfils spawn requests calls `take_spawn` for each one it starts instead of
   deduplicating `describe` itself. Rebuild against the header, SDK and library of one
+  nonzero reserved words. Rebuild against the header, SDK and library of one
   revision-31 bundle and update the lock together.
 - Model-visible bytes change for inline Skills: the body record gains the
   base-directory line. A Host that compared or cached that record re-baselines
