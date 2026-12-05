@@ -1,0 +1,412 @@
+#![allow(dead_code)]
+
+use std::io::Read;
+use std::io::Write;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+use std::time::Instant;
+
+use portable_pty::Child;
+use portable_pty::CommandBuilder;
+use portable_pty::MasterPty;
+use portable_pty::PtySize;
+use portable_pty::native_pty_system;
+
+pub const BIN: &str = env!("CARGO_BIN_EXE_metacodes-tui");
+pub const F12: &[u8] = b"\x1b[24~";
+pub const F9: &[u8] = b"\x1b[20~";
+pub const PGUP: &[u8] = b"\x1b[5~";
+pub const PGDN: &[u8] = b"\x1b[6~";
+pub const CTRL_END: &[u8] = b"\x1b[1;5F";
+pub const CTRL_L: &[u8] = b"\x0c";
+pub const CTRL_C: &[u8] = b"\x03";
+pub const LEFT: &[u8] = b"\x1b[D";
+pub const ENTER: &[u8] = b"\r";
+pub const STEP_TIMEOUT: Duration = Duration::from_secs(6);
+pub const SESSION_LIMIT: Duration = Duration::from_secs(20);
+
+pub struct Answers {
+    pub kitty: bool,
+    pub da1: bool,
+}
+
+impl Default for Answers {
+    fn default() -> Self {
+        Self {
+            kitty: true,
+            da1: true,
+        }
+    }
+}
+
+pub struct Session {
+    pub master: Box<dyn MasterPty + Send>,
+    writer: Box<dyn Write + Send>,
+    child: Box<dyn Child + Send + Sync>,
+    rx: mpsc::Receiver<Vec<u8>>,
+    pub parser: vt100::Parser,
+    pub raw: Vec<u8>,
+    pub rows: u16,
+    pub cols: u16,
+    pub started: Instant,
+    pub first_frame_at: Option<Duration>,
+    answers: Answers,
+    scan_from: usize,
+    pub dir: tempfile::TempDir,
+    pub exited: Option<u32>,
+}
+
+pub struct Spawn<'a> {
+    pub program: &'a str,
+    pub args: Vec<String>,
+    pub cols: u16,
+    pub rows: u16,
+    pub answers: Answers,
+    pub env: Vec<(String, String)>,
+}
+
+impl<'a> Spawn<'a> {
+    pub fn demo(script: &str, cols: u16, rows: u16) -> (Self, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("demo.script");
+        std::fs::write(&path, script).expect("write script");
+        (
+            Self {
+                program: BIN,
+                args: vec![
+                    "--demo-script".to_string(),
+                    path.to_string_lossy().into_owned(),
+                ],
+                cols,
+                rows,
+                answers: Answers::default(),
+                env: Vec::new(),
+            },
+            dir,
+        )
+    }
+}
+
+impl Session {
+    pub fn start(spec: Spawn<'_>, dir: tempfile::TempDir) -> Self {
+        let pty = native_pty_system()
+            .openpty(PtySize {
+                rows: spec.rows,
+                cols: spec.cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("openpty");
+        let mut cmd = CommandBuilder::new(spec.program);
+        cmd.args(&spec.args);
+        cmd.env_clear();
+        cmd.env("PATH", std::env::var("PATH").unwrap_or_default());
+        cmd.env("HOME", dir.path());
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("LANG", "en_US.UTF-8");
+        cmd.env("LC_ALL", "en_US.UTF-8");
+        cmd.env("RUST_BACKTRACE", "0");
+        for (k, v) in &spec.env {
+            cmd.env(k, v);
+        }
+        cmd.cwd(dir.path());
+        let started = Instant::now();
+        let child = pty.slave.spawn_command(cmd).expect("spawn");
+        drop(pty.slave);
+        let mut reader = pty.master.try_clone_reader().expect("reader");
+        let writer = pty.master.take_writer().expect("writer");
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut buf = [0u8; 16384];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            master: pty.master,
+            writer,
+            child,
+            rx,
+            parser: vt100::Parser::new(spec.rows, spec.cols, 0),
+            raw: Vec::new(),
+            rows: spec.rows,
+            cols: spec.cols,
+            started,
+            first_frame_at: None,
+            answers: spec.answers,
+            scan_from: 0,
+            dir,
+            exited: None,
+        }
+    }
+
+    pub fn pump(&mut self) {
+        assert!(
+            self.started.elapsed() < SESSION_LIMIT,
+            "session ran longer than {SESSION_LIMIT:?}"
+        );
+        while let Ok(chunk) = self.rx.try_recv() {
+            self.parser.process(&chunk);
+            self.raw.extend_from_slice(&chunk);
+            if self.first_frame_at.is_none() && find(&self.raw, b"\x1b[?2026l").is_some() {
+                self.first_frame_at = Some(self.started.elapsed());
+            }
+        }
+        self.answer_queries();
+    }
+
+    fn answer_queries(&mut self) {
+        let start = self.scan_from;
+        let window = &self.raw[start..];
+        let mut replies = Vec::new();
+        let mut consumed = 0;
+        let mut i = 0;
+        while i < window.len() {
+            let rest = &window[i..];
+            if rest.starts_with(b"\x1b[?u") {
+                if self.answers.kitty {
+                    replies.extend_from_slice(b"\x1b[?0u");
+                }
+                i += 4;
+                consumed = i;
+            } else if rest.starts_with(b"\x1b[c") {
+                if self.answers.da1 {
+                    replies.extend_from_slice(b"\x1b[?62;22c");
+                }
+                i += 3;
+                consumed = i;
+            } else if rest.len() < 4 && rest[0] == 0x1b {
+                break;
+            } else {
+                i += 1;
+                consumed = i;
+            }
+        }
+        self.scan_from = start + consumed;
+        if !replies.is_empty() {
+            self.send(&replies);
+        }
+    }
+
+    pub fn send(&mut self, bytes: &[u8]) {
+        self.writer.write_all(bytes).expect("write to pty");
+        self.writer.flush().expect("flush pty");
+    }
+
+    pub fn send_slowly(&mut self, keys: &[&[u8]]) {
+        for key in keys {
+            self.send(key);
+            self.settle(Duration::from_millis(30));
+        }
+    }
+
+    pub fn settle(&mut self, d: Duration) {
+        let until = Instant::now() + d;
+        while Instant::now() < until {
+            self.pump();
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.pump();
+    }
+
+    pub fn screen(&self) -> &vt100::Screen {
+        self.parser.screen()
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        self.screen()
+            .rows(0, self.cols)
+            .map(|r| r.trim_end().to_string())
+            .collect()
+    }
+
+    pub fn dump(&self) -> String {
+        self.lines()
+            .iter()
+            .enumerate()
+            .map(|(i, l)| format!("{i:02}|{l}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub fn wait_for<F: Fn(&Session) -> bool>(&mut self, what: &str, f: F) {
+        let deadline = Instant::now() + STEP_TIMEOUT;
+        loop {
+            self.pump();
+            if f(self) {
+                return;
+            }
+            if Instant::now() > deadline {
+                panic!("timed out waiting for {what}\n{}", self.dump());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    pub fn try_wait_for<F: Fn(&Session) -> bool>(&mut self, timeout: Duration, f: F) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.pump();
+            if f(self) {
+                return true;
+            }
+            if Instant::now() > deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    pub fn status(&self) -> String {
+        self.lines().last().cloned().unwrap_or_default()
+    }
+
+    pub fn wait_step(&mut self, step: usize) {
+        let needle = format!("step {step} ");
+        self.wait_for(&format!("status `{needle}`"), |s| {
+            s.status().contains(&needle)
+        });
+        self.settle(Duration::from_millis(40));
+    }
+
+    pub fn advance(&mut self, n: usize, expect_step: usize) {
+        let mut bytes = Vec::new();
+        for _ in 0..n {
+            bytes.extend_from_slice(F12);
+        }
+        self.send(&bytes);
+        self.wait_step(expect_step);
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.settle(Duration::from_millis(30));
+        self.parser.screen_mut().set_size(rows, cols);
+        self.cols = cols;
+        self.rows = rows;
+        self.master
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("resize");
+        let needle = format!(" {cols}x{rows} ");
+        self.wait_for(&format!("status `{needle}`"), |s| {
+            s.status().contains(&needle)
+        });
+        self.settle(Duration::from_millis(40));
+    }
+
+    pub fn count(&self, needle: &[u8]) -> usize {
+        count(&self.raw, needle)
+    }
+
+    pub fn wait_exit(&mut self) -> u32 {
+        let deadline = Instant::now() + STEP_TIMEOUT;
+        loop {
+            self.pump();
+            if let Ok(Some(status)) = self.child.try_wait() {
+                self.settle(Duration::from_millis(80));
+                self.exited = Some(status.exit_code());
+                return status.exit_code();
+            }
+            if Instant::now() > deadline {
+                panic!("child did not exit\n{}", self.dump());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub fn termios_lflag(&self) -> Option<libc::tcflag_t> {
+        let fd = self.master.as_raw_fd()?;
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut t) } == 0 {
+            Some(t.c_lflag)
+        } else {
+            None
+        }
+    }
+
+    pub fn input_rows(&self) -> (usize, usize) {
+        let lines = self.lines();
+        let h = lines.len();
+        let mut top = h - 3;
+        while top > 0 && !lines[top].starts_with("──") {
+            top -= 1;
+        }
+        (top + 1, h - 2)
+    }
+
+    pub fn draft_lines(&self) -> Vec<String> {
+        let lines = self.lines();
+        let (a, b) = self.input_rows();
+        lines[a..b]
+            .iter()
+            .map(|l| l.chars().skip(2).collect::<String>())
+            .collect()
+    }
+
+    pub fn evidence_dir() -> Option<PathBuf> {
+        std::env::var_os("TUI_RS_EVIDENCE_DIR").map(PathBuf::from)
+    }
+
+    pub fn save_raw(&self, name: &str) {
+        if let Some(dir) = Self::evidence_dir() {
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join(name), &self.raw);
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if self.exited.is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+pub fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+pub fn count(hay: &[u8], needle: &[u8]) -> usize {
+    hay.windows(needle.len()).filter(|w| *w == needle).count()
+}
+
+pub fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .expect("repo root")
+        .to_path_buf()
+}
+
+pub fn which(program: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|p| p.join(program))
+        .find(|p| p.is_file())
+}
+
+pub fn stream_script(lines: usize) -> String {
+    let mut s = String::from("user 开始流式输出\nassistant L000 第一行 first line\n");
+    for i in 1..=lines {
+        s.push_str(&format!(
+            "stream \\nL{i:03} 第{i}行：中文 mixed English 内容，测试阅读位置 reading anchor {i}\n"
+        ));
+    }
+    s
+}
