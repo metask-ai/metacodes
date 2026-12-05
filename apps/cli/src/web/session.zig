@@ -2,9 +2,9 @@
 //!
 //! 角色对照:repl/loop.zig 的 web 等价物,但**只做编排不做表达**:
 //!   等 inbox 消息(POST /message 入队)→ startSubmission(应用该消息的 model/
-//!   permission_mode → append conversation → beginRun + journal 回显 user_message)→
-//!   经 App 的 HostedSession 运行(WebBackend.sink 收事件,WebBackend.requester 做 UiRequest)→
-//!   persistTranscript → journal 通告 run_done(endRun)→ 回到等待。
+//!   permission_mode → beginRun + journal 回显 user_message)→
+//!   经 AgentCore ABI Session 运行(web/abi_host.zig 把 ABI 事件写进 journal,UI 请求走
+//!   WebBackend 对话框;ABI Session 自己存 transcript)→ journal 通告 run_done(endRun)→ 回到等待。
 //!
 //! journal 的每一行都经 core/protocol/wire.zig 写成 v1 行(doc/WIRE_PROTOCOL.md):host 行
 //! (user_message/run_done/command_result/message_rejected)经 WebBackend.journalHost/endRun,
@@ -16,15 +16,17 @@
 //!
 //! 退出:空闲期收到 AbortSignal(终端 Ctrl+C / SIGINT)→ 优雅收尾(close journal →
 //! SSE 连接收到 session_closed → stop server)。生成期的 abort 只中断当前 run(对齐 TUI)。
-//!
-//! 有意不做(MVP 边界,见 doc 结论):slash 命令(/model /compact…)——它们长在
-//! repl/loop.zig 里与 TTY 耦合,是"会话编排层未分离"的存量债,不在本次 scope。
 
 const std = @import("std");
 const time = @import("metacodes-base").util.time;
 const app_mod = @import("metacodes-runner").app_root;
-const project_activation = @import("metacodes-internal").core.project_rule_activation;
-const run_journal = @import("metacodes-internal").core.tool_observation_journal;
+const sdk = @import("agentcore-sdk");
+const abi_session = @import("../abi_session.zig");
+const abi_host = @import("abi_host.zig");
+const kernel_runtime = @import("../kernel_runtime.zig");
+const host_tools = @import("../host_tools.zig");
+const sync = @import("platform").sync;
+const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const journal_mod = @import("metacodes-base").util.event_journal;
 const backend_mod = @import("backend.zig");
 const server_mod = @import("server.zig");
@@ -84,6 +86,7 @@ pub const StateSource = struct {
     journal: *EventJournal, // U5 B1:快照带 seq(锁内 count())供附着握手
     /// 生成期标志(driver 维护;web run 持有自己的,daemon 指 host.generating)。
     generating: *std.atomic.Value(bool),
+    abi: ?*WebAbi = null,
 
     /// **U5 B1:附着快照**（HTTP 线程调）。核心：
     /// - **seq = journal.count()（锁内，Linus ① 定死）**：语义=下界，客户端订阅 `?since=seq` 严格续接。
@@ -179,17 +182,21 @@ pub const StateSource = struct {
             null;
         defer if (capabilities) |*parsed| parsed.deinit();
 
+        const abi_view: ?WebAbi.View = if (self.abi) |abi| try abi.view(allocator) else null;
+        defer if (abi_view) |v| v.deinit(allocator);
+        const model = if (abi_view) |v| v.model else slices.model;
         const u = &self.app.usage; // u64 无锁读，良性 skew（poll-based）
+        const tokens: abi_session.Usage = if (self.abi) |abi| abi.session.usageTotals() else .{ .input_tokens = u.input_tokens, .output_tokens = u.output_tokens };
         return stringifyJson(allocator, .{
             .seq = seq,
             .epoch = @as([]const u8, &epoch),
-            .session_id = self.app.session_id.asSlice(),
-            .model = slices.model,
+            .session_id = if (abi_view) |v| v.session_id else self.app.session_id.asSlice(),
+            .model = model,
             .additional_dirs = slices.dirs,
-            .permission_mode = @tagName(self.app.permMode()),
-            .input_tokens = u.input_tokens,
-            .output_tokens = u.output_tokens,
-            .cost_usd = u.costUsd(slices.model),
+            .permission_mode = if (abi_view) |v| v.permission_mode else @tagName(self.app.permMode()),
+            .input_tokens = tokens.input_tokens,
+            .output_tokens = tokens.output_tokens,
+            .cost_usd = u.costUsd(model),
             .generating = self.generating.load(.acquire),
             .pending_request_id = self.wb.pendingId(),
             .queued = self.inbox.len(),
@@ -362,6 +369,22 @@ fn refusalName(outcome: session_service_mod.CommandOutcome) []const u8 {
 /// saved selection, which `/model` writes, is left alone
 /// (SessionService.setTurnModel).
 pub fn startSubmission(app: *app_mod.App, wb: *WebBackend, web_alloc: std.mem.Allocator, submission: *const Submission) bool {
+    if (!applySubmissionConfig(app, wb, web_alloc, submission)) return false;
+    var svc = session_service_mod.SessionService.init(app);
+    var reason_buf: [256]u8 = undefined;
+    const d = svc.submitPrompt(submission.text);
+    if (d.run == null) {
+        // Only an allocation failure gets here (the transport refuses empty text). Whatever
+        // configuration was applied stays applied; its config_changed lines say so.
+        journalRejected(wb, submission, if (d.outcome.ok) "empty message" else d.outcome.render(&reason_buf));
+        return false;
+    }
+    const run_id = wb.beginRun();
+    wb.journalHost(.{ .user_message = .{ .run_id = run_id, .text = submission.text } });
+    return true;
+}
+
+fn applySubmissionConfig(app: *app_mod.App, wb: *WebBackend, web_alloc: std.mem.Allocator, submission: *const Submission) bool {
     var svc = session_service_mod.SessionService.init(app);
     var reason_buf: [256]u8 = undefined;
     // Check the mode before switching the model: a refusal found after setTurnModel would
@@ -388,15 +411,6 @@ pub fn startSubmission(app: *app_mod.App, wb: *WebBackend, web_alloc: std.mem.Al
             return false;
         }
     }
-    const d = svc.submitPrompt(submission.text);
-    if (d.run == null) {
-        // Only an allocation failure gets here (the transport refuses empty text). Whatever
-        // configuration was applied stays applied; its config_changed lines say so.
-        journalRejected(wb, submission, if (d.outcome.ok) "empty message" else d.outcome.render(&reason_buf));
-        return false;
-    }
-    const run_id = wb.beginRun();
-    wb.journalHost(.{ .user_message = .{ .run_id = run_id, .text = submission.text } });
     return true;
 }
 
@@ -421,7 +435,10 @@ fn shellCommandResult(svc: *session_service_mod.SessionService, wb: *WebBackend,
         return;
     };
     defer web_alloc.free(result);
+    journalShellResult(wb, web_alloc, command, result);
+}
 
+fn journalShellResult(wb: *WebBackend, web_alloc: std.mem.Allocator, command: []const u8, result: []const u8) void {
     const json_util = @import("metacodes-base").util.json;
     var msg_buf: std.ArrayList(u8) = .empty;
     defer msg_buf.deinit(web_alloc);
@@ -462,26 +479,291 @@ pub fn webHostedOptions(app: *app_mod.App, wb: *WebBackend, scoped_recall: ?[]co
     return options;
 }
 
+pub const WebAbi = struct {
+    gpa: std.mem.Allocator,
+    session: *abi_session.Session,
+    mutex: sync.Mutex = .{},
+    model: []u8 = &.{},
+    session_id: []u8 = &.{},
+    permission_mode: sdk.protocol.PermissionMode = .default,
+    compacts: u64 = 0,
+
+    pub const View = struct {
+        model: []u8,
+        session_id: []u8,
+        permission_mode: []const u8,
+
+        pub fn deinit(self: View, allocator: std.mem.Allocator) void {
+            allocator.free(self.model);
+            allocator.free(self.session_id);
+        }
+    };
+
+    pub fn deinit(self: *WebAbi) void {
+        self.gpa.free(self.model);
+        self.gpa.free(self.session_id);
+    }
+
+    pub fn view(self: *WebAbi, allocator: std.mem.Allocator) error{OutOfMemory}!View {
+        _ = self.mutex.lock();
+        defer _ = self.mutex.unlock();
+        const model = try allocator.dupe(u8, self.model);
+        errdefer allocator.free(model);
+        return .{ .model = model, .session_id = try allocator.dupe(u8, self.session_id), .permission_mode = modeName(self.permission_mode) };
+    }
+
+    pub fn publish(self: *WebAbi) error{OutOfMemory}!void {
+        const model = try self.gpa.dupe(u8, self.session.model);
+        errdefer self.gpa.free(model);
+        const session_id = try self.gpa.dupe(u8, self.session.session_id);
+        _ = self.mutex.lock();
+        defer _ = self.mutex.unlock();
+        self.gpa.free(self.model);
+        self.gpa.free(self.session_id);
+        self.model = model;
+        self.session_id = session_id;
+        self.permission_mode = self.session.permission_mode;
+    }
+
+    fn follow(self: *WebAbi, app: *app_mod.App) abi_session.Error!void {
+        if (!std.mem.eql(u8, self.session.model, app.activeModel())) try self.session.setModel(app.activeModel());
+        const code = permissionCode(app.permMode());
+        if (code != modeCode(self.session.permission_mode)) try self.session.setPermissionMode(code);
+        try self.publish();
+    }
+};
+
+fn permissionCode(mode: anytype) u32 {
+    return switch (mode) {
+        .default, .prompt => sdk.types.PERMISSION_DEFAULT,
+        .accept_edits => sdk.types.PERMISSION_ACCEPT_EDITS,
+        .auto => sdk.types.PERMISSION_AUTO,
+        .dont_ask => sdk.types.PERMISSION_DONT_ASK,
+        .bypass_permissions, .bypass => sdk.types.PERMISSION_FULL_ACCESS,
+    };
+}
+
+fn modeCode(mode: sdk.protocol.PermissionMode) u32 {
+    return switch (mode) {
+        .default => sdk.types.PERMISSION_DEFAULT,
+        .accept_edits => sdk.types.PERMISSION_ACCEPT_EDITS,
+        .auto => sdk.types.PERMISSION_AUTO,
+        .dont_ask => sdk.types.PERMISSION_DONT_ASK,
+        .full_access => sdk.types.PERMISSION_FULL_ACCESS,
+    };
+}
+
+fn modeName(mode: sdk.protocol.PermissionMode) []const u8 {
+    return switch (mode) {
+        .full_access => "bypass_permissions",
+        else => @tagName(mode),
+    };
+}
+
+const RunPolicy = struct {
+    const Stall = struct { mode: []const u8 };
+    stall_gate: ?Stall = null,
+    progress_updates_observe: bool,
+    background_job_notifications: bool = true,
+    project_instructions: bool = true,
+    session_start_date: bool = true,
+    defer_mcp_tools: bool = true,
+    harnessmm: bool,
+    rsi: bool,
+};
+
+fn runPolicyJson(app: *app_mod.App, gpa: std.mem.Allocator) error{OutOfMemory}![]u8 {
+    const stall = @import("metacodes-internal").core.stall_gate.modeFor(app.config.stall_gate, .interactive);
+    const policy: RunPolicy = .{
+        .stall_gate = if (stall) |mode| .{ .mode = @tagName(mode) } else null,
+        .progress_updates_observe = app.config.progress_updates_observe,
+        .harnessmm = app.config.harnessmm,
+        .rsi = app.config.rsi,
+    };
+    return std.json.Stringify.valueAlloc(gpa, policy, .{ .emit_null_optional_fields = false });
+}
+
+pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_runtime.Started, wb: *WebBackend) !*abi_session.Session {
+    const policy = try runPolicyJson(app, gpa);
+    defer gpa.free(policy);
+    const provider_code: u32, const base_url: []const u8 = switch (app.config.provider_kind) {
+        .anthropic => .{ sdk.types.PROVIDER_ANTHROPIC, app.api_client.base_url },
+        .openai => .{ sdk.types.PROVIDER_OPENAI, app.openai_client.?.base_url orelse "" },
+        .gemini => .{ sdk.types.PROVIDER_GEMINI, app.gemini_client.?.base_url },
+        .bedrock => return error.ProviderNotOnAbi,
+    };
+    const project_dir = app.project_dir_or_empty();
+    return abi_session.Session.open(gpa, kernel.api, kernel.runtime, .{
+        .provider_kind_code = provider_code,
+        .protocol_kind_code = if (app.config.provider_kind == .openai and app.config.openai_protocol == .responses) sdk.types.OPENAI_PROTOCOL_RESPONSES else sdk.types.PROTOCOL_DEFAULT,
+        .permission_mode_code = permissionCode(app.permMode()),
+        .api_key = app.api_key,
+        .base_url = base_url,
+        .workspace_root = if (project_dir.len > 0) project_dir else app.cwdAbs(),
+        .workspace_home = app.homeDir(),
+        .model = app.activeModel(),
+        .allowed_tools = &host_tools.builtin,
+        .saved_session_id = if (app.config.resume_session != null) app.session_id.asSlice() else "",
+        .run_policy_json = policy,
+    }, abi_host.host(wb));
+}
+
+pub fn startAbiSubmission(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_alloc: std.mem.Allocator, submission: *const Submission) bool {
+    if (!applySubmissionConfig(app, wb, web_alloc, submission)) return false;
+    abi.follow(app) catch {
+        journalRejected(wb, submission, abi.session.lastRefusal());
+        return false;
+    };
+    const run_id = wb.beginRun();
+    wb.journalHost(.{ .user_message = .{ .run_id = run_id, .text = submission.text } });
+    return true;
+}
+
+const unavailable_verbs = [_][]const u8{ "commit", "review", "init", "retry", "edit", "effort", "add-dir" };
+
+pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_alloc: std.mem.Allocator, cmd: []const u8, batch: *CommandBatch) void {
+    const trimmed = std.mem.trim(u8, cmd, " \t\r\n");
+    switch (session_service_mod.service_intent.parse(trimmed)) {
+        .shell => |command| if (command.len > 0) {
+            const result = abi.session.runShell(web_alloc, command) catch |err| {
+                wb.journalHost(.{ .command_result = .{ .command = "shell", .ok = false, .error_name = @errorName(err), .message = nonEmpty(abi.session.lastRefusal()) } });
+                return;
+            };
+            defer web_alloc.free(result);
+            const parsed = std.json.parseFromSlice(struct { result: []const u8 }, web_alloc, result, .{ .ignore_unknown_fields = true }) catch {
+                wb.journalHost(.{ .command_result = .{ .command = "shell", .ok = false, .error_name = "InvalidShellResult" } });
+                return;
+            };
+            defer parsed.deinit();
+            journalShellResult(wb, web_alloc, command, parsed.value.result);
+            return;
+        },
+        .prompt => {
+            batch.run_planned = true;
+            batch.addEcho(web_alloc, trimmed, null);
+            wb.journalHost(.{ .command_result = .{ .command = "prompt", .ok = true, .message = "queued for run" } });
+            return;
+        },
+        .command => |command| {
+            if (std.mem.eql(u8, command.verb, "compact") and command.args.len == 0) {
+                abiCompactResult(abi, wb);
+                return;
+            }
+            for (unavailable_verbs) |verb| if (std.mem.eql(u8, verb, command.verb)) {
+                var buf: [128]u8 = undefined;
+                wb.journalHost(.{ .command_result = .{
+                    .command = command.verb,
+                    .ok = false,
+                    .error_name = "CommandUnsupported",
+                    .message = std.fmt.bufPrint(&buf, "not available yet on this session: /{s}", .{command.verb}) catch "not available yet on this session",
+                } });
+                return;
+            };
+        },
+        else => {},
+    }
+    _ = execCommand(app, wb, web_alloc, trimmed, batch);
+    abi.follow(app) catch |err| log.err("web", "the ABI session did not follow {s}: {s}: {s}", .{ trimmed, @errorName(err), abi.session.lastRefusal() });
+}
+
+fn nonEmpty(text: []const u8) ?[]const u8 {
+    return if (text.len > 0) text else null;
+}
+
+fn abiCompactResult(abi: *WebAbi, wb: *WebBackend) void {
+    abi.compacts += 1;
+    const result = abi.session.compact(abi.compacts) catch |err| {
+        wb.journalHost(.{ .command_result = .{ .command = "compact", .ok = false, .error_name = @errorName(err), .message = nonEmpty(abi.session.lastRefusal()) } });
+        return;
+    };
+    var buf: [128]u8 = undefined;
+    const ok = result.outcome_code != sdk.types.COMPACT_ABORTED;
+    const message = switch (result.outcome_code) {
+        sdk.types.COMPACT_NO_CHANGE => "nothing to compact",
+        sdk.types.COMPACT_ABORTED => "compact aborted",
+        else => std.fmt.bufPrint(&buf, "compacted ({d} → {d} context tokens)", .{ result.before_context_tokens, result.after_context_tokens }) catch "compacted",
+    };
+    wb.journalHost(.{ .command_result = .{ .command = "compact", .ok = ok, .error_name = if (ok) null else "CompactAborted", .message = message } });
+}
+
+const AbortWatch = struct {
+    session: *abi_session.Session,
+    abort: *const AbortSignal,
+    run_id: u64,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn watch(self: *AbortWatch) void {
+        while (!self.done.load(.acquire)) {
+            if (self.abort.isAborted()) self.session.abort(self.run_id);
+            time.sleepMs(20);
+        }
+    }
+};
+
+pub fn runAbi(session: *abi_session.Session, abort: *const AbortSignal, run_id: u64, text: []const u8) abi_session.Error!sdk.types.RunResultV1 {
+    var watcher: AbortWatch = .{ .session = session, .abort = abort, .run_id = run_id };
+    const thread = @import("platform").thread.spawn(.waiter, AbortWatch.watch, .{&watcher}) catch |err| blk: {
+        log.warn("web", "interrupt watcher unavailable: {s}", .{@errorName(err)});
+        break :blk null;
+    };
+    defer if (thread) |t| {
+        watcher.done.store(true, .release);
+        t.join();
+    };
+    var options = std.mem.zeroes(sdk.types.RunOptionsV1);
+    options.struct_size = @sizeOf(sdk.types.RunOptionsV1);
+    options.max_turns = 400;
+    return session.runText(run_id, text, options);
+}
+
+pub fn modelErrorView(failure: sdk.protocol.ModelError) model_error.Detail.View {
+    const View = model_error.Detail.View;
+    return .{
+        .category = std.meta.stringToEnum(@FieldType(View, "category"), @tagName(failure.category)) orelse .unknown,
+        .code = failure.code,
+        .type = failure.type,
+        .message = failure.message,
+        .http_status = failure.http_status,
+        .request_id = failure.request_id,
+        .retry = std.meta.stringToEnum(@FieldType(View, "retry"), @tagName(failure.retry)) orelse .unknown,
+        .retry_after_ms = failure.retry_after_ms,
+        .attempts = failure.attempts,
+        .truncated = failure.truncated,
+    };
+}
+
 /// 跑 web 会话直到退出(空闲期 SIGINT)。返回进程退出码。`surface` = bind 地址/端口、
 /// token、/health 版本(main 解析 flag+env,#251-#253)。
 pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.Surface) !u8 {
+    _ = allocator;
+    const kernel = kernel_runtime.started() orelse return error.RuntimeNotStarted;
     // web 侧资源统一 c_allocator:emit/journal/HTTP 连接线程并发分配,必须线程安全,
     // 不依赖调用方传入的 allocator 是否线程安全。生命周期 = 本函数,deinit 成对。
     const web_alloc = std.heap.c_allocator;
 
     var journal = EventJournal.init(web_alloc);
     defer journal.deinit();
-    // U5 B2:session_lifecycle.created 作 journal 第一条(seq 0)——事件流建立点，
-    // 任何后来 attach 的客户端(since=0/快照重放)都见 session 边界起点。
-    journalSessionLifecycle(&journal, web_alloc, .{ .created = app.session_id.asSlice() });
     var wb = WebBackend.init(web_alloc, &journal);
     defer wb.deinit();
     wb.abort = &app.abort;
-    wb.usage_totals = &app.usage; // /state 的 token/cost 数据源(backend 累计,全仓惯例)
+    wb.usage_totals = &app.usage;
+
+    const session = openAbiSession(app, web_alloc, kernel, &wb) catch |err| {
+        log.err("web", "the agent kernel refused the web session: {s}", .{@errorName(err)});
+        return err;
+    };
+    defer session.close();
+    var abi = WebAbi{ .gpa = web_alloc, .session = session };
+    defer abi.deinit();
+    try abi.publish();
+
+    // U5 B2:session_lifecycle.created 作 journal 第一条(seq 0)——事件流建立点，
+    // 任何后来 attach 的客户端(since=0/快照重放)都见 session 边界起点。
+    journalSessionLifecycle(&journal, web_alloc, .{ .created = abi.session_id });
     var inbox = SubmissionQueue.init(web_alloc);
     defer inbox.deinit();
     var generating_flag = std.atomic.Value(bool).init(false);
-    var state_src = StateSource{ .app = app, .wb = &wb, .inbox = &inbox, .journal = &journal, .generating = &generating_flag };
+    var state_src = StateSource{ .app = app, .wb = &wb, .inbox = &inbox, .journal = &journal, .generating = &generating_flag, .abi = &abi };
 
     // U4 A4:装配 config 变更 sink(model/mode/dirs/reasoning 变更 → journal → SSE)。
     // setConfigEventSink 同步设 App sink + permission_ctx.event_sink(mode),并 **seed snapshot_cache**。
@@ -511,135 +793,74 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
     defer journal.close();
     // U5 B2:closed 在 journal.close() **之前** emit(LIFO:此 defer 后注册→先运行)——
     // SSE 客户端在 session_closed 传输帧前先收到 journal 里的 lifecycle.closed 事件。
-    defer journalSessionLifecycle(&journal, web_alloc, .{ .closed = app.session_id.asSlice() });
+    defer journalSessionLifecycle(&journal, web_alloc, .{ .closed = abi.session_id });
 
     srv.announce("metacodes web UI");
 
-    // 权限询问也走 web 对话框(prompt.ask 读 permission_ctx.ui_requester)。
-    app.permission_ctx.ui_requester = wb.requester();
-    defer app.permission_ctx.ui_requester = null;
-
     var exit_code: u8 = 0;
-    var lead_mail = session_service_mod.LeadMail{};
 
     outer: while (true) {
-        // ── 斜杠命令:driver 线程独占执行(唯一 conversation/allocator toucher,无并发)。
-        // HTTP 线程只入队(见 StateSource.command);此处执行 → journal command_result。
-        // U11:命令可携带 run 计划(/commit /review /init /retry;append 已在 service 内
-        // 完成)→ 本轮直接跑 agent_loop,不等 inbox;多条计划合并一轮 run(对话已含全部注入),
-        // 这一批命令全部跑完才 beginPlannedRun(Run 的行连续,见 CommandBatch)。
         var batch: CommandBatch = .{};
         defer batch.deinit(web_alloc);
         while (inbox.popCommand()) |c| {
             defer web_alloc.free(c);
             // 命令执行期也亮 generating:`!cmd` 可长时间阻塞 driver,不亮则 /interrupt 被
-            // 409 门挡死(浏览器 Stop 失效)。中断的残留 abort 由既有复位路径消化
-            // (空闲分支的残留 reset / run 后的 user_interrupt reset)。
+            // 409 门挡死(浏览器 Stop 失效)。
             generating_flag.store(true, .release);
             defer generating_flag.store(false, .release);
-            _ = execCommand(app, &wb, web_alloc, c, &batch);
+            execAbiCommand(app, &abi, &wb, web_alloc, c, &batch);
         }
-        // 命令期被 Stop 打断(如中断长 `!cmd`)的残留 interrupt 在此复位——否则紧随的
-        // pending run / inbox 消息会被 already-aborted 即刻吞掉(S1 同类)。SIGINT 不复位;
-        // 若 SIGINT 恰在残留 interrupt 存续期到达(first-reason-wins 遮蔽),该次按键随
-        // 复位丢失、下一次生效——与既有空闲/run 后复位点的语义一致,可接受。
         if (app.abort.isAborted() and app.abort.reason() == .user_interrupt) app.abort.reset();
 
+        var prompt: std.ArrayList(u8) = .empty;
+        defer prompt.deinit(web_alloc);
+        var msg: ?Submission = null;
+        defer if (msg) |*m| m.deinit(web_alloc);
         if (batch.run_planned) {
+            for (batch.echoes.items, 0..) |echo, i| {
+                if (i > 0) prompt.appendSlice(web_alloc, "\n\n") catch {};
+                prompt.appendSlice(web_alloc, echo.text) catch {};
+            }
             beginPlannedRun(&wb, &batch);
         } else {
             // ── 空闲期:等消息 ──────────────────────────────────────────────
             // abort 二义:user_ctrl_c=真 SIGINT(退出进程)vs user_interrupt=浏览器 Stop
-            // (只中断 run)。空闲期若 flag 亮:SIGINT → 退出;残留的 interrupt(门 race 漏进
-            // 来的)→ 复位丢弃,继续等。
-            var msg = inbox.popFront() orelse idle: {
+            // (只中断 run)。空闲期若 flag 亮:SIGINT → 退出;残留的 interrupt → 复位丢弃,继续等。
+            msg = inbox.popFront() orelse {
                 if (app.abort.isAborted()) {
                     if (app.abort.reason() == .user_ctrl_c) break :outer;
-                    app.abort.reset(); // 残留 interrupt,不退出
+                    app.abort.reset();
                 }
-                // #277: a teammate's reply is the lead's next turn.
-                if (lead_mail.take(app, web_alloc)) |text| break :idle Submission{ .text = text };
                 time.sleepMs(50);
                 continue;
             };
-            defer msg.deinit(web_alloc);
-            // 消息自带的 model/permission_mode 在本轮开跑前原子应用,再 beginRun + 回显
-            // user_message;prompt 提交经 service.submitPrompt(clearActiveSkill + append 与
-            // TUI 同源)。应用失败 → message_rejected,不起 Run。
-            if (!startSubmission(app, &wb, web_alloc, &msg)) continue;
+            if (!startAbiSubmission(app, &abi, &wb, web_alloc, &msg.?)) continue;
         }
-        // 自此到 announceRunFinished/announceRunFailed 是一个 Run:每条出口都写它的 run_done。
+        const text = if (msg) |*m| m.text else prompt.items;
+        // 自此到 run_done 是一个 Run:每条出口都写它的 run_done。
         generating_flag.store(true, .release);
         defer generating_flag.store(false, .release);
 
-        var lease_report: run_journal.OpenReport = .{};
-        var lease_text: [512]u8 = undefined;
-        const run_control: ?*project_activation.RunControl = if (app.sessionDir()) |dir|
-            project_activation.RunControl.init(
-                allocator,
-                dir,
-                app.session_id,
-                if (app.project_dir_or_empty().len > 0) app.project_dir_or_empty() else app.cwdAbs(),
-                &app.abort,
-                &lease_report,
-            ) catch |err| {
-                log.err("web", "run control failed closed: {s}: {s}", .{
-                    @errorName(err),
-                    run_journal.describeRefusal(&lease_text, err, &lease_report) orelse "",
-                });
-                announceRunFailed(&wb, @errorName(err));
-                exit_code = 1;
-                continue;
-            }
-        else
-            null;
-        defer if (run_control) |control| control.deinit();
-        if (run_control != null) if (lease_report.unfinished) |abandoned|
-            log.warn("web", "{s}", .{run_journal.describeAbandoned(&lease_text, &abandoned)});
-        if (run_control) |control| control.requireDetachedIdle(
-            (if (app.jobs) |*jobs| jobs.runningCountForOwner(app.session_id) else 0) +|
-                (if (app.agent_jobs) |*jobs| jobs.runningCountForSession(app.session_id) else 0),
-            app.swarm.hasTeam(),
-        ) catch |err| {
-            control.finishRun(@errorName(err)) catch {};
-            log.err("web", "project rules rejected detached workers: {s}", .{@errorName(err)});
+        const result = runAbi(session, &app.abort, wb.runId(), text) catch |err| {
+            log.err("web", "ABI run failed: {s}: {s}", .{ @errorName(err), session.lastRefusal() });
             announceRunFailed(&wb, @errorName(err));
             exit_code = 1;
             continue;
         };
-
-        // scoped 自动召回(对齐 headless.zig:按请求装配相关记忆,cache-safe 尾注入)
-        const scoped_recall = if (app.kg) |*k| (@import("metacodes-internal").kg.scoped_recall.build(allocator, k, &app.conversation, &app.abort, .{ .advisor = app.jevAdvisor() }) catch null) else null;
-        defer if (scoped_recall) |s| allocator.free(s);
-
-        var options = webHostedOptions(app, &wb, scoped_recall);
-        options.control.tool_observer = if (run_control) |control| control.observer() else null;
-        options.control.execution_boundary = if (run_control) |control| control.executionBoundary() else null;
-        options.control.project_rule_gate = if (run_control) |control| control.formalGate() else null;
-        var model_failure: ?model_error.Detail = null;
-        options.model_error_out = &model_failure;
-        const result = session_service_mod.runHosted(app, options, wb.sink(), null, allocator) catch |err| {
-            if (run_control) |control| control.finishRun(@errorName(err)) catch |finish_err| {
-                log.err("web", "run control finish failed: {s}", .{@errorName(finish_err)});
-            };
-            log.err("web", "agent_loop failed: {s}", .{@errorName(err)});
-            announceRunFailed(&wb, @errorName(err));
+        abi.publish() catch {};
+        const stop = sdk.types.StopReason.fromCode(result.stop_reason_code) catch {
+            announceRunFailed(&wb, "UnknownStopReason");
             exit_code = 1;
             continue;
         };
-        if (run_control) |control| control.finishRun(@tagName(result.stop_reason)) catch |err| {
-            log.err("web", "run control finish failed: {s}", .{@errorName(err)});
-            announceRunFailed(&wb, @errorName(err));
-            exit_code = 1;
-            continue;
-        };
-
-        app.persistTranscript();
-        announceRunFinished(&wb, @tagName(result.stop_reason), if (model_failure) |*detail| detail else null);
+        var arena_state = std.heap.ArenaAllocator.init(web_alloc);
+        defer arena_state.deinit();
+        const failure = session.lastModelError(arena_state.allocator());
+        wb.endRun(.{ .stop_reason = @tagName(stop), .model_error = if (failure) |detail| modelErrorView(detail) else null });
 
         // run 因 abort 结束:据 reason 决定退出还是继续(复位供下一轮)。
         // user_ctrl_c=生成期真 SIGINT → 退出;user_interrupt=浏览器 Stop → 继续。
-        if (result.stop_reason == .aborted) {
+        if (stop == .aborted) {
             if (app.abort.reason() == .user_ctrl_c) break :outer;
             app.abort.reset();
         }

@@ -71,6 +71,19 @@ const EnvGuard = struct {
     }
 };
 
+fn resetKernelProcess() void {
+    @import("agentcore-abi").runtime_settings.resetForTest();
+    @import("metacodes-base").util.state_root.resetForTest();
+    @import("metacodes-base").util.toolchain.resetLayoutForTest();
+    @import("metacodes-internal").core.context_caps.configureStateRoot("");
+}
+
+fn stopKernel() void {
+    cc.kernel_runtime.stop();
+    @import("platform").process.stopSharingSpawnLockForTest();
+    resetKernelProcess();
+}
+
 /// A real App over a temporary HOME/state root, talking to a MockServer.
 /// Set up in place: the App keeps pointers to `arena` and `io_rt`.
 const AppFixture = struct {
@@ -120,6 +133,9 @@ const AppFixture = struct {
 
         self.io_rt = @import("platform").signal.threadedIo(allocator, .{});
         errdefer self.io_rt.deinit();
+        resetKernelProcess();
+        try cc.kernel_runtime.start(.{ .state_dir = root, .release_layout = false, .quiet_stderr = true, .builtin_tools = &cc.host_tools.builtin, .progress_updates = config.progress_updates });
+        errdefer stopKernel();
         self.app = try cc.app_module.App.init(allocator, self.io_rt.io(), config, "test-key");
     }
 
@@ -137,6 +153,7 @@ const AppFixture = struct {
 
     fn deinit(self: *AppFixture) void {
         self.app.deinit();
+        stopKernel();
         self.io_rt.deinit();
         self.mock.stop();
         self.restoreGuards();
@@ -159,13 +176,10 @@ const AppFixture = struct {
         try std.testing.expectEqualStrings(model, stored.selected_model orelse return error.TestExpectedSavedModel);
     }
 
-    fn conversationHas(self: *AppFixture, text: []const u8) bool {
-        for (self.app.conversation.messages.items) |m| {
-            if (m.role != .user) continue;
-            for (m.blocks) |b| switch (b) {
-                .text => |t| if (std.mem.indexOf(u8, t, text) != null) return true,
-                else => {},
-            };
+    fn providerSaw(self: *AppFixture, text: []const u8) bool {
+        for (0..self.mock.requestCount()) |index| {
+            const captured = self.mock.requestAt(index) orelse continue;
+            if (std.mem.indexOf(u8, captured.body(), text) != null) return true;
         }
         return false;
     }
@@ -438,9 +452,47 @@ test "L2 web: message model/permission_mode apply before the turn, in order, wit
 
     try web.stop();
     stopped = true;
-    try std.testing.expect(fx.conversationHas("turn one"));
-    try std.testing.expect(fx.conversationHas("turn two"));
-    try std.testing.expect(fx.conversationHas("turn three"));
+    try std.testing.expect(fx.providerSaw("turn one"));
+    try std.testing.expect(fx.providerSaw("turn two"));
+    try std.testing.expect(fx.providerSaw("turn three"));
+}
+
+test "L2 web over ABI: run() answers a posted message on an ABI Session with user_message, its text and run_done" {
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    var stopped = false;
+    defer if (!stopped) web.stop() catch {};
+
+    var before = try getState(a, web.port);
+    defer before.deinit();
+    try std.testing.expectEqual(@as(usize, 24), before.str("session_id").len);
+    const ack = try postMessage(a, web.port, "{\"text\":\"hello abi\"}");
+    defer a.free(ack);
+    try std.testing.expect(std.mem.indexOf(u8, ack, "200 OK") != null);
+
+    const sse = try eventsFrom(a, web.port, &before, "\"run_done\"");
+    defer a.free(sse);
+    const lines = try dataLines(a, sse);
+    defer a.free(lines);
+    const user = try expectLine(lines, "{\"v\":1,\"type\":\"user_message\",\"data\":{\"run_id\":1,\"trace_id\":null,\"text\":\"hello abi\",\"replaces\":null}}");
+    const text = try expectLine(lines, "{\"v\":1,\"type\":\"text_chunk\",\"run_id\":1,\"data\":\"done here\"}");
+    const done = try expectLine(lines, "{\"v\":1,\"type\":\"run_done\",\"data\":{\"run_id\":1,\"trace_id\":null,\"stop_reason\":\"end_turn\",\"error_name\":null,\"model_error\":null}}");
+    try std.testing.expect(user < text and text < done);
+
+    var after = try getState(a, web.port);
+    defer after.deinit();
+    try std.testing.expectEqualStrings(before.str("session_id"), after.str("session_id"));
+    try std.testing.expectEqual(@as(i64, 7), after.int("input_tokens"));
+    try std.testing.expect(!after.field("generating").bool);
+    try std.testing.expect(fx.providerSaw("hello abi"));
+
+    try web.stop();
+    stopped = true;
 }
 
 /// A stream frame carrying a business code this codebase has never heard of.
@@ -557,10 +609,10 @@ test "L2 web: a refused field queues nothing; an unusable model applies neither 
 
     try web.stop();
     stopped = true;
-    try std.testing.expect(!fx.conversationHas("turn three"));
-    try std.testing.expect(!fx.conversationHas("bad mode"));
-    try std.testing.expect(!fx.conversationHas("bad model"));
-    try std.testing.expect(!fx.conversationHas("bad key"));
+    try std.testing.expect(!fx.providerSaw("turn three"));
+    try std.testing.expect(!fx.providerSaw("bad mode"));
+    try std.testing.expect(!fx.providerSaw("bad model"));
+    try std.testing.expect(!fx.providerSaw("bad key"));
 }
 
 test "L2 web: /state seq grows across a run; pending_request_id names the open question, then 0" {
@@ -693,7 +745,7 @@ test "L2 web: a mode the settings disable is refused on a message and by /mode, 
     try fx.expectLoginModel(START_MODEL);
     try web.stop();
     stopped = true;
-    try std.testing.expect(!fx.conversationHas("escalate"));
+    try std.testing.expect(!fx.providerSaw("escalate"));
     try std.testing.expectEqual(core.types_mod.PermissionMode.default, fx.app.permMode());
 }
 
@@ -1396,11 +1448,14 @@ test "L2 web: every journal line is wire v1 and a Run's lines carry its run_id, 
     var stopped = false;
     defer if (!stopped) web.stop() catch {};
 
+    var opened = try getState(a, web.port);
+    defer opened.deinit();
+    const web_session_id = opened.str("session_id");
     var sse: []u8 = &.{};
     const lines = try driveWireScenario(a, web.port, write_path, &sse);
     defer a.free(sse);
     defer a.free(lines);
-    try expectWireScenario(a, lines, fx.app.session_id.asSlice());
+    try expectWireScenario(a, lines, web_session_id);
 
     try web.stop();
     stopped = true;

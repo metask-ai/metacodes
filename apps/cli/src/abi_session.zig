@@ -15,6 +15,7 @@ pub const Config = struct {
     saved_session_id: []const u8 = "",
     run_policy_json: []const u8 = "{}",
     reload_hooks: bool = true,
+    protocol_kind_code: u32 = wire.PROTOCOL_DEFAULT,
 };
 
 pub const Host = struct {
@@ -62,6 +63,7 @@ pub const Session = struct {
         host_config.base_url = sdk.bytesView(config.base_url);
         host_config.workspace_root = sdk.bytesView(config.workspace_root);
         host_config.workspace_home = sdk.bytesView(config.workspace_home);
+        host_config.protocol_kind_code = config.protocol_kind_code;
         if (tools.len > 0) {
             host_config.allowed_tools = tools.ptr;
             host_config.allowed_tool_count = tools.len;
@@ -156,6 +158,26 @@ pub const Session = struct {
         const status = self.api.sessionControl().updatePermissionMode()(self.handle, code, &diagnostic);
         try self.settle(status, &diagnostic);
         try self.refresh();
+    }
+
+    pub fn compact(self: *Session, operation_id: u64) Error!wire.CompactResultV1 {
+        var result = std.mem.zeroes(wire.CompactResultV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const status = self.api.sessionControl().compact()(self.handle, operation_id, &result, &diagnostic);
+        try self.settle(status, &diagnostic);
+        return result;
+    }
+
+    pub fn runShell(self: *Session, gpa: std.mem.Allocator, command: []const u8) Error![]u8 {
+        const request = try std.json.Stringify.valueAlloc(gpa, .{ .command = command }, .{});
+        defer gpa.free(request);
+        var result = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&result);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const status = self.api.session().runShell()(self.handle, sdk.bytesView(request), &result, &diagnostic);
+        try self.settle(status, &diagnostic);
+        const bytes = if (result.ptr) |ptr| ptr[0..@intCast(result.len)] else return error.Refused;
+        return gpa.dupe(u8, bytes);
     }
 
     pub fn setRunPolicy(self: *Session, policy_json: []const u8) Error!void {

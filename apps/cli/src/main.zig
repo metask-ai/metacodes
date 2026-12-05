@@ -243,12 +243,19 @@ const Terminal = struct {
 
     fn startKernel(allocator: std.mem.Allocator, config: *const types.Config, quiet_stderr: bool) void {
         const preview_setting = @import("metacodes-internal").core.file_config.resolvePreview(allocator, config.state_root, config.preview) catch config.preview;
+        const web = config.web_port != null and config.serve_port == null;
+        var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
         kernel_runtime.start(.{
             .state_dir = config.state_root,
             .release_layout = build_options.release_layout,
             .verbose = config.verbose,
             .quiet_stderr = quiet_stderr,
             .preview_bits = kernel_runtime.previewBits(preview_setting.features()),
+            .builtin_tools = if (web) &host_tools.builtin else &.{},
+            .enable_teams = web and config.agent_teams,
+            .progress_updates = web and config.progress_updates,
+            .telemetry_on = web,
+            .kg_service_executable = if (web) (@import("platform").paths.selfExeRealPath(&exe_buf) orelse "") else "",
         }) catch std.process.exit(2);
     }
 
