@@ -1,59 +1,47 @@
 {
-  "schema": "metacodes.agentcore-releases/v1",
+  "schema": "metacodes.agentcore-releases/v2",
   "releases": [
     {
       "version": "0.13.0",
       "abi_version": 1,
       "abi_revision": 26,
       "input_digest": "ec42b1f7b276f67966f37a276b7bdd1d13d41fbdba08d8e6d43553a8130c44e4",
-      "main_releases": [
-        "0.10.0"
-      ]
+      "tag": "0.10.0"
     },
     {
       "version": "0.14.0",
       "abi_version": 1,
       "abi_revision": 26,
       "input_digest": "6484123a91266de2612e958f62cb9122d2fa571ec389ee4af5898f04387a202c",
-      "main_releases": [
-        "0.11.0"
-      ]
+      "tag": "0.11.0"
     },
     {
       "version": "0.15.0",
       "abi_version": 1,
       "abi_revision": 28,
       "input_digest": "1e608bc657c8b8bc656e637399bae7031fe8c66a65f159842ad99e2fcf9a9408",
-      "main_releases": [
-        "0.12.0"
-      ]
+      "tag": "0.12.0"
     },
     {
       "version": "0.16.0",
       "abi_version": 1,
       "abi_revision": 29,
       "input_digest": "3d3d53d9daa2accae85bc01bf5e5eba9e58cdf55429c99787c8768e135e2200a",
-      "main_releases": [
-        "0.13.0"
-      ]
+      "tag": "0.13.0"
     },
     {
       "version": "0.17.0",
       "abi_version": 1,
       "abi_revision": 29,
       "input_digest": "8ed7f0a4c34369338678bb24902b604dc57e0afe74d82cd8131304a6b3cb5a23",
-      "main_releases": [
-        "0.14.0"
-      ]
+      "tag": "0.14.0"
     },
     {
       "version": "0.18.0",
       "abi_version": 1,
       "abi_revision": 29,
       "input_digest": "85fb14a260e5e25b46b9f011519b1c29a3cd3d2d93b397647dd844bb41b677a7",
-      "main_releases": [
-        "0.15.0"
-      ]
+      "tag": "0.15.0"
     }
   ]
 }

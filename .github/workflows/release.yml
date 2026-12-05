@@ -14,11 +14,11 @@ on:
   # also dispatches this workflow explicitly; the trigger serves hand-pushed
   # tags. Pre-releases stay on workflow_dispatch with dry_run.
   push:
-    tags: ["[0-9]+.[0-9]+.[0-9]+"]
+    tags: ["[0-9]+.[0-9]+.[0-9]+", "agentcore-v[0-9]+.[0-9]+.[0-9]+"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Ref to release: the bare X.Y.Z tag (stable) or a branch / full 40-hex commit SHA whose version is 0.x.y-dev (pre); actions/checkout rejects short SHAs"
+        description: "Ref to release: the bare X.Y.Z tag (metacodes), the agentcore-vX.Y.Z tag (AgentCore), or a branch / full 40-hex commit SHA (pre, both products); actions/checkout rejects short SHAs"
         required: true
         type: string
       dry_run:
@@ -56,7 +56,23 @@ jobs:
       actions: read
     outputs:
       sha: ${{ steps.source.outputs.sha }}
+      product: ${{ steps.product.outputs.product }}
     steps:
+      - name: Product released by this ref
+        id: product
+        shell: bash
+        run: |
+          set -euo pipefail
+          version='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+          if [[ "$RELEASE_REF" =~ ^agentcore-v${version}$ ]]; then
+            product=agentcore
+          elif [[ "$RELEASE_REF" =~ ^${version}$ ]]; then
+            product=metacodes
+          else
+            product=all
+          fi
+          echo "product=$product" >> "$GITHUB_OUTPUT"
+          printf 'Release product: `%s`\n' "$product" >> "$GITHUB_STEP_SUMMARY"
       - name: Identify a source already pinned by the event
         id: request
         env:
@@ -65,7 +81,7 @@ jobs:
         run: |
           set -euo pipefail
           ref=$REQUESTED_REF
-          if [[ "$ref" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+          if [[ "$ref" =~ ^(agentcore-v)?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             ref="refs/tags/$ref"
           fi
           if [[ -z "$ref" || "$ref" == "$GITHUB_REF" ]]; then
@@ -181,6 +197,7 @@ jobs:
       # archives the unit passes the same flags.
       RELEASE_SYMBOLS: ${{ matrix.os == 'Linux' && '-Drelease-symbols=true' || '' }}
       ZIG_TARGET: ${{ matrix.zig_target }}
+      RELEASE_PRODUCT: ${{ needs.release-source.outputs.product }}
     steps:
       - &checkout-release
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -289,12 +306,15 @@ jobs:
             exit 1
           fi
       - name: Stage, manifest and verify the release unit
+        if: env.RELEASE_PRODUCT != 'agentcore'
         run: zig build release:verify -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/release" $KERNEL_PINS -Dtarget=${{ matrix.cli_target }} $RELEASE_SYMBOLS
       # The executable needs no CPU feature, glibc or macOS newer than its
       # cli_target names (see the matrix); it fails here, before it is archived.
       - name: The executable needs no more than its target
+        if: env.RELEASE_PRODUCT != 'agentcore'
         run: python3 scripts/check_binary_baseline.py --target ${{ matrix.cli_target }} "$RUNNER_TEMP/release/bin/metacodes"
       - name: Installed prefix matches the release layout
+        if: env.RELEASE_PRODUCT != 'agentcore'
         run: python3 scripts/verify_install_prefix.py "$RUNNER_TEMP/release" --release --doctor
       # The same watchdog again, as agentcore-windows.yml runs this gate: at
       # the one-minute default the 0.2.1 Windows dry run killed an
@@ -303,7 +323,7 @@ jobs:
       # Windows x86_64. The ARM64 Linux and Intel macOS matrix entries above
       # run their entire release suite natively here.
       - name: Linux ARM64 cross-stage contract
-        if: matrix.os == 'Linux' && matrix.arch == 'X64'
+        if: matrix.os == 'Linux' && matrix.arch == 'X64' && env.RELEASE_PRODUCT != 'agentcore'
         run: |
           zig build tinykg:stage -Dtarget=aarch64-linux-musl
           zig build install -Dtarget=aarch64-linux-musl -Drelease-layout=true --prefix "$RUNNER_TEMP/stage-aarch64-linux"
@@ -311,32 +331,27 @@ jobs:
         run: zig build agentcore:gate -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe --test-timeout 5m
       - *check-release-tree
       - name: Archive (CLI unit)
+        if: env.RELEASE_PRODUCT != 'agentcore'
         run: zig build release:archive -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/release" $KERNEL_PINS -Dtarget=${{ matrix.cli_target }} $RELEASE_SYMBOLS -Drelease-archive-dir="$RUNNER_TEMP/dist"
       # What a user does with the archive: scripts/install.sh, then doctor.
       - name: The archive installs
+        if: env.RELEASE_PRODUCT != 'agentcore'
         shell: bash
         run: |
           set -euo pipefail
           sh scripts/install.sh --no-link --prefix "$RUNNER_TEMP/installed" "$RUNNER_TEMP"/dist/metacodes-*-${{ matrix.zig_target }}.tar.gz
           "$RUNNER_TEMP/installed/bin/metacodes" doctor --strict
-      # AgentCore ships with every release under its own version
-      # (doc/RELEASE_AUTOMATION_DESIGN.md §2a): this release builds it, or, when
-      # its inputs are unchanged, delivers the artifacts of the release that did.
-      - name: AgentCore release mode
-        run: python3 scripts/agentcore_release.py release-mode --github-env "$GITHUB_ENV"
+      # AgentCore is released under its own agentcore-vX.Y.Z tag
+      # (doc/RELEASE_AUTOMATION_DESIGN.md §2a); a main-project tag carries none of it.
       - name: Archive (AgentCore SDK)
-        if: env.AGENTCORE_REUSE_FROM == ''
+        if: env.RELEASE_PRODUCT != 'metacodes'
         run: zig build agentcore:archive -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/sdk" -Dagentcore-archive-dir="$RUNNER_TEMP/dist"
       - name: Language packages (Python wheel, Node package)
-        if: env.AGENTCORE_REUSE_FROM == ''
+        if: env.RELEASE_PRODUCT != 'metacodes'
         run: python3 scripts/agentcore_release.py package-languages --sdk-prefix "$RUNNER_TEMP/sdk" --dist "$RUNNER_TEMP/dist" --node
-      - name: Reuse the AgentCore artifacts
-        if: env.AGENTCORE_REUSE_FROM != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/agentcore_release.py fetch-reused --target ${{ matrix.zig_target }} --dist "$RUNNER_TEMP/dist"
       # The unit's archive and, on Linux, its symbols archive.
       - name: Archives are reproducible
+        if: env.RELEASE_PRODUCT != 'agentcore'
         shell: bash
         run: |
           set -euo pipefail
@@ -350,6 +365,7 @@ jobs:
       # unit, so a wrong pick fails the download; the note must also name the
       # matrix target. The SDK is picked by the same target.
       - name: install.sh picks this platform's archive
+        if: env.RELEASE_PRODUCT != 'agentcore'
         shell: bash
         run: |
           set -euo pipefail
@@ -397,6 +413,8 @@ jobs:
     needs: release-source
     timeout-minutes: 150
     runs-on: windows-latest
+    env:
+      RELEASE_PRODUCT: ${{ needs.release-source.outputs.product }}
     steps:
       - *checkout-release
       - *check-release-source
@@ -443,14 +461,17 @@ jobs:
             exit 1
           fi
       - name: Stage, manifest and verify the release unit
+        if: env.RELEASE_PRODUCT != 'agentcore'
         shell: cmd
         run: zig build release:verify -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\release" %KERNEL_PINS% -Dtarget=x86_64-windows-gnu
       # See build-posix: the Windows executable is built for the baseline CPU
       # (0.8.0's carried AVX-512) and held to it here.
       - name: The executable needs no more than its target
+        if: env.RELEASE_PRODUCT != 'agentcore'
         shell: cmd
         run: python scripts\check_binary_baseline.py --target x86_64-windows-gnu "%RUNNER_TEMP%\release\bin\metacodes.exe"
       - name: Installed prefix matches the release layout
+        if: env.RELEASE_PRODUCT != 'agentcore'
         shell: cmd
         run: python scripts\verify_install_prefix.py "%RUNNER_TEMP%\release" --release --doctor
       - name: AgentCore gate for the native target
@@ -458,30 +479,24 @@ jobs:
         run: zig build agentcore:gate -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe --test-timeout 5m
       - *check-release-tree
       - name: Archive (CLI unit)
+        if: env.RELEASE_PRODUCT != 'agentcore'
         shell: cmd
         run: zig build release:archive -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\release" %KERNEL_PINS% -Dtarget=x86_64-windows-gnu -Drelease-archive-dir="%RUNNER_TEMP%\dist"
       - name: The archive installs
+        if: env.RELEASE_PRODUCT != 'agentcore'
         shell: cmd
         run: for %%F in ("%RUNNER_TEMP%\dist\metacodes-*.zip") do powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 "%%F" -Prefix "%RUNNER_TEMP%\installed" -NoPath && "%RUNNER_TEMP%\installed\bin\metacodes.exe" doctor --strict
       # See build-posix. The Node addon does not support Windows yet.
-      - name: AgentCore release mode
-        shell: cmd
-        run: python scripts\agentcore_release.py release-mode --github-env "%GITHUB_ENV%"
       - name: Archive (AgentCore SDK)
-        if: env.AGENTCORE_REUSE_FROM == ''
+        if: env.RELEASE_PRODUCT != 'metacodes'
         shell: cmd
         run: zig build agentcore:archive -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\sdk" -Dagentcore-archive-dir="%RUNNER_TEMP%\dist"
       - name: Language packages (Python wheel)
-        if: env.AGENTCORE_REUSE_FROM == ''
+        if: env.RELEASE_PRODUCT != 'metacodes'
         shell: cmd
         run: python scripts\agentcore_release.py package-languages --sdk-prefix "%RUNNER_TEMP%\sdk" --dist "%RUNNER_TEMP%\dist"
-      - name: Reuse the AgentCore artifacts
-        if: env.AGENTCORE_REUSE_FROM != ''
-        shell: cmd
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python scripts\agentcore_release.py fetch-reused --target x86_64-windows-gnu --dist "%RUNNER_TEMP%\dist"
       - name: Archives are reproducible
+        if: env.RELEASE_PRODUCT != 'agentcore'
         shell: cmd
         run: zig build release:archive -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\release" %KERNEL_PINS% -Dtarget=x86_64-windows-gnu -Drelease-archive-dir="%RUNNER_TEMP%\dist-again" && for %%F in ("%RUNNER_TEMP%\dist\metacodes-*.zip") do fc /b "%%F" "%RUNNER_TEMP%\dist-again\%%~nxF" > nul
       - name: Full suite in release configuration
@@ -534,7 +549,9 @@ jobs:
         with:
           node-version: "24"
       - name: Stage the npm packages from the release archives
-        run: python3 scripts/npm_publish.py stage --dist "$RUNNER_TEMP/dist" --work "$RUNNER_TEMP/npm-work" --out "$RUNNER_TEMP/npm"
+        env:
+          RELEASE_PRODUCT: ${{ needs.release-source.outputs.product }}
+        run: python3 scripts/npm_publish.py stage --product "$RELEASE_PRODUCT" --dist "$RUNNER_TEMP/dist" --work "$RUNNER_TEMP/npm-work" --out "$RUNNER_TEMP/npm"
       - name: npm checks every package without publishing
         run: python3 scripts/npm_publish.py publish --packages "$RUNNER_TEMP/npm" --dry-run
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -555,6 +572,8 @@ jobs:
     # ephemeral token, and only to create a *draft*.
     permissions:
       contents: write
+    env:
+      RELEASE_PRODUCT: ${{ needs.release-source.outputs.product }}
     steps:
       - *checkout-release
       - *check-release-source
@@ -563,23 +582,28 @@ jobs:
           pattern: archives-*
           path: ${{ runner.temp }}/dist
           merge-multiple: true
-      - name: The ref must be a bare X.Y.Z tag at HEAD
+      - name: The ref must be a release tag at HEAD
         # A workflow_dispatch with dry_run=false on a branch or SHA ref (pre
         # channel) reaches this job and must stop here: only a tagged stable
         # version is ever drafted, and its version state must be consistent.
         run: |
           set -euo pipefail
-          if ! [[ "$RELEASE_REF" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "release ref '$RELEASE_REF' is not a bare X.Y.Z tag; pre-channel builds are never published" >&2; exit 1
+          if [ "$RELEASE_PRODUCT" = all ]; then
+            echo "release ref '$RELEASE_REF' is neither X.Y.Z nor agentcore-vX.Y.Z; pre-channel builds are never published" >&2; exit 1
           fi
-          test "$(git describe --tags --exact-match HEAD)" = "$RELEASE_REF"
+          git tag --points-at HEAD | grep -qxF "$RELEASE_REF"
           python3 scripts/check_version_state.py
-      - name: Require the CLI archive for every release platform
+      - name: Require the product's archive for every release platform
         shell: bash
         run: |
           set -euo pipefail
+          if [ "$RELEASE_PRODUCT" = agentcore ]; then
+            prefix="metask-agentcore-${RELEASE_REF#agentcore-v}"
+          else
+            prefix="metacodes-$RELEASE_REF"
+          fi
           for unit in x86_64-linux-gnu.tar.gz aarch64-linux-gnu.tar.gz x86_64-macos.tar.gz aarch64-macos.tar.gz x86_64-windows-gnu.zip; do
-            archive="metacodes-$RELEASE_REF-$unit"
+            archive="$prefix-$unit"
             if [[ ! -f "$RUNNER_TEMP/dist/$archive" ]]; then
               echo "::error::Missing release archive: $archive"
               exit 1
@@ -591,13 +615,23 @@ jobs:
       - name: Checksums of the published releases
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/agentcore_release.py fetch-published-sums --out "$RUNNER_TEMP/published"
+        run: python3 scripts/agentcore_release.py fetch-published-sums --out "$RUNNER_TEMP/published" --skip "$RELEASE_REF"
       - name: The deliverables are one consistent release
-        run: python3 scripts/agentcore_release.py verify-dist --dist "$RUNNER_TEMP/dist" --published-sums "$RUNNER_TEMP/published"
+        run: python3 scripts/agentcore_release.py verify-dist --product "$RELEASE_PRODUCT" --dist "$RUNNER_TEMP/dist" --published-sums "$RUNNER_TEMP/published"
       - name: SHA256SUMS over every archive
         run: python3 scripts/release_sums.py "$RUNNER_TEMP/dist" "$RELEASE_REF"
-      - name: Release notes from CHANGELOG.md
+      - name: Release notes from CHANGELOG.md (sdk/CHANGELOG.md for AgentCore)
         run: python3 scripts/release_notes.py "$RELEASE_REF" > "$RUNNER_TEMP/notes.md"
+      - name: Release title
+        run: |
+          set -euo pipefail
+          if [ "$RELEASE_PRODUCT" = agentcore ]; then
+            echo "RELEASE_TITLE=AgentCore ${RELEASE_REF#agentcore-v}" >> "$GITHUB_ENV"
+            echo "RELEASE_LATEST=false" >> "$GITHUB_ENV"
+          else
+            echo "RELEASE_TITLE=metacodes $RELEASE_REF" >> "$GITHUB_ENV"
+            echo "RELEASE_LATEST=true" >> "$GITHUB_ENV"
+          fi
       - name: Create or update the draft release (a human publishes it)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -613,10 +647,10 @@ jobs:
               echo "release $RELEASE_REF is already published; refusing to modify it" >&2; exit 1
             fi
             gh release upload "$RELEASE_REF" --clobber "$RUNNER_TEMP"/dist/*
-            gh release edit "$RELEASE_REF" --draft --title "metacodes $RELEASE_REF" --notes-file "$RUNNER_TEMP/notes.md"
+            gh release edit "$RELEASE_REF" --draft --latest="$RELEASE_LATEST" --title "$RELEASE_TITLE" --notes-file "$RUNNER_TEMP/notes.md"
           else
-            gh release create "$RELEASE_REF" --draft --verify-tag \
-              --title "metacodes $RELEASE_REF" \
+            gh release create "$RELEASE_REF" --draft --verify-tag --latest="$RELEASE_LATEST" \
+              --title "$RELEASE_TITLE" \
               --notes-file "$RUNNER_TEMP/notes.md" \
               "$RUNNER_TEMP"/dist/*
           fi

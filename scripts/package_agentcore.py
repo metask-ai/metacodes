@@ -5,8 +5,8 @@ Since #81 the archive core lives in `scripts/release_archive.py`, shared with
 the CLI release unit; this entry point keeps the SDK's command line
 (`package_agentcore.py <bundle_root> <output_dir>` and `--self-test`) and its
 identity (`--kind agentcore`). The channel gate is `release_archive.enforce_channel`:
-a stable SDK version archives only from the main-project release the ledger
-(`sdk/agentcore-releases.json`) names as the one that builds it.
+a stable SDK version archives only at the tag the ledger
+(`sdk/agentcore-releases.json`) names as the one that builds it, `agentcore-vX.Y.Z`.
 """
 from __future__ import annotations
 

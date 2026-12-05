@@ -115,8 +115,8 @@ class GitFacts:
 
     head_tag: str | None
     head_commit: str | None = None
-    # The main-project release the ledger says builds this AgentCore version.
-    agentcore_built_by: str | None = None
+    # The tag the ledger says builds this AgentCore version.
+    agentcore_tag: str | None = None
 
 
 def collect_git_facts(repo_root: Path, agentcore_version: str | None = None) -> GitFacts:
@@ -131,14 +131,14 @@ def collect_git_facts(repo_root: Path, agentcore_version: str | None = None) -> 
             return None
         return completed.stdout.strip() or None
 
-    built_by = None
+    agentcore_tag = None
     if agentcore_version is not None:
         entry = agentcore_contract.load_ledger(repo_root).by_version(agentcore_version)
-        built_by = None if entry is None else entry.built_by
+        agentcore_tag = None if entry is None else entry.tag
     return GitFacts(
         head_tag=git("describe", "--tags", "--exact-match", "HEAD"),
         head_commit=git("rev-parse", "HEAD"),
-        agentcore_built_by=built_by,
+        agentcore_tag=agentcore_tag,
     )
 
 
@@ -249,10 +249,10 @@ def enforce_channel(bundle: Bundle, git_facts: GitFacts | None) -> None:
     from a clean, tagged tree."""
     if bundle.channel == "pre":
         head_tag = None if git_facts is None else git_facts.head_tag
-        if bundle.kind == "agentcore" and head_tag is not None and agentcore_contract.BARE_RE.match(head_tag):
+        if bundle.kind == "agentcore" and head_tag is not None and agentcore_contract.RELEASE_TAG_RE.match(head_tag):
             raise ValueError(
                 f"AgentCore development version {bundle.version} on release tag {head_tag}: "
-                "a formal release carries a final AgentCore version (scripts/release_cut.py finalizes it)"
+                "a formal release carries a final AgentCore version (scripts/release_cut.py --agentcore finalizes it)"
             )
         return
     source = bundle.manifest.get("source") or {}
@@ -261,18 +261,18 @@ def enforce_channel(bundle: Bundle, git_facts: GitFacts | None) -> None:
     head_tag = None if git_facts is None else git_facts.head_tag
     if bundle.kind == "agentcore":
         head_commit = None if git_facts is None else git_facts.head_commit
-        built_by = None if git_facts is None else git_facts.agentcore_built_by
+        agentcore_tag = None if git_facts is None else git_facts.agentcore_tag
         if dirty is not False or not isinstance(commit, str) or commit != head_commit:
             raise ValueError(
                 f"stable AgentCore archives require a clean source tree at the manifest's commit "
                 f"(tree dirty={dirty!r}, manifest commit={commit!r}, HEAD={head_commit!r})"
             )
-        if head_tag is None or not agentcore_contract.BARE_RE.match(head_tag):
-            raise ValueError(f"stable AgentCore {bundle.version} archives only from a tagged main-project release (HEAD tag={head_tag!r})")
-        if built_by != head_tag:
+        if agentcore_tag is None:
+            raise ValueError(f"{agentcore_contract.LEDGER} has no AgentCore {bundle.version}; a stable archive is a released version")
+        if head_tag != agentcore_tag:
             raise ValueError(
-                f"AgentCore {bundle.version} is built by main-project release {built_by!r} according to "
-                f"{agentcore_contract.LEDGER}, not by {head_tag}: same version, same artifacts, so reuse them"
+                f"stable AgentCore {bundle.version} archives only at its tag {agentcore_tag} "
+                f"(the ledger's), not at HEAD tag {head_tag!r}"
             )
         return
     if dirty is not False or head_tag != bundle.version:
@@ -794,29 +794,30 @@ class ArchiveTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "dirty=True"):
                 write_archive(dirty, root / "out-dirty", "cli", GitFacts(head_tag="0.2.0"))
 
-    def test_stable_sdk_archives_only_from_the_main_release_that_builds_it(self) -> None:
+    def test_stable_sdk_archives_only_at_its_own_tag(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             bundle = _sdk_fixture(root, "linux", "x86_64-linux-gnu", version="0.13.0")
             for facts, message in (
                 (None, "clean source tree"),
-                (GitFacts(head_tag="0.10.0", head_commit="f" * 40, agentcore_built_by="0.10.0"), "clean source tree"),
-                (GitFacts(head_tag=None, head_commit=COMMIT, agentcore_built_by="0.10.0"), "tagged main-project release"),
-                (GitFacts(head_tag="0.10.0", head_commit=COMMIT, agentcore_built_by=None), "reuse them"),
-                (GitFacts(head_tag="0.10.1", head_commit=COMMIT, agentcore_built_by="0.10.0"), "reuse them"),
+                (GitFacts(head_tag="agentcore-v0.13.0", head_commit="f" * 40, agentcore_tag="agentcore-v0.13.0"), "clean source tree"),
+                (GitFacts(head_tag=None, head_commit=COMMIT, agentcore_tag="agentcore-v0.13.0"), "only at its tag"),
+                (GitFacts(head_tag="agentcore-v0.13.0", head_commit=COMMIT, agentcore_tag=None), "released version"),
+                (GitFacts(head_tag="0.10.0", head_commit=COMMIT, agentcore_tag="agentcore-v0.13.0"), "only at its tag"),
             ):
                 with self.assertRaisesRegex(ValueError, message):
                     write_archive(bundle, root / "out", "agentcore", facts)
-            archive, _ = write_archive(bundle, root / "out", "agentcore", GitFacts(head_tag="0.10.0", head_commit=COMMIT, agentcore_built_by="0.10.0"))
+            archive, _ = write_archive(bundle, root / "out", "agentcore", GitFacts(head_tag="agentcore-v0.13.0", head_commit=COMMIT, agentcore_tag="agentcore-v0.13.0"))
             self.assertEqual(archive.name, "metask-agentcore-0.13.0-x86_64-linux-gnu.tar.gz")
 
-    def test_a_development_sdk_refuses_a_release_tag(self) -> None:
+    def test_a_development_sdk_refuses_an_agentcore_release_tag(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             bundle = _sdk_fixture(root, "linux", "x86_64-linux-gnu")
             with self.assertRaisesRegex(ValueError, "development version"):
-                write_archive(bundle, root / "out", "agentcore", GitFacts(head_tag="0.10.0"))
-            write_archive(bundle, root / "out", "agentcore", GitFacts(head_tag=None))
+                write_archive(bundle, root / "out", "agentcore", GitFacts(head_tag="agentcore-v0.13.0"))
+            write_archive(bundle, root / "out", "agentcore", GitFacts(head_tag="0.10.0"))
+            write_archive(bundle, root / "out2", "agentcore", GitFacts(head_tag=None))
 
     def test_rejects_payload_hash_mismatch_and_wrong_identity(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
