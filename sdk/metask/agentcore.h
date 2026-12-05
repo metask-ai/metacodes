@@ -74,6 +74,7 @@ extern "C" {
 #define METASK_AGENTCORE_PROVIDER_ANTHROPIC 1u
 #define METASK_AGENTCORE_PROVIDER_OPENAI 2u
 #define METASK_AGENTCORE_PROVIDER_GEMINI 3u
+#define METASK_AGENTCORE_PROVIDER_BEDROCK 4u
 /* Zero selects the provider's existing default. Protocol-specific values are
  * valid only with the provider named in the macro. */
 #define METASK_AGENTCORE_PROTOCOL_DEFAULT 0u

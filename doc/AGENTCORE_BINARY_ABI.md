@@ -1412,12 +1412,19 @@ offset 140 in the unchanged 168-byte Host config and accepts:
 
 - `METASK_AGENTCORE_PROTOCOL_DEFAULT` (`0`): use the selected provider's
   existing default. In Revision 30 that means Anthropic Messages, OpenAI Chat
-  Completions, or Gemini GenerateContent;
+  Completions, Gemini GenerateContent, or Bedrock Converse;
 - `METASK_AGENTCORE_OPENAI_PROTOCOL_RESPONSES` (`1`): valid only with
   `METASK_AGENTCORE_PROVIDER_OPENAI`; serialize `POST /v1/responses` request
   bodies and parse the typed Responses SSE event stream.
 
-Anthropic and Gemini reject every non-zero protocol code. OpenAI rejects every
+`METASK_AGENTCORE_PROVIDER_BEDROCK` (`4`) is Amazon Bedrock as the CLI drives
+it: `api_key` is a Bedrock API key sent as `authorization: Bearer` (no SigV4
+signing, AWS profiles or SSO), each request is `POST
+{base_url}/model/{model}/converse-stream`, and an empty `base_url` is
+`https://bedrock-runtime.us-east-1.amazonaws.com`. Create, restore and
+`set_route` all take it.
+
+Anthropic, Gemini and Bedrock reject every non-zero protocol code. OpenAI rejects every
 code other than `0` and `1`. Unknown or mismatched codes return
 `METASK_AGENTCORE_STATUS_INVALID_ARGUMENT` during fresh creation or restore,
 before any Provider request is attempted. AgentCore never infers a protocol

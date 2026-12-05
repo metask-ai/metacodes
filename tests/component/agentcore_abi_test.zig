@@ -23829,6 +23829,91 @@ test "L2 session control: set_route's auth_scheme presents the credential in the
     _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), routed, "{\"provider_kind_code\":1,\"api_key\":\"k\",\"model\":\"m\",\"auth_scheme\":\"cookie\"}"), wire.STATUS_INVALID_ARGUMENT, "invalid_auth_scheme");
 }
 
+fn bedrockEndTurn(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    const es = core.api_aws_event_stream;
+    const delta = try std.fmt.allocPrint(allocator, "{{\"contentBlockIndex\":0,\"delta\":{{\"text\":\"{s}\"}}}}", .{text});
+    defer allocator.free(delta);
+    const events = [_][2][]const u8{
+        .{ "messageStart", "{\"role\":\"assistant\"}" },
+        .{ "contentBlockDelta", delta },
+        .{ "contentBlockStop", "{\"contentBlockIndex\":0}" },
+        .{ "messageStop", "{\"stopReason\":\"end_turn\"}" },
+        .{ "metadata", "{\"usage\":{\"inputTokens\":3,\"outputTokens\":1}}" },
+    };
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (events) |event| {
+        const frame = try es.encodeEvent(allocator, event[0], event[1]);
+        defer allocator.free(frame);
+        try out.appendSlice(allocator, frame);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn requestLineOf(captured: harness.CapturedRequest) []const u8 {
+    return captured.raw[0 .. std.mem.indexOf(u8, captured.raw, "\r\n") orelse captured.raw.len];
+}
+
+test "L2 session: a Bedrock route creates a Session that sends Converse requests with its Bedrock API key, and set_route moves it to another provider and back with the conversation kept" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const first = try bedrockEndTurn(arena, "noted kiwi");
+    const third = try bedrockEndTurn(arena, "still kiwi");
+    var server = try harness.MockServer.startCassette(&.{ first, FINAL_SSE, third }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const origin = url[0 .. std.mem.indexOf(u8, url, "/v1/") orelse url.len];
+    const model = "us.anthropic.claude-sonnet-4-6";
+
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_BEDROCK;
+    host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host_config.shell_policy_code = wire.SHELL_DISABLED;
+    host_config.api_key = sdk.bytesView("bedrock-api-key");
+    host_config.base_url = sdk.bytesView(origin);
+    host_config.workspace_root = sdk.bytesView(fixture.settings.root);
+    host_config.workspace_home = sdk.bytesView(fixture.settings.root);
+    host_config.run_journal_mode_code = wire.RUN_JOURNAL_EPHEMERAL;
+    var config = sessionCreateConfig(&host_config, model);
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var session: ?*wire.SessionHandle = null;
+    {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &config, &callbacks, &session, &diagnostic));
+    }
+    defer destroyTranscriptSession(&fixture, &session);
+
+    try runControlText(&fixture, session, 1, "remember kiwi");
+    const converse = server.requestAt(0) orelse return error.NoRequestCaptured;
+    try std.testing.expect(std.mem.startsWith(u8, requestLineOf(converse), "POST /model/us.anthropic.claude-sonnet-4-6/converse-stream "));
+    _ = std.ascii.indexOfIgnoreCase(converse.raw, "authorization: Bearer bedrock-api-key") orelse return error.MissingBearer;
+    try std.testing.expect(std.mem.indexOf(u8, converse.body(), "remember kiwi") != null);
+
+    const to_anthropic = try std.fmt.allocPrint(arena, "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"anthropic-key\",\"model\":\"claude-model\"}}", .{ wire.PROVIDER_ANTHROPIC, std.json.fmt(url, .{}) });
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), session, to_anthropic));
+    try runControlText(&fixture, session, 2, "which fruit?");
+    const messages = server.requestAt(1) orelse return error.NoRequestCaptured;
+    try std.testing.expect(std.mem.indexOf(u8, requestLineOf(messages), "converse-stream") == null);
+    try std.testing.expect(std.mem.indexOf(u8, messages.body(), "noted kiwi") != null);
+
+    const back = try std.fmt.allocPrint(arena, "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"bedrock-api-key\",\"model\":\"{s}\"}}", .{ wire.PROVIDER_BEDROCK, std.json.fmt(origin, .{}), model });
+    const echoed = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), session, back));
+    try std.testing.expectEqual(@as(i64, wire.PROVIDER_BEDROCK), echoed.get("provider_kind_code").?.integer);
+    try runControlText(&fixture, session, 3, "and now?");
+    const returned = server.requestAt(2) orelse return error.NoRequestCaptured;
+    try std.testing.expect(std.mem.startsWith(u8, requestLineOf(returned), "POST /model/us.anthropic.claude-sonnet-4-6/converse-stream "));
+    try std.testing.expect(std.mem.indexOf(u8, returned.body(), "remember kiwi") != null);
+
+    const responses = try std.fmt.allocPrint(arena, "{{\"provider_kind_code\":{d},\"protocol_kind_code\":{d},\"api_key\":\"k\",\"model\":\"m\"}}", .{ wire.PROVIDER_BEDROCK, wire.OPENAI_PROTOCOL_RESPONSES });
+    _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), session, responses), wire.STATUS_INVALID_ARGUMENT, "unknown_protocol");
+}
+
 fn continueHistory(fixture: *AuthFixture, session: ?*wire.SessionHandle, run_id: u64) !void {
     var input = std.mem.zeroes(wire.RunInputV1);
     input.struct_size = @sizeOf(wire.RunInputV1);

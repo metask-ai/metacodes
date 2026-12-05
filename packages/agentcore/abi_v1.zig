@@ -5765,6 +5765,7 @@ fn provider(code: u32) ?core.types.ProviderKind {
         wire.PROVIDER_ANTHROPIC => .anthropic,
         wire.PROVIDER_OPENAI => .openai,
         wire.PROVIDER_GEMINI => .gemini,
+        wire.PROVIDER_BEDROCK => .bedrock,
         else => null,
     };
 }
@@ -5782,13 +5783,10 @@ fn coreOpenAiProtocol(
             wire.OPENAI_PROTOCOL_RESPONSES => .responses,
             else => null,
         },
-        .anthropic, .gemini => if (protocol_code == wire.PROTOCOL_DEFAULT)
+        .anthropic, .gemini, .bedrock => if (protocol_code == wire.PROTOCOL_DEFAULT)
             .chat_completions
         else
             null,
-        // Bedrock has no provider code on ABI v1 (`provider` never returns
-        // it); exposing it is an ABI revision.
-        .bedrock => null,
     };
 }
 

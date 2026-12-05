@@ -59,7 +59,7 @@ STATUS_NAMES = {
 STATUS_OK = 0
 STATUS_CALLBACK_FAILED = 8
 
-PROVIDERS = {"anthropic": 1, "openai": 2, "gemini": 3}
+PROVIDERS = {"anthropic": 1, "openai": 2, "gemini": 3, "bedrock": 4}
 PROTOCOL_DEFAULT = 0
 OPENAI_PROTOCOL_RESPONSES = 1
 PERMISSION_MODE_NAMES = {

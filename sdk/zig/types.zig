@@ -146,12 +146,14 @@ pub const ProviderKind = enum(u32) {
     anthropic = 1,
     openai = 2,
     gemini = 3,
+    bedrock = 4,
 
     pub fn fromCode(code: u32) error{UnknownProviderKind}!ProviderKind {
         return switch (code) {
             @intFromEnum(ProviderKind.anthropic) => .anthropic,
             @intFromEnum(ProviderKind.openai) => .openai,
             @intFromEnum(ProviderKind.gemini) => .gemini,
+            @intFromEnum(ProviderKind.bedrock) => .bedrock,
             else => error.UnknownProviderKind,
         };
     }
@@ -160,6 +162,7 @@ pub const ProviderKind = enum(u32) {
 pub const PROVIDER_ANTHROPIC: u32 = @intFromEnum(ProviderKind.anthropic);
 pub const PROVIDER_OPENAI: u32 = @intFromEnum(ProviderKind.openai);
 pub const PROVIDER_GEMINI: u32 = @intFromEnum(ProviderKind.gemini);
+pub const PROVIDER_BEDROCK: u32 = @intFromEnum(ProviderKind.bedrock);
 /// Use the selected provider's existing default wire protocol.
 pub const PROTOCOL_DEFAULT: u32 = 0;
 /// OpenAI `POST /v1/responses`. Other providers reject this code.

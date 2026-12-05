@@ -13,7 +13,8 @@ status, compatibility boundaries, and entry points are defined by
 ### Added
 
 - **AgentCore: `set_route` carries the route's authentication header and
-  dialect, and `rollback_for_retry` gives a Host the CLI's `/retry`.** The
+  dialect, `rollback_for_retry` gives a Host the CLI's `/retry`, and a Session
+  can run on Amazon Bedrock (`PROVIDER_BEDROCK`).** The
   retry step keeps the last user record and drops what follows, through the
   CLI's own code ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - Zig source callers can use `ephemeral_query` for the CLI's side-question
