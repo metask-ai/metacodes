@@ -398,7 +398,7 @@ fn openConfiguredSession(rt: *ConfiguredRuntime, ws: *Workspace, url: []const u8
     try std.testing.expectEqual(wire.STATUS_OK, rt.api.session().create()(rt.runtime, &create_config, &callbacks, session, &rt.diagnostic));
 }
 
-test "L2 configured MCP: the Runtime connects the configured servers, describe reports each outcome, a Session calls a configured tool, and a Session in a worktree of that checkout gets it too" {
+test "L2 configured MCP: the Runtime connects the configured servers, describe reports each outcome, a Session calls a configured tool, and a Session in another directory, a worktree of that checkout included, cannot use them" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
@@ -412,7 +412,7 @@ test "L2 configured MCP: the Runtime connects the configured servers, describe r
     defer abi.runtime_settings.resetForTest();
     try writeMcpConfig(&ws, mock);
 
-    var server = try harness.MockServer.startCassette(&.{ ECHO_SSE, REPLY_SSE, REPLY_SSE }, 0);
+    var server = try harness.MockServer.startCassette(&.{ ECHO_SSE, REPLY_SSE }, 0);
     defer server.stop();
     const url = try server.urlOwned(arena);
     const builtins = [_]wire.BytesViewV1{sdk.bytesView("Read")};
@@ -454,8 +454,10 @@ test "L2 configured MCP: the Runtime connects the configured servers, describe r
     var worktree_session: ?*wire.SessionHandle = null;
     try openConfiguredSession(&rt, &worktree_workspace, url, &builtins, &worktree_session);
     defer _ = rt.api.session().destroy()(worktree_session, &rt.diagnostic);
-    try std.testing.expectEqual(wire.STATUS_OK, rt.api.sessionControl().setRunPolicy()(worktree_session, sdk.bytesView("{\"configured_mcp\":true}"), &out, &rt.diagnostic));
-    rt.api.bufferRelease()(&out);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, rt.api.sessionControl().setRunPolicy()(worktree_session, sdk.bytesView("{\"configured_mcp\":true}"), &out, &rt.diagnostic));
+    const worktree_refused = try rt.json(arena, &out);
+    try std.testing.expect(std.mem.indexOf(u8, worktree_refused, "\"configured_mcp\"") != null);
+    rt.api.bufferRelease()(&rt.diagnostic);
 
     try std.testing.expectEqual(wire.STATUS_OK, rt.api.sessionControl().setRunPolicy()(session, sdk.bytesView("{\"configured_mcp\":true}"), &out, &rt.diagnostic));
     rt.api.bufferRelease()(&out);
@@ -498,10 +500,6 @@ test "L2 configured MCP: the Runtime connects the configured servers, describe r
             try std.testing.expectEqualStrings("command not found on the server's PATH", entry.object.get("detail").?.string);
         }
     }
-
-    try std.testing.expectEqual(wire.STATUS_OK, rt.api.session().runText(worktree_session, 1, sdk.bytesView(PROMPT), &options, &result, &rt.diagnostic));
-    const from_worktree = (server.requestAt(2) orelse return error.NoRequestCaptured).body();
-    try std.testing.expect(std.mem.indexOf(u8, from_worktree, "\"name\":\"mcp__many__echo\"") != null);
 }
 
 test "L2 configured MCP: cancelling startup admits no model request and leaves the Session usable" {
