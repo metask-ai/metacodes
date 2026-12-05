@@ -25,6 +25,7 @@ const provider = @import("metacodes-ai").api.provider;
 const http_status = @import("metacodes-ai").api.http_status;
 const http_connection = @import("metacodes-ai").api.http_connection;
 const util_time = @import("metacodes-base").util.time;
+const base_url = @import("metacodes-base").util.url;
 const sync = @import("platform").sync;
 const Capture = @import("metacodes-guard").core.tool_result_artifact.Capture;
 const http = @import("transport_http.zig");
@@ -264,7 +265,7 @@ pub const SseTransport = struct {
             var scratch = std.heap.ArenaAllocator.init(self.allocator);
             defer scratch.deinit();
             const resolved = url_util.resolve(scratch.allocator(), self.url, std.mem.trim(u8, data, " \t\r\n")) catch return error.McpInvalidUrl;
-            if (!url_util.sameOrigin(resolved, self.url)) return error.McpEndpointOriginMismatch;
+            if (!base_url.sameOrigin(resolved, self.url)) return error.McpEndpointOriginMismatch;
             const owned = self.allocator.dupe(u8, resolved) catch return error.OutOfMemory;
             const uri = std.Uri.parse(owned) catch {
                 self.allocator.free(owned);
