@@ -69,6 +69,22 @@ pub const Client = struct {
         try self.check(self.api.mcp().connectConfigured()(self.runtime, sdk.bytesView(request), &result, &diagnostic), diagnostic);
     }
 
+    pub fn follow(self: *Client, gpa: std.mem.Allocator, additional_directories: []const []const u8) Error!void {
+        const request = try std.json.Stringify.valueAlloc(gpa, .{
+            .workspace_root = self.workspace_root,
+            .cwd = self.cwd,
+            .mode = "auto",
+            .additional_directories = additional_directories,
+            .reconnect_command = "/mcp reconnect",
+        }, .{ .emit_null_optional_fields = false });
+        defer gpa.free(request);
+        var result = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&result);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        try self.check(self.api.mcp().connectConfigured()(self.runtime, sdk.bytesView(request), &result, &diagnostic), diagnostic);
+    }
+
     pub fn read(self: *Client, gpa: std.mem.Allocator) Error!Status {
         var result = std.mem.zeroes(wire.OwnedBytesV1);
         defer self.api.bufferRelease()(&result);

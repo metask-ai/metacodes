@@ -1374,6 +1374,16 @@ fn abiMcpSettled(host: *const TurnHost) bool {
     return status.ready();
 }
 
+fn followMcpConfiguration(host: *const TurnHost) void {
+    host.mcp.follow(host.allocator, host.app.additionalDirs()) catch |err| switch (err) {
+        error.Busy => {},
+        else => {
+            const why = host.mcp.lastRefusal();
+            cmd_output.print("{s}MCP servers were not checked for changes: {s}{s}\n", .{ session_theme.theme.warn, if (why.len > 0) why else @errorName(err), session_theme.theme.reset });
+        },
+    };
+}
+
 fn waitForAbiMcp(host: *const TurnHost, tb: ?*tui_backend_mod.TuiBackend) bool {
     const app = host.app;
     if (abiMcpSettled(host)) return !app.abort.isAborted();
@@ -1483,6 +1493,7 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     defer if (gen_raw_orig) |o| input.restoreMode(host.stdin_fd, o);
     var tui_be: ?tui_backend_mod.TuiBackend = if (gen_region) |r| turnBackend(host, r) else null;
     defer if (tui_be) |*tb| tb.deinit();
+    followMcpConfiguration(host);
     if (!waitForAbiMcp(host, if (tui_be) |*tb| tb else null)) {
         if (gen_region) |r| leaveGenerationRegion(app, r);
         app.abort.reset();

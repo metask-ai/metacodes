@@ -668,3 +668,118 @@ test "L2 a server added inside the working directories waits for /mcp reconnect"
     try std.testing.expect(contains(srv.lastRequest().?.body(), "- mcp__inside__echo — echo back input"));
     try std.testing.expectEqual(.connected, try repl.serverState("inside"));
 }
+
+test "L2 REPL a server added outside the working directories connects before the next turn" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (!pfs.exists(MOCK_MCP)) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    try ws.writeConfig("{}");
+    var srv = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var repl: KernelRepl = undefined;
+    try repl.start(&ws, url, &.{});
+    defer repl.deinit();
+
+    try repl.send("hello\n");
+    try waitForRequests(srv, 1);
+    {
+        const entry = try mockEntry(a, "outside", "[]");
+        defer a.free(entry);
+        const braced = try std.fmt.allocPrint(a, "{{{s}}}", .{entry});
+        defer a.free(braced);
+        try ws.writeConfig(braced);
+    }
+    try repl.send("hello again\n");
+    try repl.finish();
+
+    try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
+    try std.testing.expect(!contains(srv.requestAt(0).?.body(), "mcp__outside__echo"));
+    const second = srv.requestAt(1).?.body();
+    try std.testing.expect(contains(second, "mcp__outside__echo"));
+    try std.testing.expect(contains(second, "'outside' connected ("));
+    try std.testing.expectEqual(.connected, try repl.serverState("outside"));
+}
+
+test "L2 REPL a server removed from the configuration is reaped and the next turn is told" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (!pfs.exists(MOCK_MCP)) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    {
+        const entry = try pidEntry(a, &ws, "gone");
+        defer a.free(entry);
+        const braced = try std.fmt.allocPrint(a, "{{{s}}}", .{entry});
+        defer a.free(braced);
+        try ws.writeConfig(braced);
+    }
+    var srv = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var repl: KernelRepl = undefined;
+    try repl.start(&ws, url, &.{});
+    defer repl.deinit();
+
+    try repl.send("hello\n");
+    try waitForRequests(srv, 1);
+    try std.testing.expect(contains(srv.requestAt(0).?.body(), "mcp__gone__echo"));
+    const pid = ws.readPid() orelse return error.ServerNeverStarted;
+    try ws.writeConfig("{}");
+    try repl.send("hello again\n");
+    try waitForRequests(srv, 2);
+    const second = srv.requestAt(1).?.body();
+    try std.testing.expect(!contains(second, "mcp__gone__echo"));
+    try std.testing.expect(contains(second, "'gone' was removed from the configuration; its tools are gone."));
+    var waited: usize = 0;
+    while (std.c.kill(pid, @enumFromInt(0)) == 0) : (waited += 1) {
+        if (waited >= 500) return error.ServerNotReaped;
+        psync.sleepMs(10);
+    }
+    try repl.finish();
+}
+
+test "L2 REPL a server that changes its tool list is announced on the next turn" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (std.c.access(GROW_MCP, 1) != 0) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    {
+        const entry = try growEntry(a, "g");
+        defer a.free(entry);
+        const braced = try std.fmt.allocPrint(a, "{{{s}}}", .{entry});
+        defer a.free(braced);
+        try ws.writeConfig(braced);
+    }
+    const search = try toolUseSse(a, "tu_search", "ToolSearch", "{\"query\":\"select:mcp__g__grow\"}");
+    defer a.free(search);
+    const call = try toolUseSse(a, "tu_grow", "mcp__g__grow", "{}");
+    defer a.free(call);
+    var srv = try harness.MockServer.startCassette(&.{ search, call, FINAL_SSE, FINAL_SSE }, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var repl: KernelRepl = undefined;
+    try repl.start(&ws, url, &.{});
+    defer repl.deinit();
+
+    try repl.send("grow it\n");
+    try waitForRequests(srv, 3);
+    try std.testing.expect(!contains(srv.requestAt(2).?.body(), "'g' changed its tools."));
+    try repl.send("and now\n");
+    try repl.finish();
+
+    try std.testing.expectEqual(@as(usize, 4), srv.requestCount());
+    const next = srv.requestAt(3).?.body();
+    try std.testing.expect(contains(next, "'g' changed its tools."));
+    try std.testing.expect(contains(next, "mcp__g__grown"));
+    try std.testing.expectEqual(.connected, try repl.serverState("g"));
+}
