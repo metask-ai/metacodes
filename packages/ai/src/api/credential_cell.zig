@@ -124,6 +124,14 @@ pub const Cell = struct {
         return self;
     }
 
+    /// A new cell holding a copy of the current bytes, for a client that
+    /// must keep this credential after the cell is replaced.
+    pub fn duplicate(self: *Cell) CreateError!*Cell {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return create(self.allocator, self.bytes);
+    }
+
     /// Erase and free the bytes. Every client reading the cell must be gone.
     pub fn destroy(self: *Cell) void {
         const allocator = self.allocator;

@@ -20,6 +20,7 @@ const offer_mod = @import("offer.zig");
 const profile_mod = @import("profile.zig");
 const credential = @import("credential.zig");
 const types = @import("../types.zig");
+const url_util = @import("metacodes-base").util.url;
 
 pub const Slug = ids.Slug;
 pub const OfferId = ids.OfferId;
@@ -422,6 +423,28 @@ pub const OfferCatalog = struct {
             if (candidate.offer_id.eql(offer_id)) return candidate;
         }
         return null;
+    }
+
+    pub fn webSearchEndpoint(self: *const OfferCatalog, offer: *const ModelOffer, request_model_id: []const u8) ?[]const u8 {
+        const wire = offer.wire orelse return null;
+        if (wire != .openai_chat and wire != .openai_responses) return null;
+        var other_channel: ?[]const u8 = null;
+        for (self.offers.items) |*candidate| {
+            if ((candidate.wire orelse continue) != .anthropic_messages) continue;
+            if (!candidate.provider_id.eql(offer.provider_id)) continue;
+            if (!sameCredential(candidate.credential_ref, offer.credential_ref)) continue;
+            if (!url_util.sameOrigin(candidate.endpoint_ref, offer.endpoint_ref)) continue;
+            if (!std.mem.eql(u8, candidate.request_model_id, request_model_id)) continue;
+            if (candidate.channel_id.eql(offer.channel_id)) return candidate.endpoint_ref;
+            if (other_channel == null) other_channel = candidate.endpoint_ref;
+        }
+        return other_channel;
+    }
+
+    fn sameCredential(left: ?Slug, right: ?Slug) bool {
+        const l = left orelse return right == null;
+        const r = right orelse return false;
+        return l.eql(r);
     }
 
     /// Offers whose canonical identity (or, absent one, request id) matches.

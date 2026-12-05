@@ -86,6 +86,8 @@ pub const PermissionChoice = enum {
     deny_session,
     allow_once,
     allow_session,
+    deny_tool,
+    allow_tool,
 };
 
 pub const PermissionDecision = enum {
@@ -196,6 +198,7 @@ pub const UsageDelta = struct {
 
 pub const RunStatePhase = enum {
     starting,
+    waiting,
     generating,
     executing_tools,
     waiting_ui,
@@ -213,6 +216,12 @@ pub const RunStateTool = struct {
     name: []const u8,
 };
 
+/// What a `waiting` Run waits for before its first request.
+pub const RunWaitReason = enum {
+    /// The Session's TinyKG knowledge graph, still starting.
+    knowledge_graph,
+};
+
 pub const RunState = struct {
     run_id: u64,
     transition_seq: u64,
@@ -220,6 +229,8 @@ pub const RunState = struct {
     turn: u32,
     tool_calls: u32,
     in_flight_tools: []const RunStateTool,
+    /// Set exactly when `phase` is `waiting`.
+    waiting_for: ?RunWaitReason = null,
 };
 
 /// What kind of model failure this was: transport facts and the provider's
@@ -842,6 +853,14 @@ pub const SessionDescription = struct {
     conversation: struct {
         message_count: u64,
         compact_boundary: u64,
+    },
+    /// Revision 31: the context the next request carries (an estimate from
+    /// the last reported usage onward), the model's input window, and the
+    /// size `compact` acts past; below it `compact` changes nothing.
+    context: struct {
+        estimated_tokens: u64,
+        window_tokens: u64,
+        manual_compact_threshold: u64,
     },
     skill: struct {
         catalog_revision: ?[]const u8,
@@ -1739,12 +1758,16 @@ fn validatePermissionRequest(
                     return error.InvalidPayload;
             },
         }
-        if (request.responses.len != 3 and request.responses.len != 4)
+        if (request.responses.len < 3 or request.responses.len > 6)
             return error.InvalidPayload;
         if (request.responses[0] != .deny_once or
             request.responses[1] != .deny_session or
-            request.responses[2] != .allow_once or
-            (request.responses.len == 4 and request.responses[3] != .allow_session))
+            request.responses[2] != .allow_once)
+            return error.InvalidPayload;
+        const allows_session = request.responses.len > 3 and request.responses[3] == .allow_session;
+        const tool_wide = request.responses[(if (allows_session) @as(usize, 4) else 3)..];
+        const expected_tool_wide: []const PermissionChoice = if (allows_session) &.{ .deny_tool, .allow_tool } else &.{.deny_tool};
+        if (tool_wide.len != 0 and !std.mem.eql(PermissionChoice, tool_wide, expected_tool_wide))
             return error.InvalidPayload;
     } else {
         if (request.responses.len != 2 or
@@ -1758,7 +1781,7 @@ fn validatePermissionResponse(response: PermissionResponse) DecodeError!void {
     if (!lowerHex64(response.request_id) or response.policy_generation == 0)
         return error.InvalidPayload;
     switch (response.permission) {
-        .deny_once, .allow_once => if (response.rule_id != null)
+        .deny_once, .allow_once, .deny_tool, .allow_tool => if (response.rule_id != null)
             return error.InvalidPayload,
         .deny_session, .allow_session => if (response.rule_id == null or
             !lowerHex64(response.rule_id.?)) return error.InvalidPayload,
@@ -1774,7 +1797,7 @@ fn validatePermissionResponseForRequest(
         !containsPermissionChoice(request.responses, response.permission))
         return error.InvalidResponse;
     switch (response.permission) {
-        .deny_once, .allow_once => if (response.rule_id != null)
+        .deny_once, .allow_once, .deny_tool, .allow_tool => if (response.rule_id != null)
             return error.InvalidResponse,
         .deny_session, .allow_session => {
             const candidate = request.candidate orelse return error.InvalidResponse;
@@ -2185,6 +2208,26 @@ test "known payloads accept additive fields" {
     var ui = try decodeUiRequest(std.testing.allocator, "{\"type\":\"permission\",\"request_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"session_id\":\"000000000000000000000001\",\"run_id\":9,\"tool_call_id\":\"tool-9\",\"hard_to_undo\":false,\"tool\":{\"namespace\":\"builtin\",\"name\":\"Bash\",\"binding\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"canonical_arguments_digest\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"policy_generation\":7,\"arguments_json\":\"{\\\"command\\\":\\\"git status\\\"}\",\"responses\":[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\"],\"candidate\":{\"rule_id\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"scope\":\"exact_arguments\",\"target\":null},\"future_hint\":true}");
     defer ui.deinit();
     try std.testing.expectEqualStrings("Bash", ui.value.permission.tool.name);
+}
+
+test "a permission request may offer the whole-Tool answers after the others, and only in that order" {
+    const a = std.testing.allocator;
+    const head = "{\"type\":\"permission\",\"request_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"session_id\":\"000000000000000000000001\",\"run_id\":9,\"tool_call_id\":\"tool-9\",\"hard_to_undo\":false,\"tool\":{\"namespace\":\"builtin\",\"name\":\"Bash\",\"binding\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"canonical_arguments_digest\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"policy_generation\":7,\"arguments_json\":\"{\\\"command\\\":\\\"git status\\\"}\",\"responses\":";
+    const tail = ",\"candidate\":{\"rule_id\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"scope\":\"exact_arguments\",\"target\":null}}";
+    inline for (.{
+        "[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\",\"deny_tool\",\"allow_tool\"]",
+        "[\"deny_once\",\"deny_session\",\"allow_once\",\"deny_tool\"]",
+    }) |responses| {
+        var ui = try decodeUiRequest(a, head ++ responses ++ tail);
+        ui.deinit();
+    }
+    inline for (.{
+        "[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_tool\"]",
+        "[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\",\"allow_tool\",\"deny_tool\"]",
+        "[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\",\"deny_tool\"]",
+    }) |responses| {
+        try std.testing.expectError(error.InvalidPayload, decodeUiRequest(a, head ++ responses ++ tail));
+    }
 }
 
 test "a permission request says whether the call is hard to undo, and one that does not say is refused" {

@@ -23,6 +23,7 @@ const tools_mod = @import("../tools.zig");
 const tools_common = @import("metacodes-guard").tools.common;
 const permission_mod = @import("metacodes-guard").permission_root;
 const message_repair_mod = @import("message_repair.zig");
+const model_switch = @import("model_switch.zig");
 const hooks_mod = @import("metacodes-guard").permission.hooks;
 const kernel = @import("metacodes-kernel");
 const msg = kernel.message;
@@ -790,6 +791,12 @@ pub const ModelSwitchCompact = struct {
     previous_model: []const u8,
     previous_context_window: u32,
     current_context_window: u32,
+    previous_provider: ?provider_mod.Provider = null,
+};
+
+const CompactWith = struct {
+    model: []const u8,
+    provider: ?provider_mod.Provider = null,
 };
 
 /// 内部:发一次进度事件(turn 1-based;tool_name/tool_input 空 = 仅更新轮次)。
@@ -3074,7 +3081,11 @@ const TurnDriver = struct {
         const model_switch_compact = if (turns == 0) opts.model_switch_compact else null;
         var previous_model_compact_outcome: AutoCompactOutcome = .not_needed;
         if (fast_action == null) if (model_switch_compact) |msc| {
-            if (!std.mem.eql(u8, msc.previous_model, provider.model()) and msc.previous_context_window > msc.current_context_window) {
+            if (model_switch.needsCompact(
+                .{ .model = msc.previous_model, .context_window = msc.previous_context_window },
+                .{ .model = provider.model(), .context_window = msc.current_context_window },
+                msc.previous_provider != null,
+            )) {
                 previous_model_compact_outcome = try runAutoCompactControlled(
                     conversation,
                     provider,
@@ -3083,7 +3094,7 @@ const TurnDriver = struct {
                     synthetic_user_input,
                     provider_tool_defs,
                     opts.model_override,
-                    msc.previous_model,
+                    .{ .model = msc.previous_model, .provider = msc.previous_provider },
                     opts.auto_compact_threshold,
                     opts.auto_compact_keep_recent,
                     "pre_sampling_previous_model_smaller_window",
@@ -6446,7 +6457,7 @@ fn runAutoCompactIfNeeded(
     synthetic_user_input: ?[]const u8,
     tool_defs: []const json_mod.ToolDefinition,
     model_override: ?[]const u8,
-    compact_model_override: ?[]const u8,
+    compact_with: ?CompactWith,
     configured_threshold: ?usize,
     keep_recent: usize,
     trigger_cause: []const u8,
@@ -6475,7 +6486,7 @@ fn runAutoCompactIfNeeded(
         synthetic_user_input,
         tool_defs,
         model_override,
-        compact_model_override,
+        compact_with,
         configured_threshold,
         keep_recent,
         trigger_cause,
@@ -6532,7 +6543,7 @@ fn runAutoCompactControlled(
     synthetic_user_input: ?[]const u8,
     tool_defs: []const json_mod.ToolDefinition,
     model_override: ?[]const u8,
-    compact_model_override: ?[]const u8,
+    compact_with: ?CompactWith,
     configured_threshold: ?usize,
     keep_recent: usize,
     requested_cause: []const u8,
@@ -6614,7 +6625,7 @@ fn runAutoCompactControlled(
             }
         };
         const compact_summary = @import("compact_summary.zig");
-        const summary_model = compact_model_override orelse model_override;
+        const summary_model = if (compact_with) |with| with.model else model_override;
         const eff_keep_recent = forcedAutoCompactKeep() orelse keep_recent;
         if (conversation.compactBoundary(eff_keep_recent) <= conversation.compact_boundary) {
             if (durable_pressure) if (control) |c| c.settle(.durable_capacity, .nothing_to_compact);
@@ -6685,7 +6696,7 @@ fn runAutoCompactControlled(
         const report = compact_kernel.run(
             allocator,
             conversation,
-            provider,
+            if (compact_with) |with| with.provider orelse provider else provider,
             signal,
             .{
                 .committer = if (control != null) .{
@@ -6700,7 +6711,7 @@ fn runAutoCompactControlled(
                     .estimate_fn = EstimateContext.estimate,
                 },
                 .minimum_saved_percent = COMPACT_MIN_SAVED_PERCENT,
-                .minimum_summary_reserve_tokens = if (compact_model_override == null)
+                .minimum_summary_reserve_tokens = if (compact_with == null)
                     if (summary_reserve_tokens) |reserve| reserve.* else 0
                 else
                     0,
@@ -6753,7 +6764,7 @@ fn runAutoCompactControlled(
                 return .refused;
             },
             .no_change => {
-                if (compact_model_override == null and report.summary_request != null) {
+                if (compact_with == null and report.summary_request != null) {
                     if (summary_reserve_tokens) |reserve|
                         reserve.* = @max(reserve.*, report.summary_overhead_tokens);
                 }
@@ -6765,7 +6776,7 @@ fn runAutoCompactControlled(
             },
             .compacted, .degraded => {
                 compact_lifecycle_outcome = if (report.outcome == .compacted) "compacted" else "degraded";
-                if (compact_model_override == null) {
+                if (compact_with == null) {
                     if (summary_reserve_tokens) |reserve| reserve.* = 0;
                 }
                 // PostCompact hook(压缩后):喂 {trigger, summary},其 additionalContext 拼进投影摘要
@@ -8570,7 +8581,7 @@ test "previous-model compact uses old model override before smaller-window sampl
         null,
         &.{},
         null,
-        "old-large-model",
+        .{ .model = "old-large-model" },
         32_000,
         2,
         "pre_sampling_previous_model_smaller_window",

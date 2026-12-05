@@ -88,6 +88,7 @@ const SUBSYSTEMS = [_]Subsystem{
             "packages/base/src/util/file_lock.zig",
             "packages/base/src/util/json_merge.zig",
             "packages/base/src/util/json.zig",
+            "packages/base/src/util/url.zig",
             // Reached through the files above.
             "packages/base/src/api/model_name.zig",
             "packages/base/src/util/log.zig",
@@ -217,6 +218,7 @@ const SUBSYSTEMS = [_]Subsystem{
             "packages/base/src/util/log.zig",
             "packages/base/src/util/time.zig",
             "packages/base/src/util/toml.zig",
+            "packages/base/src/util/url.zig",
             "packages/base/src/version.zig",
         },
     },

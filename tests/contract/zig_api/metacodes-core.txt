@@ -427,6 +427,7 @@ metacodes-core.agent_loop.ModelSwitchCompact: struct
 metacodes-core.agent_loop.ModelSwitchCompact.previous_model: []const u8
 metacodes-core.agent_loop.ModelSwitchCompact.previous_context_window: u32
 metacodes-core.agent_loop.ModelSwitchCompact.current_context_window: u32
+metacodes-core.agent_loop.ModelSwitchCompact.previous_provider: ?provider_mod.Provider = null
 metacodes-core.agent_loop.drainFileChangesForTest: fn drainFileChangesForTest( slots: []tool_exec_mod.Slot, base_ctx: *const @import("context.zig").ToolContext, backend: *const UiBackend, sess: @import("session_id.zig").SessionId, journal: ?*file_change_mod.Journal, allocator: std.mem.Allocator, ) void
 metacodes-core.agent_loop.JobWaitPoll: struct
 metacodes-core.agent_loop.JobWaitPoll.events: []@import("job_registry.zig").JobExitEvent
@@ -616,6 +617,7 @@ metacodes-core.agent_session.AgentRuntime.progress_updates: bool
 metacodes-core.agent_session.AgentRuntime.telemetry: bool
 metacodes-core.agent_session.AgentRuntime.plugin_snapshot: *plugin_runtime.Snapshot
 metacodes-core.agent_session.AgentRuntime.catalog: tool_catalog.Catalog
+metacodes-core.agent_session.AgentRuntime.model_context: @import("model_context.zig").ModelContext
 metacodes-core.agent_session.AgentRuntime.mutex: sync.Mutex = .{}
 metacodes-core.agent_session.AgentRuntime.live_sessions: usize = 0
 metacodes-core.agent_session.AgentRuntime.state: RuntimeState = .active
@@ -663,7 +665,16 @@ metacodes-core.agent_session.RunJournalConfig: union(enum)
 metacodes-core.agent_session.RunJournalConfig.ephemeral
 metacodes-core.agent_session.RunJournalConfig.exact_root: []const u8
 metacodes-core.agent_session.RunJournalConfig.session_under_workspace_home
+metacodes-core.agent_session.RunJournalConfig.saved_session: SavedSessionDir
+metacodes-core.agent_session.RunJournalConfig.SavedSessionDir: struct
+metacodes-core.agent_session.RunJournalConfig.SavedSessionDir.state_root: transcript_mod.StateRoot
+metacodes-core.agent_session.RunJournalConfig.SavedSessionDir.cwd: []const u8
 metacodes-core.agent_session.RunJournalConfig.enabled: fn enabled(self: RunJournalConfig) bool
+metacodes-core.agent_session.RunWaitReason: enum
+metacodes-core.agent_session.RunWaitReason.knowledge_graph
+metacodes-core.agent_session.RunWaitSink: struct
+metacodes-core.agent_session.RunWaitSink.ctx: *anyopaque
+metacodes-core.agent_session.RunWaitSink.waitFn: *const fn (ctx: *anyopaque, session_id: SessionId, run_id: u64, reason: ?RunWaitReason) bool
 metacodes-core.agent_session.AbandonedRunPolicy: enum
 metacodes-core.agent_session.AbandonedRunPolicy.fail_closed
 metacodes-core.agent_session.AbandonedRunPolicy.record_abandoned
@@ -817,6 +828,7 @@ metacodes-core.agent_session.AgentSession.dialect: @import("vendor.zig").Declara
 metacodes-core.agent_session.AgentSession.model_capabilities: image_capability.Declarations = .{}
 metacodes-core.agent_session.AgentSession.provider: provider_factory.OwnedProvider
 metacodes-core.agent_session.AgentSession.reasoning_effort: ?types.ReasoningEffort = null
+metacodes-core.agent_session.AgentSession.pending_model_switch: ?PendingModelSwitch = null
 metacodes-core.agent_session.AgentSession.conversation: Conversation
 metacodes-core.agent_session.AgentSession.workspace: workspace_mod.WorkspacePolicy
 metacodes-core.agent_session.AgentSession.working_root: std.atomic.Value(?*const WorkingRoot) = .init(null)
@@ -824,6 +836,7 @@ metacodes-core.agent_session.AgentSession.worktree_history: ?std.heap.ArenaAlloc
 metacodes-core.agent_session.AgentSession.worktree_stack: std.ArrayList(WorktreeFrame) = .empty
 metacodes-core.agent_session.AgentSession.artifact_root: []u8
 metacodes-core.agent_session.AgentSession.run_journal_root: []u8
+metacodes-core.agent_session.AgentSession.earlier_run_journal_root: []u8
 metacodes-core.agent_session.AgentSession.run_control: RunControlConfig
 metacodes-core.agent_session.AgentSession.tool_result_metrics: @import("tool_result_metrics.zig").Metrics = .{}
 metacodes-core.agent_session.AgentSession.tools: tool_catalog.Selection
@@ -845,6 +858,8 @@ metacodes-core.agent_session.AgentSession.lsp: ?*@import("service.zig").Service 
 metacodes-core.agent_session.AgentSession.agents: ?AgentSet = null
 metacodes-core.agent_session.AgentSession.session_start: i64 = 0
 metacodes-core.agent_session.AgentSession.abandoned_run_notice: ?[]u8 = null
+metacodes-core.agent_session.AgentSession.run_wait_sink: ?RunWaitSink = null
+metacodes-core.agent_session.AgentSession.run_refusal_notice: ?[]u8 = null
 metacodes-core.agent_session.AgentSession.session_zone: time_context.Zone = time_context.Zone.utc_unknown
 metacodes-core.agent_session.AgentSession.announcer: ?time_context.Announcer = null
 metacodes-core.agent_session.AgentSession.telemetry: ?telemetry_mod.RunTelemetry = null
@@ -975,6 +990,11 @@ metacodes-core.agent_session.AgentSession.lastPromptManifest: fn lastPromptManif
 metacodes-core.agent_session.AgentSession.renderSubagentPrompt: fn renderSubagentPrompt(self: *const AgentSession, allocator: std.mem.Allocator) !prompt_sections.Rendered
 metacodes-core.agent_session.AgentSession.compact: fn compact( self: *AgentSession, operation_id: u64, options: CompactOptions, ) CompactError!compact_kernel.Report
 metacodes-core.agent_session.AgentSession.compactUsingBorrowedProvider: fn compactUsingBorrowedProvider( self: *AgentSession, operation_id: u64, options: CompactOptions, provider_override: provider_mod.Provider, ) CompactError!compact_kernel.Report
+metacodes-core.agent_session.AgentSession.ContextUsage: struct
+metacodes-core.agent_session.AgentSession.ContextUsage.estimated_tokens: usize
+metacodes-core.agent_session.AgentSession.ContextUsage.window_tokens: u32
+metacodes-core.agent_session.AgentSession.ContextUsage.manual_compact_threshold: usize
+metacodes-core.agent_session.AgentSession.ContextUsage.of: fn of(conversation: *const Conversation, window_tokens: u32) ContextUsage
 metacodes-core.agent_session.AgentSession.abortCompact: fn abortCompact( self: *AgentSession, operation_id: u64, ) AbortCompactError!void
 metacodes-core.agent_session.AgentSession.awaitProviderCancelsDrained: fn awaitProviderCancelsDrained(self: *AgentSession) void
 metacodes-core.agent_session.AgentSession.setRoute: fn setRoute(self: *AgentSession, route: Route) RouteMutationError!void
@@ -1089,6 +1109,7 @@ metacodes-core.conversation.TOOL_RESULT_CONTEXT_MAX_BYTES: const usize = 64 * 10
 metacodes-core.conversation.TOOL_RESULT_CONTEXT_WINDOW_DIVISOR: const usize = 8
 metacodes-core.conversation.IMAGE_TOKEN_ESTIMATE: const usize = types.IMAGE_TOKEN_ESTIMATE
 metacodes-core.conversation.REASONING_ITEM_TOKEN_ESTIMATE: const usize = 2048
+metacodes-core.conversation.manualCompactThreshold: fn manualCompactThreshold(window_tokens: u32) usize
 metacodes-core.conversation.toolResultContextBytes: fn toolResultContextBytes(max_input_tokens: usize) usize
 metacodes-core.conversation.DEFAULT_RECENT_TOOL_RESULTS_TO_KEEP: const usize = 2
 metacodes-core.conversation.MessagePosition: enum(usize)
@@ -1152,6 +1173,7 @@ metacodes-core.conversation.Conversation.cloneForCompactPreview: fn cloneForComp
 metacodes-core.conversation.Conversation.replaceWithOwnedIfSuffixUnchanged: fn replaceWithOwnedIfSuffixUnchanged(self: *Conversation, snapshot: *const SuffixSnapshot, replacement: *Conversation) bool
 metacodes-core.conversation.Conversation.estimateTokens: fn estimateTokens(text: []const u8) usize
 metacodes-core.conversation.Conversation.totalTokens: fn totalTokens(self: *const Conversation) usize
+metacodes-core.conversation.Conversation.contextTokens: fn contextTokens(self: *const Conversation) usize
 metacodes-core.conversation.Conversation.isOverThreshold: fn isOverThreshold(self: *const Conversation, threshold: usize) bool
 metacodes-core.conversation.Conversation.compact: fn compact(self: *Conversation, threshold: usize) !usize
 metacodes-core.conversation.Conversation.compactKeepRecent: fn compactKeepRecent(self: *Conversation, keep_n: usize) usize
@@ -4259,6 +4281,8 @@ metacodes-core.agent_job_registry.AgentJobRegistry.starting: usize = 0
 metacodes-core.agent_job_registry.AgentJobRegistry.index: std.AutoHashMap([16]u8, *JobEntry)
 metacodes-core.agent_job_registry.AgentJobRegistry.api_key: []u8
 metacodes-core.agent_job_registry.AgentJobRegistry.base_url: ?[]u8
+metacodes-core.agent_job_registry.AgentJobRegistry.web_search_url: ?[]u8 = null
+metacodes-core.agent_job_registry.AgentJobRegistry.web_search_model: ?[]u8 = null
 metacodes-core.agent_job_registry.AgentJobRegistry.model: []u8
 metacodes-core.agent_job_registry.AgentJobRegistry.provider_kind: types_mod.ProviderKind = .anthropic
 metacodes-core.agent_job_registry.AgentJobRegistry.openai_protocol: types_mod.OpenAIProtocol = .chat_completions
@@ -4282,6 +4306,7 @@ metacodes-core.agent_job_registry.AgentJobRegistry.Endpoint.provider_kind: types
 metacodes-core.agent_job_registry.AgentJobRegistry.Endpoint.openai_protocol: types_mod.OpenAIProtocol = .chat_completions
 metacodes-core.agent_job_registry.AgentJobRegistry.Endpoint.auth_scheme: ?@import("credential.zig").AuthScheme = null
 metacodes-core.agent_job_registry.AgentJobRegistry.Endpoint.dialect: dialect_mod.DialectDeclaration = .{}
+metacodes-core.agent_job_registry.AgentJobRegistry.Endpoint.web_search: ?types_mod.WebSearchRoute = null
 metacodes-core.agent_job_registry.AgentJobRegistry.Route: struct
 metacodes-core.agent_job_registry.AgentJobRegistry.Route.endpoint: Endpoint
 metacodes-core.agent_job_registry.AgentJobRegistry.Route.dialect_resolver: dialect_mod.Resolver = .builtin()
@@ -5200,6 +5225,7 @@ metacodes-core.swarm_context.SpawnRequest.name: []u8
 metacodes-core.swarm_context.SpawnRequest.prompt: []u8
 metacodes-core.swarm_context.SpawnRequest.agent_type: ?[]u8 = null
 metacodes-core.swarm_context.SpawnRequest.effort: ?[]u8 = null
+metacodes-core.swarm_context.SpawnRequest.model: ?[]u8 = null
 metacodes-core.swarm_context.SpawnRequest.deinit: fn deinit(self: *SpawnRequest, a: std.mem.Allocator) void
 metacodes-core.swarm_context.SwarmContext: struct
 metacodes-core.swarm_context.SwarmContext.preview: @import("preview.zig").Features = .none
@@ -5230,7 +5256,7 @@ metacodes-core.swarm_context.SwarmContext.reapDeadProcessTeammates: fn reapDeadP
 metacodes-core.swarm_context.SwarmContext.terminateProcessTeammates: fn terminateProcessTeammates(self: *SwarmContext, grace_ms: u64) void
 metacodes-core.swarm_context.SwarmContext.hasUntrackedProcessMember: fn hasUntrackedProcessMember(self: *SwarmContext) bool
 metacodes-core.swarm_context.SwarmContext.deinit: fn deinit(self: *SwarmContext) void
-metacodes-core.swarm_context.SwarmContext.requestSpawn: fn requestSpawn(self: *SwarmContext, name: []const u8, prompt: []const u8, agent_type: ?[]const u8, effort: ?[]const u8) !void
+metacodes-core.swarm_context.SwarmContext.requestSpawn: fn requestSpawn(self: *SwarmContext, name: []const u8, prompt: []const u8, agent_type: ?[]const u8, effort: ?[]const u8, model: ?[]const u8) !void
 metacodes-core.swarm_context.SwarmContext.popPendingSpawn: fn popPendingSpawn(self: *SwarmContext) ?SpawnRequest
 metacodes-core.swarm_context.SwarmContext.clearPendingSpawn: fn clearPendingSpawn(self: *SwarmContext, name: []const u8) bool
 metacodes-core.swarm_context.SwarmContext.detachTeam: fn detachTeam(self: *SwarmContext) void
@@ -5335,7 +5361,9 @@ metacodes-core.swarm_tools.executeTeamDelete: fn executeTeamDelete(ctx: *const T
 metacodes-core.swarm_tools.executeSendMessage: fn executeSendMessage(ctx: *const ToolContext, args: []const u8) anyerror![]u8
 metacodes-core.swarm_tools.sendMessage: fn sendMessage(allocator: std.mem.Allocator, sw: *SwarmContext, to: []const u8, message: []const u8, summary: ?[]const u8) ![]u8
 metacodes-core.swarm_tools.writeTeamDescription: fn writeTeamDescription(allocator: std.mem.Allocator, sw: *const SwarmContext) ![]u8
+metacodes-core.swarm_tools.writeSpawnRequest: fn writeSpawnRequest(w: *std.Io.Writer, req: *const SpawnRequest) !void
 metacodes-core.swarm_tools.executeSpawnTeammate: fn executeSpawnTeammate(ctx: *const ToolContext, args: []const u8) anyerror![]u8
+metacodes-core.swarm_tools.pollMemberInbox: fn pollMemberInbox(allocator: std.mem.Allocator, sw: *SwarmContext) !?[]u8
 metacodes-core.swarm_tools.pollLeadInbox: fn pollLeadInbox(allocator: std.mem.Allocator, sw: *SwarmContext) !?[]u8
 metacodes-core.swarm_tools.removeMemberFromConfig: fn removeMemberFromConfig( a: std.mem.Allocator, config_path: []const u8, name_sanitized: []const u8, session: []const u8, lease: []const u8, ) bool
 metacodes-core.teamwork_types: file
@@ -8351,14 +8379,18 @@ metacodes-core.api_provider_factory.OwnedRoute: struct
 metacodes-core.api_provider_factory.OwnedRoute.secret: []u8
 metacodes-core.api_provider_factory.OwnedRoute.model: []u8
 metacodes-core.api_provider_factory.OwnedRoute.base_url: ?[]u8
+metacodes-core.api_provider_factory.OwnedRoute.web_search_url: ?[]u8
+metacodes-core.api_provider_factory.OwnedRoute.web_search_model: ?[]u8
 metacodes-core.api_provider_factory.OwnedProvider: struct
 metacodes-core.api_provider_factory.OwnedProvider.io: *std.Io.Threaded
 metacodes-core.api_provider_factory.OwnedProvider.allocator: std.mem.Allocator
 metacodes-core.api_provider_factory.OwnedProvider.client: OwnedClient
+metacodes-core.api_provider_factory.OwnedProvider.web_search: ?*client_mod.Client = null
 metacodes-core.api_provider_factory.OwnedProvider.route: ?OwnedRoute = null
 metacodes-core.api_provider_factory.OwnedProvider.kind: fn kind(self: *const OwnedProvider) types.ProviderKind
 metacodes-core.api_provider_factory.OwnedProvider.provider: fn provider(self: *OwnedProvider) provider_mod.Provider
 metacodes-core.api_provider_factory.OwnedProvider.anthropicClient: fn anthropicClient(self: *OwnedProvider) ?*client_mod.Client
+metacodes-core.api_provider_factory.OwnedProvider.webSearchClient: fn webSearchClient(self: *OwnedProvider) ?*client_mod.Client
 metacodes-core.api_provider_factory.OwnedProvider.deinit: fn deinit(self: OwnedProvider) void
 metacodes-core.api_provider_factory.Factory: struct
 metacodes-core.api_provider_factory.Factory.ctx: *anyopaque
@@ -8373,6 +8405,7 @@ metacodes-core.api_provider_factory.Options.stream_idle_timeout_ms: ?u64 = null
 metacodes-core.api_provider_factory.Options.stream_body_idle_timeout_ms: ?u64 = null
 metacodes-core.api_provider_factory.Options.capability_declarations: image_capability.Declarations = .{}
 metacodes-core.api_provider_factory.Options.token_renewal: client_mod.TokenRenewal = .{}
+metacodes-core.api_provider_factory.Options.web_search: ?types.WebSearchRoute = null
 metacodes-core.api_provider_factory.makeProviderWithDialectResolver: fn makeProviderWithDialectResolver( a: std.mem.Allocator, kind: types.ProviderKind, api_key: []const u8, model: []const u8, base_url: ?[]const u8, openai_protocol: types.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, ) !OwnedProvider
 metacodes-core.api_provider_factory.makeProviderOwningRoute: fn makeProviderOwningRoute( a: std.mem.Allocator, kind: types.ProviderKind, secret: []const u8, model: []const u8, base_url: ?[]const u8, openai_protocol: types.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, options: Options, ) !OwnedProvider
 metacodes-core.api_provider_factory.makeProviderOwningRouteFor: fn makeProviderOwningRouteFor( a: std.mem.Allocator, kind: types.ProviderKind, credential: credential_mod.Credential, model: []const u8, base_url: ?[]const u8, openai_protocol: types.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, options: Options, ) !OwnedProvider
@@ -8396,6 +8429,7 @@ metacodes-core.api_credential_cell.Cell.mutex: sync.Mutex = .{}
 metacodes-core.api_credential_cell.Cell.bytes: []u8
 metacodes-core.api_credential_cell.Cell.generation: u64 = 1
 metacodes-core.api_credential_cell.Cell.create: fn create(allocator: std.mem.Allocator, initial: []const u8) CreateError!*Cell
+metacodes-core.api_credential_cell.Cell.duplicate: fn duplicate(self: *Cell) CreateError!*Cell
 metacodes-core.api_credential_cell.Cell.destroy: fn destroy(self: *Cell) void
 metacodes-core.api_credential_cell.Cell.prepare: fn prepare(self: *Cell, candidate: []const u8) ReplacementError!Replacement
 metacodes-core.api_credential_cell.Cell.header: fn header( self: *Cell, allocator: std.mem.Allocator, scheme: ?auth_header.AuthScheme, ) auth_header.Error!auth_header.Header
@@ -8454,7 +8488,6 @@ metacodes-core.api_metask_oauth.ReplacedOutcome.failed
 metacodes-core.api_metask_oauth.ReplacedOutcome.timed_out
 metacodes-core.api_metask_oauth.ReplacedOutcome.other_site
 metacodes-core.api_metask_oauth.revokeReplaced: fn revokeReplaced( allocator: std.mem.Allocator, replaced: ?[]const u8, token_json: []const u8, site: []const u8, wait_ms: u64, ) ReplacedOutcome
-metacodes-core.api_metask_oauth.sameOrigin: fn sameOrigin(a: []const u8, b: []const u8) bool
 metacodes-core.api_metask_oauth.Replaced: struct
 metacodes-core.api_metask_oauth.Replaced.snapshot: ?oauth.StoredSnapshot = null
 metacodes-core.api_metask_oauth.Replaced.none: const Replaced = .{}
@@ -8687,6 +8720,7 @@ metacodes-core.api_openai.OpenAIClient.RefreshFn: const = *const fn (ctx: *anyop
 metacodes-core.api_openai.OpenAIClient.allocator: std.mem.Allocator
 metacodes-core.api_openai.OpenAIClient.credential: credential_mod.Credential
 metacodes-core.api_openai.OpenAIClient.base_url: ?[]const u8
+metacodes-core.api_openai.OpenAIClient.web_search: ?types.WebSearchRoute = null
 metacodes-core.api_openai.OpenAIClient.model: []const u8
 metacodes-core.api_openai.OpenAIClient.http_client: http.Client
 metacodes-core.api_openai.OpenAIClient.abort_registry: provider_mod.RequestAbortRegistry = .{}
@@ -9353,6 +9387,7 @@ metacodes-core.types.Config.plugin_dirs: ?[]const u8 = null
 metacodes-core.types.Config.process_plugin_dirs: ?[]const u8 = null
 metacodes-core.types.Config.answers_file: ?[]const u8 = null
 metacodes-core.types.Config.base_url: ?[]const u8 = null
+metacodes-core.types.Config.web_search: ?WebSearchRoute = null
 metacodes-core.types.Config.auth_precedence: AuthPrecedence = .api_key_first
 metacodes-core.types.Config.record_dir: ?[]const u8 = null
 metacodes-core.types.Config.state_dir: ?[]const u8 = null
@@ -9391,6 +9426,9 @@ metacodes-core.types.ProviderKind.anthropic
 metacodes-core.types.ProviderKind.openai
 metacodes-core.types.ProviderKind.gemini
 metacodes-core.types.ProviderKind.bedrock
+metacodes-core.types.WebSearchRoute: struct
+metacodes-core.types.WebSearchRoute.url: []const u8
+metacodes-core.types.WebSearchRoute.model: []const u8
 metacodes-core.types.OpenAIProtocol: enum
 metacodes-core.types.OpenAIProtocol.chat_completions
 metacodes-core.types.OpenAIProtocol.responses
@@ -10636,6 +10674,7 @@ metacodes-core.skills.SkillSet.allocator: std.mem.Allocator
 metacodes-core.skills.SkillSet.skills: std.ArrayList(Skill)
 metacodes-core.skills.SkillSet.catalog_revision: [64]u8 = [_]u8{0} ** 64
 metacodes-core.skills.SkillSet.overrides: ?*overrides_mod.Overrides = null
+metacodes-core.skills.SkillSet.listings: std.ArrayList(Listing) = .empty
 metacodes-core.skills.SkillSet.init: fn init(allocator: std.mem.Allocator) SkillSet
 metacodes-core.skills.SkillSet.deinit: fn deinit(self: *SkillSet) void
 metacodes-core.skills.SkillSet.replaceFromSnapshot: fn replaceFromSnapshot(self: *SkillSet, snapshot: *const catalog.Snapshot) !void
@@ -10763,9 +10802,27 @@ metacodes-core.skills_runtime.availability: file
 metacodes-core.skills_runtime.availability.State: enum(u8)
 metacodes-core.skills_runtime.availability.State.disabled
 metacodes-core.skills_runtime.availability.State.enabled
+metacodes-core.skills_runtime.availability.Listing: enum
+metacodes-core.skills_runtime.availability.Listing.full
+metacodes-core.skills_runtime.availability.Listing.name_only
+metacodes-core.skills_runtime.availability.Listing.hidden
+metacodes-core.skills_runtime.availability.Visibility: enum
+metacodes-core.skills_runtime.availability.Visibility.on
+metacodes-core.skills_runtime.availability.Visibility.name_only
+metacodes-core.skills_runtime.availability.Visibility.user_invocable_only
+metacodes-core.skills_runtime.availability.Visibility.off
+metacodes-core.skills_runtime.availability.Visibility.cycle: const = [_]Visibility{ .on, .name_only, .user_invocable_only, .off }
+metacodes-core.skills_runtime.availability.Visibility.wireName: fn wireName(self: Visibility) []const u8
+metacodes-core.skills_runtime.availability.Visibility.parse: fn parse(text: []const u8) ?Visibility
+metacodes-core.skills_runtime.availability.Visibility.next: fn next(self: Visibility) Visibility
+metacodes-core.skills_runtime.availability.Visibility.listing: fn listing(self: Visibility) Listing
+metacodes-core.skills_runtime.availability.Visibility.modelInvocable: fn modelInvocable(self: Visibility) bool
+metacodes-core.skills_runtime.availability.Visibility.userInvocable: fn userInvocable(self: Visibility) bool
+metacodes-core.skills_runtime.availability.Visibility.state: fn state(self: Visibility) State
+metacodes-core.skills_runtime.availability.Visibility.of: fn of(state_value: State, listing_value: Listing) Visibility
 metacodes-core.skills_runtime.availability.Exception: struct
 metacodes-core.skills_runtime.availability.Exception.skill_id: []const u8
-metacodes-core.skills_runtime.availability.Exception.state: State
+metacodes-core.skills_runtime.availability.Exception.visibility: Visibility = .on
 metacodes-core.skills_runtime.availability.Spec: struct
 metacodes-core.skills_runtime.availability.Spec.default_state: State
 metacodes-core.skills_runtime.availability.Spec.exceptions: []const Exception
@@ -10774,15 +10831,20 @@ metacodes-core.skills_runtime.availability.Selection: struct
 metacodes-core.skills_runtime.availability.Selection.allocator: std.mem.Allocator
 metacodes-core.skills_runtime.availability.Selection.snapshot: *const catalog.Snapshot
 metacodes-core.skills_runtime.availability.Selection.states: []State
+metacodes-core.skills_runtime.availability.Selection.listings: []Listing
 metacodes-core.skills_runtime.availability.Selection.init: fn init( allocator: std.mem.Allocator, snapshot: *const catalog.Snapshot, spec: Spec, ) Error!Selection
 metacodes-core.skills_runtime.availability.Selection.deinit: fn deinit(self: *Selection) void
 metacodes-core.skills_runtime.availability.Selection.isEnabled: fn isEnabled( self: *const Selection, snapshot: *const catalog.Snapshot, skill: *const catalog.SkillRecord, ) bool
 metacodes-core.skills_runtime.availability.Selection.isEnabledAt: fn isEnabledAt( self: *const Selection, snapshot: *const catalog.Snapshot, index: usize, ) bool
+metacodes-core.skills_runtime.availability.Selection.visibilityAt: fn visibilityAt( self: *const Selection, snapshot: *const catalog.Snapshot, index: usize, ) Visibility
 metacodes-core.skills_runtime.availability.View: union(enum)
 metacodes-core.skills_runtime.availability.View.all
 metacodes-core.skills_runtime.availability.View.selected: *const Selection
 metacodes-core.skills_runtime.availability.View.isEnabled: fn isEnabled( self: View, snapshot: *const catalog.Snapshot, skill: *const catalog.SkillRecord, ) bool
 metacodes-core.skills_runtime.availability.View.isEnabledAt: fn isEnabledAt( self: View, snapshot: *const catalog.Snapshot, index: usize, ) bool
+metacodes-core.skills_runtime.availability.View.listings: fn listings(self: View) ?[]const Listing
+metacodes-core.skills_runtime.availability.View.visibilityAt: fn visibilityAt( self: View, snapshot: *const catalog.Snapshot, index: usize, ) Visibility
+metacodes-core.skills_runtime.availability.View.visibilityOf: fn visibilityOf( self: View, snapshot: *const catalog.Snapshot, skill: *const catalog.SkillRecord, ) Visibility
 metacodes-core.skills_runtime.materialization: file
 metacodes-core.skills_runtime.materialization.MAX_ACTIVE_BYTES: const usize = 256 * 1024 * 1024
 metacodes-core.skills_runtime.materialization.Error: const = error{ OutOfMemory, RandomUnavailable, CandidateUnavailable, ResourceLimit, Aborted, CoreError, Busy, Unavailable, UnsupportedFilesystem, }
@@ -10915,10 +10977,7 @@ metacodes-core.skills_runtime.model_tool.Invocation.name: []const u8
 metacodes-core.skills_runtime.model_tool.Invocation.values: []const []const u8
 metacodes-core.skills_runtime.model_tool.hasModelInvocable: fn hasModelInvocable(snapshot: *const catalog.Snapshot) bool
 metacodes-core.skills_runtime.model_tool.hasModelInvocableWithAvailability: fn hasModelInvocableWithAvailability( snapshot: *const catalog.Snapshot, available: availability.View, ) bool
-metacodes-core.skills_runtime.model_tool.Listing: enum
-metacodes-core.skills_runtime.model_tool.Listing.full
-metacodes-core.skills_runtime.model_tool.Listing.name_only
-metacodes-core.skills_runtime.model_tool.Listing.hidden
+metacodes-core.skills_runtime.model_tool.Listing = metacodes-core.skills_runtime.availability.Listing
 metacodes-core.skills_runtime.model_tool.requiredFirstInvocationWithAvailability: fn requiredFirstInvocationWithAvailability( snapshot: *const catalog.Snapshot, available: availability.View, ) ?[]const u8
 metacodes-core.skills_runtime.model_tool.requiredFirstInvocationWithListing: fn requiredFirstInvocationWithListing( snapshot: *const catalog.Snapshot, available: availability.View, listings: ?[]const Listing, ) ?[]const u8
 metacodes-core.skills_runtime.model_tool.requiredFirstInvocation: fn requiredFirstInvocation(snapshot: *const catalog.Snapshot) ?[]const u8
@@ -10932,6 +10991,8 @@ metacodes-core.skills_runtime.model_tool.buildDescriptionWithListing: fn buildDe
 metacodes-core.skills_runtime.model_tool.LISTING_MAX_DESCRIPTION_BYTES: const usize = 1536
 metacodes-core.skills_runtime.model_tool.listingDescription: fn listingDescription(arena: std.mem.Allocator, description: []const u8, when_to_use: []const u8) ![]const u8
 metacodes-core.skills_runtime.model_tool.truncateUtf8: fn truncateUtf8(arena: std.mem.Allocator, text: []const u8, max_bytes: usize) ![]const u8
+metacodes-core.skills_runtime.model_tool.bodyWithBaseDirectory: fn bodyWithBaseDirectory(allocator: std.mem.Allocator, base_dir: []const u8, body: []const u8) error{OutOfMemory}![]u8
+metacodes-core.skills_runtime.model_tool.formatInlineResult: fn formatInlineResult( allocator: std.mem.Allocator, skill: *const definition.Skill, base_dir: []const u8, body: []const u8, ) ![]u8
 metacodes-core.skills_runtime.model_tool.formatResult: fn formatResult( allocator: std.mem.Allocator, skill: *const definition.Skill, body: []const u8, forked: bool, ) ![]u8
 metacodes-core.skills_sealed_protocol: file
 metacodes-core.skills_sealed_protocol.PROTOCOL_ID: const = "metask.sealed-skill/v1"
@@ -12600,7 +12661,6 @@ metacodes-core.mcp_url.Parts.path: []const u8
 metacodes-core.mcp_url.Parts.query: []const u8
 metacodes-core.mcp_url.split: fn split(url: []const u8) ?Parts
 metacodes-core.mcp_url.origin: fn origin(arena: std.mem.Allocator, url: []const u8) ![]const u8
-metacodes-core.mcp_url.sameOrigin: fn sameOrigin(a: []const u8, b: []const u8) bool
 metacodes-core.mcp_url.isLoopbackHost: fn isLoopbackHost(url: []const u8) bool
 metacodes-core.mcp_url.isSecureEndpoint: fn isSecureEndpoint(url: []const u8) bool
 metacodes-core.mcp_url.canonicalResource: fn canonicalResource(arena: std.mem.Allocator, url: []const u8) ![]const u8

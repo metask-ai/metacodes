@@ -86,15 +86,17 @@ _Static_assert(sizeof(metask_agentcore_transcript_api_v1) == 48 &&
                    offsetof(metask_agentcore_transcript_api_v1, delete_session) == 40 &&
                    offsetof(metask_agentcore_run_result_v1, transcript_outcome_code) == 48 &&
                    offsetof(metask_agentcore_run_result_v1, transcript_error_code) == 52 &&
-                   offsetof(metask_agentcore_compact_result_v1, transcript_outcome_code) == 56 &&
-                   offsetof(metask_agentcore_compact_result_v1, transcript_error_code) == 60 &&
+                   offsetof(metask_agentcore_compact_result_v1, transcript_outcome_code) == 72 &&
+                   offsetof(metask_agentcore_compact_result_v1, transcript_error_code) == 76 &&
                    sizeof(metask_agentcore_jobs_api_v1) == 56 &&
                    offsetof(metask_agentcore_jobs_api_v1, stop_all) == 48 &&
                    sizeof(metask_agentcore_kg_api_v1) == 32,
                "Transcript, Jobs and Kg table layouts changed");
 _Static_assert(offsetof(metask_agentcore_team_api_v1, read_inbox) == 32,
                "Team read_inbox moved");
-_Static_assert(sizeof(metask_agentcore_team_api_v1) == 40,
+_Static_assert(offsetof(metask_agentcore_team_api_v1, take_spawn) == 40,
+               "Team take_spawn moved");
+_Static_assert(sizeof(metask_agentcore_team_api_v1) == 48,
                "Team table layout changed");
 _Static_assert(sizeof(metask_agentcore_team_config_v1) == 88,
                "Team config layout changed");

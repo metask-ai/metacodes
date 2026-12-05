@@ -84,10 +84,20 @@ with `set_overrides`, the Team table from 24 to 40 with `deliver_message` and
 hooks"), `set_reasoning_effort`, `set_route` and `set_additional_directories`
 (see "Route, reasoning effort and additional directories"). A Run that reaches its cost budget or a Host's background request
 ends with the new stop reasons `budget` (9) and `backgrounded` (10).
-Revision 31 reports shared-session transcript persistence outcomes in
+Revision 30 shipped in AgentCore 0.19.0 and 0.20.0. Revision 31 gives
+`SkillPolicyV1` per-Skill states (`granted_skill_states`, offset 24) and
+`SkillSourceV1` a `skill_namespace` (offset 48), both from reserved words,
+and starts an inline Skill's body record with a `Base directory for this
+skill:` line (see "Skill catalog and typed input"). It grows the Team table
+from 40 to 48 bytes with `take_spawn` and adds `model` to a spawn request
+(see "Teams"), keeps a saved Session's durable journal and Run
+lease in the saved session's directory, and refuses only the Run, `BUSY`,
+when another process holds that lease (see "Active-Run intent/result
+journal"). It also reports shared-session transcript persistence outcomes in
 `RunResultV1` (`transcript_outcome_code` / `transcript_error_code` at offsets
-48/52), `CompactResultV1` (offsets 56/60) and `describe.transcript`, and grows
-the Transcript table from 40 to 48 bytes with `delete_session`.
+48/52), `CompactResultV1` (offsets 72/76) and `describe.transcript`, and grows
+the Transcript table from 40 to 48 bytes with `delete_session`. No other
+table, struct, or descriptor changes size.
 Revision 16 stays
 skipped: it named the withdrawn first-class PDF input on `main`, and a
 revision keeps a single meaning. The independent public Completion facade
@@ -109,9 +119,9 @@ optional-capability negotiation, or compatibility shim:
 - `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 31`;
 - Runtime, Session, Session Control, Skill, MCP, Goal, Team, Auth, Provider,
   Models, Agents, Transcript, Jobs, Kg, and Teamwork tables are respectively
-  40, 72, 144, 40, 104, 40, 40, 80, 56, 40, 16, 48, 56, 32, and 40 bytes;
-- the root plus child tables expose 92 functions: root `buffer_release` and
-  91 domain slots;
+  40, 72, 144, 40, 104, 40, 48, 80, 56, 40, 16, 48, 56, 32, and 40 bytes;
+- the root plus child tables expose 93 functions: root `buffer_release` and
+  92 domain slots;
 - `MAX_CREDENTIAL_BYTES_V1` (16 KiB) bounds one `update_credential` candidate,
   one `auth->submit_login_input` input and one imported token response,
   `MAX_AUTH_REQUEST_BYTES_V1` (4 KiB) one auth request JSON,
@@ -152,8 +162,10 @@ optional-capability negotiation, or compatibility shim:
   with `input_accepted_count` (offset 40) and `input_adopted_count`
   (offset 44), and its next reserved word with `transcript_outcome_code`
   (offset 48) and `transcript_error_code` (offset 52); `CompactResultV1`
-  replaces its first reserved word with `transcript_outcome_code` (offset 56)
-  and `transcript_error_code` (offset 60);
+  replaces its first two reserved words with `window_tokens` (offset 56) and
+  `manual_compact_threshold` (offset 64), and its third with
+  `transcript_outcome_code` (offset 72) and `transcript_error_code`
+  (offset 76);
 - `SubmittedInputV1` and `InputReceiptV1` are respectively 48 and 24 bytes;
 - `PromptSectionV1`, `PromptProfileV1`, and `ContextBlockV1` are respectively
   72, 56, and 56 bytes; `SessionCreateConfigV1` replaces one reserved word with
@@ -181,7 +193,8 @@ optional-capability negotiation, or compatibility shim:
   update_credential, and rewind_to_user_message entries are mandatory;
 - `SkillSourceV1`, `SkillPolicyV1`, and `SkillCatalogQueryV1` are respectively
   64, 56, and 80 bytes; `SkillSourceV1` replaces its first reserved word with
-  the `int32_t` `priority` (offset 40) and a zero `reserved0` (offset 44), and
+  the `int32_t` `priority` (offset 40) and a zero `reserved0` (offset 44) and
+  its last two with the `skill_namespace` view (offset 48), and
   `SkillCatalogQueryV1` its last reserved word with the `int32_t`
   `default_user_source_priority` (offset 72) and
   `default_workspace_source_priority` (offset 76);
@@ -209,13 +222,13 @@ per-Run callback validates and copies any retained `RunContext`
 fields during the callback, and Host registries bind/compare `session_id`
 atomically under their per-Session lock.
 
-Revision 30 deliberately exposes explicit process-package sources, their
+Revision 31 deliberately exposes explicit process-package sources, their
 namespaced `host_tool` contributions, and explicit Host stream-tool
 descriptors. It does not expose the generic
 data/static plugin grouping model or `metacodes.plugin-inventory/v1`; those
 remain available through the source-level Zig Runtime plus CLI/Web JSON Host
 interfaces. Projecting generic inventory into this binary table requires a
-later explicit ABI revision. A revision-30 consumer must not infer plugin
+later explicit ABI revision. A revision-31 consumer must not infer plugin
 identity from tool or Skill names, and every reserved field remains zero.
 
 ### Revision 31 table topology
@@ -235,7 +248,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 48 | `skill` | non-null 40-byte table |
 | 56 | `mcp` | non-null 112-byte table |
 | 64 | `goal` | non-null 40-byte table |
-| 72 | `team` | non-null 40-byte table |
+| 72 | `team` | non-null 48-byte table |
 | 80 | `auth` | non-null 80-byte table |
 | 88 | `provider` | non-null 56-byte table |
 | 96 | `models` | non-null 40-byte table |
@@ -256,7 +269,7 @@ these mandatory slots in this order:
 | Skill | `resolve_catalog`, `release_catalog`, `bind_policy`, `set_overrides` |
 | MCP | `apply_configuration`, `refresh`, `describe`, `update_selection`, `list_configuration`, `edit_configuration`, `begin_login`, `poll_login`, `submit_login_input`, `cancel_login`, `release_login`, `logout`, `connect_configured` |
 | Goal | `get`, `set`, `update`, `clear` |
-| Team | `describe`, `poll`, `deliver_message`, `read_inbox` |
+| Team | `describe`, `poll`, `deliver_message`, `read_inbox`, `take_spawn` |
 | Auth | `status`, `begin_login`, `poll_login`, `submit_login_input`, `complete_login`, `cancel_login`, `release_login`, `logout`, `import_token_response` |
 | Provider | `list`, `describe`, `add_custom`, `remove_custom`, `set_default`, `probe` |
 | Models | `list_offers`, `validate_selection`, `resolve_selection`, `usage_quota` |
@@ -274,7 +287,7 @@ or any null slot reject the entire discovery. The 280-byte Revision 13 root and
 the 64-byte Revision 14 through 22 roots and the 72-byte Revision 23 root
 therefore fail at root size without an out-of-bounds read. The 80-byte
 Revision 24 through 28 roots and a reference layout of the same size fail at
-the revision check, since none carries 30; a Revision 24 Session table is also
+the revision check, since none carries 31; a Revision 24 Session table is also
 8 bytes short of the 56 of Revisions 25 through 29, as a Revision 19 Session
 table was of the 48 of Revisions 20 through 24, and a Revision 26 Session
 Control table is 8 bytes short of the 88 of Revisions 27 through 29, which ends
@@ -292,7 +305,10 @@ Runtime table is 16 bytes short of Revision 30's 40, which ends with
 `auth`, `provider`, `models`, `agents`, `transcript`, `jobs`, `kg` and
 `teamwork` tables is 64 bytes short of Revision 30's 144, and an MCP, Skill,
 Team, Session or Session Control table without the slots Revision 30 added is
-64, 8, 16, 16 or 16 bytes short. Equal sizes never waive the
+64, 8, 16, 16 or 16 bytes short. A Revision 30 Team table is 8 bytes short
+of Revision 31's 48, which ends with `take_spawn`, and a Revision 30 library
+rejects a nonzero `SkillPolicyV1.granted_skill_states` or
+`SkillSourceV1.skill_namespace` as nonzero reserved words. Equal sizes never waive the
 exact revision check.
 
 A future stability freeze first requires closure of the open items tracked in
@@ -473,7 +489,7 @@ Cross-build success is not a support claim. In particular, the empty macOS
 framework list remains provisional until the corresponding native gates pass.
 This validation status is not an ABI restriction.
 
-Revision 30 hard-cuts the current schema-1 manifest contract in place. The
+Revision 31 hard-cuts the current schema-1 manifest contract in place. The
 manifest records the exact ABI version, revision, and root size, while runtime
 discovery validates all seven mandatory child tables. There is no manifest
 migration, dual parser, capability negotiation, or duplicated child-table
@@ -516,7 +532,7 @@ both copies.
 
 `decodeSkillCatalog` returns an owned `ParsedSkillCatalog` for
 `metask.skill-catalog/v1`. Revision 15 hard-cut the current experimental shape
-of that schema, and Revision 30 keeps it: every earlier unreleased experimental
+of that schema, and Revision 31 keeps it: every earlier unreleased experimental
 shape bearing the same token is void, and consumers must interpret the
 descriptor only with the exact bundle they pin. The decoder validates the
 schema, the 1024-Skill limit, identity forms, duplicate concrete `skill_id` or
@@ -603,6 +619,18 @@ originate from concurrent Tool workers. Different Sessions have no global
 ordering and may invoke their callbacks concurrently. The stream has no common
 event sequence number, cursor, replay, or exactly-once contract; only
 `run_state.transition_seq` orders RunState snapshots.
+
+From Revision 31 a Run can wait, after admission and before its first
+request, for something the Session is still preparing. Its `run_state` is
+then `phase: "waiting"` with `waiting_for` naming what it waits for, and
+`waiting_for` is null in every other snapshot. The one reason today is
+`knowledge_graph`: a Session with a knowledge-graph Tool probes TinyKG in the
+background from its creation, and its first Run, a Text Run or a forked
+Skill's root Run alike, waits for that probe. The
+wait ends with a snapshot back in `starting`. `session_abort` during the wait
+ends the Run `aborted` at once, with nothing appended to the Conversation and
+no request made; the probe goes on, and a later Run uses its result. What to
+show for a reason is the Host's.
 
 `SessionCallbacksV1` is 88 bytes. Its appended `flags` word at offset 72
 defaults to zero. `CALLBACK_FLAG_DIAGNOSTIC_EVENTS` (1) enables `diag_*`;
@@ -703,7 +731,7 @@ re-executing the shell. `transcript.read_messages` reads saved history, not a
 live in-memory snapshot; this is not a disk transaction or rollback of shell
 side effects.
 
-`on_event` is mandatory in Revision 30. `run_state` is emitted for admitted-run
+`on_event` is mandatory in Revision 31. `run_state` is emitted for admitted-run
 start, phase/tool-set/turn/tool-call changes, and terminal closure; it is not a
 mirror of text or usage deltas. Its `transition_seq` starts at 1 for each Run
 and advances only for emitted RunState snapshots. While the observation
@@ -817,9 +845,9 @@ unobserved, or unavailable executions do not emit write-class references.
 ## Contract
 
 `metask_agentcore_get_api` is the only discovery symbol. Argument 1 preserves
-the original Revision 30 tables, including the exact 72-byte Session table.
+the original Revision 31 tables, including the exact 72-byte Session table.
 Argument `METASK_AGENTCORE_ABI_V1_EXTENSIONS` (`0x00010001`) explicitly requests
-optional table tails. Both roots retain ABI version 1 and revision 30. A new SDK
+optional table tails. Both roots retain ABI version 1 and revision 31. A new SDK
 tries the extension profile first, then falls back to argument 1 if unavailable;
 an unmodified older SDK continues to discover argument 1 and run normally.
 ABI v1 exposes
@@ -912,7 +940,7 @@ constants, structure sizes, alignment and field offsets against
 
 ### Process-plugin Runtime configuration
 
-Revision 30 uses one `runtime->create(runtime_config, plugin_config,
+Revision 31 uses one `runtime->create(runtime_config, plugin_config,
 out_runtime, out_diagnostic)`. The Runtime config is required; the plugin
 config is nullable. Null and an empty, well-formed `RuntimePluginConfigV1`
 create equivalent no-extra-plugin generations. Descriptor arrays and path
@@ -971,7 +999,7 @@ version, pinned executable SHA-256, global tool name and validated reserialized
 input schema.
 The binding—not the display name alone—enters Permission provenance and
 checkpoint authority resolution. Process tools deliberately have no
-`allow_session`/`deny_session` candidate in revision 30, so a Host may answer
+`allow_session`/`deny_session` candidate in revision 31, so a Host may answer
 only the offered one-shot choices unless an independent native rule decides
 first. Changing executable/package/schema authority invalidates a restored
 binding instead of silently reauthorizing the new implementation.
@@ -1077,7 +1105,7 @@ not define status precedence when multiple other input or admission errors are
 present in the same call.
 
 ABI v1 provides no in-place recovery or mutation of a poisoned Session. The
-Host must destroy that physical handle. Revision 30 checkpoint/restore creates
+Host must destroy that physical handle. Revision 31 checkpoint/restore creates
 a new handle from a previously exported committed checkpoint; it does not
 reconstruct state that was never successfully exported or resume an active
 Run.
@@ -1085,7 +1113,7 @@ Run.
 When facade poison occurs after Core has returned to an inspectable idle state,
 `session_describe` succeeds and reports lifecycle `poisoned`; it must not report
 `idle`. An active ordinary Session activity makes `session_describe` return
-`METASK_AGENTCORE_STATUS_BUSY`, so a successful Revision 30 description does not
+`METASK_AGENTCORE_STATUS_BUSY`, so a successful Revision 31 description does not
 emit lifecycle `busy`.
 
 An active background shell job alone does not block `session_describe`,
@@ -1297,16 +1325,31 @@ budget's value.
 ### Manual compact
 
 `session_compact` runs the canonical default compact policy as a best-effort
-Conversation maintenance operation. Revision 30 has no Host-supplied target
+Conversation maintenance operation. Revision 31 has no Host-supplied target
 token budget and does not guarantee that the result fits the context window of
-the current or a future model. `session_set_model` and `session_compact` are
-independent primitives, not a compound model-migration transaction.
+the current or a future model. A Host does not call it before `set_model` or
+`set_route`: the next Run compacts for a smaller window itself, with the
+previous model.
+
+From Revision 31 it acts only when the context is past the manual compact
+threshold, half the model's input window, the rule the CLI's `/compact` uses.
+Below it `session_compact` returns `OK` with `METASK_AGENTCORE_COMPACT_NO_CHANGE`,
+`before_context_tokens` equal to `after_context_tokens`, zero usage, and no
+provider request. The context is measured as the CLI measures it: the input the
+last response reported, plus an estimate of every message after it. The
+window is the model's in `<state root>/models.toml` (the CLI's table), then the
+provider's listing, then 200000; a Runtime reads that table once, at creation.
+`CompactResultV1.window_tokens` and `manual_compact_threshold` report the two
+numbers, and `describe`'s `context` object reports the same readings at any
+idle moment: `{"estimated_tokens","window_tokens","manual_compact_threshold"}`.
+The CLI's `/compact` drops the older half without a summary;
+`session_compact` keeps writing one.
 
 On `METASK_AGENTCORE_STATUS_OK`, `CompactResultV1.before_context_tokens` and
 `after_context_tokens` are context-size estimates for UI and policy decisions;
 they are not provider billing values. The four provider usage-delta fields are
 semantically separate. `METASK_AGENTCORE_COMPACT_DEGRADED` exposes no structured
-reason in Revision 30, and a Host must not infer one by parsing diagnostics.
+reason in Revision 31, and a Host must not infer one by parsing diagnostics.
 
 ### Automatic compaction inside a Run
 
@@ -1419,7 +1462,7 @@ fresh-create input or restored checkpoint. `protocol_kind_code` occupies byte
 offset 140 in the unchanged 168-byte Host config and accepts:
 
 - `METASK_AGENTCORE_PROTOCOL_DEFAULT` (`0`): use the selected provider's
-  existing default. In Revision 30 that means Anthropic Messages, OpenAI Chat
+  existing default. In Revision 31 that means Anthropic Messages, OpenAI Chat
   Completions, Gemini GenerateContent, or Bedrock Converse;
 - `METASK_AGENTCORE_OPENAI_PROTOCOL_RESPONSES` (`1`): valid only with
   `METASK_AGENTCORE_PROVIDER_OPENAI`; serialize `POST /v1/responses` request
@@ -1553,7 +1596,7 @@ nothing.
 
 The runtime reaches the other two statuses itself: `budget_limited` when
 usage reaches the budget, and `usage_limited` is reserved for a provider
-usage limit (Revision 30 never sets it). A new budget with room makes a
+usage limit (Revision 31 never sets it). A new budget with room makes a
 `budget_limited` goal active, and an active goal already past a lowered
 budget becomes `budget_limited` at once.
 
@@ -1627,30 +1670,47 @@ like `describe`:
 {"team":{"name":"crew","role":"lead","members":[{"name":"solver",
  "session_id":"…","lease_id":"…","status":"active"}],
  "pending_spawns":[{"name":"solver","prompt":"fix the parser",
- "agent_type":null,"effort":null}]}}
+ "agent_type":null,"effort":null,"model":null}]}}
 ```
 
 It is `{"team":null}` when the Session has no team, a fresh lead before its
-`TeamCreate` included. `pending_spawns` are the `SpawnTeammate` requests the
-lead has recorded and the Host has not yet fulfilled.
+`TeamCreate` included. `pending_spawns` are the `SpawnTeammate` and
+`Task(name=…)` requests the lead has recorded and the Host has not yet taken,
+oldest first; `model` is the model `Task(model=…)` resolved to, null to
+inherit the lead's. A second request for a pending name replaces it in place.
 
-`team->poll(session, out_input_json, out_error)` is the lead's side of the
-mailbox: it takes the lead's pending inbox as the model input for its next Run,
-marks it read, and writes `{"input":null}` or `{"input":"<text>"}`. It is
-idle-only; a non-lead or team-less Session always writes `{"input":null}`. The
-Host drives a team by creating the member Sessions `describe` lists as pending,
-running them, and feeding each lead Run the `poll` input until the inbox is
+`team->take_spawn(session, request_json, out_result_json, out_error)`
+(Revision 31) is how the Host says it has started one: it takes the oldest
+pending request and forgets it, writing `{"spawn":null}` or
+`{"spawn":{"name","prompt","agent_type","effort","model"}}`. `describe` no
+longer lists it, and a later request for the same name, the same prompt
+included, is a new pending request. `request_json` is `{}`. It is refused BUSY
+like a mutation and `no_team` without a team.
+
+`team->poll(session, out_input_json, out_error)` takes this Session's pending
+inbox as the model input for its next Run, marks it read, and writes
+`{"input":null}` or `{"input":"<text>"}`. It is idle-only; a team-less Session
+always writes `{"input":null}`. On the lead it is the lead's mailbox. On a
+member (Revision 31) it takes the member's plain messages, the lead's first
+and then the others in the order they arrived, each in the form a CLI
+teammate receives; a message whose sender is not the current lead or member
+of that name is dropped, and protocol messages (a shutdown request, say) stay
+unread. The Host drives a team by creating the member Sessions `describe`
+lists as pending, running them, and feeding each Session's next Run its
+`poll` input, a member's included whenever it is idle, until the inbox is
 empty.
 
 `team->deliver_message(session, request_json, out_result_json, out_error)`
 sends `{"to","text","summary"}` from this Session to a teammate's inbox,
 checked and written as the `SendMessage` tool does: `to` is a member of the
 Session's own team, `team-lead`, or `*` for every member. It writes
-`{"to","delivered"}`. `team->read_inbox(session, request_json,
+`{"to","delivered"}`. From Revision 31 the lead may also send to a name it has
+asked for and that has not joined yet (one in `pending_spawns`, the
+`Task(name=…)` of the same Run included); the member finds the message in its
+`poll` once it has joined. `team->read_inbox(session, request_json,
 out_result_json, out_error)` writes this Session's unread mail,
 `{"owner","messages":[{"from","text","summary","timestamp","session_id","lease_id"}]}`,
-without marking it read: the lead's `poll` and a member's next Run still take
-it. `session_id` and `lease_id` are the sender's team session and per-spawn
+without marking it read: `poll` still takes it. `session_id` and `lease_id` are the sender's team session and per-spawn
 lease (null in mail older than them): mail from an earlier spawn of a member
 with the same name carries an older lease.
 `deliver_message` waits for no Run and is refused BUSY like a mutation;
@@ -1755,7 +1815,7 @@ reservation into the Session's durable usage; the Run's end releases the
 rest. Input passes no permission, sandbox, cancellation, or budget decision:
 it only adds a user record.
 
-Support is discovered through Revision 30 itself (the slot is mandatory);
+Support is discovered through Revision 31 itself (the slot is mandatory);
 `MAX_SUBMITTED_INPUTS_V1` (64) and `MAX_SUBMITTED_INPUT_BYTES_V1` (16 MiB) are
 published constants; `session_describe` is unchanged.
 
@@ -1835,7 +1895,7 @@ destroy and restore are not needed, also not while a Run is going.
   configuration (`SessionHostConfigV1.api_key`), never one published to the
   Session that exported the checkpoint.
 
-Support is discovered through Revision 30 itself (the slot is mandatory);
+Support is discovered through Revision 31 itself (the slot is mandatory);
 `MAX_CREDENTIAL_BYTES_V1` (16 KiB) is a published constant.
 
 ### Retry
@@ -1906,7 +1966,7 @@ stood; a Host must not infer which by parsing the diagnostic. A message at the
 compact boundary can be rewound: the summary stays its preceding context, as
 in every request since the compaction.
 
-Support is discovered through Revision 30 itself (the slot is mandatory).
+Support is discovered through Revision 31 itself (the slot is mandatory).
 
 ### Active-Run intent/result journal
 
@@ -1918,7 +1978,15 @@ wire contract and accepts only:
 - `METASK_AGENTCORE_RUN_JOURNAL_DURABLE_WORKSPACE` (`1`): append and fsync the
   unified journal under `<workspace state root>/agentcore/sessions/<session_id>/`.
   The root is an explicit `RuntimeSettingsV1.state_dir`, or
-  `<workspace_home>/.metacodes` without that override.
+  `<workspace_home>/.metacodes` without that override. A saved Session
+  (`persist_transcript = 1`) keeps it, from Revision 31, in the saved
+  session's own directory, `<state root>/projects/<hash>/<session_id>/`,
+  beside `transcript.jsonl`, where the CLI and `metacodes -p` keep theirs: one
+  Run lease then guards a saved session whichever process runs it. A journal
+  such a Session left at the earlier location is opened once more before its
+  next Run, so a Run left open there is settled as below and a process still
+  running there refuses the Run, then renamed aside to
+  `tool-observations.<run_id>.moved.jsonl`.
 
 The durable profile writes the Run start before provider/tool execution, one
 intent/result pair for every physical provider attempt and actual tool
@@ -1936,8 +2004,13 @@ The journal is outside Conversation and provider request projection. Enabling
 it therefore does not insert prompt bytes, reorder history, or invalidate a
 warm prompt-cache prefix. An unfinished pair fails closed, and so does a Run
 whose process exited before its terminal record (the next Run reports
-`UnfinishedRun`; a Run still held by a live process reports `JournalBusy`);
-revision 30 does **not** expose in-place active-Run resume, automatic
+`UnfinishedRun`). A Run lease another live process holds, a CLI, `metacodes -p`
+or another Host running the same saved session, refuses only this Run:
+`STATUS_BUSY`, its diagnostic the CLI's own words with that process's pid and
+since when (`Another metacodes process (pid N) has been running a turn in this
+session since …`), no provider request made and the Session still usable; the
+next Run after that process finishes goes ahead;
+revision 31 does **not** expose in-place active-Run resume, automatic
 tool replay, or exactly-once external effects. It provides durable evidence
 and deterministic recovery classification for a later explicit recovery API,
 not authority to guess whether an external side effect occurred.
@@ -2125,7 +2198,16 @@ The Host may add at most 64 `SkillSourceV1` local directories. Each source has
 scope `SKILL_SOURCE_USER` or `SKILL_SOURCE_WORKSPACE` and a 1..128 byte stable
 ASCII `source_instance_id` using letters, digits, `.`, `_`, `:`, or `-`.
 Duplicate canonical roots or source ids are invalid. `SkillSourceV1.reserved0`
-and `reserved[]` must be zero.
+must be zero.
+
+`SkillSourceV1.skill_namespace` is empty or one name segment (letters, digits,
+`_` and `-`, starting with a letter, digit or `_`, no `:`; anything else is
+`INVALID_ARGUMENT`). A namespaced source publishes every Skill as
+`<namespace>:<name>`, the invocation name the CLI gives a plugin's Skills, and
+that full name is what ranks, conflicts, appears to the model and is run: two
+plugins' `deploy` Skills and the Workspace's `deploy` coexist as
+`alpha:deploy`, `beta:deploy` and `deploy`. Which plugins are enabled and where
+their Skills live is the Host's to read; AgentCore takes the source list.
 
 Every source, default or additional, has a signed 32-bit source priority
 (Revision 26, #390). `SkillSourceV1.priority` sets it for an additional
@@ -2173,14 +2255,14 @@ published once, not that the Host filesystem is transactional.
 AgentCore does not implicitly read `/etc/metacodes/skills`, `.claude/skills`,
 `.codex/skills`, or `.metacodes/skills`. A Host may explicitly register any
 local directory only when its contents already use the canonical Agent Skill
-format. Directory names do not select a parser; Revision 30 has no Claude/Codex
+format. Directory names do not select a parser; Revision 31 has no Claude/Codex
 format adapter or public Provider Registry. The projected provider id is
 `agents.directory`.
 
 Each valid `skills[]` entry exposes separate identities:
 
 - `skill_policy_key`: the logical invocation slot, equal to
-  `invocation_name` in Revision 30;
+  `invocation_name` in Revision 31;
 - `provider_id`, `source_scope`, `source_instance_id`, and `contribution_id`:
   source identity;
 - `content_revision`: body/resources identity;
@@ -2228,7 +2310,23 @@ succeeds. A catalog must belong to the same Runtime and canonical Workspace
 binding.
 
 `SkillPolicyV1` is default-deny and lists only granted concrete `skill_id`
-values. Empty means deny all. Session create/restore require Catalog and Policy
+values. Empty means deny all. `granted_skill_states` (offset 24, the first
+former reserved word) is null or points at one state per granted id, the
+CLI's `skillOverrides` states; null grants every listed Skill
+`METASK_AGENTCORE_SKILL_STATE_ON`:
+
+| State | Model listing | Model `Skill` call | `RUN_INPUT_SKILL` |
+|---|---|---|---|
+| `SKILL_STATE_ON` (0) | name and description | yes | yes |
+| `SKILL_STATE_NAME_ONLY` (1) | name only | yes | yes |
+| `SKILL_STATE_USER_INVOCABLE_ONLY` (2) | not listed | refused | yes |
+| `SKILL_STATE_OFF` (3) | not listed | refused | refused |
+
+Any other value is `INVALID_ARGUMENT`. The `Skill` tool's description and the
+system prompt's `# Available skills` section are built by the same functions
+the CLI uses for `skillOverrides`, so one state gives the model the same text
+on both. The Host still reads the settings files; AgentCore takes only each
+Skill's state. Session create/restore require Catalog and Policy
 to be both present or both absent. The raw `session_update_skills` slot (safe
 SDK alias `sessionBindSkillPolicy`) jointly validates the replacement Catalog
 and Policy and atomically commits them only while idle. Any failure preserves
@@ -2355,6 +2453,12 @@ the snapshot pinned by that Session. The tool schema and description omit
 `disable-model-invocation` Skills. Guessing such a name still fails closed as
 an ordinary tool result and never falls back to prompt text.
 
+An inline Skill's body record, from the `Skill` tool or `RUN_INPUT_SKILL`,
+starts with `Base directory for this skill: <dir>` and a blank line, as the
+CLI's and a fork's do, so relative paths in the body (`scripts/`, references)
+resolve. `<dir>` is the activation's materialized tree, which lives until the
+Run ends.
+
 Inline and fork calls reuse the same typed activation, materialization, and
 immutable PolicyFrame lineage as explicit input. Nested activation starts
 from the current frame and therefore cannot restore authority removed by an
@@ -2365,7 +2469,7 @@ synchronous within the same Host Run and projects its public text and usage
 through the ordinary event stream. The provider tool name `Skill` is reserved:
 Runtime creation rejects a Host tool with that name.
 
-Fork children cannot suspend for Host UI interaction in Revision 30. Their UI
+Fork children cannot suspend for Host UI interaction in Revision 31. Their UI
 requester is unavailable, so a child question or permission request fails
 closed as an ordinary fork/tool failure attributed to the outer Run. Inline
 execution may use the outer Run's synchronous UI callback.
@@ -2377,7 +2481,7 @@ product decision.
 
 ### MCP Runtime catalog and Session view
 
-Revision 30 supports exact MCP `2026-07-28`, `2025-11-25`, and `2025-06-18`
+Revision 31 supports exact MCP `2026-07-28`, `2025-11-25`, and `2025-06-18`
 connections. Public negotiation codes preserve Revision 6 meanings:
 `auto=1`, `modern_only=2`, and exact `legacy_only=3`; exact
 `legacy_2025_06_only=4` is appended. Runtime owns negotiation,
@@ -2429,7 +2533,7 @@ returns.
 | Reporting every completed HTTP response's final status and body | Host Connector |
 | Binding one connection context to `purpose_code` and `requested_era_code` | Host Connector |
 
-Revision 30 separates MCP control and result traffic in the type system.
+Revision 31 separates MCP control and result traffic in the type system.
 `McpConnectorV1.request` writes a 40-byte `McpResponseV1` only for bounded
 discovery/initialize/catalog control frames. Stdio responses use
 `http_status == 0`; Streamable HTTP completed responses use their final status
@@ -2585,7 +2689,7 @@ materializes a provider
 with the recorded envelope admission is an invariant violation. View
 destruction releases materialized tools before releasing the retained
 Snapshot. MCP Tasks, notification pumping, and automatic request replay remain
-outside Revision 30.
+outside Revision 31.
 
 The value-only MCP checkpoint section has one current `MCPSEL` format and no
 independent revision axis. Its decoder rejects every earlier `R6MCP`/`R7MCP`
@@ -2595,7 +2699,7 @@ Tools to the current catalog's, and the permission section's grants restore
 only where their binding names that connection. MCP grants in checkpoints
 exported before #389 carry the earlier connection-free binding, so restore
 invalidates them.
-The outer AgentCore ABI Revision 30 remains the sole compatibility boundary.
+The outer AgentCore ABI Revision 31 remains the sole compatibility boundary.
 
 ### Model-visible MCP diagnostics
 
@@ -2741,22 +2845,26 @@ handle, the logical Session ID, the Conversation and every other Session
 setting stay as they are; checkpoint export, destroy and restore are not
 needed.
 
-- **Boundary.** Idle only, like every Session Control mutation. While any
-  facade call or Run is active it returns `BUSY`: a Run, including one
-  suspended in a Permission or other UI callback, a compaction, a checkpoint
-  export, another mutation, or a Provider cancel still draining after an
-  abort. A poisoned Session returns `INVALID_STATE`, and a code that is not
+- **Boundary.** Idle, or during a Run, from any thread, including a callback of
+  that Run, as the CLI's Shift+Tab changes the mode of a running turn. While a
+  compaction, a checkpoint export or another mutation is active it returns
+  `BUSY`. A poisoned Session returns `INVALID_STATE`, and a code that is not
   one of the five `METASK_AGENTCORE_PERMISSION_*` values returns
   `INVALID_ARGUMENT` with a diagnostic. A mode the Session's settings disable
   (`disableBypassPermissionsMode`, `disableAutoMode`) would also return
   `INVALID_ARGUMENT`, diagnostic `PermissionModeDisabled`; a Session's
   settings are the Host-imported rules, which cannot disable a mode, so this
-  does not occur in revision 30. None of these changes anything.
+  does not occur in revision 31. None of these changes anything.
 - **Effective point.** The first permission decision after the call returns
-  `OK`, which is the first Tool call of the next Run.
+  `OK`: the first Tool call of the next Run, or, during a Run, the next Tool
+  call that Run decides. A Tool call already decided runs to completion under
+  the decision it got, and a Permission request already sent to the Host is
+  answered under the generation it carries. Sub-agents and forked Skills keep
+  the mode they started with, as the CLI's scoped copies do.
 - **Grants.** A new mode is a new policy. The call starts a new policy
   generation and revokes every Session grant, `allow_session` and
-  `deny_session` alike, as `update_permission_rules` does: an answer the Host
+  `deny_session` alike (`allow_tool` and `deny_tool` stay), as
+  `update_permission_rules` does: an answer the Host
   gave under one mode is not carried into another, whether the new mode is
   stricter or looser. A Host that needs a call blocked under every mode states
   it as a deny rule, which a mode change does not touch. Setting the mode the
@@ -2764,7 +2872,20 @@ needed.
 - **Atomicity.** The new policy fingerprint, the replacement permission state
   and its durable budget admission are prepared before anything is published.
   A failure, including `CHECKPOINT_BUDGET_REQUIRED` from that admission, leaves
-  mode, generation, grants and fingerprint as they were.
+  mode, generation, grants and fingerprint as they were. During a Run the call
+  sets the mode at once and the Run publishes the new generation, fingerprint
+  and revoked grants at its next permission decision, or when it ends if it
+  decides nothing more; the durable size is then counted in the Run's own
+  end-of-Run measurement. Changing the mode back before that publication
+  keeps the generation and the grants. The `config_changed` event for the new
+  mode comes from the Run when it publishes, never from inside the call, so
+  calling from the Run's `on_event` callback does not re-enter it, and a mode
+  changed back before publication is not announced. One published when the
+  Run ends arrives as an idle observation, with no `RunContextV1`, before the
+  Run's call returns. A publication that fails during the
+  Run denies that Tool call and fails the Run (`OUT_OF_MEMORY` or
+  `RESOURCE_LIMIT`); one that fails when the Run ends restores the previous
+  mode and reports it with `config_changed`.
 - **Observability.** `describe` reports `permission_mode` (`default`,
   `accept_edits`, `auto`, `dont_ask` or `full_access`) beside the
   `policy_generation` it belongs to. Permission requests and
@@ -2823,8 +2944,26 @@ Checkpoints record each grant's scope. A checkpoint holding a file grant is
 refused by an AgentCore older than Revision 17; one without file grants is
 byte-identical to before.
 
-Permission response tokens are `deny_once`, `deny_session`, `allow_once`, and
-`allow_session`; Session grants never mean cross-Session persistence. Every
+Permission response tokens are `deny_once`, `deny_session`, `allow_once`,
+`allow_session`, and, from Revision 31, `deny_tool` and `allow_tool`; Session
+grants never mean cross-Session persistence.
+
+`deny_tool` and `allow_tool` answer for the whole Tool: every later call of
+that Tool name in this Session, whatever its arguments, including calls in
+the same Run and those of the Session's background sub-agents. They echo no
+`rule_id`. A request lists them after the other tokens when they may be
+given: `deny_tool` for every built-in and Host Tool with a `candidate`, and
+`allow_tool` where `allow_session` is offered as well (not for an explicit ask
+or a Core safety prompt). MCP Tools do not get them, since one name can reach
+another connection. They are kept in the Session's name-level memory, apart
+from the generation-bound grants above: `update_permission_rules` and
+`update_permission_mode` leave them in place, and checkpoints do not carry
+them, so a Host that wants them in a new Session states them as rules there.
+A `deny_tool` is a ceiling like an explicit deny, under every mode. An
+`allow_tool` ranks where `session_allow` does: explicit deny, Core safety
+(protected paths, credential stores, hooks), active Skill narrowing and
+explicit ask still decide first. The kernel writes no settings file; keeping
+an answer beyond the Session is the Host's. Every
 final decision carries its canonical source, matching rule when present,
 logical Session/Run/tool identity, canonical argument digest, policy
 generation, and typed callback outcome in a `permission_provenance` event.
@@ -2861,7 +3000,7 @@ callback outcome.
 
 ### Completion boundary
 
-Revision 30 exposes no Completion handle, DTO, status, or function slot.
+Revision 31 exposes no Completion handle, DTO, status, or function slot.
 Independent title, summary, classification, and other product-level model calls
 belong to the Host or a product plugin. If the Agent itself must invoke such a
 capability, the Host exposes a semantically bounded Tool; a generic Completion
@@ -3213,7 +3352,7 @@ read); without it only the user's files count.
 | `mcp->submit_login_input(login, input, out_error)` | the address the browser ended on | none |
 | `mcp->cancel_login(login, out_error)`, `mcp->release_login(login)` | none | none |
 | `mcp->logout(runtime, request_json, out_result_json, out_error)` | `{"name","workspace_root"}` | `{"name","login_path","removed"}` |
-| `mcp->connect_configured(runtime, request_json, out_result_json, out_error)` | `{"workspace_root","cwd","server"}` | the `configured` object below |
+| `mcp->connect_configured(runtime, request_json, out_result_json, out_error)` | `{"workspace_root","cwd","server","mode","additional_directories","reconnect_command"}` | the `configured` object below |
 | `skill->set_overrides(runtime, request_json, out_result_json, out_error)` | `{"workspace_root","changes":[{"name","state"}],"names":[…]}` | `{"settings_path","states":[{"name","state","model_invocable","user_invocable"}]}` |
 | `agents->list(runtime, request_json, out_result_json, out_error)` | `{"workspace_root"}` | `{"agents":[{"name","description","origin","source_path","model","effort","permission_mode","tools","disallowed_tools","background","color","missing_description"}],"load_failures":[{"path","reason"}]}` |
 
@@ -3255,8 +3394,46 @@ The project root cannot change within a Runtime. Unchanged connected servers
 are reused, including their state. A Run retains its entire connection and
 tool snapshot: changes become available only to subsequent Runs, and old
 connections close after their last Run or background user releases them.
-Destroying the Runtime closes its remaining connections. Configuration watching
-and automatic `tools/list_changed` relisting are not enabled by this operation.
+Destroying the Runtime closes its remaining connections.
+
+`mode` is `"reconnect"` (the default, everything above) or `"auto"`, the
+follow-up the CLI makes before each request, for a Host to call before each
+Run. AgentCore watches nothing itself: an `auto` call compares the
+configuration and the stored logins with what the last generation read. A
+first call, with no generation yet, is the same as the explicit connect: it
+connects every configured server, as the CLI does at start; the rule below
+for the working directories applies to what changes after that.
+When nothing changed it starts nothing and returns the current description,
+`"state":"ready"`, at once. Otherwise:
+
+- a server added or changed in a file outside the working directories
+  connects (a changed one anew), as does one that needed a login and now has
+  one stored;
+- a server added or changed in a file inside them is not connected
+  automatically: an added one is `not_loaded`, a changed one keeps its
+  current connection, until the Host reconnects it by name (mode
+  `reconnect` with `server`). This keeps a configuration the model itself
+  wrote in the workspace from taking effect by itself;
+- a removed server is disconnected and its process reaped once no Run uses
+  it;
+- a connected server that announced `notifications/tools/list_changed` has
+  its tools listed again over the same connection; its process and state
+  stay.
+
+The working directories are `workspace_root`, `cwd` and
+`additional_directories`, absolute paths; `connect_configured` belongs to the
+Runtime, so the Host passes the Session's additional directories here.
+`server` is refused in `auto` mode. Each Session that uses configured
+servers is told, at the start of its next Run, what the new generation did,
+in the CLI's words: `'<name>' connected (<n> tools).`, `'<name>' was removed
+from the configuration; its tools are gone.`, `'<name>' changed its tools.`,
+and `'<name>' was added in <file>, inside this session's working
+directories, so it was not connected automatically; the user loads it with
+`<reconnect_command> <name>`.` (`changed in` for a changed one).
+`reconnect_command` is the Host's own command for that, `/mcp reconnect` in
+the CLI; without it the notice ends after "automatically". A Session without
+`ToolSearch` gets these lines too, in the same `MCP tools changed during this
+session.` reminder.
 These servers do not enter the catalog of `apply_configuration`:
 their tools carry the CLI's names (`mcp__<server>__<tool>`), schemas and
 `enabled_tools`/`disabled_tools`, and a permission rule names them as it
@@ -3335,13 +3512,13 @@ persistence attempt reports its outcome without failing the committed Run,
 compact or rewind:
 
 - `RunResultV1.transcript_outcome_code` (offset 48) and
-  `CompactResultV1.transcript_outcome_code` (offset 56) report
+  `CompactResultV1.transcript_outcome_code` (offset 72) report
   `TRANSCRIPT_OUTCOME_NONE` (`0`, persistence off or no operation admitted),
   `TRANSCRIPT_OUTCOME_WRITTEN` (`1`, `transcript.jsonl` and `meta.json` synced
   to disk), or `TRANSCRIPT_OUTCOME_FAILED` (`2`, write failed; the next flush
   repairs the file from memory).
 - When `transcript_outcome_code` is `TRANSCRIPT_OUTCOME_FAILED`,
-  `transcript_error_code` (offset 52 in `RunResultV1`, offset 60 in
+  `transcript_error_code` (offset 52 in `RunResultV1`, offset 76 in
   `CompactResultV1`) names the error category: `TRANSCRIPT_ERROR_PERMISSION_DENIED`
   (`1`), `TRANSCRIPT_ERROR_NO_SPACE` (`2`), `TRANSCRIPT_ERROR_PATH_NOT_FOUND`
   (`3`), `TRANSCRIPT_ERROR_PATH_TOO_LONG` (`4`), `TRANSCRIPT_ERROR_LOCK_BUSY`
@@ -3706,7 +3883,7 @@ except `request_background`, writes a JSON result; a refusal writes
 | `session->run_shell(session, request_json, out_result_json, out_error)` | `{"command"}` | `{"result","message_position"}` |
 | `session->request_background(session, run_id, out_error)` | none | none |
 
-### Per-Run constraints (Revision 30)
+### Per-Run constraints (Revision 31)
 
 `session->run_input_constrained(session, run_id, input, options, constraints,
 out_result, out_error)` adds an optional descriptor to the same execution path
@@ -3719,7 +3896,7 @@ entry's behavior. Source names such as prompt, Skill and macro stay in the Host.
 Existing callers keep the original entry, table size and input layouts through
 discovery argument 1. The explicit extension discovery profile exposes this
 80-byte table. Current SDKs negotiate that profile and accept the original
-72-byte Revision 30 table on fallback, reporting the extension unavailable.
+72-byte Revision 31 table on fallback, reporting the extension unavailable.
 Revision checks remain strict.
 
 `RunConstraintsV1` is 72 bytes: `struct_size`, zero `reserved0`,
@@ -4024,11 +4201,12 @@ CLI's behavior asks for it:
 | Preview features | none | per `--preview` | `RuntimeConfigV1.preview` |
 | Team tools | not admitted | with `--agent-teams` | `RuntimeConfigV1.enable_teams` |
 | Cron tools | not admitted | offered | naming them in `builtin_tools` |
-| Compaction after switching to a smaller context window | none | with the previous model before the next request | `session_control->compact` before `set_model` |
 | The date | each Run's `currentDate` block | the session's start date in the first message, a notice on a later day | `set_run_policy` `session_start_date` |
 | MCP tools beyond 30 | all in the request | deferred behind `ToolSearch` and `CallTool` | `set_run_policy` `defer_mcp_tools`, offering both tools |
 | MCP servers in the configuration files | not connected | connected at start | `mcp->connect_configured`, then `set_run_policy` `configured_mcp` |
+| Following configuration, login and `tools/list_changed` changes | not followed | before every request, between the requests of one Run too | `mcp->connect_configured` with `"mode":"auto"` before each Run; it takes effect from the next Run, since a Run keeps the connections and tools it started with |
 | HarnessMM and procedural-skill RSI | off | per `--harnessmm`, `--rsi`, `--rsi-policy` | `set_run_policy` `harnessmm`, `rsi`, `rsi_policy` |
+| A call matching an explicit `ask` rule after "always allow" for its Tool | asks: the rule decides first, as for `allow_session` | allowed by the remembered answer | none by design: a standing ask rule is not overridden by one answer; a Host drops or narrows the rule instead |
 
 Some CLI behaviors need no switch, because the kernel decides them or an ABI
 mechanism already covers them: a Session whose `base_url` is under the Metask
@@ -4038,8 +4216,14 @@ share this address-based rule, regardless of the provider profile's name;
 a Session that offers `Task`, `Agent` or `TaskBatch` lists the custom agents
 of the workspace, the home and the state directory as the CLI does; file changes are
 the `file_changes` observation; the CLI's `/loop` steering is the Host's next
-Run; and `WebSearch` uses the same backend on both paths, the server-side
-`web_search` tool of the Session's own route.
+Run; `WebSearch` uses the same backend on both paths, the server-side
+`web_search` tool of the Session's own route; and after `set_model` or
+`set_route` moves to a model with a smaller input window, the next Run
+compacts with the previous model before its first request when the context is
+past the new model's automatic threshold, as the CLI does. After `set_route`
+that compaction goes to the previous route with the previous credential, which
+the Session keeps until that Run ends; the step is dropped when the Run ends,
+whether or not it compacted.
 
 The CLI's Run takes ten prompt options. This is what each is on an ABI
 Session:
@@ -4050,7 +4234,7 @@ Session:
 | `synthetic_user_input` | the knowledge graph's recall for the prompt; the CLI's `/loop` steering is a Host Run |
 | `model_tiers` | `set_run_policy` `model_tiers` |
 | `metask_ledger_protocol` | the same rule as `metacodes -p`: enabled when `base_url` is under the Metask gateway, with the protocol name selected by provider kind |
-| `model_switch_compact` | `session_control->compact` before `set_model` |
+| `model_switch_compact` | set by `set_model` or `set_route` to a smaller window, used by the next Run |
 | `hide_deferred_tools` | `set_run_policy` `defer_mcp_tools` |
 | `harnessmm`, `rsi`, `rsi_policy` | `set_run_policy` `harnessmm`, `rsi`, `rsi_policy` |
 | `verbose` | removed from the Run's options: nothing read it |
@@ -4124,7 +4308,7 @@ yet; its budget bounds it.
 | `jobs->list_tasks` | May overlap any call on the same handle except `destroy`, including a Run and its callbacks; copies the local task ledger under the task-store lock | A refusal changes no Session state; the returned JSON owns its bytes |
 | `session_abort_compact` | May run concurrently only with the matching synchronous compact | Cancellation propagates to in-flight provider I/O |
 | `set_prompt_profile` | An idle-Session mutation like `set_model`; never concurrent with a Run, compact, checkpoint, or another mutation | Busy Session returns `STATUS_BUSY`; refusal leaves the profile unchanged |
-| `update_permission_mode` | An idle-Session mutation like `update_permission_rules`; never concurrent with a Run (including from its callbacks), compact, checkpoint, or another mutation | Validation or busy refusal leaves mode, policy generation and grants unchanged; an enabled observation failure occurs after publication and poisons the Session |
+| `update_permission_mode` | Idle, or during a Run (including from its callbacks); never concurrent with compact, checkpoint, or another mutation | Validation or busy refusal leaves mode, policy generation and grants unchanged; during a Run the mode applies from the next permission decision and the generation is published there or when the Run ends; an enabled observation failure occurs after publication and poisons the Session |
 | `poll_events` | Idle-only; callbacks are serialized with other observations | An admitted observation failure poisons the Session; busy refusal changes nothing |
 | `append_input` | Idle-only; never overlaps a Run, compact, checkpoint or mutation | Validation, image-capability, allocation or budget refusal leaves history unchanged; accepted records follow ordinary transcript warning/repair semantics |
 | `goal->get` | Like `describe`: never concurrent with a Run, compact, checkpoint, or mutation | Busy Session returns `STATUS_BUSY`; a Run reports goal changes as `goal_updated` events instead |
@@ -4423,11 +4607,11 @@ names the script or test enforcing each rule):
 - A consumer's locked minor `X.Y` receives patch fixes on a `release/X.Y`
   branch (§4 of the release design).
 
-Revision 30's published POD offsets and sizes require a 64-bit pointer ABI.
+Revision 31's published POD offsets and sizes require a 64-bit pointer ABI.
 The header rejects 32-bit consumers at compile time; a future 32-bit contract
 would need separately specified layouts and consumer gates.
 
-Revision 30 has no root capability mask. The fifteen typed table pointers and
+Revision 31 has no root capability mask. The fifteen typed table pointers and
 their exact layouts are the complete ABI surface and are all mandatory.
 Concrete Runtime and Session configuration still determines which tools and
 callbacks are active; that configuration is not ABI capability negotiation.

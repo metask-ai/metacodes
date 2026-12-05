@@ -239,6 +239,9 @@ pub const SessionDescription = struct {
     image_input: core.image_capability.Resolution = .{ .supported = false, .source = .unknown },
     conversation_messages: u64,
     compact_boundary: u64,
+    /// Revision 31: the context the next request carries, the model's input
+    /// window, and the size a manual compact acts past.
+    context: core.agent_session.AgentSession.ContextUsage = .{ .estimated_tokens = 0, .window_tokens = 0, .manual_compact_threshold = 0 },
     skill_revision: ?[64]u8,
     mcp_selection_fingerprint: [32]u8,
     mcp_tools: []McpToolDescription,
@@ -494,6 +497,9 @@ pub fn reconcileSkillState(
     const states = allocator.alloc(skill_availability.State, persisted.entries.len) catch
         return error.OutOfMemory;
     errdefer allocator.free(states);
+    const listings = allocator.dupe(skill_availability.Listing, ceiling.listings) catch
+        return error.OutOfMemory;
+    errdefer allocator.free(listings);
     var restored_enabled: u32 = 0;
     var invalidated: u32 = 0;
     for (persisted.entries, ceiling.states, 0..) |entry, ceiling_state, index| {
@@ -514,6 +520,7 @@ pub fn reconcileSkillState(
             .allocator = allocator,
             .snapshot = snapshot,
             .states = states,
+            .listings = listings,
         },
     };
 }
@@ -607,8 +614,8 @@ test "Revision 6 Skill authority round-trips and never expands on restore" {
     var snapshot = testSnapshot(&records);
     defer snapshot.arena.deinit();
     const persisted_exceptions = [_]skill_availability.Exception{
-        .{ .skill_id = &records[0].skill_id, .state = .enabled },
-        .{ .skill_id = &records[1].skill_id, .state = .enabled },
+        .{ .skill_id = &records[0].skill_id },
+        .{ .skill_id = &records[1].skill_id },
     };
     var persisted_selection = try skill_availability.Selection.init(
         std.testing.allocator,
@@ -626,7 +633,7 @@ test "Revision 6 Skill authority round-trips and never expands on restore" {
     defer decoded.deinit();
 
     const ceiling_exceptions = [_]skill_availability.Exception{
-        .{ .skill_id = &records[1].skill_id, .state = .disabled },
+        .{ .skill_id = &records[1].skill_id, .visibility = .off },
     };
     var ceiling = try skill_availability.Selection.init(
         std.testing.allocator,

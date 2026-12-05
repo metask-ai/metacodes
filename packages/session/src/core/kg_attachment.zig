@@ -82,6 +82,12 @@ pub const Attachment = struct {
         gpa.destroy(self);
     }
 
+    /// Whether the startup probe has not finished yet, so `settle` would block.
+    pub fn starting(self: *const Attachment) bool {
+        const startup = self.startup orelse return false;
+        return !startup.settled();
+    }
+
     pub fn settle(self: *Attachment) void {
         const startup = self.startup orelse return;
         self.startup = null;

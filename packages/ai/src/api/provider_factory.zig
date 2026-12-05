@@ -6,7 +6,7 @@
 //!
 //! 本工厂据 provider_kind 造对应具体 client(堆分配)+ 独立 io_runtime,包成 OwnedProvider:
 //! `.provider()` 出中立 Provider vtable 给 agent_loop;`.anthropicClient()` 出具体 *Client(仅
-//! Anthropic kind 非空)供 ctx.api_client(web_search 是 Anthropic server tool,只 Anthropic 用)。
+//! Anthropic kind 非空)供 ctx.api_client;`.webSearchClient()` 出 WebSearch 子请求用的 Messages client。
 //! 用完 `.deinit()` 释放具体 client + io。这样 subagent/并发 Task 的构造路径也 provider-neutral。
 
 const std = @import("std");
@@ -36,20 +36,32 @@ pub const OwnedRoute = struct {
     secret: []u8,
     model: []u8,
     base_url: ?[]u8,
+    web_search_url: ?[]u8,
+    web_search_model: ?[]u8,
 
-    fn copy(a: std.mem.Allocator, secret: []const u8, model: []const u8, base_url: ?[]const u8) !OwnedRoute {
+    fn copy(a: std.mem.Allocator, secret: []const u8, model: []const u8, base_url: ?[]const u8, web_search: ?types.WebSearchRoute) !OwnedRoute {
         const secret_owned = try a.dupe(u8, secret);
         errdefer secure.free(a, secret_owned);
         const model_owned = try a.dupe(u8, model);
         errdefer a.free(model_owned);
         const url_owned: ?[]u8 = if (base_url) |url| try a.dupe(u8, url) else null;
-        return .{ .secret = secret_owned, .model = model_owned, .base_url = url_owned };
+        errdefer if (url_owned) |url| a.free(url);
+        const search_url: ?[]u8 = if (web_search) |route| try a.dupe(u8, route.url) else null;
+        errdefer if (search_url) |url| a.free(url);
+        const search_model: ?[]u8 = if (web_search) |route| try a.dupe(u8, route.model) else null;
+        return .{ .secret = secret_owned, .model = model_owned, .base_url = url_owned, .web_search_url = search_url, .web_search_model = search_model };
+    }
+
+    fn webSearch(self: OwnedRoute) ?types.WebSearchRoute {
+        return .{ .url = self.web_search_url orelse return null, .model = self.web_search_model orelse return null };
     }
 
     fn deinit(self: OwnedRoute, a: std.mem.Allocator) void {
         secure.free(a, self.secret);
         a.free(self.model);
         if (self.base_url) |url| a.free(url);
+        if (self.web_search_url) |url| a.free(url);
+        if (self.web_search_model) |name| a.free(name);
     }
 };
 
@@ -57,6 +69,7 @@ pub const OwnedProvider = struct {
     io: *std.Io.Threaded,
     allocator: std.mem.Allocator,
     client: OwnedClient,
+    web_search: ?*client_mod.Client = null,
     route: ?OwnedRoute = null,
 
     /// 造出的 provider_kind(= client 的 active tag)。
@@ -74,7 +87,7 @@ pub const OwnedProvider = struct {
         };
     }
 
-    /// Anthropic 具体 client(供 ctx.api_client / web_search);非 Anthropic kind → null。
+    /// Anthropic 具体 client(供 ctx.api_client);非 Anthropic kind → null。
     pub fn anthropicClient(self: *OwnedProvider) ?*client_mod.Client {
         return switch (self.client) {
             .anthropic => |c| c,
@@ -82,8 +95,19 @@ pub const OwnedProvider = struct {
         };
     }
 
+    pub fn webSearchClient(self: *OwnedProvider) ?*client_mod.Client {
+        return switch (self.client) {
+            .anthropic => |c| c,
+            else => self.web_search,
+        };
+    }
+
     pub fn deinit(self: OwnedProvider) void {
         const a = self.allocator;
+        if (self.web_search) |c| {
+            c.deinit();
+            a.destroy(c);
+        }
         switch (self.client) {
             .anthropic => |c| {
                 c.deinit();
@@ -153,6 +177,7 @@ pub const Options = struct {
     /// the catalog and the family table.
     capability_declarations: image_capability.Declarations = .{},
     token_renewal: client_mod.TokenRenewal = .{},
+    web_search: ?types.WebSearchRoute = null,
 };
 
 /// Runtime-scoped provider construction. The resolver is a borrowed immutable
@@ -199,13 +224,15 @@ pub fn makeProviderOwningRouteFor(
         .fixed => |bytes| bytes,
         .replaceable => "",
     };
-    const route = try OwnedRoute.copy(a, secret, model, base_url);
+    const route = try OwnedRoute.copy(a, secret, model, base_url, options.web_search);
     errdefer route.deinit(a);
     const routed: credential_mod.Credential = switch (credential) {
         .fixed => .{ .fixed = route.secret },
         .replaceable => |cell| .{ .replaceable = cell },
     };
-    var owned = try makeProviderWithOptions(a, kind, routed, route.model, route.base_url, openai_protocol, dialect_resolver, options);
+    var routed_options = options;
+    routed_options.web_search = route.webSearch();
+    var owned = try makeProviderWithOptions(a, kind, routed, route.model, route.base_url, openai_protocol, dialect_resolver, routed_options);
     owned.route = route;
     return owned;
 }
@@ -229,6 +256,15 @@ pub fn makeProviderWithOptions(
     io_rt.* = @import("platform").signal.threadedIo(a, .{});
     errdefer io_rt.deinit();
     @import("metacodes-base").util.log.info("mp", "Threaded.init done, creating client", .{});
+
+    const web_search: ?*client_mod.Client = if (kind == .openai)
+        if (options.web_search) |route| if (std.mem.eql(u8, route.model, model)) try makeWebSearchClient(a, io_rt.io(), credential, model, route.url, dialect_resolver, options) else null else null
+    else
+        null;
+    errdefer if (web_search) |c| {
+        c.deinit();
+        a.destroy(c);
+    };
 
     const owned: OwnedClient = switch (kind) {
         .anthropic => blk: {
@@ -271,6 +307,7 @@ pub fn makeProviderWithOptions(
                 c.model_context = limits.model_context;
             }
             c.host_capabilities = try options.capability_declarations.clone(a);
+            c.web_search = options.web_search;
             break :blk .{ .openai = c };
         },
         .gemini => blk: {
@@ -310,7 +347,29 @@ pub fn makeProviderWithOptions(
             break :blk .{ .bedrock = c };
         },
     };
-    return .{ .io = io_rt, .allocator = a, .client = owned };
+    return .{ .io = io_rt, .allocator = a, .client = owned, .web_search = web_search };
+}
+
+fn makeWebSearchClient(
+    a: std.mem.Allocator,
+    io: std.Io,
+    credential: credential_mod.Credential,
+    model: []const u8,
+    url: []const u8,
+    dialect_resolver: dialect_mod.Resolver,
+    options: Options,
+) !*client_mod.Client {
+    const c = try a.create(client_mod.Client);
+    errdefer a.destroy(c);
+    c.* = client_mod.Client.initWithBaseUrl(a, io, "", model, url);
+    c.credential = credential;
+    c.dialect_resolver = dialect_resolver;
+    c.declared_dialect = options.dialect;
+    c.auth_scheme = options.auth_scheme;
+    installTokenRenewal(c, options.token_renewal);
+    if (options.stream_idle_timeout_ms) |idle| c.stream_idle_timeout_ms = idle;
+    if (options.stream_body_idle_timeout_ms) |idle| c.stream_body_idle_timeout_ms = idle;
+    return c;
 }
 
 fn installTokenRenewal(client: anytype, renewal: client_mod.TokenRenewal) void {

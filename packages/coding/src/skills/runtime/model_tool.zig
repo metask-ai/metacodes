@@ -41,7 +41,8 @@ pub fn hasModelInvocableWithAvailability(
 ) bool {
     for (snapshot.skills, 0..) |skill, index| {
         if (available.isEnabledAt(snapshot, index) and
-            !skill.definition.disable_model_invocation)
+            !skill.definition.disable_model_invocation and
+            listingAt(available.listings(), index) != .hidden)
             return true;
     }
     return false;
@@ -51,7 +52,7 @@ pub fn hasModelInvocableWithAvailability(
 /// `skillOverrides`: "name-only" keeps the name and drops the description,
 /// "user-invocable-only" and "off" leave the Skill out (and the Skill tool
 /// refuses it).
-pub const Listing = enum { full, name_only, hidden };
+pub const Listing = availability.Listing;
 
 /// Resolve an exact required-first Skill only when the visible catalog is
 /// unambiguous. Enumeration order never selects a winner: two required Skills
@@ -97,7 +98,7 @@ pub fn modelActivationWithAvailability(
     snapshot: *const catalog.Snapshot,
     available: availability.View,
 ) ?json.ModelToolActivation {
-    return modelActivationWithListing(snapshot, available, null);
+    return modelActivationWithListing(snapshot, available, available.listings());
 }
 
 pub fn modelActivationWithListing(
@@ -171,7 +172,7 @@ pub fn buildDescriptionWithAvailability(
     snapshot: *const catalog.Snapshot,
     available: availability.View,
 ) ![]u8 {
-    return buildDescriptionWithListing(allocator, snapshot, available, null);
+    return buildDescriptionWithListing(allocator, snapshot, available, available.listings());
 }
 
 /// The Skill tool description with per-Skill `listings` (aligned with
@@ -246,6 +247,21 @@ pub fn truncateUtf8(arena: std.mem.Allocator, text: []const u8, max_bytes: usize
     var end = max_bytes - ellipsis.len;
     while (end > 0 and (text[end] & 0xc0) == 0x80) end -= 1;
     return std.mem.concat(arena, u8, &.{ std.mem.trimEnd(u8, text[0..end], " "), ellipsis });
+}
+
+pub fn bodyWithBaseDirectory(allocator: std.mem.Allocator, base_dir: []const u8, body: []const u8) error{OutOfMemory}![]u8 {
+    return std.fmt.allocPrint(allocator, "Base directory for this skill: {s}\n\n{s}", .{ base_dir, body });
+}
+
+pub fn formatInlineResult(
+    allocator: std.mem.Allocator,
+    skill: *const definition.Skill,
+    base_dir: []const u8,
+    body: []const u8,
+) ![]u8 {
+    const with_base = try bodyWithBaseDirectory(allocator, base_dir, body);
+    defer allocator.free(with_base);
+    return formatResult(allocator, skill, with_base, false);
 }
 
 pub fn formatResult(
@@ -422,7 +438,7 @@ test "model Skill surface omits disabled records while catalog stays intact" {
     };
     defer snapshot.arena.deinit();
     const exceptions = [_]availability.Exception{
-        .{ .skill_id = &records[1].skill_id, .state = .disabled },
+        .{ .skill_id = &records[1].skill_id, .visibility = .off },
     };
     var selection = try availability.Selection.init(
         std.testing.allocator,

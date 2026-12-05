@@ -77,7 +77,7 @@ Per-Run host policy uses the optional Session table tail
 `run_input_constrained`. Its owned descriptor overlays process gates and tool
 ceilings for one Run, and carries a retained callback at the real request
 boundary. It preserves the old RunOptions/callback layouts and Session state.
-See [Per-Run constraints](AGENTCORE_BINARY_ABI.md#per-run-constraints-revision-30)
+See [Per-Run constraints](AGENTCORE_BINARY_ABI.md#per-run-constraints-revision-31)
 for inheritance, background ownership and the four SDK adapters.
 
 ## Compatibility matrix

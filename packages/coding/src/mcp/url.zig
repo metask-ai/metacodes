@@ -5,9 +5,9 @@
 //! (the HTTP+SSE `endpoint` event).
 
 const std = @import("std");
+const sameOrigin = @import("metacodes-base").util.url.sameOrigin;
 
 pub const Parts = struct {
-    /// Lowercase is not guaranteed; compare with `sameOrigin`.
     scheme: []const u8,
     /// `host[:port]`, userinfo included if the URL had one.
     authority: []const u8,
@@ -42,29 +42,6 @@ pub fn origin(arena: std.mem.Allocator, url: []const u8) ![]const u8 {
     const parts = split(url) orelse return error.InvalidUrl;
     const out = try std.fmt.allocPrint(arena, "{s}://{s}", .{ parts.scheme, parts.authority });
     return std.ascii.lowerString(out, out);
-}
-
-pub fn sameOrigin(a: []const u8, b: []const u8) bool {
-    const left = split(a) orelse return false;
-    const right = split(b) orelse return false;
-    return std.ascii.eqlIgnoreCase(left.scheme, right.scheme) and
-        std.ascii.eqlIgnoreCase(hostPart(left), hostPart(right)) and
-        (portOf(left) == portOf(right));
-}
-
-fn hostPart(parts: Parts) []const u8 {
-    const authority = parts.authority;
-    if (authority.len != 0 and authority[authority.len - 1] == ']') return authority; // [::1]
-    const colon = std.mem.lastIndexOfScalar(u8, authority, ':') orelse return authority;
-    return authority[0..colon];
-}
-
-fn portOf(parts: Parts) u16 {
-    const authority = parts.authority;
-    const default: u16 = if (std.ascii.eqlIgnoreCase(parts.scheme, "https")) 443 else 80;
-    if (authority.len != 0 and authority[authority.len - 1] == ']') return default;
-    const colon = std.mem.lastIndexOfScalar(u8, authority, ':') orelse return default;
-    return std.fmt.parseInt(u16, authority[colon + 1 ..], 10) catch default;
 }
 
 /// The host without port or brackets, lowercased into `buffer`.
@@ -200,19 +177,17 @@ test "well-known metadata locations insert the path, then fall back to the root"
     try testing.expectEqualStrings("https://auth.example.com/.well-known/oauth-authorization-server", root[0]);
 }
 
-test "canonical resource, origins and coverage" {
+test "canonical resource and coverage" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     try testing.expectEqualStrings("https://mcp.example.com/mcp", try canonicalResource(a, "HTTPS://MCP.Example.com/mcp#frag"));
     try testing.expectEqualStrings("https://mcp.example.com", try canonicalResource(a, "https://mcp.example.com/"));
-    try testing.expect(sameOrigin("https://a.example/x", "https://A.example:443/y"));
-    try testing.expect(!sameOrigin("https://a.example/x", "http://a.example/x"));
-    try testing.expect(!sameOrigin("http://127.0.0.1:1/x", "http://127.0.0.1:2/x"));
     try testing.expect(resourceCovers("https://a.example/mcp", "https://a.example/mcp"));
     try testing.expect(resourceCovers("https://a.example", "https://a.example/mcp"));
     try testing.expect(!resourceCovers("https://a.example/mc", "https://a.example/mcp"));
     try testing.expect(!resourceCovers("https://evil.example/mcp", "https://a.example/mcp"));
+    try testing.expect(!resourceCovers("https://victim.example\\@a.example/mcp", "https://a.example/mcp"));
     try testing.expect(isSecureEndpoint("https://as.example/token"));
     try testing.expect(isSecureEndpoint("http://127.0.0.1:9/token"));
     try testing.expect(isSecureEndpoint("http://localhost/token"));

@@ -13,8 +13,10 @@
 const std = @import("std");
 const ToolContext = @import("../tools/context.zig").ToolContext;
 const SwarmContext = @import("context.zig").SwarmContext;
+const SpawnRequest = @import("context.zig").SpawnRequest;
 const team_mod = @import("team.zig");
 const mailbox = @import("mailbox.zig");
+const member_mail = @import("member_mail.zig");
 const teammate_mod = @import("teammate.zig");
 const model_tiers_mod = @import("metacodes-ai").api.model_tiers;
 const types_mod = @import("metacodes-ai").types;
@@ -252,8 +254,12 @@ pub fn sendMessage(allocator: std.mem.Allocator, sw: *SwarmContext, to: []const 
     // 单点投递。收件人 = to(或字面 "team-lead")。
     var name_buf: [64]u8 = undefined;
     const to_s = team_mod.sanitizeAgentName(to, &name_buf);
+    if (!sw.is_lead and std.mem.eql(u8, to_s, sw.self_name)) return error.CannotMessageSelf;
     // 收件人存在性校验:必须是 lead 或在 roster。
-    if (!std.mem.eql(u8, to_s, team_mod.TEAM_LEAD_NAME)) {
+    const requested = sw.is_lead and for (sw.pending_spawns.items) |*request| {
+        if (std.mem.eql(u8, request.name, to_s)) break true;
+    } else false;
+    if (!std.mem.eql(u8, to_s, team_mod.TEAM_LEAD_NAME) and !requested) {
         var cfgbuf: [std.fs.max_path_bytes]u8 = undefined;
         var tf = team_mod.load(allocator, sw.configPath(&cfgbuf)) orelse return error.NoActiveTeam;
         defer tf.deinit();
@@ -281,6 +287,7 @@ pub fn sendMessage(allocator: std.mem.Allocator, sw: *SwarmContext, to: []const 
     }
     var inbox_buf: [std.fs.max_path_bytes]u8 = undefined;
     const inbox = team_mod.inboxPath(sw.state_root, sw.team_sanitized, to_s, &inbox_buf);
+    if (requested) try mailbox.ensureInbox(inbox);
     const sender_lease = sw.senderLease();
     try mailbox.deliverWithIdentity(
         allocator,
@@ -302,7 +309,7 @@ pub fn sendMessage(allocator: std.mem.Allocator, sw: *SwarmContext, to: []const 
 
 /// Issue #277: the Session's team as JSON for AgentCore's `team->describe`:
 /// `{"team":null}` or `{"team":{"name","role","members":[{name,session_id,
-/// lease_id,status}],"pending_spawns":[{name,prompt,agent_type,effort}]}}`.
+/// lease_id,status}],"pending_spawns":[{name,prompt,agent_type,effort,model}]}}`.
 /// `members` comes from the on-disk roster; `pending_spawns` from the lead's
 /// unfulfilled `SpawnTeammate` requests. Owned by `allocator`.
 pub fn writeTeamDescription(allocator: std.mem.Allocator, sw: *const SwarmContext) ![]u8 {
@@ -338,18 +345,24 @@ pub fn writeTeamDescription(allocator: std.mem.Allocator, sw: *const SwarmContex
     try w.writeAll("],\"pending_spawns\":[");
     for (sw.pending_spawns.items, 0..) |*req, i| {
         if (i != 0) try w.writeAll(",");
-        try w.writeAll("{\"name\":");
-        try util_json.writeJsonString(w, req.name);
-        try w.writeAll(",\"prompt\":");
-        try util_json.writeJsonString(w, req.prompt);
-        try w.writeAll(",\"agent_type\":");
-        if (req.agent_type) |t| try util_json.writeJsonString(w, t) else try w.writeAll("null");
-        try w.writeAll(",\"effort\":");
-        if (req.effort) |e| try util_json.writeJsonString(w, e) else try w.writeAll("null");
-        try w.writeAll("}");
+        try writeSpawnRequest(w, req);
     }
     try w.writeAll("]}}");
     return out.toOwnedSlice();
+}
+
+/// One `SpawnRequest` as `{name,prompt,agent_type,effort,model}`, the shape
+/// `writeTeamDescription` lists and `team->take_spawn` hands over.
+pub fn writeSpawnRequest(w: *std.Io.Writer, req: *const SpawnRequest) !void {
+    try w.writeAll("{\"name\":");
+    try util_json.writeJsonString(w, req.name);
+    try w.writeAll(",\"prompt\":");
+    try util_json.writeJsonString(w, req.prompt);
+    inline for (.{ "agent_type", "effort", "model" }) |field| {
+        try w.writeAll(",\"" ++ field ++ "\":");
+        if (@field(req, field)) |value| try util_json.writeJsonString(w, value) else try w.writeAll("null");
+    }
+    try w.writeAll("}");
 }
 
 /// Issue #277: the host-scheduled spawn tool. The lead model names a teammate
@@ -383,7 +396,7 @@ pub fn executeSpawnTeammate(ctx: *const ToolContext, args: []const u8) anyerror!
         null;
     defer if (agent_type) |t| ctx.allocator.free(t);
 
-    try sw.requestSpawn(name_s, prompt, agent_type, null);
+    try sw.requestSpawn(name_s, prompt, agent_type, null, null);
     var out: std.Io.Writer.Allocating = .init(ctx.allocator);
     errdefer out.deinit();
     try out.writer.writeAll("{\"teammate\":");
@@ -465,6 +478,26 @@ fn broadcast(allocator: std.mem.Allocator, sw: *SwarmContext, message: []const u
 /// 拉取 lead 邮箱里的消息,组装成注入对话的文本(owned;空 = 无新消息 → null)。
 /// 消费:plain(teammate 回复)+ idle 通知(转可读提示)+ shutdown_approved(SW4:摘牌 +
 /// 提示"队友已关闭")。plan/permission 回执留未读(SW4 审批代理消费)。选择性标读只标消费的。
+/// A host-scheduled member's unread mail as the model input for its next
+/// Run, marked read: the lead's messages first, then the others in file
+/// order, each as `formatForModel` writes it, as a CLI teammate takes its
+/// mail. A message whose sender identity does not match the roster is
+/// consumed and dropped; protocol messages stay unread. Null when there is
+/// nothing to run.
+pub fn pollMemberInbox(allocator: std.mem.Allocator, sw: *SwarmContext) !?[]u8 {
+    if (!sw.hasTeam() or sw.is_lead) return null;
+    var inbox_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const inbox = team_mod.inboxPath(sw.state_root, sw.team_sanitized, sw.self_name, &inbox_buf);
+    var unread = mailbox.readUnread(allocator, inbox) catch return null;
+    defer unread.deinit();
+    var cfg_buf: [std.fs.max_path_bytes]u8 = undefined;
+    return member_mail.takePlainMail(allocator, inbox, &unread, mailRecipient(sw, &cfg_buf));
+}
+
+fn mailRecipient(sw: *const SwarmContext, cfg_buf: []u8) member_mail.Recipient {
+    return .{ .team_session = sw.session, .self_name = sw.self_name, .config_path = sw.configPath(cfg_buf) };
+}
+
 pub fn pollLeadInbox(allocator: std.mem.Allocator, sw: *SwarmContext) !?[]u8 {
     if (!sw.hasTeam()) return null;
     // Reap exited process teammates before evaluating shutdown approvals. A
@@ -483,6 +516,8 @@ pub fn pollLeadInbox(allocator: std.mem.Allocator, sw: *SwarmContext) !?[]u8 {
     defer out.deinit(allocator);
     var consumed: std.ArrayList(mailbox.Message) = .empty;
     defer consumed.deinit(allocator);
+    var cfg_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const recipient = mailRecipient(sw, &cfg_buf);
 
     for (unread.items.items) |*m| {
         const kind = mailbox.classify(allocator, m.text);
@@ -491,7 +526,7 @@ pub fn pollLeadInbox(allocator: std.mem.Allocator, sw: *SwarmContext) !?[]u8 {
                 // Plain messages are routed work products too. Reject old
                 // mailbox entries and delayed same-name senders unless their
                 // persisted session+lease still names the current member.
-                if (!plainMessageMatchesCurrentMember(allocator, sw, m)) {
+                if (!member_mail.plainSenderMatches(allocator, recipient, m)) {
                     consumed.append(allocator, m.*) catch {};
                     continue;
                 }
@@ -607,31 +642,6 @@ fn idleNotificationMatchesCurrentMember(allocator: std.mem.Allocator, sw: *const
     const cfg = sw.configPath(&cfg_buf);
     var tf = team_mod.load(allocator, cfg) orelse return false;
     defer tf.deinit();
-    const member = tf.findMember(name) orelse return false;
-    const member_session = member.session_id orelse return false;
-    const member_lease = member.lease_id orelse return false;
-    return std.mem.eql(u8, member_session, session.asSlice()) and
-        std.mem.eql(u8, member_lease, lease.asSlice());
-}
-
-fn plainMessageMatchesCurrentMember(allocator: std.mem.Allocator, sw: *const SwarmContext, m: *const mailbox.Message) bool {
-    const raw_session = m.session_id orelse return false;
-    const raw_lease = m.lease_id orelse return false;
-    const session = @import("metacodes-kernel").session_id.SessionId.fromSlice(raw_session) orelse return false;
-    const lease = @import("metacodes-kernel").session_id.SessionId.fromSlice(raw_lease) orelse return false;
-    if (!std.mem.eql(u8, session.asSlice(), sw.session.asSlice())) return false;
-
-    var name_buf: [64]u8 = undefined;
-    const name = team_mod.sanitizeAgentName(m.from, &name_buf);
-    var cfg_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const cfg = sw.configPath(&cfg_buf);
-    var tf = team_mod.load(allocator, cfg) orelse return false;
-    defer tf.deinit();
-    if (std.mem.eql(u8, name, team_mod.TEAM_LEAD_NAME)) {
-        const lead_session = tf.lead_session_id orelse return false;
-        return std.mem.eql(u8, lead_session, session.asSlice()) and
-            std.mem.eql(u8, lease.asSlice(), session.asSlice());
-    }
     const member = tf.findMember(name) orelse return false;
     const member_session = member.session_id orelse return false;
     const member_lease = member.lease_id orelse return false;
@@ -791,6 +801,12 @@ test "SendMessage 无 team → NoActiveTeam;非 lead TeamCreate → NotTeamLead"
     defer sw2.deinit();
     const ctx2 = leadCtx(a, &sw2);
     try testing.expectError(error.NotTeamLead, executeTeamCreate(&ctx2, "{\"name\":\"x\"}"));
+}
+
+test "sendMessage: a member cannot message itself, because its own mail would be dropped when taken" {
+    var sw = SwarmContext{ .allocator = testing.allocator, .state_root = "", .is_lead = false, .self_name = "bob" };
+    defer sw.deinit();
+    try testing.expectError(error.CannotMessageSelf, sendMessage(testing.allocator, &sw, "bob", "x", null));
 }
 
 test "pollLeadInbox: plain + idle_notification 消费,协议回执留未读" {

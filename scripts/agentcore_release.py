@@ -16,7 +16,10 @@ drives the subcommands:
 `agentcore-dev.yml` and AgentCore's consumers use the locked-bundle commands
 (§2b): `lock` prints the lock entry of an archive or a published bundle, and
 `fetch-bundle` downloads the bundle a lock entry pins, verifies it and unpacks it.
-`check_version_state.py` calls `state_findings` on every PR; `rehearse` builds and
+`check_version_state.py` calls `state_findings` on every PR; `release-check`
+refuses a tree whose inputs moved past the ledger entry of a release, before
+`release-tag.yml` tags it and on every open AgentCore release PR merged with a
+new `main` (`agentcore-release-base.yml`); `rehearse` builds and
 checks a formal release of the current tree in a scratch worktree, tagged locally
 and never pushed. Python 3.9, stdlib only; every external command is an argv list.
 Tests: scripts/tests/test_agentcore_release.py.
@@ -283,6 +286,17 @@ def release_state_findings(root: Path, ledger: contract.Ledger, version: str) ->
     if input_digest(root) != entry.input_digest:
         findings.append(f"the AgentCore inputs differ from what {contract.LEDGER} records for {entry.version}: a changed AgentCore needs a new version")
     return findings
+
+
+def tag_findings(root: Path, version: str) -> List[str]:
+    try:
+        declared = contract.sdk_version(root)
+        ledger = contract.load_ledger(root)
+    except CutError as exc:
+        return [str(exc)]
+    if declared != version:
+        return [f"{contract.SDK_VERSION} says {declared}, not the released {version}"]
+    return release_state_findings(root, ledger, version)
 
 
 # ---------------------------------------------------------------- language packages
@@ -1073,6 +1087,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run_it.add_argument("--target", required=True)
     run_it.add_argument("--work", type=Path, required=True)
     commands.add_parser("digest", help="print the AgentCore input digest of this tree")
+    tagged = commands.add_parser("release-check", help="refuse a tree whose AgentCore inputs or version are not the ledger's entry for --version")
+    tagged.add_argument("--version", required=True)
     locked = commands.add_parser("fetch-bundle", help="download the bundle a lock entry pins, verify it and unpack it")
     locked.add_argument("--lock", type=Path, required=True)
     locked.add_argument("--out", type=Path, required=True)
@@ -1090,6 +1106,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         if args.command == "digest":
             print(input_digest(root))
+        elif args.command == "release-check":
+            findings = tag_findings(root, args.version)
+            if findings:
+                for finding in findings:
+                    print(f"agentcore_release: {finding}", file=sys.stderr)
+                return 1
+            print(f"the AgentCore inputs are what {contract.LEDGER} records for {args.version}")
         elif args.command == "package-languages":
             args.dist.mkdir(parents=True, exist_ok=True)
             formal = not contract.is_dev(contract.sdk_version(root))

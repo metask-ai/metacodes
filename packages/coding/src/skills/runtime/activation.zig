@@ -209,6 +209,8 @@ fn finishPrepare(
     const skill = snapshot.findById(skill_id) orelse return error.SkillNotFound;
     if (!options.availability.isEnabled(snapshot, skill))
         return error.SkillDisabled;
+    if (options.context == .model_tool and !options.availability.visibilityOf(snapshot, skill).modelInvocable())
+        return error.SkillDisabled;
     const model_selection = try resolveModelSelection(
         skill.definition.context,
         skill.definition.model,
@@ -780,7 +782,7 @@ test "disabled Skill fails before activation or materialization" {
     const exceptions = [_]availability.Exception{
         .{
             .skill_id = &fixture.records[0].skill_id,
-            .state = .disabled,
+            .visibility = .off,
         },
     };
     var selection = try availability.Selection.init(

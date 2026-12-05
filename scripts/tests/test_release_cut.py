@@ -622,7 +622,7 @@ class ReleaseTagStepTest(unittest.TestCase):
             with self.subTest(title):
                 proc, _ = self.run_step(None, step, files, PR_TITLE=title)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertEqual(self.outputs, {"tag": tag, "message": message})
+                self.assertEqual(self.outputs, {"tag": tag, "message": message, "version": title.split(": ", 1)[1]})
         for title, finding in (
             ("release(agentcore): 0.16.0", "sdk/VERSION at"),
             ("release: 0.19.0", "build.zig.zon at"),
@@ -659,8 +659,16 @@ class ReleaseTagTriggerTest(unittest.TestCase):
         workflow = yaml.safe_load((ROOT / ".github/workflows/release-tag.yml").read_text(encoding="utf-8"))
         self.assertEqual(workflow[True], {"push": {"branches": ["main"]}})  # PyYAML reads `on:` as True
         job = workflow["jobs"]["tag"]
-        self.assertEqual(job["permissions"], {"contents": "write", "actions": "write", "pull-requests": "read"})
-        self.assertNotIn("actions/checkout", json.dumps(job))
+        self.assertEqual(job["permissions"], {"contents": "write", "actions": "write", "pull-requests": "write"})
+        names = [step.get("name") or step.get("uses") for step in job["steps"]]
+        checkouts = [i for i, step in enumerate(job["steps"]) if "actions/checkout" in step.get("uses", "")]
+        ledger = names.index("AgentCore inputs at the merge commit must match the ledger")
+        self.assertEqual(len(checkouts), 1)
+        self.assertEqual(job["steps"][checkouts[0]]["if"], "startsWith(steps.version.outputs.tag, 'agentcore-v')")
+        self.assertEqual(job["steps"][checkouts[0]]["with"], {"ref": "${{ github.sha }}", "persist-credentials": False})
+        self.assertLess(names.index("Create the annotated tag at the merge commit (fail on a mismatched existing tag)"), checkouts[0])
+        self.assertEqual(checkouts[0] + 1, ledger)
+        self.assertEqual(names.index("Start release.yml for the tag"), ledger + 1)
         # Every merge starts the job: a rebase-merged release PR can end on a
         # review fix such as `docs: correct release notes`, so no commit
         # message may gate it.
@@ -680,7 +688,7 @@ class ReleaseTagLookupStepTest(unittest.TestCase):
           'exec jq -r "$4" "$FAKE_GH_PULLS"\n')
 
     def pr(self, **changes):
-        pr = {"title": "release: 0.16.0", "merged_at": "2026-12-03T00:00:00Z", "merge_commit_sha": self.MERGE,
+        pr = {"number": 1168, "title": "release: 0.16.0", "merged_at": "2026-12-03T00:00:00Z", "merge_commit_sha": self.MERGE,
               "base": {"ref": "main"}, "head": {"repo": {"full_name": "o/r"}}, "labels": [{"name": "release"}]}
         pr.update(changes)
         return pr
@@ -714,14 +722,14 @@ class ReleaseTagLookupStepTest(unittest.TestCase):
     def test_the_labelled_release_pr_merged_as_this_commit_is_found(self):
         proc, output, calls = self.run_step([self.pr(title="docs: unrelated", merge_commit_sha="b" * 40), self.pr()])
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(output, "title=release: 0.16.0\n")
+        self.assertEqual(output, "title=release: 0.16.0\nnumber=1168\n")
         self.assertEqual(len([c for c in calls if c.startswith("api ")]), 1)  # found first time, no retry
 
     def test_a_rebase_merged_release_pr_is_found_by_its_last_commit(self):
         # GitHub reports the last rebased commit as merge_commit_sha; its
         # message (here a review fix) plays no part.
         proc, output, _ = self.run_step([self.pr()])
-        self.assertEqual((proc.returncode, output), (0, "title=release: 0.16.0\n"), proc.stderr)
+        self.assertEqual((proc.returncode, output), (0, "title=release: 0.16.0\nnumber=1168\n"), proc.stderr)
 
     def test_a_pr_merged_as_this_commit_that_is_not_a_release_stops_at_once(self):
         for name, pr in (("other base", self.pr(base={"ref": "release-0.15"})),

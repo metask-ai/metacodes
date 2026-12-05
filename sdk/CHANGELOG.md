@@ -23,32 +23,116 @@ empty `### Migration`.
   `read_messages`, refuses symlinks without following them, and rejects
   deletion of a session currently open in the Runtime with
   `LOGICAL_SESSION_CONFLICT` (`session_open`).
-- `RunResultV1` (offsets 48/52), `CompactResultV1` (offsets 56/60) and
+- `RunResultV1` (offsets 48/52), `CompactResultV1` (offsets 72/76) and
   `session_control->describe`'s `transcript` object report each transcript
   flush's outcome (`written`/`failed`) and error category
   (`permission_denied`, `no_space`, `path_not_found`, `path_too_long`,
   `lock_busy`, `out_of_memory`, `io_error`), covering `run_input`,
   `run_input_constrained`, `compact`, `rewind_to_user_message`,
   `rollback_for_retry`, `append_input`, `run_shell`, and `initialize`.
+- `session_control->update_permission_mode` is accepted during a Run, from any
+  thread including the Run's callbacks, as the CLI's Shift+Tab is: the next
+  Tool call the Run decides uses the new mode, under a new policy generation
+  with the Session grants revoked; a call already decided finishes under its
+  decision. It was `BUSY` during a Run.
+- `describe` has a `context` object, `{"estimated_tokens","window_tokens","manual_compact_threshold"}`,
+  and `CompactResultV1` reports `window_tokens` and `manual_compact_threshold`
+  (from two reserved words; the struct stays 88 bytes). `session_compact`
+  acts only past the threshold, half the model's input window, as the CLI's
+  `/compact` does; below it the outcome is `COMPACT_NO_CHANGE` with no
+  provider request. A Runtime reads the model windows from
+  `<state root>/models.toml`, as the CLI does. After `set_model` moves to a
+  model with a smaller window, the next Run compacts with the previous model
+  before its first request when the context is past the new model's
+  automatic threshold, as the CLI does; after `set_route` it compacts on the
+  previous route with the previous credential. A Host no longer calls
+  `compact` before `set_model` or `set_route`.
+- `team->poll` takes a member's mail too: the lead's and other members' plain
+  messages, the lead's first, as the input for the member's next Run, marked
+  read; a Host polls an idle member and runs it when there is input. The lead
+  may `SendMessage` (or `deliver_message`) to a name it has asked for and that
+  has not joined yet; the member takes it once it joins.
+- `mcp->connect_configured` takes `"mode":"auto"`, the CLI's per-request
+  MCP follow-up for a Host to call before each Run: nothing changed returns
+  at once; servers added or changed outside the working directories, and ones
+  whose login is now stored, connect; ones added or changed inside them
+  (`workspace_root`, `cwd`, `additional_directories`) wait for an explicit
+  reconnect; removed ones are closed; a `tools/list_changed` server is listed
+  again over its connection. The next Run of each Session is told, in the
+  CLI's words, with the Host's `reconnect_command`.
+- `SkillPolicyV1.granted_skill_states` (offset 24, from a reserved word; the
+  struct stays 56 bytes): one `SKILL_STATE_*` per granted Skill, the CLI's
+  `skillOverrides` states. `name_only` lists a Skill's name without its
+  description, `user_invocable_only` hides it from the model and runs it only
+  as `RUN_INPUT_SKILL`, `off` runs it neither way. Null keeps today's behavior.
+- `SkillSourceV1.skill_namespace` (offset 48, from the last two reserved
+  words; the struct stays 64 bytes): a namespaced source publishes its Skills
+  as `<namespace>:<name>`, as the CLI names a plugin's Skills, so same-named
+  Skills from different plugins and the Workspace coexist. Empty keeps today's
+  names.
+- `run_state` has a `waiting` phase and a `waiting_for` field (null outside
+  it): a Run that waits before its first request for the Session's TinyKG
+  probe says `waiting_for: "knowledge_graph"`, and `session_abort` ends that
+  wait at once, the Run `aborted` with no request made.
+- The Team table (48 bytes, Revision 31) adds `take_spawn`: the Host takes the
+  lead's oldest pending spawn request and the kernel forgets it, so
+  `describe` stops listing a teammate the Host already started, and a later
+  request for that name is a new one. A spawn request carries `model`, the
+  model `Task(model=…)` resolved to (null inherits the lead's).
+- Permission responses `allow_tool` and `deny_tool` answer for the whole
+  Tool: every later call of that Tool in the Session, the same Run and its
+  background sub-agents included. A request lists them after the other
+  responses when they may be given (built-in and Host Tools; `allow_tool`
+  only where `allow_session` is offered). They echo no `rule_id`, survive
+  `update_permission_rules` and `update_permission_mode`, and are not
+  checkpointed. `deny_tool` holds under every mode; `allow_tool` ranks below
+  explicit deny, Core safety, active Skill narrowing and explicit ask. The
+  Zig protocol, Python (`allow_tool()`, `deny_tool()`) and Node
+  (`allowTool()`, `denyTool()`) helpers speak them.
+
+### Changed
+
+- A saved Session (`persist_transcript = 1`) with a durable journal keeps the
+  journal and its Run lease in the saved session's directory,
+  `projects/<hash>/<session_id>/`, where the CLI and `metacodes -p` keep
+  theirs, instead of `agentcore/sessions/<session_id>/`. Two processes running
+  the same saved session now see each other's lease. A journal left at the
+  old location is settled and renamed aside before the next Run.
+- A Run lease another process holds refuses only that Run with `STATUS_BUSY`
+  and the CLI's message naming that process's pid; the Session stays usable.
+  It used to poison the Session.
+- An inline Skill's body record now starts with `Base directory for this
+  skill: <dir>` and a blank line, as the CLI's does, so relative paths in a
+  Skill resolve.
+
+### Migration
+
+- ABI revision 31. Revision 30 shipped in 0.19.0 and 0.20.0; a 0.20.0
+  library rejects the new `SkillPolicyV1` and `SkillSourceV1` fields as
+  nonzero reserved words, and its Team and Transcript tables are each 8 bytes
+  shorter. A hand-written Transcript table declaration expects 48 bytes and
+  appends `delete_session` at offset 40. `RunResultV1` (72 bytes) and
+  `CompactResultV1` (88 bytes) keep their sizes and replace reserved words
+  with `transcript_outcome_code` and `transcript_error_code` (offsets 48/52 in
+  `RunResultV1` and 72/76 in `CompactResultV1`, after `window_tokens` and
+  `manual_compact_threshold` at offsets 56/64). A Host that
+  fulfils spawn requests calls `take_spawn` for each one it starts instead of
+  deduplicating `describe` itself. Rebuild against the header, SDK and library of one
+  revision-31 bundle and update the lock together.
+- Model-visible bytes change for inline Skills: the body record gains the
+  base-directory line. A Host that compared or cached that record re-baselines
+  it; nothing else changes.
+
+## 0.20.0 — 2026-12-05
 
 ### Fixed
 
 - 0.19.0 was never released. Its tag, `agentcore-v0.19.0`, is on a commit
   whose AgentCore inputs differ from what the ledger records for 0.19.0: a
   change merged between the cut and the merge of its release PR, so the
-  release workflow refused to draft it. 0.19.1 carries the changes listed
-  under 0.19.0 and that later change; a Host moving from 0.18.0 follows the
-  0.19.0 notes, migration included.
-
-### Migration
-
-- Pin the revision-31 library, manifest, header and SDK together; a
-  revision-30 (or earlier) consumer is refused at discovery.
-- A hand-written Transcript table declaration expects 48 bytes and appends
-  `delete_session` at offset 40.
-- `RunResultV1` (72 bytes) and `CompactResultV1` (88 bytes) keep their sizes
-  and replace one reserved word with `transcript_outcome_code` and
-  `transcript_error_code` (offsets 48/52 and 56/60).
+  release workflow refused to draft it. This release carries the changes
+  listed under 0.19.0 together with the later ones; a Host moving from 0.18.0
+  follows the 0.19.0 notes, migration included.
 
 ## 0.19.0 — 2026-12-05
 
@@ -235,7 +319,7 @@ empty `### Migration`.
   when it cannot be reached, render its plan and re-import auto-memory, as
   `/kg`, `/kg plan` and `/kg sync` do. The Zig SDK exposes it as `Api.kg()`,
   Rust as `Api::kg()`.
-- The Team table (40 bytes, Revision 30) adds `deliver_message`, which sends a
+- The Revision 30 Team table (40 bytes) adds `deliver_message`, which sends a
   teammate mail the way `SendMessage` does, and `read_inbox`, which reads a
   Session's unread mail without taking it.
 - `metask_agentcore_session_json_request_fn_v1` is the slot type of the Jobs
