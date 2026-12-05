@@ -844,6 +844,8 @@ metacodes-core.agent_session.AgentSession.telemetry: ?telemetry_mod.RunTelemetry
 metacodes-core.agent_session.AgentSession.metask_ledger: bool = false
 metacodes-core.agent_session.AgentSession.run_policy: run_policy_mod.Owned
 metacodes-core.agent_session.AgentSession.tier_tables: std.heap.ArenaAllocator
+metacodes-core.agent_session.AgentSession.request_overrides: run_policy_mod.RequestOverrides = .{}
+metacodes-core.agent_session.AgentSession.override_strings: std.heap.ArenaAllocator
 metacodes-core.agent_session.AgentSession.model_tiers: ?*const model_tiers_mod.ProviderTiers = null
 metacodes-core.agent_session.AgentSession.rsi_policies: std.ArrayList(*rsi_mod.Loaded) = .empty
 metacodes-core.agent_session.AgentSession.rsi_policy: ?*const rsi_mod.Policy = null
