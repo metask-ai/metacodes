@@ -31,6 +31,15 @@ empty `### Migration`.
   `run_input_constrained`, `compact`, `rewind_to_user_message`,
   `rollback_for_retry`, `append_input`, `run_shell`, and `initialize`.
 
+### Fixed
+
+- 0.19.0 was never released. Its tag, `agentcore-v0.19.0`, is on a commit
+  whose AgentCore inputs differ from what the ledger records for 0.19.0: a
+  change merged between the cut and the merge of its release PR, so the
+  release workflow refused to draft it. 0.19.1 carries the changes listed
+  under 0.19.0 and that later change; a Host moving from 0.18.0 follows the
+  0.19.0 notes, migration included.
+
 ### Migration
 
 - Pin the revision-31 library, manifest, header and SDK together; a
