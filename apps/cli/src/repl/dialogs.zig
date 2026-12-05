@@ -105,9 +105,10 @@ pub const HelpDialog = struct {
     }
 
     /// A command of `kind` as help lists it: once, by its own name, not again
-    /// for each argument the `/` menu spells out (`/login openrouter`).
+    /// for each argument the `/` menu spells out (`/login openrouter`), and
+    /// not at all when the menu hides it.
     fn listed(cmd: complete.SlashCmd, kind: complete.SlashKind) bool {
-        return cmd.kind == kind and cmd.arg_of.len == 0;
+        return cmd.kind == kind and cmd.arg_of.len == 0 and !cmd.hidden;
     }
 
     /// Each entry takes two rows (name, description).
@@ -590,6 +591,72 @@ fn maskFor(buffer: []u8, count: usize) []const u8 {
     return buffer[0..len];
 }
 
+pub const MetaskSignedInDialog = struct {
+    pub const Choice = enum { keep, sign_in_again, sign_out };
+
+    const labels = [_][]const u8{
+        "Keep this sign-in",
+        "Sign in again (another account, or a fresh sign-in)",
+        "Sign out",
+    };
+
+    model_and_level: []const u8 = "",
+    refused: bool = false,
+    sel: usize = 0,
+    outcome: Choice = .keep,
+
+    pub fn draw(self: *MetaskSignedInDialog, p: *Pane) !void {
+        try p.rule();
+        try p.title("Sign in to Metask");
+        try p.blank();
+        var line_buf: [256]u8 = undefined;
+        if (self.refused) {
+            try p.line(p.th.warn, "Metask no longer accepts the stored sign-in.");
+        } else {
+            try p.text(if (self.model_and_level.len == 0)
+                "Signed in to Metask"
+            else
+                std.fmt.bufPrint(&line_buf, "Signed in to Metask · {s}", .{self.model_and_level}) catch "Signed in to Metask");
+        }
+        try p.blank();
+        for (labels, 0..) |label, i| try p.option(i + 1, self.sel == i, label, "");
+        try p.blank();
+        try p.paragraph(p.th.dim, "Signing in again ends this sign-in at Metask, moves other metacodes windows on this machine to the new one, and forgets the /model default.");
+        try p.blank();
+        try p.footer("↑/↓ to select · Enter to choose · Esc to keep");
+    }
+
+    pub fn key(self: *MetaskSignedInDialog, k: input.Key) Step {
+        switch (k) {
+            .esc, .ctrl_c => return self.pick(0),
+            .up => {
+                self.sel = if (self.sel == 0) labels.len - 1 else self.sel - 1;
+                return .redraw;
+            },
+            .down => {
+                self.sel = (self.sel + 1) % labels.len;
+                return .redraw;
+            },
+            .enter => return self.pick(self.sel),
+            .char => |c| {
+                if (c < '1' or c >= '1' + labels.len) return .none;
+                return self.pick(c - '1');
+            },
+            else => return .none,
+        }
+    }
+
+    pub fn tick(self: *MetaskSignedInDialog) Step {
+        _ = self;
+        return .none;
+    }
+
+    fn pick(self: *MetaskSignedInDialog, index: usize) Step {
+        self.outcome = @enumFromInt(index);
+        return .done;
+    }
+};
+
 const TRANSCRIPT_CAPACITY = 4096;
 
 const LoginText = struct {
@@ -990,6 +1057,69 @@ pub const LoginDialog = struct {
         };
     }
 
+    const Form = enum { ids, names, flowing };
+    const Columns = struct { form: Form, number: usize, id: usize, name: usize };
+
+    fn columnWidths(self: *const LoginDialog, pane_cols: usize) Columns {
+        var widths: Columns = .{ .form = .ids, .number = std.fmt.count("{d}", .{self.choices_len}), .id = 0, .name = 0 };
+        var way: usize = 0;
+        for (self.choices[0..self.choices_len]) |*choice| {
+            widths.id = @max(widths.id, term.displayWidth(choice.provider.id));
+            widths.name = @max(widths.name, term.displayWidth(label(choice)));
+            var way_buf: [64]u8 = undefined;
+            way = @max(way, term.displayWidth(wayOf(choice, &way_buf)));
+        }
+        const room = pane_cols -| (pane_mod.INDENT.len + 1);
+        const lead = 2 + widths.number + 2;
+        if (lead + widths.id + 2 + widths.name + 2 + way <= room) return widths;
+        widths.form = .names;
+        if (lead + widths.name + 2 + way <= room) return widths;
+        widths.form = .flowing;
+        return widths;
+    }
+
+    fn wayOf(choice: *const Choice, buf: []u8) []const u8 {
+        if (!choice.provider.unofficial()) return method(choice);
+        return std.fmt.bufPrint(buf, "{s} · unofficial", .{method(choice)}) catch method(choice);
+    }
+
+    fn drawChoice(p: *Pane, choice: *const Choice, number: usize, selected: bool, widths: Columns) !void {
+        const th = p.th;
+        const ascii = std.mem.eql(u8, th.box_h, "-");
+        const pointer: []const u8 = if (!selected) "  " else if (ascii) "> " else "❯ ";
+        var row_buf: [256]u8 = undefined;
+        var row: std.Io.Writer = .fixed(&row_buf);
+        writePadding(&row, widths.number -| std.fmt.count("{d}", .{number}));
+        row.print("{d}. ", .{number}) catch {};
+        switch (widths.form) {
+            .ids => {
+                writeColumn(&row, choice.provider.id, widths.id + 2);
+                writeColumn(&row, label(choice), widths.name + 2);
+            },
+            .names => writeColumn(&row, label(choice), widths.name + 2),
+            .flowing => row.writeAll(label(choice)) catch {},
+        }
+        var way_buf: [64]u8 = undefined;
+        var after_buf: [80]u8 = undefined;
+        const way = wayOf(choice, &way_buf);
+        const after = if (widths.form == .flowing) std.fmt.bufPrint(&after_buf, " · {s}", .{way}) catch way else way;
+        const style = if (selected) th.accent else "";
+        try p.spans(&.{
+            .{ .style = style, .text = pointer },
+            .{ .style = style, .text = row.buffered() },
+            .{ .style = th.dim, .text = after },
+        });
+    }
+
+    fn writeColumn(w: *std.Io.Writer, text: []const u8, width: usize) void {
+        w.writeAll(text) catch {};
+        writePadding(w, width -| term.displayWidth(text));
+    }
+
+    fn writePadding(w: *std.Io.Writer, count: usize) void {
+        for (0..count) |_| w.writeByte(' ') catch {};
+    }
+
     pub fn draw(self: *LoginDialog, p: *Pane) !void {
         try p.rule();
         try p.title("Login");
@@ -1012,13 +1142,9 @@ pub const LoginDialog = struct {
                     var above_buf: [32]u8 = undefined;
                     try p.dim(std.fmt.bufPrint(&above_buf, "  ↑ {d} more", .{self.top}) catch "  ↑ more");
                 }
+                const widths = self.columnWidths(p.cols);
                 for (self.choices[self.top .. self.top + window], self.top..) |*choice, i| {
-                    var how_buf: [64]u8 = undefined;
-                    const how = if (choice.provider.unofficial())
-                        std.fmt.bufPrint(&how_buf, "{s} · unofficial", .{method(choice)}) catch method(choice)
-                    else
-                        method(choice);
-                    try p.option(i + 1, i == self.sel, label(choice), how);
+                    try drawChoice(p, choice, i + 1, i == self.sel, widths);
                 }
                 if (self.top + window < self.choices_len) {
                     var below_buf: [32]u8 = undefined;
@@ -1927,14 +2053,26 @@ test "help: the general tab shows the shortcuts, the commands tab the table" {
     try testing.expect(std.mem.indexOf(u8, custom, "No custom commands") != null);
 }
 
-test "help: the command list scrolls inside its window" {
+test "help: the command list scrolls inside its window and leaves out the hidden commands" {
     var help = HelpDialog{ .catalog = .builtin, .term_rows = 20, .tab = .commands };
+    var hidden: usize = 0;
+    for (complete.SLASH_COMMAND_TABLE) |cmd| hidden += @intFromBool(cmd.hidden);
+    try testing.expect(hidden > 0);
+    try testing.expectEqual(complete.SLASH_COMMAND_TABLE.len - hidden, help.count(.builtin));
     const visible = help.visibleEntries();
-    try testing.expect(visible < complete.SLASH_COMMAND_TABLE.len);
+    try testing.expect(visible < help.count(.builtin));
     try testing.expectEqual(Step.none, help.key(.up));
     var moved: usize = 0;
-    while (help.key(.down) == .redraw) moved += 1;
-    try testing.expectEqual(complete.SLASH_COMMAND_TABLE.len - visible, moved);
+    while (true) {
+        const page = try renderPlain(&help, 100);
+        defer testing.allocator.free(page);
+        for (complete.SLASH_COMMAND_TABLE) |cmd| {
+            if (cmd.hidden) try testing.expect(std.mem.indexOf(u8, page, cmd.name) == null);
+        }
+        if (help.key(.down) != .redraw) break;
+        moved += 1;
+    }
+    try testing.expectEqual(help.count(.builtin) - visible, moved);
     const tail = try renderPlain(&help, 100);
     defer testing.allocator.free(tail);
     try testing.expect(std.mem.indexOf(u8, tail, "/transcript") != null);
@@ -2142,8 +2280,8 @@ test "login: the list wraps, numbers are shown, Esc interrupts" {
     dialog.add(.{ .provider = dialog_test_provider, .method = .browser });
     const plain = try renderPlain(&dialog, 80);
     defer testing.allocator.free(plain);
-    try testing.expect(std.mem.indexOf(u8, plain, "> 1. Dialog Test · browser sign-in") != null);
-    try testing.expect(std.mem.indexOf(u8, plain, "    2. Dialog Test") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, "> 1. dialog-test  Dialog Test  browser sign-in") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, "    2. dialog-test  Dialog Test") != null);
     try testing.expectEqual(Step.redraw, dialog.key(.up));
     try testing.expectEqual(@as(usize, 1), dialog.sel);
     try testing.expectEqual(Step.redraw, dialog.key(.down));
@@ -2160,7 +2298,103 @@ test "login: an unofficial sign-in says so in the list" {
     dialog.add(.{ .provider = unofficial, .method = .browser });
     const plain = try renderPlain(&dialog, 80);
     defer testing.allocator.free(plain);
-    try testing.expect(std.mem.indexOf(u8, plain, "> 1. Dialog Test · browser sign-in · unofficial") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, "> 1. dialog-test  Dialog Test  browser sign-in · unofficial") != null);
+}
+
+test "login: the list lines up each provider's /login id, name and way of signing in in columns (#1027)" {
+    const pair = comptime manyKeyProviders(2);
+    var kimi = pair[0];
+    kimi.id = "kimi";
+    kimi.label = "Moonshot Kimi";
+    var kimi_code = pair[1];
+    kimi_code.id = "kimi-code";
+    kimi_code.label = "Kimi Code";
+    var dialog = LoginDialog{ .allocator = testing.allocator, .open_browser = false };
+    defer dialog.deinit();
+    dialog.add(.{ .provider = kimi, .method = .api_key });
+    dialog.add(.{ .provider = kimi_code, .method = .api_key });
+    dialog.add(.{ .provider = openrouter_provider, .method = .key_grant });
+    const listed = try renderPlain(&dialog, 80);
+    defer testing.allocator.free(listed);
+    try testing.expect(std.mem.indexOf(u8, listed, "  > 1. kimi        Moonshot Kimi  API key\n") != null);
+    try testing.expect(std.mem.indexOf(u8, listed, "    2. kimi-code   Kimi Code      API key\n") != null);
+    try testing.expect(std.mem.indexOf(u8, listed, "    3. openrouter  OpenRouter     browser sign-in\n") != null);
+}
+
+test "login: at 48, 60 and 80 columns every provider keeps its name and way of signing in, the id column first to go (#1027)" {
+    const named = [_]struct { []const u8, []const u8 }{
+        .{ "openai", "OpenAI" },
+        .{ "gemini", "Google Gemini" },
+        .{ "zai-coding-plan", "Z.AI GLM Coding Plan" },
+        .{ "deepseek", "DeepSeek" },
+        .{ "kimi", "Moonshot Kimi" },
+        .{ "kimi-code", "Kimi Code" },
+        .{ "qwen", "Alibaba Qwen" },
+        .{ "minimax", "MiniMax" },
+        .{ "bedrock", "Amazon Bedrock" },
+    };
+    var keyed = comptime manyKeyProviders(named.len);
+    for (named, 0..) |pair, i| {
+        keyed[i].id = pair[0];
+        keyed[i].label = pair[1];
+    }
+    const codex = sign_in.Provider{
+        .id = "chatgpt-codex",
+        .label = "ChatGPT (Codex)",
+        .oauth = true,
+        .oauth_support = "unofficial",
+        .methods = &.{"browser"},
+    };
+    var dialog = LoginDialog{ .allocator = testing.allocator, .open_browser = false };
+    defer dialog.deinit();
+    for (keyed) |provider| dialog.add(.{ .provider = provider, .method = .api_key });
+    dialog.add(.{ .provider = codex, .method = .browser });
+    dialog.add(.{ .provider = openrouter_provider, .method = .key_grant });
+
+    const expected = [_]struct { usize, []const []const u8, []const u8 }{
+        .{ 80, &.{
+            "     5. kimi             Moonshot Kimi         API key\n",
+            "    10. chatgpt-codex    ChatGPT (Codex)       browser sign-in · unofficial\n",
+        }, "" },
+        .{ 60, &.{
+            "     5. Moonshot Kimi         API key\n",
+            "    10. ChatGPT (Codex)       browser sign-in · unofficial\n",
+        }, "kimi-code" },
+        .{ 48, &.{
+            "     3. Z.AI GLM Coding Plan · API key\n",
+            "    11. OpenRouter · browser sign-in\n",
+            "    10. ChatGPT (Codex) · browser sign-in",
+        }, "zai-coding-plan" },
+    };
+    for (expected) |case| {
+        const cols, const rows, const hidden = case;
+        const listed = try renderPlain(&dialog, cols);
+        defer testing.allocator.free(listed);
+        for (rows) |row| {
+            if (std.mem.indexOf(u8, listed, row) == null) {
+                std.debug.print("at {d} columns, no row \"{s}\" in:\n{s}\n", .{ cols, row, listed });
+                return error.TestExpectedEqual;
+            }
+        }
+        if (hidden.len > 0) try testing.expect(std.mem.indexOf(u8, listed, hidden) == null);
+        var lines = std.mem.splitScalar(u8, listed, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.trim(u8, line, "-").len == 0) continue;
+            try testing.expect(term.displayWidth(line) < cols);
+        }
+    }
+
+    var long_name = keyed[0];
+    long_name.id = "house-relay";
+    long_name.label = "A Very Long Custom Provider Display Name";
+    var custom = LoginDialog{ .allocator = testing.allocator, .open_browser = false };
+    defer custom.deinit();
+    custom.add(.{ .provider = long_name, .method = .api_key });
+    custom.add(.{ .provider = codex, .method = .browser });
+    const custom_listed = try renderPlain(&custom, 80);
+    defer testing.allocator.free(custom_listed);
+    try testing.expect(std.mem.indexOf(u8, custom_listed, "  > 1. A Very Long Custom Provider Display Name  API key\n") != null);
+    try testing.expect(std.mem.indexOf(u8, custom_listed, "browser sign-in · unofficial\n") != null);
 }
 
 const zai_pages = [_]sign_in.KeyPage{
@@ -2220,7 +2454,8 @@ test "login: past the rows it shows, the list scrolls, and /login <id> still sta
 
     const top = try renderPlain(&dialog, 160);
     defer testing.allocator.free(top);
-    try testing.expect(std.mem.indexOf(u8, top, "12. Z.AI GLM Coding Plan") != null);
+    try testing.expect(std.mem.indexOf(u8, top, "  >  1. p1   Z.AI GLM Coding Plan  API key\n") != null);
+    try testing.expect(std.mem.indexOf(u8, top, "    12. p12  Z.AI GLM Coding Plan  API key\n") != null);
     try testing.expect(std.mem.indexOf(u8, top, "13. ") == null);
     try testing.expect(std.mem.indexOf(u8, top, "↓ 2 more") != null);
     try testing.expect(std.mem.indexOf(u8, top, "not shown") == null);
@@ -2230,7 +2465,7 @@ test "login: past the rows it shows, the list scrolls, and /login <id> still sta
     const bottom = try renderPlain(&dialog, 160);
     defer testing.allocator.free(bottom);
     try testing.expect(std.mem.indexOf(u8, bottom, "↑ 2 more") != null);
-    try testing.expect(std.mem.indexOf(u8, bottom, "> 14. Z.AI GLM Coding Plan") != null);
+    try testing.expect(std.mem.indexOf(u8, bottom, "> 14. p14  Z.AI GLM Coding Plan") != null);
     try testing.expect(std.mem.indexOf(u8, bottom, " 2. ") == null);
     try testing.expectEqual(Step.redraw, dialog.key(.down));
     try testing.expectEqual(@as(usize, 0), dialog.sel);
@@ -2264,7 +2499,7 @@ test "login: a key provider goes plan page → paste, and the key is never drawn
     dialog.add(.{ .provider = zai_provider, .method = .api_key });
     const listed = try renderPlain(&dialog, 200);
     defer testing.allocator.free(listed);
-    try testing.expect(std.mem.indexOf(u8, listed, "Z.AI GLM Coding Plan · API key") != null);
+    try testing.expect(std.mem.indexOf(u8, listed, "zai-coding-plan  Z.AI GLM Coding Plan  API key") != null);
 
     try testing.expectEqual(Step.redraw, dialog.key(.enter));
     try testing.expectEqual(LoginDialog.Stage.key_page, dialog.stage);
@@ -2341,7 +2576,7 @@ test "login: a key grant asks which way; the other device shows its page and tak
     dialog.add(.{ .provider = openrouter_provider, .method = .key_grant });
     const listed = try renderPlain(&dialog, 200);
     defer testing.allocator.free(listed);
-    try testing.expect(std.mem.indexOf(u8, listed, "OpenRouter · browser sign-in") != null);
+    try testing.expect(std.mem.indexOf(u8, listed, "openrouter  OpenRouter  browser sign-in") != null);
 
     // Enter asks which way, the browser here first; nothing runs yet.
     try testing.expectEqual(Step.redraw, dialog.key(.enter));
@@ -2492,4 +2727,50 @@ test "metask sign-in: a model the gateway only switches on and off offers off an
     try testing.expectEqual(MetaskSignInDialog.Outcome.chosen, dialog.outcome);
     try testing.expectEqualStrings("glm-5-air", dialog.chosenModel().?);
     try testing.expectEqual(sign_in.Effort.none, dialog.effort.?);
+}
+
+test "metask signed in: the step names the model and level and keeps the sign-in on Enter, Esc and Ctrl+C" {
+    var dialog: MetaskSignedInDialog = .{ .model_and_level = "glm-5 · reasoning low" };
+    const plain = try renderPlain(&dialog, 160);
+    defer testing.allocator.free(plain);
+    for ([_][]const u8{ "Sign in to Metask", "Signed in to Metask · glm-5 · reasoning low", "1. Keep this sign-in", "2. Sign in again", "3. Sign out", "ends this sign-in at Metask", "Esc to keep" }) |expected| {
+        try testing.expect(std.mem.indexOf(u8, plain, expected) != null);
+    }
+    try testing.expectEqual(Step.done, dialog.key(.enter));
+    try testing.expectEqual(MetaskSignedInDialog.Choice.keep, dialog.outcome);
+
+    for ([_]input.Key{ .esc, .ctrl_c }) |k| {
+        var dismissed: MetaskSignedInDialog = .{ .sel = 1, .outcome = .sign_in_again };
+        try testing.expectEqual(Step.done, dismissed.key(k));
+        try testing.expectEqual(MetaskSignedInDialog.Choice.keep, dismissed.outcome);
+    }
+}
+
+test "metask signed in: signing in again or out is chosen by number or by moving to it" {
+    var by_number: MetaskSignedInDialog = .{};
+    try testing.expectEqual(Step.none, by_number.key(.{ .char = '4' }));
+    try testing.expectEqual(Step.done, by_number.key(.{ .char = '2' }));
+    try testing.expectEqual(MetaskSignedInDialog.Choice.sign_in_again, by_number.outcome);
+
+    var by_moving: MetaskSignedInDialog = .{};
+    try testing.expectEqual(Step.redraw, by_moving.key(.up));
+    try testing.expectEqual(@as(usize, 2), by_moving.sel);
+    try testing.expectEqual(Step.done, by_moving.key(.enter));
+    try testing.expectEqual(MetaskSignedInDialog.Choice.sign_out, by_moving.outcome);
+
+    var without_model: MetaskSignedInDialog = .{};
+    const plain = try renderPlain(&without_model, 160);
+    defer testing.allocator.free(plain);
+    try testing.expect(std.mem.indexOf(u8, plain, "Signed in to Metask\n") != null);
+}
+
+test "metask signed in: a sign-in Metask refused says so and Enter signs in again" {
+    var dialog: MetaskSignedInDialog = .{ .refused = true, .sel = 1 };
+    const plain = try renderPlain(&dialog, 160);
+    defer testing.allocator.free(plain);
+    try testing.expect(std.mem.indexOf(u8, plain, "Metask no longer accepts the stored sign-in.") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, "Signed in to Metask") == null);
+    try testing.expect(std.mem.indexOf(u8, plain, "> 2. Sign in again") != null);
+    try testing.expectEqual(Step.done, dialog.key(.enter));
+    try testing.expectEqual(MetaskSignedInDialog.Choice.sign_in_again, dialog.outcome);
 }

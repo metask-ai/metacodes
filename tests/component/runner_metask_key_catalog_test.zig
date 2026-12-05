@@ -22,6 +22,14 @@ const GATEWAY_MODELS =
     "{\"id\":\"kimi-k3\",\"display_name\":\"Kimi K3\",\"max_input_tokens\":262144,\"max_tokens\":32768}" ++
     "]}";
 const DEV_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"dev-model\",\"max_tokens\":8192}]}";
+const LEVELS_GATEWAY_MODELS =
+    "{\"object\":\"list\",\"data\":[" ++
+    "{\"id\":\"glm-5.3-flash\",\"display_name\":\"glm-5.3-flash\",\"max_input_tokens\":1048576,\"max_tokens\":131072," ++
+    "\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":true}}," ++
+    "\"reasoning\":{\"disable\":{\"supported\":false},\"efforts\":[\"low\",\"high\",\"max\"],\"supported\":true,\"translated\":true}," ++
+    "\"thinking\":{\"types\":{\"enabled\":{\"supported\":true},\"adaptive\":{\"supported\":false}},\"supported\":true}}}," ++
+    "{\"id\":\"kimi-k3\",\"display_name\":\"Kimi K3\",\"max_input_tokens\":262144,\"max_tokens\":32768}" ++
+    "]}";
 const END_TURN_SSE =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
     "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
@@ -114,6 +122,17 @@ const Case = struct {
         const origin = runner.app_module.MetaskKeyRoute.gatewayOriginOf(messages_url) orelse return error.NoGatewayOrigin;
         const keys_url = try std.fmt.allocPrintSentinel(self.arena(), "{s}/api/v1/keys?page=1&page_size=100", .{origin}, 0);
         try self.guard("METACODE_API_KEYS_URL", keys_url.ptr);
+    }
+
+    fn storeBrowserSignIn(self: *Case) !void {
+        const path = try std.fs.path.join(self.arena(), &.{ self.root, "auth.json" });
+        var creds = core.core_auth.StoredCredentials{ .oauth = .{
+            .access_token = try testing.allocator.dupe(u8, "browser-access-token"),
+            .refresh_token = try testing.allocator.dupe(u8, "browser-refresh-token"),
+            .expires_at = core.util_time.nowUnix() + 3600,
+        } };
+        defer creds.deinit(testing.allocator);
+        try core.core_auth.saveToPath(testing.allocator, path, creds);
     }
 };
 
@@ -283,4 +302,84 @@ test "runner key menu: picking another account key lists that key's models and s
     try testing.expectEqualStrings("\"dev-model\"", captured.jsonField("model") orelse "");
     try testing.expect(captured.jsonField("thinking") == null);
     try testing.expect(captured.jsonField("output_config") == null);
+}
+
+test "runner /effort: a route offers the reasoning levels its catalog entry declares, and none on a model that takes no level" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var server = try harness.MockServer.startCassette(&.{ LEVELS_GATEWAY_MODELS, END_TURN_SSE }, 0);
+    defer server.stop();
+    const messages_url = try a.dupeZ(u8, try server.urlOwned(a));
+    var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
+    defer io_runtime.deinit();
+    const app = try App.init(testing.allocator, io_runtime.io(), try case.config(messages_url), SESSION_KEY);
+    defer app.deinit();
+
+    const declared = app.routeReasoningLevels() orelse return error.NoRouteLevels;
+    try testing.expect(declared.eql(.initMany(&.{ .low, .high, .max })));
+
+    try pickMetaskModel(app, "kimi-k3");
+    const none = app.routeReasoningLevels() orelse return error.NoRouteLevels;
+    try testing.expectEqual(@as(usize, 0), none.count());
+    const captured = try sendOneTurn(app, server);
+    try testing.expectEqualStrings("\"kimi-k3\"", captured.jsonField("model") orelse "");
+    try testing.expect(captured.jsonField("thinking") == null);
+    try testing.expect(captured.jsonField("output_config") == null);
+}
+
+test "runner /effort: a route with no catalog entry declares no levels of its own" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    try case.guard("METACODES_NO_PROBE", "1");
+    var config = runner.startup.parseArgsForTest(&.{ "metacodes", "--base-url", "http://127.0.0.1:9/v1/messages", "--model", "claude-sonnet-4-6" }, case.arena(), noHelp);
+    try testing.expect(config.parse_error == null);
+    config.state_root = case.root;
+    var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
+    defer io_runtime.deinit();
+    const app = try App.init(testing.allocator, io_runtime.io(), config, SESSION_KEY);
+    defer app.deinit();
+
+    try testing.expect(app.routeReasoningLevels() == null);
+}
+
+test "runner /models: a Metask key route has an account key list only once a key endpoint is named or a browser sign-in is stored" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var server = try harness.MockServer.startCassette(&.{GATEWAY_MODELS}, 0);
+    defer server.stop();
+    const messages_url = try a.dupeZ(u8, try server.urlOwned(a));
+    var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
+    defer io_runtime.deinit();
+    const app = try App.init(testing.allocator, io_runtime.io(), try case.config(messages_url), SESSION_KEY);
+    defer app.deinit();
+
+    try testing.expect(app.onMetaskKeyRoute());
+    try testing.expect(!app.hasAccountKeyList());
+    try case.guard("METACODE_API_KEYS_URL", "http://127.0.0.1:9/api/v1/keys");
+    try testing.expect(app.hasAccountKeyList());
+    try case.guard("METACODE_API_KEYS_URL", null);
+    try testing.expect(!app.hasAccountKeyList());
+    try case.storeBrowserSignIn();
+    try testing.expect(app.hasAccountKeyList());
+    try testing.expectEqual(@as(usize, 1), server.requestCount());
+}
+
+test "runner /models: with the startup probe off a stored browser sign-in has no account key list to offer" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    try case.storeBrowserSignIn();
+    try case.guard("METACODES_NO_PROBE", "1");
+    var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
+    defer io_runtime.deinit();
+    const app = try App.init(testing.allocator, io_runtime.io(), try case.config("http://127.0.0.1:9/v1/messages"), SESSION_KEY);
+    defer app.deinit();
+
+    try testing.expect(app.onMetaskKeyRoute());
+    try testing.expect(!app.hasAccountKeyList());
 }

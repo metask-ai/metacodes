@@ -92,19 +92,11 @@ pub fn build(b: *std.Build) void {
     const lib_path = b.pathJoin(&.{ bundle_root, "lib", library_file });
     const shared_library_rel_path = b.fmt("lib/{s}", .{shared_library_file});
     const shared_library_path = b.pathJoin(&.{ bundle_root, "lib", shared_library_file });
-    const header_path = b.pathJoin(&.{ bundle_root, "include", "metask", "agentcore.h" });
-    const zig_build_path = b.pathJoin(&.{ bundle_root, "bindings", "zig", "build.zig" });
     const zig_zon_path = b.pathJoin(&.{ bundle_root, "bindings", "zig", "build.zig.zon" });
     const sdk_path = b.pathJoin(&.{ bundle_root, "bindings", "zig", "src", "root.zig" });
     const protocol_path = b.pathJoin(&.{ bundle_root, "bindings", "zig", "src", "protocol.zig" });
     const types_path = b.pathJoin(&.{ bundle_root, "bindings", "zig", "src", "types.zig" });
     const cargo_path = b.pathJoin(&.{ bundle_root, "bindings", "rust", "Cargo.toml" });
-    const cargo_lock_path = b.pathJoin(&.{ bundle_root, "bindings", "rust", "Cargo.lock" });
-    const rust_link_config_path = b.pathJoin(&.{ bundle_root, "bindings", "rust", "link.cfg" });
-    const rust_build_path = b.pathJoin(&.{ bundle_root, "bindings", "rust", "build.rs" });
-    const rust_lib_path = b.pathJoin(&.{ bundle_root, "bindings", "rust", "src", "lib.rs" });
-    const rust_raw_path = b.pathJoin(&.{ bundle_root, "bindings", "rust", "src", "raw.rs" });
-    const rust_link_probe_path = b.pathJoin(&.{ bundle_root, "bindings", "rust", "examples", "link_probe.rs" });
     const readme_path = b.pathJoin(&.{ bundle_root, "README.md" });
     const manifest_path = b.pathJoin(&.{ bundle_root, "manifest.json" });
     const manifest_bytes = std.Io.Dir.cwd().readFileAlloc(b.graph.io, manifest_path, b.allocator, .limited(1024 * 1024)) catch
@@ -149,27 +141,9 @@ pub fn build(b: *std.Build) void {
     verifySha256(b, lib_path, manifest_contract.fileSha256(manifest.value.files, library_rel_path).?);
     verifySha256(b, shared_library_path, manifest_contract.fileSha256(manifest.value.files, shared_library_rel_path).?);
     verifySha256(b, ripgrep_path, manifest_contract.fileSha256(manifest.value.files, ripgrep_rel).?);
-    verifyTextArtifact(
-        b,
-        b.pathJoin(&.{ bundle_root, "bin", "ripgrep-LICENSE-MIT" }),
-        manifest_contract.fileSha256(manifest.value.files, "bin/ripgrep-LICENSE-MIT").?,
-    );
-    verifyTextArtifact(b, header_path, manifest_contract.fileSha256(manifest.value.files, "include/metask/agentcore.h").?);
-    verifyTextArtifact(b, zig_build_path, manifest_contract.fileSha256(manifest.value.files, "bindings/zig/build.zig").?);
-    verifyTextArtifact(b, zig_zon_path, manifest_contract.fileSha256(manifest.value.files, "bindings/zig/build.zig.zon").?);
-    verifyTextArtifact(b, sdk_path, manifest_contract.fileSha256(manifest.value.files, "bindings/zig/src/root.zig").?);
-    verifyTextArtifact(b, b.pathJoin(&.{ bundle_root, "bindings/zig/src/request_gate.zig" }), manifest_contract.fileSha256(manifest.value.files, "bindings/zig/src/request_gate.zig").?);
-    verifyTextArtifact(b, protocol_path, manifest_contract.fileSha256(manifest.value.files, "bindings/zig/src/protocol.zig").?);
-    verifyTextArtifact(b, types_path, manifest_contract.fileSha256(manifest.value.files, "bindings/zig/src/types.zig").?);
-    verifyTextArtifact(b, cargo_path, manifest_contract.fileSha256(manifest.value.files, "bindings/rust/Cargo.toml").?);
-    verifyTextArtifact(b, cargo_lock_path, manifest_contract.fileSha256(manifest.value.files, "bindings/rust/Cargo.lock").?);
-    verifyTextArtifact(b, rust_link_config_path, manifest_contract.fileSha256(manifest.value.files, "bindings/rust/link.cfg").?);
-    verifyTextArtifact(b, rust_build_path, manifest_contract.fileSha256(manifest.value.files, "bindings/rust/build.rs").?);
-    verifyTextArtifact(b, rust_lib_path, manifest_contract.fileSha256(manifest.value.files, "bindings/rust/src/lib.rs").?);
-    verifyTextArtifact(b, b.pathJoin(&.{ bundle_root, "bindings/rust/src/constraints.rs" }), manifest_contract.fileSha256(manifest.value.files, "bindings/rust/src/constraints.rs").?);
-    verifyTextArtifact(b, rust_raw_path, manifest_contract.fileSha256(manifest.value.files, "bindings/rust/src/raw.rs").?);
-    verifyTextArtifact(b, rust_link_probe_path, manifest_contract.fileSha256(manifest.value.files, "bindings/rust/examples/link_probe.rs").?);
-    verifyTextArtifact(b, readme_path, manifest_contract.fileSha256(manifest.value.files, "README.md").?);
+    for (manifest_contract.fixed_artifact_files) |relative| {
+        verifyTextArtifact(b, b.pathJoin(&.{ bundle_root, relative }), manifest_contract.fileSha256(manifest.value.files, relative).?);
+    }
     for (manifest_contract.runnerRuntimeFiles(os)) |relative| {
         verifySha256(b, b.pathJoin(&.{ bundle_root, relative }), manifest_contract.fileSha256(manifest.value.files, relative).?);
     }

@@ -291,11 +291,16 @@ def stage_metacodes(dist: Path, out: Path, root: Path) -> List[Package]:
     return packages
 
 
-def stage(dist: Path, out: Path, root: Path) -> List[Package]:
+def stage(dist: Path, out: Path, root: Path, products: Sequence[str] = ("agentcore", "metacodes")) -> List[Package]:
     if out.exists() and any(out.iterdir()):
         raise NpmError(f"{out} is not empty")
     out.mkdir(parents=True, exist_ok=True)
-    return stage_agentcore(dist, out) + stage_metacodes(dist, out, root)
+    packages = []
+    if "agentcore" in products:
+        packages += stage_agentcore(dist, out)
+    if "metacodes" in products:
+        packages += stage_metacodes(dist, out, root)
+    return packages
 
 
 Runner = Callable[[Sequence[str], Optional[Path]], subprocess.CompletedProcess]
@@ -404,6 +409,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     stage_parser.add_argument("--dist", type=Path, required=True)
     stage_parser.add_argument("--work", type=Path, required=True)
     stage_parser.add_argument("--out", type=Path, required=True)
+    stage_parser.add_argument("--product", choices=("agentcore", "metacodes", "all"), default="all")
     publish_parser = commands.add_parser("publish")
     publish_parser.add_argument("--packages", type=Path, required=True)
     publish_parser.add_argument("--dry-run", action="store_true")
@@ -413,7 +419,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     root = Path(__file__).resolve().parents[1]
     try:
         if args.command == "stage":
-            lines = [f"{entry['name']}@{entry['version']} {entry['file']}" for entry in pack(stage(args.dist, args.work, root), args.out)]
+            lines = [f"{entry['name']}@{entry['version']} {entry['file']}" for entry in pack(stage(args.dist, args.work, root, ("agentcore", "metacodes") if args.product == "all" else (args.product,)), args.out)]
         elif args.command == "publish":
             lines = publish(args.packages, args.dry_run)
         elif args.command == "bootstrap":

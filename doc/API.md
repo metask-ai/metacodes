@@ -244,6 +244,11 @@ authorization page does, ends Metask's browser sign-in and `metacodes mcp
 login` as it ends `login --provider <id>`'s OAuth: each says what the
 server said and stores nothing (#749).
 
+With a session stored, the sign-in replaces it only when asked: at a
+terminal `metacodes login` and `metacodes login --provider metask` say a
+sign-in is stored and change nothing unless given `--reauth`, and `/login`
+and `/login metask` replace it only after *Sign in again* or with `--reauth`
+(#1053); without a terminal the commands behave as before.
 Every Metask sign-in that replaces a stored session (this one, `metacodes
 login`, `/login`, `/login metask`) revokes the replaced one at
 `$METASK_SITE_URL/api/oauth/revoke`, as `metacodes logout` revokes the current
@@ -313,7 +318,7 @@ normative model; the entry points are:
 | `<state root>/.env` | the install's local configuration ([LOCAL_CONFIG.md](LOCAL_CONFIG.md)), read once at start and never `setenv`: a layer below the process environment for the names it may set — every registered profile's `env_aliases`, the variables `config.json` names (`providers.<id>.credentials[].env`, `provider_catalogs.<id>.credential_env`), `METACODES_PROVIDER`, `METACODES_MODEL`, `METACODES_PRESET`; a provider's aliases are read from it only when the environment sets none of them. Request addresses (`METACODES_BASE_URL`, `METASK_GATEWAY_URL`, `METASK_SITE_URL`, `METACODES_KEY_CHECK_URL`, `METACODES_KG_URL`, any `*_URL`) are refused; other names are ignored with one warning listing them. Its `METACODES_PRESET`, else its `METACODES_PROVIDER` (else the one provider whose key it holds), applies only when no flag or environment variable names a provider or a preset, the working directory remembers no preset, no `global_selection` is stored and no Metask sign-in exists (`--api-key`, `METASK_API_KEY`, a key or older sign-in in `auth.json`, the Metask session `oauth/metask.json`); keys of several providers and no name choose none, and the run lists them. A `.env` anywhere else, the working directory included, is never read. `metacodes install` writes `<state root>/.env.example` on every install and upgrade and never touches `.env` |
 | no credential at all | the interactive TUI opens without a model (#484): its banner reads `not set — /login, or configure .env`; a prompt, `/retry`, `/edit <n>`, `/init`, `/commit`, `/review`, `/btw`, `/recap` and a Skill are refused with a note before any request is assembled; nothing is probed; no session directory is made until a route binds (`/model`, `/login`). A Metask sign-in in `auth.json` older than #527 with no key and model chosen opens it the same way, and so does a provider named by `--provider`, `--offer`, `METACODES_PROVIDER`, a preset or `.env` that has no credential: the note names that provider's variables, and no other provider is used in its place (#485). `-p`, `-`, `serve`, `--web` and a REPL whose input is a pipe exit non-zero with the sign-in hint (or the named provider's help) instead. The banner names where a bound route's credential came from (`· Metask`, `· from .env`, `· from shell`, `· saved key`, `· signed in`, `· --api-key`) |
 | stored default without a credential | a `global_selection` whose provider has no credential (a Metask one: no Metask session, no Metask key and no key in `auth.json`; a stored Metask route the session authenticates runs at the session's gateway, never at the compiled endpoint with the session's token, #527) is passed over for the levels below it, with one notice: `The default model, <provider> · <model>, has no key or sign-in; this session uses <model> · <origin>.` (under the TUI's banner, else on stderr) (#485) |
-| `metacodes logout` | revokes the Metask session at `$METASK_SITE_URL/api/oauth/revoke` (bounded; a failure is reported and the local sign-out goes on), removes both Metask sign-ins (`auth.json`, `oauth/metask.json` with its refresh token) and a key stored with `login --provider metask`, forgets a stored default that resolves to Metask, and says which it removed; `METASK_API_KEY` left in the shell or `.env` is named, never removed. `logout --provider metask` is the same (#499) |
+| `metacodes logout` | revokes the Metask session at `$METASK_SITE_URL/api/oauth/revoke` (bounded; a failure is reported and the local sign-out goes on), removes both Metask sign-ins (`auth.json`, `oauth/metask.json` with its refresh token) and a key stored with `login --provider metask`, forgets a stored default that resolves to Metask (one on a model the Metask gateway serves is found in the copy of its list kept on this machine, else in the list it serves, before the session is revoked), and says which it removed; `METASK_API_KEY` left in the shell or `.env` is named, never removed. `logout --provider metask` is the same (#499) |
 | `--channel <id>` | narrow to one endpoint/region/plan/account binding |
 | `--offer <offer-id>` | pin one exact reproducible route |
 | `--base-url <url>` | validated against the selected profile and route policy before any request URL is built |
@@ -377,6 +382,12 @@ is confirmed on any device, then the model and reasoning level are chosen,
 and the sign-in is stored and used as `/login`'s (#527). In an SSH session
 `/login` alone asks which way, the device grant selected, and says why;
 `/login --no-browser` keeps the browser sign-in there (#722).
+With a Metask session stored, `/login` and `/login metask` open on a step
+that says so, with the model and reasoning level of a session running on it:
+Keep this sign-in (selected; Esc also keeps it), Sign in again, or Sign out (as
+`/logout`); `--reauth` goes straight to signing in again (#1053). After
+Metask refused the sign-in in this session, or the session started without
+it, the step says so and *Sign in again* is selected.
 `/login <id> [--device-code] [--no-browser] [--client-id <client>]` starts
 another provider's sign-in directly; it
 runs the kernel OAuth flow on a worker thread (`Esc` cancels it) and stores
@@ -397,7 +408,15 @@ the reasoning level, and about how much of the input window the conversation
 fills, counted as the provider's measured prompt tokens of the last request
 plus an estimate of the messages added since (the conversation's own estimate
 when no request has reported usage). A session with no model prints `Model:
-not set — /login, or configure .env` and nothing else.
+not set — /login, or configure .env` in place of all of these. The permission
+mode, the number of Skills and MCP servers, and the path of `config.json`
+follow either way. `/config` prints the same; `/config path` prints only the
+path.
+
+The `/` menu, `/help` and the "Did you mean" suggestion leave out `/tools`,
+`/providers`, `/alias`, `/config` and `/loop`; typed in full, each is listed
+and runs as before. `/teamwork` is listed only while the `teamwork` preview
+feature is on.
 
 The picker lists only routes a commit can apply as they are (#488): a route is
 listed when a credential resolves for it now, by the same resolution a commit
@@ -443,12 +462,17 @@ share one input pipeline (`apps/cli/src/session_intent.zig` + `apps/cli/src/sess
   a prompt. The verb table is the single registry — hosts do not parse slash
   commands themselves.
 - **Service verbs** (equivalent across hosts): `/model use <id>`, `/mode
-  [name]`, `/effort <level>`, `/compact`, `/add-dir <path>`, `/theme <v>`,
+  [name]`, `/effort <level>` (a level the current route declares, or any
+  level when the route has no catalog entry), `/compact`, `/add-dir <path>`, `/theme <v>`,
   `/vim`, `/retry`, `/edit <n> <text>`, `/commit`, `/review`, `/init`, plus
-  prompt and `!cmd` submission. Web/daemon reach them via `POST /command`
+  prompt and `!cmd` submission; `/mode` alone reports the mode in force and
+  changes nothing. Web/daemon reach them via `POST /command`
   (queued to the driver thread; result arrives as a `command_result` journal
   event, run-producing commands then execute a normal agent run). Display-only verbs (`/help`,
   `/tools`, …) are terminal-rendered; web/daemon report them as unsupported.
+  `/add-dir` takes an existing directory (a relative path is read from the
+  session's working directory) and records its absolute path; a missing path
+  or a file is refused with `FileNotFound` or `NotDir`.
 - **Run assembly.** `session_service.buildRunOptions` is the only place App
   state is projected into `agent_loop.Options`; hosts add only host-specific
   fields (UI requester, run-control observers, budgets).
@@ -2307,10 +2331,12 @@ up; the Run is not cut off. `AgentSession` owns a goal (`setGoal`,
 is the same core `swarm` seam: with `RuntimeConfigV1.enable_teams` the lead and
 member Sessions carry a `SessionHostConfigV1.team`, delegation records a spawn
 request the Host fulfils, and the `team` table's `describe` and `poll` read the
-roster and take a teammate's reply. The CLI's `/goal` and `/loop` use the
-same rules, and every CLI entry point - REPL, web, daemon, forked Skills,
-headless - charges the App's goal through `session_service.buildRunOptions` and
-writes goal.json when it changes.
+roster and take a teammate's reply. The CLI's `/goal` uses the same rules;
+`/goal run [n]` continues toward the goal for up to n turns and `/goal stop`
+ends that (`/loop on [n]` and `/loop off` still do the same). Every CLI entry
+point - REPL, web, daemon, forked Skills, headless - charges the App's goal
+through `session_service.buildRunOptions` and writes goal.json when it
+changes.
 
 ## Errors and ownership
 

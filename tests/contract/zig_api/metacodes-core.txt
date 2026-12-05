@@ -844,6 +844,8 @@ metacodes-core.agent_session.AgentSession.telemetry: ?telemetry_mod.RunTelemetry
 metacodes-core.agent_session.AgentSession.metask_ledger: bool = false
 metacodes-core.agent_session.AgentSession.run_policy: run_policy_mod.Owned
 metacodes-core.agent_session.AgentSession.tier_tables: std.heap.ArenaAllocator
+metacodes-core.agent_session.AgentSession.request_overrides: run_policy_mod.RequestOverrides = .{}
+metacodes-core.agent_session.AgentSession.override_strings: std.heap.ArenaAllocator
 metacodes-core.agent_session.AgentSession.model_tiers: ?*const model_tiers_mod.ProviderTiers = null
 metacodes-core.agent_session.AgentSession.rsi_policies: std.ArrayList(*rsi_mod.Loaded) = .empty
 metacodes-core.agent_session.AgentSession.rsi_policy: ?*const rsi_mod.Policy = null
@@ -958,6 +960,8 @@ metacodes-core.agent_session.AgentSession.ShellRecord: struct
 metacodes-core.agent_session.AgentSession.ShellRecord.result_json: []u8
 metacodes-core.agent_session.AgentSession.ShellRecord.message_count_before: usize
 metacodes-core.agent_session.AgentSession.runShell: fn runShell(self: *AgentSession, allocator: std.mem.Allocator, command: []const u8) ShellError!ShellRecord
+metacodes-core.agent_session.AgentSession.RetryRollbackError: const = error{ SessionBusy, InvalidSessionState, NoUserMessage }
+metacodes-core.agent_session.AgentSession.rollbackForRetry: fn rollbackForRetry(self: *AgentSession) RetryRollbackError!void
 metacodes-core.agent_session.AgentSession.discardShellRecord: fn discardShellRecord(self: *AgentSession, record: ShellRecord) RewindMutationError!void
 metacodes-core.agent_session.AgentSession.rewindToUserMessage: fn rewindToUserMessage(self: *AgentSession, position: conversation_mod.MessagePosition) RewindMutationError!void
 metacodes-core.agent_session.AgentSession.lastPromptManifest: fn lastPromptManifest(self: *const AgentSession) ?prompt_sections.Manifest
@@ -1120,6 +1124,8 @@ metacodes-core.conversation.Conversation.appendText: fn appendText(self: *Conver
 metacodes-core.conversation.Conversation.appendHostText: fn appendHostText(self: *Conversation, text: []const u8) !void
 metacodes-core.conversation.Conversation.appendUserParts: fn appendUserParts(self: *Conversation, parts: []const msg.UserContentPart) !void
 metacodes-core.conversation.Conversation.len: fn len(self: *const Conversation) usize
+metacodes-core.conversation.Conversation.lastUserIndex: fn lastUserIndex(self: *const Conversation) ?usize
+metacodes-core.conversation.Conversation.rollbackToLastUser: fn rollbackToLastUser(self: *Conversation) error{NoUserMessage}!void
 metacodes-core.conversation.Conversation.rollbackForRetry: fn rollbackForRetry(self: *Conversation, user_idx: usize) void
 metacodes-core.conversation.Conversation.rewindTarget: fn rewindTarget(self: *Conversation, position: MessagePosition) RewindError!usize
 metacodes-core.conversation.Conversation.rewindTo: fn rewindTo(self: *Conversation, position: MessagePosition) RewindError!void

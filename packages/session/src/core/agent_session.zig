@@ -1884,6 +1884,8 @@ pub const AgentSession = struct {
     metask_ledger: bool = false,
     run_policy: run_policy_mod.Owned,
     tier_tables: std.heap.ArenaAllocator,
+    request_overrides: run_policy_mod.RequestOverrides = .{},
+    override_strings: std.heap.ArenaAllocator,
     model_tiers: ?*const model_tiers_mod.ProviderTiers = null,
     rsi_policies: std.ArrayList(*rsi_mod.Loaded) = .empty,
     rsi_policy: ?*const rsi_mod.Policy = null,
@@ -2000,9 +2002,35 @@ pub const AgentSession = struct {
         provider.io.setAsyncLimit(provider.io.async_limit.min(.limited(2)));
     }
 
+    fn providerLimits(self: *const AgentSession) ?@import("metacodes-ai").api.model_limits.ModelLimitsSource {
+        return limitsFor(self.request_overrides);
+    }
+
+    fn limitsFor(wanted: run_policy_mod.RequestOverrides) ?@import("metacodes-ai").api.model_limits.ModelLimitsSource {
+        const max_tokens = wanted.max_tokens orelse return null;
+        return .{ .max_tokens_override = max_tokens };
+    }
+
+    fn applyRequestOverrides(self: *const AgentSession, provider: provider_mod.Provider) void {
+        applyOverrides(self.request_overrides, provider);
+    }
+
+    fn applyOverrides(wanted: run_policy_mod.RequestOverrides, provider: provider_mod.Provider) void {
+        var overrides = provider.requestOverrides();
+        overrides.temperature = wanted.temperature;
+        overrides.top_p = wanted.top_p;
+        overrides.prompt_cache_key = wanted.prompt_cache_key;
+        overrides.parallel_tool_calls = wanted.parallel_tool_calls;
+        overrides.response_format = if (wanted.response_format) |format| .{ .kind = switch (format) {
+            .json_object => .json_object,
+            .json_schema => .json_schema,
+        }, .schema = null } else null;
+        provider.setRequestOverrides(overrides) catch {};
+    }
+
     fn makeToolProvider(raw: *anyopaque) anyerror!provider_factory.OwnedProvider {
         const self: *AgentSession = @ptrCast(@alignCast(raw));
-        return provider_factory.makeProviderWithOptions(
+        var owned = try provider_factory.makeProviderWithOptions(
             std.heap.c_allocator,
             self.provider.kind(),
             .{ .replaceable = self.credential },
@@ -2010,12 +2038,14 @@ pub const AgentSession = struct {
             self.base_url,
             self.openai_protocol,
             self.runtime.plugin_snapshot.dialectResolver(),
-            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = null, .capability_declarations = self.model_capabilities },
+            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = self.providerLimits(), .capability_declarations = self.model_capabilities },
         );
+        self.applyRequestOverrides(owned.provider());
+        return owned;
     }
 
     pub fn makeDetachedProvider(self: *AgentSession) !provider_factory.OwnedProvider {
-        return provider_factory.makeProviderOwningRouteFor(
+        var owned = try provider_factory.makeProviderOwningRouteFor(
             std.heap.c_allocator,
             self.provider.kind(),
             .{ .replaceable = self.credential },
@@ -2023,8 +2053,10 @@ pub const AgentSession = struct {
             self.base_url,
             self.openai_protocol,
             self.runtime.plugin_snapshot.dialectResolver(),
-            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = null, .capability_declarations = self.model_capabilities },
+            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = self.providerLimits(), .capability_declarations = self.model_capabilities },
         );
+        self.applyRequestOverrides(owned.provider());
+        return owned;
     }
 
     fn toolProviderFactory(self: *AgentSession) provider_factory.Factory {
@@ -2207,6 +2239,7 @@ pub const AgentSession = struct {
             .tasks = TaskStore.init(allocator),
             .run_policy = run_policy_mod.Owned.initEmpty(allocator),
             .tier_tables = std.heap.ArenaAllocator.init(allocator),
+            .override_strings = std.heap.ArenaAllocator.init(allocator),
             .cron = cron,
             .session_rules = .{},
             .imported_permission_rules = imported_permission_rules,
@@ -2528,6 +2561,7 @@ pub const AgentSession = struct {
         self.prompt_profile.deinit();
         self.goal_state.deinit();
         self.tier_tables.deinit();
+        self.override_strings.deinit();
         for (self.rsi_policies.items) |kept| {
             kept.deinit();
             self.allocator.destroy(kept);
@@ -2678,7 +2712,7 @@ pub const AgentSession = struct {
             self.base_url,
             self.openai_protocol,
             self.runtime.plugin_snapshot.dialectResolver(),
-            .{ .auth_scheme = self.auth_scheme, .dialect = replacement_dialect, .limits = null, .capability_declarations = self.model_capabilities },
+            .{ .auth_scheme = self.auth_scheme, .dialect = replacement_dialect, .limits = self.providerLimits(), .capability_declarations = self.model_capabilities },
         ) catch |err| {
             self.cancelMutation();
             return err;
@@ -2690,6 +2724,7 @@ pub const AgentSession = struct {
         // client accepted this effort when it was set, so it has the setter.
         if (self.reasoning_effort) |effort|
             replacement_provider.provider().setReasoningEffort(effort) catch unreachable;
+        self.applyRequestOverrides(replacement_provider.provider());
         self.rerouteAgentJobs(self.agentJobEndpoint(replacement_model, self.base_url, provider_kind, self.openai_protocol, self.auth_scheme, replacement_dialect)) catch |err| {
             self.cancelMutation();
             return err;
@@ -3080,6 +3115,41 @@ pub const AgentSession = struct {
             kept.deinit();
             self.allocator.destroy(kept);
         };
+        var wanted = next.policy.request_overrides;
+        wanted.prompt_cache_key = try self.keepCacheKey(wanted.prompt_cache_key);
+        const max_tokens_changed = wanted.max_tokens != self.request_overrides.max_tokens;
+        var replacement: ?provider_factory.OwnedProvider = null;
+        defer if (replacement) |*unused| unused.deinit();
+        if (!wanted.eql(self.request_overrides)) {
+            var rebuilt = try provider_factory.makeProviderWithOptions(
+                self.allocator,
+                self.provider.kind(),
+                .{ .replaceable = self.credential },
+                self.model,
+                self.base_url,
+                self.openai_protocol,
+                self.runtime.plugin_snapshot.dialectResolver(),
+                .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = limitsFor(wanted), .capability_declarations = self.model_capabilities },
+            );
+            limitSingleAddressWorkers(&rebuilt, self.base_url);
+            if (self.reasoning_effort) |effort| rebuilt.provider().setReasoningEffort(effort) catch {};
+            applyOverrides(wanted, rebuilt.provider());
+            replacement = rebuilt;
+        }
+        try self.commitRunPolicy(&next, policy, loaded, reused, wanted, &replacement);
+        if (max_tokens_changed) if (self.agent_jobs) |*registry|
+            registry.setLimits(limitsFor(wanted) orelse .{}) catch {};
+    }
+
+    fn commitRunPolicy(
+        self: *AgentSession,
+        next: *run_policy_mod.Owned,
+        policy: run_policy_mod.RunPolicy,
+        loaded: ?*rsi_mod.Loaded,
+        reused: bool,
+        wanted: run_policy_mod.RequestOverrides,
+        replacement: *?provider_factory.OwnedProvider,
+    ) RunPolicyMutationError!void {
         self.mutex.lock();
         defer self.mutex.unlock();
         switch (self.state) {
@@ -3087,15 +3157,27 @@ pub const AgentSession = struct {
             .running, .abort_requested, .compacting, .compact_finishing, .mutating, .checkpointing => return error.SessionBusy,
             .poisoned, .destroying => return error.InvalidSessionState,
         }
+        if (replacement.* != null and self.in_flight_provider_cancels != 0) return error.SessionBusy;
         const tiers = if (next.policy.model_tiers) |table| try self.keepTiers(table) else null;
         if (loaded) |kept| try self.rsi_policies.append(self.allocator, kept);
         const instructions_changed = self.run_policy.policy.project_instructions != policy.project_instructions or
             self.run_policy.policy.session_start_date != policy.session_start_date;
         self.run_policy.deinit();
-        self.run_policy = next;
+        self.run_policy = next.*;
         self.model_tiers = tiers;
+        self.request_overrides = wanted;
+        if (replacement.*) |rebuilt| {
+            replacement.* = self.provider;
+            self.provider = rebuilt;
+        }
         if (!reused) self.rsi_policy = if (loaded) |kept| &kept.parsed.value else null;
         if (instructions_changed) self.resetFirstUserContext();
+    }
+
+    fn keepCacheKey(self: *AgentSession, key: ?[]const u8) error{OutOfMemory}!?[]const u8 {
+        const wanted = key orelse return null;
+        if (self.request_overrides.prompt_cache_key) |kept| if (std.mem.eql(u8, kept, wanted)) return kept;
+        return try self.override_strings.allocator().dupe(u8, wanted);
     }
 
     fn keepTiers(self: *AgentSession, table: model_tiers_mod.ProviderTiers) error{OutOfMemory}!*const model_tiers_mod.ProviderTiers {
@@ -3378,6 +3460,14 @@ pub const AgentSession = struct {
         const before = self.conversation.len();
         self.conversation.appendText(.user, record) catch return error.OutOfMemory;
         return .{ .result_json = result, .message_count_before = before };
+    }
+
+    pub const RetryRollbackError = error{ SessionBusy, InvalidSessionState, NoUserMessage };
+
+    pub fn rollbackForRetry(self: *AgentSession) RetryRollbackError!void {
+        try self.beginGoalMutation();
+        defer self.endGoalMutation();
+        try self.conversation.rollbackToLastUser();
     }
 
     pub fn discardShellRecord(self: *AgentSession, record: ShellRecord) RewindMutationError!void {
@@ -3700,12 +3790,13 @@ pub const AgentSession = struct {
             base_url,
             route.openai_protocol,
             self.runtime.plugin_snapshot.dialectResolver(),
-            .{ .auth_scheme = auth_scheme, .dialect = route.dialect, .limits = null, .capability_declarations = self.model_capabilities },
+            .{ .auth_scheme = auth_scheme, .dialect = route.dialect, .limits = self.providerLimits(), .capability_declarations = self.model_capabilities },
         );
         errdefer provider.deinit();
         limitSingleAddressWorkers(&provider, base_url);
         if (effort) |value| provider.provider().setReasoningEffort(value) catch
             return error.AgentEffortUnsupportedProvider;
+        self.applyRequestOverrides(provider.provider());
         try self.rerouteAgentJobs(self.agentJobEndpoint(model, base_url, route.provider_kind, route.openai_protocol, auth_scheme, route.dialect));
 
         self.mutex.lock();
@@ -4798,6 +4889,41 @@ test "a Run's tier table outlives the run policy that named it, so a background 
     try session.setRunPolicy(.{ .model_tiers = .{ .low = .{ .model = &other } } });
     try std.testing.expectEqualStrings("tier-low-model", borrowed.low.model.?);
     try std.testing.expectEqualStrings("tier-other-model", session.model_tiers.?.low.model.?);
+}
+
+test "request overrides outlive the run policy that named them, and a Task sub-agent's provider takes their max_tokens" {
+    const a = std.testing.allocator;
+    const runtime = try AgentRuntime.create(a, .{ .builtin_tools = &.{ "Read", "Task" } });
+    defer runtime.destroy() catch unreachable;
+    const cwd = try testCwd();
+    defer a.free(cwd);
+    const session = try runtime.createSession(.{
+        .provider_kind = .openai,
+        .api_key = "test-key",
+        .model = "kimi-k2",
+        .permission_mode = .default,
+        .workspace = .{ .root = cwd },
+        .allowed_tools = &.{ "Read", "Task" },
+    });
+    defer session.destroy() catch unreachable;
+    var key = "cache-kiwi".*;
+    try session.setRunPolicy(.{ .request_overrides = .{ .prompt_cache_key = &key, .max_tokens = 777 } });
+    @memset(&key, 'x');
+    const kept = session.provider.provider().requestOverrides().prompt_cache_key.?;
+    try session.setRunPolicy(.{ .cost_budget_usd = 5, .request_overrides = .{ .prompt_cache_key = "cache-kiwi", .max_tokens = 777 } });
+    const sent = session.provider.provider().requestOverrides().prompt_cache_key.?;
+    try std.testing.expectEqual(kept.ptr, sent.ptr);
+    try std.testing.expectEqual(session.request_overrides.prompt_cache_key.?.ptr, sent.ptr);
+    try std.testing.expect(session.run_policy.policy.request_overrides.prompt_cache_key.?.ptr != sent.ptr);
+    try std.testing.expectEqualStrings("cache-kiwi", sent);
+    var tool_provider = try AgentSession.makeToolProvider(session);
+    defer tool_provider.deinit();
+    try std.testing.expectEqualStrings("cache-kiwi", tool_provider.provider().requestOverrides().prompt_cache_key.?);
+    try std.testing.expectEqual(@as(?u32, 777), session.agent_jobs.?.limits.?.max_tokens_override);
+
+    try session.setRunPolicy(.{});
+    try std.testing.expect(session.provider.provider().requestOverrides().prompt_cache_key == null);
+    try std.testing.expectEqual(@as(?u32, null), session.agent_jobs.?.limits.?.max_tokens_override);
 }
 
 test "a session's named endpoint can connect to IPv4 while IPv6 is still pending" {
