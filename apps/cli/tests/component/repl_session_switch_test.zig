@@ -449,6 +449,21 @@ test "L2 REPL /resume of a Session still running in the background reports that,
     try waitBackground(&frontend);
 }
 
+test "L2 REPL a permission mode the Session refuses is reported to the caller and leaves the Session's own refusal alone" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{reply("unused")}, 0);
+    defer server.stop();
+    var frontend = try fixture.open(server, "model-first");
+    defer frontend.close() catch unreachable;
+    var reason: cc.abi_session.Refusal = .{};
+    try std.testing.expectError(error.Refused, frontend.session().setPermissionModeReporting(std.math.maxInt(u32), &reason));
+    try std.testing.expect(reason.len > 0);
+    try std.testing.expectEqualStrings("", frontend.session().lastRefusal());
+}
+
 test "L2 REPL /resume of the foreground Session's own id succeeds without opening another" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;

@@ -1181,6 +1181,7 @@ fn abiModelContext(app: *app_mod.App, mode: types_mod.PermissionMode) run_policy
 const AbiMode = struct {
     frontend: *foreground.Frontend,
     pending: std.atomic.Value(u8) = .init(none),
+    refusal: abi_session.Refusal = .{},
 
     const none: u8 = 0xff;
 
@@ -1210,7 +1211,7 @@ const AbiMode = struct {
     }
 
     fn set(self: *AbiMode, mode: types_mod.PermissionMode) void {
-        if (self.frontend.session().setPermissionMode(abiPermissionCode(mode))) |_| {
+        if (self.frontend.session().setPermissionModeReporting(abiPermissionCode(mode), &self.refusal)) |_| {
             self.pending.store(none, .release);
         } else |_| self.pending.store(@intFromEnum(sdkMode(mode)), .release);
     }
@@ -1223,7 +1224,8 @@ const AbiMode = struct {
         const pending = self.pending.load(.acquire);
         if (pending == none) return;
         const mode: sdk.protocol.PermissionMode = @enumFromInt(pending);
-        try self.frontend.session().setPermissionMode(abiPermissionCode(internalMode(mode)));
+        self.refusal = .{};
+        try self.frontend.session().setPermissionModeReporting(abiPermissionCode(internalMode(mode)), &self.refusal);
         self.pending.store(none, .release);
     }
 
@@ -1598,9 +1600,8 @@ fn printReply(host: *const TurnHost, messages_before: u64) void {
 
 fn handOffToBackground(host: *const TurnHost, options: sdk.types.RunOptionsV1, request: foreground.Request) void {
     const app = host.app;
-    host.frontend.session().forgetRefusal();
     host.mode.commitPending() catch |err| {
-        const why = host.frontend.session().lastRefusal();
+        const why = host.mode.refusal.text();
         cmd_output.print("\x1b[31mThe turn stopped but did not move to the background: the permission mode you chose could not be applied ({s}).\x1b[0m\n", .{if (why.len > 0) why else foreground.failureText(err)});
         return;
     };

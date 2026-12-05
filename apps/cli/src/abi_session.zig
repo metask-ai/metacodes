@@ -214,8 +214,7 @@ pub const Session = struct {
     last_run_id: u64 = 0,
     last_compact_id: u64 = 0,
     usage: [4]std.atomic.Value(u64) = .{ .init(0), .init(0), .init(0), .init(0) },
-    refusal: [512]u8 = undefined,
-    refusal_len: usize = 0,
+    refusal: Refusal = .{},
     model_error_json: []u8 = &.{},
     abandoned_notice: []u8 = &.{},
     abandoned_notice_unread: bool = false,
@@ -428,11 +427,11 @@ pub const Session = struct {
     }
 
     pub fn lastRefusal(self: *const Session) []const u8 {
-        return self.refusal[0..self.refusal_len];
+        return self.refusal.text();
     }
 
     pub fn forgetRefusal(self: *Session) void {
-        self.refusal_len = 0;
+        self.refusal = .{};
     }
 
     pub fn lastModelError(self: *const Session, arena: std.mem.Allocator) ?sdk.protocol.ModelError {
@@ -571,9 +570,13 @@ pub const Session = struct {
     }
 
     pub fn setPermissionMode(self: *Session, code: u32) Error!void {
+        return self.setPermissionModeReporting(code, &self.refusal);
+    }
+
+    pub fn setPermissionModeReporting(self: *Session, code: u32, refusal: *Refusal) Error!void {
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         const status = self.api.sessionControl().updatePermissionMode()(self.handle, code, &diagnostic);
-        try self.settle(status, &diagnostic);
+        try self.settleInto(status, &diagnostic, refusal);
         self.permission_mode = std.meta.stringToEnum(sdk.protocol.PermissionMode, @tagName(@as(wire.PermissionMode, @enumFromInt(code)))).?;
     }
 
@@ -797,11 +800,13 @@ pub const Session = struct {
     }
 
     fn settle(self: *Session, status: u32, diagnostic: *wire.OwnedBytesV1) Error!void {
+        return self.settleInto(status, diagnostic, &self.refusal);
+    }
+
+    fn settleInto(self: *Session, status: u32, diagnostic: *wire.OwnedBytesV1, refusal: *Refusal) Error!void {
         defer self.api.bufferRelease()(diagnostic);
         if (status == wire.STATUS_OK) return;
-        const text = if (diagnostic.ptr) |ptr| ptr[0..@intCast(diagnostic.len)] else "";
-        self.refusal_len = @min(text.len, self.refusal.len);
-        @memcpy(self.refusal[0..self.refusal_len], text[0..self.refusal_len]);
+        refusal.set(if (diagnostic.ptr) |ptr| ptr[0..@intCast(diagnostic.len)] else "");
         return error.Refused;
     }
 
