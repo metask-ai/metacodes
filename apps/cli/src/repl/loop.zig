@@ -520,7 +520,12 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                         continue;
                     };
                     switch (outcome) {
-                        .no_change => cmd_output.print("Nothing to compact: {d} messages, under the threshold.\n", .{messages}),
+                        .no_change => |reading| {
+                            var report_buf: [512]u8 = undefined;
+                            var report: std.Io.Writer = .fixed(&report_buf);
+                            history_commands.writeNoChange(&report, messages, reading) catch {};
+                            cmd_output.print("{s}", .{report.buffered()});
+                        },
                         .compacted => |tokens| cmd_output.print("Compacted the conversation: {d} → {d} context tokens.\n", .{ tokens.before_tokens, tokens.after_tokens }),
                         .degraded => cmd_output.print("\x1b[33mCompaction fell back to dropping older messages; the summary could not be made.\x1b[0m\n", .{}),
                         .aborted => cmd_output.print("Compaction was interrupted; nothing changed.\n", .{}),
@@ -577,7 +582,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .status => {
-                    printStatus(app, .{ .mode = AbiMode.read(&abi_mode), .mcp = &mcp_client });
+                    printStatus(app, .{ .session = frontend.session(), .mode = AbiMode.read(&abi_mode), .mcp = &mcp_client });
                     continue;
                 },
                 .feedback => {
@@ -693,7 +698,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 },
                 .config => {
                     const rest = std.mem.trim(u8, trimmed[7..], " \t");
-                    try handleConfigCmd(app, allocator, rest, .{ .mode = AbiMode.read(&abi_mode), .mcp = &mcp_client });
+                    try handleConfigCmd(app, allocator, rest, .{ .session = frontend.session(), .mode = AbiMode.read(&abi_mode), .mcp = &mcp_client });
                     continue;
                 },
                 .init => {
@@ -1176,7 +1181,6 @@ fn abiModelContext(app: *app_mod.App, mode: types_mod.PermissionMode) run_policy
 const AbiMode = struct {
     frontend: *foreground.Frontend,
     pending: std.atomic.Value(u8) = .init(none),
-    running: std.atomic.Value(bool) = .init(false),
 
     const none: u8 = 0xff;
 
@@ -1206,21 +1210,12 @@ const AbiMode = struct {
     }
 
     fn set(self: *AbiMode, mode: types_mod.PermissionMode) void {
-        if (!self.running.load(.acquire)) {
-            if (self.frontend.session().setPermissionMode(abiPermissionCode(mode))) |_| {
-                self.pending.store(none, .release);
-                return;
-            } else |_| {}
-        }
-        self.pending.store(@intFromEnum(sdkMode(mode)), .release);
-    }
-
-    fn beginRun(self: *AbiMode) void {
-        self.running.store(true, .release);
+        if (self.frontend.session().setPermissionMode(abiPermissionCode(mode))) |_| {
+            self.pending.store(none, .release);
+        } else |_| self.pending.store(@intFromEnum(sdkMode(mode)), .release);
     }
 
     fn applyPending(self: *AbiMode) void {
-        self.running.store(false, .release);
         self.commitPending() catch {};
     }
 
@@ -1444,7 +1439,6 @@ fn nextStepFor(app: *app_mod.App, arena: std.mem.Allocator, failure: ?sdk.protoc
 fn compactAbi(host: *const TurnHost) history_commands.CompactError!history_commands.Compacted {
     const app = host.app;
     var job = history_commands.Compaction.begin(host.frontend.session());
-    host.mode.beginRun();
     defer host.mode.applyPending();
     const worker = @import("platform").thread.spawn(.full, history_commands.Compaction.run, .{&job}) catch {
         job.run();
@@ -1530,7 +1524,6 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     options.max_turns = prepared.max_turns;
 
     if (host.tty) if (tui_be) |*tb| try tb.startInput(host.stdin_fd, app, allocator);
-    host.mode.beginRun();
     defer host.mode.applyPending();
     const messages_before = host.frontend.session().message_count;
     host.frontend.session().forgetRefusal();
@@ -2197,6 +2190,7 @@ fn refusedUnbound(app: *app_mod.App) bool {
 }
 
 const StatusView = struct {
+    session: *abi_session.Session,
     mode: types_mod.PermissionMode,
     mcp: *mcp_status.Client,
 };
@@ -2217,7 +2211,12 @@ fn writeSessionStatus(app: *app_mod.App, w: *std.Io.Writer, view: StatusView) !v
     try app.writeStatus(&route.writer);
     var lines = std.mem.splitScalar(u8, route.written(), '\n');
     while (lines.next()) |line| {
-        if (line.len == 0 or std.mem.startsWith(u8, line, "  Context:")) continue;
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "  Context:")) {
+            view.session.refresh() catch {};
+            try history_commands.writeContextLine(w, view.session.context);
+            continue;
+        }
         try w.print("{s}\n", .{line});
     }
     try w.print("  Permissions: {s}\n", .{modeName(view.mode)});

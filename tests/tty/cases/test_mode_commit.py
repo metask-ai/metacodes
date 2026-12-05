@@ -108,13 +108,19 @@ def test_a_disallowed_tool_is_refused_even_in_bypass_mode(bin_path):
 
 
 def test_a_mode_chosen_during_compact_is_in_force_once_it_ends(bin_path):
+    import os
+    from tty_driver import case_tmpdir
     from slow_mock_server import SlowMockServer, slow_text_then_end
+    home = case_tmpdir("cc-tty-compact-mode-")
+    os.makedirs(os.path.join(home, ".metacodes"))
+    with open(os.path.join(home, ".metacodes", "models.toml"), "w") as f:
+        f.write('[models]\n"claude-sonnet-4-20250514" = 60000\n')
     with SlowMockServer([slow_text_then_end(n_chunks=10, delay=0.3)]) as srv:
         raw = run(bin_path, submit("/compact-stress-test", "[compact-stress-test] injected") + [
             "type:/compact", "key:enter", wait_for("Compacting", 10),
             "key:shift_tab", wait_for("once this turn ends", 5),
             wait_for("Compacted the conversation", 15), "sleep:0.5"],
-            base_url=srv.url, env={"METACODES_TEST_HOOKS": "1"})
+            base_url=srv.url, env={"METACODES_TEST_HOOKS": "1", "HOME": home})
     a = TTYAssert(raw)
     a.assert_prose_contains("Compacted the conversation")
     if not a.screens_with("bypass permissions → default once this turn ends"):
@@ -141,7 +147,7 @@ def test_a_mode_chosen_before_ctrl_b_governs_the_backgrounded_turn(bin_path):
     ]
     with SlowMockServer(turns) as srv:
         run(bin_path, [READY, "type:do it", "key:enter", wait_for("esc to interrupt"),
-                       "key:shift_tab", wait_for("once this turn ends", 5), "raw:\\x02",
+                       "key:shift_tab", "sleep:0.5", "raw:\\x02",
                        wait_for("Running in the background", 30), "sleep:4"],
             base_url=srv.url, cwd=work, startup_drain=0.8, per_key_drain=0.15)
         deadline = time.monotonic() + 10
@@ -150,3 +156,25 @@ def test_a_mode_chosen_before_ctrl_b_governs_the_backgrounded_turn(bin_path):
         requests = len(srv.requests)
     assert requests >= 3, f"the backgrounded turn should reach its Bash call ({requests} requests)"
     assert not os.path.exists(marker), "the backgrounded turn ran Bash in the mode the user left"
+
+
+def test_a_mode_chosen_during_a_turn_governs_its_next_tool_call(bin_path):
+    import json
+    import os
+    from tty_driver import case_tmpdir
+    from slow_mock_server import SlowMockServer, slow_text_then_tooluse, text_turn
+    work = case_tmpdir("cc-tty-run-mode-")
+    marker = os.path.join(work, "ran.txt")
+    turns = [
+        slow_text_then_tooluse(n_chunks=8, delay=0.4, tool="Bash", tool_input=json.dumps({"command": f"touch {marker}"})),
+        text_turn("RUN-MODE-DONE"),
+    ]
+    with SlowMockServer(turns) as srv:
+        raw = run(bin_path, [READY, "type:do it", "key:enter", wait_for("esc to interrupt"),
+                             "key:shift_tab", "sleep:0.3", wait_for("Permission required", 20), "sleep:0.5"],
+                  base_url=srv.url, cwd=work, startup_drain=0.8, per_key_drain=0.15)
+    a = TTYAssert(raw)
+    if a.screens_with("once this turn ends"):
+        a._fail("a mode chosen during a turn should be in force at once, not wait for the turn to end")
+    if os.path.exists(marker):
+        a._fail("the Bash call after the switch to default ran without asking")

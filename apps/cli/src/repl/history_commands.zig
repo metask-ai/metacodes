@@ -1,6 +1,7 @@
 const std = @import("std");
 const sdk = @import("agentcore-sdk");
-const Session = @import("../abi_session.zig").Session;
+const abi_session = @import("../abi_session.zig");
+const Session = abi_session.Session;
 const wire = sdk.types;
 
 pub const edit_usage = "usage: /edit <message number> <new text> (`/edit` alone lists the messages you can edit)";
@@ -57,7 +58,7 @@ pub fn rewind(session: *Session, position: u64) EditError!void {
 
 pub const Compacted = union(enum) {
     compacted: struct { before_tokens: u64, after_tokens: u64 },
-    no_change,
+    no_change: abi_session.ContextReading,
     degraded,
     aborted,
 };
@@ -73,7 +74,11 @@ pub fn compact(session: *Session, operation_id: u64) CompactError!Compacted {
     session.refresh() catch {};
     return switch (result.outcome_code) {
         wire.COMPACT_COMPACTED => .{ .compacted = .{ .before_tokens = result.before_context_tokens, .after_tokens = result.after_context_tokens } },
-        wire.COMPACT_NO_CHANGE => .no_change,
+        wire.COMPACT_NO_CHANGE => .{ .no_change = .{
+            .estimated_tokens = result.before_context_tokens,
+            .window_tokens = result.window_tokens,
+            .manual_compact_threshold = result.manual_compact_threshold,
+        } },
         wire.COMPACT_DEGRADED => .degraded,
         wire.COMPACT_ABORTED => .aborted,
         else => error.InvalidResult,
@@ -103,3 +108,34 @@ pub const Compaction = struct {
         self.session.abortCompact(self.operation_id);
     }
 };
+
+pub fn writeNoChange(w: *std.Io.Writer, messages: u64, reading: abi_session.ContextReading) std.Io.Writer.Error!void {
+    if (messages == 0) return w.writeAll("Nothing to compact: 0 messages.\n");
+    if (reading.estimated_tokens > reading.manual_compact_threshold) return w.print("Nothing to compact: {d} messages, too few to compact.\n", .{messages});
+    var used_buf: [16]u8 = undefined;
+    var window_buf: [16]u8 = undefined;
+    var threshold_buf: [16]u8 = undefined;
+    try w.print("Nothing to compact: {d} messages use about {s} of {s} tokens, and /compact acts past {s}. Nearer the limit, metacodes compacts on its own and keeps a summary.\n", .{
+        messages,
+        approxTokens(&used_buf, reading.estimated_tokens),
+        approxTokens(&window_buf, reading.window_tokens),
+        approxTokens(&threshold_buf, reading.manual_compact_threshold),
+    });
+}
+
+pub fn writeContextLine(w: *std.Io.Writer, reading: abi_session.ContextReading) std.Io.Writer.Error!void {
+    var used_buf: [16]u8 = undefined;
+    var window_buf: [16]u8 = undefined;
+    const window = reading.window_tokens;
+    try w.print("  Context:     about {s} of {s} tokens ({d}%)\n", .{
+        approxTokens(&used_buf, reading.estimated_tokens),
+        approxTokens(&window_buf, window),
+        if (window == 0) 0 else @min(100, reading.estimated_tokens * 100 / window),
+    });
+}
+
+fn approxTokens(buf: []u8, tokens: u64) []const u8 {
+    if (tokens >= 1_000_000) return std.fmt.bufPrint(buf, "{d:.1}M", .{@as(f64, @floatFromInt(tokens)) / 1_000_000.0}) catch "?";
+    if (tokens >= 1_000) return std.fmt.bufPrint(buf, "{d:.1}K", .{@as(f64, @floatFromInt(tokens)) / 1_000.0}) catch "?";
+    return std.fmt.bufPrint(buf, "{d}", .{tokens}) catch "?";
+}

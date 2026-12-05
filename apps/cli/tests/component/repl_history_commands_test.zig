@@ -10,7 +10,11 @@ const wire = sdk.types;
 const a = std.testing.allocator;
 
 fn reply(comptime text: []const u8) []const u8 {
-    return "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\n" ++
+    return replyAfter("7", text);
+}
+
+fn replyAfter(comptime input_tokens: []const u8, comptime text: []const u8) []const u8 {
+    return "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":" ++ input_tokens ++ ",\"output_tokens\":1}}}\n\n" ++
         "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
         "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"" ++ text ++ "\"}}\n\n" ++
         "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
@@ -186,6 +190,8 @@ test "L2 REPL /compact on a short history reports no change and sends nothing to
     _ = try runText(&frontend, "only prompt");
     const outcome = try history.compact(frontend.session(), 1);
     try std.testing.expect(outcome == .no_change);
+    try std.testing.expect(outcome.no_change.window_tokens > 0);
+    try std.testing.expectEqual(outcome.no_change.window_tokens / 2, outcome.no_change.manual_compact_threshold);
     try std.testing.expectEqual(@as(usize, 1), server.requestCount());
     try std.testing.expectEqual(@as(u64, 2), frontend.session().message_count);
 }
@@ -196,7 +202,7 @@ test "L2 REPL /compact waiting on the model's summary stops when the user interr
     try fixture.init();
     defer fixture.deinit();
     var bodies: [8][]const u8 = undefined;
-    for (&bodies) |*body| body.* = reply("ok");
+    for (&bodies) |*body| body.* = replyAfter("150000", "ok");
     var server = try harness.MockServer.startCassette(&bodies, 0);
     defer server.stop();
     var frontend = try fixture.open(server, "compact-model");
@@ -224,4 +230,18 @@ test "L2 REPL /compact waiting on the model's summary stops when the user interr
     try std.testing.expect(job.finished());
     try std.testing.expect((try job.outcome) == .aborted);
     try std.testing.expectEqual(before, frontend.session().message_count);
+}
+
+test "L2 REPL /compact below its threshold and /status say how full the context is" {
+    var buf: [512]u8 = undefined;
+    const reading: cc.abi_session.ContextReading = .{ .estimated_tokens = 36_200, .window_tokens = 200_000, .manual_compact_threshold = 100_000 };
+    var w: std.Io.Writer = .fixed(&buf);
+    try history.writeNoChange(&w, 12, reading);
+    try std.testing.expectEqualStrings("Nothing to compact: 12 messages use about 36.2K of 200.0K tokens, and /compact acts past 100.0K. Nearer the limit, metacodes compacts on its own and keeps a summary.\n", w.buffered());
+    w = .fixed(&buf);
+    try history.writeNoChange(&w, 0, .{});
+    try std.testing.expectEqualStrings("Nothing to compact: 0 messages.\n", w.buffered());
+    w = .fixed(&buf);
+    try history.writeContextLine(&w, reading);
+    try std.testing.expectEqualStrings("  Context:     about 36.2K of 200.0K tokens (18%)\n", w.buffered());
 }

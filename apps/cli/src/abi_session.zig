@@ -175,6 +175,12 @@ pub const Refusal = struct {
     }
 };
 
+pub const ContextReading = struct {
+    estimated_tokens: u64 = 0,
+    window_tokens: u64 = 0,
+    manual_compact_threshold: u64 = 0,
+};
+
 pub const Usage = struct {
     input_tokens: u64 = 0,
     output_tokens: u64 = 0,
@@ -204,6 +210,7 @@ pub const Session = struct {
     session_id: []u8 = &.{},
     permission_mode: sdk.protocol.PermissionMode = .default,
     message_count: u64 = 0,
+    context: ContextReading = .{},
     last_run_id: u64 = 0,
     last_compact_id: u64 = 0,
     usage: [4]std.atomic.Value(u64) = .{ .init(0), .init(0), .init(0), .init(0) },
@@ -567,7 +574,7 @@ pub const Session = struct {
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         const status = self.api.sessionControl().updatePermissionMode()(self.handle, code, &diagnostic);
         try self.settle(status, &diagnostic);
-        try self.refresh();
+        self.permission_mode = std.meta.stringToEnum(sdk.protocol.PermissionMode, @tagName(@as(wire.PermissionMode, @enumFromInt(code)))).?;
     }
 
     pub fn pollEvents(self: *Session) Error!void {
@@ -767,6 +774,11 @@ pub const Session = struct {
         self.session_id = session_id;
         self.permission_mode = parsed.value.permission_mode;
         self.message_count = parsed.value.conversation.message_count;
+        self.context = .{
+            .estimated_tokens = parsed.value.context.estimated_tokens,
+            .window_tokens = parsed.value.context.window_tokens,
+            .manual_compact_threshold = parsed.value.context.manual_compact_threshold,
+        };
         self.last_run_id = parsed.value.last_run_id;
         self.last_compact_id = parsed.value.last_compact_id;
         const notice = parsed.value.run_control.abandoned_notice orelse "";
