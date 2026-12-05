@@ -75,8 +75,9 @@ Host. Enable that wait through `set_run_policy`/`setRunPolicy` with
 - `node/` — the `metacodes` Node package: a Node-API addon over the shared
   library with the same API shape for JavaScript ([node/README.md](node/README.md));
 - `VERSION` — AgentCore's own SemVer version, distinct from the main project's
-  and from the ABI revision. Every package carries it; `agentcore-releases.json`
-  maps each release to its ABI revision and to the metacodes releases that ship it
+  and from the ABI revision. Every package carries it; AgentCore is released on
+  its own under `agentcore-vX.Y.Z` tags, and `agentcore-releases.json` maps each
+  release to its ABI revision and to the tag that built it
   ([doc/RELEASE_AUTOMATION_DESIGN.md](../doc/RELEASE_AUTOMATION_DESIGN.md) §2a);
 - `CHANGELOG.md` — AgentCore's changes and migration steps. A change a Host can
   see gets an entry here.
