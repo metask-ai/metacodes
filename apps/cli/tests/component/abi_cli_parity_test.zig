@@ -8,6 +8,7 @@ const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
 const wire = sdk.types;
 const cc = @import("cc");
+const state_root = @import("metacodes-base").util.state_root;
 
 const REPLY_SSE =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
@@ -246,6 +247,8 @@ fn reportDifference(part: Part) bool {
 
 test "L2 parity: the CLI App and an ABI Session with every switch of the defaults table send the same first request" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
+    state_root.resetForTest();
+    defer state_root.resetForTest();
     const a = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
@@ -276,6 +279,8 @@ test "L2 parity: the CLI App and an ABI Session with every switch of the default
 
 test "L2 parity: the TUI's built-in tool list names exactly the built-in tools the CLI App offers" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
+    state_root.resetForTest();
+    defer state_root.resetForTest();
     const a = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();

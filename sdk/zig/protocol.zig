@@ -76,6 +76,7 @@ pub const PermissionRequest = struct {
     session_id: []const u8,
     run_id: u64,
     tool_call_id: []const u8,
+    hard_to_undo: bool,
     tool: PermissionTool,
     canonical_arguments_digest: []const u8,
     policy_generation: u64,
@@ -1900,6 +1901,7 @@ fn testPermissionRequest() PermissionRequest {
         .session_id = "000000000000000000000001",
         .run_id = 9,
         .tool_call_id = "tool-9",
+        .hard_to_undo = false,
         .tool = .{
             .namespace = .builtin,
             .name = "Bash",
@@ -2019,14 +2021,30 @@ test "known payloads accept additive fields" {
         .unknown => return error.UnexpectedUnknownEvent,
     }
 
-    var ui = try decodeUiRequest(std.testing.allocator, "{\"type\":\"permission\",\"request_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"session_id\":\"000000000000000000000001\",\"run_id\":9,\"tool_call_id\":\"tool-9\",\"tool\":{\"namespace\":\"builtin\",\"name\":\"Bash\",\"binding\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"canonical_arguments_digest\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"policy_generation\":7,\"arguments_json\":\"{\\\"command\\\":\\\"git status\\\"}\",\"responses\":[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\"],\"candidate\":{\"rule_id\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"scope\":\"exact_arguments\",\"target\":null},\"future_hint\":true}");
+    var ui = try decodeUiRequest(std.testing.allocator, "{\"type\":\"permission\",\"request_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"session_id\":\"000000000000000000000001\",\"run_id\":9,\"tool_call_id\":\"tool-9\",\"hard_to_undo\":false,\"tool\":{\"namespace\":\"builtin\",\"name\":\"Bash\",\"binding\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"canonical_arguments_digest\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"policy_generation\":7,\"arguments_json\":\"{\\\"command\\\":\\\"git status\\\"}\",\"responses\":[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\"],\"candidate\":{\"rule_id\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"scope\":\"exact_arguments\",\"target\":null},\"future_hint\":true}");
     defer ui.deinit();
     try std.testing.expectEqualStrings("Bash", ui.value.permission.tool.name);
 }
 
+test "a permission request says whether the call is hard to undo, and one that does not say is refused" {
+    const a = std.testing.allocator;
+    const head = "{\"type\":\"permission\",\"request_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"session_id\":\"000000000000000000000001\",\"run_id\":9,\"tool_call_id\":\"tool-9\",";
+    const tail = "\"tool\":{\"namespace\":\"builtin\",\"name\":\"Bash\",\"binding\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"canonical_arguments_digest\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"policy_generation\":7,\"arguments_json\":\"{\\\"command\\\":\\\"rm -rf build\\\"}\",\"responses\":[\"deny_once\",\"allow_once\"],\"candidate\":null}";
+    for ([_]bool{ true, false }) |hard| {
+        const encoded = try std.mem.concat(a, u8, &.{ head, if (hard) "\"hard_to_undo\":true," else "\"hard_to_undo\":false,", tail });
+        defer a.free(encoded);
+        var parsed = try decodeUiRequest(a, encoded);
+        defer parsed.deinit();
+        try std.testing.expectEqual(hard, parsed.value.permission.hard_to_undo);
+    }
+    const missing = try std.mem.concat(a, u8, &.{ head, tail });
+    defer a.free(missing);
+    try std.testing.expectError(error.InvalidPayload, decodeUiRequest(a, missing));
+}
+
 test "permission candidates name their scope and only file_target names a file" {
     const a = std.testing.allocator;
-    const prefix = "{\"type\":\"permission\",\"request_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"session_id\":\"000000000000000000000001\",\"run_id\":9,\"tool_call_id\":\"tool-9\",\"tool\":{\"namespace\":\"builtin\",\"name\":\"";
+    const prefix = "{\"type\":\"permission\",\"request_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"session_id\":\"000000000000000000000001\",\"run_id\":9,\"tool_call_id\":\"tool-9\",\"hard_to_undo\":false,\"tool\":{\"namespace\":\"builtin\",\"name\":\"";
     const middle = "\",\"binding\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"canonical_arguments_digest\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"policy_generation\":7,\"arguments_json\":\"{\\\"file_path\\\":\\\"a.txt\\\",\\\"content\\\":\\\"x\\\"}\",\"responses\":[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\"],\"candidate\":{\"rule_id\":\"2222222222222222222222222222222222222222222222222222222222222222\",";
     const Case = struct { tool: []const u8, candidate: []const u8 };
     const accepted = [_]Case{
@@ -2211,7 +2229,7 @@ test "UiRequest decoder covers every tag and response encoder enforces pairing" 
     const a = std.testing.allocator;
     const requests = [_][]const u8{
         "{\"ask_question\":[{\"question\":\"Continue?\",\"header\":\"Choice\",\"multi\":false,\"options\":[{\"label\":\"Yes\",\"description\":\"Proceed\",\"preview\":\"\"}]}]}",
-        "{\"type\":\"permission\",\"request_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"session_id\":\"000000000000000000000001\",\"run_id\":9,\"tool_call_id\":\"tool-9\",\"tool\":{\"namespace\":\"builtin\",\"name\":\"Bash\",\"binding\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"canonical_arguments_digest\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"policy_generation\":7,\"arguments_json\":\"{\\\"command\\\":\\\"git status\\\"}\",\"responses\":[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\"],\"candidate\":{\"rule_id\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"scope\":\"exact_arguments\",\"target\":null}}",
+        "{\"type\":\"permission\",\"request_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"session_id\":\"000000000000000000000001\",\"run_id\":9,\"tool_call_id\":\"tool-9\",\"hard_to_undo\":false,\"tool\":{\"namespace\":\"builtin\",\"name\":\"Bash\",\"binding\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"canonical_arguments_digest\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"policy_generation\":7,\"arguments_json\":\"{\\\"command\\\":\\\"git status\\\"}\",\"responses\":[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\"],\"candidate\":{\"rule_id\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"scope\":\"exact_arguments\",\"target\":null}}",
     };
     try std.testing.expectEqual(std.meta.fields(std.meta.Tag(UiRequest)).len, requests.len);
     try std.testing.expectEqual(@as(usize, 2), std.meta.fields(std.meta.Tag(UiResponse)).len);

@@ -18,10 +18,28 @@ pub const Config = struct {
     protocol_kind_code: u32 = wire.PROTOCOL_DEFAULT,
 };
 
+pub const UiResult = union(enum) {
+    answered: []u8,
+    cancelled,
+    unavailable,
+
+    pub fn writeResponse(self: UiResult, out: *wire.OwnedBytesV1) u32 {
+        out.* = .{ .ptr = null, .len = 0 };
+        return switch (self) {
+            .answered => |bytes| blk: {
+                out.* = .{ .ptr = bytes.ptr, .len = bytes.len };
+                break :blk wire.UI_ANSWERED;
+            },
+            .cancelled => wire.UI_CANCELLED,
+            .unavailable => wire.UI_UNAVAILABLE,
+        };
+    }
+};
+
 pub const Host = struct {
     ctx: *anyopaque,
     on_event: *const fn (ctx: *anyopaque, run_id: u64, event: *const sdk.CoreEvent, event_json: []const u8) void,
-    on_ui_request: *const fn (ctx: *anyopaque, run_id: u64, request: *const sdk.UiRequest, gpa: std.mem.Allocator) ?[]u8,
+    on_ui_request: *const fn (ctx: *anyopaque, run_id: u64, request: *const sdk.UiRequest, gpa: std.mem.Allocator) UiResult,
 };
 
 pub const Usage = struct {
@@ -261,9 +279,8 @@ pub const Session = struct {
         const bytes = sdk.borrowedBytes(request_json) catch return wire.UI_UNAVAILABLE;
         var parsed = sdk.protocol.decodeUiRequest(self.gpa, bytes) catch return wire.UI_UNAVAILABLE;
         defer parsed.deinit();
-        const response = self.host.on_ui_request(self.host.ctx, runId(run), &parsed.value, self.gpa) orelse return wire.UI_UNAVAILABLE;
-        out.* = .{ .ptr = response.ptr, .len = response.len };
-        return wire.UI_ANSWERED;
+        const result = self.host.on_ui_request(self.host.ctx, runId(run), &parsed.value, self.gpa);
+        return result.writeResponse(out);
     }
 
     fn releaseResponse(ctx: ?*anyopaque, response: ?*wire.OwnedBytesV1) callconv(.c) void {

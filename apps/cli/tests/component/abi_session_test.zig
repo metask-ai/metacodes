@@ -4,6 +4,7 @@ const harness = @import("harness");
 const abi = @import("agentcore-abi");
 const sdk = @import("agentcore-sdk");
 const cc = @import("cc");
+const state_root = @import("metacodes-base").util.state_root;
 const wire = sdk.types;
 
 const REPLY_SSE =
@@ -25,13 +26,16 @@ const Recorder = struct {
         if (event.* == .text_chunk) self.text.appendSlice(self.gpa, event.text_chunk) catch {};
     }
 
-    fn onUiRequest(_: *anyopaque, _: u64, _: *const sdk.UiRequest, _: std.mem.Allocator) ?[]u8 {
-        return null;
+    fn onUiRequest(_: *anyopaque, _: u64, _: *const sdk.UiRequest, _: std.mem.Allocator) cc.abi_session.UiResult {
+        return .unavailable;
     }
 };
 
 test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage, and saves its transcript" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
+    state_root.resetForTest();
+    defer state_root.resetForTest();
+    abi.runtime_settings.resetForTest();
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
