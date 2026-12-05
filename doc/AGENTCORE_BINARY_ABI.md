@@ -2148,7 +2148,12 @@ contract.
 render a Skill menu before creating its first Task or Session. It resolves one
 Workspace authority; it is not a directory-scan mode switch. The safe Zig SDK
 therefore deliberately aliases this raw table slot as
-`resolveWorkspaceSkillCatalog`.
+`resolveWorkspaceSkillCatalog`. `bind_policy` takes a catalog resolved for the
+Session's own workspace root and home, or for another checkout of the same git
+repository with the same home (the configured-MCP rule in "Run policy, shell
+commands and hooks"): a teammate in its own worktree binds the lead's
+catalog. Any other catalog is refused. On Windows only the Session's own
+workspace counts, as the configured-MCP rule does there.
 
 A successful query returns both an immutable catalog handle and a
 library-owned descriptor using schema `metask.skill-catalog/v1`. The descriptor
@@ -3983,7 +3988,12 @@ prompt; the model fetches its schema with `ToolSearch` and calls it through
 before that call it is `invalid_run_policy` with `problem`
 `configured_mcp`.
 Enabling it for a Session with a different workspace root is
-`invalid_run_policy`. It is mutually exclusive with a nonempty catalog MCP
+`invalid_run_policy`, unless both roots are checkouts of one git repository:
+each holds its own `.git`, and they lead to the same git directory (a main
+checkout and its linked worktrees, as `git worktree add` makes them). A
+teammate opened in its own worktree then uses the lead's configured servers,
+connected for the lead's checkout. On Windows the roots must still be the same:
+the kernel does not yet recognize a worktree there. It is mutually exclusive with a nonempty catalog MCP
 selection, whichever is set first; neither path can extend the other's authority.
 
 `request_overrides` carries the CLI's request parameter flags

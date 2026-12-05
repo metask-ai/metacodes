@@ -401,7 +401,7 @@ fn openConfiguredSession(rt: *ConfiguredRuntime, ws: *Workspace, url: []const u8
     try std.testing.expectEqual(wire.STATUS_OK, rt.api.session().create()(rt.runtime, &create_config, &callbacks, session, &rt.diagnostic));
 }
 
-test "L2 configured MCP: the Runtime connects the configured servers, describe reports each outcome, and a Session calls a configured tool" {
+test "L2 configured MCP: the Runtime connects the configured servers, describe reports each outcome, a Session calls a configured tool, and a Session in a worktree of that checkout gets it too" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
@@ -415,7 +415,7 @@ test "L2 configured MCP: the Runtime connects the configured servers, describe r
     defer abi.runtime_settings.resetForTest();
     try writeMcpConfig(&ws, mock);
 
-    var server = try harness.MockServer.startCassette(&.{ ECHO_SSE, REPLY_SSE }, 0);
+    var server = try harness.MockServer.startCassette(&.{ ECHO_SSE, REPLY_SSE, REPLY_SSE }, 0);
     defer server.stop();
     const url = try server.urlOwned(arena);
     const builtins = [_]wire.BytesViewV1{sdk.bytesView("Read")};
@@ -446,6 +446,19 @@ test "L2 configured MCP: the Runtime connects the configured servers, describe r
     try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, rt.api.sessionControl().setRunPolicy()(other_session, sdk.bytesView("{\"configured_mcp\":true}"), &out, &rt.diagnostic));
     rt.api.bufferRelease()(&out);
     rt.api.bufferRelease()(&rt.diagnostic);
+
+    try ws.tmp.dir.createDirPath(std.testing.io, ".git/worktrees/member");
+    try ws.tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".git/worktrees/member/commondir", .data = "../..\n" });
+    try ws.tmp.dir.createDirPath(std.testing.io, "member-worktree");
+    const pointer = try std.fmt.allocPrint(arena, "gitdir: {s}/.git/worktrees/member\n", .{ws.root});
+    try ws.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "member-worktree/.git", .data = pointer });
+    var worktree_workspace = ws;
+    worktree_workspace.root = try std.fs.path.join(arena, &.{ ws.root, "member-worktree" });
+    var worktree_session: ?*wire.SessionHandle = null;
+    try openConfiguredSession(&rt, &worktree_workspace, url, &builtins, &worktree_session);
+    defer _ = rt.api.session().destroy()(worktree_session, &rt.diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.sessionControl().setRunPolicy()(worktree_session, sdk.bytesView("{\"configured_mcp\":true}"), &out, &rt.diagnostic));
+    rt.api.bufferRelease()(&out);
 
     try std.testing.expectEqual(wire.STATUS_OK, rt.api.sessionControl().setRunPolicy()(session, sdk.bytesView("{\"configured_mcp\":true}"), &out, &rt.diagnostic));
     rt.api.bufferRelease()(&out);
@@ -488,6 +501,10 @@ test "L2 configured MCP: the Runtime connects the configured servers, describe r
             try std.testing.expectEqualStrings("command not found on the server's PATH", entry.object.get("detail").?.string);
         }
     }
+
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.session().runText(worktree_session, 1, sdk.bytesView(PROMPT), &options, &result, &rt.diagnostic));
+    const from_worktree = (server.requestAt(2) orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(std.mem.indexOf(u8, from_worktree, "\"name\":\"mcp__many__echo\"") != null);
 }
 
 test "L2 configured MCP: cancelling startup admits no model request and leaves the Session usable" {
