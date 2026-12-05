@@ -754,3 +754,149 @@ test "L2: AgentCore fork capture preserves raw boundaries at true child depth" {
     try std.testing.expectEqual(@as(usize, 2), model_probe.stream_done);
     try std.testing.expect(model_probe.usage > 0);
 }
+
+fn bashToolSse(allocator: std.mem.Allocator, command: []const u8) ![]u8 {
+    var input: std.Io.Writer.Allocating = .init(allocator);
+    defer input.deinit();
+    try input.writer.writeAll("{\"command\":");
+    try std.json.Stringify.encodeJsonString(command, .{}, &input.writer);
+    try input.writer.writeAll("}");
+    var escaped: std.Io.Writer.Allocating = .init(allocator);
+    defer escaped.deinit();
+    try std.json.Stringify.encodeJsonString(input.written(), .{}, &escaped.writer);
+    return std.fmt.allocPrint(
+        allocator,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_b\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_b\",\"name\":\"Bash\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{escaped.written()},
+    );
+}
+
+test "L2: forked Skill tool receives the complete parent environment and journal" {
+    const allocator = std.testing.allocator;
+    var root_buf: [512]u8 = undefined;
+    const root = fixtureRoot(&root_buf, "cc-zig-skill-fork-environment");
+    defer cleanup(root, "envfork");
+    try makeSkill(root, "envfork", "---\nname: envfork\ndescription: inspects environment\ncontext: fork\n---\nInspect the environment.\n");
+    const probe_sse = try std.mem.replaceOwned(u8, allocator, READ_TOOL_SSE, "Read", "ProbeEnvironment");
+    defer allocator.free(probe_sse);
+    const bodies = [_][]const u8{ probe_sse, MINIMAL_END_TURN_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(allocator);
+    defer allocator.free(url);
+    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+    defer io_runtime.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(allocator, io_runtime.io(), "test-key", "claude-sonnet-4-20250514", url);
+    defer client.deinit();
+    var fixture: Fixture = undefined;
+    try fixture.init(allocator, io_runtime.io(), root);
+    defer fixture.deinit(allocator);
+    var journal = cc.file_change.Journal.init(allocator);
+    defer journal.deinit();
+    var metrics: cc.tool_result_metrics.Metrics = .{};
+    var tiers: cc.model_tiers.ProviderTiers = .{};
+    const sandbox: cc.sandbox_config.SandboxSettings = .{ .enabled = false };
+    var ctx = fixture.context(allocator, root, &client);
+    ctx.sandbox = &sandbox;
+    ctx.home_dir = root;
+    ctx.state_root = root;
+    ctx.artifact_root = root;
+    ctx.additional_dirs = &.{root};
+    ctx.path_aliases = &.{.{ .name = "WORKSPACE", .target = root }};
+    ctx.resolve_relative_paths = true;
+    ctx.file_change_journal = &journal;
+    ctx.tool_result_metrics = &metrics;
+    ctx.model_tiers = &tiers;
+    var kg = try cc.kg_client.KgClient.init(allocator, .{
+        .state_root = root,
+        .domain = "fork-environment",
+        .env_bin = "",
+        .env_store = "",
+    });
+    defer kg.deinit();
+    ctx.kg = &kg;
+    ctx.kg_projects_dir = root;
+    const Probe = struct {
+        parent: cc.tools.ToolContext,
+        calls: usize = 0,
+
+        fn execute(child: *const cc.tools.ToolContext, _: []const u8, raw: ?*anyopaque) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const parent_env = self.parent.childEnv();
+            const child_env = child.childEnv();
+            inline for (std.meta.fields(@TypeOf(parent_env))) |field| {
+                errdefer std.debug.print("environment mismatch: {s}\n", .{field.name});
+                if (comptime std.mem.eql(u8, field.name, "kg")) {
+                    try std.testing.expect(child.kg != null);
+                    try std.testing.expect(child.kg != self.parent.kg);
+                    try std.testing.expectEqualStrings(self.parent.kg.?.domain, child.kg.?.domain);
+                    try std.testing.expectEqual(self.parent.kg.?.transport, child.kg.?.transport);
+                } else if (@typeInfo(field.type) == .optional) {
+                    try std.testing.expectEqual(@field(parent_env, field.name), @field(child_env, field.name));
+                } else {
+                    try std.testing.expectEqualDeep(@field(parent_env, field.name), @field(child_env, field.name));
+                }
+            }
+            self.calls += 1;
+            return child.allocator.dupe(u8, "environment inherited");
+        }
+    };
+    var probe: Probe = .{ .parent = ctx };
+    try fixture.registry.register("ProbeEnvironment", "Inspect child environment", &.{}, &Probe.execute, &probe, false);
+    const tool_defs = try cc.tools.toToolDefinitionsWithDyn(allocator, &fixture.registry);
+    allocator.free(fixture.tool_defs);
+    fixture.tool_defs = tool_defs;
+    ctx.tool_defs = tool_defs;
+    const entry = fixture.registry.find("Skill").?;
+    var output = try entry.execute(&ctx, "{\"name\":\"envfork\"}");
+    defer output.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+}
+
+test "L2: a forked Skill's child runs its Bash under the parent's sandbox" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var root_buf: [512]u8 = undefined;
+    const root = fixtureRoot(&root_buf, "cc-zig-skill-fork-sandbox");
+    defer cleanup(root, "shellfork");
+    try makeSkill(root, "shellfork", "---\nname: shellfork\ndescription: runs a command\ncontext: fork\n---\nRun the command.\n");
+    var outside_tmp = std.testing.tmpDir(.{});
+    defer outside_tmp.cleanup();
+    var outside_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const outside = outside_buf[0..try outside_tmp.dir.realPath(std.testing.io, &outside_buf)];
+    const target = try std.fmt.allocPrintSentinel(allocator, "{s}/fork-child.txt", .{outside}, 0);
+    defer allocator.free(target);
+    const command = try std.fmt.allocPrint(allocator, "printf CHILD > '{s}'", .{target});
+    defer allocator.free(command);
+    const bash_sse = try bashToolSse(allocator, command);
+    defer allocator.free(bash_sse);
+    const bodies = [_][]const u8{ bash_sse, MINIMAL_END_TURN_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(allocator);
+    defer allocator.free(url);
+    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+    defer io_runtime.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(allocator, io_runtime.io(), "test-key", "claude-sonnet-4-20250514", url);
+    defer client.deinit();
+
+    var fixture: Fixture = undefined;
+    try fixture.init(allocator, io_runtime.io(), root);
+    defer fixture.deinit(allocator);
+    const sandbox: cc.sandbox_config.SandboxSettings = .{ .enabled = true, .fail_if_unavailable = true, .allow_unsandboxed_commands = false };
+    var ctx = fixture.context(allocator, root, &client);
+    ctx.sandbox = &sandbox;
+    ctx.home_dir = root;
+    const entry = fixture.registry.find("Skill").?;
+    var output_body = try entry.execute(&ctx, "{\"name\":\"shellfork\"}");
+    defer output_body.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    try std.testing.expect(!pfs.exists(target.ptr));
+}

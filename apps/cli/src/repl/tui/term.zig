@@ -180,7 +180,7 @@ pub fn insideScreen(sty: bool, tmux: bool, term: ?[]const u8) bool {
 // TTY 检测 + 终端尺寸
 // ============================================================================
 
-const platform_term = @import("metacodes-internal").platform.terminal;
+const platform_term = @import("platform").terminal;
 
 pub fn isatty(fd: c_int) bool {
     return platform_term.isatty(fd);

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import copy
 import ctypes
+import csv
+import json
 import os
 import shutil
 import subprocess
@@ -52,6 +54,30 @@ def with_restart_request(request):
 
 
 class PythonSdkTest(unittest.TestCase):
+    def test_shared_permission_names_reach_session_and_control(self):
+        fixture = Path(__file__).resolve().parents[3] / "tests/contract/abi/permission_modes.tsv"
+        with fixture.open() as source:
+            cases = list(csv.DictReader(source, delimiter="\t"))
+        with metacodes.Runtime(tools=()) as runtime:
+            session = runtime.session("mock-model", api_key="test-key", workspace=str(self.root))
+            for case in cases:
+                name, code = case["name"], int(case["sdk_code"])
+                with self.subTest(name=name):
+                    if code:
+                        created = runtime.session(
+                            "mock-model", api_key="test-key", workspace=str(self.root), permission_mode=name
+                        )
+                        expected = {1: "default", 2: "accept_edits", 3: "auto", 4: "dont_ask", 5: "full_access"}[code]
+                        self.assertEqual(created.describe()["permission_mode"], expected)
+                        session.set_permission_mode(name)
+                        self.assertEqual(session.describe()["permission_mode"], expected)
+                        created.close()
+                    else:
+                        with self.assertRaises(ValueError):
+                            runtime.session("mock-model", permission_mode=name)
+                        with self.assertRaises(ValueError):
+                            session.set_permission_mode(name)
+
     def setUp(self) -> None:
         self.workspace = tempfile.TemporaryDirectory()
         self.addCleanup(self.workspace.cleanup)
@@ -65,14 +91,18 @@ class PythonSdkTest(unittest.TestCase):
     def test_discovery_validates_the_exact_revision(self) -> None:
         library = _native.load()
         self.assertEqual(library.api.abi_revision, metacodes.ABI_REVISION)
-        self.assertEqual(library.api.struct_size, 136)
+        self.assertEqual(library.api.struct_size, 144)
 
     def test_revision_30_layouts_and_permission_mode_names(self) -> None:
+        self.assertEqual(ctypes.sizeof(_native.SessionCreateConfig), 80)
+        self.assertEqual(_native.SessionCreateConfig.new_session_id.offset, 64)
         self.assertEqual(ctypes.sizeof(_native.RuntimeConfig), 96)
         self.assertEqual(_native.RuntimeConfig.progress_updates.offset, 80)
         self.assertEqual(_native.RuntimeConfig.settings.offset, 88)
         self.assertEqual(ctypes.sizeof(_native.RuntimeSettings), 120)
         self.assertEqual(_native.RuntimeSettings.signal_policy_code.offset, 80)
+        self.assertEqual(_native.RuntimeSettings.telemetry_code.offset, 84)
+        self.assertEqual(_native.RuntimeSettings.kg_service_executable.offset, 88)
         self.assertEqual(ctypes.sizeof(_native.ModelPrice), 72)
         self.assertEqual(_native.PREVIEW_ALL, 0x1F)
         self.assertEqual(metacodes.permission_mode_code("accept-edits"), 2)
@@ -100,6 +130,98 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(result.segments[-1]["disposition"], "final")
         # The prompt reached the provider as the user's message.
         self.assertIn("say hello", str(provider.requests[0]["messages"]))
+
+    def test_state_initialization_imports_usage_and_rejects_invalid_goal_without_consuming_the_id(self):
+        goal = {"id": "0123456789abcdef01234567", "objective": "imported goal", "status": "active",
+                "token_budget": None, "tokens_used": 10, "time_used_ms": 42, "created_at_ms": 1, "updated_at_ms": 2}
+        events = []
+        with MockProvider([("text", "continued")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                invalid = dict(goal, tokens_used=-1)
+                with self.assertRaises(metacodes.AgentCoreError):
+                    self.session(runtime, provider, new_session_id=goal["id"], initial_goal_json=json.dumps({"goal": invalid}))
+                session = self.session(runtime, provider, new_session_id=goal["id"], initial_goal_json=json.dumps({"goal": goal}))
+                result = session.run("continue", on_event=events.append)
+                self.assertEqual(session.describe()["session_id"], goal["id"])
+        updated = [event["goal_updated"] for event in events if "goal_updated" in event][-1]
+        self.assertEqual(updated["id"], goal["id"])
+        self.assertEqual(updated["created_at_ms"], 1)
+        self.assertEqual(updated["tokens_used"], 10 + result.usage["input_tokens"] + result.usage["output_tokens"] - result.usage["cache_read_input_tokens"])
+        self.assertGreaterEqual(updated["time_used_ms"], 42)
+        self.assertEqual(len(provider.requests), 1)
+
+    def test_run_constraints_gate_is_synchronous_and_run_scoped(self):
+        bounds = []
+        with MockProvider([("text", "allowed")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                result = session.run("budget", request_gate=lambda bound: bounds.append(bound) or False)
+                self.assertEqual(result.stop_reason, "budget")
+                self.assertEqual(provider.requests, [])
+                self.assertEqual(bounds[0]["run_id"], 1)
+                self.assertGreater(bounds[0]["max_input_tokens"], 0)
+                self.assertGreater(bounds[0]["max_output_tokens"], 0)
+                self.assertEqual(session.run("ordinary", constraints={}).text, "allowed")
+                self.assertEqual(len(provider.requests), 1)
+                self.assertEqual(len(session._constraint_contexts), 0)
+
+    def test_run_constraints_callback_failure_poison_and_cleanup(self):
+        with MockProvider([]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                with self.assertRaises(TypeError):
+                    session.run("invalid callback", request_gate=lambda _: None)
+                self.assertEqual(provider.requests, [])
+                self.assertEqual(len(session._constraint_contexts), 0)
+                with self.assertRaises(metacodes.AgentCoreError):
+                    session.run("poisoned")
+
+    def test_run_constraints_background_lease_is_drained_by_stop(self):
+        with MockProvider([("tool", "Task", {"description": "leased", "prompt": "child", "run_in_background": True})]) as provider:
+            with metacodes.Runtime(tools=("Task",)) as runtime:
+                session = self.session(runtime, provider, permission_mode="full_access")
+                bounds = []
+                def gate(bound):
+                    bounds.append(bound)
+                    return len(bounds) == 1
+                session.run("delegate", max_turns=1, request_gate=gate)
+                session.stop_background_work()
+                self.assertGreaterEqual(len(bounds), 2)
+                self.assertTrue(all(bound["run_id"] == 1 for bound in bounds))
+                self.assertEqual(len(session._constraint_contexts), 0)
+                self.assertEqual(len(provider.requests), 1)
+
+    def test_run_constraints_failed_retain_is_not_admitted_and_keeps_the_session_usable(self):
+        class Unavailable(dict):
+            def __setitem__(self, key, value):
+                raise MemoryError("retain unavailable")
+
+        with MockProvider([("text", "still usable")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                session._constraint_contexts = Unavailable()
+                with self.assertRaisesRegex(MemoryError, "retain unavailable"):
+                    session.run("refused", request_gate=lambda _: True)
+                self.assertEqual(session.describe()["last_run_id"], 0)
+                self.assertEqual(provider.requests, [])
+                self.assertEqual(session.run("ordinary").text, "still usable")
+
+    def test_host_selects_a_new_session_id(self) -> None:
+        session_id = "1234567890abcdef12345678"
+        with MockProvider([("text", "selected")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider, new_session_id=session_id)
+                self.assertEqual(session.describe()["session_id"], session_id)
+                with self.assertRaises(metacodes.AgentCoreError) as conflict:
+                    self.session(runtime, provider, new_session_id=session_id)
+                self.assertEqual(conflict.exception.status_name, "LOGICAL_SESSION_CONFLICT")
+                self.assertEqual(session.run("hello").text, "selected")
+                session.close()
+                reopened = self.session(runtime, provider, new_session_id=session_id)
+                self.assertEqual(reopened.describe()["session_id"], session_id)
+                with self.assertRaises(metacodes.AgentCoreError) as invalid:
+                    self.session(runtime, provider, new_session_id="../../etc")
+                self.assertEqual(invalid.exception.status_name, "INVALID_ARGUMENT")
 
     def test_a_model_failure_reaches_the_result_and_a_later_success_clears_it(self) -> None:
         events = []
@@ -320,6 +442,21 @@ class PythonSdkTest(unittest.TestCase):
             with self.subTest(tool=name), self.assertRaisesRegex(ValueError, "unknown built-in tools"):
                 metacodes.Runtime(tools=[name])
 
+    def test_mcp_resource_and_worktree_builtins_reach_the_provider_tool_surface(self) -> None:
+        tools = ["ListMcpResourcesTool", "ReadMcpResourceTool", "EnterWorktree", "ExitWorktree"]
+        with MockProvider([("text", "ready")]) as provider:
+            with metacodes.Runtime(tools=tools) as runtime:
+                session = self.session(runtime, provider)
+                with self.assertRaises(metacodes.AgentCoreError) as refused:
+                    runtime.connect_configured({})
+                self.assertEqual(refused.exception.status_name, "INVALID_ARGUMENT")
+                self.assertFalse(session.set_run_policy({})["configured_mcp"])
+                with self.assertRaises(metacodes.AgentCoreError):
+                    session.set_run_policy({"configured_mcp": True})
+                result = session.run("inspect the available tools")
+        self.assertEqual(result.text, "ready")
+        self.assertEqual(sorted(tool["name"] for tool in provider.requests[0]["tools"]), sorted([*tools, "ReadArtifact"]))
+
     def test_permission_request_reaches_the_handler_and_deny_holds(self) -> None:
         requests = []
 
@@ -385,6 +522,78 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(result.text, "answer")
         self.assertEqual(result.stop_reason, "end_turn")
 
+    def test_idle_observations_keep_their_scope_and_report_listener_errors(self) -> None:
+        events = []
+        run_events = []
+
+        def observe(event):
+            events.append(event)
+            if event.get("config_changed", {}).get("mode") == "default":
+                raise KeyError("idle listener bug")
+
+        with MockProvider([("text", "answer"), ("text", "again")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider, diagnostic_events=True, extended_events=True, on_event=observe)
+                session.set_permission_mode("accept_edits")
+                self.assertEqual(session.run("one", on_event=run_events.append).text, "answer")
+                self.assertEqual(sum("config_changed" in event for event in events), 1)
+                self.assertFalse(any("config_changed" in event for event in run_events))
+                self.assertTrue(any("diag_turn_begin" in event for event in run_events))
+                self.assertTrue(any("stream_begin" in event for event in run_events))
+                session.poll_events()
+                with self.assertRaisesRegex(KeyError, "idle listener bug"):
+                    session.set_permission_mode("default")
+                self.assertEqual(session.describe()["permission_mode"], "default")
+                self.assertEqual(session.run("two").text, "again")
+
+    def test_idle_inputs_continue_existing_history_without_an_extra_user_message(self) -> None:
+        with MockProvider([("text", "answer")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                with self.assertRaisesRegex(metacodes.AgentCoreError, "NothingToContinue"):
+                    session.continue_history()
+                session.append_input("input-alpha")
+                session.append_input([{"kind": "text", "text": "input-beta"}, {"kind": "text", "text": "input-gamma"}])
+                self.assertEqual(len(provider.requests), 0)
+                result = session.continue_history()
+                self.assertEqual(result.text, "answer")
+                self.assertEqual(session.describe()["conversation"]["message_count"], 3)
+                self.assertEqual((result.input_accepted, result.input_adopted), (0, 0))
+                self.assertEqual(len(provider.requests), 1)
+                message = str(provider.requests[0]["messages"])
+                self.assertLess(message.index("input-alpha"), message.index("input-beta"))
+                self.assertLess(message.index("input-beta"), message.index("input-gamma"))
+
+    def test_pending_input_probes_end_job_wait_and_validate_their_result(self) -> None:
+        for invalid in (False, True):
+            calls = []
+
+            def pending(run):
+                calls.append(run)
+                self.assertEqual(run["run_id"], 1)
+                self.assertRegex(run["session_id"], r"^[0-9a-f]{24}$")
+                return "not a bool" if invalid else True
+
+            with self.subTest(invalid=invalid), MockProvider([
+                ("tool", "Bash", {"command": "sleep 30", "run_in_background": True}), ("text", "waiting")
+            ]) as provider:
+                with metacodes.Runtime(tools=["Bash"]) as runtime:
+                    session = self.session(runtime, provider, tools=["Bash"], shell="unrestricted",
+                                           permission_mode="full_access", has_pending_input=pending)
+                    session.set_run_policy({"background_job_notifications": True})
+                    if invalid:
+                        with self.assertRaisesRegex(TypeError, "has_pending_input must return a bool"):
+                            session.run("start a background command")
+                        with self.assertRaises(metacodes.AgentCoreError) as raised:
+                            session.run("poisoned")
+                        self.assertEqual(raised.exception.status_name, "INVALID_STATE")
+                    else:
+                        result = session.run("start a background command")
+                        self.assertEqual(result.stop_reason, "end_turn")
+                        self.assertEqual((result.input_accepted, result.input_adopted), (0, 0))
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(len(provider.requests), 2)
+
     def test_shell_tool_requires_a_shell_policy(self) -> None:
         with MockProvider([]) as provider:
             with metacodes.Runtime(tools=["Bash"]) as runtime:
@@ -401,11 +610,33 @@ class PythonSdkTest(unittest.TestCase):
         self.assertIn("Read", advertised)
         self.assertNotIn("Bash", advertised)
 
+    def test_host_reads_model_task_ledger_from_callbacks(self) -> None:
+        script = [
+            ("tool", "TaskCreate", {"subject": "parser", "description": "write it", "activeForm": "writing"}),
+            ("tool", "TaskUpdate", {"taskId": "1", "status": "completed", "owner": "worker"}),
+            ("text", "done"),
+        ]
+        snapshots = []
+        with MockProvider(script) as provider:
+            with metacodes.Runtime(tools=["TaskCreate", "TaskUpdate"]) as runtime:
+                session = self.session(runtime, provider, permission_mode="full_access")
+                result = session.run("plan", on_event=lambda _: snapshots.append(session.list_tasks()))
+                tasks = session.list_tasks()["tasks"]
+                self.assertEqual(result.stop_reason, "end_turn")
+                self.assertEqual(len(tasks), 1)
+                self.assertEqual(tasks[0]["subject"], "parser")
+                self.assertEqual(tasks[0]["active_form"], "writing")
+                self.assertEqual(tasks[0]["owner"], "worker")
+                self.assertEqual(tasks[0]["status"], "completed")
+                self.assertGreater(tasks[0]["completed_ms"], 0)
+        self.assertTrue(any(row["status"] == "pending" for snapshot in snapshots for row in snapshot["tasks"]))
+
     def test_describe_reports_the_model(self) -> None:
         with MockProvider([]) as provider:
             with metacodes.Runtime(tools=()) as runtime:
                 session = self.session(runtime, provider)
                 description = session.describe()
+                self.assertEqual(session.list_tasks(), {"tasks": []})
                 session.set_model("mock-model-2")
                 self.assertIn("mock-model-2", str(session.describe()))
         self.assertIn("mock-model", str(description))

@@ -551,7 +551,21 @@ def dataset_complete(dataset_dir: Path, suite_id: str, fingerprint: str) -> bool
         return False
     if sorted(tasks) != task_ids(dataset_dir):
         return False
-    return all(tree_sha256(dataset_dir / name) == digest for name, digest in tasks.items())
+    files = marker.get("files") or {}
+    if not isinstance(files, dict):
+        return False
+    return all(entry_sha256(dataset_dir / name) == digest for name, digest in {**tasks, **files}.items())
+
+
+def entry_sha256(path: Path) -> Optional[str]:
+    if path.is_dir():
+        return tree_sha256(path)
+    return sha256_file(path) if path.is_file() else None
+
+
+def dataset_files(dataset_dir: Path) -> List[str]:
+    tasks = set(task_ids(dataset_dir))
+    return sorted(p.name for p in dataset_dir.iterdir() if not p.name.startswith(".") and p.name not in tasks)
 
 
 Fetcher = Callable[[Path], Dict[str, Path]]
@@ -597,6 +611,7 @@ def prepare_dataset(
         names = task_ids(scratch)
         if not names:
             raise RuntimeError(f"{suite_id}: the build produced no tasks")
+        files = dataset_files(scratch)
         marker = {
             "suite": suite_id,
             "fingerprint": fingerprint,
@@ -604,12 +619,20 @@ def prepare_dataset(
             "provenance": dict(provenance),
             "tasks": {name: tree_sha256(scratch / name) for name in names},
         }
+        if files:
+            marker["files"] = {name: entry_sha256(scratch / name) for name in files}
         if dataset_complete(dataset_dir, suite_id, fingerprint):
             return dataset_dir  # a concurrent prepare finished first
+        previous = (read_marker(dataset_dir) or {}).get("files")
         (dataset_dir / MARKER_NAME).unlink(missing_ok=True)
-        for stale in task_ids(dataset_dir):
-            shutil.rmtree(dataset_dir / stale)
-        for name in names:
+        stale_files = [name for name in (previous if isinstance(previous, dict) else {}) if name in dataset_files(dataset_dir)]
+        for stale in task_ids(dataset_dir) + sorted(set(stale_files) | set(files)):
+            target = dataset_dir / stale
+            if target.is_dir():
+                shutil.rmtree(target)
+            elif target.exists():
+                target.unlink()
+        for name in names + files:
             os.replace(scratch / name, dataset_dir / name)
         marker_tmp = dataset_dir / (MARKER_NAME + ".tmp")
         marker_tmp.write_text(json.dumps(marker, indent=1, sort_keys=True) + "\n", encoding="utf-8")

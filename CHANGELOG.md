@@ -10,6 +10,45 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Added
+
+- Zig source callers can use `ephemeral_query` for the CLI's side-question
+  and recap prompts and one-turn child execution. Host-injected text keeps
+  its `Host` label, and the CLI's provider request bytes are preserved.
+- **AgentCore bundles include the headless runner.** The bundle stages
+  `metacodes-runner` from the same commit with the release layout, its
+  validated TinyKG client and daemon, provenance receipts and licenses,
+  plus the existing BusyBox runtime on Linux and Windows. Manifest checks
+  and source-free consumer checks cover the added payloads.
+
+- **Bench's forward gateway supports per-sandbox network policies.**
+  A local authenticated registration API stores `open`, `deny` or domain
+  allowlists before sandbox creation. Squid checks persistent and decrypted
+  HTTP requests using the connection's authenticated sandbox identity;
+  existing clients retain their default access. Gateway setup also preserves
+  the container's system DNS resolver
+  ([bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md#sandbox-policies)).
+
+- **Bench's TLS cache gateway accepts standard proxy authentication.**
+  containerd and other Go proxy clients can use Basic authentication with
+  the existing gateway token, while OpenSandbox keeps using Bearer.
+  Both enter the same domain routing and private-address restrictions
+  ([bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md#opensandbox-sandboxes-through-the-gateway)).
+
+- **`metacodes import` brings in sessions from other agents.**
+  `metacodes import <claude-code|codex|workbuddy|dsh> <session-file>` turns a
+  Claude Code, Codex, WorkBuddy (or CodeBuddy Code) or DeepSeek Harness session
+  file into a session of the current directory, to continue with
+  `metacodes --resume <id>` or `/resume`. Text, images, tool calls and their
+  results are kept; thinking and injected context are not
+  ([doc/API.md](doc/API.md)).
+- **AgentCore Hosts share the CLI's saved sessions.** With
+  `SessionCreateConfigV1.persist_transcript`, a Session created through the
+  ABI saves itself where `metacodes --resume` finds it; `saved_session_id`
+  opens any saved session, the CLI's included, and continues it; and
+  `transcript->import_session` is `metacodes import` for a Host
+  ([doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md#saved-sessions)).
+
 ### Changed
 
 - **A bare `/mode` reports the permission mode instead of changing it
@@ -22,6 +61,35 @@ status, compatibility boundaries, and entry points are defined by
   `/permissions` do (`acceptEdits`, `dontAsk`, `bypassPermissions`); the
   `command_result` of `--web` and `serve` keeps `accept_edits`. The web UI's
   mode chip still cycles, by sending the next mode by name.
+- **`metacodes -p` and AgentCore use one Metask ledger routing rule.** A
+  request is recorded only when its `base_url` is the configured Metask
+  gateway or a path under it, using the stored sign-in or `METASK_GATEWAY_URL`.
+  `--provider metask --base-url <another relay>` no longer writes a Metask
+  record; a custom provider pointing at the gateway now does. Ledger records
+  and protocol names are unchanged. The interactive CLI retains its provider
+  name rule until it moves to AgentCore.
+
+- **TUI, Web and daemon retain their current App integration for this candidate.**
+  They build from this repository and keep their existing product entry points.
+  Bundle-pinned Host builds, the complete ABI migration and independent build
+  boundaries remain follow-up work.
+
+- **`metacodes doctor`, `import`, `kg`, `kgd`, `ledger` and `sealed` run in
+  `metacodes-runner`.** The CLI hands them, argv unchanged, to the runner that
+  ships beside it; output and exit codes are unchanged. Without the runner
+  beside it they exit 2 and name the missing file. With `METACODES_LOG` set
+  they no longer log the AgentCore Runtime's `runtime settings applied`.
+
+- **Unanswered Host UI requests share one error and Session recovery policy.**
+  SessionHost and AgentCore use the same mapping: unanswered permissions deny
+  the call, cancelled questions fail the tool, and both keep the Session
+  usable. Cancelled custom requests and broken Host callbacks still poison it.
+
+- **Python and Node accept the same permission names at every Session entry.**
+  Construction, mode updates and the public lookup helper now share one parser,
+  retaining `full_access`. Shared cases check the SDKs and CLI against the
+  kernel, and Python checks its ABI mirrors against the header snapshot.
+
 - **Bench tests cover the shipped WorkBuddy trace auditor and overlay.**
   Kernel schema checks cover both auditor copies, and feature-flag alignment
   runs on the kernel side so bench tests no longer read kernel source files.
@@ -59,8 +127,68 @@ status, compatibility boundaries, and entry points are defined by
   a Session's background shell commands and cron jobs and tells a Host when
   they changed; the Team table delivers a message to a teammate and reads a
   Session's unread mail; the new `kg` table reports the project's knowledge
-  graph, renders its plan and syncs auto-memory into it. The ABI root grows to
-  136 bytes ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+  graph, renders its plan and syncs auto-memory into it
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host's Session remembers through the
+  knowledge graph.** A Runtime that names `KgRemember`, `KgRecall`,
+  `KgContext` or `FormalAuditTask` gives its Sessions the project's TinyKG:
+  the tools work, and each Run's prompt carries the graph's summary, the
+  auto-memory index and the recalled memories, as the CLI's does. The CLI and
+  the library open the graph with one function
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host's Session gets the CLI's workspace
+  tools, project instructions and telemetry.** A Runtime may name
+  `ApplyPatch`, `NotebookEdit`, `Monitor`, `CodeMap` and `FindSymbol`; the run
+  policy's `project_instructions` puts the `CLAUDE.md` chain in the first
+  message and `model_tiers` resolves a sub-agent's tier; `RuntimeSettingsV1`
+  turns on span recording and names the executable that starts the TinyKG
+  service. The ABI document lists every default that differs from the CLI and
+  the switch that gives the CLI's behavior
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host switches a live Session's route,
+  reasoning effort and directories.** `session_control` gains
+  `set_route` (provider, endpoint, credential and model at once, without
+  losing the conversation, task ledger, grants or background work),
+  `set_reasoning_effort` and `set_additional_directories`, and
+  `SessionCreateConfigV1.run_control_flags` lets a Session record an
+  abandoned Run, as the CLI does, and hand its description to the Host.
+  `SessionCreateConfigV1.new_session_id` creates a Session under an id the
+  Host chose ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host's Session can send what the CLI sends.**
+  New run-policy switches give a Session the CLI's dated first message
+  (`session_start_date`), its deferred MCP tools behind `ToolSearch` and
+  `CallTool` (`defer_mcp_tools`) and its `--harnessmm`/`--rsi` options; a
+  Session with the sub-agent tools loads the CLI's custom agents. A test sends
+  one prompt through the CLI and through such a Session and compares the
+  system prompt, tools and first message byte for byte
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host's Session starts Teamwork runs.** The
+  `teamwork` table's `prepare`, `interview` and `start` take a Session through
+  the steps `/teamwork` takes: the interviewer drafts the task, the user
+  approves, edits or rejects it, and an approved run continues in the
+  background, owned by the Session. The CLI and the library share one
+  implementation of these steps ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host's Session can run sub-agents and keep a
+  task ledger.** A Runtime that names `Task`, `Agent`, `TaskBatch`,
+  `TaskOutput`, `TaskStop`, `TaskCreate`, `TaskGet`, `TaskList` or `TaskUpdate`
+  in `builtin_tools` offers them to the model; sub-agents run on the Session's route and credential, and
+  a background one is listed, read and stopped through the `jobs` table as
+  kind `agent`. The run policy's `background_job_notifications` makes a Run
+  wait for its background shell commands and tell the model when they end, as
+  the CLI does. The CLI and AgentCore build the sub-agent registry with the
+  same function ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host controls its Session's Runs as the CLI
+  does.** `session_control->set_run_policy` turns on the check gate, the
+  isolated verifier, the learning turn, the test-integrity, stall and
+  delivery-cadence gates and a cost budget; `session->request_background`
+  ends a Run at its next turn; `session->run_shell` runs `!command` and keeps
+  its output in the Conversation; `session_control->reload_hooks` turns on the
+  project's and the user's Claude Code hooks. A Run that reaches the budget or
+  is sent to the background ends with the new stop reasons `budget` and
+  `backgrounded` and the Session stays usable. Permission requests carry
+  `hard_to_undo`, `describe` reports whether project rules gate the Session,
+  and the new `teamwork` table reads a Teamwork run's state. The ABI root grows
+  to 144 bytes ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **Bench is its own program, `metacodes-bench`.** The workbench no longer
   ships inside the `metacodes` binary: install the `bench/` Python package
   (`python3 -m pip install "git+https://github.com/metask-ai/metacodes.git#subdirectory=bench"`)
@@ -104,6 +232,18 @@ status, compatibility boundaries, and entry points are defined by
   the older half of the conversation without a summary.
 
 ### Added
+
+- **Feedback from the TUI, and reproducing it.** `/feedback` sends a
+  suggestion and `/bug` a bug report to `https://support.metask-ai.com`,
+  with the version, commit, platform, terminal, model and provider labels.
+  `/bug` can attach the session's transcript, metadata and spans after a
+  preview of each file, its size and the lines where secrets were masked; a
+  refused upload is offered as a local zip. A turn that ends in a model
+  failure sends its structured diagnostics in the background, without any
+  message or session content, and says once per session that `/bug` can send
+  the session too; `METACODES_ERROR_REPORTS=off` turns that off.
+  `metacodes feedback reproduce <FB-id|zip>` restores a report's session as a
+  new local session and resumes it ([doc/API.md](doc/API.md#feedback)).
 
 - **Every `main` commit has a lockable AgentCore bundle.** Each push to `main`
   or to a `release/X.Y` maintenance branch publishes that commit's AgentCore
@@ -178,6 +318,55 @@ status, compatibility boundaries, and entry points are defined by
   `App.clearRequestOverrides`, left without callers, are gone.
 
 ### Fixed
+
+- Unix CLI and AgentCore archives assign executable modes from the payload
+  paths, so packaging on Windows preserves executable programs and shared
+  libraries. Static libraries, receipts and licenses keep data-file modes,
+  independent of the build host's permissions.
+
+- Permission and sandbox settings release partially parsed rules and paths
+  when allocation or layer publication fails; malformed rules do not leak.
+
+- AgentCore bundle creation resolves relative installation prefixes before
+  invoking native archive tools and consumer builds.
+
+- **An idle AgentCore Session remains readable while its background shell runs.**
+  Reading its description no longer returns `BUSY` solely because of that job.
+  Exporting a checkpoint still requires the job to finish or be stopped.
+
+- **The Bash tool has a shell on Windows without Git Bash and on Linux
+  without `/bin/sh`.** Linux and Windows release units ship a pinned BusyBox
+  as `bin/busybox[.exe]` (Debian `busybox-static` 1.37.0 for Linux,
+  busybox-w32 FRP-6354 for Windows; GPL-2.0-only, licence under
+  `share/licenses/busybox-LICENSE`). On Windows the Bash tool now tries Git
+  Bash, then this BusyBox `sh`, then PowerShell and cmd; on Linux it runs
+  Bash, hooks and checks when `/bin/sh` is missing. BusyBox's own `grep`,
+  `find`, `sort` and other applets take precedence over programs of the same
+  name, so read-only classification describes the program that runs, and the
+  release manifest lists BusyBox as a component on those targets.
+- **Bench trace comparisons share job visibility, status and pricing rules.**
+  Legacy trace selections use server-generated lanes, and reply labels agree
+  between lanes and the step minimap.
+
+- **MCP Tools from a server that lists them with `ttlMs: 0` can be used
+  (#1086).** `ttlMs` now means what the MCP caching contract says: how long a
+  listing may be reused before it is fetched again. A stale server still shows
+  `fresh: false` and is fetched again by the next refresh, but its Tools stay
+  selectable by `session.create` and `update_selection`, survive restore and
+  reach new Runs. Before, `ttlMs: 0` made every selection fail with
+  `MCP_NOT_REFRESHED` and dropped the Tools from every Run, and an expired
+  positive TTL did the same until the Host refreshed. A negative `ttlMs`
+  counts as `0` instead of rejecting the server's catalog.
+- **A merged release PR is tagged again.** Since 2026-12-02 GitHub blocks
+  `pull_request_target` workflows on public repositories unless an Actions
+  policy allows them, so every `release-tag.yml` run ended in
+  `startup_failure` and the next release PR would have merged without a tag
+  or a `release.yml` run. The tag job now runs on `push` to `main`, finds the
+  release PR merged as the pushed commit through the API and applies the same
+  checks (merged into `main` from this repository, `release` label,
+  `release: X.Y.Z` title matching `build.zig.zon`). Every merge starts the
+  job, since a rebase-merged release PR can end on a review fix's commit;
+  an ordinary merge finds its own PR and ends green in seconds.
 
 - **The input box keeps its row while a reply runs.** It used to jump up
   whenever the part above it got shorter: when the live thinking folded into

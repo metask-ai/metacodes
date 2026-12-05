@@ -1782,10 +1782,20 @@ pub const McpClient = struct {
         budget: result_budget.Budget,
         abort: ?*const AbortSignal,
     ) !ToolResultBody {
+        return self.listResourcesBody(self.allocator, artifact_root, budget, abort);
+    }
+
+    pub fn listResourcesBody(
+        self: *McpClient,
+        result_allocator: std.mem.Allocator,
+        artifact_root: []const u8,
+        budget: result_budget.Budget,
+        abort: ?*const AbortSignal,
+    ) !ToolResultBody {
         var out: BodyOutcome = undefined;
-        self.runBody(self.allocator, &out, "resources/list", protocol.EMPTY_PARAMS, artifact_root, budget, abort, .{ .is_tool = false });
+        self.runBody(result_allocator, &out, "resources/list", protocol.EMPTY_PARAMS, artifact_root, budget, abort, .{ .is_tool = false });
         var body: ToolResultBody = undefined;
-        try admitOutcome(&body, self.allocator, out);
+        try admitOutcome(&body, result_allocator, out);
         return body;
     }
 
@@ -1807,12 +1817,23 @@ pub const McpClient = struct {
         budget: result_budget.Budget,
         abort: ?*const AbortSignal,
     ) !ToolResultBody {
+        return self.readResourceBody(self.allocator, uri, artifact_root, budget, abort);
+    }
+
+    pub fn readResourceBody(
+        self: *McpClient,
+        result_allocator: std.mem.Allocator,
+        uri: []const u8,
+        artifact_root: []const u8,
+        budget: result_budget.Budget,
+        abort: ?*const AbortSignal,
+    ) !ToolResultBody {
         const params = try protocol.readResourceParams(self.allocator, uri);
         defer self.allocator.free(params);
         var out: BodyOutcome = undefined;
-        self.runBody(self.allocator, &out, "resources/read", params, artifact_root, budget, abort, .{ .is_tool = false });
+        self.runBody(result_allocator, &out, "resources/read", params, artifact_root, budget, abort, .{ .is_tool = false });
         var body: ToolResultBody = undefined;
-        try admitOutcome(&body, self.allocator, out);
+        try admitOutcome(&body, result_allocator, out);
         return body;
     }
 };

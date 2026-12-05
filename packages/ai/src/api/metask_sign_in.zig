@@ -32,6 +32,7 @@ const oauth_login = @import("oauth_login.zig");
 const metask_oauth = @import("metask_oauth.zig");
 const catalog_fetch = @import("catalog_fetch.zig");
 const provider_oauth = @import("../provider/oauth.zig");
+const client_mod = @import("../client.zig");
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 
 /// The gateway a Metask sign-in's token response names, unless
@@ -69,7 +70,14 @@ pub const Options = struct {
     /// a browser on any device, for a machine the browser cannot come back
     /// to. The models and the rest of the dialog are the same.
     device_code: bool = false,
+    timeout_ms: ?u64 = null,
+    progress: bool = true,
+    list_models: bool = true,
 };
+
+pub const Step = enum { sign_in, token_response, models };
+
+pub const Given = union(enum) { token_response: []const u8, api_key: []const u8 };
 
 pub const Worker = struct {
     allocator: std.mem.Allocator,
@@ -79,6 +87,9 @@ pub const Worker = struct {
     open_browser: bool,
     port: u16,
     device_code: bool,
+    timeout_ms: ?u64,
+    progress: bool,
+    list_models: bool,
     abort_signal: AbortSignal = AbortSignal.init(),
     state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(State.idle)),
     thread: ?std.Thread = null,
@@ -93,9 +104,15 @@ pub const Worker = struct {
     /// The name the account goes by (`metask_oauth.accountName`), for the
     /// line that says who signed in (owned); null when it could not be had.
     account_name: ?[]u8 = null,
+    api_key: ?[]u8 = null,
 
     failure_name: [64]u8 = undefined,
     failure_len: usize = 0,
+    failure_step: ?Step = null,
+    device_uri: [1024]u8 = undefined,
+    device_uri_len: usize = 0,
+    device_user_code: [128]u8 = undefined,
+    device_user_code_len: usize = 0,
     transcript_mutex: sync.Mutex = .{},
     transcript: [TRANSCRIPT_CAPACITY]u8 = undefined,
     transcript_len: usize = 0,
@@ -111,6 +128,9 @@ pub const Worker = struct {
             .open_browser = options.open_browser,
             .port = options.port,
             .device_code = options.device_code,
+            .timeout_ms = options.timeout_ms,
+            .progress = options.progress,
+            .list_models = options.list_models,
         };
         return self;
     }
@@ -150,6 +170,10 @@ pub const Worker = struct {
         if (self.gateway) |origin| allocator.free(origin);
         if (self.models_json) |body| allocator.free(body);
         if (self.account_name) |name| allocator.free(name);
+        if (self.api_key) |key| {
+            std.crypto.secureZero(u8, key);
+            allocator.free(key);
+        }
         self.* = undefined;
         allocator.destroy(self);
     }
@@ -184,6 +208,15 @@ pub const Worker = struct {
         };
     }
 
+    pub fn startWith(self: *Worker, given: Given) error{ AlreadyStarted, ThreadSpawnFailed, OutOfMemory }!void {
+        if (self.currentState() != .idle) return error.AlreadyStarted;
+        switch (given) {
+            .token_response => |text| self.token_json = try self.allocator.dupe(u8, text),
+            .api_key => |text| self.api_key = try self.allocator.dupe(u8, text),
+        }
+        try self.startSignIn();
+    }
+
     fn begin(self: *Worker, from: State, to: State) error{AlreadyStarted}!void {
         if (self.state.cmpxchgStrong(@intFromEnum(from), @intFromEnum(to), .acq_rel, .acquire) != null) return error.AlreadyStarted;
     }
@@ -209,20 +242,62 @@ pub const Worker = struct {
             .port = self.port,
             .abort_signal = &self.abort_signal,
             .notify = .{ .ctx = self, .write = appendTranscript },
+            .timeout_ms = self.timeout_ms,
             .paste = self.paste_box.source(),
         });
     }
 
     fn showDeviceCode(ctx: ?*anyopaque, uri: []const u8, code: []const u8) void {
         const self: *Worker = @ptrCast(@alignCast(ctx.?));
+        self.transcript_mutex.lock();
+        self.device_uri_len = @min(uri.len, self.device_uri.len);
+        @memcpy(self.device_uri[0..self.device_uri_len], uri[0..self.device_uri_len]);
+        self.device_user_code_len = @min(code.len, self.device_user_code.len);
+        @memcpy(self.device_user_code[0..self.device_user_code_len], code[0..self.device_user_code_len]);
+        self.transcript_mutex.unlock();
         var buffer: [1024]u8 = undefined;
         self.notify().say(std.fmt.bufPrint(&buffer, "Open {s} and enter the code {s}\n", .{ uri, code }) catch
             "Open the Metask device page and enter the code it shows.\n");
     }
 
+    pub const DeviceCode = struct { uri: []const u8, user_code: []const u8 };
+
+    pub fn copyDeviceCode(self: *Worker, uri_out: []u8, code_out: []u8) ?DeviceCode {
+        self.transcript_mutex.lock();
+        defer self.transcript_mutex.unlock();
+        if (self.device_uri_len == 0) return null;
+        const uri_len = @min(uri_out.len, self.device_uri_len);
+        const code_len = @min(code_out.len, self.device_user_code_len);
+        @memcpy(uri_out[0..uri_len], self.device_uri[0..uri_len]);
+        @memcpy(code_out[0..code_len], self.device_user_code[0..code_len]);
+        return .{ .uri = uri_out[0..uri_len], .user_code = code_out[0..code_len] };
+    }
+
+    fn listWithKey(self: *Worker, key: []const u8) void {
+        const base = if (std.c.getenv("METACODES_BASE_URL")) |raw| (if (std.mem.span(raw).len > 0) std.mem.span(raw) else client_mod.ANTHROPIC_API_URL) else client_mod.ANTHROPIC_API_URL;
+        var client = client_mod.Client.initWithBaseUrl(self.allocator, self.io, key, "model-selection", base);
+        defer client.deinit();
+        const fetched: ?[]u8 = client.fetchModelsList() catch null;
+        const body = fetched orelse (self.allocator.dupe(u8, "") catch |err| return self.fail(.models, err));
+        if (self.abort_signal.isAborted()) {
+            self.allocator.free(body);
+            return self.settle(.cancelled);
+        }
+        self.models_json = body;
+        self.settle(.models_ready);
+    }
+
+    fn fail(self: *Worker, step: Step, err: anyerror) void {
+        self.failure_step = step;
+        self.settleError(err);
+    }
+
     fn signIn(self: *Worker) void {
+        if (self.api_key) |key| return self.listWithKey(key);
         const allocator = self.allocator;
-        const token_json = self.acquireToken() catch |err| return self.settleError(err);
+        const given = self.token_json;
+        self.token_json = null;
+        const token_json = given orelse self.acquireToken() catch |err| return self.fail(.sign_in, err);
         var kept = false;
         defer if (!kept) {
             std.crypto.secureZero(u8, token_json);
@@ -233,24 +308,33 @@ pub const Worker = struct {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const outcome = provider_oauth.parseTokenResponse(arena.allocator(), token_json) catch |err|
-            return self.settleError(err);
+            return self.fail(.token_response, err);
         // What the session store requires too (`importTokenResponse`): a
         // sign-in that cannot be kept is not worth choosing a model for.
-        if (outcome.refresh_token == null) return self.settleError(error.MissingRefreshToken);
-        const gateway = gatewayOf(arena.allocator(), token_json) orelse return self.settleError(error.MetaskGatewayMissing);
+        if (outcome.refresh_token == null) return self.fail(.token_response, error.MissingRefreshToken);
+        const gateway = gatewayOf(arena.allocator(), token_json) orelse return self.fail(
+            .token_response,
+            if (outcome.gateway_url == null and std.c.getenv("METASK_GATEWAY_URL") == null) error.MetaskGatewayMissing else error.MetaskGatewayNotOrigin,
+        );
 
-        self.notify().say("Signed in. Listing your models…\n");
+        if (!self.list_models) {
+            self.gateway = allocator.dupe(u8, gateway) catch |err| return self.fail(.token_response, err);
+            self.token_json = token_json;
+            kept = true;
+            return self.settle(.models_ready);
+        }
+        if (self.progress) self.notify().say("Signed in. Listing your models…\n");
         const models_url = std.fmt.allocPrint(arena.allocator(), "{s}/v1/models", .{gateway}) catch |err|
-            return self.settleError(err);
+            return self.fail(.models, err);
         const fetched = catalog_fetch.fetchModelPages(allocator, self.io, .{ .url = models_url, .bearer = outcome.access_token }) catch |err|
-            return self.settleError(err);
+            return self.fail(.models, err);
         var models_kept = false;
         defer if (!models_kept) allocator.free(fetched.body);
         if (self.abort_signal.isAborted()) return self.settle(.cancelled);
         // Who signed in, said on the line that ends the sign-in; best effort.
         self.account_name = metask_oauth.accountName(allocator, metask_oauth.siteUrl(), outcome.access_token, metask_oauth.ACCOUNT_NAME_WAIT_MS);
         if (self.abort_signal.isAborted()) return self.settle(.cancelled);
-        const gateway_copy = allocator.dupe(u8, gateway) catch |err| return self.settleError(err);
+        const gateway_copy = allocator.dupe(u8, gateway) catch |err| return self.fail(.models, err);
 
         self.token_json = token_json;
         self.gateway = gateway_copy;

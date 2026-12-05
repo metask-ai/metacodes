@@ -1,24 +1,3 @@
-//! Worktree 工具:在隔离 git worktree 中工作。
-//!
-//! 两个工具:
-//!   EnterWorktree(name?, path?, base?)
-//!     - 若提供 path:切换到该已存在的 worktree(必须在 `git worktree list` 中)
-//!     - 否则:在 .metacodes/worktrees/<name|random>/ 创建新 worktree,基于 base 分支
-//!       (base 缺省 = 当前 default branch,简化为 HEAD)
-//!     - 进入 = chdir + 经 HostServices 压栈;宿主同时把会话工作根切到该 worktree,之后每次
-//!       工具调用(本 Run 余下的与以后的 Run)都从它开始(Bash 的子进程 cwd 等)
-//!     - 返回 JSON: {"worktree":"...","branch":"...","entered":true}
-//!
-//!   ExitWorktree(action, discard_changes?)
-//!     - action="keep": 仅 chdir 回 original_cwd,worktree 留盘
-//!     - action="remove":git worktree remove + chdir 回原
-//!     - discard_changes=true → 即使有未提交也强制 remove(否则 git 拒绝)
-//!     - 返回 JSON: {"left":"...","removed":bool,"original_cwd":"..."}
-//!
-//! 状态:App.worktree_stack:[]struct{worktree, original_cwd}(App 自己的内存)
-//!       Enter 时 push,Exit 时 pop。进程 cwd、栈与会话工作根三者一起动:宿主不支持
-//!       就先拒绝,任何一步失败都退回原状,不留下"进程在 worktree、会话不知道"的状态。
-
 const std = @import("std");
 const pfs = @import("platform").fs;
 const common = @import("metacodes-guard").tools.common;
@@ -31,8 +10,6 @@ pub const WorktreeEntry = struct {
     original_cwd: []u8,
 };
 
-/// 全局 worktree 栈 — 由 ToolContext 暴露的 *anyopaque 指针指向 App 上的 ArrayList。
-/// 简单起见:跨工具调用通过 App 的 setter 函数管理。
 pub fn enterExecute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     const a = ctx.allocator;
     const path_opt = common.extractJsonArg(args, "path");
@@ -46,7 +23,7 @@ pub fn enterExecute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         defer a.free(path);
         if (!worktreeExists(a, path)) return error.WorktreePathNotFound;
         try requireWorktreeHooks(ctx);
-        const old_cwd = try getCwd(a);
+        const old_cwd = try workingCwd(ctx);
         defer a.free(old_cwd);
         const entered = try enter(ctx, path, old_cwd);
         defer a.free(entered);
@@ -72,7 +49,7 @@ pub fn enterExecute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     try requireWorktreeHooks(ctx);
 
     // 路径:<cwd>/.metacodes/worktrees/<name>
-    const cwd = try getCwd(a);
+    const cwd = try workingCwd(ctx);
     defer a.free(cwd);
     const wt_dir = try std.fmt.allocPrint(a, "{s}/.metacodes/worktrees", .{cwd});
     defer a.free(wt_dir);
@@ -98,7 +75,7 @@ pub fn enterExecute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         base_z.ptr,
         null,
     };
-    const out = common.spawnCaptureWithStderrTimed(argv_args[0..], a, ctx.abort, 30_000, ctx.spawn_tick_fn, common.MAX_SPAWN_CAPTURE_BYTES, null) catch |err| {
+    const out = common.spawnCaptureWithStderrTimed(argv_args[0..], a, ctx.abort, 30_000, ctx.spawn_tick_fn, common.MAX_SPAWN_CAPTURE_BYTES, cwd) catch |err| {
         var reply: std.Io.Writer.Allocating = .init(a);
         defer reply.deinit();
         try reply.writer.writeAll("{\"error\":\"git_failed\",\"message\":");
@@ -149,10 +126,12 @@ pub fn exitExecute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         a.free(entry.worktree_path);
         a.free(entry.original_cwd);
     }
-    chdir(entry.original_cwd) catch |err| {
-        pushWorktree(ctx, entry.worktree_path, entry.original_cwd) catch {};
-        return err;
-    };
+    if (ctx.host_services.?.worktree_scope == .process) {
+        chdir(entry.original_cwd) catch |err| {
+            pushWorktree(ctx, entry.worktree_path, entry.original_cwd) catch {};
+            return err;
+        };
+    }
 
     var removed = false;
     if (std.mem.eql(u8, action, "remove")) {
@@ -168,7 +147,7 @@ pub fn exitExecute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         try argv_list.append(a, wt_z.ptr);
         try argv_list.append(a, null);
 
-        const out = common.spawnCaptureWithStderrTimed(argv_list.items, a, ctx.abort, 30_000, ctx.spawn_tick_fn, common.MAX_SPAWN_CAPTURE_BYTES, null) catch null;
+        const out = common.spawnCaptureWithStderrTimed(argv_list.items, a, ctx.abort, 30_000, ctx.spawn_tick_fn, common.MAX_SPAWN_CAPTURE_BYTES, entry.original_cwd) catch null;
         if (out) |o| {
             defer a.free(o.stdout);
             defer a.free(o.stderr);
@@ -202,12 +181,30 @@ fn requireWorktreeHooks(ctx: *const ToolContext) !void {
 /// its physical path (the one getcwd and every later tool call see). Any
 /// failure puts the process back in `from`. Returns that path (caller frees).
 fn enter(ctx: *const ToolContext, target: []const u8, from: []const u8) ![]u8 {
+    if (ctx.host_services.?.worktree_scope == .session) {
+        const path_z = try ctx.allocator.dupeZ(u8, target);
+        defer ctx.allocator.free(path_z);
+        var buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const resolved = pfs.realpath(path_z.ptr, &buffer) orelse return error.ChdirFailed;
+        const physical = try ctx.allocator.dupe(u8, std.mem.span(resolved));
+        errdefer ctx.allocator.free(physical);
+        try pushWorktree(ctx, physical, from);
+        return physical;
+    }
     try chdir(target);
     errdefer chdir(from) catch {};
     const physical = try getCwd(ctx.allocator);
     errdefer ctx.allocator.free(physical);
     try pushWorktree(ctx, physical, from);
     return physical;
+}
+
+fn workingCwd(ctx: *const ToolContext) ![]u8 {
+    if (ctx.host_services) |host| {
+        if (host.worktree_scope == .session)
+            return ctx.allocator.dupe(u8, host.workingRoot() orelse ctx.cwd_abs);
+    }
+    return getCwd(ctx.allocator);
 }
 
 fn pushWorktree(ctx: *const ToolContext, wt_path: []const u8, cwd: []const u8) !void {

@@ -342,7 +342,7 @@ async function render() {
   const hash = location.hash;
   const r = route();
   try {
-    $('#create-run').hidden = true;
+    if (r.view !== 'overview') $('#create-run').hidden = true;
     syncPriceControl(r.view);
     let node;
     if (r.view === 'settings') node = await renderSettings(r.tab);
@@ -1011,10 +1011,17 @@ async function renderProfile(id) {
 
     const banner = h('section', { class: 'profile-banner', 'aria-label': authCount ? '权威评测汇总' : '各题最新结果' },
       h('div', { class: 'profile-banner-left' },
-        metric('一次性完成率', pct(s.one_shot_pass_rate), int(s.counts.pass) + ' 通过 / ' + int(s.valid) + ' 有效', true),
-        metric('首轮满分率', pct(s.first_pass_rate), int(s.first_passed) + ' / ' + int(s.first_valid) + ' 首次有效'),
-        metric('至少通过一次', pct(s.solved_rate), int(s.tasks_solved) + ' / ' + int(s.tasks_attempted) + ' 道'),
-        metric('平均得分', rewardText(s.mean_reward), '有效尝试 reward 均值')),
+        ...(b.by_suite || []).filter((entry) => (state.profileSuite || 'all') === 'all' || entry.suite === state.profileSuite).map((entry) => {
+          const score = ((state.profileModel || 'all') === 'all' ? entry.summary
+            : entry.by_model.find((model) => model.model === state.profileModel)?.summary) || {};
+          return h('section', { class: 'profile-suite-score', 'aria-label': entry.suite_name },
+            h('h2', { text: entry.suite_name }),
+            h('div', { class: 'profile-score-metrics' },
+              metric('一次性完成率', pct(score.one_shot_pass_rate), int(score.counts?.pass || 0) + ' 通过 / ' + int(score.valid || 0) + ' 有效', true),
+              metric('首轮满分率', pct(score.first_pass_rate), int(score.first_passed || 0) + ' / ' + int(score.first_valid || 0) + ' 首次有效'),
+              metric('至少通过一次', pct(score.solved_rate), int(score.tasks_solved || 0) + ' / ' + int(score.tasks_attempted || 0) + ' 道'),
+              metric('平均得分', rewardText(score.mean_reward), '有效尝试 reward 均值')));
+        })),
       h('div', { class: 'profile-banner-right' },
         h('div', {},
           h('div', { style: 'display:flex;justify-content:space-between;gap:10px;font-size:11.5px;margin-bottom:6px;flex-wrap:wrap;align-items:center' },
@@ -1314,7 +1321,7 @@ function concurrencyControl(setting, canRun, onChange = render) {
   const result = state.concurrencyResult;
   const warning = result?.concurrency === setting.concurrency && result.warning;
   const hint = '所有 Profile 同时运行的 trial 总数：运行中和等待的评测集轮流各分到 1 个，余下的平均分给它们';
-  const autoHint = '勾选后这个数是上限：执行机器 CPU 或内存超过 80% 时少开 trial，空闲时逐步加到上限（WorkBuddy 不支持）';
+  const autoHint = '勾选后这个数是上限：执行机器 CPU 或内存超过 80% 时少开 trial，空闲时逐步加到上限';
   const feedback = h('span', { class: 'muted', role: 'status', text: warning || hint });
   const form = h('form', { class: 'rename' }, input,
     h('label', { class: 'check', title: autoHint }, auto, h('span', { text: '按负载自动调整' })),
@@ -1447,9 +1454,9 @@ const SETUP_RESULT = { running: '进行中', ready: '已就绪', planned: '预�
 const RUN_STATUS = { queued: '等待启动', starting: '准备环境', running: '运行中',
   cancelling: '正在停止', cancelled: '已停止', finished: '运行完成', failed: '执行失败', interrupted: '执行中断' };
 
-const RUNNERS = { 'harbor-registry': 'Harbor 注册表', 'harbor-local': '本地生成数据集', workbuddy: 'WorkBuddy' };
+const RUNNERS = { 'harbor-registry': 'Harbor 注册表', 'harbor-local': '本地生成数据集' };
 // The LLM judge that scores a suite/run: model id and how it is reached.
-const judgeText = (j) => '评委 ' + j.model + (j.via === 'metask' ? '（Metask 网关）' : j.via === 'host_env' ? '（执行机器环境变量）' : '');
+const judgeText = (j) => '评委 ' + j.model + (j.via === 'metask' ? '（Metask 网关）' : j.via === 'provider' ? '（导入的 Provider）' : j.via === 'host_env' ? '（执行机器环境变量）' : '');
 
 function openRunDialog() {
   if (document.querySelector('.run-dialog[open]')) return;
@@ -1680,9 +1687,7 @@ function runForm(c, refreshForm, dialog, close) {
   const facts = h('span', { class: 'form-facts' });
 
   function setupReasons() {
-    const harbor = [...state.suitePick.keys()].some((id) => (byId.get(id) || {}).runner !== 'workbuddy');
-    return [...(c.global_reasons || []), ...(harbor ? (c.harbor_reasons || []) : []),
-      ...(harbor ? (selectedExecutor().reasons || []) : [])];
+    return [...(c.global_reasons || []), ...(c.harbor_reasons || []), ...(selectedExecutor().reasons || [])];
   }
   function syncSubmit() {
     const picked = [...state.suitePick.entries()];
@@ -2434,20 +2439,6 @@ function stepSignature(step) {
   const tools = (step.tool_calls || []).map((c) => canonicalToolName(c.name)).join(',');
   return tools || (step.source || '');
 }
-function laneSpansFromDetail(detail) {
-  return (detail?.steps || []).map((step) => {
-    const calls = step.tool_calls || [];
-    const obs = step.observations || [];
-    const tools = calls.map((c) => c.name || '?');
-    const errors = obs.filter((o) => o.is_error).length;
-    const timed = calls.map((c) => c.elapsed_ms).filter((v) => typeof v === 'number');
-    const elapsed_ms = timed.length ? timed.reduce((a, b) => a + b, 0) : null;
-    const kind = errors ? 'error' : tools.length ? 'tool' : step.source === 'user' ? 'user' : 'think';
-    const label = tools.length ? (tools.length === 1 ? tools[0] : `${tools[0]} ×${tools.length}`)
-      : step.source === 'user' ? '任务' : step.reasoning ? '思考' : '回复';
-    return { id: step.id, source: step.source, kind, label, tools, tool_count: calls.length, errors, elapsed_ms };
-  });
-}
 function pickContrastTrials(trials, limit = 3, preferredKey = null) {
   const chosen = [];
   const add = (t) => {
@@ -2605,57 +2596,15 @@ async function renderTraceCompare(routeReq) {
   const queryParts = ['task=' + encodeURIComponent(taskName)];
   if (effectiveSuite) queryParts.push('suite=' + encodeURIComponent(effectiveSuite));
   if (routeReq.model) queryParts.push('model=' + encodeURIComponent(routeReq.model));
+  const picks = [...(routeReq.picks || [])];
+  if (routeReq.job && routeReq.trial) picks.push({ job: routeReq.job, trial: routeReq.trial });
+  if (picks.length) queryParts.push('picks=' + encodeURIComponent(JSON.stringify(picks)));
   let indexError = null;
   let indexData = await api(withPrice('/api/task-traces?' + queryParts.join('&'))).catch((err) => {
     indexError = err;
     return null;
   });
   const groups = (indexData?.groups || []).map((g) => ({ ...g, trials: [...g.trials] }));
-
-  const fallbackPicks = [...(routeReq.picks || [])];
-  if (routeReq.job && routeReq.trial && !fallbackPicks.some((p) => p.job === routeReq.job && p.trial === routeReq.trial)) {
-    fallbackPicks.push({ job: routeReq.job, trial: routeReq.trial });
-  }
-  for (const p of fallbackPicks) {
-    const k = traceKey(p.job, p.trial);
-    const exists = groups.some((g) => g.trials.some((t) => traceKey(t.job, t.trial) === k));
-    if (!exists) {
-      const detail = preloaded.get(k) || await loadTrial(p.job, p.trial, null).catch(() => null);
-      if (!detail) continue;
-      const jobMeta = await api('/api/job?name=' + encodeURIComponent(p.job)).catch(() => ({ name: p.job }));
-      const r = detail.row;
-      const suiteId = jobMeta.suite || detail.suite || null;
-      const suiteName = jobMeta.suite_name || detail.suite_name || jobMeta.dataset || null;
-      groups.push({
-        id: `job::${p.job}::${suiteId || ''}`,
-        label: jobTitle(jobMeta),
-        version_label: jobMeta.profile_version_label || detail.agent?.name || null,
-        harness_name: jobMeta.profile_harness || detail.agent?.name || null,
-        profile: jobMeta.profile || null,
-        features: jobMeta.profile_features || [],
-        model: jobMeta.model || r.model || null,
-        suite: suiteId,
-        suite_name: suiteName,
-        started_at: jobMeta.started_at || r.started_at || null,
-        authoritative: Boolean(jobMeta.authoritative),
-        jobs: [p.job],
-        passed: r.status === 'pass' ? 1 : 0,
-        valid: VALID_STATUSES.includes(r.status) ? 1 : 0,
-        total: 1,
-        trials: [{
-          ...r,
-          job: p.job,
-          trial: r.trial,
-          attempt_number: r.attempt_number || 1,
-          first_attempt: r.first_attempt ?? true,
-          submission_label: jobMeta.submission_label || null,
-          authoritative: Boolean(jobMeta.authoritative),
-          step_count: (detail.steps || []).length,
-          spans: laneSpansFromDetail(detail),
-        }],
-      });
-    }
-  }
 
   for (const g of groups) {
     for (const t of g.trials) {
@@ -3070,13 +3019,13 @@ async function renderTraceCompare(routeReq) {
           });
 
           const minimap = steps.length ? h('div', { class: 'tc-minimap' }, stepMeta.map(({ s, hasErr, isDiv }) => {
-            const firstTool = s.tool_calls?.[0]?.name || (s.source === 'user' ? '任务' : '思考');
+            const label = (t.spans || []).find((span) => span.id === s.id)?.label || '';
             const isAct = viewState.syncStep && viewState.activeStepId === s.id;
             return h('button', {
               type: 'button',
               class: 'tc-mini-pill' + (hasErr ? ' err' : isDiv ? ' div' : '') + (isAct ? ' act' : ''),
               'data-step-id': String(s.id),
-              text: `#${s.id} ${firstTool}`,
+              text: `#${s.id} ${label}`,
               onclick: () => jumpToStepInPlace(s.id, entry.key),
             });
           })) : null;
@@ -4133,8 +4082,10 @@ async function renderDatabase() {
 }
 
 // ------------------------------------------------------------ providers
-function probeText(p) {
+function probeText(p, protocols = {}) {
   if (!p) return h('span', { class: 'na', text: '未探测' });
+  if (p.results) return h('div', {}, p.results.map(r => h('div', {},
+    h('small', { class: 'muted', text: (protocols[r.protocol] || r.protocol) + ' · ' }), probeText(r, protocols))));
   const detail = p.ok ? `${when(p.at)} · ${p.latency_ms} ms` : (p.error || '') + (p.reply !== undefined ? `（回复：${JSON.stringify(p.reply)}）` : '');
   return h('span', { class: p.ok ? 'probe ok' : 'probe bad', title: `发送 ${p.expected}` + (p.reply !== undefined ? `，回复 ${JSON.stringify(p.reply)}` : '') },
     p.ok ? '探测通过' : '探测失败', h('small', { text: ' ' + detail }));
@@ -4155,7 +4106,7 @@ async function renderProviders() {
     show(true, `正在探测 ${id}/${model}：发送一个随机字符串，等模型原样返回…`);
     try {
       const r = await api('/api/providers/probe', { id, model });
-      show(r.ok, r.ok ? `探测通过：${id}/${model} 原样返回了 ${r.expected}（${r.latency_ms} ms）` :
+      show(r.ok, r.results ? r.results.map(p => `${protocols[p.protocol]}：${p.ok ? '探测通过' : '探测失败 · ' + p.error}`).join('\n') : r.ok ? `探测通过：${id}/${model} 原样返回了 ${r.expected}（${r.latency_ms} ms）` :
         `探测失败：${id}/${model}，${r.error}${r.reply !== undefined ? `\n发送 ${r.expected}，回复 ${JSON.stringify(r.reply)}` : ''}`);
       setTimeout(render, 600);
     } catch (e) { show(false, e.message); button.disabled = false; }
@@ -4170,7 +4121,7 @@ async function renderProviders() {
     i ? h('td', {}) : h('td', {}, h('strong', { text: p.name }), h('div', { class: 'mono muted', text: p.id })),
     i ? h('td', {}) : h('td', {}, h('div', { class: 'mono', text: p.base_url }), h('small', { class: 'muted', text: `${p.protocol_label} · ${p.auth} · Key ${p.key_hint}` })),
     h('td', { class: 'mono', text: m.name }),
-    h('td', {}, probeText(m.probe)),
+    h('td', {}, probeText(m.probe, protocols)),
     h('td', {}, h('button', { type: 'button', class: 'button', onclick: (e) => probe(e.currentTarget, p.id, m.name) }, '探测'),
       i ? null : h('button', { type: 'button', class: 'button', onclick: (e) => remove(e.currentTarget, p.id) }, '删除')))));
   const table = rows.length ? h('div', { class: 'table-scroll' }, h('table', {},
@@ -4180,7 +4131,11 @@ async function renderProviders() {
   const id = h('input', { type: 'text', required: true, maxlength: 32, pattern: '[a-z0-9][a-z0-9_\\-]{0,31}', placeholder: 'my-gateway', 'aria-label': 'Provider 标识' });
   const name = h('input', { type: 'text', maxlength: 80, placeholder: '例如：My Gateway', 'aria-label': '显示名称' });
   const baseUrl = h('input', { type: 'url', required: true, placeholder: 'https://api.example.com/v1', 'aria-label': 'Base URL' });
-  const protocol = h('select', { 'aria-label': '协议' }, Object.entries(protocols).map(([value, label]) => h('option', { value }, label)));
+  const protocolInputs = Object.entries(protocols).map(([value, label]) => {
+    const input = h('input', { type: 'checkbox', value, 'aria-label': label });
+    input.checked = value === 'openai_chat';
+    return { input, field: h('label', { class: 'check' }, input, label) };
+  });
   const auth = h('select', { 'aria-label': '认证' }, h('option', { value: '' }, '自动（Anthropic 用 x-api-key，其余 Bearer）'),
     h('option', { value: 'bearer' }, 'Authorization: Bearer'), h('option', { value: 'x-api-key' }, 'x-api-key'));
   const key = h('input', { type: 'password', autocomplete: 'off', placeholder: 'sk-…', 'aria-label': 'API Key' });
@@ -4194,19 +4149,21 @@ async function renderProviders() {
       h('label', { class: 'field' }, h('span', { text: 'Provider 标识' }), id),
       h('label', { class: 'field' }, h('span', { text: '显示名称（可选）' }), name)),
     h('label', { class: 'field' }, h('span', { text: 'Base URL' }), baseUrl),
-    h('div', { class: 'form-row' },
-      h('label', { class: 'field' }, h('span', { text: '协议' }), protocol),
-      h('label', { class: 'field' }, h('span', { text: '认证' }), auth)),
+    h('div', { class: 'field' }, h('span', { text: '支持的协议（可多选）' }),
+      protocolInputs.map(p => p.field), h('small', { class: 'muted', text: '模型只列一次；Pi、Codex 使用各自的协议，metacodes 默认使用勾选的第一个协议。' })),
+    h('label', { class: 'field' }, h('span', { text: '认证' }), auth),
     h('label', { class: 'field' }, h('span', { text: 'API Key' }), key),
     h('label', { class: 'field' }, h('span', { text: '模型（可选）' }), models),
     h('label', { class: 'check' }, replace, '覆盖同标识的 Provider'),
-    h('label', { class: 'check' }, probeAfter, '导入后立即探测第一个模型（真实发送一次请求）'),
+    h('label', { class: 'check' }, probeAfter, '导入后立即探测第一个模型的所有协议（每种协议真实发送一次请求）'),
     h('div', { class: 'header-actions' }, submit));
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     submit.disabled = true;
     show(true, models.value.trim() ? '正在导入…' : '正在读取模型列表并导入…');
-    const request = { id: id.value.trim(), base_url: baseUrl.value.trim(), protocol: protocol.value,
+    const selectedProtocols = protocolInputs.filter(p => p.input.checked).map(p => p.input.value);
+    if (!selectedProtocols.length) { show(false, '请至少选择一种协议'); submit.disabled = false; return; }
+    const request = { id: id.value.trim(), base_url: baseUrl.value.trim(), protocols: selectedProtocols,
       models: models.value.split(/[\n,]/).map((m) => m.trim()).filter(Boolean), probe: probeAfter.checked };
     if (name.value.trim()) request.name = name.value.trim();
     if (auth.value) request.auth = auth.value;
@@ -4217,7 +4174,7 @@ async function renderProviders() {
       key.value = '';
       const p = r.probe;
       show(!p || p.ok, `已导入 ${r.id}：${r.models.length} 个模型（${r.models.map((m) => m.name).join('、')}）` +
-        (p ? (p.ok ? `\n探测通过：${p.model} 原样返回了 ${p.expected}` : `\n探测失败：${p.model}，${p.error}${p.reply !== undefined ? `（回复 ${JSON.stringify(p.reply)}）` : ''}`) : ''));
+        (p ? (p.results ? '\n' + p.results.map(r => `${protocols[r.protocol]}：${r.ok ? '探测通过' : '探测失败 · ' + r.error}`).join('\n') : p.ok ? `\n探测通过：${p.model} 原样返回了 ${p.expected}` : `\n探测失败：${p.model}，${p.error}${p.reply !== undefined ? `（回复 ${JSON.stringify(p.reply)}）` : ''}`) : ''));
       setTimeout(render, 1200);
     } catch (e) { show(false, e.message); } finally { submit.disabled = false; }
   });

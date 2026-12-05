@@ -34,7 +34,7 @@ meaning its decision job failed, runs the step.
 | `BENCH_TESTS` | `Change scope` job | `true` for any change to `bench/**`, in any scope, and for full runs: runs the 16 Bench/Harbor Python unit suites (`bench/tests/run.py`) in parallel on all three platforms' `product` legs (and, for a Bench-only change, `scripts/lint.py` on Linux `checks`), without Zig or Lean. Like the other flags, an empty value runs the step. |
 | `BENCH_SMOKE` | `Change scope` job | `true` for changes that touch the Bench Python runtime, the package definition, manifests, `bench/bench_cli_smoke.py`, or delete Bench files, in any scope, and for full runs: the POSIX `product` legs run `python3 bench/bench_cli_smoke.py`, which pip-installs the package into a temporary directory and drives it against the metacodes release bundle pinned in `bench/tests/fixtures/metacodes-release.json`, without Zig. Pure Bench viewer static/test/doc edits leave it `false`. |
 | `TTY` | `Change scope` job | `false` for documentation, Bench-only, evaluation-harness, non-TTY script-test, or `packages` changes whose affected set excludes `cli` or touches only non-TUI CLI entrypoints (`apps/cli/src/web/`, `apps/cli/src/daemon/`): the TTY shards run nothing and end their names with `(skipped: <scope> scope)`, or `(skipped: release fast path)` on the fast path, so the PR's check list shows that they skipped. |
-| `SDK` | `Change scope` job | `false` when the change cannot affect `agentcore` (documentation, Bench-only, evaluation harness, CLI-only or teamwork-only changes, or TTY-only test changes): the `SDK bindings` jobs report success without running. They are not required, but they report under their own names so they can become required without holding unrelated PRs. Those jobs also rehearse a formal AgentCore release on the real build ([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §2a). |
+| `SDK` | `Change scope` job | `false` when the change cannot affect `agentcore` (documentation, Bench-only, evaluation harness, CLI-only changes, or TTY-only test changes): the `SDK bindings` jobs report success without running. They are not required, but they report under their own names so they can become required without holding unrelated PRs. Those jobs also rehearse a formal AgentCore release on the real build ([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §2a). |
 | `INTEGRATION` / `RELEASE` | `Change scope` job | `false` when a `packages` change does not affect `cli`: the CLI integration suite and CLI release-layout/archive steps skip while `test:agentcore`, `test:contract` and `SDK bindings` run. |
 | `DOC_REFERENCES` | `Change scope` job | Runs protocol path/pin validation on the Linux checks leg when a protocol-listed path changes, or the protocol's documentation path list changes. |
 | `RELEASE_DOCS` | `Change scope` job | Runs documents-only release staging, byte/inventory verification and notices checks on the Linux checks leg when a source in `release/documents.json` changes. Only this leg installs Zig for a narrow release-document change; it builds no application or Lean kernel. |
@@ -87,18 +87,26 @@ imports to it, except for what `layer_baseline.zon` still lists. A change to
 a product package affects that package and every package that depends on it,
 directly or not. The scope job writes that set as `packages=`.
 
-`apps/cli/src` reaches the lower packages through `metacodes-internal`, and
+`apps/cli/src` uses `base` directly and reaches the other lower packages
+through `metacodes-internal` and the runner package `metacodes-runner`, and
 the repository split counts those uses as its progress
-([REPO_SPLIT_DESIGN.md](REPO_SPLIT_DESIGN.md) §5.1). `layer:check` counts the
-occurrences of `metacodes-internal` in the `.zig` files under
-`apps/cli/src`, prints the count and, given `-Dlayer-summary=<file>`, appends
-it to that Markdown file; CI passes the job summary. Given a base, the count
-may not exceed the base's: a PR that adds a use fails and the gate prints the
-added lines. The count is computed from both trees, so a PR that removes uses
-edits no baseline file and does not conflict with others doing the same. An
+([REPO_SPLIT_DESIGN.md](REPO_SPLIT_DESIGN.md) §5.1, §7.1). `layer:check` counts
+the occurrences of each name in the `.zig` files under
+`apps/cli/src`, prints the counts and, given `-Dlayer-summary=<file>`, appends
+them to that Markdown file; CI passes the job summary. Given a base, neither
+count may exceed the base's: a PR that adds a use fails and the gate prints the
+added lines. The two counts are compared apart, so removing a use of one does
+not pay for a use of the other. The counts are computed from both trees, so a
+PR that removes uses edits no baseline file and does not conflict with others doing the same. An
 urgent fix that needs a new use carries the `cli-internal-growth` label: CI
 then passes `-Dlayer-allow-cli-internal-growth=true`, and the gate still
 prints the added lines. Labelling a PR reruns CI with the new labels.
+Outside CI (no `CI` variable) and without `-Dlayer-base`, `layer:check`, and
+so `gate:static` and `gate:pr`, compares against `git merge-base HEAD
+origin/main`, so a growth fails before the push rather than in CI's "Layer
+baseline only shrinks" step (#1133 took an extra CI run and review round);
+with no `origin/main` it prints a note and skips the comparison. A labelled
+PR passes the matching `-Dlayer-allow-…=true` locally as well.
 A package's `allowed_dependencies` do not widen against the base either. A
 change to the layering itself, in a PR of its own, carries the
 `layer-widening` label: CI then passes `-Dlayer-allow-widening=true`, and the
@@ -391,11 +399,30 @@ commit's AgentCore development bundle on the three PR platforms
 ([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §2b).
 
 Confirm the required checks and independent review cover the same commit.
-Set `REVIEWED_SHA` to the full commit ID recorded in the review and merge:
+Set `REVIEWED_SHA` to the full commit ID recorded in the review, check the
+head against the current main, and merge:
 
 ```sh
+python3 scripts/premerge_check.py --pr "${PR_NUMBER:?}" --head "${REVIEWED_SHA:?}" &&
 gh pr merge "${PR_NUMBER:?}" --repo metask-ai/metacodes --squash --match-head-commit "${REVIEWED_SHA:?}"
 ```
+
+PR CI tests the head merged onto main as it was when the run started, and
+the ruleset does not require the branch to be up to date, so the merge can
+land on a main CI never combined with the head. Two PRs that each passed
+can then turn main red together: #1110 added a guard that every TTY case is
+registered, #1116 had added an unregistered case after #1110's last run,
+and from #1110's merge every PR failed `gate:static` until #1124 fixed main
+an hour later. `scripts/premerge_check.py` finds the head's latest
+`pull_request` run of `ci.yml`; when main has first-parent commits from two
+minutes before that run was created onward (or there is no run), it merges
+the head into the current main in a temporary worktree and runs
+`zig build gate:static -Dlayer-base=<main>` there, with the
+`-Dlayer-allow-…` options of the PR's labels as CI passes them. It exits 1 when the head is no longer the
+reviewed one, the merge conflicts or a guard fails: merge main into the
+branch and let CI run again. It checks only the source-level guards, a few
+minutes, not the full suites; requiring up-to-date branches would rerun
+every open PR's full CI each time main moves.
 
 If the head advances, review and validate the new commit before merging.
 The workflows also support GitHub's `merge_group` event.
@@ -549,7 +576,12 @@ The rules that keep the split from dropping coverage:
   The base checkout supplies the collector and TTY inventory. The collector
   verifies each leg, source, root and shard against
   `tests/test_ids/linux-sources.tsv` at the corresponding revision. Update
-  that inventory alongside changes to the Linux recording plan. Old artifacts
+  that inventory alongside changes to the Linux recording plan. `zig build
+  gate:static` (`test-ids:inventory`) checks its `py-scripts-tests` counts
+  before CI: it walks the build graph for the `python -m unittest
+  scripts.tests...` runs behind each `zig build` step a Linux leg runs, adds
+  the leg's own unittest steps from `ci.yml` under full-scope conditions, and
+  prints the counts to set. Old artifacts
   require the producer's full-scope record and raw shards for validation.
   Incomplete head scope or baseline evidence fails the migration check. Adding or removing the label runs CI again
   ([tests/README.md](../tests/README.md)).
@@ -817,7 +849,7 @@ each platform, first match wins:
 | Release fast path, or a documentation-only change | `hosted` (the gates only check out) |
 | `main`'s warm run (§5) | `both`, so both cache lines stay warm |
 | Not a pull request, or its author is not an organization `MEMBER`, `OWNER` or `COLLABORATOR` | `hosted` |
-| Running pool jobs fill the slots, none waits for the pool, and at least as many hosted jobs wait as the organization runs at once (macOS: 5) | `self-hosted`, queued behind the running job |
+| Running pool jobs fill the slots, and fewer runs wait for the pool than whole rounds of hosted jobs wait (a round is as many as the organization runs at once, macOS: 5; at most 2 runs) | `self-hosted`, queued behind the running job |
 | Running plus waiting pool jobs fill the slots | `hosted` |
 | A pool job has waited longer than the pickup timeout | `hosted`: the pool may be down |
 | Otherwise | `self-hosted` |
@@ -836,9 +868,25 @@ pool's running job instead, and sets the pickup timeout to the usual one plus
 what is left of that job's `timeout_minutes`: the running job ends by then
 whatever happens, so a pool that keeps working takes the gates before the
 watch gives up, and a pool that died mid-job costs at most that time before
-the hosted legs take over. At most one run queues behind the pool: the next
-plan sees it waiting and goes `hosted`. Windows' hosted runners do not queue,
-so its gates never queue behind its pool.
+the hosted legs take over.
+
+A deeper hosted backlog lets more runs queue: one per whole round of waiting
+hosted jobs, at most two (`MAX_RUNS_BEHIND_THE_POOL`). From 2026-12-02 13:09
+to 12-03 10:00 UTC, 11 runs queued first behind the pool and started their
+gates after a median of 5.5 minutes; 19 runs that found one run already
+queued went hosted and started after a median of 57 minutes (72 at most),
+while a pool job ran the gates in about 21. A run second in line starts after
+at most two pool jobs; a third would start no sooner than on the hosted
+runners, hence the cap. Each round of runs queued ahead (one run per slot)
+adds its whole `timeout_minutes` to the pickup timeout, and a partial round
+counts as a whole one: with two slots, jobs 20 and 10 minutes in and one run
+queued, the queued run takes the slot freed at minute 40 and the other frees
+at minute 50, past 5 + 40. macOS waits at most 5 + 60 + 60 minutes either way,
+and the watch's own `timeout-minutes` covers that plus the pool job's limit.
+A run that has waited longer than a running job's limit plus the pickup
+timeout means the pool stopped taking jobs, and the next plan goes `hosted`.
+Windows' hosted runners do not queue, so its gates never queue behind its
+pool.
 
 **Falling back after dispatch.** Two runs can see the same free slot, and a
 pool can fail after a run chose it. `gates-macos-watch` and
@@ -866,7 +914,8 @@ on the new pool job instead of the old `vm_result`; a watch that falls back
 succeeds. Costs: the plan adds a few seconds before
 the macOS and Windows gates; a run on a pool keeps an ubuntu watch job beside
 it; a fallback after dispatch costs the pickup timeout, behind a busy pool up
-to what is left of its running job's time limit as well; on the nightly `both`
+to what is left of its running job's time limit and the limit of each run
+queued ahead as well; on the nightly `both`
 run the hosted legs start after the pool job ends, since they wait for the
 watch; a pool job no VM ever takes stays queued in its run until a VM takes
 it (and stands down) or GitHub's 24 hours pass, without affecting the

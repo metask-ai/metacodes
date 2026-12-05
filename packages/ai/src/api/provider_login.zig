@@ -778,6 +778,20 @@ pub fn importTokenResponse(
         return failed(diagnostic, err, error.TokenStoreFailed);
 }
 
+pub fn importForProfile(
+    allocator: std.mem.Allocator,
+    state_root: []const u8,
+    profile: *const provider_profile.ProviderProfile,
+    token_json: []const u8,
+    explicit_client_id: ?[]const u8,
+    configured_client_id: ?[]const u8,
+    diagnostic: ?*ImportDiagnostic,
+) (CapabilityError || ImportError)!void {
+    try requireOAuthCapable(profile);
+    const client_id = explicit_client_id orelse configured_client_id orelse profile.oauth_client_id;
+    try importTokenResponse(allocator, state_root, profile.id, token_json, client_id, diagnostic);
+}
+
 fn failed(diagnostic: ?*ImportDiagnostic, cause: anyerror, err: ImportError) ImportError {
     if (diagnostic) |out| out.cause = cause;
     return err;

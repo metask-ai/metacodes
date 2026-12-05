@@ -250,6 +250,7 @@ pub const TeammateEntry = struct {
 
 /// spawn 参数(borrowed;registry 内部 dupe)。
 pub const SpawnTeammateParams = struct {
+    env: @import("../core/child_environment.zig").ChildEnvironment = .{},
     preview: @import("metacodes-ai").preview.Features = .none,
     /// 未清洗的期望名(内部 sanitize;重名由调用方[SW2 工具层]先做后缀去重)。
     name: []const u8,
@@ -266,33 +267,23 @@ pub const SpawnTeammateParams = struct {
     agent_type: []const u8 = "",
     max_turns_per_run: u32 = 0, // 0=默认 20
     model_override: ?[]const u8 = null,
-    /// 档位表借用指针(App 生命周期只读;teammate 内嵌套 Task 解析 low/mid/high 用)。
-    model_tiers: ?*const @import("metacodes-ai").api.model_tiers.ProviderTiers = null,
     reasoning_effort_override: ?types_mod.ReasoningEffort = null,
     perm_override: ?types_mod.PermissionMode = null,
     project_dir: []const u8 = "",
-    cwd: []const u8 = "",
-    // **task#12(Linus review):sandbox 透传到 teammate**——in-process teammate 也跑 agent_loop + Bash,
-    // 缺 sandbox = 第三处后门(同 subagent 同步/后台路径)。sandbox 借 App 生命周期;home_dir/additional_dirs
-    // 深拷贝(cwd 已有,复用作 sandbox cwd_abs)。
-    sandbox: ?*const @import("metacodes-guard").sandbox.config.SandboxSettings = null,
-    home_dir: []const u8 = "",
-    artifact_root: []const u8 = "",
-    tool_result_metrics: ?*@import("../core/tool_result_metrics.zig").Metrics = null,
-    file_change_journal: ?*@import("metacodes-guard").core.file_change.Journal = null,
-    additional_dirs: []const []const u8 = &.{},
     mcp_sessions: []const @import("../core/mcp_session.zig").McpSessionEntry = &.{},
     /// AgentDef.isolation=worktree 所有权；spawnTeammate consume-on-call。
     worktree: ?@import("../agents/isolation.zig").Worktree = null,
     // 借用(App 生命周期):
     dyn_registry: ?*const @import("../tools/dynamic.zig").DynRegistry = null,
+    resource_lease: ?@import("../tools/context.zig").ResourceLease = null,
+    request_gate: ?@import("../core/request_gate.zig").Gate = null,
     host_services: ?@import("../tools/context.zig").HostServices = null,
-    kg: ?*@import("../kg/client.zig").KgClient = null,
-    kg_projects_dir: []const u8 = "",
 };
 
 /// 线程拥有的输入(dupe 自 params;线程结束自行 cleanup)。
 const TeammateInput = struct {
+    state_root: []u8,
+    env: @import("../core/child_environment.zig").ChildEnvironment,
     allocator: std.mem.Allocator,
     preview: @import("metacodes-ai").preview.Features,
     entry: *TeammateEntry,
@@ -302,25 +293,15 @@ const TeammateInput = struct {
     tool_defs_owned: []json_mod.ToolDefinition,
     desc_copies: [][]u8, // 深拷贝的 description(同 AgentJobRegistry UAF 防护)
     project_dir: []u8,
-    state_root: []u8, // teammate SwarmContext 路径根(SendMessage 用)
     model_override: ?[]u8,
-    model_tiers: ?*const @import("metacodes-ai").api.model_tiers.ProviderTiers,
     reasoning_effort_override: ?types_mod.ReasoningEffort,
     permission_ctx: permission_mod.PermissionContext,
     perm_override: ?types_mod.PermissionMode,
     max_turns_per_run: u32,
     dyn_registry: ?*const @import("../tools/dynamic.zig").DynRegistry,
+    resource_lease: ?@import("../tools/context.zig").ResourceLease,
+    request_gate: ?@import("../core/request_gate.zig").Gate = null,
     host_services: ?@import("../tools/context.zig").HostServices,
-    kg: ?*@import("../kg/client.zig").KgClient,
-    kg_projects_dir: []const u8,
-    // task#12:sandbox 借 App 生命周期(deinit 先 join teammates);cwd_abs/home_dir/additional_dirs 深拷贝。
-    sandbox: ?*const @import("metacodes-guard").sandbox.config.SandboxSettings,
-    cwd_abs: []u8,
-    home_dir: []u8,
-    artifact_root: []u8,
-    tool_result_metrics: ?*@import("../core/tool_result_metrics.zig").Metrics,
-    file_change_journal: ?*@import("metacodes-guard").core.file_change.Journal,
-    additional_dirs: [][]u8,
     memdir_owned: []u8,
     mcp_sessions_owned: []@import("../core/mcp_session.zig").McpSessionEntry,
     worktree: ?@import("../agents/isolation.zig").Worktree,
@@ -328,6 +309,8 @@ const TeammateInput = struct {
 
     fn cleanup(self: *TeammateInput) void {
         const a = self.allocator;
+        defer a.destroy(self);
+        defer if (self.resource_lease) |lease| lease.release();
         a.free(self.prompt);
         a.free(self.system_prompt);
         for (self.desc_copies) |d| a.free(d);
@@ -335,11 +318,7 @@ const TeammateInput = struct {
         a.free(self.tool_defs_owned);
         a.free(self.project_dir);
         a.free(self.state_root);
-        a.free(self.cwd_abs); // task#12
-        a.free(self.home_dir);
-        a.free(self.artifact_root);
-        for (self.additional_dirs) |d| a.free(d);
-        a.free(self.additional_dirs);
+        self.env.deinit(a);
         a.free(self.memdir_owned);
         a.free(self.mcp_sessions_owned);
         if (self.worktree) |*wt| {
@@ -348,7 +327,6 @@ const TeammateInput = struct {
         }
         if (self.model_override) |m| a.free(m);
         self.owned.deinit();
-        a.destroy(self);
     }
 };
 
@@ -824,7 +802,7 @@ pub const TeammateRegistry = struct {
             .color = p.color,
             .agent_type = p.agent_type,
             .model = p.model_override orelse "",
-            .cwd = p.cwd,
+            .cwd = p.env.cwd_abs,
             .session = p.session.asSlice(),
             .lease = entry.agent_ident.asSlice(),
         }, addMember);
@@ -864,21 +842,8 @@ pub const TeammateRegistry = struct {
         errdefer if (!committed) a.free(home_owned);
         const mover_owned: ?[]u8 = if (p.model_override) |m| try a.dupe(u8, m) else null;
         errdefer if (!committed) if (mover_owned) |m| a.free(m);
-        // task#12:sandbox 快照(cwd_abs 用 p.cwd;home_dir dupe;additional_dirs 深拷贝防 realloc 悬挂)。
-        const cwd_sb_owned = try a.dupe(u8, p.cwd);
-        errdefer if (!committed) a.free(cwd_sb_owned);
-        const home_sb_owned = try a.dupe(u8, p.home_dir);
-        errdefer if (!committed) a.free(home_sb_owned);
-        const artifact_root_owned = try a.dupe(u8, p.artifact_root);
-        errdefer if (!committed) a.free(artifact_root_owned);
-        const adirs_sb_owned = try a.alloc([]u8, p.additional_dirs.len);
-        errdefer if (!committed) a.free(adirs_sb_owned);
-        var nad_sb: usize = 0;
-        errdefer if (!committed) for (adirs_sb_owned[0..nad_sb]) |d| a.free(d);
-        for (p.additional_dirs, 0..) |d, di| {
-            adirs_sb_owned[di] = try a.dupe(u8, d);
-            nad_sb = di + 1;
-        }
+        var env_owned = try p.env.clone(a);
+        errdefer if (!committed) env_owned.deinit(a);
         const memdir_owned = try a.dupe(u8, p.permission_ctx.memdir_abs);
         errdefer if (!committed) a.free(memdir_owned);
         const mcp_sessions_owned = try a.dupe(@import("../core/mcp_session.zig").McpSessionEntry, p.mcp_sessions);
@@ -888,13 +853,16 @@ pub const TeammateRegistry = struct {
         permission_owned.allocator = a;
         permission_owned.session = p.session;
         permission_owned.memdir_abs = memdir_owned;
-        permission_owned.match_ctx.cwd = cwd_sb_owned;
+        permission_owned.match_ctx.cwd = env_owned.cwd_abs;
         permission_owned.match_ctx.project_root = pdir_owned;
-        permission_owned.match_ctx.home = home_sb_owned;
-        permission_owned.match_ctx.additional_dirs = adirs_sb_owned;
+        permission_owned.match_ctx.home = env_owned.home_dir;
+        permission_owned.match_ctx.additional_dirs = env_owned.additional_dirs;
         permission_owned.match_ctx.alloc = a;
+        const resource_lease = if (p.resource_lease) |lease| try lease.fork(&permission_owned) else null;
+        errdefer if (!committed) if (resource_lease) |lease| lease.release();
 
         input.* = .{
+            .env = env_owned,
             .allocator = a,
             .preview = p.preview,
             .entry = entry,
@@ -906,22 +874,14 @@ pub const TeammateRegistry = struct {
             .project_dir = pdir_owned,
             .state_root = home_owned,
             .model_override = mover_owned,
-            .model_tiers = p.model_tiers,
             .reasoning_effort_override = p.reasoning_effort_override,
             .permission_ctx = permission_owned,
             .perm_override = p.perm_override,
             .max_turns_per_run = p.max_turns_per_run,
             .dyn_registry = p.dyn_registry,
+            .resource_lease = resource_lease,
+            .request_gate = p.request_gate,
             .host_services = p.host_services,
-            .kg = p.kg,
-            .kg_projects_dir = p.kg_projects_dir,
-            .sandbox = p.sandbox, // task#12:borrow(App-lifetime)
-            .cwd_abs = cwd_sb_owned,
-            .home_dir = home_sb_owned,
-            .artifact_root = artifact_root_owned,
-            .tool_result_metrics = p.tool_result_metrics,
-            .file_change_journal = p.file_change_journal,
-            .additional_dirs = adirs_sb_owned,
             .memdir_owned = memdir_owned,
             .mcp_sessions_owned = mcp_sessions_owned,
             .worktree = worktree,
@@ -1412,7 +1372,7 @@ fn teammateThreadMain(input: *TeammateInput) void {
     // tinykg store-dir 锁串行化跨客户端执行。ensureReady 一次(~ms 子进程)。失败 → 无 KG 协调
     // (自领关闭,mailbox 派活仍工作)。self-claim 与 teammate 的 task 工具都用它。
     var own_kg: ?@import("../kg/client.zig").KgClient = null;
-    if (input.kg) |shared| {
+    if (input.env.kg) |shared| {
         // Keep the whole session on one control plane. A degraded lead publishes the
         // file fallback; a teammate must not independently revive TinyKG and split the
         // backlog between graph and mirror.
@@ -1434,9 +1394,9 @@ fn teammateThreadMain(input: *TeammateInput) void {
     // Never open an old mirror while the lead's TinyKG is authoritative: a stale file
     // from an earlier degraded session would otherwise leak numeric tasks into TaskList
     // and teammate writes would recreate a second truth source beside TinyKG.
-    const shared_kg_ready = if (input.kg) |shared| shared.ready else false;
-    if (shouldUseDegradedTaskMirror(shared_kg_ready, input.kg_projects_dir)) {
-        const mirror_path = std.fmt.allocPrint(a, "{s}/tasks.json", .{input.kg_projects_dir}) catch null;
+    const shared_kg_ready = if (input.env.kg) |shared| shared.ready else false;
+    if (shouldUseDegradedTaskMirror(shared_kg_ready, input.env.kg_projects_dir)) {
+        const mirror_path = std.fmt.allocPrint(a, "{s}/tasks.json", .{input.env.kg_projects_dir}) catch null;
         if (mirror_path) |mp| {
             defer a.free(mp);
             sub_tasks.setMirror(mp) catch |err| {
@@ -1493,39 +1453,33 @@ fn teammateThreadMain(input: *TeammateInput) void {
             input.owned.provider(),
             input.tool_defs_owned,
             &ctx_override,
-            .{
-                .max_turns = if (input.max_turns_per_run > 0) input.max_turns_per_run else 20,
-                .preview = input.preview,
-                .session = input.session,
-                .system_prompt = if (input.system_prompt.len > 0) input.system_prompt else null,
-                .abort = &e.abort,
-                .api_client = input.owned.anthropicClient(),
-                .tool_defs = input.tool_defs_owned,
-                .agent_depth = 1, // teammate 不得再 spawn teammate(扁平 roster);Task 深度守卫沿用
-                .dyn_registry = input.dyn_registry,
-                .execution_policy = child_tool_policy.executionPolicy(),
-                .host_services = input.host_services,
-                .agent_jobs = null, // SW1 登记:teammate 无嵌套后台 job
-                .project_dir = input.project_dir,
-                .model_override = if (input.model_override) |m| m else null,
-                .model_tiers = input.model_tiers,
-                .tasks = &sub_tasks,
-                .kg = kg_ptr,
-                .kg_projects_dir = input.kg_projects_dir,
-                .swarm = &teammate_sw, // teammate→lead/peer SendMessage(Linus/PM F1)
-                .agent_ident = e.agent_ident, // 跨 turn 稳定(KG 租约连续)
-                .kg_agent_ident = e.agent_id, // 与 tryClaimFrontierTask 的 name@team holder 完全一致
-                .colorize = false,
-                // task#12(Linus review):teammate Bash 继承父 sandbox(第三处后门堵上)。
-                .sandbox = input.sandbox,
-                .cwd_abs = input.cwd_abs,
-                .home_dir = input.home_dir,
-                .state_root = input.state_root,
-                .artifact_root = input.artifact_root,
-                .tool_result_metrics = input.tool_result_metrics,
-                .file_change_journal = input.file_change_journal,
-                .additional_dirs = input.additional_dirs,
-                .mcp_sessions = &input.mcp_sessions_owned,
+            blk: {
+                var loop_options: agent_loop.Options = .{
+                    .max_turns = if (input.max_turns_per_run > 0) input.max_turns_per_run else 20,
+                    .preview = input.preview,
+                    .session = input.session,
+                    .system_prompt = if (input.system_prompt.len > 0) input.system_prompt else null,
+                    .abort = &e.abort,
+                    .api_client = input.owned.anthropicClient(),
+                    .tool_defs = input.tool_defs_owned,
+                    .agent_depth = 1, // teammate 不得再 spawn teammate(扁平 roster);Task 深度守卫沿用
+                    .dyn_registry = input.dyn_registry,
+                    .resource_lease = input.resource_lease,
+                    .request_gate = input.request_gate,
+                    .execution_policy = child_tool_policy.executionPolicy(),
+                    .host_services = input.host_services,
+                    .agent_jobs = null, // SW1 登记:teammate 无嵌套后台 job
+                    .project_dir = input.project_dir,
+                    .model_override = if (input.model_override) |m| m else null,
+                    .tasks = &sub_tasks,
+                    .swarm = &teammate_sw, // teammate→lead/peer SendMessage(Linus/PM F1)
+                    .agent_ident = e.agent_ident, // 跨 turn 稳定(KG 租约连续)
+                    .kg_agent_ident = e.agent_id, // 与 tryClaimFrontierTask 的 name@team holder 完全一致
+                    .colorize = false,
+                    .mcp_sessions = &input.mcp_sessions_owned,
+                };
+                input.env.with(.{ .kg = kg_ptr }).apply(&loop_options);
+                break :blk loop_options;
             },
             &be,
             a,
@@ -1574,7 +1528,7 @@ fn teammateThreadMain(input: *TeammateInput) void {
         }
 
         // 等下一轮工作(邮箱 + SW3 tinykg frontier 自领)。
-        const next = waitForMail(a, e, kg_ptr, input.kg_projects_dir) orelse break;
+        const next = waitForMail(a, e, kg_ptr, input.env.kg_projects_dir) orelse break;
         defer a.free(next);
         conv.appendText(.user, next) catch break;
     }

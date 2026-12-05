@@ -915,48 +915,22 @@ pub fn executeUpdate(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         closed = st == .completed;
     }
 
-    // 字段更新（模型可能写 \n \" 等 JSON 转义，必须 unescape 后再存）
-    // extractUnescaped 返回 owned bytes；store.update 采用 move 语义——
-    // 无论成功/失败，store.update 负责 free（成功：赋给 task；失败：errdefer 清）。
-    // 关键：必须在 `try store.update` **之前**把 local var 置 null，否则 store.update
-    // 的 errdefer + executeUpdate 的 errdefer 在 error 路径下会 double-free。
-    var subject = try extractUnescaped(ctx.allocator, args, "subject");
-    errdefer if (subject) |s| ctx.allocator.free(s);
-    var description = try extractUnescaped(ctx.allocator, args, "description");
-    errdefer if (description) |s| ctx.allocator.free(s);
-    var active_form = try extractUnescaped(ctx.allocator, args, "activeForm");
-    errdefer if (active_form) |s| ctx.allocator.free(s);
-    var owner = try extractUnescaped(ctx.allocator, args, "owner");
-    errdefer if (owner) |s| ctx.allocator.free(s);
+    const subject = try extractUnescaped(ctx.allocator, args, "subject");
+    defer if (subject) |s| ctx.allocator.free(s);
+    const description = try extractUnescaped(ctx.allocator, args, "description");
+    defer if (description) |s| ctx.allocator.free(s);
+    const active_form = try extractUnescaped(ctx.allocator, args, "activeForm");
+    defer if (active_form) |s| ctx.allocator.free(s);
+    const owner = try extractUnescaped(ctx.allocator, args, "owner");
+    defer if (owner) |s| ctx.allocator.free(s);
 
     if (subject != null or description != null or active_form != null or owner != null) {
-        // Commit ownership: 把 local 拷到临时量并立刻清 local；
-        // 之后 store.update 无论 OK/Err，executeUpdate 层的 errdefer 都不会再碰它们。
-        const subj_tmp = subject;
-        subject = null;
-        const desc_tmp = description;
-        description = null;
-        const af_tmp = active_form;
-        active_form = null;
-        const own_tmp = owner;
-        owner = null;
-        try store.update(id, .{
-            .subject = subj_tmp,
-            .description = desc_tmp,
-            .active_form = af_tmp,
-            .owner = own_tmp,
+        try store.updateBorrowed(id, .{
+            .subject = subject,
+            .description = description,
+            .active_form = active_form,
+            .owner = owner,
         });
-    } else {
-        // 没有字段要更新：本来 extract* 都返 null，这里实际都是 null；
-        // 理论上不会 free 任何东西，但写出来保持语义一致、防止未来误改。
-        if (subject) |s| ctx.allocator.free(s);
-        subject = null;
-        if (description) |s| ctx.allocator.free(s);
-        description = null;
-        if (active_form) |s| ctx.allocator.free(s);
-        active_form = null;
-        if (owner) |s| ctx.allocator.free(s);
-        owner = null;
     }
 
     // blocks / blockedBy：期望是 string 数组，简化只支持 addBlocks / addBlockedBy
@@ -1278,6 +1252,25 @@ test "TaskGet: 裸数字 taskId 容错" {
     try testing.expect(std.mem.indexOf(u8, g, "\"subject\":\"X\"") != null);
 }
 
+test "TaskUpdate keeps all four string fields after the tool scratch memory is reused" {
+    var store = task_store.TaskStore.init(testing.allocator);
+    defer store.deinit();
+    _ = try store.create("old", "old", null);
+    var scratch_bytes: [512]u8 = undefined;
+    var scratch = std.heap.FixedBufferAllocator.init(&scratch_bytes);
+    var ctx = testCtx(&store);
+    ctx.allocator = scratch.allocator();
+    _ = try executeUpdate(&ctx, "{\"taskId\":\"1\",\"subject\":\"updated\",\"description\":\"new description\",\"activeForm\":\"working\",\"owner\":\"worker\"}");
+    @memset(&scratch_bytes, 0);
+    var snapshot = try store.snapshotLedger(testing.allocator);
+    defer snapshot.deinit();
+    const task = snapshot.tasks[0];
+    try testing.expectEqualStrings("updated", task.subject);
+    try testing.expectEqualStrings("new description", task.description);
+    try testing.expectEqualStrings("working", task.active_form.?);
+    try testing.expectEqualStrings("worker", task.owner.?);
+}
+
 test "TaskUpdate status + field + blocks" {
     var store = task_store.TaskStore.init(testing.allocator);
     defer store.deinit();
@@ -1336,10 +1329,6 @@ test "TaskUpdate delete removes task" {
 }
 
 test "TaskUpdate on missing id: no leak, no double-free across layers" {
-    // 覆盖的是 executeUpdate 层的 errdefer × store.update 层的 errdefer 交互。
-    // 修复 double-free 前：store.update 抛 TaskNotFound → store 层 errdefer free 了 4 个 owned bytes
-    // → 控制回 executeUpdate → executeUpdate 的 errdefer 再 free 一次 = allocator abort。
-    // 修复后：调用前把 local 全部置 null，executeUpdate 的 errdefer 不再触发。
     var store = task_store.TaskStore.init(testing.allocator);
     defer store.deinit();
     const ctx = testCtx(&store);

@@ -303,6 +303,9 @@ def read_key(args):
 
 
 def probe_line(result):
+    if result.get("results"):
+        return "\n".join(part["protocol"] + " " + probe_line({"provider": result["provider"], **part})
+                         for part in result["results"])
     head = ("探测通过" if result["ok"] else "探测失败") + f"：{result['provider']}/{result['model']}（{result['latency_ms']} ms）"
     detail = "发送 " + result["expected"] + "，回复 " + repr(result["reply"]) if "reply" in result else ""
     return "\n".join(x for x in (head, "  " + detail if detail else "", "  " + result["error"] if result.get("error") else "") if x)
@@ -315,7 +318,7 @@ def provider_command(args, root):
         value = providers.listing()
         if not args.json:
             for entry in value["providers"]:
-                print(f"{entry['id']}  {entry['name']}  {entry['base_url']}  {entry['protocol']}  Key {entry['key_hint']}")
+                print(f"{entry['id']}  {entry['name']}  {entry['base_url']}  {','.join(entry['protocols'])}  Key {entry['key_hint']}")
                 for model in entry["models"]:
                     probe = model["probe"]
                     state = "未探测" if not probe else ("探测通过" if probe["ok"] else "探测失败") + " " + probe["at"]
@@ -338,7 +341,9 @@ def provider_command(args, root):
         return 0 if value["ok"] else 1
     else:
         request = {"id": args.id, "base_url": args.base_url, "models": args.provider_model}
-        for field, value in (("name", args.name), ("protocol", args.protocol), ("auth", args.auth_header)):
+        if args.protocol:
+            request["protocols"] = args.protocol
+        for field, value in (("name", args.name), ("auth", args.auth_header)):
             if value:
                 request[field] = value
         if args.replace:
@@ -480,7 +485,6 @@ def main(argv=None):
     parser.add_argument("--task", action="append", default=[], help="运行的任务名，可重复；省略时运行该评测集的推荐样例")
     parser.add_argument("--dataset", action="append", default=[], metavar="SUITE=DIR",
                         help="已生成的本地 Harbor 数据集目录（harbor-local 评测集）")
-    parser.add_argument("--workbuddy-checkout", type=Path, help="WorkBuddy-Bench checkout（provision_checkout.sh 准备）")
     parser.add_argument("--attempts", type=int, default=1)
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--features", help="run：高级功能，逗号分隔；空字符串表示不开；省略时开启页面默认勾选的门控")
@@ -502,8 +506,8 @@ def main(argv=None):
     parser.add_argument("--id", help="provider：Provider 标识（小写字母、数字、-、_），模型以 <标识>/<模型> 出现")
     parser.add_argument("--name", help="provider add：显示名称")
     parser.add_argument("--base-url", help="provider add：http(s)://主机 或 http(s)://主机/v1")
-    parser.add_argument("--protocol", choices=["openai_chat", "openai_responses", "anthropic_messages"],
-                        help="provider add：接口协议（默认 openai_chat）")
+    parser.add_argument("--protocol", action="append", choices=["openai_chat", "openai_responses", "anthropic_messages"],
+                        help="provider add：支持的接口协议，可重复；首个为默认协议（默认 openai_chat）")
     parser.add_argument("--auth-header", choices=["bearer", "x-api-key"],
                         help="provider add：Key 放在哪个请求头（默认 Anthropic 用 x-api-key，其余 bearer）")
     parser.add_argument("--provider-model", action="append", default=[], metavar="MODEL",
@@ -554,7 +558,7 @@ def main(argv=None):
             # service sees the change on its next catalog read.
             return provider_command(args, root)
         previous_bundle = Path(cfg["bundle"]).expanduser().resolve() if cfg.get("bundle") else None
-        for name in ("bundle", "provider_config", "jobs_dir", "account_state_dir", "workbuddy_checkout"):
+        for name in ("bundle", "provider_config", "jobs_dir", "account_state_dir"):
             value = getattr(args, name)
             if value is not None:
                 cfg[name] = str(value.expanduser().resolve())

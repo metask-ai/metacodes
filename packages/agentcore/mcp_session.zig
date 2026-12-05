@@ -19,8 +19,8 @@ pub const Selector = struct {
 };
 
 pub const BuildMode = enum {
-    /// Explicit Host selection update: every selector must resolve and be
-    /// fresh, otherwise the update is rejected atomically.
+    /// Explicit Host selection update: every selector must resolve, otherwise
+    /// the update is rejected atomically.
     fresh,
     /// Checkpoint restore: unavailable historical authority is invalidated.
     restore_degraded,
@@ -32,7 +32,6 @@ pub const BuildMode = enum {
 pub const Error = error{
     OutOfMemory,
     InvalidSelection,
-    NotRefreshed,
     ResourceLimit,
     AdmissionInvariantViolation,
 };
@@ -235,11 +234,6 @@ pub const View = struct {
                 invalidated += 1;
                 continue;
             };
-            if (!resolved.server.isFreshAt(retained.now())) {
-                if (mode == .fresh) return error.NotRefreshed;
-                invalidated += 1;
-                continue;
-            }
             if (selector.expected_schema_fingerprint) |expected| {
                 if (!std.mem.eql(u8, &expected, &resolved.admitted.canonical.identity.schema_fingerprint)) {
                     if (mode == .fresh) return error.InvalidSelection;
@@ -355,11 +349,15 @@ fn allowsEntrySkillRestrictions(
     entry: *const Entry,
     restrictions: []const SkillRestriction,
 ) bool {
+    return allowsCanonicalSkillRestrictions(entry.server.namespace, entry.tool.identity.name, restrictions);
+}
+
+pub fn allowsCanonicalSkillRestrictions(namespace: []const u8, tool_name: []const u8, restrictions: []const SkillRestriction) bool {
     for (restrictions) |restriction| {
         if (restriction.allowed.len != 0 and
-            !anyMcpRuleMatches(restriction.allowed, entry))
+            !anyCanonicalMcpRuleMatches(restriction.allowed, namespace, tool_name))
             return false;
-        if (anyMcpRuleMatches(restriction.disallowed, entry)) return false;
+        if (anyCanonicalMcpRuleMatches(restriction.disallowed, namespace, tool_name)) return false;
     }
     return true;
 }
@@ -399,14 +397,9 @@ pub const Environment = struct {
         base_policy: ?core.tools.ToolExecutionPolicy,
         skill_restrictions: []const SkillRestriction,
     ) Error!Environment {
-        const admitted_at_ns = view.snapshot.now();
-        var admitted: std.ArrayList(*const Entry) = .empty;
-        defer admitted.deinit(allocator);
-        for (view.entries) |*entry| {
-            if (!entry.server.isFreshAt(admitted_at_ns)) continue;
-            admitted.append(allocator, entry) catch return error.OutOfMemory;
-        }
-        const entries = admitted.toOwnedSlice(allocator) catch return error.OutOfMemory;
+        const entries = allocator.alloc(*const Entry, view.entries.len) catch
+            return error.OutOfMemory;
+        for (view.entries, entries) |*entry, *slot| slot.* = entry;
         errdefer allocator.free(entries);
         const definitions = allocator.alloc(
             core.json.ToolDefinition,
@@ -501,7 +494,14 @@ pub const Environment = struct {
         const self: *const Environment = @ptrCast(@alignCast(raw));
         const entry = switch (self.resolveTool(name)) {
             .mcp => |entry| entry,
-            .base => return self.base_dispatcher.dispatch(tool_ctx, name, arguments_json),
+            .base => {
+                if (std.mem.eql(u8, name, "ListMcpResourcesTool") or std.mem.eql(u8, name, "ReadMcpResourceTool")) {
+                    if (self.base_dispatcher.metadata(name)) |meta| {
+                        if (meta.kind == .builtin) return self.dispatchResource(tool_ctx, name, arguments_json);
+                    }
+                }
+                return self.base_dispatcher.dispatch(tool_ctx, name, arguments_json);
+            },
         };
         switch (self.validateInvocation(name, arguments_json)) {
             .valid => {},
@@ -537,6 +537,39 @@ pub const Environment = struct {
                 else => .{ .host_failed = try encodeFailure(tool_ctx.allocator, failure) },
             },
         };
+    }
+
+    fn dispatchResource(self: *const Environment, tool_ctx: *const core.tool_context.ToolContext, name: []const u8, arguments_json: []const u8) anyerror!core.tools.ToolDispatchOutcome {
+        var leases: std.ArrayList(core.mcp_instance_pool.Lease) = .empty;
+        defer {
+            for (leases.items) |*lease| lease.deinit();
+            leases.deinit(tool_ctx.allocator);
+        }
+        var servers: std.ArrayList(core.mcp_resources.Server) = .empty;
+        defer servers.deinit(tool_ctx.allocator);
+        for (self.entries) |entry| {
+            if (!allowsTool(self, entry.model_name)) continue;
+            var duplicate = false;
+            for (leases.items) |*lease| {
+                if (lease.id() == entry.server.instance_id) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) continue;
+            var lease = self.view.snapshot.retainInstance(entry.server.instance_id) catch |err| switch (err) {
+                error.InstanceUnavailable => continue,
+                else => return err,
+            };
+            leases.append(tool_ctx.allocator, lease) catch |err| {
+                lease.deinit();
+                return err;
+            };
+            try servers.append(tool_ctx.allocator, .{ .name = entry.server.namespace, .client = .{ .mcp = &lease.client().mcp } });
+        }
+        var resource_ctx = tool_ctx.*;
+        resource_ctx.mcp_resources = servers.items;
+        return self.base_dispatcher.dispatch(&resource_ctx, name, arguments_json);
     }
 
     /// The same resolution `dispatch` performs, answered once for every
@@ -659,28 +692,24 @@ fn encodeFailure(
     return std.json.Stringify.valueAlloc(allocator, dto, .{}) catch error.OutOfMemory;
 }
 
-fn anyMcpRuleMatches(rules: []const []const u8, entry: *const Entry) bool {
-    for (rules) |rule| if (mcpRuleMatches(rule, entry)) return true;
+fn anyCanonicalMcpRuleMatches(rules: []const []const u8, namespace: []const u8, tool_name: []const u8) bool {
+    for (rules) |rule| if (canonicalMcpRuleMatches(rule, namespace, tool_name)) return true;
     return false;
 }
 
-/// Canonical interpretation of the existing Skill/Permission authoring
-/// vocabulary. Namespace uniqueness is enforced by the Runtime catalog;
-/// binding identity remains attached to `entry` and is never inferred from
-/// the author-facing namespace.
-fn mcpRuleMatches(rule: []const u8, entry: *const Entry) bool {
+fn canonicalMcpRuleMatches(rule: []const u8, server_namespace: []const u8, tool_name: []const u8) bool {
     const prefix = "mcp__";
     if (!std.mem.startsWith(u8, rule, prefix)) return false;
     const remainder = rule[prefix.len..];
     if (remainder.len == 0) return false;
     const separator = std.mem.indexOf(u8, remainder, "__") orelse
-        return std.mem.eql(u8, remainder, entry.server.namespace);
+        return std.mem.eql(u8, remainder, server_namespace);
     const namespace = remainder[0..separator];
     const tool = remainder[separator + 2 ..];
-    if (!std.mem.eql(u8, namespace, entry.server.namespace) or tool.len == 0)
+    if (!std.mem.eql(u8, namespace, server_namespace) or tool.len == 0)
         return false;
     return std.mem.eql(u8, tool, "*") or
-        std.mem.eql(u8, tool, entry.tool.identity.name);
+        std.mem.eql(u8, tool, tool_name);
 }
 
 test "model-facing MCP name is stable bounded and does not expose raw tool name" {
@@ -1086,7 +1115,7 @@ test "Session MCP budget drives the streaming projector threshold" {
     try std.testing.expectEqual(@as(u32, 2), server.calls);
 }
 
-test "MCP expiry excludes new Runs without mutating an admitted Run environment" {
+test "an expired MCP TTL only marks the catalog stale; its tools stay selectable and admitted" {
     const fixture = core.mcp_test_support;
     const FakeClock = struct {
         now_ns: core.util_time.Nanos,
@@ -1167,6 +1196,7 @@ test "MCP expiry excludes new Runs without mutating an admitted Run environment"
 
     clock.now_ns += 1001 * std.time.ns_per_ms;
     try std.testing.expect(admitted.findModelTool(model_name) != null);
+    try std.testing.expect(!snapshot.servers[0].isFreshAt(snapshot.now()));
     var after_expiry = try Environment.init(
         std.testing.allocator,
         &view,
@@ -1175,27 +1205,26 @@ test "MCP expiry excludes new Runs without mutating an admitted Run environment"
         null,
     );
     defer after_expiry.deinit();
-    try std.testing.expect(after_expiry.findModelTool(model_name) == null);
-    try std.testing.expectError(
-        error.NotRefreshed,
-        View.init(std.testing.allocator, snapshot, &selectors, .fresh),
-    );
-    var degraded = try View.init(
+    try std.testing.expect(after_expiry.findModelTool(model_name) != null);
+    var reselected = try View.init(std.testing.allocator, snapshot, &selectors, .fresh);
+    defer reselected.deinit();
+    try std.testing.expectEqual(@as(usize, 1), reselected.entries.len);
+    var restored = try View.init(
         std.testing.allocator,
         snapshot,
         &selectors,
         .restore_degraded,
     );
-    defer degraded.deinit();
-    try std.testing.expectEqual(@as(usize, 0), degraded.entries.len);
-    try std.testing.expectEqual(@as(u32, 1), degraded.invalidated);
+    defer restored.deinit();
+    try std.testing.expectEqual(@as(usize, 1), restored.entries.len);
+    try std.testing.expectEqual(@as(u32, 0), restored.invalidated);
     var admitted_after_expiry = try selection.materialize(
         std.testing.allocator,
         snapshot,
     );
     defer admitted_after_expiry.deinit();
-    try std.testing.expectEqual(@as(usize, 0), admitted_after_expiry.entries.len);
-    try std.testing.expectEqual(@as(u32, 1), admitted_after_expiry.invalidated);
+    try std.testing.expectEqual(@as(usize, 1), admitted_after_expiry.entries.len);
+    try std.testing.expectEqual(@as(u32, 0), admitted_after_expiry.invalidated);
 }
 
 test "Run materialization tolerates a selected server removed by Apply" {

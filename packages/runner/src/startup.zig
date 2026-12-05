@@ -2054,6 +2054,15 @@ test "inferProviderKind:model 前缀选 provider 协议" {
 /// Argv[0], recorded by `main` for `invokedCommand`.
 var started_as: ?[]const u8 = null;
 
+var forwarded_as: ?[]const u8 = null;
+
+pub fn recordForwardedCommand(allocator: std.mem.Allocator) void {
+    const paths = @import("metacodes-internal").platform.paths;
+    const name = allocator.dupe(u8, paths.invokedCommandEnv() orelse return) catch return;
+    const accepted = invocation.nameOf(name) orelse return;
+    if (accepted.len == name.len) forwarded_as = name;
+}
+
 /// Argv[0], copied into `allocator`: on Windows the iterator owns its strings.
 fn firstArgument(init: std.process.Init, allocator: std.mem.Allocator) ?[]const u8 {
     var args = argsIter(init);
@@ -2068,6 +2077,7 @@ fn firstArgument(init: std.process.Init, allocator: std.mem.Allocator) ?[]const 
 /// Resolved only when a hint is printed; `scratch` holds the launcher while
 /// it is checked.
 pub fn invokedCommand(scratch: std.mem.Allocator) []const u8 {
+    if (forwarded_as) |name| return name;
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     return invocation.commandName(scratch, .{
         .launcher = @import("metacodes-internal").platform.paths.launcherEnv(),

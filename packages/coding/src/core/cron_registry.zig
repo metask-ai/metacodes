@@ -57,6 +57,7 @@ pub const JobView = struct {
     id: JobId,
     next_fire_unix: i64,
     schedule: Schedule,
+    dynamic_wakeup: bool = false,
 
     pub fn dupe(self: JobView, allocator: std.mem.Allocator) error{OutOfMemory}!JobView {
         var copy = self;
@@ -110,6 +111,11 @@ pub const CronJob = struct {
     next_fire_unix: i64,
     /// 创建时间(7 天自动过期用)
     created_unix: i64,
+};
+
+pub const DuePreparation = struct {
+    ctx: *anyopaque,
+    prepare_fn: *const fn (*anyopaque, []const []const u8) error{OutOfMemory}!void,
 };
 
 pub const CronRegistry = struct {
@@ -222,6 +228,10 @@ pub const CronRegistry = struct {
     /// limit is left as it is, still due, and fires on a later call.
     /// 返回的 prompts owned slice(caller free 每个 + 数组)。
     pub fn collectDue(self: *CronRegistry, allocator: std.mem.Allocator, limit: usize) ![]const []const u8 {
+        return self.collectDuePrepared(allocator, limit, null);
+    }
+
+    pub fn collectDuePrepared(self: *CronRegistry, allocator: std.mem.Allocator, limit: usize, preparation: ?DuePreparation) error{OutOfMemory}![]const []const u8 {
         const now = util_time.nowUnix();
         var out = std.ArrayList([]const u8).empty;
         errdefer {
@@ -229,15 +239,28 @@ pub const CronRegistry = struct {
             out.deinit(allocator);
         }
 
+        for (self.jobs.items) |job| {
+            if (out.items.len == limit) break;
+            if (job.next_fire_unix > now) continue;
+            const prompt = try allocator.dupe(u8, job.prompt);
+            errdefer allocator.free(prompt);
+            try out.append(allocator, prompt);
+        }
+        const prompts = try out.toOwnedSlice(allocator);
+        errdefer {
+            for (prompts) |prompt| allocator.free(prompt);
+            allocator.free(prompts);
+        }
+        if (preparation) |prepare| try prepare.prepare_fn(prepare.ctx, prompts);
         var i: usize = 0;
-        while (i < self.jobs.items.len and out.items.len < limit) {
+        var remaining = prompts.len;
+        while (i < self.jobs.items.len and remaining > 0) {
             var j = &self.jobs.items[i];
             if (j.next_fire_unix > now) {
                 i += 1;
                 continue;
             }
-            // due → 收集 prompt
-            try out.append(allocator, try allocator.dupe(u8, j.prompt));
+            remaining -= 1;
 
             const expired = (now - j.created_unix) > 7 * 24 * 3600;
             // A recurring job with no next fire goes too: rescheduled a
@@ -255,7 +278,7 @@ pub const CronRegistry = struct {
                 // 不 i+=1,因为 orderedRemove 把后面前移
             }
         }
-        return try out.toOwnedSlice(allocator);
+        return prompts;
     }
 
     pub fn count(self: *const CronRegistry) usize {
@@ -287,6 +310,7 @@ pub const CronRegistry = struct {
                 .id = j.id,
                 .next_fire_unix = j.next_fire_unix,
                 .schedule = if (j.recurring) .{ .recurring = try allocator.dupe(u8, j.cron_expr) } else .once,
+                .dynamic_wakeup = j.dynamic_wakeup,
             };
             filled += 1;
         }
@@ -588,4 +612,73 @@ test "CronRegistry: remove by id and clear" {
     try testing.expectEqual(@as(usize, 2), reg.clear());
     try testing.expectEqual(@as(usize, 0), reg.count());
     try testing.expectEqual(@as(usize, 0), reg.clear());
+}
+
+test "dynamic wakeup projection survives copies, replacement and due collection" {
+    const a = testing.allocator;
+    var reg = CronRegistry.init(a);
+    defer reg.deinit();
+    const ordinary = try reg.create("", 3600, "ordinary", false);
+    const recurring = try reg.create("* * * * *", 3600, "recurring", true);
+    _ = try reg.scheduleWakeup(3600, "dynamic");
+    const old = reg.pendingWakeup().?.id;
+    _ = try reg.scheduleWakeup(-1, "replacement");
+    const replacement = reg.pendingWakeup().?.id;
+    try testing.expect(!old.eql(replacement));
+    const views = try reg.list(a);
+    defer freeViews(a, views);
+    const copies = try dupeViews(a, views);
+    defer freeViews(a, copies);
+    try testing.expectEqual(@as(usize, 3), copies.len);
+    try testing.expect(copies[0].id.eql(ordinary) and !copies[0].dynamic_wakeup);
+    try testing.expect(copies[1].id.eql(recurring) and !copies[1].dynamic_wakeup);
+    try testing.expect(copies[2].id.eql(replacement) and copies[2].dynamic_wakeup);
+    const due = try reg.collectDue(a, 1);
+    defer {
+        for (due) |p| a.free(p);
+        a.free(due);
+    }
+    try testing.expectEqualStrings("replacement", due[0]);
+    try testing.expect(reg.pendingWakeup() == null);
+    const remaining = try reg.list(a);
+    defer freeViews(a, remaining);
+    try testing.expectEqual(@as(usize, 2), remaining.len);
+    try testing.expect(remaining[0].id.eql(ordinary) and !remaining[0].dynamic_wakeup);
+    try testing.expect(remaining[1].id.eql(recurring) and !remaining[1].dynamic_wakeup);
+}
+
+fn wakeupCollectionAllocationFailure(allocator: std.mem.Allocator) !void {
+    var reg = CronRegistry.init(testing.allocator);
+    defer reg.deinit();
+    _ = try reg.create("", -1, "ordinary", false);
+    _ = try reg.create("* * * * *", -1, "recurring", true);
+    _ = try reg.scheduleWakeup(-1, "dynamic");
+    const due = reg.collectDue(allocator, 3) catch |err| {
+        try testing.expectEqual(@as(usize, 3), reg.count());
+        try testing.expectEqual(@as(usize, 3), reg.dueCount());
+        try testing.expect(reg.pendingWakeup() != null);
+        return err;
+    };
+    defer {
+        for (due) |prompt| allocator.free(prompt);
+        allocator.free(due);
+    }
+    try testing.expectEqual(@as(usize, 3), due.len);
+    try testing.expectEqual(@as(usize, 1), reg.count());
+}
+
+test "dynamic wakeup projection does not consume jobs on allocation or response preparation failure" {
+    try testing.checkAllAllocationFailures(testing.allocator, wakeupCollectionAllocationFailure, .{});
+    var reg = CronRegistry.init(testing.allocator);
+    defer reg.deinit();
+    _ = try reg.scheduleWakeup(-1, "dynamic");
+    const before = reg.pendingWakeup().?;
+    const Reject = struct {
+        fn prepare(_: *anyopaque, _: []const []const u8) error{OutOfMemory}!void {
+            return error.OutOfMemory;
+        }
+    };
+    try testing.expectError(error.OutOfMemory, reg.collectDuePrepared(testing.allocator, 1, .{ .ctx = &reg, .prepare_fn = Reject.prepare }));
+    try testing.expectEqual(before.next_fire_unix, reg.pendingWakeup().?.next_fire_unix);
+    try testing.expect(before.id.eql(reg.pendingWakeup().?.id));
 }

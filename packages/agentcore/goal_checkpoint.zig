@@ -13,12 +13,77 @@
 const std = @import("std");
 const core = @import("core_imports.zig");
 const goal_mod = core.goal;
+const public_protocol = @import("metask_agentcore_protocol");
 
 const magic = "R23GOAL\x00";
 pub const fixed_bytes = magic.len + 1 + 1 + 2 + 4 + 24 + 8 * 5;
 const flag_has_budget: u8 = 1 << 0;
 
 pub const DecodeError = error{ OutOfMemory, Corrupt };
+
+pub fn decodeInitialJson(allocator: std.mem.Allocator, json: []const u8) error{ OutOfMemory, InvalidArgument }!?goal_mod.Goal {
+    if (json.len == 0) return null;
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const document = std.json.parseFromSliceLeaky(public_protocol.GoalDocument, scratch.allocator(), json, .{
+        .allocate = .alloc_always,
+        .duplicate_field_behavior = .@"error",
+    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidArgument;
+    const goal = document.goal orelse return error.InvalidArgument;
+    public_protocol.validateGoal(goal) catch return error.InvalidArgument;
+    const status = goal_mod.Status.parse(@tagName(goal.status)) orelse return error.InvalidArgument;
+    return .{
+        .id = goal.id[0..24].*,
+        .objective = try allocator.dupe(u8, goal.objective),
+        .status = status,
+        .token_budget = goal.token_budget,
+        .tokens_used = goal.tokens_used,
+        .time_used_ms = goal.time_used_ms,
+        .created_at_ms = goal.created_at_ms,
+        .updated_at_ms = goal.updated_at_ms,
+    };
+}
+
+pub fn equal(a: *const goal_mod.Goal, b: *const goal_mod.Goal) bool {
+    return std.mem.eql(u8, &a.id, &b.id) and std.mem.eql(u8, a.objective, b.objective) and
+        a.status == b.status and a.token_budget == b.token_budget and a.tokens_used == b.tokens_used and
+        a.time_used_ms == b.time_used_ms and a.created_at_ms == b.created_at_ms and a.updated_at_ms == b.updated_at_ms;
+}
+
+const initial_goal_json = "{\"goal\":{\"id\":\"0123456789abcdef01234567\",\"objective\":\"legacy goal\",\"status\":\"complete\",\"token_budget\":null,\"tokens_used\":10,\"time_used_ms\":42,\"created_at_ms\":1,\"updated_at_ms\":2}}";
+
+fn initialGoalAllocationFailure(allocator: std.mem.Allocator) !void {
+    var goal = (try decodeInitialJson(allocator, initial_goal_json)).?;
+    defer goal.deinit(allocator);
+    const bytes = try encode(allocator, &goal);
+    defer allocator.free(bytes);
+    var restored = (try decode(allocator, bytes)).?;
+    defer restored.deinit(allocator);
+    try std.testing.expect(equal(&goal, &restored));
+    try std.testing.expectEqual(@as(u64, 10), goal.tokens_used);
+    try std.testing.expectEqual(goal_mod.Status.complete, goal.status);
+}
+
+test "state initialization copies the complete canonical Goal and unwinds every allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, initialGoalAllocationFailure, .{});
+    try std.testing.expect((try decodeInitialJson(std.testing.allocator, "")) == null);
+    try std.testing.expectError(error.InvalidArgument, decodeInitialJson(std.testing.allocator, "{\"goal\":null}"));
+    const Mutation = struct { from: []const u8, to: []const u8 };
+    for ([_]Mutation{
+        .{ .from = "0123456789abcdef01234567", .to = "bad" },
+        .{ .from = "legacy goal", .to = " legacy goal" },
+        .{ .from = "complete", .to = "unknown" },
+        .{ .from = "\"token_budget\":null", .to = "\"token_budget\":0" },
+        .{ .from = "\"tokens_used\":10", .to = "\"tokens_used\":-1" },
+        .{ .from = "\"tokens_used\":10", .to = "\"tokens_used\":10,\"tokens_used\":0" },
+        .{ .from = "\"tokens_used\":10,", .to = "" },
+        .{ .from = "\"tokens_used\":10", .to = "\"tokens_used\":10,\"goal_file\":\"goal.json\"" },
+    }) |mutation| {
+        const invalid = try std.mem.replaceOwned(u8, std.testing.allocator, initial_goal_json, mutation.from, mutation.to);
+        defer std.testing.allocator.free(invalid);
+        try std.testing.expectError(error.InvalidArgument, decodeInitialJson(std.testing.allocator, invalid));
+    }
+}
 
 /// The section's size for a goal with `objective`, without encoding it.
 pub fn encodedLen(objective: []const u8) usize {

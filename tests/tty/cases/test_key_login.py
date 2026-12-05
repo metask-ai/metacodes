@@ -206,7 +206,7 @@ def test_model_takes_no_key_and_does_not_list_a_provider_without_one(bin_path):
         assert not os.path.exists(case.key_file()), "a key was stored from /model"
 
 
-def _cli(bin_path, args, env, answers, timeout=WAIT_S):
+def _cli(bin_path, args, env, answers, timeout=WAIT_S, before_exec=None):
     """Run `metacodes <args>` on a pty; answer each (prompt, reply) in turn."""
     import pty  # POSIX only
 
@@ -214,6 +214,8 @@ def _cli(bin_path, args, env, answers, timeout=WAIT_S):
     if pid == 0:
         os.environ.clear()
         os.environ.update(env)
+        if before_exec is not None:
+            before_exec()
         os.execv(bin_path, [bin_path] + args)
     out = b""
     pending = list(answers)

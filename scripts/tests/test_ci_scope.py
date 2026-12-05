@@ -180,7 +180,7 @@ class ClassifyTest(unittest.TestCase):
             ["bench/harbor/viewer/static/viewer.css", "bench/tests/test_harbor_viewer.py"],
             ["bench/harbor/bench/profiles.py", "bench/tests/test_bench_profiles.py"],
             ["bench/pyproject.toml", "bench/harbor/cli.py", "bench/BENCH_WORKBENCH.md"],
-            ["bench/workbuddy/overlay/src/workbuddy_bench/agents/codex_agent.py"],
+            ["bench/workbuddy/trace.py"],
             ["bench/tests/fixtures/harbor_adapters/humaneval.jsonl"],
             ["bench/bench_cli_smoke.py"],
             ["bench/bench_ui_smoke.py"],
@@ -245,7 +245,7 @@ class ClassifyTest(unittest.TestCase):
             [("M", "bench/harbor/bench/profiles.py"), ("M", "bench/tests/test_bench_profiles.py")],
             [("M", "bench/harbor/suites/leaderboards.json")],
             [("M", "bench/pyproject.toml")],
-            [("M", "bench/workbuddy/install_overlay.py")],
+            [("M", "bench/workbuddy/__init__.py")],
             [("M", "bench/bench_cli_smoke.py")],
             [("D", "bench/harbor/viewer/static/viewer.js")],
         ):
@@ -940,7 +940,7 @@ class LayoutTest(unittest.TestCase):
                 self.assertEqual(ci_scope.classify([path], layout=layout)[0], "full")
         for path, expected, expect_sdk in (
             ("src/lib.zig", ("facade", "runner", "cli"), False),
-            ("packages/teamwork/src/root.zig", ("teamwork", "facade", "runner", "cli"), False),
+            ("packages/teamwork/src/root.zig", ("teamwork", "facade", "agentcore", "runner", "cli"), True),
             ("packages/session/src/root.zig", ("session", "facade", "agentcore", "runner", "cli"), True),
             ("packages/coding/src/core/agent_loop.zig", ("coding", "session", "teamwork", "facade", "agentcore", "runner", "cli"), True),
             ("packages/lsp/src/client.zig", ("lsp", "coding", "session", "teamwork", "facade", "agentcore", "runner", "cli"), True),
@@ -1692,7 +1692,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("aarch64-macos.13.0", baseline["run"])
         arm = release["jobs"]["windows-arm-cross"]
         self.assertEqual(arm["strategy"]["matrix"]["target"], ["aarch64-windows-gnu", "aarch64-windows-msvc"])
-        self.assertIn("agentcore:bundle", arm["steps"][-1]["run"])
+        self.assertIn("agentcore:sdk-check", arm["steps"][-1]["run"])
         self.assertIn("windows-arm-cross", release["jobs"]["publish"]["needs"])
         self.assertTrue(any("tinykg:stage -Dtarget=aarch64-linux-musl" in s.get("run", "")
                             for s in release["jobs"]["build-posix"]["steps"]))

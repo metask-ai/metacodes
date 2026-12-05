@@ -1,7 +1,70 @@
 # AgentCore SDK
 
 This directory contains source-free host bindings for the experimental AgentCore
-C ABI v1 revision 30:
+C ABI v1 revision 30.
+
+The negotiated Session Control tail provides optional `initialize`, with a
+separate 48-byte SessionInitializeConfigV1 referencing exactly one existing
+create/restore config. It can copy the full public Goal document without changing
+identity or usage. `restore_transcript: 1` binds a checkpoint's committed history
+to the existing recording/paging service. Recording restore requires the optional
+`export_state` slot's schema-2 complete conversation snapshot; legacy schema-1
+model projections are refused for binding. Original export/restore semantics and
+Run budget accounting remain unchanged.
+The original discovery profile retains its 144-byte Control table. Probe the tail
+before calling it. Python and Node creation accept a canonical document string as
+`initial_goal_json` and `initialGoalJson`; empty uses their existing creation path.
+Product files are read and converted by the host. See the normative ABI's
+"State initialization and restored recording" for validation, ownership and I/O.
+
+Scheduled `jobs.list` / `describe` / `cancel` JSON includes `dynamic_wakeup`:
+true for a dynamic wakeup, false for ordinary one-shot and recurring tasks.
+Use the existing cancel slot with that ID. Older libraries omit the field;
+retain unknown rather than defaulting to false. Zig provides
+`protocol.decodeScheduledJob` with `?bool`. Rust raw JSON consumers should use
+`Option<bool>`; Python `row.get("dynamic_wakeup")` retains `None`, and Node
+`row.dynamic_wakeup` retains `undefined`. No ABI layout or table slot changes.
+
+Agent job JSON likewise includes `current_tool` and `current_tool_input`, the
+existing bounded UTF-8 snapshots. Empty strings mean a known empty action;
+missing fields from an old library remain unknown. Zig's `decodeAgentJob`
+uses optional strings; Rust raw JSON uses `Option<String>`, Python uses
+`row.get(...)`, and Node preserves `undefined`. Finished jobs keep their last
+action, so renderers check status before displaying activity. The input is a
+96-byte preview and may be truncated JSON.
+
+The Session task ledger is available through `jobs.list_tasks` (Zig
+`api.jobs().listTasks()`, Rust `api.jobs().list_tasks()`, Python
+`session.list_tasks()`, Node `session.listTasks()`). It returns an owned
+`{"tasks":[...]}` snapshot, including progress and completion metadata, and can
+be read during a Run or from a callback.
+
+`jobs.stop_all` stops and joins a Session's background work while keeping its
+history, task ledger and job records readable until `session.destroy`. Zig
+exposes `api.jobs().stopAll()`, Rust `api.jobs().stop_all()`, Python
+`session.stop_background_work()` and Node `session.stopBackgroundWork()`.
+Call it after synchronous work returns; a concurrent Run returns `BUSY`.
+
+Session callbacks append a zero-defaulted `flags` word: diagnostics and other
+extended events can be enabled independently. Python uses `diagnostic_events`
+and `extended_events`, Node `diagnosticEvents` and `extendedEvents`. Pump
+`session_control.poll_events` while idle for completed agents and coalesced
+task changes. These events have a null RunContext; mode changes arrive during
+the mode mutation. Python exposes `session.poll_events()`, Node
+`session.pollEvents()`, and the Zig/Rust Session Control bindings expose the slot.
+Session listeners receive idle observations; Run listeners receive only that
+Run’s events, including when Node delivers a queued idle observation after the
+next Run starts.
+
+For mixed interactive input, append text or ordered text/image parts with
+`session_control.append_input`, then run `RUN_INPUT_CONTINUE_HISTORY` (5) once.
+Python provides `append_input`/`continue_history`, Node
+`appendInput`/`continueHistory`. This adds no placeholder user record.
+Optional synchronous `has_pending_input` (Python) / `hasPendingInput` (Node)
+callbacks peek at Host input during the background-job wait, carry the current
+Session/Run IDs, and return a bool. They must leave commands queued for the
+Host. Enable that wait through `set_run_policy`/`setRunPolicy` with
+`background_job_notifications: true`; the probe defaults to unset.
 
 - `metask/agentcore.h` — normative C11/C++17 layout declarations;
 - `zig/` — typed Zig consumer bindings;
@@ -19,8 +82,19 @@ C ABI v1 revision 30:
   see gets an entry here.
 
 Do not copy individual files into a release. Consume the complete generated bundle
-and validate its manifest, hashes, target, ABI version, exact 136-byte root, all
-fourteen mandatory typed tables, function slots, and reserved fields. Pin the bundle
+including `bin/metacodes-runner[.exe]`, the headless runner built from the
+bundle's source commit with the release layout. The existing build graph
+stages its pinned TinyKG client and daemon with their provenance receipts in
+`vendor/tinykg/`, alongside the filesystem helper and ripgrep in `bin/`.
+Linux and Windows also carry the existing pinned BusyBox in `bin/`.
+Redistribute the licenses in `licenses/` and the complete relative layout;
+every shipped file is covered by the manifest and archive hash. The Lean
+governance checkers remain separate optional executables for AgentCore hosts.
+The runner reports the main-project version from that commit; `sdk/VERSION`
+continues to identify the AgentCore bundle.
+
+Validate the bundle's manifest, hashes, target, ABI version, exact 144-byte root, all
+fifteen mandatory typed tables, function slots, and reserved fields. Pin the bundle
 in a lock entry, per platform: a formal release by its version, any commit of
 `main` or of a `release/X.Y` maintenance branch by its commit, whose development
 bundle `.github/workflows/agentcore-dev.yml` publishes for 90 days.
@@ -45,12 +119,40 @@ until it has closed its copies of the child's ends.
 names the spellings of each permission mode, and every SDK parses them the same
 way (Zig `PermissionMode.parseName`, Python `permission_mode_code`, Node
 `permissionModeCode`, Rust `permission_mode_code`).
+`SessionCreateConfigV1.new_session_id` selects a fresh Session's id. The Python
+and Node constructors accept it as `new_session_id` and `newSessionId`,
+respectively. An empty string uses a generated id; an id already open in the
+same Runtime is `LOGICAL_SESSION_CONFLICT`. These constructors keep their
+existing non-persistent behavior.
 `SessionCreateConfigV1.prompt_profile` edits the named system-prompt sections
 (replace the identity, add Host sections; governance sections stay locked) and
 is frozen into the Session and its checkpoints; `session_control->set_prompt_profile`
 replaces it while idle. `RunOptionsV1.context_blocks` adds volatile Host facts to
 one Run as user-role context instead of system-prompt text, for a Text,
 Multimodal or Skill invocation Run alike.
+
+All four SDKs admit `ListMcpResourcesTool` and `ReadMcpResourceTool` through
+their existing `builtin_tools` and `allowed_tools` lists. With a Host MCP
+connector, select a tool from each server whose resources the Session may
+read; other Runtime servers remain inaccessible. Results use the shared CLI
+tool implementation. Remote errors retain the connection's profile: typed
+diagnostics for catalog connections, existing CLI handling for configured clients.
+There is no new layout or SDK method.
+The same lists admit `EnterWorktree` and `ExitWorktree`; their stack and
+working root belong to the Session, and they leave the process cwd unchanged.
+`mcp->connect_configured` explicitly loads the CLI configuration: Zig
+`McpApi.connectConfigured`, Rust `McpApi::connect_configured`, Node
+`Runtime.connectConfigured`, Python `Runtime.connect_configured`. Repeated calls
+retry unconnected or changed servers; `server` selects a forced reconnect,
+and a pending connect returns `BUSY`. Enable `configured_mcp` on Sessions of
+that workspace, with no catalog MCP selection. Runs and background agents
+retain their connection snapshots across reconnects.
+
+Background and `TaskBatch` agents deny calls requiring Host approval; allowed
+calls and `jobs` cancellation remain available. A Teamwork interview must
+return before its Session can be released and cannot currently be cancelled
+through the ABI. Configuration MCP state is shared by Sessions in one Runtime.
+
 `session_control->update_permission_mode` changes an existing Session's
 permission mode in place while idle: same handle and Conversation, a new policy
 generation, every Session grant revoked; `describe` reports `permission_mode`.
@@ -137,3 +239,27 @@ zig build agentcore:gate -Dtarget=<native-target> -Doptimize=ReleaseSafe
 
 Normative semantics and the support matrix are in
 [`doc/AGENTCORE_BINARY_ABI.md`](../doc/AGENTCORE_BINARY_ABI.md).
+
+## Per-Run host policy
+
+Revision 30's optional `session.run_input_constrained` tail accepts an owned
+policy overlay and request gate without changing the 40-byte RunOptions or
+88-byte callbacks. Missing fields inherit; nullable policy fields clear with
+null; explicit false disables boolean flags. `allowed_tools` only narrows the
+existing tool/permission policy. Session policy and checkpoint state stay intact.
+
+Python: `session.run("task", constraints={"allowed_tools": ["Read"]},
+request_gate=lambda bound: bound["max_input_tokens"] < remaining)`.
+Node: `session.run('task', { constraints: { allowed_tools: ['Read'] },
+requestGate: bound => bound.maxInputTokens < remaining })` (token bounds are
+bigints). The callbacks must return synchronous bools. Exceptions fail closed.
+For leased Node background work, await `stopBackgroundWorkAsync`/`closeAsync`
+before closing the Runtime, allowing JS to answer callbacks during join.
+
+Zig `RequestGateLease` and Rust `RunConstraints::with_request_gate` retain a
+heap/Arc context for background children; release/drop the caller's owner after
+the synchronous entry returns. A raw C context must live until its paired
+release. See the [binary contract](../doc/AGENTCORE_BINARY_ABI.md#per-run-constraints-revision-30)
+for exact field, validation and thread semantics. Sources and evaluation budget
+accounting remain Host choices; the kernel applies the existing request gate
+and tool ceilings at their original execution boundaries.

@@ -42,6 +42,32 @@ def _write(path: Path, value) -> None:
                     if isinstance(value, list) else json.dumps(value), encoding="utf-8")
 
 
+class HarnessSettingsTest(unittest.TestCase):
+    def test_every_harness_defines_valid_settings(self):
+        for name, entry in cmd.HARNESSES.items():
+            with self.subTest(harness=name, setting='settings'):
+                self.assertIn('settings', entry)
+                self.assertIsInstance(entry['settings'], dict)
+            for key, spec in entry.get('settings', {}).items():
+                with self.subTest(harness=name, setting=key):
+                    self.assertIsInstance(spec, dict)
+                    self.assertIsInstance(spec['label'], str)
+                    self.assertIn(spec['kind'], ('integer', 'choice', 'tools'))
+                    if 'optional' in spec:
+                        self.assertIsInstance(spec['optional'], bool)
+                    if spec['kind'] == 'integer':
+                        self.assertIs(type(spec['min']), int)
+                        self.assertIs(type(spec['max']), int)
+                        self.assertLessEqual(spec['min'], spec['max'])
+                    if spec['kind'] == 'choice':
+                        self.assertIsInstance(spec['choices'], (tuple, list))
+                        self.assertTrue(spec['choices'])
+                        self.assertTrue(all(isinstance(choice, str) for choice in spec['choices']))
+                        self.assertEqual(len(spec['choices']), len(set(spec['choices'])))
+                    if 'default' in spec:
+                        self.assertEqual(cmd.checked_setting(entry['label'], spec, spec['default']), spec['default'])
+
+
 class CompositionTest(unittest.TestCase):
     def test_anthropic_messages_split_by_part(self):
         body = json.dumps({"system": "S" * 100, "tools": [{"name": "Bash", "input_schema": {}}],
@@ -331,13 +357,6 @@ class ProfileTest(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, '其他 jobs 目录'):
             self.client.request('api/profile/rename', {'id': 'profile-elsewhere', 'name': 'x'})
         self.assertTrue(self.client.request('api/jobs?profile=all')['can_run'])
-
-    def test_a_workbuddy_suite_takes_only_the_run_gates(self):
-        with self.assertRaisesRegex(ValueError, 'WorkBuddy 评测暂不支持这些高级功能：execute_code'):
-            self.manager.launch({'suite': 'workbuddy-code', 'model': 'tokenjoy/test-model', 'tasks': ['x'],
-                                 'attempts': 1, 'concurrency': 1, 'features': ['stall_gate', 'execute_code']})
-        self.assertEqual(profiles.run_features(['stall_gate', 'execute_code'], 'workbuddy-code'), ['stall_gate'])
-        self.assertEqual(profiles.run_features(['execute_code'], 'terminal-bench-2.1'), ['execute_code'])
 
     def test_a_single_run_takes_the_page_default_features(self):
         run = self.client.request('api/runs', {'model': 'tokenjoy/test-model', 'tasks': ['fix-git']})
@@ -763,26 +782,19 @@ class ProfileTest(unittest.TestCase):
         profile = self.client.request('api/profiles/run', self.request(attempts=5))['id']
         record = self.manager.profiles.get(profile)
         receipts = {}
-        for index, (name, runner, extra) in enumerate((('bench-first', 'harbor-registry', {}),
-                                                       ('bench-held', suites.WORKBUDDY, {}),
-                                                       ('bench-stopping', 'harbor-registry', {'stop_pending': True}))):
-            if index < 2:
-                record['items'][index].update(status='running', run=name, concurrency=5,
-                                              started_at=f'2026-11-30T00:00:0{index}+00:00')
-            receipts[name] = {'name': name, 'runner': runner, 'status': 'running', 'concurrency': 5, **extra}
+        for index, (name, extra) in enumerate((('bench-first', {}), ('bench-stopping', {'stop_pending': True}))):
+            record['items'][index].update(status='running', run=name, concurrency=5,
+                                          started_at=f'2026-11-30T00:00:0{index}+00:00')
+            receipts[name] = {'name': name, 'runner': 'harbor-registry', 'status': 'running', 'concurrency': 5, **extra}
             atomic_json(self.manager.records / (name + '.json'), receipts[name])
         self.manager.profiles.save(record)
         live_concurrency.write(self.manager.records / 'bench-first.concurrency', 5)
         try:
-            changed = self.client.request('api/concurrency', {'concurrency': 7})
-            self.assertIn('WorkBuddy 保持并发 5', changed['warning'])
+            self.client.request('api/concurrency', {'concurrency': 7})
             items = self.manager.profiles.get(profile)['items']
             self.assertEqual([i['concurrency'] for i in items], [2, 5])
             self.assertEqual((self.manager.records / 'bench-first.concurrency').read_text(), '2')
 
-            record = self.manager.profiles.get(profile)
-            record['items'][1]['run'] = 'bench-stopping'
-            self.manager.profiles.save(record)
             self.client.request('api/concurrency', {'concurrency': 6})
             self.assertEqual([i['concurrency'] for i in self.manager.profiles.get(profile)['items']], [1, 5])
             self.assertEqual((self.manager.records / 'bench-first.concurrency').read_text(), '1')
@@ -894,59 +906,6 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual((runs[last]['concurrency'], runs[last]['auto_concurrency']), (4, True))
         self.assertEqual((self.manager.records / (last + '.concurrency')).read_text(), 'auto 4')
         self.assertFalse(runs[record['items'][0]['run']]['auto_concurrency'])
-
-    def test_auto_concurrency_is_resolved_per_dataset_at_launch(self):
-        self.manager.profiles.stop()
-        self.manager.profiles._thread.join()
-        created = self.client.request('api/profiles/run', self.request())
-        record = self.manager.profiles.get(created['id'])
-        record['items'][1].update(suites.label('workbuddy-code'))
-        self.manager.profiles.save(record)
-        self.client.request('api/concurrency', {'concurrency': 6, 'auto': True})
-        view = self.client.request('api/profile?id=' + created['id'])
-        self.assertTrue(view['concurrency_setting']['auto_concurrency'])
-        catalog = self.manager.catalog()
-        for suite in catalog['suites']:
-            for executor in suite['executors'].values():
-                executor['reasons'] = []
-        with patch.object(self.manager, 'catalog', return_value=catalog), \
-                patch.object(self.manager, 'node_tasks', return_value=['fix-git']), \
-                patch.object(suites, 'validate_tasks', return_value=['fix-git']):
-            launched = [self.manager.launch({'suite': item['suite'], 'model': 'tokenjoy/test-model',
-                                             'tasks': ['fix-git'], 'concurrency': 6, 'auto_concurrency': True},
-                                            dry_run=True)['auto_concurrency'] for item in view['items']]
-        self.assertEqual(launched, [True, False])
-        stored = self.manager.profiles.get(created['id'])
-        self.assertTrue(all('auto_concurrency' not in item and 'auto_concurrency' not in item['request']
-                            for item in stored['items']))
-
-    def test_saving_concurrency_leaves_active_workbuddy_at_its_starting_value(self):
-        self.manager.profiles.stop()
-        self.manager.profiles._thread.join()
-        profile = self.client.request('api/profiles/run', self.request())['id']
-        record = self.manager.profiles.get(profile)
-        name = 'bench-workbuddy'
-        record['items'][0].update(status='running', run=name, concurrency=10, **suites.label('workbuddy-code'))
-        self.manager.profiles.save(record)
-        receipt = {'name': name, 'runner': suites.WORKBUDDY, 'status': 'running', 'concurrency': 10}
-        path = self.manager.records / (name + '.json')
-        atomic_json(path, receipt)
-        try:
-            changed = self.client.request('api/concurrency', {'concurrency': 4})
-            self.assertEqual(changed['run'], name)
-            self.assertIn('WorkBuddy 保持并发 10', changed['warning'])
-            self.assertEqual(self.manager.profiles.concurrency().limit, 4)
-            self.assertFalse(path.with_suffix('.concurrency').exists())
-            view = self.client.request('api/profile?id=' + profile)
-            self.assertEqual([i.get('concurrency') for i in view['items']], [10, None])
-            self.manager.profiles.advance()
-            self.assertEqual(self.manager.profiles.get(profile)['items'][1]['status'], 'pending')
-        finally:
-            atomic_json(path, {**receipt, 'status': 'finished'})
-        record = self.wait_profile(profile)
-        following = record['items'][1]
-        run = next(r for r in self.manager.runs() if r['name'] == following['run'])
-        self.assertEqual((following['status'], run['concurrency']), ('finished', 1))
 
     def test_queued_dataset_uses_current_capped_value_despite_legacy_request(self):
         self.manager.profiles.stop()
@@ -2114,6 +2073,17 @@ class ProfileTest(unittest.TestCase):
         listed = {x['id']: x for x in self.client.request('api/workbench')['harnesses']}
         self.assertEqual({f['key']: f.get('default') for f in listed['claude-code']['settings']}, CLAUDE_DEFAULTS)
         self.assertEqual([f['key'] for f in listed['pi']['settings']], ['reasoning_effort', 'max_turns'])
+
+    def test_harness_with_no_settings_needs_only_one_registry_entry(self):
+        harness = {'name': 'opencode', 'version': '1.0.0'}
+        entry = {**cmd.HARNESSES['codex'], 'label': 'OpenCode', 'settings': {}}
+        with patch.dict(cmd.HARNESSES, opencode=entry):
+            self.assertEqual(cmd.checked_harness(harness, with_defaults=True), {**harness, 'settings': {}})
+            self.assertEqual(cmd.checked_harness(harness), harness)
+            self.assertEqual(cmd.harness_view({**harness, 'settings': {}})['settings_view'], [])
+            listed = self.client.request('api/workbench')['harnesses']
+            self.assertEqual(listed[-1], {'id': 'opencode', 'label': 'OpenCode',
+                                         'protocol': entry['protocol'], 'settings': []})
 
     def test_agent_settings_are_refused_when_they_are_not_the_harness_own(self):
         self.offer_anthropic_messages()

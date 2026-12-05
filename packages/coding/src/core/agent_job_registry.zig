@@ -23,6 +23,8 @@ const rng = @import("platform").rng;
 const sync = @import("platform").sync;
 const client_mod = @import("metacodes-ai").client;
 const pf = @import("metacodes-ai").api.provider_factory;
+const credential_mod = @import("metacodes-ai").api.credential_cell;
+const image_capability = @import("metacodes-ai").api.image_capability;
 const dialect_mod = @import("metacodes-ai").api.dialect;
 const types_mod = @import("metacodes-ai").types;
 const json_mod = @import("metacodes-ai").json;
@@ -325,6 +327,7 @@ fn dupeUtf8Preview(a: std.mem.Allocator, bytes: []const u8, max: usize) ![]u8 {
 /// 启动后台 job 所需的全部参数。调用方(agent.zig)填好后交给 spawnBackground,
 /// 由 registry 内部 dupe 进堆分配的 JobInput。
 pub const SpawnParams = struct {
+    env: @import("child_environment.zig").ChildEnvironment = .{},
     preview: @import("metacodes-ai").preview.Features = .none,
     harnessmm: bool = false,
     rsi: bool = false,
@@ -339,12 +342,12 @@ pub const SpawnParams = struct {
     /// App 生命周期稳定,借用不拷贝。
     agents: ?*const AgentSet = null,
     dyn_registry: ?*const DynRegistry = null,
+    resource_lease: ?@import("../tools/context.zig").ResourceLease = null,
+    request_gate: ?@import("request_gate.zig").Gate = null,
     skills: ?*const SkillSet = null,
     agent_depth: u8 = 1,
     max_turns: u32 = 0, // 0 = 用 SpawnOptions 默认
     model_override: ?[]const u8 = null,
-    /// 档位表借用指针(App 生命周期只读表;worker 线程读安全,不 dupe)。
-    model_tiers: ?*const @import("metacodes-ai").api.model_tiers.ProviderTiers = null,
     reasoning_effort_override: ?@import("metacodes-ai").types.ReasoningEffort = null,
     overrides_override: ?@import("metacodes-ai").api.request_overrides.RequestOverrides = null,
     perm_override: ?@import("metacodes-ai").types.PermissionMode = null,
@@ -355,23 +358,6 @@ pub const SpawnParams = struct {
     agent_type: []const u8 = "",
     /// L5:后台 subagent 的宿主能力(通常 skillOnly 投影)。见 HostServices。
     host_services: ?@import("../tools/context.zig").HostServices = null,
-    /// KG 透传(subagent 参与任务 DAG:claim/闭合;真模型 e2e 抓过缺席=KgUnavailable)。
-    /// App 生命周期稳定,借用;KgClient 内部 detail 锁护并发。
-    kg: ?*@import("../kg/client.zig").KgClient = null,
-    kg_projects_dir: []const u8 = "",
-    /// **task#12(安全):sandbox 透传到后台 subagent**——否则后台 Bash 绕过父 sandbox(Linus review
-    /// 抓:同步路径修了、后台路径漏了,同 KG 字段的两构造点陷阱)。sandbox 指针借 App 生命周期(稳定,
-    /// App.deinit 先 join jobs);cwd_abs/home_dir/additional_dirs 由 JobInput 深拷贝(additional_dirs 会被
-    /// /add-dir realloc,借用悬挂 → 快照)。
-    sandbox: ?*const @import("metacodes-guard").sandbox.config.SandboxSettings = null,
-    cwd_abs: []const u8 = "",
-    home_dir: []const u8 = "",
-    /// Host state root; job-owned copy in JobInput (survives the parent turn).
-    state_root: []const u8 = "",
-    artifact_root: []const u8 = "",
-    tool_result_metrics: ?*@import("tool_result_metrics.zig").Metrics = null,
-    file_change_journal: ?*@import("metacodes-guard").core.file_change.Journal = null,
-    additional_dirs: []const []const u8 = &.{},
     /// AgentDef.mcpServers 过滤后的 session 视图；registry 复制外层 slice，entry 本体借 App。
     mcp_sessions: []const @import("mcp_session.zig").McpSessionEntry = &.{},
     /// AgentDef.isolation=worktree 所有权；spawnBackground consume-on-call。
@@ -383,6 +369,7 @@ pub const SpawnParams = struct {
 
 /// 线程拥有的输入。线程结束时自行 cleanup(free dupe + client/io deinit + destroy)。
 const JobInput = struct {
+    env: @import("child_environment.zig").ChildEnvironment,
     allocator: std.mem.Allocator,
     entry: *JobEntry,
     session: SessionId,
@@ -396,7 +383,6 @@ const JobInput = struct {
     project_dir: []u8,
     parent_model: []u8,
     model_override: ?[]u8,
-    model_tiers: ?*const @import("metacodes-ai").api.model_tiers.ProviderTiers,
     reasoning_effort_override: ?@import("metacodes-ai").types.ReasoningEffort,
     // 值拷贝:
     permission_ctx: permission_mod.PermissionContext,
@@ -410,20 +396,10 @@ const JobInput = struct {
     // 借用(App 生命周期):
     agents: ?*const AgentSet,
     dyn_registry: ?*const DynRegistry,
+    resource_lease: ?@import("../tools/context.zig").ResourceLease,
+    request_gate: ?@import("request_gate.zig").Gate = null,
     skills: ?*const SkillSet,
     host_services: ?@import("../tools/context.zig").HostServices,
-    kg: ?*@import("../kg/client.zig").KgClient,
-    kg_projects_dir: []const u8,
-    // task#12:sandbox 借 App 生命周期(App.deinit 先 join jobs,指针稳定);cwd_abs/home_dir/additional_dirs
-    // 深拷贝(job-owned;additional_dirs 深拷贝外层+每条,防 /add-dir realloc 悬挂)。cleanup 释放。
-    sandbox: ?*const @import("metacodes-guard").sandbox.config.SandboxSettings,
-    cwd_abs: []u8,
-    home_dir: []u8,
-    state_root: []u8,
-    artifact_root: []u8,
-    tool_result_metrics: ?*@import("tool_result_metrics.zig").Metrics,
-    file_change_journal: ?*@import("metacodes-guard").core.file_change.Journal,
-    additional_dirs: [][]u8,
     memdir_owned: []u8,
     mcp_sessions_owned: []@import("mcp_session.zig").McpSessionEntry,
     worktree: ?@import("../agents/isolation.zig").Worktree,
@@ -452,6 +428,8 @@ const JobInput = struct {
 
     fn cleanup(self: *JobInput) void {
         const a = self.allocator;
+        defer a.destroy(self);
+        defer if (self.resource_lease) |lease| lease.release();
         a.free(self.prompt);
         a.free(self.system_prompt);
         for (self.desc_copies) |d| a.free(d);
@@ -459,12 +437,7 @@ const JobInput = struct {
         a.free(self.tool_defs_owned);
         a.free(self.project_dir);
         a.free(self.parent_model);
-        a.free(self.cwd_abs); // task#12
-        a.free(self.home_dir);
-        a.free(self.state_root);
-        a.free(self.artifact_root);
-        for (self.additional_dirs) |d| a.free(d);
-        a.free(self.additional_dirs);
+        self.env.deinit(a);
         a.free(self.memdir_owned);
         a.free(self.mcp_sessions_owned);
         if (self.worktree) |*wt| {
@@ -475,7 +448,6 @@ const JobInput = struct {
         if (self.prebuilt_conversation) |*c| c.deinit(); // 仅 spawn 失败回滚命中(jobThreadMain 成功路径已 move 置 null)
         if (self.active_skill_owned) |*skill| skill.deinit();
         self.owned.deinit();
-        a.destroy(self);
     }
 };
 
@@ -513,7 +485,61 @@ pub const AgentJobRegistry = struct {
     /// per-job provider 的正文阶段流空闲上限平覆盖;null = env/按 max_tokens 自动。测试注入小值。
     stream_body_idle_timeout_ms: ?u64 = null,
     token_renewal: client_mod.TokenRenewal = .{},
+    credential_cell: ?*credential_mod.Cell = null,
+    capability_declarations: image_capability.Declarations = .{},
+    ask_host_off_run_thread: bool = true,
     seq: u32 = 0,
+
+    pub const Endpoint = struct {
+        credential: credential_mod.Credential,
+        base_url: ?[]const u8,
+        model: []const u8,
+        provider_kind: types_mod.ProviderKind,
+        openai_protocol: types_mod.OpenAIProtocol = .chat_completions,
+        auth_scheme: ?@import("metacodes-ai").provider.credential.AuthScheme = null,
+        dialect: dialect_mod.DialectDeclaration = .{},
+    };
+
+    pub const Route = struct {
+        endpoint: Endpoint,
+        dialect_resolver: dialect_mod.Resolver = .builtin(),
+        limits: ?@import("metacodes-ai").api.model_limits.ModelLimitsSource = null,
+        token_renewal: client_mod.TokenRenewal = .{},
+        capability_declarations: image_capability.Declarations = .{},
+        ask_host_off_run_thread: bool = true,
+    };
+
+    pub fn initForRoute(route: Route) error{OutOfMemory}!AgentJobRegistry {
+        const endpoint = route.endpoint;
+        var registry = try initWithDialectResolver(std.heap.c_allocator, fixedKey(endpoint.credential), endpoint.base_url, endpoint.model, endpoint.provider_kind, endpoint.openai_protocol, route.dialect_resolver);
+        errdefer registry.deinit();
+        if (route.limits) |limits| try registry.installLimits(limits);
+        registry.auth_scheme = endpoint.auth_scheme;
+        registry.dialect = endpoint.dialect;
+        registry.credential_cell = credentialCell(endpoint.credential);
+        registry.token_renewal = route.token_renewal;
+        registry.capability_declarations = route.capability_declarations;
+        registry.ask_host_off_run_thread = route.ask_host_off_run_thread;
+        return registry;
+    }
+
+    fn fixedKey(credential: credential_mod.Credential) []const u8 {
+        return switch (credential) {
+            .fixed => |bytes| bytes,
+            .replaceable => "",
+        };
+    }
+
+    fn credentialCell(credential: credential_mod.Credential) ?*credential_mod.Cell {
+        return switch (credential) {
+            .fixed => null,
+            .replaceable => |cell| cell,
+        };
+    }
+
+    fn routeCredential(self: *const AgentJobRegistry) credential_mod.Credential {
+        return if (self.credential_cell) |cell| .{ .replaceable = cell } else .{ .fixed = self.api_key };
+    }
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -583,16 +609,13 @@ pub const AgentJobRegistry = struct {
         // that catalog; keeping the lock across the clone prevents a caller
         // racing close from reading the borrowed catalog after teardown starts.
         self.listLock();
-        if (self.closing) {
-            self.listUnlock();
-            return error.RegistryClosed;
-        }
-        var snapshot: ?@import("metacodes-ai").api.catalog.Catalog = null;
-        if (source.catalog) |catalog| snapshot = catalog.clone(self.allocator) catch |err| {
-            self.listUnlock();
-            return err;
-        };
         defer self.listUnlock();
+        if (self.closing) return error.RegistryClosed;
+        try self.installLimits(source);
+    }
+
+    fn installLimits(self: *AgentJobRegistry, source: @import("metacodes-ai").api.model_limits.ModelLimitsSource) error{OutOfMemory}!void {
+        const snapshot: ?@import("metacodes-ai").api.catalog.Catalog = if (source.catalog) |catalog| try catalog.clone(self.allocator) else null;
         if (self.catalog_snapshot) |*old| old.deinit();
         self.catalog_snapshot = snapshot;
         self.limits = source;
@@ -621,26 +644,20 @@ pub const AgentJobRegistry = struct {
     ///
     /// One call, because these fields are one decision: a registry holding this
     /// provider's key while still pointing at the previous provider's endpoint
-    /// would send the credential to the wrong vendor. Both allocations happen
+    /// would send the credential to the wrong vendor. Every allocation happens
     /// before the swap, so a failure leaves the previous route completely
     /// intact. Jobs already running keep the provider they were constructed
     /// with; this affects the ones spawned next.
-    pub fn setRoute(
-        self: *AgentJobRegistry,
-        api_key: []const u8,
-        base_url: ?[]const u8,
-        provider_kind: types_mod.ProviderKind,
-        openai_protocol: types_mod.OpenAIProtocol,
-        auth_scheme: ?@import("metacodes-ai").provider.credential.AuthScheme,
-        dialect: dialect_mod.DialectDeclaration,
-    ) !void {
-        const key_owned = try self.allocator.dupe(u8, api_key);
+    pub fn setRoute(self: *AgentJobRegistry, endpoint: Endpoint) error{ OutOfMemory, RegistryClosed }!void {
+        const key_owned = try self.allocator.dupe(u8, fixedKey(endpoint.credential));
         errdefer {
             @memset(key_owned, 0);
             self.allocator.free(key_owned);
         }
-        const url_owned: ?[]u8 = if (base_url) |url| try self.allocator.dupe(u8, url) else null;
+        const url_owned: ?[]u8 = if (endpoint.base_url) |url| try self.allocator.dupe(u8, url) else null;
         errdefer if (url_owned) |url| self.allocator.free(url);
+        const model_owned = try self.allocator.dupe(u8, endpoint.model);
+        errdefer self.allocator.free(model_owned);
 
         self.listLock();
         if (self.closing) {
@@ -650,15 +667,19 @@ pub const AgentJobRegistry = struct {
         defer self.listUnlock();
         const old_key = self.api_key;
         const old_url = self.base_url;
+        const old_model = self.model;
         self.api_key = key_owned;
+        self.credential_cell = credentialCell(endpoint.credential);
         self.base_url = url_owned;
-        self.provider_kind = provider_kind;
-        self.openai_protocol = openai_protocol;
-        self.auth_scheme = auth_scheme;
-        self.dialect = dialect;
+        self.model = model_owned;
+        self.provider_kind = endpoint.provider_kind;
+        self.openai_protocol = endpoint.openai_protocol;
+        self.auth_scheme = endpoint.auth_scheme;
+        self.dialect = endpoint.dialect;
         @memset(old_key, 0);
         self.allocator.free(old_key);
         if (old_url) |url| self.allocator.free(url);
+        self.allocator.free(old_model);
     }
 
     fn listLock(self: *AgentJobRegistry) void {
@@ -829,15 +850,15 @@ pub const AgentJobRegistry = struct {
         // construction so setRoute/setApiKey/setModel cannot free or replace
         // these slices mid-call.
         self.listLock();
-        var owned = pf.makeProviderOwningRoute(
+        var owned = pf.makeProviderOwningRouteFor(
             self.allocator,
             self.provider_kind,
-            self.api_key,
+            self.routeCredential(),
             self.model,
             self.base_url,
             self.openai_protocol,
             self.dialect_resolver,
-            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = self.limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal },
+            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = self.limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal, .capability_declarations = self.capability_declarations },
         ) catch |err| {
             self.listUnlock();
             return err;
@@ -872,23 +893,8 @@ pub const AgentJobRegistry = struct {
         errdefer if (!committed) a.free(pmodel_owned);
         const mover_owned: ?[]u8 = if (p.model_override) |m| try a.dupe(u8, m) else null;
         errdefer if (!committed) if (mover_owned) |m| a.free(m);
-        // task#12:sandbox 快照(cwd_abs/home_dir dupe;additional_dirs 深拷贝防 /add-dir realloc 悬挂)。
-        const cwd_owned = try a.dupe(u8, p.cwd_abs);
-        errdefer if (!committed) a.free(cwd_owned);
-        const home_owned = try a.dupe(u8, p.home_dir);
-        errdefer if (!committed) a.free(home_owned);
-        const state_root_owned = try a.dupe(u8, p.state_root);
-        errdefer if (!committed) a.free(state_root_owned);
-        const artifact_root_owned = try a.dupe(u8, p.artifact_root);
-        errdefer if (!committed) a.free(artifact_root_owned);
-        const adirs_owned = try a.alloc([]u8, p.additional_dirs.len);
-        errdefer if (!committed) a.free(adirs_owned);
-        var nad: usize = 0;
-        errdefer if (!committed) for (adirs_owned[0..nad]) |d| a.free(d);
-        for (p.additional_dirs, 0..) |d, di| {
-            adirs_owned[di] = try a.dupe(u8, d);
-            nad = di + 1;
-        }
+        var env_owned = try p.env.clone(a);
+        errdefer if (!committed) env_owned.deinit(a);
         const memdir_owned = try a.dupe(u8, p.permission_ctx.memdir_abs);
         errdefer if (!committed) a.free(memdir_owned);
         const mcp_sessions_owned = try a.dupe(@import("mcp_session.zig").McpSessionEntry, p.mcp_sessions);
@@ -898,11 +904,14 @@ pub const AgentJobRegistry = struct {
         permission_owned.allocator = a;
         permission_owned.session = p.session;
         permission_owned.memdir_abs = memdir_owned;
-        permission_owned.match_ctx.cwd = cwd_owned;
+        permission_owned.match_ctx.cwd = env_owned.cwd_abs;
         permission_owned.match_ctx.project_root = pdir_owned;
-        permission_owned.match_ctx.home = home_owned;
-        permission_owned.match_ctx.additional_dirs = adirs_owned;
+        permission_owned.match_ctx.home = env_owned.home_dir;
+        permission_owned.match_ctx.additional_dirs = env_owned.additional_dirs;
         permission_owned.match_ctx.alloc = a;
+        if (!self.ask_host_off_run_thread) permission_owned.ui_requester = null;
+        const resource_lease = if (p.resource_lease) |lease| try lease.fork(&permission_owned) else null;
+        errdefer if (!committed) if (resource_lease) |lease| lease.release();
 
         var active_skill_owned: ?ActiveSkillState = if (p.permission_ctx.active_skill) |skill|
             try ActiveSkillState.initFromPolicyFrame(a, skill.skill_name, skill.policy_frame)
@@ -911,6 +920,7 @@ pub const AgentJobRegistry = struct {
         errdefer if (!committed) if (active_skill_owned) |*skill| skill.deinit();
 
         input.* = .{
+            .env = env_owned,
             .allocator = a,
             .entry = entry,
             .session = p.session,
@@ -921,7 +931,6 @@ pub const AgentJobRegistry = struct {
             .project_dir = pdir_owned,
             .parent_model = pmodel_owned,
             .model_override = mover_owned,
-            .model_tiers = p.model_tiers,
             .reasoning_effort_override = p.reasoning_effort_override,
             .permission_ctx = permission_owned,
             .perm_override = p.perm_override,
@@ -933,18 +942,10 @@ pub const AgentJobRegistry = struct {
             .max_turns = p.max_turns,
             .agents = p.agents,
             .dyn_registry = p.dyn_registry,
+            .resource_lease = resource_lease,
+            .request_gate = p.request_gate,
             .skills = p.skills,
             .host_services = p.host_services,
-            .kg = p.kg,
-            .kg_projects_dir = p.kg_projects_dir,
-            .sandbox = p.sandbox, // task#12:borrow(App-lifetime)
-            .cwd_abs = cwd_owned,
-            .home_dir = home_owned,
-            .state_root = state_root_owned,
-            .artifact_root = artifact_root_owned,
-            .tool_result_metrics = p.tool_result_metrics,
-            .file_change_journal = p.file_change_journal,
-            .additional_dirs = adirs_owned,
             .memdir_owned = memdir_owned,
             .mcp_sessions_owned = mcp_sessions_owned,
             .worktree = p.worktree,
@@ -1412,15 +1413,15 @@ pub const AgentJobRegistry = struct {
         if (self.closing) return error.RegistryClosed;
         var limits = self.limits;
         if (limits) |*value| value.catalog = if (self.catalog_snapshot) |*catalog| catalog else null;
-        return pf.makeProviderOwningRoute(
+        return pf.makeProviderOwningRouteFor(
             std.heap.c_allocator,
             self.provider_kind,
-            self.api_key,
+            self.routeCredential(),
             self.model,
             self.base_url,
             self.openai_protocol,
             self.dialect_resolver,
-            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal },
+            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal, .capability_declarations = self.capability_declarations },
         );
     }
 
@@ -1726,6 +1727,7 @@ fn jobThreadMain(input: *JobInput) void {
     };
 
     const opts = subagent.SpawnOptions{
+        .env = input.env,
         .max_turns = if (input.max_turns > 0) input.max_turns else 20,
         .session = input.session,
         .system_prompt = if (input.system_prompt.len > 0) input.system_prompt else null,
@@ -1735,26 +1737,17 @@ fn jobThreadMain(input: *JobInput) void {
         .rsi = input.rsi,
         .rsi_policy = input.rsi_policy,
         .dyn_registry = input.dyn_registry,
+        .resource_lease = input.resource_lease,
+        .request_gate = input.request_gate,
+        .skills_set = input.skills,
         .tool_defs_override = input.tool_defs_owned,
         .execution_policy = child_tool_policy.executionPolicy(),
         .permission_mode_override = input.perm_override,
         .model_override = input.model_override,
-        .model_tiers = input.model_tiers,
         .reasoning_effort_override = input.reasoning_effort_override,
         .host_services = input.host_services,
         .project_dir = input.project_dir,
         .agent_jobs = input.registry, // 允许嵌套后台
-        .kg = input.kg,
-        .kg_projects_dir = input.kg_projects_dir,
-        // task#12:后台 subagent 继承父 sandbox(否则 Bash 绕过用户 sandbox 配置)。
-        .sandbox = input.sandbox,
-        .cwd_abs = input.cwd_abs,
-        .home_dir = input.home_dir,
-        .state_root = input.state_root,
-        .artifact_root = input.artifact_root,
-        .tool_result_metrics = input.tool_result_metrics,
-        .file_change_journal = input.file_change_journal,
-        .additional_dirs = input.additional_dirs,
         .mcp_sessions = &input.mcp_sessions_owned,
         // Ctrl+B 转后台:move 预建对话给 spawnAgentSink(它 defer deinit)。**move 后立即置 null**:
         // 单一所有者不变式——此后只有 opts/spawnAgentSink 持有,input.cleanup 不再 deinit(防 double-free)。
@@ -1828,7 +1821,7 @@ test "AgentJobRegistry mutators reject a closing registry" {
 
     try testing.expectError(error.RegistryClosed, reg.setModel("new-model"));
     try testing.expectError(error.RegistryClosed, reg.setApiKey("new-key"));
-    try testing.expectError(error.RegistryClosed, reg.setRoute("new-key", null, .anthropic, .chat_completions, null, .{}));
+    try testing.expectError(error.RegistryClosed, reg.setRoute(.{ .credential = .{ .fixed = "new-key" }, .base_url = null, .model = "new-model", .provider_kind = .anthropic }));
     try testing.expectError(error.RegistryClosed, reg.setLimits(.{}));
     try testing.expectError(error.RegistryClosed, reg.makeProvider());
 }
@@ -2031,9 +2024,11 @@ test "spawnBackground committed-flag:input.* 建好后失败也无泄漏(Failing
             .desc = "main",
             .agent_type = "main",
             // task#12:非空 additional_dirs → 驱动深拷贝循环中途失败,验 nad 计数回滚无泄漏。
-            .cwd_abs = "/cwd",
-            .home_dir = "/home",
-            .additional_dirs = &.{ "/dir/a", "/dir/b" },
+            .env = .{
+                .cwd_abs = "/cwd",
+                .home_dir = "/home",
+                .additional_dirs = &.{ "/dir/a", "/dir/b" },
+            },
             .prebuilt_conversation = copy,
         });
         // **硬警报**(Linus):本扫描区间(1..13)按设计 fail_index 永远落在 Thread.spawn 之前 → 必失败。
@@ -2133,27 +2128,25 @@ test "task#18: drainNewlyDone 排终态 job 一次(done_emitted 防重复)+ 跳 
     try std.testing.expectEqual(@as(usize, 0), second.len);
 }
 
-test "issue #16: setRoute moves key, endpoint, and transport together" {
+test "issue #16: setRoute moves key, endpoint, transport and model together" {
     const a = std.testing.allocator;
     var reg = try AgentJobRegistry.init(a, "old-key", "https://old.invalid", "old-model", .anthropic);
     defer reg.deinit();
 
-    try reg.setRoute(
-        "new-key",
-        "https://new.invalid/api/coding/paas/v4",
-        .openai,
-        .chat_completions,
-        .{ .api_key_header = "x-api-key" },
-        .{ .route = .glm },
-    );
+    try reg.setRoute(.{
+        .credential = .{ .fixed = "new-key" },
+        .base_url = "https://new.invalid/api/coding/paas/v4",
+        .model = "new-model",
+        .provider_kind = .openai,
+        .auth_scheme = .{ .api_key_header = "x-api-key" },
+        .dialect = .{ .route = .glm },
+    });
     try std.testing.expectEqualStrings("new-key", reg.api_key);
     try std.testing.expectEqual(dialect_mod.Vendor.glm, reg.dialect.route.?);
     try std.testing.expectEqualStrings("https://new.invalid/api/coding/paas/v4", reg.base_url.?);
     try std.testing.expectEqual(types_mod.ProviderKind.openai, reg.provider_kind);
     try std.testing.expect(reg.auth_scheme != null);
-    // The model is a separate decision with its own seam; setRoute must not
-    // silently reset it.
-    try std.testing.expectEqualStrings("old-model", reg.model);
+    try std.testing.expectEqualStrings("new-model", reg.model);
 }
 
 test "issue #16: a failed setRoute leaves the previous route completely intact" {
@@ -2161,26 +2154,24 @@ test "issue #16: a failed setRoute leaves the previous route completely intact" 
     var reg = try AgentJobRegistry.init(a, "old-key", "https://old.invalid", "old-model", .anthropic);
     defer reg.deinit();
 
-    // Fail on the *second* allocation, so the key has already been duped: the
-    // swap must still not have happened. A registry holding the new key while
-    // pointing at the old endpoint would send the credential to the wrong
-    // vendor, which is the whole reason these move together.
-    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 1 });
-    reg.allocator = failing.allocator();
-    try std.testing.expectError(error.OutOfMemory, reg.setRoute(
-        "new-key",
-        "https://new.invalid",
-        .openai,
-        .chat_completions,
-        null,
-        .{ .route = .deepseek },
-    ));
-    reg.allocator = a;
+    for (0..3) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+        reg.allocator = failing.allocator();
+        try std.testing.expectError(error.OutOfMemory, reg.setRoute(.{
+            .credential = .{ .fixed = "new-key" },
+            .base_url = "https://new.invalid",
+            .model = "new-model",
+            .provider_kind = .openai,
+            .dialect = .{ .route = .deepseek },
+        }));
+        reg.allocator = a;
 
-    try std.testing.expectEqualStrings("old-key", reg.api_key);
-    try std.testing.expectEqualStrings("https://old.invalid", reg.base_url.?);
-    try std.testing.expectEqual(types_mod.ProviderKind.anthropic, reg.provider_kind);
-    try std.testing.expect(reg.dialect.bound() == null);
+        try std.testing.expectEqualStrings("old-key", reg.api_key);
+        try std.testing.expectEqualStrings("https://old.invalid", reg.base_url.?);
+        try std.testing.expectEqualStrings("old-model", reg.model);
+        try std.testing.expectEqual(types_mod.ProviderKind.anthropic, reg.provider_kind);
+        try std.testing.expect(reg.dialect.bound() == null);
+    }
 }
 
 test "AgentJobRegistry provider inherits and defaults its model limits" {
@@ -2217,8 +2208,7 @@ test "a child provider keeps its route after setRoute and setModel free the regi
     var child = try reg.makeProvider();
     defer child.deinit();
 
-    try reg.setRoute("second-key", "http://127.0.0.1:9/second/v1/messages", .anthropic, .chat_completions, null, .{});
-    try reg.setModel("second-model");
+    try reg.setRoute(.{ .credential = .{ .fixed = "second-key" }, .base_url = "http://127.0.0.1:9/second/v1/messages", .model = "second-model", .provider_kind = .anthropic });
 
     const client = child.anthropicClient().?;
     const header = try client.credential.header(a, null);

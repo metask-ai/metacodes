@@ -15,7 +15,9 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
-from bench.harbor.profiling import StreamMetrics, TimingRelay, routed_config, usage_values
+from bench.harbor.profiling import (HOST_TRUST_BUNDLE, JUDGE_TOKEN_ENV, TRUST_BUNDLE, StreamMetrics,
+                                    TimingRelay, relay_wiring, routed_config, usage_values)
+from bench.harbor.smoke import harbor_command
 from bench.harbor.bench import data
 from bench.harbor.bench.workbench import Workbench
 from bench.harbor.viewer import server
@@ -25,6 +27,72 @@ from bench.tests.test_harbor_viewer import _job, _trial, _write
 
 def sse(value):
     return b'data: ' + json.dumps(value).encode() + b'\n\n'
+
+
+class RelayWiringTest(unittest.TestCase):
+    def test_without_relay_leaves_arguments_and_environment_unchanged(self):
+        argv, apply_env = relay_wiring()
+        env = {'OPENAI_API_KEY': 'host-key', 'SSL_CERT_FILE': '/host-ca.pem'}
+        before = dict(env)
+        apply_env(env)
+        self.assertEqual(argv, [])
+        self.assertEqual(env, before)
+
+    def test_relay_without_judge_sets_only_agent_arguments(self):
+        argv, apply_env = relay_wiring('https://relay.example:443', '/missing-ca.pem')
+        env = {'OPENAI_API_KEY': 'host-key', 'SSL_CERT_FILE': '/host-ca.pem'}
+        before = dict(env)
+        apply_env(env)
+        self.assertEqual(argv, ['--allow-agent-host', 'relay.example', '--ak',
+                                'metrics_proxy=https://relay.example:443', '--ak', 'metrics_ca=/missing-ca.pem'])
+        self.assertEqual(env, before)
+
+    def test_judge_routes_and_environment_share_the_relay_certificate(self):
+        judge = {'model': 'echo', 'env': {'api_key': 'OPENAI_API_KEY', 'base_url': 'OPENAI_BASE_URL',
+                                        'model': 'JUDGE_MODEL', 'ca_file': 'JUDGE_CA'}}
+        with tempfile.TemporaryDirectory() as directory:
+            ca = Path(directory) / 'ca.pem'
+            ca.write_text('test-relay-ca')
+            argv, apply_env = relay_wiring('https://relay.example/', ca, judge, 'AGENT_KEY')
+            self.assertFalse(ca.with_name(HOST_TRUST_BUNDLE).exists())
+            env = {'OPENAI_API_KEY': 'host-key', 'OPENAI_BASE_URL': 'https://host.example',
+                   'JUDGE_MODEL': 'host-model', 'AGENT_KEY': 'mcb-agent', JUDGE_TOKEN_ENV: 'mcb-judge'}
+            apply_env(env)
+            self.assertEqual(argv, ['--allow-agent-host', 'relay.example', '--ak',
+                                    'metrics_proxy=https://relay.example/', '--ak', 'metrics_ca=' + str(ca),
+                                    '--ve', 'OPENAI_API_KEY=${' + JUDGE_TOKEN_ENV + '}',
+                                    '--ve', 'OPENAI_BASE_URL=https://relay.example/bench-judge/v1',
+                                    '--ve', 'JUDGE_MODEL=echo', '--ve', 'JUDGE_CA=' + TRUST_BUNDLE])
+            bundle = ca.with_name(HOST_TRUST_BUNDLE)
+            self.assertEqual(env, {'AGENT_KEY': 'mcb-agent', JUDGE_TOKEN_ENV: 'mcb-judge',
+                                   'SSL_CERT_FILE': str(bundle)})
+            self.assertTrue(bundle.read_text().endswith('\ntest-relay-ca'))
+
+    def test_each_judge_variable_preserves_a_shared_agent_key(self):
+        judge = {'model': 'echo', 'env': {'api_key': 'OPENAI_API_KEY', 'base_url': 'OPENAI_BASE_URL',
+                                        'model': 'JUDGE_MODEL'}}
+        for key_env in judge['env'].values():
+            with self.subTest(key_env=key_env):
+                _, apply_env = relay_wiring(judge=judge, key_env=key_env)
+                env = dict.fromkeys(judge['env'].values(), 'host-value')
+                env[key_env] = 'mcb-agent'
+                apply_env(env)
+                self.assertEqual(env, {key_env: 'mcb-agent'})
+
+    def test_ipv6_allowlist_uses_the_unbracketed_host(self):
+        argv, _ = relay_wiring('https://[2001:db8::1]:42667')
+        self.assertEqual(argv, ['--allow-agent-host', '2001:db8::1', '--ak',
+                                'metrics_proxy=https://[2001:db8::1]:42667'])
+
+    def test_smoke_preserves_its_command_with_and_without_an_ipv6_relay(self):
+        options = {'harbor': 'harbor', 'bundle': Path('/bundle'), 'config': Path('/provider.json'),
+                   'jobs_dir': Path('/jobs'), 'job_name': 'smoke'}
+        base = harbor_command(**options)
+        self.assertNotIn('--allow-agent-host', base)
+        self.assertFalse(any(value.startswith(('metrics_ca=', 'metrics_proxy=')) for value in base))
+        self.assertEqual(harbor_command(**options, metrics_proxy='https://[::1]:42667', metrics_ca='/ca.pem'),
+                         base + ['--allow-agent-host', '::1', '--ak', 'metrics_proxy=https://[::1]:42667',
+                                 '--ak', 'metrics_ca=/ca.pem'])
 
 
 class StreamTest(unittest.TestCase):
@@ -86,6 +154,55 @@ class StreamTest(unittest.TestCase):
 
 
 class RelayTest(unittest.TestCase):
+    def test_prefixed_upstream_preserves_fixed_endpoints_and_credentials(self):
+        seen = []
+
+        class Provider(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.reply()
+
+            def do_POST(self):
+                self.reply()
+
+            def reply(self):
+                body = self.rfile.read(int(self.headers.get('Content-Length', '0')))
+                seen.append((self.command, self.path, self.headers['Authorization'], body))
+                self.send_response(200)
+                self.send_header('Content-Length', '2')
+                self.end_headers()
+                self.wfile.write(b'{}')
+
+            def log_message(self, *_args):
+                pass
+
+        upstream = ThreadingHTTPServer(('127.0.0.1', 0), Provider)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+        for base in ('/h200-glm', '/h200-glm/v1'):
+            for model_gateway in (False, True):
+                with self.subTest(base=base, model_gateway=model_gateway), tempfile.TemporaryDirectory() as temp, TimingRelay(
+                        f'http://127.0.0.1:{upstream.server_port}' + base, 'private-key', temp,
+                        bind='127.0.0.1', record=False, model_gateway=model_gateway) as relay:
+                    root = relay.url + ('' if model_gateway else '/task__one')
+                    for endpoint in ('/models', '/messages', '/chat/completions', '/responses'):
+                        body = None if endpoint == '/models' else b'{"input":"echo"}'
+                        request = urllib.request.Request(root + '/v1' + endpoint, data=body,
+                                                         headers={'Authorization': 'Bearer ' + relay.token})
+                        with urllib.request.urlopen(request, timeout=5) as response:
+                            self.assertEqual(response.read(), b'{}')
+                        self.assertEqual(seen[-1], ('GET' if body is None else 'POST',
+                                                  '/h200-glm/v1' + endpoint, 'Bearer private-key', body or b''))
+                    reached = len(seen)
+                    for path in ('/h200-glm/v1/responses', '/v1/../responses', '/v1/%2e%2e/responses', '/v1/files'):
+                        request = urllib.request.Request(root + path, data=b'{}',
+                                                         headers={'Authorization': 'Bearer ' + relay.token})
+                        with self.assertRaises(urllib.error.HTTPError) as caught:
+                            urllib.request.urlopen(request, timeout=5).close()
+                        self.assertEqual(caught.exception.code, 404)
+                        caught.exception.close()
+                    self.assertEqual(len(seen), reached)
+
     def test_idle_tls_connection_does_not_block_other_trials_or_shutdown(self):
         with tempfile.TemporaryDirectory() as temp:
             relay = TimingRelay('http://127.0.0.1:1', 'test-key', temp, bind='127.0.0.1', tls=True)
@@ -323,6 +440,16 @@ class RouteTest(unittest.TestCase):
             self.assertIsNone(problem(good))
             self.assertEqual(upstream_for({'auth_mode': 'provider', 'model': 'p/m', 'provider_config': str(path)}),
                              'https://h.example/v1')
+            self.assertIsNone(problem({'channels': [
+                {'protocol': 'openai_responses', 'base_url': 'https://h.example/h200-glm/v1'},
+                {'protocol': 'anthropic_messages', 'base_url': 'https://h.example/h200-glm'}]}))
+            self.assertIn('路径前缀', problem({'channels': [
+                {'protocol': 'openai_chat', 'base_url': 'https://h.example/first/v1'},
+                {'protocol': 'openai_responses', 'base_url': 'https://h.example/second/v1'}]}))
+            for target in ('https://h.example/a/../v1', 'https://h.example/%2e%2e/v1',
+                           'https://h.example/a//v1', 'https://u:p@h.example/v1', 'https://h.example/v1?token=x'):
+                with self.subTest(target=target):
+                    self.assertIn('base_url', problem({'channels': [{'protocol': 'openai_responses', 'base_url': target}]}))
             self.assertIn('channels', problem({}))
             self.assertIn('base_url', problem({'channels': [{'protocol': 'openai_chat', 'base_url': 'https://h.example/api/v4'}]}))
             self.assertIn('协议', problem({'channels': [{'protocol': 'gemini', 'base_url': 'https://h.example'}]}))
@@ -339,6 +466,24 @@ class RouteTest(unittest.TestCase):
         self.assertEqual(channel['base_url'], 'http://172.17.0.1:1234/task__one/v1')
         self.assertEqual(channel['protocol'], 'openai_responses')
         self.assertEqual(original['custom_providers']['p']['channels'][0]['base_url'], 'https://provider.example/v1')
+
+    def test_prefixed_routes_use_canonical_container_endpoints(self):
+        from bench.harbor.command import HARNESSES, relay_base_url
+
+        original = {'custom_providers': {'p': {'channels': [
+            {'protocol': 'openai_chat', 'base_url': 'https://provider.example/h200-glm/v1'},
+            {'protocol': 'openai_responses', 'base_url': 'https://provider.example/h200-glm/v1'},
+            {'protocol': 'anthropic_messages', 'base_url': 'https://provider.example/h200-glm'}]}}}
+        changed = routed_config(original, 'p', 'http://172.17.0.1:1234', 'task__one')
+        self.assertEqual([c['base_url'] for c in changed['custom_providers']['p']['channels']],
+                         ['http://172.17.0.1:1234/task__one/v1', 'http://172.17.0.1:1234/task__one/v1',
+                          'http://172.17.0.1:1234/task__one'])
+        for harness, entry in HARNESSES.items():
+            with self.subTest(harness=harness):
+                channel = next(c for c in changed['custom_providers']['p']['channels'] if c['protocol'] == entry['protocol'])
+                self.assertEqual(relay_base_url('http://172.17.0.1:1234/', 'task__one', harness), channel['base_url'])
+        self.assertEqual(original['custom_providers']['p']['channels'][0]['base_url'],
+                         'https://provider.example/h200-glm/v1')
 
 
 class MetricProjectionTest(unittest.TestCase):

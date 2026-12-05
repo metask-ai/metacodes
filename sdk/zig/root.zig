@@ -1,6 +1,9 @@
 //! Typed Zig convenience layer shipped beside the binary ABI. No AgentCore
 //! implementation source is imported (source-free binary consumption).
 
+pub const RequestGateLease = @import("request_gate.zig").Lease;
+pub const RequestGateRequest = @import("request_gate.zig").Request;
+
 pub const types = @import("metask_agentcore_types");
 pub const protocol = @import("metask_agentcore_protocol");
 
@@ -58,6 +61,23 @@ pub const decodeSkillCatalog = protocol.decodeSkillCatalog;
 pub const decodeMcpCatalog = protocol.decodeMcpCatalog;
 pub const decodeSessionDescription = protocol.decodeSessionDescription;
 pub const decodeRestoreReport = protocol.decodeRestoreReport;
+pub const ProviderRefusalKind = protocol.ProviderRefusalKind;
+pub const McpRefusalKind = protocol.McpRefusalKind;
+pub const ProviderRefusal = protocol.ProviderRefusal;
+pub const McpRefusal = protocol.McpRefusal;
+pub const decodeProviderRefusal = protocol.decodeProviderRefusal;
+pub const decodeMcpRefusal = protocol.decodeMcpRefusal;
+pub const AuthRevocation = protocol.AuthRevocation;
+pub const AuthReplaced = protocol.AuthReplaced;
+pub const AuthImportErrorKind = protocol.AuthImportErrorKind;
+pub const AuthHostNotices = protocol.AuthHostNotices;
+pub const AuthMetaskLogout = protocol.AuthMetaskLogout;
+pub const AuthProviderLogout = protocol.AuthProviderLogout;
+pub const AuthLogoutResult = protocol.AuthLogoutResult;
+pub const AuthImportRefusal = protocol.AuthImportRefusal;
+pub const AuthImportResult = protocol.AuthImportResult;
+pub const decodeAuthLogoutResult = protocol.decodeAuthLogoutResult;
+pub const decodeAuthImportResult = protocol.decodeAuthImportResult;
 pub const decodeGoalDocument = protocol.decodeGoalDocument;
 pub const encodeUiResponse = protocol.encodeUiResponse;
 pub const encodeSkillArguments = protocol.encodeSkillArguments;
@@ -148,7 +168,8 @@ pub const Api = struct {
     raw: *const types.ApiV1,
 
     pub fn discover() error{UnsupportedAbi}!Api {
-        const ptr = metask_agentcore_get_api(types.ABI_VERSION_V1) orelse return error.UnsupportedAbi;
+        const ptr = metask_agentcore_get_api(types.ABI_V1_EXTENSIONS) orelse
+            metask_agentcore_get_api(types.ABI_VERSION_V1) orelse return error.UnsupportedAbi;
         return validate(ptr);
     }
 
@@ -170,7 +191,7 @@ pub const Api = struct {
             !validateAuthApi(raw.auth) or !validateProviderApi(raw.provider) or
             !validateModelsApi(raw.models) or !validateAgentsApi(raw.agents) or
             !validateTranscriptApi(raw.transcript) or !validateJobsApi(raw.jobs) or
-            !validateKgApi(raw.kg))
+            !validateKgApi(raw.kg) or !validateTeamworkApi(raw.teamwork))
             return error.UnsupportedAbi;
         return .{ .raw = raw };
     }
@@ -217,6 +238,9 @@ pub const Api = struct {
     pub fn kg(self: Api) KgApi {
         return .{ .raw = self.raw.kg.? };
     }
+    pub fn teamwork(self: Api) TeamworkApi {
+        return .{ .raw = self.raw.teamwork.? };
+    }
     pub fn bufferRelease(self: Api) types.BufferReleaseFnV1 {
         return self.raw.buffer_release.?;
     }
@@ -253,6 +277,11 @@ pub const SessionApi = struct {
     pub fn destroy(self: SessionApi) types.SessionDestroyFnV1 {
         return self.raw.destroy.?;
     }
+    pub fn runInputConstrained(self: SessionApi) ?types.SessionRunInputConstrainedFnV1 {
+        if (self.raw.struct_size < @sizeOf(types.SessionApiV1)) return null;
+        return self.raw.run_input_constrained;
+    }
+
     pub fn runInput(self: SessionApi) types.SessionRunInputFnV1 {
         return self.raw.run_input.?;
     }
@@ -382,6 +411,12 @@ pub const SessionApi = struct {
     pub fn updateCredential(self: SessionApi) types.SessionUpdateCredentialFnV1 {
         return self.raw.update_credential.?;
     }
+    pub fn runShell(self: SessionApi) types.SessionJsonRequestFnV1 {
+        return self.raw.run_shell.?;
+    }
+    pub fn requestBackground(self: SessionApi) types.SessionRequestBackgroundFnV1 {
+        return self.raw.request_background.?;
+    }
 };
 
 pub const SessionControlApi = struct {
@@ -421,6 +456,37 @@ pub const SessionControlApi = struct {
     /// everything after it while idle, so the next Run reruns from there.
     pub fn rewindToUserMessage(self: SessionControlApi) types.SessionRewindToUserMessageFnV1 {
         return self.raw.rewind_to_user_message.?;
+    }
+    pub fn setRunPolicy(self: SessionControlApi) types.SessionJsonRequestFnV1 {
+        return self.raw.set_run_policy.?;
+    }
+    pub fn reloadHooks(self: SessionControlApi) types.SessionJsonRequestFnV1 {
+        return self.raw.reload_hooks.?;
+    }
+    pub fn setReasoningEffort(self: SessionControlApi) types.SessionJsonRequestFnV1 {
+        return self.raw.set_reasoning_effort.?;
+    }
+    pub fn setRoute(self: SessionControlApi) types.SessionJsonRequestFnV1 {
+        return self.raw.set_route.?;
+    }
+    pub fn setAdditionalDirectories(self: SessionControlApi) types.SessionJsonRequestFnV1 {
+        return self.raw.set_additional_directories.?;
+    }
+    pub fn pollEvents(self: SessionControlApi) types.SessionPollEventsFnV1 {
+        return self.raw.poll_events.?;
+    }
+    pub fn appendInput(self: SessionControlApi) types.SessionAppendInputFnV1 {
+        return self.raw.append_input.?;
+    }
+
+    pub fn initialize(self: SessionControlApi) ?types.SessionInitializeFnV1 {
+        if (self.raw.struct_size < @offsetOf(types.SessionControlApiV1, "initialize") + @sizeOf(?types.SessionInitializeFnV1)) return null;
+        return self.raw.initialize;
+    }
+
+    pub fn exportState(self: SessionControlApi) ?types.SessionExportCheckpointFnV1 {
+        if (self.raw.struct_size < @offsetOf(types.SessionControlApiV1, "export_state") + @sizeOf(?types.SessionExportCheckpointFnV1)) return null;
+        return self.raw.export_state;
     }
 };
 
@@ -481,6 +547,9 @@ pub const McpApi = struct {
     }
     pub fn logout(self: McpApi) types.JsonRequestFnV1 {
         return self.raw.logout.?;
+    }
+    pub fn connectConfigured(self: McpApi) types.JsonRequestFnV1 {
+        return self.raw.connect_configured.?;
     }
 };
 
@@ -619,20 +688,22 @@ fn validateRuntimeApi(raw: ?*const types.RuntimeApiV1) bool {
 fn validateSessionApi(raw: ?*const types.SessionApiV1) bool {
     const api = raw orelse return false;
     if (@intFromPtr(api) % @alignOf(types.SessionApiV1) != 0) return false;
-    return api.struct_size == @sizeOf(types.SessionApiV1) and api.reserved0 == 0 and
+    return api.struct_size >= 72 and api.reserved0 == 0 and
         api.create != null and api.destroy != null and api.run_input != null and api.abort != null and
-        api.submit_input != null and api.update_credential != null;
+        api.submit_input != null and api.update_credential != null and api.run_shell != null and
+        api.request_background != null;
 }
 
 fn validateSessionControlApi(raw: ?*const types.SessionControlApiV1) bool {
     const api = raw orelse return false;
     if (@intFromPtr(api) % @alignOf(types.SessionControlApiV1) != 0) return false;
-    return api.struct_size == @sizeOf(types.SessionControlApiV1) and api.reserved0 == 0 and
+    return api.struct_size >= @offsetOf(types.SessionControlApiV1, "initialize") and api.struct_size % @alignOf(types.SessionControlApiV1) == 0 and api.reserved0 == 0 and
         api.restore != null and api.describe != null and api.set_model != null and
         api.update_permission_rules != null and api.compact != null and
         api.abort_compact != null and api.export_checkpoint != null and
         api.set_prompt_profile != null and api.update_permission_mode != null and
-        api.rewind_to_user_message != null;
+        api.rewind_to_user_message != null and api.set_run_policy != null and api.reload_hooks != null and
+        api.set_reasoning_effort != null and api.set_route != null and api.set_additional_directories != null and api.poll_events != null and api.append_input != null;
 }
 
 fn validateSkillApi(raw: ?*const types.SkillApiV1) bool {
@@ -651,7 +722,7 @@ fn validateMcpApi(raw: ?*const types.McpApiV1) bool {
         api.update_selection != null and api.list_configuration != null and
         api.edit_configuration != null and api.begin_login != null and api.poll_login != null and
         api.submit_login_input != null and api.cancel_login != null and api.release_login != null and
-        api.logout != null;
+        api.logout != null and api.connect_configured != null;
 }
 
 pub const ModelsApi = struct {
@@ -705,13 +776,17 @@ pub const TranscriptApi = struct {
     pub fn resolveSessionId(self: TranscriptApi) types.JsonRequestFnV1 {
         return self.raw.resolve_session_id.?;
     }
+    pub fn importSession(self: TranscriptApi) types.JsonRequestFnV1 {
+        return self.raw.import_session.?;
+    }
 };
 
 fn validateTranscriptApi(raw: ?*const types.TranscriptApiV1) bool {
     const api = raw orelse return false;
     if (@intFromPtr(api) % @alignOf(types.TranscriptApiV1) != 0) return false;
     return api.struct_size == @sizeOf(types.TranscriptApiV1) and api.reserved0 == 0 and
-        api.list_sessions != null and api.read_messages != null and api.resolve_session_id != null;
+        api.list_sessions != null and api.read_messages != null and api.resolve_session_id != null and
+        api.import_session != null;
 }
 
 pub const JobsApi = struct {
@@ -726,13 +801,24 @@ pub const JobsApi = struct {
     pub fn cancel(self: JobsApi) types.SessionJsonRequestFnV1 {
         return self.raw.cancel.?;
     }
+    pub fn takeDue(self: JobsApi) types.SessionJsonRequestFnV1 {
+        return self.raw.take_due.?;
+    }
+
+    pub fn listTasks(self: JobsApi) types.SessionJsonRequestFnV1 {
+        return self.raw.list_tasks.?;
+    }
+
+    pub fn stopAll(self: JobsApi) types.SessionStopBackgroundFnV1 {
+        return self.raw.stop_all.?;
+    }
 };
 
 fn validateJobsApi(raw: ?*const types.JobsApiV1) bool {
     const api = raw orelse return false;
     if (@intFromPtr(api) % @alignOf(types.JobsApiV1) != 0) return false;
     return api.struct_size == @sizeOf(types.JobsApiV1) and api.reserved0 == 0 and
-        api.list != null and api.describe != null and api.cancel != null;
+        api.list != null and api.describe != null and api.cancel != null and api.take_due != null and api.list_tasks != null and api.stop_all != null;
 }
 
 pub const KgApi = struct {
@@ -754,6 +840,30 @@ fn validateKgApi(raw: ?*const types.KgApiV1) bool {
     if (@intFromPtr(api) % @alignOf(types.KgApiV1) != 0) return false;
     return api.struct_size == @sizeOf(types.KgApiV1) and api.reserved0 == 0 and
         api.status != null and api.plan_view != null and api.sync != null;
+}
+
+pub const TeamworkApi = struct {
+    raw: *const types.TeamworkApiV1,
+
+    pub fn snapshot(self: TeamworkApi) types.JsonRequestFnV1 {
+        return self.raw.snapshot.?;
+    }
+    pub fn prepare(self: TeamworkApi) types.SessionJsonRequestFnV1 {
+        return self.raw.prepare.?;
+    }
+    pub fn interview(self: TeamworkApi) types.SessionJsonRequestFnV1 {
+        return self.raw.interview.?;
+    }
+    pub fn start(self: TeamworkApi) types.SessionJsonRequestFnV1 {
+        return self.raw.start.?;
+    }
+};
+
+fn validateTeamworkApi(raw: ?*const types.TeamworkApiV1) bool {
+    const api = raw orelse return false;
+    if (@intFromPtr(api) % @alignOf(types.TeamworkApiV1) != 0) return false;
+    return api.struct_size == @sizeOf(types.TeamworkApiV1) and api.reserved0 == 0 and api.snapshot != null and
+        api.prepare != null and api.interview != null and api.start != null;
 }
 
 fn allZero(values: anytype) bool {
@@ -849,4 +959,8 @@ test "Revision 28 SDK rejects Revision 13 through 27 and stale reference roots" 
         stale_reference.abi_revision = revision;
         try std.testing.expectError(error.UnsupportedAbi, Api.validate(&stale_reference));
     }
+}
+
+test {
+    _ = @import("request_gate.zig");
 }

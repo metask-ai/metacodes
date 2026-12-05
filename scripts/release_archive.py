@@ -48,6 +48,7 @@ import unittest
 import zipfile
 import zlib
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path, PurePosixPath
 
 SAFE_COORDINATE = re.compile(r"^[0-9A-Za-z._+-]+$")
@@ -67,7 +68,24 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def sanitized_tar_info(info: tarfile.TarInfo) -> tarfile.TarInfo:
+def is_program(path: Path) -> bool:
+    with path.open("rb") as source:
+        header = source.read(18)
+    if header.startswith(b"#!"):
+        return True
+    if len(header) >= 18 and header[:4] == b"\x7fELF":
+        byte_order = {1: "little", 2: "big"}.get(header[5])
+        return byte_order is not None and int.from_bytes(header[16:18], byte_order) in (2, 3)
+    byte_order = {
+        b"\xfe\xed\xfa\xce": "big", b"\xce\xfa\xed\xfe": "little",
+        b"\xfe\xed\xfa\xcf": "big", b"\xcf\xfa\xed\xfe": "little",
+    }.get(header[:4])
+    if byte_order is not None:
+        return len(header) >= 16 and int.from_bytes(header[12:16], byte_order) in (2, 6)
+    return header[:4] in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca")
+
+
+def sanitized_tar_info(info: tarfile.TarInfo, mode: int = 0o644) -> tarfile.TarInfo:
     """Remove build-host identity and timestamps from a tar member."""
     info.uid = 0
     info.gid = 0
@@ -75,6 +93,7 @@ def sanitized_tar_info(info: tarfile.TarInfo) -> tarfile.TarInfo:
     info.gname = ""
     info.mtime = 0
     info.pax_headers = {}
+    info.mode = 0o755 if info.isdir() else mode
     return info
 
 
@@ -343,10 +362,11 @@ def write_symbols_archive(bundle_root: Path, debug_file: Path, output_dir: Path,
     actual_crc = zlib.crc32(debug_file.read_bytes()) & 0xFFFFFFFF
     if link_crc != actual_crc:
         raise ValueError(f"{debug_file.name} CRC-32 {actual_crc:08x} is not the {link_crc:08x} bin/metacodes links to")
-    return write_immutable(output_dir, f"{bundle.coordinate}-debug", [(debug_file, "bin/metacodes.debug")], as_zip=False)
+    return write_immutable(output_dir, f"{bundle.coordinate}-debug", [(debug_file, "bin/metacodes.debug")], as_zip=False, file_mode=0o644)
 
 
-def write_immutable(output_dir: Path, coordinate: str, members: list[tuple[Path, str]], as_zip: bool) -> tuple[Path, Path]:
+def write_immutable(output_dir: Path, coordinate: str, members: list[tuple[Path, str]], as_zip: bool,
+                    file_mode: int | None = None) -> tuple[Path, Path]:
     """`<coordinate>.zip|.tar.gz` holding each (file, path) under
     `<coordinate>/`, plus its `.sha256` sidecar; never replaced once written."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -369,7 +389,8 @@ def write_immutable(output_dir: Path, coordinate: str, members: list[tuple[Path,
                 filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=ZIP_COMPRESSION_LEVEL
             ) as compressed, tarfile.open(fileobj=compressed, mode="w", format=tarfile.PAX_FORMAT) as archive:
                 for path, relative in members:
-                    archive.add(path, arcname=f"{coordinate}/{relative}", recursive=False, filter=sanitized_tar_info)
+                    mode = file_mode if file_mode is not None else (0o755 if path.is_file() and is_program(path) else 0o644)
+                    archive.add(path, arcname=f"{coordinate}/{relative}", recursive=False, filter=partial(sanitized_tar_info, mode=mode))
 
         digest = sha256_file(temporary)
         if archive_path.exists() or checksum_path.exists():
@@ -412,12 +433,13 @@ COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
 
 def _sdk_fixture(root: Path, target_os: str, target_id: str, version: str = "0.1.0-dev+0123456789ab", revision: int = 26,
-                 commit: str = COMMIT, overrides: dict[str, str] | None = None, architecture: str = "x86_64", abi: str = "gnu") -> Path:
+                 commit: str = COMMIT, overrides: dict[str, str | bytes] | None = None, architecture: str = "x86_64", abi: str = "gnu") -> Path:
     """A bundle whose every member describes one release; `overrides` replaces a
     member's text afterwards, with the manifest digest following it, so a test
     states exactly which file disagrees."""
     bundle = root / "sdk-bundle"
-    library = "metask_agentcore.dll" if target_os == "windows" else "libmetask_agentcore.so"
+    library = ("metask_agentcore.dll" if target_os == "windows" else
+               "libmetask_agentcore.dylib" if target_os == "macos" else "libmetask_agentcore.so")
     members = {
         "include/metask/agentcore.h": f"#define METASK_AGENTCORE_ABI_REVISION {revision}u\n",
         "bindings/zig/src/types.zig": f"pub const ABI_REVISION: u32 = {revision};\n",
@@ -426,14 +448,14 @@ def _sdk_fixture(root: Path, target_os: str, target_id: str, version: str = "0.1
         "bindings/rust/Cargo.toml": f'[package]\nversion = "{version}"\n',
         "bindings/rust/Cargo.lock": f'version = 4\n\n[[package]]\nversion = "{version}"\n',
         "README.md": f"# metask-agentcore {version}\n\nRevision {revision} exposes the tables.\n",
-        f"lib/{library}": f"library {version} {target_id}\n",
+        f"lib/{library}": _program_fixture(target_os, shared=True),
     }
     members.update(overrides or {})
     files = []
-    for relative, text in members.items():
+    for relative, content in members.items():
         payload = bundle.joinpath(*PurePosixPath(relative).parts)
         payload.parent.mkdir(parents=True, exist_ok=True)
-        payload.write_bytes(text.encode("utf-8"))
+        payload.write_bytes(content.encode("utf-8") if isinstance(content, str) else content)
         files.append({"path": relative, "sha256": sha256_file(payload)})
     manifest = {
         "schema_version": 1,
@@ -451,11 +473,11 @@ def _sdk_fixture(root: Path, target_os: str, target_id: str, version: str = "0.1
 
 
 def _cli_fixture(root: Path, target_os: str, target_id: str, version: str, channel: str, dirty: bool = False,
-                 executable_bytes: bytes = b"metacodes") -> Path:
+                 executable_bytes: bytes | None = None) -> Path:
     bundle = root / "cli-bundle"
     executable = bundle / "bin" / ("metacodes.exe" if target_os == "windows" else "metacodes")
     executable.parent.mkdir(parents=True)
-    executable.write_bytes(executable_bytes)
+    executable.write_bytes(_program_fixture(target_os) if executable_bytes is None else executable_bytes)
     manifest = {
         "schema_version": 2,
         "vendor": "metask",
@@ -469,8 +491,8 @@ def _cli_fixture(root: Path, target_os: str, target_id: str, version: str, chann
     return bundle
 
 
-def _elf(sections: dict[str, bytes]) -> bytes:
-    """A 64-bit little-endian ELF holding exactly `sections` (plus the null
+def _elf(sections: dict[str, bytes], elf_type: int = 2, byte_order: str = "<") -> bytes:
+    """A 64-bit ELF holding exactly `sections` (plus the null
     section and .shstrtab), enough for elf_sections()."""
     names = list(sections) + [".shstrtab"]
     shstrtab = b"\0" + b"".join(name.encode() + b"\0" for name in names)
@@ -480,14 +502,25 @@ def _elf(sections: dict[str, bytes]) -> bytes:
         offsets.append((cursor + len(body), len(content)))
         body += content
     shoff = 64 + len(body)
-    headers = struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    headers = struct.pack(f"{byte_order}IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     name_offset = 1
     for name, (offset, size) in zip(names, offsets):
-        headers += struct.pack("<IIQQQQIIQQ", name_offset, 3 if name == ".shstrtab" else 1, 0, 0, offset, size, 0, 0, 1, 0)
+        headers += struct.pack(f"{byte_order}IIQQQQIIQQ", name_offset, 3 if name == ".shstrtab" else 1, 0, 0, offset, size, 0, 0, 1, 0)
         name_offset += len(name) + 1
-    ident = b"\x7fELF" + bytes([2, 1, 1]) + bytes(9)
-    header = ident + struct.pack("<HHIQQQIHHHHHH", 2, 62, 1, 0, 0, shoff, 0, 64, 0, 0, 64, len(names) + 1, len(names))
+    ident = b"\x7fELF" + bytes([2, 1 if byte_order == "<" else 2, 1]) + bytes(9)
+    header = ident + struct.pack(f"{byte_order}HHIQQQIHHHHHH", elf_type, 62, 1, 0, 0, shoff, 0, 64, 0, 0, 64, len(names) + 1, len(names))
     return header + body + headers
+
+
+def _macho(filetype: int = 2, byte_order: str = "<", is_64: bool = True) -> bytes:
+    return struct.pack(f"{byte_order}7I", 0xFEEDFACF if is_64 else 0xFEEDFACE,
+                       0x0100000C if is_64 else 12, 0, filetype, 0, 0, 0) + (bytes(4) if is_64 else b"")
+
+
+def _program_fixture(target_os: str, shared: bool = False) -> bytes:
+    if target_os == "windows":
+        return b"MZfixture"
+    return _macho(filetype=6 if shared else 2) if target_os == "macos" else _elf({}, elf_type=3 if shared else 2)
 
 
 def _build_id_note(build_id: bytes) -> bytes:
@@ -516,6 +549,103 @@ def _symbols_fixture(root: Path, target_os: str = "linux", channel: str = "pre",
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_tar_modes_follow_contents_at_new_paths_independently_of_host_modes(self) -> None:
+        cases = {
+            "new-tool": (_elf({}), 0o755),
+            "script": (b"#!/bin/sh\nexit 0\n", 0o755),
+            "static-library": (b"!<arch>\n", 0o644),
+            "text": (b"release notes\n", 0o644),
+            "empty": (b"", 0o644),
+            "pe": (b"MZfixture", 0o644),
+            "short-elf": (_elf({})[:17], 0o644),
+            "short-macho": (_macho()[:15], 0o644),
+            "invalid-elf-endian": (b"\x7fELF\x02\x00" + _elf({})[6:], 0o644),
+        }
+        for byte_order in ("<", ">"):
+            endian = "little" if byte_order == "<" else "big"
+            for elf_type in (1, 2, 3):
+                cases[f"elf-{endian}-{elf_type}"] = (_elf({}, elf_type, byte_order), 0o644 if elf_type == 1 else 0o755)
+            for is_64 in (False, True):
+                for filetype in (1, 2, 6, 10):
+                    cases[f"macho-{endian}-{is_64}-{filetype}"] = (
+                        _macho(filetype, byte_order, is_64), 0o755 if filetype in (2, 6) else 0o644,
+                    )
+                thin = _macho()
+                fat = struct.pack(f"{byte_order}II", 0xCAFEBABF if is_64 else 0xCAFEBABE, 1)
+                fat += (struct.pack(f"{byte_order}IIQQII", 0x0100000C, 0, 40, len(thin), 0, 0) if is_64 else
+                        struct.pack(f"{byte_order}IIIII", 0x0100000C, 0, 28, len(thin), 0))
+                cases[f"fat-{endian}-{is_64}"] = (fat + thin, 0o755)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bundle = _cli_fixture(root, "linux", "x86_64-linux-gnu", "0.2.0-dev+0123456789ab", "pre")
+            manifest_path = bundle / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            for name, (content, _) in cases.items():
+                path = bundle / "bin" / name
+                path.write_bytes(content)
+                manifest["files"].append({"path": f"bin/{name}", "sha256": sha256_file(path)})
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            archives = []
+            coordinate = load_bundle(bundle, "cli").coordinate
+            for host_mode in (0o644, 0o755):
+                for path in bundle.rglob("*"):
+                    if path.is_file():
+                        path.chmod(host_mode)
+                archive, _ = write_archive(bundle, root / str(host_mode), "cli", None)
+                archives.append(archive.read_bytes())
+                with tarfile.open(archive, "r:gz") as opened:
+                    for name, (content, mode) in cases.items():
+                        with self.subTest(name=name, host_mode=host_mode):
+                            member = opened.getmember(f"{coordinate}/bin/{name}")
+                            self.assertEqual(member.mode, mode)
+                            self.assertEqual(opened.extractfile(member).read(), content)
+            self.assertEqual(*archives)
+            directory = tarfile.TarInfo(f"{coordinate}/bin")
+            directory.type = tarfile.DIRTYPE
+            directory.mode = 0o700
+            self.assertEqual(sanitized_tar_info(directory).mode, 0o755)
+
+    def test_sdk_runner_runtime_is_archived_with_hashes_and_executable_modes(self) -> None:
+        for target_os, target in (("windows", "x86_64-windows-gnu"), ("linux", "x86_64-linux-gnu"), ("macos", "aarch64-macos")):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                suffix = ".exe" if target_os == "windows" else ""
+                library = ("metask_agentcore.dll" if target_os == "windows" else
+                           "libmetask_agentcore.dylib" if target_os == "macos" else "libmetask_agentcore.so")
+                binaries = [f"bin/metacodes-runner{suffix}", f"vendor/tinykg/tinykg{suffix}", f"vendor/tinykg/tinykgd{suffix}", f"lib/{library}"]
+                members = {name: _program_fixture(target_os, shared=name.startswith("lib/")) for name in binaries}
+                members.update({"vendor/tinykg/tinykg.provenance.json": "client receipt\n",
+                                "vendor/tinykg/tinykgd.provenance.json": "daemon receipt\n",
+                                "licenses/tinykg-LICENSE": "license\n"})
+                if target_os in ("windows", "linux"):
+                    binaries.append(f"bin/busybox{suffix}")
+                    members[binaries[-1]] = _program_fixture(target_os)
+                    members["licenses/busybox-LICENSE"] = "license\n"
+                bundle = _sdk_fixture(root, target_os, target, overrides=members)
+                for name in binaries:
+                    (bundle / name).chmod(0o644)
+                for name in members.keys() - set(binaries):
+                    (bundle / name).chmod(0o755)
+                archive, _ = write_archive(bundle, root / "dist", "agentcore", None)
+                coordinate = load_bundle(bundle, "agentcore").coordinate
+                if target_os == "windows":
+                    with zipfile.ZipFile(archive) as opened:
+                        for name, content in members.items():
+                            self.assertEqual(opened.read(f"{coordinate}/{name}"), content.encode() if isinstance(content, str) else content)
+                else:
+                    with tarfile.open(archive, "r:gz") as opened:
+                        for name, content in members.items():
+                            self.assertEqual(opened.extractfile(f"{coordinate}/{name}").read(), content.encode() if isinstance(content, str) else content)
+                        for name in members:
+                            self.assertEqual(opened.getmember(f"{coordinate}/{name}").mode, 0o755 if name in binaries else 0o644)
+                runner = bundle / binaries[0]
+                runner.write_bytes(b"tampered runner")
+                with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                    write_archive(bundle, root / "other", "agentcore", None)
+                runner.unlink()
+                with self.assertRaisesRegex(ValueError, "not a regular file"):
+                    write_archive(bundle, root / "other", "agentcore", None)
+
     def test_symbols_archive_holds_the_linked_debug_file_reproducibly(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -528,6 +658,7 @@ class ArchiveTests(unittest.TestCase):
             with tarfile.open(first, "r:gz") as opened:
                 self.assertEqual(opened.getnames(), ["metacodes-0.2.0-dev+0123456789ab-x86_64-linux-gnu-debug/bin/metacodes.debug"])
                 member = opened.getmembers()[0]
+                self.assertEqual(member.mode, 0o644)
                 self.assertEqual((member.uid, member.gid, member.uname, member.gname, member.mtime), (0, 0, "", "", 0))
                 self.assertEqual(opened.extractfile(member).read(), debug_file.read_bytes())
             # The CLI archive of the same unit is untouched by the symbols.
@@ -595,12 +726,16 @@ class ArchiveTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             bundle = _cli_fixture(root, "linux", "x86_64-linux-gnu", "0.2.0-dev+0123456789ab", "pre")
+            executable = bundle / "bin" / "metacodes"
+            executable.chmod(0o644)
             first, _ = write_archive(bundle, root / "one", "cli", None)
+            executable.chmod(0o755)
             second, _ = write_archive(bundle, root / "two", "cli", None)
             self.assertEqual(first.name, "metacodes-0.2.0-dev+0123456789ab-x86_64-linux-gnu.tar.gz")
             self.assertEqual(first.read_bytes(), second.read_bytes())
             with tarfile.open(first, "r:gz") as opened:
                 self.assertIn("metacodes-0.2.0-dev+0123456789ab-x86_64-linux-gnu/bin/metacodes", opened.getnames())
+                self.assertEqual(opened.getmember("metacodes-0.2.0-dev+0123456789ab-x86_64-linux-gnu/bin/metacodes").mode, 0o755)
                 for member in opened.getmembers():
                     self.assertEqual((member.uid, member.gid, member.uname, member.gname, member.mtime), (0, 0, "", "", 0))
 

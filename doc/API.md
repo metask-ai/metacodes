@@ -28,14 +28,40 @@ accepts `outline=true` for one file. For captured output, page with ReadArtifact
 using the returned artifact ID and next offset. Embedded hosts can opt in to
 Bash for workspace searches. The minimal profile provides Read.
 
+Embedded Sessions can select `ListMcpResourcesTool` and `ReadMcpResourceTool`
+in their existing tool lists. They share the CLI resource implementation; a
+Host-connector Session reaches resources only on its selected MCP servers.
+An unoffered tool returns `unknown_tool` before asking for permission, including
+`Write` when the Host offers only `ApplyPatch`.
+A sealed Skill gateway forwards remote tool calls to the client, whose tool
+directory and permission rules remain authoritative.
+
 The CLI's `/tools` listing uses the session's teams, TinyKG and preview
 switches. Zig callers can use `tools.ToolEntry.offeredIn(tools.ToolOffer)`
 to apply these built-in offer gates, including platform registration.
 ToolSearch additionally applies the request, policy and provider capability
 filters; name resolution keeps teams and TinyKG names available.
 
-On Windows, when the Bash tool runs PowerShell or cmd because Git Bash is not
-installed, the CLI and the Zig `AgentRuntime`'s default `coding` and
+Zig source callers share the CLI's `/btw` and `/recap` construction from an
+idle Conversation through `ephemeral_query.buildPrompt`: a
+`Query.side_question` carries its question,
+and `Query.recap` requires at least two Conversation records. The returned
+prompt labels injected user-role text as `Host` and preserves the CLI's bytes.
+`ephemeral_query.run` executes that prompt in one child turn using the supplied
+provider, tools, permission context and abort signal, without adding a system
+prompt or initial context. Free both returned byte slices with their allocator.
+
+ABI interactive hosts append idle text/image input through
+`session_control.append_input` and continue existing history with
+`RUN_INPUT_CONTINUE_HISTORY`, preserving the shared Run pipeline without a
+placeholder message. Optional `on_pending_input` peeks at pending Host commands
+inside the synchronous Run's background completion wait. A positive result
+ends the wait normally and leaves both input and completion notifications
+unconsumed. Successful shell history is saved after budget acceptance when
+transcript persistence is enabled.
+
+On Windows, when the Bash tool runs PowerShell or cmd because neither Git
+Bash nor the BusyBox shipped beside the executable is available, the CLI and the Zig `AgentRuntime`'s default `coding` and
 `offline-coding` profiles add `Grep` and `Glob`, provided ripgrep resolves.
 They run the bundled ripgrep, are read tools like Read (no approval inside the
 workspace), return `No matches found` for an empty search and report a ripgrep
@@ -46,6 +72,13 @@ ripgrep resolves. After `RG_BIN`, the resolver looks beside the loaded
 AgentCore library before `PATH`, so the ripgrep that the Python wheel, the
 Node prebuild and the AgentCore bundle (`bin/rg`) carry is used even when the
 user has another on `PATH`; `RG_BIN` selects a different one.
+
+Per-Run host policy uses the optional Session table tail
+`run_input_constrained`. Its owned descriptor overlays process gates and tool
+ceilings for one Run, and carries a retained callback at the real request
+boundary. It preserves the old RunOptions/callback layouts and Session state.
+See [Per-Run constraints](AGENTCORE_BINARY_ABI.md#per-run-constraints-revision-30)
+for inheritance, background ownership and the four SDK adapters.
 
 ## Compatibility matrix
 
@@ -61,6 +94,12 @@ user has another on `PATH`; `RG_BIN` selects a different one.
 | Plugin inventory | `--dump-plugins`, Zig, Web state | versioned v1 | additive observation fields only where specified |
 | TinyKG executable distribution | `vendor/tinykg/manifest.json` | bundle v1 | exact target, format, source commit, and SHA-256 pinning |
 | Web/daemon HTTP surface | `metacodes --web`, `metacodes serve` | pre-1.0 | endpoints, authentication and bind rules as in [Web and daemon HTTP surface](#web-and-daemon-http-surface); changes with changelog notice |
+
+Python and Node accept the same permission-mode names in Session creation,
+mode updates and their public lookup helper, including canonical camelCase,
+underscore and hyphenated spellings, historical aliases and `full_access`.
+Their SDK aliases do not extend the CLI vocabulary; see
+[AgentCore permission names](AGENTCORE_BINARY_ABI.md#runtime-settings).
 
 Beyond the endpoints and access rules of
 [Web and daemon HTTP surface](#web-and-daemon-http-surface), there is no
@@ -249,6 +288,13 @@ Completed and failed requests are appended as one NDJSON record to
 `$HOME/.metacodes/ledger/metask.ndjson` (or `METACODES_LEDGER_DIR`), with
 server-reported usage only, local/server request ids, HTTP status, retry
 attempt, outcome, and elapsed time. `metacodes ledger metask` prints the file.
+AgentCore Sessions and `metacodes -p` enable this ledger with the shared
+`api_metask_oauth.usesGateway(allocator, state_root, base_url)` Zig helper:
+the address must equal the Metask gateway origin or start with that origin
+followed by `/`. `METASK_GATEWAY_URL` takes precedence over the stored Metask
+sign-in's gateway. The provider profile's name does not select the ledger;
+`metask_ledger.protocolFor` still selects the protocol name. The interactive
+CLI keeps its provider-name rule until its migration to AgentCore.
 The schema-1 keys are `ts` (unix milliseconds), `session_id`, `provider_id`,
 `protocol`, `model`, `local_request_id`, `server_request_id`, `http_status`,
 `outcome`, `retry_attempt`, `input_tokens`, `output_tokens`,
@@ -837,7 +883,32 @@ same, then shows the command and what it restored. An id that names no session e
 transcript is on disk exits (`/exit`, Ctrl+C or Ctrl+D twice, EOF), the REPL
 prints, dim, `Resume this session with:` and `metacodes --resume <id>` (with
 `--state-dir <dir>` when that flag chose the state root); a session that never
-persisted a turn, and a run whose stdin is not a terminal, print nothing. Every
+persisted a turn, and a run whose stdin is not a terminal, print nothing.
+`metacodes import <claude-code|codex|workbuddy|dsh> <session-file>` copies a
+session another agent saved into a new session of the working directory and
+prints its id, for `--resume` and `/resume`
+(`packages/coding/src/core/session_import.zig`). It reads Claude Code's
+`~/.claude/projects/*/*.jsonl`, Codex's `~/.codex/sessions/**/rollout-*.jsonl`,
+WorkBuddy's and CodeBuddy Code's `~/.workbuddy/projects/*/*.jsonl` and
+`~/.codebuddy/projects/*/*.jsonl`, and DeepSeek Harness's
+`~/.dsh/sessions/*/*/session.v<N>.jsonl[.zstd]` (zstd frames are
+decompressed). It keeps user and assistant text, inline base64 images
+(images a tool returned follow its result in the same user message), tool
+calls and their results. It drops thinking and provider reasoning, system and
+developer messages, subagent records, images stored outside the file, and the
+blocks those agents inject at the start of a user turn (`AGENTS.md`,
+`<environment_context>`, `<system-reminder>`, slash-command echoes), each
+only from its opening through its closing tag, so the user's words after it
+stay. A Codex session is read the way Codex resumes it: a compaction
+checkpoint replaces the history before it and a rolled-back turn is removed
+with what followed it. Claude Code and WorkBuddy sessions are read in file
+order, so a branch abandoned by rewinding or editing a prompt is imported too.
+A tool call without its result and a result without its call are dropped,
+messages of one role in a row are merged and the conversation starts at the
+first user message, so the provider accepts the history. The session's model
+reads `imported:<source>`. A file that is not that source's session, and a
+session larger than the transcript loader reads back (16 MiB per message, 128
+MiB in all), exit 1 and store nothing. Every
 NDJSON line is valid UTF-8: string fields go through the repository's JSON
 encoder, which replaces bytes that are not valid UTF-8 (binary tool output,
 such as a PDF read with `Read`) with U+FFFD while `content_bytes` and
@@ -855,6 +926,28 @@ placeholders rather than a claim of free work. Explicit numeric zero usage is
 writes one `warning: MCP server '<name>' did not connect: <detail>` line per
 server to stderr before it starts; with every server connected, neither
 appears. Flag removals or semantic changes require a changelog entry.
+
+### Feedback
+
+Feedback goes to `https://support.metask-ai.com` (`POST /v1/feedback`).
+`METACODES_FEEDBACK_URL` names another origin: `https://`, or `http://` to
+this machine only. Each report carries its own `Idempotency-Key`. A
+signed-in Metask session's unexpired access token goes along as
+`Authorization: Bearer` only when the report goes to the built-in origin: a
+token goes only to the server it belongs to, so a report sent to the origin
+`METACODES_FEEDBACK_URL` names carries none, and the token is never refreshed
+for a report.
+Every report carries the environment as `client`: `product`, `version`,
+`commit`, `dirty`, `os`, `arch`, `terminal` (`TERM_PROGRAM`, else `TERM`), and
+the labels of the `model` and `provider` in use.
+
+| Surface | Contract |
+|---|---|
+| `/feedback [text]` | sends `kind=suggestion` with the text (asked for when not given) and prints the report id |
+| `/bug [text]` | asks for a description when not given, then whether to attach this session. Attaching shows `transcript.jsonl`, `meta.json` and `spans.jsonl` of the session directory with their sizes and the lines where secrets were masked, and uploads them only after a second yes. Secrets are masked with the shapes `model_error` masks (key prefixes such as `sk-`, `Bearer` tokens, `api_key=`/`token:`-style values). A line that is JSON is masked inside its decoded string values, JSON nested in a string included, and the value of a field named like a secret (`api_key`, `token`, `password`, …) is replaced; the record is written back as valid JSON. Sends `kind=bug` and prints the report id. A refused upload (a 413 included) or an unreachable service offers the same report as a zip, `<state root>/feedback/metacodes-feedback-<key>.zip` (`report.json` and `files/<name>`) |
+| model failure | a turn the TUI ends with `api_error` sends `kind=error` in the background with the environment and `diagnostics`: `stop_reason`, `category`, `retry`, `code`, `http_status`, `request_id`, `attempts`. No message, description or session content is sent. A session sends the same report once, and at most 16 different ones; a new session (`/clear`, `/resume`) starts over. The first such failure of a session adds `To report this with the session attached, use /bug.` under the error. Leaving the TUI waits up to 3 s for a report still being sent |
+| `METACODES_ERROR_REPORTS=off` | turns the background error reports off (`0`, `false` and `no` too); `/feedback` and `/bug` stay available |
+| `metacodes feedback reproduce <FB-id \| report.zip> [--no-resume]` | for maintainers: downloads `GET /api/reports/<id>/bundle` with `METACODES_FEEDBACK_TOKEN` as the Bearer token (or reads a local zip of the same layout), prints the report's kind, version, commit, platform, model, provider, diagnostics and description, refuses a bundle with any entry other than `report.json` and `files/<name>` before extracting it, restores `files/transcript.jsonl` and `files/meta.json` as a new session of the working directory, and resumes it with `--resume` on the reported model. `--no-resume` stops after the restore and prints the `--resume` command. Exit 1 when the report has no session or cannot be fetched, 2 for invalid arguments |
 
 ### System-One memory advisor (optional)
 
@@ -1354,6 +1447,19 @@ control is the socket file's mode 0600 (owner only).
 
 ## Zig source embedding
 
+`ToolContext.childEnv()` captures the inherited execution environment. Pass it
+as `subagent.SpawnOptions.env`, `agent_job_registry.SpawnParams.env`, or the
+Skill activation's `ExecuteOptions.env`. These replace the separate sandbox,
+path, artifact, journal, metrics, knowledge-graph and model-tier fields on those spawn options.
+`ChildEnvironment.with(.{ .cwd_abs = worktree_path, .resolve_relative_paths = true })`
+overrides a worktree's location while preserving the other inherited fields.
+Background jobs and in-process teammates copy environment paths into their own
+storage and borrow session-owned sandbox, journal, metrics and model-tier pointers.
+The environment carries the parent knowledge-graph client as a source; the child
+run clones it into a separate client with the same store and project identity.
+This is a Zig source API migration; tool schemas, wire formats and the C ABI
+retain their existing layouts.
+
 `src/lib.zig` exports the UI-neutral core. In a consumer, these types are reached
 through the module namespaces `mc.agent_session.AgentRuntime`,
 `mc.agent_session.RuntimeHost`, and `mc.agent_session.AgentSession` (where
@@ -1518,12 +1624,22 @@ holder a Host keeps.
 malformed or of another version fails as a cancellation, never as a
 grant, and closes as `malformed` (`wire.closedOnParseError`). An answer that
 races an interrupt or close loses: it is refused or discarded and the request
-closes as `cancelled`. A request nobody answered fails through
-`wire.cancelResponse(request, why)`: a permission prompt with the
-`ui_request.Unanswered` error naming the timeout, cancellation or unreadable
-answer, so the model reads that nobody answered instead of that the user
-declined; a question or a custom UI with `InputAborted`
-([WIRE_PROTOCOL.md](WIRE_PROTOCOL.md#14-requests-nobody-answered)). `tests/fixtures/wire/v1` pins one line for every event tag and request
+closes as `cancelled`. Native Session adapters use
+`mc.protocol.wire.noAnswerError(request, why)` and AgentSession uses
+`isNoAnswerError(request, err)` from the same policy. Permissions return the
+reason-specific `Unanswered` error; questions return `UiCancelled` and fail
+only the tool; custom requests return `InputAborted` and poison the Session.
+AgentCore maps `UI_CANCELLED` through this policy, preserving permission
+provenance `user_cancelled`. Its ABI has no timeout or unreadable status and
+rejects custom requests before invoking the Host callback; invalid callback
+answers still follow the Host failure path.
+
+The wire/terminal interface uses `wire.cancelResponse(request, why)`:
+permissions retain the reason-specific `Unanswered` error, while questions
+and custom UI return `InputAborted`. Both interfaces report an unanswered
+permission prompt to the model without attributing it to the user's refusal
+([WIRE_PROTOCOL.md](WIRE_PROTOCOL.md#14-requests-nobody-answered)).
+`tests/fixtures/wire/v1` pins one line for every event tag and request
 kind, plus capability frames with core's reply to each, and doubles as
 conformance vectors for Hosts in other languages. The bundled `--web` UI
 consumes exactly these lines and declares `permission` and `ask_question`
@@ -1847,7 +1963,8 @@ leaving every Host to rebuild them:
   `snapshot().cron_jobs` lists them oldest first, each a
   `session_host.CronJob`: `id` (a `CronJobId`, the 12 hex digits
   `CronCreate` gave the model), `next_fire_unix` (unix seconds) and
-  `schedule`, `.once` or `.recurring` with its cron expression; the prompt
+  `schedule`, `.once` or `.recurring` with its cron expression, and
+  `dynamic_wakeup`, true only for the current dynamically scheduled wakeup; the prompt
   stays with the model. The list is as of the last time the Session was
   between Runs: a job a Run creates or deletes shows from its `run_done` on,
   and a one-shot job is gone once it fired. `command(.{ .cancel_cron_job =
@@ -2064,16 +2181,51 @@ See [LIB_API.md](LIB_API.md) for the dependency/build wiring and
 
 ## AgentCore binary embedding
 
+Hosts explicitly connect configuration MCP with `mcp->connect_configured` and
+enable the Session's `configured_mcp` policy. Repeated calls retry connections,
+optionally forcing one `server`; Runs retain immutable connection snapshots.
+Sessions of one Runtime share server state. `EnterWorktree` and `ExitWorktree`
+switch only the calling Session's working root, including relative file and
+Bash operations. The [ABI behavior table](AGENTCORE_BINARY_ABI.md#defaults-compared-with-the-cli)
+also records the retained differences: background approval requests are denied,
+and a Teamwork interview cannot yet be cancelled through the ABI.
+
+Zig hosts decode auth logout and token-import JSON with
+`decodeAuthLogoutResult` and `decodeAuthImportResult`. Their owned results
+expose typed outcomes, notices and enums; missing required fields and unknown
+enum values fail decoding. Release each result with `deinit`.
+
+Provider and MCP administration refusals decode with `decodeProviderRefusal`
+and `decodeMcpRefusal`. Their `error` fields are `ProviderRefusalKind` and
+`McpRefusalKind` enums; unknown reasons fail decoding. Optional diagnostic
+fields remain available, and each owned result is released with `deinit`.
+
 The source-free bundle is one coordinate root: `sdk/metask/agentcore.h`
 (C11/C++17), the `sdk/zig` and `sdk/rust` bindings, one target-specific static
 library, the manifest-pinned ripgrep runtime asset, and a manifest whose file
 allow-list and SHA-256 values are mandatory. Consumers call only
-`metask_agentcore_get_api(METASK_AGENTCORE_ABI_V1)` and must validate ABI revision 30,
-the exact 136-byte root, all fourteen mandatory typed tables, reserved zeros, function
+`metask_agentcore_get_api`: argument `METASK_AGENTCORE_ABI_V1` preserves the
+original table sizes; `METASK_AGENTCORE_ABI_V1_EXTENSIONS` negotiates optional
+table tails with fallback to the original profile. Both require ABI revision 30,
+the exact 144-byte root, all fifteen mandatory typed tables, reserved zeros, function
 slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.
-What the fourteen tables cover, signing in and out through the `auth` table, provider configuration through the `provider` table, model offers through the `models` table, MCP, Skill and agent management, saved sessions through the `transcript` table, background jobs through the `jobs` table, team mail, the knowledge graph through the `kg` table, provider protocol selection, the `on_event`
-observation stream and its visible-output tags, input submitted to an active
+Agent job list/describe/cancel include the existing bounded `current_tool` and
+`current_tool_input` snapshots. New libraries supply strings, including known
+empty values; missing fields from older libraries remain unknown. Finished jobs
+retain the last action, so Hosts consider status before rendering activity.
+
+The extension profile's optional `session_control.initialize` accepts an independent
+state descriptor over the existing create/restore configs, imports canonical Goal
+identity and usage, and can bind restored committed history to transcript recording.
+Its optional `export_state` companion saves raw history and compact positions as
+opaque schema-2 bytes; the old exporter retains its bounded model projection.
+The original restore config remains 64 bytes and its default still writes no files.
+What the fifteen tables cover, signing in and out through the `auth` table, provider configuration through the `provider` table, model offers through the `models` table, MCP, Skill and agent management, fresh sessions under a Host-chosen `new_session_id`, saved sessions through the `transcript` table, background jobs and the Session task ledger (`list_tasks`) through the `jobs` table, team mail, the knowledge graph through the `kg` table, Teamwork runs, the run policy, shell commands, background requests and hooks, provider protocol selection, the `on_event`
+observation stream and its visible-output tags, stopping and joining background
+work while retaining the readable Session (`jobs->stop_all`), independent
+diagnostic/extended observation flags and idle event pumping
+(`session_control->poll_events`), input submitted to an active
 Run (`session->submit_input`, the `input_adopted` event and the `RunResultV1`
 input counts), automatic compaction inside a Run (the model window, a
 provider's context-window refusal and checkpoint capacity each compact the

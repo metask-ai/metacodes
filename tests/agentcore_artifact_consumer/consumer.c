@@ -829,7 +829,10 @@ int main(int argc, char **argv) {
         return 9;
     }
     const metask_agentcore_api_v1 *discovered =
-        (const metask_agentcore_api_v1 *)agentcore_get_api(METASK_AGENTCORE_ABI_V1);
+        (const metask_agentcore_api_v1 *)agentcore_get_api(METASK_AGENTCORE_ABI_V1_EXTENSIONS);
+    if (discovered == NULL) {
+        discovered = (const metask_agentcore_api_v1 *)agentcore_get_api(METASK_AGENTCORE_ABI_V1);
+    }
     const metask_agentcore_api_v1 *api =
         metask_agentcore_api_v1_is_compatible(discovered) ? discovered : NULL;
 #else
@@ -842,7 +845,19 @@ int main(int argc, char **argv) {
     }
     const metask_agentcore_api_v1 *raw_api =
         (const metask_agentcore_api_v1 *)agentcore_get_api(
-            METASK_AGENTCORE_ABI_V1);
+            METASK_AGENTCORE_ABI_V1_EXTENSIONS);
+    const metask_agentcore_api_v1 *legacy_api =
+        (const metask_agentcore_api_v1 *)agentcore_get_api(METASK_AGENTCORE_ABI_V1);
+    if (raw_api == NULL || legacy_api == NULL ||
+        legacy_api->session->struct_size != offsetof(metask_agentcore_session_api_v1, run_input_constrained) ||
+        legacy_api->session_control->struct_size != offsetof(metask_agentcore_session_control_api_v1, initialize) ||
+        raw_api->session->struct_size != sizeof(*raw_api->session) ||
+        raw_api->session_control->struct_size != sizeof(*raw_api->session_control) ||
+        raw_api->session->run_input_constrained == NULL ||
+        raw_api->session_control->initialize == NULL ||
+        raw_api->session_control->export_state == NULL) {
+        return 10;
+    }
     if (raw_api != api || api->buffer_release != raw_api->buffer_release ||
         api->runtime->create != raw_api->runtime->create ||
         api->runtime->destroy != raw_api->runtime->destroy ||
@@ -860,11 +875,21 @@ int main(int argc, char **argv) {
         api->agents->list != raw_api->agents->list ||
         api->transcript != raw_api->transcript ||
         api->transcript->read_messages != raw_api->transcript->read_messages ||
+        api->transcript->import_session != raw_api->transcript->import_session ||
         api->jobs != raw_api->jobs ||
         api->jobs->cancel != raw_api->jobs->cancel ||
         api->kg != raw_api->kg ||
         api->kg->sync != raw_api->kg->sync ||
         api->team->read_inbox != raw_api->team->read_inbox ||
+        api->teamwork != raw_api->teamwork ||
+        api->teamwork->snapshot != raw_api->teamwork->snapshot ||
+        api->session->run_shell != raw_api->session->run_shell ||
+        api->session->request_background != raw_api->session->request_background ||
+        api->session_control->set_run_policy != raw_api->session_control->set_run_policy ||
+        api->session_control->reload_hooks != raw_api->session_control->reload_hooks ||
+        api->session_control->set_reasoning_effort != raw_api->session_control->set_reasoning_effort ||
+        api->session_control->set_route != raw_api->session_control->set_route ||
+        api->session_control->set_additional_directories != raw_api->session_control->set_additional_directories ||
         api->mcp->begin_login != raw_api->mcp->begin_login ||
         api->skill->set_overrides != raw_api->skill->set_overrides ||
         api->session->create != raw_api->session->create ||
@@ -998,6 +1023,19 @@ int main(int argc, char **argv) {
         api->team->read_inbox(NULL, relative_view, &provider_list, &diagnostic) !=
             METASK_AGENTCORE_STATUS_INVALID_ARGUMENT) {
         return release_error(api, &diagnostic, 74);
+    }
+    api->buffer_release(&diagnostic);
+    if (api->session->request_background(NULL, 1, &diagnostic) !=
+        METASK_AGENTCORE_STATUS_INVALID_ARGUMENT) {
+        return release_error(api, &diagnostic, 75);
+    }
+    api->buffer_release(&diagnostic);
+    if (api->session_control->set_run_policy(NULL, relative_view, &provider_list, &diagnostic) !=
+            METASK_AGENTCORE_STATUS_INVALID_ARGUMENT ||
+        provider_list.ptr != NULL ||
+        METASK_AGENTCORE_STOP_BUDGET != 9u || METASK_AGENTCORE_STOP_BACKGROUNDED != 10u ||
+        METASK_AGENTCORE_ASK_CHAT_SENTINEL_BYTES != sizeof(METASK_AGENTCORE_ASK_CHAT_SENTINEL) - 1u) {
+        return release_error(api, &diagnostic, 76);
     }
     api->buffer_release(&diagnostic);
     metask_agentcore_mcp_configuration_v1 mcp_configuration = {0};

@@ -962,5 +962,63 @@ class AlfworldTest(TaskChecks):
         self.assertEqual(caught.exception.code, 409)
 
 
+class WorkBuddyPrepareTest(unittest.TestCase):
+    PATCH = (
+        "--- a/datasets/wb-bench-web-v1.0/shared/verifier/rule.py\n"
+        "+++ b/datasets/wb-bench-web-v1.0/shared/verifier/rule.py\n"
+        "@@ -1 +1,2 @@\n"
+        " original = True\n"
+        "+patched = True\n"
+    )
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def archive(self) -> Path:
+        top = self.tmp / "upstream" / "wb-bench-web-v1.0"
+        for task in ("alpha-L3-001", "beta-L4-002"):
+            (top / "tasks" / task).mkdir(parents=True)
+            (top / "tasks" / task / "task.toml").write_text("[task]\n")
+        (top / "shared" / "verifier").mkdir(parents=True)
+        (top / "shared" / "verifier" / "rule.py").write_text("original = True\n")
+        (top / "dataset.toml").write_text("[dataset]\n")
+        path = self.tmp / "wb-bench-web-v1.0.tar.gz"
+        subprocess.run(["tar", "-czf", str(path), "-C", str(top.parent), top.name], check=True)
+        return path
+
+    def test_the_archive_is_patched_and_laid_out_flat_beside_its_dataset_files(self) -> None:
+        from bench.harbor.adapters import _workbuddy as wb
+        from bench.harbor import suites
+
+        bundle = self.archive()
+        from bench.workbuddy import DATASET_PATCHES
+        patches = self.tmp / "checkout" / DATASET_PATCHES
+        patches.mkdir(parents=True)
+        (patches / "wb-bench-web-v1.0-fix.patch").write_text(self.PATCH)
+        (patches / "wb-bench-code-v1.0-other.patch").write_text("not for web")
+        pin = c.Pin(name=bundle.name, url=bundle.as_uri(), sha256=c.sha256_file(bundle))
+        dest = self.tmp / "datasets" / "workbuddy-web"
+        with mock.patch.object(wb, "source", return_value=self.tmp / "checkout"), mock.patch.object(wb, "pin", return_value=pin), \
+                mock.patch.dict(wb.TASK_COUNTS, {"web": 2}):
+            out = wb.prepare("web", dest, suites.Context({}, self.tmp))
+            self.assertEqual(out, dest)
+            self.assertEqual(c.task_ids(dest), ["alpha-L3-001", "beta-L4-002"])
+            self.assertEqual(sorted(p.name for p in dest.iterdir() if not p.name.startswith(".")),
+                             ["alpha-L3-001", "beta-L4-002", "dataset.toml", "shared"])
+            self.assertIn("patched = True", (dest / "shared/verifier/rule.py").read_text())
+            marker = c.read_marker(dest)
+            self.assertEqual(sorted(marker["files"]), ["dataset.toml", "shared"])
+            self.assertEqual(marker["provenance"]["patches"], ["wb-bench-web-v1.0-fix.patch"])
+            (dest / "shared/verifier/rule.py").write_text("tampered\n")
+            self.assertFalse(c.dataset_complete(dest, "workbuddy-web", marker["fingerprint"]))
+            wb.prepare("web", dest, suites.Context({}, self.tmp))
+            self.assertIn("patched = True", (dest / "shared/verifier/rule.py").read_text())
+            with mock.patch.dict(wb.TASK_COUNTS, {"web": 3}):
+                shutil.rmtree(dest / "alpha-L3-001")
+                with self.assertRaises(c.SourceIntegrityError):
+                    wb.prepare("web", dest, suites.Context({}, self.tmp))
+
+
 if __name__ == "__main__":
     unittest.main()

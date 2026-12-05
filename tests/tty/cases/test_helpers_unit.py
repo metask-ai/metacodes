@@ -10,9 +10,66 @@ import json
 import stat
 import shutil
 import tempfile
+import socket
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from e2e_helpers import sync_auth_back  # noqa: E402
+
+
+def _read_held_text(sock):
+    response = b""
+    while b'"text":"HELD_REPLY"' not in response:
+        chunk = sock.recv(4096)
+        assert chunk, "the held response closed before its text"
+        response += chunk
+    assert b"message_stop" not in response, response
+    return response
+
+
+def test_held_reply_ends_only_after_release_and_accepts_the_next_request(bin_path):
+    from slow_mock_server import HeldText, SlowMockServer, simple_text
+
+    held = HeldText("HELD_REPLY")
+    with SlowMockServer([held, simple_text("NEXT_REPLY")]) as srv:
+        with socket.create_connection(("127.0.0.1", srv.port), timeout=3) as sock:
+            sock.sendall(b"POST /v1/messages HTTP/1.0\r\nContent-Length: 2\r\n\r\n{}")
+            response = _read_held_text(sock)
+            sock.settimeout(0.1)
+            try:
+                extra = sock.recv(4096)
+            except socket.timeout:
+                pass
+            else:
+                raise AssertionError(f"the response advanced before release: {extra!r}")
+            held.release.set()
+            sock.settimeout(3)
+            while chunk := sock.recv(4096):
+                response += chunk
+            assert b"message_stop" in response, response
+        import urllib.request
+
+        with urllib.request.urlopen(srv.url, data=b"{}", timeout=3) as reply:
+            assert b"NEXT_REPLY" in reply.read()
+        assert srv.requests == [b"{}", b"{}"], srv.requests
+
+
+def test_held_reply_is_released_when_the_case_fails(bin_path):
+    from slow_mock_server import HeldText, SlowMockServer
+
+    held = HeldText("HELD_REPLY")
+    srv = SlowMockServer([held])
+    try:
+        with srv:
+            with socket.create_connection(("127.0.0.1", srv.port), timeout=3) as sock:
+                sock.sendall(b"POST /v1/messages HTTP/1.0\r\nContent-Length: 2\r\n\r\n{}")
+                _read_held_text(sock)
+                raise RuntimeError("failed input precondition")
+    except RuntimeError as exc:
+        assert str(exc) == "failed input precondition", exc
+    else:
+        raise AssertionError("the input precondition failure was swallowed")
+    assert held.release.is_set()
+    assert not srv._thr.is_alive(), "the paused server outlived the failed case"
 
 
 def _mk_home(oauth=None, raw=None):

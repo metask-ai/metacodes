@@ -288,7 +288,9 @@ test "L2 chatgpt-codex: signing out revokes the refresh token at the profile's e
         .url = try std.fmt.allocPrint(fmtArena(), "http://127.0.0.1:{d}/oauth/revoke", .{revoke_server.port}),
         .body = codex.PROFILE.oauth_revocation.?.body,
     };
-    try testing.expectEqual(@as(u8, 0), cc.logoutProviderProfile(a, root.path, &profile, 10_000));
+    const signed_out = try core.api_oauth_revoke.forgetStoredLogin(a, root.path, &profile, 10_000);
+    try testing.expect(signed_out.removed);
+    try testing.expect(signed_out.revoke == .revoked);
 
     try testing.expect(!root.exists("oauth/chatgpt-codex.json"));
     try testing.expectEqual(@as(usize, 1), revoke_server.requestCount());
@@ -300,7 +302,8 @@ test "L2 chatgpt-codex: signing out revokes the refresh token at the profile's e
     try expectAbsent(revoke.raw, access);
 
     // Nothing stored any more: nothing is sent.
-    try testing.expectEqual(@as(u8, 0), cc.logoutProviderProfile(a, root.path, &profile, 10_000));
+    const again = try core.api_oauth_revoke.forgetStoredLogin(a, root.path, &profile, 10_000);
+    try testing.expect(!again.removed);
     try testing.expectEqual(@as(usize, 1), revoke_server.requestCount());
 }
 

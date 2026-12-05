@@ -1,6 +1,17 @@
 {
   "schema": "metacodes.doc-facts/v1",
   "facts": [
+    {"id": "run_constraints_size", "source": {"file": "sdk/zig/types.zig", "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(RunConstraintsV1\\)\\)"}, "assert_in": [{"file": "doc/AGENTCORE_BINARY_ABI.md", "regex": "`RunConstraintsV1` is (\\d+) bytes"}]},
+    {"id": "request_bound_size", "source": {"file": "sdk/zig/types.zig", "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(RequestBoundV1\\)\\)"}, "assert_in": [{"file": "doc/AGENTCORE_BINARY_ABI.md", "regex": "`RequestBoundV1` is (\\d+) bytes"}]},
+    {"id": "session_api_size", "source": {"file": "sdk/zig/types.zig", "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(SessionApiV1\\)\\)"}, "assert_in": [{"file": "doc/AGENTCORE_BINARY_ABI.md", "regex": "`SessionApiV1` is (\\d+) bytes"}]},
+    {
+      "id": "package_layers",
+      "kind": "layers_table",
+      "source": {"file": "layers.zon"},
+      "assert_in": [
+        {"file": "doc/CORE_REFERENCE.md", "section": "## 2. 模块地图与依赖方向"}
+      ]
+    },
     {
       "id": "abi_revision",
       "source": {
@@ -443,6 +454,137 @@
         {
           "file": "sdk/CHANGELOG.md",
           "regex": "The Kg table \\((\\d+) bytes"
+        }
+      ]
+    },
+    {
+      "id": "teamwork_table_bytes",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(TeamworkApiV1\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_SIZE\\(metask_agentcore_teamwork_api_v1, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "\\| 136 \\| `teamwork` \\| non-null (\\d+)-byte table \\|"
+        },
+        {
+          "file": "sdk/CHANGELOG.md",
+          "regex": "The Teamwork table \\((\\d+) bytes"
+        }
+      ]
+    },
+    {
+      "id": "session_table_bytes",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(SessionApiV1\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_SIZE\\(metask_agentcore_session_api_v1, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "\\| 32 \\| `session` \\| non-null 72-byte default table; (\\d+)-byte negotiated extension \\|"
+        },
+        {
+          "file": "sdk/CHANGELOG.md",
+          "regex": "The Session table \\((\\d+) bytes"
+        }
+      ]
+    },
+    {
+      "id": "session_control_table_bytes",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(SessionControlApiV1\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_SIZE\\(metask_agentcore_session_control_api_v1, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "\\| 40 \\| `session_control` \\| non-null 144-byte default table; (\\d+)-byte negotiated extension \\|"
+        },
+        {
+          "file": "sdk/CHANGELOG.md",
+          "regex": "The Session Control table \\((\\d+) bytes"
+        }
+      ]
+    },
+    {
+      "id": "session_callback_bytes",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(SessionCallbacksV1\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_SIZE\\(metask_agentcore_session_callbacks_v1, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "`SessionCallbacksV1` is (\\d+) bytes"
+        }
+      ]
+    },
+    {
+      "id": "session_callback_flags_offset",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @offsetOf\\(SessionCallbacksV1, \"flags\"\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_OFFSET\\(metask_agentcore_session_callbacks_v1, flags, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "Its appended `flags` word at offset (\\d+)"
+        }
+      ]
+    },
+    {
+      "id": "session_pending_input_offset",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @offsetOf\\(SessionCallbacksV1, \"on_pending_input\"\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_OFFSET\\(metask_agentcore_session_callbacks_v1, on_pending_input, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "`SessionCallbacksV1.on_pending_input` is an optional function pointer appended\\s+at offset (\\d+)"
+        }
+      ]
+    },
+    {
+      "id": "session_append_input_offset",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @offsetOf\\(SessionControlApiV1, \"append_input\"\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_OFFSET\\(metask_agentcore_session_control_api_v1, append_input, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "`session_control.append_input\\(session, input, out_error\\)` is appended at offset\\s+(\\d+)"
         }
       ]
     }

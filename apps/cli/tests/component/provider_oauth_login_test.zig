@@ -11,7 +11,6 @@
 //! No paid call and no real provider: every endpoint is a local mock server.
 
 const std = @import("std");
-const cc = @import("cc");
 const core = @import("test_core");
 
 const ppaths = @import("platform").paths;
@@ -37,10 +36,7 @@ test "L2 provider login: an imported token response records the installation's c
     const token_json =
         \\{"access_token":"configured-access","refresh_token":"configured-refresh","token_type":"Bearer","expires_in":3600}
     ;
-    try std.testing.expectEqual(
-        @as(u8, 0),
-        cc.loginProviderWithTokenResponse(a, openai, token_json, null, "app_installation"),
-    );
+    try core.api_provider_login.importForProfile(a, "", openai, token_json, null, "app_installation", null);
     {
         var session = try provider_oauth.Session.initHome(a, "", openai.id);
         defer session.deinit();
@@ -49,10 +45,7 @@ test "L2 provider login: an imported token response records the installation's c
     }
 
     // Explicit wins over configured, as on the command line.
-    try std.testing.expectEqual(
-        @as(u8, 0),
-        cc.loginProviderWithTokenResponse(a, openai, token_json, "explicit-client", "app_installation"),
-    );
+    try core.api_provider_login.importForProfile(a, "", openai, token_json, "explicit-client", "app_installation", null);
     var session = try provider_oauth.Session.initHome(a, "", openai.id);
     defer session.deinit();
     try std.testing.expect(try session.load());
@@ -79,10 +72,7 @@ test "L2 provider login: an imported token response records the explicit client"
     const token_json =
         \\{"access_token":"imported-access","refresh_token":"imported-refresh","token_type":"Bearer","expires_in":3600}
     ;
-    try std.testing.expectEqual(
-        @as(u8, 0),
-        cc.loginProviderWithTokenResponse(a, openai, token_json, "explicit-client", null),
-    );
+    try core.api_provider_login.importForProfile(a, "", openai, token_json, "explicit-client", null, null);
 
     var session = try provider_oauth.Session.initHome(a, "", openai.id);
     defer session.deinit();
@@ -119,9 +109,9 @@ test "L2 provider login: a provider that accepts no OAuth kind is refused before
     const token_json =
         \\{"access_token":"a","refresh_token":"r","token_type":"Bearer","expires_in":3600}
     ;
-    try std.testing.expectEqual(
-        @as(u8, 2),
-        cc.loginProviderWithTokenResponse(a, &key_only, token_json, "some-client", null),
+    try std.testing.expectError(
+        error.ProviderAcceptsNoOAuthKind,
+        core.api_provider_login.importForProfile(a, "", &key_only, token_json, "some-client", null, null),
     );
     var session = try provider_oauth.Session.initHome(a, "", key_only.id);
     defer session.deinit();

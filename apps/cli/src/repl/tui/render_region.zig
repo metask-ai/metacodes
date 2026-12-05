@@ -13,7 +13,7 @@
 //! mutex 只管"擦/画"这组动作的逻辑原子性,不用裸 writeAll(2) 绕过。
 
 const std = @import("std");
-const sync = @import("metacodes-internal").platform.sync;
+const sync = @import("platform").sync;
 const screen_mirror = @import("screen_mirror.zig");
 const app_mod = @import("metacodes-runner").app_root;
 const types = @import("metacodes-internal").types;
@@ -26,8 +26,10 @@ const session_theme = @import("session_theme.zig");
 const verbs = @import("verbs.zig");
 const StatusBar = @import("widget/status_bar.zig").StatusBar;
 const thinking_view = @import("widget/thinking.zig");
-const util_time = @import("metacodes-internal").util.time;
+const util_time = @import("metacodes-base").util.time;
 const complete = @import("../complete.zig");
+const effort_label = @import("../effort_label.zig");
+const api_keys_url_env = "METACODE_API_KEYS_URL";
 /// `/` 菜单最多同时显示的行数(超出时按选中项滚动)。
 const SLASH_MENU_MAX_ROWS: usize = 10;
 const model_command = @import("../model_command.zig");
@@ -408,7 +410,7 @@ pub const RenderRegion = struct {
         if (self.frame_active or self.hold_paint or self.paintPending() or self.pending_scroll.items.len > 0) return;
         if (self.resize_settles_at != null or self.anchor.awaiting != null) return;
         var buf: [64]u8 = undefined;
-        const taken = @import("metacodes-internal").platform.terminal.inputBytesTaken();
+        const taken = @import("platform").terminal.inputBytesTaken();
         self.flush(std.fmt.bufPrint(&buf, "\x1b]7717;input-taken;{d};{d};{d}\x07", .{ taken, self.rows, self.cols }) catch return);
     }
 
@@ -562,7 +564,7 @@ pub const RenderRegion = struct {
         const m = &(self.merge orelse return);
         if (!m.timer) return;
         if (m.thread == null) {
-            m.thread = @import("metacodes-internal").platform.thread.spawn(.full, timerMain, .{self}) catch {
+            m.thread = @import("platform").thread.spawn(.full, timerMain, .{self}) catch {
                 self.merge = null;
                 self.paintLocked(.as_needed, "");
                 return;
@@ -1469,9 +1471,9 @@ pub const RenderRegion = struct {
         const th = self.theme;
         const entries = app.api_client.catalog.entries.items;
         const model_idx = app.models_picker_model_index orelse 0;
-        const mask = if (model_idx < entries.len) entries[model_idx].reasoning_mask else 0;
-        var efforts_buf: @import("metacodes-internal").api.catalog.ReasoningOptions = undefined;
-        const efforts = @import("metacodes-internal").api.catalog.reasoningOptions(mask, &efforts_buf);
+        const off_only = [_]@TypeOf(app.config.reasoning_effort.?){.none};
+        const levels = if (model_idx < entries.len) entries[model_idx].reasoningLevels() else null;
+        const efforts = if (levels) |*found| found.slice() else &off_only;
         var rows: u16 = 0;
 
         w.writeAll(ansi.clear.line) catch {};
@@ -1490,7 +1492,7 @@ pub const RenderRegion = struct {
             const selected = i == selected_idx;
             const color = if (selected) th.accent else th.dim;
             w.writeAll(ansi.clear.line) catch {};
-            w.print("  {s}{s} {s}{s}", .{ color, if (selected) ">" else " ", @import("metacodes-internal").api.catalog.effortLabel(vocabulary, effort), th.reset }) catch {};
+            w.print("  {s}{s} {s}{s}", .{ color, if (selected) ">" else " ", effort_label.label(vocabulary, effort), th.reset }) catch {};
             w.writeAll("\r\n") catch {};
             rows += 1;
         }
@@ -1523,7 +1525,7 @@ pub const RenderRegion = struct {
 
         if (entries.len == 0) {
             w.writeAll(ansi.clear.line) catch {};
-            w.print("  {s}login with OAuth, or set {s} to the account API-key endpoint{s}", .{ th.dim, @import("metacodes-internal").api.api_keys.API_KEYS_URL_ENV, th.reset }) catch {};
+            w.print("  {s}login with OAuth, or set {s} to the account API-key endpoint{s}", .{ th.dim, api_keys_url_env, th.reset }) catch {};
             w.writeAll("\r\n") catch {};
             return rows + 1;
         }
@@ -1592,7 +1594,7 @@ pub const RenderRegion = struct {
             const current = std.mem.eql(u8, entry.model_id, app.activeModel());
             const color = if (selected or current) th.accent else th.dim;
             var caps_buf: [96]u8 = undefined;
-            const caps = capabilityChips(app.config.provider_kind, entry.model_id, &caps_buf);
+            const caps = capabilityChips(app, entry.model_id, &caps_buf);
 
             w.writeAll(ansi.clear.line) catch {};
             w.print("  {s}{s}{s} ", .{ color, if (selected) ">" else " ", if (current) "*" else " " }) catch {};
@@ -3243,25 +3245,25 @@ fn writeClippedWidth(w: *std.Io.Writer, s: []const u8, max_w: usize) usize {
     return vis + 1;
 }
 
-fn capabilityChips(provider: types.ProviderKind, model: []const u8, buf: []u8) []const u8 {
+fn capabilityChips(app: *const app_mod.App, model: []const u8, buf: []u8) []const u8 {
     var len: usize = 0;
-    appendCapabilityChip(buf, &len, provider, model, .extended_thinking, "think");
-    appendCapabilityChip(buf, &len, provider, model, .structured_output, "json");
-    appendCapabilityChip(buf, &len, provider, model, .web_search, "web");
-    appendCapabilityChip(buf, &len, provider, model, .prompt_cache, "cache");
-    appendCapabilityChip(buf, &len, provider, model, .server_tool, "tool");
+    appendCapabilityChip(buf, &len, app, model, .extended_thinking, "think");
+    appendCapabilityChip(buf, &len, app, model, .structured_output, "json");
+    appendCapabilityChip(buf, &len, app, model, .web_search, "web");
+    appendCapabilityChip(buf, &len, app, model, .prompt_cache, "cache");
+    appendCapabilityChip(buf, &len, app, model, .server_tool, "tool");
     return if (len == 0) "basic" else buf[0..len];
 }
 
 fn appendCapabilityChip(
     buf: []u8,
     len: *usize,
-    provider: types.ProviderKind,
+    app: *const app_mod.App,
     model: []const u8,
     cap: model_command.Capability,
     label: []const u8,
 ) void {
-    if (!model_command.supports(provider, model, cap)) return;
+    if (!model_command.supports(app, model, cap)) return;
     const sep: []const u8 = if (len.* == 0) "" else ",";
     if (len.* + sep.len + label.len > buf.len) return;
     @memcpy(buf[len.*..][0..sep.len], sep);
@@ -3962,15 +3964,15 @@ const MergeFixture = struct {
     /// `merge` false keeps the default paint-through region.
     fn init(f: *MergeFixture, merge: bool) !void {
         const a = std.testing.allocator;
-        const ppaths = @import("metacodes-internal").platform.paths;
-        const util_fs = @import("metacodes-internal").util.fs;
+        const ppaths = @import("platform").paths;
+        const util_fs = @import("metacodes-base").util.fs;
         f.home = util_fs.testing.perPidDir(&f.home_buf, "cc-zig-merge-window");
-        _ = @import("metacodes-internal").platform.fs.mkdir(f.home.ptr, 0o755);
+        _ = @import("platform").fs.mkdir(f.home.ptr, 0o755);
         f.old_home = std.c.getenv("HOME");
         ppaths.setEnv("HOME", f.home.ptr);
         ppaths.setEnv("METACODES_NO_PROBE", "1");
         f.app_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        f.io_rt = @import("metacodes-internal").platform.signal.threadedIo(a, .{});
+        f.io_rt = @import("platform").signal.threadedIo(a, .{});
         f.app = try app_mod.App.init(f.app_arena.allocator(), f.io_rt.io(), .{ .model = "claude-sonnet-4-20250514" }, "test-key");
         f.out = .init(a);
         f.r = RenderRegion.init(a, -1, theme_mod.select(.monochrome, .none), .none);
@@ -3986,9 +3988,9 @@ const MergeFixture = struct {
         f.app.deinit();
         f.io_rt.deinit();
         f.app_arena.deinit();
-        const ppaths = @import("metacodes-internal").platform.paths;
+        const ppaths = @import("platform").paths;
         if (f.old_home) |h| ppaths.setEnv("HOME", h) else ppaths.unsetEnv("HOME");
-        @import("metacodes-internal").util.fs.testing.rmrfBestEffort(f.home);
+        @import("metacodes-base").util.fs.testing.rmrfBestEffort(f.home);
     }
 
     /// Frames that drew the region (each is one DEC 2026 synchronized update).

@@ -19,6 +19,7 @@ const help =
     \\  metacodes-runner [--state-dir <dir>] --preview=teamwork teamwork run --request-file <file> --approve [...]
     \\  metacodes-runner [--state-dir <dir>] teamwork status <id> [--json] | teamwork resume <id> --approve
     \\  metacodes-runner [--state-dir <dir>] doctor [--json | --plain] [--strict]
+    \\  metacodes-runner [--state-dir <dir>] import <claude-code|codex|workbuddy|dsh> <session-file>
     \\  metacodes-runner [--state-dir <dir>] kg install [--config <path>] [--store <path>] [--port <port>]
     \\  metacodes-runner [--state-dir <dir>] kgd [--config <path>] [--store <path>]
     \\  metacodes-runner [--state-dir <dir>] ledger metask
@@ -30,7 +31,7 @@ const help =
     \\(`metacodes --help` lists them all), and prints the same output: with
     \\--json --stream-json, one NDJSON event per line on stdout.
     \\
-    \\doctor, kg, kgd, ledger, sealed and teamwork take the same arguments and
+    \\doctor, import, kg, kgd, ledger, sealed and teamwork take the same arguments and
     \\print the same output as the `metacodes` subcommands of the same name.
     \\
     \\An interactive session, --web and serve belong to `metacodes`; so do
@@ -48,6 +49,7 @@ pub fn main(init: std.process.Init) !void {
         printHelp();
         std.process.exit(0);
     }
+    startup.recordForwardedCommand(allocator);
     const leading_state_dir = startup.begin(init, allocator);
     if (kernel_commands.run(init, allocator, leading_state_dir.consumed, startKernelForCommand)) |code| {
         std.process.exit(code);

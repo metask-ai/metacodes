@@ -88,7 +88,7 @@ pub fn listAgents(request_json: []const u8, failure: *Failure) Error![]u8 {
     const root = try auth.resolvedRoot(failure);
     var set = agent_set.AgentSet.init(allocator);
     defer set.deinit();
-    set.loadFromStandardPathsWithPluginSources(request.workspace_root orelse "", &.{}, root) catch |err| return switch (err) {
+    set.loadFromStandardPathsWithPluginSources(request.workspace_root orelse "", &.{}, root, null) catch |err| return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
         else => provider.reject(failure, wire.STATUS_CORE_ERROR, "the agent definitions cannot be read", "agents_unreadable", &.{.{ .key = "cause", .value = @errorName(err) }}),
     };

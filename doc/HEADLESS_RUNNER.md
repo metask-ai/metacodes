@@ -15,8 +15,13 @@ startup both executables share:
 |---|---|
 | `packages/runner/src/startup.zig` | argument parsing, provider and credential resolution, `App` initialization and the dispatch of a run (`-p`, `--resume-response`, `teamwork run`, a teammate process, `--dump-prompt`) |
 | `packages/runner/src/app.zig`, `app/` | the `App`: configuration, provider routing, MCP and TinyKG startup, session state |
+| `packages/runner/src/model_picker.zig` | the `/model` picker's state, which the `App` holds and the TUI draws: the models and routes on offer and the choice the host applies through the kernel |
+| `packages/runner/src/next_step.zig` | what to do when a request failed because the sign-in or key was rejected or the balance ran out: the last line of the failure, naming slash commands in the TUI and command lines under `-p` |
+| `packages/runner/src/teamwork_host.zig` | the `App` as Teamwork's host (`teamwork.command.AppHost`), for `teamwork run` and the TUI's `/teamwork` |
+| `packages/runner/src/web_surface.zig` | how `--web` and `serve` expose their HTTP server (`Surface`): the bind address, the `--web-token` check, `--web-allow-unauth` and the default `--max-sessions` |
 | `packages/runner/src/headless.zig`, `stream_json_backend.zig` | the print-mode run and its NDJSON output |
-| `packages/runner/src/kernel_commands.zig`, `sealed_cli.zig` | the kernel's own subcommands: `doctor`, `kg`, `kgd`, `ledger` and `sealed` |
+| `packages/runner/src/kernel_commands.zig`, `sealed_cli.zig`, `import_cli.zig` | the kernel's own subcommands: `doctor`, `import`, `kg`, `kgd`, `ledger` and `sealed` |
+| `packages/runner/src/root.zig` | the `metacodes-runner` module, which re-exports the files above and is how `cli` reaches them |
 | `packages/runner/src/runner_main.zig` | the `metacodes-runner` executable |
 
 `metacodes` (`apps/cli/src/main.zig`) calls the same `startup.start` and adds
@@ -44,6 +49,7 @@ metacodes-runner [--state-dir <dir>] [options] --resume-response <json>
 metacodes-runner [--state-dir <dir>] --preview=teamwork teamwork run --request-file <file> --approve [...]
 metacodes-runner [--state-dir <dir>] teamwork status <id> [--json] | teamwork resume <id> --approve
 metacodes-runner [--state-dir <dir>] doctor [--json | --plain] [--strict]
+metacodes-runner [--state-dir <dir>] import <claude-code|codex|workbuddy|dsh> <session-file>
 metacodes-runner [--state-dir <dir>] kg install [--config <path>] [--store <path>] [--port <port>]
 metacodes-runner [--state-dir <dir>] kgd [--config <path>] [--store <path>]
 metacodes-runner [--state-dir <dir>] ledger metask
@@ -73,24 +79,33 @@ provider, MCP server or session starts:
 
 ## Kernel subcommands
 
-`doctor`, `kg`, `kgd`, `ledger`, `sealed` and `teamwork` (`run`, `status`,
-`resume` and the teamwork MCP server) only read and write kernel state and
-print text or JSON, so they belong to the runner. `metacodes <subcommand>`
-takes the same arguments, reads the same stdin and prints the same stdout,
-stderr and exit code, because both executables call the same entry,
-`kernel_commands.run` (`teamwork` goes through `startup.start`). The only
-thing each executable adds is how it starts the kernel first: `metacodes`
-creates its AgentCore Runtime, the runner sets the state root directly.
+`doctor`, `import`, `kg`, `kgd`, `ledger`, `sealed` and `teamwork` (`run`,
+`status`, `resume` and the teamwork MCP server) only read and write kernel
+state and print text or JSON, so they belong to the runner.
+
+`metacodes doctor`, `import`, `kg`, `kgd`, `ledger` and `sealed` start the
+`bin/metacodes-runner` beside `bin/metacodes` (found through the CLI's own
+physical path) with the whole argv unchanged, a leading `--state-dir <dir>`
+included, before the CLI changes any process state
+(`apps/cli/src/runner_forward.zig`). On POSIX the runner replaces the CLI
+process (`execve`); on Windows it runs as a child that inherits only the
+standard input, output and error, inside a Job Object that ends with the CLI
+process, and the CLI exits with its exit code. Either way stdin, stdout,
+stderr and the exit code are the runner's. The CLI passes the command the user
+ran as `METACODES_INVOKED_COMMAND`, so the runner's hints (`import`'s
+`… --resume <id>`) name it. Without the runner beside it, `metacodes doctor`
+exits 2 and names the missing file; `install` and `update` stay in the CLI,
+so a broken install can still be repaired. `teamwork` still goes through
+`startup.start` in both executables, and `feedback reproduce` stays in the
+CLI, since it opens the restored session interactively.
+
+With `METACODES_LOG` set, these subcommands no longer print the AgentCore
+Runtime's `runtime settings applied` line, since the runner sets the state
+root directly instead of creating a Runtime. The contract test below holds
+both executables to the same stdout, stderr and exit code.
 
 Usage lines keep naming `metacodes` (`usage: metacodes kg install …`), as
 the other messages do.
-
-Once the TUI is built against a kernel release bundle instead of this
-package, it cannot call `kernel_commands.run`. `metacodes <subcommand>` then
-starts the `bin/metacodes-runner` that ships beside it with its whole argv
-unchanged, a leading `--state-dir <dir>` included, inherits stdin, stdout and
-stderr, and exits with the runner's exit code. The contract test below already holds both
-executables to the same output, so that switch changes nothing users see.
 
 Exit codes are those of `metacodes -p`: 0 when the run ended its turn (or hit
 its turn, budget, tool-loop or stall limit), 2 when it suspended waiting for

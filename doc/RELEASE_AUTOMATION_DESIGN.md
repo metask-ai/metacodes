@@ -22,10 +22,10 @@ Goals:
 - Pre-releases stay possible on demand without tags and without touching the
   version files.
 
-Non-goals (unchanged from `release/LAYOUT.md`): shipping the TinyKG daemon or
-the Lean governance kernels in the release unit; signing/attestation beyond
-what §7 schedules as a follow-up; a release cadence policy (when to cut is a
-human decision, the mechanism only makes it cheap).
+Non-goals: signing/attestation beyond what §7 schedules as a follow-up and
+a release cadence policy (when to cut is a human decision, the mechanism
+only makes it cheap). The CLI unit ships its existing runtime set as defined
+by `release/LAYOUT.md`; AgentCore's runtime set is described in §2b.
 
 ## 2. Version model
 
@@ -176,6 +176,21 @@ archive is the one a release builds, with the development version
 `metask-agentcore-dev-<commit>-<target>`. A commit whose `sdk/VERSION` is final
 is a release commit: its jobs build nothing, and it is locked by its version.
 
+The same archive now carries `bin/metacodes-runner[.exe]`, built by the
+existing runner builder from that commit with the release layout. It also
+stages the existing validated TinyKG client and daemon plus provenance
+receipts under `vendor/tinykg/`, and their license under `licenses/`.
+Linux and Windows carry the pinned BusyBox and license from the CLI release's
+existing source. Ripgrep and the filesystem helper retain their existing
+locations. These files join the manifest, source-free consumer's file
+contract and immutable archive; there is no separate runner download or
+publishing workflow. The Lean governance checkers remain separate optional
+executables for AgentCore hosts. Native runner behavior must be verified
+with the bundle outside the source tree as part of the producing change.
+The input digest includes `vendor/tinykg/`, `vendor/busybox/` and their
+staging scripts, so changing a shipped runtime cannot silently reuse the
+previous AgentCore version and archive.
+
 **Where, and for how long.** Workflow artifacts of this public repository: no
 new secret, package registry or organization setting. An artifact cannot be
 changed after upload, and the lock's SHA-256 pins the archive, so a rerun that
@@ -300,7 +315,7 @@ releases with the main project (§2a).
 ```
 A cut ──▶ release PR ──(human merges)──▶ B tag ──▶ C build+draft ──(human publishes)──▶ D reopen dev
    release_cut.py (maintainer)   release-tag.yml      release.yml (dispatched by B,     release_cut.py --reopen
-                                 (pull_request_target) or a hand-pushed tag)            (maintainer)
+                                 (push to main)        or a hand-pushed tag)            (maintainer)
 ```
 
 ### Stage A — cut (`scripts/release_cut.py`, run by a maintainer)
@@ -367,27 +382,36 @@ fast path below instead of the suites.
 
 ### Stage B — tag (`release-tag.yml`)
 
-`on: pull_request_target: types: [closed], branches: [main]` (and
-`base.ref == 'main'` in the job condition, so a labelled PR merged into an
-unprotected branch cannot mint a tag) — not `pull_request`: a
-`pull_request` run executes the workflow file from the PR's merge commit, so a
-PR that edited `release-tag.yml` would run its own edit with the write token
-below. `pull_request_target` runs the file from the base branch, and the job
-**checks out nothing**: every input is read through the API. It has
-`permissions: contents: write, actions: write` (tag creation and
-`workflow_dispatch`; nothing else) and `GH_TOKEN: ${{ github.token }}` in
-`env`. It runs only when all of these hold: `merged == true`, the `release`
-label is present, `head.repo.full_name == github.repository`, and the PR
-title is `release: <version>` where `<version>` equals `.version` in
-`build.zig.zon` fetched with `gh api
-repos/{owner}/{repo}/contents/build.zig.zon?ref=<merge_commit_sha>` and
-carries no `-dev`. It never uses `GITHUB_SHA` / `GITHUB_REF` (for a closed PR
-those name the base branch and its latest merge, which a later merge can move);
-the tag is created through the git-data API at
-`github.event.pull_request.merge_commit_sha`. If the tag already exists it must
-peel to that same SHA (a hand-made tag at the right commit is fine); a tag at
-another commit **fails the job** with both SHAs in the log, it is never
-silently accepted.
+`on: push: branches: [main]`. The workflow first ran on
+`pull_request_target: closed`; since 2026-12-02 GitHub blocks that event on
+public repositories unless an Actions event policy allows it, and every run
+ended in `startup_failure` (META-374). A push run executes the workflow file
+at the pushed commit, which is `main` itself, so a PR that edits
+`release-tag.yml` still cannot run its own edit with the write token below
+before it is reviewed and merged — the same guarantee `pull_request_target`
+gave, without a repository policy exception. The job **checks out nothing**:
+every input is read through the API. It has `permissions: contents: write,
+actions: write, pull-requests: read` (tag creation, `workflow_dispatch`, and
+the commit-to-PR lookup; nothing else) and `GH_TOKEN: ${{ github.token }}` in
+`env`. Every push to `main` starts the job: no commit message is a reliable
+filter, because a release PR rebase-merged after a review fix ends on that
+fix's commit (`docs: correct release notes`). The job lists
+`repos/{owner}/{repo}/commits/<pushed sha>/pulls` and keeps the PRs merged
+with `merge_commit_sha` equal to the pushed commit (for a rebase merge,
+GitHub's last rebased commit). Only while there is none, which is how the
+index lagging the push looks, it asks again, three tries ten seconds apart;
+an ordinary merge finds its own PR at once and ends there. It continues only
+for a merged PR that also has base `main`, the `release`
+label, `head.repo.full_name == github.repository`, and the title
+`release: <version>` where `<version>` equals `.version` in `build.zig.zon`
+fetched with `gh api
+repos/{owner}/{repo}/contents/build.zig.zon?ref=<merge commit>` and carries no
+`-dev`. Anything else ends the job green with "nothing to tag". The tag is
+created through the git-data API at that merge commit. If the tag already
+exists it must peel to that same SHA (a hand-made tag at the right commit is
+fine); a tag at another commit **fails the job** with both SHAs in the log, it
+is never silently accepted. A merge made with a workflow's own `GITHUB_TOKEN`
+fires no push run (recursion guard); release PRs are merged by a maintainer.
 
 A tag created with `GITHUB_TOKEN` does not fire `release.yml`'s `push: tags`
 trigger (recursion guard), so the job then starts stage C explicitly:
@@ -433,6 +457,42 @@ changelog rewrite imposes no parser contract on the bundle. Two changes to
 `X.Y.Z-dev+<commit12>` bundle and uploads artifacts only. `--verify-tag` is
 skipped on that path because there is no tag (today it is unconditional and
 would fail).
+
+### Stage C′ — npm packages (`release.yml` jobs `npm-stage` and `npm`)
+
+AgentCore and the CLI also go to npm, each under its own version and under the
+`@metask-labs` scope. `scripts/npm_publish.py` turns the release archives into
+eleven packages, platform packages first:
+
+| Package | Contents | Version |
+|---|---|---|
+| `@metask-labs/agentcore-<os>-<cpu>` (darwin-arm64, darwin-x64, linux-x64, linux-arm64) | that platform's `metacodes-node-<version>-<target>.tgz`, renamed, with `os` and `cpu` set | AgentCore (`sdk/VERSION`) |
+| `@metask-labs/agentcore` | a loader that requires the platform package; the platform packages are its `optionalDependencies` | AgentCore |
+| `@metask-labs/metacodes-<os>-<cpu>` (the four above and win32-x64) | the whole release unit under `unit/`, so the executable finds its layout as an installed archive would | main project (`build.zig.zon`) |
+| `@metask-labs/metacodes` | `bin/metacodes.js`, which runs the platform package's `unit/bin/metacodes` and passes its exit status through | main project |
+
+npm installs only the platform package whose `os` and `cpu` match, so a user
+downloads one platform. The Node binding has no Windows build
+(`sdk/node/scripts/build.js`), so `@metask-labs/agentcore` has none either.
+
+`npm-stage` runs on every release run, dry runs and the nightly schedule
+included: it stages and packs the packages from the `archives-*` artifacts and
+runs `npm publish --dry-run` on each. `npm` runs only where `publish` does,
+needs both, and holds the only `id-token: write` in the workflow. It runs in
+the GitHub environment `npm`, whose required reviewer approves each release,
+and publishes with npm trusted publishing (`--provenance`, no stored token;
+npm 11.5.1 or newer). It refuses any version that is not a bare `X.Y.Z` and
+skips each package the registry already has at that version. A release whose
+AgentCore is reused therefore publishes only the CLI packages, and a rerun
+finishes what a failed run left.
+
+Trusted publishing is configured per package and only for a package that
+exists. `python3 scripts/npm_publish.py bootstrap`, run once by a maintainer
+after `npm login`, publishes and deprecates a `0.0.0-placeholder` for each name
+not yet on the registry (`python3 scripts/npm_publish.py names` lists them).
+Each package's Trusted Publisher is then GitHub Actions with organization
+`metask-ai`, repository `metacodes`, workflow `release.yml` and environment
+`npm`.
 
 ### Stage D — reopen development (`scripts/release_cut.py --reopen`)
 
@@ -614,7 +674,7 @@ further PRs. The branch is kept, not deleted, so its commits stay reachable.
 | `sdk/agentcore-releases.json`, `sdk/CHANGELOG.md` (new, §2a) | the ledger; AgentCore's own release notes |
 | `scripts/check_version_state.py` (new, wired into `doc:check`) | a bare version is legal only on the tagged commit or a `release/<version>` head; closes the reopen window |
 | `scripts/tests/test_release_cut.py` (new) | level table, floor rule, changelog rewrite idempotence, refusal cases |
-| `.github/workflows/release-tag.yml` (new) | stage B: `pull_request_target: closed`, API-only, tag at `merge_commit_sha`, dispatch `release.yml` |
+| `.github/workflows/release-tag.yml` (new) | stage B: `push` to `main` (was `pull_request_target: closed` until GitHub blocked it by default), API-only PR lookup, tag at the merge commit, dispatch `release.yml` |
 | `.github/workflows/release.yml` | tag trigger, event-aware `RELEASE_REF`/`DRY_RUN` replacing every `inputs.tag`, publish only for bare tags, rerun-safe draft handling, notes from changelog |
 | `release/LAYOUT.md` | fix "ReleaseSafe" (the executable is `ReleaseSmall`, `build.zig`), publish flow with stages A–D |
 | `README.md` | Lean kernels are not in the release unit (matches `release/LAYOUT.md`) |

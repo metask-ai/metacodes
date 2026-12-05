@@ -11,10 +11,10 @@
 //! ESC / Ctrl+C → error.InputAborted(取消整个 AskUserQuestion,对齐 cc)。
 
 const std = @import("std");
-const pfs = @import("metacodes-internal").platform.fs;
+const pfs = @import("platform").fs;
 const ansi = @import("../ansi.zig");
 const input_mod = @import("../../input.zig");
-const util_time = @import("metacodes-internal").util.time;
+const util_time = @import("metacodes-base").util.time;
 const answer_gate = @import("answer_gate.zig");
 const theme_mod = @import("../theme.zig");
 const layout = @import("../layout.zig");
@@ -1321,7 +1321,7 @@ test "run with no answer delay reads whole keys: Esc and Ctrl+C sent as CSI u ca
     defer _ = pfs.close(sink);
     const Later = struct {
         fn send(fd: c_int, bytes: []const u8) void {
-            @import("metacodes-internal").platform.sync.sleepMs(300);
+            @import("platform").sync.sleepMs(300);
             _ = pfs.writeAll(fd, bytes);
             _ = std.c.close(fd);
         }
@@ -1384,24 +1384,25 @@ test "run answers only a key that follows a quiet spell: Enter typed as the box 
     const Script = struct {
         fn play(fd: c_int, steps: []const Step) void {
             for (steps) |step| {
-                @import("metacodes-internal").platform.sync.sleepMs(step.after_ms);
+                @import("platform").sync.sleepMs(step.after_ms);
                 _ = pfs.writeAll(fd, step.bytes);
             }
-            @import("metacodes-internal").platform.sync.sleepMs(300);
+            @import("platform").sync.sleepMs(300);
             _ = std.c.close(fd);
         }
     };
-    const timing: answer_gate.Timing = .{ .quiet_ms = 200, .paste_gap_ms = answer_gate.Timing.interactive.paste_gap_ms };
+    const timing: answer_gate.Timing = .interactive;
+    const after_quiet_ms = timing.quiet_ms + 250;
     const opts = [_]ctx.AskOption{ mkOpt("Red", ""), mkOpt("Blue", "") };
     const one = [_]ctx.AskQuestion{.{ .question = "Color?", .header = "C", .multi = false, .options = &opts }};
     const cases = [_]struct { steps: []const Step, answer: ?[]const u8 }{
-        .{ .steps = &.{ .{ .after_ms = 0, .bytes = "\r" }, .{ .after_ms = 450, .bytes = "2" } }, .answer = "Blue" },
-        .{ .steps = &.{ .{ .after_ms = 450, .bytes = "1\r" }, .{ .after_ms = 450, .bytes = "\x1b[B" }, .{ .after_ms = 60, .bytes = "\r" } }, .answer = "Blue" },
-        .{ .steps = &.{ .{ .after_ms = 450, .bytes = "a" }, .{ .after_ms = 20, .bytes = "\r" }, .{ .after_ms = 450, .bytes = "2" } }, .answer = "Blue" },
-        .{ .steps = &.{ .{ .after_ms = 0, .bytes = "\x1b[27u" }, .{ .after_ms = 450, .bytes = "\r" } }, .answer = null },
+        .{ .steps = &.{ .{ .after_ms = 0, .bytes = "\r" }, .{ .after_ms = after_quiet_ms, .bytes = "2" } }, .answer = "Blue" },
+        .{ .steps = &.{ .{ .after_ms = after_quiet_ms, .bytes = "1\r" }, .{ .after_ms = after_quiet_ms, .bytes = "\x1b[B" }, .{ .after_ms = 60, .bytes = "\r" } }, .answer = "Blue" },
+        .{ .steps = &.{ .{ .after_ms = after_quiet_ms, .bytes = "a" }, .{ .after_ms = 20, .bytes = "\r" }, .{ .after_ms = after_quiet_ms, .bytes = "2" } }, .answer = "Blue" },
+        .{ .steps = &.{ .{ .after_ms = 0, .bytes = "\x1b[27u" }, .{ .after_ms = after_quiet_ms, .bytes = "\r" } }, .answer = null },
         .{ .steps = &.{
-            .{ .after_ms = 450, .bytes = "\x1b[B" },      .{ .after_ms = 60, .bytes = "\x1b[B" },
-            .{ .after_ms = 60, .bytes = "\xe4\xbd\xa0" }, .{ .after_ms = 60, .bytes = "\r" },
+            .{ .after_ms = after_quiet_ms, .bytes = "\x1b[B" }, .{ .after_ms = 60, .bytes = "\x1b[B" },
+            .{ .after_ms = 60, .bytes = "\xe4\xbd\xa0" },       .{ .after_ms = 60, .bytes = "\r" },
         }, .answer = "\xe4\xbd\xa0" },
     };
     for (cases) |c| {
@@ -1433,7 +1434,7 @@ test "run answers only a key that follows a quiet spell: Enter typed as the box 
 test "run counts the quiet spell from when the box is on screen: a key typed while a slow terminal takes the first frame does not pick an option" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
-    const sync = @import("metacodes-internal").platform.sync;
+    const sync = @import("platform").sync;
     var screen: [2]std.c.fd_t = undefined;
     try testing.expectEqual(@as(c_int, 0), std.c.pipe(&screen));
     defer _ = std.c.close(screen[0]);
@@ -1455,7 +1456,7 @@ test "run counts the quiet spell from when the box is on screen: a key typed whi
         fn typeKeys(fd: c_int) void {
             sync.sleepMs(300);
             _ = pfs.writeAll(fd, "2");
-            sync.sleepMs(700);
+            sync.sleepMs(answer_gate.Timing.interactive.quiet_ms + 500);
             _ = pfs.writeAll(fd, "1");
             sync.sleepMs(300);
             _ = std.c.close(fd);
@@ -1473,7 +1474,7 @@ test "run counts the quiet spell from when the box is on screen: a key typed whi
     }
     const terminal = try std.Thread.spawn(.{}, Terminal.takeFramesAfter, .{ screen[0], 600 });
     const typist = try std.Thread.spawn(.{}, Terminal.typeKeys, .{keys[1]});
-    const timing: answer_gate.Timing = .{ .quiet_ms = 200, .paste_gap_ms = answer_gate.Timing.interactive.paste_gap_ms };
+    const timing: answer_gate.Timing = .interactive;
     const saved_fd2 = std.c.dup(2);
     _ = std.c.dup2(screen[1], 2);
     const result = runTimed(a, theme_mod.monochrome, keys[0], &one, &answers, 80, timing);

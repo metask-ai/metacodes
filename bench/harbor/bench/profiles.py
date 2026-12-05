@@ -256,15 +256,6 @@ def checked_items(request: Dict[str, Any]) -> List[Any]:
     return items
 
 
-def run_features(features: List[str], suite_id: str) -> List[str]:
-    """The profile's features a dataset runs with: for a WorkBuddy suite,
-    whose overlay launches metacodes itself, only those its overlay takes."""
-    if suites.get(suite_id).runner == suites.WORKBUDDY:
-        from bench.harbor.suites import workbuddy
-        return [name for name in features if name in workbuddy.FEATURE_PARAMS]
-    return list(features)
-
-
 def profile_id(digest: str, features: List[str]) -> str:
     key = digest + "|" + ",".join(features)
     return "profile-" + hashlib.sha256(key.encode()).hexdigest()[:12]
@@ -484,7 +475,7 @@ class ProfileManager:
         queue with the model route it resolved to."""
         if executor is not None:
             run_request["executor"] = executor
-        features = run_features(target["features"], run_request.get("suite", suites.DEFAULT_SUITE))
+        features = list(target["features"])
         run_request["features"] = features
         try:
             if target.get("harness"):
@@ -567,15 +558,10 @@ class ProfileManager:
         with self.lock:
             self.concurrency_path.parent.mkdir(parents=True, exist_ok=True)
             live_concurrency.write(self.concurrency_path, concurrency, auto)
-            runs = {r["name"]: r for r in self.runs.runs()}
             warnings = []
             for record in (r for r in self.records() if r.get("status") in PROFILE_ACTIVE):
                 for item in (i for i in record["items"] if i["status"] == "running"):
                     item.pop("pinned_concurrency", None)
-                    run = runs.get(item.get("run"))
-                    if run is not None and run.get("status") in ACTIVE and run.get("runner") == suites.WORKBUDDY:
-                        warnings.append({"run": run["name"],
-                                         "warning": f"并发数已保存。正在运行的 WorkBuddy 保持并发 {run['concurrency']}。"})
                 self.save(record)
             warnings += self._advance(launch=False)
         self.wake()
@@ -870,7 +856,7 @@ class ProfileManager:
             runs = {r["name"]: r for r in self.runs.runs()}
         warnings = []
         for (record, item), share in adjust:
-            wanted = live_concurrency.Setting(share, dataset_auto(item["suite"], setting.auto))
+            wanted = live_concurrency.Setting(share, setting.auto is True)
             name = item["run"]
             if live_concurrency.read_setting(self.runs.records / (name + ".concurrency"), None) != wanted \
                     or item.get("concurrency") != wanted.limit:
@@ -907,7 +893,7 @@ class ProfileManager:
             request = {**item["request"], "concurrency": concurrency, "auto_concurrency": auto}
             features = item.get("features")
             if features is None:
-                features = run_features(record.get("features") or [], request.get("suite", suites.DEFAULT_SUITE))
+                features = list(record.get("features") or [])
             if features:
                 request["features"] = features
             launched = self.runs.launch(request, frozen=record.get("metacodes"), harness=record.get("harness"),
@@ -1098,7 +1084,7 @@ def dataset_concurrency(suite_id: str, concurrency: int) -> int:
 
 def adjustable_run(item: Dict[str, Any], run: Optional[Dict[str, Any]]) -> bool:
     return bool(run is not None and run.get("status") in ACTIVE and run["status"] != "cancelling" and not run.get("stop_pending")
-                and run.get("runner") != suites.WORKBUDDY and not item.get("pinned_concurrency"))
+                and not item.get("pinned_concurrency"))
 
 
 def known_suite(suite_id: str) -> bool:
@@ -1138,10 +1124,6 @@ def spread(room: int, caps: List[int]) -> List[int]:
 
 def interleave(queues: List[List[Any]]) -> List[Any]:
     return [entry for row in itertools.zip_longest(*queues) for entry in row if entry is not None]
-
-
-def dataset_auto(suite_id: str, auto: bool) -> bool:
-    return auto is True and suites.resolved(suites.get(suite_id)).runner != suites.WORKBUDDY
 
 
 def version_label(record: Dict[str, Any]) -> Optional[str]:

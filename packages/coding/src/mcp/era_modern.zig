@@ -409,7 +409,7 @@ fn parseExecutionMode(tool: std.json.Value) canonical.Error!canonical.ExecutionM
 fn parseCache(result: std.json.Value, out: *canonical.CachePolicy) canonical.Error!void {
     const ttl_value = result.object.get("ttlMs") orelse return error.InvalidValue;
     const scope_value = result.object.get("cacheScope") orelse return error.InvalidValue;
-    const ttl = wire.numberAsNonNegativeFloat(ttl_value) orelse return error.InvalidValue;
+    const ttl = @max(wire.numberAsFiniteFloat(ttl_value) orelse return error.InvalidValue, 0);
     if (scope_value != .string) return error.InvalidValue;
     const scope: canonical.CacheScope = if (std.mem.eql(u8, scope_value.string, "public"))
         .public
@@ -551,6 +551,24 @@ test "modern tools list preserves full schemas and derives bound identity" {
     try std.testing.expect(std.mem.indexOf(u8, catalog.tools[0].input_schema_json, "$defs") != null);
     try std.testing.expect(std.mem.indexOf(u8, catalog.tools[0].output_schema_json.?, "oneOf") != null);
     try std.testing.expect(!std.mem.allEqual(u8, &catalog.tools[0].identity.authorityBinding(), 0));
+}
+
+test "modern tools list reads a negative ttlMs as immediately stale" {
+    const response =
+        "{\"jsonrpc\":\"2.0\",\"id\":12,\"result\":{" ++
+        "\"resultType\":\"complete\",\"ttlMs\":-5,\"cacheScope\":\"private\"," ++
+        "\"tools\":[{\"name\":\"weather\",\"inputSchema\":{\"type\":\"object\"}}]}}";
+    const parsed = try parseListToolsResponse(
+        std.testing.allocator,
+        response,
+        12,
+        [_]u8{7} ** 32,
+        .{},
+    );
+    try std.testing.expect(parsed == .value);
+    var catalog = parsed.value;
+    defer catalog.deinit();
+    try std.testing.expectEqual(@as(?f64, 0), catalog.cache.ttl_ms);
 }
 
 test "modern call treats a missing result type as complete and returns typed input required" {

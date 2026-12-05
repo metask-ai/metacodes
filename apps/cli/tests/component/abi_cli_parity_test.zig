@@ -1,0 +1,1118 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const harness = @import("harness");
+const abi = @import("agentcore-abi");
+const sdk = @import("agentcore-sdk");
+const runner = @import("metacodes-runner");
+const pfs = @import("platform").fs;
+const ppaths = @import("platform").paths;
+const state_root = @import("metacodes-base").util.state_root;
+const wire = sdk.types;
+
+const REPLY_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+const PROMPT = "hello";
+const MOCK_MCP = "zig-out/bin/mock_mcp_abi_server";
+const MODEL = "test-model";
+const FIXED_NOW: i64 = 1_796_385_600;
+
+const EnvGuard = struct {
+    name: [*:0]const u8,
+    previous: ?[:0]u8,
+
+    fn set(name: [*:0]const u8, value: ?[*:0]const u8) !EnvGuard {
+        const previous = if (std.c.getenv(name)) |raw| try std.testing.allocator.dupeZ(u8, std.mem.span(raw)) else null;
+        if (value) |v| ppaths.setEnv(name, v) else ppaths.unsetEnv(name);
+        return .{ .name = name, .previous = previous };
+    }
+
+    fn restore(self: *EnvGuard) void {
+        if (self.previous) |previous| {
+            ppaths.setEnv(self.name, previous.ptr);
+            std.testing.allocator.free(previous);
+        } else ppaths.unsetEnv(self.name);
+    }
+};
+
+const SCRUBBED = [_][*:0]const u8{
+    "CODEX_HOME",                     "METACODES_BASE_URL",     "METACODES_CONFIG_FILE", "METACODES_AUTH_FILE",
+    "METACODES_PROVIDER",             "METACODES_MODEL",        "ANTHROPIC_BASE_URL",    "ANTHROPIC_API_KEY",
+    "METASK_GATEWAY_URL",             "METACODES_KG_TRANSPORT", "METACODES_KG_BIN",      "METACODES_KG_STORE",
+    "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
+};
+
+const Workspace = struct {
+    tmp: std.testing.TmpDir,
+    root_buffer: [std.fs.max_path_bytes]u8,
+    root: []const u8,
+    state: []u8,
+    old_cwd: [std.fs.max_path_bytes]u8,
+    old_cwd_len: usize,
+    guards: [SCRUBBED.len + 3]EnvGuard,
+
+    fn init(self: *Workspace) !void {
+        state_root.resetForTest();
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        const len = try self.tmp.dir.realPath(std.testing.io, &self.root_buffer);
+        self.root = self.root_buffer[0..len];
+        try self.tmp.dir.createDirPath(std.testing.io, ".metacodes");
+        self.state = try std.fs.path.join(std.testing.allocator, &.{ self.root, ".metacodes" });
+        const home_z = try std.testing.allocator.dupeZ(u8, self.root);
+        defer std.testing.allocator.free(home_z);
+        self.guards[0] = try EnvGuard.set("HOME", home_z.ptr);
+        self.guards[1] = try EnvGuard.set("METACODES_NO_PROBE", "1");
+        self.guards[2] = try EnvGuard.set("METACODES_KG_AUTOSTART", "0");
+        for (SCRUBBED, 3..) |name, index| self.guards[index] = try EnvGuard.set(name, null);
+        const cwd = pfs.getCwd(&self.old_cwd) orelse return error.NoCwd;
+        self.old_cwd_len = cwd.len;
+        const root_z = try std.testing.allocator.dupeZ(u8, self.root);
+        defer std.testing.allocator.free(root_z);
+        if (pfs.chdir(root_z.ptr) != 0) return error.ChdirFailed;
+    }
+
+    fn deinit(self: *Workspace) void {
+        state_root.resetForTest();
+        self.old_cwd[self.old_cwd_len] = 0;
+        _ = pfs.chdir(@ptrCast(&self.old_cwd));
+        var i = self.guards.len;
+        while (i > 0) {
+            i -= 1;
+            self.guards[i].restore();
+        }
+        std.testing.allocator.free(self.state);
+        self.tmp.cleanup();
+    }
+
+    fn write(self: *Workspace, path: []const u8, data: []const u8) !void {
+        if (std.fs.path.dirname(path)) |dir| try self.tmp.dir.createDirPath(std.testing.io, dir);
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = data });
+    }
+};
+
+fn noHelp() void {}
+
+fn acceptEvent(_: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+    return wire.EVENT_CONTINUE;
+}
+
+fn cliRequest(a: std.mem.Allocator) ![]u8 {
+    return cliRequestAt(a, &.{REPLY_SSE}, 0);
+}
+
+fn cliRequestAt(a: std.mem.Allocator, replies: []const []const u8, request_index: usize) ![]u8 {
+    var server = try harness.MockServer.startCassette(replies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const url_z = try aa.dupeZ(u8, url);
+    const config = runner.startup.parseArgsForTest(&.{ "metacodes", "--permission", "bypassPermissions", "--model", MODEL, "--base-url", url_z.ptr }, aa, noHelp);
+    try std.testing.expect(config.parse_error == null);
+    var io_rt = @import("platform").signal.threadedIo(aa, .{});
+    defer io_rt.deinit();
+    const app = try runner.app_root.App.init(aa, io_rt.io(), config, "test-key");
+    defer app.deinit();
+    const code = try runner.headless.run(app, aa, PROMPT, null, false, null);
+    try std.testing.expectEqual(@as(u8, 0), code);
+    const captured = server.requestAt(request_index) orelse return error.NoRequestCaptured;
+    return a.dupe(u8, captured.body());
+}
+
+fn writeMcpConfig(ws: *Workspace, mock: []const u8) !void {
+    const config = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "{{\"mcpServers\":{{\"many\":{{\"command\":\"{s}\",\"args\":[\"--extra-tools\",\"31\"]}},\"gone\":{{\"command\":\"{s}/not-installed-mcp-server\"}}}}}}",
+        .{ mock, ws.root },
+    );
+    defer std.testing.allocator.free(config);
+    try ws.write(".metacodes/config.json", config);
+}
+
+fn toolNames(a: std.mem.Allocator, body: []const u8) ![][]const u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    const tools = parsed.value.object.get("tools").?.array.items;
+    var names: std.ArrayList([]const u8) = .empty;
+    for (tools) |tool| {
+        const name = tool.object.get("name").?.string;
+        if (@import("metacodes-internal").tools_root.builtinEntry(name) == null) continue;
+        try names.append(a, name);
+    }
+    return names.toOwnedSlice(a);
+}
+
+fn abiRequest(a: std.mem.Allocator, ws: *Workspace, builtins: []const []const u8) ![]u8 {
+    return abiRequestAt(a, ws, builtins, &.{REPLY_SSE}, 0);
+}
+
+fn abiRequestAt(a: std.mem.Allocator, ws: *Workspace, builtins: []const []const u8, replies: []const []const u8, request_index: usize) ![]u8 {
+    var server = try harness.MockServer.startCassette(replies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+
+    const views = try a.alloc(wire.BytesViewV1, builtins.len);
+    defer a.free(views);
+    for (builtins, views) |name, *view| view.* = sdk.bytesView(name);
+    var settings = std.mem.zeroes(wire.RuntimeSettingsV1);
+    settings.struct_size = @sizeOf(wire.RuntimeSettingsV1);
+    settings.state_dir = sdk.bytesView(ws.state);
+    settings.telemetry_code = wire.TELEMETRY_ON;
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.builtin_tools = views.ptr;
+    runtime_config.builtin_tool_count = views.len;
+    runtime_config.progress_updates = 1;
+    runtime_config.settings = &settings;
+    var runtime: ?*wire.RuntimeHandle = null;
+    const created = api.runtime().create()(&runtime_config, null, &runtime, &diagnostic);
+    if (created != wire.STATUS_OK) {
+        std.debug.print("runtime refused: {s}\n", .{if (diagnostic.ptr) |p| p[0..diagnostic.len] else ""});
+        return error.RuntimeRefused;
+    }
+    defer _ = api.runtime().destroy()(runtime, &diagnostic);
+
+    var query = std.mem.zeroes(wire.SkillCatalogQueryV1);
+    query.struct_size = @sizeOf(wire.SkillCatalogQueryV1);
+    query.workspace_root = sdk.bytesView(ws.root);
+    query.workspace_home = sdk.bytesView(ws.root);
+    query.workspace_epoch = sdk.bytesView("parity");
+    var catalog: ?*wire.SkillCatalogHandle = null;
+    var descriptor = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&descriptor);
+    try std.testing.expectEqual(wire.STATUS_OK, api.skill().resolveCatalog()(runtime, &query, &catalog, &descriptor, &diagnostic));
+    defer _ = api.skill().releaseCatalog()(catalog, &diagnostic);
+    var decoded = try sdk.decodeSkillCatalog(a, descriptor.ptr.?[0..descriptor.len]);
+    defer decoded.deinit();
+    const grants = try a.alloc(wire.BytesViewV1, decoded.value.skills.len);
+    defer a.free(grants);
+    for (decoded.value.skills, grants) |skill, *grant| grant.* = sdk.bytesView(skill.skill_id);
+    var skill_policy = std.mem.zeroes(wire.SkillPolicyV1);
+    skill_policy.struct_size = @sizeOf(wire.SkillPolicyV1);
+    skill_policy.granted_skill_ids = grants.ptr;
+    skill_policy.granted_skill_id_count = grants.len;
+
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host.shell_policy_code = wire.SHELL_UNRESTRICTED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView(url);
+    host.workspace_root = sdk.bytesView(ws.root);
+    host.workspace_home = sdk.bytesView(ws.root);
+    host.allowed_tools = views.ptr;
+    host.allowed_tool_count = views.len;
+    host.skill_catalog = catalog;
+    host.skill_policy = &skill_policy;
+    var create_config = std.mem.zeroes(wire.SessionCreateConfigV1);
+    create_config.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+    create_config.host = &host;
+    create_config.model = sdk.bytesView(MODEL);
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptEvent;
+    var session: ?*wire.SessionHandle = null;
+    const opened = api.session().create()(runtime, &create_config, &callbacks, &session, &diagnostic);
+    if (opened != wire.STATUS_OK) {
+        std.debug.print("session refused: {s}\n", .{if (diagnostic.ptr) |p| p[0..diagnostic.len] else ""});
+        return error.SessionRefused;
+    }
+    defer _ = api.session().destroy()(session, &diagnostic);
+
+    var connected = std.mem.zeroes(wire.OwnedBytesV1);
+    const connect_request = try std.fmt.allocPrint(a, "{{\"workspace_root\":\"{s}\"}}", .{ws.root});
+    defer a.free(connect_request);
+    try std.testing.expectEqual(wire.STATUS_OK, api.mcp().connectConfigured()(runtime, sdk.bytesView(connect_request), &connected, &diagnostic));
+    api.bufferRelease()(&connected);
+
+    var policy_out = std.mem.zeroes(wire.OwnedBytesV1);
+    const policy = "{\"project_instructions\":true,\"session_start_date\":true,\"background_job_notifications\":true,\"configured_mcp\":true,\"defer_mcp_tools\":true}";
+    try std.testing.expectEqual(wire.STATUS_OK, api.sessionControl().setRunPolicy()(session, sdk.bytesView(policy), &policy_out, &diagnostic));
+    api.bufferRelease()(&policy_out);
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 2;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(session, 1, sdk.bytesView(PROMPT), &options, &result, &diagnostic));
+    const captured = server.requestAt(request_index) orelse return error.NoRequestCaptured;
+    return a.dupe(u8, captured.body());
+}
+
+const Part = struct { name: []const u8, cli: []const u8, abi: []const u8 };
+
+fn parts(a: std.mem.Allocator, body: []const u8) ![3][]const u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    const object = parsed.value.object;
+    const messages = object.get("messages").?.array.items;
+    return .{
+        try std.json.Stringify.valueAlloc(a, object.get("system").?, .{}),
+        try std.json.Stringify.valueAlloc(a, object.get("tools").?, .{}),
+        try std.json.Stringify.valueAlloc(a, messages[0], .{}),
+    };
+}
+
+fn reportDifference(part: Part) bool {
+    if (std.mem.eql(u8, part.cli, part.abi)) return false;
+    const at = std.mem.indexOfDiff(u8, part.cli, part.abi) orelse @min(part.cli.len, part.abi.len);
+    const from = at -| 160;
+    std.debug.print("\n== {s} differs at byte {d} (cli {d} bytes, abi {d} bytes)\n-- cli: {s}\n-- abi: {s}\n", .{
+        part.name,
+        at,
+        part.cli.len,
+        part.abi.len,
+        part.cli[from..@min(part.cli.len, at + 700)],
+        part.abi[from..@min(part.abi.len, at + 700)],
+    });
+    return true;
+}
+
+test "L2 parity: the CLI App and an ABI Session with every switch of the defaults table send the same first request" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const mock = try std.fs.path.join(arena, &.{ pfs.getCwd(&cwd_buffer) orelse return error.NoCwd, MOCK_MCP });
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    const git = try @import("platform").process.capture(&.{ "/usr/bin/env", "git", "init", "-q", null }, arena, .{ .cwd = ws.root, .timeout_ms = 30_000, .max_bytes = 4096 });
+    try std.testing.expectEqual(@as(i32, 0), git.exit_code);
+    try writeMcpConfig(&ws, mock);
+    defer abi.runtime_settings.resetForTest();
+    try ws.write("CLAUDE.md", "Parity project rule: keep the tests green.");
+    try ws.write(".agents/skills/parity-skill/SKILL.md", "---\nname: parity-skill\ndescription: Parity skill instructions\n---\nKeep the parity fixture deterministic.\n");
+    try ws.write(".claude/agents/parity-agent.md", "---\nname: parity-agent\ndescription: Parity agent with a preloaded skill\ntools: [Read]\nskills: [parity-skill]\n---\nUse the preloaded parity instructions.\n");
+    const clock = @import("metacodes-internal").util.time;
+    clock.unix_override_for_test = FIXED_NOW;
+    defer clock.unix_override_for_test = null;
+
+    for ([_][*:0]const u8{ "native", "codex_style" }) |arm| {
+        var arm_guard = try EnvGuard.set("METACODES_LONG_HORIZON_ARM", arm);
+        defer arm_guard.restore();
+        const cli = try cliRequest(arena);
+        const builtins = try toolNames(arena, cli);
+        abi.runtime_settings.resetForTest();
+        const from_abi = try abiRequest(arena, &ws, builtins);
+
+        const cli_parts = try parts(arena, cli);
+        const abi_parts = try parts(arena, from_abi);
+        const names = [_][]const u8{ "system", "tools", "first user message" };
+        var differs = false;
+        for (names, cli_parts, abi_parts) |name, c, b| {
+            if (reportDifference(.{ .name = name, .cli = c, .abi = b })) differs = true;
+        }
+        try std.testing.expect(!differs);
+        const invoke_agent = try toolReply(arena, &.{.{ .name = "Agent", .input = "{\"subagent_type\":\"parity-agent\",\"prompt\":\"follow the preload\"}" }});
+        const replies = [_][]const u8{ invoke_agent, REPLY_SSE, REPLY_SSE };
+        const cli_child = try cliRequestAt(arena, &replies, 1);
+        abi.runtime_settings.resetForTest();
+        const abi_child = try abiRequestAt(arena, &ws, builtins, &replies, 1);
+        try std.testing.expect(std.mem.indexOf(u8, cli_child, "Keep the parity fixture deterministic.") != null);
+        const cli_child_parts = try parts(arena, cli_child);
+        const abi_child_parts = try parts(arena, abi_child);
+        var child_differs = false;
+        for (names, cli_child_parts, abi_child_parts) |name, c, b|
+            if (reportDifference(.{ .name = name, .cli = c, .abi = b })) {
+                child_differs = true;
+            };
+        try std.testing.expect(!child_differs);
+    }
+}
+
+const ECHO_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_0\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_echo\",\"name\":\"mcp__many__echo\",\"input\":{}}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"message\\\":\\\"configured-echo\\\"}\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+const ConfiguredRuntime = struct {
+    api: sdk.Api,
+    runtime: ?*wire.RuntimeHandle = null,
+    diagnostic: wire.OwnedBytesV1 = std.mem.zeroes(wire.OwnedBytesV1),
+    callbacks: ?wire.SessionCallbacksV1 = null,
+
+    fn create(self: *ConfiguredRuntime, ws: *Workspace, builtins: []const wire.BytesViewV1) !void {
+        const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+        self.* = .{ .api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api))) };
+        var settings = std.mem.zeroes(wire.RuntimeSettingsV1);
+        settings.struct_size = @sizeOf(wire.RuntimeSettingsV1);
+        settings.state_dir = sdk.bytesView(ws.state);
+        var config = std.mem.zeroes(wire.RuntimeConfigV1);
+        config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+        config.builtin_tools = builtins.ptr;
+        config.builtin_tool_count = builtins.len;
+        config.settings = &settings;
+        const status = self.api.runtime().create()(&config, null, &self.runtime, &self.diagnostic);
+        if (status != wire.STATUS_OK) std.debug.print("configured Runtime refused: {s}\n", .{if (self.diagnostic.ptr) |p| p[0..self.diagnostic.len] else ""});
+        try std.testing.expectEqual(wire.STATUS_OK, status);
+    }
+
+    fn destroy(self: *ConfiguredRuntime) void {
+        _ = self.api.runtime().destroy()(self.runtime, &self.diagnostic);
+        self.api.bufferRelease()(&self.diagnostic);
+    }
+
+    fn json(self: *ConfiguredRuntime, a: std.mem.Allocator, out: *wire.OwnedBytesV1) ![]u8 {
+        defer self.api.bufferRelease()(out);
+        return a.dupe(u8, if (out.ptr) |p| p[0..out.len] else "");
+    }
+};
+
+fn openConfiguredSession(rt: *ConfiguredRuntime, ws: *Workspace, url: []const u8, builtins: []const wire.BytesViewV1, session: *?*wire.SessionHandle) !void {
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host.shell_policy_code = wire.SHELL_UNRESTRICTED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView(url);
+    host.workspace_root = sdk.bytesView(ws.root);
+    host.workspace_home = sdk.bytesView(ws.root);
+    host.allowed_tools = builtins.ptr;
+    host.allowed_tool_count = builtins.len;
+    var create_config = std.mem.zeroes(wire.SessionCreateConfigV1);
+    create_config.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+    create_config.host = &host;
+    create_config.model = sdk.bytesView(MODEL);
+    var callbacks = rt.callbacks orelse std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    if (callbacks.on_event == null) callbacks.on_event = acceptEvent;
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.session().create()(rt.runtime, &create_config, &callbacks, session, &rt.diagnostic));
+}
+
+test "L2 configured MCP: the Runtime connects the configured servers, describe reports each outcome, and a Session calls a configured tool" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const mock = try std.fs.path.join(arena, &.{ pfs.getCwd(&cwd_buffer) orelse return error.NoCwd, MOCK_MCP });
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    defer abi.runtime_settings.resetForTest();
+    try writeMcpConfig(&ws, mock);
+
+    var server = try harness.MockServer.startCassette(&.{ ECHO_SSE, REPLY_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+    const builtins = [_]wire.BytesViewV1{sdk.bytesView("Read")};
+    var rt: ConfiguredRuntime = undefined;
+    try rt.create(&ws, &builtins);
+    defer rt.destroy();
+
+    var session: ?*wire.SessionHandle = null;
+    try openConfiguredSession(&rt, &ws, url, &builtins, &session);
+    defer _ = rt.api.session().destroy()(session, &rt.diagnostic);
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, rt.api.sessionControl().setRunPolicy()(session, sdk.bytesView("{\"configured_mcp\":true}"), &out, &rt.diagnostic));
+    const refused = try rt.json(arena, &out);
+    try std.testing.expect(std.mem.indexOf(u8, refused, "\"configured_mcp\"") != null);
+    try std.testing.expectEqual(wire.STATUS_MCP_NOT_REFRESHED, rt.api.mcp().describe()(rt.runtime, &out, &rt.diagnostic));
+
+    const request = try std.fmt.allocPrint(arena, "{{\"workspace_root\":\"{s}\"}}", .{ws.root});
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.mcp().connectConfigured()(rt.runtime, sdk.bytesView(request), &out, &rt.diagnostic));
+    const started = try rt.json(arena, &out);
+    try std.testing.expect(std.mem.indexOf(u8, started, "\"total\":2") != null);
+
+    try ws.tmp.dir.createDirPath(std.testing.io, "other-project");
+    var other_workspace = ws;
+    other_workspace.root = try std.fs.path.join(arena, &.{ ws.root, "other-project" });
+    var other_session: ?*wire.SessionHandle = null;
+    try openConfiguredSession(&rt, &other_workspace, url, &builtins, &other_session);
+    defer _ = rt.api.session().destroy()(other_session, &rt.diagnostic);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, rt.api.sessionControl().setRunPolicy()(other_session, sdk.bytesView("{\"configured_mcp\":true}"), &out, &rt.diagnostic));
+    rt.api.bufferRelease()(&out);
+    rt.api.bufferRelease()(&rt.diagnostic);
+
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.sessionControl().setRunPolicy()(session, sdk.bytesView("{\"configured_mcp\":true}"), &out, &rt.diagnostic));
+    rt.api.bufferRelease()(&out);
+    var selector = std.mem.zeroes(wire.McpSelectorV1);
+    selector.struct_size = @sizeOf(wire.McpSelectorV1);
+    selector.server_binding_identity = @splat(1);
+    selector.tool_name = sdk.bytesView("echo");
+    var catalog_selection = std.mem.zeroes(wire.McpSelectionV1);
+    catalog_selection.struct_size = @sizeOf(wire.McpSelectionV1);
+    catalog_selection.selectors = @as([*]const wire.McpSelectorV1, @ptrCast(&selector));
+    catalog_selection.selector_count = 1;
+    try std.testing.expectEqual(wire.STATUS_INVALID_MCP_SELECTION, rt.api.mcp().updateSelection()(session, &catalog_selection, &rt.diagnostic));
+    rt.api.bufferRelease()(&rt.diagnostic);
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 3;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.session().runText(session, 1, sdk.bytesView(PROMPT), &options, &result, &rt.diagnostic));
+
+    const first = (server.requestAt(0) orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(std.mem.indexOf(u8, first, "\"name\":\"mcp__many__echo\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "\"name\":\"mcp__gone__") == null);
+    const second = (server.requestAt(1) orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(std.mem.indexOf(u8, second, "configured-echo") != null);
+    try std.testing.expect(std.mem.indexOf(u8, second, "\"tool_use_id\":\"tu_echo\"") != null);
+
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.mcp().describe()(rt.runtime, &out, &rt.diagnostic));
+    const described = try rt.json(arena, &out);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, described, .{});
+    const configured = parsed.object.get("configured").?.object;
+    try std.testing.expectEqualStrings("ready", configured.get("state").?.string);
+    for (configured.get("servers").?.array.items) |entry| {
+        const name = entry.object.get("name").?.string;
+        if (std.mem.eql(u8, name, "many")) {
+            try std.testing.expectEqualStrings("connected", entry.object.get("state").?.string);
+            try std.testing.expectEqual(@as(i64, 40), entry.object.get("tool_count").?.integer);
+        } else {
+            try std.testing.expectEqualStrings("gone", name);
+            try std.testing.expectEqualStrings("failed", entry.object.get("state").?.string);
+            try std.testing.expectEqualStrings("command not found on the server's PATH", entry.object.get("detail").?.string);
+        }
+    }
+}
+
+test "L2 configured MCP: cancelling startup admits no model request and leaves the Session usable" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const mock = try std.fs.path.join(arena, &.{ pfs.getCwd(&cwd_buffer) orelse return error.NoCwd, MOCK_MCP });
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    defer abi.runtime_settings.resetForTest();
+    const config = try std.fmt.allocPrint(arena, "{{\"mcpServers\":{{\"waiting\":{{\"command\":\"{s}\",\"args\":[\"--silent-discover\"]}}}}}}", .{mock});
+    try ws.write(".metacodes/config.json", config);
+    var server = try harness.MockServer.startCassette(&.{REPLY_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+    const builtins = [_]wire.BytesViewV1{sdk.bytesView("Read")};
+    var rt: ConfiguredRuntime = undefined;
+    try rt.create(&ws, &builtins);
+    defer rt.destroy();
+    const Abort = struct {
+        api: sdk.Api,
+        called: bool = false,
+        status: u32 = wire.STATUS_INTERNAL_ERROR,
+        fn event(raw: ?*anyopaque, context: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const run = context orelse return wire.EVENT_CONTINUE;
+            if (!self.called) {
+                self.called = true;
+                var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+                self.status = self.api.session().abort()(run.session, run.run_id, wire.ABORT_USER_REQUEST, &diagnostic);
+                self.api.bufferRelease()(&diagnostic);
+            }
+            return wire.EVENT_CONTINUE;
+        }
+    };
+    var abort = Abort{ .api = rt.api };
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.ctx = &abort;
+    callbacks.on_event = Abort.event;
+    rt.callbacks = callbacks;
+    var session: ?*wire.SessionHandle = null;
+    try openConfiguredSession(&rt, &ws, url, &builtins, &session);
+    defer _ = rt.api.session().destroy()(session, &rt.diagnostic);
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    const request = try std.fmt.allocPrint(arena, "{{\"workspace_root\":\"{s}\"}}", .{ws.root});
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.mcp().connectConfigured()(rt.runtime, sdk.bytesView(request), &out, &rt.diagnostic));
+    rt.api.bufferRelease()(&out);
+    try std.testing.expectEqual(wire.STATUS_BUSY, rt.api.mcp().connectConfigured()(rt.runtime, sdk.bytesView(request), &out, &rt.diagnostic));
+    rt.api.bufferRelease()(&rt.diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.sessionControl().setRunPolicy()(session, sdk.bytesView("{\"configured_mcp\":true}"), &out, &rt.diagnostic));
+    rt.api.bufferRelease()(&out);
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 2;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.session().runText(session, 1, sdk.bytesView(PROMPT), &options, &result, &rt.diagnostic));
+    try std.testing.expectEqual(wire.STATUS_OK, abort.status);
+    try std.testing.expectEqual(wire.STOP_ABORTED, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.sessionControl().setRunPolicy()(session, sdk.bytesView("{}"), &out, &rt.diagnostic));
+    rt.api.bufferRelease()(&out);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.session().runText(session, 2, sdk.bytesView(PROMPT), &options, &result, &rt.diagnostic));
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+}
+
+const ToolCall = struct { name: []const u8, input: []const u8 };
+
+fn toolReply(arena: std.mem.Allocator, calls: []const ToolCall) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try out.writer.writeAll("data: {\"type\":\"message_start\",\"message\":{\"id\":\"tools\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n");
+    for (calls, 0..) |call, index| {
+        try out.writer.print("data: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"call-{d}\",\"name\":", .{ index, index });
+        try std.json.Stringify.value(call.name, .{}, &out.writer);
+        try out.writer.writeAll(",\"input\":{}}}\n\n");
+        try out.writer.print("data: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":", .{index});
+        try std.json.Stringify.value(call.input, .{}, &out.writer);
+        try out.writer.writeAll("}}\n\n");
+        try out.writer.print("data: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{index});
+    }
+    try out.writer.writeAll("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\ndata: {\"type\":\"message_stop\"}\n\n");
+    return out.toOwnedSlice();
+}
+
+test "L2 Session worktree: roots survive Runs, isolate Sessions, and never change process cwd" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    defer abi.runtime_settings.resetForTest();
+    try ws.tmp.dir.createDirPath(std.testing.io, "checkout");
+    const enter = try toolReply(arena, &.{
+        .{ .name = "EnterWorktree", .input = "{\"path\":\"checkout\"}" },
+        .{ .name = "Write", .input = "{\"file_path\":\"inside.txt\",\"content\":\"inside\"}" },
+        .{ .name = "Bash", .input = "{\"command\":\"pwd > shell-cwd.txt\"}" },
+    });
+    const other = try toolReply(arena, &.{
+        .{ .name = "Write", .input = "{\"file_path\":\"other.txt\",\"content\":\"other\"}" },
+        .{ .name = "Bash", .input = "{\"command\":\"pwd > shell-cwd.txt\"}" },
+    });
+    const leave = try toolReply(arena, &.{
+        .{ .name = "ExitWorktree", .input = "{\"action\":\"keep\"}" },
+        .{ .name = "Write", .input = "{\"file_path\":\"back.txt\",\"content\":\"back\"}" },
+    });
+    try ws.write("seed", "fixture");
+    const commands = [_][]const ?[*:0]const u8{
+        &.{ "/usr/bin/env", "git", "init", "-q", null },
+        &.{ "/usr/bin/env", "git", "add", "seed", null },
+        &.{ "/usr/bin/env", "git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgSign=false", "commit", "-qm", "fixture", null },
+    };
+    for (commands) |command| {
+        const captured = try @import("platform").process.capture(command, arena, .{ .cwd = ws.root, .timeout_ms = 30_000, .max_bytes = 4096 });
+        try std.testing.expectEqual(@as(i32, 0), captured.exit_code);
+    }
+    const remove = try toolReply(arena, &.{
+        .{ .name = "EnterWorktree", .input = "{\"name\":\"removal\"}" },
+        .{ .name = "ExitWorktree", .input = "{\"action\":\"remove\"}" },
+        .{ .name = "Bash", .input = "{\"command\":\"pwd > after-remove-cwd.txt\"}" },
+    });
+    var server = try harness.MockServer.startCassette(&.{ enter, REPLY_SSE, other, REPLY_SSE, leave, REPLY_SSE, remove, REPLY_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+    const builtins = [_]wire.BytesViewV1{ sdk.bytesView("Read"), sdk.bytesView("Write"), sdk.bytesView("Bash"), sdk.bytesView("EnterWorktree"), sdk.bytesView("ExitWorktree") };
+    var rt: ConfiguredRuntime = undefined;
+    try rt.create(&ws, &builtins);
+    defer rt.destroy();
+    var first: ?*wire.SessionHandle = null;
+    try openConfiguredSession(&rt, &ws, url, &builtins, &first);
+    defer _ = rt.api.session().destroy()(first, &rt.diagnostic);
+    var second: ?*wire.SessionHandle = null;
+    try openConfiguredSession(&rt, &ws, url, &builtins, &second);
+    defer _ = rt.api.session().destroy()(second, &rt.diagnostic);
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 3;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    const handles = [_]?*wire.SessionHandle{ first, second, first, first };
+    for (handles, 1..) |session, run_id| {
+        try std.testing.expectEqual(wire.STATUS_OK, rt.api.session().runText(session, run_id, sdk.bytesView(PROMPT), &options, &result, &rt.diagnostic));
+        var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        try std.testing.expectEqualStrings(ws.root, pfs.getCwd(&cwd_buffer) orelse return error.NoCwd);
+    }
+    for ([_][]const u8{ "checkout/inside.txt", "other.txt", "back.txt" }) |path| {
+        const contents = try ws.tmp.dir.readFileAlloc(std.testing.io, path, arena, .limited(1024));
+        try std.testing.expect(contents.len != 0);
+    }
+    for ([_][]const u8{ "inside.txt", "checkout/other.txt", "checkout/back.txt" }) |path|
+        try std.testing.expectError(error.FileNotFound, ws.tmp.dir.openFile(std.testing.io, path, .{}));
+    const final_request = (server.requestAt(4) orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(std.mem.indexOf(u8, final_request, "/checkout") != null);
+    for ([_][]const u8{ "shell-cwd.txt", "after-remove-cwd.txt" }) |path| {
+        const contents = try ws.tmp.dir.readFileAlloc(std.testing.io, path, arena, .limited(4096));
+        try std.testing.expectEqualStrings(ws.root, std.mem.trim(u8, contents, "\r\n"));
+    }
+    const inside_cwd = try ws.tmp.dir.readFileAlloc(std.testing.io, "checkout/shell-cwd.txt", arena, .limited(4096));
+    try std.testing.expectEqualStrings(try std.fs.path.join(arena, &.{ ws.root, "checkout" }), std.mem.trim(u8, inside_cwd, "\r\n"));
+    try std.testing.expectError(error.FileNotFound, ws.tmp.dir.openDir(std.testing.io, ".metacodes/worktrees/removal", .{}));
+}
+
+test "L2 ABI registry coverage: every registered CLI builtin is admitted through the public Runtime API" {
+    const a = std.testing.allocator;
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    defer abi.runtime_settings.resetForTest();
+    var names: std.ArrayList(wire.BytesViewV1) = .empty;
+    defer names.deinit(a);
+    var selected: std.ArrayList(wire.BytesViewV1) = .empty;
+    defer selected.deinit(a);
+    for (@import("metacodes-internal").tools_root.registry) |entry| {
+        if (!entry.registered()) continue;
+        try selected.append(a, sdk.bytesView(entry.name));
+        if (@import("metacodes-internal").core.agent_session.isTeamBuiltin(entry.name)) continue;
+        try names.append(a, sdk.bytesView(entry.name));
+    }
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    var settings = std.mem.zeroes(wire.RuntimeSettingsV1);
+    settings.struct_size = @sizeOf(wire.RuntimeSettingsV1);
+    settings.state_dir = sdk.bytesView(ws.state);
+    var config = std.mem.zeroes(wire.RuntimeConfigV1);
+    config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    config.builtin_tools = names.items.ptr;
+    config.builtin_tool_count = names.items.len;
+    config.preview = wire.PREVIEW_ALL;
+    config.enable_teams = 1;
+    config.settings = &settings;
+    var runtime: ?*wire.RuntimeHandle = null;
+    const status = api.runtime().create()(&config, null, &runtime, &diagnostic);
+    if (status != wire.STATUS_OK) std.debug.print("registry admission refused: {s}\n", .{if (diagnostic.ptr) |p| p[0..diagnostic.len] else ""});
+    try std.testing.expectEqual(wire.STATUS_OK, status);
+    var rt = ConfiguredRuntime{ .api = api, .runtime = runtime };
+    var session: ?*wire.SessionHandle = null;
+    try openConfiguredSession(&rt, &ws, "http://127.0.0.1:1", selected.items, &session);
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().destroy()(session, &diagnostic));
+    try std.testing.expectEqual(wire.STATUS_OK, api.runtime().destroy()(runtime, &diagnostic));
+}
+
+const Checkpoint = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    offset: usize = 0,
+
+    fn write(raw: ?*anyopaque, chunk: wire.BytesViewV1) callconv(.c) u32 {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        const data = sdk.borrowedBytes(chunk) catch return wire.CHECKPOINT_IO_FATAL;
+        self.bytes.appendSlice(std.heap.c_allocator, data) catch return wire.CHECKPOINT_IO_FATAL;
+        return wire.CHECKPOINT_IO_OK;
+    }
+
+    fn read(raw: ?*anyopaque, destination: ?[*]u8, capacity: u64, out_len: ?*u64) callconv(.c) u32 {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        const len = @min(capacity, self.bytes.items.len - self.offset);
+        if (len != 0) @memcpy(destination.?[0..len], self.bytes.items[self.offset..][0..len]);
+        self.offset += len;
+        out_len.?.* = len;
+        return wire.CHECKPOINT_IO_OK;
+    }
+};
+
+test "L2 configured MCP: reconnect reuses unchanged connections and invalidates grants when the command changes, including restore" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const mock = try std.fs.path.join(arena, &.{ pfs.getCwd(&cwd_buffer) orelse return error.NoCwd, MOCK_MCP });
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    defer abi.runtime_settings.resetForTest();
+    const config = try std.fmt.allocPrint(arena, "{{\"mcpServers\":{{\"many\":{{\"command\":\"{s}\"}}}}}}", .{mock});
+    try ws.write(".metacodes/config.json", config);
+    var server = try harness.MockServer.startCassette(&.{ ECHO_SSE, REPLY_SSE, ECHO_SSE, REPLY_SSE, ECHO_SSE, REPLY_SSE, ECHO_SSE, REPLY_SSE, ECHO_SSE, REPLY_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+    const builtins = [_]wire.BytesViewV1{sdk.bytesView("Read")};
+    var rt: ConfiguredRuntime = undefined;
+    try rt.create(&ws, &builtins);
+    defer rt.destroy();
+    const Probe = struct {
+        asks: usize = 0,
+        fn ui(raw: ?*anyopaque, _: ?*const wire.RunContextV1, encoded: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const data = sdk.borrowedBytes(encoded) catch return wire.UI_FATAL;
+            const request = sdk.decodeUiRequest(std.heap.c_allocator, data) catch return wire.UI_FATAL;
+            defer request.deinit();
+            const permission = switch (request.value) {
+                .permission => |value| value,
+                else => return wire.UI_FATAL,
+            };
+            if (permission.tool.namespace != .mcp) return wire.UI_FATAL;
+            const candidate = permission.candidate orelse return wire.UI_FATAL;
+            const answer = sdk.encodeUiResponse(std.heap.c_allocator, request.value, .{ .permission = .{
+                .permission = .allow_session,
+                .request_id = permission.request_id,
+                .policy_generation = permission.policy_generation,
+                .rule_id = candidate.rule_id,
+            } }) catch return wire.UI_FATAL;
+            out.?.* = .{ .ptr = answer.ptr, .len = answer.len };
+            self.asks += 1;
+            return wire.UI_ANSWERED;
+        }
+        fn release(_: ?*anyopaque, out: ?*wire.OwnedBytesV1) callconv(.c) void {
+            if (out) |value| if (value.ptr) |ptr| {
+                std.heap.c_allocator.free(ptr[0..value.len]);
+                value.* = std.mem.zeroes(wire.OwnedBytesV1);
+            };
+        }
+    };
+    var probe = Probe{};
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &probe;
+    callbacks.on_event = acceptEvent;
+    callbacks.on_ui_request = Probe.ui;
+    callbacks.release_response = Probe.release;
+    rt.callbacks = callbacks;
+    var session: ?*wire.SessionHandle = null;
+    try openConfiguredSession(&rt, &ws, url, &builtins, &session);
+    defer if (session) |handle| {
+        _ = rt.api.session().destroy()(handle, &rt.diagnostic);
+    };
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.sessionControl().updatePermissionMode()(session, wire.PERMISSION_DEFAULT, &rt.diagnostic));
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    defer rt.api.bufferRelease()(&out);
+    const connect = try std.fmt.allocPrint(arena, "{{\"workspace_root\":\"{s}\"}}", .{ws.root});
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.mcp().connectConfigured()(rt.runtime, sdk.bytesView(connect), &out, &rt.diagnostic));
+    rt.api.bufferRelease()(&out);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.sessionControl().setRunPolicy()(session, sdk.bytesView("{\"configured_mcp\":true}"), &out, &rt.diagnostic));
+    rt.api.bufferRelease()(&out);
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 3;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    for (1..4) |run_id| {
+        if (run_id == 3) {
+            try std.testing.expectEqual(wire.STATUS_OK, rt.api.mcp().connectConfigured()(rt.runtime, sdk.bytesView(connect), &out, &rt.diagnostic));
+            rt.api.bufferRelease()(&out);
+        }
+        try std.testing.expectEqual(wire.STATUS_OK, rt.api.session().runText(session, run_id, sdk.bytesView(PROMPT), &options, &result, &rt.diagnostic));
+        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+        try std.testing.expectEqual(@as(usize, 1), probe.asks);
+    }
+    var checkpoint = Checkpoint{};
+    defer checkpoint.bytes.deinit(std.heap.c_allocator);
+    var sink = std.mem.zeroes(wire.CheckpointSinkV1);
+    sink.struct_size = @sizeOf(wire.CheckpointSinkV1);
+    sink.ctx = &checkpoint;
+    sink.write = Checkpoint.write;
+    var export_config = std.mem.zeroes(wire.CheckpointExportConfigV1);
+    export_config.struct_size = @sizeOf(wire.CheckpointExportConfigV1);
+    var limits = std.mem.zeroes(wire.CheckpointLimitsV1);
+    limits.struct_size = @sizeOf(wire.CheckpointLimitsV1);
+    limits.hard_bytes = 16 * 1024 * 1024;
+    limits.max_section_bytes = 8 * 1024 * 1024;
+    limits.max_string_bytes = 1024 * 1024;
+    limits.max_messages = 1024;
+    limits.max_blocks_per_message = 64;
+    limits.chunk_bytes = 4096;
+    export_config.limits = &limits;
+    export_config.sink = &sink;
+    var exported = std.mem.zeroes(wire.CheckpointExportResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.sessionControl().exportCheckpoint()(session, &export_config, &exported, &rt.diagnostic));
+    const replacement = try std.fmt.allocPrint(arena, "{{\"mcpServers\":{{\"many\":{{\"command\":\"{s}\",\"args\":[\"--extra-tools\",\"1\"]}}}}}}", .{mock});
+    try ws.write(".metacodes/config.json", replacement);
+    const targeted = try std.fmt.allocPrint(arena, "{{\"workspace_root\":\"{s}\",\"server\":\"many\"}}", .{ws.root});
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.mcp().connectConfigured()(rt.runtime, sdk.bytesView(targeted), &out, &rt.diagnostic));
+    rt.api.bufferRelease()(&out);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.session().runText(session, 4, sdk.bytesView(PROMPT), &options, &result, &rt.diagnostic));
+    try std.testing.expectEqual(@as(usize, 2), probe.asks);
+    try std.testing.expect(std.mem.indexOf(u8, (server.requestAt(6) orelse return error.NoRequestCaptured).body(), "mcp__many__extra_00") != null);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.session().destroy()(session, &rt.diagnostic));
+    session = null;
+    var source = std.mem.zeroes(wire.CheckpointSourceV1);
+    source.struct_size = @sizeOf(wire.CheckpointSourceV1);
+    source.ctx = &checkpoint;
+    source.read = Checkpoint.read;
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host.shell_policy_code = wire.SHELL_UNRESTRICTED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView(url);
+    host.workspace_root = sdk.bytesView(ws.root);
+    host.workspace_home = sdk.bytesView(ws.root);
+    host.allowed_tools = &builtins;
+    host.allowed_tool_count = builtins.len;
+    var restore = std.mem.zeroes(wire.SessionRestoreConfigV1);
+    restore.struct_size = @sizeOf(wire.SessionRestoreConfigV1);
+    restore.host = &host;
+    restore.source = &source;
+    restore.limits = &limits;
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.sessionControl().restore()(rt.runtime, &restore, &callbacks, &session, &out, &rt.diagnostic));
+    rt.api.bufferRelease()(&out);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.sessionControl().setRunPolicy()(session, sdk.bytesView("{\"configured_mcp\":true}"), &out, &rt.diagnostic));
+    rt.api.bufferRelease()(&out);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.session().runText(session, 4, sdk.bytesView(PROMPT), &options, &result, &rt.diagnostic));
+    try std.testing.expectEqual(@as(usize, 3), probe.asks);
+}
+
+test "L2 configured MCP: publishing a reconnect during a Run preserves that Run and the prompt baseline" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const mock = try std.fs.path.join(arena, &.{ pfs.getCwd(&cwd_buffer) orelse return error.NoCwd, MOCK_MCP });
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    defer abi.runtime_settings.resetForTest();
+    try writeMcpConfig(&ws, mock);
+    const replacement = try std.fmt.allocPrint(arena, "{{\"mcpServers\":{{\"many\":{{\"command\":\"{s}\",\"args\":[\"--extra-tools\",\"32\"]}}}}}}", .{mock});
+    var server = try harness.MockServer.startCassette(&.{ ECHO_SSE, REPLY_SSE, REPLY_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+    const builtins = [_]wire.BytesViewV1{ sdk.bytesView("Read"), sdk.bytesView("ToolSearch"), sdk.bytesView("CallTool") };
+    var rt: ConfiguredRuntime = undefined;
+    try rt.create(&ws, &builtins);
+    defer rt.destroy();
+    const connect = try std.fmt.allocPrint(arena, "{{\"workspace_root\":\"{s}\"}}", .{ws.root});
+    const Probe = struct {
+        runtime: *ConfiguredRuntime,
+        workspace: *Workspace,
+        replacement: []const u8,
+        connect: []const u8,
+        published: bool = false,
+        fn event(raw: ?*anyopaque, _: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const bytes = sdk.borrowedBytes(event_json) catch return wire.EVENT_FATAL;
+            if (self.published or std.mem.indexOf(u8, bytes, "\"tool_start\":") == null) return wire.EVENT_CONTINUE;
+            self.workspace.write(".metacodes/config.json", self.replacement) catch return wire.EVENT_FATAL;
+            var out = std.mem.zeroes(wire.OwnedBytesV1);
+            defer self.runtime.api.bufferRelease()(&out);
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            defer self.runtime.api.bufferRelease()(&diagnostic);
+            if (self.runtime.api.mcp().connectConfigured()(self.runtime.runtime, sdk.bytesView(self.connect), &out, &diagnostic) != wire.STATUS_OK) return wire.EVENT_FATAL;
+            self.runtime.api.bufferRelease()(&out);
+            const time = @import("metacodes-base").util.time;
+            const deadline = time.nowMs() + 10_000;
+            while (time.nowMs() < deadline) {
+                if (self.runtime.api.mcp().describe()(self.runtime.runtime, &out, &diagnostic) != wire.STATUS_OK) return wire.EVENT_FATAL;
+                const description = sdk.borrowedBytes(.{ .ptr = out.ptr, .len = out.len }) catch return wire.EVENT_FATAL;
+                const ready = std.mem.indexOf(u8, description, "\"state\":\"ready\"") != null;
+                self.runtime.api.bufferRelease()(&out);
+                if (ready) {
+                    self.published = true;
+                    return wire.EVENT_CONTINUE;
+                }
+                @import("platform").sync.sleepMs(5);
+            }
+            return wire.EVENT_FATAL;
+        }
+    };
+    var probe = Probe{ .runtime = &rt, .workspace = &ws, .replacement = replacement, .connect = connect };
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &probe;
+    callbacks.on_event = Probe.event;
+    rt.callbacks = callbacks;
+    var session: ?*wire.SessionHandle = null;
+    try openConfiguredSession(&rt, &ws, url, &builtins, &session);
+    defer _ = rt.api.session().destroy()(session, &rt.diagnostic);
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.mcp().connectConfigured()(rt.runtime, sdk.bytesView(connect), &out, &rt.diagnostic));
+    rt.api.bufferRelease()(&out);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.sessionControl().setRunPolicy()(session, sdk.bytesView("{\"configured_mcp\":true,\"defer_mcp_tools\":true}"), &out, &rt.diagnostic));
+    rt.api.bufferRelease()(&out);
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 3;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.session().runText(session, 1, sdk.bytesView(PROMPT), &options, &result, &rt.diagnostic));
+    try std.testing.expect(probe.published);
+    try std.testing.expect(std.mem.indexOf(u8, (server.requestAt(1) orelse return error.NoRequestCaptured).body(), "configured-echo") != null);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.session().runText(session, 2, sdk.bytesView(PROMPT), &options, &result, &rt.diagnostic));
+    const first = (server.requestAt(0) orelse return error.NoRequestCaptured).body();
+    const next = (server.requestAt(2) orelse return error.NoRequestCaptured).body();
+    const first_parts = try parts(arena, first);
+    const next_parts = try parts(arena, next);
+    try std.testing.expectEqualStrings(first_parts[0], next_parts[0]);
+    try std.testing.expect(std.mem.indexOf(u8, next, "'many' connected (41 tools).") != null);
+    try std.testing.expect(std.mem.indexOf(u8, next, "mcp__many__extra_31") != null);
+    try std.testing.expect(std.mem.indexOf(u8, next_parts[1], "mcp__many__extra_31") == null);
+}
+
+test "L2 configured MCP: a background agent retains its connection after the parent Run and reconnect finish" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const mock = try std.fs.path.join(arena, &.{ pfs.getCwd(&cwd_buffer) orelse return error.NoCwd, MOCK_MCP });
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    defer abi.runtime_settings.resetForTest();
+    const marker = try arena.dupeZ(u8, try std.fs.path.join(arena, &.{ ws.root, "pending-call" }));
+    const config = try std.fmt.allocPrint(arena, "{{\"mcpServers\":{{\"many\":{{\"command\":\"{s}\",\"args\":[\"--call-marker\",\"{s}\"],\"tool_timeout_ms\":20000}}}}}}", .{ mock, marker });
+    try ws.write(".metacodes/config.json", config);
+    const replacement = try std.fmt.allocPrint(arena, "{{\"mcpServers\":{{\"many\":{{\"command\":\"{s}\"}}}}}}", .{mock});
+    try ws.write(".agents/skills/background-bound/SKILL.md", "---\nname: background-bound\ndescription: Restrict the background agent\nallowed-tools: [Agent, mcp__many__hang]\n---\nOnly make the pending hang call.\n");
+    const activate = try toolReply(arena, &.{.{ .name = "Skill", .input = "{\"name\":\"background-bound\"}" }});
+    const launch = try toolReply(arena, &.{.{ .name = "Agent", .input = "{\"prompt\":\"make the pending MCP call\",\"run_in_background\":true,\"max_turns\":2}" }});
+    const hang = try toolReply(arena, &.{ .{ .name = "mcp__many__echo", .input = "{\"message\":\"must not reach the server\"}" }, .{ .name = "mcp__many__hang", .input = "{}" } });
+    var server = try harness.MockServer.startCassette(&.{ activate, launch, hang, REPLY_SSE, REPLY_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+    const builtins = [_]wire.BytesViewV1{ sdk.bytesView("Read"), sdk.bytesView("Agent") };
+    var rt: ConfiguredRuntime = undefined;
+    try rt.create(&ws, &builtins);
+    defer rt.destroy();
+    const connect = try std.fmt.allocPrint(arena, "{{\"workspace_root\":\"{s}\"}}", .{ws.root});
+    const Probe = struct {
+        runtime: *ConfiguredRuntime,
+        workspace: *Workspace,
+        marker: [:0]const u8,
+        replacement: []const u8,
+        connect: []const u8,
+        published: bool = false,
+        fn event(raw: ?*anyopaque, _: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const bytes = sdk.borrowedBytes(event_json) catch return wire.EVENT_FATAL;
+            if (self.published or std.mem.indexOf(u8, bytes, "\"tool_result\":") == null or std.mem.indexOf(u8, bytes, "\"name\":\"Agent\"") == null) return wire.EVENT_CONTINUE;
+            const time = @import("metacodes-base").util.time;
+            const deadline = time.nowMs() + 10_000;
+            while (!pfs.exists(self.marker.ptr)) {
+                if (time.nowMs() >= deadline) return wire.EVENT_FATAL;
+                @import("platform").sync.sleepMs(5);
+            }
+            self.workspace.write(".metacodes/config.json", self.replacement) catch return wire.EVENT_FATAL;
+            var out = std.mem.zeroes(wire.OwnedBytesV1);
+            defer self.runtime.api.bufferRelease()(&out);
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            defer self.runtime.api.bufferRelease()(&diagnostic);
+            if (self.runtime.api.mcp().connectConfigured()(self.runtime.runtime, sdk.bytesView(self.connect), &out, &diagnostic) != wire.STATUS_OK) return wire.EVENT_FATAL;
+            self.runtime.api.bufferRelease()(&out);
+            while (time.nowMs() < deadline) {
+                if (self.runtime.api.mcp().describe()(self.runtime.runtime, &out, &diagnostic) != wire.STATUS_OK) return wire.EVENT_FATAL;
+                const description = sdk.borrowedBytes(.{ .ptr = out.ptr, .len = out.len }) catch return wire.EVENT_FATAL;
+                const ready = std.mem.indexOf(u8, description, "\"state\":\"ready\"") != null;
+                self.runtime.api.bufferRelease()(&out);
+                if (ready) {
+                    self.published = true;
+                    return wire.EVENT_CONTINUE;
+                }
+                @import("platform").sync.sleepMs(5);
+            }
+            return wire.EVENT_FATAL;
+        }
+    };
+    var probe = Probe{ .runtime = &rt, .workspace = &ws, .marker = marker, .replacement = replacement, .connect = connect };
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &probe;
+    callbacks.on_event = Probe.event;
+    rt.callbacks = callbacks;
+    var session: ?*wire.SessionHandle = null;
+    try openConfiguredSession(&rt, &ws, url, &builtins, &session);
+    defer _ = rt.api.session().destroy()(session, &rt.diagnostic);
+    var query = std.mem.zeroes(wire.SkillCatalogQueryV1);
+    query.struct_size = @sizeOf(wire.SkillCatalogQueryV1);
+    query.workspace_root = sdk.bytesView(ws.root);
+    query.workspace_home = sdk.bytesView(ws.root);
+    query.workspace_epoch = sdk.bytesView("background");
+    var catalog: ?*wire.SkillCatalogHandle = null;
+    var descriptor = std.mem.zeroes(wire.OwnedBytesV1);
+    defer rt.api.bufferRelease()(&descriptor);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.skill().resolveCatalog()(rt.runtime, &query, &catalog, &descriptor, &rt.diagnostic));
+    defer _ = rt.api.skill().releaseCatalog()(catalog, &rt.diagnostic);
+    var decoded = try sdk.decodeSkillCatalog(arena, descriptor.ptr.?[0..descriptor.len]);
+    defer decoded.deinit();
+    const grants = try arena.alloc(wire.BytesViewV1, decoded.value.skills.len);
+    for (decoded.value.skills, grants) |skill, *grant| grant.* = sdk.bytesView(skill.skill_id);
+    var skill_policy = std.mem.zeroes(wire.SkillPolicyV1);
+    skill_policy.struct_size = @sizeOf(wire.SkillPolicyV1);
+    skill_policy.granted_skill_ids = grants.ptr;
+    skill_policy.granted_skill_id_count = grants.len;
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.skill().bindPolicy()(session, catalog, &skill_policy, &rt.diagnostic));
+    const allow = [_]wire.BytesViewV1{ sdk.bytesView("Agent"), sdk.bytesView("mcp__many") };
+    var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
+    rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
+    rules.allow = &allow;
+    rules.allow_count = allow.len;
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.sessionControl().updatePermissionRules()(session, &rules, &rt.diagnostic));
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.sessionControl().updatePermissionMode()(session, wire.PERMISSION_DEFAULT, &rt.diagnostic));
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    defer rt.api.bufferRelease()(&out);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.mcp().connectConfigured()(rt.runtime, sdk.bytesView(connect), &out, &rt.diagnostic));
+    rt.api.bufferRelease()(&out);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.sessionControl().setRunPolicy()(session, sdk.bytesView("{\"configured_mcp\":true}"), &out, &rt.diagnostic));
+    rt.api.bufferRelease()(&out);
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 3;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.session().runText(session, 1, sdk.bytesView(PROMPT), &options, &result, &rt.diagnostic));
+    try std.testing.expect(probe.published);
+    try std.testing.expect(std.mem.indexOf(u8, (server.requestAt(1) orelse return error.NoRequestCaptured).body(), "Only make the pending hang call.") != null);
+    const calls = try ws.tmp.dir.readFileAlloc(std.testing.io, "pending-call", arena, .limited(1024));
+    try std.testing.expectEqualStrings("hang\n", calls);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.jobs().list()(session, sdk.bytesView("{}"), &out, &rt.diagnostic));
+    const listed = try rt.json(arena, &out);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, listed, .{});
+    const agents = parsed.object.get("agent").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), agents.len);
+    try std.testing.expectEqualStrings("running", agents[0].object.get("status").?.string);
+    const cancel = try std.fmt.allocPrint(arena, "{{\"kind\":\"agent\",\"id\":\"{s}\"}}", .{agents[0].object.get("id").?.string});
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.jobs().cancel()(session, sdk.bytesView(cancel), &out, &rt.diagnostic));
+    rt.api.bufferRelease()(&out);
+}
+
+test "L2 configured MCP: reconnect preserves the original resident tools when the catalog grows beyond thirty" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const mock = try std.fs.path.join(arena, &.{ pfs.getCwd(&cwd_buffer) orelse return error.NoCwd, MOCK_MCP });
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    defer abi.runtime_settings.resetForTest();
+    const initial = try std.fmt.allocPrint(arena, "{{\"mcpServers\":{{\"many\":{{\"command\":\"{s}\"}}}}}}", .{mock});
+    const replacement = try std.fmt.allocPrint(arena, "{{\"mcpServers\":{{\"many\":{{\"command\":\"{s}\",\"args\":[\"--extra-tools\",\"31\"]}}}}}}", .{mock});
+    try ws.write(".metacodes/config.json", initial);
+    var server = try harness.MockServer.startCassette(&.{ REPLY_SSE, REPLY_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+    const builtins = [_]wire.BytesViewV1{ sdk.bytesView("Read"), sdk.bytesView("ToolSearch"), sdk.bytesView("CallTool") };
+    var rt: ConfiguredRuntime = undefined;
+    try rt.create(&ws, &builtins);
+    defer rt.destroy();
+    var session: ?*wire.SessionHandle = null;
+    try openConfiguredSession(&rt, &ws, url, &builtins, &session);
+    defer _ = rt.api.session().destroy()(session, &rt.diagnostic);
+    const connect = try std.fmt.allocPrint(arena, "{{\"workspace_root\":\"{s}\"}}", .{ws.root});
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    defer rt.api.bufferRelease()(&out);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.mcp().connectConfigured()(rt.runtime, sdk.bytesView(connect), &out, &rt.diagnostic));
+    rt.api.bufferRelease()(&out);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.sessionControl().setRunPolicy()(session, sdk.bytesView("{\"configured_mcp\":true,\"defer_mcp_tools\":true}"), &out, &rt.diagnostic));
+    rt.api.bufferRelease()(&out);
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 1;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.session().runText(session, 1, sdk.bytesView(PROMPT), &options, &result, &rt.diagnostic));
+    try ws.write(".metacodes/config.json", replacement);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.mcp().connectConfigured()(rt.runtime, sdk.bytesView(connect), &out, &rt.diagnostic));
+    rt.api.bufferRelease()(&out);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.session().runText(session, 2, sdk.bytesView(PROMPT), &options, &result, &rt.diagnostic));
+    const first = try parts(arena, (server.requestAt(0) orelse return error.NoRequestCaptured).body());
+    const next = try parts(arena, (server.requestAt(1) orelse return error.NoRequestCaptured).body());
+    try std.testing.expect(std.mem.indexOf(u8, first[1], "mcp__many__echo") != null);
+    try std.testing.expectEqualStrings(first[0], next[0]);
+    try std.testing.expectEqualStrings(first[1], next[1]);
+}

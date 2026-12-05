@@ -705,9 +705,9 @@ def time_split(row: Dict[str, Any], trial_dir: Path, calls: Dict[str, Dict[str, 
 # -------------------------------------------------------------------- jobs
 
 
-# A runner that drives Harbor itself (WorkBuddy) leaves Harbor's own run
-# directories under <job>/<NESTED_RUNS>/<run>/<trial>; their trials belong to
-# the workbench job.
+# Jobs of the former WorkBuddy runner, which drove Harbor itself, keep
+# Harbor's own run directories under <job>/<NESTED_RUNS>/<run>/<trial>; their
+# trials belong to the workbench job.
 NESTED_RUNS = "workbuddy"
 
 

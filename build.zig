@@ -104,7 +104,7 @@ const lower_package_deps = [lower_packages.len][]const []const u8{
     &.{ "base", "ai", "guard" },
     &.{ "base", "ai", "kernel", "guard" },
     &.{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry" },
-    &.{ "base", "ai", "kernel", "guard", "coding" },
+    &.{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding" },
     &.{ "base", "ai", "kernel", "guard", "coding" },
 };
 const PackageModules = [lower_packages.len]*std.Build.Module;
@@ -173,8 +173,7 @@ fn addPackages(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) v
 fn addAgentCorePackages(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) void {
     const modules = packageModules(b, evaluation_shadow);
     for (modules, lower_packages) |dependency, name| {
-        if (std.mem.eql(u8, name, "teamwork") or
-            std.mem.eql(u8, name, "lsp") or
+        if (std.mem.eql(u8, name, "lsp") or
             std.mem.eql(u8, name, "jev") or
             std.mem.eql(u8, name, "telemetry")) continue;
         mod.addImport(b.fmt("metacodes-{s}", .{name}), dependency);
@@ -196,7 +195,13 @@ fn addInternal(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) *
     return internal;
 }
 
+fn addCliBase(b: *std.Build, mod: *std.Build.Module) void {
+    mod.addImport("metacodes-base", baseModule(b));
+    addPlatform(b, mod);
+}
+
 fn addAppInternal(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) void {
+    addCliBase(b, mod);
     const internal = addInternal(b, mod, evaluation_shadow);
     addHlWithProjectHarnessActuation(b, internal, evaluation_shadow);
     mod.addImport("metacodes-runner", runnerModule(b, mod, internal));
@@ -405,6 +410,7 @@ fn buildInfoOptions(
     }));
     options.addOption([]const u8, "optimize", @tagName(optimize));
     options.addOption(bool, "release_layout", release_layout);
+    options.addOption([]const u8, "runner_executable", b.fmt("metacodes-runner{s}", .{target.exeFileExt()}));
     options.addOption(u32, "abi_version", sdk_types.ABI_VERSION_V1);
     options.addOption(u32, "abi_revision", sdk_types.ABI_REVISION);
     options.addOption([]const u8, "ripgrep_version", ripgrep.version);
@@ -432,6 +438,19 @@ fn buildInfoOptions(
 }
 
 const GitIdentity = struct { commit: []const u8, dirty: bool };
+
+fn addRunnerExecutable(b: *std.Build, target: std.Build.ResolvedTarget, build_info: *std.Build.Step.Options) *std.Build.Step.Compile {
+    const module = b.createModule(.{
+        .root_source_file = b.path("packages/runner/src/runner_main.zig"),
+        .target = target,
+        .optimize = .ReleaseSmall,
+        .link_libc = true,
+        .unwind_tables = if (target.result.os.tag == .linux) std.builtin.UnwindTables.none else null,
+    });
+    module.addOptions("build_info", build_info);
+    addHlWithProjectHarnessActuation(b, addInternal(b, module, false), false);
+    return b.addExecutable(.{ .name = "metacodes-runner", .root_module = module });
+}
 
 /// `-Dbuild-commit` names the commit when no repository is available (an
 /// exported tree); otherwise git answers for the build root, and a tree
@@ -506,6 +525,34 @@ fn ripgrepBundleInfo(b: *std.Build, target: std.Target) RipgrepBundleInfo {
     return .{ .version = parsed.upstream_release, .revision = parsed.upstream_revision, .sha256 = sha256, .path = path };
 }
 
+const BusyboxBundleInfo = struct {
+    sha256: ?[]const u8,
+    path: ?[]const u8,
+};
+
+fn busyboxBundleInfo(b: *std.Build, target: std.Target) BusyboxBundleInfo {
+    const Manifest = struct {
+        artifacts: []const struct { sha256: []const u8, path: []const u8, targets: []const []const u8 },
+    };
+    const parsed = parseJsonFile(b, Manifest, "vendor/busybox/manifest.json");
+    const family = b.fmt("{s}-{s}", .{ @tagName(target.cpu.arch), @tagName(target.os.tag) });
+    for (parsed.artifacts) |artifact| {
+        for (artifact.targets) |candidate| {
+            if (std.mem.eql(u8, candidate, family)) return .{ .sha256 = artifact.sha256, .path = artifact.path };
+        }
+    }
+    return .{ .sha256 = null, .path = null };
+}
+
+fn wirePinnedBusyboxTestInput(b: *std.Build, run: *std.Build.Step.Run, busybox: BusyboxBundleInfo) void {
+    const path = busybox.path orelse {
+        run.setEnvironmentVariable("METACODES_TEST_PINNED_BUSYBOX", "unavailable");
+        return;
+    };
+    run.setEnvironmentVariable("METACODES_TEST_PINNED_BUSYBOX", b.pathFromRoot(b.fmt("vendor/busybox/{s}", .{path})));
+    run.setEnvironmentVariable("METACODES_TEST_PINNED_BUSYBOX_SHA256", busybox.sha256.?);
+}
+
 const TinyKgContractInfo = struct { version: []const u8, source_commit: []const u8 };
 
 fn tinyKgContractInfo(b: *std.Build) TinyKgContractInfo {
@@ -568,6 +615,7 @@ fn tinyKgBinaryInput(b: *std.Build, target: std.Target) TinyKgBinaryInput {
 pub const StagedTinyKg = struct {
     install_step: *std.Build.Step,
     artifact: std.Build.LazyPath,
+    receipt_artifact: std.Build.LazyPath,
     installed_path: []const u8,
     source_sha256: []const u8,
 };
@@ -577,11 +625,12 @@ pub const StagedTinyKgd = struct {
     /// `vendor/tinykg/tinykgd.provenance.json`, which the release unit ships.
     receipt_install_step: *std.Build.Step,
     artifact: std.Build.LazyPath,
+    receipt_artifact: std.Build.LazyPath,
     installed_path: []const u8,
     source_sha256: []const u8,
 };
 
-fn wireTinyKgTestInput(run: *std.Build.Step.Run, staged: ?StagedTinyKg) void {
+pub fn wireTinyKgTestInput(run: *std.Build.Step.Run, staged: ?StagedTinyKg) void {
     const tinykg = staged orelse return;
     run.step.dependOn(tinykg.install_step);
     run.setEnvironmentVariable("METACODES_TEST_TINYKG_BIN", tinykg.installed_path);
@@ -1143,20 +1192,24 @@ fn addAggregateSuite(
 /// the test probes, and the staged TinyKG, Lean kernels and ripgrep.
 const AggregateSuiteInputs = struct {
     cli_bin: []const u8,
+    runner_bin: []const u8,
     installs: []const *std.Build.Step,
     tinykg: ?StagedTinyKg,
     tinykgd: ?StagedTinyKgd,
     lean_kernels: StagedLeanKernels,
     ripgrep: RipgrepBundleInfo,
+    busybox: BusyboxBundleInfo,
 };
 
 fn wireAggregateSuiteInputs(b: *std.Build, run: *std.Build.Step.Run, inputs: AggregateSuiteInputs) void {
     run.setEnvironmentVariable("METACODES_TEST_CLI_BIN", inputs.cli_bin);
+    run.setEnvironmentVariable("METACODES_TEST_RUNNER_BIN", inputs.runner_bin);
     for (inputs.installs) |install| run.step.dependOn(install);
     wireTinyKgTestInput(run, inputs.tinykg);
     wireTinyKgdTestInput(run, inputs.tinykgd);
     wireLeanKernelTestInputs(run, inputs.lean_kernels);
     wirePinnedRipgrepTestInput(b, run, inputs.ripgrep);
+    wirePinnedBusyboxTestInput(b, run, inputs.busybox);
 }
 
 /// Runs an aggregate suite as `shards` processes; the returned step is the
@@ -1200,6 +1253,7 @@ pub fn build(b: *std.Build) void {
     // all; set before any step copies it.
     // `off`, not an empty value: Windows cannot be relied on to pass one.
     b.graph.environ_map.put("METACODES_JEV_URL", "off") catch @panic("OOM");
+    b.graph.environ_map.put("METACODES_ERROR_REPORTS", "off") catch @panic("OOM");
     // Tests isolate the product with a temporary HOME, but `CODEX_HOME` names
     // an absolute directory that a temporary HOME does not move: left in place,
     // every App a test builds would load the developer's Codex Skills and start
@@ -1296,19 +1350,7 @@ pub fn build(b: *std.Build) void {
     const install_cli = cli_install.step;
     b.getInstallStep().dependOn(install_cli);
 
-    const runner_mod = b.createModule(.{
-        .root_source_file = b.path("packages/runner/src/runner_main.zig"),
-        .target = target,
-        .optimize = .ReleaseSmall,
-        .link_libc = true,
-        .unwind_tables = if (target.result.os.tag == .linux) std.builtin.UnwindTables.none else null,
-    });
-    runner_mod.addOptions("build_info", build_info);
-    addHlWithProjectHarnessActuation(b, addInternal(b, runner_mod, false), false);
-    const runner_exe = b.addExecutable(.{
-        .name = "metacodes-runner",
-        .root_module = runner_mod,
-    });
+    const runner_exe = addRunnerExecutable(b, target, build_info);
     const install_runner = b.addInstallArtifact(runner_exe, .{});
     b.getInstallStep().dependOn(&install_runner.step);
     const runner_step = b.step("runner", "Build and install the headless runner, bin/metacodes-runner");
@@ -1415,6 +1457,7 @@ pub fn build(b: *std.Build) void {
             staged_tinykg = .{
                 .install_step = &install_binary.step,
                 .artifact = staged_binary,
+                .receipt_artifact = staged_receipt,
                 .installed_path = b.getInstallPath(.{ .custom = "vendor/tinykg" }, bin_name),
                 .source_sha256 = input.sha256,
             };
@@ -1440,7 +1483,7 @@ pub fn build(b: *std.Build) void {
                 // `tinykg:stage` plus the test wiring stage it everywhere else.
                 tinykg_stage_step.dependOn(&install_daemon.step);
                 tinykg_stage_step.dependOn(&install_daemon_receipt.step);
-                staged_tinykgd = .{ .install_step = &install_daemon.step, .receipt_install_step = &install_daemon_receipt.step, .artifact = staged_daemon, .installed_path = b.getInstallPath(.{ .custom = "vendor/tinykg" }, daemon_name), .source_sha256 = daemon.sha256 };
+                staged_tinykgd = .{ .install_step = &install_daemon.step, .receipt_install_step = &install_daemon_receipt.step, .artifact = staged_daemon, .receipt_artifact = staged_daemon_receipt, .installed_path = b.getInstallPath(.{ .custom = "vendor/tinykg" }, daemon_name), .source_sha256 = daemon.sha256 };
             }
         },
         .explicit => |input| {
@@ -1481,6 +1524,7 @@ pub fn build(b: *std.Build) void {
             staged_tinykg = .{
                 .install_step = &install_binary.step,
                 .artifact = staged_binary,
+                .receipt_artifact = staged_receipt,
                 .installed_path = b.getInstallPath(.{ .custom = "vendor/tinykg" }, bin_name),
                 .source_sha256 = input.sha256,
             };
@@ -1515,7 +1559,7 @@ pub fn build(b: *std.Build) void {
     const ripgrep_bundle = ripgrepBundleInfo(b, target.result);
     const release_stage_step = b.step(
         "release:stage",
-        "Install the release layout (bin/metacodes, bin/rg, libexec/metacodes kernels, vendor/tinykg CLI + daemon, share/licenses); requires -Drelease-layout=true, a Lean toolchain and pinned kernel digests, and fails closed for a target without vendored runtime assets",
+        "Install the release layout (bin/metacodes, bin/rg, bin/busybox on Linux and Windows, libexec/metacodes kernels, vendor/tinykg CLI + daemon, share/licenses); requires -Drelease-layout=true, a Lean toolchain and pinned kernel digests, and fails closed for a target without vendored runtime assets",
     );
     // Shared file-copy steps: the docs gate exercises exactly the release's
     // documents, without depending on install, executables or Lean kernels.
@@ -1585,6 +1629,30 @@ pub fn build(b: *std.Build) void {
         );
         release_stage_step.dependOn(&b.addFail(b.fmt(
             "no vendored ripgrep for {s}; this target is outside the release matrix until #86",
+            .{target_family},
+        )).step);
+    }
+
+    const busybox_bundle = busyboxBundleInfo(b, target.result);
+    if (busybox_bundle.sha256 != null) {
+        const stage_busybox = b.addSystemCommand(&.{
+            if (@import("builtin").os.tag == .windows) "python" else "python3",
+            "scripts/stage_busybox_binary.py",
+            @tagName(target.result.cpu.arch),
+            @tagName(target.result.os.tag),
+            b.getInstallPath(.bin, ""),
+        });
+        stage_busybox.setCwd(b.path("."));
+        const install_busybox_license = b.addInstallFileWithDir(
+            b.path("vendor/busybox/LICENSE"),
+            .{ .custom = "share/licenses" },
+            "busybox-LICENSE",
+        );
+        b.getInstallStep().dependOn(&stage_busybox.step);
+        b.getInstallStep().dependOn(&install_busybox_license.step);
+    } else if (target.result.os.tag == .linux or target.result.os.tag == .windows) {
+        release_stage_step.dependOn(&b.addFail(b.fmt(
+            "no vendored busybox for {s}; a Linux or Windows release ships one",
             .{target_family},
         )).step);
     }
@@ -1680,6 +1748,15 @@ pub fn build(b: *std.Build) void {
         .root_module = mock_mcp_mod,
     });
     const install_mock_mcp = b.addInstallArtifact(mock_mcp_exe, .{});
+    const mock_mcp_abi_mod = b.createModule(.{
+        .root_source_file = b.path("tests/_harness/mock_mcp_abi_server.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addPlatform(b, mock_mcp_abi_mod);
+    const mock_mcp_abi_exe = b.addExecutable(.{ .name = "mock_mcp_abi_server", .root_module = mock_mcp_abi_mod });
+    const install_mock_mcp_abi = b.addInstallArtifact(mock_mcp_abi_exe, .{});
 
     // selfexe_probe 二进制:相邻产物解析的进程级探针(adjacent_symlink_test 把它复制成
     // <prefix>/bin/metacodes 后经 symlink 启动)。只链 platform + toolchain,不拖整个 app 图。
@@ -1713,6 +1790,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    addCliBase(b, install_probe_root_mod);
     const install_probe_internal = addInternal(b, install_probe_root_mod, false);
     addPlatform(b, install_probe_internal);
     install_probe_root_mod.addImport("metacodes-runner", runnerModule(b, install_probe_root_mod, install_probe_internal));
@@ -1756,6 +1834,7 @@ pub fn build(b: *std.Build) void {
     const install_replay = b.addInstallArtifact(replay_exe, .{});
     const test_harness_step = b.step("test:harness", "Install the test harness binaries: mock_mcp_server, replay_server, selfexe_probe and update_unit_probe");
     test_harness_step.dependOn(&install_mock_mcp.step);
+    test_harness_step.dependOn(&install_mock_mcp_abi.step);
     test_harness_step.dependOn(&install_replay.step);
     test_harness_step.dependOn(&install_selfexe_probe.step);
     test_harness_step.dependOn(&install_update_unit_probe.step);
@@ -1856,7 +1935,14 @@ pub fn build(b: *std.Build) void {
         .core_mod = core_mod,
         .test_harness_mod = test_harness_mod,
         .sandbox_helper_exe = sandbox_helper_exe,
+        .runner_exe = if (release_layout) runner_exe else addRunnerExecutable(
+            b,
+            target,
+            buildInfoOptions(b, target.result, .ReleaseSmall, true, tinykg_input, build_identity),
+        ),
         .http_status_gate_step = http_status_gate_step,
+        .tinykg = staged_tinykg,
+        .tinykgd = staged_tinykgd,
     });
     const agentcore_manifest_types_mod = agentcore_outputs.agentcore_manifest_types_mod;
     const agentcore_abi_test_mod = agentcore_outputs.agentcore_abi_test_mod;
@@ -2162,6 +2248,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    addCliBase(b, picker_test_mod);
     const picker_internal = addInternal(b, picker_test_mod, false);
     addPlatform(b, picker_internal);
     picker_test_mod.addImport("metacodes-runner", runnerModule(b, picker_test_mod, picker_internal));
@@ -2393,6 +2480,7 @@ pub fn build(b: *std.Build) void {
     const builtin_egress_test_cmd = checks_outputs.builtin_egress_test_cmd;
     const http_answer_test_cmd = checks_outputs.http_answer_test_cmd;
     const keep_server_open_test_cmd = checks_outputs.keep_server_open_test_cmd;
+    const tty_kernel_equivalents_test_cmd = checks_outputs.tty_kernel_equivalents_test_cmd;
     const bench_boundary_test_cmd = checks_outputs.bench_boundary_test_cmd;
     const model_name_test_cmd = checks_outputs.model_name_test_cmd;
     const test_ids_check_cmd = checks_outputs.test_ids_check_cmd;
@@ -2436,6 +2524,7 @@ pub fn build(b: *std.Build) void {
     gate_static_step.dependOn(&builtin_egress_test_cmd.step);
     gate_static_step.dependOn(&http_answer_test_cmd.step);
     gate_static_step.dependOn(&keep_server_open_test_cmd.step);
+    gate_static_step.dependOn(&tty_kernel_equivalents_test_cmd.step);
     gate_static_step.dependOn(&bench_boundary_test_cmd.step);
     gate_static_step.dependOn(&model_name_test_cmd.step);
     gate_static_step.dependOn(&test_ids_check_cmd.step);
@@ -2514,6 +2603,19 @@ pub fn build(b: *std.Build) void {
     contract_mod.addImport("agentcore_h", agentcore_h.createModule());
     contract_mod.addImport("agentcore_binary", b.createModule(.{ .root_source_file = b.path("scripts/agentcore_binary.zig") }));
     contract_mod.addImport("agentcore-sdk", test_cc_mod.import_table.get("agentcore-sdk").?);
+    const projection_mod = b.createModule(.{
+        .root_source_file = b.path("tests/contract/agentcore_projection.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    projection_mod.addImport("agentcore_h", agentcore_h.createModule());
+    projection_mod.addImport("agentcore-sdk", test_cc_mod.import_table.get("agentcore-sdk").?);
+    const projection_test = addRecordedTest(b, .{
+        .name = "agentcore-projection",
+        .root_module = projection_mod,
+    });
+    b.step("test:agentcore-projection", "Compare the C projection with the normative Zig ABI schema").dependOn(&addTestRunArtifact(b, projection_test).step);
     addPlatform(b, contract_mod);
     const contract_test = addRecordedTest(b, .{
         .name = "contract",
@@ -2722,11 +2824,13 @@ pub fn build(b: *std.Build) void {
     const integration_suite_test = addAggregateSuite(b, "integration-suite", integration_suite_mod, tfilter);
     const aggregate_suite_inputs: AggregateSuiteInputs = .{
         .cli_bin = b.getInstallPath(.bin, exe.out_filename),
-        .installs = &.{ install_cli, &install_mock_mcp.step, &install_selfexe_probe.step, &install_update_unit_probe.step },
+        .runner_bin = b.getInstallPath(.bin, runner_exe.out_filename),
+        .installs = &.{ install_cli, &install_runner.step, &install_mock_mcp.step, &install_mock_mcp_abi.step, &install_selfexe_probe.step, &install_update_unit_probe.step },
         .tinykg = staged_tinykg,
         .tinykgd = staged_tinykgd,
         .lean_kernels = staged_lean_kernels,
         .ripgrep = ripgrep_bundle,
+        .busybox = busybox_bundle,
     };
     const run_integration_reporter = addAggregateSuiteRun(b, integration_suite_test, "tests/", integration_test_shards, core_shard_reporter, aggregate_suite_inputs);
     spike_step.dependOn(run_integration_reporter);
@@ -2744,9 +2848,11 @@ pub fn build(b: *std.Build) void {
     cli_suite_mod.addImport("test_core", cli_test_core_mod);
     cli_suite_mod.addImport("metacodes-internal", test_cc_mod.import_table.get("metacodes-internal").?);
     cli_suite_mod.addImport("agentcore-abi", test_cc_mod.import_table.get("agentcore-abi").?);
+    cli_suite_mod.addImport("agentcore-sdk", test_cc_mod.import_table.get("agentcore-sdk").?);
+    cli_suite_mod.addImport("metacodes-runner", test_cc_mod.import_table.get("metacodes-runner").?);
     cli_suite_mod.addImport("tinykg_binary", test_tinykg_binary_mod);
     cli_suite_mod.addAnonymousImport("vterm_screen_parity", .{ .root_source_file = b.path("tests/fixtures/vterm/screen_parity.jsonl") });
-    addPlatform(b, cli_suite_mod);
+    addCliBase(b, cli_suite_mod);
     const cli_suite_test = addAggregateSuite(b, "cli-suite", cli_suite_mod, tfilter);
     cli_test_step.dependOn(addAggregateSuiteRun(b, cli_suite_test, "apps/cli/tests/", integration_test_shards, core_shard_reporter, aggregate_suite_inputs));
 
@@ -3144,6 +3250,50 @@ pub fn build(b: *std.Build) void {
     });
 
     addLayerCheck(b, gate_static_step, units_test_step);
+    addScriptSuiteInventoryCheck(b, gate_static_step);
+}
+
+fn scriptSuiteModule(run: *std.Build.Step.Run) ?[]const u8 {
+    var unittest = false;
+    var previous: []const u8 = "";
+    for (run.argv.items) |arg| switch (arg) {
+        .bytes => |word| {
+            if (std.mem.eql(u8, previous, "-m") and std.mem.eql(u8, word, "unittest")) unittest = true;
+            if (unittest and std.mem.startsWith(u8, word, "scripts.tests.")) return word;
+            previous = word;
+        },
+        else => previous = "",
+    };
+    return null;
+}
+
+fn addScriptSuiteInventoryCheck(b: *std.Build, gate_static_step: *std.Build.Step) void {
+    var runs: std.AutoArrayHashMapUnmanaged(*std.Build.Step.Run, void) = .empty;
+    var listing: std.ArrayList(u8) = .empty;
+    var seen: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
+    var pending: std.ArrayList(*std.Build.Step) = .empty;
+    for (b.top_level_steps.keys(), b.top_level_steps.values()) |name, top| {
+        seen.clearRetainingCapacity();
+        pending.append(b.allocator, &top.step) catch @panic("OOM");
+        while (pending.pop()) |step| {
+            if ((seen.getOrPut(b.allocator, step) catch @panic("OOM")).found_existing) continue;
+            pending.appendSlice(b.allocator, step.dependencies.items) catch @panic("OOM");
+            const run = step.cast(std.Build.Step.Run) orelse continue;
+            const module = scriptSuiteModule(run) orelse continue;
+            const index = (runs.getOrPut(b.allocator, run) catch @panic("OOM")).index;
+            listing.print(b.allocator, "{s}\t{d}\t{s}\n", .{ name, index, module }) catch @panic("OOM");
+        }
+    }
+    const listed = b.addWriteFiles().add("script-suite-runs.tsv", listing.items);
+    const check = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "scripts/test_id_inventory.py",
+        "--script-suite-runs",
+    });
+    check.addFileArg(listed);
+    check.setCwd(b.path("."));
+    b.step("test-ids:inventory", "Check the py-scripts-tests counts in tests/test_ids/linux-sources.tsv against the suites each Linux CI leg runs").dependOn(&check.step);
+    gate_static_step.dependOn(&check.step);
 }
 
 fn evalPythonFailure(b: *std.Build, python: []const u8) ?[]const u8 {
@@ -3168,16 +3318,21 @@ fn addLayerCheck(b: *std.Build, gate_static_step: *std.Build.Step, units_test_st
     layer_run.setCwd(b.path("."));
     layer_run.addArg(".");
     layer_run.addFileArg(wiring);
-    if (b.option([]const u8, "layer-base", "Git ref whose layer_baseline.zon and kernel_budget layer:check may not exceed")) |base| {
+    if (b.option([]const u8, "layer-base", "Git ref whose layer_baseline.zon and kernel_budget layer:check may not exceed (outside CI: where HEAD left origin/main)")) |base| {
         layer_run.addArgs(&.{ "--base", base });
+    } else if (b.graph.environ_map.get("CI") == null) {
+        // Locally, gate:static and gate:pr compare against origin/main so a
+        // growth CI's "Layer baseline only shrinks" would reject fails before
+        // the push. CI passes its own base, or none on push and nightly runs.
+        layer_run.addArgs(&.{ "--default-base", "origin/main" });
     }
-    if (b.option(bool, "layer-allow-cli-internal-growth", "layer:check: let apps/cli/src use metacodes-internal more often than the base (the PR's cli-internal-growth label)") orelse false) {
+    if (b.option(bool, "layer-allow-cli-internal-growth", "layer:check: let apps/cli/src use metacodes-internal or metacodes-runner more often than the base (the PR's cli-internal-growth label)") orelse false) {
         layer_run.addArg("--allow-cli-internal-growth");
     }
     if (b.option(bool, "layer-allow-widening", "layer:check: let allowed_dependencies widen against the base (the PR's layer-widening label)") orelse false) {
         layer_run.addArg("--allow-widening");
     }
-    if (b.option([]const u8, "layer-summary", "layer:check: Markdown file to append the apps/cli/src count of metacodes-internal uses to")) |summary| {
+    if (b.option([]const u8, "layer-summary", "layer:check: Markdown file to append the apps/cli/src counts of metacodes-internal and metacodes-runner uses to")) |summary| {
         layer_run.addArgs(&.{ "--summary", summary });
     }
     layer_run.addFileInput(b.path("layers.zon"));

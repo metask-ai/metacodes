@@ -13,8 +13,6 @@ runner kind:
 - ``harbor-local``: a Harbor dataset directory generated on the execution
   machine by an adapter's ``prepare()`` (``harbor run -p DIR``). Its task ids
   are the task directory names found there, read at runtime.
-- ``workbuddy``: the pinned WorkBuddy-Bench integration
-  (bench/workbuddy, launched by ``suites.workbuddy``).
 
 The launch API accepts a suite id plus explicit task ids. Every id must belong
 to that suite, so nothing a browser sends can widen what Harbor runs.
@@ -53,6 +51,10 @@ carries it. The module exposes::
         "env": {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_BASE_URL",
                 "model": "JUDGE_MODEL", "ca_file": "SSL_CERT_FILE"},
     }                              # routed through the run's relay (judge())
+    VERIFIER = "pkg.module:Class"  # Harbor `--verifier`: a verifier class from
+                                   # a package setup installs beside Harbor
+    VERIFIER_ENV = {"NAME": "value"}   # fixed `--ve` settings of that verifier
+    TIMEOUT_MULTIPLIER = 2.0       # Harbor `--timeout-multiplier`
 
 Task ids must match ``TASK`` (no glob characters: Harbor's ``-i`` is an
 fnmatch pattern). ``metacodes-bench prepare --suite <id>`` runs ``prepare``
@@ -73,8 +75,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 HARBOR_REGISTRY = "harbor-registry"
 HARBOR_LOCAL = "harbor-local"
-WORKBUDDY = "workbuddy"
-RUNNERS = (HARBOR_REGISTRY, HARBOR_LOCAL, WORKBUDDY)
+RUNNERS = (HARBOR_REGISTRY, HARBOR_LOCAL)
 
 TASK = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,254}$")
 ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
@@ -213,8 +214,6 @@ class Suite:
     max_concurrency: Optional[int] = None      # None: no cap
     # harbor-local: adapter module under bench.harbor.adapters.
     adapter: str = ""
-    # workbuddy: dataset subset (code/web/office/sec).
-    subset: str = ""
     notes: Tuple[str, ...] = field(default_factory=tuple)
     # harbor-local: container architectures the adapter's tasks support
     # (SUITE["arch"]), shown on the page; ALFWorld's sidecar is amd64 only.
@@ -299,16 +298,16 @@ ADAPTER_SUITES: Tuple[Suite, ...] = (
 WORKBUDDY_SUITES: Tuple[Suite, ...] = (
     Suite("workbuddy-code", "work-agent", "WorkBuddy Code",
           "腾讯 WorkBuddy-Bench 代码子集 80 题：日常开发工作（写功能、修 bug、改脚本），由任务自带的 verifier 程序判分",
-          WORKBUDDY, subset="code", max_tasks=80),
+          HARBOR_LOCAL, adapter="workbuddy_code", max_tasks=80),
     Suite("workbuddy-sec", "work-agent", "WorkBuddy Security",
           "腾讯 WorkBuddy-Bench 安全子集 60 题：漏洞分析、加固、日志排查等安全工作，由 verifier 程序判分",
-          WORKBUDDY, subset="sec", max_tasks=60),
+          HARBOR_LOCAL, adapter="workbuddy_sec", max_tasks=60),
     Suite("workbuddy-web", "work-agent", "WorkBuddy Web",
           "腾讯 WorkBuddy-Bench 网页子集 70 题：按需求做网页和前端页面，由 LLM judge 对照评分标准打分",
-          WORKBUDDY, subset="web", max_tasks=70),
+          HARBOR_LOCAL, adapter="workbuddy_web", max_tasks=70),
     Suite("workbuddy-office", "work-agent", "WorkBuddy Office",
           "腾讯 WorkBuddy-Bench 办公文档子集 50 题：生成或修改 Word、Excel、PPT 等文档，由 LLM judge 对照评分标准打分",
-          WORKBUDDY, subset="office", max_tasks=50),
+          HARBOR_LOCAL, adapter="workbuddy_office", max_tasks=50),
 )
 
 ALL: Tuple[Suite, ...] = SUITES + ADAPTER_SUITES + WORKBUDDY_SUITES
@@ -326,7 +325,6 @@ def _validate():
             assert set(suite.default_tasks) <= set(suite.tasks), suite.id
         assert (suite.runner == HARBOR_REGISTRY) == bool(suite.dataset), suite.id
         assert (suite.runner == HARBOR_LOCAL) == bool(suite.adapter), suite.id
-        assert (suite.runner == WORKBUDDY) == bool(suite.subset), suite.id
         assert suite.runner == HARBOR_REGISTRY or not (suite.required_env or suite.host_env), suite.id
         assert all(ENV_NAME.fullmatch(n) for n in suite.required_env + suite.host_env), suite.id
 
@@ -425,8 +423,7 @@ def task_ids(suite: Suite, ctx: Context) -> List[str]:
             raise Unavailable(f"{suite.name} 数据集尚未准备：运行 metacodes-bench prepare --suite {suite.id}"
                               f"，或用 --dataset {suite.id}=<目录> 指定已生成的数据集")
         return found
-    from bench.harbor.suites import workbuddy
-    return workbuddy.task_ids(suite, ctx)
+    raise Unavailable(suite.name + " 没有任务列表")
 
 
 def readiness(suite: Suite, ctx: Context) -> List[str]:
@@ -437,12 +434,9 @@ def readiness(suite: Suite, ctx: Context) -> List[str]:
         if module is not None and hasattr(module, "check"):
             reasons += [str(r) for r in module.check(ctx)]
         try:
-            judge(suite, ctx.cfg)
+            judge(suite, ctx.cfg, root=ctx.root)
         except ValueError as exc:
             reasons.append(str(exc))
-    elif suite.runner == WORKBUDDY:
-        from bench.harbor.suites import workbuddy
-        reasons += workbuddy.readiness(suite, ctx)
     missing = [n for n in suite.required_env if not ctx.env.get(n)]
     if missing:
         reasons.append(f"{suite.name} 需要在工作台的环境变量里设置 {'、'.join(missing)}"
@@ -454,9 +448,8 @@ def readiness(suite: Suite, ctx: Context) -> List[str]:
     return reasons
 
 
-def validate_tasks(suite: Suite, ctx: Context, tasks, known=None) -> List[str]:
-    """The requested ids, refused unless each is one of this suite's tasks
-    (`known`: the executor's own list, when another machine reports it)."""
+def validate_tasks(suite: Suite, ctx: Context, tasks) -> List[str]:
+    """The requested ids, refused unless each is one of this suite's tasks."""
     if not isinstance(tasks, list) or not 1 <= len(tasks) <= suite.max_tasks:
         raise ValueError(f"请选择 1–{suite.max_tasks} 道任务")
     if suite.filter_prefix:
@@ -464,7 +457,7 @@ def validate_tasks(suite: Suite, ctx: Context, tasks, known=None) -> List[str]:
                  for t in tasks]
     if any(not isinstance(t, str) or not TASK.fullmatch(t) for t in tasks) or len(set(tasks)) != len(tasks):
         raise ValueError("任务名无效或重复")
-    known = set(task_ids(suite, ctx) if known is None else known)
+    known = set(task_ids(suite, ctx))
     unknown = [t for t in tasks if t not in known]
     if unknown:
         raise ValueError(f"{suite.name} 中没有这些任务：" + "、".join(unknown[:5]))
@@ -491,16 +484,39 @@ def host_env(suite: Suite) -> Tuple[str, ...]:
     return tuple(n for n in names if isinstance(n, str) and ENV_NAME.fullmatch(n))
 
 
-def judge(suite: Suite, cfg) -> Optional[Dict]:
-    """The suite's LLM judge routed through the run's credential relay, or
-    None (no judge, or provider authentication: the verifier then reads
-    HOST_ENV on the execution host).
+IMPORT_PATH = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*$")
 
-    {"model": bare gateway model id, "env": the verifier's variable names}.
-    The model is `judges.<suite id>.model` in workbench.json, else the
-    adapter's default; a `metask/` prefix (the catalog's spelling) is
-    dropped, since the gateway names models without it."""
-    if suite.runner != HARBOR_LOCAL or auth_mode(cfg) != "metask":
+
+def harbor_options(suite: Suite) -> Dict:
+    if suite.runner != HARBOR_LOCAL:
+        return {}
+    module = adapter_module(suite)
+    options: Dict = {}
+    verifier = getattr(module, "VERIFIER", None)
+    if verifier is not None:
+        if not isinstance(verifier, str) or not IMPORT_PATH.fullmatch(verifier):
+            raise ValueError(suite.id + " 适配器的 VERIFIER 无效")
+        options["verifier"] = verifier
+    env = getattr(module, "VERIFIER_ENV", None) or {}
+    if not isinstance(env, dict) or not all(isinstance(k, str) and ENV_NAME.fullmatch(k) and isinstance(v, str)
+                                            for k, v in env.items()):
+        raise ValueError(suite.id + " 适配器的 VERIFIER_ENV 无效")
+    if env:
+        options["verifier_env"] = dict(env)
+    multiplier = getattr(module, "TIMEOUT_MULTIPLIER", None)
+    if multiplier is not None:
+        if type(multiplier) not in (int, float) or not 0 < multiplier <= 10:
+            raise ValueError(suite.id + " 适配器的 TIMEOUT_MULTIPLIER 无效")
+        options["timeout_multiplier"] = float(multiplier)
+    return options
+
+
+def needs_workbuddy(suite: Suite) -> bool:
+    return harbor_options(suite).get("verifier", "").split(".", 1)[0].split(":", 1)[0] == "workbuddy_bench"
+
+
+def judge(suite: Suite, cfg, *, root=None, imported_model=None) -> Optional[Dict]:
+    if suite.runner != HARBOR_LOCAL:
         return None
     declared = getattr(adapter_module(suite), "JUDGE", None)
     if not isinstance(declared, dict):
@@ -508,9 +524,20 @@ def judge(suite: Suite, cfg) -> Optional[Dict]:
     entry = ((cfg or {}).get("judges") or {}).get(suite.id) or {}
     if not isinstance(entry, dict) or set(entry) - {"model"}:
         raise ValueError(f"workbench.json 的 judges.{suite.id} 只接受 model")
-    model = entry.get("model", declared["default_model"])
+    if auth_mode(cfg) != "metask" and not entry:
+        return None
+    model = entry.get("model", imported_model or declared["default_model"])
+    provider = None
+    store = None
     if isinstance(model, str):
-        model = model.removeprefix("metask/")
+        if "/" in model and not model.startswith("metask/"):
+            from bench.harbor.bench.providers import Providers
+            store = Providers(root) if root is not None else None
+            candidate = model.split("/", 1)[0]
+            if store is not None and any(item["id"] == candidate for item in store.entries()):
+                provider, model = model.split("/", 1)
+        else:
+            model = model.removeprefix("metask/")
     from bench.harbor.profiling import JUDGE_ENV_NAME, JUDGE_MODEL
     if not isinstance(model, str) or not JUDGE_MODEL.fullmatch(model):
         raise ValueError(f"judges.{suite.id}.model 无效：{str(model)[:80]}")
@@ -519,14 +546,32 @@ def judge(suite: Suite, cfg) -> Optional[Dict]:
             not all(k in env for k in ("api_key", "base_url", "model")) or \
             not all(isinstance(v, str) and JUDGE_ENV_NAME.fullmatch(v) for v in env.values()):
         raise ValueError(suite.id + " 适配器的 JUDGE.env 无效")
-    return {"model": model, "env": env}
+    result = {"model": model, "env": env}
+    if provider:
+        route = store.run_route(provider + "/" + model)
+        native = next(iter(route["config"]["custom_providers"].values()))
+        if not any(channel["protocol"] == "openai_chat" for channel in native["channels"]):
+            raise ValueError(f"评委 Provider {provider} 需要 OpenAI Chat Completions 协议（openai_chat）")
+        auth = native["auth"]
+        result.update(provider=provider, revision=route["revision"], upstream=route["base_url"],
+                      auth_header="Authorization" if auth["kind"] == "bearer" else auth["header"],
+                      auth_prefix="Bearer " if auth["kind"] == "bearer" else "")
+    elif auth_mode(cfg) != "metask":
+        raise ValueError("第三方 Provider 模式的 judges.model 请使用导入的 <provider>/<model>")
+    return result
 
 
-def judge_label(suite: Suite, cfg, env=None) -> Optional[Dict]:
+def routed_judge_label(judge):
+    provider = judge.get("provider")
+    return {"model": provider + "/" + judge["model"] if provider else judge["model"],
+            "via": "provider" if provider else "metask"}
+
+
+def judge_label(suite: Suite, cfg, env=None, *, root=None, imported_model=None) -> Optional[Dict]:
     """The run record's (non-secret) view of the suite's judge, or None."""
-    routed = judge(suite, cfg)
+    routed = judge(suite, cfg, root=root, imported_model=imported_model)
     if routed:
-        return {"model": routed["model"], "via": "metask"}
+        return routed_judge_label(routed)
     declared = getattr(adapter_module(suite), "JUDGE", None) if suite.runner == HARBOR_LOCAL else None
     if not isinstance(declared, dict):
         return None
@@ -569,7 +614,7 @@ def public(suite: Suite, ctx: Context, common_reasons=()) -> dict:
     except Unavailable:
         count = None
     try:
-        shown_judge = judge_label(suite, ctx.cfg, ctx.env)
+        shown_judge = judge_label(suite, ctx.cfg, ctx.env, root=ctx.root)
     except ValueError:
         shown_judge = None  # the readiness reasons say why
     return {"id": suite.id, "category": suite.category, "name": suite.name,

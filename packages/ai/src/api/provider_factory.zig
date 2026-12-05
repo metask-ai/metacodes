@@ -182,9 +182,30 @@ pub fn makeProviderOwningRoute(
     dialect_resolver: dialect_mod.Resolver,
     options: Options,
 ) !OwnedProvider {
+    return makeProviderOwningRouteFor(a, kind, .{ .fixed = secret }, model, base_url, openai_protocol, dialect_resolver, options);
+}
+
+pub fn makeProviderOwningRouteFor(
+    a: std.mem.Allocator,
+    kind: types.ProviderKind,
+    credential: credential_mod.Credential,
+    model: []const u8,
+    base_url: ?[]const u8,
+    openai_protocol: types.OpenAIProtocol,
+    dialect_resolver: dialect_mod.Resolver,
+    options: Options,
+) !OwnedProvider {
+    const secret: []const u8 = switch (credential) {
+        .fixed => |bytes| bytes,
+        .replaceable => "",
+    };
     const route = try OwnedRoute.copy(a, secret, model, base_url);
     errdefer route.deinit(a);
-    var owned = try makeProviderWithOptions(a, kind, .{ .fixed = route.secret }, route.model, route.base_url, openai_protocol, dialect_resolver, options);
+    const routed: credential_mod.Credential = switch (credential) {
+        .fixed => .{ .fixed = route.secret },
+        .replaceable => |cell| .{ .replaceable = cell },
+    };
+    var owned = try makeProviderWithOptions(a, kind, routed, route.model, route.base_url, openai_protocol, dialect_resolver, options);
     owned.route = route;
     return owned;
 }

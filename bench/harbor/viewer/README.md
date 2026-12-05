@@ -3,6 +3,10 @@
 A web workbench over Harbor job directories: launch selected tasks/models,
 watch progress, then inspect how each task ended and why.
 
+Profile score cards show each suite separately, using its authoritative or latest
+task results. Suite and model filters also scope these scores; suites without
+valid results show no score.
+
 The supported CLI is [`metacodes-bench`](../../BENCH_WORKBENCH.md).
 The server can still be started directly in read-only mode:
 
@@ -55,7 +59,7 @@ page and the CLI both read. `executors.py` (this machine or SSH hosts),
 `remote.py` (the driver on an SSH host), `setup.py` (`bench setup`) and
 `providers.py` (imported model providers) let a launch run on any configured
 executor through the same worker. The benchmark catalog (suites, categories,
-adapters, WorkBuddy runner) is `bench/harbor/suites/`. The workbench
+adapters) is `bench/harbor/suites/`. The workbench
 has no login (internal network); POSTs with a foreign browser `Origin` are
 refused, and a service without `--config` is read-only. Contract tests are
 `bench/tests/test_harbor_viewer.py`, `test_bench_workbench.py`,

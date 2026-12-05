@@ -34,10 +34,30 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from bench.harbor.command import HARNESSES
-
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]*$")
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "host", "content-length"}
+
+
+def upstream_prefix(target):
+    if not isinstance(target, str) or any(c in target for c in "\\\r\n\t"):
+        raise ValueError("invalid profiling upstream")
+    parts = urlsplit(target)
+    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
+        raise ValueError("invalid profiling upstream")
+    path = parts.path.rstrip("/")
+    if not re.fullmatch(r"(?:/[A-Za-z0-9._~-]+)*", path) or any(p in (".", "..") for p in path.split("/")):
+        raise ValueError("invalid profiling upstream path")
+    return path[:-3] if path.endswith("/v1") else path
+
+
+def upstream_root(target):
+    prefix = upstream_prefix(target)
+    parts = urlsplit(target)
+    return parts.scheme + "://" + parts.netloc + prefix
+
+
+def channel_base(root, protocol):
+    return root.rstrip("/") + ("" if protocol == "anthropic_messages" else "/v1")
 
 
 def count(value):
@@ -224,7 +244,23 @@ JUDGE_TOKEN_ENV = "METACODES_BENCH_JUDGE_TOKEN"
 TRUST_BUNDLE = "/usr/local/share/metacodes-bench/ca-bundle.pem"
 GATEWAY_CA = "/usr/local/share/ca-certificates/metacodes-bench-gateway.crt"
 JUDGE_ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
-JUDGE_MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+JUDGE_MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$")
+
+
+HOST_TRUST_BUNDLE = "host-ca-bundle.pem"
+
+
+def host_trust_bundle(relay_ca: Path) -> Path:
+    paths = ssl.get_default_verify_paths()
+    system = next((Path(c) for c in (paths.cafile, paths.openssl_cafile) if c and Path(c).is_file()), None)
+    bundle = Path(relay_ca).with_name(HOST_TRUST_BUNDLE)
+    bundle.write_text((system.read_text(encoding="utf-8") if system else "") + "\n"
+                      + Path(relay_ca).read_text(encoding="utf-8"), encoding="utf-8")
+    return bundle
+
+
+def agent_relay_argv(relay_url):
+    return ["--allow-agent-host", urlsplit(relay_url).hostname, "--ak", "metrics_proxy=" + relay_url]
 
 
 def judge_argv(judge, relay_url):
@@ -248,6 +284,23 @@ def judge_argv(judge, relay_url):
             raise ValueError("invalid judge environment name")
         argv += ["--ve", name + "=" + value]
     return argv
+
+
+def relay_wiring(relay_url=None, ca_path=None, judge=None, key_env=None):
+    argv = agent_relay_argv(relay_url) if relay_url else []
+    if ca_path:
+        argv += ["--ak", "metrics_ca=" + str(ca_path)]
+    if judge and relay_url:
+        argv += judge_argv(judge, relay_url)
+    drop_env = {judge["env"][role] for role in ("api_key", "base_url", "model")} - {key_env} if judge else set()
+
+    def apply_env(env):
+        for name in drop_env:
+            env.pop(name, None)
+        if judge and ca_path:
+            env["SSL_CERT_FILE"] = str(host_trust_bundle(Path(ca_path)))
+
+    return argv, apply_env
 
 
 def placeholder(run):
@@ -364,7 +417,8 @@ class TimingRelay:
     def __init__(self, target, credential, metrics_dir, *, bind="172.17.0.1", port=0,
                  auth_header="Authorization", auth_prefix="Bearer ", tls=False, public_host=None,
                  token=None, record=True, judge_token=None, judge_credential=None, connect=None,
-                 cert_dir=None, listener=None, sequence=0, model_gateway=False, server_context=None):
+                 cert_dir=None, listener=None, sequence=0, model_gateway=False, server_context=None,
+                 judge_route=None):
         # `credential` is the real upstream credential (a string or a source
         # with current()/refresh(stale)); `token` is the placeholder the
         # containers present (a fresh one when omitted). `record=False`
@@ -379,9 +433,8 @@ class TimingRelay:
         # is a listening socket to serve instead of binding a new one: a
         # newer driver takes over a running relay with both (remote.py).
         public_host = public_host or bind
+        prefix = upstream_prefix(target)
         origin = urlsplit(target)
-        if origin.scheme not in ("http", "https") or not origin.hostname or origin.username or origin.password or origin.query or origin.fragment:
-            raise ValueError("invalid profiling upstream")
         self.origin = origin
         self.credential = StaticCredential(credential) if isinstance(credential, str) else credential
         self.token = token or placeholder("relay")
@@ -391,6 +444,16 @@ class TimingRelay:
         if isinstance(judge_credential, str):
             judge_credential = StaticCredential(judge_credential)
         self.judge_credential = judge_credential or self.credential
+        judge_route = judge_route or {}
+        judge_target = judge_route.get("upstream") or target
+        judge_origin = urlsplit(judge_target)
+        judge_prefix = upstream_prefix(judge_target)
+        judge_header = judge_route.get("auth_header", auth_header)
+        judge_auth_prefix = judge_route.get("auth_prefix", auth_prefix)
+        judge_connect = None
+        if judge_route.get("provider"):
+            from bench.harbor.bench.egress import connect_not_local
+            judge_connect = connect_not_local if judge_route.get("refuse_local_upstream") else None
         self.recording = record
         self.metrics_dir = Path(metrics_dir)
         self.lock = threading.Lock()
@@ -476,12 +539,16 @@ class TimingRelay:
                     return
                 presented = self.headers.get(auth_header, "")
                 credential = owner.credential
-                if owner.judge_token and same_secret(presented, auth_prefix + owner.judge_token):
+                route_origin, route_prefix = origin, prefix
+                route_header, route_auth_prefix, route_connect = auth_header, auth_prefix, connect
+                if owner.judge_token and same_secret(self.headers.get("Authorization", ""), "Bearer " + owner.judge_token):
                     # The verifier's judge: one route, one endpoint, no metrics.
                     if trial != JUDGE_ROUTE or suffix != "/v1/chat/completions" or not measured:
                         self.refuse(403)
                         return
                     credential, measured = owner.judge_credential, False
+                    route_origin, route_prefix = judge_origin, judge_prefix
+                    route_header, route_auth_prefix, route_connect = judge_header, judge_auth_prefix, judge_connect
                 elif not same_secret(presented, auth_prefix + owner.token):
                     self.refuse(401)
                     return
@@ -512,20 +579,22 @@ class TimingRelay:
                 shape = request_composition(body) if measured and suffix != "/v1/models" else None
                 try:
                     headers = {k: v for k, v in self.headers.items()
-                               if k.lower() not in HOP and k.lower() != auth_header.lower()}
+                               if k.lower() not in HOP and k.lower() not in
+                               ("authorization", "x-api-key", auth_header.lower(), route_header.lower())}
                     if model_gateway:
                         headers = {k: v for k, v in headers.items() if k.lower() in
                                    ("content-type", "accept", "anthropic-version", "anthropic-beta")}
                     headers["Accept-Encoding"] = "identity"
-                    upstream_path = suffix + ("?" + path.query if path.query else "")
-                    response = self.exchange(upstream_path, body, headers, secret)
+                    upstream_path = route_prefix + suffix + ("?" + path.query if path.query else "")
+                    route = (route_origin, route_header, route_auth_prefix, route_connect)
+                    response = self.exchange(upstream_path, body, headers, secret, route)
                     if response.status == 401:
                         # Nothing has reached the container yet: refresh the
                         # credential once and repeat the request.
                         fresh = credential.refresh(secret)
                         if fresh and fresh != secret:
                             response.read()
-                            response = self.exchange(upstream_path, body, headers, fresh)
+                            response = self.exchange(upstream_path, body, headers, fresh, route)
                     status = response.status
                     if model_gateway and 300 <= status < 400:
                         self.close_connection = True
@@ -564,23 +633,25 @@ class TimingRelay:
                         owner.record(trial, {"request": sequence, "started_at": started_at, **metric.finish(status, complete),
                                                 **({"composition": shape} if shape else {})})
 
-            def exchange(self, upstream_path, body, headers, secret):
+            def exchange(self, upstream_path, body, headers, secret, route):
+                route_origin, route_header, route_auth_prefix, route_connect = route
                 peer = secret if secret.startswith("mcpeer-") else None
-                if self.upstream and peer != self.upstream_peer:
+                identity = (route_origin, route_header, route_auth_prefix, peer)
+                if self.upstream and identity != self.upstream_peer:
                     self.upstream.close()
                     self.upstream = None
-                self.upstream_peer = peer
+                self.upstream_peer = identity
                 while True:
                     reused = self.upstream is not None
                     if not reused:
-                        cls = http.client.HTTPSConnection if origin.scheme == "https" else http.client.HTTPConnection
-                        options = {"context": manager_tls(origin, peer)} if peer else {}
-                        self.upstream = cls(origin.hostname, origin.port, timeout=1800, **options)
-                        if connect:
-                            self.upstream._create_connection = connect
+                        cls = http.client.HTTPSConnection if route_origin.scheme == "https" else http.client.HTTPConnection
+                        options = {"context": manager_tls(route_origin, peer)} if peer else {}
+                        self.upstream = cls(route_origin.hostname, route_origin.port, timeout=1800, **options)
+                        if route_connect:
+                            self.upstream._create_connection = route_connect
                     try:
                         self.upstream.request(self.command, upstream_path, body=body,
-                                              headers={**headers, auth_header: auth_prefix + secret})
+                                              headers={**headers, route_header: route_auth_prefix + secret})
                         return self.upstream.getresponse()
                     except (OSError, http.client.HTTPException):
                         # Only a kept-alive connection the upstream closed
@@ -748,13 +819,6 @@ class TimingRelay:
 
 
 def route_problem(spec):
-    """Why this run's model route cannot go through the relay, or None.
-
-    The relay forwards only `/v1/{messages,chat/completions,responses,models}`
-    of one upstream origin and injects the credential into one header, so
-    every channel of the provider must use such a protocol, a base URL whose
-    path is empty or `/v1`, the same origin, and a header credential. A route
-    that cannot be proxied is refused: the container never gets the key."""
     if spec.get("auth_mode") == "metask":
         return None
     if not spec.get("provider_config"):
@@ -772,22 +836,30 @@ def route_problem(spec):
     channels = config.get("channels") or []
     if not channels:
         return f"Provider {provider} 没有配置 channels（base_url），无法经凭据代理转发"
-    origins = set()
+    routes = set()
     for channel in channels:
         if not isinstance(channel, dict):
             return f"Provider {provider} 的 channels 格式无效"
         if channel.get("protocol") not in ("anthropic_messages", "openai_chat", "openai_responses"):
             return f"Provider {provider} 的协议 {channel.get('protocol')} 不受凭据代理支持"
-        parts = urlsplit(channel.get("base_url") or "")
-        if parts.scheme not in ("http", "https") or not parts.hostname or parts.path.rstrip("/") not in ("", "/v1"):
-            return f"Provider {provider} 的 base_url 必须是 http(s)://host 或 http(s)://host/v1，才能经凭据代理转发"
-        origins.add((parts.scheme, parts.netloc))
-    if len(origins) != 1:
-        return f"Provider {provider} 的 channels 指向不同的主机，凭据代理只能转发到一个上游"
+        target = channel.get("base_url") or ""
+        try:
+            prefix = upstream_prefix(target)
+        except ValueError:
+            return f"Provider {provider} 的 base_url 必须是有效的 http(s) 地址，路径前缀不能含编码、空段或相对路径，才能经凭据代理转发"
+        parts = urlsplit(target)
+        required_suffix = channel_base("", channel["protocol"])
+        if required_suffix and parts.path.rstrip("/") and not parts.path.rstrip("/").endswith(required_suffix):
+            return f"Provider {provider} 的 OpenAI base_url 路径必须以 /v1 结尾，才能经凭据代理转发"
+        routes.add((parts.scheme, parts.netloc, prefix))
+    if len(routes) != 1:
+        return f"Provider {provider} 的 channels 指向不同的主机或路径前缀，凭据代理只能转发到一个上游"
     return None
 
 
 def harness_problem(harness, native, provider):
+    from bench.harbor.command import HARNESSES
+
     entry = HARNESSES[harness]
     config = ((native or {}).get("custom_providers") or {}).get(provider)
     if not isinstance(config, dict):
@@ -825,5 +897,5 @@ def auth_for(spec):
 def routed_config(config, provider, proxy, trial):
     result = json.loads(json.dumps(config))
     for channel in result.get("custom_providers", {}).get(provider, {}).get("channels", []):
-        channel["base_url"] = proxy.rstrip("/") + "/" + trial + urlsplit(channel["base_url"]).path.rstrip("/")
+        channel["base_url"] = channel_base(proxy.rstrip("/") + "/" + trial, channel["protocol"])
     return result

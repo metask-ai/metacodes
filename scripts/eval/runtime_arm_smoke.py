@@ -413,10 +413,10 @@ def _version_json_smoke(binary: Path, expected_semver: str, repo_root: Path) -> 
 
 def _doctor_smoke(binary: Path, tinykg_binary: Path) -> None:
     """`metacodes doctor --json` (#78) reports the TinyKG binary the environment
-    names — the build artifact has no install tree around it here, so the
-    adjacent layout is checked by `verify_install_prefix.py --doctor` on the
-    installed prefix — with a digest matching the pinned one, and `--strict`
-    agrees with its own report."""
+    names, with a digest matching the pinned one, and `--strict` agrees with
+    its own report. The binary is the installed one, beside the runner that
+    `doctor` is handed to; the adjacent TinyKG layout is checked by
+    `verify_install_prefix.py --doctor` on the installed prefix."""
     env = dict(os.environ)
     env["METACODES_KG_BIN"] = str(tinykg_binary)
     daemon_binary = os.environ.get("METACODES_TEST_TINYKGD_BIN")

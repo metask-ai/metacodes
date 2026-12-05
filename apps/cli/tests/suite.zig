@@ -6,6 +6,7 @@
 
 comptime {
     _ = @import("component/provider_offer_test.zig");
+    _ = @import("component/abi_cli_parity_test.zig");
     _ = @import("component/metask_api_key_picker_test.zig");
     _ = @import("component/credential_route_scope_test.zig");
     _ = @import("component/token_renewal_test.zig");
@@ -17,6 +18,8 @@ comptime {
     _ = @import("component/chatgpt_codex_test.zig");
     _ = @import("component/provider_key_login_test.zig");
     _ = @import("component/custom_providers_cli_test.zig");
+    _ = @import("component/session_import_cli_test.zig");
+    _ = @import("component/runner_forward_test.zig");
     _ = @import("component/openrouter_login_test.zig");
     _ = @import("component/kimi_code_provider_test.zig");
     _ = @import("component/plugin_runtime_test.zig");
@@ -24,6 +27,7 @@ comptime {
     _ = @import("component/agent_session_permission_scope_test.zig");
     _ = @import("component/frontend_capabilities_test.zig");
     _ = @import("component/kernel_runtime_test.zig");
+    _ = @import("component/permission_names_test.zig");
     _ = @import("component/prompt_tool_coupling_test.zig");
     _ = @import("component/base_url_flag_test.zig");
     _ = @import("component/unknown_flag_test.zig");

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Optional
 
 ABI_V1 = 1
+ABI_V1_EXTENSIONS = 0x00010001
 ABI_REVISION = 30
 
 # Status codes (METASK_AGENTCORE_STATUS_*).
@@ -56,17 +57,11 @@ STATUS_NAMES = {
     34: "CONFIG_CONFLICT",
 }
 STATUS_OK = 0
+STATUS_CALLBACK_FAILED = 8
 
 PROVIDERS = {"anthropic": 1, "openai": 2, "gemini": 3}
 PROTOCOL_DEFAULT = 0
 OPENAI_PROTOCOL_RESPONSES = 1
-PERMISSION_MODES = {
-    "default": 1,
-    "accept_edits": 2,
-    "auto": 3,
-    "dont_ask": 4,
-    "full_access": 5,
-}
 PERMISSION_MODE_NAMES = {
     1: "default",
     2: "acceptEdits",
@@ -74,7 +69,7 @@ PERMISSION_MODE_NAMES = {
     4: "dontAsk",
     5: "bypassPermissions",
 }
-_PERMISSION_MODE_SPELLINGS = {
+PERMISSION_MODES = {
     "default": 1,
     "acceptEdits": 2,
     "auto": 3,
@@ -85,13 +80,14 @@ _PERMISSION_MODE_SPELLINGS = {
     "bypass_permissions": 5,
     "prompt": 1,
     "bypass": 5,
+    "full_access": 5,
 }
 
 
 def permission_mode_code(name: str) -> Optional[int]:
     if len(name) > 32:
         return None
-    return _PERMISSION_MODE_SPELLINGS.get(name, _PERMISSION_MODE_SPELLINGS.get(name.replace("-", "_")))
+    return PERMISSION_MODES.get(name, PERMISSION_MODES.get(name.replace("-", "_")))
 
 
 SHELL_POLICIES = {"disabled": 1, "sandboxed": 2, "unrestricted": 3}
@@ -106,6 +102,10 @@ INSTALL_LAYOUT_DEVELOPMENT = 0
 INSTALL_LAYOUT_RELEASE = 1
 SIGNAL_POLICY_DEFAULT = 0
 SIGNAL_POLICY_SIGPIPE_IGNORED = 1
+RUN_CONTROL_RECORD_ABANDONED = 1
+RUN_CONTROL_ENFORCE_PROJECT_RULES = 2
+TELEMETRY_OFF = 0
+TELEMETRY_ON = 1
 PREVIEW_EXECUTE_CODE = 1 << 0
 PREVIEW_TEAMWORK = 1 << 1
 PREVIEW_COMMENT_GUARD = 1 << 2
@@ -125,8 +125,14 @@ STOP_REASONS = {
     6: "tool_loop",
     7: "checkpoint_budget_exhausted",
     8: "checkpoint_resource_limit",
+    9: "budget",
+    10: "backgrounded",
 }
 RUN_INPUT_TEXT = 1
+CALLBACK_FLAG_DIAGNOSTIC_EVENTS = 1
+CALLBACK_FLAG_EXTENDED_EVENTS = 2
+CALLBACK_FLAGS_ALL = 3
+
 EVENT_CONTINUE = 0
 EVENT_FATAL = 1
 UI_ANSWERED = 0
@@ -150,6 +156,18 @@ BUILTIN_TOOLS = (
     "WebSearch",
     "WebFetch",
     "AskUserQuestion",
+    "ListMcpResourcesTool",
+    "EnterWorktree",
+    "ExitWorktree",
+    "ToolSearch",
+    "CallTool",
+    "ReadMcpResourceTool",
+    "Agent", "Task", "TaskBatch",
+    "TaskCreate",
+    "TaskUpdate",
+    "TaskList",
+    "TaskGet",
+    "TaskStop",
 )
 
 
@@ -221,8 +239,9 @@ class RuntimeSettings(ctypes.Structure):
         ("log_stderr_code", ctypes.c_uint32),
         ("install_layout_code", ctypes.c_uint32),
         ("signal_policy_code", ctypes.c_uint32),
-        ("reserved0", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint64 * 4),
+        ("telemetry_code", ctypes.c_uint32),
+        ("kg_service_executable", BytesView),
+        ("reserved", ctypes.c_uint64 * 2),
     ]
 
 
@@ -255,6 +274,8 @@ OnUiRequestFn = ctypes.CFUNCTYPE(
     ctypes.POINTER(OwnedBytes),
 )
 ReleaseResponseFn = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.POINTER(OwnedBytes))
+OnPendingInputFn = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(RunContext))
+RUN_INPUT_CONTINUE_HISTORY = 5
 
 
 class SessionCallbacks(ctypes.Structure):
@@ -266,6 +287,8 @@ class SessionCallbacks(ctypes.Structure):
         ("on_ui_request", OnUiRequestFn),
         ("release_response", ReleaseResponseFn),
         ("reserved", ctypes.c_uint64 * 4),
+        ("flags", ctypes.c_uint64),
+        ("on_pending_input", OnPendingInputFn),
     ]
 
 
@@ -315,7 +338,33 @@ class SessionCreateConfig(ctypes.Structure):
         ("host", ctypes.POINTER(SessionHostConfig)),
         ("model", BytesView),
         ("prompt_profile", ctypes.c_void_p),
-        ("reserved", ctypes.c_uint64 * 3),
+        ("persist_transcript", ctypes.c_uint32),
+        ("run_control_flags", ctypes.c_uint32),
+        ("saved_session_id", BytesView),
+        ("new_session_id", BytesView),
+    ]
+
+
+class SessionInitializeConfig(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+        ("create_config", ctypes.POINTER(SessionCreateConfig)),
+        ("restore_config", ctypes.c_void_p),
+        ("initial_goal_json", BytesView),
+        ("restore_transcript", ctypes.c_uint32),
+        ("reserved1", ctypes.c_uint32),
+    ]
+
+
+class RunInputPart(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("kind_code", ctypes.c_uint32),
+        ("text", BytesView),
+        ("media_type", BytesView),
+        ("data", BytesView),
+        ("reserved", ctypes.c_uint64 * 2),
     ]
 
 
@@ -400,6 +449,10 @@ SessionCreateFn = ctypes.CFUNCTYPE(
     _DIAG,
 )
 SessionDestroyFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, _DIAG)
+SessionStopBackgroundFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, _DIAG)
+SessionPollEventsFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, _DIAG)
+SessionAppendInputFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, ctypes.POINTER(RunInput), _DIAG)
+SessionJsonRequestFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, BytesView, _DIAG, _DIAG)
 SessionRunInputFn = ctypes.CFUNCTYPE(
     ctypes.c_uint32,
     _P,
@@ -420,6 +473,12 @@ SessionSubmitInputFn = ctypes.CFUNCTYPE(
 )
 SessionUpdateCredentialFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, BytesView, _DIAG)
 SessionDescribeFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, ctypes.POINTER(OwnedBytes), _DIAG)
+JsonRequestFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, BytesView, ctypes.POINTER(OwnedBytes), _DIAG)
+SessionJsonRequestFn = JsonRequestFn
+SessionInitializeFn = ctypes.CFUNCTYPE(
+    ctypes.c_uint32, _P, ctypes.POINTER(SessionInitializeConfig),
+    ctypes.POINTER(SessionCallbacks), ctypes.POINTER(_P), _DIAG, _DIAG,
+)
 SessionSetModelFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, BytesView, _DIAG)
 SessionUpdateRulesFn = ctypes.CFUNCTYPE(
     ctypes.c_uint32, _P, ctypes.POINTER(PermissionRuleSet), _DIAG
@@ -441,6 +500,33 @@ class RuntimeApi(ctypes.Structure):
     ]
 
 
+REQUEST_GATE_DENY = 0
+REQUEST_GATE_ALLOW = 1
+REQUEST_GATE_FAILED = 2
+
+
+class RequestBound(ctypes.Structure):
+    _fields_ = [("struct_size", ctypes.c_uint32), ("reserved0", ctypes.c_uint32),
+                ("max_input_tokens", ctypes.c_uint64), ("max_output_tokens", ctypes.c_uint64)]
+
+
+OnRequestGateFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, ctypes.POINTER(RunContext), ctypes.POINTER(RequestBound))
+ConstraintRetainFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P)
+ConstraintReleaseFn = ctypes.CFUNCTYPE(None, _P)
+
+
+class RunConstraints(ctypes.Structure):
+    _fields_ = [("struct_size", ctypes.c_uint32), ("reserved0", ctypes.c_uint32),
+                ("policy_json", BytesView), ("ctx", _P), ("on_request", OnRequestGateFn),
+                ("retain", ConstraintRetainFn), ("release", ConstraintReleaseFn),
+                ("reserved", ctypes.c_uint64 * 2)]
+
+
+SessionRunInputConstrainedFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, ctypes.c_uint64,
+    ctypes.POINTER(RunInput), ctypes.POINTER(RunOptions), ctypes.POINTER(RunConstraints),
+    ctypes.POINTER(RunResult), _DIAG)
+
+
 class SessionApi(ctypes.Structure):
     _fields_ = [
         ("struct_size", ctypes.c_uint32),
@@ -451,6 +537,9 @@ class SessionApi(ctypes.Structure):
         ("abort", SessionAbortFn),
         ("submit_input", SessionSubmitInputFn),
         ("update_credential", SessionUpdateCredentialFn),
+        ("run_shell", ctypes.c_void_p),
+        ("request_background", ctypes.c_void_p),
+        ("run_input_constrained", SessionRunInputConstrainedFn),
     ]
 
 
@@ -468,6 +557,15 @@ class SessionControlApi(ctypes.Structure):
         ("set_prompt_profile", ctypes.c_void_p),
         ("update_permission_mode", SessionUpdateModeFn),
         ("rewind_to_user_message", SessionRewindFn),
+        ("set_run_policy", SessionJsonRequestFn),
+        ("reload_hooks", ctypes.c_void_p),
+        ("set_reasoning_effort", ctypes.c_void_p),
+        ("set_route", ctypes.c_void_p),
+        ("set_additional_directories", ctypes.c_void_p),
+        ("poll_events", SessionPollEventsFn),
+        ("append_input", SessionAppendInputFn),
+        ("initialize", SessionInitializeFn),
+        ("export_state", ctypes.c_void_p),
     ]
 
 
@@ -477,19 +575,49 @@ def _slot_table(name: str, slots: int) -> type:
     return type(name, (ctypes.Structure,), {"_fields_": fields})
 
 
+class JobsApi(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+        ("list", ctypes.c_void_p),
+        ("describe", ctypes.c_void_p),
+        ("cancel", ctypes.c_void_p),
+        ("take_due", ctypes.c_void_p),
+        ("list_tasks", SessionJsonRequestFn),
+        ("stop_all", SessionStopBackgroundFn),
+    ]
+
+
 # Tables this module does not call; they are validated for size and non-null
 # slots exactly like the header's metask_agentcore_api_v1_is_compatible.
 SkillApi = _slot_table("SkillApi", 4)
-McpApi = _slot_table("McpApi", 12)
+class McpApi(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+        ("apply_configuration", ctypes.c_void_p),
+        ("refresh", ctypes.c_void_p),
+        ("describe", SessionDescribeFn),
+        ("update_selection", ctypes.c_void_p),
+        ("list_configuration", ctypes.c_void_p),
+        ("edit_configuration", ctypes.c_void_p),
+        ("begin_login", ctypes.c_void_p),
+        ("poll_login", ctypes.c_void_p),
+        ("submit_login_input", ctypes.c_void_p),
+        ("cancel_login", ctypes.c_void_p),
+        ("release_login", ctypes.c_void_p),
+        ("logout", ctypes.c_void_p),
+        ("connect_configured", JsonRequestFn),
+    ]
 GoalApi = _slot_table("GoalApi", 4)
 TeamApi = _slot_table("TeamApi", 4)
 AuthApi = _slot_table("AuthApi", 9)
 ProviderApi = _slot_table("ProviderApi", 6)
 ModelsApi = _slot_table("ModelsApi", 4)
 AgentsApi = _slot_table("AgentsApi", 1)
-TranscriptApi = _slot_table("TranscriptApi", 3)
-JobsApi = _slot_table("JobsApi", 3)
+TranscriptApi = _slot_table("TranscriptApi", 4)
 KgApi = _slot_table("KgApi", 3)
+TeamworkApi = _slot_table("TeamworkApi", 4)
 
 
 class ApiV1(ctypes.Structure):
@@ -513,13 +641,28 @@ class ApiV1(ctypes.Structure):
         ("transcript", ctypes.POINTER(TranscriptApi)),
         ("jobs", ctypes.POINTER(JobsApi)),
         ("kg", ctypes.POINTER(KgApi)),
+        ("teamwork", ctypes.POINTER(TeamworkApi)),
     ]
 
 
-assert ctypes.sizeof(ApiV1) == 136, "AgentCore Revision 30 root is 136 bytes"
-assert ctypes.sizeof(SessionApi) == 56, "AgentCore Revision 28 Session table is 56 bytes"
-assert ctypes.sizeof(SessionControlApi) == 88, "AgentCore Revision 28 Session Control table is 88 bytes"
-assert ctypes.sizeof(RunOptions) == 40, "AgentCore Revision 28 RunOptionsV1 is 40 bytes"
+assert ctypes.sizeof(ApiV1) == 144, "AgentCore root is 144 bytes"
+assert ctypes.sizeof(SessionApi) == 80, "AgentCore Session table is 80 bytes"
+assert SessionApi.run_input_constrained.offset == 72
+assert ctypes.sizeof(RunConstraints) == 72
+assert RunConstraints.on_request.offset == 32
+assert ctypes.sizeof(RequestBound) == 24
+assert ctypes.sizeof(SessionControlApi) == 160, "AgentCore extended Session Control table is 160 bytes"
+assert SessionControlApi.export_state.offset == 152
+assert SessionControlApi.initialize.offset == 144
+assert ctypes.sizeof(SessionInitializeConfig) == 48
+assert SessionInitializeConfig.initial_goal_json.offset == 24
+assert SessionInitializeConfig.restore_transcript.offset == 40
+assert SessionControlApi.poll_events.offset == 128
+assert ctypes.sizeof(SessionCallbacks) == 88
+assert SessionCallbacks.on_pending_input.offset == 80
+assert SessionControlApi.append_input.offset == 136
+assert SessionCallbacks.flags.offset == 72
+assert ctypes.sizeof(RunOptions) == 40, "AgentCore RunOptionsV1 is 40 bytes"
 
 
 class AgentCoreError(RuntimeError):
@@ -572,7 +715,7 @@ class Library:
         get_api = self._dll.metask_agentcore_get_api
         get_api.argtypes = [ctypes.c_uint32]
         get_api.restype = ctypes.c_void_p
-        raw = get_api(ABI_V1)
+        raw = get_api(ABI_V1_EXTENSIONS) or get_api(ABI_V1)
         if not raw:
             raise AgentCoreError("metask_agentcore_get_api", 1, "library returned no ABI v1 table")
         self.api = ctypes.cast(raw, ctypes.POINTER(ApiV1)).contents
@@ -605,17 +748,26 @@ class Library:
             ("transcript", TranscriptApi),
             ("jobs", JobsApi),
             ("kg", KgApi),
+            ("teamwork", TeamworkApi),
         )
+        prefixes = {"session": 72, "session_control": 144}
         for name, layout in tables:
             pointer = getattr(api, name)
             if not pointer:
                 problems.append("null %s table" % name)
                 continue
             table = pointer.contents
-            if table.struct_size != ctypes.sizeof(layout) or table.reserved0 != 0:
+            compatible = table.struct_size == ctypes.sizeof(layout)
+            if name in prefixes:
+                compatible = table.struct_size >= prefixes[name] and table.struct_size % ctypes.alignment(layout) == 0
+            if not compatible or table.reserved0 != 0:
                 problems.append("%s table size %d" % (name, table.struct_size))
                 continue
             for field, _ in layout._fields_[2:]:
+                if name == "session" and field == "run_input_constrained":
+                    continue
+                if name == "session_control" and field in ("initialize", "export_state"):
+                    continue
                 slot = getattr(table, field)
                 if not slot:
                     problems.append("null %s.%s" % (name, field))

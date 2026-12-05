@@ -96,6 +96,7 @@ pub const Journal = struct {
         if (root.len == 0 or !std.fs.path.isAbsolute(root)) return error.HarnessMMNeedsArtifactRoot;
         const path = try std.fs.path.join(gpa, &.{ root, JOURNAL_NAME });
         defer gpa.free(path);
+        @import("metacodes-base").util.fs.mkdirParentsOf(path) catch return error.HarnessMMJournalUnavailable;
         const path_z = try gpa.dupeZ(u8, path);
         defer gpa.free(path_z);
         const fd = pfs.open(path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o600));

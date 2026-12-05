@@ -1059,8 +1059,7 @@ def reasons(executor: Executor, facts: Dict) -> List[str]:
 
 
 def reach_reasons(executor: SshExecutor, facts: Dict) -> List[str]:
-    """What keeps the workbench from reaching a compatible node; suites the
-    node prepares itself (WorkBuddy) add only the node's own report."""
+    """What keeps the workbench from reaching a compatible node."""
     if facts.get("error"):
         return reasons(executor, facts)
     problem = node_problem(executor, facts)
@@ -1555,6 +1554,7 @@ class RemoteRun:
         self.credential_pushes = 0
         self.pending_credential = None
         self.judge_credential = None
+        self.pending_judge_credential = None
         self.events: List[Dict] = []
         self.last_event = time.monotonic()
         self.summary = None
@@ -1596,15 +1596,12 @@ class RemoteRun:
         return self.executor.remote("jobs", self.spec["name"])
 
     def stage(self) -> None:
-        """Ship the bundle and the run's dataset. A WorkBuddy run needs only
-        the bundle: the node runs its own WorkBuddy checkout. Another
-        harness installs itself in each task container and needs no bundle."""
+        """Ship the bundle and the run's dataset. Another harness installs
+        itself in each task container and needs no bundle."""
         self.node = resolve_node(self.executor, self.runner)
         if not self.spec.get("harness"):
             self.bundle = ship_bundle(self.executor, Path(self.spec["bundle"]), log=self.log,
                                       runner=self.runner, popen=self.popen)
-        if self.spec.get("runner") == "workbuddy":
-            return
         registry = self.spec.get("registry_download")
         local = None
         if registry:
@@ -1712,13 +1709,6 @@ class RemoteRun:
 
     def remote_spec(self, upstream=None, auth=("Authorization", "Bearer "), record=True) -> Dict:
         from bench.harbor.bench.worker import command
-        if self.spec.get("runner") == "workbuddy":
-            # The node stages the run's mount image from this shipped bundle.
-            return {"schema_version": 1, "runner": "workbuddy", "jobs_dir": self.executor.remote("jobs"),
-                    "bundle": self.bundle, "detach_grace": self.reconnect_window,
-                    **{k: self.spec.get(k) for k in ("name", "suite", "model", "tasks", "attempts", "concurrency",
-                                                     "reasoning_effort", "account_gateway", "workbuddy_judge",
-                                                     "features", "max_tokens", "harness")}}
         run_dir = self.executor.remote("runs", self.spec["name"])
         remote = {**self.spec, "harbor": self.spec.get("remote_harbor") or self.executor.harbor or ".local/bin/harbor",
                   "bundle": self.bundle, "jobs_dir": self.executor.remote("jobs")}
@@ -1752,8 +1742,10 @@ class RemoteRun:
                      "refuse_local_upstream": bool(self.spec.get("imported_provider"))}
         if relay and self.spec.get("judge"):
             # The driver appends the judge's `--ve` once its relay listens.
-            relay["judge"] = self.spec["judge"]
-        return {"schema_version": 1, "name": self.spec["name"], "argv": command(remote),
+            relay["judge"] = {**self.spec["judge"],
+                              "refuse_local_upstream": bool(self.spec["judge"].get("provider"))}
+        return {"schema_version": 2, "name": self.spec["name"],
+                "argv": command(remote, path_arg=lambda path, prefix="": {"path": path, "prefix": prefix}),
                 "concurrency": self.spec["concurrency"], "auto_concurrency": self.spec.get("auto_concurrency") is True,
                 "key_env": self.spec["key_env"], "harness": self.spec.get("harness"), "relay": relay, "detach_grace": self.reconnect_window,
                 "egress": self.egress_spec(), "ghcr_mirror": self.executor.ghcr_mirror}
@@ -1862,13 +1854,10 @@ class RemoteRun:
         # The secrets are the first line on the encrypted channel: `env` goes
         # to Harbor (the placeholder, a judge key), `credential` to the relay.
         first = {"env": secret_env}
-        if self.judge_credential:
-            # A fixed account key for the judge model (legacy group keys); a
-            # session login's pushed token serves both.
-            first["judge_credential"] = self.judge_credential
         self.open_session("run", first, credential)
 
     def open_session(self, action: str, first: Dict, credential: Optional[str]) -> None:
+        judge_credential = self.judge_credential.current() if self.judge_credential else None
         self.action = action
         self.concurrency = None
         argv = node_argv(self.executor, action, self.remote_spec_path, reverse=self.start_egress(), binary=self.node)
@@ -1883,6 +1872,8 @@ class RemoteRun:
             credential = self.pending_credential or credential
             if credential:
                 first = {**first, "credential": credential}
+            if judge_credential:
+                first = {**first, "judge_credential": self.pending_judge_credential or judge_credential}
             self.process.stdin.write((json.dumps(first) + "\n").encode())
             self.process.stdin.flush()
         threading.Thread(target=self.read_events, args=(self.process,), daemon=True).start()
@@ -2004,6 +1995,19 @@ class RemoteRun:
             return True
         except (AttributeError, BrokenPipeError, OSError, ValueError):
             self.log("向远程凭据代理推送新令牌失败；它继续使用旧令牌直到过期")
+            return False
+
+    def push_judge_credential(self, credential: str) -> bool:
+        try:
+            with self.stdin_lock:
+                self.pending_judge_credential = credential
+                if self.process is None:
+                    return True
+                self.process.stdin.write((json.dumps({"judge_credential": credential}) + "\n").encode())
+                self.process.stdin.flush()
+            return True
+        except (AttributeError, BrokenPipeError, OSError, ValueError):
+            self.log("向远程评委代理推送新令牌失败；它继续使用旧令牌直到过期")
             return False
 
     def hang_up(self) -> None:
