@@ -17,7 +17,6 @@ const presetFacts = routing.presetFacts;
 const providerIsMetask = routing.providerIsMetask;
 const applyAuthPrecedenceEnv = routing.applyAuthPrecedenceEnv;
 const argsIter = startup_args.argsIter;
-const helpRequestedFirst = startup_args.helpRequestedFirst;
 const applyStoredDefault = startup.applyStoredDefault;
 pub const fetchMissingOpenRouterListing = startup.fetchMissingOpenRouterListing;
 const localConfigAllowlist = configuration.localConfigAllowlist;
