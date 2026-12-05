@@ -56,6 +56,7 @@ pub const Client = struct {
     }
 
     pub fn connect(self: *Client, gpa: std.mem.Allocator, server: ?[]const u8) Error!void {
+        self.diagnostic_len = 0;
         const request = try std.json.Stringify.valueAlloc(gpa, .{
             .workspace_root = self.workspace_root,
             .cwd = self.cwd,
@@ -70,6 +71,7 @@ pub const Client = struct {
     }
 
     pub fn follow(self: *Client, gpa: std.mem.Allocator, additional_directories: []const []const u8) Error!void {
+        self.diagnostic_len = 0;
         const request = try std.json.Stringify.valueAlloc(gpa, .{
             .workspace_root = self.workspace_root,
             .cwd = self.cwd,

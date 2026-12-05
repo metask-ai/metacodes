@@ -457,9 +457,8 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                         cmd_output.print("\x1b[33mThis route's authentication setting is too long to pass to the session.\x1b[0m\n", .{});
                         continue;
                     };
-                    frontend.replace(cleared) catch |err| {
-                        const why = frontend.session().lastRefusal();
-                        cmd_output.print("\x1b[31m/clear failed: {s}\x1b[0m\n", .{if (why.len > 0) why else @errorName(err)});
+                    frontend.replace(cleared) catch {
+                        cmd_output.print("\x1b[31m/clear failed: {s}\x1b[0m\n", .{frontend.lastFailure()});
                         continue;
                     };
                     if (app.unbound() != null) frontend.standIn(.kernel_id);
@@ -514,9 +513,10 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 .compact => {
                     const messages = frontend.session().message_count;
                     if (messages > 0 and refusedUnbound(app)) continue;
+                    frontend.session().forgetRefusal();
                     const outcome = compactAbi(&turn_host) catch |err| {
                         const why = frontend.session().lastRefusal();
-                        cmd_output.print("\x1b[31m/compact failed: {s}\x1b[0m\n", .{if (why.len > 0) why else @errorName(err)});
+                        cmd_output.print("\x1b[31m/compact failed: {s}\x1b[0m\n", .{if (why.len > 0) why else foreground.failureText(err)});
                         continue;
                     };
                     switch (outcome) {
@@ -543,9 +543,10 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                         cmd_output.print("\x1b[33mNo user message to retry\x1b[0m\n", .{});
                         continue;
                     }
+                    frontend.session().forgetRefusal();
                     frontend.session().rollbackForRetry() catch |err| {
                         const why = frontend.session().lastRefusal();
-                        cmd_output.print("\x1b[31m/retry failed: {s}\x1b[0m\n", .{if (why.len > 0) why else @errorName(err)});
+                        cmd_output.print("\x1b[31m/retry failed: {s}\x1b[0m\n", .{if (why.len > 0) why else foreground.failureText(err)});
                         continue;
                     };
                     try runTurnAbi(&turn_host, .macro, .current_history);
@@ -1096,9 +1097,8 @@ fn syncAbiRoute(host: *const TurnHost) bool {
             host.route_notice.say("This route's authentication setting is too long to pass to the session; it stays on its previous model.", .{});
             return false;
         };
-        host.frontend.replace(config) catch |err| {
-            const why = host.frontend.session().lastRefusal();
-            host.route_notice.say("The session for the selected model could not be opened ({s}); it is retried before the next turn.", .{if (why.len > 0) why else @errorName(err)});
+        host.frontend.replace(config) catch {
+            host.route_notice.say("The session for the selected model could not be opened ({s}); it is retried before the next turn.", .{host.frontend.lastFailure()});
             return false;
         };
         followForeground(host.app, host.frontend);
@@ -1107,9 +1107,8 @@ fn syncAbiRoute(host: *const TurnHost) bool {
         host.route_notice.say("This route's authentication setting is too long to pass to the session; it stays on its previous model.", .{});
         return false;
     };
-    host.frontend.syncForeground(target) catch |err| {
-        const why = host.frontend.session().lastRefusal();
-        host.route_notice.say("The model change has not reached the session yet ({s}); it is retried before the next turn.", .{if (why.len > 0) why else @errorName(err)});
+    host.frontend.syncForeground(target) catch {
+        host.route_notice.say("The model change has not reached the session yet ({s}); it is retried before the next turn.", .{host.frontend.lastFailure()});
         return false;
     };
     host.route_notice.clear();
@@ -1534,6 +1533,7 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     host.mode.beginRun();
     defer host.mode.applyPending();
     const messages_before = host.frontend.session().message_count;
+    host.frontend.session().forgetRefusal();
     const result = host.frontend.run(request, options, host.msg_queue, .{
         .backend = if (tui_be) |*tb| tb else null,
         .policy = &prepared,
@@ -1605,18 +1605,18 @@ fn printReply(host: *const TurnHost, messages_before: u64) void {
 
 fn handOffToBackground(host: *const TurnHost, options: sdk.types.RunOptionsV1, request: foreground.Request) void {
     const app = host.app;
+    host.frontend.session().forgetRefusal();
     host.mode.commitPending() catch |err| {
         const why = host.frontend.session().lastRefusal();
-        cmd_output.print("\x1b[31mThe turn stopped but did not move to the background: the permission mode you chose could not be applied ({s}).\x1b[0m\n", .{if (why.len > 0) why else @errorName(err)});
+        cmd_output.print("\x1b[31mThe turn stopped but did not move to the background: the permission mode you chose could not be applied ({s}).\x1b[0m\n", .{if (why.len > 0) why else foreground.failureText(err)});
         return;
     };
     const config = host.start.config(app, .{ .new = "" }) catch {
         cmd_output.print("\x1b[31mThe turn stopped but could not move to the background: no session can be opened for this provider.\x1b[0m\n", .{});
         return;
     };
-    host.frontend.handoff(config, options, backgroundLabel(request)) catch |err| {
-        const why = host.frontend.session().lastRefusal();
-        cmd_output.print("\x1b[31mThe turn stopped but could not move to the background: {s}\x1b[0m\n", .{if (why.len > 0) why else @errorName(err)});
+    host.frontend.handoff(config, options, backgroundLabel(request)) catch {
+        cmd_output.print("\x1b[31mThe turn stopped but could not move to the background: {s}\x1b[0m\n", .{host.frontend.lastFailure()});
         return;
     };
     followForeground(app, host.frontend);
@@ -6100,9 +6100,10 @@ fn stopSelectedAgent(app: *app_mod.App, region: *render_region_mod.RenderRegion)
 /// ! shell mode:执行 shell 命令,实时输出 + 加入对话上下文(不经模型审批/解释)。
 fn handleShellMode(session: *abi_session.Session, allocator: std.mem.Allocator, command: []const u8) !void {
     if (command.len == 0) return;
+    session.forgetRefusal();
     const response = session.runShell(allocator, command) catch |err| {
         const why = session.lastRefusal();
-        cmd_output.print("\x1b[31m! error: {s}\x1b[0m\n", .{if (why.len > 0) why else @errorName(err)});
+        cmd_output.print("\x1b[31m! error: {s}\x1b[0m\n", .{if (why.len > 0) why else foreground.failureText(err)});
         return;
     };
     defer allocator.free(response);
@@ -6201,9 +6202,8 @@ fn handleResume(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u
         cmd_output.print("load failed: this route's authentication setting is too long to pass to the session (session state unchanged)\n", .{});
         return null;
     };
-    frontend.replace(config) catch |err| {
-        const why = frontend.session().lastRefusal();
-        cmd_output.print("load failed: {s} (session state unchanged)\n", .{if (why.len > 0) why else @errorName(err)});
+    frontend.replace(config) catch {
+        cmd_output.print("load failed: {s} (session state unchanged)\n", .{frontend.lastFailure()});
         return null;
     };
     followForeground(app, frontend);

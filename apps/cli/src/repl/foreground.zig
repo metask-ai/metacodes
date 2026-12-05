@@ -57,12 +57,27 @@ pub const Error = abi_session.Error || std.Thread.SpawnError || error{
     SessionRunningInBackground,
 };
 
-fn stopScheduled(gpa: std.mem.Allocator, session: *abi_session.Session) Error!void {
+pub fn failureText(err: anyerror) []const u8 {
+    return switch (err) {
+        error.SessionRunningInBackground => "this session is still running in the background; wait for it to finish or bring it back to the foreground first",
+        error.InputRecoveryPending => "the input of the interrupted turn is still being recovered",
+        error.BackgroundNotRequested => "the turn was not asked to move to the background",
+        error.Busy => "the session is busy with another operation",
+        error.OutOfMemory => "out of memory",
+        error.Refused => "the session refused the request",
+        else => @errorName(err),
+    };
+}
+
+fn stopScheduled(gpa: std.mem.Allocator, session: *abi_session.Session, failure: *abi_session.Refusal) Error!void {
     var client: scheduled.Client = .{ .session = session };
-    client.stopAll(gpa) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.Busy => error.Busy,
-        else => error.Refused,
+    client.stopAll(gpa) catch |err| {
+        failure.set(client.lastRefusal());
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Busy => error.Busy,
+            else => error.Refused,
+        };
     };
 }
 
@@ -131,6 +146,7 @@ pub const Frontend = struct {
     current: *Entry,
     backgrounds: std.ArrayList(*Entry) = .empty,
     retired: std.ArrayList(*Entry) = .empty,
+    failure: abi_session.Refusal = .{},
     closed: bool = false,
 
     pub fn open(gpa: std.mem.Allocator, api: sdk.Api, runtime: *sdk.types.RuntimeHandle, config: abi_session.Config, notifications: abi_host.Notifications) Error!Frontend {
@@ -139,7 +155,7 @@ pub const Frontend = struct {
             .api = api,
             .runtime = runtime,
             .notifications = notifications,
-            .current = try Entry.open(gpa, api, runtime, config, notifications),
+            .current = try Entry.open(gpa, api, runtime, config, notifications, null),
         };
     }
 
@@ -229,13 +245,29 @@ pub const Frontend = struct {
         try self.current.recoverInputs();
     }
 
+    pub fn lastFailure(self: *const Frontend) []const u8 {
+        return self.failure.text();
+    }
+
+    fn recordFailure(self: *Frontend, err: anyerror) void {
+        if (self.failure.len == 0) self.failure.set(failureText(err));
+    }
+
     pub fn handoff(self: *Frontend, config: abi_session.Config, options: sdk.types.RunOptionsV1, label: []const u8) Error!void {
         std.debug.assert(!self.closed);
+        self.failure = .{};
+        self.handOffCurrent(config, options, label) catch |err| {
+            self.recordFailure(err);
+            return err;
+        };
+    }
+
+    fn handOffCurrent(self: *Frontend, config: abi_session.Config, options: sdk.types.RunOptionsV1, label: []const u8) Error!void {
         const old = self.current;
         if (old.pending != null) return error.InputRecoveryPending;
         if (old.last_stop != sdk.types.STOP_BACKGROUNDED) return error.BackgroundNotRequested;
         try self.backgrounds.ensureUnusedCapacity(self.gpa, 1);
-        const replacement = try Entry.open(self.gpa, self.api, self.runtime, config, self.notifications);
+        const replacement = try Entry.open(self.gpa, self.api, self.runtime, config, self.notifications, &self.failure);
         errdefer replacement.close() catch replacement.session.deferClose();
         const id = try old.nextRun();
         if (old.policy) |*policy| try policy.bind(&old.identity, id);
@@ -246,7 +278,7 @@ pub const Frontend = struct {
         old.main_started_ms = util_time.nowMs();
         old.background_mode = true;
         errdefer old.background_mode = false;
-        try stopScheduled(self.gpa, old.session);
+        try stopScheduled(self.gpa, old.session, &self.failure);
         old.worker = try thread.spawn(.full, Entry.continueBackground, .{old});
         self.backgrounds.appendAssumeCapacity(old);
         self.current = replacement;
@@ -254,6 +286,14 @@ pub const Frontend = struct {
 
     pub fn replace(self: *Frontend, config: abi_session.Config) Error!void {
         std.debug.assert(!self.closed);
+        self.failure = .{};
+        self.replaceCurrent(config) catch |err| {
+            self.recordFailure(err);
+            return err;
+        };
+    }
+
+    fn replaceCurrent(self: *Frontend, config: abi_session.Config) Error!void {
         const old = self.current;
         if (old.pending != null) return error.InputRecoveryPending;
         const wanted = config.saved_session_id;
@@ -261,9 +301,15 @@ pub const Frontend = struct {
         try self.retired.ensureUnusedCapacity(self.gpa, 1);
         const target = try self.acquire(config);
         errdefer if (target.origin == .opened) target.entry.close() catch target.entry.session.deferClose();
-        if (target.origin != .opened) try applyConfig(target.entry, config);
+        if (target.origin != .opened) {
+            target.entry.session.forgetRefusal();
+            applyConfig(target.entry, config) catch |err| {
+                self.failure.set(target.entry.session.lastRefusal());
+                return err;
+            };
+        }
         const keep_old = hasRunningWork(self.gpa, old.session);
-        if (keep_old) try stopScheduled(self.gpa, old.session);
+        if (keep_old) try stopScheduled(self.gpa, old.session, &self.failure);
         switch (target.origin) {
             .opened => {},
             .retired => |index| _ = self.retired.orderedRemove(index),
@@ -296,15 +342,21 @@ pub const Frontend = struct {
                 return .{ .entry = entry, .origin = .{ .background = index } };
             }
         }
-        return .{ .entry = try Entry.open(self.gpa, self.api, self.runtime, config, self.notifications), .origin = .opened };
+        return .{ .entry = try Entry.open(self.gpa, self.api, self.runtime, config, self.notifications, &self.failure), .origin = .opened };
     }
 
     pub fn syncForeground(self: *Frontend, target: model_switch.Target) model_switch.Error!void {
         std.debug.assert(!self.closed);
+        self.failure = .{};
         const entry = self.current;
         if (entry.route.matches(target)) return;
         entry.route.forget();
-        try model_switch.apply(entry.session, target);
+        entry.session.forgetRefusal();
+        model_switch.apply(entry.session, target) catch |err| {
+            self.failure.set(entry.session.lastRefusal());
+            self.recordFailure(err);
+            return err;
+        };
         entry.route.store(target) catch entry.route.forget();
     }
 
@@ -444,7 +496,7 @@ const Entry = struct {
     main_label_len: usize = 0,
     main_started_ms: i64 = 0,
 
-    fn open(gpa: std.mem.Allocator, api: sdk.Api, runtime: *sdk.types.RuntimeHandle, config: abi_session.Config, notifications: abi_host.Notifications) Error!*Entry {
+    fn open(gpa: std.mem.Allocator, api: sdk.Api, runtime: *sdk.types.RuntimeHandle, config: abi_session.Config, notifications: abi_host.Notifications, refusal: ?*abi_session.Refusal) Error!*Entry {
         const self = try gpa.create(Entry);
         self.* = .{
             .gpa = gpa,
@@ -467,6 +519,7 @@ const Entry = struct {
             .callbacks = host,
             .on_deferred_close = retire,
             .release = release,
+            .open_refusal = refusal,
         });
         std.debug.assert(self.session.session_id.len == self.identity.len);
         @memcpy(&self.identity, self.session.session_id);

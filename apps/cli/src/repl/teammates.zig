@@ -211,6 +211,7 @@ const Member = struct {
             },
             .effort = config.reasoning_effort,
         };
+        self.session.forgetRefusal();
         model_switch.apply(self.session, target) catch |err| {
             reason.set(self.session.lastRefusal());
             return err;
@@ -274,6 +275,7 @@ const Member = struct {
         options.struct_size = @sizeOf(sdk.types.RunOptionsV1);
         options.max_turns = self.max_turns;
         self.running_run.store(run_id, .release);
+        self.session.forgetRefusal();
         const outcome = self.session.runText(run_id, prompt, options);
         self.running_run.store(0, .release);
         if (self.stopping.load(.acquire)) return;

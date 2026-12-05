@@ -424,6 +424,10 @@ pub const Session = struct {
         return self.refusal[0..self.refusal_len];
     }
 
+    pub fn forgetRefusal(self: *Session) void {
+        self.refusal_len = 0;
+    }
+
     pub fn lastModelError(self: *const Session, arena: std.mem.Allocator) ?sdk.protocol.ModelError {
         if (self.model_error_json.len == 0) return null;
         const parsed = sdk.protocol.decodeCoreEvent(arena, self.model_error_json) catch return null;

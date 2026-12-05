@@ -424,6 +424,31 @@ test "L2 REPL /resume of a Session sent to the background with Ctrl+B: refused w
     try std.testing.expect(std.mem.indexOf(u8, sent, "back in front") != null);
 }
 
+test "L2 REPL /resume of a Session still running in the background reports that, not an earlier refusal of the foreground Session" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{reply("background answer")}, 0);
+    defer server.stop();
+    var frontend = try fixture.open(server, "model-first");
+    defer frontend.close() catch unreachable;
+    defer server.releaseGatedResponse();
+    try backgroundRun(&frontend, &fixture, "long background question");
+    server.gateResponseAt(0);
+    try frontend.handoff(try fixture.config(server, "model-first", cleared_id, ""), options(), "");
+    try server.waitUntilResponseGated();
+    try std.testing.expectError(error.Refused, frontend.session().setPermissionMode(std.math.maxInt(u32)));
+    const earlier = frontend.session().lastRefusal();
+    try std.testing.expect(earlier.len > 0);
+
+    try std.testing.expectError(error.SessionRunningInBackground, frontend.replace(try fixture.config(server, "model-first", "", first_id)));
+    try std.testing.expectEqualStrings(cc.repl_foreground.failureText(error.SessionRunningInBackground), frontend.lastFailure());
+    try std.testing.expect(std.mem.indexOf(u8, frontend.lastFailure(), "background") != null);
+    server.releaseGatedResponse();
+    try waitBackground(&frontend);
+}
+
 test "L2 REPL /resume of the foreground Session's own id succeeds without opening another" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
