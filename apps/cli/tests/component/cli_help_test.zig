@@ -66,6 +66,7 @@ test "subcommand help writes to stdout" {
         .{ .command = "login", .marker = "metacodes login" },
         .{ .command = "doctor", .marker = "usage: metacodes doctor" },
         .{ .command = "install", .marker = "usage: metacodes install" },
+        .{ .command = "uninstall", .marker = "usage: metacodes uninstall" },
         .{ .command = "sealed", .marker = "usage: metacodes sealed" },
     };
     for (cases) |case| {
