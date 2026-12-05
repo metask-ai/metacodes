@@ -85,7 +85,7 @@ export class AgentCoreError extends Error {
 }
 
 export interface SessionOptions {
-  provider?: 'anthropic' | 'openai' | 'gemini';
+  provider?: 'anthropic' | 'openai' | 'gemini' | 'bedrock';
   apiKey?: string;
   /** Full endpoint; empty means the provider's official one. */
   baseUrl?: string;

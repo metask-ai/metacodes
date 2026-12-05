@@ -12,6 +12,12 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **AgentCore: `set_route` carries the route's authentication header and
+  dialect, `rollback_for_retry` gives a Host the CLI's `/retry`, a Session
+  can run on Amazon Bedrock (`PROVIDER_BEDROCK`), and the run policy carries
+  the CLI's request parameter overrides.** The
+  retry step keeps the last user record and drops what follows, through the
+  CLI's own code ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - Zig source callers can use `ephemeral_query` for the CLI's side-question
   and recap prompts and one-turn child execution. Host-injected text keeps
   its `Host` label, and the CLI's provider request bytes are preserved.
@@ -60,6 +66,9 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- Linux symbol archives include both `metacodes.debug` and
+  `metacodes-runner.debug`, validated against their respective executables.
+  Both executables share release build settings and process initialization.
 - **A bare `/mode` reports the permission mode instead of changing it
   (#1073).** In the TUI and through `POST /command` on `--web` and `serve`,
   `/mode` alone answers `permission mode: <mode>` and changes nothing;

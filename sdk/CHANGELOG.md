@@ -16,13 +16,25 @@ empty `### Migration`.
 
 ### Added
 
+- `PROVIDER_BEDROCK` (4): a Session, a restored one and `set_route` can use
+  Amazon Bedrock with a Bedrock API key, as the CLI does. The Python and Node
+  clients take `provider="bedrock"` and read `AWS_BEARER_TOKEN_BEDROCK`.
+- The run policy takes `request_overrides` (`temperature`, `top_p`,
+  `max_tokens`, `prompt_cache_key`, `parallel_tool_calls`,
+  `response_format`), the CLI's request parameter flags.
+- `set_route` takes `auth_scheme` and `dialect`: a route's credential can be
+  presented in a named header and its vendor dialect declared; a request
+  without them is unchanged. `buffer_release` zeroes what it frees.
+
 - Agent job list, describe and cancel project the registry's bounded
   `current_tool` and `current_tool_input` snapshots. New libraries distinguish
   known empty strings from fields missing in old libraries; SDK consumers
   preserve missing fields as unknown. Finished jobs retain their last action.
 
-- The Session Control table (160 bytes in the negotiated extension profile)
-  adds optional `initialize` and `export_state` slots. A strict, independent
+- The Session Control table (168 bytes in the negotiated extension profile)
+  adds optional `initialize`, `export_state` and `rollback_for_retry` slots;
+  the last is `/retry`'s history step (keep the last user record, drop what
+  follows) before a `RUN_INPUT_CONTINUE_HISTORY` Run. A strict, independent
   48-byte initialization descriptor reuses creation/restoration and accepts a
   complete canonical Goal document. Full-state export preserves raw history
   and compact/rewind positions in schema 2; optional restored recording binds

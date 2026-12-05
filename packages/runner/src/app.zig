@@ -124,6 +124,7 @@ const provider_startup_mod = @import("metacodes-internal").provider.startup;
 const kg_provider_audit = @import("metacodes-internal").kg.provider_audit;
 const provider_alias_mod = @import("metacodes-internal").provider.alias;
 const provider_oauth_mod = @import("metacodes-internal").provider.oauth;
+const selection_credentials = @import("metacodes-internal").api.selection_credentials;
 const provider_profile_mod = @import("metacodes-internal").provider.profile;
 const oauth_exchange_mod = @import("metacodes-internal").api.oauth_exchange;
 const oauth_revoke_mod = @import("metacodes-internal").api.oauth_revoke;
@@ -3414,7 +3415,7 @@ pub const App = struct {
     /// the caller zeroes it. Null when none is set.
     fn providerSecretIn(app: *App, host: *provider_host_mod.Host, provider_id: provider_ids_mod.Slug) ?[]u8 {
         const profile = host.registry.findById(provider_id) orelse return null;
-        var stored = StoredKey.load(app, provider_id, .quiet);
+        var stored = app.loadStoredKey(provider_id, .quiet);
         defer stored.deinit();
         var reference: [provider_ids_mod.MAX_SLUG_LEN]u8 = undefined;
         const resolved = provider_credential_mod.resolve(.{
@@ -3491,9 +3492,7 @@ pub const App = struct {
     /// Load the configuration document, or null when there is none to read.
     /// The caller owns it — see `credentialPoolFrom` for why that matters.
     pub fn loadConfigDocument(app: *App) ?provider_config_doc.Document {
-        var store = provider_config_store.Store.initHome(app.allocator, app.stateRoot()) catch return null;
-        defer store.deinit();
-        return store.load() catch null;
+        return selection_credentials.loadConfigDocument(app.allocator, app.stateRoot());
     }
 
     /// The host's layer below the process environment for credential
@@ -3503,57 +3502,7 @@ pub const App = struct {
         return app.config.credential_env_fallback orelse provider_credential_mod.EnvLookup.empty();
     }
 
-    /// Materialize `provider_id`'s configured credential pool.
-    ///
-    /// Takes the document by pointer and **does not own it**: the returned
-    /// entries borrow the account label out of it, so a version of this that
-    /// loaded and freed the document internally would hand back dangling
-    /// slices. The caller keeps the document alive for as long as it uses the
-    /// pool.
-    ///
-    /// Only that provider's `providers.<id>.credentials[]`: a key is one
-    /// vendor's, and another provider's members would otherwise be offered
-    /// to this one's routes whenever its profile accepts their kind.
-    ///
-    /// Secrets come from the named environment variables, never from the
-    /// document: that document is read by several tools and is not mode 0600.
-    /// A variable the process environment leaves unset is read from
-    /// `env_fallback`, the host's layer below it (`<state root>/.env`, #486).
-    pub fn credentialPoolFrom(
-        document: *const provider_config_doc.Document,
-        provider_id: provider_ids_mod.Slug,
-        buffer: []provider_credential_mod.PoolEntry,
-        env_fallback: provider_credential_mod.EnvLookup,
-    ) []const provider_credential_mod.PoolEntry {
-        const env = provider_credential_mod.EnvLookup.process();
-        var len: usize = 0;
-        // Iterated by pointer, so `slice()` reads the stored entry rather than
-        // a loop-local copy that dies at the end of the iteration.
-        for (document.providers.items) |*entry| {
-            if (!entry.enabled) continue;
-            if (!entry.id.eql(provider_id)) continue;
-            for (entry.credentials.items()) |*credential| {
-                if (len == buffer.len) break;
-                const secret = env.get(credential.env.slice()) orelse env_fallback.get(credential.env.slice()) orelse continue;
-                const kind = provider_credential_mod.parseCredentialKind(credential.kind.slice()) orelse continue;
-                buffer[len] = .{
-                    .provider_id = entry.id,
-                    .id = credential.id,
-                    .kind = kind,
-                    .secret = secret,
-                    .priority = credential.priority,
-                    .account_or_plan = if (credential.account_or_plan) |*label| label.slice() else null,
-                    // Learned state from previous runs: a cooldown recorded
-                    // here is why the next process skips the credential instead
-                    // of rediscovering the same rate limit by hitting it.
-                    .cooldown_until = credential.cooldown_until,
-                    .status = if (credential.invalid) .invalid else .active,
-                };
-                len += 1;
-            }
-        }
-        return buffer[0..len];
-    }
+    pub const credentialPoolFrom = selection_credentials.poolFrom;
 
     /// The profile a selection resolves to, if it is still in the catalog.
     fn resolvedProfileFor(
@@ -3576,12 +3525,7 @@ pub const App = struct {
         now_seconds: i64,
     ) !?[]u8 {
         if (built.id.eqlText("metask") and !app.config.metask_oauth_selected) return null;
-        const token_url = built.oauth_token_url orelse return null;
-        var serves = false;
-        for (built.accepted_credential_kinds) |kind| {
-            if (provider_oauth_mod.servesKind(kind)) serves = true;
-        }
-        if (!serves) return null;
+        if (!selection_credentials.servesOAuth(built)) return null;
 
         // One session per provider, kept for the process: single flight is a
         // property of the object, so a fresh one per call would let two callers
@@ -3600,29 +3544,8 @@ pub const App = struct {
         }
         const session = &app.oauth_session.?;
 
-        // The refresh grant must present the same OAuth client the
-        // authorization grant was issued to. The login records it; the profile
-        // supplies it when it declares one; the provider id is the historical
-        // last resort for a login persisted before either existed.
         const before = session.generation;
-        // Metask's control plane is JSON-only and intentionally rejects the
-        // generic form-encoded RFC 6749 request. Keep this branch here (rather
-        // than relying only on main's startup path) because the picker/turn
-        // boundary can also refresh the process-scoped session.
-        const token = if (built.id.eqlText("metask"))
-            try oauth_exchange_mod.metaskAccessToken(session, app.api_client.http_client.io, now_seconds, app.oauth_exchange_timeout_ms)
-        else blk: {
-            var exchange = oauth_exchange_mod.HttpExchange{
-                .allocator = app.allocator,
-                .io = app.api_client.http_client.io,
-                .endpoint = .{
-                    .token_url = token_url,
-                    .client_id = session.clientIdFor(built.oauth_client_id),
-                },
-                .timeout_ms = app.oauth_exchange_timeout_ms,
-            };
-            break :blk try session.accessToken(now_seconds, exchange.exchange());
-        };
+        const token = try selection_credentials.exchangeAccessToken(session, built, app.allocator, app.api_client.http_client.io, now_seconds, app.oauth_exchange_timeout_ms);
 
         // The session is the only thing that knows this credential's expiry, so
         // it is the only thing that can warn before a turn fails. A refresh
@@ -3702,7 +3625,7 @@ pub const App = struct {
         const snapshot = host.kernel.catalogSnapshot();
         const now = @import("metacodes-internal").util.time.nowUnix();
         var pool: CredentialPool = .{};
-        pool.load(app, null);
+        app.loadCredentialPool(&pool, null);
         defer pool.deinit();
         for (offers, 0..) |summary, first| {
             const provider_id = summary.provider_id;
@@ -3711,9 +3634,9 @@ pub const App = struct {
                 if (earlier.provider_id.eql(provider_id)) break true;
             } else false;
             if (seen) continue;
-            pool.scopeTo(app, provider_id);
+            pool.scopeTo(provider_id, app.credentialEnvFallback());
             const profile = host.registry.findById(provider_id);
-            var stored = StoredKey.load(app, provider_id, .quiet);
+            var stored = app.loadStoredKey(provider_id, .quiet);
             defer stored.deinit();
             const oauth: ?provider_credential_mod.StoredEntry = if (profile) |built|
                 (if (app.oauthLoginStored(built)) .{ .kind = oauthKindOf(built), .secret = "stored login" } else null)
@@ -3779,113 +3702,28 @@ pub const App = struct {
         };
     }
 
-    /// The kind an OAuth token for `built` is presented as: the profile's
-    /// own, not a constant. A profile that accepts only `openai_codex_oauth`
-    /// would reject a token labelled `openai_oauth`, and the failure would
-    /// look like a missing credential rather than a mislabelled one.
-    fn oauthKindOf(built: *const @import("metacodes-internal").provider.profile.ProviderProfile) provider_credential_mod.CredentialKind {
-        for (built.accepted_credential_kinds) |kind| {
-            if (provider_oauth_mod.servesKind(kind)) return kind;
-        }
-        return .openai_oauth;
-    }
+    const oauthKindOf = selection_credentials.oauthKindOf;
 
     /// Whether a commit onto `built` would get an OAuth token from a stored
     /// login, judged without a request: `oauthAccessToken`'s conditions,
     /// with the login on disk standing for the token a refresh would give.
     fn oauthLoginStored(app: *App, built: *const @import("metacodes-internal").provider.profile.ProviderProfile) bool {
         if (built.id.eqlText("metask") and !app.config.metask_oauth_selected) return false;
-        if (built.oauth_token_url == null) return false;
-        var serves = false;
-        for (built.accepted_credential_kinds) |kind| {
-            if (provider_oauth_mod.servesKind(kind)) serves = true;
-        }
-        if (!serves) return false;
+        if (!selection_credentials.servesOAuth(built)) return false;
         var session = provider_oauth_mod.Session.initHome(app.allocator, app.stateRoot(), built.id) catch return false;
         defer session.deinit();
         return session.load() catch false;
     }
 
-    /// The configured credential pool as a binding reads it: one provider's
-    /// members (`credentialPoolFrom`). The document outlives the pool: its
-    /// entries borrow their account labels from it.
-    const CredentialPool = struct {
-        document: ?provider_config_doc.Document = null,
-        buffer: [provider_config_doc.MAX_POOL_CREDENTIALS]provider_credential_mod.PoolEntry = undefined,
-        len: usize = 0,
+    const CredentialPool = selection_credentials.CredentialPool;
+    const StoredKey = selection_credentials.StoredKey;
 
-        fn load(pool: *CredentialPool, app: *App, provider_id: ?provider_ids_mod.Slug) void {
-            pool.document = app.loadConfigDocument();
-            pool.scopeTo(app, provider_id);
-        }
+    fn loadStoredKey(app: *App, provider_id: ?provider_ids_mod.Slug, report: StoredKey.Report) StoredKey {
+        return StoredKey.load(app.allocator, app.stateRoot(), provider_id, app.metask_key_route == null and !app.config.metask_oauth_selected, report);
+    }
 
-        /// `provider_id`'s members of the loaded document; none for null.
-        fn scopeTo(pool: *CredentialPool, app: *const App, provider_id: ?provider_ids_mod.Slug) void {
-            pool.len = 0;
-            const id = provider_id orelse return;
-            if (pool.document) |*document| pool.len = credentialPoolFrom(document, id, &pool.buffer, app.credentialEnvFallback()).len;
-        }
-
-        fn entries(pool: *const CredentialPool) []const provider_credential_mod.PoolEntry {
-            return pool.buffer[0..pool.len];
-        }
-
-        fn deinit(pool: *CredentialPool) void {
-            if (pool.document) |*document| document.deinit();
-        }
-    };
-
-    /// The key stored for one provider: the one `login --provider` stored in
-    /// its own file, else, for Metask, the key `metacodes login` stored in
-    /// `auth.json` (#488) while the session runs neither on Metask's API-key
-    /// route (whose key `metaskKeyFor` supplies) nor on its device login. A
-    /// session started on another provider then still has the sign-in it
-    /// would have started on, as the startup order reads it: behind
-    /// `METASK_API_KEY`, which outranks `auth.json` there too.
-    const StoredKey = struct {
-        allocator: std.mem.Allocator,
-        file: ?provider_api_key_store.Stored = null,
-        /// Owned; wiped by `deinit`.
-        metask_login: ?[]u8 = null,
-
-        fn load(app: *App, provider_id: ?provider_ids_mod.Slug, report: enum { warn, quiet }) StoredKey {
-            var stored: StoredKey = .{ .allocator = app.allocator };
-            const id = provider_id orelse return stored;
-            stored.file = provider_api_key_store.load(app.allocator, app.stateRoot(), id) catch |err| blk: {
-                if (report == .warn) @import("metacodes-internal").util.log.warn("provider", "the stored key for {s} cannot be used: {s}", .{ id.slice(), @errorName(err) });
-                break :blk null;
-            };
-            if (stored.file == null and id.eqlText("metask") and app.metask_key_route == null and !app.config.metask_oauth_selected) {
-                stored.metask_login = metaskLoginKey(app);
-            }
-            return stored;
-        }
-
-        fn entry(stored: *const StoredKey) ?provider_credential_mod.StoredEntry {
-            if (stored.file) |*file| return file.entry();
-            const key = stored.metask_login orelse return null;
-            return .{ .kind = .api_key, .secret = key };
-        }
-
-        fn deinit(stored: *StoredKey) void {
-            if (stored.file) |*file| file.deinit();
-            if (stored.metask_login) |key| {
-                std.crypto.secureZero(u8, key);
-                stored.allocator.free(key);
-            }
-            stored.* = undefined;
-        }
-    };
-
-    /// The API key `metacodes login` stored in `auth.json` (owned), or null.
-    fn metaskLoginKey(app: *App) ?[]u8 {
-        const auth = @import("metacodes-internal").core.auth;
-        const path = auth.authFilePath(app.allocator, app.stateRoot()) catch return null;
-        defer app.allocator.free(path);
-        var stored = auth.loadFromPath(app.allocator, path) catch return null;
-        defer stored.deinit(app.allocator);
-        const key = stored.api_key orelse return null;
-        return app.allocator.dupe(u8, key) catch null;
+    fn loadCredentialPool(app: *App, pool: *CredentialPool, provider_id: ?provider_ids_mod.Slug) void {
+        pool.load(app.allocator, app.stateRoot(), provider_id, app.credentialEnvFallback());
     }
 
     /// What a binding onto `provider` reads, other than the OAuth token the
@@ -3899,9 +3737,7 @@ pub const App = struct {
         oauth: ?provider_credential_mod.StoredEntry,
         now: i64,
     ) provider_binding_mod.CredentialSources {
-        return .{
-            .pool = pool.entries(),
-            .stored_api_key = stored.entry(),
+        return selection_credentials.sources(pool, stored, oauth, .{
             // On the Metask API-key route the session's own key — stored
             // by `metacodes login`, picked in `/models`, or `--api-key` —
             // authenticates a Metask offer, ahead of the environment, as
@@ -3911,12 +3747,9 @@ pub const App = struct {
             // `--api-key`, and only for the provider the session started
             // on (`cliApiKey`).
             .cli_api_key = (if (provider_id) |id| app.metaskKeyFor(id) else null) orelse cliApiKey(app.config),
-            .stored_oauth = oauth,
-            .precedence = if (oauth != null) .oauth_first else .api_key_first,
-            .env = provider_credential_mod.EnvLookup.process(),
             .env_fallback = app.credentialEnvFallback(),
             .now_seconds = now,
-        };
+        });
     }
 
     /// Apply a picker commit: validate through the kernel, bind the winning
@@ -4156,9 +3989,9 @@ pub const App = struct {
         // answer for that provider). The picker judges readiness from the
         // same material (`judgeReadiness`).
         var pool: CredentialPool = .{};
-        pool.load(app, committed_provider);
+        app.loadCredentialPool(&pool, committed_provider);
         defer pool.deinit();
-        var stored_key = StoredKey.load(app, committed_provider, .warn);
+        var stored_key = app.loadStoredKey(committed_provider, .warn);
         defer stored_key.deinit();
 
         const binding = try provider_binding_mod.bind(

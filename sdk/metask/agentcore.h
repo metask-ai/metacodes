@@ -74,6 +74,7 @@ extern "C" {
 #define METASK_AGENTCORE_PROVIDER_ANTHROPIC 1u
 #define METASK_AGENTCORE_PROVIDER_OPENAI 2u
 #define METASK_AGENTCORE_PROVIDER_GEMINI 3u
+#define METASK_AGENTCORE_PROVIDER_BEDROCK 4u
 /* Zero selects the provider's existing default. Protocol-specific values are
  * valid only with the provider named in the macro. */
 #define METASK_AGENTCORE_PROTOCOL_DEFAULT 0u
@@ -1433,6 +1434,7 @@ typedef struct metask_agentcore_session_control_api_v1 {
     metask_agentcore_session_append_input_fn_v1 append_input;
     metask_agentcore_session_initialize_fn_v1 initialize;
     metask_agentcore_session_export_checkpoint_fn_v1 export_state;
+    metask_agentcore_session_json_request_fn_v1 rollback_for_retry;
 } metask_agentcore_session_control_api_v1;
 
 typedef struct metask_agentcore_skill_api_v1 {
@@ -1907,8 +1909,9 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_run_constraints_v1, 72);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_request_bound_v1, 24);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_api_v1, run_input_constrained, 72);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_constraints_v1, on_request, 32);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_control_api_v1, 160);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_control_api_v1, 168);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, export_state, 152);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, rollback_for_retry, 160);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_initialize_config_v1, 48);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_initialize_config_v1, initial_goal_json, 24);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_initialize_config_v1, restore_transcript, 40);

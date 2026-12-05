@@ -227,7 +227,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 16 | `buffer_release` | non-null function |
 | 24 | `runtime` | non-null 40-byte table |
 | 32 | `session` | non-null 72-byte default table; 80-byte negotiated extension |
-| 40 | `session_control` | non-null 144-byte default table; 160-byte negotiated extension |
+| 40 | `session_control` | non-null 144-byte default table; 168-byte negotiated extension |
 | 48 | `skill` | non-null 40-byte table |
 | 56 | `mcp` | non-null 112-byte table |
 | 64 | `goal` | non-null 40-byte table |
@@ -1416,12 +1416,19 @@ offset 140 in the unchanged 168-byte Host config and accepts:
 
 - `METASK_AGENTCORE_PROTOCOL_DEFAULT` (`0`): use the selected provider's
   existing default. In Revision 30 that means Anthropic Messages, OpenAI Chat
-  Completions, or Gemini GenerateContent;
+  Completions, Gemini GenerateContent, or Bedrock Converse;
 - `METASK_AGENTCORE_OPENAI_PROTOCOL_RESPONSES` (`1`): valid only with
   `METASK_AGENTCORE_PROVIDER_OPENAI`; serialize `POST /v1/responses` request
   bodies and parse the typed Responses SSE event stream.
 
-Anthropic and Gemini reject every non-zero protocol code. OpenAI rejects every
+`METASK_AGENTCORE_PROVIDER_BEDROCK` (`4`) is Amazon Bedrock as the CLI drives
+it: `api_key` is a Bedrock API key sent as `authorization: Bearer` (no SigV4
+signing, AWS profiles or SSO), each request is `POST
+{base_url}/model/{model}/converse-stream`, and an empty `base_url` is
+`https://bedrock-runtime.us-east-1.amazonaws.com`. Create, restore and
+`set_route` all take it.
+
+Anthropic, Gemini and Bedrock reject every non-zero protocol code. OpenAI rejects every
 code other than `0` and `1`. Unknown or mismatched codes return
 `METASK_AGENTCORE_STATUS_INVALID_ARGUMENT` during fresh creation or restore,
 before any Provider request is attempted. AgentCore never infers a protocol
@@ -1826,6 +1833,22 @@ destroy and restore are not needed, also not while a Run is going.
 
 Support is discovered through Revision 30 itself (the slot is mandatory);
 `MAX_CREDENTIAL_BYTES_V1` (16 KiB) is a published constant.
+
+### Retry
+
+`session_control->rollback_for_retry(session, request_json, out_result_json,
+out_error)` (extension profile, offset 160) is the history half of the CLI's
+`/retry`, through the same `Conversation.rollbackToLastUser`: it keeps the last
+record whose role is user, whatever wrote it (a prompt, a tool result, Host
+text), and drops everything after it, clamping the compact boundary as
+`/retry` does. The request is `{}`; the result is `{"message_count"}`. The Host
+then calls `run_input` with `RUN_INPUT_CONTINUE_HISTORY`: the provider request
+is byte for byte the one that produced the dropped answer, and a tool whose
+result is that last record does not run again. A history without a user
+record is `no_user_message` (`INVALID_STATE`) and changes nothing; it is an
+idle mutation, BUSY otherwise. The must-read-first record is kept, as `/retry`
+keeps it: only assistant records follow the kept one. The durable usage is
+re-measured and a persisted transcript rewritten.
 
 ### Edit and rerun
 
@@ -2849,7 +2872,7 @@ ABI v1 has three ownership classes:
 | `metask_agentcore_bytes_view_v1` inputs and event/request views | Borrowed for the current synchronous call or callback | Never released |
 | Host tool results and UI responses | Host-owned callback output | Canonical `{NULL,0}` is never released; every other descriptor is passed to its paired Host release callback exactly once, independent of status |
 | MCP response bodies | Host-owned callback output inside `metask_agentcore_mcp_response_v1` | Canonical `{NULL,0}` is never released; every other body is passed as `&response.body` to `release_response` exactly once, independent of exchange status or descriptor validity |
-| AgentCore catalog descriptors and API diagnostics | Library-owned output | Released only with the discovered `buffer_release` function |
+| AgentCore catalog descriptors and API diagnostics | Library-owned output | Released only with the discovered `buffer_release` function, which zeroes the bytes before freeing them |
 
 Status controls whether callback output is consumed, not whether it is
 released. `METASK_AGENTCORE_HOST_OK` consumes success text. `METASK_AGENTCORE_HOST_FAILED` and
@@ -3392,12 +3415,13 @@ item stays opaque). Messages before `compact_boundary` were summarized into
 
 The explicit extension discovery profile exposes optional
 `session_control->initialize(runtime, config, callbacks, out_session,
-out_restore_report_json, out_error)` at offset 144 of the 160-byte Session
+out_restore_report_json, out_error)` at offset 144 of the 168-byte Session
 Control table. Discovery argument 1 still exposes exactly 144 bytes; an old
 library can omit the new slot. Probe its size before reading it. The original
 64-byte `SessionRestoreConfigV1` and default restore's lack of transcript writes
-are unchanged. The other optional tail slot is `export_state`, at offset 152,
-with the existing checkpoint export signature, config, result and sink ownership.
+are unchanged. The other optional tail slots are `export_state`, at offset 152,
+with the existing checkpoint export signature, config, result and sink
+ownership, and the JSON slot `rollback_for_retry` at offset 160 ("Retry").
 
 `export_checkpoint` retains schema 1 byte for byte: it deliberately saves the
 model projection, folding the compact summary into a message and omitting hidden
@@ -3673,7 +3697,7 @@ except `request_background`, writes a JSON result; a refusal writes
 
 | Slot | Request | Result |
 |---|---|---|
-| `session_control->set_run_policy(session, request_json, out_result_json, out_error)` | `{"cost_budget_usd","check_gate":{"command","mode","max_continuations","timeout_ms"},"isolated_verifier":{"mode","model"},"learning_turn":{"mode","task_hint"},"test_integrity":{"mode"},"stall_gate":{"mode","repeat_rounds","repeat_calls","stale_rounds"},"delivery_cadence":{"observe","first","second"},"progress_updates_observe","background_job_notifications","project_instructions","session_start_date","defer_mcp_tools","harnessmm","rsi","rsi_policy","model_tiers":{"low","mid","high"},"configured_mcp"}` | the policy in effect, every field present |
+| `session_control->set_run_policy(session, request_json, out_result_json, out_error)` | `{"cost_budget_usd","check_gate":{"command","mode","max_continuations","timeout_ms"},"isolated_verifier":{"mode","model"},"learning_turn":{"mode","task_hint"},"test_integrity":{"mode"},"stall_gate":{"mode","repeat_rounds","repeat_calls","stale_rounds"},"delivery_cadence":{"observe","first","second"},"progress_updates_observe","background_job_notifications","project_instructions","session_start_date","defer_mcp_tools","harnessmm","rsi","rsi_policy","model_tiers":{"low","mid","high"},"configured_mcp","request_overrides":{"temperature","top_p","max_tokens","prompt_cache_key","parallel_tool_calls","response_format"}}` | the policy in effect, every field present |
 | `session_control->reload_hooks(session, request_json, out_result_json, out_error)` | `{}` | `{"pre_tool_use","post_tool_use","stop","pre_compact","post_compact","problems":[{"kind","source","location","message"}]}` |
 | `session->run_shell(session, request_json, out_result_json, out_error)` | `{"command"}` | `{"result","message_position"}` |
 | `session->request_background(session, run_id, out_error)` | none | none |
@@ -3824,6 +3848,18 @@ Enabling it for a Session with a different workspace root is
 `invalid_run_policy`. It is mutually exclusive with a nonempty catalog MCP
 selection, whichever is set first; neither path can extend the other's authority.
 
+`request_overrides` carries the CLI's request parameter flags
+(`--temperature`, `--top-p`, `--max-tokens`, `--prompt-cache-key`,
+`--parallel-tool-calls`, `--response-format`), each null by default, which
+sends what it sent before. `temperature` is 0 to 2, `top_p` 0 to 1,
+`max_tokens` positive, `prompt_cache_key` non-empty, `response_format`
+`json_object` or `json_schema`; anything else is `invalid_run_policy` with
+`problem` `request_overrides`. They reach the Session's provider through the
+same client fields the CLI sets, so each provider dialect sends the ones it
+takes, as the CLI does (OpenAI Chat Completions sends no `max_tokens`). A change
+rebuilds the Session's provider while idle; a later `set_model` or `set_route`
+and the Session's sub-agents keep them.
+
 `harnessmm`, `rsi` and `rsi_policy` are the CLI's `--harnessmm`, `--rsi` and
 `--rsi-policy`: `rsi_policy` is the absolute path of a frozen procedural-skill
 policy, read when the policy is set; `rsi` needs it, and a missing, relative,
@@ -3885,7 +3921,7 @@ uses the defaults.
 | Slot | Request | Result |
 |---|---|---|
 | `session_control->set_reasoning_effort(session, request_json, out_result_json, out_error)` | `{"reasoning_effort"}`: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` or null | `{"reasoning_effort"}` |
-| `session_control->set_route(session, request_json, out_result_json, out_error)` | `{"provider_kind_code","protocol_kind_code","base_url","api_key","model"}` | `{"provider_kind_code","protocol_kind_code","base_url","model"}` |
+| `session_control->set_route(session, request_json, out_result_json, out_error)` | `{"provider_kind_code","protocol_kind_code","base_url","api_key","model","auth_scheme","dialect"}` | `{"provider_kind_code","protocol_kind_code","base_url","model","auth_scheme","dialect"}` |
 | `session_control->set_additional_directories(session, request_json, out_result_json, out_error)` | `{"directories":[…]}` | `{"directories":[…]}` |
 
 Each is a mutation: BUSY while a Run, compact, checkpoint or other mutation is
@@ -3902,6 +3938,17 @@ reasoning effort stay; an effort the new provider cannot take is
 `effort_unsupported`, so a Host clears it with `set_reasoning_effort` first.
 The previous credential is erased; the result never contains a credential.
 An unknown provider or protocol is `unknown_provider` or `unknown_protocol`.
+`auth_scheme` is how the credential is presented: `bearer`, `header:<name>`,
+`header:<name>:<prefix>` or `signed:<adapter>` (`invalid_auth_scheme`
+otherwise); absent keeps the historical `authorization: Bearer` bytes.
+`dialect` is the vendor declaration of the route and its model,
+`{"route","model","request_profile"}`; absent declares none. A route without
+either sends the bytes it sent before.
+
+`SessionHostConfigV1` carries neither field. A Host that creates or restores a
+Session on a route that needs them calls `set_route` with the full route
+before the Session's first Run; the Session is idle then, and the first
+request already carries the header and dialect.
 
 `set_additional_directories` replaces the directories beside the workspace
 root that the Session may edit without asking (the CLI's `--add-dir` and

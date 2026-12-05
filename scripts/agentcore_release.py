@@ -66,6 +66,7 @@ INPUT_FILES = {
     "scripts/stage_ripgrep_binary.py",
     "scripts/stage_tinykg_binary.py",
     "scripts/stage_busybox_binary.py",
+    "tests/agentcore_artifact_consumer/manifest_contract.zig",
 }
 INPUT_PREFIXES = ("build/", "src/", "packages/", "lib/", "sdk/", "vendor/ripgrep/", "vendor/quickjs/", "vendor/tinykg/", "vendor/busybox/", "deps/")
 # What moves on every release without changing what AgentCore is: its own version

@@ -5781,6 +5781,7 @@ fn provider(code: u32) ?core.types.ProviderKind {
         wire.PROVIDER_ANTHROPIC => .anthropic,
         wire.PROVIDER_OPENAI => .openai,
         wire.PROVIDER_GEMINI => .gemini,
+        wire.PROVIDER_BEDROCK => .bedrock,
         else => null,
     };
 }
@@ -5798,13 +5799,10 @@ fn coreOpenAiProtocol(
             wire.OPENAI_PROTOCOL_RESPONSES => .responses,
             else => null,
         },
-        .anthropic, .gemini => if (protocol_code == wire.PROTOCOL_DEFAULT)
+        .anthropic, .gemini, .bedrock => if (protocol_code == wire.PROTOCOL_DEFAULT)
             .chat_completions
         else
             null,
-        // Bedrock has no provider code on ABI v1 (`provider` never returns
-        // it); exposing it is an ABI revision.
-        .bedrock => null,
     };
 }
 
@@ -9830,7 +9828,10 @@ fn bufferRelease(buffer: ?*wire.OwnedBytesV1) callconv(.c) void {
         out.* = .{ .ptr = null, .len = 0 };
         return;
     };
-    if (len != 0) if (out.ptr) |ptr| allocator.free(ptr[0..len]);
+    if (len != 0) if (out.ptr) |ptr| {
+        std.crypto.secureZero(u8, ptr[0..len]);
+        allocator.free(ptr[0..len]);
+    };
     out.* = .{ .ptr = null, .len = 0 };
 }
 
@@ -9886,6 +9887,7 @@ const session_control_api_v1 = wire.SessionControlApiV1{
     .append_input = sessionAppendInput,
     .initialize = sessionInitialize,
     .export_state = sessionExportState,
+    .rollback_for_retry = SessionJsonCall(sessionRollbackForRetry).run,
 };
 
 const legacy_session_control_api_v1 = blk: {
@@ -9893,6 +9895,7 @@ const legacy_session_control_api_v1 = blk: {
     value.struct_size = @offsetOf(wire.SessionControlApiV1, "initialize");
     value.initialize = null;
     value.export_state = null;
+    value.rollback_for_retry = null;
     break :blk value;
 };
 
@@ -10056,6 +10059,8 @@ fn sessionSetRoute(self: *AbiSession, request: []const u8, failure: *auth_login.
         return provider_config.invalid(failure, "unknown_protocol", &.{.{ .key = "protocol", .value = std.fmt.bufPrint(&code_text, "{d}", .{route.protocol_kind_code}) catch "" }});
     if (route.model.len == 0 or route.api_key.len == 0)
         return provider_config.invalid(failure, "missing_route_field", &.{});
+    const auth_scheme = if (route.auth_scheme) |scheme_text| session_route.parseAuthScheme(scheme_text) orelse
+        return provider_config.invalid(failure, "invalid_auth_scheme", &.{.{ .key = "auth_scheme", .value = scheme_text }}) else null;
     if (route.model.len > wire.MAX_METADATA_STRING_BYTES_V1 or route.api_key.len > wire.MAX_CREDENTIAL_BYTES_V1)
         return auth_login.refuse(failure, wire.STATUS_RESOURCE_LIMIT, "the route exceeds an AgentCore ABI v1 limit");
     const projected = self.admitDurableReplacement(self.core_session.model.len, route.model.len) catch |err|
@@ -10064,6 +10069,8 @@ fn sessionSetRoute(self: *AbiSession, request: []const u8, failure: *auth_login.
     try session_route.applyRoute(self.core_session, .{
         .provider_kind = kind,
         .openai_protocol = protocol,
+        .auth_scheme = auth_scheme,
+        .dialect = route.dialect orelse .{},
         .api_key = route.api_key,
         .model = route.model,
         .base_url = base_url,
@@ -10125,6 +10132,27 @@ fn sessionRunShell(self: *AbiSession, request: []const u8, failure: *auth_login.
     self.commitDurableReplacement(usage.total_bytes);
     _ = self.persistTranscript();
     return record.takeResult();
+}
+
+fn sessionRollbackForRetry(self: *AbiSession, _: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    defer self.finishMutation();
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    self.core_session.rollbackForRetry() catch |err| return switch (err) {
+        error.SessionBusy => sessionBusy(failure),
+        error.InvalidSessionState => sessionUnusable(failure),
+        error.NoUserMessage => provider_config.reject(failure, wire.STATUS_INVALID_STATE, "the history has no user message to retry", "no_user_message", &.{}),
+    };
+    const usage = self.measureDurableUsage() catch null;
+    if (usage) |measured| if (measured.total_bytes <= self.budget_state.profile.hard_bytes)
+        self.commitDurableReplacement(measured.total_bytes);
+    _ = self.persistTranscript();
+    var out = auth_login.Writer.init();
+    defer out.deinit();
+    out.raw("{\"message_count\":") catch return auth_login.outOfMemory(failure);
+    out.number(self.core_session.conversation.len()) catch return auth_login.outOfMemory(failure);
+    out.raw("}") catch return auth_login.outOfMemory(failure);
+    return out.finish() catch auth_login.outOfMemory(failure);
 }
 
 fn shellOverBudget(failure: *auth_login.Failure) auth_login.Error {
@@ -10821,6 +10849,9 @@ test "ABI discovery is versioned" {
     try std.testing.expect(api.session_control.?.append_input != null);
     try std.testing.expect(api.session_control.?.rewind_to_user_message != null);
     try std.testing.expect(api.session_control.?.set_additional_directories != null);
+    try std.testing.expect(api.session_control.?.rollback_for_retry == null);
+    try std.testing.expectEqual(@as(u32, 168), extended.session_control.?.struct_size);
+    try std.testing.expect(extended.session_control.?.rollback_for_retry != null);
     try std.testing.expect(api.skill != null);
     try std.testing.expect(api.mcp != null);
     try std.testing.expect(api.goal != null);

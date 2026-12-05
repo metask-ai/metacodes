@@ -24,7 +24,7 @@ const DEFAULT_MAX_TURNS = 400;
 const MAX_TURNS = 1000;
 // Revision 28: RunOptionsV1.stream_retry_budget runs from 0 to this.
 const MAX_STREAM_RETRY_BUDGET = 8;
-const PROVIDERS = { anthropic: 1, openai: 2, gemini: 3 };
+const PROVIDERS = { anthropic: 1, openai: 2, gemini: 3, bedrock: 4 };
 const PERMISSION_MODE_NAMES = { 1: 'default', 2: 'acceptEdits', 3: 'auto', 4: 'dontAsk', 5: 'bypassPermissions' };
 const PERMISSION_MODES = {
   default: 1, acceptEdits: 2, auto: 3, dontAsk: 4, bypassPermissions: 5,
@@ -54,6 +54,7 @@ const API_KEY_ENV = {
   anthropic: ['ANTHROPIC_API_KEY'],
   openai: ['OPENAI_API_KEY'],
   gemini: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
+  bedrock: ['AWS_BEARER_TOKEN_BEDROCK'],
 };
 const HOST_OK = 0;
 const HOST_FAILED = 1;

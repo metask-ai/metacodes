@@ -313,6 +313,19 @@ pub const Conversation = struct {
         return self.messages.items.len;
     }
 
+    pub fn lastUserIndex(self: *const Conversation) ?usize {
+        var i = self.messages.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.messages.items[i].role == .user) return i;
+        }
+        return null;
+    }
+
+    pub fn rollbackToLastUser(self: *Conversation) error{NoUserMessage}!void {
+        self.rollbackForRetry(self.lastUserIndex() orelse return error.NoUserMessage);
+    }
+
     /// /retry 的回卷:丢弃 messages[user_idx+1..](user_idx = 要重发的最后一条 user 下标)。
     /// 持快照锁(与并发 transcript 快照/append 互斥)+ bump mutation_version(前缀变了,
     /// 旧快照必须失效)。**compact_boundary 钳到 ≤ user_idx**:回卷穿过 boundary 时,若不钳,

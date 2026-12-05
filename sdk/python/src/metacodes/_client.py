@@ -144,6 +144,7 @@ _API_KEY_ENV = {
     "anthropic": ("ANTHROPIC_API_KEY",),
     "openai": ("OPENAI_API_KEY",),
     "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "bedrock": ("AWS_BEARER_TOKEN_BEDROCK",),
 }
 
 
@@ -518,7 +519,7 @@ class _ConstraintBridge:
 class Session:
     """One agent conversation. Runs are synchronous and one at a time.
 
-    ``provider`` is ``anthropic``, ``openai`` or ``gemini``. ``base_url`` is the
+    ``provider`` is ``anthropic``, ``openai``, ``gemini`` or ``bedrock``. ``base_url`` is the
     full endpoint (empty means the provider's official one); ``api_key``
     defaults to the provider's usual environment variable, then
     ``METACODES_API_KEY``. ``tools`` selects from the Runtime's tools (default:

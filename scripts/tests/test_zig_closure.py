@@ -251,6 +251,7 @@ class RepositoryTest(unittest.TestCase):
         build = "\n".join(path.read_text(encoding="utf-8")
                            for path in [ROOT / "build.zig", *sorted((ROOT / "build").glob("*.zig"))])
         packaged = base_package_roots()
+        release_roots = set(re.findall(r'addReleaseExecutable\(b, "([^"]+)", "([^"]+)"', build))
         for name, root in ci_scope.TEST_MODULES.items():
             with self.subTest(module=name):
                 self.assertIn(f'"{name}"', build)
@@ -258,8 +259,13 @@ class RepositoryTest(unittest.TestCase):
                     self.assertTrue(f'b.path("{root}")' in build or root in packaged, root)
         for name, root in ci_scope.TEST_BINARIES.items():
             with self.subTest(binary=name):
-                self.assertIn(f'.name = "{name}"', build)
-                self.assertIn(f'b.path("{root}")', build)
+                if (name, root) in release_roots:
+                    factory = build.split("fn addReleaseExecutable(", 1)[1].split("\nfn ", 1)[0]
+                    self.assertIn(".root_source_file = b.path(source)", factory)
+                    self.assertIn(".name = name, .root_module = mod", factory)
+                else:
+                    self.assertIn(f'.name = "{name}"', build)
+                    self.assertIn(f'b.path("{root}")', build)
         for suite in ci_scope.SUITE_ROOTS:
             with self.subTest(suite=suite):
                 self.assertIn(f'b.path("{suite}")', build)
