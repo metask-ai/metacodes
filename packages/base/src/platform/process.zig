@@ -228,6 +228,77 @@ pub fn runInherit(argv: []const ?[*:0]const u8, inherit_env: bool) CaptureError!
     return posixExitCode(waitpidRetry(pid));
 }
 
+pub fn execReplacing(argv: []const ?[*:0]const u8) CaptureError {
+    last_spawn_failure = null;
+    if (!is_windows) {
+        const argv0 = argv[0] orelse return error.SpawnFailed;
+        _ = std.c.execve(argv0, @as([*:null]const ?[*:0]const u8, @ptrCast(argv.ptr)), @ptrCast(std.c.environ));
+        last_spawn_failure = .{ .step = .exec, .code = currentErrno() };
+        return error.ChildExecFailed;
+    }
+    const a = std.heap.page_allocator;
+    const cmdline = buildWindowsCmdline(a, argv) catch return error.SpawnFailed;
+    defer a.free(cmdline);
+    var si = std.mem.zeroes(win.STARTUPINFOW);
+    si.cb = @sizeOf(win.STARTUPINFOW);
+    si.dwFlags = win.STARTF_USESTDHANDLES;
+    var inherit_handles: [4]win.HANDLE = undefined;
+    var inherit_count: usize = 0;
+    const std_ids = [3]win.DWORD{ STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE };
+    const std_slots = [3]*?win.HANDLE{ &si.hStdInput, &si.hStdOutput, &si.hStdError };
+    for (std_ids, std_slots) |id, slot| {
+        const handle = GetStdHandle(id) orelse continue;
+        if (handle == win.INVALID_HANDLE_VALUE) continue;
+        if (SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0) continue;
+        slot.* = handle;
+        appendUniqueHandle(&inherit_handles, &inherit_count, handle);
+    }
+    if (inherit_count == 0) {
+        const nul_r = try openNulRead();
+        si.hStdInput = nul_r;
+        appendUniqueHandle(&inherit_handles, &inherit_count, nul_r);
+    }
+    const job = CreateJobObjectW(null, null) orelse return error.SpawnFailed;
+    var limits = std.mem.zeroes(JOBOBJECT_EXTENDED_LIMIT_INFORMATION);
+    limits.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, @sizeOf(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)) == 0) {
+        win.CloseHandle(job);
+        return error.SpawnFailed;
+    }
+    var pi = std.mem.zeroes(win.PROCESS.INFORMATION);
+    serialLock();
+    const process_result = createProcessWithHandleList(cmdline.ptr, .{ .create_suspended = true }, null, &si, &pi, inherit_handles[0..inherit_count]) catch {
+        serialUnlock();
+        win.CloseHandle(job);
+        return error.SpawnFailed;
+    };
+    serialUnlock();
+    if (process_result.created == .FALSE) {
+        win.CloseHandle(job);
+        return windowsSpawnFailure(process_result.error_code, null);
+    }
+    if (AssignProcessToJobObject(job, pi.hProcess) == 0 or ResumeThread(pi.hThread) == std.math.maxInt(win.DWORD)) {
+        _ = TerminateProcess(pi.hProcess, 1);
+        _ = WaitForSingleObject(pi.hProcess, 2000);
+        win.CloseHandle(pi.hThread);
+        win.CloseHandle(pi.hProcess);
+        win.CloseHandle(job);
+        return error.SpawnFailed;
+    }
+    win.CloseHandle(pi.hThread);
+    _ = SetConsoleCtrlHandler(ignoreInterrupt, .TRUE);
+    _ = WaitForSingleObject(pi.hProcess, INFINITE);
+    var code: win.DWORD = 1;
+    _ = GetExitCodeProcess(pi.hProcess, &code);
+    ExitProcess(code);
+}
+
+fn ignoreInterrupt(event: win.DWORD) callconv(.winapi) win.BOOL {
+    const CTRL_C_EVENT: win.DWORD = 0;
+    const CTRL_BREAK_EVENT: win.DWORD = 1;
+    return if (event == CTRL_C_EVENT or event == CTRL_BREAK_EVENT) .TRUE else .FALSE;
+}
+
 /// spawn argv、**detached**（关闭 stdio、不等待，fire-and-forget，如打开浏览器）。
 /// POSIX：fork+setpgid+close(0/1/2)+execve，父不 waitpid；Windows：CreateProcessW(DETACHED_PROCESS)。
 pub fn spawnDetached(argv: []const ?[*:0]const u8, inherit_env: bool) CaptureError!void {
@@ -1695,6 +1766,46 @@ extern "kernel32" fn CreateJobObjectW(lpJobAttributes: ?*win.SECURITY_ATTRIBUTES
 extern "kernel32" fn AssignProcessToJobObject(hJob: win.HANDLE, hProcess: win.HANDLE) callconv(.winapi) c_int;
 extern "kernel32" fn TerminateJobObject(hJob: win.HANDLE, uExitCode: win.UINT) callconv(.winapi) c_int;
 extern "kernel32" fn ResumeThread(hThread: win.HANDLE) callconv(.winapi) win.DWORD;
+extern "kernel32" fn SetInformationJobObject(hJob: win.HANDLE, info_class: c_int, info: *const anyopaque, info_len: win.DWORD) callconv(.winapi) c_int;
+extern "kernel32" fn ExitProcess(exit_code: win.UINT) callconv(.winapi) noreturn;
+extern "kernel32" fn GetStdHandle(nStdHandle: win.DWORD) callconv(.winapi) ?win.HANDLE;
+extern "kernel32" fn SetConsoleCtrlHandler(handler: ?*const fn (win.DWORD) callconv(.winapi) win.BOOL, add: win.BOOL) callconv(.winapi) win.BOOL;
+const STD_INPUT_HANDLE: win.DWORD = @bitCast(@as(i32, -10));
+const STD_OUTPUT_HANDLE: win.DWORD = @bitCast(@as(i32, -11));
+const STD_ERROR_HANDLE: win.DWORD = @bitCast(@as(i32, -12));
+const JobObjectExtendedLimitInformation: c_int = 9;
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+const JOBOBJECT_BASIC_LIMIT_INFORMATION = extern struct {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+};
+const IO_COUNTERS = extern struct {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
+};
+const JOBOBJECT_EXTENDED_LIMIT_INFORMATION = extern struct {
+    basic: JOBOBJECT_BASIC_LIMIT_INFORMATION,
+    io_info: IO_COUNTERS,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+};
+
+comptime {
+    if (@sizeOf(usize) == 8 and @sizeOf(JOBOBJECT_EXTENDED_LIMIT_INFORMATION) != 144) @compileError("JOBOBJECT_EXTENDED_LIMIT_INFORMATION is 144 bytes on 64-bit Windows");
+}
 
 const JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = extern struct {
     total_user_time: i64,

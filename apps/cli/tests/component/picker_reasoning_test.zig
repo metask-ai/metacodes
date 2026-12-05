@@ -332,3 +332,59 @@ test "L2 picker: a level turned off on DeepSeek stays off when /model opens agai
     try std.testing.expectEqualStrings("{\"type\":\"disabled\"}", sent.jsonField("thinking").?);
     try std.testing.expect(sent.jsonField("reasoning_effort") == null);
 }
+
+const region_harness = @import("region_harness.zig");
+
+const NOTED_RELAY =
+    \\{"custom_providers": {"house-relay": {
+    \\  "display_name": "House relay",
+    \\  "credential_kinds": ["api_key"],
+    \\  "env_aliases": [{"name": "HOUSE_RELAY_TOKEN", "kind": "api_key", "canonical": true}],
+    \\  "channels": [{"id": "primary", "base_url": "http://127.0.0.1:1/relay/v1", "protocol": "openai_chat"}],
+    \\  "models": [{"request_model_id": "relay-reasoner", "display_name": "Relay reasoner",
+    \\    "controls": [{"id": "reasoning_effort", "label": "Reasoning effort", "kind": "enumeration",
+    \\                  "values": ["low", "medium", "high", "xhigh"],
+    \\                  "cost_latency_warning": "xhigh uses more of the plan and answers slower"}]}]}}}
+;
+
+fn isPlaceholderRow(text: []const u8) bool {
+    return std.mem.indexOf(u8, text, "Try \"fix typecheck errors\"") != null;
+}
+
+test "L2 picker: closing it leaves one input box at 48, 60 and 80 columns, with a level's long note on screen (#1078)" {
+    for ([_]usize{ 48, 60, 80 }) |cols| {
+        var case: Case = undefined;
+        try case.init("http://127.0.0.1:1");
+        defer case.deinit();
+        try case.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = NOTED_RELAY });
+        var io_runtime = @import("platform").signal.threadedIo(case.arena.allocator(), .{});
+        defer io_runtime.deinit();
+        const app = try App.init(std.testing.allocator, io_runtime.io(), try case.config(), "metask-key");
+        defer app.deinit();
+
+        const t = try region_harness.Term.create(std.testing.allocator, .{ .rows = 24, .cols = cols, .autowrap = true });
+        defer t.destroy();
+        const r = &t.region;
+        r.beginInput(.builtin);
+        defer r.endInput();
+        r.setInput("", 0);
+        r.render(app);
+        try openRelayOptions(app, &r.ui);
+        r.render(app);
+        try t.sync();
+        try std.testing.expect((try t.screen.findRow("slower")) != null);
+
+        picker_host.close(app, &r.ui, .unguarded);
+        r.setInput("hello", 5);
+        r.render(app);
+        try t.sync();
+        const prompts = try t.screen.countRows(.screen, region_harness.isPromptRow);
+        const rules = try t.screen.countRows(.screen, region_harness.isRuleRow);
+        const placeholders = try t.screen.countRows(.screen, isPlaceholderRow);
+        if (prompts != 1 or rules != 2 or placeholders != 0) {
+            std.debug.print("at {d} columns: prompt rows {d}, border rows {d}, placeholder rows {d}\n", .{ cols, prompts, rules, placeholders });
+            t.printDump();
+            return error.TestExpectedEqual;
+        }
+    }
+}

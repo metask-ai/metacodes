@@ -153,12 +153,12 @@ const skill_overrides_mod = @import("metacodes-internal").skills.overrides;
 const plugin_mod = @import("metacodes-internal").plugin.root;
 const path_util = @import("metacodes-internal").util.path;
 const McpClient = @import("metacodes-internal").mcp.client.McpClient;
-const mcp_startup = @import("app/mcp_startup.zig");
+const mcp_startup = @import("metacodes-internal").mcp.startup;
 const mcp_hotplug = @import("app/mcp_hotplug.zig");
 const mcp_config_mod = @import("metacodes-internal").mcp.config;
 const tool_changes_mod = @import("metacodes-internal").core.tool_changes;
 const util_time_mod = @import("metacodes-internal").util.time;
-const kg_startup = @import("app/kg_startup.zig");
+const kg_startup = @import("metacodes-internal").kg.startup;
 const time_context_mod = @import("metacodes-internal").core.time_context;
 const McpSession = @import("metacodes-internal").mcp.registry_bridge.McpSession;
 const ActiveSkillState = @import("metacodes-internal").skills.active.ActiveSkillState;
@@ -504,6 +504,7 @@ pub const App = struct {
     /// below Metask, `.env` keys of several providers and none chosen (#486).
     /// Borrowed from the host.
     startup_notice: ?[]const u8 = null,
+    startup_alert: ?[]const u8 = null,
     command_name: []const u8 = "",
     command_line_base_url: ?[]u8 = null,
     handed_key: ?HandedKey = null,
@@ -731,7 +732,7 @@ pub const App = struct {
     kg: ?@import("metacodes-internal").kg.client.KgClient = null,
     /// Starts this install's TinyKG service when a session needs it; owned
     /// here, shared by `kg` and every clone of it (address-stable).
-    kg_autostart: ?*@import("app/kg_autostart.zig").Autostart = null,
+    kg_autostart: ?*@import("metacodes-internal").kg.autostart.Autostart = null,
     /// per-project 指针目录 `{home}/.metacodes/projects/<hash>`(kg_root/kg_inbox 落此)。owned。
     kg_projects_dir: []u8 = &.{},
     /// KG 启动注入快照(kg/inject.zig;owned)。空串=空态(不注入)。
@@ -830,6 +831,7 @@ pub const App = struct {
         local_route: ?LocalRoute = null,
         /// `App.startup_notice`; borrowed for the App's life.
         startup_notice: ?[]const u8 = null,
+        startup_alert: ?[]const u8 = null,
         command_name: []const u8 = "",
         command_line_base_url: ?[]const u8 = null,
         handed_key: ?[]const u8 = null,
@@ -905,6 +907,7 @@ pub const App = struct {
             .unchosen_local_providers = options.unchosen_local_providers,
             .local_route = options.local_route,
             .startup_notice = options.startup_notice,
+            .startup_alert = options.startup_alert,
             .command_name = options.command_name,
             .openrouter_background = options.models_cache and std.c.getenv("METACODES_NO_PROBE") == null,
             .metask_session_list = .{ .background = options.models_cache and std.c.getenv("METACODES_NO_PROBE") == null },
@@ -1047,6 +1050,7 @@ pub const App = struct {
             cwd_for_skills orelse "",
             plugin_agent_sources,
             app.stateRoot(),
+            null,
         ) catch |err| {
             if (app.plugin_snapshot != null) return err;
         };
@@ -1287,14 +1291,16 @@ pub const App = struct {
             .max_tokens_override = config.max_tokens,
         };
         app.agent_jobs = @import("metacodes-internal").core.agent_job_registry.AgentJobRegistry.initForRoute(.{
-            .credential = .{ .fixed = app.api_key },
-            .base_url = config.base_url,
-            .model = app.config.model,
-            .provider_kind = app.config.provider_kind,
-            .openai_protocol = app.config.openai_protocol,
+            .endpoint = .{
+                .credential = .{ .fixed = app.api_key },
+                .base_url = config.base_url,
+                .model = app.config.model,
+                .provider_kind = app.config.provider_kind,
+                .openai_protocol = app.config.openai_protocol,
+                .auth_scheme = config.auth_scheme,
+                .dialect = config.dialect,
+            },
             .dialect_resolver = app_dialect_resolver,
-            .auth_scheme = config.auth_scheme,
-            .dialect = config.dialect,
             .limits = model_limits,
             .token_renewal = app.childTokenRenewal(),
         }) catch |err| blk: {
@@ -1329,14 +1335,7 @@ pub const App = struct {
         // best-effort:创建失败仅 log,不阻断启动。
         // abort 适配:app.abort(AbortSignal)→ LSP 中立 AbortCheck,让 LSP 等待可 Ctrl+C 中断(M2)。
         if (config.lsp_enabled) {
-            const lsp_abort = @import("metacodes-internal").lsp.transport.AbortCheck{
-                .ctx = @ptrCast(&app.abort),
-                .isAbortedFn = struct {
-                    fn f(c: *anyopaque) bool {
-                        return @as(*const AbortSignal, @ptrCast(@alignCast(c))).isAborted();
-                    }
-                }.f,
-            };
+            const lsp_abort = @import("metacodes-internal").lsp.transport.AbortCheck.fromSignal(&app.abort);
             app.lsp_service = @import("metacodes-internal").lsp.service.Service.create(allocator, app.cwdAbs(), lsp_abort) catch |err| blk: {
                 @import("metacodes-internal").util.log.warn("lsp", "service init failed: {s} (LSP disabled)", .{@errorName(err)});
                 break :blk null;
@@ -1796,7 +1795,7 @@ pub const App = struct {
             .missing = missing,
             .env_path = env_path,
             .template = template,
-            .guide_url = if (reason == .directory_unchosen) presets_mod.guide_url else state_env.guide_url,
+            .guide_url = if (reason == .directory_unchosen or reason == .preset_unavailable) presets_mod.guide_url else state_env.guide_url,
             .environment_keys = keys,
             .unchosen_local = if (host) |found| try displayNames(arena, found, app.unchosen_local_providers) else app.unchosen_local_providers,
             .command = app.commandName(),
@@ -2177,7 +2176,7 @@ pub const App = struct {
 
     pub fn adoptMetaskSignIn(app: *App, sign_in: MetaskSession, default_forgotten: bool) !void {
         try app.bindMetaskSession(sign_in);
-        if (default_forgotten) app.adoptForgottenDefault();
+        if (default_forgotten) app.adoptMetaskDefault();
     }
 
     fn keepMetaskSessionList(app: *App, gateway: []const u8, models_json: []const u8) void {
@@ -2204,96 +2203,37 @@ pub const App = struct {
         diagnostic: ?*@import("metacodes-internal").api.provider_login.ImportDiagnostic,
     ) SignInApplied {
         var applied: SignInApplied = .{};
-        const auth = @import("metacodes-internal").core.auth;
-        var had_auth = true;
-        var previous = auth.loadDefault(app.allocator, app.stateRoot()) catch |err| switch (err) {
-            error.NotFound, error.NoHome => blk: {
-                had_auth = false;
-                break :blk auth.StoredCredentials{};
-            },
-            else => {
-                applied.storage_error = err;
-                return applied;
-            },
-        };
-        defer previous.deinit(app.allocator);
-        var candidate = previous.clone(app.allocator) catch |err| {
+        const storage = @import("metacodes-internal").api.stored_sign_in;
+        var failure: storage.Failure = .{};
+        var transaction = storage.StoredSignIn.prepare(app.allocator, app.stateRoot(), sign_in.model, sign_in.effort, &failure) catch |err| {
             applied.storage_error = err;
             return applied;
         };
-        defer candidate.deinit(app.allocator);
-        candidate.recordSessionChoice(app.allocator, sign_in.model, sign_in.effort) catch |err| {
-            applied.storage_error = err;
-            return applied;
-        };
-        var snapshot = provider_oauth_mod.StoredSnapshot.capture(
-            app.allocator,
-            app.stateRoot(),
-            provider_ids_mod.Slug.lit("metask"),
-        ) catch |err| {
-            applied.storage_error = err;
-            return applied;
-        };
-        defer snapshot.deinit();
-
-        @import("metacodes-internal").api.provider_login.importTokenResponse(
-            app.allocator,
-            app.stateRoot(),
-            provider_ids_mod.Slug.lit("metask"),
-            token_json,
-            null,
-            diagnostic,
-        ) catch |err| {
+        defer transaction.deinit();
+        transaction.commit(token_json, diagnostic, &failure) catch |err| {
             applied.storage_error = if (diagnostic) |out| out.cause orelse err else err;
+            applied.rollback_error = failure.rollback_error;
             return applied;
         };
-        auth.saveDefault(app.allocator, app.stateRoot(), candidate) catch |err| {
-            applied.storage_error = err;
-            applied.rollback_error = app.rollbackMetaskSession(&snapshot, &previous, had_auth);
-            return applied;
-        };
-
         app.bindMetaskSession(sign_in) catch |err| {
             applied.switch_error = err;
-            applied.rollback_error = app.rollbackMetaskSession(&snapshot, &previous, had_auth);
+            applied.rollback_error = transaction.rollback();
             return applied;
         };
-        if (app.forgetStoredDefault()) |forgotten| {
-            applied.default_forgotten = forgotten;
-        } else |err| {
-            applied.default_error = err;
-        }
-        // Stored and bound: the session the snapshot holds, which a rollback
-        // would have put back, is revoked at Metask now (#560), bounded as
-        // `/logout`. Left alone it would stay valid there, with nothing
-        // here that could end it.
-        applied.replaced = metask_oauth_mod.revokeReplaced(app.allocator, snapshot.contents, token_json, metask_oauth_mod.siteUrl(), 3000);
-        return applied;
-    }
-
-    /// Restore both durable halves, attempting the auth file even if the
-    /// session restore failed. The live OAuth object was never retired.
-    fn rollbackMetaskSession(
-        app: *App,
-        snapshot: *const provider_oauth_mod.StoredSnapshot,
-        previous: *const @import("metacodes-internal").core.auth.StoredCredentials,
-        had_auth: bool,
-    ) ?anyerror {
-        var first_error: ?anyerror = null;
-        snapshot.restore() catch |err| {
-            first_error = err;
+        const completion = transaction.finish(token_json) catch |err| {
+            applied.storage_error = err;
+            return applied;
         };
-        const auth = @import("metacodes-internal").core.auth;
-        if (had_auth) {
-            auth.saveDefault(app.allocator, app.stateRoot(), previous.*) catch |err| {
-                if (first_error == null) first_error = err;
-            };
-        } else {
-            auth.clearDefault(app.allocator, app.stateRoot()) catch |err| {
-                if (first_error == null) first_error = err;
-            };
+        applied.replaced = completion.replaced;
+        switch (completion.default) {
+            .none => app.adoptMetaskDefault(),
+            .forgotten => {
+                applied.default_forgotten = true;
+                app.adoptMetaskDefault();
+            },
+            .failed, .unreadable => |err| applied.default_error = err,
         }
-        return first_error;
+        return applied;
     }
 
     /// Undo the Metask inventory a failed `/login` ingested (#485): the
@@ -2410,7 +2350,7 @@ pub const App = struct {
 
     pub fn adoptMetaskSignOut(app: *App, default_cleared: bool) !MetaskSignedOut {
         const host = try app.providerHost();
-        if (default_cleared) app.adoptForgottenDefault();
+        if (default_cleared) app.adoptMetaskDefault();
         const on_metask = switch (app.route_state) {
             .bound => |origin| origin == .metask,
             .unbound => false,
@@ -2447,7 +2387,7 @@ pub const App = struct {
         };
     }
 
-    fn adoptForgottenDefault(app: *App) void {
+    pub fn adoptMetaskDefault(app: *App) void {
         const host = app.provider_host orelse return;
         var store = provider_config_store.Store.initHome(app.allocator, app.stateRoot()) catch return;
         defer store.deinit();
@@ -2472,17 +2412,12 @@ pub const App = struct {
     /// #485: the most recent explicit choice is the sign-in). True when one
     /// was stored.
     pub fn forgetStoredDefault(app: *App) !bool {
-        var store = provider_config_store.Store.initHome(app.allocator, app.stateRoot()) catch |err| switch (err) {
-            error.NoHome => return false,
-            else => return err,
-        };
-        defer store.deinit();
-        const outcome = try provider_config_store.clearGlobalSelection(&store, null);
-        if (app.provider_host) |host| {
-            host.kernel.adoptConfigRevision(outcome.result.config_revision);
-            host.kernel.forgetGlobalSelection();
+        const outcome = @import("metacodes-internal").api.stored_sign_in.forgetDefault(app.allocator, app.stateRoot());
+        switch (outcome) {
+            .none, .forgotten => app.adoptMetaskDefault(),
+            .failed, .unreadable => |err| return err,
         }
-        return outcome.cleared;
+        return outcome == .forgotten;
     }
 
     /// What `/logout <provider>` did (#485).
@@ -3013,6 +2948,15 @@ pub const App = struct {
         if (app.live_route) |live| return live.provider.eqlText("metask");
         const origin = MetaskKeyRoute.gatewayOriginOf(app.api_client.base_url) orelse return false;
         return std.mem.eql(u8, origin, route.gateway_origin);
+    }
+
+    pub fn hasAccountKeyList(app: *const App) bool {
+        if (app.api_key_catalog_load == .off or !app.onMetaskKeyRoute()) return false;
+        if (api_keys_mod.endpointNamed()) return true;
+        const auth = @import("metacodes-internal").core.auth;
+        var stored = auth.loadDefault(app.allocator, app.stateRoot()) catch return false;
+        defer stored.deinit(app.allocator);
+        return stored.oauth != null;
     }
 
     /// Drop a loaded `/models` key list: it is the Metask account's, and the
@@ -4255,17 +4199,26 @@ pub const App = struct {
         // a block-scoped errdefer would have already gone out of scope by then,
         // leaving the registry on the new route while the session is on the old.
         errdefer if (jobs_rerouted) {
-            if (app.agent_jobs) |*jobs| jobs.setRoute(
-                previous_key,
-                previous_url,
-                previous_kind,
-                previous_protocol,
-                previous_scheme,
-                previous_dialect,
-            ) catch {};
+            if (app.agent_jobs) |*jobs| jobs.setRoute(.{
+                .credential = .{ .fixed = previous_key },
+                .base_url = previous_url,
+                .model = app.activeModel(),
+                .provider_kind = previous_kind,
+                .openai_protocol = previous_protocol,
+                .auth_scheme = previous_scheme,
+                .dialect = previous_dialect,
+            }) catch {};
         };
         if (app.agent_jobs) |*jobs| {
-            try jobs.setRoute(secret, endpoint, binding.transport, binding.openai_protocol, binding.auth_scheme, binding.dialect);
+            try jobs.setRoute(.{
+                .credential = .{ .fixed = secret },
+                .base_url = endpoint,
+                .model = binding.request_model_id,
+                .provider_kind = binding.transport,
+                .openai_protocol = binding.openai_protocol,
+                .auth_scheme = binding.auth_scheme,
+                .dialect = binding.dialect,
+            });
             jobs_rerouted = true;
         }
 
@@ -4636,35 +4589,18 @@ pub const App = struct {
         app.emitConfig(.{ .reasoning = effort }); // U4:reasoning 单写侧 emit
     }
 
-    /// 覆盖方言字段(temperature/top_p/prompt_cache_key/parallel_tool_calls/response_format)。
-    /// 非 null 字段 = 显式覆盖,null = 不变。provider 不支持(Anthropic)→ setRequestOverrides 返 error,
-    /// 上层打印警告。reasoning_effort 不走此(它有独立 setter,保持单写侧 emit 路径)。
-    pub fn setRequestOverrides(app: *App, o: request_overrides.RequestOverrides) !void {
-        try app.provider().setRequestOverrides(o);
-        // 同步 config(持久化 + /overrides 显示用)
-        if (o.temperature != null) app.config.temperature = o.temperature;
-        if (o.top_p != null) app.config.top_p = o.top_p;
-        if (o.prompt_cache_key != null) app.config.prompt_cache_key = o.prompt_cache_key;
-        if (o.parallel_tool_calls != null) app.config.parallel_tool_calls = o.parallel_tool_calls;
-        if (o.response_format != null) {
-            // response_format 是 enum,config 存字符串形式
-            const rf_str: ?[]const u8 = switch (o.response_format.?.kind) {
-                .json_object => "json_object",
-                .json_schema => "json_schema",
-                .none => null,
-            };
-            if (rf_str) |s| app.config.response_format = s;
+    pub fn routeReasoningLevels(app: *App) ?std.EnumSet(types.ReasoningEffort) {
+        const host = app.providerHost() catch return null;
+        const offer_id = host.kernel.currentOfferId() orelse return null;
+        const offer = host.kernel.catalogSnapshot().find(offer_id) orelse return null;
+        const spec = @import("metacodes-internal").provider.controls.findSpec(offer.controls, "reasoning_effort") orelse return .initEmpty();
+        if (spec.kind != .enumeration or spec.allowed_values.len == 0) return null;
+        var levels: std.EnumSet(types.ReasoningEffort) = .initEmpty();
+        for (spec.allowed_values) |value| {
+            if (types.ReasoningEffort.parse(value)) |level| levels.insert(level);
         }
-    }
-
-    /// 清所有方言覆盖(全 null)。provider 不支持则静默跳过(无覆盖可清)。
-    pub fn clearRequestOverrides(app: *App) void {
-        app.provider().setRequestOverrides(.{}) catch {};
-        app.config.temperature = null;
-        app.config.top_p = null;
-        app.config.prompt_cache_key = null;
-        app.config.parallel_tool_calls = null;
-        app.config.response_format = null;
+        if (levels.count() == 0) return null;
+        return levels;
     }
 
     pub fn persistLoginSelection(app: *App) void {
@@ -4954,14 +4890,7 @@ pub const App = struct {
     fn initMemdir(app: *App) void {
         const memdir = @import("metacodes-internal").core.memory.memdir;
         if (!app.config.long_horizon_arm.usesAutoMemory(memdir.isEnabled())) return;
-        const state_dir = app.stateRoot();
-        const cwd = app.cwdAbs();
-        if (state_dir.len == 0 or cwd.len == 0) return;
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path = memdir.memdirPath(state_dir, cwd, &buf);
-        if (path.len == 0) return;
-        memdir.ensureDir(state_dir, cwd) catch {}; // mkdir 失败不致命:写盘时模型拿到错误
-        app.memdir_abs = app.allocator.dupe(u8, path) catch return;
+        app.memdir_abs = memdir.ensure(app.allocator, app.stateRoot(), app.cwdAbs()) orelse return;
         // 挂到 permission_ctx:写 memdir 子树内文件任何模式豁免(decision isAutoMemPath)。
         app.permission_ctx.memdir_abs = app.memdir_abs;
     }
@@ -5089,14 +5018,15 @@ pub const App = struct {
         // call the route switch uses; a failure here leaves everything on the
         // previous token rather than splitting the session across two.
         if (app.agent_jobs) |*jobs| {
-            try jobs.setRoute(
-                token,
-                app.config.base_url,
-                app.config.provider_kind,
-                app.config.openai_protocol,
-                app.config.auth_scheme,
-                app.config.dialect,
-            );
+            try jobs.setRoute(.{
+                .credential = .{ .fixed = token },
+                .base_url = app.config.base_url,
+                .model = app.activeModel(),
+                .provider_kind = app.config.provider_kind,
+                .openai_protocol = app.config.openai_protocol,
+                .auth_scheme = app.config.auth_scheme,
+                .dialect = app.config.dialect,
+            });
         }
 
         if (app.swarm.teammates) |*teammates| _ = teammates.replaceKeyIfHeld(app.swarm.api_key, token) catch |err| blk: {
@@ -5383,38 +5313,21 @@ pub const App = struct {
         // **domain/指针目录都锚定 git 根**(H5:同一仓库无论从哪个子目录启动都是同一
         // domain,否则记忆按 cwd 碎片化——BM25/隔离/global 全建立在"一仓一 domain"上)。
         // project_dir = findRepoRoot(沿 cwd 上溯 .git);非 git repo 退 cwd。
-        const anchor = app.project_dir orelse cwd;
-        const anchor_hash = @import("metacodes-internal").core.transcript.hashCwd(anchor);
-        app.kg_projects_dir = std.fmt.allocPrint(app.allocator, "{s}/projects/{s}", .{ state_dir, anchor_hash[0..] }) catch return;
-        // **必须建目录**(Linus H1):否则从 git 子目录启动时 anchor_hash != cwd_hash,
-        // projects/<anchor_hash> 无人 mkdir → plan 落图的 kg_root 指针 writeIdPointer 失败
-        // 被 catch{} 吞 → frontier 永不呈现 → 整个 P2 跨会话恢复静默半死。逐级 mkdir。
-        mkdirKgProjectsDir(app.allocator, state_dir, anchor_hash);
-
-        // domain = git 根 basename + git 根 hash 前 8(可读 + 防撞)。
-        const domain_override: ?[]const u8 = if (std.c.getenv("METACODES_KG_DOMAIN")) |value|
-            std.mem.span(value)
-        else
-            null;
-        const domain = @import("metacodes-internal").kg.project.domain(app.allocator, anchor, domain_override) catch |err| {
-            @import("metacodes-internal").util.log.warn("kg", "project domain override rejected: {s}", .{@errorName(err)});
-            return;
-        };
-        defer app.allocator.free(domain);
-
         // Nobody should have to remember `metacodes kgd`: the client asks this
         // host to provision and start the install's service when it needs it.
-        if (app.kg_autostart == null) app.kg_autostart = @import("app/kg_autostart.zig").Autostart.create(app.allocator, state_dir);
-        var client = @import("metacodes-internal").kg.client.KgClient.init(app.allocator, .{
+        if (app.kg_autostart == null) app.kg_autostart = @import("metacodes-internal").kg.autostart.Autostart.create(app.allocator, state_dir);
+        const opened = kg_startup.open(app.allocator, .{
             .state_root = state_dir,
-            .domain = domain,
-            .config_bin = null, // config.json kg_bin(P2 接线)
-            .config_store = null,
-            // exe_dir 不传:与 rg / kernel 同走 platform.paths.selfExeRealPath(OS 级 self-exe +
-            // realpath),不再从 argv[0] 推导;字段只留给测试注入。
+            .anchor = app.project_dir orelse cwd,
             .io = app.api_client.http_client.io,
             .autostart = if (app.kg_autostart) |starter| starter.hook() else null,
-        }) catch return;
+        }) catch |err| {
+            @import("metacodes-internal").util.log.warn("kg", "knowledge graph unavailable: {s}", .{@errorName(err)});
+            return;
+        };
+        app.kg_projects_dir = opened.projects_dir;
+        app.allocator.free(opened.domain);
+        var client = opened.client;
         const identity = app.session_id.asSlice();
         if (app.config.kg_connect == .first_request) {
             if (kg_startup.Startup.begin(app.allocator, client, app.kg_projects_dir, identity)) |startup| {
@@ -5520,24 +5433,6 @@ pub const App = struct {
 
     /// 逐级建 `{home}/.metacodes/projects/<hash>`(Linus H1)。best-effort:失败静默
     /// (下游 writeIdPointer 会 log.warn;此处仅尽量把目录建出来)。
-    fn mkdirKgProjectsDir(allocator: std.mem.Allocator, state_dir: []const u8, hash: [16]u8) void {
-        // The state root itself is created with its parents (an install's
-        // `<prefix>/state` or a --state-dir); below it, one level at a time.
-        @import("metacodes-internal").util.fs.mkdirParents(state_dir) catch return;
-        {
-            const dir = std.fmt.allocPrint(allocator, "{s}/projects", .{state_dir}) catch return;
-            defer allocator.free(dir);
-            const dz = allocator.dupeZ(u8, dir) catch return;
-            defer allocator.free(dz);
-            _ = pfs.mkdir(dz, 0o700);
-        }
-        const full = std.fmt.allocPrint(allocator, "{s}/projects/{s}", .{ state_dir, hash[0..] }) catch return;
-        defer allocator.free(full);
-        const fz = allocator.dupeZ(u8, full) catch return;
-        defer allocator.free(fz);
-        _ = pfs.mkdir(fz, 0o700);
-    }
-
     /// Shift+Tab 的纯状态机:当前 mode → 下一个 mode。
     /// 循环档(default/acceptEdits)两者轮转;非循环档(bypass/auto/dont_ask)→ default。
     /// 抽成纯函数让状态机可纯单测(不构造 App),cyclePermMode 只做副作用接线。
@@ -5575,15 +5470,16 @@ pub const App = struct {
         return app.config.vim_mode;
     }
 
-    pub const CompactResult = struct { dropped: usize, before: usize, after: usize };
+    pub const CompactResult = struct { dropped: usize, before: usize, after: usize, context_tokens: usize, threshold: usize };
 
     /// 压缩上下文窗口(投影语义:原始消息不删,推进 boundary)。返回结构化结果供各 UI 渲染。
     /// U2 S1:抽出原 loop.zig /compact 与 web execCommand /compact 的**逐字重复**逻辑,两源共用。
-    pub fn compactWindow(app: *App) CompactResult {
+    pub fn compactWindow(app: *App, threshold: usize) CompactResult {
         const before = app.conversation.activeMessages().len;
-        const dropped = app.conversation.compact(100_000) catch 0;
+        const context_tokens = app.contextTokens();
+        const dropped = if (context_tokens > threshold) app.conversation.compact(0) catch 0 else 0;
         const after = app.conversation.activeMessages().len;
-        return .{ .dropped = dropped, .before = before, .after = after };
+        return .{ .dropped = dropped, .before = before, .after = after, .context_tokens = context_tokens, .threshold = threshold };
     }
 
     /// Ctrl+X Ctrl+K:杀所有 running 后台任务,返回 killed 数。两期共用。
@@ -6019,45 +5915,10 @@ pub const App = struct {
     /// 再按 warn 打日志。`.claude/settings.local.json` 与 `--settings` 不读 hook,其中写了
     /// `hooks` 也报告,而不是静默不生效。
     fn loadHooks(app: *App, home: ?[]const u8) !void {
-        const hooks_mod = @import("metacodes-internal").permission.hooks;
         const log = @import("metacodes-internal").util.log;
-        var diag = hooks_mod.Diagnostics.init(app.allocator);
-        errdefer diag.deinit();
-
-        const candidates = [_]?[]const u8{
-            if (app.project_dir) |r| (std.fmt.allocPrint(app.allocator, "{s}/.claude/settings.json", .{r}) catch null) else null,
-            if (home) |h| (std.fmt.allocPrint(app.allocator, "{s}/.claude/settings.json", .{h}) catch null) else null,
-        };
-        defer for (candidates) |p| if (p) |x| app.allocator.free(x);
-
-        // 读各层文件内容 → 交给可测 seam parseAndMerge(5 类事件跨层合并 + 诊断)。
-        var layers: std.ArrayList(hooks_mod.Layer) = .empty;
-        defer {
-            for (layers.items) |layer| app.allocator.free(layer.content);
-            layers.deinit(app.allocator);
-        }
-        for (candidates) |maybe_path| {
-            const path = maybe_path orelse continue;
-            const content = readFileAlloc(app.allocator, path) catch continue;
-            layers.append(app.allocator, .{ .path = path, .content = content }) catch app.allocator.free(content);
-        }
-
-        // metacodes 读权限、但不读 hook 的 settings 文件。
-        const project_local = if (app.project_dir) |r| (std.fmt.allocPrint(app.allocator, "{s}/.claude/settings.local.json", .{r}) catch null) else null;
-        defer if (project_local) |p| app.allocator.free(p);
-        for ([_]?[]const u8{ project_local, app.config.settings_path }) |maybe_path| {
-            const path = maybe_path orelse continue;
-            const loaded = for (layers.items) |layer| {
-                if (std.mem.eql(u8, layer.path, path)) break true;
-            } else false;
-            if (loaded) continue;
-            const content = readFileAlloc(app.allocator, path) catch continue;
-            defer app.allocator.free(content);
-            try hooks_mod.reportUnreadFile(app.allocator, &diag, path, content);
-        }
-
-        var hs = try hooks_mod.parseAndMerge(app.allocator, layers.items, &diag);
-        for (diag.items()) |problem| {
+        const unread: []const []const u8 = if (app.config.settings_path) |path| &.{path} else &.{};
+        var loaded = try @import("metacodes-internal").permission.hook_files.loadWith(app.allocator, app.project_dir, home, unread);
+        for (loaded.diagnostics.items()) |problem| {
             log.warn("hook", "{s}{s}{s}: {s}", .{
                 problem.source,
                 if (problem.location.len != 0) " " else "",
@@ -6066,13 +5927,13 @@ pub const App = struct {
             });
         }
         if (app.hook_diagnostics) |*old| old.deinit();
-        app.hook_diagnostics = diag;
+        app.hook_diagnostics = loaded.diagnostics;
 
-        if (hs.isEmpty()) {
-            hs.deinit();
+        if (loaded.set.isEmpty()) {
+            loaded.set.deinit();
             return;
         }
-        app.hooks = hs;
+        app.hooks = loaded.set;
         app.permission_ctx.hooks = &app.hooks.?;
         log.info("hook", "loaded hooks: Pre={d} Post={d} Stop={d} PreCompact={d} PostCompact={d} (merged across layers)", .{ app.hooks.?.pre_tool_use.len, app.hooks.?.post_tool_use.len, app.hooks.?.stop.len, app.hooks.?.pre_compact.len, app.hooks.?.post_compact.len });
     }
@@ -6119,12 +5980,31 @@ pub const App = struct {
     }
 
     /// 运行时追加一个 additionalDirectory(/add-dir 命令),重建 settings 使其立即生效。
-    /// dir 复制进 config.add_dirs(\x00 分隔累加),旧 settings deinit 后重 load。
+    /// dir 开头的 ~ 按 HOME 展开,其余按工作目录解析成绝对路径,须是已存在的目录,再复制进 config.add_dirs(\x00 分隔累加),旧 settings deinit 后重 load。
     pub fn addDirectory(app: *App, dir: []const u8) !void {
-        const new_list = if (app.config.add_dirs) |p|
-            try std.fmt.allocPrint(app.allocator, "{s}\x00{s}", .{ p, dir })
+        const home = app.homeDir();
+        const cwd = app.cwdAbs();
+        const home_tail: ?[]const u8 = if (home.len > 0 and (std.mem.eql(u8, dir, "~") or std.mem.startsWith(u8, dir, "~/")))
+            std.mem.trimStart(u8, dir[1..], "/")
         else
-            try app.allocator.dupe(u8, dir);
+            null;
+        const absolute = std.fs.path.isAbsolute(dir);
+        if (home_tail == null and !absolute and cwd.len == 0) return error.NoWorkingDirectory;
+        const resolved = try std.fs.path.resolve(app.allocator, if (home_tail) |tail|
+            (if (tail.len == 0) &.{home} else &.{ home, tail })
+        else if (absolute)
+            &.{dir}
+        else
+            &.{ cwd, dir });
+        defer app.allocator.free(resolved);
+        const resolved_z = try app.allocator.dupeZ(u8, resolved);
+        defer app.allocator.free(resolved_z);
+        if (!pfs.exists(resolved_z.ptr)) return error.FileNotFound;
+        if (pfs.isExistingNonDir(resolved_z.ptr)) return error.NotDir;
+        const new_list = if (app.config.add_dirs) |p|
+            try std.fmt.allocPrint(app.allocator, "{s}\x00{s}", .{ p, resolved })
+        else
+            try app.allocator.dupe(u8, resolved);
         // 旧 add_dirs 若是 arena 分配则不 free(parseArgs 用 arena);这里统一不 free 旧值,
         // 改为只更新指针。new_list 用 app.allocator,deinit 时不单独释放(随 arena/进程结束)。
         app.config.add_dirs = new_list;
@@ -6134,8 +6014,8 @@ pub const App = struct {
         app.settings = null;
         app.permission_ctx.settings = null;
         try app.loadSettings();
-        // U4:dirs 单写侧 emit(dir 借调用方瞬态 arg,sink 跨线程留存须 dup——见 ConfigEventSink 契约)。
-        app.emitConfig(.{ .dirs = dir });
+        // U4:dirs 单写侧 emit(resolved 是本函数的瞬态值,sink 跨线程留存须 dup——见 ConfigEventSink 契约)。
+        app.emitConfig(.{ .dirs = resolved });
     }
 
     /// 从 <state root>/config.json 读 permission_rules 数组。失败仅 log，不影响启动。
@@ -6628,7 +6508,11 @@ pub const App = struct {
             const was_connected = app.mcpServerConnected(name.*);
             app.retireMcpServer(name.*);
             app.dropMcpStatus(name.*);
-            if (was_connected) try app.noteMcpEvent("'{s}' was removed from the configuration; its tools are gone.", .{name.*});
+            if (was_connected) {
+                const event = try mcp_startup.removedEvent(app.allocator, name.*);
+                errdefer app.allocator.free(event);
+                try app.mcp_events.append(app.allocator, event);
+            }
         }
         try app.adoptMcpConfiguration(resolved.sources, resolved.servers, resolved.problems);
         try app.adoptMcpReportLists(resolved);
@@ -6839,11 +6723,9 @@ pub const App = struct {
             if (job.result == .kept) continue;
             const status = app.settleMcpJob(job);
             try app.setMcpStatus(status);
-            switch (status.state) {
-                .connected => try app.noteMcpEvent("'{s}' connected ({d} tools).", .{ status.name, status.tool_count }),
-                .needs_auth => try app.noteMcpEvent("'{s}' needs authorization: the user runs `{s} mcp login {s}`; it connects automatically after that.", .{ status.name, app.commandName(), status.name }),
-                .failed => try app.noteMcpEvent("'{s}' failed to connect: {s}", .{ status.name, status.detail }),
-                .connecting, .not_loaded => {},
+            if (try mcp_startup.serverEvent(app.allocator, status, app.commandName())) |event| {
+                errdefer app.allocator.free(event);
+                try app.mcp_events.append(app.allocator, event);
             }
         }
         try app.publishToolGeneration();
@@ -6851,42 +6733,16 @@ pub const App = struct {
     }
 
     fn settleMcpJob(app: *App, job: *mcp_startup.Job) McpServerStatus {
-        const log = @import("metacodes-internal").util.log;
-        const a = app.mcpArena();
-        var status = McpServerStatus{
-            .name = job.server.name,
-            .origin = job.server.origin,
-            .origin_path = job.server.origin_path,
-            .log_path = job.log_path,
-            .state = .failed,
-        };
-        switch (job.result) {
-            .pending, .kept => unreachable,
-            .failed => |err| {
-                status.detail = mcp_startup.failureDetail(err, job);
-                if (err == error.McpAuthRequired) {
-                    status.state = .needs_auth;
-                    status.detail = std.fmt.allocPrint(a, "the server requires authorization (401/403); run `{s} mcp login {s}` (it connects automatically once the login is stored), or configure a bearer token or headers", .{ app.commandName(), job.server.name }) catch status.detail;
-                }
-                log.warn("mcp", "server '{s}' ({s}) failed: {s}", .{ job.server.name, job.server.origin.label(), status.detail });
-            },
-            .connected => |connected| {
-                var client = connected.client;
-                const tools_json = connected.tools_json;
-                defer std.heap.c_allocator.free(tools_json);
-                status.protocol = client.protocol_version;
-                if (app.registerMcpServer(job.server, &client, tools_json)) |count| {
-                    status.state = .connected;
-                    status.tool_count = count;
-                    log.info("mcp", "connected '{s}' ({s}, {d} tools)", .{ job.server.name, client.protocol_version, count });
-                } else |err| {
-                    client.close();
-                    status.detail = @errorName(err);
-                    log.warn("mcp", "server '{s}' tool registration failed: {s}", .{ job.server.name, @errorName(err) });
-                }
-            },
-        }
-        return status;
+        return mcp_startup.settleJob(app.mcpArena(), job, app.commandName(), app.mcpRegistrar());
+    }
+
+    fn mcpRegistrar(app: *App) mcp_startup.Registrar {
+        return .{ .ctx = app, .register_fn = registerMcpServerFor };
+    }
+
+    fn registerMcpServerFor(raw: *anyopaque, server: @import("metacodes-internal").mcp.config.Server, client: *McpClient, tools_json: []const u8) anyerror!usize {
+        const app: *App = @ptrCast(@alignCast(raw));
+        return app.registerMcpServer(server, client, tools_json);
     }
 
     fn toolGenerationCurrent(app: *App) bool {
@@ -7009,51 +6865,25 @@ pub const App = struct {
     /// record each server's outcome in `mcp_report`. A client that cannot be
     /// registered is closed here; none is left without an owner.
     fn registerMcpOutcomes(app: *App, startup: *mcp_startup.Startup) void {
-        const log = @import("metacodes-internal").util.log;
         const a = app.mcp_arena.?.allocator();
         const previous = app.mcp_report.servers;
         var statuses = std.ArrayList(McpServerStatus).initCapacity(a, startup.jobs.len + previous.len) catch null;
         for (startup.jobs) |*job| {
-            var status = McpServerStatus{
-                .name = job.server.name,
-                .origin = job.server.origin,
-                .origin_path = job.server.origin_path,
-                .log_path = job.log_path,
-                .state = .failed,
-            };
-            switch (job.result) {
+            const status = switch (job.result) {
                 .pending => unreachable, // joined: every job has settled
-                .kept => status = previousMcpStatus(previous, job.server.name) orelse .{
+                .kept => previousMcpStatus(previous, job.server.name) orelse McpServerStatus{
                     .name = job.server.name,
                     .origin = job.server.origin,
                     .origin_path = job.server.origin_path,
                     .detail = std.fmt.allocPrint(a, "configured after this session started; `/mcp reconnect {s}` connects it", .{job.server.name}) catch "configured after this session started",
                 },
-                .failed => |err| {
-                    status.detail = mcp_startup.failureDetail(err, job);
-                    if (err == error.McpAuthRequired) {
-                        status.state = .needs_auth;
-                        status.detail = std.fmt.allocPrint(a, "the server requires authorization (401/403); run `{s} mcp login {s}` (it connects automatically once the login is stored), or configure a bearer token or headers", .{ app.commandName(), job.server.name }) catch status.detail;
-                    }
-                    log.warn("mcp", "server '{s}' ({s}) failed: {s}", .{ job.server.name, job.server.origin.label(), status.detail });
+                .failed => mcp_startup.settleJob(a, job, app.commandName(), app.mcpRegistrar()),
+                .connected => connected: {
+                    const settled = mcp_startup.settleJob(a, job, app.commandName(), app.mcpRegistrar());
+                    if (settled.state != .connected) _ = app.mcp_status.failed.fetchAdd(1, .release);
+                    break :connected settled;
                 },
-                .connected => |connected| {
-                    var client = connected.client;
-                    const tools_json = connected.tools_json;
-                    defer std.heap.c_allocator.free(tools_json);
-                    status.protocol = client.protocol_version;
-                    if (app.registerMcpServer(job.server, &client, tools_json)) |count| {
-                        status.state = .connected;
-                        status.tool_count = count;
-                        log.info("mcp", "connected '{s}' ({s}, {d} tools)", .{ job.server.name, client.protocol_version, count });
-                    } else |err| {
-                        client.close();
-                        status.detail = @errorName(err);
-                        _ = app.mcp_status.failed.fetchAdd(1, .release);
-                        log.warn("mcp", "server '{s}' tool registration failed: {s}", .{ job.server.name, @errorName(err) });
-                    }
-                },
-            }
+            };
             if (statuses) |*list| list.appendAssumeCapacity(status);
         }
         for (previous) |old| {
@@ -7103,14 +6933,7 @@ pub const App = struct {
     }
 
     fn unavailableServers(a: std.mem.Allocator, servers: []const McpServerStatus) []const @import("metacodes-internal").core.mcp_session.McpUnavailable {
-        const McpUnavailable = @import("metacodes-internal").core.mcp_session.McpUnavailable;
-        var list: std.ArrayList(McpUnavailable) = .empty;
-        for (servers) |status| {
-            if (status.state == .connected) continue;
-            const detail = if (status.state == .connecting) "still connecting; its tools are announced once it has connected" else status.detail;
-            list.append(a, .{ .name = status.name, .detail = detail }) catch return list.items;
-        }
-        return list.items;
+        return mcp_startup.unavailableServers(a, servers);
     }
 
     /// The model the system prompt names. `--model-display-name` is the
@@ -7233,36 +7056,9 @@ pub const App = struct {
     /// Move a connected client into App ownership and publish its tools.
     /// Returns the number of tools registered.
     fn registerMcpServer(app: *App, server: @import("metacodes-internal").mcp.config.Server, client: *McpClient, tools_json: []const u8) !usize {
-        // Reserve every App-owned resource before publishing any tool
-        // definition into dyn_registry. After registration succeeds the
-        // final session append is infallible, so registry ctx_ptr values
-        // cannot outlive an unowned/freed McpSession.
-        const name_owned = try app.allocator.dupe(u8, server.name);
-        errdefer app.allocator.free(name_owned);
-        try app.mcp_sessions.ensureUnusedCapacity(app.allocator, 1);
-        const client_heap = try app.allocator.create(McpClient);
-        errdefer app.allocator.destroy(client_heap);
-        client_heap.* = client.*;
-
-        // **诚实登记(elicitation UI 未接线)**:client.elicit 回调机制已实现+测试(见 mcp/client.zig),
-        // 但连接时**不传** handler → 不声明 elicitation 能力;server 仍发 elicitation 时一律安全 decline
-        // (协议正确闭合,tool 继续/优雅失败,不 hang)。接真 UI 需一个 elicitation 渲染器(同 custom
-        // UiRequest,TUI 暂无);有渲染器后在 app/mcp_startup.zig 经 ConnectOptions.elicit 传入(声明随之打开)。
-        var session = McpSession.init(app.allocator, client_heap);
-        errdefer session.deinit();
-        try session.registerToolsFromJsonFiltered(&app.dyn_registry, name_owned, tools_json, .{
-            .enabled = server.enabled_tools,
-            .disabled = server.disabled_tools,
-            .http_param_headers = server.transport == .http,
-        });
-        const count = session.bindings.items.len;
         try app.mcp_session_configs.ensureUnusedCapacity(app.allocator, 1);
-        app.mcp_sessions.appendAssumeCapacity(.{
-            .name = name_owned,
-            .client = client_heap,
-            .session = session,
-        });
-        app.mcp_session_configs.putAssumeCapacity(name_owned, server);
+        const count = try mcp_startup.registerServer(app.allocator, &app.dyn_registry, &app.mcp_sessions, server, client, tools_json);
+        app.mcp_session_configs.putAssumeCapacity(app.mcp_sessions.items[app.mcp_sessions.items.len - 1].name, server);
         return count;
     }
 
@@ -7359,29 +7155,8 @@ const McpRelist = struct {
     }
 };
 
-/// One configured MCP server and what became of it at startup (for /mcp).
-pub const McpServerStatus = struct {
-    name: []const u8,
-    origin: @import("metacodes-internal").mcp.config.Origin,
-    origin_path: []const u8,
-    /// `needs_auth`: the server answered 401/403 (a failure with its own
-    /// remedy: credentials, not a restart).
-    state: enum { connected, failed, needs_auth, connecting, not_loaded } = .failed,
-    /// Failure reason ("" when connected).
-    detail: []const u8 = "",
-    /// Negotiated protocol revision ("" when not connected).
-    protocol: []const u8 = "",
-    tool_count: usize = 0,
-    /// The server's stderr log ("" when none).
-    log_path: []const u8 = "",
-};
-
-pub const McpReport = struct {
-    servers: []const McpServerStatus = &.{},
-    pending: []const @import("metacodes-internal").mcp.config.Pending = &.{},
-    disabled: []const []const u8 = &.{},
-    problems: []const @import("metacodes-internal").mcp.config.Problem = &.{},
-};
+pub const McpServerStatus = mcp_startup.ServerStatus;
+pub const McpReport = mcp_startup.Report;
 
 /// 从 Config 的方言字段构造 RequestOverrides(给 OpenAI/Gemini client 用)。
 /// reasoning_effort 不进 overrides(它有独立 legacy 字段 + setter,保持原路径)。
@@ -7407,8 +7182,11 @@ fn buildOverridesFromConfig(config: types.Config) request_overrides.RequestOverr
 /// 中断回调(async-signal-safe:只置原子,不分配/不锁/不 IO)。取代旧 sigintHandler(sig)。
 /// **U9**:置进程级 shutdown flag(daemon 主循环 poll 它优雅关所有 session)+ 戳 g_abort_signal
 /// (唤醒 N=1 宿主的 run,兼容既有行为;daemon 未绑单 session 时此指针为 null,靠 accept EINTR 醒)。
+pub var interrupt_listener: ?*const fn () void = null;
+
 fn onSigint() void {
     @import("metacodes-internal").core.shutdown.request();
+    if (@atomicLoad(?*const fn () void, &interrupt_listener, .seq_cst)) |listener| listener();
     if (@atomicLoad(?*AbortSignal, &g_abort_signal, .seq_cst)) |s| {
         s.abort(.user_ctrl_c);
     }
@@ -7650,7 +7428,7 @@ test "U5 B3: 附着无缺口不变式——快照(seq,model)绝不撕出漏读�
     //   降级出 (旧 model, 新 seq) 缺口(同 journal.append 自身 OOM 丢行,整层 best-effort)。本测
     //   在充足内存下证不变式;OOM 路径 setModel 已 warn 记账(不静默)。
     const a = std.testing.allocator;
-    const EventJournal = @import("metacodes-internal").core.event_journal.EventJournal; // test-scoped:不进 app.zig 非测试面
+    const EventJournal = @import("metacodes-internal").util.event_journal.EventJournal; // test-scoped:不进 app.zig 非测试面
     const N: usize = 3000;
 
     var journal = EventJournal.init(a);
@@ -7713,7 +7491,7 @@ test "U5 B3(判别性): 确定性证明读序**必须** seq→cache——正序�
     //   · 逆序(cache 先) → 驱动器在两读之间步进 → 快照给出(旧 model, 新 seq)= 缺口。
     // 这是"读序 load-bearing"的真凭据,非并发运气。
     const a = std.testing.allocator;
-    const EventJournal = @import("metacodes-internal").core.event_journal.EventJournal;
+    const EventJournal = @import("metacodes-internal").util.event_journal.EventJournal;
 
     var journal = EventJournal.init(a);
     defer journal.deinit();
@@ -7781,9 +7559,27 @@ test "U2 S1: compactWindow 结构化返回 {dropped,before,after}(loop/web 共�
     app.file_change_journal = @import("metacodes-internal").core.file_change.Journal.init(std.heap.c_allocator);
     defer app.conversation.deinit();
     // 空对话:compact 无可丢 → dropped=0, before=after=0(投影语义,活跃计数)
-    const r = app.compactWindow();
+    const r = app.compactWindow(0);
     try std.testing.expectEqual(@as(usize, 0), r.dropped);
     try std.testing.expectEqual(r.before, r.after); // 空窗口不缩
+}
+
+test "compactWindow drops the older half only past the threshold it is given" {
+    const a = std.testing.allocator;
+    var app: App = undefined;
+    app.conversation = Conversation.init(a);
+    defer app.conversation.deinit();
+    for (0..6) |i| try app.conversation.appendText(if (i % 2 == 0) .user else .assistant, "a message long enough to count");
+    const used = app.contextTokens();
+    const kept = app.compactWindow(used);
+    try std.testing.expectEqual(@as(usize, 0), kept.dropped);
+    try std.testing.expectEqual(used, kept.context_tokens);
+    try std.testing.expectEqual(used, kept.threshold);
+    try std.testing.expectEqual(@as(usize, 6), kept.after);
+    const r = app.compactWindow(used - 1);
+    try std.testing.expectEqual(@as(usize, 6), r.before);
+    try std.testing.expectEqual(@as(usize, 3), r.dropped);
+    try std.testing.expectEqual(@as(usize, 3), r.after);
 }
 
 test "U2 S2: permission_mode 单一源 — permMode 读 ctx,cyclePermMode 只写 ctx,工具 setMode 即时反映" {

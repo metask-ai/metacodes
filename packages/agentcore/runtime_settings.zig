@@ -42,15 +42,18 @@ const Settings = struct {
     modules: []const log.ModuleFilter,
     log_file: []const u8,
     state_dir: []const u8,
+    kg_service_executable: []const u8,
     prices: []const pricing.ModelPrice,
     stderr_enabled: bool,
     layout: toolchain.Layout,
     sigpipe_ignored: bool,
+    telemetry: bool,
 
     fn eql(a: Settings, b: Settings) bool {
         if (a.level != b.level or a.stderr_enabled != b.stderr_enabled or a.layout != b.layout or
-            a.sigpipe_ignored != b.sigpipe_ignored) return false;
-        if (!std.mem.eql(u8, a.log_file, b.log_file) or !std.mem.eql(u8, a.state_dir, b.state_dir)) return false;
+            a.sigpipe_ignored != b.sigpipe_ignored or a.telemetry != b.telemetry) return false;
+        if (!std.mem.eql(u8, a.log_file, b.log_file) or !std.mem.eql(u8, a.state_dir, b.state_dir) or
+            !std.mem.eql(u8, a.kg_service_executable, b.kg_service_executable)) return false;
         if (a.modules.len != b.modules.len or a.prices.len != b.prices.len) return false;
         for (a.modules, b.modules) |x, y| {
             if (x.level != y.level or !std.mem.eql(u8, x.name, y.name)) return false;
@@ -98,6 +101,27 @@ pub fn apply(raw: *const wire.RuntimeSettingsV1) Error!void {
     log.info("agentcore", "runtime settings applied", .{});
 }
 
+pub fn telemetryEnabled() bool {
+    _ = g_mutex.lock();
+    defer _ = g_mutex.unlock();
+    const applied = g_applied orelse return false;
+    return applied.telemetry;
+}
+
+pub fn kgServiceExecutable() []const u8 {
+    _ = g_mutex.lock();
+    defer _ = g_mutex.unlock();
+    const applied = g_applied orelse return "";
+    return applied.kg_service_executable;
+}
+
+pub fn stateDirectoryOverride() []const u8 {
+    _ = g_mutex.lock();
+    defer _ = g_mutex.unlock();
+    const applied = g_applied orelse return "";
+    return applied.state_dir;
+}
+
 pub fn resetForTest() void {
     _ = g_mutex.lock();
     defer _ = g_mutex.unlock();
@@ -115,7 +139,7 @@ fn openLogFile(path: []const u8) Error!pfs.Fd {
 }
 
 fn decode(arena: std.mem.Allocator, raw: *const wire.RuntimeSettingsV1) Error!Settings {
-    if (raw.struct_size != @sizeOf(wire.RuntimeSettingsV1) or raw.reserved0 != 0) return error.InvalidSettings;
+    if (raw.struct_size != @sizeOf(wire.RuntimeSettingsV1)) return error.InvalidSettings;
     for (raw.reserved) |word| if (word != 0) return error.InvalidSettings;
     const level: ?log.Level = switch (raw.log_level_code) {
         wire.LOG_LEVEL_FROM_ENVIRONMENT => null,
@@ -134,6 +158,7 @@ fn decode(arena: std.mem.Allocator, raw: *const wire.RuntimeSettingsV1) Error!Se
     };
     const log_file = try absolutePath(raw.log_file);
     const state_dir = try absolutePath(raw.state_dir);
+    const kg_service_executable = try absolutePath(raw.kg_service_executable);
     const stderr_enabled = switch (raw.log_stderr_code) {
         wire.LOG_STDERR_ALLOWED => true,
         wire.LOG_STDERR_SUPPRESSED => false,
@@ -149,15 +174,22 @@ fn decode(arena: std.mem.Allocator, raw: *const wire.RuntimeSettingsV1) Error!Se
         wire.SIGNAL_POLICY_SIGPIPE_IGNORED => true,
         else => return error.InvalidSettings,
     };
+    const telemetry_enabled = switch (raw.telemetry_code) {
+        wire.TELEMETRY_OFF => false,
+        wire.TELEMETRY_ON => true,
+        else => return error.InvalidSettings,
+    };
     return .{
         .level = level,
         .modules = modules,
         .log_file = log_file,
         .state_dir = state_dir,
+        .kg_service_executable = kg_service_executable,
         .prices = try decodePrices(arena, raw),
         .stderr_enabled = stderr_enabled,
         .layout = layout,
         .sigpipe_ignored = sigpipe_ignored,
+        .telemetry = telemetry_enabled,
     };
 }
 
@@ -197,6 +229,7 @@ fn persist(gpa: std.mem.Allocator, settings: Settings) Error!Settings {
     copy.prices = prices;
     copy.log_file = try gpa.dupe(u8, settings.log_file);
     copy.state_dir = try gpa.dupe(u8, settings.state_dir);
+    copy.kg_service_executable = try gpa.dupe(u8, settings.kg_service_executable);
     return copy;
 }
 

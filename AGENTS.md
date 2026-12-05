@@ -113,7 +113,9 @@ These rules apply to the entire repository.
   down, except in a change of its own: `max_lines` may rise together with a
   new `raise_reason` in a PR that does not itself grow the kernel past the
   base's budget, and the code that needs the room follows. CI checks the PR
-  against its base (`zig build layer:check -Dlayer-base=<ref>`) and fails
+  against its base (`zig build layer:check -Dlayer-base=<ref>`), and a local
+  run without `-Dlayer-base` (not under `CI`) checks against where `HEAD`
+  left `origin/main`, skipping the comparison when there is none; both fail
   when the baseline or the budget grows or `allowed_dependencies` widen,
   unless the layering PR of its own carries the `layer-widening` label
   (`doc/CI_DESIGN.md` §2). An exemption in `layer:check`'s base comparison
@@ -127,8 +129,8 @@ These rules apply to the entire repository.
   lower packages, and `src/internal.zig`. `runner`, between `agentcore` and
   `cli`, holds the startup and headless run code that `cli` and the headless
   runner share. It is the directory `packages/runner/` and the named module
-  `metacodes-runner`, rooted at `packages/runner/src/root.zig`; like `cli`, it
-  reaches the lower packages only through `metacodes-internal`, and `cli`
+  `metacodes-runner`, rooted at `packages/runner/src/root.zig`; it reaches
+  the lower packages only through `metacodes-internal`, and `cli`
   reaches it only through `metacodes-runner`, naming the file it uses.
 - `kernel` is the counterpart of pi's `pi-agent-core`: `packages/kernel/src/`
   holds only `conversation`, `message`, `session_id`, `result_budget` and the
@@ -146,18 +148,22 @@ These rules apply to the entire repository.
   turn driving (`drive`), assistant message draft assembly (`AssistantDraft`),
   and tool batch dispatch/worker execution (`executor.dispatchBatches`,
   `executor.runWindow`), while `agent_loop.Options` keeps its public shape.
-- `cli` reaches the lower packages only through the `metacodes-internal`
-  module, rooted at `src/internal.zig` (in `facade`, and not part of
-  `metacodes-core`). Every module rooted at a `cli` file imports it, and `cli`
-  files name the file they use, `@import("metacodes-internal").core.agent_loop`.
+- `cli` uses `base` directly and reaches every other lower package only
+  through the `metacodes-internal` module, rooted at `src/internal.zig` (in
+  `facade`, and not part of `metacodes-core`). Every module rooted at a `cli`
+  file imports `metacodes-base`, `platform` and `metacodes-internal`, and
+  `cli` files name the file they use, `@import("metacodes-base").util.log`,
+  `@import("platform").fs`, `@import("metacodes-internal").core.agent_loop`.
+  `layers.zon` lists `base`, `facade`, `agentcore` and `runner` as `cli`'s
+  dependencies, so `layer:check` fails a `cli` file or module wiring that
+  names another lower package directly.
   `src/internal.zig` keeps one namespace over the lower packages, laid out as
   the tree was before they were split (`core`, `tools`, `api`, ...), and each
   of its entries names the package file it stands for,
   `@import("metacodes-coding").core.agent_loop`; exporting a file it does not
-  have yet is one more such entry. The lower named modules (`platform`, `hl`,
-  `code_runtime`) are wired to the packages that use them and to
-  `metacodes-internal`, so `cli` uses `platform` as
-  `@import("metacodes-internal").platform`. The AgentCore ABI is the
+  have yet is one more such entry. The lower named modules `hl` and
+  `code_runtime` are wired to the packages that use them and to
+  `metacodes-internal`. The AgentCore ABI is the
   exception the repository split moves `cli` onto: `cli` modules import the
   Zig SDK as `agentcore-sdk` and, until the TUI links a kernel release bundle,
   the ABI itself as `agentcore-abi` over the same package modules
@@ -260,7 +266,8 @@ git diff --check
 `zig build gate:static` runs only the guards that read the source:
 `zig fmt --check build.zig build src apps packages tests`, the scans of `http-status:gate`,
 `subsystem:boundary` and `layer:check` (their self-tests run in `test:units`), the
-`scripts/tests/test_*_discipline.py` scans and `git diff --check`. It takes seconds, and it comes first because the build
+`scripts/tests/test_*_discipline.py` scans, the `py-scripts-tests` counts of
+`tests/test_ids/linux-sources.tsv` (`test-ids:inventory`) and `git diff --check`. It takes seconds, and it comes first because the build
 runner has no fail-fast: inside the full gate a failed guard is reported
 only when everything else has finished (#587). Every CI gate leg runs it
 first too.
@@ -319,9 +326,9 @@ subject logs diagnostics on expected error paths trip this on every run;
 
 - Keep secrets, personal paths, generated evaluation runs, binaries, and local
   TinyKG stores out of Git. The manifest-pinned release assets under
-  `vendor/tinykg/bin/` and `vendor/ripgrep/bin/` are the only binary
-  exceptions; both are manually reviewed upstream artifacts pinned by SHA-256
-  and inventoried by their verify scripts.
+  `vendor/tinykg/bin/`, `vendor/ripgrep/bin/` and `vendor/busybox/bin/` are
+  the only binary exceptions; all are manually reviewed upstream artifacts
+  pinned by SHA-256 and inventoried by their verify scripts.
 - Use `rg`/`rg --files` for discovery and `apply_patch` for source edits.
 - Do not overwrite unrelated worktree changes. Destructive Git commands require
   explicit authorization.

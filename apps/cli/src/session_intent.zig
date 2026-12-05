@@ -44,13 +44,11 @@ pub const BUILTIN_VERBS = [_]VerbSpec{
     .{ .name = "clear", .class = .local },
     .{ .name = "tools", .class = .local },
     .{ .name = "skills", .class = .local },
-    .{ .name = "history", .class = .local },
     .{ .name = "goal", .class = .local }, // 状态迁移 + 调度耦合,迁移列 deferred(issue #3 回复)
     .{ .name = "loop", .class = .local },
     .{ .name = "kg", .class = .local },
     .{ .name = "cost", .class = .local },
     .{ .name = "models", .class = .local },
-    .{ .name = "overrides", .class = .local }, // 方言覆盖含 per-provider 校验展示,deferred
     .{ .name = "resume", .class = .local }, // 会话轴(U5/U8),显式排除见 U2 §1.5
     .{ .name = "doctor", .class = .local },
     .{ .name = "config", .class = .local },
@@ -58,6 +56,8 @@ pub const BUILTIN_VERBS = [_]VerbSpec{
     .{ .name = "btw", .class = .local },
     .{ .name = "recap", .class = .local },
     .{ .name = "agents", .class = .local },
+    .{ .name = "feedback", .class = .local },
+    .{ .name = "bug", .class = .local },
     .{ .name = "hooks", .class = .local },
     .{ .name = "permissions", .class = .local },
     .{ .name = "memory", .class = .local }, // edit 走 $EDITOR(tty),终端宏
@@ -175,6 +175,12 @@ test "parse: 内建命令与参数切分" {
 
     const h = parse("/help").command;
     try testing.expect(h.class == .local);
+
+    const b = parse("/bug the reply ignored me").command;
+    try testing.expectEqualStrings("bug", b.verb);
+    try testing.expectEqualStrings("the reply ignored me", b.args);
+    try testing.expect(b.class == .local);
+    try testing.expect(parse("/feedback").command.class == .local);
 }
 
 test "parse: 裸 exit 与 ? 特例" {

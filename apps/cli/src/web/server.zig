@@ -48,16 +48,16 @@
 //! only access control and takes no token.
 
 const std = @import("std");
-const time = @import("metacodes-internal").util.time;
-const journal_mod = @import("metacodes-internal").core.event_journal;
+const time = @import("metacodes-base").util.time;
+const journal_mod = @import("metacodes-base").util.event_journal;
 const backend_mod = @import("backend.zig");
 const submission_mod = @import("submission.zig");
-const abort_mod = @import("metacodes-internal").util.abort;
-const log = @import("metacodes-internal").util.log;
-const net = @import("metacodes-internal").platform.net;
+const abort_mod = @import("metacodes-base").util.abort;
+const log = @import("metacodes-base").util.log;
+const net = @import("platform").net;
 const web_surface = @import("metacodes-runner").web_surface;
-const http = @import("metacodes-internal").util.http;
-const util_json = @import("metacodes-internal").util.json;
+const http = @import("metacodes-base").util.http;
+const util_json = @import("metacodes-base").util.json;
 const SessionId = @import("metacodes-internal").core.session_id.SessionId;
 const wire = @import("metacodes-internal").core.protocol.wire;
 
@@ -309,7 +309,7 @@ pub const WebServer = struct {
             .version = surface.version,
             .deps = deps,
         };
-        self.accept_thread = try @import("metacodes-internal").platform.thread.spawn(.full, acceptLoop, .{self});
+        self.accept_thread = try @import("platform").thread.spawn(.full, acceptLoop, .{self});
         return self;
     }
 
@@ -393,7 +393,7 @@ pub const WebServer = struct {
             }
             // 计数在 spawn 前加(accept 线程侧):避免"已 accept 未及计数"时 stop 误判 0。
             _ = self.live_conns.fetchAdd(1, .acq_rel);
-            const t = @import("metacodes-internal").platform.thread.spawn(.full, handleConn, .{ self, conn_fd }) catch {
+            const t = @import("platform").thread.spawn(.full, handleConn, .{ self, conn_fd }) catch {
                 _ = self.live_conns.fetchSub(1, .acq_rel);
                 net.closeSocket(conn_fd);
                 continue;
@@ -986,7 +986,7 @@ fn writeError(fd: net.Socket, comptime status: []const u8, message: []const u8) 
 }
 
 /// SSE 游标来源优先级:?since=N(&epoch=E) > Last-Event-ID 头 > 0。解析与续接判定在
-/// core/event_journal.zig(`Cursor`、`EventJournal.planResume`),任何宿主共用同一规则。
+/// base 的 util/event_journal.zig(`Cursor`、`EventJournal.planResume`),任何宿主共用同一规则。
 pub fn resolveCursor(query: []const u8, head: []const u8) journal_mod.Cursor {
     if (queryParam(query, "since")) |since| return journal_mod.Cursor.fromSince(since, queryParam(query, "epoch"));
     if (headerValue(head, "last-event-id")) |raw| return journal_mod.Cursor.fromLastEventId(raw);

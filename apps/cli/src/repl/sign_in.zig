@@ -5,7 +5,7 @@ const effort_label = @import("effort_label.zig");
 pub const Effort = effort_label.Effort;
 pub const Vocabulary = effort_label.Vocabulary;
 pub const effortLabel = effort_label.label;
-pub const openKeyPage = @import("metacodes-internal").platform.browser.open;
+pub const openKeyPage = @import("platform").browser.open;
 
 pub const Status = struct {
     providers: []const Provider = &.{},

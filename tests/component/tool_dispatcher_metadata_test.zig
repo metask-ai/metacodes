@@ -347,9 +347,7 @@ const ToolResultCapture = struct {
     }
 };
 
-/// 分类层验收:dispatcher 在场时,目录无法解析的名字按 .execute 分类
-/// (default/auto 都落 ask),绝不落回按名字猜 .read 的 legacy 兜底。
-fn runUnknownNameClassification(
+fn runUnofferedTool(
     mode: core.types.PermissionMode,
 ) !struct { content: []u8, allocator: std.mem.Allocator } {
     const a = std.testing.allocator;
@@ -398,24 +396,22 @@ fn runUnknownNameClassification(
     return .{ .content = content, .allocator = a };
 }
 
-test "L2 验收③: dispatcher 在场的未知名在 auto 模式不按低风险放行" {
-    var run = try runUnknownNameClassification(.auto);
+test "L2 验收③: dispatcher 在 auto 模式下不执行未提供的低风险工具" {
+    var run = try runUnofferedTool(.auto);
     defer run.allocator.free(run.content);
-    // .execute 分类 → auto 只放行低风险(read)→ ask → 无 UI fail-closed 拒绝;若错落
-    // legacy unknown-read 会被当低风险 allow 并执行出 "does not exist" 的 UnknownTool 引导。
-    try std.testing.expect(std.mem.indexOf(u8, run.content, "permission_denied") != null);
-    // Nobody could be asked (#463): not the user's decline.
-    try std.testing.expect(std.mem.indexOf(u8, run.content, "has no way to ask for permission") != null);
+    try std.testing.expect(std.mem.indexOf(u8, run.content, "unknown_tool") != null);
+    try std.testing.expect(std.mem.indexOf(u8, run.content, "not offered in this session") != null);
+    try std.testing.expect(std.mem.indexOf(u8, run.content, "has no way to ask for permission") == null);
     try std.testing.expect(std.mem.indexOf(u8, run.content, "user declined") == null);
     try std.testing.expect(std.mem.indexOf(u8, run.content, "does not exist") == null);
 }
 
-test "L2 验收③: dispatcher 在场的未知名在 default 模式走 ask" {
-    var run = try runUnknownNameClassification(.default);
+test "L2 验收③: dispatcher 在 default 模式下在询问前拒绝未提供的工具" {
+    var run = try runUnofferedTool(.default);
     defer run.allocator.free(run.content);
-    // .execute 分类 → default ask → 无 UI fail-closed 拒绝(nobody to ask, #463)。
-    // 绝不是 .read → allow → 执行到 UnknownTool 引导。
-    try std.testing.expect(std.mem.indexOf(u8, run.content, "has no way to ask for permission") != null);
+    try std.testing.expect(std.mem.indexOf(u8, run.content, "unknown_tool") != null);
+    try std.testing.expect(std.mem.indexOf(u8, run.content, "not offered in this session") != null);
+    try std.testing.expect(std.mem.indexOf(u8, run.content, "has no way to ask for permission") == null);
     try std.testing.expect(std.mem.indexOf(u8, run.content, "does not exist") == null);
 }
 

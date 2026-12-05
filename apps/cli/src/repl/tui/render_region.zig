@@ -13,7 +13,7 @@
 //! mutex 只管"擦/画"这组动作的逻辑原子性,不用裸 writeAll(2) 绕过。
 
 const std = @import("std");
-const sync = @import("metacodes-internal").platform.sync;
+const sync = @import("platform").sync;
 const screen_mirror = @import("screen_mirror.zig");
 const app_mod = @import("metacodes-runner").app_root;
 const types = @import("metacodes-internal").types;
@@ -26,7 +26,7 @@ const session_theme = @import("session_theme.zig");
 const verbs = @import("verbs.zig");
 const StatusBar = @import("widget/status_bar.zig").StatusBar;
 const thinking_view = @import("widget/thinking.zig");
-const util_time = @import("metacodes-internal").util.time;
+const util_time = @import("metacodes-base").util.time;
 const complete = @import("../complete.zig");
 const effort_label = @import("../effort_label.zig");
 const api_keys_url_env = "METACODE_API_KEYS_URL";
@@ -410,7 +410,7 @@ pub const RenderRegion = struct {
         if (self.frame_active or self.hold_paint or self.paintPending() or self.pending_scroll.items.len > 0) return;
         if (self.resize_settles_at != null or self.anchor.awaiting != null) return;
         var buf: [64]u8 = undefined;
-        const taken = @import("metacodes-internal").platform.terminal.inputBytesTaken();
+        const taken = @import("platform").terminal.inputBytesTaken();
         self.flush(std.fmt.bufPrint(&buf, "\x1b]7717;input-taken;{d};{d};{d}\x07", .{ taken, self.rows, self.cols }) catch return);
     }
 
@@ -564,7 +564,7 @@ pub const RenderRegion = struct {
         const m = &(self.merge orelse return);
         if (!m.timer) return;
         if (m.thread == null) {
-            m.thread = @import("metacodes-internal").platform.thread.spawn(.full, timerMain, .{self}) catch {
+            m.thread = @import("platform").thread.spawn(.full, timerMain, .{self}) catch {
                 self.merge = null;
                 self.paintLocked(.as_needed, "");
                 return;
@@ -1286,7 +1286,7 @@ pub const RenderRegion = struct {
         new_rows += 1;
         w.writeAll("\r\n") catch {};
 
-        // -- issue #16 model picker:开着时独占菜单区。旧的 /model 与 /models 菜单
+        // -- issue #16 model picker:开着时独占菜单区。旧的 /models 菜单
         //    占同一块屏幕位置,同时画会互相盖掉。--
         const picker_top: u16 = new_rows;
         const picker_rows: u16 = if (self.pickerOpenLocked())
@@ -1299,14 +1299,8 @@ pub const RenderRegion = struct {
         // -- /models 两级菜单:账号 API key → 该 key 可用模型 --
         const models_menu_rows = if (menus) self.drawModelsPickerMenu(w, app, content) else 0;
         new_rows += models_menu_rows;
-        // -- /model 服务端 catalog 菜单(输入 `/model` 后立即在底部显示候选,不等提交)--
-        const model_menu_rows = if (menus and models_menu_rows == 0)
-            self.drawModelCatalogMenu(w, app, content)
-        else
-            0;
-        new_rows += model_menu_rows;
         // -- slash 命令菜单(`/` 前缀,在下边框与 footer 之间垂直列出)--
-        if (menus and models_menu_rows == 0 and model_menu_rows == 0) new_rows += self.drawSlashMenu(w, content);
+        if (menus and models_menu_rows == 0) new_rows += self.drawSlashMenu(w, content);
         // -- @-mention 文件菜单(`@token`,同位置;对齐 cc DIFF#5)--
         if (menus) new_rows += self.drawAtMenu(w, content, cursor);
 
@@ -1460,8 +1454,14 @@ pub const RenderRegion = struct {
         return rows;
     }
 
+    pub fn modelsMenuOpen(self: *RenderRegion, line: []const u8) bool {
+        self.lock();
+        defer self.unlock();
+        return complete.modelsMenuOpen(self.slashCatalog(), line);
+    }
+
     fn drawModelsPickerMenu(self: *RenderRegion, w: *std.Io.Writer, app: *const app_mod.App, content: []const u8) u16 {
-        if (!complete.modelsPickerLine(content)) return 0;
+        if (!complete.modelsMenuOpen(self.slashCatalog(), content)) return 0;
         if (app.models_picker_key_index == null) return self.drawApiKeyMenu(w, app);
         if (app.models_picker_model_index != null) return self.drawReasoningMenu(w, app);
         return self.drawModelCatalogMenuForTitle(w, app, "Models for selected API key");
@@ -1562,14 +1562,6 @@ pub const RenderRegion = struct {
         return 1;
     }
 
-    /// 输入框里正好是 `/model` 时,在下边框与 footer 之间显示启动期从服务端 `/v1/models`
-    /// probe 到的模型列表。这里故意只读 server catalog,不把内置 fallback 伪装成服务端结果。
-    fn drawModelCatalogMenu(self: *RenderRegion, w: *std.Io.Writer, app: *const app_mod.App, content: []const u8) u16 {
-        const trimmed = std.mem.trim(u8, content, " \t\r\n");
-        if (!std.mem.eql(u8, trimmed, "/model")) return 0;
-        return self.drawModelCatalogMenuForTitle(w, app, "Models from server");
-    }
-
     fn drawModelCatalogMenuForTitle(self: *RenderRegion, w: *std.Io.Writer, app: *const app_mod.App, title: []const u8) u16 {
         const th = self.theme;
         const entries = app.api_client.catalog.entries.items;
@@ -1589,7 +1581,7 @@ pub const RenderRegion = struct {
 
         if (entries.len == 0) {
             w.writeAll(ansi.clear.line) catch {};
-            w.print("  {s}server model list unavailable; press Enter for local model groups{s}", .{ th.dim, th.reset }) catch {};
+            w.print("  {s}server model list unavailable{s}", .{ th.dim, th.reset }) catch {};
             w.writeAll("\r\n") catch {};
             return rows + 1;
         }
@@ -3972,15 +3964,15 @@ const MergeFixture = struct {
     /// `merge` false keeps the default paint-through region.
     fn init(f: *MergeFixture, merge: bool) !void {
         const a = std.testing.allocator;
-        const ppaths = @import("metacodes-internal").platform.paths;
-        const util_fs = @import("metacodes-internal").util.fs;
+        const ppaths = @import("platform").paths;
+        const util_fs = @import("metacodes-base").util.fs;
         f.home = util_fs.testing.perPidDir(&f.home_buf, "cc-zig-merge-window");
-        _ = @import("metacodes-internal").platform.fs.mkdir(f.home.ptr, 0o755);
+        _ = @import("platform").fs.mkdir(f.home.ptr, 0o755);
         f.old_home = std.c.getenv("HOME");
         ppaths.setEnv("HOME", f.home.ptr);
         ppaths.setEnv("METACODES_NO_PROBE", "1");
         f.app_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        f.io_rt = @import("metacodes-internal").platform.signal.threadedIo(a, .{});
+        f.io_rt = @import("platform").signal.threadedIo(a, .{});
         f.app = try app_mod.App.init(f.app_arena.allocator(), f.io_rt.io(), .{ .model = "claude-sonnet-4-20250514" }, "test-key");
         f.out = .init(a);
         f.r = RenderRegion.init(a, -1, theme_mod.select(.monochrome, .none), .none);
@@ -3996,9 +3988,9 @@ const MergeFixture = struct {
         f.app.deinit();
         f.io_rt.deinit();
         f.app_arena.deinit();
-        const ppaths = @import("metacodes-internal").platform.paths;
+        const ppaths = @import("platform").paths;
         if (f.old_home) |h| ppaths.setEnv("HOME", h) else ppaths.unsetEnv("HOME");
-        @import("metacodes-internal").util.fs.testing.rmrfBestEffort(f.home);
+        @import("metacodes-base").util.fs.testing.rmrfBestEffort(f.home);
     }
 
     /// Frames that drew the region (each is one DEC 2026 synchronized update).

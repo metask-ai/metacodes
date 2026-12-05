@@ -28,14 +28,40 @@ accepts `outline=true` for one file. For captured output, page with ReadArtifact
 using the returned artifact ID and next offset. Embedded hosts can opt in to
 Bash for workspace searches. The minimal profile provides Read.
 
+Embedded Sessions can select `ListMcpResourcesTool` and `ReadMcpResourceTool`
+in their existing tool lists. They share the CLI resource implementation; a
+Host-connector Session reaches resources only on its selected MCP servers.
+An unoffered tool returns `unknown_tool` before asking for permission, including
+`Write` when the Host offers only `ApplyPatch`.
+A sealed Skill gateway forwards remote tool calls to the client, whose tool
+directory and permission rules remain authoritative.
+
 The CLI's `/tools` listing uses the session's teams, TinyKG and preview
 switches. Zig callers can use `tools.ToolEntry.offeredIn(tools.ToolOffer)`
 to apply these built-in offer gates, including platform registration.
 ToolSearch additionally applies the request, policy and provider capability
 filters; name resolution keeps teams and TinyKG names available.
 
-On Windows, when the Bash tool runs PowerShell or cmd because Git Bash is not
-installed, the CLI and the Zig `AgentRuntime`'s default `coding` and
+Zig source callers share the CLI's `/btw` and `/recap` construction from an
+idle Conversation through `ephemeral_query.buildPrompt`: a
+`Query.side_question` carries its question,
+and `Query.recap` requires at least two Conversation records. The returned
+prompt labels injected user-role text as `Host` and preserves the CLI's bytes.
+`ephemeral_query.run` executes that prompt in one child turn using the supplied
+provider, tools, permission context and abort signal, without adding a system
+prompt or initial context. Free both returned byte slices with their allocator.
+
+ABI interactive hosts append idle text/image input through
+`session_control.append_input` and continue existing history with
+`RUN_INPUT_CONTINUE_HISTORY`, preserving the shared Run pipeline without a
+placeholder message. Optional `on_pending_input` peeks at pending Host commands
+inside the synchronous Run's background completion wait. A positive result
+ends the wait normally and leaves both input and completion notifications
+unconsumed. Successful shell history is saved after budget acceptance when
+transcript persistence is enabled.
+
+On Windows, when the Bash tool runs PowerShell or cmd because neither Git
+Bash nor the BusyBox shipped beside the executable is available, the CLI and the Zig `AgentRuntime`'s default `coding` and
 `offline-coding` profiles add `Grep` and `Glob`, provided ripgrep resolves.
 They run the bundled ripgrep, are read tools like Read (no approval inside the
 workspace), return `No matches found` for an empty search and report a ripgrep
@@ -46,6 +72,13 @@ ripgrep resolves. After `RG_BIN`, the resolver looks beside the loaded
 AgentCore library before `PATH`, so the ripgrep that the Python wheel, the
 Node prebuild and the AgentCore bundle (`bin/rg`) carry is used even when the
 user has another on `PATH`; `RG_BIN` selects a different one.
+
+Per-Run host policy uses the optional Session table tail
+`run_input_constrained`. Its owned descriptor overlays process gates and tool
+ceilings for one Run, and carries a retained callback at the real request
+boundary. It preserves the old RunOptions/callback layouts and Session state.
+See [Per-Run constraints](AGENTCORE_BINARY_ABI.md#per-run-constraints-revision-30)
+for inheritance, background ownership and the four SDK adapters.
 
 ## Compatibility matrix
 
@@ -211,6 +244,11 @@ authorization page does, ends Metask's browser sign-in and `metacodes mcp
 login` as it ends `login --provider <id>`'s OAuth: each says what the
 server said and stores nothing (#749).
 
+With a session stored, the sign-in replaces it only when asked: at a
+terminal `metacodes login` and `metacodes login --provider metask` say a
+sign-in is stored and change nothing unless given `--reauth`, and `/login`
+and `/login metask` replace it only after *Sign in again* or with `--reauth`
+(#1053); without a terminal the commands behave as before.
 Every Metask sign-in that replaces a stored session (this one, `metacodes
 login`, `/login`, `/login metask`) revokes the replaced one at
 `$METASK_SITE_URL/api/oauth/revoke`, as `metacodes logout` revokes the current
@@ -250,6 +288,13 @@ Completed and failed requests are appended as one NDJSON record to
 `$HOME/.metacodes/ledger/metask.ndjson` (or `METACODES_LEDGER_DIR`), with
 server-reported usage only, local/server request ids, HTTP status, retry
 attempt, outcome, and elapsed time. `metacodes ledger metask` prints the file.
+AgentCore Sessions and `metacodes -p` enable this ledger with the shared
+`api_metask_oauth.usesGateway(allocator, state_root, base_url)` Zig helper:
+the address must equal the Metask gateway origin or start with that origin
+followed by `/`. `METASK_GATEWAY_URL` takes precedence over the stored Metask
+sign-in's gateway. The provider profile's name does not select the ledger;
+`metask_ledger.protocolFor` still selects the protocol name. The interactive
+CLI keeps its provider-name rule until its migration to AgentCore.
 The schema-1 keys are `ts` (unix milliseconds), `session_id`, `provider_id`,
 `protocol`, `model`, `local_request_id`, `server_request_id`, `http_status`,
 `outcome`, `retry_attempt`, `input_tokens`, `output_tokens`,
@@ -273,7 +318,7 @@ normative model; the entry points are:
 | `<state root>/.env` | the install's local configuration ([LOCAL_CONFIG.md](LOCAL_CONFIG.md)), read once at start and never `setenv`: a layer below the process environment for the names it may set — every registered profile's `env_aliases`, the variables `config.json` names (`providers.<id>.credentials[].env`, `provider_catalogs.<id>.credential_env`), `METACODES_PROVIDER`, `METACODES_MODEL`, `METACODES_PRESET`; a provider's aliases are read from it only when the environment sets none of them. Request addresses (`METACODES_BASE_URL`, `METASK_GATEWAY_URL`, `METASK_SITE_URL`, `METACODES_KEY_CHECK_URL`, `METACODES_KG_URL`, any `*_URL`) are refused; other names are ignored with one warning listing them. Its `METACODES_PRESET`, else its `METACODES_PROVIDER` (else the one provider whose key it holds), applies only when no flag or environment variable names a provider or a preset, the working directory remembers no preset, no `global_selection` is stored and no Metask sign-in exists (`--api-key`, `METASK_API_KEY`, a key or older sign-in in `auth.json`, the Metask session `oauth/metask.json`); keys of several providers and no name choose none, and the run lists them. A `.env` anywhere else, the working directory included, is never read. `metacodes install` writes `<state root>/.env.example` on every install and upgrade and never touches `.env` |
 | no credential at all | the interactive TUI opens without a model (#484): its banner reads `not set — /login, or configure .env`; a prompt, `/retry`, `/edit <n>`, `/init`, `/commit`, `/review`, `/btw`, `/recap` and a Skill are refused with a note before any request is assembled; nothing is probed; no session directory is made until a route binds (`/model`, `/login`). A Metask sign-in in `auth.json` older than #527 with no key and model chosen opens it the same way, and so does a provider named by `--provider`, `--offer`, `METACODES_PROVIDER`, a preset or `.env` that has no credential: the note names that provider's variables, and no other provider is used in its place (#485). `-p`, `-`, `serve`, `--web` and a REPL whose input is a pipe exit non-zero with the sign-in hint (or the named provider's help) instead. The banner names where a bound route's credential came from (`· Metask`, `· from .env`, `· from shell`, `· saved key`, `· signed in`, `· --api-key`) |
 | stored default without a credential | a `global_selection` whose provider has no credential (a Metask one: no Metask session, no Metask key and no key in `auth.json`; a stored Metask route the session authenticates runs at the session's gateway, never at the compiled endpoint with the session's token, #527) is passed over for the levels below it, with one notice: `The default model, <provider> · <model>, has no key or sign-in; this session uses <model> · <origin>.` (under the TUI's banner, else on stderr) (#485) |
-| `metacodes logout` | revokes the Metask session at `$METASK_SITE_URL/api/oauth/revoke` (bounded; a failure is reported and the local sign-out goes on), removes both Metask sign-ins (`auth.json`, `oauth/metask.json` with its refresh token) and a key stored with `login --provider metask`, forgets a stored default that resolves to Metask, and says which it removed; `METASK_API_KEY` left in the shell or `.env` is named, never removed. `logout --provider metask` is the same (#499) |
+| `metacodes logout` | revokes the Metask session at `$METASK_SITE_URL/api/oauth/revoke` (bounded; a failure is reported and the local sign-out goes on), removes both Metask sign-ins (`auth.json`, `oauth/metask.json` with its refresh token) and a key stored with `login --provider metask`, forgets a stored default that resolves to Metask (one on a model the Metask gateway serves is found in the copy of its list kept on this machine, else in the list it serves, before the session is revoked), and says which it removed; `METASK_API_KEY` left in the shell or `.env` is named, never removed. `logout --provider metask` is the same (#499) |
 | `--channel <id>` | narrow to one endpoint/region/plan/account binding |
 | `--offer <offer-id>` | pin one exact reproducible route |
 | `--base-url <url>` | validated against the selected profile and route policy before any request URL is built |
@@ -337,6 +382,12 @@ is confirmed on any device, then the model and reasoning level are chosen,
 and the sign-in is stored and used as `/login`'s (#527). In an SSH session
 `/login` alone asks which way, the device grant selected, and says why;
 `/login --no-browser` keeps the browser sign-in there (#722).
+With a Metask session stored, `/login` and `/login metask` open on a step
+that says so, with the model and reasoning level of a session running on it:
+Keep this sign-in (selected; Esc also keeps it), Sign in again, or Sign out (as
+`/logout`); `--reauth` goes straight to signing in again (#1053). After
+Metask refused the sign-in in this session, or the session started without
+it, the step says so and *Sign in again* is selected.
 `/login <id> [--device-code] [--no-browser] [--client-id <client>]` starts
 another provider's sign-in directly; it
 runs the kernel OAuth flow on a worker thread (`Esc` cancels it) and stores
@@ -357,7 +408,15 @@ the reasoning level, and about how much of the input window the conversation
 fills, counted as the provider's measured prompt tokens of the last request
 plus an estimate of the messages added since (the conversation's own estimate
 when no request has reported usage). A session with no model prints `Model:
-not set — /login, or configure .env` and nothing else.
+not set — /login, or configure .env` in place of all of these. The permission
+mode, the number of Skills and MCP servers, and the path of `config.json`
+follow either way. `/config` prints the same; `/config path` prints only the
+path.
+
+The `/` menu, `/help` and the "Did you mean" suggestion leave out `/tools`,
+`/providers`, `/alias`, `/config` and `/loop`; typed in full, each is listed
+and runs as before. `/teamwork` is listed only while the `teamwork` preview
+feature is on.
 
 The picker lists only routes a commit can apply as they are (#488): a route is
 listed when a credential resolves for it now, by the same resolution a commit
@@ -403,12 +462,17 @@ share one input pipeline (`apps/cli/src/session_intent.zig` + `apps/cli/src/sess
   a prompt. The verb table is the single registry — hosts do not parse slash
   commands themselves.
 - **Service verbs** (equivalent across hosts): `/model use <id>`, `/mode
-  [name]`, `/effort <level>`, `/compact`, `/add-dir <path>`, `/theme <v>`,
+  [name]`, `/effort <level>` (a level the current route declares, or any
+  level when the route has no catalog entry), `/compact`, `/add-dir <path>`, `/theme <v>`,
   `/vim`, `/retry`, `/edit <n> <text>`, `/commit`, `/review`, `/init`, plus
-  prompt and `!cmd` submission. Web/daemon reach them via `POST /command`
+  prompt and `!cmd` submission; `/mode` alone reports the mode in force and
+  changes nothing. Web/daemon reach them via `POST /command`
   (queued to the driver thread; result arrives as a `command_result` journal
   event, run-producing commands then execute a normal agent run). Display-only verbs (`/help`,
   `/tools`, …) are terminal-rendered; web/daemon report them as unsupported.
+  `/add-dir` takes an existing directory (a relative path is read from the
+  session's working directory) and records its absolute path; a missing path
+  or a file is refused with `FileNotFound` or `NotDir`.
 - **Run assembly.** `session_service.buildRunOptions` is the only place App
   state is projected into `agent_loop.Options`; hosts add only host-specific
   fields (UI requester, run-control observers, budgets).
@@ -867,8 +931,12 @@ appears. Flag removals or semantic changes require a changelog entry.
 
 Feedback goes to `https://support.metask-ai.com` (`POST /v1/feedback`).
 `METACODES_FEEDBACK_URL` names another origin: `https://`, or `http://` to
-this machine only. Each report carries its own `Idempotency-Key`, and a
-signed-in Metask session's unexpired access token as `Authorization: Bearer`.
+this machine only. Each report carries its own `Idempotency-Key`. A
+signed-in Metask session's unexpired access token goes along as
+`Authorization: Bearer` only when the report goes to the built-in origin: a
+token goes only to the server it belongs to, so a report sent to the origin
+`METACODES_FEEDBACK_URL` names carries none, and the token is never refreshed
+for a report.
 Every report carries the environment as `client`: `product`, `version`,
 `commit`, `dirty`, `os`, `arch`, `terminal` (`TERM_PROGRAM`, else `TERM`), and
 the labels of the `model` and `provider` in use.
@@ -877,7 +945,7 @@ the labels of the `model` and `provider` in use.
 |---|---|
 | `/feedback [text]` | sends `kind=suggestion` with the text (asked for when not given) and prints the report id |
 | `/bug [text]` | asks for a description when not given, then whether to attach this session. Attaching shows `transcript.jsonl`, `meta.json` and `spans.jsonl` of the session directory with their sizes and the lines where secrets were masked, and uploads them only after a second yes. Secrets are masked with the shapes `model_error` masks (key prefixes such as `sk-`, `Bearer` tokens, `api_key=`/`token:`-style values). A line that is JSON is masked inside its decoded string values, JSON nested in a string included, and the value of a field named like a secret (`api_key`, `token`, `password`, …) is replaced; the record is written back as valid JSON. Sends `kind=bug` and prints the report id. A refused upload (a 413 included) or an unreachable service offers the same report as a zip, `<state root>/feedback/metacodes-feedback-<key>.zip` (`report.json` and `files/<name>`) |
-| model failure | a turn the TUI ends with `api_error` sends `kind=error` in the background with the environment and `diagnostics`: `stop_reason`, `category`, `retry`, `code`, `http_status`, `request_id`, `attempts`. No message, description or session content is sent. The first such failure of a session adds `To report this with the session attached, use /bug.` under the error. Leaving the TUI waits up to 3 s for a report still being sent |
+| model failure | a turn the TUI ends with `api_error` sends `kind=error` in the background with the environment and `diagnostics`: `stop_reason`, `category`, `retry`, `code`, `http_status`, `request_id`, `attempts`. No message, description or session content is sent. A session sends the same report once, and at most 16 different ones; a new session (`/clear`, `/resume`) starts over. The first such failure of a session adds `To report this with the session attached, use /bug.` under the error. Leaving the TUI waits up to 3 s for a report still being sent |
 | `METACODES_ERROR_REPORTS=off` | turns the background error reports off (`0`, `false` and `no` too); `/feedback` and `/bug` stay available |
 | `metacodes feedback reproduce <FB-id \| report.zip> [--no-resume]` | for maintainers: downloads `GET /api/reports/<id>/bundle` with `METACODES_FEEDBACK_TOKEN` as the Bearer token (or reads a local zip of the same layout), prints the report's kind, version, commit, platform, model, provider, diagnostics and description, refuses a bundle with any entry other than `report.json` and `files/<name>` before extracting it, restores `files/transcript.jsonl` and `files/meta.json` as a new session of the working directory, and resumes it with `--resume` on the reported model. `--no-resume` stops after the restore and prints the `--resume` command. Exit 1 when the report has no session or cannot be fetched, 2 for invalid arguments |
 
@@ -1378,6 +1446,19 @@ The `--uds` transport of `serve` is not HTTP and takes no token: its access
 control is the socket file's mode 0600 (owner only).
 
 ## Zig source embedding
+
+`ToolContext.childEnv()` captures the inherited execution environment. Pass it
+as `subagent.SpawnOptions.env`, `agent_job_registry.SpawnParams.env`, or the
+Skill activation's `ExecuteOptions.env`. These replace the separate sandbox,
+path, artifact, journal, metrics, knowledge-graph and model-tier fields on those spawn options.
+`ChildEnvironment.with(.{ .cwd_abs = worktree_path, .resolve_relative_paths = true })`
+overrides a worktree's location while preserving the other inherited fields.
+Background jobs and in-process teammates copy environment paths into their own
+storage and borrow session-owned sandbox, journal, metrics and model-tier pointers.
+The environment carries the parent knowledge-graph client as a source; the child
+run clones it into a separate client with the same store and project identity.
+This is a Zig source API migration; tool schemas, wire formats and the C ABI
+retain their existing layouts.
 
 `src/lib.zig` exports the UI-neutral core. In a consumer, these types are reached
 through the module namespaces `mc.agent_session.AgentRuntime`,
@@ -1882,7 +1963,8 @@ leaving every Host to rebuild them:
   `snapshot().cron_jobs` lists them oldest first, each a
   `session_host.CronJob`: `id` (a `CronJobId`, the 12 hex digits
   `CronCreate` gave the model), `next_fire_unix` (unix seconds) and
-  `schedule`, `.once` or `.recurring` with its cron expression; the prompt
+  `schedule`, `.once` or `.recurring` with its cron expression, and
+  `dynamic_wakeup`, true only for the current dynamically scheduled wakeup; the prompt
   stays with the model. The list is as of the last time the Session was
   between Runs: a job a Run creates or deletes shows from its `run_done` on,
   and a one-shot job is gone once it fired. `command(.{ .cancel_cron_job =
@@ -2099,21 +2181,51 @@ See [LIB_API.md](LIB_API.md) for the dependency/build wiring and
 
 ## AgentCore binary embedding
 
+Hosts explicitly connect configuration MCP with `mcp->connect_configured` and
+enable the Session's `configured_mcp` policy. Repeated calls retry connections,
+optionally forcing one `server`; Runs retain immutable connection snapshots.
+Sessions of one Runtime share server state. `EnterWorktree` and `ExitWorktree`
+switch only the calling Session's working root, including relative file and
+Bash operations. The [ABI behavior table](AGENTCORE_BINARY_ABI.md#defaults-compared-with-the-cli)
+also records the retained differences: background approval requests are denied,
+and a Teamwork interview cannot yet be cancelled through the ABI.
+
 Zig hosts decode auth logout and token-import JSON with
 `decodeAuthLogoutResult` and `decodeAuthImportResult`. Their owned results
 expose typed outcomes, notices and enums; missing required fields and unknown
 enum values fail decoding. Release each result with `deinit`.
 
+Provider and MCP administration refusals decode with `decodeProviderRefusal`
+and `decodeMcpRefusal`. Their `error` fields are `ProviderRefusalKind` and
+`McpRefusalKind` enums; unknown reasons fail decoding. Optional diagnostic
+fields remain available, and each owned result is released with `deinit`.
+
 The source-free bundle is one coordinate root: `sdk/metask/agentcore.h`
 (C11/C++17), the `sdk/zig` and `sdk/rust` bindings, one target-specific static
 library, the manifest-pinned ripgrep runtime asset, and a manifest whose file
 allow-list and SHA-256 values are mandatory. Consumers call only
-`metask_agentcore_get_api(METASK_AGENTCORE_ABI_V1)` and must validate ABI revision 30,
+`metask_agentcore_get_api`: argument `METASK_AGENTCORE_ABI_V1` preserves the
+original table sizes; `METASK_AGENTCORE_ABI_V1_EXTENSIONS` negotiates optional
+table tails with fallback to the original profile. Both require ABI revision 30,
 the exact 144-byte root, all fifteen mandatory typed tables, reserved zeros, function
 slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.
-What the fifteen tables cover, signing in and out through the `auth` table, provider configuration through the `provider` table, model offers through the `models` table, MCP, Skill and agent management, saved sessions through the `transcript` table, background jobs through the `jobs` table, team mail, the knowledge graph through the `kg` table, Teamwork snapshots, the run policy, shell commands, background requests and hooks, provider protocol selection, the `on_event`
-observation stream and its visible-output tags, input submitted to an active
+Agent job list/describe/cancel include the existing bounded `current_tool` and
+`current_tool_input` snapshots. New libraries supply strings, including known
+empty values; missing fields from older libraries remain unknown. Finished jobs
+retain the last action, so Hosts consider status before rendering activity.
+
+The extension profile's optional `session_control.initialize` accepts an independent
+state descriptor over the existing create/restore configs, imports canonical Goal
+identity and usage, and can bind restored committed history to transcript recording.
+Its optional `export_state` companion saves raw history and compact positions as
+opaque schema-2 bytes; the old exporter retains its bounded model projection.
+The original restore config remains 64 bytes and its default still writes no files.
+What the fifteen tables cover, signing in and out through the `auth` table, provider configuration through the `provider` table, model offers through the `models` table, MCP, Skill and agent management, fresh sessions under a Host-chosen `new_session_id`, saved sessions through the `transcript` table, background jobs and the Session task ledger (`list_tasks`) through the `jobs` table, team mail, the knowledge graph through the `kg` table, Teamwork runs, the run policy, shell commands, background requests and hooks, provider protocol selection, the `on_event`
+observation stream and its visible-output tags, stopping and joining background
+work while retaining the readable Session (`jobs->stop_all`), independent
+diagnostic/extended observation flags and idle event pumping
+(`session_control->poll_events`), input submitted to an active
 Run (`session->submit_input`, the `input_adopted` event and the `RunResultV1`
 input counts), automatic compaction inside a Run (the model window, a
 provider's context-window refusal and checkpoint capacity each compact the
@@ -2219,10 +2331,12 @@ up; the Run is not cut off. `AgentSession` owns a goal (`setGoal`,
 is the same core `swarm` seam: with `RuntimeConfigV1.enable_teams` the lead and
 member Sessions carry a `SessionHostConfigV1.team`, delegation records a spawn
 request the Host fulfils, and the `team` table's `describe` and `poll` read the
-roster and take a teammate's reply. The CLI's `/goal` and `/loop` use the
-same rules, and every CLI entry point - REPL, web, daemon, forked Skills,
-headless - charges the App's goal through `session_service.buildRunOptions` and
-writes goal.json when it changes.
+roster and take a teammate's reply. The CLI's `/goal` uses the same rules;
+`/goal run [n]` continues toward the goal for up to n turns and `/goal stop`
+ends that (`/loop on [n]` and `/loop off` still do the same). Every CLI entry
+point - REPL, web, daemon, forked Skills, headless - charges the App's goal
+through `session_service.buildRunOptions` and writes goal.json when it
+changes.
 
 ## Errors and ownership
 

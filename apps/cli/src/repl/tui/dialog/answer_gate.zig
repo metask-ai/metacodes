@@ -1,6 +1,6 @@
 const std = @import("std");
-const platform_term = @import("metacodes-internal").platform.terminal;
-const util_time = @import("metacodes-internal").util.time;
+const platform_term = @import("platform").terminal;
+const util_time = @import("metacodes-base").util.time;
 const input_mod = @import("../../input.zig");
 
 pub const Timing = struct {

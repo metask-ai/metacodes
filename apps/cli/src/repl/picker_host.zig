@@ -26,7 +26,7 @@ const ui_state = @import("tui/ui_state.zig");
 const picker_mod = @import("metacodes-runner").model_picker;
 const view_mod = @import("model_picker_view.zig");
 const state_env = @import("metacodes-runner").app.state_env;
-const util_time = @import("metacodes-internal").util.time;
+const util_time = @import("metacodes-base").util.time;
 const RenderRegion = @import("tui/render_region.zig").RenderRegion;
 
 pub const Key = picker_mod.Key;

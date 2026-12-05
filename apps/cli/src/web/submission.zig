@@ -21,7 +21,7 @@
 
 const std = @import("std");
 const host_queue = @import("metacodes-internal").core.host_queue;
-const sync = @import("metacodes-internal").platform.sync;
+const sync = @import("platform").sync;
 const types = @import("metacodes-internal").types;
 const permission_names = @import("../permission_names.zig");
 

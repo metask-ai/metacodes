@@ -18,6 +18,7 @@ pub const Outcome = enum {
     no_change,
     degraded,
     aborted,
+    budget,
     /// The committer's owner declined the replacement at the commit point
     /// (a budget guard): nothing was replaced, and the refusal is the
     /// owner's to report. Never produced by the default committer.
@@ -184,17 +185,6 @@ pub fn run(
     ) catch return error.OutOfMemory;
     defer preview.deinit();
     const before_active = preview.conversation.activeMessages().len;
-    if (options.request_gate) |gate| {
-        if (!gate.allows())
-            return terminal(
-                .aborted,
-                before_tokens,
-                before_tokens,
-                0,
-                before_active,
-                .{},
-            );
-    }
     const SummaryContext = struct {
         allocator: std.mem.Allocator,
         provider: provider_mod.Provider,
@@ -203,25 +193,31 @@ pub fn run(
         task_anchor: ?[]const u8,
         preserve_user_prompts_tokens: usize,
         usage: UsageDelta = .{},
-        aborted: bool = false,
+        stopped: ?enum { aborted, budget } = null,
+        gate: ?request_gate.Gate,
         degraded: bool = false,
         summary_request: ?SummaryRequest = null,
 
         fn summarize(self: *@This(), drop_msgs: []const msg.Message) ?[]u8 {
             const started_ns = util_time.nowNs();
-            const result = compact_summary.summarizeAbortable(
+            const result = compact_summary.summarizeAbortableWithGate(
                 self.allocator,
                 self.provider,
                 drop_msgs,
                 self.model_override,
                 self.abort,
                 &self.usage,
-            ) catch {
+                self.gate,
+            ) catch |err| {
+                if (err == error.RequestBudgetDenied) {
+                    self.stopped = .budget;
+                    return null;
+                }
                 self.summary_request = .{
                     .elapsed_ms = elapsedMs(started_ns),
                     .outcome = .aborted,
                 };
-                self.aborted = true;
+                self.stopped = .aborted;
                 return null;
             };
             const summary = result orelse {
@@ -267,6 +263,7 @@ pub fn run(
         .provider = provider,
         .abort = abort,
         .model_override = options.model_override,
+        .gate = options.request_gate,
         .task_anchor = options.task_anchor,
         .preserve_user_prompts_tokens = options.preserve_user_prompts_tokens,
     };
@@ -275,9 +272,9 @@ pub fn run(
         &summary_ctx,
         SummaryContext.summarize,
     ) catch return error.OutOfMemory;
-    if (summary_ctx.aborted or abort.isAborted()) {
+    if (summary_ctx.stopped != null or abort.isAborted()) {
         var report = terminal(
-            .aborted,
+            if (summary_ctx.stopped == .budget) .budget else .aborted,
             before_tokens,
             before_tokens,
             0,

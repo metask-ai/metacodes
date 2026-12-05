@@ -416,9 +416,6 @@ pub fn maskFailure(out: *MaskedFailure, raw: []const u8, credential: ?SecretPrin
     return out.slice();
 }
 
-/// Text cut at a bound can end in part of the credential, which no longer
-/// matches its print. Such a part is shorter than the credential, so dropping
-/// that many bytes from the end removes it, whatever the text was.
 pub const Redacted = struct {
     text: []u8,
     hit_lines: []u32,
@@ -530,6 +527,9 @@ fn redactText(arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}!?[]
     return if (hit) out.items else null;
 }
 
+/// Text cut at a bound can end in part of the credential, which no longer
+/// matches its print. Such a part is shorter than the credential, so dropping
+/// that many bytes from the end removes it, whatever the text was.
 pub fn withoutCutCredential(text: []const u8, credential: ?SecretPrint) []const u8 {
     const print = credential orelse return text;
     return text[0..text.len -| (print.len - 1)];

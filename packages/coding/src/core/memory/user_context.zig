@@ -51,6 +51,7 @@ pub const BuildOptions = struct {
     now: ?i64 = null,
     /// The zone the date is in; null = the process's zone (time_context.systemZone).
     zone: ?time_context.Zone = null,
+    date: bool = true,
 };
 
 /// 构建 user-context 文本(owned)。日期段总在(issue #276);CLAUDE.md 链、AutoMem、KG 段
@@ -66,6 +67,7 @@ pub fn build(allocator: std.mem.Allocator, opts: BuildOptions) ![]u8 {
     const has_chain = chain.len > 0;
     const has_mem = !disabled and opts.auto_mem.len > 0;
     const has_kg = !disabled and opts.kg_summary.len > 0;
+    if (!opts.date and !has_chain and !has_mem and !has_kg) return allocator.alloc(u8, 0);
 
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
@@ -100,13 +102,15 @@ pub fn build(allocator: std.mem.Allocator, opts: BuildOptions) ![]u8 {
     // currentDate: the date this session started on, with its zone. A later
     // date reaches the model as a notice in that turn (time_context.Announcer),
     // so this first message - and the cache behind it - never moves.
-    const now = opts.now orelse time.nowUnix();
-    const zone = opts.zone orelse time_context.systemZone(now);
-    const today = try time_context.today(allocator, now, &zone);
-    defer allocator.free(today);
-    try out.appendSlice(allocator, "# " ++ time_context.label ++ "\n");
-    try out.appendSlice(allocator, today);
-    try out.appendSlice(allocator, "\n");
+    if (opts.date) {
+        const now = opts.now orelse time.nowUnix();
+        const zone = opts.zone orelse time_context.systemZone(now);
+        const today = try time_context.today(allocator, now, &zone);
+        defer allocator.free(today);
+        try out.appendSlice(allocator, "# " ++ time_context.label ++ "\n");
+        try out.appendSlice(allocator, today);
+        try out.appendSlice(allocator, "\n");
+    }
 
     try out.appendSlice(allocator,
         \\

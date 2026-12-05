@@ -6,6 +6,7 @@
 
 comptime {
     _ = @import("component/provider_offer_test.zig");
+    _ = @import("component/abi_cli_parity_test.zig");
     _ = @import("component/metask_api_key_picker_test.zig");
     _ = @import("component/credential_route_scope_test.zig");
     _ = @import("component/token_renewal_test.zig");
@@ -18,6 +19,7 @@ comptime {
     _ = @import("component/provider_key_login_test.zig");
     _ = @import("component/custom_providers_cli_test.zig");
     _ = @import("component/session_import_cli_test.zig");
+    _ = @import("component/runner_forward_test.zig");
     _ = @import("component/openrouter_login_test.zig");
     _ = @import("component/kimi_code_provider_test.zig");
     _ = @import("component/plugin_runtime_test.zig");
@@ -85,6 +87,7 @@ comptime {
     _ = @import("component/serve_sessions_test.zig");
     _ = @import("component/swarm_process_test.zig");
     _ = @import("component/session_api_parity_test.zig");
+    _ = @import("component/slash_command_fixes_test.zig");
     _ = @import("component/config_diagnostics_test.zig");
     _ = @import("component/workspace_root_refresh_test.zig");
     _ = @import("component/worktree_root_test.zig");

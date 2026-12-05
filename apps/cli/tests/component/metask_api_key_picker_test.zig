@@ -703,3 +703,91 @@ fn waitForRequests(server: *harness.MockServer, count: usize) !void {
         std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake) catch {};
     }
 }
+
+test "L2 metask api-key route: /effort takes only the levels the route declares, in the TUI and the web/daemon service alike" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const allocator = case.arena.allocator();
+
+    const bodies = [_][]const u8{ON_OFF_GATEWAY_MODELS};
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const messages_url = try allocator.dupeZ(u8, try server.urlOwned(allocator));
+
+    const argv = [_][*:0]const u8{ "metacodes", "--base-url", messages_url.ptr, "--model", "glm-5.3-flash" };
+    const config = try case.config(&argv);
+    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+    defer io_runtime.deinit();
+    const app = try App.init(std.testing.allocator, io_runtime.io(), config, SESSION_KEY);
+    defer app.deinit();
+
+    const levels = app.routeReasoningLevels() orelse return error.NoRouteLevels;
+    try std.testing.expect(levels.eql(.initMany(&.{ .low, .high, .max })));
+
+    const before = app.config.reasoning_effort;
+    var svc = cc.session_service.SessionService.init(app);
+    try std.testing.expect(!svc.setReasoningEffort(.medium).ok);
+    try std.testing.expectEqual(before, app.config.reasoning_effort);
+    const refused = cc.session_service.execLine(&svc, allocator, "/effort medium");
+    try std.testing.expectEqual(cc.session_service.CommandOutcome.Kind.err, refused.outcome.kind);
+    try std.testing.expectEqual(before, app.config.reasoning_effort);
+
+    const accepted = cc.session_service.execLine(&svc, allocator, "/effort max");
+    try std.testing.expectEqual(cc.session_service.CommandOutcome.Kind.reasoning_changed, accepted.outcome.kind);
+    try std.testing.expectEqual(core.types_mod.ReasoningEffort.max, app.config.reasoning_effort.?);
+    try std.testing.expect(svc.setReasoningEffort(.low).ok);
+    try std.testing.expectEqual(core.types_mod.ReasoningEffort.low, app.config.reasoning_effort.?);
+}
+
+test "L2 metask api-key route: /effort on a model that takes no level is refused, and the next request carries none" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const allocator = case.arena.allocator();
+
+    const bodies = [_][]const u8{ GATEWAY_MODELS, END_TURN_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const messages_url = try allocator.dupeZ(u8, try server.urlOwned(allocator));
+
+    const argv = [_][*:0]const u8{ "metacodes", "--base-url", messages_url.ptr, "--model", "kimi-k3" };
+    const config = try case.config(&argv);
+    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+    defer io_runtime.deinit();
+    const app = try App.init(std.testing.allocator, io_runtime.io(), config, SESSION_KEY);
+    defer app.deinit();
+
+    const levels = app.routeReasoningLevels() orelse return error.NoRouteLevels;
+    try std.testing.expectEqual(@as(usize, 0), levels.count());
+
+    var svc = cc.session_service.SessionService.init(app);
+    try std.testing.expect(!svc.setReasoningEffort(.high).ok);
+    const refused = cc.session_service.execLine(&svc, allocator, "/effort high");
+    try std.testing.expectEqual(cc.session_service.CommandOutcome.Kind.err, refused.outcome.kind);
+
+    const captured = try sendOneTurn(app, server);
+    try std.testing.expectEqualStrings("\"kimi-k3\"", captured.jsonField("model").?);
+    try std.testing.expect(captured.jsonField("thinking") == null);
+    try std.testing.expect(captured.jsonField("output_config") == null);
+}
+
+test "L2 metask api-key route: /effort with no catalog entry for the route takes any level, as before" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const allocator = case.arena.allocator();
+    try case.setEnv("METACODES_NO_PROBE", "1");
+
+    const argv = [_][*:0]const u8{ "metacodes", "--base-url", "http://127.0.0.1:9/v1/messages", "--model", "claude-sonnet-4-6" };
+    const config = try case.config(&argv);
+    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+    defer io_runtime.deinit();
+    const app = try App.init(std.testing.allocator, io_runtime.io(), config, SESSION_KEY);
+    defer app.deinit();
+
+    try std.testing.expect(app.routeReasoningLevels() == null);
+    var svc = cc.session_service.SessionService.init(app);
+    try std.testing.expect(svc.setReasoningEffort(.high).ok);
+    try std.testing.expectEqual(core.types_mod.ReasoningEffort.high, app.config.reasoning_effort.?);
+}

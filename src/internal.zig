@@ -6,6 +6,7 @@ pub const permission_root = @import("metacodes-guard").permission_root;
 pub const platform = @import("platform");
 pub const tools_root = @import("metacodes-coding").tools_root;
 pub const types = @import("metacodes-ai").types;
+pub const kernel_command = @import("metacodes-base").kernel_command;
 pub const version = @import("metacodes-base").version;
 pub const version_info = @import("metacodes-base").version_info;
 pub const agents = struct {
@@ -62,6 +63,7 @@ pub const api = struct {
     pub const request = @import("metacodes-ai").api.request;
     pub const request_overrides = @import("metacodes-ai").api.request_overrides;
     pub const sign_out = @import("metacodes-ai").api.sign_out;
+    pub const stored_sign_in = @import("metacodes-ai").api.stored_sign_in;
     pub const stream = @import("metacodes-ai").api.stream;
     pub const dialects = struct {
         pub const registry = @import("metacodes-ai").api.dialects.registry;
@@ -84,8 +86,8 @@ pub const core = struct {
     pub const delivery_cadence = @import("metacodes-coding").core.delivery_cadence;
     pub const diagnostics_backend = @import("metacodes-coding").core.diagnostics_backend;
     pub const doctor = @import("metacodes-coding").core.doctor;
+    pub const ephemeral_query = @import("metacodes-coding").core.ephemeral_query;
     pub const evaluation_backend = @import("metacodes-coding").core.evaluation_backend;
-    pub const event_journal = @import("metacodes-coding").core.event_journal;
     pub const execution_effect = @import("metacodes-guard").core.execution_effect;
     pub const file_change = @import("metacodes-guard").core.file_change;
     pub const file_config = @import("metacodes-coding").core.file_config;
@@ -192,10 +194,6 @@ pub const formal = struct {
     pub const task_audit = @import("metacodes-coding").formal.task_audit;
     pub const test_kernel = @import("metacodes-guard").formal.test_kernel;
 };
-pub const highlight = struct {
-    pub const highlight = @import("metacodes-base").highlight.highlight;
-    pub const hl_adapter = @import("metacodes-base").highlight.hl_adapter;
-};
 pub const jev = struct {
     pub const advisor = @import("metacodes-jev").advisor;
     pub const client = @import("metacodes-jev").client;
@@ -204,6 +202,7 @@ pub const jev = struct {
     pub const runtime = @import("metacodes-jev").runtime;
 };
 pub const kg = struct {
+    pub const autostart = @import("metacodes-coding").kg.autostart;
     pub const autosync = @import("metacodes-coding").kg.autosync;
     pub const client = @import("metacodes-coding").kg.client;
     pub const inject = @import("metacodes-coding").kg.inject;
@@ -217,6 +216,7 @@ pub const kg = struct {
     pub const provider_audit = @import("metacodes-coding").kg.provider_audit;
     pub const reserved_types = @import("metacodes-coding").kg.reserved_types;
     pub const scoped_recall = @import("metacodes-coding").kg.scoped_recall;
+    pub const startup = @import("metacodes-coding").kg.startup;
     pub const task_projection = @import("metacodes-coding").kg.task_projection;
     pub const transport = @import("metacodes-coding").kg.transport;
     pub const kgd = struct {
@@ -235,6 +235,7 @@ pub const mcp = struct {
     pub const catalog = @import("metacodes-coding").mcp.catalog;
     pub const client = @import("metacodes-coding").mcp.client;
     pub const config = @import("metacodes-coding").mcp.config;
+    pub const configured = @import("metacodes-coding").mcp.configured;
     pub const conformance = @import("metacodes-coding").mcp.conformance;
     pub const era_classic = @import("metacodes-coding").mcp.era_classic;
     pub const era_modern = @import("metacodes-coding").mcp.era_modern;
@@ -252,6 +253,7 @@ pub const mcp = struct {
     pub const result_stream = @import("metacodes-coding").mcp.result_stream;
     pub const runtime = @import("metacodes-coding").mcp.runtime;
     pub const schema = @import("metacodes-coding").mcp.schema;
+    pub const startup = @import("metacodes-coding").mcp.startup;
     pub const tool_invocation = @import("metacodes-coding").mcp.tool_invocation;
     pub const transport = @import("metacodes-coding").mcp.transport;
     pub const transport_http = @import("metacodes-coding").mcp.transport_http;
@@ -265,6 +267,7 @@ pub const permission = struct {
     pub const bash_readonly = @import("metacodes-guard").permission.bash_readonly;
     pub const credential_store = @import("metacodes-guard").permission.credential_store;
     pub const decision = @import("metacodes-guard").permission.decision;
+    pub const hook_files = @import("metacodes-guard").permission.hook_files;
     pub const hooks = @import("metacodes-guard").permission.hooks;
     pub const loader = @import("metacodes-guard").permission.loader;
     pub const mode = @import("metacodes-guard").permission.mode;
@@ -419,21 +422,19 @@ pub const tools = struct {
 };
 pub const util = struct {
     pub const abort = @import("metacodes-base").util.abort;
+    pub const event_journal = @import("metacodes-base").util.event_journal;
     pub const file_lock = @import("metacodes-base").util.file_lock;
     pub const fs = @import("metacodes-base").util.fs;
-    pub const http = @import("metacodes-base").util.http;
     pub const json = @import("metacodes-base").util.json;
     pub const json_merge = @import("metacodes-base").util.json_merge;
     pub const log = @import("metacodes-base").util.log;
     pub const model = @import("metacodes-base").util.model;
     pub const path = @import("metacodes-base").util.path;
     pub const pricing = @import("metacodes-base").util.pricing;
-    pub const spawn = @import("metacodes-base").util.spawn;
     pub const state_root = @import("metacodes-base").util.state_root;
     pub const time = @import("metacodes-base").util.time;
     pub const toml = @import("metacodes-base").util.toml;
     pub const toolchain = @import("metacodes-base").util.toolchain;
-    pub const utf8 = @import("metacodes-base").util.utf8;
 };
 
 test {
@@ -445,7 +446,6 @@ test {
     std.testing.refAllDecls(core.memory);
     std.testing.refAllDecls(core.protocol);
     std.testing.refAllDecls(formal);
-    std.testing.refAllDecls(highlight);
     std.testing.refAllDecls(jev);
     std.testing.refAllDecls(kg);
     std.testing.refAllDecls(kg.kgd);

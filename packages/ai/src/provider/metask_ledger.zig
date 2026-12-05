@@ -25,6 +25,10 @@ pub const Record = struct {
     wall_elapsed_ms: u64 = 0,
 };
 
+pub fn protocolFor(kind: @import("../types.zig").ProviderKind) []const u8 {
+    return if (kind == .openai) "openai_chat" else "anthropic_messages";
+}
+
 /// `METACODES_LEDGER_DIR/metask.ndjson`, else `<state_root>/ledger/metask.ndjson`.
 pub fn ledgerPath(allocator: std.mem.Allocator, state_root: []const u8) ![]u8 {
     if (std.c.getenv("METACODES_LEDGER_DIR")) |raw|

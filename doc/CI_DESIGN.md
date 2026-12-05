@@ -87,18 +87,26 @@ imports to it, except for what `layer_baseline.zon` still lists. A change to
 a product package affects that package and every package that depends on it,
 directly or not. The scope job writes that set as `packages=`.
 
-`apps/cli/src` reaches the lower packages through `metacodes-internal`, and
+`apps/cli/src` uses `base` directly and reaches the other lower packages
+through `metacodes-internal` and the runner package `metacodes-runner`, and
 the repository split counts those uses as its progress
-([REPO_SPLIT_DESIGN.md](REPO_SPLIT_DESIGN.md) §5.1). `layer:check` counts the
-occurrences of `metacodes-internal` in the `.zig` files under
-`apps/cli/src`, prints the count and, given `-Dlayer-summary=<file>`, appends
-it to that Markdown file; CI passes the job summary. Given a base, the count
-may not exceed the base's: a PR that adds a use fails and the gate prints the
-added lines. The count is computed from both trees, so a PR that removes uses
-edits no baseline file and does not conflict with others doing the same. An
+([REPO_SPLIT_DESIGN.md](REPO_SPLIT_DESIGN.md) §5.1, §7.1). `layer:check` counts
+the occurrences of each name in the `.zig` files under
+`apps/cli/src`, prints the counts and, given `-Dlayer-summary=<file>`, appends
+them to that Markdown file; CI passes the job summary. Given a base, neither
+count may exceed the base's: a PR that adds a use fails and the gate prints the
+added lines. The two counts are compared apart, so removing a use of one does
+not pay for a use of the other. The counts are computed from both trees, so a
+PR that removes uses edits no baseline file and does not conflict with others doing the same. An
 urgent fix that needs a new use carries the `cli-internal-growth` label: CI
 then passes `-Dlayer-allow-cli-internal-growth=true`, and the gate still
 prints the added lines. Labelling a PR reruns CI with the new labels.
+Outside CI (no `CI` variable) and without `-Dlayer-base`, `layer:check`, and
+so `gate:static` and `gate:pr`, compares against `git merge-base HEAD
+origin/main`, so a growth fails before the push rather than in CI's "Layer
+baseline only shrinks" step (#1133 took an extra CI run and review round);
+with no `origin/main` it prints a note and skips the comparison. A labelled
+PR passes the matching `-Dlayer-allow-…=true` locally as well.
 A package's `allowed_dependencies` do not widen against the base either. A
 change to the layering itself, in a PR of its own, carries the
 `layer-widening` label: CI then passes `-Dlayer-allow-widening=true`, and the
@@ -391,11 +399,30 @@ commit's AgentCore development bundle on the three PR platforms
 ([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §2b).
 
 Confirm the required checks and independent review cover the same commit.
-Set `REVIEWED_SHA` to the full commit ID recorded in the review and merge:
+Set `REVIEWED_SHA` to the full commit ID recorded in the review, check the
+head against the current main, and merge:
 
 ```sh
+python3 scripts/premerge_check.py --pr "${PR_NUMBER:?}" --head "${REVIEWED_SHA:?}" &&
 gh pr merge "${PR_NUMBER:?}" --repo metask-ai/metacodes --squash --match-head-commit "${REVIEWED_SHA:?}"
 ```
+
+PR CI tests the head merged onto main as it was when the run started, and
+the ruleset does not require the branch to be up to date, so the merge can
+land on a main CI never combined with the head. Two PRs that each passed
+can then turn main red together: #1110 added a guard that every TTY case is
+registered, #1116 had added an unregistered case after #1110's last run,
+and from #1110's merge every PR failed `gate:static` until #1124 fixed main
+an hour later. `scripts/premerge_check.py` finds the head's latest
+`pull_request` run of `ci.yml`; when main has first-parent commits from two
+minutes before that run was created onward (or there is no run), it merges
+the head into the current main in a temporary worktree and runs
+`zig build gate:static -Dlayer-base=<main>` there, with the
+`-Dlayer-allow-…` options of the PR's labels as CI passes them. It exits 1 when the head is no longer the
+reviewed one, the merge conflicts or a guard fails: merge main into the
+branch and let CI run again. It checks only the source-level guards, a few
+minutes, not the full suites; requiring up-to-date branches would rerun
+every open PR's full CI each time main moves.
 
 If the head advances, review and validate the new commit before merging.
 The workflows also support GitHub's `merge_group` event.
@@ -549,7 +576,12 @@ The rules that keep the split from dropping coverage:
   The base checkout supplies the collector and TTY inventory. The collector
   verifies each leg, source, root and shard against
   `tests/test_ids/linux-sources.tsv` at the corresponding revision. Update
-  that inventory alongside changes to the Linux recording plan. Old artifacts
+  that inventory alongside changes to the Linux recording plan. `zig build
+  gate:static` (`test-ids:inventory`) checks its `py-scripts-tests` counts
+  before CI: it walks the build graph for the `python -m unittest
+  scripts.tests...` runs behind each `zig build` step a Linux leg runs, adds
+  the leg's own unittest steps from `ci.yml` under full-scope conditions, and
+  prints the counts to set. Old artifacts
   require the producer's full-scope record and raw shards for validation.
   Incomplete head scope or baseline evidence fails the migration check. Adding or removing the label runs CI again
   ([tests/README.md](../tests/README.md)).

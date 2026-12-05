@@ -371,6 +371,37 @@
     "login_path": "/home/ada/.metacodes/mcp-oauth/docs.json",
     "removed": true
   },
+  "mcp_configured": {
+    "state": "ready",
+    "total": 2,
+    "settled": 2,
+    "failed": 1,
+    "needs_auth": 0,
+    "servers": [
+      {
+        "name": "docs",
+        "origin": "metacodes",
+        "state": "failed",
+        "detail": "command not found on the server's PATH",
+        "tool_count": 0
+      }
+    ],
+    "pending": [
+      {
+        "name": "local",
+        "reason": "needs_approval"
+      }
+    ],
+    "disabled": [
+      "old"
+    ],
+    "problems": [
+      {
+        "server": "broken",
+        "message": "<why the entry was skipped>"
+      }
+    ]
+  },
   "mcp_login_poll": {
     "name": "docs",
     "state": "succeeded",
@@ -494,7 +525,8 @@
         "kind": "scheduled",
         "id": "0f1e2d3c4b5a",
         "next_fire_unix": 1767229200,
-        "recurring": "0 * * * *"
+        "recurring": "0 * * * *",
+        "dynamic_wakeup": false
       }
     ],
     "agent": [
@@ -508,7 +540,9 @@
         "turns": 3,
         "tool_calls": 5,
         "tokens": 1200,
-        "started_ms": 1767225600000
+        "started_ms": 1767225600000,
+        "current_tool": "Read",
+        "current_tool_input": "{\"file_path\":\"parser.zig\"}"
       }
     ]
   },
@@ -541,7 +575,8 @@
       "kind": "scheduled",
       "id": "0f1e2d3c4b5a",
       "next_fire_unix": 1767229200,
-      "recurring": "0 * * * *"
+      "recurring": "0 * * * *",
+      "dynamic_wakeup": false
     }
   },
   "jobs_cancel": {
@@ -595,6 +630,13 @@
     "failed": 0,
     "skipped": 1
   },
+  "session_run_constraints": {
+    "policy": {"check_gate": null, "delivery_cadence": null, "progress_updates_observe": false},
+    "journal": false,
+    "project_rules": false,
+    "progress_updates": false,
+    "allowed_tools": ["Read"]
+  },
   "session_set_run_policy": {
     "cost_budget_usd": 1.5,
     "check_gate": {
@@ -626,11 +668,33 @@
       "second": 80
     },
     "progress_updates_observe": false,
-    "background_job_notifications": false
+    "background_job_notifications": false,
+    "project_instructions": false,
+    "session_start_date": false,
+    "defer_mcp_tools": false,
+    "harnessmm": false,
+    "rsi": false,
+    "rsi_policy": null,
+    "configured_mcp": false,
+    "model_tiers": null
   },
   "session_run_shell": {
     "result": "<tool result JSON>",
     "message_position": 1
+  },
+  "session_set_reasoning_effort": {
+    "reasoning_effort": "high"
+  },
+  "session_set_route": {
+    "provider_kind_code": 1,
+    "protocol_kind_code": 0,
+    "base_url": "https://api.example.com",
+    "model": "next-model"
+  },
+  "session_set_additional_directories": {
+    "directories": [
+      "/work/shared"
+    ]
   },
   "session_reload_hooks": {
     "pre_tool_use": 1,
@@ -679,12 +743,52 @@
       "turns": 3,
       "tool_calls": 5,
       "tokens": 1200,
-      "started_ms": 1767225600000
+      "started_ms": 1767225600000,
+      "current_tool": "Read",
+      "current_tool_input": "{\"file_path\":\"parser.zig\"}"
     },
     "output": {
       "total_bytes": 12,
       "tail": "found 3 uses"
     }
+  },
+  "teamwork_prepare": {
+    "run_id": "01jf0000000000000000000000",
+    "request": "Add feature.txt",
+    "skip_interview": false,
+    "terms": "Approving also authorizes spend up to $2 (at most 1 seats per role), these seats: interviewer=claude_code implementer=claude_code reviewer=metacodes verifier=metacodes, no pinned check, and merging the result into /work/repo as uncommitted changes."
+  },
+  "teamwork_interview": {
+    "run_id": "01jf0000000000000000000000",
+    "outcome": "drafted",
+    "proposal": "Create feature.txt.\n\n## Acceptance checks\n\ntest -f feature.txt\n"
+  },
+  "teamwork_start": {
+    "run_id": "01jf0000000000000000000000",
+    "outcome": "started"
+  },
+  "jobs_take_due": {
+    "prompts": [
+      "check the nightly build"
+    ]
+  },
+  "jobs_list_tasks": {
+    "tasks": [
+      {
+        "id": "1",
+        "subject": "LEDGER_SUBJECT",
+        "description": "write the parser",
+        "active_form": "writing",
+        "owner": "worker",
+        "status": "completed",
+        "completed_ms": 1,
+        "claim_seq": 0,
+        "claimed_by": null,
+        "claimed_at_ms": 0,
+        "blocks": [],
+        "blocked_by": []
+      }
+    ]
   },
   "refusals": {
     "invalid_id": [
@@ -932,6 +1036,14 @@
     "invalid_run_policy": [
       "problem"
     ],
+    "effort_unsupported": [],
+    "missing_route_field": [],
+    "invalid_model": [],
+    "invalid_credential": [
+      "cause"
+    ],
+    "invalid_directory": [],
+    "permissions_inherited": [],
     "empty_command": [],
     "shell_unavailable": [],
     "shell_failed": [],
@@ -944,6 +1056,74 @@
     "run_unreadable": [
       "run_id",
       "cause"
+    ],
+    "no_proposal": [],
+    "run_id_mismatch": [
+      "run_id"
+    ],
+    "not_interviewed": [],
+    "empty_request": [],
+    "empty_text": [],
+    "preview_disabled": [],
+    "teamwork_unavailable": [
+      "cause"
+    ],
+    "teamwork_refused": [
+      "cause"
+    ]
+  },
+  "refusal_tables": {
+    "provider": [
+      "revision_conflict",
+      "lock_busy",
+      "write_failed",
+      "config_unreadable",
+      "unknown_provider",
+      "invalid_id",
+      "builtin_id",
+      "no_models",
+      "definition_unreadable",
+      "rejected",
+      "config_invalid",
+      "exists",
+      "not_found",
+      "nothing_to_replace",
+      "invalid_display_name",
+      "unknown_dialect",
+      "invalid_auth",
+      "key_env",
+      "unknown_protocol",
+      "duplicate_protocol",
+      "missing_address",
+      "invalid_base_url",
+      "missing_protocol",
+      "no_channels",
+      "too_many_channels",
+      "key_would_move",
+      "too_many_models",
+      "not_defined",
+      "not_configured",
+      "config_unavailable",
+      "missing_model",
+      "unknown_model",
+      "invalid_effort",
+      "selection_rejected"
+    ],
+    "mcp": [
+      "lock_busy",
+      "config_invalid",
+      "write_failed",
+      "invalid_name",
+      "missing_entry",
+      "invalid_entry",
+      "configured_elsewhere",
+      "server_exists",
+      "legacy_entry",
+      "server_not_found",
+      "unknown_server",
+      "stdio_server",
+      "remove_failed",
+      "sends_authorization"
     ]
   }
 }

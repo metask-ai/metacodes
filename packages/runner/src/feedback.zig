@@ -5,6 +5,7 @@ const http_status = @import("metacodes-internal").api.http_status;
 const deadline_race = @import("metacodes-internal").api.deadline_race;
 const model_error = @import("metacodes-internal").api.model_error;
 const oauth = @import("metacodes-internal").provider.oauth;
+const metask_oauth = @import("metacodes-internal").api.metask_oauth;
 const provider_ids = @import("metacodes-internal").provider.ids;
 const platform = @import("metacodes-internal").platform;
 const util_time = @import("metacodes-internal").util.time;
@@ -152,7 +153,29 @@ pub fn errorReportsEnabled() bool {
     return true;
 }
 
-pub fn metaskAccessToken(gpa: std.mem.Allocator, state_root: []const u8) ?[]u8 {
+pub const Sender = struct {
+    endpoint: Endpoint,
+    bearer: ?[]u8,
+
+    pub fn prepare(gpa: std.mem.Allocator, state_root: []const u8) error{InvalidFeedbackUrl}!Sender {
+        return prepareFor(gpa, try Endpoint.fromEnv(), state_root);
+    }
+
+    pub fn prepareFor(gpa: std.mem.Allocator, endpoint: Endpoint, state_root: []const u8) Sender {
+        const ours = metask_oauth.sameOrigin(endpoint.origin, default_origin);
+        return .{ .endpoint = endpoint, .bearer = if (ours) unexpiredMetaskToken(gpa, state_root) else null };
+    }
+
+    pub fn deinit(self: *Sender, gpa: std.mem.Allocator) void {
+        if (self.bearer) |token| {
+            std.crypto.secureZero(u8, token);
+            gpa.free(token);
+        }
+        self.* = undefined;
+    }
+};
+
+fn unexpiredMetaskToken(gpa: std.mem.Allocator, state_root: []const u8) ?[]u8 {
     var session = oauth.Session.initHome(gpa, state_root, provider_ids.Slug.lit("metask")) catch return null;
     defer session.deinit();
     if (!(session.load() catch false)) return null;
@@ -473,6 +496,26 @@ test "a report with attachments is multipart with the report first" {
     var plain = try requestBody(testing.allocator, "{}", &.{});
     defer plain.deinit(testing.allocator);
     try testing.expectEqualStrings("application/json", plain.content_type);
+}
+
+test "the Metask token goes only to the built-in feedback origin" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "oauth");
+    const stored = try std.fmt.allocPrint(testing.allocator, "{{\"access_token\":\"at-feedback\",\"refresh_token\":\"rt-feedback\",\"token_type\":\"Bearer\",\"expires_at\":{d}}}", .{util_time.nowUnix() + 3600});
+    defer testing.allocator.free(stored);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "oauth/metask.json", .data = stored });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    var ours = Sender.prepareFor(testing.allocator, try Endpoint.parse(default_origin ++ "/"), root);
+    defer ours.deinit(testing.allocator);
+    try testing.expectEqualStrings("at-feedback", ours.bearer.?);
+    for ([_][]const u8{ "http://127.0.0.1:8080", "https://feedback.example.com", "https://support.metask-ai.com.example.com" }) |origin| {
+        var other = Sender.prepareFor(testing.allocator, try Endpoint.parse(origin), root);
+        defer other.deinit(testing.allocator);
+        try testing.expect(other.bearer == null);
+    }
 }
 
 test "the endpoint is https, or http to this machine only" {

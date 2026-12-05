@@ -1,5 +1,7 @@
 const std = @import("std");
 const root = @import("../build.zig");
+const link_probes = @import("../tests/agentcore_artifact_consumer/link_probes.zig");
+const manifest_contract = @import("../tests/agentcore_artifact_consumer/manifest_contract.zig");
 
 const addNestedBuildCacheArgs = root.addNestedBuildCacheArgs;
 const addPlatform = root.addPlatform;
@@ -17,7 +19,10 @@ pub const Inputs = struct {
     core_mod: *std.Build.Module,
     test_harness_mod: *std.Build.Module,
     sandbox_helper_exe: *std.Build.Step.Compile,
+    runner_exe: *std.Build.Step.Compile,
     http_status_gate_step: *std.Build.Step,
+    tinykg: ?root.StagedTinyKg,
+    tinykgd: ?root.StagedTinyKgd,
 };
 
 pub const Outputs = struct {
@@ -204,7 +209,9 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .root_module = agentcore_contract_mod,
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
-    agentcore_test_step.dependOn(&addTestRunArtifact(b, agentcore_contract_test).step);
+    const agentcore_contract_run = addTestRunArtifact(b, agentcore_contract_test);
+    root.wireTinyKgTestInput(agentcore_contract_run, inputs.tinykg);
+    agentcore_test_step.dependOn(&agentcore_contract_run.step);
 
     const agentcore_lib = b.addLibrary(.{
         .name = "metask_agentcore",
@@ -246,8 +253,8 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     const agentcore_library_file = agentcore_lib.out_filename;
     const agentcore_bundle_rel = b.fmt("agentcore/{s}", .{resolved_agentcore_target});
     const agentcore_lib_rel = b.fmt("{s}/lib", .{agentcore_bundle_rel});
-    const agentcore_install_root = b.getInstallPath(.prefix, agentcore_bundle_rel);
-    const agentcore_install_root_abs = b.pathFromRoot(agentcore_install_root);
+    const agentcore_install_root = b.pathFromRoot(b.getInstallPath(.prefix, agentcore_bundle_rel));
+    const agentcore_install_root_abs = agentcore_install_root;
     const install_agentcore_lib = b.addInstallArtifact(agentcore_lib, .{
         .dest_dir = .{ .override = .{ .custom = agentcore_lib_rel } },
     });
@@ -291,6 +298,39 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .dest_dir = .{ .override = .{ .custom = b.fmt("{s}/bin", .{agentcore_bundle_rel}) } },
         .pdb_dir = .disabled,
     });
+    const install_agentcore_runner = b.addInstallArtifact(inputs.runner_exe, .{
+        .dest_dir = .{ .override = .{ .custom = b.fmt("{s}/bin", .{agentcore_bundle_rel}) } },
+        .pdb_dir = .disabled,
+    });
+    const runner_runtime_step = b.step("agentcore:runner-runtime", "Stage the headless runner's pinned runtime assets");
+    const exe_suffix = target.result.exeFileExt();
+    if (inputs.tinykg) |client| {
+        const binary = b.addInstallFileWithDir(client.artifact, .prefix, b.fmt("{s}/vendor/tinykg/tinykg{s}", .{ agentcore_bundle_rel, exe_suffix }));
+        const receipt = b.addInstallFileWithDir(client.receipt_artifact, .prefix, b.fmt("{s}/vendor/tinykg/tinykg.provenance.json", .{agentcore_bundle_rel}));
+        runner_runtime_step.dependOn(&binary.step);
+        runner_runtime_step.dependOn(&receipt.step);
+    } else runner_runtime_step.dependOn(&b.addFail("AgentCore runner needs the validated TinyKG client for its target").step);
+    if (inputs.tinykgd) |daemon| {
+        const binary = b.addInstallFileWithDir(daemon.artifact, .prefix, b.fmt("{s}/vendor/tinykg/tinykgd{s}", .{ agentcore_bundle_rel, exe_suffix }));
+        const receipt = b.addInstallFileWithDir(daemon.receipt_artifact, .prefix, b.fmt("{s}/vendor/tinykg/tinykgd.provenance.json", .{agentcore_bundle_rel}));
+        runner_runtime_step.dependOn(&binary.step);
+        runner_runtime_step.dependOn(&receipt.step);
+    } else runner_runtime_step.dependOn(&b.addFail("AgentCore runner needs the validated TinyKG daemon for its target").step);
+    const tinykg_license = b.addInstallFileWithDir(b.path("vendor/tinykg/LICENSE"), .prefix, b.fmt("{s}/licenses/tinykg-LICENSE", .{agentcore_bundle_rel}));
+    runner_runtime_step.dependOn(&tinykg_license.step);
+    if (target.result.os.tag == .linux or target.result.os.tag == .windows) {
+        const busybox = b.addSystemCommand(&.{
+            if (@import("builtin").os.tag == .windows) "python" else "python3",
+            "scripts/stage_busybox_binary.py",
+            agentcore_architecture,
+            agentcore_os,
+            b.getInstallPath(.prefix, b.fmt("{s}/bin", .{agentcore_bundle_rel})),
+        });
+        busybox.setCwd(b.path("."));
+        const license = b.addInstallFileWithDir(b.path("vendor/busybox/LICENSE"), .prefix, b.fmt("{s}/licenses/busybox-LICENSE", .{agentcore_bundle_rel}));
+        runner_runtime_step.dependOn(&busybox.step);
+        runner_runtime_step.dependOn(&license.step);
+    }
     const install_agentcore_header = b.addInstallFileWithDir(
         b.path("sdk/metask/agentcore.h"),
         .prefix,
@@ -301,6 +341,8 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .prefix,
         b.fmt("{s}/bindings/zig/src/root.zig", .{agentcore_bundle_rel}),
     );
+    const install_agentcore_request_gate = b.addInstallFileWithDir(b.path("sdk/zig/request_gate.zig"), .prefix, b.fmt("{s}/bindings/zig/src/request_gate.zig", .{agentcore_bundle_rel}));
+    const install_agentcore_rust_constraints = b.addInstallFileWithDir(b.path("sdk/rust/src/constraints.rs"), .prefix, b.fmt("{s}/bindings/rust/src/constraints.rs", .{agentcore_bundle_rel}));
     const install_agentcore_protocol = b.addInstallFileWithDir(
         b.path("sdk/zig/protocol.zig"),
         .prefix,
@@ -359,6 +401,12 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         null
     else
         b.addFail("AgentCore bundle requires explicit -Dtarget=<triple>");
+    const sdk_check_step = addSdkLinkChecks(b, target, optimize, agentcore_sdk_mod, agentcore_lib);
+    if (missing_agentcore_target) |failure| sdk_check_step.dependOn(&failure.step);
+    sdk_check_step.dependOn(&agentcore_symbol_gate_cmd.step);
+    sdk_check_step.dependOn(&agentcore_shared_gate_cmd.step);
+    sdk_check_step.dependOn(&agentcore_header_obj.step);
+    sdk_check_step.dependOn(&agentcore_cpp_header_obj.step);
     const manifest_cmd = b.addRunArtifact(agentcore_manifest_tool);
     const install_agentcore_quickjs_license = b.addInstallFileWithDir(
         b.path("vendor/quickjs/LICENSE"),
@@ -384,8 +432,12 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     manifest_cmd.step.dependOn(installed_agentcore_lib_ready);
     manifest_cmd.step.dependOn(&install_agentcore_shared.step);
     manifest_cmd.step.dependOn(&install_agentcore_sandbox_helper.step);
+    manifest_cmd.step.dependOn(&install_agentcore_runner.step);
+    manifest_cmd.step.dependOn(runner_runtime_step);
     manifest_cmd.step.dependOn(&install_agentcore_header.step);
     manifest_cmd.step.dependOn(&install_agentcore_sdk.step);
+    manifest_cmd.step.dependOn(&install_agentcore_request_gate.step);
+    manifest_cmd.step.dependOn(&install_agentcore_rust_constraints.step);
     manifest_cmd.step.dependOn(&install_agentcore_protocol.step);
     manifest_cmd.step.dependOn(&install_agentcore_types.step);
     manifest_cmd.step.dependOn(&install_agentcore_zig_build.step);
@@ -584,4 +636,38 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .host_agentcore_triple = host_agentcore_triple,
         .resolved_agentcore_target = resolved_agentcore_target,
     };
+}
+
+fn addSdkLinkChecks(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    sdk: *std.Build.Module,
+    library: *std.Build.Step.Compile,
+) *std.Build.Step {
+    const step = b.step("agentcore:sdk-check", "Compile AgentCore libraries and link Zig, C and C++ SDK consumers");
+    const probes = link_probes.addLinkProbes(b, .{
+        .target = target,
+        .optimize = optimize,
+        .name_prefix = "agentcore-sdk",
+        .probe_dir = b.path("tests/agentcore_artifact_consumer"),
+        .include_dir = b.path("sdk"),
+        .zig_sdk = sdk,
+        .static_library = library.getEmittedBin(),
+        .link = manifest_contract.expectedLinkInputs(@tagName(target.result.os.tag)),
+    });
+    step.dependOn(&probes.zig.step);
+    step.dependOn(&probes.c.step);
+    step.dependOn(&probes.cpp.step);
+    step.dependOn(&probes.dynamic.step);
+    const contract_test = addRecordedTest(b, .{
+        .name = "agentcore-sdk-manifest-contract",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/agentcore_artifact_consumer/manifest_contract.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    step.dependOn(&b.addRunArtifact(contract_test).step);
+    return step;
 }

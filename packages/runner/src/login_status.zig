@@ -48,9 +48,17 @@ pub fn print(allocator: std.mem.Allocator, state_dir: []const u8) !void {
     if (std.c.getenv("METACODES_PROVIDER")) |raw| config.provider_profile = std.mem.span(raw);
     const preset_facts = presetFacts(arena, config, &local_config, true);
     const local_metask_key = localSignInKey(arena, &local_config, &preset_facts);
-    const facts = startupFacts(arena, config, &local_config, local_metask_key, &preset_facts);
-    const decision = startup_order.decide(facts);
+    var facts = startupFacts(arena, config, &local_config, local_metask_key, &preset_facts);
     const fetches_metask_list = facts.metask_session and !facts.metask_key_requested;
+    const pin_outlook: ?startup.PinOutlook = switch (facts.stored_default) {
+        .unresolved => |pin| outlook: {
+            const outlook = startup.storedPinOutlook(arena, config, fetches_metask_list);
+            if (outlook == .unavailable) facts.stored_default = .{ .unavailable = .{ .pin = pin, .why = "no model list on this machine has it" } };
+            break :outlook outlook;
+        },
+        else => null,
+    };
+    const decision = startup_order.decide(facts);
 
     // Level 5's two stores: the session (#527) and auth.json.
     const session_text: ?[]const u8 = session: {
@@ -95,10 +103,11 @@ pub fn print(allocator: std.mem.Allocator, state_dir: []const u8) !void {
                 std.debug.print("This start uses the default stored with /model: {s}.\n", .{name})
             else
                 std.debug.print("This start uses the default stored with /model.\n", .{}),
-            .unresolved => |pin| if (fetches_metask_list)
-                std.debug.print("This start looks for the default stored with /model ({s}) in Metask's model list, which it fetches first, and stops if it is not there.\n", .{pin})
-            else
-                std.debug.print("This start stops: the default stored with /model ({s}) is in no model list on this machine.\n", .{pin}),
+            .unresolved => |pin| if (pin_outlook) |outlook| switch (outlook) {
+                .kept => |label| std.debug.print("This start uses the default stored with /model: {s}, from the copy of Metask's model list kept on this machine; a start checks the current list first.\n", .{label}),
+                .looks_up => |where| std.debug.print("This start looks for the default stored with /model ({s}) in {s}; if it is not there, the TUI passes it over and says why in red, and -p and the rest stop.\n", .{ pin, lookUpWords(where) }),
+                .unavailable => {},
+            },
             else => {},
         },
         .metask_key => std.debug.print("This start uses Metask with {s}{s}.\n", .{ metaskKeySource(config.auth_precedence, local_metask_key, stored, auth_error), metask_model }),
@@ -125,6 +134,7 @@ pub fn print(allocator: std.mem.Allocator, state_dir: []const u8) !void {
             if (preset_facts.directory.len > 0) preset_facts.directory else "the working directory",
         }),
     }
+    if (facts.stored_default == .unavailable) std.debug.print("The default stored with /model ({s}) is in no model list on this machine: the TUI passes it over and says why in red; -p and the rest stop.\n", .{facts.stored_default.unavailable.pin});
     const no_global_default = !facts.global_default;
     if (no_global_default) std.debug.print("global_default is false in {s}: levels 4 to 6 choose for no directory.\n", .{
         if (preset_facts.config_path.len > 0) preset_facts.config_path else "config.json",
@@ -162,11 +172,12 @@ pub fn print(allocator: std.mem.Allocator, state_dir: []const u8) !void {
         .unreadable => std.debug.print("{s}4 stored default: config.json cannot be read\n", .{mark.at(4, decision)}),
         .usable => |usable| std.debug.print("{s}4 stored default: {s}\n", .{ mark.at(4, decision), usable.label orelse "set" }),
         .lacks_credential => |label| std.debug.print("{s}4 stored default: {s}, which has no key or sign-in: passed over\n", .{ mark.at(4, decision), label }),
-        .unresolved => |pin| std.debug.print("{s}4 stored default: {s}, which no model list on this machine has: {s}\n", .{
-            mark.at(4, decision),
-            pin,
-            if (fetches_metask_list) "a start fetches Metask's model list and looks for it there, and stops if it is not there" else "a start stops and says why",
-        }),
+        .unresolved => |pin| if (pin_outlook) |outlook| switch (outlook) {
+            .kept => |label| std.debug.print("{s}4 stored default: {s}, in the copy of Metask's model list kept on this machine; a start checks the current list first\n", .{ mark.at(4, decision), label }),
+            .looks_up => |where| std.debug.print("{s}4 stored default: {s}, which no model list on this machine has: a start looks for it in {s}; the TUI passes it over if it is not there, -p and the rest stop\n", .{ mark.at(4, decision), pin, lookUpWords(where) }),
+            .unavailable => {},
+        },
+        .unavailable => |unavailable| std.debug.print("{s}4 stored default: {s}: {s}; the TUI passes it over and says why in red, -p and the rest stop\n", .{ mark.at(4, decision), unavailable.pin, unavailable.why }),
     }
     // 5. A Metask sign-in: the historical path's key, else the session.
     std.debug.print("{s}5 Metask sign-in: {s}\n", .{ mark.at(5, decision), session_text orelse "no session" });
@@ -245,10 +256,16 @@ pub fn print(allocator: std.mem.Allocator, state_dir: []const u8) !void {
     std.debug.print("No secret was printed.\n", .{});
 }
 
+fn lookUpWords(where: startup.PinOutlook.LookUp) []const u8 {
+    if (where.metask and where.openrouter) return "Metask's model list, then in OpenRouter's, which it downloads (up to 30 s)";
+    if (where.openrouter) return "OpenRouter's model list, which it downloads (up to 30 s)";
+    return "Metask's model list";
+}
+
 /// `: House relay · relay-model`, a found preset's route for `login status`;
 /// what a start does instead when it does not resolve.
 fn presetRoute(arena: std.mem.Allocator, found: startup_order.Preset.Found) []const u8 {
-    const label = found.label orelse return ", whose route does not resolve: a start stops and says why";
+    const label = found.label orelse return ", whose route is not among the built-in models: a start looks for it in the model lists it can fetch; the TUI opens without a model if it is not there, -p and the rest stop";
     return std.fmt.allocPrint(arena, ": {s}", .{label}) catch "";
 }
 

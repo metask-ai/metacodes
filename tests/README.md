@@ -83,6 +83,16 @@ tests/
 ├── fixtures/ helpers/       数据与辅助
 ```
 
+`tests/tty` 和 `apps/cli/tests` 归 TUI 所有,只改内核的 PR 以后不跑它们
+([doc/REPO_SPLIT_DESIGN.md](../doc/REPO_SPLIT_DESIGN.md) 第 4 步)。所以 TTY 用例只负责"TUI 把内核的结果画对、把输入交对":
+用例里顺带验证的内核行为(凭据和配置落盘、发给 provider 的请求、MCP/TinyKG 启动、teamwork 路由、
+信号收尾、账本),在 `tests/component`、`tests/integration` 或 `tests/contract` 里要有一条不经终端、
+行为改坏就失败的测试。每个 TTY 用例在 `tests/tty/kernel_equivalents.json` 里登记一类
+(`tui`、`harness`、`mixed`、`kernel`);`mixed` 和 `kernel` 列出等价的内核侧测试(`<文件>: <test 名>`,
+或 `tests/contract/scenarios/<场景>`)。`zig build test:tty-kernel-equivalents`(在 `gate:static` 和
+`test:units` 里)检查每个用例都有条目、`mixed`/`kernel` 至少列了一个测试、列出的测试确实存在且不在
+`apps/` 下。新增 TTY 用例或给内核测试改名时同步改这张表。
+
 新增 component/integration 测试文件必须登记进 `tests/integration_suite.zig`;
 `apps/cli/tests/component/` 下的登记进 `apps/cli/tests/suite.zig`
 (build graph 会在构建期强制检查,漏登记直接失败)。
@@ -122,7 +132,8 @@ macOS 套件设 `METACODES_TEST_REQUIRE_TLS=1`,缺工具也算失败。Windows �
 里的 `parseArgsForTest` 等函数,或经 `METACODES_TEST_CLI_BIN` 只测 CLI 自身的 help、preset)放
 `apps/cli/tests/component/`,其余留在 `tests/component/`。`tests/component/`、`tests/integration/`、
 `tests/contract/` 和 `tests/helpers/` 用 `@import("test_core")`,根是 `tests/helpers/test_core.zig`,只经
-`metacodes-internal` 导出内核侧的名字,编译不依赖 `apps/cli/`。测运行器(`packages/runner`,headless 运行、stream-json 输出、App 启动)的用例同样放 `tests/component/`,经 `@import("test_runner")`(根是 `tests/helpers/test_runner.zig`)取运行器的名字,它和 `test_core` 共用同一份 `metacodes-internal`。`apps/cli/tests/` 经
+`metacodes-internal` 导出内核侧的名字,编译不依赖 `apps/cli/`。测运行器(`packages/runner`,headless 运行、stream-json 输出、App 启动)的用例同样放 `tests/component/`,经 `@import("test_runner")`(根是 `tests/helpers/test_runner.zig`)取运行器的名字,它和 `test_core` 共用同一份 `metacodes-internal`。要看整个进程的行为(信号、启动时的拒绝、落盘的账本)时,用例经环境变量
+`METACODES_TEST_RUNNER_BIN` 起 headless 运行器 `metacodes-runner`,不起 CLI;聚合套件的每个进程都有这个变量(`runner_process_test.zig`)。`apps/cli/tests/` 经
 `@import("cc")`(根是 `apps/cli/src/main.zig`)只取 CLI 自己的声明,内核侧的名字同样经
 `@import("test_core")` 取;这里的 `test_core` 和 `cc` 共用同一份 `metacodes-internal`,两边的类型才是同一个。
 下面的命令列出仍经 `cc` 取内核名字的地方,应当没有输出:

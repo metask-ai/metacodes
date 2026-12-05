@@ -100,11 +100,34 @@ pub const DynToolEntry = struct {
 
 pub const RESIDENT_MCP_TOOL_LIMIT: usize = 30;
 
+pub const McpResidency = struct {
+    names: std.StringHashMapUnmanaged(void) = .empty,
+
+    pub fn deinit(self: *McpResidency, allocator: std.mem.Allocator) void {
+        var names = self.names.keyIterator();
+        while (names.next()) |name| allocator.free(name.*);
+        self.names.deinit(allocator);
+    }
+
+    pub fn admit(self: *McpResidency, allocator: std.mem.Allocator, live: []const []const u8, limit: usize) !void {
+        if (live.len > limit) return;
+        try self.names.ensureUnusedCapacity(allocator, @intCast(live.len));
+        for (live) |name| {
+            if (self.names.contains(name)) continue;
+            self.names.putAssumeCapacity(try allocator.dupe(u8, name), {});
+        }
+    }
+
+    pub fn isResident(self: *const McpResidency, name: []const u8) bool {
+        return self.names.contains(name);
+    }
+};
+
 pub const DynRegistry = struct {
     allocator: std.mem.Allocator,
     mutex: sync.Mutex = .{},
     entries: std.ArrayList(*DynToolEntry),
-    resident_mcp: std.StringHashMapUnmanaged(void) = .empty,
+    resident_mcp: McpResidency = .{},
 
     pub fn init(allocator: std.mem.Allocator) DynRegistry {
         return .{ .allocator = allocator, .entries = .empty };
@@ -113,25 +136,20 @@ pub const DynRegistry = struct {
     pub fn deinit(self: *DynRegistry) void {
         for (self.entries.items) |e| self.freeEntry(e);
         self.entries.deinit(self.allocator);
-        var names = self.resident_mcp.keyIterator();
-        while (names.next()) |name| self.allocator.free(name.*);
         self.resident_mcp.deinit(self.allocator);
     }
 
     pub fn makeMcpResident(self: *DynRegistry, limit: usize) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        var count: usize = 0;
+        var live: std.ArrayList([]const u8) = .empty;
+        defer live.deinit(self.allocator);
         for (self.entries.items) |e| {
-            if (e.isLive() and e.mcp_server != null) count += 1;
+            if (e.isLive() and e.mcp_server != null) try live.append(self.allocator, e.name);
         }
-        if (count > limit) return;
-        try self.resident_mcp.ensureUnusedCapacity(self.allocator, @intCast(count));
+        try self.resident_mcp.admit(self.allocator, live.items, limit);
         for (self.entries.items) |e| {
-            if (!e.isLive() or e.mcp_server == null) continue;
-            e.deferred = false;
-            if (self.resident_mcp.contains(e.name)) continue;
-            self.resident_mcp.putAssumeCapacity(try self.allocator.dupe(u8, e.name), {});
+            if (e.mcp_server != null and self.resident_mcp.isResident(e.name)) e.deferred = false;
         }
     }
 
@@ -357,7 +375,7 @@ pub const DynRegistry = struct {
             .required_fields = req_owned,
             .executor = executor,
             .ctx_ptr = ctx_ptr,
-            .deferred = deferred and !(mcp_server != null and self.resident_mcp.contains(name)),
+            .deferred = deferred and !(mcp_server != null and self.resident_mcp.isResident(name)),
             .mcp_server = server_owned,
             .borrowed_input_schema = extra.borrowed_input_schema,
             .category = extra.category,

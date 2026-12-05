@@ -29,6 +29,7 @@ test {
     _ = @import("component/kg_transport_abort_test.zig");
     _ = @import("component/stream_read_failure_log_test.zig");
     _ = @import("component/subagent_model_test.zig");
+    _ = @import("component/ephemeral_query_test.zig");
     _ = @import("component/subagent_agentdef_fields_test.zig");
     _ = @import("component/web_search_test.zig");
     _ = @import("component/allowed_tools_test.zig");
@@ -71,6 +72,7 @@ test {
     _ = @import("component/compound_perm_test.zig");
     _ = @import("component/bash_auto_allow_test.zig");
     _ = @import("component/grep_option_injection_test.zig");
+    _ = @import("component/busybox_shell_test.zig");
     _ = @import("component/tool_args_admission_test.zig");
     _ = @import("component/protected_skill_inject_test.zig");
     _ = @import("component/read_state_test.zig");
@@ -116,6 +118,9 @@ test {
     _ = @import("component/harnessmm_test.zig");
     _ = @import("component/suspend_resume_test.zig");
     _ = @import("component/permission_unanswered_test.zig");
+    _ = @import("component/permission_settings_file_test.zig");
+    _ = @import("component/runner_process_test.zig");
+    _ = @import("component/ask_question_cancel_test.zig");
     _ = @import("component/prompt_override_test.zig");
     _ = @import("component/weak_model_test.zig");
     _ = @import("component/task_batch_test.zig");
@@ -163,6 +168,9 @@ test {
     _ = @import("component/plugin_runtime_test.zig");
     _ = @import("component/prompt_tool_coupling_test.zig");
     _ = @import("component/provider_oauth_login_test.zig");
+    _ = @import("component/provider_login_wire_test.zig");
+    _ = @import("component/provider_key_check_test.zig");
+    _ = @import("component/openrouter_login_flow_test.zig");
     _ = @import("component/provider_offer_test.zig");
     _ = @import("component/swarm_process_test.zig");
     _ = @import("component/symbol_capability_test.zig");
@@ -177,4 +185,14 @@ test {
     _ = @import("component/mcp_startup_oauth_test.zig");
     _ = @import("component/output_semantics_runner_test.zig");
     _ = @import("component/usage_report_test.zig");
+    _ = @import("component/runner_metask_key_catalog_test.zig");
+    _ = @import("component/runner_metask_session_route_test.zig");
+    _ = @import("component/runner_startup_route_test.zig");
+    _ = @import("component/runner_openrouter_listing_test.zig");
+    _ = @import("component/runner_teammate_route_test.zig");
+    _ = @import("component/runner_memdir_carveout_test.zig");
+    _ = @import("component/runner_worktree_root_test.zig");
+    _ = @import("component/runner_add_dir_test.zig");
+    _ = @import("component/runner_mcp_background_startup_test.zig");
+    _ = @import("component/runner_kg_background_startup_test.zig");
 }

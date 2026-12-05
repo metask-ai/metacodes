@@ -159,7 +159,7 @@ pub fn main(init: std.process.Init) !void {
         .limited(1024 * 1024 * 1024),
     );
     const shared_image = try binary.read(allocator, shared_bytes);
-    const relative_paths = [_][]const u8{
+    const fixed_paths = [_][]const u8{
         library_rel,
         shared_rel,
         ripgrep_rel,
@@ -170,6 +170,7 @@ pub fn main(init: std.process.Init) !void {
         "bindings/zig/build.zig",
         "bindings/zig/build.zig.zon",
         "bindings/zig/src/root.zig",
+        "bindings/zig/src/request_gate.zig",
         "bindings/zig/src/protocol.zig",
         "bindings/zig/src/types.zig",
         "bindings/rust/Cargo.toml",
@@ -177,14 +178,17 @@ pub fn main(init: std.process.Init) !void {
         "bindings/rust/link.cfg",
         "bindings/rust/build.rs",
         "bindings/rust/src/lib.rs",
+        "bindings/rust/src/constraints.rs",
         "bindings/rust/src/raw.rs",
         "bindings/rust/examples/link_probe.rs",
         "README.md",
     };
-
-    var digests: [relative_paths.len][64]u8 = undefined;
-    var files: [relative_paths.len]FileEntry = undefined;
-    for (relative_paths, 0..) |relative_path, index| {
+    var relative_paths: std.ArrayList([]const u8) = .empty;
+    try relative_paths.appendSlice(allocator, &fixed_paths);
+    try relative_paths.appendSlice(allocator, runnerRuntimeFiles(os));
+    const digests = try allocator.alloc([64]u8, relative_paths.items.len);
+    const files = try allocator.alloc(FileEntry, relative_paths.items.len);
+    for (relative_paths.items, 0..) |relative_path, index| {
         const installed_path = try std.fs.path.join(allocator, &.{ bundle_root, relative_path });
         digests[index] = std.fmt.bytesToHex(try common.fileSha256(init.io, installed_path), .lower);
         files[index] = .{ .path = relative_path, .sha256 = &digests[index] };
@@ -228,12 +232,39 @@ pub fn main(init: std.process.Init) !void {
             .license = ripgrep_pin.license,
             .role = "bundled workspace search executable",
         }},
-        .files = &files,
+        .files = files,
     };
     const json = try std.json.Stringify.valueAlloc(allocator, manifest, .{ .whitespace = .indent_2 });
     const json_with_newline = try std.fmt.allocPrint(allocator, "{s}\n", .{json});
     const manifest_path = try std.fs.path.join(allocator, &.{ bundle_root, "manifest.json" });
     try common.writeAtomic(init.io, manifest_path, json_with_newline);
+}
+
+fn runnerRuntimeFiles(os: []const u8) []const []const u8 {
+    const shared = [_][]const u8{
+        "vendor/tinykg/tinykg.provenance.json",
+        "vendor/tinykg/tinykgd.provenance.json",
+        "licenses/tinykg-LICENSE",
+    };
+    if (std.mem.eql(u8, os, "windows")) return &(shared ++ [_][]const u8{
+        "bin/metacodes-runner.exe",
+        "vendor/tinykg/tinykg.exe",
+        "vendor/tinykg/tinykgd.exe",
+        "bin/busybox.exe",
+        "licenses/busybox-LICENSE",
+    });
+    if (std.mem.eql(u8, os, "linux")) return &(shared ++ [_][]const u8{
+        "bin/metacodes-runner",
+        "vendor/tinykg/tinykg",
+        "vendor/tinykg/tinykgd",
+        "bin/busybox",
+        "licenses/busybox-LICENSE",
+    });
+    return &(shared ++ [_][]const u8{
+        "bin/metacodes-runner",
+        "vendor/tinykg/tinykg",
+        "vendor/tinykg/tinykgd",
+    });
 }
 
 fn usage() error{InvalidArguments} {
@@ -345,6 +376,14 @@ fn renderReadme(
         \\`METACODES_SANDBOX_HELPER` to its absolute path. An enabled sandbox refuses
         \\the operation if the helper or platform backend cannot run; it never opens
         \\the target on the Host as a fallback. Windows has no sandbox backend.
+        \\
+        \\`bin/metacodes-runner` (`.exe` on Windows) is the headless runner built
+        \\from this source commit with the release layout. Keep the complete bundle
+        \\layout: its TinyKG client, daemon and provenance receipts are under
+        \\`vendor/tinykg`, with their license under `licenses`. Linux and Windows
+        \\also carry the pinned BusyBox beside the runner and its license.
+        \\The Lean governance checkers are separate optional executables, as for
+        \\other AgentCore hosts; this SDK bundle does not include them.
         \\
         \\The ABI is experimental and requires an exact revision match. Ownership, lifetime, concurrency,
         \\and failure contracts are defined by `doc/AGENTCORE_BINARY_ABI.md` at the source commit above.

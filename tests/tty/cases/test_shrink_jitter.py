@@ -52,7 +52,7 @@ def test_T33_grow_then_shrink_top_anchored(bin_path):
 
 
 def test_T34_slash_filter_h_prefix(bin_path):
-    # `/h` 前缀:菜单应含 /help /history,不应含 /commit /cost(覆盖 /co 之外的另一前缀)。
+    # `/h` 前缀:菜单应含 /help,不应含 /commit /cost(覆盖 /co 之外的另一前缀)。
     raw = run(bin_path, ["sleep:0.8", "type:/h"], per_key_drain=0.05)
     a = TTYAssert(raw)
     bot = a.box_bottom_row()

@@ -349,11 +349,15 @@ fn allowsEntrySkillRestrictions(
     entry: *const Entry,
     restrictions: []const SkillRestriction,
 ) bool {
+    return allowsCanonicalSkillRestrictions(entry.server.namespace, entry.tool.identity.name, restrictions);
+}
+
+pub fn allowsCanonicalSkillRestrictions(namespace: []const u8, tool_name: []const u8, restrictions: []const SkillRestriction) bool {
     for (restrictions) |restriction| {
         if (restriction.allowed.len != 0 and
-            !anyMcpRuleMatches(restriction.allowed, entry))
+            !anyCanonicalMcpRuleMatches(restriction.allowed, namespace, tool_name))
             return false;
-        if (anyMcpRuleMatches(restriction.disallowed, entry)) return false;
+        if (anyCanonicalMcpRuleMatches(restriction.disallowed, namespace, tool_name)) return false;
     }
     return true;
 }
@@ -490,7 +494,14 @@ pub const Environment = struct {
         const self: *const Environment = @ptrCast(@alignCast(raw));
         const entry = switch (self.resolveTool(name)) {
             .mcp => |entry| entry,
-            .base => return self.base_dispatcher.dispatch(tool_ctx, name, arguments_json),
+            .base => {
+                if (std.mem.eql(u8, name, "ListMcpResourcesTool") or std.mem.eql(u8, name, "ReadMcpResourceTool")) {
+                    if (self.base_dispatcher.metadata(name)) |meta| {
+                        if (meta.kind == .builtin) return self.dispatchResource(tool_ctx, name, arguments_json);
+                    }
+                }
+                return self.base_dispatcher.dispatch(tool_ctx, name, arguments_json);
+            },
         };
         switch (self.validateInvocation(name, arguments_json)) {
             .valid => {},
@@ -526,6 +537,39 @@ pub const Environment = struct {
                 else => .{ .host_failed = try encodeFailure(tool_ctx.allocator, failure) },
             },
         };
+    }
+
+    fn dispatchResource(self: *const Environment, tool_ctx: *const core.tool_context.ToolContext, name: []const u8, arguments_json: []const u8) anyerror!core.tools.ToolDispatchOutcome {
+        var leases: std.ArrayList(core.mcp_instance_pool.Lease) = .empty;
+        defer {
+            for (leases.items) |*lease| lease.deinit();
+            leases.deinit(tool_ctx.allocator);
+        }
+        var servers: std.ArrayList(core.mcp_resources.Server) = .empty;
+        defer servers.deinit(tool_ctx.allocator);
+        for (self.entries) |entry| {
+            if (!allowsTool(self, entry.model_name)) continue;
+            var duplicate = false;
+            for (leases.items) |*lease| {
+                if (lease.id() == entry.server.instance_id) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) continue;
+            var lease = self.view.snapshot.retainInstance(entry.server.instance_id) catch |err| switch (err) {
+                error.InstanceUnavailable => continue,
+                else => return err,
+            };
+            leases.append(tool_ctx.allocator, lease) catch |err| {
+                lease.deinit();
+                return err;
+            };
+            try servers.append(tool_ctx.allocator, .{ .name = entry.server.namespace, .client = .{ .mcp = &lease.client().mcp } });
+        }
+        var resource_ctx = tool_ctx.*;
+        resource_ctx.mcp_resources = servers.items;
+        return self.base_dispatcher.dispatch(&resource_ctx, name, arguments_json);
     }
 
     /// The same resolution `dispatch` performs, answered once for every
@@ -648,28 +692,24 @@ fn encodeFailure(
     return std.json.Stringify.valueAlloc(allocator, dto, .{}) catch error.OutOfMemory;
 }
 
-fn anyMcpRuleMatches(rules: []const []const u8, entry: *const Entry) bool {
-    for (rules) |rule| if (mcpRuleMatches(rule, entry)) return true;
+fn anyCanonicalMcpRuleMatches(rules: []const []const u8, namespace: []const u8, tool_name: []const u8) bool {
+    for (rules) |rule| if (canonicalMcpRuleMatches(rule, namespace, tool_name)) return true;
     return false;
 }
 
-/// Canonical interpretation of the existing Skill/Permission authoring
-/// vocabulary. Namespace uniqueness is enforced by the Runtime catalog;
-/// binding identity remains attached to `entry` and is never inferred from
-/// the author-facing namespace.
-fn mcpRuleMatches(rule: []const u8, entry: *const Entry) bool {
+fn canonicalMcpRuleMatches(rule: []const u8, server_namespace: []const u8, tool_name: []const u8) bool {
     const prefix = "mcp__";
     if (!std.mem.startsWith(u8, rule, prefix)) return false;
     const remainder = rule[prefix.len..];
     if (remainder.len == 0) return false;
     const separator = std.mem.indexOf(u8, remainder, "__") orelse
-        return std.mem.eql(u8, remainder, entry.server.namespace);
+        return std.mem.eql(u8, remainder, server_namespace);
     const namespace = remainder[0..separator];
     const tool = remainder[separator + 2 ..];
-    if (!std.mem.eql(u8, namespace, entry.server.namespace) or tool.len == 0)
+    if (!std.mem.eql(u8, namespace, server_namespace) or tool.len == 0)
         return false;
     return std.mem.eql(u8, tool, "*") or
-        std.mem.eql(u8, tool, entry.tool.identity.name);
+        std.mem.eql(u8, tool, tool_name);
 }
 
 test "model-facing MCP name is stable bounded and does not expose raw tool name" {

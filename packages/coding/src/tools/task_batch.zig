@@ -251,24 +251,27 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     const sub_tool_defs = try stripTool(ctx.allocator, def_filtered, "TaskBatch");
     defer ctx.allocator.free(sub_tool_defs);
 
+    var child_tool_policy = @import("context.zig").ToolSetExecutionPolicy{
+        .definitions = sub_tool_defs,
+        .parent = ctx.execution_policy,
+    };
     const shared_opts = subagent.SpawnOptions{
         .max_turns = max_turns,
         .session = ctx.session,
         .agent_depth = ctx.agent_depth + 1,
         .preview = ctx.preview,
-        .state_root = ctx.state_root,
+        .env = ctx.childEnv(),
         .dyn_registry = ctx.dyn_registry,
+        .resource_lease = ctx.resource_lease,
+        .request_gate = ctx.request_gate,
+        .skills_set = ctx.skills,
         .tool_defs_override = sub_tool_defs, // 始终 override(含剥 TaskBatch);spawnAgentSink 内 override 赢
+        .execution_policy = child_tool_policy.executionPolicy(),
         .host_services = if (ctx.host_services) |hs| hs.skillOnly() else null,
         .tool_observer = ctx.tool_observer,
         .execution_boundary = ctx.execution_boundary,
         .project_rule_gate = ctx.project_rule_gate,
         .project_dir = ctx.project_dir,
-        .kg = ctx.kg,
-        .kg_projects_dir = ctx.kg_projects_dir,
-        .artifact_root = ctx.artifact_root,
-        .tool_result_metrics = ctx.tool_result_metrics,
-        .file_change_journal = ctx.file_change_journal,
     };
 
     // 展开每个 item 的 prompt(c_allocator owned;并发线程与串行都用)。
@@ -302,6 +305,13 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     if (ctx.agent_jobs) |reg| {
         // **主线程串行**造好每个 item 的独立 provider(makeProvider 用 reg.allocator 非线程安全,
         // 绝不能在 worker 线程里造)。造好后交给线程只读使用;join 后统一 deinit。
+        var detached = perm.scopedDerive(null);
+        const resource_lease = if (ctx.resource_lease) |lease| try lease.fork(&detached) else null;
+        defer if (resource_lease) |lease| lease.release();
+        if (!reg.ask_host_off_run_thread) {
+            detached.ui_requester = null;
+            for (jobs) |*j| j.perm = &detached;
+        }
         for (jobs) |*j| {
             j.owned = reg.makeProvider() catch null; // 失败 → runBatchJob 记 ProviderUnavailable
         }

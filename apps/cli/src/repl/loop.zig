@@ -4,13 +4,13 @@
 //! - tty 输入：raw mode + LineEditor（↑↓←→/Home/End/Ctrl+A/E/U/K）+ History + Markdown 渲染
 //! - 非 tty 输入（pipe / 重定向 / CI）：退化到行缓冲模式（保持 M0 行为，便于自动化测试）
 //! - 多行：行尾 `\` 续行；独占 `"""` 切换块模式（M4.4 Accumulator）
-//! - 命令：/help /clear /tools /exit /retry /compact /history
+//! - 命令：/help /clear /tools /exit /retry /compact
 //! - Ctrl+C：输入阶段 → 清 buffer（ISIG=false 让字节 0x03 落到 LineEditor）；生成阶段 → SIGINT → app.abort
 
 const std = @import("std");
-const pfs = @import("metacodes-internal").platform.fs;
-const platform_sync = @import("metacodes-internal").platform.sync;
-const platform_term = @import("metacodes-internal").platform.terminal;
+const pfs = @import("platform").fs;
+const platform_sync = @import("platform").sync;
+const platform_term = @import("platform").terminal;
 const posix = std.posix;
 const app_mod = @import("metacodes-runner").app_root;
 const Conversation = @import("metacodes-internal").core.conversation.Conversation;
@@ -22,7 +22,7 @@ const isolated_verifier_mod = @import("metacodes-internal").core.isolated_verifi
 const learning_turn_mod = @import("metacodes-internal").core.learning_turn;
 const test_integrity_mod = @import("metacodes-internal").core.test_integrity;
 const stall_gate_mod = @import("metacodes-internal").core.stall_gate;
-const host_injection_meter = @import("metacodes-internal").core.host_injection_meter;
+const ephemeral_query = @import("metacodes-internal").core.ephemeral_query;
 const input = @import("input.zig");
 const copy_select = @import("tui/copy_select.zig");
 const complete = @import("complete.zig");
@@ -48,12 +48,13 @@ const render_region_mod = @import("tui/render_region.zig");
 const resize_wake = @import("tui/resize_wake.zig");
 const agent_job_registry_mod = @import("metacodes-internal").core.agent_job_registry;
 const msg_queue_mod = @import("msg_queue.zig");
+const test_hooks = @import("test_hooks.zig");
 const tui_term_root = @import("tui/term.zig");
 const tui_theme = @import("tui/theme.zig");
 const session_theme = @import("tui/session_theme.zig");
 const providers_cli = @import("../app/providers_cli.zig");
 const splash_player = @import("tui/splash_player.zig");
-const util_fs = @import("metacodes-internal").util.fs;
+const util_fs = @import("metacodes-base").util.fs;
 const ui_backend_mod = @import("metacodes-internal").core.protocol.ui_backend;
 const writer_backend_mod = @import("metacodes-internal").core.writer_backend;
 const tee_backend_mod = @import("metacodes-internal").core.tee_backend;
@@ -66,7 +67,7 @@ const terminal_title = @import("tui/terminal_title.zig");
 const goal_mod = @import("metacodes-internal").core.goal;
 const usage_mod = @import("metacodes-internal").core.usage;
 const types_mod = @import("metacodes-internal").types;
-const util_time = @import("metacodes-internal").util.time;
+const util_time = @import("metacodes-base").util.time;
 const model_command = @import("model_command.zig");
 const session_service = @import("../session_service.zig");
 const replay = @import("replay.zig");
@@ -132,7 +133,7 @@ pub const Splash = union(enum) {
 pub fn startSplash(allocator: std.mem.Allocator, variant: tui_theme.Variant, state_root: []const u8) Splash {
     const plan = splashPlan(allocator, state_root) orelse return .off;
     const bg = splash_player.Background.start(allocator, plan, splashStyle(variant), splashSeed()) catch |err| {
-        @import("metacodes-internal").util.log.debug("splash", "background start failed: {s}; playing after init", .{@errorName(err)});
+        @import("metacodes-base").util.log.debug("splash", "background start failed: {s}; playing after init", .{@errorName(err)});
         return .not_started;
     };
     return .{ .playing = bg };
@@ -157,7 +158,7 @@ fn endSplash(bg: *splash_player.Background, how: enum { wait, stop }) void {
 }
 
 fn logSplash(outcome: splash_player.Outcome, plan: splash_player.Plan, mode: @import("tui/splash.zig").ColorMode) void {
-    @import("metacodes-internal").util.log.debug("splash", "{s} ({d}x{d}, {s})", .{ @tagName(outcome), plan.layout.cols, plan.layout.rows, @tagName(mode) });
+    @import("metacodes-base").util.log.debug("splash", "{s} ({d}x{d}, {s})", .{ @tagName(outcome), plan.layout.cols, plan.layout.rows, @tagName(mode) });
 }
 
 pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !void {
@@ -183,6 +184,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
 
     printStartupBanner(app, allocator, splash);
     splash = .off; // ended (and freed) by the banner
+    if (app.startup_alert) |alert| cmd_output.print("{s}{s}{s}\n\n", .{ session_theme.theme.danger, alert, session_theme.theme.reset });
     // A stored default passed over for want of a credential (#485): once.
     if (app.startup_notice) |notice| cmd_output.print("{s}{s}{s}\n\n", .{ session_theme.theme.warn, notice, session_theme.theme.reset });
     if (app.startsUnconfigured()) printFirstStartNotice(app);
@@ -428,101 +430,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             }
             continue;
         }
-        // /task-test[:label] —— 测试专用:造一个 in_progress 任务驱动 TaskTab 渲染。
-        // 无网/离线即可验证 TaskTab(任务通常靠模型 TaskCreate 产生,离线无从触发)。
-        if (std.mem.eql(u8, trimmed, "/task-test") or std.mem.startsWith(u8, trimmed, "/task-test:")) {
-            const label = if (trimmed.len > 11) trimmed[11..] else "test task running";
-            const t = app.tasks.create(label, "test", label) catch {
-                cmd_output.print("[task-test] create failed\n", .{});
-                continue;
-            };
-            app.tasks.updateStatus(t.id, .in_progress) catch {};
-            continue;
-        }
-        // /task-test-done[:label] —— 测试专用:造一个 completed 任务,离线驱动完成态图标(✓)渲染。
-        if (std.mem.eql(u8, trimmed, "/task-test-done") or std.mem.startsWith(u8, trimmed, "/task-test-done:")) {
-            const label = if (trimmed.len > 16) trimmed[16..] else "test task done";
-            const t = app.tasks.create(label, "test", label) catch {
-                cmd_output.print("[task-test-done] create failed\n", .{});
-                continue;
-            };
-            app.tasks.updateStatus(t.id, .completed) catch {};
-            continue;
-        }
-        // /agent-test[:desc] —— 测试专用:注册一个假 running subagent(无线程/无网络),
-        // 离线驱动 agent 进度树渲染。
-        if (std.mem.eql(u8, trimmed, "/agent-test") or std.mem.startsWith(u8, trimmed, "/agent-test:")) {
-            const desc = if (trimmed.len > 12) trimmed[12..] else "inspect repo";
-            if (app.agent_jobs) |*aj| {
-                aj.pushTestEntryFull(app.session_id, "Explore", desc, 1, 17300, "Read", "{\"file_path\":\"/Users/x/mod0.py\"}", .running) catch {
-                    cmd_output.print("[agent-test] push failed\n", .{});
-                };
-            }
-            continue;
-        }
-        // /agent-test-multi —— 测试专用:造 3 个不同状态 Explore agent(驱动完整进度树
-        // 三态 + 标题分组 + switcher)。① mid-tool(有 tokens) ② Initializing(0 tool) ③ Done。
-        if (std.mem.eql(u8, trimmed, "/agent-test-multi")) {
-            if (app.agent_jobs) |*aj| {
-                aj.pushTestEntryFull(app.session_id, "Explore", "Summarize mod0.py", 1, 17300, "Read", "{\"file_path\":\"/Users/x/mod0.py\"}", .running) catch {};
-                aj.pushTestEntryFull(app.session_id, "Explore", "Summarize mod1.py", 0, 0, "", "", .running) catch {};
-                aj.pushTestEntryFull(app.session_id, "Explore", "Summarize mod2.py", 3, 17700, "", "", .done) catch {};
-                // 给首个 agent 填假 output_buf,使 viewing 它时能看到对话视口(离线 tty 测试用)。
-                if (aj.entries.items.len > 0) {
-                    const e0 = aj.entries.items[0];
-                    e0.output_buf.appendSlice(aj.allocator,
-                        \\⏺ 我来分析 mod0.py 的结构。
-                        \\  ⎿ Read: /Users/x/mod0.py
-                        \\⏺ 这是一个数据处理模块,核心是 transform 函数。
-                        \\  ⎿ Bash: rg -n transform src
-                        \\⏺ transform 在第 42 行,负责把原始记录归一化。
-                        \\
-                    ) catch {};
-                }
-            }
-            continue;
-        }
-        // /agent-churn-test —— 测试专用:**离线确定性复现 bug#2**(生成期 spinner 遗留进 scrollback)。
-        // 真模型才触发的条件 = subagent 树在生成期**动态变行数** + spinner tick + emit 交替。这里用
-        // 临时 RenderRegion 离线驱动:enterGenerating → 循环{tickSpinner + 增 agent(树长高)+ 偶尔
-        // writeGenText emit} → leaveGenerating。无网络/无真模型。若固定区 erase 几何在树长高时失准,
-        // spinner 行会漏擦遗留进 scrollback(tty 测试数最终屏 spinner 行数 >1 = bug)。
-        if (std.mem.eql(u8, trimmed, "/agent-churn-test") and tty) {
-            if (app.agent_jobs) |*aj| {
-                var creg = render_region_mod.RenderRegion.init(allocator, 2, session_theme.theme, tui_term_root.detectFromEnv(1));
-                defer creg.deinit();
-                creg.enterGenerating(app, &msg_queue);
-                var i: usize = 0;
-                while (i < 12) : (i += 1) {
-                    // 每 3 轮加一个 running agent → 进度树行数递增(模拟 subagent 陆续 spawn)。
-                    if (i % 3 == 0 and aj.entries.items.len < 4) {
-                        var nbuf: [32]u8 = undefined;
-                        const desc = std.fmt.bufPrint(&nbuf, "subagent task {d}", .{aj.entries.items.len}) catch "task";
-                        aj.pushTestEntryFull(app.session_id, "Explore", desc, @intCast(i), @intCast(i * 100), "Bash", "{\"command\":\"x\"}", .running) catch {};
-                    }
-                    creg.tickSpinner(app); // 重画固定区(spinner + 当前高度的进度树)
-                    // 偶尔 emit 一行进 scrollback(模拟主 agent 产文本/工具卡)。
-                    if (i % 2 == 1) creg.writeGenText("⏺ main agent step\n");
-                }
-                creg.leaveGenerating(app);
-                // 清掉测试 agent(不污染后续)。
-                aj.clearTestEntries();
-            }
-            cmd_output.print("\x1b[2m[agent-churn-test] done\x1b[0m\n", .{});
-            continue;
-        }
-        // 供离线 tty 验证 Ctrl+O transcript 渲染等效(markdown 渲染、无 ▶/◀ 角色头、进出无源码残留)。
-        if (std.mem.eql(u8, trimmed, "/md-test")) {
-            app.conversation.appendText(.user, "你是谁") catch {};
-            app.conversation.appendText(.assistant, "我是 **MetaCode**,一个本地 `CLI` 编程助手。\n- 阅读代码\n- 调试 bug") catch {};
-            cmd_output.print("\x1b[2m[md-test] injected 1 user + 1 assistant message (markdown)\x1b[0m\n", .{});
-            continue;
-        }
-        if (std.c.getenv("METACODES_TEST_HOOKS") != null and std.mem.eql(u8, trimmed, "/compact-stress-test")) {
-            try injectCompactStressHistory(app, allocator);
-            cmd_output.print("\x1b[2m[compact-stress-test] injected large history\x1b[0m\n", .{});
-            continue;
-        }
+        if (test_hooks.handle(app, allocator, &msg_queue, tty, trimmed)) continue;
         if (std.mem.eql(u8, trimmed, "/skills")) {
             if (shaped) {
                 runSkillsDialog(app);
@@ -535,19 +443,10 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             printReport(app, writeHooksReport);
             continue;
         }
-        if (std.mem.eql(u8, trimmed, "/history")) {
-            printHistory(&history);
-            continue;
-        }
         if (std.mem.eql(u8, trimmed, "/compact")) {
             // U11:经 SessionService.compact(canonical 命令面),渲染留此。
             // 投影:len() 不变(原始不删),真正收缩的是活跃窗口 → 显示活跃计数,否则 N→N 误导用户。
-            const r = svc.compact().data.compact;
-            if (r.dropped == 0) {
-                cmd_output.print("Nothing to compact: {d} messages, under the threshold.\n", .{r.after});
-            } else {
-                cmd_output.print("Compacted {d} old messages; {d} remain in context.\n", .{ r.dropped, r.after });
-            }
+            printCompactReport(app, svc.compact().data.compact);
             continue;
         }
         if (std.mem.eql(u8, trimmed, "/goal") or std.mem.startsWith(u8, trimmed, "/goal ")) {
@@ -623,7 +522,11 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         // `/model` / Ctrl+O 的跨 UI picker;两者是不同的问题,合并会让"换账号"和
         // "换模型"互相顶掉。picker 的 credential 阶段尚未落地(见架构文档未实现清单)。
         if (std.mem.eql(u8, trimmed, "/models")) {
-            cmd_output.print("/models is an interactive account-key picker: type it and use the menu. Use /model (or Ctrl+O) to choose a provider, model, and channel.\n", .{});
+            if (app.hasAccountKeyList()) {
+                cmd_output.print("/models is an interactive account-key picker: type it and use the menu. Use /model (or Ctrl+O) to choose a provider, model, and channel.\n", .{});
+            } else {
+                cmd_output.print("/models chooses one of the Metask account's API keys, and this session has no account key list. Use /model (or Ctrl+O) to choose a provider, model, and channel.\n", .{});
+            }
             continue;
         }
         // /model [name] —— 无参开 picker;有参走文本选择器(向后兼容)
@@ -671,29 +574,18 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             app.pending_overlay = .transcript;
             continue;
         }
-        // /effort [level] —— 无参显示当前 reasoning_effort;有参切换(none|minimal|low|medium|high|xhigh)
+        // /effort [level] —— 无参显示当前 reasoning_effort 与当前路由可选的档位;有参切换(只收路由声明的档位)
         if (std.mem.eql(u8, trimmed, "/effort") or std.mem.startsWith(u8, trimmed, "/effort ")) {
             const rest = std.mem.trim(u8, trimmed[7..], " \t");
             try handleEffort(app, allocator, rest);
             continue;
         }
-        // /mode [name] —— 无参轮换权限模式(同 Shift+Tab);有参命名设置
-        // (default|accept-edits|auto|dont-ask|bypass)。U11 新增:与 web/daemon 同一命令面。
         if (std.mem.eql(u8, trimmed, "/mode") or std.mem.startsWith(u8, trimmed, "/mode ")) {
-            const rest = std.mem.trim(u8, trimmed[5..], " \t");
-            const o = if (rest.len == 0) svc.cyclePermMode() else svc.setPermModeNamed(rest);
-            var obuf: [128]u8 = undefined;
-            cmd_output.print("{s}\n", .{o.render(&obuf)});
-            continue;
-        }
-        // /overrides [field value | clear] —— 查看/清/单字段设方言覆盖
-        if (std.mem.eql(u8, trimmed, "/overrides") or std.mem.startsWith(u8, trimmed, "/overrides ")) {
-            const rest = std.mem.trim(u8, trimmed[10..], " \t");
-            try handleOverridesCmd(app, allocator, rest);
+            handleModeCmd(&svc, std.mem.trim(u8, trimmed["/mode".len..], " \t"));
             continue;
         }
         // /resume [id] —— 无参列最近 10 个 session；有参加载
-        if (std.mem.startsWith(u8, trimmed, "/resume")) {
+        if (std.mem.eql(u8, trimmed, "/resume") or std.mem.startsWith(u8, trimmed, "/resume ")) {
             const rest = std.mem.trim(u8, trimmed[7..], " \t");
             if (try handleResume(app, allocator, rest)) |resumed| {
                 if (shaped) {
@@ -715,7 +607,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             try handleDoctor(app, allocator);
             continue;
         }
-        if (std.mem.startsWith(u8, trimmed, "/config")) {
+        if (std.mem.eql(u8, trimmed, "/config") or std.mem.startsWith(u8, trimmed, "/config ")) {
             const rest = std.mem.trim(u8, trimmed[7..], " \t");
             try handleConfigCmd(app, allocator, rest);
             continue;
@@ -748,10 +640,11 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             continue;
         }
         // /btw <question>:侧问,不进对话历史(用临时 conversation 跑一次)
-        if (std.mem.startsWith(u8, trimmed, "/btw ")) {
+        if (std.mem.eql(u8, trimmed, "/btw") or std.mem.startsWith(u8, trimmed, "/btw ")) {
+            const question = std.mem.trim(u8, trimmed["/btw".len..], " \t");
             if (refusedUnbound(app)) continue;
-            if (!try awaitMcpServers(&turn_host)) continue;
-            try handleBtw(app, allocator, std.mem.trim(u8, trimmed[5..], " \t"));
+            if (question.len > 0 and !try awaitMcpServers(&turn_host)) continue;
+            try handleBtw(app, allocator, question);
             continue;
         }
         // /recap:生成会话一行总结(不进历史)
@@ -769,7 +662,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             handlePermissions(app);
             continue;
         }
-        if (std.mem.startsWith(u8, trimmed, "/theme")) {
+        if (std.mem.eql(u8, trimmed, "/theme") or std.mem.startsWith(u8, trimmed, "/theme ")) {
             const rest = std.mem.trim(u8, trimmed[6..], " \t");
             handleTheme(app, rest);
             continue;
@@ -778,7 +671,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             handleTerminalSetup(app, allocator, std.mem.trim(u8, trimmed["/terminal-setup".len..], " \t"));
             continue;
         }
-        if (std.mem.startsWith(u8, trimmed, "/add-dir")) {
+        if (std.mem.eql(u8, trimmed, "/add-dir") or std.mem.startsWith(u8, trimmed, "/add-dir ")) {
             const rest = std.mem.trim(u8, trimmed[8..], " \t");
             if (rest.len == 0) {
                 cmd_output.print("Usage: /add-dir <path>\n", .{});
@@ -834,6 +727,12 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         // 用户显式 /<skill-name> [args] 触发。所有内建 Command 已先消费，
         // 因而同名 Skill 不会劫持 /review、/commit 等产品路由。
         if (trimmed.len > 0 and trimmed[0] == '/') {
+            if (std.mem.indexOfScalar(u8, trimmed, ' ')) |head_end| {
+                if (complete.isBuiltinCommand(trimmed[0..head_end])) {
+                    cmd_output.print("{s} takes no arguments\n", .{trimmed[0..head_end]});
+                    continue;
+                }
+            }
             // A Skill run streams the model's reply straight to the terminal:
             // the echo goes first and the block closes. An unknown name gets
             // the unknown-command report in place of the echo.
@@ -1295,14 +1194,11 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
             null;
         // Learning turn: primary run only, armed where the check gate gives it
         // a verdict; lesson headers name the run by its journal id.
-        run_opts.gates.learning_turn = learning_turn_mod.inRunOptions(
+        run_opts.gates.learning_turn = learning_turn_mod.labelled(learning_turn_mod.inRunOptions(
             learning_turn_mod.modeFromFlags(app.config.learning_turn, app.config.learning_turn_observe),
             run_opts.gates.check_gate != null,
             learning_turn_mod.taskHintFromEnv(),
-        );
-        if (run_opts.gates.learning_turn) |*learning| if (run_control) |control| {
-            learning.run_label = control.journal.runId();
-        };
+        ), run_control);
         // Test integrity: primary run only, same host-contract shape. The end
         // state is printed after the run whatever the model did.
         run_opts.gates.test_integrity = test_integrity_mod.optionsFromFlags(app.config.test_integrity, app.config.test_integrity_observe);
@@ -1319,7 +1215,7 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
         {
             cmd_output.print(
                 "\x1b[33mwarning: the provider OAuth refresh was rejected; " ++
-                    "run `metacodes login --provider metask` to log in again\x1b[0m\n",
+                    "run `metacodes login --provider metask --reauth` to log in again\x1b[0m\n",
                 .{},
             );
         } else {
@@ -1422,6 +1318,7 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
             cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{notice});
         } else |_| cmd_output.print("\x1b[33mStopped: several turns of tool calls brought back nothing new. Type your next step to continue.\x1b[0m\n", .{});
     }
+    if (result.stop_reason == .end_turn and onMetaskSignIn(app)) g_metask_sign_in_refused = false;
     // 模型 API 撞墙:带真实错误现场告知(HTTP 状态 + body 摘要),不许塌缩成猜谜文案——
     // 2026-07-12 NUL 字节 bug 排障靠抓包才看到 "Failed to parse request body" 的教训。
     // The last line is the next step. A rejected sign-in or key, or a balance
@@ -1429,6 +1326,10 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
     if (result.stop_reason == .api_error) {
         const last_error = @import("metacodes-internal").api.last_error;
         const next_step = @import("metacodes-runner").next_step;
+        if (model_failure) |*failure| {
+            const view = failure.view();
+            if (next_step.situation(view.category, view.code) == .credential_rejected and onMetaskSignIn(app)) g_metask_sign_in_refused = true;
+        }
         const next_owned: ?[]u8 = if (model_failure) |*failure|
             next_step.forFailure(allocator, app, failure, .interactive) catch null
         else
@@ -1525,14 +1426,16 @@ fn backgroundCurrentSession(app: *app_mod.App) !void {
         .host_services = app.backgroundSessionServices(),
         // task#12(Linus review 第四处):Ctrl+B 转后台的是**主会话**(全权限+Bash),更不能丢 sandbox。
         // 前台 agent_loop 有 sandbox,转后台若不透传则主会话 Bash 突然脱离 sandbox。
-        .sandbox = app.sandboxPtr(),
-        .cwd_abs = app.cwdAbs(),
-        .home_dir = app.homeDir(),
-        .state_root = app.stateRoot(),
-        .artifact_root = app.sessionDir() orelse "",
-        .tool_result_metrics = &app.tool_result_metrics,
-        .file_change_journal = &app.file_change_journal,
-        .additional_dirs = app.additionalDirs(),
+        .env = .{
+            .sandbox = app.sandboxPtr(),
+            .cwd_abs = app.cwdAbs(),
+            .home_dir = app.homeDir(),
+            .state_root = app.stateRoot(),
+            .artifact_root = app.sessionDir() orelse "",
+            .tool_result_metrics = &app.tool_result_metrics,
+            .file_change_journal = &app.file_change_journal,
+            .additional_dirs = app.additionalDirs(),
+        },
         .prebuilt_conversation = copy,
     });
 
@@ -1793,7 +1696,9 @@ fn slashCatalog(arena: std.mem.Allocator, app: *const app_mod.App) complete.Slas
     const base = complete.buildSlashCatalog(arena, slash_skills) catch return .builtin;
     var entries = std.ArrayList(complete.SlashCmd).initCapacity(arena, base.entries.len) catch return base;
     for (base.entries) |cmd| {
+        if (std.mem.eql(u8, cmd.name, "/models") and !app.hasAccountKeyList()) continue;
         var entry = cmd;
+        if (!app.config.preview.features().teamwork and std.mem.eql(u8, cmd.name, "/teamwork")) continue;
         if (entry.kind == .skill) {
             const name = entry.name[1..];
             // A Skill `skillOverrides` turns off leaves the menu (Claude Code).
@@ -1874,11 +1779,83 @@ fn refusedUnbound(app: *app_mod.App) bool {
 fn printStatus(app: *app_mod.App) void {
     var out: std.Io.Writer.Allocating = .init(app.allocator);
     defer out.deinit();
-    app.writeStatus(&out.writer) catch {
+    writeSessionStatus(app, &out.writer) catch {
         cmd_output.print("{s}(out of memory rendering the status){s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
         return;
     };
     cmd_output.print("{s}", .{out.written()});
+}
+
+fn printCompactReport(app: *app_mod.App, result: app_mod.App.CompactResult) void {
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    writeCompactReport(&w, result, app.api_client.resolveMaxInputTokens()) catch {};
+    cmd_output.print("{s}", .{w.buffered()});
+}
+
+fn writeCompactReport(w: *std.Io.Writer, r: app_mod.App.CompactResult, window: usize) std.Io.Writer.Error!void {
+    if (r.dropped != 0) return w.print("Dropped the older half of the conversation, {d} messages, without a summary; {d} remain in context.\n", .{ r.dropped, r.after });
+    if (r.before == 0) return w.writeAll("Nothing to compact: 0 messages.\n");
+    if (r.context_tokens > r.threshold) return w.print("Nothing to compact: {d} messages, too few to drop the older half.\n", .{r.before});
+    var used_buf: [16]u8 = undefined;
+    var window_buf: [16]u8 = undefined;
+    var threshold_buf: [16]u8 = undefined;
+    try w.print("Nothing to compact: {d} messages use about {s} of {s} tokens, and /compact acts past {s}. Nearer the limit, metacodes compacts on its own and keeps a summary.\n", .{
+        r.before,
+        approxTokens(&used_buf, r.context_tokens),
+        approxTokens(&window_buf, window),
+        approxTokens(&threshold_buf, r.threshold),
+    });
+}
+
+fn approxTokens(buf: []u8, tokens: usize) []const u8 {
+    if (tokens >= 1_000_000) return std.fmt.bufPrint(buf, "{d:.1}M", .{@as(f64, @floatFromInt(tokens)) / 1_000_000.0}) catch "?";
+    if (tokens >= 1_000) return std.fmt.bufPrint(buf, "{d:.1}K", .{@as(f64, @floatFromInt(tokens)) / 1_000.0}) catch "?";
+    return std.fmt.bufPrint(buf, "{d}", .{tokens}) catch "?";
+}
+
+test "/compact says how full the context is, and that dropping skips the summary" {
+    var buf: [512]u8 = undefined;
+    const Case = struct { result: app_mod.App.CompactResult, text: []const u8 };
+    const cases = [_]Case{
+        .{
+            .result = .{ .dropped = 6, .before = 12, .after = 6, .context_tokens = 120_000, .threshold = 100_000 },
+            .text = "Dropped the older half of the conversation, 6 messages, without a summary; 6 remain in context.\n",
+        },
+        .{
+            .result = .{ .dropped = 0, .before = 12, .after = 12, .context_tokens = 36_200, .threshold = 100_000 },
+            .text = "Nothing to compact: 12 messages use about 36.2K of 200.0K tokens, and /compact acts past 100.0K. Nearer the limit, metacodes compacts on its own and keeps a summary.\n",
+        },
+        .{
+            .result = .{ .dropped = 0, .before = 2, .after = 2, .context_tokens = 150_000, .threshold = 100_000 },
+            .text = "Nothing to compact: 2 messages, too few to drop the older half.\n",
+        },
+        .{
+            .result = .{ .dropped = 0, .before = 0, .after = 0, .context_tokens = 0, .threshold = 100_000 },
+            .text = "Nothing to compact: 0 messages.\n",
+        },
+    };
+    for (cases) |case| {
+        var w: std.Io.Writer = .fixed(&buf);
+        try writeCompactReport(&w, case.result, 200_000);
+        try std.testing.expectEqualStrings(case.text, w.buffered());
+    }
+}
+
+fn writeSessionStatus(app: *app_mod.App, w: *std.Io.Writer) !void {
+    try app.writeStatus(w);
+    try w.print("  Permissions: {s}\n", .{modeName(app.permMode())});
+    try w.print("  Skills:      {d}\n", .{app.currentSkills().len()});
+    if (app.mcpStartupInFlight()) |startup| {
+        try w.print("  MCP servers: {d} connecting (see /mcp)\n", .{startup.connecting});
+    } else {
+        try w.print("  MCP servers: {d}\n", .{app.mcp_sessions.items.len});
+    }
+    const root = app.stateRoot();
+    if (root.len == 0) return w.writeAll("  Config file: none, HOME is not set\n");
+    const path = try std.fs.path.joinZ(app.allocator, &.{ root, "config.json" });
+    defer app.allocator.free(path);
+    try w.print("  Config file: {s}{s}\n", .{ path, if (pfs.exists(path.ptr)) "" else " (not created yet)" });
 }
 
 fn printFirstStartNotice(app: *app_mod.App) void {
@@ -1903,7 +1880,7 @@ fn printUnboundReminder(app: *app_mod.App) void {
     while (lines.next()) |line| cmd_output.print("{s}{s}{s}\n", .{ session_theme.theme.danger, line, session_theme.theme.reset });
 }
 
-/// `⏺ Unknown command: /foo. Did you mean /loop?` in place of the command's
+/// `⏺ Unknown command: /hlep. Did you mean /help?` in place of the command's
 /// echo (Claude Code).
 fn reportUnknownCommand(app: *const app_mod.App, line: []const u8) void {
     const th = session_theme.theme;
@@ -2058,9 +2035,10 @@ fn readLineRaw(
     // 重画当前输入框(替代旧 redrawLine):同步 editor 状态 → 重画固定区。
     const redraw = struct {
         fn call(r: *render_region_mod.RenderRegion, ed: *input.LineEditor, a: *app_mod.App) void {
-            if (!complete.modelsMenuOpen(ed.view())) a.models_picker_key_index = null;
+            const key_menu = r.modelsMenuOpen(ed.view());
+            if (!key_menu) a.models_picker_key_index = null;
             // The key menu draws the account's key list, loaded on first sight.
-            if (complete.modelsPickerLine(ed.view())) a.ensureApiKeyCatalog();
+            if (key_menu) a.ensureApiKeyCatalog();
             r.setInput(ed.view(), ed.cursor);
             r.render(a);
         }
@@ -2293,42 +2271,6 @@ fn readLineRaw(
                         try editor.setLine(cmd.name);
                     }
                     region.ui.phase.input.slash_sel = 0;
-                    region.setInput("", 0);
-                    region.clear();
-                    echoUserSubmission(editor.view(), region);
-                    return try allocator.dupe(u8, editor.view());
-                },
-                .model_nav => {
-                    // /model 服务端 catalog 菜单 ↑↓:只在已 probe 到服务端模型时移动选择。
-                    const n = @min(app.api_client.catalog.entries.items.len, complete.MODEL_MENU_MAX_ROWS);
-                    if (n > 0) {
-                        if (region.ui.phase.input.slash_sel >= n) region.ui.phase.input.slash_sel = n - 1;
-                        if (eff.at_nav_dir) {
-                            region.ui.phase.input.slash_sel = (region.ui.phase.input.slash_sel + 1) % n;
-                        } else {
-                            region.ui.phase.input.slash_sel = if (region.ui.phase.input.slash_sel == 0) n - 1 else region.ui.phase.input.slash_sel - 1;
-                        }
-                    }
-                    redraw(region, &editor, app);
-                    continue;
-                },
-                .model_complete, .model_select => {
-                    // Tab 填入 `/model use <id>` 继续编辑;Enter 直接提交同一条命令。
-                    const entries = app.api_client.catalog.entries.items;
-                    if (entries.len == 0) {
-                        redraw(region, &editor, app);
-                        continue;
-                    }
-                    const visible_n = @min(entries.len, complete.MODEL_MENU_MAX_ROWS);
-                    const idx = @min(region.ui.phase.input.slash_sel, visible_n - 1);
-                    const line = try std.fmt.allocPrint(allocator, "/model use {s}", .{entries[idx].model_id});
-                    defer allocator.free(line);
-                    try editor.setLine(line);
-                    region.ui.phase.input.slash_sel = 0;
-                    if (eff.action == .model_complete) {
-                        redraw(region, &editor, app);
-                        continue;
-                    }
                     region.setInput("", 0);
                     region.clear();
                     echoUserSubmission(editor.view(), region);
@@ -2899,14 +2841,6 @@ test "shellQuoteSingle: 元字符被单引号包死,不被 shell 拆(Linus #1)" 
     try testing.expectEqualStrings("'/home/u/.claude/CLAUDE.md'", q3);
 }
 
-fn printHistory(history: *const history_mod.History) void {
-    cmd_output.print("History ({d} entries):\n", .{history.entries.items.len});
-    const start: usize = if (history.entries.items.len > 20) history.entries.items.len - 20 else 0;
-    for (history.entries.items[start..], start..) |entry, i| {
-        cmd_output.print("  {d}  {s}\n", .{ i + 1, entry });
-    }
-}
-
 fn historyPath(allocator: std.mem.Allocator, state_root: []const u8) ![]u8 {
     if (state_root.len == 0) return error.NoHome;
     return std.fs.path.join(allocator, &.{ state_root, "history" });
@@ -2918,116 +2852,51 @@ fn historyPath(allocator: std.mem.Allocator, state_root: []const u8) ![]u8 {
 
 // COMMIT/REVIEW/INIT 宏 prompt 常量已归 session_service(U11:web/daemon 同源注入)。
 
-/// /model：按分组/能力浏览模型，或切换当前 provider 内的模型。
 fn handleEffort(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
     _ = allocator;
+    const levels = app.routeReasoningLevels();
     if (rest.len == 0) {
         // 无参:显示当前
         const cur = app.provider().reasoningEffort();
-        const cur_str = if (cur) |e| @tagName(e) else "default (none)";
+        const cur_str = if (cur) |e| @tagName(e) else "not set (the route's default)";
         cmd_output.print("Current reasoning effort: {s}\n", .{cur_str});
-        cmd_output.print("Usage: /effort <none|minimal|low|medium|high|xhigh>\n", .{});
+        printEffortChoices(levels orelse .initFull());
         return;
     }
     const effort = types_mod.ReasoningEffort.parse(rest) orelse {
-        cmd_output.print("\x1b[31minvalid effort '{s}'. Valid: none|minimal|low|medium|high|xhigh\x1b[0m\n", .{rest});
+        cmd_output.print("\x1b[31minvalid effort '{s}'\x1b[0m\n", .{rest});
+        printEffortChoices(levels orelse .initFull());
         return;
     };
     // U11:设置经 service,渲染留此。
     var svc = session_service.SessionService.init(app);
     const o = svc.setReasoningEffort(effort);
     if (!o.ok) {
-        cmd_output.print("\x1b[31m/effort failed: {s}\x1b[0m\n", .{o.data.err_name});
+        const why = switch (o.data) {
+            .err_name => |name| name,
+            .text => |text| text,
+            else => "",
+        };
+        cmd_output.print("\x1b[31m/effort failed: {s}\x1b[0m\n", .{why});
+        if (levels) |set| if (set.count() > 0) printEffortChoices(set);
         return;
     }
     cmd_output.print("reasoning effort set to {s}\n", .{@tagName(effort)});
 }
 
-fn handleOverridesCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
-    _ = allocator;
-    if (rest.len == 0) {
-        // 无参:显示当前所有 overrides
-        const o = app.provider().requestOverrides();
-        cmd_output.print("Request overrides:\n", .{});
-        cmd_output.print("  temperature: {s}\n", .{fmtOptF32(o.temperature)});
-        cmd_output.print("  top_p:       {s}\n", .{fmtOptF32(o.top_p)});
-        cmd_output.print("  prompt_cache_key: {s}\n", .{fmtOptStr(o.prompt_cache_key)});
-        cmd_output.print("  parallel_tool_calls: {s}\n", .{fmtOptBool(o.parallel_tool_calls)});
-        const rf_str = if (o.response_format) |rf| switch (rf.kind) {
-            .json_object => "json_object",
-            .json_schema => "json_schema",
-            .none => "none",
-        } else "(none)";
-        cmd_output.print("  response_format: {s}\n", .{rf_str});
-        cmd_output.print("Usage: /overrides <field> <value> | clear\n", .{});
-        cmd_output.print("  fields: temperature, top_p, prompt_cache_key, parallel_tool_calls, response_format\n", .{});
+fn printEffortChoices(levels: std.EnumSet(types_mod.ReasoningEffort)) void {
+    if (levels.count() == 0) {
+        cmd_output.print("The current model takes no reasoning level to choose.\n", .{});
         return;
     }
-    if (std.mem.eql(u8, rest, "clear")) {
-        app.clearRequestOverrides();
-        cmd_output.print("All overrides cleared.\n", .{});
-        return;
+    var buf: [96]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var it = levels.iterator();
+    while (it.next()) |level| {
+        if (w.end > 0) w.writeByte('|') catch {};
+        w.writeAll(level.name()) catch {};
     }
-    // /overrides <field> <value>
-    const space = std.mem.indexOfScalar(u8, rest, ' ') orelse {
-        cmd_output.print("\x1b[31musage: /overrides <field> <value>\x1b[0m\n", .{});
-        return;
-    };
-    const field = rest[0..space];
-    const value = std.mem.trim(u8, rest[space + 1 ..], " \t");
-    var ov = app.provider().requestOverrides();
-    if (std.mem.eql(u8, field, "temperature")) {
-        ov.temperature = std.fmt.parseFloat(f32, value) catch {
-            cmd_output.print("\x1b[31minvalid float: {s}\x1b[0m\n", .{value});
-            return;
-        };
-    } else if (std.mem.eql(u8, field, "top_p")) {
-        ov.top_p = std.fmt.parseFloat(f32, value) catch {
-            cmd_output.print("\x1b[31minvalid float: {s}\x1b[0m\n", .{value});
-            return;
-        };
-    } else if (std.mem.eql(u8, field, "prompt_cache_key")) {
-        ov.prompt_cache_key = value;
-    } else if (std.mem.eql(u8, field, "parallel_tool_calls")) {
-        if (std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "1")) {
-            ov.parallel_tool_calls = true;
-        } else if (std.mem.eql(u8, value, "false") or std.mem.eql(u8, value, "0")) {
-            ov.parallel_tool_calls = false;
-        } else {
-            cmd_output.print("\x1b[31minvalid bool: {s} (true|false)\x1b[0m\n", .{value});
-            return;
-        }
-    } else if (std.mem.eql(u8, field, "response_format")) {
-        const rf: @typeInfo(@TypeOf(ov.response_format)).optional.child = if (std.mem.eql(u8, value, "json_object"))
-            .{ .kind = .json_object, .schema = null }
-        else if (std.mem.eql(u8, value, "json_schema"))
-            .{ .kind = .json_schema, .schema = null }
-        else {
-            cmd_output.print("\x1b[31minvalid response_format: {s} (json_object|json_schema)\x1b[0m\n", .{value});
-            return;
-        };
-        ov.response_format = rf;
-    } else {
-        cmd_output.print("\x1b[31munknown field: {s}. Valid: temperature, top_p, prompt_cache_key, parallel_tool_calls, response_format\x1b[0m\n", .{field});
-        return;
-    }
-    app.setRequestOverrides(ov) catch |err| {
-        cmd_output.print("\x1b[31m/overrides failed (provider may not support dialect fields): {s}\x1b[0m\n", .{@errorName(err)});
-        return;
-    };
-    cmd_output.print("{s} set to {s}\n", .{ field, value });
-}
-
-fn fmtOptF32(v: ?f32) []const u8 {
-    return if (v) |_| "(set)" else "(none)";
-}
-
-fn fmtOptStr(v: ?[]const u8) []const u8 {
-    return if (v) |s| s else "(none)";
-}
-
-fn fmtOptBool(v: ?bool) []const u8 {
-    return if (v) |b| if (b) "true" else "false" else "(none)";
+    cmd_output.print("Usage: /effort <{s}>\n", .{w.buffered()});
 }
 
 fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
@@ -3035,24 +2904,8 @@ fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
     defer allocator.free(candidates);
 
     switch (model_command.parseQuery(rest)) {
-        .list => {
-            printModelList(app, candidates, null, null);
-            return;
-        },
         .help => {
             printModelHelp();
-            return;
-        },
-        .group => |group| {
-            if (group.len == 0) {
-                cmd_output.print("usage: /model group <anthropic|opus|sonnet|haiku|openai|gemini>\n", .{});
-                return;
-            }
-            printModelList(app, candidates, group, null);
-            return;
-        },
-        .capability => |cap| {
-            printModelList(app, candidates, null, cap);
             return;
         },
         .unknown => |value| {
@@ -3261,13 +3114,16 @@ fn reportAliasAmbiguity(app: *app_mod.App, store: *const aliases.Store, name: []
 
 fn printLoginUsage() void {
     cmd_output.print(
-        \\Usage: /login [--no-browser]
+        \\Usage: /login [--no-browser] [--reauth]
         \\       /login <provider> [--device-code] [--no-browser] [--client-id <id>]
         \\With no provider, sign in to Metask in the browser, as `metacodes login`
         \\does, and choose a model and a reasoning level; the session and new
         \\sessions use it. /login metask does the same with a code confirmed on
         \\any device; in an SSH session /login asks which way, the code first
-        \\(--no-browser keeps the browser there). A browser on another computer
+        \\(--no-browser keeps the browser there). Signed in to Metask already,
+        \\/login and /login metask say so and keep the sign-in unless you choose
+        \\to sign in again (--reauth goes straight there): that ends the current
+        \\sign-in at Metask. A browser on another computer
         \\ends on a page that does not load: paste that page's address into the
         \\pane to finish the sign-in here. With another provider, sign in to that provider; the login
         \\is stored where `metacodes login --provider <id>` stores it. A provider
@@ -3278,7 +3134,7 @@ fn printLoginUsage() void {
     , .{});
 }
 
-const LoginArgs = struct { provider: ?[]const u8, options: LoginOptions };
+const LoginArgs = struct { provider: ?[]const u8, options: LoginOptions, reauth: bool = false };
 const LoginParse = union(enum) { usage, unknown: []const u8, ok: LoginArgs };
 
 /// `/login` takes the CLI's flags with the CLI's rule: an argument it does not
@@ -3287,10 +3143,13 @@ const LoginParse = union(enum) { usage, unknown: []const u8, ok: LoginArgs };
 fn parseLoginArgs(rest: []const u8) LoginParse {
     var provider_name: ?[]const u8 = null;
     var options: LoginOptions = .{};
+    var reauth = false;
     var parts = std.mem.tokenizeAny(u8, rest, " \t");
     while (parts.next()) |arg| {
         if (std.mem.eql(u8, arg, "--device-code")) {
             options.method = .device_code;
+        } else if (std.mem.eql(u8, arg, "--reauth")) {
+            reauth = true;
         } else if (std.mem.eql(u8, arg, "--no-browser")) {
             options.open_browser = false;
         } else if (std.mem.eql(u8, arg, "--client-id")) {
@@ -3301,7 +3160,59 @@ fn parseLoginArgs(rest: []const u8) LoginParse {
             provider_name = arg;
         }
     }
-    return .{ .ok = .{ .provider = provider_name, .options = options } };
+    return .{ .ok = .{ .provider = provider_name, .options = options, .reauth = reauth } };
+}
+
+var g_metask_sign_in_refused = false;
+
+fn keptMetaskSignIn(app: *app_mod.App) bool {
+    if (!kernel_auth.metaskSignedIn(app.allocator)) return false;
+    const refused = g_metask_sign_in_refused or startedWithoutMetaskSignIn(app);
+    var line_buf: [192]u8 = undefined;
+    var dialog: dialogs.MetaskSignedInDialog = .{
+        .model_and_level = if (refused) "" else sessionModelAndLevel(app, &line_buf),
+        .refused = refused,
+        .sel = if (refused) 1 else 0,
+    };
+    runDialog(dialogs.MetaskSignedInDialog, &dialog, app);
+    switch (dialog.outcome) {
+        .keep => cmd_output.print("{s}\n", .{if (refused)
+            "Kept the stored Metask sign-in · /login --reauth signs in again"
+        else
+            "Still signed in to Metask · /model to change the model"}),
+        .sign_out => handleLogout(app, ""),
+        .sign_in_again => return false,
+    }
+    return true;
+}
+
+fn startedWithoutMetaskSignIn(app: *const app_mod.App) bool {
+    const why = app.unbound() orelse return false;
+    return switch (why) {
+        .missing_credential => |id| id.eqlText("metask"),
+        else => false,
+    };
+}
+
+fn onMetaskSignIn(app: *const app_mod.App) bool {
+    if (!app.config.metask_oauth_selected) return false;
+    if (app.live_route) |live| return live.provider.eqlText("metask");
+    return true;
+}
+
+fn sessionModelAndLevel(app: *const app_mod.App, buffer: []u8) []const u8 {
+    if (!onMetaskSignIn(app)) return "";
+    const model = app.activeModel();
+    const effort = app.config.reasoning_effort orelse return model;
+    if (!effort.active()) return model;
+    return std.fmt.bufPrint(buffer, "{s} · reasoning {s}", .{ model, effort.name() }) catch model;
+}
+
+fn printedStoredMetaskSignIn(app: *app_mod.App) bool {
+    if (!kernel_auth.metaskSignedIn(app.allocator)) return false;
+    cmd_output.print("A Metask sign-in is already stored here.\n", .{});
+    cmd_output.print("/login metask --reauth signs in again, also when the stored one no longer works: it ends the stored sign-in at Metask and moves other metacodes windows on this machine to the new one. /logout signs out.\n", .{});
+    return true;
 }
 
 /// Terminal rows, for sizing a dialog's lists.
@@ -3399,6 +3310,7 @@ fn saveSkillOverrides(app: *app_mod.App, arena: std.mem.Allocator, dialog: *cons
 fn handleLoginDialog(app: *app_mod.App, rest: []const u8) !void {
     const th = session_theme.theme;
     var named: ?[]const u8 = null;
+    var reauth = false;
     const options: LoginOptions = switch (parseLoginArgs(rest)) {
         .usage => return printLoginUsage(),
         .unknown => |arg| {
@@ -3407,6 +3319,7 @@ fn handleLoginDialog(app: *app_mod.App, rest: []const u8) !void {
         },
         .ok => |value| blk: {
             named = value.provider;
+            reauth = value.reauth;
             break :blk value.options;
         },
     };
@@ -3414,6 +3327,7 @@ fn handleLoginDialog(app: *app_mod.App, rest: []const u8) !void {
     // `metacodes login` runs (#485); over SSH it asks which way, the device
     // code first (#722); the provider list is `/login <provider>`.
     if (named == null and options.method == .loopback and options.client_id == null) {
+        if (!reauth and keptMetaskSignIn(app)) return;
         const over_ssh = options.open_browser and terminal_prompt.sshSession();
         return handleMetaskSignIn(app, options.open_browser, false, over_ssh);
     }
@@ -3427,8 +3341,17 @@ fn handleLoginDialog(app: *app_mod.App, rest: []const u8) !void {
     // level (#527). Without them a start on the sign-in would run the
     // compiled default, which the gateway does not serve.
     if (named) |name| if (options.client_id == null) {
-        if (signed.status.find(name)) |provider| if (provider.isMetask()) return handleMetaskSignIn(app, options.open_browser, true, false);
+        if (signed.status.find(name)) |provider| {
+            if (provider.isMetask()) {
+                if (!reauth and keptMetaskSignIn(app)) return;
+                return handleMetaskSignIn(app, options.open_browser, true, false);
+            }
+        }
     };
+    if (reauth) {
+        cmd_output.print("{s}--reauth goes with the Metask sign-in: /login --reauth, or /login metask --reauth{s}\n", .{ th.danger, th.reset });
+        return;
+    }
 
     var dialog: dialogs.LoginDialog = .{
         .allocator = app.allocator,
@@ -3603,7 +3526,7 @@ fn printKeyGrantSignedIn(app: *app_mod.App, provider: sign_in.Provider, previous
     // The account's own models, so /model lists them.
     switch (fetch) {
         .background => app.startOpenRouterRefresh(true) catch |err| {
-            @import("metacodes-internal").util.log.debug("catalog", "OpenRouter listing not fetched in the background ({s}); fetching now", .{@errorName(err)});
+            @import("metacodes-base").util.log.debug("catalog", "OpenRouter listing not fetched in the background ({s}); fetching now", .{@errorName(err)});
             fetchListingNow(app, provider.label);
         },
         .now => fetchListingNow(app, provider.label),
@@ -3677,7 +3600,7 @@ fn handleMetaskSignIn(app: *app_mod.App, open_browser: bool, device_code: bool, 
     const model = dialog.chosenModel() orelse return;
     const login = dialog.login orelse return;
 
-    var completed = login.complete(app.allocator, .{ .model = model, .effort = if (dialog.effort) |effort| effort.name() else null }) catch |err| {
+    var completed = login.complete(app.allocator, .{ .action = "store", .model = model, .effort = if (dialog.effort) |effort| effort.name() else null }) catch |err| {
         cmd_output.print("{s}Login failed: {s}; the previous sign-in, model default, and this session are unchanged{s}\n", .{ th.danger, @errorName(err), th.reset });
         return;
     };
@@ -3693,15 +3616,37 @@ fn handleMetaskSignIn(app: *app_mod.App, open_browser: bool, device_code: bool, 
         cmd_output.print("{s}Login failed: {s}; the previous sign-in, model default, and this session are unchanged{s}\n", .{ th.danger, result.@"error" orelse completed.diagnostic, th.reset });
         return;
     }
-    app.adoptMetaskSignIn(.{
+    app.bindMetaskSession(.{
         .gateway = dialog.gateway,
         .model = model,
         .effort = dialog.effort,
         .models_json = dialog.models_json,
-    }, result.default_forgotten) catch |err| {
-        cmd_output.print("{s}Login failed: {s}; the sign-in is stored, but this session stays on its previous route{s}\n", .{ th.danger, @errorName(err), th.reset });
+    }) catch |err| {
+        var rolled_back = login.completeJson(app.allocator, "{\"action\":\"rollback\"}") catch {
+            login.cancel();
+            cmd_output.print("{s}Login failed: {s}; the previous sign-in could not be restored{s}\n", .{ th.danger, @errorName(err), th.reset });
+            return;
+        };
+        defer rolled_back.deinit();
+        if (!rolled_back.ok()) {
+            cmd_output.print("{s}Login failed: {s}; the previous sign-in could not be restored ({s}){s}\n", .{ th.danger, @errorName(err), rolled_back.diagnostic, th.reset });
+        } else {
+            cmd_output.print("{s}Login failed: {s}; the previous sign-in, model default, and this session are unchanged{s}\n", .{ th.danger, @errorName(err), th.reset });
+        }
         return;
     };
+    var finished = login.completeJson(app.allocator, "{\"action\":\"finish\"}") catch |err| {
+        cmd_output.print("{s}Login completion failed: {s}{s}\n", .{ th.danger, @errorName(err), th.reset });
+        return;
+    };
+    defer finished.deinit();
+    if (!finished.ok()) {
+        cmd_output.print("{s}Login completion failed: {s}{s}\n", .{ th.danger, finished.diagnostic, th.reset });
+        return;
+    }
+    g_metask_sign_in_refused = false;
+    const committed = finished.decode(Completed) catch Completed{};
+    if (committed.default_forgotten) app.adoptMetaskDefault();
     cmd_output.print("Signed in to Metask", .{});
     // Who signed in, when the server said (a second account is easy to pick
     // up from a browser already signed in).
@@ -3710,16 +3655,16 @@ fn handleMetaskSignIn(app: *app_mod.App, open_browser: bool, device_code: bool, 
     if (dialog.effort) |effort| cmd_output.print(" · reasoning {s}", .{sign_in.effortLabel(dialog.chosenVocabulary(), effort)});
     cmd_output.print("\n", .{});
     // The session this sign-in replaced, revoked at Metask (#560).
-    if (replacedNote(result.replaced)) |note| {
+    if (replacedNote(committed.replaced)) |note| {
         cmd_output.print("{s}{s}{s}\n", .{ if (note.warn) th.warn else th.dim, note.text, th.reset });
     }
-    if (result.default_error) |why| {
+    if (committed.default_error) |why| {
         cmd_output.print("{s}The stored default model could not be cleared ({s}); the next start may use it{s}\n", .{ th.warn, why, th.reset });
     } else {
         cmd_output.print("{s}New sessions start on Metask{s}{s}.{s}\n", .{
             th.dim,
             " too",
-            if (result.default_forgotten) " (the previous default model is forgotten)" else "",
+            if (committed.default_forgotten) " (the previous default model is forgotten)" else "",
             th.reset,
         });
     }
@@ -3913,6 +3858,12 @@ fn handleLogin(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
         cmd_output.print("\x1b[31mUnknown provider '{s}'\x1b[0m\n", .{name});
         return;
     };
+    if (provider.isMetask()) {
+        if (!args.reauth and printedStoredMetaskSignIn(app)) return;
+    } else if (args.reauth) {
+        cmd_output.print("\x1b[31m--reauth goes with the Metask sign-in: /login metask --reauth\x1b[0m\n", .{});
+        return;
+    }
     const device_code = options.method == .device_code;
     const method = if (provider.isMetask()) (if (options.client_id == null) dialogs.LoginDialog.Method.browser else null) else loginMethod(provider, options, true);
     const chosen = method orelse return printCannotSignIn(app, provider, options);
@@ -4151,8 +4102,6 @@ fn printModelHelp() void {
     cmd_output.print(
         \\usage:
         \\  /model                      open the picker (same as Ctrl+O)
-        \\  /model group <anthropic|opus|sonnet|haiku|openai|gemini>
-        \\  /model capability <web_search|thinking|prompt_cache|structured_output|server_tool>
         \\  /model use <model-id|offer-id>
         \\  /model <model-id>
         \\
@@ -4165,65 +4114,10 @@ fn printModelHelp() void {
     , .{});
 }
 
-fn printModelList(
-    app: *app_mod.App,
-    candidates: []const model_command.Candidate,
-    group_filter: ?[]const u8,
-    cap_filter: ?model_command.Capability,
-) void {
-    cmd_output.print("current model: \x1b[36m{s}\x1b[0m  provider={s}\n", .{ app.displayModel(), @tagName(app.config.provider_kind) });
-    if (group_filter) |g| cmd_output.print("filter group: {s}\n", .{g});
-    if (cap_filter) |cap| cmd_output.print("filter capability: {s}\n", .{model_command.capabilityLabel(cap)});
-
-    var listed: usize = 0;
-    var last_group: []const u8 = "";
-    for (candidates) |c| {
-        if (group_filter) |g| if (!model_command.matchesGroup(c, g)) continue;
-        if (cap_filter) |cap| if (!model_command.supports(app, c.id, cap)) continue;
-        if (!std.mem.eql(u8, last_group, c.group)) {
-            last_group = c.group;
-            cmd_output.print("\n{s}:\n", .{c.group});
-        }
-        printModelCandidate(app, c, std.mem.eql(u8, c.id, app.activeModel()));
-        listed += 1;
-    }
-
-    if (listed == 0) {
-        cmd_output.print("  no models match this selector for provider {s}\n", .{@tagName(app.config.provider_kind)});
-    }
-    cmd_output.print("\nusage: /model use <model-id>  |  /model group <name>  |  /model capability <name>\n", .{});
-}
-
-fn printModelCandidate(app: *app_mod.App, c: model_command.Candidate, current: bool) void {
-    if (current) {
-        cmd_output.print("  \x1b[36m*{s}\x1b[0m", .{c.id});
-    } else {
-        cmd_output.print("   {s}", .{c.id});
-    }
-    cmd_output.print("  [{s}/{s} {s}]", .{ @tagName(c.provider), c.group, @tagName(c.source) });
-    if (c.max_input_tokens) |v| cmd_output.print(" context={d}", .{v});
-    if (c.max_tokens) |v| cmd_output.print(" max_output={d}", .{v});
-    cmd_output.print(" capabilities=", .{});
-    printCapabilities(app, c.id);
-    cmd_output.print("\n", .{});
-}
-
 fn reasoningOptionCount(app: *const app_mod.App) usize {
     const idx = app.models_picker_model_index orelse return 0;
     if (idx >= app.api_client.catalog.entries.items.len) return 0;
     return app.api_client.catalog.entries.items[idx].reasoningLevels().len;
-}
-
-fn printCapabilities(app: *app_mod.App, model: []const u8) void {
-    const caps = [_]model_command.Capability{ .web_search, .server_tool, .extended_thinking, .prompt_cache, .structured_output };
-    var first = true;
-    for (caps) |cap| {
-        if (!model_command.supports(app, model, cap)) continue;
-        if (!first) cmd_output.print(",", .{});
-        cmd_output.print("{s}", .{model_command.capabilityLabel(cap)});
-        first = false;
-    }
-    if (first) cmd_output.print("none", .{});
 }
 
 fn switchModel(
@@ -4268,16 +4162,8 @@ fn handleDoctor(app: *app_mod.App, allocator: std.mem.Allocator) !void {
     const th = session_theme.theme;
     var problems_buf: [160]u8 = undefined;
     const problems = formatConfigProblems(&problems_buf, app.configProblems());
-    cmd_output.print("Model:            {s}\n", .{app.displayModel()});
-    cmd_output.print("Permission mode:  {s}\n", .{modeName(app.permission_ctx.modeValue())});
-    if (app.api_key.len > 0) {
-        cmd_output.print("Credential:       set\n", .{});
-    } else {
-        cmd_output.print("Credential:       {s}missing · /login or set an API key{s}\n", .{ th.danger, th.reset });
-    }
     cmd_output.print("Transcript:       {s}\n", .{if (app.transcript_writer != null) "on" else "off"});
     cmd_output.print("Background jobs:  {s}\n", .{if (app.jobs != null) "on" else "off"});
-    cmd_output.print("Skills:           {d}\n", .{app.currentSkills().len()});
     cmd_output.print("Permission rules: {d}\n", .{if (app.rule_set) |r| r.rules.items.len else 0});
     if (problems.len != 0) {
         cmd_output.print("Config problems:  {s}{s}{s}\n", .{ th.warn, problems[CONFIG_PROBLEMS_PREFIX.len..], th.reset });
@@ -4285,7 +4171,7 @@ fn handleDoctor(app: *app_mod.App, allocator: std.mem.Allocator) !void {
         cmd_output.print("Config problems:  none\n", .{});
     }
     cmd_output.print("Keyboard:         {s}\n", .{input.keyboardSummary()});
-    cmd_output.print("Home:             {s}\n", .{@import("metacodes-internal").platform.paths.homeDir() orelse "unset"});
+    cmd_output.print("Home:             {s}\n", .{@import("platform").paths.homeDir() orelse "unset"});
     if (util_fs.getCwd(allocator)) |cwd| {
         defer allocator.free(cwd);
         cmd_output.print("Working dir:      {s}\n", .{cwd});
@@ -4295,50 +4181,22 @@ fn handleDoctor(app: *app_mod.App, allocator: std.mem.Allocator) !void {
     cmd_output.print("{s}Run `metacodes doctor` in a shell for the full installation check.{s}\n", .{ th.dim, th.reset });
 }
 
-fn injectCompactStressHistory(app: *app_mod.App, allocator: std.mem.Allocator) !void {
-    var i: usize = 0;
-    while (i < 12) : (i += 1) {
-        const text = try allocator.alloc(u8, 12_000);
-        defer allocator.free(text);
-        @memset(text, 'x');
-        try app.conversation.appendText(if (i % 2 == 0) .user else .assistant, text);
-    }
-}
-
 fn handleConfigCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
+    if (rest.len == 0 or std.mem.eql(u8, rest, "show")) {
+        printStatus(app);
+        return;
+    }
+    if (!std.mem.eql(u8, rest, "path")) {
+        cmd_output.print("Usage: /config [show|path]\n", .{});
+        return;
+    }
     if (app.stateRoot().len == 0) {
         cmd_output.print("No state root: HOME is not set.\n", .{});
         return;
     }
     const cfg_path = try std.fs.path.join(allocator, &.{ app.stateRoot(), "config.json" });
     defer allocator.free(cfg_path);
-
-    if (rest.len == 0 or std.mem.eql(u8, rest, "show")) {
-        // The summary only: the file itself is the user's to open, and a raw
-        // dump would echo whatever was hand-written into it.
-        const theme_mod = @import("tui/theme.zig");
-        cmd_output.print("Model:            {s}\n", .{app.displayModel()});
-        cmd_output.print("Permission mode:  {s}\n", .{modeName(app.permMode())});
-        cmd_output.print("Theme:            {s}\n", .{theme_mod.variantName(session_theme.variant)});
-        cmd_output.print("Verbose output:   {}\n", .{app.config.verbose});
-        cmd_output.print("Skills:           {d}\n", .{app.currentSkills().len()});
-        cmd_output.print("Subagents:        {d}\n", .{app.agents.len()});
-        if (app.mcpStartupInFlight()) |startup| {
-            cmd_output.print("MCP servers:      {d} connecting (see /mcp)\n", .{startup.connecting});
-        } else {
-            cmd_output.print("MCP servers:      {d}\n", .{app.mcp_sessions.items.len});
-        }
-        const cfg_z = try allocator.dupeZ(u8, cfg_path);
-        defer allocator.free(cfg_z);
-        const exists = pfs.exists(cfg_z.ptr);
-        cmd_output.print("Config file:      {s}{s}\n", .{ cfg_path, if (exists) "" else " (not created yet)" });
-        return;
-    }
-    if (std.mem.eql(u8, rest, "path")) {
-        cmd_output.print("{s}\n", .{cfg_path});
-        return;
-    }
-    cmd_output.print("Usage: /config [show|path]\n", .{});
+    cmd_output.print("{s}\n", .{cfg_path});
 }
 
 pub const GoalCommand = union(enum) {
@@ -4352,6 +4210,8 @@ pub const GoalCommand = union(enum) {
     resume_goal: void,
     complete: void,
     blocked: void,
+    run: u32,
+    stop: void,
     invalid: void,
 };
 
@@ -4372,7 +4232,19 @@ pub fn parseGoalCommand(rest_raw: []const u8) GoalCommand {
     if (std.mem.eql(u8, rest, "resume")) return .{ .resume_goal = {} };
     if (std.mem.eql(u8, rest, "complete")) return .{ .complete = {} };
     if (std.mem.eql(u8, rest, "blocked") or std.mem.eql(u8, rest, "block")) return .{ .blocked = {} };
+    if (std.mem.eql(u8, rest, "run") or std.mem.startsWith(u8, rest, "run ")) {
+        const n = parseContinuations(rest["run".len..]) orelse return .{ .invalid = {} };
+        return .{ .run = n };
+    }
+    if (std.mem.eql(u8, rest, "stop")) return .{ .stop = {} };
     return .{ .invalid = {} };
+}
+
+fn parseContinuations(raw: []const u8) ?u32 {
+    const text = std.mem.trim(u8, raw, " \t");
+    if (text.len == 0) return 10;
+    const n = std.fmt.parseInt(u32, text, 10) catch return null;
+    return if (n == 0) null else n;
 }
 
 /// /kg —— KG 用户面(设计 v3-final §7:状态/记忆列表/删除/导出)。
@@ -4707,7 +4579,7 @@ fn handleKg(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !
         return;
     }
 
-    cmd_output.print("Usage: /kg [mem | plan | projects | sync | gc[!] | merge <from> <to> | forget[!] <id> | refs <task> | confirm <task> <rel> <concept> | correct <task> <rel> <old> <new-name>]\n", .{});
+    cmd_output.print("Usage: /kg [mem | plan | sync]\n", .{});
 }
 
 /// ref 关系白名单(改动二的 3+1)。confirm/correct 只作用于分类性引用边。
@@ -4727,7 +4599,7 @@ fn extractGcCount(summary: []const u8, key: []const u8) usize {
 fn firstLine(text: []const u8) []const u8 {
     const end = std.mem.indexOfScalar(u8, text, '\n') orelse text.len;
     if (end <= 100) return text[0..end];
-    return text[0..@import("metacodes-internal").util.utf8.prefixEnd(text, 100)]; // 不切半个 CJK 字
+    return text[0..@import("metacodes-base").util.utf8.prefixEnd(text, 100)]; // 不切半个 CJK 字
 }
 
 /// max_turns backstop 可配(METACODES_MAX_TURNS 覆盖;默认 400)。非法值退默认。
@@ -4885,9 +4757,17 @@ fn handleGoal(app: *app_mod.App, rest: []const u8) !void {
             applyGoalAction(app, .block);
             return;
         },
+        .run => |n| {
+            startContinuation(app, n);
+            return;
+        },
+        .stop => {
+            stopContinuation(app);
+            return;
+        },
         .invalid => {},
     }
-    cmd_output.print("usage: /goal [view|set <objective>|edit <objective>|budget <tokens|none>|pause|resume|complete|blocked|clear]\n", .{});
+    cmd_output.print("usage: /goal [view|set <objective>|edit <objective>|budget <tokens|none>|pause|resume|run [n]|stop|complete|blocked|clear]\n", .{});
 }
 
 fn applyGoalAction(app: *app_mod.App, action: goal_mod.Action) void {
@@ -4923,6 +4803,8 @@ fn printGoalHelp() void {
         \\  /goal edit <objective>        Edit the current objective
         \\  /goal budget <tokens|none>    Set or clear token budget
         \\  /goal pause|resume            Pause the goal, or make it active again
+        \\  /goal run [n]                 Keep working toward the goal for up to n turns (10 by default)
+        \\  /goal stop                    Stop working toward the goal
         \\  /goal complete|blocked        Mark final status
         \\  /goal clear                   Remove the goal
         \\
@@ -4956,9 +4838,7 @@ pub fn parseLoopCommand(rest_raw: []const u8) LoopCommand {
     if (rest.len == 0 or std.mem.eql(u8, rest, "status")) return .{ .status = {} };
     if (std.mem.eql(u8, rest, "off") or std.mem.eql(u8, rest, "stop")) return .{ .off = {} };
     if (std.mem.eql(u8, rest, "on") or std.mem.startsWith(u8, rest, "on ")) {
-        const n_raw = if (rest.len > 2) std.mem.trim(u8, rest[2..], " \t") else "";
-        const n = if (n_raw.len == 0) @as(u32, 10) else std.fmt.parseInt(u32, n_raw, 10) catch return .{ .invalid = {} };
-        if (n == 0) return .{ .invalid = {} };
+        const n = parseContinuations(rest["on".len..]) orelse return .{ .invalid = {} };
         return .{ .on = n };
     }
     return .{ .invalid = {} };
@@ -4971,29 +4851,37 @@ fn handleLoop(app: *app_mod.App, rest: []const u8) void {
             return;
         },
         .off => {
-            app.loop_enabled = false;
-            app.loop_remaining = 0;
-            _ = app.cron_registry.stopWakeup();
-            cmd_output.print("Loop continuation stopped.\n", .{});
+            stopContinuation(app);
             return;
         },
         .on => |n| {
-            if (app.goal_state.current == null) {
-                cmd_output.print("Set a goal first: /goal set <objective>\n", .{});
-                return;
-            }
-            if (app.goal_state.current.?.status != .active) {
-                cmd_output.print("Goal must be active before loop continuation can start.\n", .{});
-                return;
-            }
-            app.loop_enabled = true;
-            app.loop_remaining = n;
-            printLoopStatus(app);
+            startContinuation(app, n);
             return;
         },
         .invalid => {},
     }
     cmd_output.print("usage: /loop [status|on [max-continuations]|off]\n", .{});
+}
+
+fn startContinuation(app: *app_mod.App, n: u32) void {
+    if (app.goal_state.current == null) {
+        cmd_output.print("Set a goal first: /goal set <objective>\n", .{});
+        return;
+    }
+    if (app.goal_state.current.?.status != .active) {
+        cmd_output.print("Goal must be active before loop continuation can start.\n", .{});
+        return;
+    }
+    app.loop_enabled = true;
+    app.loop_remaining = n;
+    printLoopStatus(app);
+}
+
+fn stopContinuation(app: *app_mod.App) void {
+    app.loop_enabled = false;
+    app.loop_remaining = 0;
+    _ = app.cron_registry.stopWakeup();
+    cmd_output.print("Loop continuation stopped.\n", .{});
 }
 
 fn printLoopStatus(app: *const app_mod.App) void {
@@ -5062,45 +4950,58 @@ fn stopLoopIfGoalLimited(app: *app_mod.App) void {
     cmd_output.print("\x1b[2m[goal budget reached]\x1b[0m\n", .{});
 }
 
-/// 把当前 conversation 拍平成纯文本(role: text),用于 /btw /recap 的上下文喂养。
-fn flattenConversation(app: *app_mod.App, allocator: std.mem.Allocator) ![]u8 {
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    for (app.conversation.messages.items) |m| {
-        const role = switch (m.role) {
-            .user => "User",
-            .assistant => "Assistant",
-        };
-        for (m.blocks) |b| switch (b) {
-            .text => |t| {
-                // host 注入的 user 记录(进度提醒等)不是用户说的话:标 Host,别让 /recap 当成用户诉求。
-                const label = if (m.role == .user and host_injection_meter.isHostText(m, t)) "Host" else role;
-                try out.appendSlice(allocator, label);
-                try out.appendSlice(allocator, ": ");
-                try out.appendSlice(allocator, t);
-                try out.append(allocator, '\n');
+const EPHEMERAL_SYSTEM = "You answer one request about a conversation that the user quotes. " ++
+    "No tools are available in this request: answer from the quoted conversation alone, in plain text.";
+
+fn runEphemeral(app: *app_mod.App, allocator: std.mem.Allocator, prompt: []const u8) ![]u8 {
+    if (app.abort.isAborted()) return error.Aborted;
+    const messages = [_]types_mod.ApiMessage{.{
+        .role = .user,
+        .content = &[_]types_mod.ApiContent{.{ .text = prompt }},
+    }};
+    const stream = app.provider().sendStream(&messages, EPHEMERAL_SYSTEM, null, &app.abort, null, null, "") catch |err| {
+        if (app.abort.isAborted()) return error.Aborted;
+        return err;
+    };
+    defer stream.deinit();
+    const stream_owner = app.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(allocator);
+    while (true) {
+        if (app.abort.isAborted()) return error.Aborted;
+        const event = stream.next() catch |err| {
+            if (app.abort.isAborted()) return error.Aborted;
+            return err;
+        } orelse break;
+        switch (event) {
+            .text => |bytes| {
+                defer stream_owner.free(bytes);
+                try text.appendSlice(allocator, bytes);
             },
-            else => {},
-        };
+            .thinking, .reasoning_item, .web_search_query => |bytes| stream_owner.free(bytes),
+            .tool_use_start => |tool| {
+                stream_owner.free(tool.id);
+                stream_owner.free(tool.name);
+                stream_owner.free(tool.input_json);
+            },
+            .web_search_result => |result| {
+                stream_owner.free(result.ui_text);
+                stream_owner.free(result.content_json);
+            },
+            .usage, .done => {},
+        }
     }
-    return try out.toOwnedSlice(allocator);
+    if (app.abort.isAborted()) return error.Aborted;
+    return try text.toOwnedSlice(allocator);
 }
 
-/// 用临时 subagent 跑一个不进主历史的查询(/btw /recap 共用)。
-fn runEphemeral(app: *app_mod.App, allocator: std.mem.Allocator, prompt: []const u8) ![]u8 {
-    const subagent = @import("metacodes-internal").core.subagent;
-    const result = try subagent.spawnAgent(
-        allocator,
-        app.provider(),
-        app.anthropicClientOrNull(),
-        app.tool_defs,
-        &app.permission_ctx,
-        &app.abort,
-        prompt,
-        .{ .max_turns = 1, .agent_depth = 1, .session = app.session_id, .preview = app.config.preview.features() }, // 单轮,无工具(纯回答)
-    );
-    defer result.deinit();
-    return try allocator.dupe(u8, result.final_text);
+fn reportEphemeralFailure(app: *app_mod.App, command: []const u8, err: anyerror) void {
+    if (err == error.Aborted) {
+        app.abort.reset();
+        printInterrupted();
+        return;
+    }
+    cmd_output.print("\x1b[31m{s} failed: {s}\x1b[0m\n", .{ command, @errorName(err) });
 }
 
 /// /btw <question>:侧问。看当前对话上下文,但不进主历史。
@@ -5109,13 +5010,11 @@ fn handleBtw(app: *app_mod.App, allocator: std.mem.Allocator, question: []const 
         cmd_output.print("usage: /btw <question>\n", .{});
         return;
     }
-    const ctx_text = try flattenConversation(app, allocator);
-    defer allocator.free(ctx_text);
-    const prompt = try std.fmt.allocPrint(allocator, "Here is the current conversation so far:\n\n{s}\n\nSide question (answer concisely from context only, do not use tools): {s}", .{ ctx_text, question });
+    const prompt = try ephemeral_query.buildPrompt(allocator, &app.conversation, .{ .side_question = question });
     defer allocator.free(prompt);
 
     const answer = runEphemeral(app, allocator, prompt) catch |err| {
-        cmd_output.print("\x1b[31m/btw failed: {s}\x1b[0m\n", .{@errorName(err)});
+        reportEphemeralFailure(app, "/btw", err);
         return;
     };
     defer allocator.free(answer);
@@ -5128,13 +5027,11 @@ fn handleRecap(app: *app_mod.App, allocator: std.mem.Allocator) !void {
         cmd_output.print("(not enough conversation to recap)\n", .{});
         return;
     }
-    const ctx_text = try flattenConversation(app, allocator);
-    defer allocator.free(ctx_text);
-    const prompt = try std.fmt.allocPrint(allocator, "Summarize this session in ONE concise line (what was worked on, current state):\n\n{s}", .{ctx_text});
+    const prompt = try ephemeral_query.buildPrompt(allocator, &app.conversation, .recap);
     defer allocator.free(prompt);
 
     const recap = runEphemeral(app, allocator, prompt) catch |err| {
-        cmd_output.print("\x1b[31m/recap failed: {s}\x1b[0m\n", .{@errorName(err)});
+        reportEphemeralFailure(app, "/recap", err);
         return;
     };
     defer allocator.free(recap);
@@ -5157,6 +5054,27 @@ fn printReport(app: *const app_mod.App, comptime write: fn (*std.Io.Writer, *con
 /// historic aliases folded in.
 fn modeName(m: types_mod.PermissionMode) []const u8 {
     return @import("../permission_names.zig").canonicalName(m);
+}
+
+fn handleModeCmd(svc: *session_service.SessionService, name: []const u8) void {
+    const outcome = if (name.len == 0)
+        svc.showPermMode()
+    else if (@import("../permission_names.zig").parseName(name)) |mode|
+        svc.setPermMode(mode)
+    else {
+        cmd_output.print("unknown mode (try: default, acceptEdits, auto, dontAsk, bypassPermissions)\n", .{});
+        return;
+    };
+    switch (outcome.data) {
+        .mode => |mode| if (outcome.kind == .noop)
+            cmd_output.print("permission mode: {s}\n", .{modeName(mode)})
+        else
+            cmd_output.print("permission mode → {s}\n", .{modeName(mode)}),
+        else => {
+            var buf: [128]u8 = undefined;
+            cmd_output.print("{s}\n", .{outcome.render(&buf)});
+        },
+    }
 }
 
 /// `/help` as text (non-interactive sessions, and the source the dialog's
@@ -5204,14 +5122,14 @@ fn writeCommandList(w: *std.Io.Writer, catalog: complete.SlashCatalog, kind: com
     var width: usize = 0;
     var any = false;
     for (catalog.entries) |cmd| {
-        if (cmd.kind != kind) continue;
+        if (cmd.kind != kind or cmd.hidden) continue;
         any = true;
         width = @max(width, tui_term_root.displayWidth(cmd.name) + (if (cmd.hint.len != 0) 1 + tui_term_root.displayWidth(cmd.hint) else 0));
     }
     if (!any) return;
     try w.print("{s}\n", .{title});
     for (catalog.entries) |cmd| {
-        if (cmd.kind != kind) continue;
+        if (cmd.kind != kind or cmd.hidden) continue;
         try w.print("  {s}", .{cmd.name});
         var used = tui_term_root.displayWidth(cmd.name);
         if (cmd.hint.len != 0) {
@@ -5222,6 +5140,21 @@ fn writeCommandList(w: *std.Io.Writer, catalog: complete.SlashCatalog, kind: com
         try w.print("{s}\n", .{cmd.desc});
     }
     try w.writeAll("\n");
+}
+
+test "/help as text leaves out the hidden commands" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeCommandList(&out.writer, .builtin, .builtin, "Commands");
+    const text = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, text, "/add-dir <path>") != null);
+    var hidden: usize = 0;
+    for (complete.SLASH_COMMAND_TABLE) |cmd| {
+        if (!cmd.hidden) continue;
+        hidden += 1;
+        try std.testing.expect(std.mem.indexOf(u8, text, cmd.name) == null);
+    }
+    try std.testing.expect(hidden > 0);
 }
 
 /// /skills:列出已加载 skill(来源 scope + 根目录)、加载失败的 skill(issue)、被跳过的根目录,
@@ -5677,7 +5610,7 @@ pub fn writeAgentsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writ
 
     try w.writeAll(
         \\
-        \\Use via the `Task` tool: `Task(subagent_type="<name>", description="...", prompt="...")`.
+        \\The model calls these agents through its `Task` tool.
         \\
     );
 }
@@ -5859,8 +5792,13 @@ fn editMemorySlot(app: *app_mod.App, allocator: std.mem.Allocator, home: []const
         }
     };
 
+    const editor = std.c.getenv("VISUAL") orelse std.c.getenv("EDITOR") orelse {
+        cmd_output.print("$VISUAL/$EDITOR not set. File is at:\n  {s}\n", .{path});
+        return;
+    };
+
     // mkdir 父目录(~/.claude 等可能不存在);创建空文件(保留已存在,wx 语义)。
-    if (std.fs.path.dirname(path)) |d| @import("metacodes-internal").util.fs.mkdirParents(d) catch {};
+    if (std.fs.path.dirname(path)) |d| @import("metacodes-base").util.fs.mkdirParents(d) catch {};
     {
         var zb: [std.fs.max_path_bytes]u8 = undefined;
         if (path.len + 1 <= zb.len) {
@@ -5872,10 +5810,6 @@ fn editMemorySlot(app: *app_mod.App, allocator: std.mem.Allocator, home: []const
         }
     }
 
-    const editor = std.c.getenv("VISUAL") orelse std.c.getenv("EDITOR") orelse {
-        cmd_output.print("$VISUAL/$EDITOR not set. File is at:\n  {s}\n", .{path});
-        return;
-    };
     const ed = std.mem.span(editor);
     // 安全(Linus #1):path 含 cwd/home,目录名可合法含 shell 元字符(空格/;/$/`/&&/$(...))。
     // 未引用直接进 system() 的 /bin/sh -c 就是命令注入(`/tmp/a;rm -rf ~` 这种目录名触发)。
@@ -5949,7 +5883,7 @@ fn printBanner(app: *const app_mod.App) void {
     // 去掉旧的 64 封顶——宽窗口下旧版框 64 列、分隔线满宽,两条线不等长(用户实测割裂)。
     const inner: usize = if (cols > 3) cols - 3 else 60;
 
-    const title = " metacodes v" ++ @import("metacodes-internal").version.semver ++ " ";
+    const title = " metacodes v" ++ @import("metacodes-base").version.semver ++ " ";
     // 顶边框:╭─ metacodes ───…──╮
     cmd_output.print("{s}{s}{s}{s}", .{ th.accent, th.box_tl, th.box_h, title });
     var filled: usize = 1 + displayWidthAscii(title); // box_h(1) + title
@@ -5989,7 +5923,7 @@ fn splashPlan(allocator: std.mem.Allocator, state_root: []const u8) ?splash_play
     const config = if (state_root.len > 0) @import("tui/config.zig").loadStartupAnimation(allocator, state_root) else null;
     return switch (splash_player.decide(splash_player.gateFromEnv(config))) {
         .skip => |why| {
-            @import("metacodes-internal").util.log.debug("splash", "skipped: {s}", .{@tagName(why)});
+            @import("metacodes-base").util.log.debug("splash", "skipped: {s}", .{@tagName(why)});
             return null;
         },
         .play => |plan| plan,
@@ -6080,7 +6014,7 @@ const StartupSuggestionGit = struct {
     mutex: platform_sync.Mutex = .{},
     cond: platform_sync.Condition = .{},
     /// Raised by `finish`; the capture checks it while it waits on git.
-    stop: @import("metacodes-internal").util.abort.AbortSignal = .init(),
+    stop: @import("metacodes-base").util.abort.AbortSignal = .init(),
     thread: ?std.Thread = null,
     started_ms: i64 = 0,
     done: bool = false,
@@ -6089,12 +6023,12 @@ const StartupSuggestionGit = struct {
 
     fn start(self: *StartupSuggestionGit) void {
         self.started_ms = util_time.nowMs();
-        self.thread = @import("metacodes-internal").platform.thread.spawn(.full, fetch, .{self}) catch null;
+        self.thread = @import("platform").thread.spawn(.full, fetch, .{self}) catch null;
     }
 
     fn fetch(self: *StartupSuggestionGit) void {
         const argv = [_]?[*:0]const u8{ "/usr/bin/env", "git", "log", "-1", "--name-only", "--pretty=format:", null };
-        const out = @import("metacodes-internal").util.spawn.captureStdout(argv[0..], std.heap.c_allocator, &self.stop, STARTUP_SUGGESTION_GIT_LIMIT_MS, 0) catch null;
+        const out = @import("metacodes-base").util.spawn.captureStdout(argv[0..], std.heap.c_allocator, &self.stop, STARTUP_SUGGESTION_GIT_LIMIT_MS, 0) catch null;
         self.mutex.lock();
         defer self.mutex.unlock();
         self.out = out;
@@ -6507,6 +6441,16 @@ test "/login parses the CLI's flags and fails closed on an argument it does not 
     try std.testing.expectEqualStrings("--device-cod", typo.unknown);
 }
 
+test "/login --reauth goes to the Metask sign-in without the signed-in step, with or without the name" {
+    const bare = parseLoginArgs("--reauth");
+    try std.testing.expect(bare == .ok and bare.ok.provider == null and bare.ok.reauth);
+    const named = parseLoginArgs("metask --reauth --no-browser");
+    try std.testing.expect(named == .ok and named.ok.reauth and !named.ok.options.open_browser);
+    try std.testing.expectEqualStrings("metask", named.ok.provider.?);
+    try std.testing.expect(!parseLoginArgs("metask").ok.reauth);
+    try std.testing.expect(parseLoginArgs("--reauth metask extra") == .unknown);
+}
+
 test "/loop gate: requires active goal, no queued input, non-aborted run" {
     const base = LoopGateInput{
         .loop_enabled = true,
@@ -6569,6 +6513,25 @@ test "/goal command parser covers user input command surface" {
     try std.testing.expectEqual(@as(std.meta.Tag(GoalCommand), .complete), std.meta.activeTag(parseGoalCommand("complete")));
     try std.testing.expectEqual(@as(std.meta.Tag(GoalCommand), .blocked), std.meta.activeTag(parseGoalCommand("block")));
     try std.testing.expectEqual(@as(std.meta.Tag(GoalCommand), .invalid), std.meta.activeTag(parseGoalCommand("budget nope")));
+}
+
+test "/goal run and /goal stop parse as /loop on and /loop off do" {
+    try std.testing.expectEqual(@as(u32, 10), parseGoalCommand("run").run);
+    try std.testing.expectEqual(@as(u32, 3), parseGoalCommand(" run  3 ").run);
+    try std.testing.expectEqual(@as(std.meta.Tag(GoalCommand), .stop), std.meta.activeTag(parseGoalCommand("stop")));
+    for ([_][]const u8{ "run 0", "run nope", "run -1", "running", "stop now" }) |rest| {
+        try std.testing.expectEqual(@as(std.meta.Tag(GoalCommand), .invalid), std.meta.activeTag(parseGoalCommand(rest)));
+    }
+    for ([_][]const u8{ "", "3", "0", "x", " 12 " }) |count| {
+        var goal_buf: [16]u8 = undefined;
+        var loop_buf: [16]u8 = undefined;
+        const goal = parseGoalCommand(try std.fmt.bufPrint(&goal_buf, "run {s}", .{count}));
+        const loop = parseLoopCommand(try std.fmt.bufPrint(&loop_buf, "on {s}", .{count}));
+        switch (loop) {
+            .on => |n| try std.testing.expectEqual(n, goal.run),
+            else => try std.testing.expectEqual(@as(std.meta.Tag(GoalCommand), .invalid), std.meta.activeTag(goal)),
+        }
+    }
 }
 
 test "/loop command parser covers user input command surface" {
@@ -6641,7 +6604,7 @@ test "vim INSERT mode dispatches every key but its Esc; NORMAL mode runs vim's k
 
 test "L2 #16: /resume 切 app.session_id + permission_ctx.session(路由键随会话)" {
     const a = std.testing.allocator;
-    const ppaths = @import("metacodes-internal").platform.paths;
+    const ppaths = @import("platform").paths;
     var home_buf: [512]u8 = undefined;
     const home = util_fs.testing.perPidDir(&home_buf, "cc-zig-resume-l2-16");
     _ = pfs.mkdir(home.ptr, 0o755);
@@ -6655,7 +6618,7 @@ test "L2 #16: /resume 切 app.session_id + permission_ctx.session(路由键随�
     // App 用独立 arena(App 是 arena 生命周期设计,避免 testing.allocator 噪声);测试自身用 a。
     var app_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer app_arena.deinit();
-    var io_rt = @import("metacodes-internal").platform.signal.threadedIo(a, .{});
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
     defer io_rt.deinit();
     const cfg = types_mod.Config{ .model = "claude-sonnet-4-20250514" };
     const app = try app_mod.App.init(app_arena.allocator(), io_rt.io(), cfg, "test-key");
@@ -6700,8 +6663,8 @@ const LeadInboxFixture = struct {
     fn init(self: *LeadInboxFixture) !void {
         const internal = @import("metacodes-internal");
         const a = testing.allocator;
-        self.home = internal.util.fs.testing.uniqueDir(&self.home_buf, "cc-zig-lead-wake");
-        try internal.util.fs.mkdirParents(self.home);
+        self.home = @import("metacodes-base").util.fs.testing.uniqueDir(&self.home_buf, "cc-zig-lead-wake");
+        try @import("metacodes-base").util.fs.mkdirParents(self.home);
         self.swarm = .{ .allocator = a, .state_root = self.home, .api_key = "k", .model = "m" };
         const ctx = internal.tools.context.ToolContext{ .allocator = a, .swarm = &self.swarm };
         a.free(try internal.swarm.tools.executeTeamCreate(&ctx, "{\"name\":\"proj\"}"));
@@ -6722,7 +6685,7 @@ const LeadInboxFixture = struct {
 
     fn deinit(self: *LeadInboxFixture) void {
         self.swarm.deinit();
-        @import("metacodes-internal").util.fs.testing.rmrfBestEffort(self.home);
+        @import("metacodes-base").util.fs.testing.rmrfBestEffort(self.home);
     }
 
     fn deliver(self: *LeadInboxFixture, text: []const u8) !void {

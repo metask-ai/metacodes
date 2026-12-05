@@ -1,12 +1,60 @@
 const std = @import("std");
-const kg_client = @import("metacodes-internal").kg.client;
-const inject = @import("metacodes-internal").kg.inject;
-const AbortSignal = @import("metacodes-internal").util.abort.AbortSignal;
+const kg_client = @import("client.zig");
+const inject = @import("inject.zig");
+const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 
 const KgClient = kg_client.KgClient;
 const FrontierRow = kg_client.FrontierRow;
 
 pub const INBOX_MIRROR_LIMIT: usize = 50;
+
+pub const OpenOptions = struct {
+    state_root: []const u8,
+    anchor: []const u8,
+    io: std.Io,
+    autostart: ?KgClient.Autostart = null,
+};
+
+pub const Opened = struct {
+    client: KgClient,
+    projects_dir: []u8,
+    domain: []u8,
+
+    pub fn deinit(self: *Opened, gpa: std.mem.Allocator) void {
+        self.client.deinit();
+        gpa.free(self.projects_dir);
+        gpa.free(self.domain);
+        self.* = undefined;
+    }
+};
+
+pub fn open(gpa: std.mem.Allocator, options: OpenOptions) !Opened {
+    if (options.state_root.len == 0 or options.anchor.len == 0) return error.KgUnconfigured;
+    const domain_override: ?[]const u8 = if (std.c.getenv("METACODES_KG_DOMAIN")) |value| std.mem.span(value) else null;
+    const domain = try @import("project.zig").domain(gpa, options.anchor, domain_override);
+    errdefer gpa.free(domain);
+    const projects_dir = try @import("project.zig").projectsDir(gpa, options.state_root, options.anchor);
+    errdefer gpa.free(projects_dir);
+    makeProjectsDir(gpa, options.state_root, projects_dir);
+    const client = try KgClient.init(gpa, .{
+        .state_root = options.state_root,
+        .domain = domain,
+        .io = options.io,
+        .autostart = options.autostart,
+    });
+    return .{ .client = client, .projects_dir = projects_dir, .domain = domain };
+}
+
+fn makeProjectsDir(gpa: std.mem.Allocator, state_root: []const u8, projects_dir: []const u8) void {
+    const pfs = @import("platform").fs;
+    @import("metacodes-base").util.fs.mkdirParents(state_root) catch return;
+    const parent = std.fs.path.dirname(projects_dir) orelse return;
+    for ([_][]const u8{ parent, projects_dir }) |dir| {
+        const dz = gpa.dupeZ(u8, dir) catch return;
+        defer gpa.free(dz);
+        _ = pfs.mkdir(dz, 0o700);
+    }
+}
 
 pub const Outcome = struct {
     summary: []u8 = &.{},
@@ -59,7 +107,7 @@ pub const Startup = struct {
         const id = try gpa.dupe(u8, identity);
         errdefer gpa.free(id);
         self.* = .{ .gpa = gpa, .client = client, .projects_dir = dir, .identity = id };
-        self.thread = try @import("metacodes-internal").platform.thread.spawn(.full, run, .{self});
+        self.thread = try @import("platform").thread.spawn(.full, run, .{self});
         return self;
     }
 

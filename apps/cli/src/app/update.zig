@@ -19,15 +19,15 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const is_windows = builtin.os.tag == .windows;
-const platform = @import("metacodes-internal").platform;
+const platform = @import("platform");
 const process_scan = platform.process_scan;
 const pprocess = platform.process;
 const install = @import("install.zig");
 const release_source = @import("release_source.zig");
 const release_fetch = @import("release_fetch.zig");
 const unit_archive = @import("unit_archive.zig");
-const state_root = @import("metacodes-internal").util.state_root;
-const time = @import("metacodes-internal").util.time;
+const state_root = @import("metacodes-base").util.state_root;
+const time = @import("metacodes-base").util.time;
 
 pub const Pid = process_scan.Pid;
 
@@ -214,25 +214,38 @@ pub const Classified = struct {
 };
 
 /// doc/UPDATE_DESIGN.md §6.2: a process is the service when it is the
-/// prefix's `tinykgd`, or the prefix's `metacodes` that is the parent of one.
+/// prefix's `tinykgd`, the prefix's CLI or runner executable that is the
+/// parent of one, or on Windows the prefix's CLI that is the parent of such a
+/// runner (`metacodes kgd` waiting on the runner it handed itself to).
 pub fn classify(arena: std.mem.Allocator, processes: []const process_scan.Process, prefix: []const u8, self_pid: Pid) !Classified {
     const exe_suffix = if (is_windows) ".exe" else "";
     const daemon = try std.fs.path.join(arena, &.{ prefix, "vendor", "tinykg", "tinykgd" ++ exe_suffix });
     const cli = try std.fs.path.join(arena, &.{ prefix, "bin", "metacodes" ++ exe_suffix });
+    const runner = try std.fs.path.join(arena, &.{ prefix, "bin", @import("build_info").runner_executable });
+    const is_host = try arena.alloc(bool, processes.len);
+    for (processes, is_host) |process, *host| {
+        host.* = (samePath(process.exe, cli) or samePath(process.exe, runner)) and hasChild(processes, process.pid, daemon);
+    }
+    const is_service = try arena.alloc(bool, processes.len);
+    for (processes, is_host, is_service) |process, host, *service| {
+        service.* = host or samePath(process.exe, daemon) or (is_windows and samePath(process.exe, cli) and for (processes, is_host) |child, child_is_host| {
+            if (child_is_host and child.ppid == process.pid and samePath(child.exe, runner)) break true;
+        } else false);
+    }
     var services: std.ArrayList(process_scan.Process) = .empty;
     var sessions: std.ArrayList(process_scan.Process) = .empty;
-    for (processes) |process| {
+    for (processes, is_service) |process, service| {
         if (process.pid == self_pid) continue;
-        if (samePath(process.exe, daemon)) {
-            try services.append(arena, process);
-            continue;
-        }
-        const is_kgd = samePath(process.exe, cli) and for (processes) |other| {
-            if (other.ppid == process.pid and samePath(other.exe, daemon)) break true;
-        } else false;
-        if (is_kgd) try services.append(arena, process) else try sessions.append(arena, process);
+        try (if (service) &services else &sessions).append(arena, process);
     }
     return .{ .services = services.items, .sessions = sessions.items };
+}
+
+fn hasChild(processes: []const process_scan.Process, pid: Pid, exe: []const u8) bool {
+    for (processes) |process| {
+        if (process.ppid == pid and samePath(process.exe, exe)) return true;
+    }
+    return false;
 }
 
 fn samePath(a: []const u8, b: []const u8) bool {
@@ -453,7 +466,7 @@ fn runRelease(
     return outcome;
 }
 
-pub const user_agent = "metacodes-update/" ++ @import("metacodes-internal").version.semver;
+pub const user_agent = "metacodes-update/" ++ @import("metacodes-base").version.semver;
 
 fn reportFetch(log: Log, report: release_fetch.Report) void {
     if (report.url.len == 0 or report.curl_exit == 0) return;
@@ -878,7 +891,7 @@ test "update planCheckout: the same clean commit, a dirty tree, another commit, 
     try testing.expectEqual(Action.rebuild, planCheckout(installed, true, .{ .commit = "cccc", .dirty = false, .version = "0.7.1-dev" }, true));
 }
 
-test "update classify: the service is tinykgd and its parent, everything else a session" {
+test "update classify: the service is tinykgd, the process that hosts it and on Windows the kgd waiting on that host; an ancestor REPL stays a session" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -888,6 +901,7 @@ test "update classify: the service is tinykgd and its parent, everything else a 
     const cli = prefix ++ sep ++ "bin" ++ sep ++ "metacodes" ++ ext;
     const daemon = prefix ++ sep ++ "vendor" ++ sep ++ "tinykg" ++ sep ++ "tinykgd" ++ ext;
     const kernel = prefix ++ sep ++ "libexec" ++ sep ++ "metacodes" ++ sep ++ "metacodes-formal-kernel" ++ ext;
+    const runner = prefix ++ sep ++ "bin" ++ sep ++ @import("build_info").runner_executable;
     const processes = [_]process_scan.Process{
         .{ .pid = 10, .ppid = 1, .exe = cli }, // kgd
         .{ .pid = 11, .ppid = 10, .exe = daemon }, // its tinykgd
@@ -895,14 +909,25 @@ test "update classify: the service is tinykgd and its parent, everything else a 
         .{ .pid = 21, .ppid = 20, .exe = kernel }, // its kernel
         .{ .pid = 30, .ppid = 5, .exe = cli }, // this update
         .{ .pid = 40, .ppid = 1, .exe = daemon }, // an orphaned tinykgd
-    };
+        .{ .pid = 50, .ppid = 1, .exe = runner }, // kgd that metacodes handed to the runner by exec
+        .{ .pid = 51, .ppid = 50, .exe = daemon },
+        .{ .pid = 60, .ppid = 1, .exe = cli }, // kgd whose runner runs as metacodes' child
+        .{ .pid = 61, .ppid = 60, .exe = runner },
+        .{ .pid = 62, .ppid = 61, .exe = daemon },
+        .{ .pid = 70, .ppid = 5, .exe = runner }, // a print-mode run
+        .{ .pid = 100, .ppid = 5, .exe = cli }, // a REPL whose TinyKG autostart started the kgd below
+        .{ .pid = 200, .ppid = 100, .exe = if (is_windows) cli else runner },
+        .{ .pid = 300, .ppid = 200, .exe = if (is_windows) runner else daemon },
+    } ++ (if (is_windows) [_]process_scan.Process{.{ .pid = 400, .ppid = 300, .exe = daemon }} else [_]process_scan.Process{});
     const classes = try classify(arena, &processes, prefix, 30);
-    var service_pids: [8]Pid = undefined;
+    var service_pids: [16]Pid = undefined;
     for (classes.services, 0..) |s, i| service_pids[i] = s.pid;
-    try testing.expectEqualSlices(Pid, &.{ 10, 11, 40 }, service_pids[0..classes.services.len]);
-    var session_pids: [8]Pid = undefined;
+    const services: []const Pid = if (is_windows) &.{ 10, 11, 40, 50, 51, 60, 61, 62, 200, 300, 400 } else &.{ 10, 11, 40, 50, 51, 61, 62, 200, 300 };
+    try testing.expectEqualSlices(Pid, services, service_pids[0..classes.services.len]);
+    var session_pids: [16]Pid = undefined;
     for (classes.sessions, 0..) |s, i| session_pids[i] = s.pid;
-    try testing.expectEqualSlices(Pid, &.{ 20, 21 }, session_pids[0..classes.sessions.len]);
+    const sessions: []const Pid = if (is_windows) &.{ 20, 21, 70, 100 } else &.{ 20, 21, 60, 70, 100 };
+    try testing.expectEqualSlices(Pid, sessions, session_pids[0..classes.sessions.len]);
 }
 
 test "update zonVersion and hostTargetId" {

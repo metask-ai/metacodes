@@ -278,18 +278,78 @@ def test_a_stored_default_on_a_gateway_model_is_found_in_the_list_the_start_fetc
             assert json.load(f)["global_selection"]["target"]["offer_id"] == offer
 
 
-def test_a_stored_default_on_a_gateway_model_still_stops_the_tui_without_a_metask_sign_in(bin_path):
-    if IS_WINDOWS:
-        raise SkipTest("the ConPTY driver waits for the TUI's first frame, and this start stops before it draws one")
+def test_a_stored_default_on_a_gateway_model_is_passed_over_in_red_without_a_metask_sign_in(bin_path):
     with MetaskMock() as mock:
         home, state, env = _case(mock)
         offer = _pin_gateway_model(mock, state)
         work = case_tmpdir("cc-tty-unfound-default-work-")
-        raw = run(bin_path, ["sleep:3"], env=env, base_url=None, cwd=work, term_size=(30, 220))
+        raw = run(bin_path, [READY, "sleep:1"], env=env, base_url=None, cwd=work, term_size=(30, 220))
         a = TTYAssert(raw, rows=30, cols=220)
-        a.assert_prose_contains(f"error: the stored selection pins offer {offer}, which the current catalog does not offer")
-        assert b"cannot be found right now" not in raw, _screen(a)
+        alert = f"The default model stored with /model (offer {offer}) cannot be used: no model list on this machine has it; choose another default with /model."
+        a.assert_prose_contains(alert)
+        assert b"\x1b[31m" + alert.encode() in raw or b"\x1b[91m" + alert.encode() in raw, _screen(a)
+        assert b"which the current catalog does not offer" not in raw, _screen(a)
         assert mock.messages == [], mock.messages
+
+
+def test_a_stored_default_on_a_gateway_model_starts_offline_from_the_list_kept_on_this_machine(bin_path):
+    with MetaskMock() as mock:
+        home, state, env = _case(mock)
+        mock.write_session(state)
+        _pin_gateway_model(mock, state)
+        work = case_tmpdir("cc-tty-kept-default-work-")
+        run(bin_path, [READY, "sleep:1"], env=env, base_url=None, cwd=work, term_size=(30, 220))
+        kept = os.path.join(state, "cache", "models")
+        assert os.path.isdir(kept) and os.listdir(kept), "the first start keeps Metask's model list"
+    raw = run(bin_path, [READY, "sleep:1"], env=env, base_url=None, cwd=work, term_size=(30, 220))
+    a = TTYAssert(raw, rows=30, cols=220)
+    a.assert_prose_contains("glm-5-air · Metask")
+    for refused in (b"could not be fetched", b"cannot be used", b"error:"):
+        assert refused not in raw, f"{refused!r} on the offline start:\n{_screen(a)}"
+
+
+def test_a_preset_on_a_model_metask_no_longer_lists_opens_the_tui_without_a_model_and_says_why_in_red(bin_path):
+    with MetaskMock() as mock:
+        home, state, env = _case(mock)
+        mock.write_session(state)
+        offer = _metask_offer_id("glm-4-retired", endpoint=f"{mock.origin}/v1/messages")
+        config = os.path.join(state, "config.json")
+        with open(config, "w") as f:
+            json.dump({"presets": {"work": {"target": {"kind": "pinned_offer", "offer_id": offer, "offer_revision": 1}}}}, f)
+        work = case_tmpdir("cc-tty-preset-gone-work-")
+        raw = run(bin_path, [READY, "type:hi", "key:enter", wait_for("No model is set up", 10), "sleep:0.5"],
+                  env=env, base_url=None, cwd=work, term_size=(30, 220), extra_args=["--preset", "work"])
+        a = TTYAssert(raw, rows=30, cols=220)
+        alert = (f"The preset work (offer {offer}) cannot be used: Metask's model list does not have it; "
+                 f"choose a model with /model, or edit the preset in {config}.")
+        a.assert_prose_contains(alert)
+        assert b"\x1b[31m" + alert.encode() in raw or b"\x1b[91m" + alert.encode() in raw, _screen(a)
+        screen = _screen(a)
+        for text in ("No model is set up: the preset work cannot be used (Metask's model list does not have it).",
+                     "Choose one for this session:  /model"):
+            assert text in screen, f"{text!r} missing:\n{screen}"
+        assert mock.messages == [], mock.messages
+
+
+def test_an_offline_start_whose_metask_sign_in_cannot_be_renewed_opens_on_it_and_says_so_in_red(bin_path):
+    with MetaskMock() as mock:
+        home, state, env = _case(mock)
+        path = mock.write_session(state)
+        work = case_tmpdir("cc-tty-stale-offline-work-")
+        run(bin_path, [READY, "sleep:1"], env=env, base_url=None, cwd=work, term_size=(30, 220))
+    with open(path) as f:
+        stored = json.load(f)
+    stored["expires_at"] = int(time.time()) - 600
+    with open(path, "w") as f:
+        json.dump(stored, f)
+    os.chmod(path, 0o600)
+    raw = run(bin_path, [READY, "sleep:1"], env=env, base_url=None, cwd=work, term_size=(30, 220))
+    a = TTYAssert(raw, rows=30, cols=220)
+    alert = "The Metask sign-in could not be renewed: Metask cannot be reached or did not answer. Requests fail until it can be renewed."
+    a.assert_prose_contains(alert)
+    assert b"\x1b[31m" + alert.encode() in raw or b"\x1b[91m" + alert.encode() in raw, _screen(a)
+    a.assert_prose_contains("glm-5 · Metask")
+    assert b"RefreshFailed" not in raw, _screen(a)
 
 
 def test_cli_login_in_the_browser_forgets_a_stored_default(bin_path):
@@ -537,6 +597,13 @@ _TUI_SIGN_IN = [
     wait_for("Select a reasoning level", 10), "key:enter",
 ]
 
+_TUI_SIGN_IN_AGAIN = [
+    "type:/login", "key:enter",
+    wait_for("Keep this sign-in", 15), "type:2",
+    wait_for("Select a model", 20), "key:enter",
+    wait_for("Select a reasoning level", 10), "key:enter",
+]
+
 
 def _revocation_of(pair):
     """What the revocation of the session with these (access, refresh) tokens sends."""
@@ -566,7 +633,7 @@ def test_signing_in_again_revokes_the_session_it_replaced_once_each_time(bin_pat
         work = case_tmpdir("cc-tty-relogin-work-")
         first, second, third, fourth = (session_tokens(n) for n in range(1, 5))
         raw = run(bin_path, [READY] + _TUI_SIGN_IN + [wait_for("Signed in to Metask", 10)]
-                  + [READY] + _TUI_SIGN_IN + [wait_for("Metask revoked the previous sign-in.", 15)]
+                  + [READY] + _TUI_SIGN_IN_AGAIN + [wait_for("Metask revoked the previous sign-in.", 15)]
                   + submit("hi", "METASK_MOCK_REPLY"), env=env, base_url=None, cwd=work, term_size=(40, 140))
         screen = _screen(TTYAssert(raw, rows=40, cols=140, autowrap=True))
         # The first /login replaced nothing; the second revoked the first, once,
@@ -581,7 +648,7 @@ def test_signing_in_again_revokes_the_session_it_replaced_once_each_time(bin_pat
         assert _stored_refresh_token(state) == second[1]
 
         # `metacodes login` replaces the second ...
-        code, out = _cli(os.path.abspath(bin_path), ["login"], _cli_env(env), [
+        code, out = _cli(os.path.abspath(bin_path), ["login", "--reauth"], _cli_env(env), [
             ("Select model:", "1\r"),
             ("Select reasoning effort:", "1\r"),
         ])
@@ -592,7 +659,7 @@ def test_signing_in_again_revokes_the_session_it_replaced_once_each_time(bin_pat
         assert _stored_refresh_token(state) == third[1]
 
         # ... and the device code the third.
-        code, device_out = _cli(os.path.abspath(bin_path), ["login", "--provider", "metask", "--no-browser"], _cli_env(env), [
+        code, device_out = _cli(os.path.abspath(bin_path), ["login", "--provider", "metask", "--no-browser", "--reauth"], _cli_env(env), [
             ("Select model:", "1\r"),
             ("Select reasoning effort:", "1\r"),
         ])
@@ -616,9 +683,9 @@ def test_a_revocation_refused_or_not_answered_leaves_the_login_done_and_says_so(
         work = case_tmpdir("cc-tty-relogin-work-")
         first, second, third = (session_tokens(n) for n in range(1, 4))
         raw = run(bin_path, [READY] + _TUI_SIGN_IN + [wait_for("Signed in to Metask", 10)]
-                  + [READY] + _TUI_SIGN_IN + [wait_for("could not revoke the previous sign-in", 15)]
+                  + [READY] + _TUI_SIGN_IN_AGAIN + [wait_for("could not revoke the previous sign-in", 15)]
                   # The TUI waits 3 seconds for the answer that never comes.
-                  + [READY] + _TUI_SIGN_IN + [wait_for("did not answer the revocation", 20)]
+                  + [READY] + _TUI_SIGN_IN_AGAIN + [wait_for("did not answer the revocation", 20)]
                   + submit("hi", "METASK_MOCK_REPLY"), env=env, base_url=None, cwd=work, term_size=(40, 140))
         screen = _screen(TTYAssert(raw, rows=40, cols=140, autowrap=True))
         signed_in = "⎿  Signed in to Metask as Mock User · glm-5 · reasoning low"
@@ -650,6 +717,8 @@ def test_a_login_cancelled_with_esc_revokes_nothing_and_keeps_the_stored_session
             READY,
             "type:/login",
             "key:enter",
+            wait_for("Keep this sign-in", 15),
+            "type:2",
             wait_for("Open this URL", 15),
             "key:esc",
             wait_for("nothing was changed", 10),
@@ -660,6 +729,167 @@ def test_a_login_cancelled_with_esc_revokes_nothing_and_keeps_the_stored_session
         with open(session) as f:
             assert f.read() == before
         assert mock.messages == [(f"Bearer {ACCESS_TOKEN}", MODEL)], mock.messages
+
+
+def _stored_files(state):
+    stored = {}
+    for name in ("oauth/metask.json", "auth.json", "config.json"):
+        path = os.path.join(state, name)
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                stored[name] = f.read()
+    return stored
+
+
+def _sign_in_requests(mock):
+    return [path for _, path, _ in mock.requests
+            if path.startswith(("/oauth/authorize", "/api/oauth/token", "/api/oauth/device", "/api/oauth/revoke"))]
+
+
+def test_login_over_a_stored_sign_in_says_so_and_keeps_it_by_default(bin_path):
+    with MetaskMock() as mock:
+        home, state, env = _case(mock)
+        mock.write_session(state)
+        _pin_gateway_model(mock, state)
+        before = _stored_files(state)
+        raw = run(bin_path, [
+            READY,
+            "type:/login",
+            "key:enter",
+            wait_for("Keep this sign-in", 15),
+            "key:enter",
+            wait_for("Still signed in to Metask", 10),
+            READY,
+            "type:/login metask",
+            "key:enter",
+            wait_for("Keep this sign-in", 15),
+            "key:esc",
+            wait_for("Still signed in to Metask", 10),
+        ] + submit("hi", "METASK_MOCK_REPLY"), env=env, base_url=None, term_size=(30, 140))
+        screen = _screen(TTYAssert(raw, rows=30, cols=140, autowrap=True))
+        assert "Signed in to Metask · glm-5-air · reasoning low".encode() in raw, screen
+        assert screen.count("Still signed in to Metask · /model to change the model") == 2, screen
+        assert not os.path.exists(mock.browser_log)
+        assert _sign_in_requests(mock) == [], mock.requests
+        assert mock.device_requests == [] and mock.revocations == []
+        assert _stored_files(state) == before
+        assert mock.messages == [(f"Bearer {ACCESS_TOKEN}", "glm-5-air")], mock.messages
+
+
+def test_login_over_a_stored_sign_in_signs_in_again_only_when_chosen(bin_path):
+    if IS_WINDOWS:
+        raise SkipTest(_NO_BROWSER_STUB)
+    with MetaskMock(distinct_sessions=True) as mock:
+        home, state, env = _case(mock)
+        mock.sessions.append(session_tokens(1))
+        mock.write_session(state)
+        raw = run(bin_path, [
+            READY,
+            "type:/login",
+            "key:enter",
+            wait_for("Keep this sign-in", 15),
+            "key:down",
+            "key:enter",
+            wait_for("Select a model", 20),
+            "key:enter",
+            wait_for("Select a reasoning level", 10),
+            "key:enter",
+            wait_for("Metask revoked the previous sign-in.", 15),
+        ] + submit("hi", "METASK_MOCK_REPLY"), env=env, base_url=None, term_size=(40, 140))
+        screen = _screen(TTYAssert(raw, rows=40, cols=140, autowrap=True))
+        assert b"ends this sign-in at Metask" in raw
+        assert "Still signed in" not in screen, screen
+        assert mock.revocations == [_revocation_of(session_tokens(1))], mock.revocations
+        assert _stored_refresh_token(state) == session_tokens(2)[1]
+        assert mock.messages == [(f"Bearer {session_tokens(2)[0]}", MODEL)], mock.messages
+
+
+def test_login_metask_over_a_stored_sign_in_asks_before_requesting_a_device_code(bin_path):
+    with MetaskMock(distinct_sessions=True) as mock:
+        home, state, env = _case(mock, {"BROWSER": "true"})
+        mock.sessions.append(session_tokens(1))
+        mock.write_session(state)
+        raw = run(bin_path, [
+            READY,
+            "type:/login metask --no-browser",
+            "key:enter",
+            wait_for("Keep this sign-in", 15),
+            "strictsleep:1",
+            "key:esc",
+            wait_for("Still signed in to Metask", 10),
+            READY,
+            "type:/login metask --no-browser",
+            "key:enter",
+            wait_for("Keep this sign-in", 15),
+            "type:2",
+            wait_for("Select a model", 20),
+            "key:esc",
+            wait_for("nothing was changed", 10),
+        ], env=env, base_url=None, term_size=(30, 140))
+        screen = _screen(TTYAssert(raw, rows=30, cols=140, autowrap=True))
+        assert len(mock.device_requests) == 1, (mock.device_requests, screen)
+        assert USER_CODE.encode() in raw, screen
+        assert _stored_refresh_token(state) == session_tokens(1)[1]
+
+
+def test_login_after_metask_refused_the_stored_sign_in_offers_to_sign_in_again_first(bin_path):
+    with MetaskMock(reject_messages=True) as mock:
+        home, state, env = _case(mock, {"BROWSER": "true"})
+        mock.write_session(state)
+        raw = run(bin_path, [
+            READY,
+            "type:hi",
+            "key:enter",
+            wait_for("Sign in again: /login", 20),
+            READY,
+            "type:/login",
+            "key:enter",
+            wait_for("no longer accepts the stored sign-in", 15),
+            "key:esc",
+            wait_for("Kept the stored Metask sign-in", 10),
+        ], env=env, base_url=None, term_size=(40, 160))
+        screen = _screen(TTYAssert(raw, rows=40, cols=160, autowrap=True))
+        assert "Your Metask sign-in is no longer valid. Sign in again: /login" in screen, screen
+        assert b"Signed in to Metask" not in raw, screen
+        assert "Kept the stored Metask sign-in · /login --reauth signs in again" in screen, screen
+        assert mock.device_requests == [] and mock.revocations == [], screen
+
+
+def test_login_over_a_stored_sign_in_signs_out_from_the_same_step(bin_path):
+    with MetaskMock() as mock:
+        home, state, env = _case(mock)
+        mock.write_session(state)
+        raw = run(bin_path, [
+            READY,
+            "type:/login",
+            "key:enter",
+            wait_for("Keep this sign-in", 15),
+            "type:3",
+            wait_for("Signed out of Metask", 10),
+        ], env=env, base_url=None, term_size=(30, 140))
+        screen = _screen(TTYAssert(raw, rows=30, cols=140, autowrap=True))
+        assert "Signed out of Metask: removed the sign-in." in screen, screen
+        assert mock.revocations == [_revocation_of((ACCESS_TOKEN, REFRESH_TOKEN))], mock.revocations
+        assert not os.path.exists(os.path.join(state, "oauth", "metask.json"))
+        assert not os.path.exists(mock.browser_log)
+
+
+def test_cli_login_over_a_stored_sign_in_says_so_and_changes_nothing(bin_path):
+    if IS_WINDOWS:
+        raise SkipTest("the CLI's choices are answered over a POSIX pty here")
+    with MetaskMock() as mock:
+        home, state, env = _case(mock)
+        mock.write_session(state)
+        before = _stored_files(state)
+        for args in (["login"], ["login", "--provider", "metask", "--no-browser"]):
+            code, out = _cli(os.path.abspath(bin_path), args, _cli_env(env), [])
+            text = out.decode("utf-8", "replace")
+            assert code == 0, f"{args}: exit {code}:\n{text}"
+            assert "A Metask sign-in is already stored here;" in text, text
+            assert "login --reauth` signs in again, also when the stored one no longer works" in text, text
+        assert not os.path.exists(mock.browser_log)
+        assert mock.requests == [], mock.requests
+        assert _stored_files(state) == before
 
 
 def test_login_with_no_chat_model_says_so_and_stores_nothing(bin_path):
@@ -1045,3 +1275,40 @@ def test_login_ends_when_the_authorization_page_refuses_and_stores_nothing(bin_p
             a._fail("the pane should say that nothing was stored")
         assert not os.path.exists(os.path.join(state, "oauth", "metask.json"))
         assert not any(path.startswith("/api/oauth/token") for _, path, _ in mock.requests), mock.requests
+
+
+def test_cli_auth_write_failure_restores_both_login_files_and_does_not_revoke(bin_path):
+    if IS_WINDOWS:
+        raise SkipTest("file-size failure injection uses POSIX resource limits")
+    import resource
+    import signal
+
+    def limit_auth_write():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        _, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (2048, hard))
+
+    model = dict(DEFAULT_MODELS[0], id="m" * 3000)
+    with MetaskMock(models=[model], distinct_sessions=True) as mock:
+        home, state, env = _case(mock)
+        mock.sessions.append(session_tokens(1))
+        mock.write_session(state)
+        auth_path = os.path.join(state, "auth.json")
+        session_path = os.path.join(state, "oauth", "metask.json")
+        before_auth = b'{ "api_key": "old-key", "unknown": true }\n'
+        with open(auth_path, "wb") as f:
+            f.write(before_auth)
+        os.chmod(auth_path, 0o600)
+        with open(session_path, "rb") as f:
+            before_session = f.read()
+        code, out = _cli(os.path.abspath(bin_path), ["login", "--provider", "metask", "--no-browser", "--reauth"], _cli_env(env), [
+            ("Select model:", "1\r"),
+            ("Select reasoning effort:", "1\r"),
+        ], before_exec=limit_auth_write)
+        assert code == 1, out.decode("utf-8", "replace")
+        assert b"model choice was not stored: WriteFailed" in out, out.decode("utf-8", "replace")
+        with open(auth_path, "rb") as f:
+            assert f.read() == before_auth
+        with open(session_path, "rb") as f:
+            assert f.read() == before_session
+        assert mock.revocations == [], mock.revocations

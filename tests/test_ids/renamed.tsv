@@ -92,3 +92,5 @@
 @scripts.eval.tests.test_harbor_metrics	@bench.tests.test_harbor_metrics
 @scripts.eval.tests.test_harbor_viewer	@bench.tests.test_harbor_viewer
 py:RunShardTest.test_bench_only_filters_exactly_the_bench_and_harbor_modules	py:RunShardTest.test_bench_only_runs_exactly_the_bench_suite
+zig:standalone navigation tools and search tools are outside the default embedded catalog with a POSIX Bash tool	zig:standalone navigation tools and search tools are outside the default embedded catalog with a POSIX Bash tool, and a Runtime that names the navigation tools admits them
+zig:L2 task tools: a process-only tool such as Monitor is still refused	zig:L2 task tools: a process-only tool such as PushNotification is still refused

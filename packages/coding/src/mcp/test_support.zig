@@ -122,7 +122,12 @@ pub const Server = struct {
                     .{ id, padding },
                 ),
             };
-        } else return .server_error;
+        } else if (std.mem.indexOf(u8, encoded, "resources/list") != null)
+            try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"resources\":[{{\"uri\":\"memory://note\",\"name\":\"note\"}}]}}}}", .{id})
+        else if (std.mem.indexOf(u8, encoded, "resources/read") != null)
+            try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"contents\":[{{\"uri\":\"memory://note\",\"text\":\"resource payload\"}}]}}}}", .{id})
+        else
+            return .server_error;
         return .{ .response = .{ .http_status = 0, .body = response } };
     }
 

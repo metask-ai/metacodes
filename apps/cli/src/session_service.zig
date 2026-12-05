@@ -25,9 +25,9 @@ const agent_loop = @import("metacodes-internal").core.agent_loop;
 const hosted_session = @import("metacodes-internal").core.hosted_session;
 const conversation_mod = @import("metacodes-internal").core.conversation;
 const permission_mode = @import("metacodes-internal").permission.mode;
-const util_json = @import("metacodes-internal").util.json;
-const util_time = @import("metacodes-internal").util.time;
-const log = @import("metacodes-internal").util.log;
+const util_json = @import("metacodes-base").util.json;
+const util_time = @import("metacodes-base").util.time;
+const log = @import("metacodes-base").util.log;
 const swarm_tools = @import("metacodes-internal").swarm.tools;
 
 /// Teammates' replies and notices waiting in the swarm lead's inbox, for a
@@ -102,7 +102,10 @@ pub const CommandOutcome = struct {
                 else => "",
             },
             .model => |m| std.fmt.bufPrint(buf, "model → {s}", .{m}) catch "model changed",
-            .mode => |m| std.fmt.bufPrint(buf, "permission mode → {s}", .{@tagName(m)}) catch "mode changed",
+            .mode => |m| if (self.kind == .noop)
+                std.fmt.bufPrint(buf, "permission mode: {s}", .{@tagName(m)}) catch "permission mode"
+            else
+                std.fmt.bufPrint(buf, "permission mode → {s}", .{@tagName(m)}) catch "mode changed",
             .compact => |c| std.fmt.bufPrint(buf, "compacted {d} messages ({d} → {d} active)", .{ c.dropped, c.before, c.after }) catch "compacted",
             .dir => |d| std.fmt.bufPrint(buf, "added directory: {s}", .{d}) catch "directory added",
             .theme => |t| std.fmt.bufPrint(buf, "theme → {s}", .{theme_mod.variantName(t.variant)}) catch "theme changed",
@@ -122,7 +125,8 @@ pub const SessionService = struct {
 
     /// 分派一条命令。verb=已去 `/` 的动词，args=其余（已 trim）。alloc 供需要临时分配的命令
     /// （setModel 收集候选做 provider 守卫）;driver 线程的临时分配器。
-    /// 只处理 **config 轴 mutation**；纯展示命令 / 未知动词 / 缺参的展示子形式 → .unhandled，
+    /// 只处理 **config 轴 mutation**，以及无参 `/mode`（报告当前模式、不改，.noop）；
+    /// 纯展示命令 / 未知动词 / 其余缺参的展示子形式 → .unhandled，
     /// caller 自渲染（如 /model 无参列候选、/theme 无参列变体）。
     pub fn exec(self: *SessionService, alloc: std.mem.Allocator, verb: []const u8, args: []const u8) CommandOutcome {
         const eql = std.mem.eql;
@@ -131,13 +135,13 @@ pub const SessionService = struct {
             return self.setModel(alloc, args);
         }
         if (eql(u8, verb, "mode")) {
-            if (args.len == 0) return self.cyclePermMode();
+            if (args.len == 0) return self.showPermMode();
             return self.setPermModeNamed(args);
         }
         if (eql(u8, verb, "effort")) {
             if (args.len == 0) return .{ .kind = .unhandled, .ok = true }; // 无参=展示当前→caller
             const effort = types.ReasoningEffort.parse(args) orelse {
-                return .{ .kind = .err, .ok = false, .data = .{ .text = "invalid effort (none|minimal|low|medium|high|xhigh)" } };
+                return .{ .kind = .err, .ok = false, .data = .{ .text = "invalid effort (none|minimal|low|medium|high|xhigh|max)" } };
             };
             return self.setReasoningEffort(effort);
         }
@@ -207,7 +211,7 @@ pub const SessionService = struct {
         // 按字面交给 provider 守卫拒绝(明确报错,不静默映射硬编码 ID,不无声 no-op)。
         const resolved = model_command.resolveTier(self.app.activeModelTiers(), model_id);
         // provider 守卫(对齐 loop.zig 旧 /model；顺带修 web /model 之前漏守卫)：收集当前
-        // provider 的候选，拒绝跨 provider 的 model。候选 slice owned,元素借 catalog/BUILTINS。
+        // provider 的候选，拒绝跨 provider 的 model。候选 slice owned,元素借 catalog。
         const candidates = model_command.collectCandidates(alloc, self.app.config.provider_kind, self.app.api_client.catalog.entries.items) catch {
             return .{ .refused = .{ .kind = .err, .ok = false, .data = .{ .text = "model catalog unavailable" } } };
         };
@@ -227,9 +231,8 @@ pub const SessionService = struct {
         return self.setPermMode(mode);
     }
 
-    pub fn cyclePermMode(self: *SessionService) CommandOutcome {
-        self.app.cyclePermMode();
-        return .{ .kind = .mode_changed, .ok = true, .data = .{ .mode = self.app.permMode() } };
+    pub fn showPermMode(self: *SessionService) CommandOutcome {
+        return .{ .kind = .noop, .ok = true, .data = .{ .mode = self.app.permMode() } };
     }
 
     /// The refusal for a mode the settings disable (`disableBypassPermissionsMode`,
@@ -251,7 +254,7 @@ pub const SessionService = struct {
     }
 
     pub fn compact(self: *SessionService) CommandOutcome {
-        const r = self.app.compactWindow();
+        const r = self.app.compactWindow(self.app.api_client.resolveMaxInputTokens() / 2);
         return .{ .kind = .compacted, .ok = true, .data = .{ .compact = r } };
     }
 
@@ -263,6 +266,10 @@ pub const SessionService = struct {
     }
 
     pub fn setReasoningEffort(self: *SessionService, effort: types.ReasoningEffort) CommandOutcome {
+        if (self.app.routeReasoningLevels()) |levels| {
+            if (levels.count() == 0) return .{ .kind = .err, .ok = false, .data = .{ .text = "the current model takes no reasoning level to choose" } };
+            if (!levels.contains(effort)) return .{ .kind = .err, .ok = false, .data = .{ .text = "the current model does not take this reasoning level" } };
+        }
         self.app.setReasoningEffort(effort) catch |e| {
             return .{ .kind = .err, .ok = false, .data = .{ .err_name = @errorName(e) } };
         };
@@ -429,7 +436,7 @@ pub fn writeEditableMessages(w: *std.Io.Writer, conversation: *const conversatio
         };
         const body = std.mem.trim(u8, text, " \t\r\n");
         const first_line = std.mem.trimEnd(u8, body[0 .. std.mem.indexOfScalar(u8, body, '\n') orelse body.len], " \t\r");
-        const end = @import("metacodes-internal").util.utf8.prefixEnd(first_line, PREVIEW_BYTES);
+        const end = @import("metacodes-base").util.utf8.prefixEnd(first_line, PREVIEW_BYTES);
         const more = end < first_line.len or first_line.len < body.len;
         try w.print("  {d: >4}  {s}{s}", .{ i + 1, first_line[0..end], if (more) " …" else "" });
         if (images > 0) try w.print(" [{d} image{s}]", .{ images, if (images == 1) "" else "s" });
@@ -625,9 +632,9 @@ pub fn buildHostedOptions(app: *app_mod.App, synthetic_user_input: ?[]const u8) 
     // The REPL joins at its own join points (interruptibly); a path that got
     // here without one still sends the complete tool list, it only blocks.
     if (!app.toolSurfaceReady()) {
-        @import("metacodes-internal").util.log.warn("mcp", "a run was assembled before the MCP join; joining now", .{});
+        @import("metacodes-base").util.log.warn("mcp", "a run was assembled before the MCP join; joining now", .{});
         app.publishMcpServers() catch |err| {
-            @import("metacodes-internal").util.log.err("mcp", "tool surface unavailable: {s}", .{@errorName(err)});
+            @import("metacodes-base").util.log.err("mcp", "tool surface unavailable: {s}", .{@errorName(err)});
         };
     }
     // 会话根目录的唯一校验点:改名了就先跟过去,再装配(cwd_abs / project_dir / system_prompt
@@ -660,7 +667,6 @@ pub fn buildHostedOptions(app: *app_mod.App, synthetic_user_input: ?[]const u8) 
                 if (app.config.provider_kind == .openai) "openai_chat" else "anthropic_messages"
             else
                 null,
-            .verbose = app.config.verbose,
         },
         .objects = .{
             .read_state = &app.read_state,
@@ -748,12 +754,37 @@ test "SessionService: compact → compacted + 结构化 data + render" {
     var app: app_mod.App = undefined;
     app.conversation = @import("metacodes-internal").core.conversation.Conversation.init(a);
     defer app.conversation.deinit();
+    app.api_client.model = "test-model";
+    app.api_client.model_context = null;
+    app.api_client.catalog = .init(a);
+    defer app.api_client.catalog.deinit();
     var svc = SessionService.init(&app);
     const o = svc.exec(testing.allocator, "compact", "");
     try testing.expectEqual(CommandOutcome.Kind.compacted, o.kind);
     try testing.expectEqual(@as(usize, 0), o.data.compact.dropped); // 空对话
     var buf: [80]u8 = undefined;
     try testing.expectEqualStrings("compacted 0 messages (0 → 0 active)", o.render(&buf));
+}
+
+test "SessionService: compact acts past half of the model's input window" {
+    const a = testing.allocator;
+    var app: app_mod.App = undefined;
+    app.conversation = conversation_mod.Conversation.init(a);
+    defer app.conversation.deinit();
+    app.api_client.model = "small-window";
+    app.api_client.model_context = null;
+    app.api_client.catalog = .init(a);
+    defer app.api_client.catalog.deinit();
+    for (0..6) |i| try app.conversation.appendText(if (i % 2 == 0) .user else .assistant, "a message long enough to count");
+    var svc = SessionService.init(&app);
+    const kept = svc.exec(a, "compact", "").data.compact;
+    try testing.expectEqual(@as(usize, 100_000), kept.threshold);
+    try testing.expectEqual(@as(usize, 0), kept.dropped);
+    try app.api_client.catalog.entries.append(a, .{ .model_id = try a.dupe(u8, "small-window"), .max_tokens = null, .max_input_tokens = 40 });
+    const dropped = svc.exec(a, "compact", "").data.compact;
+    try testing.expectEqual(@as(usize, 20), dropped.threshold);
+    try testing.expect(dropped.context_tokens > dropped.threshold);
+    try testing.expectEqual(@as(usize, 3), dropped.dropped);
 }
 
 test "SessionService: add-dir 无参 → noop + usage 提示" {
@@ -791,6 +822,14 @@ test "U11: /mode 命名设置(含连字符归一)与非法名" {
     try testing.expectEqual(types.PermissionMode.accept_edits, app.permission_ctx.modeValue());
 }
 
+test "CommandOutcome: a reported mode is worded apart from a changed one (#1073)" {
+    var buf: [64]u8 = undefined;
+    const shown = CommandOutcome{ .kind = .noop, .ok = true, .data = .{ .mode = .accept_edits } };
+    const changed = CommandOutcome{ .kind = .mode_changed, .ok = true, .data = .{ .mode = .accept_edits } };
+    try testing.expectEqualStrings("permission mode: accept_edits", shown.render(&buf));
+    try testing.expectEqualStrings("permission mode → accept_edits", changed.render(&buf));
+}
+
 test "U11: execLine 管线 —— prompt/宏 append + RunPlan;失败前零 mutation" {
     const a = testing.allocator;
     var app: app_mod.App = undefined;
@@ -800,7 +839,7 @@ test "U11: execLine 管线 —— prompt/宏 append + RunPlan;失败前零 mutat
     app.active_skill = null;
     app.permission_ctx = @import("metacodes-internal").permission_root.createContext(.default, a);
     app.session_id = @import("metacodes-internal").core.session_id.SessionId.single;
-    var io_rt = @import("metacodes-internal").platform.signal.threadedIo(a, .{});
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
     defer io_rt.deinit();
     app.skill_runtime = @import("metacodes-internal").skills.cli_adapter.Runtime.init(a, io_rt.io());
     defer app.skill_runtime.deinit();
