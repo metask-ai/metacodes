@@ -168,3 +168,30 @@ def test_btw_answers_from_the_saved_conversation_without_adding_to_it(bin_path):
         a._fail("/btw should ask with the saved conversation and the question")
     if "SIDE-ANSWER" in requests[-1] or "Side question" in requests[-1]:
         a._fail("/btw must not enter the main conversation")
+
+
+def test_retry_sends_the_last_request_again_and_says_when_there_is_nothing_to_retry(bin_path):
+    from slow_mock_server import SlowMockServer, text_turn
+    with SlowMockServer([text_turn("FIRST-ANSWER"), text_turn("RETRIED-ANSWER")]) as srv:
+        raw = run(bin_path, [READY, "type:/retry", "key:enter", wait_for("No user message to retry", 10),
+                             "type:hello", "key:enter", wait_for("FIRST-ANSWER", 15),
+                             "type:/retry", "key:enter", wait_for("RETRIED-ANSWER", 15)],
+                  base_url=srv.url, term_size=(30, 110))
+        requests = list(srv.requests)
+    a = TTYAssert(raw, rows=30, cols=110)
+    if len(requests) != 2:
+        a._fail(f"expected the turn and its retry, got {len(requests)} requests")
+    if requests[0] != requests[1]:
+        a._fail("/retry should send the dropped answer's request byte for byte")
+    a.assert_prose_contains("No user message to retry")
+    a.assert_prose_contains("RETRIED-ANSWER")
+
+
+def test_request_flags_reach_the_request_the_session_sends(bin_path):
+    from slow_mock_server import SlowMockServer, text_turn
+    with SlowMockServer([text_turn("FLAGGED-ANSWER")]) as srv:
+        run(bin_path, [READY, "type:hello", "key:enter", wait_for("FLAGGED-ANSWER", 15)],
+            base_url=srv.url, extra_args=["--max-tokens", "1234"])
+        requests = list(srv.requests)
+    assert requests, "the turn should reach the model"
+    assert b'"max_tokens":1234' in requests[0], requests[0][:400]

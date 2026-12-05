@@ -6,6 +6,7 @@ const sdk = @import("agentcore-sdk");
 const cc = @import("cc");
 const state_root = @import("metacodes-base").util.state_root;
 const model_switch = cc.repl_loop.model_switch;
+const event_stream = @import("test_core").api_aws_event_stream;
 const wire = sdk.types;
 const a = std.testing.allocator;
 
@@ -163,6 +164,80 @@ test "L2 REPL /model across providers moves the same Session to the new route: s
     try std.testing.expect(std.mem.indexOf(u8, moved.raw, "key-first") == null);
     try std.testing.expect(std.mem.indexOf(u8, moved.body(), "before the switch") != null);
     try std.testing.expect(std.mem.indexOf(u8, moved.body(), "first answer") != null);
+}
+
+test "L2 REPL a route with its own auth header carries the key in that header and no bearer, and its record matches only that shape" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var first = try harness.MockServer.startCassette(&.{reply("first answer")}, 0);
+    defer first.stop();
+    var second = try harness.MockServer.startCassette(&.{reply("header answer")}, 0);
+    defer second.stop();
+    var frontend = try fixture.open(first, "model-first");
+    defer frontend.close() catch unreachable;
+    const target: model_switch.Target = .{ .route = .{
+        .provider_kind_code = wire.PROVIDER_ANTHROPIC,
+        .base_url = try second.urlOwned(fixture.arena.allocator()),
+        .api_key = "key-header",
+        .model = "model-header",
+        .auth_scheme = try cc.abi_session.AuthScheme.of("header:x-relay-key"),
+        .dialect = .{ .route = "claude" },
+    }, .effort = null };
+    try model_switch.apply(frontend.session(), target);
+    try std.testing.expectEqual(wire.STOP_END_TURN, (try runText(&frontend, "through the relay")).stop_reason_code);
+    const sent = second.requestAt(0) orelse return error.MissingRequest;
+    try std.testing.expect(std.mem.indexOf(u8, sent.raw, "x-relay-key: key-header") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent.raw, "Bearer key-header") == null);
+
+    var record: model_switch.Synced = .{ .gpa = a };
+    defer record.deinit();
+    try record.store(target);
+    try std.testing.expect(record.matches(target));
+    var bearer = target;
+    bearer.route.auth_scheme = .{};
+    try std.testing.expect(!record.matches(bearer));
+    var other_dialect = target;
+    other_dialect.route.dialect = null;
+    try std.testing.expect(!record.matches(other_dialect));
+}
+
+test "L2 REPL /model onto Bedrock moves the Session to the Converse stream with the key as a bearer" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var converse: std.ArrayList(u8) = .empty;
+    defer converse.deinit(a);
+    for ([_][2][]const u8{
+        .{ "messageStart", "{\"role\":\"assistant\"}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"text\":\"bedrock answer\"}}" },
+        .{ "contentBlockStop", "{\"contentBlockIndex\":0}" },
+        .{ "messageStop", "{\"stopReason\":\"end_turn\"}" },
+        .{ "metadata", "{\"usage\":{\"inputTokens\":3,\"outputTokens\":1}}" },
+    }) |event| {
+        const frame = try event_stream.encodeEvent(a, event[0], event[1]);
+        defer a.free(frame);
+        try converse.appendSlice(a, frame);
+    }
+    var first = try harness.MockServer.startCassette(&.{reply("first answer")}, 0);
+    defer first.stop();
+    var bedrock = try harness.MockServer.startCassette(&.{converse.items}, 0);
+    defer bedrock.stop();
+    var frontend = try fixture.open(first, "model-first");
+    defer frontend.close() catch unreachable;
+    const url = try bedrock.urlOwned(fixture.arena.allocator());
+    try model_switch.apply(frontend.session(), .{ .route = .{
+        .provider_kind_code = wire.PROVIDER_BEDROCK,
+        .base_url = url[0 .. url.len - "/v1/messages".len],
+        .api_key = "key-bedrock",
+        .model = "us.anthropic.claude-sonnet-4-6",
+    }, .effort = null });
+    try std.testing.expectEqual(wire.STOP_END_TURN, (try runText(&frontend, "to bedrock")).stop_reason_code);
+    const sent = bedrock.requestAt(0) orelse return error.MissingRequest;
+    try std.testing.expect(std.mem.startsWith(u8, sent.raw, "POST /model/us.anthropic.claude-sonnet-4-6/converse-stream "));
+    try std.testing.expect(std.mem.indexOf(u8, sent.raw, "Bearer key-bedrock") != null);
 }
 
 test "L2 REPL /model onto an offer with another protocol moves the route: the next request goes to the Chat endpoint in Chat format" {

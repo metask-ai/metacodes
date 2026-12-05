@@ -249,7 +249,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     defer abi_start.deinit(allocator);
     const first_id: AbiSessionId = if (startup.resumed != null) .{ .saved = app.session_id.asSlice() } else .{ .new = app.session_id.asSlice() };
     const first_config = abi_start.config(app, first_id) catch {
-        cmd_output.print("{s}Bedrock is not available on this path yet; choose another provider.{s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
+        cmd_output.print("{s}This route's authentication setting is too long to pass to the session; choose another provider.{s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
         return;
     };
     var mcp_client: mcp_status.Client = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = first_config.workspace_root };
@@ -441,7 +441,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     // Claude Code: a new session with empty context. The old one stays
                     // on disk under its id (/resume); background work keeps running.
                     const cleared = abi_start.config(app, .{ .new = "" }) catch {
-                        cmd_output.print("\x1b[33mBedrock is not available on this path yet.\x1b[0m\n", .{});
+                        cmd_output.print("\x1b[33mThis route's authentication setting is too long to pass to the session.\x1b[0m\n", .{});
                         continue;
                     };
                     frontend.replace(cleared) catch |err| {
@@ -525,7 +525,16 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 },
                 .retry => {
                     if (refusedUnbound(app)) continue;
-                    printUnavailable("/retry");
+                    if (frontend.session().message_count == 0) {
+                        cmd_output.print("\x1b[33mNo user message to retry\x1b[0m\n", .{});
+                        continue;
+                    }
+                    frontend.session().rollbackForRetry() catch |err| {
+                        const why = frontend.session().lastRefusal();
+                        cmd_output.print("\x1b[31m/retry failed: {s}\x1b[0m\n", .{if (why.len > 0) why else @errorName(err)});
+                        continue;
+                    };
+                    try runTurnAbi(&turn_host, .macro, .current_history);
                     continue;
                 },
                 .edit => {
@@ -867,6 +876,16 @@ const AbiRunPolicy = struct {
     defer_mcp_tools: bool = true,
     harnessmm: bool,
     rsi: bool,
+    request_overrides: RequestOverrides,
+};
+
+const RequestOverrides = struct {
+    temperature: ?f32,
+    top_p: ?f32,
+    max_tokens: ?u32,
+    prompt_cache_key: ?[]const u8,
+    parallel_tool_calls: ?bool,
+    response_format: ?[]const u8,
 };
 
 fn abiRunPolicyJson(app: *app_mod.App, gpa: std.mem.Allocator, configured_mcp: bool) error{OutOfMemory}![]u8 {
@@ -875,6 +894,14 @@ fn abiRunPolicyJson(app: *app_mod.App, gpa: std.mem.Allocator, configured_mcp: b
         .progress_updates_observe = app.config.progress_updates_observe,
         .harnessmm = app.config.harnessmm,
         .rsi = app.config.rsi,
+        .request_overrides = .{
+            .temperature = app.config.temperature,
+            .top_p = app.config.top_p,
+            .max_tokens = app.config.max_tokens,
+            .prompt_cache_key = app.config.prompt_cache_key,
+            .parallel_tool_calls = app.config.parallel_tool_calls,
+            .response_format = app.config.response_format,
+        },
     }, .{});
 }
 
@@ -956,16 +983,43 @@ fn abiRoute(app: *app_mod.App) error{ProviderNotOnAbi}!abi_session.Route {
         .anthropic => .{ sdk.types.PROVIDER_ANTHROPIC, app.api_client.base_url },
         .openai => .{ sdk.types.PROVIDER_OPENAI, app.openai_client.?.base_url orelse "" },
         .gemini => .{ sdk.types.PROVIDER_GEMINI, app.gemini_client.?.base_url },
-        .bedrock => return error.ProviderNotOnAbi,
+        .bedrock => .{ sdk.types.PROVIDER_BEDROCK, app.bedrock_client.?.base_url },
     };
     const unbound = app.unbound() != null;
+    var scheme_buffer: [256]u8 = undefined;
+    const scheme_text = if (unbound) null else authSchemeText(app.config.auth_scheme, &scheme_buffer) orelse return error.ProviderNotOnAbi;
     return .{
         .provider_kind_code = provider_code,
         .protocol_kind_code = if (app.config.provider_kind == .openai and app.config.openai_protocol == .responses) sdk.types.OPENAI_PROTOCOL_RESPONSES else sdk.types.PROTOCOL_DEFAULT,
         .base_url = base_url,
         .api_key = if (unbound or app.api_key.len == 0) unbound_credential else app.api_key,
         .model = if (unbound or app.activeModel().len == 0) unbound_model else app.activeModel(),
+        .auth_scheme = abi_session.AuthScheme.of(scheme_text) catch return error.ProviderNotOnAbi,
+        .dialect = if (unbound) null else abiDialect(app.config.dialect),
     };
+}
+
+fn authSchemeText(scheme: anytype, buffer: *[256]u8) ??[]const u8 {
+    const value = scheme orelse return @as(?[]const u8, null);
+    var writer: std.Io.Writer = .fixed(buffer);
+    const written = switch (value) {
+        .bearer => writer.writeAll("bearer"),
+        .api_key_header => |name| writer.print("header:{s}", .{name}),
+        .custom_header => |header| writer.print("header:{s}:{s}", .{ header.name, header.value_prefix }),
+        .signed_adapter => |name| writer.print("signed:{s}", .{name}),
+    };
+    written catch return null;
+    return writer.buffered();
+}
+
+fn abiDialect(declaration: anytype) ?abi_session.Dialect {
+    const dialect: abi_session.Dialect = .{
+        .route = if (declaration.route) |vendor| @tagName(vendor) else null,
+        .model = if (declaration.model) |vendor| @tagName(vendor) else null,
+        .request_profile = if (declaration.request_profile) |profile| @tagName(profile) else null,
+    };
+    if (dialect.route == null and dialect.model == null and dialect.request_profile == null) return null;
+    return dialect;
 }
 
 fn abiRouteTarget(app: *app_mod.App) error{ProviderNotOnAbi}!model_switch.Target {
@@ -1014,7 +1068,7 @@ fn syncAbiRoute(host: *const TurnHost) bool {
             .kernel_id, .none => "",
         };
         const config = host.start.config(host.app, .{ .new = intended }) catch {
-            host.route_notice.say("Bedrock is not available on this path yet; the session stays on its previous model.", .{});
+            host.route_notice.say("This route's authentication setting is too long to pass to the session; it stays on its previous model.", .{});
             return false;
         };
         host.frontend.replace(config) catch |err| {
@@ -1025,7 +1079,7 @@ fn syncAbiRoute(host: *const TurnHost) bool {
         followForeground(host.app, host.frontend);
     }
     const target = abiRouteTarget(host.app) catch {
-        host.route_notice.say("Bedrock is not available on this path yet; the session stays on its previous model.", .{});
+        host.route_notice.say("This route's authentication setting is too long to pass to the session; it stays on its previous model.", .{});
         return false;
     };
     host.frontend.syncForeground(target) catch |err| {
@@ -5977,7 +6031,7 @@ fn handleResume(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u
 
     _ = path;
     const config = start.config(app, .{ .saved = target_sid.asSlice() }) catch {
-        cmd_output.print("load failed: Bedrock is not available on this path yet (session state unchanged)\n", .{});
+        cmd_output.print("load failed: this route's authentication setting is too long to pass to the session (session state unchanged)\n", .{});
         return null;
     };
     frontend.replace(config) catch |err| {

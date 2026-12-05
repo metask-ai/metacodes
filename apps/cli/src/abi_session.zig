@@ -90,12 +90,38 @@ pub const Config = struct {
     permission_rules: ?*const wire.PermissionRuleSetV1 = null,
 };
 
+pub const Dialect = struct {
+    route: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    request_profile: ?[]const u8 = null,
+};
+
+pub const AuthScheme = struct {
+    buffer: [256]u8 = undefined,
+    len: usize = 0,
+    present: bool = false,
+
+    pub fn of(written: ?[]const u8) error{AuthSchemeTooLong}!AuthScheme {
+        const value = written orelse return .{};
+        var result: AuthScheme = .{ .present = true, .len = value.len };
+        if (value.len > result.buffer.len) return error.AuthSchemeTooLong;
+        @memcpy(result.buffer[0..value.len], value);
+        return result;
+    }
+
+    pub fn text(self: *const AuthScheme) ?[]const u8 {
+        return if (self.present) self.buffer[0..self.len] else null;
+    }
+};
+
 pub const Route = struct {
     provider_kind_code: u32,
     protocol_kind_code: u32 = wire.PROTOCOL_DEFAULT,
     base_url: []const u8 = "",
     api_key: []const u8,
     model: []const u8,
+    auth_scheme: AuthScheme = .{},
+    dialect: ?Dialect = null,
 };
 
 pub const UiResult = union(enum) {
@@ -495,6 +521,13 @@ pub const Session = struct {
         try self.refresh();
     }
 
+    pub fn rollbackForRetry(self: *Session) Error!void {
+        const slot = self.api.sessionControl().rollbackForRetry() orelse return error.Refused;
+        const result = try self.jsonResponse(self.gpa, slot, "{}");
+        self.gpa.free(result);
+        try self.refresh();
+    }
+
     pub fn setPermissionMode(self: *Session, code: u32) Error!void {
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         const status = self.api.sessionControl().updatePermissionMode()(self.handle, code, &diagnostic);
@@ -532,7 +565,15 @@ pub const Session = struct {
     }
 
     pub fn setRoute(self: *Session, route: Route) Error!void {
-        const request = try std.json.Stringify.valueAlloc(self.gpa, route, .{});
+        const request = try std.json.Stringify.valueAlloc(self.gpa, .{
+            .provider_kind_code = route.provider_kind_code,
+            .protocol_kind_code = route.protocol_kind_code,
+            .base_url = route.base_url,
+            .api_key = route.api_key,
+            .model = route.model,
+            .auth_scheme = route.auth_scheme.text(),
+            .dialect = route.dialect,
+        }, .{ .emit_null_optional_fields = false });
         defer secure.free(self.gpa, request);
         try self.jsonRequest(self.api.sessionControl().setRoute(), request);
         try self.refresh();

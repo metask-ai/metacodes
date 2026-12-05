@@ -32,6 +32,7 @@ pub const Synced = struct {
     api_key: []u8 = &.{},
     model: []u8 = &.{},
     effort: ?[]u8 = null,
+    shape: []u8 = &.{},
 
     pub fn matches(self: *const Synced, target: Target) bool {
         const route = target.route;
@@ -40,7 +41,8 @@ pub const Synced = struct {
             std.mem.eql(u8, self.base_url, route.base_url) and
             std.mem.eql(u8, self.api_key, route.api_key) and
             std.mem.eql(u8, self.model, route.model) and
-            optionalEql(self.effort, target.effort);
+            optionalEql(self.effort, target.effort) and
+            sameShape(self.shape, route);
     }
 
     pub fn sameEndpoint(self: *const Synced, route: abi_session.Route) bool {
@@ -63,6 +65,9 @@ pub const Synced = struct {
         const model = try self.gpa.dupe(u8, route.model);
         errdefer self.gpa.free(model);
         const effort = if (target.effort) |value| try self.gpa.dupe(u8, value) else null;
+        errdefer if (effort) |value| self.gpa.free(value);
+        var shape_buffer: [shape_capacity]u8 = undefined;
+        const shape = try self.gpa.dupe(u8, shapeOf(route, &shape_buffer) orelse return error.OutOfMemory);
         self.release();
         self.* = .{
             .gpa = self.gpa,
@@ -72,6 +77,7 @@ pub const Synced = struct {
             .api_key = api_key,
             .model = model,
             .effort = effort,
+            .shape = shape,
         };
     }
 
@@ -91,8 +97,23 @@ pub const Synced = struct {
         secure.free(self.gpa, self.api_key);
         self.gpa.free(self.model);
         if (self.effort) |value| self.gpa.free(value);
+        self.gpa.free(self.shape);
     }
 };
+
+const shape_capacity = 1024;
+
+fn shapeOf(route: abi_session.Route, buffer: *[shape_capacity]u8) ?[]const u8 {
+    var writer: std.Io.Writer = .fixed(buffer);
+    std.json.Stringify.value(.{ .auth_scheme = route.auth_scheme.text(), .dialect = route.dialect }, .{}, &writer) catch return null;
+    return writer.buffered();
+}
+
+fn sameShape(stored: []const u8, route: abi_session.Route) bool {
+    var buffer: [shape_capacity]u8 = undefined;
+    const shape = shapeOf(route, &buffer) orelse return false;
+    return std.mem.eql(u8, stored, shape);
+}
 
 fn optionalEql(a: ?[]const u8, b: ?[]const u8) bool {
     if (a == null and b == null) return true;
