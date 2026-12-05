@@ -740,7 +740,11 @@ pub const TuiBackend = struct {
         return try answers.toOwnedSlice(arena);
     }
 
-    fn alwaysComesBack(app: *const app_mod.App) bool {
+    pub fn currentApp(self: *TuiBackend) ?*app_mod.App {
+        return self.input_ctx.snapshot().app;
+    }
+
+    pub fn alwaysComesBack(app: *const app_mod.App) bool {
         const ctx = &app.permission_ctx;
         return perm_dialog.alwaysComesBack(ctx.always_allow == .settings_file, ctx.match_ctx.home, ctx.match_ctx.project_root, app.project_dir);
     }

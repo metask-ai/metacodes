@@ -315,6 +315,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         _ = syncAbiRoute(&turn_host);
         var idle_skill_reason: skill_catalog.Reason = .{};
         _ = syncAbiSkills(&turn_host, &idle_skill_reason);
+        _ = syncAbiPermissionRules(&turn_host);
 
         // 检查到期的 cron 任务 —— 把它们的 prompt 作为 user message 注入并跑一轮
         try fireDueCronsAbi(&turn_host);
@@ -962,6 +963,7 @@ const AbiStart = struct {
             .protocol_kind_code = route.protocol_kind_code,
             .permission_mode_code = abiPermissionCode(if (self.mode) |mode| AbiMode.read(mode) else app.permMode()),
             .permission_rules = &self.rules.set,
+            .permission_rules_version = self.rules.version,
             .api_key = route.api_key,
             .base_url = route.base_url,
             .auth_scheme = route.auth_scheme,
@@ -1485,6 +1487,12 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
         cmd_output.print("\x1b[31mThis turn did not start: the session is not on the selected model yet.\x1b[0m\n", .{});
         return;
     }
+    if (!syncAbiPermissionRules(host)) {
+        if (gen_region) |r| leaveGenerationRegion(app, r);
+        const why = host.frontend.session().lastRefusal();
+        cmd_output.print("\x1b[31mThis turn did not start: the session's permission rules could not be updated ({s}).\x1b[0m\n", .{if (why.len > 0) why else "refused"});
+        return;
+    }
     var skill_reason: skill_catalog.Reason = .{};
     if (!syncAbiSkills(host, &skill_reason)) {
         if (gen_region) |r| leaveGenerationRegion(app, r);
@@ -1628,6 +1636,21 @@ fn refreshSkillCatalog(host: *const TurnHost) void {
     const kernel = kernel_runtime.started() orelse return;
     const next = resolveSkills(app, host.allocator, kernel, host.start.skill_workspace_root, host.start.skill_workspace_home) catch return;
     host.start.skills_stale = !skill_catalog.Catalog.replace(host.allocator, current, next);
+}
+
+fn refreshPermissionRules(host: *const TurnHost) void {
+    const previous = host.start.rules;
+    if (permission_rules.Rules.rememberedCount(host.app) == previous.remembered) return;
+    const next = permission_rules.Rules.fromApp(host.allocator, host.app) catch return;
+    next.version = previous.version + 1;
+    previous.destroy(host.allocator);
+    host.start.rules = next;
+}
+
+fn syncAbiPermissionRules(host: *const TurnHost) bool {
+    refreshPermissionRules(host);
+    host.frontend.syncPermissionRules(&host.start.rules.set, host.start.rules.version) catch return false;
+    return true;
 }
 
 fn syncAbiSkills(host: *const TurnHost, reason: *skill_catalog.Reason) bool {

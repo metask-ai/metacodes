@@ -105,8 +105,12 @@ test "L2 REPL over ABI: whole-tool choices never become candidate-scoped grants 
     defer parsed.deinit();
     try std.testing.expectEqual(.allow_once, parsed.value.permission.permission);
     try std.testing.expect(parsed.value.permission.rule_id == null);
-    try std.testing.expectError(error.PersistentPermissionUnavailable, cc.repl_abi_host.permissionResponse(request, .allow_always));
-    try std.testing.expectError(error.WholeToolDenialUnavailable, cc.repl_abi_host.permissionResponse(request, .deny_tool_session));
+    const always = try cc.repl_abi_host.permissionResponse(request, .allow_always);
+    try std.testing.expectEqual(.allow_once, always.permission);
+    try std.testing.expect(always.rule_id == null);
+    const denied = try cc.repl_abi_host.permissionResponse(request, .deny_tool_session);
+    try std.testing.expectEqual(.deny_once, denied.permission);
+    try std.testing.expect(denied.rule_id == null);
 }
 
 test "L2 REPL over ABI: a cancelled question remains distinct from an unavailable terminal" {
