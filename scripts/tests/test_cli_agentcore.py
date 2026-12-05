@@ -38,7 +38,7 @@ class CliBundleTest(unittest.TestCase):
         members = {library: f"static {commit}\n", "bindings/zig/build.zig": "build\n",
                    "bindings/zig/src/root.zig": "root\n", "bindings/zig/src/protocol.zig": "protocol\n"}
         for name in ("metacodes-runner", "rg", "metacodes-fs-helper"):
-            members[f"bin/{name}{suffix}"] = f"{name} {commit}\n"
+            members[f"bin/{name}{suffix}"] = f"#!/bin/sh\n# {name} {commit}\n"
         where = Path(tempfile.mkdtemp(dir=self.root))
         version = f"0.18.1-dev+{commit[:12]}" + (".dirty" if dirty else "")
         bundle = release_archive._sdk_fixture(where, target_os, target, version=version,
