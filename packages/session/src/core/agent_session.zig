@@ -431,6 +431,9 @@ pub const AgentRuntime = struct {
     telemetry: bool,
     plugin_snapshot: *plugin_runtime.Snapshot,
     catalog: tool_catalog.Catalog,
+    /// `<state root>/models.toml`, the model windows the CLI reads too, so a
+    /// Session's window, auto-compact and `contextUsage` match the CLI's.
+    model_context: @import("metacodes-ai").api.model_context.ModelContext,
     mutex: sync.Mutex = .{},
     live_sessions: usize = 0,
     state: RuntimeState = .active,
@@ -516,7 +519,9 @@ pub const AgentRuntime = struct {
             plugin_snapshot.host_stream_tools,
             plugin_snapshot.process_tools,
         );
-        self.* = .{ .allocator = allocator, .preview = config.preview, .progress_updates = config.progress_updates, .telemetry = config.telemetry, .plugin_snapshot = plugin_snapshot, .catalog = catalog };
+        var model_context = @import("metacodes-ai").api.model_context.ModelContext.init(allocator);
+        model_context.loadOrBundle(if (@import("metacodes-base").util.state_root.resolve()) |root| root.path else |_| "");
+        self.* = .{ .allocator = allocator, .preview = config.preview, .progress_updates = config.progress_updates, .telemetry = config.telemetry, .plugin_snapshot = plugin_snapshot, .catalog = catalog, .model_context = model_context };
         if (config.telemetry) telemetry_mod.acquire(@import("metacodes-base").version.semver);
         return self;
     }
@@ -547,6 +552,7 @@ pub const AgentRuntime = struct {
         std.debug.assert(self.session_ids.count() == 0);
         self.session_ids.deinit(allocator);
         self.catalog.deinit();
+        self.model_context.deinit();
         self.plugin_snapshot.destroy();
         if (self.telemetry) telemetry_mod.release();
         self.* = undefined;
@@ -1862,6 +1868,54 @@ pub const AdmittedCompletion = struct {
     aborted: bool,
 };
 
+const PreviousRoute = struct {
+    credential: *credential_cell.Cell,
+    base_url: ?[]u8,
+    auth_scheme: ?AuthScheme,
+    provider: provider_factory.OwnedProvider,
+
+    fn deinit(self: *PreviousRoute, allocator: std.mem.Allocator) void {
+        self.provider.deinit();
+        if (self.base_url) |url| allocator.free(url);
+        freeAuthScheme(allocator, self.auth_scheme);
+        self.credential.destroy();
+    }
+};
+
+const PendingModelSwitch = struct {
+    previous_model: []u8,
+    previous_context_window: u32,
+    current_context_window: u32,
+    previous_route: ?PreviousRoute = null,
+
+    fn compact(self: *PendingModelSwitch) agent_loop.ModelSwitchCompact {
+        return .{
+            .previous_model = self.previous_model,
+            .previous_context_window = self.previous_context_window,
+            .current_context_window = self.current_context_window,
+            .previous_provider = if (self.previous_route) |*route| route.provider.provider() else null,
+        };
+    }
+
+    fn deinit(self: *PendingModelSwitch, allocator: std.mem.Allocator) void {
+        if (self.previous_route) |*route| route.deinit(allocator);
+        allocator.free(self.previous_model);
+    }
+};
+
+const ModelSwitchPlan = union(enum) {
+    clear,
+    keep: u32,
+    replace: PendingModelSwitch,
+
+    fn discard(self: *ModelSwitchPlan, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .replace => |*pending| pending.deinit(allocator),
+            .clear, .keep => {},
+        }
+    }
+};
+
 pub const AgentSession = struct {
     allocator: std.mem.Allocator,
     runtime: *AgentRuntime,
@@ -1889,6 +1943,7 @@ pub const AgentSession = struct {
     /// The effort last applied to `provider`; reapplied to a replacement
     /// provider by `setModel`.
     reasoning_effort: ?types.ReasoningEffort = null,
+    pending_model_switch: ?PendingModelSwitch = null,
     conversation: Conversation,
     workspace: workspace_mod.WorkspacePolicy,
     working_root: std.atomic.Value(?*const WorkingRoot) = .init(null),
@@ -2051,9 +2106,8 @@ pub const AgentSession = struct {
         provider.io.setAsyncLimit(provider.io.async_limit.min(.limited(2)));
     }
 
-    fn limitsFor(wanted: run_policy_mod.RequestOverrides) ?@import("metacodes-ai").api.model_limits.ModelLimitsSource {
-        const max_tokens = wanted.max_tokens orelse return null;
-        return .{ .max_tokens_override = max_tokens };
+    fn limitsFor(wanted: run_policy_mod.RequestOverrides, model_context: ?*const @import("metacodes-ai").api.model_context.ModelContext) @import("metacodes-ai").api.model_limits.ModelLimitsSource {
+        return .{ .max_tokens_override = wanted.max_tokens, .model_context = model_context };
     }
 
     fn applyOverrides(wanted: run_policy_mod.RequestOverrides, provider: provider_mod.Provider) void {
@@ -2082,6 +2136,7 @@ pub const AgentSession = struct {
         dialect: @import("metacodes-ai").provider.vendor.Declaration,
         capability_declarations: image_capability.Declarations,
         dialect_resolver: @import("metacodes-ai").api.dialect.Resolver,
+        model_context: ?*const @import("metacodes-ai").api.model_context.ModelContext = null,
     };
 
     const ProviderPurpose = enum {
@@ -2118,6 +2173,7 @@ pub const AgentSession = struct {
             .dialect = self.dialect,
             .capability_declarations = self.model_capabilities,
             .dialect_resolver = self.runtime.plugin_snapshot.dialectResolver(),
+            .model_context = &self.runtime.model_context,
         };
     }
 
@@ -2131,7 +2187,7 @@ pub const AgentSession = struct {
             spec.base_url,
             spec.openai_protocol,
             spec.dialect_resolver,
-            provider_factory.Options{ .auth_scheme = spec.auth_scheme, .dialect = spec.dialect, .limits = limitsFor(settings.overrides), .capability_declarations = spec.capability_declarations },
+            provider_factory.Options{ .auth_scheme = spec.auth_scheme, .dialect = spec.dialect, .limits = limitsFor(settings.overrides, spec.model_context), .capability_declarations = spec.capability_declarations },
         };
         var owned = switch (settings.purpose) {
             .session, .tool => try @call(.auto, provider_factory.makeProviderWithOptions, args),
@@ -2262,6 +2318,7 @@ pub const AgentSession = struct {
             .dialect = config.dialect,
             .capability_declarations = model_capabilities,
             .dialect_resolver = runtime.plugin_snapshot.dialectResolver(),
+            .model_context = &runtime.model_context,
         }, .{ .purpose = .session, .overrides = .{}, .effort = config.reasoning_effort });
         errdefer owned_provider.deinit();
 
@@ -2553,6 +2610,7 @@ pub const AgentSession = struct {
             .dialect_resolver = self.runtime.plugin_snapshot.dialectResolver(),
             .capability_declarations = self.model_capabilities,
             .ask_host_off_run_thread = false,
+            .limits = limitsFor(self.request_overrides, &self.runtime.model_context),
         };
     }
 
@@ -2689,6 +2747,7 @@ pub const AgentSession = struct {
         allocator.free(self.earlier_run_journal_root);
         if (self.base_url) |url| allocator.free(url);
         freeAuthScheme(allocator, self.auth_scheme);
+        self.clearPendingModelSwitch();
         allocator.free(self.model);
         // After every provider that read it: `provider` above, and each tool
         // provider, which lives within a Run.
@@ -2839,11 +2898,18 @@ pub const AgentSession = struct {
             };
         };
         errdefer replacement_provider.deinit();
+        var model_switch = self.planModelSwitch(replacement_model, replacement_provider.provider().maxInputTokens(), false) catch |err| {
+            self.cancelMutation();
+            return err;
+        };
+        errdefer model_switch.discard(self.allocator);
         self.rerouteAgentJobs(self.agentJobEndpoint(replacement_model, self.base_url, provider_kind, self.openai_protocol, self.auth_scheme, replacement_dialect)) catch |err| {
             self.cancelMutation();
             return err;
         };
 
+        self.applyModelSwitch(model_switch);
+        self.conversation.invalidateUsageAnchor();
         self.mutex.lock();
         std.debug.assert(self.state == .mutating);
         const previous_model = self.model;
@@ -3247,7 +3313,7 @@ pub const AgentSession = struct {
         }
         try self.commitRunPolicy(&next, policy, loaded, reused, wanted, &replacement);
         if (max_tokens_changed) if (self.agent_jobs) |*registry|
-            registry.setLimits(limitsFor(wanted) orelse .{}) catch {};
+            registry.setLimits(limitsFor(wanted, &self.runtime.model_context)) catch {};
     }
 
     fn commitRunPolicy(
@@ -3661,6 +3727,20 @@ pub const AgentSession = struct {
         );
     }
 
+    pub const ContextUsage = struct {
+        estimated_tokens: usize,
+        window_tokens: u32,
+        manual_compact_threshold: usize,
+
+        pub fn of(conversation: *const Conversation, window_tokens: u32) ContextUsage {
+            return .{
+                .estimated_tokens = conversation.contextTokens(),
+                .window_tokens = window_tokens,
+                .manual_compact_threshold = conversation_mod.manualCompactThreshold(window_tokens),
+            };
+        }
+    };
+
     fn compactUsingProvider(
         self: *AgentSession,
         operation_id: u64,
@@ -3699,6 +3779,16 @@ pub const AgentSession = struct {
         self.compact_abort_signal = AbortSignal.init();
         self.mutex.unlock();
         defer self.finishCompact(operation_id);
+
+        const in_use = self.conversation.contextTokens();
+        if (in_use <= conversation_mod.manualCompactThreshold(provider.maxInputTokens())) return .{
+            .outcome = .no_change,
+            .before_tokens = in_use,
+            .after_tokens = in_use,
+            .dropped = 0,
+            .kept = self.conversation.activeMessages().len,
+            .usage = .{},
+        };
 
         var commit_context = CompactCommitContext{
             .session = self,
@@ -3901,10 +3991,19 @@ pub const AgentSession = struct {
             .dialect = route.dialect,
             .capability_declarations = self.model_capabilities,
             .dialect_resolver = self.runtime.plugin_snapshot.dialectResolver(),
+            .model_context = &self.runtime.model_context,
         }, .{ .purpose = .session, .overrides = self.request_overrides, .effort = effort });
         errdefer provider.deinit();
+        var model_switch = try self.planModelSwitch(model, provider.provider().maxInputTokens(), true);
+        errdefer model_switch.discard(self.allocator);
+        switch (model_switch) {
+            .replace => |*pending| pending.previous_route = try self.capturePreviousRoute(pending.previous_model),
+            .clear, .keep => {},
+        }
         try self.rerouteAgentJobs(self.agentJobEndpoint(model, base_url, route.provider_kind, route.openai_protocol, auth_scheme, route.dialect));
 
+        self.applyModelSwitch(model_switch);
+        self.conversation.invalidateUsageAnchor();
         self.mutex.lock();
         std.debug.assert(self.state == .mutating);
         const previous_provider = self.provider;
@@ -3933,6 +4032,58 @@ pub const AgentSession = struct {
         std.debug.assert(self.state == .mutating);
         self.state = .idle;
         self.mutex.unlock();
+    }
+
+    fn planModelSwitch(self: *AgentSession, next_model: []const u8, next_window: u32, route_changes: bool) error{OutOfMemory}!ModelSwitchPlan {
+        const pending: ?*PendingModelSwitch = if (self.pending_model_switch) |*p| p else null;
+        const sized_for_model: []const u8 = if (pending) |p| p.previous_model else self.model;
+        const sized_for_window = if (pending) |p| p.previous_context_window else self.provider.provider().maxInputTokens();
+        const leaves_route = route_changes or (pending != null and pending.?.previous_route != null);
+        if (sized_for_window <= next_window) return .clear;
+        if (!leaves_route and std.mem.eql(u8, sized_for_model, next_model)) return .clear;
+        if (pending) |p| if (p.previous_route != null or !route_changes) return .{ .keep = next_window };
+        return .{ .replace = .{
+            .previous_model = try self.allocator.dupe(u8, sized_for_model),
+            .previous_context_window = sized_for_window,
+            .current_context_window = next_window,
+        } };
+    }
+
+    fn capturePreviousRoute(self: *AgentSession, model: []const u8) !PreviousRoute {
+        const credential = try self.credential.duplicate();
+        errdefer credential.destroy();
+        const base_url = if (self.base_url) |url| try self.allocator.dupe(u8, url) else null;
+        errdefer if (base_url) |url| self.allocator.free(url);
+        const auth_scheme = try dupeAuthScheme(self.allocator, self.auth_scheme);
+        errdefer freeAuthScheme(self.allocator, auth_scheme);
+        var spec = self.currentProviderSpec();
+        spec.credential = credential;
+        spec.model = model;
+        spec.base_url = base_url;
+        spec.auth_scheme = auth_scheme;
+        spec.dialect = self.dialect.rebind(self.model, model);
+        const provider = try buildProvider(self.allocator, spec, .{
+            .purpose = .session,
+            .overrides = self.request_overrides,
+            .effort = self.reasoning_effort,
+        });
+        return .{ .credential = credential, .base_url = base_url, .auth_scheme = auth_scheme, .provider = provider };
+    }
+
+    fn applyModelSwitch(self: *AgentSession, plan: ModelSwitchPlan) void {
+        switch (plan) {
+            .clear => self.clearPendingModelSwitch(),
+            .keep => |window| self.pending_model_switch.?.current_context_window = window,
+            .replace => |pending| {
+                self.clearPendingModelSwitch();
+                self.pending_model_switch = pending;
+            },
+        }
+    }
+
+    fn clearPendingModelSwitch(self: *AgentSession) void {
+        if (self.pending_model_switch) |*pending| pending.deinit(self.allocator);
+        self.pending_model_switch = null;
     }
 
     fn cancelMutation(self: *AgentSession) void {
@@ -4322,6 +4473,7 @@ pub const AgentSession = struct {
             },
         };
         defer if (run_control) |control| control.deinit();
+        defer self.clearPendingModelSwitch();
         // The Run's input enters the Conversation once the Run may go on.
         self.appendRunInput(input) catch |err| {
             if (run_control) |control| control.finishRun(@errorName(err)) catch {};
@@ -4429,6 +4581,7 @@ pub const AgentSession = struct {
             .jev = kg_inputs.jev,
             .inject_user_context = kg_context,
             .synthetic_user_input = kg_recall,
+            .model_switch_compact = if (self.pending_model_switch) |*pending| pending.compact() else null,
         };
         const run_provider = provider_override orelse self.provider.provider();
         var native_result = (switch (input) {
@@ -5938,7 +6091,7 @@ const CompactTestProvider = struct {
         return 32_000;
     }
     fn maxInputTokens(_: *anyopaque) u32 {
-        return 200_000;
+        return 16;
     }
     fn reasoningEffort(_: *anyopaque) ?types.ReasoningEffort {
         return null;

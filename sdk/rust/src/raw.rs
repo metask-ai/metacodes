@@ -1926,7 +1926,9 @@ pub struct metask_agentcore_compact_result_v1 {
     pub output_tokens: u64,
     pub cache_read_input_tokens: u64,
     pub cache_creation_input_tokens: u64,
-    pub reserved: [u64; 4usize],
+    pub window_tokens: u64,
+    pub manual_compact_threshold: u64,
+    pub reserved: [u64; 2usize],
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -1959,8 +1961,12 @@ const _: () = {
         cache_creation_input_tokens
     )
         - 48usize];
+    ["Offset of field: metask_agentcore_compact_result_v1::window_tokens"]
+        [::std::mem::offset_of!(metask_agentcore_compact_result_v1, window_tokens) - 56usize];
+    ["Offset of field: metask_agentcore_compact_result_v1::manual_compact_threshold"]
+        [::std::mem::offset_of!(metask_agentcore_compact_result_v1, manual_compact_threshold) - 64usize];
     ["Offset of field: metask_agentcore_compact_result_v1::reserved"]
-        [::std::mem::offset_of!(metask_agentcore_compact_result_v1, reserved) - 56usize];
+        [::std::mem::offset_of!(metask_agentcore_compact_result_v1, reserved) - 72usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

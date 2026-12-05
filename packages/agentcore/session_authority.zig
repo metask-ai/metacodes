@@ -228,6 +228,9 @@ pub const SessionDescription = struct {
     image_input: core.image_capability.Resolution = .{ .supported = false, .source = .unknown },
     conversation_messages: u64,
     compact_boundary: u64,
+    /// Revision 31: the context the next request carries, the model's input
+    /// window, and the size a manual compact acts past.
+    context: core.agent_session.AgentSession.ContextUsage = .{ .estimated_tokens = 0, .window_tokens = 0, .manual_compact_threshold = 0 },
     skill_revision: ?[64]u8,
     mcp_selection_fingerprint: [32]u8,
     mcp_tools: []McpToolDescription,

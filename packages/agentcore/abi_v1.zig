@@ -3189,6 +3189,7 @@ const AbiSession = struct {
             .image_input = self.core_session.provider.provider().imageInput(null),
             .conversation_messages = @intCast(lease.conversation.messages.items.len),
             .compact_boundary = @intCast(lease.conversation.compact_boundary),
+            .context = core.agent_session.AgentSession.ContextUsage.of(lease.conversation, self.core_session.provider.provider().maxInputTokens()),
             .skill_revision = if (self.skill_binding) |*binding|
                 binding.snapshot().revision
             else
@@ -8007,6 +8008,11 @@ const SessionDescriptionJson = struct {
         message_count: u64,
         compact_boundary: u64,
     },
+    context: struct {
+        estimated_tokens: usize,
+        window_tokens: u32,
+        manual_compact_threshold: usize,
+    },
     skill: struct {
         catalog_revision: ?[]const u8,
     },
@@ -8142,6 +8148,11 @@ fn encodeSessionDescription(
         .conversation = .{
             .message_count = description.conversation_messages,
             .compact_boundary = description.compact_boundary,
+        },
+        .context = .{
+            .estimated_tokens = description.context.estimated_tokens,
+            .window_tokens = description.context.window_tokens,
+            .manual_compact_threshold = description.context.manual_compact_threshold,
         },
         .skill = .{
             .catalog_revision = if (description.skill_revision) |*revision|
@@ -9723,6 +9734,7 @@ fn sessionCompact(
         return fail(wire.STATUS_INVALID_ARGUMENT, "out_result is required", out_error);
     const report = self.compactBudgeted(operation_id) catch |err|
         return failError(compactStatus(err), err, out_error);
+    const window_tokens = self.core_session.provider.provider().maxInputTokens();
     out.* = .{
         .struct_size = @sizeOf(wire.CompactResultV1),
         .outcome_code = switch (report.outcome) {
@@ -9739,7 +9751,9 @@ fn sessionCompact(
         .output_tokens = report.usage.output_tokens,
         .cache_read_input_tokens = report.usage.cache_read_input_tokens,
         .cache_creation_input_tokens = report.usage.cache_creation_input_tokens,
-        .reserved = [_]u64{0} ** 4,
+        .window_tokens = window_tokens,
+        .manual_compact_threshold = core.conversation.manualCompactThreshold(window_tokens),
+        .reserved = [_]u64{0} ** 2,
     };
     return wire.STATUS_OK;
 }
@@ -16521,6 +16535,7 @@ test "compact bounds Provider payload and preserves checkpointability" {
             message,
         );
     }
+    native_session.conversation.setUsageAnchor(120_000);
     var runtime = AbiRuntime{
         .core_runtime = native_runtime,
         .host_tools = &.{},
@@ -16648,6 +16663,7 @@ test "near-hard durable state can compact as a replacement transaction" {
             &message_bytes,
         );
     }
+    native_session.conversation.setUsageAnchor(120_000);
     var facade = AbiSession{
         .callbacks = std.mem.zeroes(wire.SessionCallbacksV1),
         .callback_status = .init(wire.STATUS_OK),

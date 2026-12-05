@@ -854,6 +854,14 @@ pub const SessionDescription = struct {
         message_count: u64,
         compact_boundary: u64,
     },
+    /// Revision 31: the context the next request carries (an estimate from
+    /// the last reported usage onward), the model's input window, and the
+    /// size `compact` acts past; below it `compact` changes nothing.
+    context: struct {
+        estimated_tokens: u64,
+        window_tokens: u64,
+        manual_compact_threshold: u64,
+    },
     skill: struct {
         catalog_revision: ?[]const u8,
     },
