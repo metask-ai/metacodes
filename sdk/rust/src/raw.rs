@@ -2985,11 +2985,12 @@ pub struct metask_agentcore_team_api_v1 {
     pub poll: metask_agentcore_team_poll_fn_v1,
     pub deliver_message: metask_agentcore_session_json_request_fn_v1,
     pub read_inbox: metask_agentcore_session_json_request_fn_v1,
+    pub take_spawn: metask_agentcore_session_json_request_fn_v1,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of metask_agentcore_team_api_v1"]
-        [::std::mem::size_of::<metask_agentcore_team_api_v1>() - 40usize];
+        [::std::mem::size_of::<metask_agentcore_team_api_v1>() - 48usize];
     ["Alignment of metask_agentcore_team_api_v1"]
         [::std::mem::align_of::<metask_agentcore_team_api_v1>() - 8usize];
     ["Offset of field: metask_agentcore_team_api_v1::struct_size"]
@@ -3004,6 +3005,8 @@ const _: () = {
         [::std::mem::offset_of!(metask_agentcore_team_api_v1, deliver_message) - 24usize];
     ["Offset of field: metask_agentcore_team_api_v1::read_inbox"]
         [::std::mem::offset_of!(metask_agentcore_team_api_v1, read_inbox) - 32usize];
+    ["Offset of field: metask_agentcore_team_api_v1::take_spawn"]
+        [::std::mem::offset_of!(metask_agentcore_team_api_v1, take_spawn) - 40usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

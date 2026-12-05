@@ -20,6 +20,7 @@ pub const Projector = struct {
     run_id: u64 = 0,
     transition_seq: u64 = 0,
     phase: protocol.RunStatePhase = .starting,
+    waiting_for: ?protocol.RunWaitReason = null,
     turn: u32 = 0,
     tool_calls: u32 = 0,
     tools: std.ArrayList(OwnedTool) = .empty,
@@ -39,6 +40,7 @@ pub const Projector = struct {
         self.run_id = run_id;
         self.transition_seq = 0;
         self.phase = .starting;
+        self.waiting_for = null;
         self.turn = 0;
         self.tool_calls = 0;
     }
@@ -46,6 +48,14 @@ pub const Projector = struct {
     pub fn setPhase(self: *Projector, phase: protocol.RunStatePhase) bool {
         if (self.phase == phase) return false;
         self.phase = phase;
+        self.waiting_for = null;
+        return true;
+    }
+
+    pub fn setWaiting(self: *Projector, reason: protocol.RunWaitReason) bool {
+        if (self.phase == .waiting and self.waiting_for == reason) return false;
+        self.phase = .waiting;
+        self.waiting_for = reason;
         return true;
     }
 
@@ -81,6 +91,7 @@ pub const Projector = struct {
     pub fn closeForTerminal(self: *Projector, phase: protocol.RunStatePhase) void {
         self.clearTools();
         self.phase = phase;
+        self.waiting_for = null;
     }
 
     /// True once the Run reached a terminal phase. A terminal Run must not be
@@ -90,6 +101,7 @@ pub const Projector = struct {
         return switch (self.phase) {
             .completed, .failed, .aborted, .poisoned => true,
             .starting,
+            .waiting,
             .generating,
             .executing_tools,
             .waiting_ui,
@@ -116,6 +128,7 @@ pub const Projector = struct {
             .turn = self.turn,
             .tool_calls = self.tool_calls,
             .in_flight_tools = view,
+            .waiting_for = self.waiting_for,
         };
     }
 

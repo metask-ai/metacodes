@@ -10,6 +10,28 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Added
+
+- **AgentCore: one Run lease per saved session, and a Host can take a
+  teammate spawn request.** A saved Session keeps its journal and Run lease
+  where the CLI does, so a turn from a CLI, `metacodes -p` or another Host on
+  the same session is refused, naming the other process's pid, instead of both
+  writing the transcript unaware of each other; that refusal no longer makes
+  the Session unusable. `team->take_spawn` hands the Host a pending teammate
+  request and forgets it, and the request carries the `Task` model
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore: a Run waiting for TinyKG says so and can be stopped.** A first
+  Run that waits for the knowledge graph to start reports `run_state` phase
+  `waiting` with `waiting_for: "knowledge_graph"`, and an abort ends it at
+  once without a request, as Esc does in the CLI; the graph keeps starting
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore: a Host can answer a permission request for the whole Tool.**
+  `allow_tool` lets every later call of that Tool in the Session go without
+  asking, from the same Run on, below the Core safety prompts; `deny_tool`
+  refuses them under every mode. Neither is cleared by a rule or mode change,
+  so a Host no longer re-sends its remembered Tools as rules mid-Session
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+
 ## 0.16.0 — 2026-12-05
 
 ### Added

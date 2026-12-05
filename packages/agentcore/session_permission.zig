@@ -43,6 +43,12 @@ pub const Response = enum(u8) {
     deny_session,
     allow_once,
     allow_session,
+    /// Every later call of this Tool, in this Session, is denied. Kept in the
+    /// Session's name-level memory, not in `State`.
+    deny_tool,
+    /// Every later call of this Tool, in this Session, is allowed below the
+    /// Core safety ceiling. Kept in the Session's name-level memory.
+    allow_tool,
 };
 
 pub const CallbackOutcome = enum(u8) {
@@ -399,7 +405,7 @@ pub const State = struct {
         const action: SessionRuleAction = switch (response) {
             .deny_session => .deny,
             .allow_session => .allow,
-            .deny_once, .allow_once => return error.InvalidIdentity,
+            .deny_once, .allow_once, .deny_tool, .allow_tool => return error.InvalidIdentity,
         };
         try candidate.tool.validate();
         if (candidate.scope == .file_target and !supportsFileTarget(candidate.tool))
@@ -1026,6 +1032,10 @@ pub const CallbackEncodingOptions = struct {
     /// advertise a response whose grant cannot participate in the decision
     /// chain.
     allow_session_response: bool = true,
+    /// The whole-Tool answers, `deny_tool` and `allow_tool` (the latter only
+    /// with `allow_session_response`). Offered for built-in and Host Tools,
+    /// whose name names one Tool for the Session's life.
+    tool_responses: bool = false,
 };
 
 const CallbackToolDto = struct {
@@ -1421,7 +1431,7 @@ pub fn encodeCallbackRequest(
         };
     }
 
-    var responses_buffer: [4][]const u8 = undefined;
+    var responses_buffer: [6][]const u8 = undefined;
     var response_count: usize = 0;
     responses_buffer[response_count] = "deny_once";
     response_count += 1;
@@ -1434,6 +1444,14 @@ pub fn encodeCallbackRequest(
     if (request.candidate != null and options.allow_session_response) {
         responses_buffer[response_count] = "allow_session";
         response_count += 1;
+    }
+    if (request.candidate != null and options.tool_responses) {
+        responses_buffer[response_count] = "deny_tool";
+        response_count += 1;
+        if (options.allow_session_response) {
+            responses_buffer[response_count] = "allow_tool";
+            response_count += 1;
+        }
     }
 
     const dto = CallbackRequestDto{
@@ -1513,11 +1531,20 @@ pub fn decodeCallbackResponse(
         "allow_session",
     ))
         .allow_session
+    else if (std.mem.eql(u8, parsed.value.permission, "deny_tool"))
+        .deny_tool
+    else if (std.mem.eql(u8, parsed.value.permission, "allow_tool"))
+        .allow_tool
     else
         return error.InvalidResponse;
 
     switch (response) {
         .deny_once, .allow_once => if (parsed.value.rule_id != null)
+            return error.InvalidResponse,
+        .deny_tool, .allow_tool => if (parsed.value.rule_id != null or
+            request.candidate == null or
+            !options.tool_responses or
+            (response == .allow_tool and !options.allow_session_response))
             return error.InvalidResponse,
         .deny_session, .allow_session => {
             if (response == .allow_session and !options.allow_session_response)

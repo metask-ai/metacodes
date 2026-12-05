@@ -13,6 +13,7 @@
 const std = @import("std");
 const ToolContext = @import("../tools/context.zig").ToolContext;
 const SwarmContext = @import("context.zig").SwarmContext;
+const SpawnRequest = @import("context.zig").SpawnRequest;
 const team_mod = @import("team.zig");
 const mailbox = @import("mailbox.zig");
 const teammate_mod = @import("teammate.zig");
@@ -302,7 +303,7 @@ pub fn sendMessage(allocator: std.mem.Allocator, sw: *SwarmContext, to: []const 
 
 /// Issue #277: the Session's team as JSON for AgentCore's `team->describe`:
 /// `{"team":null}` or `{"team":{"name","role","members":[{name,session_id,
-/// lease_id,status}],"pending_spawns":[{name,prompt,agent_type,effort}]}}`.
+/// lease_id,status}],"pending_spawns":[{name,prompt,agent_type,effort,model}]}}`.
 /// `members` comes from the on-disk roster; `pending_spawns` from the lead's
 /// unfulfilled `SpawnTeammate` requests. Owned by `allocator`.
 pub fn writeTeamDescription(allocator: std.mem.Allocator, sw: *const SwarmContext) ![]u8 {
@@ -338,18 +339,24 @@ pub fn writeTeamDescription(allocator: std.mem.Allocator, sw: *const SwarmContex
     try w.writeAll("],\"pending_spawns\":[");
     for (sw.pending_spawns.items, 0..) |*req, i| {
         if (i != 0) try w.writeAll(",");
-        try w.writeAll("{\"name\":");
-        try util_json.writeJsonString(w, req.name);
-        try w.writeAll(",\"prompt\":");
-        try util_json.writeJsonString(w, req.prompt);
-        try w.writeAll(",\"agent_type\":");
-        if (req.agent_type) |t| try util_json.writeJsonString(w, t) else try w.writeAll("null");
-        try w.writeAll(",\"effort\":");
-        if (req.effort) |e| try util_json.writeJsonString(w, e) else try w.writeAll("null");
-        try w.writeAll("}");
+        try writeSpawnRequest(w, req);
     }
     try w.writeAll("]}}");
     return out.toOwnedSlice();
+}
+
+/// One `SpawnRequest` as `{name,prompt,agent_type,effort,model}`, the shape
+/// `writeTeamDescription` lists and `team->take_spawn` hands over.
+pub fn writeSpawnRequest(w: *std.Io.Writer, req: *const SpawnRequest) !void {
+    try w.writeAll("{\"name\":");
+    try util_json.writeJsonString(w, req.name);
+    try w.writeAll(",\"prompt\":");
+    try util_json.writeJsonString(w, req.prompt);
+    inline for (.{ "agent_type", "effort", "model" }) |field| {
+        try w.writeAll(",\"" ++ field ++ "\":");
+        if (@field(req, field)) |value| try util_json.writeJsonString(w, value) else try w.writeAll("null");
+    }
+    try w.writeAll("}");
 }
 
 /// Issue #277: the host-scheduled spawn tool. The lead model names a teammate
@@ -383,7 +390,7 @@ pub fn executeSpawnTeammate(ctx: *const ToolContext, args: []const u8) anyerror!
         null;
     defer if (agent_type) |t| ctx.allocator.free(t);
 
-    try sw.requestSpawn(name_s, prompt, agent_type, null);
+    try sw.requestSpawn(name_s, prompt, agent_type, null, null);
     var out: std.Io.Writer.Allocating = .init(ctx.allocator);
     errdefer out.deinit();
     try out.writer.writeAll("{\"teammate\":");

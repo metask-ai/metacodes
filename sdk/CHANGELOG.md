@@ -27,9 +27,37 @@ empty `### Migration`.
   as `<namespace>:<name>`, as the CLI names a plugin's Skills, so same-named
   Skills from different plugins and the Workspace coexist. Empty keeps today's
   names.
+- `run_state` has a `waiting` phase and a `waiting_for` field (null outside
+  it): a Run that waits before its first request for the Session's TinyKG
+  probe says `waiting_for: "knowledge_graph"`, and `session_abort` ends that
+  wait at once, the Run `aborted` with no request made.
+- The Team table (48 bytes, Revision 31) adds `take_spawn`: the Host takes the
+  lead's oldest pending spawn request and the kernel forgets it, so
+  `describe` stops listing a teammate the Host already started, and a later
+  request for that name is a new one. A spawn request carries `model`, the
+  model `Task(model=…)` resolved to (null inherits the lead's).
+- Permission responses `allow_tool` and `deny_tool` answer for the whole
+  Tool: every later call of that Tool in the Session, the same Run and its
+  background sub-agents included. A request lists them after the other
+  responses when they may be given (built-in and Host Tools; `allow_tool`
+  only where `allow_session` is offered). They echo no `rule_id`, survive
+  `update_permission_rules` and `update_permission_mode`, and are not
+  checkpointed. `deny_tool` holds under every mode; `allow_tool` ranks below
+  explicit deny, Core safety, active Skill narrowing and explicit ask. The
+  Zig protocol, Python (`allow_tool()`, `deny_tool()`) and Node
+  (`allowTool()`, `denyTool()`) helpers speak them.
 
 ### Changed
 
+- A saved Session (`persist_transcript = 1`) with a durable journal keeps the
+  journal and its Run lease in the saved session's directory,
+  `projects/<hash>/<session_id>/`, where the CLI and `metacodes -p` keep
+  theirs, instead of `agentcore/sessions/<session_id>/`. Two processes running
+  the same saved session now see each other's lease. A journal left at the
+  old location is settled and renamed aside before the next Run.
+- A Run lease another process holds refuses only that Run with `STATUS_BUSY`
+  and the CLI's message naming that process's pid; the Session stays usable.
+  It used to poison the Session.
 - An inline Skill's body record now starts with `Base directory for this
   skill: <dir>` and a blank line, as the CLI's does, so relative paths in a
   Skill resolve.
@@ -38,7 +66,9 @@ empty `### Migration`.
 
 - ABI revision 31. Revision 30 shipped in 0.19.0 and 0.20.0; a 0.20.0
   library rejects the new `SkillPolicyV1` and `SkillSourceV1` fields as
-  nonzero reserved words. Rebuild against the header, SDK and library of one
+  nonzero reserved words, and its Team table is 8 bytes shorter. A Host that
+  fulfils spawn requests calls `take_spawn` for each one it starts instead of
+  deduplicating `describe` itself. Rebuild against the header, SDK and library of one
   revision-31 bundle and update the lock together.
 - Model-visible bytes change for inline Skills: the body record gains the
   base-directory line. A Host that compared or cached that record re-baselines
@@ -240,7 +270,7 @@ empty `### Migration`.
   when it cannot be reached, render its plan and re-import auto-memory, as
   `/kg`, `/kg plan` and `/kg sync` do. The Zig SDK exposes it as `Api.kg()`,
   Rust as `Api::kg()`.
-- The Team table (40 bytes, Revision 30) adds `deliver_message`, which sends a
+- The Revision 30 Team table (40 bytes) adds `deliver_message`, which sends a
   teammate mail the way `SendMessage` does, and `read_inbox`, which reads a
   Session's unread mail without taking it.
 - `metask_agentcore_session_json_request_fn_v1` is the slot type of the Jobs

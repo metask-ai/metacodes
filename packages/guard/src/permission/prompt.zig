@@ -57,7 +57,7 @@ pub fn askForced(ctx: *PermissionContext, tool_name: []const u8, args: []const u
 fn askWith(ctx: *PermissionContext, tool_name: []const u8, args: []const u8, forced: bool) Unanswered!bool {
     // session 记忆优先(per-session,不串台)
     if (ctx.session_rules) |sr| {
-        if (!forced and sr.isAllowed(tool_name)) return true;
+        if (!forced and ctx.decision_override == null and sr.isAllowed(tool_name)) return true;
         if (sr.isDenied(tool_name)) return false;
     }
 

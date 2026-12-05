@@ -6,6 +6,7 @@ const swarm_tools = @import("metacodes-coding").swarm.tools;
 const swarm_team = @import("metacodes-coding").swarm.team;
 const swarm_mailbox = @import("metacodes-coding").swarm.mailbox;
 const SwarmContext = @import("metacodes-coding").swarm.context.SwarmContext;
+const SpawnRequest = @import("metacodes-coding").swarm.context.SpawnRequest;
 
 const allocator = std.heap.c_allocator;
 const Failure = auth.Failure;
@@ -48,6 +49,26 @@ pub fn readInbox(swarm: ?*SwarmContext, failure: *Failure) Error![]u8 {
     defer out.deinit();
     writeInbox(&out, sw.self_name, messages.items.items) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
+}
+
+/// Hands the Host the lead's oldest pending `SpawnTeammate` request and
+/// forgets it, as `{"spawn":{name,prompt,agent_type,effort,model}}`, or
+/// `{"spawn":null}` when none is pending. A later request for the same name
+/// is a new request.
+pub fn takeSpawn(swarm: ?*SwarmContext, failure: *Failure) Error![]u8 {
+    const sw = try activeTeam(swarm, failure);
+    var taken = sw.popPendingSpawn();
+    defer if (taken) |*request| request.deinit(sw.allocator);
+    var out = Writer.init();
+    defer out.deinit();
+    writeTaken(&out, if (taken) |*request| request else null) catch return auth.outOfMemory(failure);
+    return out.finish() catch auth.outOfMemory(failure);
+}
+
+fn writeTaken(out: *Writer, request: ?*const SpawnRequest) !void {
+    try out.raw("{\"spawn\":");
+    if (request) |spawn| try swarm_tools.writeSpawnRequest(&out.buf.writer, spawn) else try out.raw("null");
+    try out.raw("}");
 }
 
 fn activeTeam(swarm: ?*SwarmContext, failure: *Failure) Error!*SwarmContext {

@@ -1283,7 +1283,7 @@ typedef uint32_t (*metask_agentcore_goal_clear_fn_v1)(
     metask_agentcore_session *, metask_agentcore_owned_bytes_v1 *);
 /* Revision 24 (issue #277). Writes this Session's team as JSON: {"team":null}
  * or {"team":{"name","role","members":[{name,session_id,lease_id,status}],
- * "pending_spawns":[{name,prompt,agent_type,effort}]}}. BUSY like describe
+ * "pending_spawns":[{name,prompt,agent_type,effort,model}]}}. BUSY like describe
  * while a Run, compact, checkpoint or mutation runs. */
 typedef uint32_t (*metask_agentcore_team_describe_fn_v1)(
     metask_agentcore_session *, metask_agentcore_owned_bytes_v1 *,
@@ -1472,6 +1472,9 @@ typedef struct metask_agentcore_team_api_v1 {
     metask_agentcore_team_poll_fn_v1 poll;
     metask_agentcore_session_json_request_fn_v1 deliver_message;
     metask_agentcore_session_json_request_fn_v1 read_inbox;
+    /* Revision 31: takes the lead's oldest pending spawn request,
+     * {"spawn":null} or {"spawn":{name,prompt,agent_type,effort,model}}. */
+    metask_agentcore_session_json_request_fn_v1 take_spawn;
 } metask_agentcore_team_api_v1;
 
 typedef struct metask_agentcore_auth_api_v1 {
@@ -1712,6 +1715,7 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
            api->team->poll != (metask_agentcore_team_poll_fn_v1)0 &&
            api->team->deliver_message != (metask_agentcore_session_json_request_fn_v1)0 &&
            api->team->read_inbox != (metask_agentcore_session_json_request_fn_v1)0 &&
+           api->team->take_spawn != (metask_agentcore_session_json_request_fn_v1)0 &&
            api->auth != (const metask_agentcore_auth_api_v1 *)0 &&
            ((uintptr_t)api->auth % sizeof(void *)) == 0 &&
            api->auth->struct_size == sizeof(*api->auth) &&
@@ -1907,7 +1911,7 @@ METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, initiali
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_skill_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_mcp_api_v1, 112);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_goal_api_v1, 40);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_team_api_v1, 40);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_team_api_v1, 48);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_team_config_v1, 88);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_goal_set_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_goal_update_v1, 64);
@@ -2028,6 +2032,7 @@ METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_api_v1, jobs, 120);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_api_v1, kg, 128);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_api_v1, teamwork, 136);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_team_api_v1, read_inbox, 32);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_team_api_v1, take_spawn, 40);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_mcp_api_v1, logout, 96);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_mcp_api_v1, connect_configured, 104);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_skill_api_v1, set_overrides, 32);
