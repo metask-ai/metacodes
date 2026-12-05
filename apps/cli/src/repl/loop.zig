@@ -1029,12 +1029,17 @@ fn abiRouteTarget(app: *app_mod.App) error{ProviderNotOnAbi}!model_switch.Target
 }
 
 const RouteNotice = struct {
-    text: [256]u8 = undefined,
+    text: [1024]u8 = undefined,
     len: usize = 0,
 
     fn say(self: *RouteNotice, comptime fmt: []const u8, args: anytype) void {
-        var buf: [256]u8 = undefined;
-        const line = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..];
+        var buf: [1024]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buf);
+        writer.print(fmt, args) catch {};
+        const written = writer.buffered();
+        var end = written.len;
+        while (end > 0 and !std.unicode.utf8ValidateSlice(written[0..end])) end -= 1;
+        const line = written[0..end];
         if (std.mem.eql(u8, line, self.text[0..self.len])) return;
         self.len = line.len;
         @memcpy(self.text[0..line.len], line);

@@ -229,4 +229,11 @@ test "REPL route sync: a stored route matches only the same route, effort and cr
     try std.testing.expect(!synced.matches(.{ .route = other, .effort = "high" }));
     try synced.storeCredential("k2");
     try std.testing.expect(synced.matches(.{ .route = other, .effort = "high" }));
+
+    synced.forget();
+    for ([_]u32{ wire.PROVIDER_ANTHROPIC, wire.PROVIDER_OPENAI, wire.PROVIDER_GEMINI }) |kind| {
+        const empty: abi_session_route = .{ .provider_kind_code = kind, .base_url = "", .api_key = "", .model = "" };
+        try std.testing.expect(!synced.sameEndpoint(empty));
+        try std.testing.expect(!synced.matches(.{ .route = empty, .effort = null }));
+    }
 }
