@@ -34,6 +34,7 @@ empty `### Migration`.
 - Model-visible bytes change for inline Skills: the body record gains the
   base-directory line. A Host that compared or cached that record re-baselines
   it; nothing else changes.
+
 ## 0.20.0 — 2026-12-05
 
 ### Fixed
