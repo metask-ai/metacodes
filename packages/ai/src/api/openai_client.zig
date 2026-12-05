@@ -85,7 +85,7 @@ pub const OpenAIClient = struct {
     /// 完整端点 URL 覆盖(可指向 MockServer / 自建中转站)。null = 按 protocol 选官方端点
     /// (effectiveUrl)。存 init 入参原样——protocol 可在 init 后设置(precedent app.zig)。
     base_url: ?[]const u8,
-    web_search_url: ?[]const u8 = null,
+    web_search: ?types.WebSearchRoute = null,
     model: []const u8,
     http_client: http.Client,
     abort_registry: provider_mod.RequestAbortRegistry = .{},
@@ -281,7 +281,7 @@ pub const OpenAIClient = struct {
     pub fn supportsForModel(self: *const OpenAIClient, cap: provider_mod.Capability, model: []const u8) bool {
         return switch (cap) {
             .image_input => self.dialectFor(model).profileFor(.openai, model).supports_image_input,
-            .web_search => self.web_search_url != null,
+            .web_search => if (self.web_search) |route| std.mem.eql(u8, route.model, model) else false,
             else => capability.supports(.openai, model, cap),
         };
     }

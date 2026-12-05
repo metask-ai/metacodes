@@ -935,7 +935,7 @@ test "an OpenAI route takes its channel's Messages endpoint for web search only 
     try std.testing.expectEqual(@as(usize, 4), checked);
 }
 
-test "a relay's OpenAI channel searches through its Messages channel in the same region" {
+test "a relay's OpenAI channel searches through the Messages channel on its own origin, never another host" {
     const a = std.testing.allocator;
     var registry = ProviderRegistry.init(a);
     defer registry.deinit();
@@ -969,4 +969,10 @@ test "a relay's OpenAI channel searches through its Messages channel in the same
         defer route.deinit();
         try std.testing.expectEqualStrings(case.search, route.web_search_url.?);
     }
+
+    const overridden = try resolve(a, &registry, .{ .provider = "relay", .channel = "cn-openai", .model = "relay-model", .base_url = "http://127.0.0.1:9/v1" });
+    var route = overridden.route;
+    defer route.deinit();
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", route.endpoint_url);
+    try std.testing.expect(route.web_search_url == null);
 }

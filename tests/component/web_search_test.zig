@@ -331,10 +331,10 @@ fn expectSearchThroughGatewayMessages(
         .model = "qwen3.8-max",
         .provider_kind = .openai,
         .openai_protocol = protocol,
-        .web_search_url = search_url,
+        .web_search = .{ .url = search_url, .model = "qwen3.8-max" },
     } });
     defer registry.deinit();
-    var main = try cc.api_provider_factory.makeProviderOwningRoute(a, .openai, "test-key", "qwen3.8-max", main_url, protocol, .builtin(), .{ .web_search_url = search_url });
+    var main = try cc.api_provider_factory.makeProviderOwningRoute(a, .openai, "test-key", "qwen3.8-max", main_url, protocol, .builtin(), .{ .web_search = .{ .url = search_url, .model = "qwen3.8-max" } });
     defer main.deinit();
 
     var conv = cc.conversation.Conversation.init(a);

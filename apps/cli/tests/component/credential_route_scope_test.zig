@@ -790,6 +790,12 @@ test "L2 credential scope: the Metask sign-in's Chat route offers WebSearch thro
     defer std.testing.allocator.free(child_url);
     try std.testing.expectEqualStrings(messages_url, child_url);
 
+    try app.switchModel("chat-only-model");
+    try std.testing.expect(!app.provider().supports(.web_search));
+    try std.testing.expect((try childSearchUrl(app)) == null);
+
+    try commitChatRoute(app, "qwen3.8-max");
+    try std.testing.expect(app.provider().supports(.web_search));
     try commitChatRoute(app, "chat-only-model");
     try std.testing.expect(!app.provider().supports(.web_search));
     try std.testing.expect((try childSearchUrl(app)) == null);

@@ -4253,6 +4253,7 @@ metacodes-core.agent_job_registry.AgentJobRegistry.index: std.AutoHashMap([16]u8
 metacodes-core.agent_job_registry.AgentJobRegistry.api_key: []u8
 metacodes-core.agent_job_registry.AgentJobRegistry.base_url: ?[]u8
 metacodes-core.agent_job_registry.AgentJobRegistry.web_search_url: ?[]u8 = null
+metacodes-core.agent_job_registry.AgentJobRegistry.web_search_model: ?[]u8 = null
 metacodes-core.agent_job_registry.AgentJobRegistry.model: []u8
 metacodes-core.agent_job_registry.AgentJobRegistry.provider_kind: types_mod.ProviderKind = .anthropic
 metacodes-core.agent_job_registry.AgentJobRegistry.openai_protocol: types_mod.OpenAIProtocol = .chat_completions
@@ -4276,7 +4277,7 @@ metacodes-core.agent_job_registry.AgentJobRegistry.Endpoint.provider_kind: types
 metacodes-core.agent_job_registry.AgentJobRegistry.Endpoint.openai_protocol: types_mod.OpenAIProtocol = .chat_completions
 metacodes-core.agent_job_registry.AgentJobRegistry.Endpoint.auth_scheme: ?@import("credential.zig").AuthScheme = null
 metacodes-core.agent_job_registry.AgentJobRegistry.Endpoint.dialect: dialect_mod.DialectDeclaration = .{}
-metacodes-core.agent_job_registry.AgentJobRegistry.Endpoint.web_search_url: ?[]const u8 = null
+metacodes-core.agent_job_registry.AgentJobRegistry.Endpoint.web_search: ?types_mod.WebSearchRoute = null
 metacodes-core.agent_job_registry.AgentJobRegistry.Route: struct
 metacodes-core.agent_job_registry.AgentJobRegistry.Route.endpoint: Endpoint
 metacodes-core.agent_job_registry.AgentJobRegistry.Route.dialect_resolver: dialect_mod.Resolver = .builtin()
@@ -8333,6 +8334,7 @@ metacodes-core.api_provider_factory.OwnedRoute.secret: []u8
 metacodes-core.api_provider_factory.OwnedRoute.model: []u8
 metacodes-core.api_provider_factory.OwnedRoute.base_url: ?[]u8
 metacodes-core.api_provider_factory.OwnedRoute.web_search_url: ?[]u8
+metacodes-core.api_provider_factory.OwnedRoute.web_search_model: ?[]u8
 metacodes-core.api_provider_factory.OwnedProvider: struct
 metacodes-core.api_provider_factory.OwnedProvider.io: *std.Io.Threaded
 metacodes-core.api_provider_factory.OwnedProvider.allocator: std.mem.Allocator
@@ -8357,7 +8359,7 @@ metacodes-core.api_provider_factory.Options.stream_idle_timeout_ms: ?u64 = null
 metacodes-core.api_provider_factory.Options.stream_body_idle_timeout_ms: ?u64 = null
 metacodes-core.api_provider_factory.Options.capability_declarations: image_capability.Declarations = .{}
 metacodes-core.api_provider_factory.Options.token_renewal: client_mod.TokenRenewal = .{}
-metacodes-core.api_provider_factory.Options.web_search_url: ?[]const u8 = null
+metacodes-core.api_provider_factory.Options.web_search: ?types.WebSearchRoute = null
 metacodes-core.api_provider_factory.makeProviderWithDialectResolver: fn makeProviderWithDialectResolver( a: std.mem.Allocator, kind: types.ProviderKind, api_key: []const u8, model: []const u8, base_url: ?[]const u8, openai_protocol: types.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, ) !OwnedProvider
 metacodes-core.api_provider_factory.makeProviderOwningRoute: fn makeProviderOwningRoute( a: std.mem.Allocator, kind: types.ProviderKind, secret: []const u8, model: []const u8, base_url: ?[]const u8, openai_protocol: types.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, options: Options, ) !OwnedProvider
 metacodes-core.api_provider_factory.makeProviderOwningRouteFor: fn makeProviderOwningRouteFor( a: std.mem.Allocator, kind: types.ProviderKind, credential: credential_mod.Credential, model: []const u8, base_url: ?[]const u8, openai_protocol: types.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, options: Options, ) !OwnedProvider
@@ -8672,7 +8674,7 @@ metacodes-core.api_openai.OpenAIClient.RefreshFn: const = *const fn (ctx: *anyop
 metacodes-core.api_openai.OpenAIClient.allocator: std.mem.Allocator
 metacodes-core.api_openai.OpenAIClient.credential: credential_mod.Credential
 metacodes-core.api_openai.OpenAIClient.base_url: ?[]const u8
-metacodes-core.api_openai.OpenAIClient.web_search_url: ?[]const u8 = null
+metacodes-core.api_openai.OpenAIClient.web_search: ?types.WebSearchRoute = null
 metacodes-core.api_openai.OpenAIClient.model: []const u8
 metacodes-core.api_openai.OpenAIClient.http_client: http.Client
 metacodes-core.api_openai.OpenAIClient.abort_registry: provider_mod.RequestAbortRegistry = .{}
@@ -9339,7 +9341,7 @@ metacodes-core.types.Config.plugin_dirs: ?[]const u8 = null
 metacodes-core.types.Config.process_plugin_dirs: ?[]const u8 = null
 metacodes-core.types.Config.answers_file: ?[]const u8 = null
 metacodes-core.types.Config.base_url: ?[]const u8 = null
-metacodes-core.types.Config.web_search_url: ?[]const u8 = null
+metacodes-core.types.Config.web_search: ?WebSearchRoute = null
 metacodes-core.types.Config.auth_precedence: AuthPrecedence = .api_key_first
 metacodes-core.types.Config.record_dir: ?[]const u8 = null
 metacodes-core.types.Config.state_dir: ?[]const u8 = null
@@ -9378,6 +9380,9 @@ metacodes-core.types.ProviderKind.anthropic
 metacodes-core.types.ProviderKind.openai
 metacodes-core.types.ProviderKind.gemini
 metacodes-core.types.ProviderKind.bedrock
+metacodes-core.types.WebSearchRoute: struct
+metacodes-core.types.WebSearchRoute.url: []const u8
+metacodes-core.types.WebSearchRoute.model: []const u8
 metacodes-core.types.OpenAIProtocol: enum
 metacodes-core.types.OpenAIProtocol.chat_completions
 metacodes-core.types.OpenAIProtocol.responses

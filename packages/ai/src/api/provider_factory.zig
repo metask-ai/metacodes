@@ -37,16 +37,23 @@ pub const OwnedRoute = struct {
     model: []u8,
     base_url: ?[]u8,
     web_search_url: ?[]u8,
+    web_search_model: ?[]u8,
 
-    fn copy(a: std.mem.Allocator, secret: []const u8, model: []const u8, base_url: ?[]const u8, web_search_url: ?[]const u8) !OwnedRoute {
+    fn copy(a: std.mem.Allocator, secret: []const u8, model: []const u8, base_url: ?[]const u8, web_search: ?types.WebSearchRoute) !OwnedRoute {
         const secret_owned = try a.dupe(u8, secret);
         errdefer secure.free(a, secret_owned);
         const model_owned = try a.dupe(u8, model);
         errdefer a.free(model_owned);
         const url_owned: ?[]u8 = if (base_url) |url| try a.dupe(u8, url) else null;
         errdefer if (url_owned) |url| a.free(url);
-        const search_owned: ?[]u8 = if (web_search_url) |url| try a.dupe(u8, url) else null;
-        return .{ .secret = secret_owned, .model = model_owned, .base_url = url_owned, .web_search_url = search_owned };
+        const search_url: ?[]u8 = if (web_search) |route| try a.dupe(u8, route.url) else null;
+        errdefer if (search_url) |url| a.free(url);
+        const search_model: ?[]u8 = if (web_search) |route| try a.dupe(u8, route.model) else null;
+        return .{ .secret = secret_owned, .model = model_owned, .base_url = url_owned, .web_search_url = search_url, .web_search_model = search_model };
+    }
+
+    fn webSearch(self: OwnedRoute) ?types.WebSearchRoute {
+        return .{ .url = self.web_search_url orelse return null, .model = self.web_search_model orelse return null };
     }
 
     fn deinit(self: OwnedRoute, a: std.mem.Allocator) void {
@@ -54,6 +61,7 @@ pub const OwnedRoute = struct {
         a.free(self.model);
         if (self.base_url) |url| a.free(url);
         if (self.web_search_url) |url| a.free(url);
+        if (self.web_search_model) |name| a.free(name);
     }
 };
 
@@ -169,7 +177,7 @@ pub const Options = struct {
     /// the catalog and the family table.
     capability_declarations: image_capability.Declarations = .{},
     token_renewal: client_mod.TokenRenewal = .{},
-    web_search_url: ?[]const u8 = null,
+    web_search: ?types.WebSearchRoute = null,
 };
 
 /// Runtime-scoped provider construction. The resolver is a borrowed immutable
@@ -216,14 +224,14 @@ pub fn makeProviderOwningRouteFor(
         .fixed => |bytes| bytes,
         .replaceable => "",
     };
-    const route = try OwnedRoute.copy(a, secret, model, base_url, options.web_search_url);
+    const route = try OwnedRoute.copy(a, secret, model, base_url, options.web_search);
     errdefer route.deinit(a);
     const routed: credential_mod.Credential = switch (credential) {
         .fixed => .{ .fixed = route.secret },
         .replaceable => |cell| .{ .replaceable = cell },
     };
     var routed_options = options;
-    routed_options.web_search_url = route.web_search_url;
+    routed_options.web_search = route.webSearch();
     var owned = try makeProviderWithOptions(a, kind, routed, route.model, route.base_url, openai_protocol, dialect_resolver, routed_options);
     owned.route = route;
     return owned;
@@ -250,7 +258,7 @@ pub fn makeProviderWithOptions(
     @import("metacodes-base").util.log.info("mp", "Threaded.init done, creating client", .{});
 
     const web_search: ?*client_mod.Client = if (kind == .openai)
-        if (options.web_search_url) |url| try makeWebSearchClient(a, io_rt.io(), credential, model, url, dialect_resolver, options) else null
+        if (options.web_search) |route| if (std.mem.eql(u8, route.model, model)) try makeWebSearchClient(a, io_rt.io(), credential, model, route.url, dialect_resolver, options) else null else null
     else
         null;
     errdefer if (web_search) |c| {
@@ -299,7 +307,7 @@ pub fn makeProviderWithOptions(
                 c.model_context = limits.model_context;
             }
             c.host_capabilities = try options.capability_declarations.clone(a);
-            c.web_search_url = options.web_search_url;
+            c.web_search = options.web_search;
             break :blk .{ .openai = c };
         },
         .gemini => blk: {

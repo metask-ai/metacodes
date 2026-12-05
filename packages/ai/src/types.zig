@@ -383,7 +383,7 @@ pub const Config = struct {
     /// `--base-url <url>` / `METACODES_BASE_URL`:覆盖 API 端点(默认硬编码)。
     /// 用于 record/replay(指向 mock server)。须以 `/v1/messages` 结尾。
     base_url: ?[]const u8 = null,
-    web_search_url: ?[]const u8 = null,
+    web_search: ?WebSearchRoute = null,
     /// Credential resolver precedence. Default matches docs: explicit CLI/env API
     /// key wins over stored OAuth unless user opts into oauth-first.
     auth_precedence: AuthPrecedence = .api_key_first,
@@ -549,6 +549,11 @@ pub const ProviderKind = enum { anthropic, openai, gemini, bedrock };
 /// OpenAI 后端的 wire 协议(仅 provider_kind==.openai 时生效):
 /// chat_completions = /v1/chat/completions(默认);responses = /v1/responses。
 /// 显式配置选择(flag/env),绝不从 base_url/model 推断。
+pub const WebSearchRoute = struct {
+    url: []const u8,
+    model: []const u8,
+};
+
 pub const OpenAIProtocol = enum {
     chat_completions,
     responses,
