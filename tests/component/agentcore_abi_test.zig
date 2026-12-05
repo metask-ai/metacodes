@@ -25617,3 +25617,91 @@ test "L2 Revision 31 allow_tool does not answer a later Core safety prompt or ex
     defer a.free(plain);
     try std.Io.Dir.cwd().access(std.testing.io, plain, .{});
 }
+
+const KgWaitSkillRun = struct {
+    host: *SessionHost,
+    ids: *const ForkSkillIds,
+    status: u32 = 0,
+    result: wire.RunResultV1 = undefined,
+
+    fn go(self: *KgWaitSkillRun) void {
+        var input = std.mem.zeroes(wire.RunInputV1);
+        input.struct_size = @sizeOf(wire.RunInputV1);
+        input.kind_code = wire.RUN_INPUT_SKILL;
+        input.skill_id = sdk.bytesView(self.ids.skill_id);
+        input.catalog_revision = sdk.bytesView(self.ids.revision);
+        var options = std.mem.zeroes(wire.RunOptionsV1);
+        options.struct_size = @sizeOf(wire.RunOptionsV1);
+        options.max_turns = 4;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.host.fixture.api.bufferRelease()(&diagnostic);
+        self.status = self.host.fixture.api.session().runInput()(self.host.session, 1, &input, &options, &self.result, &diagnostic);
+    }
+};
+
+test "L2 Revision 31 a forked Skill Run waiting for TinyKG says so in run_state, and an abort ends it before any request" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const net = @import("platform").net;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cleared = [_][*:0]const u8{
+        "METACODES_KG_TRANSPORT", "METACODES_KG_BIN",               "METACODES_KG_STORE",
+        "METACODES_KG_CONFIG",    "METACODES_KG_URL",               "METACODES_KG_API_KEY",
+        "METACODES_KG_AUTOSTART", "METACODES_KG_EXPECTED_BUILD_ID", "METACODES_KG_DOMAIN",
+    };
+    var env: [cleared.len]EnvOverride = undefined;
+    for (cleared, 0..) |name, index| env[index] = try EnvOverride.clear(name);
+    defer for (&env) |*entry| entry.restore();
+
+    var service = HeldKgService{ .listener = try net.listenLoopback(0, 4) };
+    defer net.closeSocket(service.listener.sock);
+    const kg_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "kg" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, kg_dir);
+    const config_path = try std.fs.path.joinZ(arena, &.{ kg_dir, "daemon.json" });
+    const config = try std.fmt.allocPrint(arena, "{{\"url\":\"http://127.0.0.1:{d}\",\"api_key\":\"stand-in\",\"expected_build_id\":\"sha256:{s}\"}}", .{ service.listener.port, "0" ** 64 });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = config_path, .data = config });
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(config_path.ptr, 0o600));
+    const service_thread = try std.Thread.spawn(.{}, HeldKgService.serve, .{&service});
+    defer {
+        service.release.store(true, .release);
+        service_thread.join();
+    }
+
+    const root = fixture.settings.root;
+    try writeSkillFixture(a, root, "forked", "---\nname: Forked\ndescription: Separate context\ncontext: fork\n---\nSay done.");
+    const bodies = [_][]const u8{FINAL_SSE};
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    abi.runtime_settings.resetForTest();
+    defer abi.runtime_settings.resetForTest();
+    var settings = runtimeSettings();
+    settings.state_dir = sdk.bytesView(root);
+    var probe = KgWaitProbe{};
+    const callbacks = eventCallbacks(&probe, KgWaitProbe.event);
+    var host: SessionHost = undefined;
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("KgRemember")};
+    try host.init(&fixture, url, root, &tools, &settings, &callbacks, null);
+    defer host.deinit();
+    var ids: ForkSkillIds = undefined;
+    try bindForkSkill(&fixture, &host, root, &ids);
+
+    var run = KgWaitSkillRun{ .host = &host, .ids = &ids };
+    const run_thread = try std.Thread.spawn(.{}, KgWaitSkillRun.go, .{&run});
+    const deadline = core.util_time.nowMs() + 10_000;
+    while (!probe.waiting.load(.acquire) and core.util_time.nowMs() < deadline) std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake) catch {};
+    const waited = probe.waiting.load(.acquire);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    const aborted = fixture.api.session().abort()(host.session, 1, wire.ABORT_USER_REQUEST, &diagnostic);
+    run_thread.join();
+    try std.testing.expect(waited);
+    try std.testing.expectEqual(wire.STATUS_OK, aborted);
+    try std.testing.expectEqual(wire.STATUS_OK, run.status);
+    try std.testing.expectEqual(wire.STOP_ABORTED, run.result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+}

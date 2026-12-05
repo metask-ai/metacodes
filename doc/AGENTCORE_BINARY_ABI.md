@@ -616,7 +616,8 @@ request, for something the Session is still preparing. Its `run_state` is
 then `phase: "waiting"` with `waiting_for` naming what it waits for, and
 `waiting_for` is null in every other snapshot. The one reason today is
 `knowledge_graph`: a Session with a knowledge-graph Tool probes TinyKG in the
-background from its creation, and its first Run waits for that probe. The
+background from its creation, and its first Run, a Text Run or a forked
+Skill's root Run alike, waits for that probe. The
 wait ends with a snapshot back in `starting`. `session_abort` during the wait
 ends the Run `aborted` at once, with nothing appended to the Conversation and
 no request made; the probe goes on, and a later Run uses its result. What to
@@ -4086,6 +4087,7 @@ CLI's behavior asks for it:
 | MCP tools beyond 30 | all in the request | deferred behind `ToolSearch` and `CallTool` | `set_run_policy` `defer_mcp_tools`, offering both tools |
 | MCP servers in the configuration files | not connected | connected at start | `mcp->connect_configured`, then `set_run_policy` `configured_mcp` |
 | HarnessMM and procedural-skill RSI | off | per `--harnessmm`, `--rsi`, `--rsi-policy` | `set_run_policy` `harnessmm`, `rsi`, `rsi_policy` |
+| A call matching an explicit `ask` rule after "always allow" for its Tool | asks: the rule decides first, as for `allow_session` | allowed by the remembered answer | none by design: a standing ask rule is not overridden by one answer; a Host drops or narrows the rule instead |
 
 Some CLI behaviors need no switch, because the kernel decides them or an ABI
 mechanism already covers them: a Session whose `base_url` is under the Metask

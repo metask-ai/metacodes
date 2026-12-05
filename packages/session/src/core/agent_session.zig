@@ -1755,6 +1755,11 @@ pub const AdmittedRun = struct {
         // The executor runs on its own Conversation, discarded when it returns:
         // no boundary of this Run can adopt Host input, so stop accepting it.
         self.session.refuseRunInputs();
+        self.session.awaitKgStartup() catch {
+            const completion = self.session.finishRunLifecycle();
+            if (completion.callback_failed) return error.CallbackFailed;
+            return .{ .stop_reason = .aborted, .turns = 0, .tool_calls = 0 };
+        };
         var rendered_prompt = self.session.renderSubagentPrompt(self.session.allocator) catch |err| {
             _ = self.session.poisonRun();
             return err;
