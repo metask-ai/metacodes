@@ -11895,6 +11895,8 @@ const PublicModeUpdateProbe = struct {
     round_trip_in_ui: bool = true,
     tighten_after_first_write: bool = false,
     tighten_status: u32 = wire.STATUS_OK,
+    announced_modes: u32 = 0,
+    last_announced_mode: [16]u8 = [_]u8{0} ** 16,
     write_generations: [4]u64 = [_]u64{0} ** 4,
     write_decisions: u32 = 0,
     last_decision: ?sdk.protocol.PermissionDecision = null,
@@ -11934,6 +11936,11 @@ const PublicModeUpdateProbe = struct {
                 self.last_decision = provenance.decision;
                 self.last_used_session_rule = provenance.used_session_rule;
                 self.last_policy_generation = provenance.policy_generation;
+            },
+            .config_changed => |change| {
+                self.announced_modes += 1;
+                const len = @min(change.mode.len, self.last_announced_mode.len);
+                @memcpy(self.last_announced_mode[0..len], change.mode[0..len]);
             },
             else => {},
         }
@@ -12016,7 +12023,7 @@ fn expectDescribedPermission(
     try std.testing.expectEqual(generation, described.value.policy_generation);
 }
 
-test "L2 Revision 31 permission mode tightened during a Run governs the next tool call, under a new generation" {
+test "L2 Revision 31 permission mode tightened from a Run's event callback governs the next tool call, under a new generation, announced by the Run" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -12064,6 +12071,7 @@ test "L2 Revision 31 permission mode tightened during a Run governs the next too
     var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
     callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
     callbacks.ctx = &probe;
+    callbacks.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
     callbacks.on_event = PublicModeUpdateProbe.event;
     callbacks.on_ui_request = PublicModeUpdateProbe.ui;
     callbacks.release_response = PublicModeUpdateProbe.releaseUi;
@@ -12093,6 +12101,8 @@ test "L2 Revision 31 permission mode tightened during a Run governs the next too
     try std.testing.expectEqual(@as(u32, 1), probe.ui_calls);
     try std.testing.expectEqual(@as(u64, 2), probe.request_generation);
     try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+    try std.testing.expectEqual(@as(u32, 1), probe.announced_modes);
+    try std.testing.expectEqualStrings("default", std.mem.sliceTo(&probe.last_announced_mode, 0));
     try expectDescribedPermission(api, session, .default, 2);
     try std.Io.Dir.cwd().access(std.testing.io, written_path, .{});
 }

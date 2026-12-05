@@ -2490,7 +2490,9 @@ const AbiSession = struct {
         self.call_state = .mutating;
         const mode = self.core_session.permission_ctx.modeValue();
         self.call_mutex.unlock();
-        self.replacePermissionPolicy(changed_from.?, mode, .admit) catch
+        if (self.replacePermissionPolicy(changed_from.?, mode, .admit)) |_|
+            self.announcePermissionMode(mode)
+        else |_|
             self.core_session.permission_ctx.setMode(changed_from.?);
         self.finishMutation();
     }
@@ -2508,7 +2510,10 @@ const AbiSession = struct {
             self.mode_changed_during_run_from = if (changed_from == mode) null else changed_from;
             context.mode.store(mode, .release);
         }
-        if (context.event_sink) |sink| sink.emit(.{ .mode = mode });
+    }
+
+    fn announcePermissionMode(self: *AbiSession, mode: core.types.PermissionMode) void {
+        if (self.core_session.permission_ctx.event_sink) |sink| sink.emit(.{ .mode = mode });
     }
 
     fn publishModeChangedDuringRun(self: *AbiSession) !void {
@@ -2526,6 +2531,7 @@ const AbiSession = struct {
             if (self.mode_changed_during_run_from == null) self.mode_changed_during_run_from = changed_from;
             return err;
         };
+        self.announcePermissionMode(mode);
     }
 
     fn persistTranscript(self: *AbiSession) void {

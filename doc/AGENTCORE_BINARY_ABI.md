@@ -2867,7 +2867,10 @@ needed.
   and revoked grants at its next permission decision, or when it ends if it
   decides nothing more; the durable size is then counted in the Run's own
   end-of-Run measurement. Changing the mode back before that publication
-  keeps the generation and the grants. A publication that fails during the
+  keeps the generation and the grants. The `config_changed` event for the new
+  mode comes from the Run when it publishes, never from inside the call, so
+  calling from the Run's `on_event` callback does not re-enter it, and a mode
+  changed back before publication is not announced. A publication that fails during the
   Run denies that Tool call and fails the Run (`OUT_OF_MEMORY` or
   `RESOURCE_LIMIT`); one that fails when the Run ends restores the previous
   mode and reports it with `config_changed`.
