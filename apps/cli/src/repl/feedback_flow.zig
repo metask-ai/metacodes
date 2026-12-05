@@ -1,4 +1,5 @@
 const std = @import("std");
+const sdk = @import("agentcore-sdk");
 const app_mod = @import("metacodes-runner").app_root;
 const cmd_output = @import("cmd_output.zig");
 const session_theme = @import("tui/session_theme.zig");
@@ -201,15 +202,29 @@ pub const Flow = struct {
         cmd_output.print("{s}Feedback could not be prepared: {s}{s}\n", .{ session_theme.theme.danger, why, session_theme.theme.reset });
     }
 
-    pub fn reportError(self: *Flow, app: *app_mod.App, stop_reason: []const u8, failure: ?*const feedback.ModelFailure) void {
-        self.enterSession(app.session_id);
+    pub fn reportModelError(self: *Flow, app: *app_mod.App, session_id: []const u8, failure: ?sdk.protocol.ModelError) void {
+        const session = SessionId.fromSlice(session_id) orelse app.session_id;
+        const model_failure = failure orelse return self.reportDiagnostics(app, session, .{ .stop_reason = "api_error" });
+        self.reportDiagnostics(app, session, .{
+            .stop_reason = "api_error",
+            .category = @tagName(model_failure.category),
+            .retry = @tagName(model_failure.retry),
+            .code = model_failure.code,
+            .http_status = model_failure.http_status,
+            .request_id = model_failure.request_id,
+            .attempts = model_failure.attempts,
+        });
+    }
+
+    fn reportDiagnostics(self: *Flow, app: *app_mod.App, session: SessionId, diagnostics: feedback.Diagnostics) void {
+        self.enterSession(session);
         if (feedback.errorReportsEnabled()) send: {
             var sender = feedback.Sender.prepare(self.gpa, app.stateRoot()) catch break :send;
             defer sender.deinit(self.gpa);
             const json = feedback.reportJson(self.gpa, .{
                 .kind = .@"error",
                 .client = feedback.client(app.displayModel(), app.providerLabel()),
-                .diagnostics = feedback.diagnostics(stop_reason, failure),
+                .diagnostics = diagnostics,
             }) catch break :send;
             defer self.gpa.free(json);
             if (self.reported(json)) break :send;

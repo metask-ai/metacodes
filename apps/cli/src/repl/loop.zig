@@ -1561,6 +1561,7 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
             var scratch = std.heap.ArenaAllocator.init(allocator);
             defer scratch.deinit();
             const failure = host.frontend.session().lastModelError(scratch.allocator());
+            defer host.feedback.reportModelError(app, host.frontend.session().session_id, failure);
             if (credentialRejected(failure) and onMetaskSignIn(app)) g_metask_sign_in_refused = true;
             const advice = nextStepFor(app, scratch.allocator(), failure) catch null;
             const next = advice orelse "Retry with /retry, or switch models or compact the context first.";
