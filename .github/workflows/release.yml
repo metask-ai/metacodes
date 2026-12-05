@@ -58,9 +58,6 @@ jobs:
       sha: ${{ steps.source.outputs.sha }}
       product: ${{ steps.product.outputs.product }}
     steps:
-      # A bare X.Y.Z tag releases the main project, an agentcore-vX.Y.Z tag
-      # AgentCore alone (doc/RELEASE_AUTOMATION_DESIGN.md §2a); any other ref
-      # is a rehearsal that builds both.
       - name: Product released by this ref
         id: product
         shell: bash

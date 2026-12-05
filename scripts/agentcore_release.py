@@ -929,9 +929,6 @@ def verify_dist(
 
 
 def verify_main_dist(root: Path, dist: Path, main_version: str, published_sums: Iterable[Path] = ()) -> List[str]:
-    """Every deliverable of a formal main-project release: its units, each stating
-    the ABI revision of this tree, none of AgentCore's deliverables, and nothing
-    that contradicts a published artifact."""
     if not contract.BARE_RE.match(main_version):
         return [f"main-project version {main_version!r} is not a final X.Y.Z; development builds are never drafted"]
     revision = contract.abi_revision(root)

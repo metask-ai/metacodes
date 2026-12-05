@@ -153,9 +153,10 @@ changed code. In practice a release that touches `src/` releases AgentCore too.
 builds and drafts AgentCore (`RELEASE_PRODUCT=agentcore`), a bare tag the CLI
 (`metacodes`), and any other ref, a dry run, builds both. `install.sh` and
 `metacodes update` follow GitHub's `releases/latest` to a CLI release, so an
-AgentCore draft is created with `--latest=false` and is published the same way:
-`gh release edit agentcore-vX.Y.Z --draft=false --latest=false`, or with "Set as
-the latest release" left unchecked.
+AgentCore draft is created with `--latest=false`, and `release-latest.yml`, on
+every published `agentcore-v*` release, marks the newest published bare `X.Y.Z`
+release latest again: publishing AgentCore with "Set as the latest release"
+left checked cannot leave installs and updates pointing at it.
 
 **The door.** Before anything is drafted, the `publish` job runs `verify-dist
 --product`. For AgentCore it reads every archive, wheel and Node package back,

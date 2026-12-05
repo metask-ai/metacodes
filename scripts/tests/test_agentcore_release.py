@@ -904,9 +904,6 @@ class DoorTest(Tree):
 
 
 class MainDoorTest(Tree):
-    """verify_main_dist: a main-project release carries its units and nothing of
-    AgentCore."""
-
     def setUp(self) -> None:
         super().setUp()
         rc.apply_version(self.root, "0.10.0")
@@ -1224,6 +1221,47 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn('echo "RELEASE_LATEST=false" >> "$GITHUB_ENV"', self.text)
         self.assertEqual(self.text.count('--latest="$RELEASE_LATEST"'), 2)
 
+    @unittest.skipIf(os.name == "nt", "the job runs in bash on Linux")
+    def test_publishing_agentcore_hands_latest_back_to_the_newest_cli_release(self) -> None:
+        import yaml
+
+        workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "release-latest.yml").read_text(encoding="utf-8"))
+        self.assertEqual(workflow[True]["release"]["types"], ["published"])
+        job = workflow["jobs"]["latest"]
+        self.assertEqual(job["if"], "startsWith(github.event.release.tag_name, 'agentcore-v')")
+        self.assertEqual(job["permissions"], {"contents": "write"})
+        script = job["steps"][0]["run"]
+        fake = """#!/usr/bin/env python3
+import json, os, subprocess, sys
+argv = sys.argv[1:]
+with open(os.environ["FAKE_LOG"], "a") as log:
+    log.write(json.dumps(argv) + "\\n")
+if argv[:2] == ["release", "list"]:
+    assert "--exclude-drafts" in argv and "--exclude-pre-releases" in argv, argv
+    jq = argv[argv.index("--jq") + 1]
+    tags = json.loads(os.environ["FAKE_TAGS"])
+    print(subprocess.run(["jq", "-r", jq], input=json.dumps([{"tagName": t} for t in tags]), capture_output=True, text=True, check=True).stdout, end="")
+"""
+        for tags, latest in (
+            (["agentcore-v0.19.0", "0.9.0", "0.15.0", "0.10.0", "fork/v0.18.0-fork.1"], "0.15.0"),
+            (["agentcore-v0.19.0"], None),
+        ):
+            with self.subTest(tags), tempfile.TemporaryDirectory() as tmp:
+                bindir = Path(tmp) / "bin"
+                bindir.mkdir()
+                (bindir / "gh").write_text(fake, encoding="utf-8")
+                (bindir / "gh").chmod(0o755)
+                log = Path(tmp) / "log"
+                env = dict(os.environ, PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}", FAKE_LOG=str(log), FAKE_TAGS=json.dumps(tags))
+                proc = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+                calls = [json.loads(line) for line in log.read_text().splitlines()]
+                if latest is None:
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertNotIn("edit", [call[1] for call in calls])
+                else:
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(calls[-1], ["release", "edit", latest, "--latest"])
+
     def test_the_nightly_rehearsal_never_drafts(self) -> None:
         self.assertIn("  schedule:\n    - cron: ", self.text)
         self.assertIn("if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}",
@@ -1408,9 +1446,6 @@ class PrePackageMaintenanceLineTest(MaintenanceLineTest):
 
 
 class AgentCoreMaintenanceLineTest(Tree):
-    """A `release/X.Y` branch from an `agentcore-vX.Y.Z` tag reopens AgentCore
-    alone; the main project's version stays where that tag left it."""
-
     WORKFLOW = "name: AgentCore development bundles\n"
 
     def setUp(self) -> None:
