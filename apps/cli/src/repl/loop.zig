@@ -1147,6 +1147,22 @@ fn waitForAbiMcp(host: *const TurnHost, tb: ?*tui_backend_mod.TuiBackend) bool {
     return !app.abort.isAborted();
 }
 
+fn refreshAbiCredential(host: *const TurnHost) void {
+    const app = host.app;
+    const refreshed = app.refreshRouteCredential() catch |err| {
+        if (err == error.RefreshRejected and std.ascii.eqlIgnoreCase(app.config.provider_profile orelse "", "metask")) {
+            cmd_output.print("\x1b[33mwarning: the provider OAuth refresh was rejected; run `metacodes login --provider metask` to log in again\x1b[0m\n", .{});
+        } else {
+            cmd_output.print("\x1b[33mwarning: could not refresh the provider credential ({s}); continuing with the current one\x1b[0m\n", .{@errorName(err)});
+        }
+        return;
+    };
+    if (!refreshed) return;
+    host.frontend.updateCredential(app.api_key) catch |err| {
+        cmd_output.print("\x1b[33mwarning: the refreshed credential could not be handed to every session ({s})\x1b[0m\n", .{@errorName(err)});
+    };
+}
+
 fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request) !void {
     const app = host.app;
     const allocator = host.allocator;
@@ -1166,6 +1182,8 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
         cmd_output.print("Interrupted · MCP servers are still connecting (see /mcp)\n", .{});
         return;
     }
+
+    refreshAbiCredential(host);
 
     var integrity_report = run_policy.IntegrityReport.init(allocator);
     defer integrity_report.deinit();

@@ -253,6 +253,21 @@ pub const Frontend = struct {
         return .{ .entry = try Entry.open(self.gpa, self.api, self.runtime, config, self.notifications), .origin = .opened };
     }
 
+    pub fn updateCredential(self: *Frontend, credential: []const u8) Error!void {
+        std.debug.assert(!self.closed);
+        var first: ?Error = null;
+        self.current.session.updateCredential(credential) catch |err| {
+            first = first orelse err;
+        };
+        for (self.backgrounds.items) |entry| entry.session.updateCredential(credential) catch |err| {
+            first = first orelse err;
+        };
+        for (self.retired.items) |entry| entry.session.updateCredential(credential) catch |err| {
+            first = first orelse err;
+        };
+        if (first) |err| return err;
+    }
+
     pub fn retiredCount(self: *const Frontend) usize {
         return self.retired.items.len;
     }

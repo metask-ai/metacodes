@@ -521,6 +521,12 @@ pub const Session = struct {
         try self.jsonRequest(self.api.sessionControl().setReasoningEffort(), request);
     }
 
+    pub fn updateCredential(self: *Session, credential: []const u8) Error!void {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const status = self.api.session().updateCredential()(self.handle, sdk.bytesView(credential), &diagnostic);
+        try self.settle(status, &diagnostic);
+    }
+
     pub fn setRoute(self: *Session, route: Route) Error!void {
         const request = try std.json.Stringify.valueAlloc(self.gpa, route, .{});
         defer secure.free(self.gpa, request);

@@ -433,3 +433,33 @@ test "L2 REPL /resume of the foreground Session's own id succeeds without openin
     try std.testing.expectEqual(current, frontend.session());
     try std.testing.expectEqual(@as(usize, 0), frontend.retiredCount());
 }
+
+test "L2 REPL a refreshed credential reaches the foreground Session and a background Session that is still running" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const echo = try toolSse("b1", "Bash", .{ .command = "echo hi", .description = "echo" });
+    defer a.free(echo);
+    var server = try harness.MockServer.startCassette(&.{ echo, reply("background done"), reply("foreground done") }, 0);
+    defer server.stop();
+    var frontend = try fixture.open(server, "model-first");
+    defer frontend.close() catch unreachable;
+    defer server.releaseGatedResponse();
+    try backgroundRun(&frontend, &fixture, "work in the background");
+    server.gateResponseAt(0);
+    try frontend.handoff(try fixture.config(server, "model-first", cleared_id, ""), options());
+    try server.waitUntilResponseGated();
+    try std.testing.expect(std.mem.indexOf(u8, (server.requestAt(0) orelse return error.MissingRequest).raw, "key-first") != null);
+
+    try frontend.updateCredential("refreshed-key");
+    server.releaseGatedResponse();
+    try waitBackground(&frontend);
+    _ = try runText(&frontend, "in front");
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+    for (1..3) |index| {
+        const sent = server.requestAt(index) orelse return error.MissingRequest;
+        try std.testing.expect(std.mem.indexOf(u8, sent.raw, "refreshed-key") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sent.raw, "key-first") == null);
+    }
+}
