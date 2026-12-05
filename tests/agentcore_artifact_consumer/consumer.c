@@ -9,7 +9,7 @@
 #error "revision 28 must not retain historical callback aliases"
 #endif
 
-#if METASK_AGENTCORE_ABI_REVISION != 30u || \
+#if METASK_AGENTCORE_ABI_REVISION != 31u || \
     METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1 != 16384u || \
     METASK_AGENTCORE_MAX_SUBMITTED_INPUTS_V1 != 64u || \
     METASK_AGENTCORE_MAX_SUBMITTED_INPUT_BYTES_V1 != 16777216u || \
@@ -65,8 +65,19 @@
     METASK_AGENTCORE_STATUS_NOT_USER_MESSAGE != 32u || \
     METASK_AGENTCORE_STATUS_MESSAGE_POSITION_COMPACTED != 33u || \
     METASK_AGENTCORE_STATUS_CONFIG_CONFLICT != 34u || \
-    METASK_AGENTCORE_MAX_STREAM_RETRY_BUDGET_V1 != 8u
-#error "source-free Revision 23-30 codes must match the public contract"
+    METASK_AGENTCORE_MAX_STREAM_RETRY_BUDGET_V1 != 8u || \
+    METASK_AGENTCORE_TRANSCRIPT_OUTCOME_NONE != 0u || \
+    METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN != 1u || \
+    METASK_AGENTCORE_TRANSCRIPT_OUTCOME_FAILED != 2u || \
+    METASK_AGENTCORE_TRANSCRIPT_ERROR_NONE != 0u || \
+    METASK_AGENTCORE_TRANSCRIPT_ERROR_PERMISSION_DENIED != 1u || \
+    METASK_AGENTCORE_TRANSCRIPT_ERROR_NO_SPACE != 2u || \
+    METASK_AGENTCORE_TRANSCRIPT_ERROR_PATH_NOT_FOUND != 3u || \
+    METASK_AGENTCORE_TRANSCRIPT_ERROR_PATH_TOO_LONG != 4u || \
+    METASK_AGENTCORE_TRANSCRIPT_ERROR_LOCK_BUSY != 5u || \
+    METASK_AGENTCORE_TRANSCRIPT_ERROR_OUT_OF_MEMORY != 6u || \
+    METASK_AGENTCORE_TRANSCRIPT_ERROR_IO != 7u
+#error "source-free Revision 23-31 codes must match the public contract"
 #endif
 
 #ifdef _WIN32
@@ -877,6 +888,7 @@ int main(int argc, char **argv) {
         api->transcript != raw_api->transcript ||
         api->transcript->read_messages != raw_api->transcript->read_messages ||
         api->transcript->import_session != raw_api->transcript->import_session ||
+        api->transcript->delete_session != raw_api->transcript->delete_session ||
         api->jobs != raw_api->jobs ||
         api->jobs->cancel != raw_api->jobs->cancel ||
         api->kg != raw_api->kg ||
@@ -1004,6 +1016,16 @@ int main(int argc, char **argv) {
     static const uint8_t relative_cwd[] = "{\"cwd\":\"relative\"}";
     metask_agentcore_bytes_view_v1 relative_view = {relative_cwd, sizeof(relative_cwd) - 1};
     if (api->transcript->list_sessions(runtime, relative_view, &provider_list, &diagnostic) !=
+            METASK_AGENTCORE_STATUS_INVALID_ARGUMENT ||
+        provider_list.ptr == NULL ||
+        !owned_contains(&provider_list, "invalid_cwd")) {
+        return release_error(api, &diagnostic, 72);
+    }
+    api->buffer_release(&provider_list);
+    api->buffer_release(&diagnostic);
+    static const uint8_t delete_relative[] = "{\"cwd\":\"relative\",\"session_id\":\"0196b2c0a1f2000000000001\"}";
+    metask_agentcore_bytes_view_v1 delete_relative_view = {delete_relative, sizeof(delete_relative) - 1};
+    if (api->transcript->delete_session(runtime, delete_relative_view, &provider_list, &diagnostic) !=
             METASK_AGENTCORE_STATUS_INVALID_ARGUMENT ||
         provider_list.ptr == NULL ||
         !owned_contains(&provider_list, "invalid_cwd")) {

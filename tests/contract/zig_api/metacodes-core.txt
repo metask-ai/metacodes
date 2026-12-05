@@ -8,6 +8,11 @@ metacodes-core.util_fs.mkdirBestEffort: fn mkdirBestEffort(dir: []const u8, mode
 metacodes-core.util_fs.mkdirParentsOf: fn mkdirParentsOf(path: []const u8) error{PathTooLong}!void
 metacodes-core.util_fs.GetCwdError: const = error{ GetCwdFailed, OutOfMemory }
 metacodes-core.util_fs.getCwd: fn getCwd(allocator: std.mem.Allocator) GetCwdError![]u8
+metacodes-core.util_fs.RemoveTreeError: const = error{ AccessDenied, RemoveFailed, OutOfMemory, }
+metacodes-core.util_fs.RemoveTreeOptions: struct
+metacodes-core.util_fs.RemoveTreeOptions.skip_name: ?[]const u8 = null
+metacodes-core.util_fs.RemoveTreeOptions.max_depth: u32 = 64
+metacodes-core.util_fs.removeTreeNoFollow: fn removeTreeNoFollow( allocator: std.mem.Allocator, path: []const u8, opts: RemoveTreeOptions, ) RemoveTreeError!void
 metacodes-core.util_fs.removeTeamDirTree: fn removeTeamDirTree(state_root: []const u8, path: []const u8) void
 metacodes-core.util_fs.testing: struct
 metacodes-core.util_fs.testing.rmrfBestEffort: fn rmrfBestEffort(path: []const u8) void
@@ -617,6 +622,8 @@ metacodes-core.agent_session.AgentRuntime.state: RuntimeState = .active
 metacodes-core.agent_session.AgentRuntime.session_ids: std.AutoHashMapUnmanaged([24]u8, void) = .empty
 metacodes-core.agent_session.AgentRuntime.create: fn create(allocator: std.mem.Allocator, config: RuntimeConfig) !*AgentRuntime
 metacodes-core.agent_session.AgentRuntime.destroy: fn destroy(self: *AgentRuntime) RuntimeError!void
+metacodes-core.agent_session.AgentRuntime.tryReserveSessionId: fn tryReserveSessionId(self: *AgentRuntime, sid: SessionId) !bool
+metacodes-core.agent_session.AgentRuntime.releaseSessionIdReservation: fn releaseSessionIdReservation(self: *AgentRuntime, sid: SessionId) void
 metacodes-core.agent_session.AgentRuntime.createSession: fn createSession(self: *AgentRuntime, config: SessionConfig) !*AgentSession
 metacodes-core.agent_session.AgentRuntime.describePlugins: fn describePlugins(self: *const AgentRuntime, allocator: std.mem.Allocator) ![]u8
 metacodes-core.agent_session.AgentRuntime.createRestoredSession: fn createRestoredSession( self: *AgentRuntime, config: SessionConfig, restored: RestoredSessionState, ) !*AgentSession
@@ -742,7 +749,7 @@ metacodes-core.agent_session.RestoredSessionState.last_compact_id: u64
 metacodes-core.agent_session.RestoredSessionState.conversation: *Conversation
 metacodes-core.agent_session.RestoredSessionState.read_after_register: ?struct { ctx: *anyopaque, read: *const fn (*anyopaque, *Conversation) ReadError!void, } = null
 metacodes-core.agent_session.RestoredSessionState.goal: ?*const goal_mod.Goal = null
-metacodes-core.agent_session.RestoredSessionState.ReadError: const = error{ OutOfMemory, TranscriptNotFound, TranscriptExists, SuspendedPermissionModeMismatch, SuspendedModelMismatch, WriteFailed, NoSpaceLeft, ReadFailed, Overflow, InvalidCharacter, LockBusy, PathTooLong, NoParentDir, OpenFailed, TranscriptTooLarge, TranscriptLineTooLarge, UnexpectedToken, InvalidNumber, InvalidEnumTag, DuplicateField, UnknownField, MissingField, LengthMismatch, SyntaxError, UnexpectedEndOfInput, BufferUnderrun, ValueTooLong, InvalidTranscript, WithdrawnDocumentBlock, SyncFailed, RenameFailed, OverlappingItems, }
+metacodes-core.agent_session.RestoredSessionState.ReadError: const = error{ OutOfMemory, TranscriptNotFound, TranscriptExists, SuspendedPermissionModeMismatch, SuspendedModelMismatch, WriteFailed, NoSpaceLeft, ReadFailed, Overflow, InvalidCharacter, LockBusy, PathTooLong, NoParentDir, AccessDenied, NoSpace, OpenFailed, TranscriptTooLarge, TranscriptLineTooLarge, UnexpectedToken, InvalidNumber, InvalidEnumTag, DuplicateField, UnknownField, MissingField, LengthMismatch, SyntaxError, UnexpectedEndOfInput, BufferUnderrun, ValueTooLong, InvalidTranscript, WithdrawnDocumentBlock, SyncFailed, RenameFailed, OverlappingItems, }
 metacodes-core.agent_session.CheckpointLease: struct
 metacodes-core.agent_session.CheckpointLease.session: ?*AgentSession
 metacodes-core.agent_session.CheckpointLease.session_id: SessionId
@@ -4436,6 +4443,18 @@ metacodes-core.transcript.Metadata.model: []const u8
 metacodes-core.transcript.Metadata.last_modified_ns: i128
 metacodes-core.transcript.Metadata.message_count: usize
 metacodes-core.transcript.Metadata.title_guess: []const u8
+metacodes-core.transcript.FlushError: enum
+metacodes-core.transcript.FlushError.permission_denied
+metacodes-core.transcript.FlushError.no_space
+metacodes-core.transcript.FlushError.path_not_found
+metacodes-core.transcript.FlushError.path_too_long
+metacodes-core.transcript.FlushError.lock_busy
+metacodes-core.transcript.FlushError.out_of_memory
+metacodes-core.transcript.FlushError.io_error
+metacodes-core.transcript.FlushOutcome: union(enum)
+metacodes-core.transcript.FlushOutcome.written
+metacodes-core.transcript.FlushOutcome.failed: FlushError
+metacodes-core.transcript.DeleteError: const = error{ NotFound, NotDirectory, LockBusy, AccessDenied, PathTooLong, DeleteFailed, OutOfMemory, }
 metacodes-core.transcript.Writer: struct
 metacodes-core.transcript.Writer.allocator: std.mem.Allocator
 metacodes-core.transcript.Writer.dir: []const u8
@@ -4450,6 +4469,7 @@ metacodes-core.transcript.Writer.openExisting: fn openExisting( allocator: std.m
 metacodes-core.transcript.Writer.deinit: fn deinit(self: *Writer) void
 metacodes-core.transcript.Writer.rewriteOnNextFlush: fn rewriteOnNextFlush(self: *Writer) void
 metacodes-core.transcript.Writer.flush: fn flush(self: *Writer, conversation: *const Conversation) void
+metacodes-core.transcript.Writer.flushWithOutcome: fn flushWithOutcome(self: *Writer, conversation: *const Conversation) FlushOutcome
 metacodes-core.transcript.Writer.renderMessageJson: fn renderMessageJson(w: *std.Io.Writer, m: *const msg_mod.Message) !void
 metacodes-core.transcript.ensureLoadable: fn ensureLoadable(gpa: std.mem.Allocator, messages: []const msg_mod.Message) error{ SessionTooLarge, OutOfMemory }!void
 metacodes-core.transcript.loadTranscript: fn loadTranscript(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator) !void
@@ -4464,6 +4484,7 @@ metacodes-core.transcript.SessionListEntry.model: []const u8
 metacodes-core.transcript.listSessions: fn listSessions(cwd: []const u8, state_root: StateRoot, allocator: std.mem.Allocator) ![]SessionListEntry
 metacodes-core.transcript.findSession: fn findSession(list: []const SessionListEntry, query: []const u8) ?*const SessionListEntry
 metacodes-core.transcript.freeSessionList: fn freeSessionList(list: []SessionListEntry, allocator: std.mem.Allocator) void
+metacodes-core.transcript.deleteSession: fn deleteSession( allocator: std.mem.Allocator, state_root: StateRoot, cwd: []const u8, id: SessionId, ) DeleteError!void
 metacodes-core.event_journal: file
 metacodes-core.event_journal.DEFAULT_MAX_LINES: const usize = 20_000
 metacodes-core.event_journal.DEFAULT_MAX_BYTES: const usize = 16 * 1024 * 1024

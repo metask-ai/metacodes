@@ -483,6 +483,10 @@
     "last_modified_ns": 1767225600000000000,
     "message_count": 4
   },
+  "transcript_delete_session": {
+    "session_id": "0196b2c0a1f2000000000001",
+    "deleted": true
+  },
   "transcript_read_messages": {
     "session_id": "0196b2c0a1f2000000000001",
     "total": 4,
@@ -1005,6 +1009,13 @@
       "path"
     ],
     "transcript_unwritable": [
+      "cause"
+    ],
+    "session_open": [
+      "session_id"
+    ],
+    "transcript_delete_failed": [
+      "session_id",
       "cause"
     ],
     "job_not_found": [

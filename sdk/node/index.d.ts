@@ -72,6 +72,10 @@ export interface RunResult {
   inputAdopted: number;
   /** Set exactly when the Run stopped on the model; null otherwise. */
   modelError: ModelError | null;
+  transcriptOutcome: 'none' | 'written' | 'failed';
+  transcriptError:
+    | 'permission_denied' | 'no_space' | 'path_not_found'
+    | 'path_too_long' | 'lock_busy' | 'out_of_memory' | 'io_error' | null;
 }
 
 export class AgentCoreError extends Error {

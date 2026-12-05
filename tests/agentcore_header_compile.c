@@ -1,6 +1,6 @@
 #include <metask/agentcore.h>
 
-_Static_assert(METASK_AGENTCORE_ABI_REVISION == 30,
+_Static_assert(METASK_AGENTCORE_ABI_REVISION == 31,
                "AgentCore revision changed");
 _Static_assert(sizeof(metask_agentcore_runtime_config_v1) == 96,
                "RuntimeConfigV1 layout changed");
@@ -82,7 +82,12 @@ _Static_assert(offsetof(metask_agentcore_api_v1, transcript) == 112 &&
 _Static_assert(offsetof(metask_agentcore_api_v1, teamwork) == 136 &&
                    sizeof(metask_agentcore_teamwork_api_v1) == 40,
                "AgentCore root teamwork table moved");
-_Static_assert(sizeof(metask_agentcore_transcript_api_v1) == 40 &&
+_Static_assert(sizeof(metask_agentcore_transcript_api_v1) == 48 &&
+                   offsetof(metask_agentcore_transcript_api_v1, delete_session) == 40 &&
+                   offsetof(metask_agentcore_run_result_v1, transcript_outcome_code) == 48 &&
+                   offsetof(metask_agentcore_run_result_v1, transcript_error_code) == 52 &&
+                   offsetof(metask_agentcore_compact_result_v1, transcript_outcome_code) == 56 &&
+                   offsetof(metask_agentcore_compact_result_v1, transcript_error_code) == 60 &&
                    sizeof(metask_agentcore_jobs_api_v1) == 56 &&
                    offsetof(metask_agentcore_jobs_api_v1, stop_all) == 48 &&
                    sizeof(metask_agentcore_kg_api_v1) == 32,

@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const ABI_REVISION = 30;
+const ABI_REVISION = 31;
 const BUILTIN_TOOLS = [
   'ExecuteCode',
   'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'BashOutput', 'KillShell',
@@ -44,6 +44,11 @@ const STOP_REASONS = {
   1: 'end_turn', 2: 'max_turns', 3: 'aborted', 4: 'tool_error', 5: 'api_error',
   6: 'tool_loop', 7: 'checkpoint_budget_exhausted', 8: 'checkpoint_resource_limit',
   9: 'budget', 10: 'backgrounded',
+};
+const TRANSCRIPT_OUTCOMES = { 0: 'none', 1: 'written', 2: 'failed' };
+const TRANSCRIPT_ERRORS = {
+  0: null, 1: 'permission_denied', 2: 'no_space', 3: 'path_not_found',
+  4: 'path_too_long', 5: 'lock_busy', 6: 'out_of_memory', 7: 'io_error',
 };
 const API_KEY_ENV = {
   anthropic: ['ANTHROPIC_API_KEY'],
@@ -486,6 +491,10 @@ class Session {
       inputAccepted: outcome.inputAccepted,
       inputAdopted: outcome.inputAdopted,
       modelError: active.state.modelError,
+      transcriptOutcome: TRANSCRIPT_OUTCOMES[outcome.transcriptOutcomeCode] || String(outcome.transcriptOutcomeCode),
+      transcriptError: Object.hasOwn(TRANSCRIPT_ERRORS, outcome.transcriptErrorCode)
+        ? TRANSCRIPT_ERRORS[outcome.transcriptErrorCode]
+        : String(outcome.transcriptErrorCode),
     });
   }
 

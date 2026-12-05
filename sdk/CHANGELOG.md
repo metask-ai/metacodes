@@ -15,6 +15,22 @@ empty `### Migration`.
 
 ## Unreleased
 
+### Added
+
+- ABI revision 31. The Transcript table grows from 40 to 48 bytes and appends
+  `delete_session` (offset 40), which removes a saved session directory for
+  `{"cwd","session_id"}` using the same strict 24-hex id validation as
+  `read_messages`, refuses symlinks without following them, and rejects
+  deletion of a session currently open in the Runtime with
+  `LOGICAL_SESSION_CONFLICT` (`session_open`).
+- `RunResultV1` (offsets 48/52), `CompactResultV1` (offsets 56/60) and
+  `session_control->describe`'s `transcript` object report each transcript
+  flush's outcome (`written`/`failed`) and error category
+  (`permission_denied`, `no_space`, `path_not_found`, `path_too_long`,
+  `lock_busy`, `out_of_memory`, `io_error`), covering `run_input`,
+  `run_input_constrained`, `compact`, `rewind_to_user_message`,
+  `rollback_for_retry`, `append_input`, `run_shell`, and `initialize`.
+
 ### Fixed
 
 - 0.19.0 was never released. Its tag, `agentcore-v0.19.0`, is on a commit
@@ -23,6 +39,16 @@ empty `### Migration`.
   release workflow refused to draft it. 0.19.1 carries the changes listed
   under 0.19.0 and that later change; a Host moving from 0.18.0 follows the
   0.19.0 notes, migration included.
+
+### Migration
+
+- Pin the revision-31 library, manifest, header and SDK together; a
+  revision-30 (or earlier) consumer is refused at discovery.
+- A hand-written Transcript table declaration expects 48 bytes and appends
+  `delete_session` at offset 40.
+- `RunResultV1` (72 bytes) and `CompactResultV1` (88 bytes) keep their sizes
+  and replace one reserved word with `transcript_outcome_code` and
+  `transcript_error_code` (offsets 48/52 and 56/60).
 
 ## 0.19.0 — 2026-12-05
 

@@ -1,7 +1,7 @@
 # AgentCore SDK
 
 This directory contains source-free host bindings for the experimental AgentCore
-C ABI v1 revision 30.
+C ABI v1 revision 31.
 
 The negotiated Session Control tail provides optional `initialize`, with a
 separate 48-byte SessionInitializeConfigV1 referencing exactly one existing

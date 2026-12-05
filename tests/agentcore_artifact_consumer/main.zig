@@ -21,7 +21,7 @@ fn readGoal(
 }
 
 comptime {
-    if (wire.ABI_REVISION != 30 or
+    if (wire.ABI_REVISION != 31 or
         wire.MAX_STREAM_RETRY_BUDGET_V1 != 8 or
         wire.MAX_CREDENTIAL_BYTES_V1 != 16 * 1024 or
         wire.MAX_SUBMITTED_INPUTS_V1 != 64 or
@@ -1384,7 +1384,7 @@ pub fn main(init: std.process.Init) !void {
     try expectStatus(.ok, api.runtime().destroy()(runtime, &diagnostic), diagnostic);
     runtime = null;
 
-    std.debug.print("AgentCore source-free consumer: Revision 30 Agent Runtime, runtime settings, auth status, login and logout, provider configuration, model offers, agents and MCP configuration, saved sessions, knowledge graph status and teamwork snapshots, stream retry budget, rewind to a user message, credential rotation, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
+    std.debug.print("AgentCore source-free consumer: Revision 31 Agent Runtime, runtime settings, auth status, login and logout, provider configuration, model offers, agents and MCP configuration, saved sessions, knowledge graph status and teamwork snapshots, stream retry budget, rewind to a user message, credential rotation, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
 }
 
 /// Revision 25 (#336): one Session's provider credential, rotated twice
@@ -1654,6 +1654,13 @@ fn exerciseHistory(a: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHan
     try expectStatus(.ok, api.transcript().listSessions()(runtime, sdk.bytesView(request.written()), &out, &diagnostic), diagnostic);
     const sessions = try authJson(a, api, &out);
     if (sessions.object.get("sessions").? != .array) return error.SessionsNotListed;
+    var delete_request: std.Io.Writer.Allocating = .init(a);
+    try delete_request.writer.writeAll("{\"cwd\":");
+    try std.json.Stringify.value(workspace, .{}, &delete_request.writer);
+    try delete_request.writer.writeAll(",\"session_id\":\"../escape\"}");
+    try expectStatus(.invalid_argument, api.transcript().deleteSession()(runtime, sdk.bytesView(delete_request.written()), &out, &diagnostic), diagnostic);
+    const delete_missing = try authJson(a, api, &out);
+    if (!std.mem.eql(u8, delete_missing.object.get("error").?.string, "session_not_found")) return error.TranscriptDeleteNotRefused;
     try expectStatus(.ok, api.kg().status()(runtime, sdk.bytesView(request.written()), &out, &diagnostic), diagnostic);
     const kg = try authJson(a, api, &out);
     if (kg.object.get("ready").? != .bool) return error.KgStatusMissing;
