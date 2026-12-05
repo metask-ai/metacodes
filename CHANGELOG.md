@@ -510,6 +510,18 @@ status, compatibility boundaries, and entry points are defined by
   any level as before. An unset level reads "not set (the route's default)".
   The web and daemon `effort` verb applies the same check.
 
+- **A signal no longer cuts short the time a stopped command gets to clean
+  up (#1029).** On POSIX, metacodes stops a command by sending TERM, waiting a
+  grace period and then sending KILL: 50 ms for a captured command that timed
+  out, was cancelled or hit its output cap; 200 ms for MCP and LSP servers it
+  shuts down, background jobs and tool subprocesses; 2 s for out-of-process
+  teammates when the lead shuts its team down. std.Io's handlers and the
+  REPL's terminal-resize handler do not restart interrupted calls. A signal
+  that reached the waiting thread ended the wait early, so KILL followed
+  within a few milliseconds, and each signal counted as 50 ms of a teammate's
+  2 s. A command or teammate that handles TERM was killed before it could
+  finish. The wait now lasts the whole grace period.
+
 - **Large subprocess input no longer blocks capture deadlines or output.**
   Hooks and other capture callers feed stdin while collecting stdout and
   stderr, so a child that ignores input can still time out or be cancelled,
