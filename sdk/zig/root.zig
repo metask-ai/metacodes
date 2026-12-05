@@ -489,16 +489,6 @@ pub const SessionControlApi = struct {
         return self.raw.export_state;
     }
 
-    pub fn ephemeralQuery(self: SessionControlApi) ?types.SessionJsonRequestFnV1 {
-        if (self.raw.struct_size < @offsetOf(types.SessionControlApiV1, "ephemeral_query") + @sizeOf(?types.SessionJsonRequestFnV1)) return null;
-        return self.raw.ephemeral_query;
-    }
-
-    pub fn abortEphemeralQuery(self: SessionControlApi) ?types.SessionJsonRequestFnV1 {
-        if (self.raw.struct_size < @offsetOf(types.SessionControlApiV1, "abort_ephemeral_query") + @sizeOf(?types.SessionJsonRequestFnV1)) return null;
-        return self.raw.abort_ephemeral_query;
-    }
-
     pub fn rollbackForRetry(self: SessionControlApi) ?types.SessionJsonRequestFnV1 {
         if (self.raw.struct_size < @offsetOf(types.SessionControlApiV1, "rollback_for_retry") + @sizeOf(?types.SessionJsonRequestFnV1)) return null;
         return self.raw.rollback_for_retry;
@@ -755,16 +745,12 @@ pub const ModelsApi = struct {
     pub fn usageQuota(self: ModelsApi) types.JsonRequestFnV1 {
         return self.raw.usage_quota.?;
     }
-    pub fn bindSelection(self: ModelsApi) ?types.JsonRequestFnV1 {
-        if (self.raw.struct_size < @offsetOf(types.ModelsApiV1, "bind_selection") + @sizeOf(?types.JsonRequestFnV1)) return null;
-        return self.raw.bind_selection;
-    }
 };
 
 fn validateModelsApi(raw: ?*const types.ModelsApiV1) bool {
     const api = raw orelse return false;
     if (@intFromPtr(api) % @alignOf(types.ModelsApiV1) != 0) return false;
-    return api.struct_size >= @offsetOf(types.ModelsApiV1, "bind_selection") and api.struct_size % @alignOf(types.ModelsApiV1) == 0 and api.reserved0 == 0 and
+    return api.struct_size == @sizeOf(types.ModelsApiV1) and api.reserved0 == 0 and
         api.list_offers != null and api.validate_selection != null and
         api.resolve_selection != null and api.usage_quota != null;
 }

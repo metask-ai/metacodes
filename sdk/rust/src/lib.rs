@@ -398,26 +398,6 @@ impl SessionControlApi {
         unsafe { ptr::addr_of!((*self.raw.as_ptr()).export_state).read() }
     }
 
-    pub fn ephemeral_query(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
-        if (self.table().struct_size as usize)
-            < std::mem::offset_of!(raw::metask_agentcore_session_control_api_v1, ephemeral_query)
-                + size_of::<raw::metask_agentcore_session_json_request_fn_v1>()
-        {
-            return None;
-        }
-        unsafe { ptr::addr_of!((*self.raw.as_ptr()).ephemeral_query).read() }
-    }
-
-    pub fn abort_ephemeral_query(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
-        if (self.table().struct_size as usize)
-            < std::mem::offset_of!(raw::metask_agentcore_session_control_api_v1, abort_ephemeral_query)
-                + size_of::<raw::metask_agentcore_session_json_request_fn_v1>()
-        {
-            return None;
-        }
-        unsafe { ptr::addr_of!((*self.raw.as_ptr()).abort_ephemeral_query).read() }
-    }
-
     pub fn rollback_for_retry(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
         if (self.table().struct_size as usize)
             < std::mem::offset_of!(raw::metask_agentcore_session_control_api_v1, rollback_for_retry)
@@ -695,15 +675,6 @@ impl ModelsApi {
     pub fn usage_quota(self) -> raw::metask_agentcore_json_request_fn_v1 {
         self.table().usage_quota
     }
-    pub fn bind_selection(self) -> raw::metask_agentcore_json_request_fn_v1 {
-        if (self.table().struct_size as usize)
-            < std::mem::offset_of!(raw::metask_agentcore_models_api_v1, bind_selection)
-                + size_of::<raw::metask_agentcore_json_request_fn_v1>()
-        {
-            return None;
-        }
-        unsafe { ptr::addr_of!((*self.raw.as_ptr()).bind_selection).read() }
-    }
 }
 
 unsafe fn validate_models_api(ptr: *const raw::metask_agentcore_models_api_v1) -> bool {
@@ -713,10 +684,7 @@ unsafe fn validate_models_api(ptr: *const raw::metask_agentcore_models_api_v1) -
         return false;
     }
     let table = unsafe { &*ptr };
-    table.struct_size as usize
-        >= std::mem::offset_of!(raw::metask_agentcore_models_api_v1, bind_selection)
-        && (table.struct_size as usize) % std::mem::align_of::<raw::metask_agentcore_models_api_v1>()
-            == 0
+    table.struct_size as usize == size_of::<raw::metask_agentcore_models_api_v1>()
         && table.reserved0 == 0
         && table.list_offers.is_some()
         && table.validate_selection.is_some()
@@ -1538,7 +1506,7 @@ mod tests {
         );
         assert_eq!(
             size_of::<raw::metask_agentcore_session_control_api_v1>(),
-            184
+            168
         );
         assert_eq!(size_of::<SessionControlPrefixV1>(), 144);
         assert_eq!(

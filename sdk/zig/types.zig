@@ -1752,8 +1752,6 @@ pub const SessionControlApiV1 = extern struct {
     append_input: ?SessionAppendInputFnV1,
     initialize: ?SessionInitializeFnV1 = null,
     export_state: ?SessionExportCheckpointFnV1 = null,
-    ephemeral_query: ?SessionJsonRequestFnV1 = null,
-    abort_ephemeral_query: ?SessionJsonRequestFnV1 = null,
     rollback_for_retry: ?SessionJsonRequestFnV1 = null,
 };
 
@@ -1859,7 +1857,6 @@ pub const ModelsApiV1 = extern struct {
     validate_selection: ?JsonRequestFnV1,
     resolve_selection: ?JsonRequestFnV1,
     usage_quota: ?JsonRequestFnV1,
-    bind_selection: ?JsonRequestFnV1,
 };
 
 pub const AgentsApiV1 = extern struct {
@@ -1960,11 +1957,9 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(RunConstraintsV1));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(RequestBoundV1));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(RunConstraintsV1, "on_request"));
-    try std.testing.expectEqual(@as(usize, 184), @sizeOf(SessionControlApiV1));
+    try std.testing.expectEqual(@as(usize, 168), @sizeOf(SessionControlApiV1));
     try std.testing.expectEqual(@as(usize, 152), @offsetOf(SessionControlApiV1, "export_state"));
-    try std.testing.expectEqual(@as(usize, 160), @offsetOf(SessionControlApiV1, "ephemeral_query"));
-    try std.testing.expectEqual(@as(usize, 168), @offsetOf(SessionControlApiV1, "abort_ephemeral_query"));
-    try std.testing.expectEqual(@as(usize, 176), @offsetOf(SessionControlApiV1, "rollback_for_retry"));
+    try std.testing.expectEqual(@as(usize, 160), @offsetOf(SessionControlApiV1, "rollback_for_retry"));
     try std.testing.expectEqual(@as(usize, 144), @offsetOf(SessionControlApiV1, "initialize"));
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(SessionInitializeConfigV1));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(SessionInitializeConfigV1, "initial_goal_json"));
@@ -2004,8 +1999,7 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 48), @offsetOf(ProviderApiV1, "probe"));
     try std.testing.expectEqual(@as(usize, 96), @offsetOf(ApiV1, "models"));
     try std.testing.expectEqual(@as(usize, 104), @offsetOf(ApiV1, "agents"));
-    try std.testing.expectEqual(@as(usize, 48), @sizeOf(ModelsApiV1));
-    try std.testing.expectEqual(@as(usize, 40), @offsetOf(ModelsApiV1, "bind_selection"));
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(ModelsApiV1));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(AgentsApiV1));
     try std.testing.expectEqual(@as(usize, 96), @offsetOf(McpApiV1, "logout"));
     try std.testing.expectEqual(@as(usize, 104), @offsetOf(McpApiV1, "connect_configured"));

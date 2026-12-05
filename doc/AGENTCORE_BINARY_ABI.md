@@ -224,14 +224,14 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 16 | `buffer_release` | non-null function |
 | 24 | `runtime` | non-null 40-byte table |
 | 32 | `session` | non-null 72-byte default table; 80-byte negotiated extension |
-| 40 | `session_control` | non-null 144-byte default table; 184-byte negotiated extension |
+| 40 | `session_control` | non-null 144-byte default table; 168-byte negotiated extension |
 | 48 | `skill` | non-null 40-byte table |
 | 56 | `mcp` | non-null 112-byte table |
 | 64 | `goal` | non-null 40-byte table |
 | 72 | `team` | non-null 40-byte table |
 | 80 | `auth` | non-null 80-byte table |
 | 88 | `provider` | non-null 56-byte table |
-| 96 | `models` | non-null 40-byte default table; 48-byte negotiated extension |
+| 96 | `models` | non-null 40-byte table |
 | 104 | `agents` | non-null 16-byte table |
 | 112 | `transcript` | non-null 40-byte table |
 | 120 | `jobs` | non-null 56-byte table |
@@ -252,7 +252,7 @@ these mandatory slots in this order:
 | Team | `describe`, `poll`, `deliver_message`, `read_inbox` |
 | Auth | `status`, `begin_login`, `poll_login`, `submit_login_input`, `complete_login`, `cancel_login`, `release_login`, `logout`, `import_token_response` |
 | Provider | `list`, `describe`, `add_custom`, `remove_custom`, `set_default`, `probe` |
-| Models | `list_offers`, `validate_selection`, `resolve_selection`, `usage_quota`, `bind_selection` (extension profile only) |
+| Models | `list_offers`, `validate_selection`, `resolve_selection`, `usage_quota` |
 | Agents | `list` |
 | Transcript | `list_sessions`, `read_messages`, `resolve_session_id`, `import_session` |
 | Jobs | `list`, `describe`, `cancel`, `take_due`, `list_tasks`, `stop_all` |
@@ -1826,7 +1826,7 @@ Support is discovered through Revision 30 itself (the slot is mandatory);
 ### Retry
 
 `session_control->rollback_for_retry(session, request_json, out_result_json,
-out_error)` (extension profile, offset 176) is the history half of the CLI's
+out_error)` (extension profile, offset 160) is the history half of the CLI's
 `/retry`, through the same `Conversation.rollbackToLastUser`: it keeps the last
 record whose role is user, whatever wrote it (a prompt, a tool result, Host
 text), and drops everything after it, clamping the compact boundary as
@@ -1838,34 +1838,6 @@ record is `no_user_message` (`INVALID_STATE`) and changes nothing; it is an
 idle mutation, BUSY otherwise. The must-read-first record is kept, as `/retry`
 keeps it: only assistant records follow the kept one. The durable usage is
 re-measured and a persisted transcript rewritten.
-
-### Aside queries
-
-`session_control->ephemeral_query(session, request_json, out_result_json,
-out_error)` (extension profile, offset 160) is the CLI's `/btw` and `/recap`,
-through the same `ephemeral_query.buildPrompt` and `ephemeral_query.run`. The
-request is `{"kind":"side_question","question"}` or `{"kind":"recap"}`; the
-result is `{"text"}`. The Session's in-memory Conversation is flattened (Host
-text labelled `Host`) under the CLI's prompt, and one sub-agent turn
-(`max_turns` 1, agent depth 1, no system prompt or first-turn context of the
-Session's own) answers it with the Session's provider, tool definitions and
-permission context, the inputs the CLI passes. A tool call that needs
-approval is denied, as for a background sub-agent: the turn has no Host UI.
-
-Nothing is recorded: the Conversation, `message_count`, transcript,
-checkpoint state and `last_run_id` are unchanged, no event is delivered, and
-the turn's usage is not added to the Session's, as the CLI does not add it. It
-is an idle mutation: BUSY while a Run, compact, checkpoint or other mutation is
-in progress. An empty question is `empty_question` (`INVALID_ARGUMENT`), a
-recap of fewer than two records `not_enough_conversation` (`INVALID_STATE`);
-neither sends a request. A turn that does not finish is `query_failed` with
-its `cause`.
-
-`session_control->abort_ephemeral_query(session, request_json,
-out_result_json, out_error)` (offset 168) stops the query in progress, from any
-thread, as Ctrl+C stops `/btw`: it signals the turn and cancels the provider
-request. The request is `{}`; the result `{"aborted"}` is false when no query
-was running. The stopped query returns `query_failed`.
 
 ### Edit and rerun
 
@@ -3099,7 +3071,7 @@ by its id. A model is named by its provider's id and its request id, as
 | `describe(runtime, request_json, out_result_json, out_error)` | `{"provider": "<id or alias>"}` | `list`'s head with `"provider"`, one entry of `providers` |
 | `add_custom(runtime, request_json, api_key, out_result_json, out_error)` | `{"id","replace":false,"dry_run":false,"display_name","subscription_plan","auth":"bearer"\|"header:<name>"\|"header:<name>:<prefix>","key_env","dialect","base_url","channels":[{"protocol","base_url"}],"models":[{"id","display_name","context_window","max_output_tokens"}],"expected_revision"}` | `{"dry_run":false,"id","replaced","config_path","config_revision","channels","models","key_stored","key_error","key_path","had_stored_key"}`; a dry run `{"dry_run":true,"id","config_path","existing","stored_key","auth","probe_target","channels","models"}` |
 | `remove_custom(runtime, request_json, out_result_json, out_error)` | `{"provider","expected_revision"}` | `{"provider","config_path","config_revision","definition","settings","default_forgotten","key":{"path","removed","left"},"login":{"path","removed","left"}}` |
-| `set_default(runtime, request_json, out_result_json, out_error)` | `{"provider","model","offer_id","effort","expected_revision"}`; a null `provider` clears it | `{"config_path","config_revision","cleared","default": null \| {"provider","model","offer_id","effort","resolved"}}` |
+| `set_default(runtime, request_json, out_result_json, out_error)` | `{"provider","model","effort","expected_revision"}`; a null `provider` clears it | `{"config_path","config_revision","cleared","default": null \| {"provider","model","effort","resolved"}}` |
 | `probe(runtime, request_json, api_key, out_result_json, out_error)` | `{"provider","base_url","channels":[{"protocol","base_url"}],"auth"}` | `{"auth","key_from","results":[{"label","protocol","base_url","url","outcome","status","cause","models":[{"id","name","context_window","max_output_tokens"}],"dropped"}]}` |
 
 `list` reports every provider the registry offers: the built-in ones, the
@@ -3129,10 +3101,6 @@ revoked); a built-in provider is `builtin_id`.
 
 `set_default` stores the `/model` default on one of the provider's models,
 with `effort` as its `reasoning_effort`, after the catalog accepts the choice.
-With `offer_id` it stores that offer, the one the user picked: one provider can
-serve a model on several offers (another protocol, another pooled credential),
-and `model` alone takes the first that matches. An `offer_id` the provider does
-not serve is `unknown_offer`. Every `default` names its `offer_id`.
 It changes no running Session: a Session reads the default when it starts,
 and `session_control.set_model` changes a running one.
 
@@ -3170,10 +3138,9 @@ running Session's model; this table only reads and checks.
 | Slot | Request | Result |
 |---|---|---|
 | `list_offers(runtime, request_json, out_result_json, out_error)` | `{"provider","search","protocol","capability","offset","limit","refresh":false}` | `{"config_warning","shadowed_notice","catalog_revision","refresh": null \| {"provider":"metask","outcome","reason"},"total","truncated","offers":[…]}`; each offer is `{"offer_id","offer_revision","provider","channel","model","display_name","canonical_model","upstream_model","protocol","endpoint","region","plan","availability","health","default","limits":{"context_window","max_input_tokens","max_output_tokens"},"capabilities":{…},"price","controls":[{"id","label","kind","values","min","max","default","confirmation_required","warning"}]}` |
-| `validate_selection(runtime, request_json, out_result_json, out_error)` | `{"provider","model","offer_id","effort"}` | `{"valid","reason","control","offer","effective_controls","cleared","warnings","requires_confirmation"}` |
+| `validate_selection(runtime, request_json, out_result_json, out_error)` | `{"provider","model","effort"}` | `{"valid","reason","control","offer","effective_controls","cleared","warnings","requires_confirmation"}` |
 | `resolve_selection(runtime, request_json, out_result_json, out_error)` | `{"input","provider"}` | `{"input","tier","model","effort","resolved","ambiguous","matches"}` |
 | `usage_quota(runtime, request_json, out_result_json, out_error)` | `{"status","body","offset_minutes"}` | `{"refusal","resets_at","wait_ms","kind","detail"}` |
-| `bind_selection(runtime, request_json, out_result_json, out_error)` | `{"offer_id","offer_revision"}` | `session_control->set_route`'s request: `{"provider_kind_code","protocol_kind_code","base_url","api_key","model","auth_scheme","dialect"}` |
 
 `list_offers` filters by provider (id or alias), a substring of the model's
 names (`search`), protocol and a capability every offer must support
@@ -3194,9 +3161,8 @@ a Metask sign-in (`complete_login`) listed. A model a Host shows from
 `list_offers` is therefore one it can validate, resolve and store as the
 default. A Metask `logout` drops that listing.
 
-`validate_selection` checks a provider's model, or with `offer_id` that
-offer, and a reasoning effort the way a commit would: `valid` false with
-`reason` `unknown_model` (`unknown_offer` for an `offer_id`), an unavailable
+`validate_selection` checks a provider's model and a reasoning effort the way
+a commit would: `valid` false with `reason` `unknown_model`, an unavailable
 route's reason, or `unsupported_by_offer` / `invalid_value` naming the
 `control`. A valid choice reports the controls in effect, the ones the offer
 dropped, its warnings and whether it wants the user's confirmation.
@@ -3214,24 +3180,6 @@ Messages and Chat routes) and `matches` lists them all.
 (`limit_reached` with its reset time, or `not_included`) and the text the CLI
 shows for it, in the zone `offset_minutes` east of UTC (the local zone when
 absent). Any other answer has a null `refusal`.
-
-`bind_selection` turns an offer a Host listed into the route the CLI's `/model`
-commit moves a session onto, through the same code: the provider's stored
-sign-in (refreshed and written back when stale), its credential pool, the key
-stored for it, then the environment, and the offer's endpoint, protocol,
-request model, authentication header and dialect. The Host passes the result
-to `session_control->set_route` unread. The slot is in the models table of the
-extension discovery profile only (48 bytes, at offset 40); the argument-1
-table stays 40 bytes, so probe `struct_size` first. An offer the catalog does
-not hold is `unknown_offer`, one whose `offer_revision` changed is
-`stale_offer` (`CONFIG_CONFLICT`; list again), a provider with no usable
-credential is `no_credential`, and one whose only credential is a sign-in that
-could not be renewed is `oauth_login_invalid` with its `cause`. An offer no
-ABI provider code can carry (Bedrock) is `unbindable_offer`.
-
-The result carries the credential. It never reaches a log or a diagnostic, and
-like every library-owned buffer it is zeroed by `buffer_release`; the Host
-wipes its own copies, as it does the `set_route` request it builds.
 
 ### MCP, Skill and agent management
 
@@ -3423,15 +3371,13 @@ item stays opaque). Messages before `compact_boundary` were summarized into
 
 The explicit extension discovery profile exposes optional
 `session_control->initialize(runtime, config, callbacks, out_session,
-out_restore_report_json, out_error)` at offset 144 of the 184-byte Session
+out_restore_report_json, out_error)` at offset 144 of the 168-byte Session
 Control table. Discovery argument 1 still exposes exactly 144 bytes; an old
 library can omit the new slot. Probe its size before reading it. The original
 64-byte `SessionRestoreConfigV1` and default restore's lack of transcript writes
 are unchanged. The other optional tail slots are `export_state`, at offset 152,
 with the existing checkpoint export signature, config, result and sink
-ownership, and the JSON slots `ephemeral_query` (160),
-`abort_ephemeral_query` (168) and `rollback_for_retry` (176) described in
-"Aside queries" and "Retry".
+ownership, and the JSON slot `rollback_for_retry` at offset 160 ("Retry").
 
 `export_checkpoint` retains schema 1 byte for byte: it deliberately saves the
 model projection, folding the compact summary into a message and omitting hidden
@@ -3939,15 +3885,14 @@ An unknown provider or protocol is `unknown_provider` or `unknown_protocol`.
 `auth_scheme` is how the credential is presented: `bearer`, `header:<name>`,
 `header:<name>:<prefix>` or `signed:<adapter>` (`invalid_auth_scheme`
 otherwise); absent keeps the historical `authorization: Bearer` bytes.
-`dialect` is the offer's vendor declaration,
-`{"route","model","request_profile"}`; absent declares none. Both come from
-`models->bind_selection`, and a route without them sends the bytes it sent
-before.
+`dialect` is the vendor declaration of the route and its model,
+`{"route","model","request_profile"}`; absent declares none. A route without
+either sends the bytes it sent before.
 
 `SessionHostConfigV1` carries neither field. A Host that creates or restores a
-Session on an offer that needs them calls `set_route` with the bound route
+Session on a route that needs them calls `set_route` with the full route
 before the Session's first Run; the Session is idle then, and the first
-request already carries the offer's header and dialect.
+request already carries the header and dialect.
 
 `set_additional_directories` replaces the directories beside the workspace
 root that the Session may edit without asking (the CLI's `--add-dir` and

@@ -1416,8 +1416,6 @@ typedef struct metask_agentcore_session_control_api_v1 {
     metask_agentcore_session_append_input_fn_v1 append_input;
     metask_agentcore_session_initialize_fn_v1 initialize;
     metask_agentcore_session_export_checkpoint_fn_v1 export_state;
-    metask_agentcore_session_json_request_fn_v1 ephemeral_query;
-    metask_agentcore_session_json_request_fn_v1 abort_ephemeral_query;
     metask_agentcore_session_json_request_fn_v1 rollback_for_retry;
 } metask_agentcore_session_control_api_v1;
 
@@ -1500,8 +1498,6 @@ typedef struct metask_agentcore_models_api_v1 {
     metask_agentcore_json_request_fn_v1 validate_selection;
     metask_agentcore_json_request_fn_v1 resolve_selection;
     metask_agentcore_json_request_fn_v1 usage_quota;
-    /* Extension table only (ABI_V1_EXTENSIONS); check struct_size first. */
-    metask_agentcore_json_request_fn_v1 bind_selection;
 } metask_agentcore_models_api_v1;
 
 typedef struct metask_agentcore_agents_api_v1 {
@@ -1735,8 +1731,7 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
            api->provider->probe != (metask_agentcore_json_keyed_request_fn_v1)0 &&
            api->models != (const metask_agentcore_models_api_v1 *)0 &&
            ((uintptr_t)api->models % sizeof(void *)) == 0 &&
-           api->models->struct_size >= offsetof(metask_agentcore_models_api_v1, bind_selection) &&
-           (api->models->struct_size % sizeof(void *)) == 0 &&
+           api->models->struct_size == sizeof(*api->models) &&
            api->models->reserved0 == 0 &&
            api->models->list_offers != (metask_agentcore_json_request_fn_v1)0 &&
            api->models->validate_selection != (metask_agentcore_json_request_fn_v1)0 &&
@@ -1894,11 +1889,9 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_run_constraints_v1, 72);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_request_bound_v1, 24);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_api_v1, run_input_constrained, 72);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_constraints_v1, on_request, 32);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_control_api_v1, 184);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_control_api_v1, 168);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, export_state, 152);
-METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, ephemeral_query, 160);
-METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, abort_ephemeral_query, 168);
-METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, rollback_for_retry, 176);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, rollback_for_retry, 160);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_initialize_config_v1, 48);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_initialize_config_v1, initial_goal_json, 24);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_initialize_config_v1, restore_transcript, 40);
@@ -1912,8 +1905,7 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_goal_set_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_goal_update_v1, 64);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_auth_api_v1, 80);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_provider_api_v1, 56);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_models_api_v1, 48);
-METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_models_api_v1, bind_selection, 40);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_models_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_agents_api_v1, 16);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_transcript_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_jobs_api_v1, 56);

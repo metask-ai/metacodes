@@ -2782,14 +2782,12 @@ pub struct metask_agentcore_session_control_api_v1 {
     pub append_input: metask_agentcore_session_append_input_fn_v1,
     pub initialize: metask_agentcore_session_initialize_fn_v1,
     pub export_state: metask_agentcore_session_export_checkpoint_fn_v1,
-    pub ephemeral_query: metask_agentcore_session_json_request_fn_v1,
-    pub abort_ephemeral_query: metask_agentcore_session_json_request_fn_v1,
     pub rollback_for_retry: metask_agentcore_session_json_request_fn_v1,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of metask_agentcore_session_control_api_v1"]
-        [::std::mem::size_of::<metask_agentcore_session_control_api_v1>() - 184usize];
+        [::std::mem::size_of::<metask_agentcore_session_control_api_v1>() - 168usize];
     ["Alignment of metask_agentcore_session_control_api_v1"]
         [::std::mem::align_of::<metask_agentcore_session_control_api_v1>() - 8usize];
     ["Offset of field: metask_agentcore_session_control_api_v1::struct_size"]
@@ -2853,12 +2851,8 @@ const _: () = {
         [::std::mem::offset_of!(metask_agentcore_session_control_api_v1, initialize) - 144usize];
     ["Offset of field: metask_agentcore_session_control_api_v1::export_state"]
         [::std::mem::offset_of!(metask_agentcore_session_control_api_v1, export_state) - 152usize];
-    ["Offset of field: metask_agentcore_session_control_api_v1::ephemeral_query"]
-        [::std::mem::offset_of!(metask_agentcore_session_control_api_v1, ephemeral_query) - 160usize];
-    ["Offset of field: metask_agentcore_session_control_api_v1::abort_ephemeral_query"]
-        [::std::mem::offset_of!(metask_agentcore_session_control_api_v1, abort_ephemeral_query) - 168usize];
     ["Offset of field: metask_agentcore_session_control_api_v1::rollback_for_retry"]
-        [::std::mem::offset_of!(metask_agentcore_session_control_api_v1, rollback_for_retry) - 176usize];
+        [::std::mem::offset_of!(metask_agentcore_session_control_api_v1, rollback_for_retry) - 160usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -3091,12 +3085,11 @@ pub struct metask_agentcore_models_api_v1 {
     pub validate_selection: metask_agentcore_json_request_fn_v1,
     pub resolve_selection: metask_agentcore_json_request_fn_v1,
     pub usage_quota: metask_agentcore_json_request_fn_v1,
-    pub bind_selection: metask_agentcore_json_request_fn_v1,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of metask_agentcore_models_api_v1"]
-        [::std::mem::size_of::<metask_agentcore_models_api_v1>() - 48usize];
+        [::std::mem::size_of::<metask_agentcore_models_api_v1>() - 40usize];
     ["Alignment of metask_agentcore_models_api_v1"]
         [::std::mem::align_of::<metask_agentcore_models_api_v1>() - 8usize];
     ["Offset of field: metask_agentcore_models_api_v1::struct_size"]
@@ -3111,8 +3104,6 @@ const _: () = {
         [::std::mem::offset_of!(metask_agentcore_models_api_v1, resolve_selection) - 24usize];
     ["Offset of field: metask_agentcore_models_api_v1::usage_quota"]
         [::std::mem::offset_of!(metask_agentcore_models_api_v1, usage_quota) - 32usize];
-    ["Offset of field: metask_agentcore_models_api_v1::bind_selection"]
-        [::std::mem::offset_of!(metask_agentcore_models_api_v1, bind_selection) - 40usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

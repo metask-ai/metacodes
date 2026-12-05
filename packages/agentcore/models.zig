@@ -13,12 +13,6 @@ const registry_mod = ai.provider.registry;
 const controls_mod = ai.provider.controls;
 const offer_mod = ai.provider.offer;
 const ids = ai.provider.ids;
-const selection_credentials = ai.api.selection_credentials;
-const runtime_binding = ai.provider.runtime_binding;
-const provider_oauth = ai.provider.oauth;
-const oauth_exchange = ai.api.oauth_exchange;
-const credential = ai.provider.credential;
-const session_route = @import("session_route.zig");
 const model_tiers = ai.api.model_tiers;
 const codex_usage = ai.api.codex_usage;
 const types = ai.types;
@@ -44,8 +38,7 @@ const ListRequest = struct {
 
 const ValidateRequest = struct {
     provider: []const u8,
-    model: ?[]const u8 = null,
-    offer_id: ?[]const u8 = null,
+    model: []const u8,
     effort: ?[]const u8 = null,
 };
 
@@ -264,13 +257,8 @@ pub fn validateSelection(request_json: []const u8, failure: *Failure) Error![]u8
         return provider.invalid(failure, "unknown_provider", &.{.{ .key = "provider", .value = request.provider }});
     var out = Writer.init();
     defer out.deinit();
-    if (request.model == null and request.offer_id == null) return provider.invalid(failure, "missing_model", &.{});
-    const found = if (request.offer_id) |offer_id|
-        provider.findOfferById(catalog.host, profile.id, offer_id)
-    else
-        provider.findOffer(catalog.host, profile.id, request.model.?);
-    const offer = found orelse {
-        writeVerdict(&out, null, false, if (request.offer_id != null) "unknown_offer" else "unknown_model", null, null) catch return auth.outOfMemory(failure);
+    const offer = provider.findOffer(catalog.host, profile.id, request.model) orelse {
+        writeVerdict(&out, null, false, "unknown_model", null, null) catch return auth.outOfMemory(failure);
         return out.finish() catch auth.outOfMemory(failure);
     };
     var candidate = selection_mod.RuntimeSelection.pinned(offer.offer_id, offer.offer_revision, .session);
@@ -446,87 +434,4 @@ fn writeQuota(out: *Writer, arena: std.mem.Allocator, request: QuotaRequest, now
     try out.raw(",\"detail\":");
     try out.optionalString(if (summary) |value| value.detail else null);
     try out.raw("}");
-}
-
-const BindRequest = struct {
-    offer_id: []const u8,
-    offer_revision: ids.OfferRevision,
-};
-
-const OAuthOutcome = struct {
-    token: ?[]u8 = null,
-    failure: ?anyerror = null,
-
-    fn deinit(self: *OAuthOutcome) void {
-        if (self.token) |token| provider_oauth.secureFree(allocator, token);
-    }
-};
-
-fn oauthToken(root: []const u8, built: *const ai.provider.profile.ProviderProfile, now: i64) OAuthOutcome {
-    if (!selection_credentials.servesOAuth(built)) return .{};
-    var session = provider_oauth.Session.initHome(allocator, root, built.id) catch return .{};
-    defer session.deinit();
-    const loaded = session.load() catch |err| return .{ .failure = err };
-    if (!loaded) return .{};
-    const token = selection_credentials.exchangeAccessToken(&session, built, allocator, auth.processIo(), now, oauth_exchange.EXCHANGE_TIMEOUT_MS) catch |err| return .{ .failure = err };
-    return .{ .token = token };
-}
-
-pub fn bindSelection(request_json: []const u8, failure: *Failure) Error![]u8 {
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const request = try provider.parse(BindRequest, arena, request_json, failure);
-    var catalog = try Catalog.init(failure, false);
-    defer catalog.deinit();
-    const offer_id = ids.OfferId.parse(request.offer_id) catch
-        return provider.invalid(failure, "unknown_offer", &.{.{ .key = "offer_id", .value = request.offer_id }});
-    const offer = catalog.host.kernel.catalogSnapshot().find(offer_id) orelse
-        return provider.invalid(failure, "unknown_offer", &.{.{ .key = "offer_id", .value = request.offer_id }});
-    if (offer.offer_revision != request.offer_revision)
-        return provider.reject(failure, wire.STATUS_CONFIG_CONFLICT, "the offer changed since it was listed", "stale_offer", &.{.{ .key = "offer_id", .value = request.offer_id }});
-    const now = time.nowUnix();
-    const profile = catalog.host.registry.findById(offer.provider_id);
-    var oauth: OAuthOutcome = if (profile) |built| oauthToken(catalog.root, built, now) else .{};
-    defer oauth.deinit();
-    var pool: selection_credentials.CredentialPool = .{};
-    pool.load(allocator, catalog.root, offer.provider_id, credential.EnvLookup.empty());
-    defer pool.deinit();
-    var stored = selection_credentials.StoredKey.load(allocator, catalog.root, offer.provider_id, oauth.token == null, .quiet);
-    defer stored.deinit();
-    const oauth_entry: ?credential.StoredEntry = if (oauth.token) |token| .{ .kind = selection_credentials.oauthKindOf(profile.?), .secret = token } else null;
-    const sources = selection_credentials.sources(&pool, &stored, oauth_entry, .{ .now_seconds = now });
-    var reference_buffer: [ids.MAX_SLUG_LEN]u8 = undefined;
-    const binding = runtime_binding.bindOffer(&catalog.host.registry, offer, sources, &reference_buffer, false) catch |err| return switch (err) {
-        error.MissingCredentials => if (oauth.failure) |cause|
-            provider.reject(failure, wire.STATUS_INVALID_STATE, "the provider's sign-in has lapsed; sign in again", "oauth_login_invalid", &.{ .{ .key = "provider", .value = offer.provider_id.slice() }, .{ .key = "cause", .value = @errorName(cause) } })
-        else
-            provider.reject(failure, wire.STATUS_INVALID_STATE, "no credential is available for the offer's provider", "no_credential", &.{.{ .key = "provider", .value = offer.provider_id.slice() }}),
-        else => provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "the offer cannot be bound to a route", "unbindable_offer", &.{.{ .key = "cause", .value = @errorName(err) }}),
-    };
-    const provider_code: u32 = switch (binding.transport) {
-        .anthropic => wire.PROVIDER_ANTHROPIC,
-        .openai => wire.PROVIDER_OPENAI,
-        .gemini => wire.PROVIDER_GEMINI,
-        .bedrock => return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "the offer cannot be bound to a route", "unbindable_offer", &.{.{ .key = "cause", .value = "UnsupportedProtocolTransport" }}),
-    };
-    const protocol_code: u32 = if (binding.transport == .openai and binding.openai_protocol == .responses) wire.OPENAI_PROTOCOL_RESPONSES else wire.PROTOCOL_DEFAULT;
-    const scheme = session_route.formatAuthScheme(arena, binding.auth_scheme) catch return auth.outOfMemory(failure);
-    var out = Writer.init();
-    defer out.deinit();
-    const escaped_max = 6 * (binding.secret.len + binding.endpoint_url.len + binding.request_model_id.len + scheme.len);
-    out.reserve(512 + escaped_max) catch return auth.outOfMemory(failure);
-    session_route.writeRouteWithKey(&out, .{
-        .provider_kind_code = provider_code,
-        .protocol_kind_code = protocol_code,
-        .base_url = binding.endpoint_url,
-        .api_key = binding.secret,
-        .model = binding.request_model_id,
-        .auth_scheme = scheme,
-        .dialect = binding.dialect,
-    }) catch {
-        out.wipe();
-        return auth.outOfMemory(failure);
-    };
-    return out.finishWiped() catch auth.outOfMemory(failure);
 }

@@ -637,7 +637,7 @@ const Cli = struct {
                 std.debug.print("error: a provider supports at most {d} models; remove extra --model entries or use fewer --probe results\n", .{sdk.protocol.MAX_PROVIDER_MODELS});
                 return 2;
             },
-            .unknown_provider, .invalid_display_name, .unknown_dialect, .invalid_auth, .unknown_protocol, .not_defined, .not_configured, .config_unavailable, .missing_model, .unknown_model, .invalid_effort, .selection_rejected, .unknown_offer => return kernelFailure(@tagName(refusal.@"error")),
+            .unknown_provider, .invalid_display_name, .unknown_dialect, .invalid_auth, .unknown_protocol, .not_defined, .not_configured, .config_unavailable, .missing_model, .unknown_model, .invalid_effort, .selection_rejected => return kernelFailure(@tagName(refusal.@"error")),
         }
     }
 
@@ -801,7 +801,7 @@ const Cli = struct {
                 std.debug.print("error: {s} cannot be an endpoint: {s}\n", .{ refusal.base_url orelse "", baseUrlWhy(refusal.problem orelse "") });
                 return 2;
             },
-            .revision_conflict, .lock_busy, .write_failed, .config_unreadable, .invalid_id, .no_models, .definition_unreadable, .rejected, .config_invalid, .exists, .not_found, .nothing_to_replace, .invalid_display_name, .unknown_dialect, .invalid_auth, .key_env, .unknown_protocol, .duplicate_protocol, .missing_protocol, .no_channels, .too_many_channels, .key_would_move, .too_many_models, .not_defined, .not_configured, .config_unavailable, .missing_model, .unknown_model, .invalid_effort, .selection_rejected, .unknown_offer => {
+            .revision_conflict, .lock_busy, .write_failed, .config_unreadable, .invalid_id, .no_models, .definition_unreadable, .rejected, .config_invalid, .exists, .not_found, .nothing_to_replace, .invalid_display_name, .unknown_dialect, .invalid_auth, .key_env, .unknown_protocol, .duplicate_protocol, .missing_protocol, .no_channels, .too_many_channels, .key_would_move, .too_many_models, .not_defined, .not_configured, .config_unavailable, .missing_model, .unknown_model, .invalid_effort, .selection_rejected => {
                 return kernelFailure(@tagName(refusal.@"error"));
             },
         }
@@ -823,7 +823,7 @@ const Cli = struct {
                         std.debug.print("error: {s} cannot be read ({s})\n", .{ refusal.path orelse "config.json", refusal.cause orelse "unreadable" });
                         return 1;
                     },
-                    .revision_conflict, .lock_busy, .write_failed, .unknown_provider, .invalid_id, .builtin_id, .no_models, .definition_unreadable, .rejected, .config_invalid, .exists, .not_found, .nothing_to_replace, .invalid_display_name, .unknown_dialect, .invalid_auth, .key_env, .unknown_protocol, .duplicate_protocol, .missing_address, .invalid_base_url, .missing_protocol, .no_channels, .too_many_channels, .key_would_move, .too_many_models, .not_defined, .not_configured, .config_unavailable, .missing_model, .unknown_model, .invalid_effort, .selection_rejected, .unknown_offer => {
+                    .revision_conflict, .lock_busy, .write_failed, .unknown_provider, .invalid_id, .builtin_id, .no_models, .definition_unreadable, .rejected, .config_invalid, .exists, .not_found, .nothing_to_replace, .invalid_display_name, .unknown_dialect, .invalid_auth, .key_env, .unknown_protocol, .duplicate_protocol, .missing_address, .invalid_base_url, .missing_protocol, .no_channels, .too_many_channels, .key_would_move, .too_many_models, .not_defined, .not_configured, .config_unavailable, .missing_model, .unknown_model, .invalid_effort, .selection_rejected => {
                         return kernelFailure(@tagName(refusal.@"error"));
                     },
                 }
@@ -917,7 +917,7 @@ const Cli = struct {
                     .lock_busy, .revision_conflict, .write_failed => {
                         return reportConfigFailure(refusal, self.command);
                     },
-                    .config_unreadable, .unknown_provider, .no_models, .definition_unreadable, .config_invalid, .exists, .not_found, .nothing_to_replace, .invalid_display_name, .unknown_dialect, .invalid_auth, .key_env, .unknown_protocol, .duplicate_protocol, .missing_address, .invalid_base_url, .missing_protocol, .no_channels, .too_many_channels, .key_would_move, .too_many_models, .not_defined, .config_unavailable, .missing_model, .unknown_model, .invalid_effort, .selection_rejected, .unknown_offer => {
+                    .config_unreadable, .unknown_provider, .no_models, .definition_unreadable, .config_invalid, .exists, .not_found, .nothing_to_replace, .invalid_display_name, .unknown_dialect, .invalid_auth, .key_env, .unknown_protocol, .duplicate_protocol, .missing_address, .invalid_base_url, .missing_protocol, .no_channels, .too_many_channels, .key_would_move, .too_many_models, .not_defined, .config_unavailable, .missing_model, .unknown_model, .invalid_effort, .selection_rejected => {
                         std.debug.print("error: nothing was removed (ConfigUnavailable)\n", .{});
                     },
                 }
@@ -963,7 +963,7 @@ const Cli = struct {
                         .exists => {
                             args.existing = true;
                         },
-                        .revision_conflict, .lock_busy, .write_failed, .config_unreadable, .unknown_provider, .no_models, .definition_unreadable, .rejected, .config_invalid, .not_found, .nothing_to_replace, .invalid_display_name, .unknown_dialect, .invalid_auth, .key_env, .unknown_protocol, .duplicate_protocol, .missing_address, .invalid_base_url, .missing_protocol, .no_channels, .too_many_channels, .key_would_move, .too_many_models, .not_defined, .not_configured, .config_unavailable, .missing_model, .unknown_model, .invalid_effort, .selection_rejected, .unknown_offer => {
+                        .revision_conflict, .lock_busy, .write_failed, .config_unreadable, .unknown_provider, .no_models, .definition_unreadable, .rejected, .config_invalid, .not_found, .nothing_to_replace, .invalid_display_name, .unknown_dialect, .invalid_auth, .key_env, .unknown_protocol, .duplicate_protocol, .missing_address, .invalid_base_url, .missing_protocol, .no_channels, .too_many_channels, .key_would_move, .too_many_models, .not_defined, .not_configured, .config_unavailable, .missing_model, .unknown_model, .invalid_effort, .selection_rejected => {
                             args.existing = false;
                         },
                     }
@@ -1185,7 +1185,7 @@ fn removeDefinition(arena: std.mem.Allocator, id: Slug) RemoveError!?Removed {
             .lock_busy => error.LockBusy,
             .revision_conflict => error.RevisionConflict,
             .write_failed => error.WriteFailed,
-            .config_unreadable, .unknown_provider, .invalid_id, .no_models, .definition_unreadable, .config_invalid, .exists, .not_found, .nothing_to_replace, .invalid_display_name, .unknown_dialect, .invalid_auth, .key_env, .unknown_protocol, .duplicate_protocol, .missing_address, .invalid_base_url, .missing_protocol, .no_channels, .too_many_channels, .key_would_move, .too_many_models, .config_unavailable, .missing_model, .unknown_model, .invalid_effort, .selection_rejected, .unknown_offer => error.ConfigUnavailable,
+            .config_unreadable, .unknown_provider, .invalid_id, .no_models, .definition_unreadable, .config_invalid, .exists, .not_found, .nothing_to_replace, .invalid_display_name, .unknown_dialect, .invalid_auth, .key_env, .unknown_protocol, .duplicate_protocol, .missing_address, .invalid_base_url, .missing_protocol, .no_channels, .too_many_channels, .key_would_move, .too_many_models, .config_unavailable, .missing_model, .unknown_model, .invalid_effort, .selection_rejected => error.ConfigUnavailable,
         },
         .failed => |why| if (std.mem.eql(u8, why, "RuntimeNotStarted"))
             error.RuntimeNotStarted

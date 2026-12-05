@@ -856,8 +856,6 @@ int main(int argc, char **argv) {
         raw_api->session->run_input_constrained == NULL ||
         raw_api->session_control->initialize == NULL ||
         raw_api->session_control->export_state == NULL ||
-        raw_api->session_control->ephemeral_query == NULL ||
-        raw_api->session_control->abort_ephemeral_query == NULL ||
         raw_api->session_control->rollback_for_retry == NULL) {
         return 10;
     }

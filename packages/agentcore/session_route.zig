@@ -59,15 +59,6 @@ pub fn parseAuthScheme(text: []const u8) ?AuthScheme {
     return custom_admin.parseAuth(text);
 }
 
-pub fn formatAuthScheme(arena: std.mem.Allocator, scheme: AuthScheme) error{OutOfMemory}![]const u8 {
-    return switch (scheme) {
-        .bearer => "bearer",
-        .api_key_header => |name| std.fmt.allocPrint(arena, "header:{s}", .{name}),
-        .custom_header => |custom| std.fmt.allocPrint(arena, "header:{s}:{s}", .{ custom.name, custom.value_prefix }),
-        .signed_adapter => |name| std.fmt.allocPrint(arena, signed_prefix ++ "{s}", .{name}),
-    };
-}
-
 pub fn parseRoute(arena: std.mem.Allocator, request_json: []const u8, failure: *Failure) Error!RouteRequest {
     return provider.parse(RouteRequest, arena, request_json, failure);
 }
@@ -86,25 +77,17 @@ pub fn applyRoute(session: *AgentSession, route: agent_session.Route, failure: *
 pub fn writeRoute(failure: *Failure, request: RouteRequest) Error![]u8 {
     var out = Writer.init();
     defer out.deinit();
-    writeRouteFields(&out, request, .without_key) catch return auth.outOfMemory(failure);
+    writeRouteFields(&out, request) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
 }
 
-pub fn writeRouteWithKey(out: *Writer, request: RouteRequest) !void {
-    return writeRouteFields(out, request, .with_key);
-}
-
-fn writeRouteFields(out: *Writer, request: RouteRequest, key: enum { with_key, without_key }) !void {
+fn writeRouteFields(out: *Writer, request: RouteRequest) !void {
     try out.raw("{\"provider_kind_code\":");
     try out.number(request.provider_kind_code);
     try out.raw(",\"protocol_kind_code\":");
     try out.number(request.protocol_kind_code);
     try out.raw(",\"base_url\":");
     try out.optionalString(request.base_url);
-    if (key == .with_key) {
-        try out.raw(",\"api_key\":");
-        try out.string(request.api_key);
-    }
     try out.raw(",\"model\":");
     try out.string(request.model);
     try out.raw(",\"auth_scheme\":");
