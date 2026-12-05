@@ -2870,7 +2870,9 @@ needed.
   keeps the generation and the grants. The `config_changed` event for the new
   mode comes from the Run when it publishes, never from inside the call, so
   calling from the Run's `on_event` callback does not re-enter it, and a mode
-  changed back before publication is not announced. A publication that fails during the
+  changed back before publication is not announced. One published when the
+  Run ends arrives as an idle observation, with no `RunContextV1`, before the
+  Run's call returns. A publication that fails during the
   Run denies that Tool call and fails the Run (`OUT_OF_MEMORY` or
   `RESOURCE_LIMIT`); one that fails when the Run ends restores the previous
   mode and reports it with `config_changed`.
