@@ -2816,7 +2816,8 @@ needed.
   `OK`, which is the first Tool call of the next Run.
 - **Grants.** A new mode is a new policy. The call starts a new policy
   generation and revokes every Session grant, `allow_session` and
-  `deny_session` alike, as `update_permission_rules` does: an answer the Host
+  `deny_session` alike (`allow_tool` and `deny_tool` stay), as
+  `update_permission_rules` does: an answer the Host
   gave under one mode is not carried into another, whether the new mode is
   stricter or looser. A Host that needs a call blocked under every mode states
   it as a deny rule, which a mode change does not touch. Setting the mode the
@@ -2883,8 +2884,26 @@ Checkpoints record each grant's scope. A checkpoint holding a file grant is
 refused by an AgentCore older than Revision 17; one without file grants is
 byte-identical to before.
 
-Permission response tokens are `deny_once`, `deny_session`, `allow_once`, and
-`allow_session`; Session grants never mean cross-Session persistence. Every
+Permission response tokens are `deny_once`, `deny_session`, `allow_once`,
+`allow_session`, and, from Revision 31, `deny_tool` and `allow_tool`; Session
+grants never mean cross-Session persistence.
+
+`deny_tool` and `allow_tool` answer for the whole Tool: every later call of
+that Tool name in this Session, whatever its arguments, including calls in
+the same Run and those of the Session's background sub-agents. They echo no
+`rule_id`. A request lists them after the other tokens when they may be
+given: `deny_tool` for every built-in and Host Tool with a `candidate`, and
+`allow_tool` where `allow_session` is offered as well (not for an explicit ask
+or a Core safety prompt). MCP Tools do not get them, since one name can reach
+another connection. They are kept in the Session's name-level memory, apart
+from the generation-bound grants above: `update_permission_rules` and
+`update_permission_mode` leave them in place, and checkpoints do not carry
+them, so a Host that wants them in a new Session states them as rules there.
+A `deny_tool` is a ceiling like an explicit deny, under every mode. An
+`allow_tool` ranks where `session_allow` does: explicit deny, Core safety
+(protected paths, credential stores, hooks), active Skill narrowing and
+explicit ask still decide first. The kernel writes no settings file; keeping
+an answer beyond the Session is the Host's. Every
 final decision carries its canonical source, matching rule when present,
 logical Session/Run/tool identity, canonical argument digest, policy
 generation, and typed callback outcome in a `permission_provenance` event.

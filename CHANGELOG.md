@@ -29,6 +29,12 @@ status, compatibility boundaries, and entry points are defined by
   the Session unusable. `team->take_spawn` hands the Host a pending teammate
   request and forgets it, and the request carries the `Task` model
   ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore: a Host can answer a permission request for the whole Tool.**
+  `allow_tool` lets every later call of that Tool in the Session go without
+  asking, from the same Run on, below the Core safety prompts; `deny_tool`
+  refuses them under every mode. Neither is cleared by a rule or mode change,
+  so a Host no longer re-sends its remembered Tools as rules mid-Session
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **WebSearch on OpenAI Chat Completions and Responses routes (#1164).** A
   route on the OpenAI wire offers WebSearch while its provider also serves the
   same model over Anthropic Messages at the same scheme, host and port with

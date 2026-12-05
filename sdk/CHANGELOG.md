@@ -32,6 +32,16 @@ empty `### Migration`.
   `describe` stops listing a teammate the Host already started, and a later
   request for that name is a new one. A spawn request carries `model`, the
   model `Task(model=…)` resolved to (null inherits the lead's).
+- Permission responses `allow_tool` and `deny_tool` answer for the whole
+  Tool: every later call of that Tool in the Session, the same Run and its
+  background sub-agents included. A request lists them after the other
+  responses when they may be given (built-in and Host Tools; `allow_tool`
+  only where `allow_session` is offered). They echo no `rule_id`, survive
+  `update_permission_rules` and `update_permission_mode`, and are not
+  checkpointed. `deny_tool` holds under every mode; `allow_tool` ranks below
+  explicit deny, Core safety, active Skill narrowing and explicit ask. The
+  Zig protocol, Python (`allow_tool()`, `deny_tool()`) and Node
+  (`allowTool()`, `denyTool()`) helpers speak them.
 
 ### Changed
 

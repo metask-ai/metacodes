@@ -1501,7 +1501,8 @@ pub const SessionSetPromptProfileFnV1 = *const fn (
 ) callconv(.c) u32;
 /// Replaces the Session's permission mode while idle (#236). The code is one
 /// PERMISSION_* value. A change starts a new policy generation and revokes
-/// every Session grant (`allow_session` and `deny_session`); the first
+/// every Session grant (`allow_session` and `deny_session`; the whole-Tool
+/// `allow_tool` and `deny_tool` stay); the first
 /// permission decision after the call returns uses the new mode. Setting the
 /// current mode changes nothing. BUSY, INVALID_STATE and every other failure
 /// leave mode, generation and grants unchanged.

@@ -1280,6 +1280,9 @@ const AbiSession = struct {
                 },
                 .source = shared_source.?,
             }
+        else if (explicit == .undecided and tool.namespace != .mcp and
+            self.core_session.session_rules.decisionFor(tool_name) == .allow)
+            session_permission.DecisionResult{ .decision = .allow, .source = .session_allow }
         else
             self.permission_state.decide(
                 tool,
@@ -1610,6 +1613,8 @@ const AbiSession = struct {
                 .deny_session => .deny_session,
                 .allow_once => .allow_once,
                 .allow_session => .allow_session,
+                .deny_tool => .deny_tool,
+                .allow_tool => .allow_tool,
             } else null,
         };
         const json = stringifyJson(
@@ -2088,6 +2093,7 @@ const AbiSession = struct {
         const encoding_options = session_permission.CallbackEncodingOptions{
             .allow_session_response = prompt_source != .explicit_ask and
                 prompt_source != .core_safety,
+            .tool_responses = tool.namespace != .mcp,
         };
 
         // `dont_ask` is a Session mode contract, not a UI preference. Core
@@ -2240,11 +2246,22 @@ const AbiSession = struct {
                             return err;
                         };
                     },
+                    .allow_tool, .deny_tool => {
+                        try self.recordPermissionCallback(
+                            request,
+                            .answered,
+                            permission_response,
+                        );
+                        if (permission_response == .allow_tool)
+                            self.core_session.session_rules.rememberAllow(tool_name)
+                        else
+                            self.core_session.session_rules.rememberDeny(tool_name);
+                    },
                     .allow_once, .deny_once => {},
                 }
                 out.* = .{ .permission = switch (permission_response) {
-                    .allow_once, .allow_session => .allow_once,
-                    .deny_once, .deny_session => .deny_once,
+                    .allow_once, .allow_session, .allow_tool => .allow_once,
+                    .deny_once, .deny_session, .deny_tool => .deny_once,
                 } };
                 if (permission_response == .allow_once or
                     permission_response == .deny_once)
@@ -2370,8 +2387,8 @@ const AbiSession = struct {
     ) session_permission.Error!void {
         const decision: session_permission.Decision = switch (response orelse
             .deny_once) {
-            .allow_once, .allow_session => .allow,
-            .deny_once, .deny_session => .deny,
+            .allow_once, .allow_session, .allow_tool => .allow,
+            .deny_once, .deny_session, .deny_tool => .deny,
         };
         const provenance = session_permission.Provenance{
             .decision = decision,
@@ -7515,9 +7532,9 @@ fn buildAbiSession(
             self.core_session.goal_state.current = try initial.clone(allocator);
         }
     }
-    // AgentCore owns its Session rules. Disconnect the product-level
-    // name-only memory and install the optional, otherwise inert shared seam.
-    self.core_session.permission_ctx.session_rules = null;
+    // The Session's name-level memory holds the Host's whole-Tool answers
+    // (`allow_tool`, `deny_tool`); `permission_state` holds the narrower ones.
+    self.core_session.permission_ctx.session_rules = &self.core_session.session_rules;
     if (self.callbacks.on_pending_input != null)
         self.core_session.host_pending_input = .{ .ctx = self, .hasPendingFn = AbiSession.pendingInput };
     if ((self.callbacks.flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) != 0) {
@@ -12126,6 +12143,138 @@ test "Revision 6 AgentCore Permission callback binds grants and preserves typed 
         error.FileNotFound,
         std.Io.Dir.cwd().access(std.testing.io, claude_path, .{}),
     );
+}
+
+test "Revision 31 AgentCore allow_tool and deny_tool are kept for the whole Tool at once, below the Core safety ceiling and across modes" {
+    const Probe = struct {
+        var calls: usize = 0;
+        var answer: []const u8 = "allow_tool";
+        var response_buffer: [512]u8 = undefined;
+        var last_responses: [256]u8 = undefined;
+        var last_responses_len: usize = 0;
+
+        fn request(_: ?*anyopaque, _: ?*const wire.RunContextV1, request_view: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+            calls += 1;
+            const result = out orelse return wire.UI_FATAL;
+            const request_len = std.math.cast(usize, request_view.len) orelse return wire.UI_FATAL;
+            const request_bytes = (request_view.ptr orelse return wire.UI_FATAL)[0..request_len];
+            var parsed = std.json.parseFromSlice(std.json.Value, std.heap.c_allocator, request_bytes, .{}) catch
+                return wire.UI_FATAL;
+            defer parsed.deinit();
+            const root = parsed.value.object;
+            const responses = std.json.Stringify.valueAlloc(std.heap.c_allocator, root.get("responses").?, .{}) catch return wire.UI_FATAL;
+            defer std.heap.c_allocator.free(responses);
+            if (responses.len > last_responses.len) return wire.UI_FATAL;
+            @memcpy(last_responses[0..responses.len], responses);
+            last_responses_len = responses.len;
+            const encoded = std.fmt.bufPrint(
+                &response_buffer,
+                "{{\"permission\":\"{s}\",\"request_id\":\"{s}\",\"policy_generation\":{d}}}",
+                .{ answer, root.get("request_id").?.string, root.get("policy_generation").?.integer },
+            ) catch return wire.UI_FATAL;
+            result.* = .{ .ptr = encoded.ptr, .len = encoded.len };
+            return wire.UI_ANSWERED;
+        }
+
+        fn release(_: ?*anyopaque, _: ?*wire.OwnedBytesV1) callconv(.c) void {}
+
+        fn lastResponses() []const u8 {
+            return last_responses[0..last_responses_len];
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const native_runtime = try core.agent_session.AgentRuntime.create(
+        std.testing.allocator,
+        .{ .builtin_tools = &.{ "Write", "Edit" } },
+    );
+    defer native_runtime.destroy() catch unreachable;
+    const native_session = try native_runtime.createSession(.{
+        .provider_kind = .anthropic,
+        .api_key = "test-key",
+        .model = "test-model",
+        .workspace = .{ .root = root_buffer[0..root_len], .shell = .unrestricted },
+        .allowed_tools = &.{ "Write", "Edit" },
+    });
+    defer native_session.destroy() catch unreachable;
+    var fake = AbiSession{
+        .callbacks = .{
+            .struct_size = @sizeOf(wire.SessionCallbacksV1),
+            .reserved0 = 0,
+            .ctx = null,
+            .on_event = null,
+            .on_ui_request = Probe.request,
+            .release_response = Probe.release,
+            .reserved = [_]u64{0} ** 4,
+        },
+        .callback_status = .init(wire.STATUS_OK),
+        .facade_poisoned = .init(false),
+        .core_session = native_session,
+    };
+    defer fake.permission_state.deinit();
+    native_session.permission_ctx.session_rules = &native_session.session_rules;
+    native_session.permission_ctx.decision_override = .{
+        .ctx = &fake,
+        .decideFn = AbiSession.permissionDecisionOverride,
+    };
+    Probe.calls = 0;
+
+    const Ask = struct {
+        var next_id: usize = 0;
+
+        fn answer(session: *AbiSession, tool: []const u8, args: []const u8) !ui_request.UiResponse {
+            const a = session.core_session.allocator;
+            next_id += 1;
+            const id_owned = try std.fmt.allocPrint(a, "call-{d}", .{next_id});
+            errdefer a.free(id_owned);
+            const name_owned = try a.dupe(u8, tool);
+            errdefer a.free(name_owned);
+            const input_owned = try a.dupe(u8, args);
+            errdefer a.free(input_owned);
+            const blocks = try a.alloc(core.message.Block, 1);
+            errdefer a.free(blocks);
+            blocks[0] = .{ .tool_use = .{ .id = id_owned, .name = name_owned, .input = input_owned } };
+            try session.core_session.conversation.append(.{ .role = .assistant, .blocks = blocks });
+            try std.testing.expectEqual(core.permission.PermissionResult.ask, core.permission.checkPermission(&session.core_session.permission_ctx, tool, args));
+            var response: ui_request.UiResponse = undefined;
+            const req = ui_request.UiRequest{ .permission = .{ .tool = tool, .args = args } };
+            try std.testing.expectEqual(
+                ui_request.RequestOutcome.answered,
+                try AbiSession.requestUi(session, .{ .session_id = session.core_session.session_id, .run_id = 1 }, std.testing.allocator, &req, &response),
+            );
+            return response;
+        }
+    };
+
+    Probe.answer = "allow_tool";
+    const allowed = try Ask.answer(&fake, "Write", "{\"file_path\":\"a.txt\",\"content\":\"one\"}");
+    try std.testing.expect(allowed == .permission and allowed.permission == .allow_once);
+    try std.testing.expectEqualStrings("[\"deny_once\",\"deny_session\",\"allow_once\",\"allow_session\",\"deny_tool\",\"allow_tool\"]", Probe.lastResponses());
+    try std.testing.expectEqual(
+        core.permission.PermissionResult.allow,
+        core.permission.checkPermission(&native_session.permission_ctx, "Write", "{\"file_path\":\"b.txt\",\"content\":\"two\"}"),
+    );
+    try std.testing.expectEqual(@as(usize, 1), Probe.calls);
+
+    Probe.answer = "allow_once";
+    _ = try Ask.answer(&fake, "Write", "{\"file_path\":\".git/config\",\"content\":\"x\"}");
+    try std.testing.expectEqual(@as(usize, 2), Probe.calls);
+    try std.testing.expectEqualStrings("[\"deny_once\",\"deny_session\",\"allow_once\",\"deny_tool\"]", Probe.lastResponses());
+
+    Probe.answer = "deny_tool";
+    const denied = try Ask.answer(&fake, "Edit", "{\"file_path\":\"a.txt\",\"old_string\":\"one\",\"new_string\":\"uno\"}");
+    try std.testing.expect(denied == .permission and denied.permission == .deny_once);
+    try std.testing.expectEqual(@as(usize, 3), Probe.calls);
+    for ([_]core.types.PermissionMode{ .accept_edits, .bypass_permissions }) |mode| {
+        native_session.permission_ctx.setMode(mode);
+        try std.testing.expectEqual(
+            core.permission.PermissionResult.deny,
+            core.permission.checkPermission(&native_session.permission_ctx, "Edit", "{\"file_path\":\"b.txt\",\"old_string\":\"two\",\"new_string\":\"dos\"}"),
+        );
+    }
+    try std.testing.expectEqual(@as(usize, 3), Probe.calls);
 }
 
 test "Revision 17 AgentCore allow_session on Write covers later writes to the same file" {
