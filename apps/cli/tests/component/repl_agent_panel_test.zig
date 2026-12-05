@@ -319,6 +319,12 @@ test "L2 REPL agent panel: notification reads own their payload through close wi
     try std.testing.expect(std.mem.indexOf(u8, kept, "Done") != null);
 }
 
+fn bearer(config: cc.abi_session.Config) !cc.abi_session.Config {
+    var routed = config;
+    routed.auth_scheme = try cc.abi_session.AuthScheme.of("bearer");
+    return routed;
+}
+
 test "L2 REPL /resume takes back a Session kept alive by a running sub-agent, opened with permission rules" {
     const task = try toolSse("t1", "Task", .{ .description = "slow child", .prompt = "answer", .run_in_background = true });
     defer a.free(task);
@@ -334,13 +340,21 @@ test "L2 REPL /resume takes back a Session kept alive by a running sub-agent, op
     rules.deny = &deny;
     rules.deny_count = deny.len;
     const first = "00112233445566778899acd7";
-    var frontend = try cc.repl_foreground.Frontend.open(a, fx.api, fx.runtime, try fx.sessionConfig(server, first, "", &rules), .{ .ctx = &fx, .send = Fixture.notice });
+    const opened = try bearer(try fx.sessionConfig(server, first, "", &rules));
+    var frontend = try cc.repl_foreground.Frontend.open(a, fx.api, fx.runtime, opened, .{ .ctx = &fx, .send = Fixture.notice });
     defer frontend.close() catch unreachable;
+    try frontend.syncForeground(.{ .route = .{
+        .provider_kind_code = opened.provider_kind_code,
+        .base_url = opened.base_url,
+        .api_key = opened.api_key,
+        .model = opened.model,
+        .auth_scheme = opened.auth_scheme,
+    }, .effort = null });
     try std.testing.expectEqual(wire.STOP_MAX_TURNS, (try run(&frontend, "delegate and wait", 1)).stop_reason_code);
     try server.waitUntilResponseGated();
-    try frontend.replace(try fx.sessionConfig(server, "00112233445566778899acd8", "", &rules));
+    try frontend.replace(try bearer(try fx.sessionConfig(server, "00112233445566778899acd8", "", &rules)));
     try std.testing.expectEqual(@as(usize, 1), frontend.retiredCount());
-    try frontend.replace(try fx.sessionConfig(server, "", first, &rules));
+    try frontend.replace(try bearer(try fx.sessionConfig(server, "", first, &rules)));
     try std.testing.expectEqualStrings(first, frontend.session().session_id);
     try std.testing.expectEqual(@as(usize, 0), frontend.retiredCount());
     server.releaseGatedResponse();

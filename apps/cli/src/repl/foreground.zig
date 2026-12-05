@@ -73,9 +73,18 @@ fn targetOf(config: abi_session.Config) model_switch.Target {
             .base_url = config.base_url,
             .api_key = config.api_key,
             .model = config.model,
+            .auth_scheme = config.auth_scheme,
+            .dialect = config.dialect,
         },
         .effort = config.reasoning_effort,
     };
+}
+
+fn openedTarget(config: abi_session.Config) model_switch.Target {
+    var target = targetOf(config);
+    target.route.auth_scheme = .{};
+    target.route.dialect = null;
+    return target;
 }
 
 fn applyConfig(entry: *Entry, config: abi_session.Config) Error!void {
@@ -427,7 +436,7 @@ const Entry = struct {
             .diagnostics = config.callback_flags & sdk.types.CALLBACK_FLAG_DIAGNOSTIC_EVENTS != 0,
             .route = .{ .gpa = gpa },
         };
-        self.route.store(targetOf(config)) catch |err| {
+        self.route.store(openedTarget(config)) catch |err| {
             gpa.destroy(self);
             return err;
         };

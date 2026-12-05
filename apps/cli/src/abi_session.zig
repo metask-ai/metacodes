@@ -88,6 +88,8 @@ pub const Config = struct {
     callback_flags: u64 = 0,
     persist_transcript: bool = true,
     permission_rules: ?*const wire.PermissionRuleSetV1 = null,
+    auth_scheme: AuthScheme = .{},
+    dialect: ?Dialect = null,
 };
 
 pub const Dialect = struct {

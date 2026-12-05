@@ -203,6 +203,28 @@ test "L2 REPL a route with its own auth header carries the key in that header an
     try std.testing.expect(!record.matches(other_dialect));
 }
 
+test "L2 REPL a Session opened on a route with its own auth header gets it before the first request" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{reply("header answer")}, 0);
+    defer server.stop();
+    var frontend = try fixture.open(server, "model-first");
+    defer frontend.close() catch unreachable;
+    try frontend.syncForeground(.{ .route = .{
+        .provider_kind_code = wire.PROVIDER_ANTHROPIC,
+        .base_url = try server.urlOwned(fixture.arena.allocator()),
+        .api_key = "key-first",
+        .model = "model-first",
+        .auth_scheme = try cc.abi_session.AuthScheme.of("header:x-relay-key"),
+    }, .effort = null });
+    try std.testing.expectEqual(wire.STOP_END_TURN, (try runText(&frontend, "first request")).stop_reason_code);
+    const sent = server.requestAt(0) orelse return error.MissingRequest;
+    try std.testing.expect(std.mem.indexOf(u8, sent.raw, "x-relay-key: key-first") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent.raw, "Bearer key-first") == null);
+}
+
 test "L2 REPL /model onto Bedrock moves the Session to the Converse stream with the key as a bearer" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
