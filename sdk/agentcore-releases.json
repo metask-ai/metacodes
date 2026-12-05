@@ -49,6 +49,13 @@
       "abi_revision": 30,
       "input_digest": "a3d56de5782edbbe21df7dd07da07e5edafad54aa0c7728efcedb6fae6668ae1",
       "tag": "agentcore-v0.19.0"
+    },
+    {
+      "version": "0.19.1",
+      "abi_version": 1,
+      "abi_revision": 30,
+      "input_digest": "04ba1c0a92b63d5bd16de8e0a935cd70449930924aaaa84d74d63aead8d3a222",
+      "tag": "agentcore-v0.19.1"
     }
   ]
 }
