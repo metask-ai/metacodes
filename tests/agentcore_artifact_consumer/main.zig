@@ -1654,6 +1654,13 @@ fn exerciseHistory(a: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHan
     try expectStatus(.ok, api.transcript().listSessions()(runtime, sdk.bytesView(request.written()), &out, &diagnostic), diagnostic);
     const sessions = try authJson(a, api, &out);
     if (sessions.object.get("sessions").? != .array) return error.SessionsNotListed;
+    var delete_request: std.Io.Writer.Allocating = .init(a);
+    try delete_request.writer.writeAll("{\"cwd\":");
+    try std.json.Stringify.value(workspace, .{}, &delete_request.writer);
+    try delete_request.writer.writeAll(",\"session_id\":\"../escape\"}");
+    try expectStatus(.invalid_argument, api.transcript().deleteSession()(runtime, sdk.bytesView(delete_request.written()), &out, &diagnostic), diagnostic);
+    const delete_missing = try authJson(a, api, &out);
+    if (!std.mem.eql(u8, delete_missing.object.get("error").?.string, "session_not_found")) return error.TranscriptDeleteNotRefused;
     try expectStatus(.ok, api.kg().status()(runtime, sdk.bytesView(request.written()), &out, &diagnostic), diagnostic);
     const kg = try authJson(a, api, &out);
     if (kg.object.get("ready").? != .bool) return error.KgStatusMissing;

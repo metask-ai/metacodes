@@ -19978,6 +19978,197 @@ test "L2 transcript: a symlinked working directory names the same saved sessions
     try std.testing.expect(std.mem.indexOf(u8, (server.requestAt(0) orelse return error.NoRequestCaptured).body(), "through the link") != null);
 }
 
+fn describeTranscript(fixture: *AuthFixture, session: ?*wire.SessionHandle) !std.json.ObjectMap {
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().describe()(session, &out, &diagnostic));
+    const described = try fixture.object(try fixture.take(&out));
+    return described.get("transcript").?.object;
+}
+
+fn runTranscriptTextResult(fixture: *AuthFixture, session: ?*wire.SessionHandle, run_id: u64, prompt: []const u8) !wire.RunResultV1 {
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 2;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(session, run_id, sdk.bytesView(prompt), &options, &result, &diagnostic));
+    return result;
+}
+
+test "L2 transcript: Run, compact and rewind report transcript write success, injected failure, and recovery" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const bodies = [_][]const u8{
+        teamTextSse("non-persisting reply"),
+        teamTextSse("first persisted reply"),
+        teamTextSse("failed write reply"),
+        teamTextSse("compact summary failed"),
+        teamTextSse("recovered reply"),
+        teamTextSse("compact summary ok"),
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const root = try transcriptWorkspace(&fixture);
+
+    var non_persisting: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &non_persisting);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, url, root, 0, "", &non_persisting));
+    const np_result = try runTranscriptTextResult(&fixture, non_persisting, 1, "ephemeral");
+    try std.testing.expectEqual(wire.TRANSCRIPT_OUTCOME_NONE, np_result.transcript_outcome_code);
+    try std.testing.expectEqual(wire.TRANSCRIPT_ERROR_NONE, np_result.transcript_error_code);
+    const np_desc = try describeTranscript(&fixture, non_persisting);
+    try std.testing.expect(!np_desc.get("persisting").?.bool);
+    try std.testing.expectEqualStrings("none", np_desc.get("last_outcome").?.string);
+    try std.testing.expect(np_desc.get("last_error").? == .null);
+    destroyTranscriptSession(&fixture, &non_persisting);
+
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, url, root, 1, "", &session));
+    const initial_desc = try describeTranscript(&fixture, session);
+    try std.testing.expect(initial_desc.get("persisting").?.bool);
+    try std.testing.expectEqualStrings("none", initial_desc.get("last_outcome").?.string);
+    try std.testing.expect(initial_desc.get("last_error").? == .null);
+
+    const id = try arena.dupe(u8, try describedSessionId(&fixture, session));
+    const sid = core.session_id.SessionId.fromSlice(id).?;
+    const dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, root, sid);
+
+    const ok_result = try runTranscriptTextResult(&fixture, session, 1, "turn one");
+    try std.testing.expectEqual(wire.TRANSCRIPT_OUTCOME_WRITTEN, ok_result.transcript_outcome_code);
+    try std.testing.expectEqual(wire.TRANSCRIPT_ERROR_NONE, ok_result.transcript_error_code);
+    const ok_desc = try describeTranscript(&fixture, session);
+    try std.testing.expectEqualStrings("written", ok_desc.get("last_outcome").?.string);
+    try std.testing.expect(ok_desc.get("last_error").? == .null);
+
+    const is_windows = @import("builtin").os.tag == .windows;
+    const use_readonly = !is_windows and std.c.geteuid() != 0;
+    const expected_error_code = if (use_readonly) wire.TRANSCRIPT_ERROR_PERMISSION_DENIED else wire.TRANSCRIPT_ERROR_PATH_NOT_FOUND;
+    const expected_error_name = if (use_readonly) "permission_denied" else "path_not_found";
+    const dir_z = try arena.dupeZ(u8, dir);
+    if (use_readonly) {
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(dir_z.ptr, 0o555));
+    } else {
+        try core.transcript.deleteSession(arena, .{ .path = fixture.settings.root }, root, sid);
+    }
+    defer if (use_readonly) {
+        _ = pfs.chmod(dir_z.ptr, 0o700);
+    };
+
+    const fail_result = try runTranscriptTextResult(&fixture, session, 2, "turn two fails write");
+    try std.testing.expectEqual(wire.TRANSCRIPT_OUTCOME_FAILED, fail_result.transcript_outcome_code);
+    try std.testing.expectEqual(expected_error_code, fail_result.transcript_error_code);
+    const fail_desc = try describeTranscript(&fixture, session);
+    try std.testing.expectEqualStrings("failed", fail_desc.get("last_outcome").?.string);
+    try std.testing.expectEqualStrings(expected_error_name, fail_desc.get("last_error").?.string);
+
+    var compact_fail = std.mem.zeroes(wire.CompactResultV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().compact()(session, 1, &compact_fail, &diagnostic));
+    try std.testing.expectEqual(wire.TRANSCRIPT_OUTCOME_FAILED, compact_fail.transcript_outcome_code);
+    try std.testing.expectEqual(expected_error_code, compact_fail.transcript_error_code);
+
+    const fail_run3 = try runTranscriptTextResult(&fixture, session, 3, "turn three before rewind");
+    try std.testing.expectEqual(wire.TRANSCRIPT_OUTCOME_FAILED, fail_run3.transcript_outcome_code);
+    try std.testing.expectEqual(expected_error_code, fail_run3.transcript_error_code);
+
+    var rewind_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&rewind_diag);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().rewindToUserMessage()(session, 5, &rewind_diag));
+    const rewind_fail_desc = try describeTranscript(&fixture, session);
+    try std.testing.expectEqualStrings("failed", rewind_fail_desc.get("last_outcome").?.string);
+    try std.testing.expectEqualStrings(expected_error_name, rewind_fail_desc.get("last_error").?.string);
+
+    if (use_readonly) {
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(dir_z.ptr, 0o700));
+    } else {
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, dir);
+    }
+
+    const recover_result = try runTranscriptTextResult(&fixture, session, 4, "turn three recovered");
+    try std.testing.expectEqual(wire.TRANSCRIPT_OUTCOME_WRITTEN, recover_result.transcript_outcome_code);
+    try std.testing.expectEqual(wire.TRANSCRIPT_ERROR_NONE, recover_result.transcript_error_code);
+    const recover_desc = try describeTranscript(&fixture, session);
+    try std.testing.expectEqualStrings("written", recover_desc.get("last_outcome").?.string);
+    try std.testing.expect(recover_desc.get("last_error").? == .null);
+
+    var compact_ok = std.mem.zeroes(wire.CompactResultV1);
+    var compact_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&compact_diag);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().compact()(session, 2, &compact_ok, &compact_diag));
+    try std.testing.expectEqual(wire.TRANSCRIPT_OUTCOME_WRITTEN, compact_ok.transcript_outcome_code);
+    try std.testing.expectEqual(wire.TRANSCRIPT_ERROR_NONE, compact_ok.transcript_error_code);
+}
+
+test "L2 transcript: delete_session removes a closed session, refuses an open session and invalid ids" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const bodies = [_][]const u8{ teamTextSse("saved reply"), teamTextSse("recreated reply") };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const root = try transcriptWorkspace(&fixture);
+    const cwd_json = try quoted(&fixture, root);
+    const transcript = fixture.api.transcript();
+
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, url, root, 1, "", &session));
+    const run1 = try runTranscriptTextResult(&fixture, session, 1, "remember to delete");
+    try std.testing.expectEqual(wire.TRANSCRIPT_OUTCOME_WRITTEN, run1.transcript_outcome_code);
+    const id = try arena.dupe(u8, try describedSessionId(&fixture, session));
+
+    const delete_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":{s}}}", .{ cwd_json, try quoted(&fixture, id) });
+    const open_err = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.deleteSession(), delete_req), wire.STATUS_LOGICAL_SESSION_CONFLICT, "session_open");
+    try std.testing.expectEqualStrings(id, open_err.get("session_id").?.string);
+
+    const bad_ids = [_][]const u8{
+        "../../etc/passwd12345678",
+        "not-an-id",
+        "000000000000000000000000",
+        core.session_id.gen().asSlice(),
+    };
+    for (bad_ids) |bad_id| {
+        const bad_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":{s}}}", .{ cwd_json, try quoted(&fixture, bad_id) });
+        _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.deleteSession(), bad_req), wire.STATUS_INVALID_ARGUMENT, "session_not_found");
+    }
+    const bad_cwd_req = try std.fmt.allocPrint(arena, "{{\"cwd\":\"relative/dir\",\"session_id\":{s}}}", .{try quoted(&fixture, id)});
+    _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.deleteSession(), bad_cwd_req), wire.STATUS_INVALID_ARGUMENT, "invalid_cwd");
+
+    destroyTranscriptSession(&fixture, &session);
+
+    const deleted = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.deleteSession(), delete_req));
+    try expectFixtureShape(&fixture, deleted, "transcript_delete_session");
+    try std.testing.expectEqualStrings(id, deleted.get("session_id").?.string);
+    try std.testing.expect(deleted.get("deleted").?.bool);
+
+    const listed = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.listSessions(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{cwd_json})));
+    try std.testing.expectEqual(@as(usize, 0), listed.get("sessions").?.array.items.len);
+
+    _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.deleteSession(), delete_req), wire.STATUS_INVALID_ARGUMENT, "session_not_found");
+
+    const read_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":{s}}}", .{ cwd_json, try quoted(&fixture, id) });
+    _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.readMessages(), read_req), wire.STATUS_INVALID_ARGUMENT, "session_not_found");
+
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSessionWithIds(&fixture, fixture.runtime, url, root, 1, "", id, &.{}, &session));
+    const run2 = try runTranscriptTextResult(&fixture, session, 1, "fresh under reused id");
+    try std.testing.expectEqual(wire.TRANSCRIPT_OUTCOME_WRITTEN, run2.transcript_outcome_code);
+    destroyTranscriptSession(&fixture, &session);
+}
+
 test "L2 transcript: a Session with a background job still running saves its Run" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;

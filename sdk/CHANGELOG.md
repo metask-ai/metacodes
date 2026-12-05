@@ -139,13 +139,18 @@ empty `### Migration`.
   per-Skill visibility in the project's local settings. Each Skill catalog
   descriptor entry now carries `argument_hint` and `user_invocable`, which a
   Host's `/` completion needs.
-- The Transcript table (40 bytes, Revision 30), the root's twelfth:
+- The Transcript table (48 bytes, Revision 30), the root's twelfth:
   `list_sessions`, `resolve_session_id` and `read_messages` list the sessions
   saved for a working directory, resolve an id prefix as `--resume` does and
   read a session's messages a page at a time, each text block marked
   `host_injected` when the Host or the harness added it; `import_session`
   saves a Claude Code, Codex, WorkBuddy or DSH session file as a new session
-  of the directory. The Zig SDK exposes it as `Api.transcript()`, Rust as
+  of the directory; `delete_session` removes a saved session directory for
+  `{"cwd","session_id"}` and refuses with `LOGICAL_SESSION_CONFLICT`
+  (`session_open`) while that session is open in the Runtime. `RunResultV1`
+  (offsets 48/52), `CompactResultV1` (offsets 56/60) and `describe.transcript`
+  report each transcript flush's outcome (`written`/`failed`) and error
+  category. The Zig SDK exposes the table as `Api.transcript()`, Rust as
   `Api::transcript()`.
 - `SessionCreateConfigV1.persist_transcript` (offset 40, Revision 30): 1 saves
   the Session's conversation where `transcript` lists it and the CLI resumes

@@ -1059,6 +1059,7 @@ const AbiSession = struct {
     call_state: CallState = .idle,
     transcript_writer: ?core.transcript.Writer = null,
     transcript_model: []u8 = &.{},
+    last_transcript_outcome: session_authority.TranscriptPersistOutcome = .none,
     teamwork: teamwork_session.State = .{},
     checkpoint_generation: u64 = 0,
     policy_generation: u64 = 1,
@@ -2443,12 +2444,23 @@ const AbiSession = struct {
         self.call_state = .idle;
     }
 
-    fn persistTranscript(self: *AbiSession) void {
-        const writer = if (self.transcript_writer) |*writer| writer else return;
+    fn persistTranscript(self: *AbiSession) session_authority.TranscriptPersistOutcome {
+        const writer = if (self.transcript_writer) |*writer| writer else return .none;
         self.core_session.awaitProviderCancelsDrained();
-        var lease = self.core_session.snapshotCommittedForRunMeasurement() catch return;
+        var lease = self.core_session.snapshotCommittedForRunMeasurement() catch |err| {
+            const outcome: session_authority.TranscriptPersistOutcome = .{
+                .failed = if (err == error.OutOfMemory) .out_of_memory else .io_error,
+            };
+            self.last_transcript_outcome = outcome;
+            return outcome;
+        };
         defer lease.deinit();
-        writer.flush(lease.conversation);
+        const outcome: session_authority.TranscriptPersistOutcome = switch (writer.flushWithOutcome(lease.conversation)) {
+            .written => .written,
+            .failed => |err| .{ .failed = err },
+        };
+        self.last_transcript_outcome = outcome;
+        return outcome;
     }
 
     fn setTranscriptModel(self: *AbiSession, model: []const u8) void {
@@ -3179,6 +3191,10 @@ const AbiSession = struct {
             .prompt_manifest = prompt_manifest,
             .run_control = self.core_session.run_control,
             .abandoned_run_notice = if (self.core_session.abandoned_run_notice) |notice| try a.dupe(u8, notice) else null,
+            .transcript = .{
+                .persisting = self.transcript_writer != null,
+                .last_outcome = self.last_transcript_outcome,
+            },
         };
     }
 
@@ -7957,6 +7973,11 @@ const SessionDescriptionJson = struct {
         profile: []const PromptProfileSectionJson,
         manifest: ?PromptManifestJson,
     },
+    transcript: struct {
+        persisting: bool,
+        last_outcome: []const u8,
+        last_error: ?[]const u8,
+    },
 };
 
 const RestoreReportJson = struct {
@@ -8098,6 +8119,18 @@ fn encodeSessionDescription(
                 try encodePromptManifest(a, manifest)
             else
                 null,
+        },
+        .transcript = .{
+            .persisting = description.transcript.persisting,
+            .last_outcome = switch (description.transcript.last_outcome) {
+                .none => "none",
+                .written => "written",
+                .failed => "failed",
+            },
+            .last_error = switch (description.transcript.last_outcome) {
+                .none, .written => null,
+                .failed => |err| @tagName(err),
+            },
         },
     };
     const encoded = stringifyJson(output_allocator, dto) catch
@@ -8577,7 +8610,7 @@ fn sessionInitialize(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const w
     };
     if (status != wire.STATUS_OK) return status;
     const self = sessionFrom(session.?);
-    self.persistTranscript();
+    _ = self.persistTranscript();
     session_out.* = session;
     return wire.STATUS_OK;
 }
@@ -8623,7 +8656,7 @@ fn sessionAppendInput(handle: ?*wire.SessionHandle, input_ptr: ?*const wire.RunI
     self.core_session.appendIdleUserParts(parts) catch |err|
         return failError(runErrorStatus(self, err), err, out_error);
     self.commitDurableReplacement(preflight.projected_usage_bytes);
-    self.persistTranscript();
+    _ = self.persistTranscript();
     return wire.STATUS_OK;
 }
 
@@ -9017,7 +9050,7 @@ fn sessionRewindToUserMessage(
         unreachable;
     self.rewindToUserMessageAdmitted(message_position) catch |err|
         return failError(rewindStatus(err), err, out_error);
-    self.persistTranscript();
+    _ = self.persistTranscript();
     return wire.STATUS_OK;
 }
 
@@ -9132,18 +9165,20 @@ fn sessionRunInputImpl(
     defer {
         self.pending_permission = null;
         self.clearStagedPermission();
-        self.persistTranscript();
         self.finishRun();
     }
-    // Input reconciliation (#270) is defined on every return, OK or not, so a
-    // Host can tell which submitted inputs reached the Conversation even after
-    // a poisoning failure. Declared after the gate defer, so it runs before
-    // the gate is released. Zero when this call admitted no Run — including a
-    // call that reuses the last admitted id and is refused before admission,
-    // which must not report that earlier Run's counts. The gate is held, so no
-    // other call can admit a Run in between.
     const admitted_before = self.core_session.lastAdmittedRunId();
-    defer if (out_result) |out| writeInputReconciliation(self, run_id, admitted_before, out);
+    defer {
+        const admitted_here = admitted_before != run_id and self.core_session.lastAdmittedRunId() == run_id;
+        if (admitted_here) {
+            const persist_outcome = self.persistTranscript();
+            if (out_result) |out| {
+                out.transcript_outcome_code = transcriptOutcomeCode(persist_outcome);
+                out.transcript_error_code = transcriptErrorCode(persist_outcome);
+            }
+        }
+        if (out_result) |out| writeInputReconciliation(self, run_id, admitted_before, out);
+    }
     if (self.facade_poisoned.load(.acquire))
         return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
     const input = input_ptr orelse return fail(wire.STATUS_INVALID_ARGUMENT, "RunInputV1 is required", out_error);
@@ -9400,7 +9435,9 @@ fn sessionRunInputImpl(
                 .required_checkpoint_bytes = 0,
                 .input_accepted_count = 0,
                 .input_adopted_count = 0,
-                .reserved = [_]u64{0} ** 3,
+                .transcript_outcome_code = wire.TRANSCRIPT_OUTCOME_NONE,
+                .transcript_error_code = wire.TRANSCRIPT_ERROR_NONE,
+                .reserved = [_]u64{0} ** 2,
             };
             writeRunBudgetFields(self, out);
             invokeTestEpilogueHook(run_id);
@@ -9435,10 +9472,35 @@ fn sessionRunInputImpl(
         .required_checkpoint_bytes = 0,
         .input_accepted_count = 0,
         .input_adopted_count = 0,
-        .reserved = [_]u64{0} ** 3,
+        .transcript_outcome_code = wire.TRANSCRIPT_OUTCOME_NONE,
+        .transcript_error_code = wire.TRANSCRIPT_ERROR_NONE,
+        .reserved = [_]u64{0} ** 2,
     };
     writeRunBudgetFields(self, out);
     return wire.STATUS_OK;
+}
+
+fn transcriptOutcomeCode(outcome: session_authority.TranscriptPersistOutcome) u32 {
+    return switch (outcome) {
+        .none => wire.TRANSCRIPT_OUTCOME_NONE,
+        .written => wire.TRANSCRIPT_OUTCOME_WRITTEN,
+        .failed => wire.TRANSCRIPT_OUTCOME_FAILED,
+    };
+}
+
+fn transcriptErrorCode(outcome: session_authority.TranscriptPersistOutcome) u32 {
+    return switch (outcome) {
+        .none, .written => wire.TRANSCRIPT_ERROR_NONE,
+        .failed => |err| switch (err) {
+            .permission_denied => wire.TRANSCRIPT_ERROR_PERMISSION_DENIED,
+            .no_space => wire.TRANSCRIPT_ERROR_NO_SPACE,
+            .path_not_found => wire.TRANSCRIPT_ERROR_PATH_NOT_FOUND,
+            .path_too_long => wire.TRANSCRIPT_ERROR_PATH_TOO_LONG,
+            .lock_busy => wire.TRANSCRIPT_ERROR_LOCK_BUSY,
+            .out_of_memory => wire.TRANSCRIPT_ERROR_OUT_OF_MEMORY,
+            .io_error => wire.TRANSCRIPT_ERROR_IO,
+        },
+    };
 }
 
 fn writeInputReconciliation(self: *AbiSession, run_id: u64, admitted_before: u64, out: *wire.RunResultV1) void {
@@ -9639,13 +9701,27 @@ fn sessionCompact(
     if (!self.tryBeginCompact())
         return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
     defer self.finishCompact();
-    defer self.persistTranscript();
+    var compact_persisted = false;
+    const prev_terminal_kind = self.last_terminal_kind;
+    const prev_terminal_id = self.last_terminal_id;
+    defer if (!compact_persisted and
+        !(prev_terminal_kind == .compact and prev_terminal_id == operation_id) and
+        self.last_terminal_kind == .compact and self.last_terminal_id == operation_id)
+    {
+        const persist_outcome = self.persistTranscript();
+        if (out_result) |out| {
+            out.transcript_outcome_code = transcriptOutcomeCode(persist_outcome);
+            out.transcript_error_code = transcriptErrorCode(persist_outcome);
+        }
+    };
     if (self.facade_poisoned.load(.acquire))
         return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
     const out = out_result orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "out_result is required", out_error);
     const report = self.compactBudgeted(operation_id) catch |err|
         return failError(compactStatus(err), err, out_error);
+    const persist_outcome = self.persistTranscript();
+    compact_persisted = true;
     out.* = .{
         .struct_size = @sizeOf(wire.CompactResultV1),
         .outcome_code = switch (report.outcome) {
@@ -9662,7 +9738,9 @@ fn sessionCompact(
         .output_tokens = report.usage.output_tokens,
         .cache_read_input_tokens = report.usage.cache_read_input_tokens,
         .cache_creation_input_tokens = report.usage.cache_creation_input_tokens,
-        .reserved = [_]u64{0} ** 4,
+        .transcript_outcome_code = transcriptOutcomeCode(persist_outcome),
+        .transcript_error_code = transcriptErrorCode(persist_outcome),
+        .reserved = [_]u64{0} ** 3,
     };
     return wire.STATUS_OK;
 }
@@ -10045,7 +10123,7 @@ fn sessionRunShell(self: *AbiSession, request: []const u8, failure: *auth_login.
         return shellOverBudget(failure);
     }
     self.commitDurableReplacement(usage.total_bytes);
-    self.persistTranscript();
+    _ = self.persistTranscript();
     return record.takeResult();
 }
 
@@ -10112,6 +10190,26 @@ fn SessionJsonCall(comptime call: fn (*AbiSession, []const u8, *auth_login.Failu
     };
 }
 
+fn transcriptDeleteSession(
+    runtime_handle: ?*wire.RuntimeHandle,
+    request_json: wire.BytesViewV1,
+    out_result_json: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_result_json) |out| out.* = .{ .ptr = null, .len = 0 };
+    emptyError(out_error);
+    const runtime = runtimeFrom(runtime_handle orelse return fail(wire.STATUS_INVALID_ARGUMENT, "runtime is required", out_error));
+    const out = out_result_json orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_result_json is required", out_error);
+    var runtime_call = runtime.catalogs.enterCall() catch |err|
+        return failError(catalogLifecycleStatus(err), err, out_error);
+    defer runtime_call.deinit();
+    const request = jsonRequest(request_json, out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
+    var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+    const encoded = transcript_admin.deleteSession(runtime.core_runtime, request, &failure) catch
+        return jsonFailed(failure, out, out_error);
+    return ownedJson(out, encoded);
+}
+
 const transcript_api_v1 = wire.TranscriptApiV1{
     .struct_size = @sizeOf(wire.TranscriptApiV1),
     .reserved0 = 0,
@@ -10119,6 +10217,7 @@ const transcript_api_v1 = wire.TranscriptApiV1{
     .read_messages = JsonCall(transcript_admin.readMessages).run,
     .resolve_session_id = JsonCall(transcript_admin.resolveSessionId).run,
     .import_session = JsonCall(transcript_admin.importSession).run,
+    .delete_session = transcriptDeleteSession,
 };
 
 const jobs_api_v1 = wire.JobsApiV1{

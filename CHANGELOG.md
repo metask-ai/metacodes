@@ -42,6 +42,15 @@ status, compatibility boundaries, and entry points are defined by
   `metacodes --resume <id>` or `/resume`. Text, images, tool calls and their
   results are kept; thinking and injected context are not
   ([doc/API.md](doc/API.md)).
+- **AgentCore reports shared-session transcript write outcomes and supports deleting saved sessions.**
+  `RunResultV1` and `CompactResultV1` report `transcript_outcome_code` (`none`,
+  `written`, `failed`) and `transcript_error_code` (`permission_denied`,
+  `no_space`, `path_not_found`, `path_too_long`, `lock_busy`, `out_of_memory`,
+  `io_error`), and `session_control->describe` exposes the latest write status
+  under `transcript` (covering `rewind_to_user_message`, `compact`, `run_input`,
+  `append_input`, `run_shell`, and `initialize`). `transcript->delete_session`
+  deletes a saved session for `{"cwd","session_id"}` and rejects deletion of a
+  session open in the current Runtime with `LOGICAL_SESSION_CONFLICT`.
 - **AgentCore Hosts share the CLI's saved sessions.** With
   `SessionCreateConfigV1.persist_transcript`, a Session created through the
   ABI saves itself where `metacodes --resume` finds it; `saved_session_id`

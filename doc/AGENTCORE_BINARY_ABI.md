@@ -105,9 +105,9 @@ optional-capability negotiation, or compatibility shim:
 - `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 30`;
 - Runtime, Session, Session Control, Skill, MCP, Goal, Team, Auth, Provider,
   Models, Agents, Transcript, Jobs, Kg, and Teamwork tables are respectively
-  40, 72, 144, 40, 104, 40, 40, 80, 56, 40, 16, 40, 56, 32, and 40 bytes;
-- the root plus child tables expose 91 functions: root `buffer_release` and
-  90 domain slots;
+  40, 72, 144, 40, 104, 40, 40, 80, 56, 40, 16, 48, 56, 32, and 40 bytes;
+- the root plus child tables expose 92 functions: root `buffer_release` and
+  91 domain slots;
 - `MAX_CREDENTIAL_BYTES_V1` (16 KiB) bounds one `update_credential` candidate,
   one `auth->submit_login_input` input and one imported token response,
   `MAX_AUTH_REQUEST_BYTES_V1` (4 KiB) one auth request JSON,
@@ -146,7 +146,10 @@ optional-capability negotiation, or compatibility shim:
   words with the `parts` pointer (offset 72) and `part_count` (offset 80) of
   the multimodal input kind; `RunResultV1` replaces its first reserved word
   with `input_accepted_count` (offset 40) and `input_adopted_count`
-  (offset 44);
+  (offset 44), and its next reserved word with `transcript_outcome_code`
+  (offset 48) and `transcript_error_code` (offset 52); `CompactResultV1`
+  replaces its first reserved word with `transcript_outcome_code` (offset 56)
+  and `transcript_error_code` (offset 60);
 - `SubmittedInputV1` and `InputReceiptV1` are respectively 48 and 24 bytes;
 - `PromptSectionV1`, `PromptProfileV1`, and `ContextBlockV1` are respectively
   72, 56, and 56 bytes; `SessionCreateConfigV1` replaces one reserved word with
@@ -233,7 +236,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 88 | `provider` | non-null 56-byte table |
 | 96 | `models` | non-null 40-byte table |
 | 104 | `agents` | non-null 16-byte table |
-| 112 | `transcript` | non-null 40-byte table |
+| 112 | `transcript` | non-null 48-byte table |
 | 120 | `jobs` | non-null 56-byte table |
 | 128 | `kg` | non-null 32-byte table |
 | 136 | `teamwork` | non-null 40-byte table |
@@ -254,7 +257,7 @@ these mandatory slots in this order:
 | Provider | `list`, `describe`, `add_custom`, `remove_custom`, `set_default`, `probe` |
 | Models | `list_offers`, `validate_selection`, `resolve_selection`, `usage_quota` |
 | Agents | `list` |
-| Transcript | `list_sessions`, `read_messages`, `resolve_session_id`, `import_session` |
+| Transcript | `list_sessions`, `read_messages`, `resolve_session_id`, `import_session`, `delete_session` |
 | Jobs | `list`, `describe`, `cancel`, `take_due`, `list_tasks`, `stop_all` |
 | Kg | `status`, `plan_view`, `sync` |
 | Teamwork | `snapshot`, `prepare`, `interview`, `start` |
@@ -1376,10 +1379,11 @@ Assistant text and other execution output are delivered through `on_event`.
 `RunResultV1` is a terminal summary containing stop reason, turns, and tool
 calls; it is not an output buffer. Its fields are defined only when
 `session_run_input` returns `METASK_AGENTCORE_STATUS_OK`. On any non-OK status
-their contents are unspecified and the Host must not inspect them — with two
+their contents are unspecified and the Host must not inspect them — with three
 exceptions: the budget fields on `CHECKPOINT_BUDGET_REQUIRED` (see durable
-budget), and `input_accepted_count` / `input_adopted_count`, which are defined
-on every status (see "Active-Run input").
+budget), `input_accepted_count` / `input_adopted_count` (see "Active-Run
+input"), and `transcript_outcome_code` / `transcript_error_code`, which are
+defined on every status (zero when no Run was admitted or persistence is off).
 
 Relative paths supplied to `Read`, `Write`, `Edit`, `Glob`, and `Grep` resolve
 against `workspace_root`; Bash also runs with that directory as its cwd.
@@ -3299,7 +3303,27 @@ canonical `workspace_root` as `cwd`, in the state root the Runtime resolved
 compact and `rewind_to_user_message`, also while a background job it started
 is still running, and a `set_model` changes the model the
 listing shows; a Session the CLI saved and one a Host saved are the same kind
-of record, and each side lists, reads and continues the other's. A
+of record, and each side lists, reads and continues the other's. Each
+persistence attempt reports its outcome without failing the committed Run,
+compact or rewind:
+
+- `RunResultV1.transcript_outcome_code` (offset 48) and
+  `CompactResultV1.transcript_outcome_code` (offset 56) report
+  `TRANSCRIPT_OUTCOME_NONE` (`0`, persistence off or no operation admitted),
+  `TRANSCRIPT_OUTCOME_WRITTEN` (`1`, `transcript.jsonl` and `meta.json` synced
+  to disk), or `TRANSCRIPT_OUTCOME_FAILED` (`2`, write failed; the next flush
+  repairs the file from memory).
+- When `transcript_outcome_code` is `TRANSCRIPT_OUTCOME_FAILED`,
+  `transcript_error_code` (offset 52 in `RunResultV1`, offset 60 in
+  `CompactResultV1`) names the error category: `TRANSCRIPT_ERROR_PERMISSION_DENIED`
+  (`1`), `TRANSCRIPT_ERROR_NO_SPACE` (`2`), `TRANSCRIPT_ERROR_PATH_NOT_FOUND`
+  (`3`), `TRANSCRIPT_ERROR_PATH_TOO_LONG` (`4`), `TRANSCRIPT_ERROR_LOCK_BUSY`
+  (`5`), `TRANSCRIPT_ERROR_OUT_OF_MEMORY` (`6`), or `TRANSCRIPT_ERROR_IO` (`7`);
+  otherwise it is `TRANSCRIPT_ERROR_NONE` (`0`).
+- `session_control->describe` also reports the latest persistence state under
+  `transcript`: `{"persisting": bool, "last_outcome": "none"|"written"|"failed", "last_error": null|"<category>"}`,
+  covering `rewind_to_user_message`, `append_input`, `run_shell`, `initialize`,
+  `compact`, and `run_input` alike. A
 non-empty `saved_session_id` (which needs `persist_transcript = 1`) makes
 `session->create` open that saved Session instead of a fresh one: the
 Session takes the saved id, its Conversation and compact state are read from
@@ -3330,6 +3354,19 @@ does not save a transcript; it restores the checkpoint's own state.
 | `transcript->resolve_session_id(runtime, request_json, out_result_json, out_error)` | `{"cwd","query"}` | the newest session whose id starts with `query`, as one `sessions` entry; none is `no_matching_session` |
 | `transcript->read_messages(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","offset":0,"limit":100}` | `{"session_id","total","offset","next_offset","compact_boundary","compact_summary","messages":[{"index","role","origin","blocks":[…]}]}` |
 | `transcript->import_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","source","path"}` | the new saved session, as one `sessions` entry |
+| `transcript->delete_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id"}` | `{"session_id","deleted":true}` |
+
+`delete_session` validates `cwd` and `session_id` with the same rules as
+`read_messages` (an id that is not 24 lowercase hex digits, or is the sentinel
+id, is `session_not_found`, so an id can never construct a path). If a live
+Session in this Runtime currently holds `session_id`, `delete_session` refuses
+with `LOGICAL_SESSION_CONFLICT` (`session_open`) and removes nothing; while the
+deletion runs, concurrent Session creation on the same id in this Runtime is
+also refused with `LOGICAL_SESSION_CONFLICT`. When no saved session directory
+exists for that id in `cwd`, it returns `INVALID_ARGUMENT`
+(`session_not_found`); filesystem errors or a non-directory entry (including a
+symlink, which is never followed) return `CORE_ERROR`
+(`transcript_delete_failed`).
 
 `import_session` reads another agent's saved session file at the absolute
 `path` and saves it as a new session of `cwd`, the same conversion

@@ -578,6 +578,18 @@ pub const AgentRuntime = struct {
         std.debug.assert(self.session_ids.remove(sid.bytes));
     }
 
+    pub fn tryReserveSessionId(self: *AgentRuntime, sid: SessionId) !bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.state != .active) return error.RuntimeUnavailable;
+        const gop = try self.session_ids.getOrPut(self.allocator, sid.bytes);
+        return !gop.found_existing;
+    }
+
+    pub fn releaseSessionIdReservation(self: *AgentRuntime, sid: SessionId) void {
+        self.unregisterSessionId(sid);
+    }
+
     pub fn createSession(self: *AgentRuntime, config: SessionConfig) !*AgentSession {
         return AgentSession.create(self, config);
     }
@@ -1235,6 +1247,8 @@ pub const RestoredSessionState = struct {
         LockBusy,
         PathTooLong,
         NoParentDir,
+        AccessDenied,
+        NoSpace,
         OpenFailed,
         TranscriptTooLarge,
         TranscriptLineTooLarge,

@@ -206,6 +206,17 @@ pub const METASK_AGENTCORE_RUN_CHECKPOINT_BUDGET_REQUIRED: u32 = 1;
 pub const METASK_AGENTCORE_RUN_CHECKPOINT_BUDGET_EXHAUSTED: u32 = 2;
 pub const METASK_AGENTCORE_RUN_CHECKPOINT_RESOURCE_LIMIT: u32 = 3;
 pub const METASK_AGENTCORE_RUN_RESULT_COMPACTION_RECOMMENDED: u32 = 1;
+pub const METASK_AGENTCORE_TRANSCRIPT_OUTCOME_NONE: u32 = 0;
+pub const METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN: u32 = 1;
+pub const METASK_AGENTCORE_TRANSCRIPT_OUTCOME_FAILED: u32 = 2;
+pub const METASK_AGENTCORE_TRANSCRIPT_ERROR_NONE: u32 = 0;
+pub const METASK_AGENTCORE_TRANSCRIPT_ERROR_PERMISSION_DENIED: u32 = 1;
+pub const METASK_AGENTCORE_TRANSCRIPT_ERROR_NO_SPACE: u32 = 2;
+pub const METASK_AGENTCORE_TRANSCRIPT_ERROR_PATH_NOT_FOUND: u32 = 3;
+pub const METASK_AGENTCORE_TRANSCRIPT_ERROR_PATH_TOO_LONG: u32 = 4;
+pub const METASK_AGENTCORE_TRANSCRIPT_ERROR_LOCK_BUSY: u32 = 5;
+pub const METASK_AGENTCORE_TRANSCRIPT_ERROR_OUT_OF_MEMORY: u32 = 6;
+pub const METASK_AGENTCORE_TRANSCRIPT_ERROR_IO: u32 = 7;
 pub const METASK_AGENTCORE_MCP_TRANSPORT_STDIO: u32 = 1;
 pub const METASK_AGENTCORE_MCP_TRANSPORT_STREAMABLE_HTTP: u32 = 2;
 pub const METASK_AGENTCORE_MCP_NEGOTIATION_AUTO: u32 = 1;
@@ -1828,7 +1839,9 @@ pub struct metask_agentcore_run_result_v1 {
     pub required_checkpoint_bytes: u64,
     pub input_accepted_count: u32,
     pub input_adopted_count: u32,
-    pub reserved: [u64; 3usize],
+    pub transcript_outcome_code: u32,
+    pub transcript_error_code: u32,
+    pub reserved: [u64; 2usize],
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -1858,8 +1871,12 @@ const _: () = {
         [::std::mem::offset_of!(metask_agentcore_run_result_v1, input_accepted_count) - 40usize];
     ["Offset of field: metask_agentcore_run_result_v1::input_adopted_count"]
         [::std::mem::offset_of!(metask_agentcore_run_result_v1, input_adopted_count) - 44usize];
+    ["Offset of field: metask_agentcore_run_result_v1::transcript_outcome_code"]
+        [::std::mem::offset_of!(metask_agentcore_run_result_v1, transcript_outcome_code) - 48usize];
+    ["Offset of field: metask_agentcore_run_result_v1::transcript_error_code"]
+        [::std::mem::offset_of!(metask_agentcore_run_result_v1, transcript_error_code) - 52usize];
     ["Offset of field: metask_agentcore_run_result_v1::reserved"]
-        [::std::mem::offset_of!(metask_agentcore_run_result_v1, reserved) - 48usize];
+        [::std::mem::offset_of!(metask_agentcore_run_result_v1, reserved) - 56usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -1918,7 +1935,9 @@ pub struct metask_agentcore_compact_result_v1 {
     pub output_tokens: u64,
     pub cache_read_input_tokens: u64,
     pub cache_creation_input_tokens: u64,
-    pub reserved: [u64; 4usize],
+    pub transcript_outcome_code: u32,
+    pub transcript_error_code: u32,
+    pub reserved: [u64; 3usize],
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -1951,8 +1970,16 @@ const _: () = {
         cache_creation_input_tokens
     )
         - 48usize];
+    ["Offset of field: metask_agentcore_compact_result_v1::transcript_outcome_code"][::std::mem::offset_of!(
+        metask_agentcore_compact_result_v1,
+        transcript_outcome_code
+    ) - 56usize];
+    ["Offset of field: metask_agentcore_compact_result_v1::transcript_error_code"][::std::mem::offset_of!(
+        metask_agentcore_compact_result_v1,
+        transcript_error_code
+    ) - 60usize];
     ["Offset of field: metask_agentcore_compact_result_v1::reserved"]
-        [::std::mem::offset_of!(metask_agentcore_compact_result_v1, reserved) - 56usize];
+        [::std::mem::offset_of!(metask_agentcore_compact_result_v1, reserved) - 64usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -3131,11 +3158,12 @@ pub struct metask_agentcore_transcript_api_v1 {
     pub read_messages: metask_agentcore_json_request_fn_v1,
     pub resolve_session_id: metask_agentcore_json_request_fn_v1,
     pub import_session: metask_agentcore_json_request_fn_v1,
+    pub delete_session: metask_agentcore_json_request_fn_v1,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of metask_agentcore_transcript_api_v1"]
-        [::std::mem::size_of::<metask_agentcore_transcript_api_v1>() - 40usize];
+        [::std::mem::size_of::<metask_agentcore_transcript_api_v1>() - 48usize];
     ["Alignment of metask_agentcore_transcript_api_v1"]
         [::std::mem::align_of::<metask_agentcore_transcript_api_v1>() - 8usize];
     ["Offset of field: metask_agentcore_transcript_api_v1::struct_size"]
@@ -3150,6 +3178,8 @@ const _: () = {
         [::std::mem::offset_of!(metask_agentcore_transcript_api_v1, resolve_session_id) - 24usize];
     ["Offset of field: metask_agentcore_transcript_api_v1::import_session"]
         [::std::mem::offset_of!(metask_agentcore_transcript_api_v1, import_session) - 32usize];
+    ["Offset of field: metask_agentcore_transcript_api_v1::delete_session"]
+        [::std::mem::offset_of!(metask_agentcore_transcript_api_v1, delete_session) - 40usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
