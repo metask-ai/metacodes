@@ -918,7 +918,7 @@ pub const TuiBackend = struct {
     /// esc 优先级:overlay 开→关 overlay;help 开→关 help;都关→中断(先关弹层再中断)。
     fn handleKey(self: *TuiBackend, snap: InputCtx.Snapshot, key: input.Key, pasted: bool, ed: *input.LineEditor) void {
         const app = snap.app orelse return;
-        const eff = self.region.applyGenKey(app, &app.conversation, key, pasted, ed.view(), ed.cursor);
+        const eff = self.region.applyGenKey(app, key, pasted, ed.view(), ed.cursor);
 
         // dispatch 上抛的全局 LoopAction:生成期能执行的(两期共享:cycle_perm_mode/redraw_screen/
         // kill_background)在此处理,IO 体属生成期调用方。dispatch 已 gate 掉生成期无意义的键
@@ -991,11 +991,7 @@ pub const TuiBackend = struct {
                 const rows: usize = if (sz) |s| s.rows else 24;
                 const th = if (self.theme) |t| t.* else theme_mod.dark;
                 self.region.enterExclusiveOverlay(.alternate);
-                // anchor_hint:DEAD since 2026-06-13 alt-screen 切换 —— viewer 已 `_ = anchor_hint;` 丢弃
-                // (独立缓冲全屏绝对定位,不需区顶 anchor)。此调用 + overlayAnchorHint/overlay_region_height
-                // 整条链路现为死代码,保留仅为遵守"其他保持不变"scope;后续清理时一并删。
-                const anchor_hint = self.region.overlayAnchorHint(rows);
-                transcript_viewer.runWithThemeAnchor(snap.fd, a, &app.conversation, rows, anchor_hint, th) catch {};
+                if (self.region.transcriptLines(a, th)) |lines| transcript_viewer.runLines(snap.fd, a, lines, rows, th) catch {};
                 self.region.noteOverlayClosed();
                 self.region.exitExclusiveOverlay(app);
                 return;

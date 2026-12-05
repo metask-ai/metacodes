@@ -150,3 +150,21 @@ def test_clear_restarts_the_screen_at_the_banner(bin_path):
     if banner is None or echo is None or echo < banner:
         a._fail("/clear should redraw the banner with the command under it")
     a.assert_box_present()
+
+
+def test_btw_answers_from_the_saved_conversation_without_adding_to_it(bin_path):
+    from slow_mock_server import SlowMockServer, text_turn
+    with SlowMockServer([text_turn("FIRST-ANSWER"), text_turn("SIDE-ANSWER"), text_turn("NEXT-ANSWER")]) as srv:
+        raw = run(bin_path, [READY, "type:hello", "key:enter", wait_for("FIRST-ANSWER", 15),
+                             "type:/btw what did you say", "key:enter", wait_for("SIDE-ANSWER", 15),
+                             "type:again", "key:enter", wait_for("NEXT-ANSWER", 15)],
+                  base_url=srv.url, term_size=(30, 110))
+        requests = [r.decode("utf-8", "replace") for r in srv.requests]
+    a = TTYAssert(raw, rows=30, cols=110)
+    side = [r for r in requests if "Side question" in r]
+    if len(side) != 1:
+        a._fail(f"/btw should send one side request, saw {len(side)}")
+    if "FIRST-ANSWER" not in side[0] or "what did you say" not in side[0]:
+        a._fail("/btw should ask with the saved conversation and the question")
+    if "SIDE-ANSWER" in requests[-1] or "Side question" in requests[-1]:
+        a._fail("/btw must not enter the main conversation")

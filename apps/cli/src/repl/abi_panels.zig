@@ -4,6 +4,10 @@ const foreground = @import("foreground.zig");
 const agent_panel = @import("agent_panel.zig");
 const task_panel = @import("task_panel.zig");
 const sync = @import("platform").sync;
+const transcript = @import("transcript.zig");
+const mcp_status = @import("mcp_status.zig");
+const transcript_viewer = @import("transcript_viewer.zig");
+const Theme = @import("tui/theme.zig").Theme;
 
 pub const Job = sdk.protocol.AgentJob;
 pub const Task = task_panel.Task;
@@ -16,6 +20,16 @@ pub const Source = struct {
     cancel_running_agents: *const fn (ctx: *anyopaque) void,
     stop_agent: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, index: usize) ?[]u8,
     kill_background: *const fn (ctx: *anyopaque) usize,
+    transcript_lines: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, theme: Theme) ?[][]u8,
+    mcp_progress: *const fn (ctx: *anyopaque) ?McpProgress,
+};
+
+pub const McpProgress = struct {
+    total: u32,
+    settled: u32,
+    failed: u32,
+    needs_auth: u32,
+    ready: bool,
 };
 
 pub const max_output_bytes: u32 = 16384;
@@ -30,6 +44,8 @@ pub const Panels = struct {
     fixture_jobs: std.ArrayList(Job) = .empty,
     fixture_tasks: std.ArrayList(Task) = .empty,
     fixture_output: ?[]const u8 = null,
+    fixture_messages: std.ArrayList(transcript.Message) = .empty,
+    mcp: ?mcp_status.Client = null,
 
     pub fn init(gpa: std.mem.Allocator, frontend: *foreground.Frontend) Panels {
         return .{ .gpa = gpa, .frontend = frontend, .fixture = .init(gpa) };
@@ -49,6 +65,8 @@ pub const Panels = struct {
             .cancel_running_agents = cancelRunningAgents,
             .stop_agent = stop,
             .kill_background = killBackground,
+            .transcript_lines = transcriptLines,
+            .mcp_progress = mcpProgress,
         };
     }
 
@@ -87,6 +105,15 @@ pub const Panels = struct {
             .completed_ms = if (status == .completed) now_ms else 0,
             .claim_seq = self.fixture_tasks.items.len,
         });
+    }
+
+    pub fn addFixtureMessage(self: *Panels, role: @FieldType(transcript.Message, "role"), text: []const u8) error{OutOfMemory}!void {
+        self.lock();
+        defer self.unlock();
+        const a = self.fixture.allocator();
+        const blocks = try a.alloc(transcript.Block, 1);
+        blocks[0] = .{ .text = .{ .text = try a.dupe(u8, text), .host_injected = false } };
+        try self.fixture_messages.append(a, .{ .index = self.fixture_messages.items.len, .role = role, .origin = .participant, .blocks = blocks });
     }
 
     pub fn clearFixtureJobs(self: *Panels) void {
@@ -196,6 +223,36 @@ pub const Panels = struct {
             if (job.status != .running or job.foreground) continue;
             self.frontend.session().cancelJob(self.gpa, "agent", job.id) catch {};
         }
+    }
+
+    fn mcpProgress(ctx: *anyopaque) ?McpProgress {
+        const self: *Panels = @ptrCast(@alignCast(ctx));
+        self.lock();
+        defer self.unlock();
+        const client = if (self.mcp) |*client| client else return null;
+        var status = client.read(self.gpa) catch return null;
+        defer status.deinit();
+        const configured = status.configured;
+        return .{
+            .total = @intCast(@min(configured.total, std.math.maxInt(u32))),
+            .settled = @intCast(@min(configured.settled, std.math.maxInt(u32))),
+            .failed = @intCast(@min(configured.failed, std.math.maxInt(u32))),
+            .needs_auth = @intCast(@min(configured.needs_auth, std.math.maxInt(u32))),
+            .ready = status.ready(),
+        };
+    }
+
+    fn transcriptLines(ctx: *anyopaque, gpa: std.mem.Allocator, theme: Theme) ?[][]u8 {
+        const self: *Panels = @ptrCast(@alignCast(ctx));
+        const session = self.frontend.session();
+        var stored = transcript.Snapshot.read(gpa, session.api, session.runtime, session.workspace_root, session.session_id, 1000) catch null;
+        defer if (stored) |*snapshot| snapshot.deinit();
+        const saved: []const transcript.Message = if (stored) |snapshot| snapshot.messages else &.{};
+        self.lock();
+        defer self.unlock();
+        const messages = std.mem.concat(gpa, transcript.Message, &.{ saved, self.fixture_messages.items }) catch return null;
+        defer gpa.free(messages);
+        return transcript_viewer.renderMessagesToLines(gpa, messages, theme) catch null;
     }
 
     fn killBackground(ctx: *anyopaque) usize {

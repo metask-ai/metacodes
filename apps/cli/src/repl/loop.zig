@@ -16,7 +16,7 @@ const app_mod = @import("metacodes-runner").app_root;
 const Conversation = @import("metacodes-internal").core.conversation.Conversation;
 const tools = @import("metacodes-internal").tools_root;
 const agent_loop = @import("metacodes-internal").core.agent_loop;
-const ephemeral_query = @import("metacodes-internal").core.ephemeral_query;
+const side_query = @import("side_query.zig");
 const input = @import("input.zig");
 const copy_select = @import("tui/copy_select.zig");
 const complete = @import("complete.zig");
@@ -260,6 +260,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     abi_start.mode = &abi_mode;
     var panels = abi_panels.Panels.init(allocator, &frontend);
     defer panels.deinit();
+    panels.mcp = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = first_config.workspace_root };
     if (tui_region) |*r| r.panel_source = panels.source();
     if (tui_region) |*r| r.mode_source = abi_mode.source();
 
@@ -524,13 +525,13 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         }
         // 供离线 tty 验证 Ctrl+O transcript 渲染等效(markdown 渲染、无 ▶/◀ 角色头、进出无源码残留)。
         if (std.mem.eql(u8, trimmed, "/md-test")) {
-            app.conversation.appendText(.user, "你是谁") catch {};
-            app.conversation.appendText(.assistant, "我是 **MetaCode**,一个本地 `CLI` 编程助手。\n- 阅读代码\n- 调试 bug") catch {};
+            panels.addFixtureMessage(.user, "你是谁") catch {};
+            panels.addFixtureMessage(.assistant, "我是 **MetaCode**,一个本地 `CLI` 编程助手。\n- 阅读代码\n- 调试 bug") catch {};
             cmd_output.print("\x1b[2m[md-test] injected 1 user + 1 assistant message (markdown)\x1b[0m\n", .{});
             continue;
         }
         if (std.c.getenv("METACODES_TEST_HOOKS") != null and std.mem.eql(u8, trimmed, "/compact-stress-test")) {
-            try injectCompactStressHistory(app, allocator);
+            try injectCompactStressHistory(frontend.session(), allocator);
             cmd_output.print("\x1b[2m[compact-stress-test] injected large history\x1b[0m\n", .{});
             continue;
         }
@@ -619,13 +620,20 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             continue;
         }
         if (std.mem.eql(u8, trimmed, "/cost")) {
-            const u = app.usage;
+            const session = frontend.session();
+            const used = session.usageTotals();
+            const u: @import("metacodes-internal").core.usage.UsageTotals = .{
+                .input_tokens = used.input_tokens,
+                .output_tokens = used.output_tokens,
+                .cache_read_input_tokens = used.cache_read_input_tokens,
+                .cache_creation_input_tokens = used.cache_creation_input_tokens,
+            };
             cmd_output.print(
                 \\Total cost:  ${d:.4}
                 \\Usage:       {d} input, {d} output, {d} cache read, {d} cache write
                 \\Model:       {s}
                 \\
-            , .{ u.costUsd(app.activeModel()), u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens, app.displayModel() });
+            , .{ u.costUsd(session.model), u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens, app.displayModel() });
             continue;
         }
         // issue #16:`/models` 选的是**凭证**(账号 API key),不是路由。路由选择归
@@ -738,7 +746,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         if (std.mem.eql(u8, trimmed, "/mcp") or std.mem.startsWith(u8, trimmed, "/mcp ")) {
             const rest = std.mem.trim(u8, trimmed["/mcp".len..], " \t");
             if (rest.len == 0) {
-                try handleMcp(app);
+                handleMcp(&turn_host);
             } else if (parseMcpReconnect(rest)) |target| {
                 try handleMcpReconnect(&turn_host, target);
             } else {
@@ -754,14 +762,14 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         if (std.mem.startsWith(u8, trimmed, "/btw ")) {
             if (refusedUnbound(app)) continue;
             if (!try awaitMcpServers(&turn_host)) continue;
-            try handleBtw(app, allocator, std.mem.trim(u8, trimmed[5..], " \t"));
+            askSideQuery(&turn_host, .{ .side_question = std.mem.trim(u8, trimmed[5..], " \t") });
             continue;
         }
         // /recap:生成会话一行总结(不进历史)
         if (std.mem.eql(u8, trimmed, "/recap")) {
             if (refusedUnbound(app)) continue;
-            if (app.conversation.len() >= 2 and !try awaitMcpServers(&turn_host)) continue;
-            try handleRecap(app, allocator);
+            if (frontend.session().message_count >= 2 and !try awaitMcpServers(&turn_host)) continue;
+            askSideQuery(&turn_host, .recap);
             continue;
         }
         if (std.mem.eql(u8, trimmed, "/agents")) {
@@ -1255,7 +1263,7 @@ const TurnKind = run_policy.Source;
 /// the caller's stack at a fixed address while its watcher runs.
 fn turnBackend(host: *const TurnHost, region: *render_region_mod.RenderRegion) tui_backend_mod.TuiBackend {
     const app = host.app;
-    return .{ .region = region, .theme = &session_theme.theme, .alloc = host.allocator, .colorize = true, .verbose = app.config.verbose, .show_retry = true, .usage_acc = &app.usage, .queue = host.msg_queue, .history = host.history, .abort_signal = &app.abort, .state_root = app.stateRoot(), .unsent_draft = host.unsent_draft, .input_abort = &app.abort };
+    return .{ .region = region, .theme = &session_theme.theme, .alloc = host.allocator, .colorize = true, .verbose = app.config.verbose, .show_retry = true, .queue = host.msg_queue, .history = host.history, .abort_signal = &app.abort, .state_root = app.stateRoot(), .unsent_draft = host.unsent_draft, .input_abort = &app.abort };
 }
 
 /// What the spinner says while a request waits on MCP servers.
@@ -1435,7 +1443,7 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     if (!waitForAbiMcp(host, if (tui_be) |*tb| tb else null)) {
         if (gen_region) |r| leaveGenerationRegion(app, r);
         app.abort.reset();
-        cmd_output.print("Interrupted · MCP servers are still connecting (see /mcp)\n", .{});
+        printInterrupted();
         return;
     }
 
@@ -1464,6 +1472,7 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     if (host.tty) if (tui_be) |*tb| try tb.startInput(host.stdin_fd, app, allocator);
     host.mode.beginRun();
     defer host.mode.applyPending();
+    const messages_before = host.frontend.session().message_count;
     const result = host.frontend.run(request, options, host.msg_queue, .{
         .backend = if (tui_be) |*tb| tb else null,
         .policy = &prepared,
@@ -1483,6 +1492,7 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     if (host.tty) drainStdin(host.stdin_fd);
     app.abort.reset();
 
+    if (gen_region == null) printReply(host, messages_before);
     if (integrity_report.renderNotice(allocator) catch null) |notice| {
         defer allocator.free(notice);
         cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{notice});
@@ -1506,6 +1516,19 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
         sdk.types.STOP_BUDGET => cmd_output.print("\x1b[33mCost budget reached; the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET.\x1b[0m\n", .{}),
         sdk.types.STOP_BACKGROUNDED => handOffToBackground(host, options, request),
         else => {},
+    }
+}
+
+fn printReply(host: *const TurnHost, messages_before: u64) void {
+    const session = host.frontend.session();
+    var stored = saved_transcript.Snapshot.read(host.allocator, session.api, session.runtime, session.workspace_root, session.session_id, 1000) catch return;
+    defer stored.deinit();
+    for (stored.messages) |message| {
+        if (message.index < messages_before or message.role != .assistant) continue;
+        for (message.blocks) |block| switch (block) {
+            .text => |text| cmd_output.print("{s}\n", .{text.text}),
+            else => {},
+        };
     }
 }
 
@@ -1807,8 +1830,8 @@ fn metaskListTick(app: *app_mod.App, region: *render_region_mod.RenderRegion) bo
 }
 
 /// What the footer's MCP notice depends on, packed: a change means redraw.
-fn mcpFooterKey(app: *const app_mod.App) u64 {
-    const status = app.mcp_status.snapshot();
+fn mcpFooterKey(app: *const app_mod.App, region: *render_region_mod.RenderRegion) u64 {
+    const status = region.mcpSnapshot(app);
     return @as(u64, status.settled) | (@as(u64, status.failed) << 24) |
         (@as(u64, @intFromBool(status.acknowledged)) << 48) | (@as(u64, @intFromBool(status.published)) << 49);
 }
@@ -2155,7 +2178,7 @@ fn readLineRaw(
             const sz0 = tui_term_root.getSize(fd);
             const rows0: usize = if (sz0) |sz| sz.rows else 24;
             region.clear();
-            transcript_viewer.runWithTheme(fd, allocator, &app.conversation, rows0, region.theme) catch {};
+            if (region.transcriptLines(allocator, region.theme)) |lines| transcript_viewer.runLines(fd, allocator, lines, rows0, region.theme) catch {};
             // 用 Ctrl+X Ctrl+O 关掉时,同一串连发的后续键会落到下面的读循环:记为一次 Ctrl+O 活动,
             // 否则 region 的 Ctrl+O 时戳还停在上一次活动(或 0),第一个连发就会重开。
             region.noteOverlayClosed();
@@ -2188,7 +2211,7 @@ fn readLineRaw(
 
     // MCP servers settle in the background while this read waits: the idle
     // tick redraws the footer whenever its MCP notice would change.
-    var mcp_footer_seen = mcpFooterKey(app);
+    var mcp_footer_seen = mcpFooterKey(app, region);
 
     while (true) {
         var b: [1]u8 = undefined;
@@ -2226,7 +2249,7 @@ fn readLineRaw(
             // A double-press window that ran out takes its hint with it.
             if (rc <= 0 and region.expirePress(util_time.nowMs())) redraw(region, &editor, app);
             if (rc <= 0) {
-                const key = mcpFooterKey(app);
+                const key = mcpFooterKey(app, region);
                 if (key != mcp_footer_seen) {
                     mcp_footer_seen = key;
                     redraw(region, &editor, app);
@@ -2329,7 +2352,7 @@ fn readLineRaw(
         // dispatch 判断"空 buffer + ?"依赖 editor 投影,调前同步。
         {
             region.setInput(editor.view(), editor.cursor);
-            const eff = region.applyEvent(app, &app.conversation, .{ .key = .{ .key = key, .now_ms = util_time.nowMs(), .pasted = parser.pasting() } });
+            const eff = region.applyEvent(app, .{ .key = .{ .key = key, .now_ms = util_time.nowMs(), .pasted = parser.pasting() } });
             switch (eff.action) {
                 .pass_to_editor => if (vim_keys and vim_state.mode != .insert) continue,
                 .none, .commit, .cancel, .exit => continue, // overlay 消费了(已重画),不喂 editor
@@ -2575,7 +2598,7 @@ fn readLineRaw(
                     const sz = tui_term_root.getSize(fd);
                     const rows: usize = if (sz) |s| s.rows else 24;
                     region.clear();
-                    transcript_viewer.runWithTheme(fd, allocator, &app.conversation, rows, region.theme) catch {};
+                    if (region.transcriptLines(allocator, region.theme)) |lines| transcript_viewer.runLines(fd, allocator, lines, rows, region.theme) catch {};
                     region.noteOverlayClosed();
                     redraw(region, &editor, app);
                     continue;
@@ -4438,13 +4461,13 @@ fn handleDoctor(app: *app_mod.App, allocator: std.mem.Allocator) !void {
     cmd_output.print("{s}Run `metacodes doctor` in a shell for the full installation check.{s}\n", .{ th.dim, th.reset });
 }
 
-fn injectCompactStressHistory(app: *app_mod.App, allocator: std.mem.Allocator) !void {
+fn injectCompactStressHistory(session: *abi_session.Session, allocator: std.mem.Allocator) !void {
     var i: usize = 0;
     while (i < 12) : (i += 1) {
         const text = try allocator.alloc(u8, 12_000);
         defer allocator.free(text);
         @memset(text, 'x');
-        try app.conversation.appendText(if (i % 2 == 0) .user else .assistant, text);
+        try session.appendText(text);
     }
 }
 
@@ -4941,50 +4964,40 @@ fn nextLoopRemainingInput(input_state: LoopGateInput) ?u32 {
     }).nextRemaining();
 }
 
-fn runEphemeral(app: *app_mod.App, allocator: std.mem.Allocator, prompt: []const u8) ![]u8 {
-    return ephemeral_query.run(allocator, prompt, .{
-        .provider = app.provider(),
-        .anthropic_client = app.anthropicClientOrNull(),
-        .tool_defs = app.tool_defs,
-        .permission_ctx = &app.permission_ctx,
-        .abort = &app.abort,
-        .session_id = app.session_id,
-        .preview = app.config.preview.features(),
-    });
-}
-
-/// /btw <question>:侧问。看当前对话上下文,但不进主历史。
-fn handleBtw(app: *app_mod.App, allocator: std.mem.Allocator, question: []const u8) !void {
-    if (question.len == 0) {
+fn askSideQuery(host: *const TurnHost, query: side_query.Query) void {
+    const name = switch (query) {
+        .side_question => "/btw",
+        .recap => "/recap",
+    };
+    if (query == .side_question and query.side_question.len == 0) {
         cmd_output.print("usage: /btw <question>\n", .{});
         return;
     }
-    const prompt = try ephemeral_query.buildPrompt(allocator, &app.conversation, .{ .side_question = question });
-    defer allocator.free(prompt);
-
-    const answer = runEphemeral(app, allocator, prompt) catch |err| {
-        cmd_output.print("\x1b[31m/btw failed: {s}\x1b[0m\n", .{@errorName(err)});
+    const gpa = host.allocator;
+    const session = host.frontend.session();
+    var stored = saved_transcript.Snapshot.read(gpa, session.api, session.runtime, session.workspace_root, session.session_id, 1000) catch null;
+    defer if (stored) |*snapshot| snapshot.deinit();
+    const messages: []const saved_transcript.Message = if (stored) |snapshot| snapshot.messages else &.{};
+    const prompt = side_query.buildPrompt(gpa, messages, query) catch |err| {
+        if (err == error.NotEnoughConversation) {
+            cmd_output.print("(not enough conversation to recap)\n", .{});
+        } else cmd_output.print("\x1b[31m{s} failed: {s}\x1b[0m\n", .{ name, @errorName(err) });
         return;
     };
-    defer allocator.free(answer);
-    cmd_output.print("\x1b[2m─── btw ───\x1b[0m\n{s}\n\x1b[2m───────────\x1b[0m\n", .{answer});
-}
-
-/// /recap:一行会话总结(不进历史)。
-fn handleRecap(app: *app_mod.App, allocator: std.mem.Allocator) !void {
-    if (app.conversation.len() < 2) {
-        cmd_output.print("(not enough conversation to recap)\n", .{});
+    defer gpa.free(prompt);
+    const config = host.start.config(host.app, .{ .new = "" }) catch {
+        cmd_output.print("\x1b[31m{s} failed: no session can be opened for this provider\x1b[0m\n", .{name});
         return;
+    };
+    const answer = side_query.ask(gpa, session.api, session.runtime, config, prompt) catch |err| {
+        cmd_output.print("\x1b[31m{s} failed: {s}\x1b[0m\n", .{ name, @errorName(err) });
+        return;
+    };
+    defer gpa.free(answer);
+    switch (query) {
+        .side_question => cmd_output.print("\x1b[2m─── btw ───\x1b[0m\n{s}\n\x1b[2m───────────\x1b[0m\n", .{answer}),
+        .recap => cmd_output.print("\x1b[36m↻ {s}\x1b[0m\n", .{answer}),
     }
-    const prompt = try ephemeral_query.buildPrompt(allocator, &app.conversation, .recap);
-    defer allocator.free(prompt);
-
-    const recap = runEphemeral(app, allocator, prompt) catch |err| {
-        cmd_output.print("\x1b[31m/recap failed: {s}\x1b[0m\n", .{@errorName(err)});
-        return;
-    };
-    defer allocator.free(recap);
-    cmd_output.print("\x1b[36m↻ {s}\x1b[0m\n", .{std.mem.trim(u8, recap, " \n")});
 }
 
 /// Render a `/command` report to the terminal. The report itself is written
@@ -5281,16 +5294,16 @@ fn oneLine(buf: []u8, text: []const u8) []const u8 {
 /// /mcp:每个配置来源里的 MCP server 及其启动结果(已连接/失败原因/协议版本/工具数/日志),
 /// 待批准的项目级 server、被禁用的名字与配置问题。失败必须可见——启动期只打 warn 日志
 /// 而默认日志级别看不到,这里是用户唯一的排查入口。
-fn handleMcp(app: *app_mod.App) !void {
+fn handleMcp(host: *const TurnHost) void {
+    const app = host.app;
     app.mcp_status.acknowledged.store(true, .release);
-    // Every server has reported: register them now (this thread, no Run in
-    // flight), so the report below has their tool counts.
-    if (app.startupSettled()) app.publishMcpServers() catch |err| {
-        cmd_output.print("{s}MCP tools could not be registered: {s}{s}\n", .{ session_theme.theme.danger, @errorName(err), session_theme.theme.reset });
+    var status = host.mcp.read(host.allocator) catch |err| {
+        cmd_output.print("{s}MCP status is unavailable: {s}{s}\n", .{ session_theme.theme.danger, @errorName(err), session_theme.theme.reset });
+        return;
     };
-    if (app.mcpStartupInFlight()) |startup| return printMcpConnecting(app, startup);
-    const report = app.mcp_report;
-    if (report.servers.len == 0 and report.pending.len == 0 and report.problems.len == 0) {
+    defer status.deinit();
+    const configured = status.configured;
+    if (configured.servers.len == 0 and configured.pending.len == 0 and configured.problems.len == 0) {
         cmd_output.print(
             \\MCP servers: (none configured)
             \\
@@ -5302,53 +5315,27 @@ fn handleMcp(app: *app_mod.App) !void {
         , .{app.stateRoot()});
         return;
     }
-    cmd_output.print("MCP servers ({d}):\n", .{report.servers.len});
-    for (report.servers) |server| printMcpServer(app, server);
-    for (report.pending) |pending| {
-        switch (pending.reason) {
-            .needs_approval => cmd_output.print("  \x1b[33m○\x1b[0m \x1b[36m{s}\x1b[0m  awaiting approval (project {s}); add \"{s}\" to \"enabledMcpjsonServers\" in {s}/config.json\n", .{
-                pending.name, pending.origin_path, pending.name, app.stateRoot(),
-            }),
-            .rejected => cmd_output.print("  \x1b[2m○ {s}  rejected (disabledMcpjsonServers)\x1b[0m\n", .{pending.name}),
-        }
-    }
-    for (report.disabled) |name| cmd_output.print("  \x1b[2m○ {s}  disabled\x1b[0m\n", .{name});
-    for (report.problems) |problem| {
-        cmd_output.print("  \x1b[33m!\x1b[0m {s}{s}{s}: {s}\n", .{
-            problem.origin_path,
-            if (problem.server.len != 0) " / " else "",
-            problem.server,
+    const connecting = if (configured.state == .connecting) ", connecting" else "";
+    cmd_output.print("MCP servers ({d}){s}:\n", .{ configured.servers.len, connecting });
+    for (configured.servers) |server| printMcpServer(server);
+    for (configured.pending) |pending| cmd_output.print("  \x1b[33m○\x1b[0m \x1b[36m{s}\x1b[0m  {s}\n", .{ pending.name, pending.reason });
+    for (configured.problems) |problem| {
+        cmd_output.print("  \x1b[33m!\x1b[0m {s}{s}{s}\n", .{
+            if (problem.server) |name| name else "",
+            if (problem.server != null) ": " else "",
             problem.message,
         });
     }
 }
 
-fn printMcpServer(app: *const app_mod.App, server: app_mod.McpServerStatus) void {
+fn printMcpServer(server: mcp_status.Server) void {
+    const detail = server.detail orelse "";
     switch (server.state) {
-        .connected => cmd_output.print("  \x1b[32m●\x1b[0m \x1b[36m{s}\x1b[0m  {d} tools as mcp__{s}__*  \x1b[2m(MCP {s}; {s})\x1b[0m\n", .{
-            server.name, server.tool_count, server.name, server.protocol, server.origin.label(),
-        }),
-        .failed => cmd_output.print("  \x1b[31m✗\x1b[0m \x1b[36m{s}\x1b[0m  {s}  \x1b[2m({s})\x1b[0m\n", .{
-            server.name, server.detail, server.origin.label(),
-        }),
-        .needs_auth => cmd_output.print("  \x1b[33m!\x1b[0m \x1b[36m{s}\x1b[0m  needs authentication: {s}  \x1b[2m({s})\x1b[0m\n", .{
-            server.name, server.detail, server.origin.label(),
-        }),
-        .connecting => cmd_output.print("  \x1b[2m◌\x1b[0m \x1b[36m{s}\x1b[0m  connecting…  \x1b[2m({s})\x1b[0m\n", .{
-            server.name, server.origin.label(),
-        }),
-        .not_loaded => cmd_output.print("  \x1b[33m○\x1b[0m \x1b[36m{s}\x1b[0m  {s}  \x1b[2m({s})\x1b[0m\n", .{
-            server.name, server.detail, server.origin.label(),
-        }),
-    }
-    cmd_output.print("      \x1b[2m{s}{s}{s}\x1b[0m\n", .{
-        server.origin_path,
-        if (server.log_path.len != 0) "  log: " else "",
-        server.log_path,
-    });
-    for (app.mcp_sessions.items) |entry| {
-        if (std.mem.eql(u8, entry.name, server.name) and entry.client.tools_changed.load(.acquire))
-            cmd_output.print("      \x1b[33mthe server changed its tools; the new list is loaded before the next request\x1b[0m\n", .{});
+        .connected => cmd_output.print("  \x1b[32m●\x1b[0m \x1b[36m{s}\x1b[0m  {d} tools as mcp__{s}__*  \x1b[2m({s})\x1b[0m\n", .{ server.name, server.tool_count, server.name, server.origin }),
+        .failed => cmd_output.print("  \x1b[31m✗\x1b[0m \x1b[36m{s}\x1b[0m  {s}  \x1b[2m({s})\x1b[0m\n", .{ server.name, detail, server.origin }),
+        .needs_auth => cmd_output.print("  \x1b[33m!\x1b[0m \x1b[36m{s}\x1b[0m  needs authentication: {s}  \x1b[2m({s})\x1b[0m\n", .{ server.name, detail, server.origin }),
+        .connecting => cmd_output.print("  \x1b[2m◌\x1b[0m \x1b[36m{s}\x1b[0m  connecting…  \x1b[2m({s})\x1b[0m\n", .{ server.name, server.origin }),
+        .not_loaded => cmd_output.print("  \x1b[33m○\x1b[0m \x1b[36m{s}\x1b[0m  {s}  \x1b[2m({s})\x1b[0m\n", .{ server.name, detail, server.origin }),
     }
 }
 
@@ -5362,78 +5349,16 @@ fn parseMcpReconnect(rest: []const u8) ?app_mod.McpReconnectTarget {
 }
 
 fn handleMcpReconnect(host: *const TurnHost, target: app_mod.McpReconnectTarget) !void {
-    const app = host.app;
-    if (!try awaitMcpServers(host)) return;
-    const begun = app.beginMcpReconnect(target) catch |err| {
-        switch (err) {
-            error.McpDisabled => cmd_output.print("MCP servers are off in this session.\n", .{}),
-            error.McpStartupInProgress => cmd_output.print("MCP servers are still connecting (see /mcp).\n", .{}),
-            error.OutOfMemory => return error.OutOfMemory,
-        }
+    const server: ?[]const u8 = switch (target) {
+        .unconnected => null,
+        .server => |name| name,
+    };
+    host.mcp.connect(host.allocator, server) catch |err| {
+        const why = host.mcp.lastRefusal();
+        cmd_output.print("{s}MCP reconnect failed: {s}{s}\n", .{ session_theme.theme.danger, if (why.len > 0) why else @errorName(err), session_theme.theme.reset });
         return;
     };
-    switch (begun) {
-        .all_connected => {
-            app.mcp_status.acknowledged.store(true, .release);
-            if (app.mcp_report.servers.len == 0)
-                cmd_output.print("No MCP servers configured (see /mcp; `{s} mcp add` adds one).\n", .{app.commandName()})
-            else
-                cmd_output.print("Every configured MCP server is connected; `/mcp reconnect <server>` restarts one.\n", .{});
-        },
-        .not_configured => |reason| {
-            const name = target.server;
-            switch (reason) {
-                .unknown => cmd_output.print("No MCP server named '{s}' is configured (see /mcp; `{s} mcp add` adds one).\n", .{ name, app.commandName() }),
-                .awaiting_approval => cmd_output.print("'{s}' is a project server awaiting approval; add \"{s}\" to \"enabledMcpjsonServers\" in {s}/config.json, then reconnect.\n", .{ name, name, app.stateRoot() }),
-                .rejected => cmd_output.print("'{s}' is rejected by disabledMcpjsonServers.\n", .{name}),
-                .disabled => cmd_output.print("'{s}' is disabled in the MCP configuration.\n", .{name}),
-            }
-        },
-        .connecting => |names| {
-            if (!try awaitMcpConnects(host, .reconnect)) return;
-            app.mcp_status.acknowledged.store(true, .release);
-            cmd_output.print("Reconnected {d} MCP {s}:\n", .{ names.len, if (names.len == 1) "server" else "servers" });
-            for (names) |name| {
-                for (app.mcp_report.servers) |server| {
-                    if (std.mem.eql(u8, server.name, name)) printMcpServer(app, server);
-                }
-            }
-        },
-    }
-}
-
-/// `/mcp` while the servers are still connecting: each one's state so far.
-/// A connected server's tools are registered when the first message is
-/// sent (or `/mcp` runs again after every server has reported).
-fn printMcpConnecting(app: *const app_mod.App, startup: *const @import("metacodes-runner").app.mcp_startup.Startup) void {
-    const failure_detail = @import("metacodes-runner").app.mcp_startup.failureDetail;
-    const now = util_time.nowMs();
-    cmd_output.print("MCP servers ({d}), connecting:\n", .{startup.jobs.len});
-    for (startup.jobs) |*job| {
-        const name = job.server.name;
-        const origin = job.server.origin.label();
-        if (!job.isSettled()) {
-            cmd_output.print("  \x1b[2m◌\x1b[0m \x1b[36m{s}\x1b[0m  connecting… {d}s  \x1b[2m({s})\x1b[0m\n", .{
-                name, @divTrunc(@max(now - job.started_ms, 0), 1000), origin,
-            });
-            continue;
-        }
-        switch (job.result) {
-            .pending => {},
-            .kept => for (app.mcp_report.servers) |server| {
-                if (std.mem.eql(u8, server.name, name)) printMcpServer(app, server);
-            },
-            .connected => cmd_output.print("  \x1b[32m●\x1b[0m \x1b[36m{s}\x1b[0m  connected; its tools load with your first message  \x1b[2m({s})\x1b[0m\n", .{ name, origin }),
-            .failed => |err| if (err == error.McpAuthRequired)
-                cmd_output.print("  \x1b[33m!\x1b[0m \x1b[36m{s}\x1b[0m  needs authentication: {s}  \x1b[2m({s})\x1b[0m\n", .{ name, failure_detail(err, job), origin })
-            else
-                cmd_output.print("  \x1b[31m✗\x1b[0m \x1b[36m{s}\x1b[0m  {s}  \x1b[2m({s})\x1b[0m\n", .{ name, failure_detail(err, job), origin }),
-        }
-    }
-    for (startup.pending) |pending| if (pending.reason == .needs_approval)
-        cmd_output.print("  \x1b[33m○\x1b[0m \x1b[36m{s}\x1b[0m  awaiting approval (project {s}); add \"{s}\" to \"enabledMcpjsonServers\" in {s}/config.json\n", .{
-            pending.name, pending.origin_path, pending.name, app.stateRoot(),
-        });
+    handleMcp(host);
 }
 
 /// /agents:列出已加载的 subagent 定义(builtin / personal / project / plugin),缺 `description`

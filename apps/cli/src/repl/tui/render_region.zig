@@ -49,7 +49,6 @@ const event_mod = @import("event.zig");
 const input = @import("../input.zig");
 const ui_state_mod = @import("ui_state.zig");
 const transcript_viewer = @import("../transcript_viewer.zig");
-const Conversation = @import("metacodes-internal").core.conversation.Conversation;
 
 const Theme = theme_mod.Theme;
 const ColorCapability = term.ColorCapability;
@@ -1160,6 +1159,25 @@ pub const RenderRegion = struct {
         return panels.stop_agent(panels.ctx, gpa, index);
     }
 
+    pub fn mcpSnapshot(self: *RenderRegion, app: *const app_mod.App) @import("metacodes-runner").app.mcp_startup.Status.Snapshot {
+        const acknowledged = app.mcp_status.acknowledged.load(.acquire);
+        const panels = self.panel_source orelse return .{ .total = 0, .settled = 0, .failed = 0, .needs_auth = 0, .published = false, .acknowledged = acknowledged };
+        const progress = panels.mcp_progress(panels.ctx) orelse return .{ .total = 0, .settled = 0, .failed = 0, .needs_auth = 0, .published = false, .acknowledged = acknowledged };
+        return .{
+            .total = progress.total,
+            .settled = progress.settled,
+            .failed = progress.failed,
+            .needs_auth = progress.needs_auth,
+            .published = progress.ready,
+            .acknowledged = acknowledged,
+        };
+    }
+
+    pub fn transcriptLines(self: *RenderRegion, gpa: std.mem.Allocator, theme: Theme) ?[][]u8 {
+        const panels = self.panel_source orelse return null;
+        return panels.transcript_lines(panels.ctx, gpa, theme);
+    }
+
     pub fn killBackground(self: *RenderRegion) usize {
         const panels = self.panel_source orelse return 0;
         return panels.kill_background(panels.ctx);
@@ -1660,7 +1678,7 @@ pub const RenderRegion = struct {
         }
         var notice_buf: [96]u8 = undefined;
         const mcp_startup = @import("metacodes-runner").app.mcp_startup;
-        const notice = mcp_startup.notice(app.mcp_status.snapshot(), &notice_buf);
+        const notice = mcp_startup.notice(self.mcpSnapshot(app), &notice_buf);
         footer_widget.draw(w, self.cols, self.theme, .{
             .mode = footer_widget.nativeMode(mode),
             .generating = self.inGeneration(),
@@ -1966,16 +1984,14 @@ pub const RenderRegion = struct {
 
     /// 阶段1:输入期按键先经 dispatch(锁内改 UiState + 据 Effect 重画)。
     /// 调用方(readLineRaw)在调用前应经 setInput 同步编辑器投影(供 dispatch 判断"空 buffer + ?")。
-    /// conv 供 transcript overlay 生成 lines。返回 Effect.action 供主循环决定是否喂 LineEditor。
+    /// 返回 Effect.action 供主循环决定是否喂 LineEditor。
     pub fn applyEvent(
         self: *RenderRegion,
         app: *const app_mod.App,
-        conv: *const Conversation,
         ev: event_mod.Event,
     ) event_mod.Effect {
         self.lock();
         defer self.unlock();
-        _ = conv;
         const eff = ui_mod.dispatch(&self.ui, ev);
         // transcript 现走 alt-screen viewer(Ctrl+O → dispatch 上抛 .open_transcript,
         // 调用方进 alt-screen),不再嵌入式渲染。此处只处理输入框固定区重画。
@@ -1991,7 +2007,6 @@ pub const RenderRegion = struct {
     pub fn applyGenKey(
         self: *RenderRegion,
         app: *const app_mod.App,
-        conv: *const Conversation,
         key: input.Key,
         pasted: bool,
         ed_view: []const u8,
@@ -2000,7 +2015,6 @@ pub const RenderRegion = struct {
         self.lock();
         defer self.unlock();
         if (!self.inGeneration()) return .{};
-        _ = conv;
         // dispatch 判"空 buffer + ?"依赖 editor 投影,调前同步 watcher 的 LineEditor 视图。
         self.setGenEditorLocked(ed_view, ed_cursor);
         _ = app;
