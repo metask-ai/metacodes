@@ -685,6 +685,7 @@ pub const App = struct {
     settings: ?permission_mod.MergedSettings = null,
     /// Sandbox 配置(从 settings 的 sandbox 段解析,跨层合并)。
     sandbox_settings: ?@import("metacodes-internal").sandbox.config.SandboxSettings = null,
+    retired_sandbox_settings: std.ArrayList(@import("metacodes-internal").sandbox.config.SandboxSettings) = .empty,
     /// PreToolUse hooks(从 settings.hooks.PreToolUse 解析)。
     hooks: ?@import("metacodes-internal").permission.hooks.HookSet = null,
     /// 最近一次 loadHooks 发现的坏配置(每处被跳过的文件/事件/entry/hook 一条)。
@@ -2853,6 +2854,8 @@ pub const App = struct {
         app.freeAdditionalDirs();
         if (app.snapshot_cache) |*c| c.deinit(); // U5 B1
         if (app.sandbox_settings) |*s| s.deinit();
+        for (app.retired_sandbox_settings.items) |*s| s.deinit();
+        app.retired_sandbox_settings.deinit(app.allocator);
         if (app.hooks) |*h| h.deinit();
         if (app.hook_diagnostics) |*d| d.deinit();
         if (app.cwd_abs) |c| app.allocator.free(c);
@@ -5792,8 +5795,14 @@ pub const App = struct {
             app.permission_ctx.setMode(.default);
         }
 
-        if (app.sandbox_settings) |*old| old.deinit();
-        app.sandbox_settings = loaded.takeSandbox();
+        if (loaded.takeSandbox()) |taken| {
+            var fresh = taken;
+            if (app.sandbox_settings) |previous| app.retired_sandbox_settings.append(app.allocator, previous) catch |err| {
+                fresh.deinit();
+                return err;
+            };
+            app.sandbox_settings = fresh;
+        }
         app.permission_ctx.sandbox = app.sandboxPtr();
         if (loaded.sandbox_source) |path| {
             @import("metacodes-internal").util.log.info("sandbox", "enabled (from {s})", .{path});

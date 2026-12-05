@@ -353,6 +353,34 @@ test "L2 worktree: Bash after EnterWorktree in the same response is not run ahea
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, worktree, .{}));
 }
 
+test "L2 settings reload: a reload that cannot read the sandbox settings keeps the sandbox on, and one that reads them replaces it without freeing what a sub-agent borrows" {
+    const responses = [_][]const u8{FINAL_SSE};
+    var fx: Fixture = undefined;
+    try fx.setupWith(&responses, "{\"sandbox\":{\"enabled\":true,\"filesystem\":{\"allowWrite\":[\"/tmp/first\"]}}}");
+    defer fx.deinit();
+    const borrowed = fx.app.sandboxPtr() orelse return error.SandboxSettingNotLoaded;
+    try std.testing.expect(borrowed.enabled);
+
+    try fx.tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".claude/settings.json", .data = "{\"sandbox\": {" });
+    try fx.app.addDirectory(fx.repo);
+    const first_dirs = fx.app.config.add_dirs.?;
+    defer fx.app.allocator.free(first_dirs);
+    const kept = fx.app.sandboxPtr() orelse return error.SandboxDroppedOnReload;
+    try std.testing.expect(kept == borrowed);
+    try std.testing.expect(kept.enabled);
+    try std.testing.expect(fx.app.permission_ctx.sandbox == kept);
+
+    try fx.tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".claude/settings.json", .data = "{\"sandbox\":{\"enabled\":true,\"filesystem\":{\"allowWrite\":[\"/tmp/second\"]}}}" });
+    try fx.app.addDirectory(fx.repo);
+    defer fx.app.allocator.free(fx.app.config.add_dirs.?);
+    const replaced = fx.app.sandboxPtr() orelse return error.SandboxDroppedOnReload;
+    try std.testing.expect(replaced == borrowed);
+    try std.testing.expect(replaced.enabled);
+    try std.testing.expectEqual(@as(usize, 1), fx.app.retired_sandbox_settings.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, replaced.allow_write[0], "second") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fx.app.retired_sandbox_settings.items[0].allow_write[0], "first") != null);
+}
+
 test "L2 worktree: with the sandbox on, Bash can commit in the worktree" {
     // Seatbelt or bubblewrap; the fixture lives under .zig-cache/tmp,
     // outside the temp directories every sandboxed command may write.
