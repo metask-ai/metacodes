@@ -195,7 +195,53 @@ fn openGateLater(ws: *Workspace) void {
     ws.openGate() catch {};
 }
 
-test "REPL: the prompt does not wait for an MCP server; the first request has its tools, byte for byte as a synchronous start sends" {
+fn resetKernelProcess() void {
+    @import("agentcore-abi").runtime_settings.resetForTest();
+    @import("metacodes-base").util.state_root.resetForTest();
+    @import("metacodes-base").util.toolchain.resetLayoutForTest();
+    @import("metacodes-internal").core.context_caps.configureStateRoot("");
+}
+
+fn stopKernel() void {
+    cc.kernel_runtime.stop();
+    process.stopSharingSpawnLockForTest();
+    resetKernelProcess();
+}
+
+/// The REPL as it runs: the kernel connects the configured MCP servers and
+/// the App connects none of its own (`startup.zig` disables it).
+const KernelRepl = struct {
+    session: Session,
+    state: []const u8,
+
+    fn init(self: *KernelRepl, ws: *Workspace, base_url: []const u8) !void {
+        self.state = try std.fs.path.join(std.testing.allocator, &.{ ws.root, ".metacodes" });
+        errdefer std.testing.allocator.free(self.state);
+        resetKernelProcess();
+        try cc.kernel_runtime.start(.{ .state_dir = self.state, .release_layout = false, .quiet_stderr = true, .builtin_tools = &cc.host_tools.builtin });
+        errdefer stopKernel();
+        try self.session.init(base_url, .disabled, null);
+    }
+
+    fn deinit(self: *KernelRepl) void {
+        self.session.deinit();
+        stopKernel();
+        std.testing.allocator.free(self.state);
+    }
+
+    fn serverState(self: *KernelRepl, name: []const u8) !cc.repl_loop.mcp_status.ServerState {
+        const kernel = cc.kernel_runtime.started() orelse return error.RuntimeNotStarted;
+        const app = self.session.app;
+        const project = app.project_dir_or_empty();
+        var client: cc.repl_loop.mcp_status.Client = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = if (project.len > 0) project else app.cwdAbs() };
+        var status = try client.read(std.testing.allocator);
+        defer status.deinit();
+        for (status.configured.servers) |server| if (std.mem.eql(u8, server.name, name)) return server.state;
+        return error.ServerNotReported;
+    }
+};
+
+test "REPL: the prompt does not wait for an MCP server; the first request has its tools, byte for byte as when the server was ready first" {
     if (builtin.os.tag == .windows) return error.SkipZigTest; // /bin/sh gate, fd input
     if (!pfs.exists(MOCK_MCP)) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -210,50 +256,41 @@ test "REPL: the prompt does not wait for an MCP server; the first request has it
         defer srv.stop();
         const url = try srv.urlOwned(a);
         defer a.free(url);
-        var session: Session = undefined;
-        try session.init(url, .first_request, null);
-        defer session.deinit();
-        const app = session.app;
-        // App.init returned while the server cannot have answered: nothing
-        // provider-visible is built yet.
-        try std.testing.expect(!app.mcpStartupSettled());
-        try std.testing.expect(!app.toolSurfaceReady());
-        try std.testing.expectEqual(@as(usize, 0), app.tool_defs.len);
-        try std.testing.expect(app.system_prompt == null);
+        var repl: KernelRepl = undefined;
+        try repl.init(&ws, url);
+        defer repl.deinit();
 
         // The server becomes ready only after the prompt has been submitted:
         // the REPL waits for it, then sends.
         const opener = try std.Thread.spawn(.{}, openGateLater, .{&ws});
-        try session.repl(&ws, PROMPT);
+        try repl.session.repl(&ws, PROMPT);
         opener.join();
 
-        try std.testing.expect(app.toolSurfaceReady());
         try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
         const request = srv.lastRequest().?;
         try std.testing.expect(std.mem.indexOf(u8, request.body(), GATE_TOOL) != null);
         try std.testing.expect(std.mem.indexOf(u8, request.body(), "\"ToolSearch\"") != null);
-        try std.testing.expectEqual(.connected, app.mcp_report.servers[0].state);
+        try std.testing.expectEqual(.connected, try repl.serverState("gate"));
         background_body = try a.dupe(u8, request.body());
     }
     defer a.free(background_body);
 
-    // The same session started synchronously (every frontend but the REPL).
+    // The same session with the server ready before the prompt.
     {
         var srv = try harness.MockServer.startCassette(&.{REPLY_SSE}, 0);
         defer srv.stop();
         const url = try srv.urlOwned(a);
         defer a.free(url);
-        var session: Session = undefined;
-        try session.init(url, .app_init, null);
-        defer session.deinit();
-        try std.testing.expect(session.app.toolSurfaceReady());
-        try session.repl(&ws, PROMPT);
+        var repl: KernelRepl = undefined;
+        try repl.init(&ws, url);
+        defer repl.deinit();
+        try repl.session.repl(&ws, PROMPT);
         try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
-        const synchronous = try providerView(a, srv.lastRequest().?.body());
-        defer for (synchronous) |part| a.free(part);
+        const ready_first = try providerView(a, srv.lastRequest().?.body());
+        defer for (ready_first) |part| a.free(part);
         const background = try providerView(a, background_body);
         defer for (background) |part| a.free(part);
-        for (synchronous, background) |expected, actual| try std.testing.expectEqualStrings(expected, actual);
+        for (ready_first, background) |expected, actual| try std.testing.expectEqualStrings(expected, actual);
     }
 }
 
