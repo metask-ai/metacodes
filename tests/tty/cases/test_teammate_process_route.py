@@ -1,6 +1,7 @@
 import http.server
 import json
 import os
+import re
 import socketserver
 import subprocess
 import threading
@@ -65,6 +66,7 @@ class _Providers:
         self.lead = []
         self.teammate = []
         self.teammate_bodies = []
+        self.lead_bodies = []
         self.first_teammate_messages = None
         self.lock = threading.Lock()
 
@@ -93,6 +95,7 @@ class _Providers:
                         reply = outer.teammate_turns[min(len(outer.teammate), len(outer.teammate_turns)) - 1]
                     else:
                         outer.lead.append(seen)
+                        outer.lead_bodies.append(body)
                         reply = outer.lead_turns[min(len(outer.lead), len(outer.lead_turns)) - 1]
                 self.send_response(200)
                 self.send_header("content-type", "text/event-stream")
@@ -227,12 +230,9 @@ def test_a_process_teammate_works_in_its_own_worktree_that_leaving_removes(bin_p
                for block in message["content"] if block.get("type") == "tool_result"]
     assert results and not results[-1].get("is_error"), "the teammate's Write failed: %r" % results
     written = json.dumps(results[-1])
-    assert "/worktrees/route-team-worker/member.txt" in written, "the teammate wrote outside its worktree: %s" % written
+    assert re.search(r"/worktrees/route-team-worker-[0-9a-f]{8}/member\.txt", written), "the teammate wrote outside its worktree: %s" % written
     assert not os.path.exists(os.path.join(project, "member.txt")), "the teammate wrote into the lead's working tree"
-    state = os.path.join(env["HOME"], ".metacodes")
-    assert not os.path.exists(os.path.join(state, "worktrees", "route-team-worker")), "leaving kept the teammate's worktree"
-    listed = subprocess.run(["git", "-C", project, "worktree", "list"], capture_output=True, text=True, check=True).stdout
-    assert "route-team-worker" not in listed, "git still lists the teammate's worktree: %s" % listed
+    _assert_worktree_gone(env, project)
 
 
 def _worktree_run(bin_path, env, project, providers):
@@ -263,7 +263,8 @@ def test_a_process_teammate_starts_again_under_the_same_name_in_the_same_reposit
     assert len(bodies) >= 2, "the teammate did not start again under the same name: %d requests" % len(bodies)
     results = [block for message in bodies[1]["messages"] if isinstance(message.get("content"), list)
                for block in message["content"] if block.get("type") == "tool_result"]
-    assert results and "/worktrees/route-team-worker/member.txt" in json.dumps(results[-1]), results
+    assert results and re.search(r"/worktrees/route-team-worker-[0-9a-f]{8}/member\.txt", json.dumps(results[-1])), results
+    _assert_worktree_gone(env, project)
 
 
 def test_a_teammate_sends_the_auth_header_its_lead_route_uses(bin_path):
@@ -280,3 +281,54 @@ def test_a_teammate_sends_the_auth_header_its_lead_route_uses(bin_path):
     for seen in teammate:
         assert seen["headers"].get("x-relay-token") == "Token sk-a", "the teammate lost its lead's auth header: %r" % seen["headers"]
         assert "authorization" not in seen["headers"], "the teammate sent a bearer token: %r" % seen["headers"]
+
+
+def _assert_worktree_gone(env, project):
+    worktrees = os.path.join(env["HOME"], ".metacodes", "worktrees")
+    left = [name for name in (os.listdir(worktrees) if os.path.isdir(worktrees) else []) if name.startswith("route-team-worker")]
+    assert not left, "leaving kept the teammate's worktree: %r" % left
+    listed = subprocess.run(["git", "-C", project, "worktree", "list"], capture_output=True, text=True, check=True).stdout
+    assert "route-team-worker" not in listed, "git still lists the teammate's worktree: %s" % listed
+    branches = subprocess.run(["git", "-C", project, "branch", "--list", "teammate-worker*"], capture_output=True, text=True, check=True).stdout
+    assert not branches.strip(), "leaving kept the teammate's empty branch: %s" % branches
+
+
+def test_a_teammate_that_cannot_start_is_reported_to_the_lead_with_the_reason(bin_path):
+    if os.name == "nt":
+        raise SkipTest("process teammates are POSIX-only")
+    with _Providers(LEAD_TURNS_WITHOUT_A_MESSAGE) as providers:
+        env, project = _workspace(providers.origin, True)
+        with open(os.path.join(env["HOME"], ".metacodes", "worktrees"), "w") as f:
+            f.write("not a directory")
+        raw = run(bin_path, [READY, "type:go", "key:enter", wait_for("LEAD-TURN-ENDED", 30), "sleep:0.5",
+                             wait_for("LEAD-SAW-TEAMMATE", 30), "sleep:0.5"],
+                  term_size=(ROWS, COLS), env=env, base_url=None, cwd=project, per_key_drain=0.05,
+                  extra_args=["--preset", "a", "--agent-teams", "--teammate-mode", "process"])
+        bodies = list(providers.lead_bodies)
+        teammate = list(providers.teammate)
+    assert not teammate, "a teammate whose worktree failed ran anyway: %r" % teammate
+    screen = raw.decode("utf-8", "replace")
+    assert "Teammate worker was not started:" in screen, "the screen does not say the teammate did not start"
+    told = json.dumps(bodies[-1]["messages"][-1])
+    assert 'state=\\"failed\\"' in told and "teammate was not started" in told, "the lead was not told: %s" % told
+    assert "worktrees" in told, "the lead was not told why: %s" % told
+
+
+def test_a_teammate_of_a_cleared_session_is_not_reused_by_the_next_lead(bin_path):
+    cycle = [LEAD_TURNS[0], LEAD_TURNS[1], LEAD_TURNS[3], LEAD_TURNS[4]]
+    second = [_sse([("text", "making team"), ("tool", ("TeamCreate", {"name": "route-team", "description": "tty"}))]),
+              LEAD_TURNS[1], _sse([("text", "SECOND-LEAD-ENDED")]), _sse([("text", "SECOND-LEAD-SAW")])]
+    with _Providers(cycle + second) as providers:
+        env, project = _workspace(providers.origin, True)
+        run(bin_path, [READY, "type:go", "key:enter", wait_for("LEAD-TURN-ENDED", 30), "sleep:0.5",
+                       wait_for("LEAD-SAW-TEAMMATE", 30), "sleep:0.5",
+                       "type:/clear", "key:enter", "sleep:1.0",
+                       "type:again", "key:enter", wait_for("SECOND-LEAD-ENDED", 30), "sleep:0.5",
+                       wait_for("SECOND-LEAD-SAW", 30), "sleep:0.5"],
+            term_size=(ROWS, COLS), env=env, base_url=None, cwd=project, per_key_drain=0.05,
+            extra_args=["--preset", "a", "--agent-teams"])
+        bodies = list(providers.teammate_bodies)
+        lead = list(providers.lead)
+    assert len(bodies) == 2, "expected one teammate request per lead session, got %d" % len(bodies)
+    assert len(bodies[1]["messages"]) == 1, "the second lead's teammate kept the first one's history"
+    assert len(lead) >= 8, "the second lead was not woken by its own teammate: %d requests" % len(lead)

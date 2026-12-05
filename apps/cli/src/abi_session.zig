@@ -158,6 +158,21 @@ pub const OwnedHost = struct {
     callbacks: Host,
     on_deferred_close: ?*const fn (ctx: *anyopaque) void = null,
     release: *const fn (ctx: *anyopaque) void,
+    open_refusal: ?*Refusal = null,
+};
+
+pub const Refusal = struct {
+    buffer: [512]u8 = undefined,
+    len: usize = 0,
+
+    pub fn set(self: *Refusal, reason: []const u8) void {
+        self.len = @min(reason.len, self.buffer.len);
+        @memcpy(self.buffer[0..self.len], reason[0..self.len]);
+    }
+
+    pub fn text(self: *const Refusal) []const u8 {
+        return self.buffer[0..self.len];
+    }
 };
 
 pub const Usage = struct {
@@ -216,6 +231,7 @@ pub const Session = struct {
             log.err("session", "failed-open Session destroy refused: {s}: {s}", .{ @errorName(err), self.lastRefusal() });
             self.deferClose();
         };
+        errdefer if (host.open_refusal) |out| out.set(self.lastRefusal());
         self.workspace_root = try gpa.dupe(u8, config.workspace_root);
         self.session_id = try gpa.dupe(u8, if (config.saved_session_id.len > 0) config.saved_session_id else config.new_session_id);
 

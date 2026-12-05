@@ -6,10 +6,10 @@ const sync = @import("platform").sync;
 const abi_session = @import("../abi_session.zig");
 const transcript = @import("transcript.zig");
 const model_switch = @import("model_switch.zig");
-const abi_host = @import("abi_host.zig");
-const pfs = @import("platform").fs;
 
-pub const Error = abi_session.Error || model_switch.Error || std.Thread.SpawnError || error{ NoTeam, NoRandomBytes };
+pub const Error = abi_session.Error || model_switch.Error || std.Thread.SpawnError || error{ NoRandomBytes, WorktreeAddFailed };
+
+pub const Failure = struct { name: []u8, reason: []u8 };
 
 pub const Placement = union(enum) {
     shared,
@@ -27,22 +27,63 @@ pub const Team = struct {
     gpa: std.mem.Allocator,
     api: sdk.Api,
     runtime: *sdk.types.RuntimeHandle,
-    notices: abi_host.Notifications,
     members: std.ArrayList(*Member) = .empty,
+    failures: std.ArrayList(Failure) = .empty,
 
-    pub fn fulfil(self: *Team, launch: Launch) Error!void {
+    pub fn fulfil(self: *Team, launch: Launch) error{OutOfMemory}!void {
+        const team_name = (launch.lead.teamName(self.gpa) catch null) orelse return self.retain(launch.lead.session_id, null);
+        defer self.gpa.free(team_name);
+        self.retain(launch.lead.session_id, team_name);
         while (true) {
-            var taken = try launch.lead.takeSpawn(self.gpa);
+            var taken = launch.lead.takeSpawn(self.gpa) catch return;
             defer taken.deinit();
             const spawn = taken.value.spawn orelse return;
-            if (self.find(spawn.name)) |member| {
-                try member.submit(spawn.prompt);
+            var reason: abi_session.Refusal = .{};
+            self.start(launch, team_name, spawn, &reason) catch |err| {
+                try self.fail(spawn.name, if (reason.len > 0) reason.text() else @errorName(err));
+            };
+        }
+    }
+
+    fn start(self: *Team, launch: Launch, team_name: []const u8, spawn: abi_session.Session.Spawn, reason: *abi_session.Refusal) Error!void {
+        if (self.find(launch.lead.session_id, team_name, spawn.name)) |member| return member.submit(spawn.prompt);
+        const member = try Member.open(self, launch, team_name, spawn, reason);
+        errdefer member.close();
+        try self.members.append(self.gpa, member);
+        try member.submit(spawn.prompt);
+    }
+
+    fn fail(self: *Team, name: []const u8, reason: []const u8) error{OutOfMemory}!void {
+        const owned_name = try self.gpa.dupe(u8, name);
+        errdefer self.gpa.free(owned_name);
+        const owned_reason = try self.gpa.dupe(u8, reason);
+        errdefer self.gpa.free(owned_reason);
+        try self.failures.append(self.gpa, .{ .name = owned_name, .reason = owned_reason });
+    }
+
+    pub fn takeFailures(self: *Team) error{OutOfMemory}![]Failure {
+        return self.failures.toOwnedSlice(self.gpa);
+    }
+
+    pub fn freeFailures(self: *Team, failures: []Failure) void {
+        for (failures) |failure| {
+            self.gpa.free(failure.name);
+            self.gpa.free(failure.reason);
+        }
+        self.gpa.free(failures);
+    }
+
+    pub fn retain(self: *Team, lead_session_id: []const u8, team_name: ?[]const u8) void {
+        var index: usize = 0;
+        while (index < self.members.items.len) {
+            const member = self.members.items[index];
+            const kept = if (team_name) |name| member.belongsTo(lead_session_id, name) else false;
+            if (kept) {
+                index += 1;
                 continue;
             }
-            const member = try Member.open(self, launch, spawn);
-            errdefer member.close();
-            try self.members.append(self.gpa, member);
-            try member.submit(spawn.prompt);
+            _ = self.members.orderedRemove(index);
+            member.close();
         }
     }
 
@@ -57,10 +98,14 @@ pub const Team = struct {
     pub fn close(self: *Team) void {
         for (self.members.items) |member| member.close();
         self.members.deinit(self.gpa);
+        const failures = self.failures.toOwnedSlice(self.gpa) catch return;
+        self.freeFailures(failures);
     }
 
-    fn find(self: *Team, name: []const u8) ?*Member {
-        for (self.members.items) |member| if (std.mem.eql(u8, member.name, name)) return member;
+    fn find(self: *Team, lead_session_id: []const u8, team_name: []const u8, name: []const u8) ?*Member {
+        for (self.members.items) |member| {
+            if (member.belongsTo(lead_session_id, team_name) and std.mem.eql(u8, member.name, name)) return member;
+        }
         return null;
     }
 };
@@ -69,6 +114,8 @@ const Member = struct {
     team: *Team,
     arena: std.heap.ArenaAllocator,
     name: []const u8,
+    lead_session_id: []const u8,
+    team_name: []const u8,
     session: *abi_session.Session,
     worktree: ?Worktree,
     route: model_switch.Synced,
@@ -79,42 +126,43 @@ const Member = struct {
     running_run: std.atomic.Value(u64) = .init(0),
     stopping: std.atomic.Value(bool) = .init(false),
 
-    const Worktree = struct { path: []const u8, repo_root: []const u8 };
+    const Worktree = struct { path: []const u8, branch: []const u8, repo_root: []const u8 };
 
-    fn open(team: *Team, launch: Launch, spawn: abi_session.Session.Spawn) Error!*Member {
+    fn open(team: *Team, launch: Launch, team_name: []const u8, spawn: abi_session.Session.Spawn, reason: *abi_session.Refusal) Error!*Member {
         const gpa = team.gpa;
         const self = try gpa.create(Member);
         errdefer gpa.destroy(self);
-        self.* = .{ .team = team, .arena = .init(gpa), .name = undefined, .session = undefined, .worktree = null, .route = .{ .gpa = gpa }, .max_turns = launch.max_turns };
+        self.* = .{ .team = team, .arena = .init(gpa), .name = undefined, .lead_session_id = undefined, .team_name = undefined, .session = undefined, .worktree = null, .route = .{ .gpa = gpa }, .max_turns = launch.max_turns };
         errdefer self.route.deinit();
         errdefer self.arena.deinit();
         const a = self.arena.allocator();
         self.name = try a.dupe(u8, spawn.name);
-        const team_name = (try launch.lead.teamName(a)) orelse return error.NoTeam;
+        self.lead_session_id = try a.dupe(u8, launch.lead.session_id);
+        self.team_name = try a.dupe(u8, team_name);
+
+        var lease_bytes: [12]u8 = undefined;
+        if (!@import("platform").rng.randomBytes(&lease_bytes)) return error.NoRandomBytes;
+        const lease = std.fmt.bytesToHex(lease_bytes, .lower);
 
         var config = launch.config;
         switch (launch.placement) {
             .shared => {},
             .worktree => |where| {
-                const path = try std.fmt.allocPrint(a, "{s}/worktrees/{s}-{s}", .{ where.state_root, team_name, spawn.name });
-                const branch = try std.fmt.allocPrint(a, "teammate-{s}", .{spawn.name});
-                if (try addWorktree(a, where.repo_root, path, branch)) {
-                    self.worktree = .{ .path = path, .repo_root = try a.dupe(u8, where.repo_root) };
-                    config.workspace_root = path;
-                    config.skill_catalog = null;
-                    config.skill_policy = null;
-                    config.run_policy_json = where.run_policy_json;
-                } else {
-                    const notice = try std.fmt.allocPrint(a, "Teammate {s} works in this directory: its git worktree could not be created at {s}.", .{ spawn.name, path });
-                    team.notices.send(team.notices.ctx, notice);
-                }
+                const worktree: Worktree = .{
+                    .path = try std.fmt.allocPrint(a, "{s}/worktrees/{s}-{s}-{s}", .{ where.state_root, team_name, spawn.name, lease[0..8] }),
+                    .branch = try std.fmt.allocPrint(a, "teammate-{s}-{s}", .{ spawn.name, lease[0..8] }),
+                    .repo_root = try a.dupe(u8, where.repo_root),
+                };
+                try git(a, where.repo_root, &.{ "worktree", "add", "-b", worktree.branch, worktree.path, "HEAD" }, reason);
+                self.worktree = worktree;
+                config.workspace_root = worktree.path;
+                config.skill_catalog = null;
+                config.skill_policy = null;
+                config.run_policy_json = where.run_policy_json;
             },
         }
         errdefer if (self.worktree) |worktree| removeWorktree(a, worktree);
 
-        var lease_bytes: [12]u8 = undefined;
-        if (!@import("platform").rng.randomBytes(&lease_bytes)) return error.NoRandomBytes;
-        const lease = std.fmt.bytesToHex(lease_bytes, .lower);
         var membership = std.mem.zeroes(sdk.types.TeamConfigV1);
         membership.struct_size = @sizeOf(sdk.types.TeamConfigV1);
         membership.role_code = sdk.types.TEAM_ROLE_MEMBER;
@@ -134,6 +182,7 @@ const Member = struct {
         self.session = try abi_session.Session.open(gpa, team.api, team.runtime, config, .{
             .callbacks = .{ .ctx = self, .on_event = ignoreEvent, .on_ui_request = noUi },
             .release = keep,
+            .open_refusal = reason,
         });
         errdefer self.session.close() catch self.session.deferClose();
         const target: model_switch.Target = .{
@@ -148,9 +197,16 @@ const Member = struct {
             },
             .effort = config.reasoning_effort,
         };
-        try model_switch.apply(self.session, target);
+        model_switch.apply(self.session, target) catch |err| {
+            reason.set(self.session.lastRefusal());
+            return err;
+        };
         try self.route.store(target);
         return self;
+    }
+
+    fn belongsTo(self: *const Member, lead_session_id: []const u8, team_name: []const u8) bool {
+        return std.mem.eql(u8, self.lead_session_id, lead_session_id) and std.mem.eql(u8, self.team_name, team_name);
     }
 
     fn submit(self: *Member, prompt: []const u8) Error!void {
@@ -258,23 +314,22 @@ const Member = struct {
     fn keep(_: *anyopaque) void {}
 };
 
-fn addWorktree(a: std.mem.Allocator, repo_root: []const u8, path: []const u8, branch: []const u8) error{OutOfMemory}!bool {
-    const path_z = try a.dupeZ(u8, path);
-    if (pfs.exists(path_z.ptr)) return git(a, path, &.{ "rev-parse", "--is-inside-work-tree" });
-    _ = try git(a, repo_root, &.{ "worktree", "prune" });
-    if (try git(a, repo_root, &.{ "worktree", "add", "-b", branch, path, "HEAD" })) return true;
-    return git(a, repo_root, &.{ "worktree", "add", path, branch });
-}
-
-fn git(a: std.mem.Allocator, repo_root: []const u8, args: []const []const u8) error{OutOfMemory}!bool {
+fn git(a: std.mem.Allocator, repo_root: []const u8, args: []const []const u8, reason: *abi_session.Refusal) error{ OutOfMemory, WorktreeAddFailed }!void {
     var argv: std.ArrayList(?[*:0]const u8) = .empty;
     for ([_][]const u8{ "/usr/bin/env", "git", "-C", repo_root }) |word| try argv.append(a, (try a.dupeZ(u8, word)).ptr);
     for (args) |word| try argv.append(a, (try a.dupeZ(u8, word)).ptr);
     try argv.append(a, null);
-    const out = process.capture(argv.items, a, .{ .timeout_ms = 30_000, .max_bytes = 64 * 1024, .inherit_env = true }) catch return false;
-    return out.exit_code == 0;
+    const out = process.capture(argv.items, a, .{ .timeout_ms = 30_000, .max_bytes = 64 * 1024, .inherit_env = true }) catch |err| {
+        reason.set(@errorName(err));
+        return error.WorktreeAddFailed;
+    };
+    if (out.exit_code == 0) return;
+    reason.set(std.mem.trim(u8, out.stderr, " \t\r\n"));
+    return error.WorktreeAddFailed;
 }
 
 fn removeWorktree(a: std.mem.Allocator, worktree: Member.Worktree) void {
-    _ = git(a, worktree.repo_root, &.{ "worktree", "remove", "--force", worktree.path }) catch {};
+    var ignored: abi_session.Refusal = .{};
+    git(a, worktree.repo_root, &.{ "worktree", "remove", "--force", worktree.path }, &ignored) catch {};
+    git(a, worktree.repo_root, &.{ "branch", "-d", worktree.branch }, &ignored) catch {};
 }

@@ -265,7 +265,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     };
     var frontend = try foreground.Frontend.open(allocator, kernel.api, kernel.runtime, try abi_start.config(app, first_id), .{ .ctx = &abi_start, .send = printAbiNotice });
     defer frontend.close() catch {};
-    var team: teammates.Team = .{ .gpa = allocator, .api = kernel.api, .runtime = kernel.runtime, .notices = .{ .ctx = &abi_start, .send = printAbiNotice } };
+    var team: teammates.Team = .{ .gpa = allocator, .api = kernel.api, .runtime = kernel.runtime };
     defer team.close();
     if (app.unbound() != null and first_id == .new) frontend.standIn(.{ .session_id = first_id.new[0..24].* });
     followForeground(app, &frontend);
@@ -331,6 +331,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             defer allocator.free(report);
             appendLeadReport(allocator, &lead_reports, report) catch {};
         }
+        keepTeammates(&turn_host, &lead_reports);
         if (frontend.session().pollLeadInput(allocator) catch null) |pulled| {
             defer allocator.free(pulled);
             appendLeadReport(allocator, &lead_reports, pulled) catch {};
@@ -2004,10 +2005,24 @@ fn startTeammates(host: *const TurnHost) void {
         else
             .shared,
         .max_turns = maxTurnsFromEnv(),
-    }) catch |err| {
-        const why = host.frontend.session().lastRefusal();
-        cmd_output.print("{s}A teammate was not started: {s}{s}\n", .{ session_theme.theme.danger, if (why.len > 0) why else @errorName(err), session_theme.theme.reset });
+    }) catch {
+        cmd_output.print("{s}Teammates could not be started: out of memory{s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
     };
+}
+
+fn keepTeammates(host: *const TurnHost, lead_reports: *std.ArrayList(u8)) void {
+    const lead = host.frontend.session();
+    const team_name = lead.teamName(host.allocator) catch null;
+    defer if (team_name) |name| host.allocator.free(name);
+    host.team.retain(lead.session_id, team_name);
+    const failures = host.team.takeFailures() catch return;
+    defer host.team.freeFailures(failures);
+    for (failures) |failure| {
+        cmd_output.print("{s}Teammate {s} was not started: {s}{s}\n", .{ session_theme.theme.danger, failure.name, failure.reason, session_theme.theme.reset });
+        const report = std.fmt.allocPrint(host.allocator, "<teammate-status from=\"{s}\" state=\"failed\">teammate was not started: {s}</teammate-status>", .{ failure.name, failure.reason }) catch continue;
+        defer host.allocator.free(report);
+        appendLeadReport(host.allocator, lead_reports, report) catch {};
+    }
 }
 
 fn printAbandonedNotice(host: *const TurnHost) void {
