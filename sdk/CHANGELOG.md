@@ -27,6 +27,10 @@ empty `### Migration`.
   as `<namespace>:<name>`, as the CLI names a plugin's Skills, so same-named
   Skills from different plugins and the Workspace coexist. Empty keeps today's
   names.
+- `run_state` has a `waiting` phase and a `waiting_for` field (null outside
+  it): a Run that waits before its first request for the Session's TinyKG
+  probe says `waiting_for: "knowledge_graph"`, and `session_abort` ends that
+  wait at once, the Run `aborted` with no request made.
 - The Team table (48 bytes, Revision 31) adds `take_spawn`: the Host takes the
   lead's oldest pending spawn request and the kernel forgets it, so
   `describe` stops listing a teammate the Host already started, and a later

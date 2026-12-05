@@ -29,6 +29,11 @@ status, compatibility boundaries, and entry points are defined by
   the Session unusable. `team->take_spawn` hands the Host a pending teammate
   request and forgets it, and the request carries the `Task` model
   ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore: a Run waiting for TinyKG says so and can be stopped.** A first
+  Run that waits for the knowledge graph to start reports `run_state` phase
+  `waiting` with `waiting_for: "knowledge_graph"`, and an abort ends it at
+  once without a request, as Esc does in the CLI; the graph keeps starting
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **AgentCore: a Host can answer a permission request for the whole Tool.**
   `allow_tool` lets every later call of that Tool in the Session go without
   asking, from the same Run on, below the Core safety prompts; `deny_tool`

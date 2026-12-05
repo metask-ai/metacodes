@@ -198,6 +198,7 @@ pub const UsageDelta = struct {
 
 pub const RunStatePhase = enum {
     starting,
+    waiting,
     generating,
     executing_tools,
     waiting_ui,
@@ -215,6 +216,12 @@ pub const RunStateTool = struct {
     name: []const u8,
 };
 
+/// What a `waiting` Run waits for before its first request.
+pub const RunWaitReason = enum {
+    /// The Session's TinyKG knowledge graph, still starting.
+    knowledge_graph,
+};
+
 pub const RunState = struct {
     run_id: u64,
     transition_seq: u64,
@@ -222,6 +229,8 @@ pub const RunState = struct {
     turn: u32,
     tool_calls: u32,
     in_flight_tools: []const RunStateTool,
+    /// Set exactly when `phase` is `waiting`.
+    waiting_for: ?RunWaitReason = null,
 };
 
 /// What kind of model failure this was: transport facts and the provider's

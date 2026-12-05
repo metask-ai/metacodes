@@ -611,6 +611,17 @@ ordering and may invoke their callbacks concurrently. The stream has no common
 event sequence number, cursor, replay, or exactly-once contract; only
 `run_state.transition_seq` orders RunState snapshots.
 
+From Revision 31 a Run can wait, after admission and before its first
+request, for something the Session is still preparing. Its `run_state` is
+then `phase: "waiting"` with `waiting_for` naming what it waits for, and
+`waiting_for` is null in every other snapshot. The one reason today is
+`knowledge_graph`: a Session with a knowledge-graph Tool probes TinyKG in the
+background from its creation, and its first Run waits for that probe. The
+wait ends with a snapshot back in `starting`. `session_abort` during the wait
+ends the Run `aborted` at once, with nothing appended to the Conversation and
+no request made; the probe goes on, and a later Run uses its result. What to
+show for a reason is the Host's.
+
 `SessionCallbacksV1` is 88 bytes. Its appended `flags` word at offset 72
 defaults to zero. `CALLBACK_FLAG_DIAGNOSTIC_EVENTS` (1) enables `diag_*`;
 `CALLBACK_FLAG_EXTENDED_EVENTS` (2) enables the other kernel observations.

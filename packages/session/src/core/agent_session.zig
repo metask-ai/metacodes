@@ -891,6 +891,14 @@ pub const RunJournalConfig = union(enum) {
     }
 };
 
+/// What a Run waits for, after admission and before its first request.
+pub const RunWaitReason = enum { knowledge_graph };
+
+pub const RunWaitSink = struct {
+    ctx: *anyopaque,
+    waitFn: *const fn (ctx: *anyopaque, session_id: SessionId, run_id: u64, reason: ?RunWaitReason) bool,
+};
+
 /// What a Run whose process died, without its terminal record, gets when the
 /// next Run opens the durable journal (`tool_observation_journal`).
 pub const AbandonedRunPolicy = tool_observation_journal.AbandonedRunPolicy;
@@ -1908,6 +1916,9 @@ pub const AgentSession = struct {
     agents: ?AgentSet = null,
     session_start: i64 = 0,
     abandoned_run_notice: ?[]u8 = null,
+    /// Told when the active Run starts and stops waiting before its first
+    /// request (`RunWaitReason`); false fails the Run's event delivery.
+    run_wait_sink: ?RunWaitSink = null,
     /// Why the last Run was turned away before it began, as
     /// `tool_observation_journal.describeRefusal` says it; owned.
     run_refusal_notice: ?[]u8 = null,
@@ -2431,6 +2442,21 @@ pub const AgentSession = struct {
         jev: ?*@import("metacodes-jev").advisor.Advisor = null,
         ready: bool = false,
     };
+
+    /// Waits, before a Run's first request, for the knowledge graph the
+    /// Session began probing at creation, telling the Run's events what it
+    /// waits for. An abort ends the wait with `error.Aborted`; the probe goes
+    /// on, and a later Run uses its result.
+    fn awaitKgStartup(self: *AgentSession) error{Aborted}!void {
+        const kg = self.kg orelse return;
+        if (!kg.starting()) return;
+        self.emitRunWait(.knowledge_graph);
+        defer self.emitRunWait(null);
+        while (kg.starting()) {
+            if (self.abort_signal.isAborted()) return error.Aborted;
+            sync.sleepMs(10);
+        }
+    }
 
     pub fn kgRunInputs(self: *AgentSession) KgRunInputs {
         const kg = self.kg orelse return .{};
@@ -4244,6 +4270,11 @@ pub const AgentSession = struct {
         };
         defer self.allocator.free(sp_names);
         for (prompt_definitions, 0..) |d, i| sp_names[i] = d.name;
+        self.awaitKgStartup() catch {
+            const completion = self.finishRunLifecycle();
+            if (completion.callback_failed) return error.CallbackFailed;
+            return .{ .stop_reason = .aborted, .turns = 0, .tool_calls = 0 };
+        };
         const kg_inputs = self.kgRunInputs();
         var rendered_prompt = system_prompt_mod.renderSessionPrompt(self.allocator, .{
             .preview = self.runtime.preview,
@@ -4751,6 +4782,21 @@ pub const AgentSession = struct {
         _ = self.run_inputs.close();
         self.mutex.unlock();
         return failed;
+    }
+
+    /// Tells `run_wait_sink` what the active Run waits for, null once it
+    /// stops waiting; delivered in order with the Run's events.
+    fn emitRunWait(self: *AgentSession, reason: ?RunWaitReason) void {
+        self.callback_mutex.lock();
+        defer self.callback_mutex.unlock();
+        self.mutex.lock();
+        const already_failed = self.callback_failed;
+        const run_id = self.active_run_id;
+        const sink = self.run_wait_sink;
+        self.mutex.unlock();
+        if (already_failed or run_id == 0) return;
+        const wait_sink = sink orelse return;
+        if (!wait_sink.waitFn(wait_sink.ctx, self.session_id, run_id, reason)) self.noteCallbackFailure();
     }
 
     fn backendEmit(ctx: *anyopaque, _: SessionId, event: CoreEvent) void {

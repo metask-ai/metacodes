@@ -1773,6 +1773,16 @@ const AbiSession = struct {
         return self.emitRunStateSnapshot(session_id, run_id);
     }
 
+    fn runWaiting(raw: *anyopaque, session_id: core.session_id.SessionId, run_id: u64, reason: ?core.agent_session.RunWaitReason) bool {
+        const self: *AbiSession = @ptrCast(@alignCast(raw));
+        if (self.run_state_projector.run_id != run_id or self.run_state_observation_disabled) return true;
+        const changed = if (reason) |waiting_for| switch (waiting_for) {
+            .knowledge_graph => self.run_state_projector.setWaiting(.knowledge_graph),
+        } else self.run_state_projector.setPhase(.starting);
+        if (!changed) return true;
+        return self.emitRunStateSnapshot(session_id, run_id);
+    }
+
     fn startRunState(self: *AbiSession, session_id: core.session_id.SessionId, run_id: u64) bool {
         // `startRunState` establishes the new run id before the first event
         // reaches observeRunState, so the run boundary must reset observation
@@ -7535,6 +7545,7 @@ fn buildAbiSession(
     // The Session's name-level memory holds the Host's whole-Tool answers
     // (`allow_tool`, `deny_tool`); `permission_state` holds the narrower ones.
     self.core_session.permission_ctx.session_rules = &self.core_session.session_rules;
+    self.core_session.run_wait_sink = .{ .ctx = self, .waitFn = AbiSession.runWaiting };
     if (self.callbacks.on_pending_input != null)
         self.core_session.host_pending_input = .{ .ctx = self, .hasPendingFn = AbiSession.pendingInput };
     if ((self.callbacks.flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) != 0) {

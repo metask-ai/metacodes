@@ -25413,3 +25413,120 @@ test "L2 Revision 31 allow_tool answered on a Run's first Write lets the same Ru
         try std.Io.Dir.cwd().access(std.testing.io, path, .{});
     }
 }
+
+const HeldKgService = struct {
+    listener: @import("platform").net.Listener,
+    release: std.atomic.Value(bool) = .init(false),
+
+    fn serve(self: *HeldKgService) void {
+        const net = @import("platform").net;
+        var held: [8]?net.Socket = .{null} ** 8;
+        var count: usize = 0;
+        defer for (held[0..count]) |conn| if (conn) |sock| net.closeSocket(sock);
+        while (!self.release.load(.acquire)) {
+            if (!net.pollReadable(self.listener.sock, 20)) continue;
+            const conn = net.acceptConn(self.listener.sock) orelse continue;
+            if (count < held.len) {
+                held[count] = conn;
+                count += 1;
+            } else net.closeSocket(conn);
+        }
+    }
+};
+
+const KgWaitProbe = struct {
+    waiting: std.atomic.Value(bool) = .init(false),
+
+    fn event(raw: ?*anyopaque, _: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
+        const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.EVENT_FATAL));
+        const text = sdk.borrowedBytes(event_json) catch return wire.EVENT_FATAL;
+        if (std.mem.indexOf(u8, text, "\"run_state\"") == null) return wire.EVENT_CONTINUE;
+        if (std.mem.indexOf(u8, text, "\"phase\":\"waiting\",") != null) {
+            if (std.mem.indexOf(u8, text, "\"waiting_for\":\"knowledge_graph\"") == null) return wire.EVENT_FATAL;
+            self.waiting.store(true, .release);
+        }
+        return wire.EVENT_CONTINUE;
+    }
+};
+
+const KgWaitRun = struct {
+    host: *SessionHost,
+    result: wire.RunResultV1 = undefined,
+    failed: bool = false,
+
+    fn go(self: *KgWaitRun) void {
+        self.result = self.host.run("hello") catch {
+            self.failed = true;
+            return;
+        };
+    }
+};
+
+test "L2 Revision 31 a Run waiting for TinyKG says so in run_state, and an abort ends it before any request while the probe goes on" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const net = @import("platform").net;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cleared = [_][*:0]const u8{
+        "METACODES_KG_TRANSPORT", "METACODES_KG_BIN",               "METACODES_KG_STORE",
+        "METACODES_KG_CONFIG",    "METACODES_KG_URL",               "METACODES_KG_API_KEY",
+        "METACODES_KG_AUTOSTART", "METACODES_KG_EXPECTED_BUILD_ID", "METACODES_KG_DOMAIN",
+    };
+    var env: [cleared.len]EnvOverride = undefined;
+    for (cleared, 0..) |name, index| env[index] = try EnvOverride.clear(name);
+    defer for (&env) |*entry| entry.restore();
+
+    var service = HeldKgService{ .listener = try net.listenLoopback(0, 4) };
+    defer net.closeSocket(service.listener.sock);
+    const kg_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "kg" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, kg_dir);
+    const config_path = try std.fs.path.joinZ(arena, &.{ kg_dir, "daemon.json" });
+    const config = try std.fmt.allocPrint(arena, "{{\"url\":\"http://127.0.0.1:{d}\",\"api_key\":\"stand-in\",\"expected_build_id\":\"sha256:{s}\"}}", .{ service.listener.port, "0" ** 64 });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = config_path, .data = config });
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(config_path.ptr, 0o600));
+    const service_thread = try std.Thread.spawn(.{}, HeldKgService.serve, .{&service});
+    var service_released = false;
+    defer if (!service_released) {
+        service.release.store(true, .release);
+        service_thread.join();
+    };
+
+    const bodies = [_][]const u8{FINAL_SSE};
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    abi.runtime_settings.resetForTest();
+    defer abi.runtime_settings.resetForTest();
+    var settings = runtimeSettings();
+    settings.state_dir = sdk.bytesView(fixture.settings.root);
+    var probe = KgWaitProbe{};
+    const callbacks = eventCallbacks(&probe, KgWaitProbe.event);
+    var host: SessionHost = undefined;
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("KgRemember")};
+    try host.init(&fixture, url, fixture.settings.root, &tools, &settings, &callbacks, null);
+    defer host.deinit();
+
+    var first = KgWaitRun{ .host = &host };
+    const run_thread = try std.Thread.spawn(.{}, KgWaitRun.go, .{&first});
+    const deadline = core.util_time.nowMs() + 10_000;
+    while (!probe.waiting.load(.acquire) and core.util_time.nowMs() < deadline) std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake) catch {};
+    try std.testing.expect(probe.waiting.load(.acquire));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().abort()(host.session, 1, wire.ABORT_USER_REQUEST, &diagnostic));
+    run_thread.join();
+    try std.testing.expect(!first.failed);
+    try std.testing.expectEqual(wire.STOP_ABORTED, first.result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+
+    service.release.store(true, .release);
+    service_thread.join();
+    service_released = true;
+    const second = try host.run("hello again");
+    try std.testing.expectEqual(wire.STOP_END_TURN, second.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+}
