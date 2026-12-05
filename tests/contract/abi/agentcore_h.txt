@@ -1,4 +1,4 @@
-agentcore.h sha256 b1227d449214d9a70b8783369ff3099337549a547f85a45253f65085af64be0a
+agentcore.h sha256 0da0d282c3d1f9f9aab01dfe9dfe98a65e90e29b498ece81b829dcac05ba788e
 
 opaque metask_agentcore_runtime
 
@@ -848,7 +848,7 @@ fn metask_agentcore_owned_bytes_v1_release: fn ([*c]const metask_agentcore_api_v
 const METASK_AGENTCORE_H: *const [0]u8
 const METASK_AGENTCORE_ABI_V1 = 1
 const METASK_AGENTCORE_ABI_V1_EXTENSIONS = 65537
-const METASK_AGENTCORE_ABI_REVISION = 30
+const METASK_AGENTCORE_ABI_REVISION = 31
 const METASK_AGENTCORE_STATUS_OK = 0
 const METASK_AGENTCORE_STATUS_INVALID_ARGUMENT = 1
 const METASK_AGENTCORE_STATUS_OUT_OF_MEMORY = 2

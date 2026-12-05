@@ -36,6 +36,10 @@ empty `### Migration`.
 
 ### Migration
 
+- ABI revision 31. Revision 30 shipped in 0.19.0 and 0.20.0; a 0.20.0
+  library rejects the new `SkillPolicyV1` and `SkillSourceV1` fields as
+  nonzero reserved words. Rebuild against the header, SDK and library of one
+  revision-31 bundle and update the lock together.
 - Model-visible bytes change for inline Skills: the body record gains the
   base-directory line. A Host that compared or cached that record re-baselines
   it; nothing else changes.
