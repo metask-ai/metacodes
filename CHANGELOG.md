@@ -12,6 +12,11 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **AgentCore: the permission mode can change during a Run.** A Host calls
+  `update_permission_mode` while the agent works, as Shift+Tab does in the CLI,
+  and the next tool call is decided under the new mode; tightening to
+  `default` makes the agent ask before its next action
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **AgentCore: a Session reports how full its context is, and a manual compact
   follows the CLI's threshold.** `describe` gives the context in use, the
   model's window and the size `compact` acts past; below that, `compact`

@@ -2835,11 +2835,10 @@ handle, the logical Session ID, the Conversation and every other Session
 setting stay as they are; checkpoint export, destroy and restore are not
 needed.
 
-- **Boundary.** Idle only, like every Session Control mutation. While any
-  facade call or Run is active it returns `BUSY`: a Run, including one
-  suspended in a Permission or other UI callback, a compaction, a checkpoint
-  export, another mutation, or a Provider cancel still draining after an
-  abort. A poisoned Session returns `INVALID_STATE`, and a code that is not
+- **Boundary.** Idle, or during a Run, from any thread, including a callback of
+  that Run, as the CLI's Shift+Tab changes the mode of a running turn. While a
+  compaction, a checkpoint export or another mutation is active it returns
+  `BUSY`. A poisoned Session returns `INVALID_STATE`, and a code that is not
   one of the five `METASK_AGENTCORE_PERMISSION_*` values returns
   `INVALID_ARGUMENT` with a diagnostic. A mode the Session's settings disable
   (`disableBypassPermissionsMode`, `disableAutoMode`) would also return
@@ -2847,7 +2846,11 @@ needed.
   settings are the Host-imported rules, which cannot disable a mode, so this
   does not occur in revision 31. None of these changes anything.
 - **Effective point.** The first permission decision after the call returns
-  `OK`, which is the first Tool call of the next Run.
+  `OK`: the first Tool call of the next Run, or, during a Run, the next Tool
+  call that Run decides. A Tool call already decided runs to completion under
+  the decision it got, and a Permission request already sent to the Host is
+  answered under the generation it carries. Sub-agents and forked Skills keep
+  the mode they started with, as the CLI's scoped copies do.
 - **Grants.** A new mode is a new policy. The call starts a new policy
   generation and revokes every Session grant, `allow_session` and
   `deny_session` alike (`allow_tool` and `deny_tool` stay), as
@@ -2859,7 +2862,20 @@ needed.
 - **Atomicity.** The new policy fingerprint, the replacement permission state
   and its durable budget admission are prepared before anything is published.
   A failure, including `CHECKPOINT_BUDGET_REQUIRED` from that admission, leaves
-  mode, generation, grants and fingerprint as they were.
+  mode, generation, grants and fingerprint as they were. During a Run the call
+  sets the mode at once and the Run publishes the new generation, fingerprint
+  and revoked grants at its next permission decision, or when it ends if it
+  decides nothing more; the durable size is then counted in the Run's own
+  end-of-Run measurement. Changing the mode back before that publication
+  keeps the generation and the grants. The `config_changed` event for the new
+  mode comes from the Run when it publishes, never from inside the call, so
+  calling from the Run's `on_event` callback does not re-enter it, and a mode
+  changed back before publication is not announced. One published when the
+  Run ends arrives as an idle observation, with no `RunContextV1`, before the
+  Run's call returns. A publication that fails during the
+  Run denies that Tool call and fails the Run (`OUT_OF_MEMORY` or
+  `RESOURCE_LIMIT`); one that fails when the Run ends restores the previous
+  mode and reports it with `config_changed`.
 - **Observability.** `describe` reports `permission_mode` (`default`,
   `accept_edits`, `auto`, `dont_ask` or `full_access`) beside the
   `policy_generation` it belongs to. Permission requests and
@@ -4249,7 +4265,7 @@ yet; its budget bounds it.
 | `jobs->list_tasks` | May overlap any call on the same handle except `destroy`, including a Run and its callbacks; copies the local task ledger under the task-store lock | A refusal changes no Session state; the returned JSON owns its bytes |
 | `session_abort_compact` | May run concurrently only with the matching synchronous compact | Cancellation propagates to in-flight provider I/O |
 | `set_prompt_profile` | An idle-Session mutation like `set_model`; never concurrent with a Run, compact, checkpoint, or another mutation | Busy Session returns `STATUS_BUSY`; refusal leaves the profile unchanged |
-| `update_permission_mode` | An idle-Session mutation like `update_permission_rules`; never concurrent with a Run (including from its callbacks), compact, checkpoint, or another mutation | Validation or busy refusal leaves mode, policy generation and grants unchanged; an enabled observation failure occurs after publication and poisons the Session |
+| `update_permission_mode` | Idle, or during a Run (including from its callbacks); never concurrent with compact, checkpoint, or another mutation | Validation or busy refusal leaves mode, policy generation and grants unchanged; during a Run the mode applies from the next permission decision and the generation is published there or when the Run ends; an enabled observation failure occurs after publication and poisons the Session |
 | `poll_events` | Idle-only; callbacks are serialized with other observations | An admitted observation failure poisons the Session; busy refusal changes nothing |
 | `append_input` | Idle-only; never overlaps a Run, compact, checkpoint or mutation | Validation, image-capability, allocation or budget refusal leaves history unchanged; accepted records follow ordinary transcript warning/repair semantics |
 | `goal->get` | Like `describe`: never concurrent with a Run, compact, checkpoint, or mutation | Busy Session returns `STATUS_BUSY`; a Run reports goal changes as `goal_updated` events instead |

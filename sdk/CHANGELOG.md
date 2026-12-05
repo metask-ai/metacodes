@@ -17,6 +17,11 @@ empty `### Migration`.
 
 ### Added
 
+- `session_control->update_permission_mode` is accepted during a Run, from any
+  thread including the Run's callbacks, as the CLI's Shift+Tab is: the next
+  Tool call the Run decides uses the new mode, under a new policy generation
+  with the Session grants revoked; a call already decided finishes under its
+  decision. It was `BUSY` during a Run.
 - `describe` has a `context` object, `{"estimated_tokens","window_tokens","manual_compact_threshold"}`,
   and `CompactResultV1` reports `window_tokens` and `manual_compact_threshold`
   (from two reserved words; the struct stays 88 bytes). `session_compact`
