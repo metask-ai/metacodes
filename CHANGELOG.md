@@ -12,6 +12,11 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **AgentCore: a teammate receives the lead's later messages.** A Host takes a
+  member's unread mail with `team->poll`, as for the lead, and runs the member
+  on it; a message the lead sends to a teammate in the same Run that asked for
+  it no longer fails as an unknown recipient but waits for the teammate to
+  join ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **AgentCore follows MCP configuration changes between Runs.**
   `mcp->connect_configured` with `"mode":"auto"`, called before each Run,
   applies what changed in the MCP configuration and stored logins the way the

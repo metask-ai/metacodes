@@ -3453,16 +3453,18 @@ const AbiSession = struct {
         return allocator.dupe(u8, "{\"team\":null}");
     }
 
-    /// Revision 24: the lead's pending inbox as the model input for its next
-    /// Run, marked read. A non-lead or team-less Session yields none. Marking
-    /// read mutates the inbox, so it takes the mutation gate.
+    /// The Session's pending inbox as the model input for its next Run,
+    /// marked read: the lead's (Revision 24) or, from Revision 31, a
+    /// member's. A team-less Session yields none. Marking read mutates the
+    /// inbox, so it takes the mutation gate.
     fn pollTeam(self: *AbiSession) !?[]u8 {
         if (!self.tryBeginMutation()) return error.SessionBusy;
         defer self.finishMutation();
         if (self.facade_poisoned.load(.acquire)) return error.InvalidSessionState;
         const sw = if (self.core_session.swarm) |*s| s else return null;
-        if (!sw.is_lead or !sw.hasTeam()) return null;
-        return core.swarm_tools.pollLeadInbox(allocator, sw);
+        if (!sw.hasTeam()) return null;
+        if (sw.is_lead) return core.swarm_tools.pollLeadInbox(allocator, sw);
+        return core.swarm_tools.pollMemberInbox(allocator, sw);
     }
 
     /// Host rules are compiled by the canonical Core parser/matcher; the
