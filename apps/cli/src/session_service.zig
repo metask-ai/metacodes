@@ -254,7 +254,7 @@ pub const SessionService = struct {
     }
 
     pub fn compact(self: *SessionService) CommandOutcome {
-        const r = self.app.compactWindow(self.app.api_client.resolveMaxInputTokens() / 2);
+        const r = self.app.compactWindow(self.app.manualCompactThreshold());
         return .{ .kind = .compacted, .ok = true, .data = .{ .compact = r } };
     }
 

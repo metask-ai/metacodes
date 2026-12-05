@@ -431,6 +431,9 @@ pub const AgentRuntime = struct {
     telemetry: bool,
     plugin_snapshot: *plugin_runtime.Snapshot,
     catalog: tool_catalog.Catalog,
+    /// `<state root>/models.toml`, the model windows the CLI reads too, so a
+    /// Session's window, auto-compact and `contextUsage` match the CLI's.
+    model_context: @import("metacodes-ai").api.model_context.ModelContext,
     mutex: sync.Mutex = .{},
     live_sessions: usize = 0,
     state: RuntimeState = .active,
@@ -516,7 +519,9 @@ pub const AgentRuntime = struct {
             plugin_snapshot.host_stream_tools,
             plugin_snapshot.process_tools,
         );
-        self.* = .{ .allocator = allocator, .preview = config.preview, .progress_updates = config.progress_updates, .telemetry = config.telemetry, .plugin_snapshot = plugin_snapshot, .catalog = catalog };
+        var model_context = @import("metacodes-ai").api.model_context.ModelContext.init(allocator);
+        model_context.loadOrBundle(if (@import("metacodes-base").util.state_root.resolve()) |root| root.path else |_| "");
+        self.* = .{ .allocator = allocator, .preview = config.preview, .progress_updates = config.progress_updates, .telemetry = config.telemetry, .plugin_snapshot = plugin_snapshot, .catalog = catalog, .model_context = model_context };
         if (config.telemetry) telemetry_mod.acquire(@import("metacodes-base").version.semver);
         return self;
     }
@@ -547,6 +552,7 @@ pub const AgentRuntime = struct {
         std.debug.assert(self.session_ids.count() == 0);
         self.session_ids.deinit(allocator);
         self.catalog.deinit();
+        self.model_context.deinit();
         self.plugin_snapshot.destroy();
         if (self.telemetry) telemetry_mod.release();
         self.* = undefined;
@@ -2051,9 +2057,8 @@ pub const AgentSession = struct {
         provider.io.setAsyncLimit(provider.io.async_limit.min(.limited(2)));
     }
 
-    fn limitsFor(wanted: run_policy_mod.RequestOverrides) ?@import("metacodes-ai").api.model_limits.ModelLimitsSource {
-        const max_tokens = wanted.max_tokens orelse return null;
-        return .{ .max_tokens_override = max_tokens };
+    fn limitsFor(wanted: run_policy_mod.RequestOverrides, model_context: ?*const @import("metacodes-ai").api.model_context.ModelContext) @import("metacodes-ai").api.model_limits.ModelLimitsSource {
+        return .{ .max_tokens_override = wanted.max_tokens, .model_context = model_context };
     }
 
     fn applyOverrides(wanted: run_policy_mod.RequestOverrides, provider: provider_mod.Provider) void {
@@ -2082,6 +2087,7 @@ pub const AgentSession = struct {
         dialect: @import("metacodes-ai").provider.vendor.Declaration,
         capability_declarations: image_capability.Declarations,
         dialect_resolver: @import("metacodes-ai").api.dialect.Resolver,
+        model_context: ?*const @import("metacodes-ai").api.model_context.ModelContext = null,
     };
 
     const ProviderPurpose = enum {
@@ -2118,6 +2124,7 @@ pub const AgentSession = struct {
             .dialect = self.dialect,
             .capability_declarations = self.model_capabilities,
             .dialect_resolver = self.runtime.plugin_snapshot.dialectResolver(),
+            .model_context = &self.runtime.model_context,
         };
     }
 
@@ -2131,7 +2138,7 @@ pub const AgentSession = struct {
             spec.base_url,
             spec.openai_protocol,
             spec.dialect_resolver,
-            provider_factory.Options{ .auth_scheme = spec.auth_scheme, .dialect = spec.dialect, .limits = limitsFor(settings.overrides), .capability_declarations = spec.capability_declarations },
+            provider_factory.Options{ .auth_scheme = spec.auth_scheme, .dialect = spec.dialect, .limits = limitsFor(settings.overrides, spec.model_context), .capability_declarations = spec.capability_declarations },
         };
         var owned = switch (settings.purpose) {
             .session, .tool => try @call(.auto, provider_factory.makeProviderWithOptions, args),
@@ -2262,6 +2269,7 @@ pub const AgentSession = struct {
             .dialect = config.dialect,
             .capability_declarations = model_capabilities,
             .dialect_resolver = runtime.plugin_snapshot.dialectResolver(),
+            .model_context = &runtime.model_context,
         }, .{ .purpose = .session, .overrides = .{}, .effort = config.reasoning_effort });
         errdefer owned_provider.deinit();
 
@@ -2553,6 +2561,7 @@ pub const AgentSession = struct {
             .dialect_resolver = self.runtime.plugin_snapshot.dialectResolver(),
             .capability_declarations = self.model_capabilities,
             .ask_host_off_run_thread = false,
+            .limits = limitsFor(self.request_overrides, &self.runtime.model_context),
         };
     }
 
@@ -3247,7 +3256,7 @@ pub const AgentSession = struct {
         }
         try self.commitRunPolicy(&next, policy, loaded, reused, wanted, &replacement);
         if (max_tokens_changed) if (self.agent_jobs) |*registry|
-            registry.setLimits(limitsFor(wanted) orelse .{}) catch {};
+            registry.setLimits(limitsFor(wanted, &self.runtime.model_context)) catch {};
     }
 
     fn commitRunPolicy(
@@ -3661,6 +3670,20 @@ pub const AgentSession = struct {
         );
     }
 
+    pub const ContextUsage = struct {
+        estimated_tokens: usize,
+        window_tokens: u32,
+        manual_compact_threshold: usize,
+
+        pub fn of(conversation: *const Conversation, window_tokens: u32) ContextUsage {
+            return .{
+                .estimated_tokens = conversation.contextTokens(),
+                .window_tokens = window_tokens,
+                .manual_compact_threshold = conversation_mod.manualCompactThreshold(window_tokens),
+            };
+        }
+    };
+
     fn compactUsingProvider(
         self: *AgentSession,
         operation_id: u64,
@@ -3699,6 +3722,16 @@ pub const AgentSession = struct {
         self.compact_abort_signal = AbortSignal.init();
         self.mutex.unlock();
         defer self.finishCompact(operation_id);
+
+        const in_use = self.conversation.contextTokens();
+        if (in_use <= conversation_mod.manualCompactThreshold(provider.maxInputTokens())) return .{
+            .outcome = .no_change,
+            .before_tokens = in_use,
+            .after_tokens = in_use,
+            .dropped = 0,
+            .kept = self.conversation.activeMessages().len,
+            .usage = .{},
+        };
 
         var commit_context = CompactCommitContext{
             .session = self,
@@ -3901,6 +3934,7 @@ pub const AgentSession = struct {
             .dialect = route.dialect,
             .capability_declarations = self.model_capabilities,
             .dialect_resolver = self.runtime.plugin_snapshot.dialectResolver(),
+            .model_context = &self.runtime.model_context,
         }, .{ .purpose = .session, .overrides = self.request_overrides, .effort = effort });
         errdefer provider.deinit();
         try self.rerouteAgentJobs(self.agentJobEndpoint(model, base_url, route.provider_kind, route.openai_protocol, auth_scheme, route.dialect));
@@ -5938,7 +5972,7 @@ const CompactTestProvider = struct {
         return 32_000;
     }
     fn maxInputTokens(_: *anyopaque) u32 {
-        return 200_000;
+        return 16;
     }
     fn reasoningEffort(_: *anyopaque) ?types.ReasoningEffort {
         return null;

@@ -20,6 +20,16 @@ const FINAL_SSE =
     "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
     "data: {\"type\":\"message_stop\"}\n\n";
 
+/// FINAL_SSE whose usage says the request carried 120000 input tokens: past
+/// a 200K window's manual-compact threshold (100000), short of auto-compact.
+const FULL_CONTEXT_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_3\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":120000,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
 const API_ERROR_SSE =
     "data: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"model not found\"}}\n\n";
 
@@ -6124,7 +6134,7 @@ test "L2 public compact commits a summary and reports COMPACT_COMPACTED" {
         FINAL_SSE,
         FINAL_SSE,
         FINAL_SSE,
-        FINAL_SSE,
+        FULL_CONTEXT_SSE,
         FINAL_SSE,
         FINAL_SSE,
     };
@@ -6379,7 +6389,7 @@ test "L2 public compact abort is concurrent bounded and leaves the facade reusab
         FINAL_SSE,
         FINAL_SSE,
         FINAL_SSE,
-        FINAL_SSE,
+        FULL_CONTEXT_SSE,
         FINAL_SSE,
     };
     var server = try harness.MockServer.startCassette(&bodies, 0);
@@ -14606,7 +14616,7 @@ test "L2 Revision 25 compaction summary and forked Skill requests carry the upda
         "forked",
         "---\nname: Forked\ndescription: Runs in a fresh child Conversation\ncontext: fork\n---\nFORKED_SKILL_SENTINEL",
     );
-    const bodies = [_][]const u8{FINAL_SSE} ** 10;
+    const bodies = [_][]const u8{FINAL_SSE} ** 5 ++ [_][]const u8{FULL_CONTEXT_SSE} ++ [_][]const u8{FINAL_SSE} ** 4;
     var server = try harness.MockServer.startCassette(&bodies, 0);
     defer server.stop();
     const url = try server.urlOwned(a);
@@ -16138,7 +16148,7 @@ test "L2 Revision 27 rewind_to_user_message refuses a compacted position and rer
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = try rootPath(&tmp, &root_buf);
     // Six history Runs, the compact summary, and the rerun.
-    const bodies = [_][]const u8{FINAL_SSE} ** 8;
+    const bodies = [_][]const u8{FINAL_SSE} ** 5 ++ [_][]const u8{FULL_CONTEXT_SSE} ++ [_][]const u8{FINAL_SSE} ** 2;
     var server = try harness.MockServer.startCassette(&bodies, 0);
     defer server.stop();
     const url = try server.urlOwned(a);
@@ -21200,7 +21210,7 @@ test "L2 state initialization: compact and rewind positions survive, current per
     defer fixture.deinit();
     const a = fixture.arena();
     const root = try transcriptWorkspace(&fixture);
-    const bodies = [_][]const u8{FINAL_SSE} ** 7 ++ [_][]const u8{
+    const bodies = [_][]const u8{FINAL_SSE} ** 5 ++ [_][]const u8{ FULL_CONTEXT_SSE, FINAL_SSE } ++ [_][]const u8{
         teamToolSse("w1", "Write", "{\\\"file_path\\\":\\\"protected.txt\\\",\\\"content\\\":\\\"after\\\"}"),
         FINAL_SSE,
         teamToolSse("b1", "Bash", "{\\\"command\\\":\\\"sleep 30\\\",\\\"run_in_background\\\":true}"),
@@ -25848,4 +25858,48 @@ test "L2 Revision 31 a member takes the lead's mail with team->poll, including a
     try std.testing.expect((try teamPollInput(api, member_session)) == null);
     try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(member_session, 3, sdk.bytesView(later), &member_options, &result, &diagnostic));
     try std.testing.expect(std.mem.indexOf(u8, (member_srv.requestAt(2) orelse return error.NoRequestCaptured).body(), "and update the changelog") != null);
+}
+
+test "L2 Revision 31 describe reports the context in use, the model's window and the manual compact threshold, and compact below the threshold changes nothing and sends nothing" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const usage_36k =
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_3\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":36000,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+    const bodies = [_][]const u8{usage_36k};
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture = try PublicSessionFixture.init(root, url, "gpt-4o");
+    defer fixture.deinit();
+    const result = try fixture.runText(1, "summarize the repository");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+
+    var out = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer fixture.api.bufferRelease()(&out);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().describe()(fixture.session, &out, &fixture.diagnostic));
+    const described = try sdk.decodeSessionDescription(a, try sdk.borrowedBytes(.{ .ptr = out.ptr, .len = out.len }));
+    defer described.deinit();
+    const context = described.value.context;
+    try std.testing.expectEqual(@as(u64, 128_000), context.window_tokens);
+    try std.testing.expectEqual(@as(u64, 64_000), context.manual_compact_threshold);
+    try std.testing.expect(context.estimated_tokens >= 36_000 and context.estimated_tokens < 37_000);
+
+    var compact_result = std.mem.zeroes(wire.CompactResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().compact()(fixture.session, 1, &compact_result, &fixture.diagnostic));
+    try std.testing.expectEqual(wire.COMPACT_NO_CHANGE, compact_result.outcome_code);
+    try std.testing.expectEqual(context.estimated_tokens, compact_result.before_context_tokens);
+    try std.testing.expectEqual(compact_result.before_context_tokens, compact_result.after_context_tokens);
+    try std.testing.expectEqual(@as(u64, 128_000), compact_result.window_tokens);
+    try std.testing.expectEqual(@as(u64, 64_000), compact_result.manual_compact_threshold);
+    try std.testing.expectEqual(@as(u64, 0), compact_result.input_tokens);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
 }

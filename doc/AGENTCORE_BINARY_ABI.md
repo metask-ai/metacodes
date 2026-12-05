@@ -1321,6 +1321,20 @@ token budget and does not guarantee that the result fits the context window of
 the current or a future model. `session_set_model` and `session_compact` are
 independent primitives, not a compound model-migration transaction.
 
+From Revision 31 it acts only when the context is past the manual compact
+threshold, half the model's input window, the rule the CLI's `/compact` uses.
+Below it `session_compact` returns `OK` with `METASK_AGENTCORE_COMPACT_NO_CHANGE`,
+`before_context_tokens` equal to `after_context_tokens`, zero usage, and no
+provider request. The context is measured as the CLI measures it: the input the
+last response reported, plus an estimate of every message after it. The
+window is the model's in `<state root>/models.toml` (the CLI's table), then the
+provider's listing, then 200000; a Runtime reads that table once, at creation.
+`CompactResultV1.window_tokens` and `manual_compact_threshold` report the two
+numbers, and `describe`'s `context` object reports the same readings at any
+idle moment: `{"estimated_tokens","window_tokens","manual_compact_threshold"}`.
+The CLI's `/compact` drops the older half without a summary;
+`session_compact` keeps writing one.
+
 On `METASK_AGENTCORE_STATUS_OK`, `CompactResultV1.before_context_tokens` and
 `after_context_tokens` are context-size estimates for UI and policy decisions;
 they are not provider billing values. The four provider usage-delta fields are

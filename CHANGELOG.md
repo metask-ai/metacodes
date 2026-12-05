@@ -12,6 +12,12 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **AgentCore: a Session reports how full its context is, and a manual compact
+  follows the CLI's threshold.** `describe` gives the context in use, the
+  model's window and the size `compact` acts past; below that, `compact`
+  changes nothing and sends no request, as `/compact` does in the CLI. An
+  AgentCore Session reads the model windows from the same `models.toml`
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **AgentCore: a teammate receives the lead's later messages.** A Host takes a
   member's unread mail with `team->poll`, as for the lead, and runs the member
   on it; a message the lead sends to a teammate in the same Run that asked for

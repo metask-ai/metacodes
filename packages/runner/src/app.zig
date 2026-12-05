@@ -1724,28 +1724,13 @@ pub const App = struct {
     }
 
     pub fn contextTokens(app: *const App) usize {
-        const conversation_mod = @import("metacodes-internal").core.conversation;
-        const estimate = conversation_mod.Conversation.estimateTokens;
-        const anchor = app.conversation.usageAnchor() orelse return app.conversation.totalTokens();
-        var total: usize = anchor.context_tokens;
-        for (app.conversation.messages.items[anchor.msg_count..]) |message| {
-            total += 8;
-            for (message.blocks) |block| {
-                total += 12;
-                switch (block) {
-                    .text => |text| total += estimate(text),
-                    .tool_use => |use| total += estimate(use.name) + estimate(use.input),
-                    .tool_result => |result| total += if (@import("metacodes-internal").json.extractImageResult(result.content) != null)
-                        conversation_mod.IMAGE_TOKEN_ESTIMATE
-                    else
-                        estimate(result.content),
-                    .thinking => {},
-                    .image => total += conversation_mod.IMAGE_TOKEN_ESTIMATE,
-                    .reasoning_item => total += conversation_mod.REASONING_ITEM_TOKEN_ESTIMATE,
-                }
-            }
-        }
-        return total;
+        return app.conversation.contextTokens();
+    }
+
+    /// The context size `/compact` acts past, the rule AgentCore's
+    /// `session_control->compact` uses too.
+    pub fn manualCompactThreshold(app: *const App) usize {
+        return @import("metacodes-internal").core.conversation.manualCompactThreshold(app.api_client.resolveMaxInputTokens());
     }
 
     fn shortTokens(buf: []u8, tokens: usize) []const u8 {

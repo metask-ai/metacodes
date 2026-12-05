@@ -611,6 +611,7 @@ metacodes-core.agent_session.AgentRuntime.progress_updates: bool
 metacodes-core.agent_session.AgentRuntime.telemetry: bool
 metacodes-core.agent_session.AgentRuntime.plugin_snapshot: *plugin_runtime.Snapshot
 metacodes-core.agent_session.AgentRuntime.catalog: tool_catalog.Catalog
+metacodes-core.agent_session.AgentRuntime.model_context: @import("model_context.zig").ModelContext
 metacodes-core.agent_session.AgentRuntime.mutex: sync.Mutex = .{}
 metacodes-core.agent_session.AgentRuntime.live_sessions: usize = 0
 metacodes-core.agent_session.AgentRuntime.state: RuntimeState = .active
@@ -980,6 +981,11 @@ metacodes-core.agent_session.AgentSession.lastPromptManifest: fn lastPromptManif
 metacodes-core.agent_session.AgentSession.renderSubagentPrompt: fn renderSubagentPrompt(self: *const AgentSession, allocator: std.mem.Allocator) !prompt_sections.Rendered
 metacodes-core.agent_session.AgentSession.compact: fn compact( self: *AgentSession, operation_id: u64, options: CompactOptions, ) CompactError!compact_kernel.Report
 metacodes-core.agent_session.AgentSession.compactUsingBorrowedProvider: fn compactUsingBorrowedProvider( self: *AgentSession, operation_id: u64, options: CompactOptions, provider_override: provider_mod.Provider, ) CompactError!compact_kernel.Report
+metacodes-core.agent_session.AgentSession.ContextUsage: struct
+metacodes-core.agent_session.AgentSession.ContextUsage.estimated_tokens: usize
+metacodes-core.agent_session.AgentSession.ContextUsage.window_tokens: u32
+metacodes-core.agent_session.AgentSession.ContextUsage.manual_compact_threshold: usize
+metacodes-core.agent_session.AgentSession.ContextUsage.of: fn of(conversation: *const Conversation, window_tokens: u32) ContextUsage
 metacodes-core.agent_session.AgentSession.abortCompact: fn abortCompact( self: *AgentSession, operation_id: u64, ) AbortCompactError!void
 metacodes-core.agent_session.AgentSession.awaitProviderCancelsDrained: fn awaitProviderCancelsDrained(self: *AgentSession) void
 metacodes-core.agent_session.AgentSession.setRoute: fn setRoute(self: *AgentSession, route: Route) RouteMutationError!void
@@ -1094,6 +1100,7 @@ metacodes-core.conversation.TOOL_RESULT_CONTEXT_MAX_BYTES: const usize = 64 * 10
 metacodes-core.conversation.TOOL_RESULT_CONTEXT_WINDOW_DIVISOR: const usize = 8
 metacodes-core.conversation.IMAGE_TOKEN_ESTIMATE: const usize = types.IMAGE_TOKEN_ESTIMATE
 metacodes-core.conversation.REASONING_ITEM_TOKEN_ESTIMATE: const usize = 2048
+metacodes-core.conversation.manualCompactThreshold: fn manualCompactThreshold(window_tokens: u32) usize
 metacodes-core.conversation.toolResultContextBytes: fn toolResultContextBytes(max_input_tokens: usize) usize
 metacodes-core.conversation.DEFAULT_RECENT_TOOL_RESULTS_TO_KEEP: const usize = 2
 metacodes-core.conversation.MessagePosition: enum(usize)
@@ -1157,6 +1164,7 @@ metacodes-core.conversation.Conversation.cloneForCompactPreview: fn cloneForComp
 metacodes-core.conversation.Conversation.replaceWithOwnedIfSuffixUnchanged: fn replaceWithOwnedIfSuffixUnchanged(self: *Conversation, snapshot: *const SuffixSnapshot, replacement: *Conversation) bool
 metacodes-core.conversation.Conversation.estimateTokens: fn estimateTokens(text: []const u8) usize
 metacodes-core.conversation.Conversation.totalTokens: fn totalTokens(self: *const Conversation) usize
+metacodes-core.conversation.Conversation.contextTokens: fn contextTokens(self: *const Conversation) usize
 metacodes-core.conversation.Conversation.isOverThreshold: fn isOverThreshold(self: *const Conversation, threshold: usize) bool
 metacodes-core.conversation.Conversation.compact: fn compact(self: *Conversation, threshold: usize) !usize
 metacodes-core.conversation.Conversation.compactKeepRecent: fn compactKeepRecent(self: *Conversation, keep_n: usize) usize
