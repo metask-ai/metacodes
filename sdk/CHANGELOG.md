@@ -23,6 +23,16 @@ empty `### Migration`.
   `read_messages`, refuses symlinks without following them, and rejects
   deletion of a session currently open in the Runtime with
   `LOGICAL_SESSION_CONFLICT` (`session_open`).
+- The Transcript table grows to 56 bytes with `export_session` (offset 48),
+  which writes a saved session's `transcript.jsonl`, `meta.json` and
+  `spans.jsonl` into `{"cwd","session_id","dest_dir"}` with secrets masked,
+  the bytes the CLI's `/bug` attaches, and returns each file's name, size and
+  masked lines. It never replaces a file: a `dest_dir` that already holds one
+  of the three names is refused as `dest_dir_occupied`.
+- `transcript->import_session` takes the source `metacodes` with an optional
+  `report_id`: it restores a `transcript.jsonl` that `export_session` or
+  `/bug` wrote (and the `meta.json` beside it) as a new session with its
+  compaction state, titled `[<report_id>] <title>`.
 - `RunResultV1` (offsets 48/52), `CompactResultV1` (offsets 56/60) and
   `session_control->describe`'s `transcript` object report each transcript
   flush's outcome (`written`/`failed`) and error category
@@ -44,8 +54,8 @@ empty `### Migration`.
 
 - Pin the revision-31 library, manifest, header and SDK together; a
   revision-30 (or earlier) consumer is refused at discovery.
-- A hand-written Transcript table declaration expects 48 bytes and appends
-  `delete_session` at offset 40.
+- A hand-written Transcript table declaration expects 56 bytes and appends
+  `delete_session` at offset 40 and `export_session` at offset 48.
 - `RunResultV1` (72 bytes) and `CompactResultV1` (88 bytes) keep their sizes
   and replace one reserved word with `transcript_outcome_code` and
   `transcript_error_code` (offsets 48/52 and 56/60).

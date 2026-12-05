@@ -87,7 +87,9 @@ ends with the new stop reasons `budget` (9) and `backgrounded` (10).
 Revision 31 reports shared-session transcript persistence outcomes in
 `RunResultV1` (`transcript_outcome_code` / `transcript_error_code` at offsets
 48/52), `CompactResultV1` (offsets 56/60) and `describe.transcript`, and grows
-the Transcript table from 40 to 48 bytes with `delete_session`.
+the Transcript table from 40 to 56 bytes with `delete_session` and
+`export_session`; `import_session` also takes the `metacodes` source, the
+files `export_session` and the CLI's `/bug` write.
 Revision 16 stays
 skipped: it named the withdrawn first-class PDF input on `main`, and a
 revision keeps a single meaning. The independent public Completion facade
@@ -109,9 +111,9 @@ optional-capability negotiation, or compatibility shim:
 - `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 31`;
 - Runtime, Session, Session Control, Skill, MCP, Goal, Team, Auth, Provider,
   Models, Agents, Transcript, Jobs, Kg, and Teamwork tables are respectively
-  40, 72, 144, 40, 104, 40, 40, 80, 56, 40, 16, 48, 56, 32, and 40 bytes;
-- the root plus child tables expose 92 functions: root `buffer_release` and
-  91 domain slots;
+  40, 72, 144, 40, 104, 40, 40, 80, 56, 40, 16, 56, 56, 32, and 40 bytes;
+- the root plus child tables expose 93 functions: root `buffer_release` and
+  92 domain slots;
 - `MAX_CREDENTIAL_BYTES_V1` (16 KiB) bounds one `update_credential` candidate,
   one `auth->submit_login_input` input and one imported token response,
   `MAX_AUTH_REQUEST_BYTES_V1` (4 KiB) one auth request JSON,
@@ -240,7 +242,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 88 | `provider` | non-null 56-byte table |
 | 96 | `models` | non-null 40-byte table |
 | 104 | `agents` | non-null 16-byte table |
-| 112 | `transcript` | non-null 48-byte table |
+| 112 | `transcript` | non-null 56-byte table |
 | 120 | `jobs` | non-null 56-byte table |
 | 128 | `kg` | non-null 32-byte table |
 | 136 | `teamwork` | non-null 40-byte table |
@@ -261,7 +263,7 @@ these mandatory slots in this order:
 | Provider | `list`, `describe`, `add_custom`, `remove_custom`, `set_default`, `probe` |
 | Models | `list_offers`, `validate_selection`, `resolve_selection`, `usage_quota` |
 | Agents | `list` |
-| Transcript | `list_sessions`, `read_messages`, `resolve_session_id`, `import_session`, `delete_session` |
+| Transcript | `list_sessions`, `read_messages`, `resolve_session_id`, `import_session`, `delete_session`, `export_session` |
 | Jobs | `list`, `describe`, `cancel`, `take_due`, `list_tasks`, `stop_all` |
 | Kg | `status`, `plan_view`, `sync` |
 | Teamwork | `snapshot`, `prepare`, `interview`, `start` |
@@ -3380,8 +3382,9 @@ does not save a transcript; it restores the checkpoint's own state.
 | `transcript->list_sessions(runtime, request_json, out_result_json, out_error)` | `{"cwd"}` | `{"project_dir","sessions":[{"session_id","title","model","last_modified_ns","message_count"}]}`, newest first |
 | `transcript->resolve_session_id(runtime, request_json, out_result_json, out_error)` | `{"cwd","query"}` | the newest session whose id starts with `query`, as one `sessions` entry; none is `no_matching_session` |
 | `transcript->read_messages(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","offset":0,"limit":100}` | `{"session_id","total","offset","next_offset","compact_boundary","compact_summary","messages":[{"index","role","origin","blocks":[…]}]}` |
-| `transcript->import_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","source","path"}` | the new saved session, as one `sessions` entry |
+| `transcript->import_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","source","path"}`, and `"report_id"` with the `metacodes` source | the new saved session, as one `sessions` entry |
 | `transcript->delete_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id"}` | `{"session_id","deleted":true}` |
+| `transcript->export_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","dest_dir"}` | `{"session_id","dest_dir","total_bytes","files":[{"name","bytes","masked_lines"}]}` |
 
 `delete_session` validates `cwd` and `session_id` with the same rules as
 `read_messages` (an id that is not 24 lowercase hex digits, or is the sentinel
@@ -3404,6 +3407,40 @@ symlink, which is never followed) return `CORE_ERROR`
 256 MiB), `not_a_session`, `empty_session` or `session_too_large` (more than a
 saved session can hold, 16 MiB per message and 128 MiB in all), each with
 `source` and `path`.
+
+The source `metacodes` restores a session MetaCodes itself saved: `path` is a
+`transcript.jsonl`, such as the one `export_session` or the CLI's `/bug`
+writes, and a `meta.json` beside it is used when present. This is the restore
+`metacodes feedback reproduce` does. The records are copied as they are, so
+delivery marks, reasoning items and the compaction state in `meta.json`
+(`compact_boundary`, `compact_summary`) come back as the report had them;
+the session gets a new id, a `message_count` counted from the records the
+loader accepted and the current time. The optional `report_id` (1 to 128
+bytes of UTF-8 without control characters, otherwise `invalid_report_id`)
+prefixes the title as `[<report_id>] <title>`; with any other source it is
+`report_id_unsupported`. A transcript the loader cannot read back is
+`not_a_session`, one without messages `empty_session`, and nothing is stored.
+
+`export_session` writes the files of a saved session into `dest_dir`, masked
+for leaving the machine: `transcript.jsonl`, `meta.json` and `spans.jsonl`,
+each only when the session has it. They are the files, and the bytes, the
+CLI's `/bug` attaches: one implementation reads them under the transcript's
+lock and masks them with the secret shapes `model_error` masks (doc/API.md,
+"Feedback"), so a Host's report and the CLI's agree byte for byte. Each
+`files` entry gives the file's `name`, its masked size in `bytes` and
+`masked_lines`, the number of lines in which a secret was masked;
+`total_bytes` is the sum, for a preview before upload. The session may be
+open in this Runtime; the export holds what its last Run, compact or rewind
+saved. `cwd` and `session_id` are validated as `read_messages` validates
+them, so an id never constructs a path, and an id without a saved transcript
+is `session_not_found`. `dest_dir` is an absolute path to an existing
+directory, otherwise `invalid_dest_dir`. An export never replaces a file:
+when `dest_dir` already holds any of the three names it is refused as
+`dest_dir_occupied` and writes nothing, which also keeps a session directory
+from being overwritten by its own masked copy. Files are created with mode
+0600. A read failure is `CORE_ERROR` (`transcript_unreadable`), a write
+failure `CORE_ERROR` (`export_unwritable`) after the files already written
+are removed.
 
 `limit` is 1 to 1000. `next_offset` is null on the last page. `origin` is
 `participant` or `host`; a `text` block's `host_injected` is true for text the

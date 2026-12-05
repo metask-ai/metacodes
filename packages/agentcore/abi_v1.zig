@@ -10252,6 +10252,7 @@ const transcript_api_v1 = wire.TranscriptApiV1{
     .resolve_session_id = JsonCall(transcript_admin.resolveSessionId).run,
     .import_session = JsonCall(transcript_admin.importSession).run,
     .delete_session = transcriptDeleteSession,
+    .export_session = JsonCall(transcript_admin.exportSession).run,
 };
 
 const jobs_api_v1 = wire.JobsApiV1{
@@ -10838,8 +10839,9 @@ test "ABI discovery is versioned" {
     try std.testing.expectEqual(@as(u32, 40), api.teamwork.?.struct_size);
     try std.testing.expectEqual(@as(u32, 40), api.team.?.struct_size);
     try std.testing.expect(api.team.?.read_inbox != null);
-    try std.testing.expectEqual(@as(u32, 48), api.transcript.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 56), api.transcript.?.struct_size);
     try std.testing.expect(api.transcript.?.delete_session != null);
+    try std.testing.expect(api.transcript.?.export_session != null);
     try std.testing.expectEqual(@as(u32, 56), api.jobs.?.struct_size);
     try std.testing.expect(api.jobs.?.stop_all != null);
     try std.testing.expectEqual(@as(u32, 32), api.kg.?.struct_size);

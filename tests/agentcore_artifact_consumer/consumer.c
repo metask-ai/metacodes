@@ -889,6 +889,7 @@ int main(int argc, char **argv) {
         api->transcript->read_messages != raw_api->transcript->read_messages ||
         api->transcript->import_session != raw_api->transcript->import_session ||
         api->transcript->delete_session != raw_api->transcript->delete_session ||
+        api->transcript->export_session != raw_api->transcript->export_session ||
         api->jobs != raw_api->jobs ||
         api->jobs->cancel != raw_api->jobs->cancel ||
         api->kg != raw_api->kg ||
@@ -1030,6 +1031,17 @@ int main(int argc, char **argv) {
         provider_list.ptr == NULL ||
         !owned_contains(&provider_list, "invalid_cwd")) {
         return release_error(api, &diagnostic, 72);
+    }
+    api->buffer_release(&provider_list);
+    api->buffer_release(&diagnostic);
+    static const uint8_t export_relative[] =
+        "{\"cwd\":\"relative\",\"session_id\":\"0196b2c0a1f2000000000001\",\"dest_dir\":\"relative\"}";
+    metask_agentcore_bytes_view_v1 export_relative_view = {export_relative, sizeof(export_relative) - 1};
+    if (api->transcript->export_session(runtime, export_relative_view, &provider_list, &diagnostic) !=
+            METASK_AGENTCORE_STATUS_INVALID_ARGUMENT ||
+        provider_list.ptr == NULL ||
+        !owned_contains(&provider_list, "invalid_cwd")) {
+        return release_error(api, &diagnostic, 77);
     }
     api->buffer_release(&provider_list);
     api->buffer_release(&diagnostic);

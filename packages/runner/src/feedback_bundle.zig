@@ -1,58 +1,18 @@
 const std = @import("std");
-const model_error = @import("metacodes-internal").api.model_error;
+const session_bundle = @import("metacodes-internal").core.session_bundle;
 const util_fs = @import("metacodes-internal").util.fs;
 const feedback = @import("feedback.zig");
 
-pub const session_files = [_][]const u8{ "transcript.jsonl", "meta.json", "spans.jsonl" };
-pub const max_file_bytes: usize = 128 * 1024 * 1024;
 const max_listed_lines = 8;
 
-pub const File = struct {
-    name: []const u8,
-    redacted: model_error.Redacted,
-};
+pub const File = session_bundle.File;
+pub const Bundle = session_bundle.Bundle;
+pub const collect = session_bundle.collect;
 
-pub const Bundle = struct {
-    files: []File,
-
-    pub fn deinit(self: *Bundle, gpa: std.mem.Allocator) void {
-        for (self.files) |*file| file.redacted.deinit(gpa);
-        gpa.free(self.files);
-        self.* = undefined;
-    }
-
-    pub fn attachments(self: *const Bundle, gpa: std.mem.Allocator) error{OutOfMemory}![]feedback.Attachment {
-        const out = try gpa.alloc(feedback.Attachment, self.files.len);
-        for (self.files, out) |file, *attachment| attachment.* = .{ .name = file.name, .bytes = file.redacted.text };
-        return out;
-    }
-
-    pub fn totalBytes(self: *const Bundle) usize {
-        var total: usize = 0;
-        for (self.files) |file| total += file.redacted.text.len;
-        return total;
-    }
-};
-
-pub fn collect(gpa: std.mem.Allocator, io: std.Io, session_dir: []const u8) !Bundle {
-    var files: std.ArrayList(File) = .empty;
-    errdefer {
-        for (files.items) |*file| file.redacted.deinit(gpa);
-        files.deinit(gpa);
-    }
-    for (session_files) |name| {
-        const path = try std.fs.path.join(gpa, &.{ session_dir, name });
-        defer gpa.free(path);
-        const raw = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_file_bytes)) catch |err| switch (err) {
-            error.FileNotFound => continue,
-            else => return err,
-        };
-        defer gpa.free(raw);
-        var redacted = try model_error.redactAlloc(gpa, raw);
-        errdefer redacted.deinit(gpa);
-        try files.append(gpa, .{ .name = name, .redacted = redacted });
-    }
-    return .{ .files = try files.toOwnedSlice(gpa) };
+pub fn bundleAttachments(bundle: *const Bundle, gpa: std.mem.Allocator) error{OutOfMemory}![]feedback.Attachment {
+    const out = try gpa.alloc(feedback.Attachment, bundle.files.len);
+    for (bundle.files, out) |file, *attachment| attachment.* = .{ .name = file.name, .bytes = file.redacted.text };
+    return out;
 }
 
 pub fn writePreview(w: *std.Io.Writer, bundle: *const Bundle) std.Io.Writer.Error!void {
@@ -164,6 +124,7 @@ pub fn exportZip(gpa: std.mem.Allocator, state_root: []const u8, key: feedback.I
 const testing = std.testing;
 
 test "the preview lists each file, its size and the lines that had secrets" {
+    const model_error = @import("metacodes-internal").api.model_error;
     var files = [_]File{
         .{ .name = "transcript.jsonl", .redacted = try model_error.redactAlloc(testing.allocator, "a\nkey: sk-abcdefgh1234\nb\n") },
         .{ .name = "meta.json", .redacted = try model_error.redactAlloc(testing.allocator, "{}") },

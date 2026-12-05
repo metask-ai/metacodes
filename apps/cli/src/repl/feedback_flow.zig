@@ -91,7 +91,7 @@ pub const Flow = struct {
             cmd_output.print("{s}This session has nothing saved yet; sending the report without it.{s}\n", .{ session_theme.theme.dim, session_theme.theme.reset });
             return self.sendBug(app, false);
         };
-        var bundle = feedback_bundle.collect(self.gpa, app.io, dir) catch |err| {
+        var bundle = feedback_bundle.collect(self.gpa, dir) catch |err| {
             cmd_output.print("{s}The session files could not be read ({s}); sending the report without them.{s}\n", .{ session_theme.theme.warn, @errorName(err), session_theme.theme.reset });
             return self.sendBug(app, false);
         };
@@ -138,7 +138,7 @@ pub const Flow = struct {
             self.bundle = null;
         };
         const attachments: []feedback.Attachment = if (self.bundle) |*bundle|
-            bundle.attachments(self.gpa) catch return self.fail("out of memory")
+            feedback_bundle.bundleAttachments(bundle, self.gpa) catch return self.fail("out of memory")
         else
             &.{};
         defer if (attachments.len > 0) self.gpa.free(attachments);
@@ -160,7 +160,7 @@ pub const Flow = struct {
     fn exportZip(self: *Flow, app: *app_mod.App) void {
         defer self.reset();
         const attachments: []feedback.Attachment = if (self.bundle) |*bundle|
-            bundle.attachments(self.gpa) catch return self.fail("out of memory")
+            feedback_bundle.bundleAttachments(bundle, self.gpa) catch return self.fail("out of memory")
         else
             &.{};
         defer if (attachments.len > 0) self.gpa.free(attachments);

@@ -1,5 +1,6 @@
 const std = @import("std");
 const transcript = @import("metacodes-internal").core.transcript;
+const session_bundle = @import("metacodes-internal").core.session_bundle;
 const util_fs = @import("metacodes-internal").util.fs;
 const util_time = @import("metacodes-internal").util.time;
 const platform = @import("metacodes-internal").platform;
@@ -76,6 +77,11 @@ fn describe(err: anyerror) []const u8 {
         error.TimedOut => "the feedback service did not answer in time",
         error.TooLarge => "the report bundle is larger than metacodes accepts",
         error.NoSessionAttached => "the report has no session attached (files/transcript.jsonl)",
+        error.InvalidSession => "the attached transcript is not a session metacodes can load; nothing was restored",
+        error.EmptySession => "the attached session holds no messages; nothing was restored",
+        error.SessionTooLarge, error.SessionFileTooLarge => "the attached session is larger than metacodes can load (16 MiB per message, 128 MiB in all)",
+        error.FileNotReadable => "the attached session could not be read after extraction",
+        error.WriteFailed => "the restored session could not be saved under the state root",
         error.UnsafeBundleEntry => "the bundle has an entry other than report.json and files/<name>; nothing was extracted",
         error.FileNotFound => "the report or one of its files was not found",
         else => @errorName(err),
@@ -98,20 +104,17 @@ fn reproduce(arena: std.mem.Allocator, io: std.Io, state_root: []const u8, targe
     const extracted = try std.fs.path.join(arena, &.{ work, "extracted" });
     try extract(io, zip_path, extracted);
     const report = readOptional(arena, io, extracted, "report.json");
-    const transcript_bytes = readOptional(arena, io, extracted, "files/transcript.jsonl") orelse return error.NoSessionAttached;
-    const meta_bytes = readOptional(arena, io, extracted, "files/meta.json");
+    const transcript_path = try std.fs.path.join(arena, &.{ extracted, "files", session_bundle.transcript_name });
+    if (!isExistingFile(io, transcript_path)) return error.NoSessionAttached;
 
     const cwd = try util_fs.getCwd(arena);
-    const sid = transcript.genSessionId();
-    const session_dir = try transcript.sessionDir(arena, .{ .path = state_root }, cwd, sid);
-    try util_fs.mkdirParents(session_dir);
     const report_id = reportId(arena, report) orelse std.fs.path.stem(target);
-    try util_fs.writeAtomicPrivate(arena, try std.fs.path.join(arena, &.{ session_dir, "transcript.jsonl" }), transcript_bytes);
-    try util_fs.writeAtomicPrivate(arena, try std.fs.path.join(arena, &.{ session_dir, "meta.json" }), try restoredMeta(arena, meta_bytes, transcript_bytes, report_id));
+    const state: transcript.StateRoot = .{ .path = state_root };
+    const restored = try session_bundle.restore(arena, state, cwd, transcript_path, report_id);
     return .{
         .model = reportedModel(arena, report),
-        .session_id = try arena.dupe(u8, &sid.bytes),
-        .session_dir = session_dir,
+        .session_id = try arena.dupe(u8, &restored.id.bytes),
+        .session_dir = try transcript.sessionDir(arena, state, cwd, restored.id),
         .summary = try summary(arena, report, report_id),
     };
 }
@@ -200,21 +203,6 @@ fn reportId(arena: std.mem.Allocator, report: ?[]const u8) ?[]const u8 {
     const bytes = report orelse return null;
     const parsed = std.json.parseFromSliceLeaky(struct { id: ?[]const u8 = null }, arena, bytes, .{ .ignore_unknown_fields = true }) catch return null;
     return parsed.id;
-}
-
-pub fn restoredMeta(arena: std.mem.Allocator, meta: ?[]const u8, transcript_bytes: []const u8, report_id: []const u8) ![]u8 {
-    var object: std.json.ObjectMap = .empty;
-    if (meta) |bytes| {
-        if (std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch null) |value| {
-            if (value == .object) object = value.object;
-        }
-    }
-    const title = if (object.get("title_guess")) |value| if (value == .string) value.string else "" else "";
-    try object.put(arena, "title_guess", .{ .string = try std.fmt.allocPrint(arena, "[{s}] {s}", .{ report_id, title }) });
-    try object.put(arena, "last_modified_ns", .{ .integer = @intCast(util_time.nowWallNs()) });
-    if (object.get("model") == null) try object.put(arena, "model", .{ .string = "" });
-    try object.put(arena, "message_count", .{ .integer = @intCast(std.mem.count(u8, std.mem.trimEnd(u8, transcript_bytes, "\n"), "\n") + @intFromBool(transcript_bytes.len > 0)) });
-    return std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = object }, .{});
 }
 
 fn summary(arena: std.mem.Allocator, report: ?[]const u8, report_id: []const u8) ![]const u8 {
@@ -317,24 +305,6 @@ test "a bundle with a drive-letter entry is refused before anything is extracted
     defer out.close(testing.io);
     var entries = out.iterate();
     try testing.expectEqual(@as(?std.Io.Dir.Entry, null), try entries.next(testing.io));
-}
-
-test "the restored meta keeps the reported model and summary, and names the report" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const meta = try restoredMeta(arena, "{\"model\":\"glm-5\",\"last_modified_ns\":1,\"message_count\":9,\"title_guess\":\"fix it\",\"compact_boundary\":2,\"compact_summary\":\"s\"}", "{}\n{}\n", "FB-1");
-    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, meta, .{});
-    try testing.expectEqualStrings("glm-5", parsed.object.get("model").?.string);
-    try testing.expectEqualStrings("[FB-1] fix it", parsed.object.get("title_guess").?.string);
-    try testing.expectEqual(@as(i64, 2), parsed.object.get("message_count").?.integer);
-    try testing.expectEqual(@as(i64, 2), parsed.object.get("compact_boundary").?.integer);
-    try testing.expect(parsed.object.get("last_modified_ns").?.integer > 1);
-
-    const bare = try restoredMeta(arena, null, "{}\n", "FB-2");
-    const bare_parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, bare, .{});
-    try testing.expectEqualStrings("", bare_parsed.object.get("model").?.string);
-    try testing.expectEqual(@as(i64, 1), bare_parsed.object.get("message_count").?.integer);
 }
 
 test "the summary shows the version, model and diagnostics of the report" {
