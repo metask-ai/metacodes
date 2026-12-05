@@ -76,6 +76,7 @@ const std = @import("std");
 const sync = @import("platform").sync;
 const team_mod = @import("team.zig");
 const mailbox = @import("mailbox.zig");
+const member_mail = @import("member_mail.zig");
 const pf = @import("metacodes-ai").api.provider_factory;
 const client_mod = @import("metacodes-ai").client;
 const secure = @import("metacodes-base").util.secure;
@@ -1157,7 +1158,7 @@ fn waitForMail(a: std.mem.Allocator, e: *TeammateEntry, kg: ?*@import("../kg/cli
             for (unread.items.items) |*m| {
                 if (mailbox.classify(a, m.text) != .shutdown_request) continue;
                 if (!std.mem.eql(u8, m.from, team_mod.TEAM_LEAD_NAME) or
-                    !leadMessageMatchesCurrentSession(e, m))
+                    !member_mail.leadMessageMatchesSession(m, e.session))
                 {
                     // 非 lead 发的 shutdown:标读丢弃 + 记日志(不终止)。
                     const bad = [1]mailbox.Message{m.*};
@@ -1172,20 +1173,8 @@ fn waitForMail(a: std.mem.Allocator, e: *TeammateEntry, kg: ?*@import("../kg/cli
                 mailbox.markReadAt(a, e.inbox_path, &one) catch {};
                 return null;
             }
-            // 组装下一轮 prompt:lead 的 plain 消息在前,其余按文件序。
-            var out: std.ArrayList(u8) = .empty;
-            defer out.deinit(a);
-            var consumed: std.ArrayList(mailbox.Message) = .empty;
-            defer consumed.deinit(a); // 元素借 unread 的内存,不 free
-            appendPlainFrom(a, e, &out, &unread, team_mod.TEAM_LEAD_NAME, true, &consumed);
-            appendPlainFrom(a, e, &out, &unread, team_mod.TEAM_LEAD_NAME, false, &consumed);
-
-            // **只标读真正消费的 plain**(Linus MED-2/PM F4):协议消息(task_assignment/
-            // permission_response…)留在未读,SW3/SW4 的消费者接手;绝不 mark-all 吞掉。
-            if (consumed.items.len > 0) {
-                mailbox.markReadAt(a, e.inbox_path, consumed.items) catch {};
-                return out.toOwnedSlice(a) catch null;
-            }
+            const recipient: member_mail.Recipient = .{ .team_session = e.session, .self_name = e.name, .config_path = e.config_path };
+            if (member_mail.takePlainMail(a, e.inbox_path, &unread, recipient) catch null) |prompt| return prompt;
             // 只有协议消息且无 plain → 继续等(下面走 SW3 自领)。
             const unhandled = unread.items.items.len;
             if (unhandled != last_unhandled) {
@@ -1267,69 +1256,6 @@ pub fn tryClaimFrontierTask(a: std.mem.Allocator, kg: *@import("../kg/client.zig
         return .{ .task_id = r.task_id, .prompt = prompt };
     }
     return null;
-}
-
-/// 把 unread 里 plain 消息按发件人过滤(match_lead=true 只取 lead;false 取非 lead)
-/// 以 wire XML 追加进 out,同时把消费的消息记进 consumed(供选择性标读)。
-/// 协议消息跳过(由 waitForMail 统一记日志)。
-fn appendPlainFrom(
-    a: std.mem.Allocator,
-    e: *TeammateEntry,
-    out: *std.ArrayList(u8),
-    unread: *mailbox.MessageList,
-    lead_name: []const u8,
-    match_lead: bool,
-    consumed: *std.ArrayList(mailbox.Message),
-) void {
-    for (unread.items.items) |*m| {
-        const is_lead = std.mem.eql(u8, m.from, lead_name);
-        if (is_lead != match_lead) continue;
-        if (mailbox.classify(a, m.text) != .plain) continue;
-        // A plain message is actionable work. Legacy entries without the
-        // envelope identity, or a delayed same-name sender after a resume,
-        // must be consumed and discarded instead of reaching the teammate.
-        if (!plainMessageMatchesCurrentMember(a, e, m)) {
-            consumed.append(a, m.*) catch {};
-            continue;
-        }
-        const wire = mailbox.formatForModel(a, m) catch continue;
-        defer a.free(wire);
-        if (out.items.len > 0) out.appendSlice(a, "\n\n") catch {};
-        out.appendSlice(a, wire) catch {};
-        consumed.append(a, m.*) catch {};
-    }
-}
-
-fn plainMessageMatchesCurrentMember(a: std.mem.Allocator, e: *const TeammateEntry, m: *const mailbox.Message) bool {
-    const raw_session = m.session_id orelse return false;
-    const raw_lease = m.lease_id orelse return false;
-    const session = session_id_mod.SessionId.fromSlice(raw_session) orelse return false;
-    const lease = session_id_mod.SessionId.fromSlice(raw_lease) orelse return false;
-    if (!std.mem.eql(u8, session.asSlice(), e.session.asSlice())) return false;
-
-    var name_buf: [64]u8 = undefined;
-    const sender = team_mod.sanitizeAgentName(m.from, &name_buf);
-    if (std.mem.eql(u8, sender, team_mod.TEAM_LEAD_NAME)) {
-        // Lead messages use the lead session as both session and lease.
-        return std.mem.eql(u8, lease.asSlice(), session.asSlice());
-    }
-
-    var tf = team_mod.load(a, e.config_path) orelse return false;
-    defer tf.deinit();
-    const member = tf.findMember(sender) orelse return false;
-    const member_session = member.session_id orelse return false;
-    const member_lease = member.lease_id orelse return false;
-    return std.mem.eql(u8, member_session, session.asSlice()) and
-        std.mem.eql(u8, member_lease, lease.asSlice());
-}
-
-fn leadMessageMatchesCurrentSession(e: *const TeammateEntry, m: *const mailbox.Message) bool {
-    const raw_session = m.session_id orelse return false;
-    const raw_lease = m.lease_id orelse return false;
-    const session = session_id_mod.SessionId.fromSlice(raw_session) orelse return false;
-    const lease = session_id_mod.SessionId.fromSlice(raw_lease) orelse return false;
-    return std.mem.eql(u8, session.asSlice(), e.session.asSlice()) and
-        std.mem.eql(u8, lease.asSlice(), e.session.asSlice());
 }
 
 /// teammate 线程主函数:多轮持久对话 + idle-wait 循环。

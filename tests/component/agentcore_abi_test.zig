@@ -20,6 +20,16 @@ const FINAL_SSE =
     "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
     "data: {\"type\":\"message_stop\"}\n\n";
 
+/// FINAL_SSE whose usage says the request carried 120000 input tokens: past
+/// a 200K window's manual-compact threshold (100000), short of auto-compact.
+const FULL_CONTEXT_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_3\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":120000,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
 const API_ERROR_SSE =
     "data: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"model not found\"}}\n\n";
 
@@ -6124,7 +6134,7 @@ test "L2 public compact commits a summary and reports COMPACT_COMPACTED" {
         FINAL_SSE,
         FINAL_SSE,
         FINAL_SSE,
-        FINAL_SSE,
+        FULL_CONTEXT_SSE,
         FINAL_SSE,
         FINAL_SSE,
     };
@@ -6379,7 +6389,7 @@ test "L2 public compact abort is concurrent bounded and leaves the facade reusab
         FINAL_SSE,
         FINAL_SSE,
         FINAL_SSE,
-        FINAL_SSE,
+        FULL_CONTEXT_SSE,
         FINAL_SSE,
     };
     var server = try harness.MockServer.startCassette(&bodies, 0);
@@ -11881,6 +11891,13 @@ const PublicModeUpdateProbe = struct {
     ui_releases: u32 = 0,
     request_generation: u64 = 0,
     nested_update_status: u32 = wire.STATUS_OK,
+    nested_restore_status: u32 = wire.STATUS_OK,
+    round_trip_in_ui: bool = true,
+    tighten_after_first_write: bool = false,
+    tighten_status: u32 = wire.STATUS_OK,
+    announced_modes: u32 = 0,
+    last_announced_mode: [16]u8 = [_]u8{0} ** 16,
+    write_generations: [4]u64 = [_]u64{0} ** 4,
     write_decisions: u32 = 0,
     last_decision: ?sdk.protocol.PermissionDecision = null,
     last_used_session_rule: bool = false,
@@ -11908,10 +11925,22 @@ const PublicModeUpdateProbe = struct {
         switch (known) {
             .permission_provenance => |provenance| {
                 if (!std.mem.eql(u8, provenance.tool.name, "Write")) return wire.EVENT_CONTINUE;
+                if (self.write_decisions < self.write_generations.len)
+                    self.write_generations[self.write_decisions] = provenance.policy_generation;
                 self.write_decisions += 1;
+                if (self.tighten_after_first_write and self.write_decisions == 1) {
+                    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+                    self.tighten_status = self.api.sessionControl().updatePermissionMode()(self.session, wire.PERMISSION_DEFAULT, &diagnostic);
+                    self.api.bufferRelease()(&diagnostic);
+                }
                 self.last_decision = provenance.decision;
                 self.last_used_session_rule = provenance.used_session_rule;
                 self.last_policy_generation = provenance.policy_generation;
+            },
+            .config_changed => |change| {
+                self.announced_modes += 1;
+                const len = @min(change.mode.len, self.last_announced_mode.len);
+                @memcpy(self.last_announced_mode[0..len], change.mode[0..len]);
             },
             else => {},
         }
@@ -11935,15 +11964,21 @@ const PublicModeUpdateProbe = struct {
         };
         const candidate = request.candidate orelse return wire.UI_FATAL;
         if (!std.mem.eql(u8, request.tool.name, "Write")) return wire.UI_FATAL;
-        // The Run is suspended here: the facade is busy, so the mode update
-        // is refused and must change nothing.
-        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
-        self.nested_update_status = self.api.sessionControl().updatePermissionMode()(
-            self.session,
-            wire.PERMISSION_DONT_ASK,
-            &diagnostic,
-        );
-        self.api.bufferRelease()(&diagnostic);
+        if (self.round_trip_in_ui) {
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            self.nested_update_status = self.api.sessionControl().updatePermissionMode()(
+                self.session,
+                wire.PERMISSION_DONT_ASK,
+                &diagnostic,
+            );
+            self.api.bufferRelease()(&diagnostic);
+            self.nested_restore_status = self.api.sessionControl().updatePermissionMode()(
+                self.session,
+                wire.PERMISSION_DEFAULT,
+                &diagnostic,
+            );
+            self.api.bufferRelease()(&diagnostic);
+        }
         self.request_generation = request.policy_generation;
         const response_json = sdk.encodeUiResponse(
             std.heap.c_allocator,
@@ -11986,6 +12021,90 @@ fn expectDescribedPermission(
     defer described.deinit();
     try std.testing.expectEqual(mode, described.value.permission_mode);
     try std.testing.expectEqual(generation, described.value.policy_generation);
+}
+
+test "L2 Revision 31 permission mode tightened from a Run's event callback governs the next tool call, under a new generation, announced by the Run" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const bodies = [_][]const u8{ WRITE_SSE, WRITE_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse
+        return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+
+    const builtins = [_]wire.BytesViewV1{sdk.bytesView("Write")};
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.builtin_tools = &builtins;
+    runtime_config.builtin_tool_count = builtins.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.runtime().create()(&runtime_config, null, &runtime, &diagnostic),
+    );
+    defer if (runtime) |handle| {
+        _ = api.runtime().destroy()(handle, &diagnostic);
+    };
+
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host_config.shell_policy_code = wire.SHELL_DISABLED;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(url);
+    host_config.workspace_root = sdk.bytesView(root);
+    host_config.workspace_home = sdk.bytesView(root);
+    host_config.allowed_tools = &builtins;
+    host_config.allowed_tool_count = builtins.len;
+    var config = sessionCreateConfig(&host_config, "test-model");
+    var probe = PublicModeUpdateProbe{ .api = api, .round_trip_in_ui = false, .tighten_after_first_write = true };
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &probe;
+    callbacks.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+    callbacks.on_event = PublicModeUpdateProbe.event;
+    callbacks.on_ui_request = PublicModeUpdateProbe.ui;
+    callbacks.release_response = PublicModeUpdateProbe.releaseUi;
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.session().create()(runtime, &config, &callbacks, &session, &diagnostic),
+    );
+    probe.session = session;
+    defer if (session) |handle| {
+        _ = api.session().destroy()(handle, &diagnostic);
+    };
+    const written_path = try std.fs.path.join(a, &.{ root, "blocked.txt" });
+    defer a.free(written_path);
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 3;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try expectDescribedPermission(api, session, .full_access, 1);
+    probe.expected_run_id = 1;
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(session, 1, sdk.bytesView("write it twice"), &options, &result, &diagnostic));
+    try std.testing.expectEqual(wire.STATUS_OK, probe.tighten_status);
+    try std.testing.expectEqual(@as(u32, 2), probe.write_decisions);
+    try std.testing.expectEqual(@as(u64, 1), probe.write_generations[0]);
+    try std.testing.expectEqual(@as(u64, 2), probe.write_generations[1]);
+    try std.testing.expectEqual(@as(u32, 1), probe.ui_calls);
+    try std.testing.expectEqual(@as(u64, 2), probe.request_generation);
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+    try std.testing.expectEqual(@as(u32, 1), probe.announced_modes);
+    try std.testing.expectEqualStrings("default", std.mem.sliceTo(&probe.last_announced_mode, 0));
+    try expectDescribedPermission(api, session, .default, 2);
+    try std.Io.Dir.cwd().access(std.testing.io, written_path, .{});
 }
 
 test "L2 Revision 19 permission mode update governs the next Run in place and revokes Session grants (#236)" {
@@ -12078,9 +12197,10 @@ test "L2 Revision 19 permission mode update governs the next Run in place and re
     try std.testing.expectEqual(@as(u32, 1), probe.ui_calls);
     try std.testing.expectEqual(@as(u32, 1), probe.ui_releases);
     try std.testing.expectEqual(@as(u64, 2), probe.request_generation);
-    // Asked from inside the suspended Run, the update was refused and
-    // changed nothing.
-    try std.testing.expectEqual(wire.STATUS_BUSY, probe.nested_update_status);
+    // Changed and changed back from inside the suspended Run: both are
+    // accepted, and the round trip keeps the generation and the grant.
+    try std.testing.expectEqual(wire.STATUS_OK, probe.nested_update_status);
+    try std.testing.expectEqual(wire.STATUS_OK, probe.nested_restore_status);
     try expectDescribedPermission(api, session, .default, 2);
     try cwd.access(std.testing.io, written_path, .{});
     try cwd.deleteFile(std.testing.io, written_path);
@@ -14606,7 +14726,7 @@ test "L2 Revision 25 compaction summary and forked Skill requests carry the upda
         "forked",
         "---\nname: Forked\ndescription: Runs in a fresh child Conversation\ncontext: fork\n---\nFORKED_SKILL_SENTINEL",
     );
-    const bodies = [_][]const u8{FINAL_SSE} ** 10;
+    const bodies = [_][]const u8{FINAL_SSE} ** 5 ++ [_][]const u8{FULL_CONTEXT_SSE} ++ [_][]const u8{FINAL_SSE} ** 4;
     var server = try harness.MockServer.startCassette(&bodies, 0);
     defer server.stop();
     const url = try server.urlOwned(a);
@@ -16138,7 +16258,7 @@ test "L2 Revision 27 rewind_to_user_message refuses a compacted position and rer
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = try rootPath(&tmp, &root_buf);
     // Six history Runs, the compact summary, and the rerun.
-    const bodies = [_][]const u8{FINAL_SSE} ** 8;
+    const bodies = [_][]const u8{FINAL_SSE} ** 5 ++ [_][]const u8{FULL_CONTEXT_SSE} ++ [_][]const u8{FINAL_SSE} ** 2;
     var server = try harness.MockServer.startCassette(&bodies, 0);
     defer server.stop();
     const url = try server.urlOwned(a);
@@ -21200,7 +21320,7 @@ test "L2 state initialization: compact and rewind positions survive, current per
     defer fixture.deinit();
     const a = fixture.arena();
     const root = try transcriptWorkspace(&fixture);
-    const bodies = [_][]const u8{FINAL_SSE} ** 7 ++ [_][]const u8{
+    const bodies = [_][]const u8{FINAL_SSE} ** 5 ++ [_][]const u8{ FULL_CONTEXT_SSE, FINAL_SSE } ++ [_][]const u8{
         teamToolSse("w1", "Write", "{\\\"file_path\\\":\\\"protected.txt\\\",\\\"content\\\":\\\"after\\\"}"),
         FINAL_SSE,
         teamToolSse("b1", "Bash", "{\\\"command\\\":\\\"sleep 30\\\",\\\"run_in_background\\\":true}"),
@@ -25891,4 +26011,144 @@ test "L2 Revision 31 a member takes the lead's mail with team->poll, including a
     try std.testing.expect((try teamPollInput(api, member_session)) == null);
     try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(member_session, 3, sdk.bytesView(later), &member_options, &result, &diagnostic));
     try std.testing.expect(std.mem.indexOf(u8, (member_srv.requestAt(2) orelse return error.NoRequestCaptured).body(), "and update the changelog") != null);
+}
+
+test "L2 Revision 31 describe reports the context in use, the model's window and the manual compact threshold, and compact below the threshold changes nothing and sends nothing" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const usage_36k =
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_3\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":36000,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+    const bodies = [_][]const u8{usage_36k};
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture = try PublicSessionFixture.init(root, url, "gpt-4o");
+    defer fixture.deinit();
+    const result = try fixture.runText(1, "summarize the repository");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+
+    var out = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer fixture.api.bufferRelease()(&out);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().describe()(fixture.session, &out, &fixture.diagnostic));
+    const described = try sdk.decodeSessionDescription(a, try sdk.borrowedBytes(.{ .ptr = out.ptr, .len = out.len }));
+    defer described.deinit();
+    const context = described.value.context;
+    try std.testing.expectEqual(@as(u64, 128_000), context.window_tokens);
+    try std.testing.expectEqual(@as(u64, 64_000), context.manual_compact_threshold);
+    try std.testing.expect(context.estimated_tokens >= 36_000 and context.estimated_tokens < 37_000);
+
+    var compact_result = std.mem.zeroes(wire.CompactResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().compact()(fixture.session, 1, &compact_result, &fixture.diagnostic));
+    try std.testing.expectEqual(wire.COMPACT_NO_CHANGE, compact_result.outcome_code);
+    try std.testing.expectEqual(context.estimated_tokens, compact_result.before_context_tokens);
+    try std.testing.expectEqual(compact_result.before_context_tokens, compact_result.after_context_tokens);
+    try std.testing.expectEqual(@as(u64, 128_000), compact_result.window_tokens);
+    try std.testing.expectEqual(@as(u64, 64_000), compact_result.manual_compact_threshold);
+    try std.testing.expectEqual(@as(u64, 0), compact_result.input_tokens);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+}
+
+test "L2 Revision 31 set_model to a smaller window compacts with the previous model before the next Run's first request" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.toml", .data = "[models]\n\"big-model\" = 1000000\n\"small-model\" = 40000\n" });
+    core.util_state_root.resetForTest();
+    defer core.util_state_root.resetForTest();
+    const root_z = try a.dupeZ(u8, root);
+    defer a.free(root_z);
+    ppaths.setEnv(core.util_state_root.env_variable, root_z);
+    defer ppaths.unsetEnv(core.util_state_root.env_variable);
+
+    const bodies = [_][]const u8{FINAL_SSE} ** 8;
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture = try PublicSessionFixture.init(root, url, "big-model");
+    defer fixture.deinit();
+    const old_context = try a.alloc(u8, 200_000);
+    defer a.free(old_context);
+    @memset(old_context, 'A');
+    var result = try fixture.runText(1, old_context);
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    for (2..7) |run_id| {
+        result = try fixture.runText(run_id, "recent context");
+        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    }
+
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().setModel()(fixture.session, sdk.bytesView("small-model"), &fixture.diagnostic));
+    result = try fixture.runText(7, "continue on the smaller model");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 8), server.requestCount());
+    const compaction = server.requestAt(6) orelse return error.NoRequestCaptured;
+    try std.testing.expectEqualStrings("\"big-model\"", compaction.jsonField("model").?);
+    const turn = server.requestAt(7) orelse return error.NoRequestCaptured;
+    try std.testing.expectEqualStrings("\"small-model\"", turn.jsonField("model").?);
+    try std.testing.expect(std.mem.indexOf(u8, turn.body(), old_context[0..1024]) == null);
+}
+
+test "L2 Revision 31 set_route to a smaller window compacts on the previous route with its own credential before the next Run's first request" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.toml", .data = "[models]\n\"big-model\" = 1000000\n\"small-model\" = 40000\n" });
+    core.util_state_root.resetForTest();
+    defer core.util_state_root.resetForTest();
+    const root_z = try a.dupeZ(u8, root);
+    defer a.free(root_z);
+    ppaths.setEnv(core.util_state_root.env_variable, root_z);
+    defer ppaths.unsetEnv(core.util_state_root.env_variable);
+
+    const first_bodies = [_][]const u8{FINAL_SSE} ** 7;
+    var first = try harness.MockServer.startCassette(&first_bodies, 0);
+    defer first.stop();
+    const first_url = try first.urlOwned(a);
+    defer a.free(first_url);
+    var second = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer second.stop();
+    const second_url = try second.urlOwned(a);
+    defer a.free(second_url);
+    var fixture = try PublicSessionFixture.init(root, first_url, "big-model");
+    defer fixture.deinit();
+    const old_context = try a.alloc(u8, 200_000);
+    defer a.free(old_context);
+    @memset(old_context, 'A');
+    var result = try fixture.runText(1, old_context);
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    for (2..7) |run_id| {
+        result = try fixture.runText(run_id, "recent context");
+        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    }
+
+    const request = try std.fmt.allocPrint(a, "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"second-key\",\"model\":\"small-model\"}}", .{ wire.PROVIDER_ANTHROPIC, std.json.fmt(second_url, .{}) });
+    defer a.free(request);
+    var out = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer fixture.api.bufferRelease()(&out);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().setRoute()(fixture.session, sdk.bytesView(request), &out, &fixture.diagnostic));
+    result = try fixture.runText(7, "continue on the smaller route");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+
+    try std.testing.expectEqual(@as(usize, 7), first.requestCount());
+    const compaction = first.requestAt(6) orelse return error.NoRequestCaptured;
+    try std.testing.expectEqualStrings("\"big-model\"", compaction.jsonField("model").?);
+    try std.testing.expect(std.mem.indexOf(u8, compaction.raw, "second-key") == null);
+    try std.testing.expectEqual(@as(usize, 1), second.requestCount());
+    const turn = second.requestAt(0) orelse return error.NoRequestCaptured;
+    try std.testing.expectEqualStrings("\"small-model\"", turn.jsonField("model").?);
+    try std.testing.expect(std.mem.indexOf(u8, turn.raw, "second-key") != null);
+    try std.testing.expect(std.mem.indexOf(u8, turn.body(), old_context[0..1024]) == null);
 }

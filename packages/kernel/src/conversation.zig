@@ -36,6 +36,13 @@ fn isImageResult(content: []const u8) bool {
 /// 常见的一轮推理规模取保守高估——auto-compact 宁可早触发,绝不因低估爆窗口。
 pub const REASONING_ITEM_TOKEN_ESTIMATE: usize = 2048;
 
+/// A manual compact (the CLI's `/compact`, AgentCore's `session_control->compact`)
+/// acts only once `Conversation.contextTokens` is past half the model's input
+/// window.
+pub fn manualCompactThreshold(window_tokens: u32) usize {
+    return window_tokens / 2;
+}
+
 pub fn toolResultContextBytes(max_input_tokens: usize) usize {
     return result_budget.perResultBytes(max_input_tokens);
 }
@@ -623,6 +630,34 @@ pub const Conversation = struct {
                 // 的取向),保守高估,与 agent_loop.estimateMessageTokens 同口径。
                 .reasoning_item => total += REASONING_ITEM_TOKEN_ESTIMATE,
             };
+        }
+        return total;
+    }
+
+    /// The context the next request carries, as the last response's usage
+    /// reported it plus an estimate of every message after it (each message
+    /// and block with its framing); `totalTokens` without such a response.
+    /// What a Host shows as the context in use and what a manual compact
+    /// compares with `manualCompactThreshold`.
+    pub fn contextTokens(self: *const Conversation) usize {
+        const anchor = self.usageAnchor() orelse return self.totalTokens();
+        var total: usize = anchor.context_tokens;
+        for (self.messages.items[anchor.msg_count..]) |message| {
+            total += 8;
+            for (message.blocks) |block| {
+                total += 12;
+                switch (block) {
+                    .text => |text| total += estimateTokens(text),
+                    .tool_use => |use| total += estimateTokens(use.name) + estimateTokens(use.input),
+                    .tool_result => |result| total += if (json_mod.extractImageResult(result.content) != null)
+                        IMAGE_TOKEN_ESTIMATE
+                    else
+                        estimateTokens(result.content),
+                    .thinking => {},
+                    .image => total += IMAGE_TOKEN_ESTIMATE,
+                    .reasoning_item => total += REASONING_ITEM_TOKEN_ESTIMATE,
+                }
+            }
         }
         return total;
     }

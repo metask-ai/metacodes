@@ -1071,7 +1071,12 @@ typedef struct {
     uint64_t output_tokens;
     uint64_t cache_read_input_tokens;
     uint64_t cache_creation_input_tokens;
-    uint64_t reserved[4];
+    /* Revision 31: the model's input window and the context size a manual
+     * compact acts past (half the window); below it the outcome is
+     * METASK_AGENTCORE_COMPACT_NO_CHANGE with no provider request. */
+    uint64_t window_tokens;
+    uint64_t manual_compact_threshold;
+    uint64_t reserved[2];
 } metask_agentcore_compact_result_v1;
 
 typedef struct {
@@ -1889,6 +1894,8 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_run_result_v1, 72);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_submitted_input_v1, 48);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_input_receipt_v1, 24);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_compact_result_v1, 88);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_compact_result_v1, window_tokens, 56);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_compact_result_v1, manual_compact_threshold, 64);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_checkpoint_limits_v1, 88);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_checkpoint_sink_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_checkpoint_source_v1, 56);

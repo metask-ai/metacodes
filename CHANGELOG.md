@@ -12,6 +12,19 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **AgentCore: the permission mode can change during a Run.** A Host calls
+  `update_permission_mode` while the agent works, as Shift+Tab does in the CLI,
+  and the next tool call is decided under the new mode; tightening to
+  `default` makes the agent ask before its next action
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore: a Session reports how full its context is, and a manual compact
+  follows the CLI's threshold.** `describe` gives the context in use, the
+  model's window and the size `compact` acts past; below that, `compact`
+  changes nothing and sends no request, as `/compact` does in the CLI. An
+  AgentCore Session reads the model windows from the same `models.toml`,
+  and after `set_model` or `set_route` moves to a smaller window its next Run
+  compacts with the previous model first, as the CLI does, so a Host no
+  longer calls `compact` before the switch ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **AgentCore: a teammate receives the lead's later messages.** A Host takes a
   member's unread mail with `team->poll`, as for the lead, and runs the member
   on it; a message the lead sends to a teammate in the same Run that asked for

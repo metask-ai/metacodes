@@ -1272,7 +1272,12 @@ pub const CompactResultV1 = extern struct {
     output_tokens: u64,
     cache_read_input_tokens: u64,
     cache_creation_input_tokens: u64,
-    reserved: [4]u64,
+    /// Revision 31: the model's input window and the context size a
+    /// manual compact acts past (half the window); below it the outcome is
+    /// `COMPACT_NO_CHANGE` with no provider request.
+    window_tokens: u64,
+    manual_compact_threshold: u64,
+    reserved: [2]u64,
 };
 
 pub const CheckpointLimitsV1 = extern struct {
@@ -2111,6 +2116,8 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(McpSelectorV1, "tool_name"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(CompactResultV1, "before_context_tokens"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(CompactResultV1, "input_tokens"));
+    try std.testing.expectEqual(@as(usize, 56), @offsetOf(CompactResultV1, "window_tokens"));
+    try std.testing.expectEqual(@as(usize, 64), @offsetOf(CompactResultV1, "manual_compact_threshold"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(RunResultV1, "durable_usage_bytes"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(RunResultV1, "required_checkpoint_bytes"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(RunResultV1, "input_accepted_count"));

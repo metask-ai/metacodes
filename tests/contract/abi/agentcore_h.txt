@@ -1,4 +1,4 @@
-agentcore.h sha256 32b8c6086f35de0316268dbc620c6dd7ed5d70450ad150c509b3b52732e9066d
+agentcore.h sha256 305b86f57e559ee00a8c11feccb64d3aaa5743eef01cb38989f92ecd6d4d4cbf
 
 opaque metask_agentcore_runtime
 
@@ -454,7 +454,9 @@ struct metask_agentcore_compact_result_v1 size 88 align 8
     32   8 output_tokens: u64
     40   8 cache_read_input_tokens: u64
     48   8 cache_creation_input_tokens: u64
-    56  32 reserved: [4]u64
+    56   8 window_tokens: u64
+    64   8 manual_compact_threshold: u64
+    72  16 reserved: [2]u64
 
 struct metask_agentcore_checkpoint_limits_v1 size 88 align 8
      0   4 struct_size: u32

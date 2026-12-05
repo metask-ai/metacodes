@@ -1318,8 +1318,23 @@ budget's value.
 `session_compact` runs the canonical default compact policy as a best-effort
 Conversation maintenance operation. Revision 31 has no Host-supplied target
 token budget and does not guarantee that the result fits the context window of
-the current or a future model. `session_set_model` and `session_compact` are
-independent primitives, not a compound model-migration transaction.
+the current or a future model. A Host does not call it before `set_model` or
+`set_route`: the next Run compacts for a smaller window itself, with the
+previous model.
+
+From Revision 31 it acts only when the context is past the manual compact
+threshold, half the model's input window, the rule the CLI's `/compact` uses.
+Below it `session_compact` returns `OK` with `METASK_AGENTCORE_COMPACT_NO_CHANGE`,
+`before_context_tokens` equal to `after_context_tokens`, zero usage, and no
+provider request. The context is measured as the CLI measures it: the input the
+last response reported, plus an estimate of every message after it. The
+window is the model's in `<state root>/models.toml` (the CLI's table), then the
+provider's listing, then 200000; a Runtime reads that table once, at creation.
+`CompactResultV1.window_tokens` and `manual_compact_threshold` report the two
+numbers, and `describe`'s `context` object reports the same readings at any
+idle moment: `{"estimated_tokens","window_tokens","manual_compact_threshold"}`.
+The CLI's `/compact` drops the older half without a summary;
+`session_compact` keeps writing one.
 
 On `METASK_AGENTCORE_STATUS_OK`, `CompactResultV1.before_context_tokens` and
 `after_context_tokens` are context-size estimates for UI and policy decisions;
@@ -2820,11 +2835,10 @@ handle, the logical Session ID, the Conversation and every other Session
 setting stay as they are; checkpoint export, destroy and restore are not
 needed.
 
-- **Boundary.** Idle only, like every Session Control mutation. While any
-  facade call or Run is active it returns `BUSY`: a Run, including one
-  suspended in a Permission or other UI callback, a compaction, a checkpoint
-  export, another mutation, or a Provider cancel still draining after an
-  abort. A poisoned Session returns `INVALID_STATE`, and a code that is not
+- **Boundary.** Idle, or during a Run, from any thread, including a callback of
+  that Run, as the CLI's Shift+Tab changes the mode of a running turn. While a
+  compaction, a checkpoint export or another mutation is active it returns
+  `BUSY`. A poisoned Session returns `INVALID_STATE`, and a code that is not
   one of the five `METASK_AGENTCORE_PERMISSION_*` values returns
   `INVALID_ARGUMENT` with a diagnostic. A mode the Session's settings disable
   (`disableBypassPermissionsMode`, `disableAutoMode`) would also return
@@ -2832,7 +2846,11 @@ needed.
   settings are the Host-imported rules, which cannot disable a mode, so this
   does not occur in revision 31. None of these changes anything.
 - **Effective point.** The first permission decision after the call returns
-  `OK`, which is the first Tool call of the next Run.
+  `OK`: the first Tool call of the next Run, or, during a Run, the next Tool
+  call that Run decides. A Tool call already decided runs to completion under
+  the decision it got, and a Permission request already sent to the Host is
+  answered under the generation it carries. Sub-agents and forked Skills keep
+  the mode they started with, as the CLI's scoped copies do.
 - **Grants.** A new mode is a new policy. The call starts a new policy
   generation and revokes every Session grant, `allow_session` and
   `deny_session` alike (`allow_tool` and `deny_tool` stay), as
@@ -2844,7 +2862,20 @@ needed.
 - **Atomicity.** The new policy fingerprint, the replacement permission state
   and its durable budget admission are prepared before anything is published.
   A failure, including `CHECKPOINT_BUDGET_REQUIRED` from that admission, leaves
-  mode, generation, grants and fingerprint as they were.
+  mode, generation, grants and fingerprint as they were. During a Run the call
+  sets the mode at once and the Run publishes the new generation, fingerprint
+  and revoked grants at its next permission decision, or when it ends if it
+  decides nothing more; the durable size is then counted in the Run's own
+  end-of-Run measurement. Changing the mode back before that publication
+  keeps the generation and the grants. The `config_changed` event for the new
+  mode comes from the Run when it publishes, never from inside the call, so
+  calling from the Run's `on_event` callback does not re-enter it, and a mode
+  changed back before publication is not announced. One published when the
+  Run ends arrives as an idle observation, with no `RunContextV1`, before the
+  Run's call returns. A publication that fails during the
+  Run denies that Tool call and fails the Run (`OUT_OF_MEMORY` or
+  `RESOURCE_LIMIT`); one that fails when the Run ends restores the previous
+  mode and reports it with `config_changed`.
 - **Observability.** `describe` reports `permission_mode` (`default`,
   `accept_edits`, `auto`, `dont_ask` or `full_access`) beside the
   `policy_generation` it belongs to. Permission requests and
@@ -4127,7 +4158,6 @@ CLI's behavior asks for it:
 | Preview features | none | per `--preview` | `RuntimeConfigV1.preview` |
 | Team tools | not admitted | with `--agent-teams` | `RuntimeConfigV1.enable_teams` |
 | Cron tools | not admitted | offered | naming them in `builtin_tools` |
-| Compaction after switching to a smaller context window | none | with the previous model before the next request | `session_control->compact` before `set_model` |
 | The date | each Run's `currentDate` block | the session's start date in the first message, a notice on a later day | `set_run_policy` `session_start_date` |
 | MCP tools beyond 30 | all in the request | deferred behind `ToolSearch` and `CallTool` | `set_run_policy` `defer_mcp_tools`, offering both tools |
 | MCP servers in the configuration files | not connected | connected at start | `mcp->connect_configured`, then `set_run_policy` `configured_mcp` |
@@ -4143,8 +4173,14 @@ share this address-based rule, regardless of the provider profile's name;
 a Session that offers `Task`, `Agent` or `TaskBatch` lists the custom agents
 of the workspace, the home and the state directory as the CLI does; file changes are
 the `file_changes` observation; the CLI's `/loop` steering is the Host's next
-Run; and `WebSearch` uses the same backend on both paths, the server-side
-`web_search` tool of the Session's own route.
+Run; `WebSearch` uses the same backend on both paths, the server-side
+`web_search` tool of the Session's own route; and after `set_model` or
+`set_route` moves to a model with a smaller input window, the next Run
+compacts with the previous model before its first request when the context is
+past the new model's automatic threshold, as the CLI does. After `set_route`
+that compaction goes to the previous route with the previous credential, which
+the Session keeps until that Run ends; the step is dropped when the Run ends,
+whether or not it compacted.
 
 The CLI's Run takes ten prompt options. This is what each is on an ABI
 Session:
@@ -4155,7 +4191,7 @@ Session:
 | `synthetic_user_input` | the knowledge graph's recall for the prompt; the CLI's `/loop` steering is a Host Run |
 | `model_tiers` | `set_run_policy` `model_tiers` |
 | `metask_ledger_protocol` | the same rule as `metacodes -p`: enabled when `base_url` is under the Metask gateway, with the protocol name selected by provider kind |
-| `model_switch_compact` | `session_control->compact` before `set_model` |
+| `model_switch_compact` | set by `set_model` or `set_route` to a smaller window, used by the next Run |
 | `hide_deferred_tools` | `set_run_policy` `defer_mcp_tools` |
 | `harnessmm`, `rsi`, `rsi_policy` | `set_run_policy` `harnessmm`, `rsi`, `rsi_policy` |
 | `verbose` | removed from the Run's options: nothing read it |
@@ -4229,7 +4265,7 @@ yet; its budget bounds it.
 | `jobs->list_tasks` | May overlap any call on the same handle except `destroy`, including a Run and its callbacks; copies the local task ledger under the task-store lock | A refusal changes no Session state; the returned JSON owns its bytes |
 | `session_abort_compact` | May run concurrently only with the matching synchronous compact | Cancellation propagates to in-flight provider I/O |
 | `set_prompt_profile` | An idle-Session mutation like `set_model`; never concurrent with a Run, compact, checkpoint, or another mutation | Busy Session returns `STATUS_BUSY`; refusal leaves the profile unchanged |
-| `update_permission_mode` | An idle-Session mutation like `update_permission_rules`; never concurrent with a Run (including from its callbacks), compact, checkpoint, or another mutation | Validation or busy refusal leaves mode, policy generation and grants unchanged; an enabled observation failure occurs after publication and poisons the Session |
+| `update_permission_mode` | Idle, or during a Run (including from its callbacks); never concurrent with compact, checkpoint, or another mutation | Validation or busy refusal leaves mode, policy generation and grants unchanged; during a Run the mode applies from the next permission decision and the generation is published there or when the Run ends; an enabled observation failure occurs after publication and poisons the Session |
 | `poll_events` | Idle-only; callbacks are serialized with other observations | An admitted observation failure poisons the Session; busy refusal changes nothing |
 | `append_input` | Idle-only; never overlaps a Run, compact, checkpoint or mutation | Validation, image-capability, allocation or budget refusal leaves history unchanged; accepted records follow ordinary transcript warning/repair semantics |
 | `goal->get` | Like `describe`: never concurrent with a Run, compact, checkpoint, or mutation | Busy Session returns `STATUS_BUSY`; a Run reports goal changes as `goal_updated` events instead |

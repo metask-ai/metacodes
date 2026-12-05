@@ -50,6 +50,7 @@ pub const core = struct {
         pub const user_context = @import("core/memory/user_context.zig");
     };
     pub const message_repair = @import("core/message_repair.zig");
+    pub const model_switch = @import("core/model_switch.zig");
     pub const monitor_stream = @import("core/monitor_stream.zig");
     pub const obligation_gate = @import("core/obligation_gate.zig");
     pub const ontology_rule_projection = @import("core/ontology_rule_projection.zig");
@@ -220,6 +221,7 @@ pub const skills = struct {
 pub const swarm = struct {
     pub const context = @import("swarm/context.zig");
     pub const mailbox = @import("swarm/mailbox.zig");
+    pub const member_mail = @import("swarm/member_mail.zig");
     pub const team = @import("swarm/team.zig");
     pub const teammate = @import("swarm/teammate.zig");
     pub const teammate_process = @import("swarm/teammate_process.zig");
