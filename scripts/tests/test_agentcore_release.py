@@ -1747,5 +1747,195 @@ class IntelReleaseWorkflowTest(unittest.TestCase):
                     self.assertEqual(output.read_text(), "")
 
 
+class ReleaseCheckTest(Tree):
+    """0.19.0 and 0.19.1: `main` changed the AgentCore inputs while the release
+    PR's CI ran, so the merge was not the AgentCore its ledger entry records."""
+
+    def cut(self) -> None:
+        release.apply_cut(self.root, "0.13.0", "2026-11-01")
+        self.commit("release(agentcore): 0.13.0")
+
+    def check(self, version: str = "0.13.0") -> int:
+        with mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()) as err:
+            code = release.main(["--repo-root", str(self.root), "release-check", "--version", version])
+        self.err = err.getvalue()
+        return code
+
+    def test_the_cut_tree_matches_its_entry(self) -> None:
+        self.cut()
+        self.assertEqual(self.check(), 0, self.err)
+
+    def test_a_change_beside_the_inputs_keeps_it(self) -> None:
+        self.cut()
+        (self.root / "doc" / "note.md").write_text("still not an input\n", encoding="utf-8")
+        self.commit("docs: x")
+        self.assertEqual(self.check(), 0, self.err)
+
+    def test_a_changed_input_after_the_cut_is_refused(self) -> None:
+        self.cut()
+        (self.root / "src" / "lib.zig").write_text("pub const x = 2;\n", encoding="utf-8")
+        self.commit("feat: x")
+        self.assertEqual(self.check(), 1)
+        self.assertIn("the AgentCore inputs differ", self.err)
+
+    def test_another_version_is_refused(self) -> None:
+        self.cut()
+        self.assertEqual(self.check("0.13.1"), 1)
+        self.assertIn("not the released 0.13.1", self.err)
+        self.assertEqual(release.tag_findings(self.root, "0.13.0"), [])
+
+
+FAKE_BASE_GH = r"""#!/usr/bin/env python3
+import json, os, subprocess, sys
+argv = sys.argv[1:]
+with open(os.environ["FAKE_GH_LOG"], "a", encoding="utf-8") as log:
+    log.write(json.dumps(argv) + "\n")
+jq = argv[argv.index("--jq") + 1] if "--jq" in argv else None
+if argv[:2] == ["pr", "list"]:
+    sys.exit(subprocess.run(["jq", "-r", jq, os.environ["FAKE_GH_PULLS"]]).returncode)
+if argv[0] == "api" and argv[1].endswith("/status"):
+    sys.exit(subprocess.run(["jq", "-r", jq], input=os.environ["FAKE_GH_STATUS"].encode()).returncode)
+if argv[0] == "api" and "/statuses/" in argv[1] or argv[:2] == ["pr", "comment"]:
+    sys.exit(0)
+sys.exit("unexpected gh " + " ".join(argv))
+"""
+
+
+@unittest.skipIf(os.name == "nt", "POSIX executable fixture")
+class ReleaseBaseWorkflowTest(Tree):
+    """agentcore-release-base.yml on a push to `main`: each open AgentCore
+    release PR is merged with the pushed `main` and checked against its own
+    ledger entry, so a stale cut turns red at once instead of after its CI."""
+
+    STEP = "Merge each open AgentCore release PR with main and check its ledger entry"
+
+    def setUp(self) -> None:
+        super().setUp()
+        try:
+            import yaml
+        except ImportError:  # requirements-dev.txt
+            self.skipTest("PyYAML is not installed")
+        if not shutil.which("jq"):
+            self.skipTest("jq is not installed")
+        self.workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "agentcore-release-base.yml").read_text(encoding="utf-8"))
+        git(self.root, "checkout", "-q", "-b", "release/agentcore-0.13.0")
+        release.apply_cut(self.root, "0.13.0", "2026-11-01")
+        self.head = self.commit("release(agentcore): 0.13.0")
+        git(self.root, "update-ref", "refs/pull/7/head", self.head)
+        git(self.root, "checkout", "-q", "main")
+
+    def run_step(self, pulls, status=None):
+        script = next(s["run"] for s in self.workflow["jobs"]["check"]["steps"] if s.get("name") == self.STEP)
+        tmp = Path(self._tmp.name)
+        work = tmp / "work"
+        shutil.rmtree(work, ignore_errors=True)
+        subprocess.run(["git", "clone", "-q", str(self.root), str(work)], check=True)
+        (work / "scripts").symlink_to(ROOT / "scripts")
+        bindir = tmp / "bin"
+        bindir.mkdir(exist_ok=True)
+        (bindir / "gh").write_text(FAKE_BASE_GH, encoding="utf-8")
+        (bindir / "gh").chmod(0o755)
+        (tmp / "pulls.json").write_text(json.dumps(pulls), encoding="utf-8")
+        log = tmp / "calls.jsonl"
+        log.write_text("", encoding="utf-8")
+        runner_temp = tmp / "runner"
+        runner_temp.mkdir(exist_ok=True)
+        env = dict(os.environ, PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}", FAKE_GH_LOG=str(log), FAKE_GH_PULLS=str(tmp / "pulls.json"),
+                   FAKE_GH_STATUS=json.dumps({"statuses": [{"context": "agentcore-release-base", "state": status}] if status else []}),
+                   GH_REPO="o/r", MAIN_SHA=git(self.root, "rev-parse", "main"), RUNNER_TEMP=str(runner_temp),
+                   GITHUB_SERVER_URL="https://github.com", GITHUB_RUN_ID="1",
+                   GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        proc = subprocess.run(["bash", "-c", script], cwd=str(work), env=env, capture_output=True, text=True)
+        calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.statuses = [arg.split("=", 1)[1] for c in calls if c[0] == "api" and "/statuses/" in c[1] for arg in c if arg.startswith("state=")]
+        self.status_urls = [c[1] for c in calls if c[0] == "api" and "/statuses/" in c[1]]
+        self.comments = [c for c in calls if c[:2] == ["pr", "comment"]]
+        return proc
+
+    def pr(self, **changes):
+        pr = {"number": 7, "title": "release(agentcore): 0.13.0", "isCrossRepository": False}
+        pr.update(changes)
+        return pr
+
+    def test_a_release_pr_that_still_matches_main_is_green(self) -> None:
+        (self.root / "doc" / "note.md").write_text("docs only\n", encoding="utf-8")
+        self.commit("docs: x")
+        proc = self.run_step([self.pr()])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((self.statuses, self.status_urls), (["success"], [f"repos/o/r/statuses/{self.head}"]))
+        self.assertEqual(self.comments, [])
+
+    def test_main_changing_an_input_turns_it_red_and_says_so_once(self) -> None:
+        (self.root / "src" / "lib.zig").write_text("pub const x = 2;\n", encoding="utf-8")
+        self.commit("feat: x")
+        proc = self.run_step([self.pr()])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.statuses, ["failure"])
+        self.assertEqual(len(self.comments), 1)
+        self.assertIn("the AgentCore inputs differ", self.comments[0][self.comments[0].index("--body") + 1])
+        self.run_step([self.pr()], status="failure")
+        self.assertEqual((self.statuses, self.comments), (["failure"], []))
+
+    def test_a_conflict_with_main_turns_it_red(self) -> None:
+        (self.root / contract.SDK_CHANGELOG).write_text("# AgentCore changelog\n\nrewritten on main\n", encoding="utf-8")
+        self.commit("docs: rewrite the changelog")
+        proc = self.run_step([self.pr()])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.statuses, ["failure"])
+        self.assertIn("no longer merges cleanly", self.comments[0][self.comments[0].index("--body") + 1])
+
+    def test_other_prs_are_left_alone(self) -> None:
+        (self.root / "src" / "lib.zig").write_text("pub const x = 2;\n", encoding="utf-8")
+        self.commit("feat: x")
+        proc = self.run_step([self.pr(title="release: 0.16.0"), self.pr(isCrossRepository=True)])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("no open AgentCore release PR", proc.stdout)
+        self.assertEqual((self.statuses, self.comments), ([], []))
+
+
+@unittest.skipIf(os.name == "nt", "POSIX executable fixture")
+class ReleaseTagLedgerStepTest(Tree):
+    """release-tag.yml after tagging an AgentCore release: 0.19.0 merged with
+    #1169 inside, and release.yml built it until a maintainer cancelled it."""
+
+    STEP = "AgentCore inputs at the merge commit must match the ledger"
+
+    def run_step(self):
+        try:
+            import yaml
+        except ImportError:  # requirements-dev.txt
+            self.skipTest("PyYAML is not installed")
+        workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "release-tag.yml").read_text(encoding="utf-8"))
+        script = next(s["run"] for s in workflow["jobs"]["tag"]["steps"] if s.get("name") == self.STEP)
+        tmp = Path(self._tmp.name)
+        (self.root / "scripts").symlink_to(ROOT / "scripts")
+        bindir = tmp / "bin"
+        bindir.mkdir()
+        (bindir / "gh").write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$FAKE_GH_LOG"\n', encoding="utf-8")
+        (bindir / "gh").chmod(0o755)
+        log = tmp / "gh.log"
+        env = dict(os.environ, PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}", FAKE_GH_LOG=str(log), GH_REPO="o/r",
+                   MERGE_SHA=git(self.root, "rev-parse", "HEAD"), VERSION="0.13.0", PR_NUMBER="1168")
+        proc = subprocess.run(["bash", "-c", script], cwd=str(self.root), env=env, capture_output=True, text=True)
+        return proc, log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+    def test_a_merge_that_matches_its_entry_goes_on_to_the_build(self) -> None:
+        release.apply_cut(self.root, "0.13.0", "2026-11-01")
+        self.commit("release(agentcore): 0.13.0")
+        proc, gh = self.run_step()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(gh, [])
+
+    def test_a_merge_with_changed_inputs_starts_no_build_and_says_why(self) -> None:
+        release.apply_cut(self.root, "0.13.0", "2026-11-01")
+        (self.root / "src" / "lib.zig").write_text("pub const x = 2;\n", encoding="utf-8")
+        self.commit("release(agentcore): 0.13.0 (squashed onto a newer main)")
+        proc, gh = self.run_step()
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("the AgentCore inputs differ", proc.stderr)
+        self.assertEqual(gh[:5], ["pr", "comment", "1168", "--repo", "o/r"])
+        self.assertIn("`release.yml` was not started", "\n".join(gh))
+
+
 if __name__ == "__main__":
     unittest.main()

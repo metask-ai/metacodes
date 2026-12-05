@@ -1,0 +1,76 @@
+name: AgentCore release base
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agentcore-release-base
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Open AgentCore release PRs still match main
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      statuses: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      MAIN_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          filter: blob:none
+      - name: Merge each open AgentCore release PR with main and check its ledger entry
+        run: |
+          set -euo pipefail
+          prs=$(gh pr list --repo "$GH_REPO" --state open --base main --label release --limit 100 \
+            --json number,title,isCrossRepository \
+            --jq '.[] | select((.title | startswith("release(agentcore): ")) and (.isCrossRepository | not)) | "\(.number) \(.title | ltrimstr("release(agentcore): "))"')
+          if [ -z "$prs" ]; then
+            echo "no open AgentCore release PR"
+            exit 0
+          fi
+          merged="$RUNNER_TEMP/agentcore-release-merged"
+          short=${MAIN_SHA:0:12}
+          while read -r -u 3 number version; do
+            git fetch --quiet --no-tags --filter=blob:none origin "+refs/pull/${number}/head:refs/remotes/pr/${number}"
+            head=$(git rev-parse "refs/remotes/pr/${number}")
+            git worktree remove --force "$merged" 2>/dev/null || rm -rf "$merged"
+            git worktree add --quiet --detach "$merged" "$MAIN_SHA"
+            if git -C "$merged" -c user.name=agentcore-release-base -c user.email=agentcore-release-base@users.noreply.github.com \
+                merge --quiet --no-ff --no-edit "$head" >/dev/null 2>&1; then
+              if findings=$(python3 scripts/agentcore_release.py --repo-root "$merged" release-check --version "$version" 2>&1); then
+                state=success
+                description="matches main ${short}"
+              else
+                state=failure
+                description="main ${short} changed the AgentCore inputs; close and cut again"
+              fi
+            else
+              state=failure
+              findings="#${number} no longer merges cleanly with main at ${MAIN_SHA}"
+              description="conflicts with main ${short}; close and cut again"
+            fi
+            echo "#${number} (${version}) at ${head}: ${state}"
+            printf '%s\n' "$findings"
+            previous=$(gh api "repos/${GH_REPO}/commits/${head}/status" \
+              --jq '[.statuses[] | select(.context == "agentcore-release-base")] | first // empty | .state')
+            gh api "repos/${GH_REPO}/statuses/${head}" -f state="$state" -f context=agentcore-release-base \
+              -f description="$description" -f target_url="${GITHUB_SERVER_URL}/${GH_REPO}/actions/runs/${GITHUB_RUN_ID}" >/dev/null
+            if [ "$state" = failure ] && [ "$previous" != failure ]; then
+              body=$(printf 'AgentCore %s is stale: merged with `main` at %s, the release no longer matches its ledger entry.\n\n```\n%s\n```\n\nThis PR would tag an AgentCore that `sdk/agentcore-releases.json` does not describe. Close it and cut again from the new `main` (`python3 scripts/release_cut.py --agentcore`); CI on this head does not need to finish.\n' \
+                "$version" "$MAIN_SHA" "$findings")
+              gh pr comment "$number" --repo "$GH_REPO" --body "$body"
+            fi
+          done 3<<< "$prs"
