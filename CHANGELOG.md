@@ -39,6 +39,15 @@ status, compatibility boundaries, and entry points are defined by
   so a Host no longer re-sends its remembered Tools as rules mid-Session
   ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 
+### Changed
+
+- **A CLI session without `ToolSearch` is now told when its MCP servers
+  change.** When servers connect, fail, need a login, are removed or change
+  their tools during the session, the next request opens with the same
+  `MCP tools changed during this session.` reminder's `MCP servers:` lines
+  that a session with `ToolSearch` already got; before, such a session was
+  told nothing. Bytes already sent are unchanged.
+
 ## 0.16.0 — 2026-12-05
 
 ### Added
