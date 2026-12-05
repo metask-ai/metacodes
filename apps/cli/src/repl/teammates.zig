@@ -54,6 +54,7 @@ pub const Team = struct {
         try self.members.append(self.gpa, member);
         errdefer _ = self.members.pop();
         try member.submit(spawn.prompt);
+        try member.begin();
     }
 
     fn fail(self: *Team, name: []const u8, reason: []const u8) error{OutOfMemory}!void {
@@ -134,6 +135,10 @@ const Member = struct {
     worker: ?std.Thread = null,
     running_run: std.atomic.Value(u64) = .init(0),
     stopping: std.atomic.Value(bool) = .init(false),
+    finished: std.atomic.Value(bool) = .init(false),
+
+    const mail_poll_ms = 500;
+    const wait_step_ms = 50;
 
     const Worktree = struct { path: []const u8, branch: []const u8, repo_root: []const u8 };
 
@@ -214,6 +219,10 @@ const Member = struct {
         return self;
     }
 
+    fn begin(self: *Member) Error!void {
+        self.worker = try thread.spawn(.full, work, .{self});
+    }
+
     fn belongsTo(self: *const Member, lead_session_id: []const u8, team_name: []const u8) bool {
         return std.mem.eql(u8, self.lead_session_id, lead_session_id) and std.mem.eql(u8, self.team_name, team_name);
     }
@@ -222,23 +231,39 @@ const Member = struct {
         _ = self.mutex.lock();
         defer _ = self.mutex.unlock();
         try self.prompts.append(self.arena.allocator(), try self.arena.allocator().dupe(u8, prompt));
-        if (self.worker != null) return;
-        self.worker = try thread.spawn(.full, work, .{self});
     }
 
     fn nextPrompt(self: *Member) ?[]const u8 {
         _ = self.mutex.lock();
         defer _ = self.mutex.unlock();
-        if (self.prompts.items.len == 0 or self.stopping.load(.acquire)) {
-            self.worker.?.detach();
-            self.worker = null;
-            return null;
-        }
+        if (self.prompts.items.len == 0) return null;
         return self.prompts.orderedRemove(0);
     }
 
     fn work(self: *Member) void {
-        while (self.nextPrompt()) |prompt| self.runPrompt(prompt);
+        defer self.finished.store(true, .release);
+        const gpa = self.team.gpa;
+        while (!self.stopping.load(.acquire)) {
+            if (self.nextPrompt()) |prompt| {
+                self.runPrompt(prompt);
+                continue;
+            }
+            if (self.session.pollTeamInput(gpa) catch null) |mail| {
+                defer gpa.free(mail);
+                self.runPrompt(mail);
+                continue;
+            }
+            var waited: u32 = 0;
+            while (waited < mail_poll_ms and !self.stopping.load(.acquire) and !self.hasPrompt()) : (waited += wait_step_ms) {
+                @import("metacodes-base").util.time.sleepMs(wait_step_ms);
+            }
+        }
+    }
+
+    fn hasPrompt(self: *Member) bool {
+        _ = self.mutex.lock();
+        defer _ = self.mutex.unlock();
+        return self.prompts.items.len > 0;
     }
 
     fn runPrompt(self: *Member, prompt: []const u8) void {
@@ -299,15 +324,12 @@ const Member = struct {
         self.stopping.store(true, .release);
         const run_id = self.running_run.load(.acquire);
         if (run_id != 0) self.session.abort(run_id);
-        while (true) {
-            _ = self.mutex.lock();
-            const busy = self.worker != null;
-            _ = self.mutex.unlock();
-            if (!busy) break;
+        while (self.worker != null and !self.finished.load(.acquire)) {
             const running = self.running_run.load(.acquire);
             if (running != 0) self.session.abort(running);
             @import("metacodes-base").util.time.sleepMs(10);
         }
+        if (self.worker) |worker| worker.join();
         self.session.close() catch self.session.deferClose();
         if (self.worktree) |worktree| removeWorktree(self.arena.allocator(), worktree);
         self.route.deinit();

@@ -332,7 +332,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             appendLeadReport(allocator, &lead_reports, report) catch {};
         }
         keepTeammates(&turn_host, &lead_reports);
-        if (frontend.session().pollLeadInput(allocator) catch null) |pulled| {
+        if (frontend.session().pollTeamInput(allocator) catch null) |pulled| {
             defer allocator.free(pulled);
             appendLeadReport(allocator, &lead_reports, pulled) catch {};
         }
@@ -1979,7 +1979,7 @@ var g_last_ws: ?platform_term.TermSize = null;
 var g_idle_lead_report: ?[]u8 = null;
 
 fn idleLeadReport(allocator: std.mem.Allocator, session: *abi_session.Session) ?[]u8 {
-    return session.pollLeadInput(allocator) catch null;
+    return session.pollTeamInput(allocator) catch null;
 }
 
 fn scheduledPromptDue(allocator: std.mem.Allocator, session: *abi_session.Session) bool {

@@ -332,3 +332,41 @@ def test_a_teammate_of_a_cleared_session_is_not_reused_by_the_next_lead(bin_path
     assert len(bodies) == 2, "expected one teammate request per lead session, got %d" % len(bodies)
     assert len(bodies[1]["messages"]) == 1, "the second lead's teammate kept the first one's history"
     assert len(lead) >= 8, "the second lead was not woken by its own teammate: %d requests" % len(lead)
+
+
+def _tool_results(body):
+    return [block for message in body["messages"] if isinstance(message.get("content"), list)
+            for block in message["content"] if block.get("type") == "tool_result"]
+
+
+def test_a_message_the_lead_sends_in_the_turn_that_asks_for_a_teammate_reaches_it(bin_path):
+    with _Providers(LEAD_TURNS) as providers:
+        env, project = _workspace(providers.origin, True)
+        run(bin_path, [READY, "type:go", "key:enter", wait_for("LEAD-TURN-ENDED", 30), "sleep:0.5",
+                       wait_for("LEAD-SAW-TEAMMATE", 30), "sleep:3"],
+            term_size=(ROWS, COLS), env=env, base_url=None, cwd=project, per_key_drain=0.05,
+            extra_args=["--preset", "a", "--agent-teams"])
+        lead_bodies = list(providers.lead_bodies)
+        teammate_bodies = list(providers.teammate_bodies)
+    sent = [result for body in lead_bodies for result in _tool_results(body) if "SendMessage" in json.dumps(result) or "delivered" in json.dumps(result)]
+    assert sent and not any(result.get("is_error") for result in sent), "the lead's SendMessage failed: %r" % sent
+    assert len(teammate_bodies) >= 2, "the teammate never took the lead's message: %d requests" % len(teammate_bodies)
+    assert "please answer" in json.dumps(teammate_bodies[-1]["messages"]), "the teammate's next request lacks the message"
+
+
+def test_a_message_the_lead_sends_after_the_teammate_reported_starts_its_next_turn(bin_path):
+    asks = _sse([("text", "asking again"), ("tool", ("SendMessage", {"to": "worker", "message": "SECOND-QUESTION"}))])
+    turns = [LEAD_TURNS[0], LEAD_TURNS[1], LEAD_TURNS[3], asks, _sse([("text", "LEAD-ASKED-AGAIN")]),
+             _sse([("text", "LEAD-SAW-SECOND")])]
+    with _Providers(turns) as providers:
+        env, project = _workspace(providers.origin, True)
+        run(bin_path, [READY, "type:go", "key:enter", wait_for("LEAD-TURN-ENDED", 30), "sleep:0.5",
+                       wait_for("LEAD-ASKED-AGAIN", 30), "sleep:0.5", wait_for("LEAD-SAW-SECOND", 30), "sleep:0.5"],
+            term_size=(ROWS, COLS), env=env, base_url=None, cwd=project, per_key_drain=0.05,
+            extra_args=["--preset", "a", "--agent-teams"])
+        teammate_bodies = list(providers.teammate_bodies)
+        lead = list(providers.lead)
+    assert len(teammate_bodies) >= 2, "the teammate did not run again: %d requests" % len(teammate_bodies)
+    assert "SECOND-QUESTION" not in json.dumps(teammate_bodies[0]["messages"])
+    assert "SECOND-QUESTION" in json.dumps(teammate_bodies[-1]["messages"]), "the teammate's next request lacks the later message"
+    assert len(lead) >= 6, "the lead was not woken by the second report: %d requests" % len(lead)

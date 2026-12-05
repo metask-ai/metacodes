@@ -623,7 +623,7 @@ pub const WebAbi = struct {
         const now = time.nowMs();
         if (now - self.last_mail_poll_ms < 500) return null;
         self.last_mail_poll_ms = now;
-        const text = self.session.pollLeadInput(allocator) catch |err| {
+        const text = self.session.pollTeamInput(allocator) catch |err| {
             log.warn("swarm", "lead inbox unreadable: {s}", .{@errorName(err)});
             return null;
         };

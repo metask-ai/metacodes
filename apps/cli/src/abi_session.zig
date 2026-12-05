@@ -679,7 +679,7 @@ pub const Session = struct {
         return gpa.dupe(u8, parsed.value.project_dir);
     }
 
-    pub fn pollLeadInput(self: *Session, gpa: std.mem.Allocator) Error!?[]u8 {
+    pub fn pollTeamInput(self: *Session, gpa: std.mem.Allocator) Error!?[]u8 {
         var out = std.mem.zeroes(wire.OwnedBytesV1);
         defer self.api.bufferRelease()(&out);
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
