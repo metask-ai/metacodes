@@ -217,6 +217,54 @@ def test_a_skill_turned_off_mid_session_leaves_the_next_request(bin_path):
     assert b"alpha-skill" in requests[1], "the Skill left on should still be offered"
 
 
+def test_skill_override_states_reach_the_model_and_a_user_only_skill_still_runs(bin_path):
+    from slow_mock_server import SlowMockServer, text_turn
+    home = _home_with_skills()
+    project = _project_dir()
+    os.makedirs(os.path.join(project, ".claude"), exist_ok=True)
+    with open(os.path.join(project, ".claude", "settings.local.json"), "w") as f:
+        json.dump({"skillOverrides": {"alpha-skill": "user-invocable-only", "beta-skill": "name-only"}}, f)
+    with SlowMockServer([text_turn("SKILL-DONE")]) as srv:
+        run(bin_path, [READY, "type:/alpha-skill one", "key:enter", wait_for("SKILL-DONE", 15)],
+            env={"HOME": home}, cwd=project, base_url=srv.url)
+        requests = list(srv.requests)
+    assert len(requests) == 1, f"a user-invocable-only Skill should run for the user, got {len(requests)} requests"
+    body = json.loads(requests[0])
+    offered = json.dumps(body.get("tools", [])) + json.dumps(body.get("system", ""))
+    assert "alpha-skill" not in offered, "a user-invocable-only Skill is offered to the model"
+    assert "beta-skill" in offered, "a name-only Skill should still be offered by name"
+    assert "Beta reviews diffs" not in offered, "a name-only Skill is offered with its description"
+    sent = json.dumps(body["messages"])
+    assert "Do it." in sent, "the Skill body never reached the model"
+    assert "Base directory for this skill: " in sent, "the Skill body lacks its base directory line"
+
+
+def test_a_plugin_skill_keeps_its_namespace_beside_a_same_named_skill(bin_path):
+    from slow_mock_server import SlowMockServer, text_turn
+    home = _home_with_skills()
+    os.makedirs(os.path.join(home, ".claude", "skills", "review"))
+    with open(os.path.join(home, ".claude", "skills", "review", "SKILL.md"), "w") as f:
+        f.write("---\nname: review\ndescription: HOME_REVIEW_DESCRIPTION\n---\nHOME_REVIEW_BODY\n")
+    plugin = case_tmpdir("cc-tty-skills-plugin-")
+    os.makedirs(os.path.join(plugin, ".metacodes-plugin"))
+    with open(os.path.join(plugin, ".metacodes-plugin", "plugin.json"), "w") as f:
+        json.dump({"schema_version": 1, "id": "acme.review", "version": "1.0.0", "capabilities": ["skill_bundle"]}, f)
+    os.makedirs(os.path.join(plugin, "skills", "review"))
+    with open(os.path.join(plugin, "skills", "review", "SKILL.md"), "w") as f:
+        f.write("---\nname: review\ndescription: PLUGIN_REVIEW_DESCRIPTION\n---\nPLUGIN_REVIEW_BODY\n")
+    with SlowMockServer([text_turn("PLUGIN-SKILL-DONE")]) as srv:
+        run(bin_path, [READY, "type:/acme_dreview:review", "key:enter", wait_for("PLUGIN-SKILL-DONE", 15)],
+            env={"HOME": home}, cwd=_project_dir(), base_url=srv.url, extra_args=["--plugin-dir", plugin])
+        requests = list(srv.requests)
+    assert len(requests) == 1, f"the plugin Skill should run by its namespaced name, got {len(requests)} requests"
+    body = json.loads(requests[0])
+    offered = json.dumps(body.get("tools", [])) + json.dumps(body.get("system", ""))
+    assert "acme_dreview:review" in offered and "PLUGIN_REVIEW_DESCRIPTION" in offered, "the plugin Skill is not offered under its namespace"
+    assert "HOME_REVIEW_DESCRIPTION" in offered, "the same-named Skill outside the plugin was dropped"
+    sent = json.dumps(body["messages"])
+    assert "PLUGIN_REVIEW_BODY" in sent and "HOME_REVIEW_BODY" not in sent, "the namespaced name ran another Skill"
+
+
 def test_a_skill_call_reads_as_the_line_the_user_typed_in_edit_ctrl_o_and_resume(bin_path):
     import re
     from slow_mock_server import SlowMockServer, text_turn

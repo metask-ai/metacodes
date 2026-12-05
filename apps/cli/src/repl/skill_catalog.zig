@@ -21,13 +21,13 @@ pub const Inputs = struct {
     state_root: []const u8,
     codex_home: []const u8 = "",
     additional_dirs: []const []const u8 = &.{},
+    plugin_sources: []const catalog_mod.Source = &.{},
 };
 
 pub const Skill = struct {
     skill_id: []const u8,
     invocation_name: []const u8,
     user_invocable: bool,
-    granted: bool,
 };
 
 pub const Catalog = struct {
@@ -37,6 +37,7 @@ pub const Catalog = struct {
     revision: []const u8,
     skills: []const Skill,
     grants: []wire.BytesViewV1,
+    states: []u32,
     policy: wire.SkillPolicyV1,
     version: u64 = 1,
 
@@ -50,6 +51,7 @@ pub const Catalog = struct {
             .revision = "",
             .skills = &.{},
             .grants = &.{},
+            .states = &.{},
             .policy = std.mem.zeroes(wire.SkillPolicyV1),
         };
         errdefer self.arena.deinit();
@@ -82,38 +84,38 @@ pub const Catalog = struct {
         defer parsed.deinit();
         self.revision = try a.dupe(u8, parsed.value.catalog_revision);
         const skills = try a.alloc(Skill, parsed.value.skills.len);
-        var grants: std.ArrayList(wire.BytesViewV1) = .empty;
         for (parsed.value.skills, skills) |descriptor, *skill| {
             skill.* = .{
                 .skill_id = try a.dupe(u8, descriptor.skill_id),
                 .invocation_name = try a.dupe(u8, descriptor.invocation_name),
                 .user_invocable = descriptor.user_invocable,
-                .granted = overrides.overrideState(descriptor.invocation_name).modelInvocable(),
             };
-            if (skill.granted) try grants.append(a, sdk.bytesView(skill.skill_id));
         }
         self.skills = skills;
-        self.grants = try grants.toOwnedSlice(a);
+        self.grants = try a.alloc(wire.BytesViewV1, skills.len);
+        for (skills, self.grants) |skill, *grant| grant.* = sdk.bytesView(skill.skill_id);
+        self.states = try a.alloc(u32, skills.len);
+        self.setStates(overrides);
         if (self.grants.len > 0) {
             self.policy.granted_skill_ids = self.grants.ptr;
+            self.policy.granted_skill_states = self.states.ptr;
             self.policy.granted_skill_id_count = self.grants.len;
         }
         return self;
     }
 
-    pub fn regrant(self: *Catalog, overrides: anytype) error{OutOfMemory}!void {
-        const a = self.arena.allocator();
-        var grants: std.ArrayList(wire.BytesViewV1) = .empty;
-        const skills = try a.dupe(Skill, self.skills);
-        for (skills) |*skill| {
-            skill.granted = overrides.overrideState(skill.invocation_name).modelInvocable();
-            if (skill.granted) try grants.append(a, sdk.bytesView(skill.skill_id));
-        }
-        self.skills = skills;
-        self.grants = try grants.toOwnedSlice(a);
-        self.policy.granted_skill_ids = if (self.grants.len > 0) self.grants.ptr else null;
-        self.policy.granted_skill_id_count = self.grants.len;
+    pub fn regrant(self: *Catalog, overrides: anytype) void {
+        self.setStates(overrides);
         self.version += 1;
+    }
+
+    fn setStates(self: *Catalog, overrides: anytype) void {
+        for (self.skills, self.states) |skill, *state| state.* = switch (overrides.overrideState(skill.invocation_name)) {
+            .on => wire.SKILL_STATE_ON,
+            .name_only => wire.SKILL_STATE_NAME_ONLY,
+            .user_invocable_only => wire.SKILL_STATE_USER_INVOCABLE_ONLY,
+            .off => wire.SKILL_STATE_OFF,
+        };
     }
 
     pub fn bindPolicy(self: *const Catalog, session: ?*wire.SessionHandle, reason: *Reason) bool {
@@ -169,7 +171,7 @@ fn additionalSources(a: std.mem.Allocator, inputs: Inputs, query: *wire.SkillCat
     const workspace_default = try std.fs.path.join(a, &.{ inputs.workspace_root, ".agents", "skills" });
     const user_default = try std.fs.path.join(a, &.{ inputs.workspace_home, ".agents", "skills" });
     var sources: std.ArrayList(wire.SkillSourceV1) = .empty;
-    for (defaults) |source| {
+    for ([_][]const catalog_mod.Source{ defaults, inputs.plugin_sources }) |group| for (group) |source| {
         const priority: i32 = @intCast(@min(source.priority, std.math.maxInt(i32)));
         if (std.mem.eql(u8, source.root, workspace_default)) {
             query.default_workspace_source_priority = priority;
@@ -180,15 +182,16 @@ fn additionalSources(a: std.mem.Allocator, inputs: Inputs, query: *wire.SkillCat
             continue;
         }
         if (!isDirectory(a, source.root)) continue;
-        if (sources.items.len >= wire.MAX_SKILL_SOURCES_V1) break;
+        if (sources.items.len >= wire.MAX_SKILL_SOURCES_V1) return sources.toOwnedSlice(a);
         var entry = std.mem.zeroes(wire.SkillSourceV1);
         entry.struct_size = @sizeOf(wire.SkillSourceV1);
         entry.scope_code = wire.SKILL_SOURCE_WORKSPACE;
         entry.root = sdk.bytesView(source.root);
         entry.source_instance_id = sdk.bytesView(try std.fmt.allocPrint(a, "cli.{d}", .{sources.items.len}));
         entry.priority = priority;
+        entry.skill_namespace = sdk.bytesView(source.namespace);
         try sources.append(a, entry);
-    }
+    };
     return sources.toOwnedSlice(a);
 }
 

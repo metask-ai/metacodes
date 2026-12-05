@@ -553,16 +553,10 @@ test "L2 REPL a saved session reopened on a placeholder route runs with its hist
 const SkillSwitch = struct {
     off: []const u8 = "",
 
-    const State = struct {
-        on: bool,
-
-        pub fn modelInvocable(self: State) bool {
-            return self.on;
-        }
-    };
+    const State = enum { on, name_only, user_invocable_only, off };
 
     pub fn overrideState(self: *const SkillSwitch, name: []const u8) State {
-        return .{ .on = !std.mem.eql(u8, name, self.off) };
+        return if (std.mem.eql(u8, name, self.off)) .off else .on;
     }
 };
 
@@ -612,7 +606,7 @@ test "L2 REPL a Session taken back after a Skill was turned off elsewhere does n
     try frontend.replace(cleared);
     try std.testing.expectEqual(@as(usize, 1), frontend.retiredCount());
     switches.off = "gone-skill";
-    try catalog.regrant(&switches);
+    catalog.regrant(&switches);
     var reason: cc.repl_skill_catalog.Reason = .{};
     try std.testing.expect(frontend.syncSkills(catalog, &reason));
     _ = try runText(&frontend, "while cleared");

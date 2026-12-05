@@ -1124,6 +1124,7 @@ fn resolveSkills(app: *app_mod.App, gpa: std.mem.Allocator, kernel: anytype, wor
         .state_root = app.stateRoot(),
         .codex_home = @import("platform").paths.codexHomeEnv() orelse "",
         .additional_dirs = app.additionalDirs(),
+        .plugin_sources = if (app.plugin_snapshot) |snapshot| snapshot.skill_sources else &.{},
     }, &app.skill_runtime);
 }
 
@@ -1622,9 +1623,7 @@ fn backgroundLabel(request: foreground.Request) []const u8 {
 
 fn regrantSkills(app: *app_mod.App, skills: ?*skill_catalog.Catalog) void {
     const catalog = skills orelse return;
-    catalog.regrant(&app.skill_runtime) catch {
-        cmd_output.print("{s}The Skill grants could not be updated: out of memory{s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
-    };
+    catalog.regrant(&app.skill_runtime);
 }
 
 fn refreshSkillCatalog(host: *const TurnHost) void {
@@ -1668,10 +1667,6 @@ fn runCatalogSkill(host: *const TurnHost, skills: ?*skill_catalog.Catalog, rest:
     };
     const skill = catalog.find(head) orelse return false;
     if (!skill.user_invocable or !host.app.skill_runtime.overrideState(head).userInvocable()) return false;
-    if (!skill.granted) {
-        cmd_output.print("\x1b[33m/{s} is set to user-invocable-only in skillOverrides; this path cannot keep it from the model yet, so it does not run here. Turn it on in /skills to use it.\x1b[0m\n", .{head});
-        return true;
-    }
     const values = skill_cli_adapter.parseSlashValues(host.allocator, std.mem.trim(u8, rest[head.len..], " \t")) catch |err| {
         cmd_output.print("\x1b[31m/{s}: invalid Skill arguments: {s}\x1b[0m\n", .{ head, @errorName(err) });
         return true;
