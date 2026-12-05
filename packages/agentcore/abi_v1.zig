@@ -6939,6 +6939,9 @@ const ConfiguredMcpRequest = struct {
     workspace_root: []const u8,
     cwd: ?[]const u8 = null,
     server: ?[]const u8 = null,
+    mode: ?[]const u8 = null,
+    additional_directories: []const []const u8 = &.{},
+    reconnect_command: ?[]const u8 = null,
 };
 
 fn mcpConnectConfigured(
@@ -6961,17 +6964,39 @@ fn mcpConnectConfigured(
         return jsonFailed(failure, out, out_error);
     if (!std.fs.path.isAbsolute(request.workspace_root) or (request.cwd != null and !std.fs.path.isAbsolute(request.cwd.?)))
         return fail(wire.STATUS_INVALID_ARGUMENT, "workspace_root and cwd must be absolute paths", out_error);
+    const auto = if (request.mode) |mode| blk: {
+        if (std.mem.eql(u8, mode, "reconnect")) break :blk false;
+        if (std.mem.eql(u8, mode, "auto")) break :blk true;
+        return fail(wire.STATUS_INVALID_ARGUMENT, "mode must be \"reconnect\" or \"auto\"", out_error);
+    } else false;
+    if (auto and request.server != null)
+        return fail(wire.STATUS_INVALID_ARGUMENT, "server names a reconnect; mode \"auto\" takes none", out_error);
+    for (request.additional_directories) |dir| if (!std.fs.path.isAbsolute(dir))
+        return fail(wire.STATUS_INVALID_ARGUMENT, "additional_directories must be absolute paths", out_error);
     const root = auth_login.resolvedRoot(&failure) catch return jsonFailed(failure, out, out_error);
     var runtime_call = runtime.catalogs.enterCall() catch |err| return failError(catalogLifecycleStatus(err), err, out_error);
     defer runtime_call.deinit();
-    const servers = runtime.configured_mcp.connect(allocator, .{
+    const inputs: core.mcp_startup.Startup.Inputs = .{
         .io = auth_login.processIo(),
         .state_root = root,
         .home = @import("platform").paths.homeDir() orelse "",
         .cwd = request.cwd orelse request.workspace_root,
         .workspace_root = request.workspace_root,
         .codex_home = @import("platform").paths.codexHomeEnv() orelse "",
-    }, "metacodes", request.server) catch |err| return failError(if (err == error.Busy) wire.STATUS_BUSY else if (err == error.InvalidServer or err == error.InvalidWorkspaceRoot) wire.STATUS_INVALID_ARGUMENT else inputErrorStatus(err), err, out_error);
+    };
+    const started = if (auto) started: {
+        const working_roots = arena.alloc([]const u8, request.additional_directories.len + 2) catch return fail(wire.STATUS_OUT_OF_MEMORY, "out of memory", out_error);
+        working_roots[0] = request.workspace_root;
+        working_roots[1] = request.cwd orelse request.workspace_root;
+        @memcpy(working_roots[2..], request.additional_directories);
+        break :started runtime.configured_mcp.connectAuto(allocator, inputs, "metacodes", .{
+            .working_roots = working_roots,
+            .reconnect_command = request.reconnect_command orelse "",
+        });
+    } else runtime.configured_mcp.connect(allocator, inputs, "metacodes", request.server);
+    const servers = (started catch |err| return failError(if (err == error.Busy) wire.STATUS_BUSY else if (err == error.InvalidServer or err == error.InvalidWorkspaceRoot) wire.STATUS_INVALID_ARGUMENT else inputErrorStatus(err), err, out_error)) orelse
+        runtime.configured_mcp.latest() orelse
+        return fail(wire.STATUS_INTERNAL_ERROR, "configured MCP has no generation", out_error);
     defer servers.release();
     var description: std.Io.Writer.Allocating = .init(allocator);
     servers.writeDescription(&description.writer) catch {
