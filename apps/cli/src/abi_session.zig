@@ -195,6 +195,8 @@ pub const Session = struct {
     refusal: [512]u8 = undefined,
     refusal_len: usize = 0,
     model_error_json: []u8 = &.{},
+    abandoned_notice: []u8 = &.{},
+    abandoned_notice_unread: bool = false,
     last_input_counts: InputCounts = .{},
     starting_inputs: []const []const u8 = &.{},
     input_failure: ?Error = null,
@@ -327,7 +329,12 @@ pub const Session = struct {
             var goal = std.mem.zeroes(wire.OwnedBytesV1);
             defer self.api.bufferRelease()(&goal);
             var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
-            try self.settleLifecycle(self.api.goal().get()(self.handle, &goal, &diagnostic), &diagnostic);
+            const status = self.api.goal().get()(self.handle, &goal, &diagnostic);
+            if (status == wire.STATUS_INVALID_STATE) {
+                self.api.bufferRelease()(&diagnostic);
+                return self.destroyHandle();
+            }
+            try self.settleLifecycle(status, &diagnostic);
             const bytes = sdk.borrowedBytes(.{ .ptr = goal.ptr, .len = goal.len }) catch return error.Refused;
             var arena = std.heap.ArenaAllocator.init(self.gpa);
             defer arena.deinit();
@@ -377,6 +384,7 @@ pub const Session = struct {
         self.gpa.free(self.model);
         self.gpa.free(self.session_id);
         self.gpa.free(self.model_error_json);
+        self.gpa.free(self.abandoned_notice);
         self.gpa.free(self.directories_json);
         self.gpa.free(self.workspace_root);
     }
@@ -707,6 +715,19 @@ pub const Session = struct {
         self.message_count = parsed.value.conversation.message_count;
         self.last_run_id = parsed.value.last_run_id;
         self.last_compact_id = parsed.value.last_compact_id;
+        const notice = parsed.value.run_control.abandoned_notice orelse "";
+        if (!std.mem.eql(u8, notice, self.abandoned_notice)) {
+            const kept = try self.gpa.dupe(u8, notice);
+            self.gpa.free(self.abandoned_notice);
+            self.abandoned_notice = kept;
+            self.abandoned_notice_unread = notice.len > 0;
+        }
+    }
+
+    pub fn takeAbandonedNotice(self: *Session) ?[]const u8 {
+        if (!self.abandoned_notice_unread) return null;
+        self.abandoned_notice_unread = false;
+        return self.abandoned_notice;
     }
 
     fn settle(self: *Session, status: u32, diagnostic: *wire.OwnedBytesV1) Error!void {

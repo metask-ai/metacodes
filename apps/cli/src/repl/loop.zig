@@ -257,6 +257,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     abi_start.skill_workspace_root = first_config.workspace_root;
     abi_start.skill_workspace_home = first_config.workspace_home;
     abi_start.skills = try resolveSkills(app, allocator, kernel, first_config.workspace_root, first_config.workspace_home);
+    abi_start.skills_stale = abi_start.skills.?.handle == null;
     mcp_client.connect(allocator, null) catch {
         allocator.free(abi_start.policy_json);
         abi_start.policy_json = try abiRunPolicyJson(app, allocator, false);
@@ -1516,7 +1517,10 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
         .policy = &prepared,
     }) catch |err| {
         if (tui_be) |*tb| tb.stopInput();
+        if (gen_region) |r| leaveGenerationRegion(app, r);
+        if (host.tty) terminal_title.setFromApp(app, .idle);
         if (host.tty) drainStdin(host.stdin_fd);
+        printAbandonedNotice(host);
         cmd_output.print("\x1b[31mError: {s}\x1b[0m\n", .{@errorName(err)});
         if (err == error.Refused) {
             const why = host.frontend.session().lastRefusal();
@@ -1530,6 +1534,7 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     if (host.tty) drainStdin(host.stdin_fd);
     app.abort.reset();
 
+    printAbandonedNotice(host);
     if (gen_region == null) printReply(host, messages_before);
     if (integrity_report.renderNotice(allocator) catch null) |notice| {
         defer allocator.free(notice);
@@ -1969,6 +1974,10 @@ fn noteRegionText(ctx: *anyopaque, bytes: []const u8) void {
 /// picker opened during the reply stays open after it, so the hand-off to the
 /// next input read is recorded before the region leaves generation. Called
 /// after the watcher has stopped, and once more by the iteration's defer.
+fn printAbandonedNotice(host: *const TurnHost) void {
+    printNotice(session_theme.theme.warn, host.frontend.session().takeAbandonedNotice() orelse return);
+}
+
 fn leaveGenerationRegion(app: *app_mod.App, region: *render_region_mod.RenderRegion) void {
     if (!region.isGenerating()) return;
     if (region.pickerOpen()) app.pending_overlay = .model_picker_kept;

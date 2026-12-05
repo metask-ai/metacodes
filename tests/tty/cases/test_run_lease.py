@@ -49,7 +49,9 @@ def _workspace(tag):
 
 
 def _session_dir(env):
-    dirs = [d for d in glob.glob(os.path.join(env["METACODES_HOME"], "projects", "*", "*"))
+    home = env["METACODES_HOME"]
+    candidates = glob.glob(os.path.join(home, "agentcore", "sessions", "*")) + glob.glob(os.path.join(home, "projects", "*", "*"))
+    dirs = [d for d in candidates
             if re.fullmatch(r"[0-9a-f]{24}", os.path.basename(d))
             and os.path.exists(os.path.join(d, JOURNAL))]
     assert len(dirs) == 1, f"expected one session with a journal: {dirs}"

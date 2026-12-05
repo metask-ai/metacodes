@@ -666,3 +666,28 @@ test "L2 REPL a Skill catalog that cannot be resolved again keeps the one the se
     try std.testing.expectEqual(@as(u64, 2), current.version);
     try std.testing.expect(current.find("kept-skill") != null);
 }
+
+test "L2 REPL a turn refused because another process holds the Run lease still lets the REPL close its Session" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{reply("never sent")}, 0);
+    defer server.stop();
+    var config = try fixture.config(server, "model-first", first_id, "");
+    config.run_journal_mode_code = wire.RUN_JOURNAL_DURABLE_WORKSPACE;
+    config.run_control_flags = wire.RUN_CONTROL_ALL;
+    const session_dir = try std.fs.path.join(a, &.{ "state", "agentcore", "sessions", first_id });
+    defer a.free(session_dir);
+    try fixture.tmp.dir.createDirPath(std.testing.io, session_dir);
+    const lease_path = try std.fs.path.join(a, &.{ session_dir, "tool-observations.lock" });
+    defer a.free(lease_path);
+    const lease = try fixture.tmp.dir.createFile(std.testing.io, lease_path, .{});
+    defer lease.close(std.testing.io);
+    try @import("platform").fs.tryLockExclusive(lease.handle);
+
+    var frontend = try cc.repl_foreground.Frontend.open(a, fixture.api, fixture.runtime, config, .{ .ctx = &fixture, .send = Fixture.ignoreNotice });
+    try std.testing.expectError(error.Refused, runText(&frontend, "held elsewhere"));
+    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+    try frontend.close();
+}
