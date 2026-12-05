@@ -265,7 +265,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     };
     var frontend = try foreground.Frontend.open(allocator, kernel.api, kernel.runtime, try abi_start.config(app, first_id), .{ .ctx = &abi_start, .send = printAbiNotice });
     defer frontend.close() catch {};
-    var team: teammates.Team = .{ .gpa = allocator, .api = kernel.api, .runtime = kernel.runtime };
+    var team: teammates.Team = .{ .gpa = allocator, .api = kernel.api, .runtime = kernel.runtime, .notices = .{ .ctx = &abi_start, .send = printAbiNotice } };
     defer team.close();
     if (app.unbound() != null and first_id == .new) frontend.standIn(.{ .session_id = first_id.new[0..24].* });
     followForeground(app, &frontend);
@@ -1399,6 +1399,9 @@ fn refreshAbiCredential(host: *const TurnHost) void {
     };
     if (!refreshed) return;
     const route = abiRoute(app) catch return;
+    host.team.updateCredential(route, app.api_key) catch |err| {
+        cmd_output.print("\x1b[33mwarning: the refreshed credential could not be handed to every teammate on this route ({s})\x1b[0m\n", .{@errorName(err)});
+    };
     host.frontend.updateCredential(route, app.api_key) catch |err| {
         cmd_output.print("\x1b[33mwarning: the refreshed credential could not be handed to every session on this route ({s})\x1b[0m\n", .{@errorName(err)});
     };
