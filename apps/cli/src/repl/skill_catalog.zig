@@ -128,6 +128,17 @@ pub const Catalog = struct {
         return false;
     }
 
+    pub fn replace(gpa: std.mem.Allocator, current: **Catalog, next: *Catalog) bool {
+        if (next.handle == null) {
+            next.destroy(gpa);
+            return false;
+        }
+        next.version = current.*.version + 1;
+        current.*.destroy(gpa);
+        current.* = next;
+        return true;
+    }
+
     pub fn find(self: *const Catalog, name: []const u8) ?Skill {
         for (self.skills) |skill| if (std.mem.eql(u8, skill.invocation_name, name)) return skill;
         return null;

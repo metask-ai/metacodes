@@ -933,6 +933,7 @@ const AbiStart = struct {
     skills: ?*skill_catalog.Catalog = null,
     skill_workspace_root: []const u8 = "",
     skill_workspace_home: []const u8 = "",
+    skills_stale: bool = false,
 
     fn deinit(self: *AbiStart, gpa: std.mem.Allocator) void {
         if (self.skills) |skills| skills.destroy(gpa);
@@ -1616,13 +1617,12 @@ fn refreshSkillCatalog(host: *const TurnHost) void {
     const app = host.app;
     const before = app.currentSkills();
     app.pollSkillChanges();
-    if (app.currentSkills() == before) return;
-    const previous = host.start.skills orelse return;
+    if (app.currentSkills() != before) host.start.skills_stale = true;
+    if (!host.start.skills_stale) return;
+    const current = if (host.start.skills) |*catalog| catalog else return;
     const kernel = kernel_runtime.started() orelse return;
     const next = resolveSkills(app, host.allocator, kernel, host.start.skill_workspace_root, host.start.skill_workspace_home) catch return;
-    next.version = previous.version + 1;
-    previous.destroy(host.allocator);
-    host.start.skills = next;
+    host.start.skills_stale = !skill_catalog.Catalog.replace(host.allocator, current, next);
 }
 
 fn syncAbiSkills(host: *const TurnHost, reason: *skill_catalog.Reason) bool {

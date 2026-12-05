@@ -629,3 +629,40 @@ test "L2 REPL a Session taken back after a Skill was turned off elsewhere does n
     try std.testing.expect(std.mem.indexOf(u8, back, "kept-skill") != null);
     try std.testing.expect(std.mem.indexOf(u8, back, "gone-skill") == null);
 }
+
+test "L2 REPL a Skill catalog that cannot be resolved again keeps the one the session already has" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const dir = try std.fs.path.join(a, &.{ ".agents", "skills", "kept-skill" });
+    defer a.free(dir);
+    try fixture.tmp.dir.createDirPath(std.testing.io, dir);
+    const file = try std.fs.path.join(a, &.{ dir, "SKILL.md" });
+    defer a.free(file);
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = file, .data = "---\nname: kept-skill\ndescription: kept\n---\nSteps.\n" });
+    var switches: SkillSwitch = .{};
+    const inputs: cc.repl_skill_catalog.Inputs = .{
+        .workspace_root = fixture.root,
+        .workspace_home = fixture.root,
+        .cwd = fixture.root,
+        .repo_root = fixture.root,
+        .state_root = "",
+    };
+    var current = try cc.repl_skill_catalog.Catalog.resolve(a, fixture.api, fixture.runtime, inputs, &switches);
+    defer current.destroy(a);
+    const first = current;
+
+    var unresolved = inputs;
+    unresolved.workspace_root = "";
+    const failed = try cc.repl_skill_catalog.Catalog.resolve(a, fixture.api, fixture.runtime, unresolved, &switches);
+    try std.testing.expect(!cc.repl_skill_catalog.Catalog.replace(a, &current, failed));
+    try std.testing.expectEqual(first, current);
+    try std.testing.expectEqual(@as(u64, 1), current.version);
+    try std.testing.expect(current.find("kept-skill") != null);
+
+    const again = try cc.repl_skill_catalog.Catalog.resolve(a, fixture.api, fixture.runtime, inputs, &switches);
+    try std.testing.expect(cc.repl_skill_catalog.Catalog.replace(a, &current, again));
+    try std.testing.expectEqual(@as(u64, 2), current.version);
+    try std.testing.expect(current.find("kept-skill") != null);
+}
