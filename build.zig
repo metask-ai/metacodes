@@ -1948,7 +1948,7 @@ pub fn build(b: *std.Build) void {
     const agentcore_abi_test_mod = agentcore_outputs.agentcore_abi_test_mod;
     const agentcore_package_test_step = agentcore_outputs.agentcore_package_test_step;
     const agentcore_shared_lib = agentcore_outputs.agentcore_shared_lib;
-    const install_agentcore_header = agentcore_outputs.install_agentcore_header;
+    const install_agentcore_sources = agentcore_outputs.install_agentcore_sources;
     const agentcore_install_root_abs = agentcore_outputs.agentcore_install_root_abs;
     const agentcore_target_is_native = agentcore_outputs.agentcore_target_is_native;
     const host_agentcore_triple = agentcore_outputs.host_agentcore_triple;
@@ -2654,7 +2654,7 @@ pub fn build(b: *std.Build) void {
     if (target.result.os.tag == .windows) contract_c_consumer_mod.linkSystemLibrary("ws2_32", .{ .use_pkg_config = .no });
     if (target.result.os.tag == .linux) contract_c_consumer_mod.linkSystemLibrary("dl", .{ .use_pkg_config = .no });
     const contract_c_consumer = b.addExecutable(.{ .name = "agentcore-contract-c-consumer", .root_module = contract_c_consumer_mod });
-    contract_c_consumer.step.dependOn(&install_agentcore_header.step);
+    contract_c_consumer.step.dependOn(install_agentcore_sources);
     const install_contract_c_consumer = b.addInstallArtifact(contract_c_consumer, .{
         .dest_dir = .{ .override = .{ .custom = "contract" } },
     });

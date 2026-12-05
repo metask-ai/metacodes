@@ -589,11 +589,11 @@ test "manifest file set validates dynamic library name hashes and exact entries"
     try std.testing.expectError(error.MissingFile, validateManifestFiles(&missing_rg, macos_library_path, macos_shared_path, posix_ripgrep_path));
 }
 
-test "leased request modules are mandatory pinned bundle inputs" {
-    inline for (.{ "bindings/zig/src/request_gate.zig", "bindings/rust/src/constraints.rs" }) |required| {
+test "every fixed bundle file is a mandatory pinned bundle input" {
+    for (fixed_artifact_files) |required| {
         const index = for (valid_files, 0..) |entry, i| {
             if (std.mem.eql(u8, entry.path, required)) break i;
-        } else return error.RequestLeaseModuleNotPinned;
+        } else return error.FixedFileNotPinned;
         var missing: [valid_files.len - 1]FileEntry = undefined;
         @memcpy(missing[0..index], valid_files[0..index]);
         @memcpy(missing[index..], valid_files[index + 1 ..]);
