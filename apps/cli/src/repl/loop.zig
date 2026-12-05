@@ -490,6 +490,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 .skills => {
                     if (shaped) {
                         runSkillsDialog(app);
+                        regrantSkills(app, abi_start.skills, &frontend);
                     } else {
                         printReport(app, writeSkillsReport);
                     }
@@ -1112,7 +1113,7 @@ fn resolveSkills(app: *app_mod.App, gpa: std.mem.Allocator, kernel: anytype, con
         .state_root = app.stateRoot(),
         .codex_home = @import("platform").paths.codexHomeEnv() orelse "",
         .additional_dirs = app.additionalDirs(),
-    });
+    }, &app.skill_runtime);
 }
 
 fn startAbi(app: *app_mod.App, gpa: std.mem.Allocator) error{ OutOfMemory, InvalidPermissionRules }!AbiStart {
@@ -1590,6 +1591,17 @@ fn backgroundLabel(request: foreground.Request) []const u8 {
     return line[0..end];
 }
 
+fn regrantSkills(app: *app_mod.App, skills: ?*skill_catalog.Catalog, frontend: *foreground.Frontend) void {
+    const catalog = skills orelse return;
+    catalog.regrant(&app.skill_runtime) catch {
+        cmd_output.print("{s}The Skill grants could not be updated: out of memory{s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
+        return;
+    };
+    if (!catalog.bindPolicy(frontend.session().handle)) {
+        cmd_output.print("{s}The session keeps its previous Skill grants until it is idle; the change applies to sessions opened from now on.{s}\n", .{ session_theme.theme.warn, session_theme.theme.reset });
+    }
+}
+
 fn runCatalogSkill(host: *const TurnHost, skills: ?*skill_catalog.Catalog, rest: []const u8) !bool {
     const catalog = skills orelse return false;
     const head = switch (skill_cli_adapter.parseSlashSyntax(rest)) {
@@ -1598,6 +1610,10 @@ fn runCatalogSkill(host: *const TurnHost, skills: ?*skill_catalog.Catalog, rest:
     };
     const skill = catalog.find(head) orelse return false;
     if (!skill.user_invocable or !host.app.skill_runtime.overrideState(head).userInvocable()) return false;
+    if (!skill.granted) {
+        cmd_output.print("\x1b[33m/{s} is set to user-invocable-only in skillOverrides; this path cannot keep it from the model yet, so it does not run here. Turn it on in /skills to use it.\x1b[0m\n", .{head});
+        return true;
+    }
     const values = skill_cli_adapter.parseSlashValues(host.allocator, std.mem.trim(u8, rest[head.len..], " \t")) catch |err| {
         cmd_output.print("\x1b[31m/{s}: invalid Skill arguments: {s}\x1b[0m\n", .{ head, @errorName(err) });
         return true;

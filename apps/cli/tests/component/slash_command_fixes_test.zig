@@ -249,6 +249,21 @@ test "L2 with METACODES_TEST_HOOKS set the test commands still drive the session
     try testing.expectEqual(@as(usize, 0), fx.server.requestCount());
 }
 
+test "L2 a Skill turned off in skillOverrides is not offered to the model" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fx: Repl = undefined;
+    try fx.init(.{ .files = &.{
+        .{ .path = "home/.claude/skills/md-test/SKILL.md", .data = "---\nname: md-test\ndescription: A Skill the user turned off\n---\nOff steps.\n" },
+        .{ .path = "home/.claude/skills/kept-skill/SKILL.md", .data = "---\nname: kept-skill\ndescription: A Skill left on\n---\nKept steps.\n" },
+        .{ .path = "home/.claude/settings.json", .data = "{\"skillOverrides\":{\"md-test\":\"off\"}}\n" },
+    } }, &.{REPLY_SSE});
+    defer fx.deinit();
+    try fx.feed("hello\n");
+    const body = try fx.request(0);
+    try expectContains(body, "kept-skill");
+    try expectAbsent(body, "md-test");
+}
+
 test "L2 a user Skill named like a test command runs when the test hooks are off (#1073)" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fx: Repl = undefined;

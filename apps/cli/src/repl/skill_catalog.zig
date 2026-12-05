@@ -18,6 +18,7 @@ pub const Skill = struct {
     skill_id: []const u8,
     invocation_name: []const u8,
     user_invocable: bool,
+    granted: bool,
 };
 
 pub const Catalog = struct {
@@ -29,7 +30,7 @@ pub const Catalog = struct {
     grants: []wire.BytesViewV1,
     policy: wire.SkillPolicyV1,
 
-    pub fn resolve(gpa: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle, inputs: Inputs) error{OutOfMemory}!*Catalog {
+    pub fn resolve(gpa: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle, inputs: Inputs, overrides: anytype) error{OutOfMemory}!*Catalog {
         const self = try gpa.create(Catalog);
         errdefer gpa.destroy(self);
         self.* = .{
@@ -71,22 +72,44 @@ pub const Catalog = struct {
         defer parsed.deinit();
         self.revision = try a.dupe(u8, parsed.value.catalog_revision);
         const skills = try a.alloc(Skill, parsed.value.skills.len);
-        const grants = try a.alloc(wire.BytesViewV1, parsed.value.skills.len);
-        for (parsed.value.skills, skills, grants) |descriptor, *skill, *grant| {
+        var grants: std.ArrayList(wire.BytesViewV1) = .empty;
+        for (parsed.value.skills, skills) |descriptor, *skill| {
             skill.* = .{
                 .skill_id = try a.dupe(u8, descriptor.skill_id),
                 .invocation_name = try a.dupe(u8, descriptor.invocation_name),
                 .user_invocable = descriptor.user_invocable,
+                .granted = overrides.overrideState(descriptor.invocation_name).modelInvocable(),
             };
-            grant.* = sdk.bytesView(skill.skill_id);
+            if (skill.granted) try grants.append(a, sdk.bytesView(skill.skill_id));
         }
         self.skills = skills;
-        self.grants = grants;
-        if (grants.len > 0) {
-            self.policy.granted_skill_ids = grants.ptr;
-            self.policy.granted_skill_id_count = grants.len;
+        self.grants = try grants.toOwnedSlice(a);
+        if (self.grants.len > 0) {
+            self.policy.granted_skill_ids = self.grants.ptr;
+            self.policy.granted_skill_id_count = self.grants.len;
         }
         return self;
+    }
+
+    pub fn regrant(self: *Catalog, overrides: anytype) error{OutOfMemory}!void {
+        const a = self.arena.allocator();
+        var grants: std.ArrayList(wire.BytesViewV1) = .empty;
+        const skills = try a.dupe(Skill, self.skills);
+        for (skills) |*skill| {
+            skill.granted = overrides.overrideState(skill.invocation_name).modelInvocable();
+            if (skill.granted) try grants.append(a, sdk.bytesView(skill.skill_id));
+        }
+        self.skills = skills;
+        self.grants = try grants.toOwnedSlice(a);
+        self.policy.granted_skill_ids = if (self.grants.len > 0) self.grants.ptr else null;
+        self.policy.granted_skill_id_count = self.grants.len;
+    }
+
+    pub fn bindPolicy(self: *const Catalog, session: ?*wire.SessionHandle) bool {
+        if (self.handle == null) return true;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        return self.api.skill().bindPolicy()(session, null, &self.policy, &diagnostic) == wire.STATUS_OK;
     }
 
     pub fn find(self: *const Catalog, name: []const u8) ?Skill {
