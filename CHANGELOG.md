@@ -57,6 +57,9 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- Linux symbol archives include both `metacodes.debug` and
+  `metacodes-runner.debug`, validated against their respective executables.
+  Both executables share release build settings and process initialization.
 - **A bare `/mode` reports the permission mode instead of changing it
   (#1073).** In the TUI and through `POST /command` on `--web` and `serve`,
   `/mode` alone answers `permission mode: <mode>` and changes nothing;

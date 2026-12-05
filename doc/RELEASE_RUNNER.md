@@ -104,18 +104,21 @@ unpacked archive on a clean machine with `scripts/verify_release_bundle.py
 
 ## Debug symbols
 
-A Linux unit ships its executable stripped and its debug symbols as a separate
+A Linux unit ships both executables stripped and their debug symbols as a separate
 release asset, `metacodes-<version>-<target-id>-debug.tar.gz`.
 
 **How they are built.** `release.yml`'s Linux units, and the `release` leg of
-`ci.yml` on Linux, build with `-Drelease-symbols=true`. The release executable
+`ci.yml` on Linux, build with `-Drelease-symbols=true`. Each release executable
 is linked once, with DWARF and a GNU build ID. Then binutils splits it:
 `objcopy --only-keep-debug` writes `metacodes.debug`, and `objcopy --strip-all
 --add-gnu-debuglink=metacodes.debug` writes the `bin/metacodes` the unit ships.
 Zig 0.16's own `objcopy --extract-to` reports "unimplemented" for this
 executable.
 
-`apps/cli/src/main.zig` keeps stack tracing off in every ReleaseSmall build. Without
+The same build function splits `metacodes-runner` into its stripped executable
+and `metacodes-runner.debug`.
+
+`packages/runner/src/startup.zig` keeps stack tracing off in every ReleaseSmall build. Without
 that, DWARF would link in about 100 KB of unwinding code; with it, a stripped
 build is byte-identical whether the line is there or not. Measured on x86_64
 Linux, the shipped executable is 256 bytes larger than a release-layout link
@@ -124,10 +127,11 @@ differs by 14 bytes. The two halves come from one link, and the build ID and
 the debug link's CRC-32 prove it.
 
 **What the asset holds.** `release:archive` writes it beside the unit's
-archive. It holds a single file, `metacodes-<version>-<target-id>-debug/bin/metacodes.debug`.
+archive. Under `metacodes-<version>-<target-id>-debug/bin/`, it holds
+`metacodes.debug` and `metacodes-runner.debug`.
 
 **How it is checked.** `scripts/release_archive.py --kind symbols` refuses to
-write it unless the unit's `bin/metacodes` names that exact file: the same
+write it unless each executable names its own symbol file: the same
 build ID, and a `.gnu_debuglink` whose name and CRC-32 match. Two runs produce
 the same bytes, and the reproducibility step compares the symbols archive with
 the unit's archive.
