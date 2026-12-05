@@ -12,6 +12,12 @@ const model_switch = @import("model_switch.zig");
 pub const agent_panel = @import("agent_panel.zig");
 pub const run_policy = @import("../app/abi_run_policy.zig");
 
+pub const StandIn = union(enum) {
+    none,
+    session_id: [24]u8,
+    kernel_id,
+};
+
 pub const Request = union(enum) {
     text: []const []const u8,
     current_history,
@@ -295,13 +301,13 @@ pub const Frontend = struct {
         if (first) |err| return err;
     }
 
-    pub fn standInFor(self: *Frontend, session_id: []const u8) void {
-        std.debug.assert(!self.closed and session_id.len == 24);
-        self.current.stands_in_for = session_id[0..24].*;
+    pub fn standIn(self: *Frontend, stand_in: StandIn) void {
+        std.debug.assert(!self.closed);
+        self.current.stands_in = stand_in;
     }
 
-    pub fn standsInFor(self: *const Frontend) ?[24]u8 {
-        return self.current.stands_in_for;
+    pub fn standsIn(self: *const Frontend) StandIn {
+        return self.current.stands_in;
     }
 
     pub fn retiredCount(self: *const Frontend) usize {
@@ -386,7 +392,7 @@ const Entry = struct {
     outcome: Background = .running,
     retired: bool = false,
     route: model_switch.Synced,
-    stands_in_for: ?[24]u8 = null,
+    stands_in: StandIn = .none,
 
     fn open(gpa: std.mem.Allocator, api: sdk.Api, runtime: *sdk.types.RuntimeHandle, config: abi_session.Config, notifications: abi_host.Notifications) Error!*Entry {
         const self = try gpa.create(Entry);

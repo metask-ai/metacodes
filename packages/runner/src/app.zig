@@ -523,6 +523,7 @@ pub const App = struct {
     pending_overlay: PendingOverlay = .none,
     /// How that picker opens, when it is not the user's own `/model`.
     pending_picker_preset: ?PickerPreset = null,
+    session_selection_dir: ?[]u8 = null,
     /// One OAuth session per provider, kept for the process.
     ///
     /// Single flight is a property of a `Session` object, so a fresh one per
@@ -2703,6 +2704,7 @@ pub const App = struct {
         const allocator = app.allocator;
         const state_root_default = app.state_root_default;
         defer if (state_root_default) |owned| allocator.free(owned);
+        if (app.session_selection_dir) |dir| allocator.free(dir);
         const command_line_base_url = app.command_line_base_url;
         defer if (command_line_base_url) |url| allocator.free(url);
         // Every background worker stops (and is joined) before anything it
@@ -4004,8 +4006,15 @@ pub const App = struct {
     /// transcript directory, which is the case for one-shot and headless runs
     /// where there is nothing to resume into.
     fn sessionSelectionStore(app: *App) ?provider_config_store.Store {
+        if (app.session_selection_dir) |dir| return provider_config_store.Store.initSessionFile(app.allocator, dir) catch null;
         const writer = app.transcript_writer orelse return null;
         return provider_config_store.Store.initSessionFile(app.allocator, writer.dir) catch null;
+    }
+
+    pub fn setSessionSelectionDir(app: *App, dir: []const u8) error{OutOfMemory}!void {
+        const owned = try app.allocator.dupe(u8, dir);
+        if (app.session_selection_dir) |previous| app.allocator.free(previous);
+        app.session_selection_dir = owned;
     }
 
     fn persistSessionSelection(

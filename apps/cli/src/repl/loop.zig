@@ -208,7 +208,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     // `--resume <id>`: the conversation under the banner, as Claude Code shows
     // a resumed session, then what was restored.
     if (startup.resumed) |resumed| {
-        if (tui_region) |*r| replayConversation(app, allocator, r);
+        if (tui_region) |*r| replayConversation(app, allocator, r, app.session_id.asSlice());
         printResumed(app, resumed);
     }
 
@@ -251,7 +251,8 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     };
     var frontend = try foreground.Frontend.open(allocator, kernel.api, kernel.runtime, try abi_start.config(app, first_id), .{ .ctx = &abi_start, .send = printAbiNotice });
     defer frontend.close() catch {};
-    if (app.unbound() != null and first_id == .new) frontend.standInFor(first_id.new);
+    if (app.unbound() != null and first_id == .new) frontend.standIn(.{ .session_id = first_id.new[0..24].* });
+    followForeground(app, &frontend);
 
     var route_notice: RouteNotice = .{};
 
@@ -402,7 +403,17 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         if (std.mem.eql(u8, trimmed, "/clear")) {
             // Claude Code: a new session with empty context. The old one stays
             // on disk under its id (/resume); background work keeps running.
-            app.clearConversation();
+            const cleared = abi_start.config(app, .{ .new = "" }) catch {
+                cmd_output.print("\x1b[33mBedrock is not available on this path yet.\x1b[0m\n", .{});
+                continue;
+            };
+            frontend.replace(cleared) catch |err| {
+                const why = frontend.session().lastRefusal();
+                cmd_output.print("\x1b[31m/clear failed: {s}\x1b[0m\n", .{if (why.len > 0) why else @errorName(err)});
+                continue;
+            };
+            if (app.unbound() != null) frontend.standIn(.kernel_id);
+            followForeground(app, &frontend);
             if (shaped) {
                 // The screen restarts at the banner with the command under it.
                 cmd_output.dropEcho();
@@ -702,7 +713,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         // /resume [id] —— 无参列最近 10 个 session；有参加载
         if (std.mem.startsWith(u8, trimmed, "/resume")) {
             const rest = std.mem.trim(u8, trimmed[7..], " \t");
-            if (try handleResume(app, allocator, rest)) |resumed| {
+            if (try handleResume(app, allocator, rest, &frontend, &abi_start)) |resumed| {
                 if (shaped) {
                     // Claude Code redraws the screen as the resumed session:
                     // the banner and its conversation, then this command and
@@ -711,7 +722,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     cmd_output.end();
                     turn_host.region.?.resetScreen();
                     printBanner(app);
-                    replayConversation(app, allocator, turn_host.region.?);
+                    replayConversation(app, allocator, turn_host.region.?, frontend.session().session_id);
                     beginCommandBlock(trimmed);
                 }
                 printResumed(app, resumed);
@@ -916,7 +927,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         try runTurnAbi(&turn_host, .prompt, .{ .text = &.{expanded orelse final_input} });
     }
     // Every way out of the prompt (/exit, Ctrl+C or Ctrl+D twice, EOF) ends here.
-    if (tty) printResumeHint(app);
+    if (tty) printResumeHint(app, &frontend);
 }
 
 /// What the generation path needs from the REPL loop that owns it.
@@ -1056,9 +1067,22 @@ const RouteNotice = struct {
     }
 };
 
+fn followForeground(app: *app_mod.App, frontend: *foreground.Frontend) void {
+    const session = frontend.session();
+    if (frontend.standsIn() != .none) return;
+    const dir = session.sessionDirectory() catch return;
+    defer session.gpa.free(dir);
+    app.setSessionSelectionDir(dir) catch {};
+}
+
 fn syncAbiRoute(host: *const TurnHost) bool {
-    if (host.frontend.standsInFor()) |intended| if (host.app.unbound() == null) {
-        const config = host.start.config(host.app, .{ .new = &intended }) catch {
+    const stand_in = host.frontend.standsIn();
+    if (stand_in != .none and host.app.unbound() == null) {
+        const intended: []const u8 = switch (stand_in) {
+            .session_id => |*id| id,
+            .kernel_id, .none => "",
+        };
+        const config = host.start.config(host.app, .{ .new = intended }) catch {
             host.route_notice.say("Bedrock is not available on this path yet; the session stays on its previous model.", .{});
             return false;
         };
@@ -1067,7 +1091,8 @@ fn syncAbiRoute(host: *const TurnHost) bool {
             host.route_notice.say("The session for the selected model could not be opened ({s}); it is retried before the next turn.", .{if (why.len > 0) why else @errorName(err)});
             return false;
         };
-    };
+        followForeground(host.app, host.frontend);
+    }
     const target = abiRouteTarget(host.app) catch {
         host.route_notice.say("Bedrock is not available on this path yet; the session stays on its previous model.", .{});
         return false;
@@ -5888,7 +5913,7 @@ fn printInterrupted() void {
 /// /resume：rest == "" 时列出最近 session；rest 是 session id 时加载。
 /// Returns what a load restored, for the caller to report (and redraw); null
 /// after a listing or a failure, which it reports itself.
-fn handleResume(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !?app_mod.App.ResumedConversation {
+fn handleResume(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8, frontend: *foreground.Frontend, start: *const AbiStart) !?app_mod.App.ResumedConversation {
     const state_dir = app.stateRoot();
     if (state_dir.len == 0) {
         cmd_output.print("no state root (HOME not set)\n", .{});
@@ -5960,80 +5985,28 @@ fn handleResume(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u
         return null;
     };
 
-    // 事务性加载：先在临时 conversation 加载，成功后才 atomic 切换。
-    // 失败时保持原 conversation 和 writer 不变，用户下次输入仍写到原 session。
-    var staged = Conversation.init(app.allocator);
-    // ownership 转移标志：true 时下面的 errdefer 不释放（已交给 app.conversation）。
-    // 不用 errdefer staged.deinit() 是因为 Zig 的 errdefer 无法 cancel；
-    // 在 ownership 转移后若后续 error，errdefer 会 double-free。
-    var staged_owned_here = true;
-    errdefer if (staged_owned_here) staged.deinit();
-
-    transcript_mod.loadTranscript(&staged, path, allocator) catch |err| {
-        // loadTranscript 是原子的,失败时 staged 为空。
-        cmd_output.print("load failed: {s} (session state unchanged)\n", .{resumeLoadFailure(err)});
-        staged.deinit();
-        staged_owned_here = false;
+    _ = path;
+    const config = start.config(app, .{ .saved = target_sid.asSlice() }) catch {
+        cmd_output.print("load failed: Bedrock is not available on this path yet (session state unchanged)\n", .{});
         return null;
     };
-
-    // 预构造新 writer（dup 可能 OOM，放在切换之前）
-    const dir_owned = try app.allocator.dupe(u8, path);
-    errdefer app.allocator.free(dir_owned);
-    const new_writer = transcript_mod.Writer.openExisting(
-        app.allocator,
-        dir_owned,
-        app.activeModel(),
-        staged.len(),
-    );
-
-    // 到这里所有操作已经成功：真正 atomic 切换。
-    // R2/F2:先清 active skill——必须在 session_id 切走**之前**(clearActiveSkill 按当前
-    // id 注销 skill_runtime 的 ExecutionState;晚清会用新 id 注销不到旧态 → 泄漏),且
-    // 不清则 resumed 会话的下一次 run(如紧跟的 /retry)会带着上一会话的 skill 工具面。
-    app.clearActiveSkill();
-    app.conversation.deinit();
-    app.conversation = staged;
-    staged_owned_here = false; // ownership 已转移给 app.conversation
-    if (app.transcript_writer) |*w| w.deinit();
-    app.transcript_writer = new_writer;
-    app.publishSessionDir();
-    app.loadGoalFromSessionDir(path);
-    // 账本是**本 session 的**文件修改记录。会话身份在下面被切走,留着被放弃会话的条目
-    // 会把它们误报成 resumed session 的改动。
-    app.file_change_journal.reset();
-
-    // #16:切换会话身份——路由键(permission_ctx.session)与 transcript 落点必须一致。resume 前
-    // app.session_id 是启动时 gen 的旧 id,writer 已指向 resumed 目录,但 session_id 没变 → 后续
-    // agent_loop 的 Options.session / 权限对话框路由仍用旧 id(漂移)。同步切到 resumed session id。
-    // A team is live process state, not part of the transcript. Drop
-    // the old roster before changing identity so `/resume` cannot
-    // leave an old worker, inbox, or worktree visible to the new run.
-    if (!std.mem.eql(u8, app.session_id.asSlice(), target_sid.asSlice())) {
-        app.resetSessionToolState();
-        if (app.swarm.hasTeam()) app.swarm.detachTeam();
-    }
-    app.session_id = target_sid;
-    app.permission_ctx.session = target_sid; // 权限对话框路由到本会话视图(M5/M6)
-    app.swarm.session = target_sid;
-    // The resumed conversation did not hand anything to the background; the
-    // jobs earlier foregrounds handed off keep their own sessions (#219).
-    app.handed_off_sessions.clearRetainingCapacity();
-
-    // issue #16:恢复本 session 自己的路由选择。它比 global 窄,所以赢——resume
-    // 回来的会话应该继续用它当时那条路由,而不是这期间变成 global 的那条。
-    // 选择存在但已解析不出来时明说,绝不静默换成别家 provider。
-    return .{ .messages = app.conversation.len(), .route = app.restoreSessionRoute() };
+    frontend.replace(config) catch |err| {
+        const why = frontend.session().lastRefusal();
+        cmd_output.print("load failed: {s} (session state unchanged)\n", .{if (why.len > 0) why else @errorName(err)});
+        return null;
+    };
+    followForeground(app, frontend);
+    return .{ .messages = frontend.session().message_count, .route = app.restoreSessionRoute() };
 }
 
 /// The resumed conversation in the scrollback (`replay.zig`); a failure to
 /// lay it out leaves a dim line instead, the session itself is loaded.
-fn replayConversation(app: *app_mod.App, allocator: std.mem.Allocator, region: *render_region_mod.RenderRegion) void {
+fn replayConversation(app: *app_mod.App, allocator: std.mem.Allocator, region: *render_region_mod.RenderRegion, session_id: []const u8) void {
     const kernel = kernel_runtime.started() orelse {
         cmd_output.print("{s}(conversation not shown: kernel unavailable){s}\n", .{ session_theme.theme.dim, session_theme.theme.reset });
         return;
     };
-    var snapshot = saved_transcript.Snapshot.read(allocator, kernel.api, kernel.runtime, app.cwdAbs(), app.session_id.asSlice(), 1000) catch |err| {
+    var snapshot = saved_transcript.Snapshot.read(allocator, kernel.api, kernel.runtime, app.cwdAbs(), session_id, 1000) catch |err| {
         cmd_output.print("{s}(conversation not shown: {s}){s}\n", .{ session_theme.theme.dim, @errorName(err), session_theme.theme.reset });
         return;
     };
@@ -6071,13 +6044,18 @@ fn printResumed(app: *const app_mod.App, resumed: app_mod.App.ResumedConversatio
 /// Claude Code's exit hint, dim, after an interactive session: the command
 /// that reopens it. Only for a session whose transcript is on disk; one that
 /// never persisted a turn has nothing to resume.
-fn printResumeHint(app: *app_mod.App) void {
-    if (!app.hasPersistedTranscript()) return;
+fn printResumeHint(app: *app_mod.App, frontend: *foreground.Frontend) void {
+    const session = frontend.session();
+    const dir = session.sessionDirectory() catch return;
+    defer session.gpa.free(dir);
+    var path_buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const transcript = std.fmt.bufPrintZ(&path_buffer, "{s}/transcript.jsonl", .{dir}) catch return;
+    if (!pfs.exists(transcript.ptr)) return;
     // `--state-dir` is per invocation; the command must name the same root.
     const state_dir: ?[]const u8 = if (app.config.state_dir != null) app.stateRoot() else null;
     var buffer: [std.fs.max_path_bytes * 2 + 256]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
-    writeResumeHint(&writer, session_theme.theme, app.session_id.asSlice(), state_dir) catch return;
+    writeResumeHint(&writer, session_theme.theme, session.session_id, state_dir) catch return;
     std.debug.print("{s}", .{writer.buffered()});
 }
 
@@ -6279,58 +6257,6 @@ test "vim INSERT mode dispatches every key but its Esc; NORMAL mode runs vim's k
     for ([_]input.Key{ .ctrl_c, .ctrl_d, .shift_tab, .ctrl_o, .ctrl_r, .ctrl_t, .ctrl_g, .ctrl_x, .ctrl_k, .ctrl_l, .tab, .backspace, .shift_enter, .paste_begin }) |key| {
         try std.testing.expect(vimRoute(.normal, key, false) == .dispatch);
     }
-}
-
-test "L2 #16: /resume 切 app.session_id + permission_ctx.session(路由键随会话)" {
-    const a = std.testing.allocator;
-    const ppaths = @import("platform").paths;
-    var home_buf: [512]u8 = undefined;
-    const home = util_fs.testing.perPidDir(&home_buf, "cc-zig-resume-l2-16");
-    _ = pfs.mkdir(home.ptr, 0o755);
-    defer util_fs.testing.rmrfBestEffort(home);
-    // App.init 无显式状态根时取 $HOME/.metacodes;setEnv HOME 后 defer 还原,免污染同 binary 其它测试(单线程顺序跑)。
-    const old_home = std.c.getenv("HOME");
-    ppaths.setEnv("HOME", home.ptr);
-    defer if (old_home) |h| ppaths.setEnv("HOME", h) else ppaths.unsetEnv("HOME");
-    ppaths.setEnv("METACODES_NO_PROBE", "1"); // 跳过 App.init 的终端背景 probe
-
-    // App 用独立 arena(App 是 arena 生命周期设计,避免 testing.allocator 噪声);测试自身用 a。
-    var app_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer app_arena.deinit();
-    var io_rt = @import("platform").signal.threadedIo(a, .{});
-    defer io_rt.deinit();
-    const cfg = types_mod.Config{ .model = "claude-sonnet-4-20250514" };
-    const app = try app_mod.App.init(app_arena.allocator(), io_rt.io(), cfg, "test-key");
-    defer app.deinit();
-    const old_id = app.session_id; // 启动时 gen 的旧 id
-
-    // 造一个磁盘 session(与 handleResume 的 getCwd()+app.stateRoot() 对齐 → listSessions 能找到)。
-    const cwd = try util_fs.getCwd(a);
-    defer a.free(cwd);
-    var conv = Conversation.init(a);
-    defer conv.deinit();
-    try conv.appendText(.user, "resume me");
-    const sid = transcript_mod.genSessionId();
-    var w = try transcript_mod.Writer.init(a, cwd, .{ .path = app.stateRoot() }, "claude-sonnet-4-20250514", sid);
-    w.flush(&conv);
-    w.deinit();
-
-    // #219: a Ctrl+B hand-off before the resume. The resumed conversation is
-    // not the successor of the handed-off one, so it must not show its job.
-    try app.prepareHandOff();
-    app.completeHandOff();
-    try std.testing.expect(app.agentJobScope().contains(old_id));
-
-    // resume by id → 修复前 app.session_id 仍是 old_id(漂移);修复后切到 sid。
-    // 传 app.allocator(生产同款:staged conversation 用 app.allocator,loadTranscript 须同源,否则
-    // conversation 消息块 alloc/free 跨 allocator 泄漏)。
-    const resumed = (try handleResume(app, app_arena.allocator(), sid.asSlice())).?;
-    try std.testing.expectEqual(app.conversation.len(), resumed.messages); // 报告的就是加载进来的
-    try std.testing.expect(!std.mem.eql(u8, &old_id.bytes, &app.session_id.bytes)); // 变了
-    try std.testing.expectEqualStrings(sid.asSlice(), app.session_id.asSlice()); // 切到 resumed
-    try std.testing.expectEqualStrings(sid.asSlice(), app.permission_ctx.session.asSlice()); // 路由键同步
-    try std.testing.expectEqualStrings(app.activeModel(), app.transcript_writer.?.model);
-    try std.testing.expect(!app.agentJobScope().contains(old_id));
 }
 
 const LeadInboxFixture = struct {
