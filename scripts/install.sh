@@ -462,21 +462,12 @@ main() {
     fi
   fi
 
-  legacy_state=""
-  if [ -z "$state_dir" ] && [ "$dev" = 0 ] && [ "$link_name" = metacodes ] &&
-     [ "$prefix" = "$HOME/.local/opt/metacodes" ]; then
-    record="$prefix/etc/metacodes/install.json"
-    if [ ! -e "$record" ]; then
-      state_dir="$HOME/.metacodes"
-    elif [ -f "$record" ] &&
-         grep -Eq '^[[:space:]]*"state_root": "state",?[[:space:]]*$' "$record"; then
-      state_dir="$HOME/.metacodes"
-      legacy_state="$prefix/state"
-    fi
-  fi
-
   set -- install --prefix "$prefix" --upgrade
-  [ -n "$state_dir" ] && set -- "$@" --state-dir "$state_dir"
+  if [ -n "$state_dir" ]; then
+    set -- "$@" --state-dir "$state_dir"
+  elif [ "$dev" = 0 ] && [ "$link_name" = metacodes ] && [ "$prefix" = "$HOME/.local/opt/metacodes" ]; then
+    case "$unit_help" in *--shared-state*) set -- "$@" --shared-state ;; esac
+  fi
   [ -n "$sdk_root" ] && set -- "$@" --sdk "$sdk_root"
   if [ -n "$link" ]; then
     set -- "$@" --link "$link" --link-name "$link_name"
@@ -497,11 +488,6 @@ main() {
   fi
 
   "$root/bin/metacodes" "$@" </dev/null
-
-  if [ -n "$legacy_state" ] && [ -d "$legacy_state" ]; then
-    note "this install now shares $state_dir with MetaWork."
-    note "your previous state is still in $legacy_state; use --state-dir with that path to resume its sessions."
-  fi
 
   # An existing default state (from a development build or an older install)
   # is never merged in silently; say how to reuse it.

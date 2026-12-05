@@ -40,8 +40,9 @@ pub const UpdateSource = release_source.UpdateSource;
 pub const Options = struct {
     /// Absolute destination prefix.
     prefix: []const u8,
-    /// Absolute state root; null keeps it beside the install (`<prefix>/state`).
+    /// Explicit absolute state root.
     state_dir: ?[]const u8 = null,
+    shared_state: bool = false,
     /// Replace a prefix holding a different version or foreign files.
     force: bool = false,
     /// Replace another version of this product's install. Unlike `force` it
@@ -211,11 +212,9 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
 
     // The record first: a copy that fails half way leaves a prefix that the
     // same version may retry without --force.
-    // A reinstall or upgrade keeps the root the install already records unless
-    // --state-dir names another: rerunning the installer must never re-point
-    // an install at an empty state root.
-    const kept_root: ?[]const u8 = if (options.state_dir == null) try previousStateRoot(arena, io, prefix) else null;
-    const recorded_root = options.state_dir orelse kept_root orelse "state";
+    const previous_root = if (options.state_dir == null) try previousStateRoot(arena, io, prefix) else null;
+    const recorded_root = try chooseStateRoot(arena, options, previous_root, @import("platform").paths.homeDir());
+    const switch_from_legacy = options.shared_state and std.mem.eql(u8, previous_root orelse "", "state");
     const resolved_root = if (std.fs.path.isAbsolute(recorded_root)) recorded_root else try std.fs.path.join(arena, &.{ prefix, recorded_root });
     try util_fs.mkdirParents(resolved_root);
     const update_source: UpdateSource = switch (options.update_source) {
@@ -255,7 +254,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
     }
     if (previous) |old| try removeDropped(arena, io, prefix, old, manifest, log);
     try log.print("installed metacodes {s}: {d} files verified under {s}\n", .{ version, manifest.files.len, prefix });
-    try log.print("state root: {s}{s}\n", .{ resolved_root, if (kept_root != null) " (kept from the install record)" else "" });
+    try log.print("state root: {s}{s}\n", .{ resolved_root, if (previous_root != null and !switch_from_legacy) " (kept from the install record)" else "" });
     if (options.local_config_template) |template| {
         const example = try std.fs.path.join(arena, &.{ resolved_root, local_config_example });
         try cwd.writeFile(io, .{ .sub_path = example, .data = template });
@@ -280,7 +279,22 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
     if (sdk_manifest) |sdk| outcome.sdk = try installSdk(arena, io, options.sdk.?, sdk, prefix, log);
     if (launcher) |plan| outcome.launcher = try writeLauncher(arena, io, plan, log);
     if (options.self_check) try selfCheck(arena, outcome, log);
+    if (switch_from_legacy) {
+        const old_root = try std.fs.path.join(arena, &.{ prefix, "state" });
+        try log.print("shared state: {s}\nprevious state: {s} (use a leading --state-dir with that path to resume its sessions)\n", .{ resolved_root, old_root });
+    }
     return outcome;
+}
+
+fn chooseStateRoot(arena: std.mem.Allocator, options: Options, previous_root: ?[]const u8, home: ?[]const u8) ![]const u8 {
+    if (options.state_dir) |dir| return dir;
+    if (previous_root) |dir| {
+        if (!std.mem.eql(u8, dir, "state")) return dir;
+    }
+    if (!options.shared_state) return "state";
+    const home_dir = home orelse return error.NoHomeDirectory;
+    if (!std.fs.path.isAbsolute(home_dir)) return error.NoHomeDirectory;
+    return state_root.legacyDefault(arena, home_dir);
 }
 
 /// The release manifest of the unit (or install) at `root`.
@@ -749,6 +763,38 @@ const unit_files = [_][2][]const u8{
 
 fn read(arena: std.mem.Allocator, path: []const u8) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(testing.io, path, arena, .limited(1 << 20));
+}
+
+test "a fresh shared install uses the home state root" {
+    const home = if (is_windows) "C:\\Users\\person" else "/home/person";
+    const expected = if (is_windows) "C:\\Users\\person\\.metacodes" else "/home/person/.metacodes";
+    const actual = try chooseStateRoot(testing.allocator, .{ .prefix = "", .shared_state = true }, null, home);
+    defer testing.allocator.free(actual);
+    try testing.expectEqualStrings(expected, actual);
+}
+
+test "a shared install upgrades the legacy relative state root" {
+    const home = if (is_windows) "C:\\Users\\person" else "/home/person";
+    const options: Options = .{ .prefix = "", .shared_state = true };
+    const expected = if (is_windows) "C:\\Users\\person\\.metacodes" else "/home/person/.metacodes";
+    const actual = try chooseStateRoot(testing.allocator, options, "state", home);
+    defer testing.allocator.free(actual);
+    try testing.expectEqualStrings(expected, actual);
+    try testing.expectEqualStrings("state", try chooseStateRoot(testing.allocator, .{ .prefix = "" }, "state", null));
+}
+
+test "an explicit directory takes precedence over a shared install and the record" {
+    const explicit = if (is_windows) "D:\\new-state" else "/new-state";
+    const previous = if (is_windows) "C:\\old-state" else "/old-state";
+    const options: Options = .{ .prefix = "", .state_dir = explicit, .shared_state = true };
+    try testing.expectEqualStrings(explicit, try chooseStateRoot(testing.allocator, options, previous, null));
+}
+
+test "shared install keeps a recorded absolute or customized relative state root" {
+    const absolute = if (is_windows) "D:\\saved-state" else "/saved-state";
+    const options: Options = .{ .prefix = "", .shared_state = true };
+    try testing.expectEqualStrings(absolute, try chooseStateRoot(testing.allocator, options, absolute, null));
+    try testing.expectEqualStrings("custom-state", try chooseStateRoot(testing.allocator, options, "custom-state", null));
 }
 
 test "install copies and verifies the unit, records its own state root" {

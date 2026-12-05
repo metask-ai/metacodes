@@ -93,8 +93,9 @@ and the state root.
 
 ### Isolated installs
 
-The standard macOS/Linux release installed with `scripts/install.sh` shares
-`~/.metacodes` with MetaWork. For side-by-side installs, give each its own
+Standard release installs with `scripts/install.sh` (macOS/Linux) or
+`scripts/install.ps1` (Windows) share the home `.metacodes` directory with
+MetaWork. For side-by-side installs, give each its own
 `--prefix` and launcher name (`--link-name`). These installs default to
 `<prefix>/state`. The installer records the chosen root in
 `<prefix>/etc/metacodes/install.json`. For access to sessions in the old
@@ -137,7 +138,7 @@ differences, sources) are the header of `packages/ai/src/api/dialects/<vendor>.z
 `MOONSHOT_API_KEY` only.
 
 Instead of exporting a key in your shell, you can put it in the install's own
-configuration file, `.env` in its state root (`~/.local/opt/metacodes/state/.env`
+configuration file, `.env` in its state root (`~/.metacodes/.env`
 for a release install), and start metacodes again: a file holding one
 provider's key uses that provider, and `METACODES_PROVIDER` and
 `METACODES_MODEL` in it choose among several. `metacodes install` writes a

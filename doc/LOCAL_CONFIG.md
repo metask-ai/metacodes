@@ -27,13 +27,14 @@ file is `.env` in it.
 | Install | File |
 |---|---|
 | Standard release installed with `scripts/install.sh` | `~/.metacodes/.env` |
+| Standard Windows release installed with `scripts/install.ps1` | `%USERPROFILE%\.metacodes\.env` (or `%HOME%\.metacodes\.env` when `HOME` is set) |
 | Release installed at a separate prefix | `<prefix>/state/.env` |
 | Development install, `scripts/install.sh --dev` | `~/.local/opt/metacodes-dev/state/.env` (a linked worktree: `~/.local/opt/metacodes-dev-<worktree directory>/state/.env`) |
 | A build run from a checkout, or an install older than install records | `~/.metacodes/.env` |
 | `--state-dir <dir>`, or `METACODES_HOME=<dir>` | `<dir>/.env` |
 
 The standard release shares its default state with MetaWork. Side-by-side
-installs keep separate files. When rerunning `scripts/install.sh` upgrades a
+installs keep separate files. When rerunning the installer script upgrades a
 standard install from the old default, the old config, credentials and
 sessions stay in their original directory. To resume an old session, run the
 following from the session's working directory.
@@ -42,7 +43,8 @@ following from the session's working directory.
 metacodes --state-dir "$HOME/.local/opt/metacodes/state" --resume <session-id>
 ```
 
-Use the same leading flag with an interactive start to find the ID with
+On Windows, use the original `%LOCALAPPDATA%\Programs\metacodes\state`
+path with the same leading flag. Use the flag with an interactive start to find the ID with
 `/resume`. The old directory remains part of the install prefix. Back it up
 before uninstalling. An explicit install-time `--state-dir` is kept on
 subsequent upgrades.

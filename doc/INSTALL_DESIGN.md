@@ -105,12 +105,10 @@ run from an extracted release unit or one staged from source (`release:verify`):
    refuses a bad `--sdk` bundle and a taken launcher name (step 5) before it
    writes anything; writes only under `<prefix>`, the state root and the
    `--link` directory;
-2. writes `etc/metacodes/install.json` (`"state_root": "state"`, or the
-   absolute `--state-dir`) and creates the state root (0700), first, so a copy
-   that fails half way can be retried without `--force`. A reinstall or
-   upgrade without `--state-dir` keeps the root the existing record names:
-   rerunning the installer never re-points an install at an empty root. The
-   same holds for the update source: `--release-base` (a releases mirror) or
+2. writes the chosen state root into `etc/metacodes/install.json` and creates
+   the state root (0700), first, so a copy that fails half way can be
+   retried without `--force`. A reinstall or upgrade keeps the existing root
+   by default. The same holds for the update source: `--release-base` (a releases mirror) or
    `--checkout` (the checkout that built a development unit) records one, and
    without either the record keeps what it had;
 3. copies every file the unit's `manifest.json` lists and re-hashes it at the
@@ -139,14 +137,18 @@ run from an extracted release unit or one staged from source (`release:verify`):
 launcher in `~/.local/bin`) and `scripts/install.ps1` (Windows; default prefix
 `%LOCALAPPDATA%\Programs\metacodes`, `<prefix>\bin` added to the user PATH
 unless `-NoPath`) obtain a unit, check its digests, unpack it, and call
-steps 1–6 with `--upgrade`.
-For the standard release at `~/.local/opt/metacodes` with the `metacodes`
-launcher name, `install.sh` passes `--state-dir "$HOME/.metacodes"` on a fresh
-install and when the old record names the relative root `state`. This shares
-the home state directory with MetaWork. The old directory remains available
-with a leading `--state-dir` on CLI invocations. Rerun the shell installer to
-switch an existing standard install to this default. `metacodes update`
-uses the recorded root. Explicit roots take precedence at install time. CI runs both scripts on the verified release unit, and
+steps 1–6 with `--upgrade`, so the install logic exists once, in Zig.
+For release installs at the default prefix, both scripts pass
+`--shared-state` when the release unit supports it and no state directory
+was specified. On macOS/Linux this also requires the standard launcher name.
+The installer gives an explicit `--state-dir` first priority, followed by
+a recorded absolute root or a custom relative root. With `--shared-state`,
+a fresh install or an upgrade from the relative root `state` uses the
+home directory's `.metacodes` instead. Other fresh installs use
+`<prefix>/state`. The original state stays available with a leading
+`--state-dir` on CLI invocations. Rerun the installer script to switch an
+existing standard install to this default. `metacodes update` uses the
+recorded root. CI runs both scripts on the verified release unit, and
 release.yml on the archives it publishes.
 
 `install.sh` obtains the unit one of three ways:

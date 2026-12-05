@@ -1439,6 +1439,23 @@ jobs:
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
         shell: cmd
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 "%RELEASE_WORK_DIR%\release-prefix" -Prefix "%RELEASE_WORK_DIR%\installed" -NoPath && "%RELEASE_WORK_DIR%\installed\bin\metacodes.exe" doctor --strict
+      - name: Verify the shared state root of a standard Windows install
+        if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
+        shell: pwsh
+        run: |
+          $env:LOCALAPPDATA = Join-Path $env:RELEASE_WORK_DIR 'local-app-data'
+          $env:USERPROFILE = Join-Path $env:RELEASE_WORK_DIR 'user-profile'
+          $env:HOME = $null
+          $env:METACODES_HOME = $null
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1 (Join-Path $env:RELEASE_WORK_DIR 'release-prefix') -NoPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs\metacodes\bin\metacodes.exe'
+          $expected = Join-Path $env:USERPROFILE '.metacodes'
+          $doctor = & $exe doctor --strict
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($doctor -notcontains "state_root $expected source=install error=-") {
+            throw "doctor did not report the expected shared state root: $expected"
+          }
       - name: Release bundle verifier self-test
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
         shell: cmd
