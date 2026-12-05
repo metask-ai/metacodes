@@ -151,7 +151,7 @@ empty `### Migration`.
   per-Skill visibility in the project's local settings. Each Skill catalog
   descriptor entry now carries `argument_hint` and `user_invocable`, which a
   Host's `/` completion needs.
-- The Transcript table (48 bytes; 40 bytes in Revision 30, extended to 48 in
+- The Transcript table (56 bytes; 40 bytes in Revision 30, extended to 56 in
   Revision 31), the root's twelfth:
   `list_sessions`, `resolve_session_id` and `read_messages` list the sessions
   saved for a working directory, resolve an id prefix as `--resume` does and
@@ -161,7 +161,13 @@ empty `### Migration`.
   of the directory; Revision 31 appends `delete_session` (offset 40), which
   removes a saved session directory for `{"cwd","session_id"}` and refuses with
   `LOGICAL_SESSION_CONFLICT` (`session_open`) while that session is open in the
-  Runtime. Revision 31 also reports each transcript flush's outcome
+  Runtime, and `export_session` (offset 48), which writes a saved session's
+  files into `{"cwd","session_id","dest_dir"}` with secrets masked, the bytes
+  the CLI's `/bug` attaches, and returns each file's name, size and masked
+  lines. In Revision 31 `import_session` also takes the source `metacodes`
+  with an optional `report_id` and restores such a `transcript.jsonl` (and the
+  `meta.json` beside it) as a new session with its compaction state.
+  Revision 31 also reports each transcript flush's outcome
   (`written`/`failed`) and error category in `RunResultV1` (offsets 48/52),
   `CompactResultV1` (offsets 56/60) and `describe.transcript`. The Zig SDK
   exposes the table as `Api.transcript()`, Rust as `Api::transcript()`.
@@ -379,8 +385,8 @@ empty `### Migration`.
   roll back the pending login.
 - Pin the revision-31 library, manifest, header and SDK together; a
   revision-30 (or earlier) consumer is refused at discovery. A hand-written
-  Transcript table declaration expects 48 bytes and appends `delete_session`
-  at offset 40. `RunResultV1` (72 bytes) and `CompactResultV1` (88 bytes) keep
+  Transcript table declaration expects 56 bytes and appends `delete_session`
+  at offset 40 and `export_session` at offset 48. `RunResultV1` (72 bytes) and `CompactResultV1` (88 bytes) keep
   their sizes and replace one reserved word with `transcript_outcome_code` and
   `transcript_error_code` (offsets 48/52 and 56/60).
 - A hand-written Session callback descriptor expects 88 bytes and appends
