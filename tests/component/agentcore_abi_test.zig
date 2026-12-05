@@ -25321,6 +25321,7 @@ test "L2 Revision 31 run lease: a saved Session keeps its journal where the CLI 
 
 const ToolWideAnswerProbe = struct {
     calls: u32 = 0,
+    later_answer: []const u8 = "allow_tool",
     buffer: [512]u8 = undefined,
 
     fn ui(raw: ?*anyopaque, _: ?*const wire.RunContextV1, request_json: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
@@ -25333,8 +25334,8 @@ const ToolWideAnswerProbe = struct {
         const root = parsed.value.object;
         const answer = std.fmt.bufPrint(
             &self.buffer,
-            "{{\"permission\":\"allow_tool\",\"request_id\":\"{s}\",\"policy_generation\":{d}}}",
-            .{ root.get("request_id").?.string, root.get("policy_generation").?.integer },
+            "{{\"permission\":\"{s}\",\"request_id\":\"{s}\",\"policy_generation\":{d}}}",
+            .{ if (self.calls == 1) "allow_tool" else self.later_answer, root.get("request_id").?.string, root.get("policy_generation").?.integer },
         ) catch return wire.UI_FATAL;
         result.* = .{ .ptr = answer.ptr, .len = answer.len };
         return wire.UI_ANSWERED;
@@ -25529,4 +25530,90 @@ test "L2 Revision 31 a Run waiting for TinyKG says so in run_state, and an abort
     const second = try host.run("hello again");
     try std.testing.expectEqual(wire.STOP_END_TURN, second.stop_reason_code);
     try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+}
+
+test "L2 Revision 31 allow_tool does not answer a later Core safety prompt or explicit ask of the same Tool" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+
+    const bodies = [_][]const u8{
+        teamToolSse("w1", "Write", "{\\\"file_path\\\":\\\"a.txt\\\",\\\"content\\\":\\\"one\\\"}"),
+        teamToolSse("w2", "Write", "{\\\"file_path\\\":\\\".git/config\\\",\\\"content\\\":\\\"x\\\"}"),
+        teamTextSse("done"),
+        teamToolSse("w3", "Write", "{\\\"file_path\\\":\\\"secrets/key.txt\\\",\\\"content\\\":\\\"k\\\"}"),
+        teamToolSse("w4", "Write", "{\\\"file_path\\\":\\\"b.txt\\\",\\\"content\\\":\\\"two\\\"}"),
+        teamTextSse("done again"),
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    const builtins = [_]wire.BytesViewV1{sdk.bytesView("Write")};
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.builtin_tools = &builtins;
+    runtime_config.builtin_tool_count = builtins.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, api.runtime().create()(&runtime_config, null, &runtime, &diagnostic));
+    defer if (runtime) |handle| {
+        _ = api.runtime().destroy()(handle, &diagnostic);
+    };
+
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host.shell_policy_code = wire.SHELL_DISABLED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView(url);
+    host.workspace_root = sdk.bytesView(root);
+    host.workspace_home = sdk.bytesView(root);
+    host.allowed_tools = &builtins;
+    host.allowed_tool_count = builtins.len;
+    var create_config = sessionCreateConfig(&host, "test-model");
+    var probe = ToolWideAnswerProbe{ .later_answer = "deny_once" };
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &probe;
+    callbacks.on_event = acceptEvent;
+    callbacks.on_ui_request = ToolWideAnswerProbe.ui;
+    callbacks.release_response = ToolWideAnswerProbe.release;
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().create()(runtime, &create_config, &callbacks, &session, &diagnostic));
+    defer if (session) |handle| {
+        _ = api.session().destroy()(handle, &diagnostic);
+    };
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 4;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(session, 1, sdk.bytesView("write the files"), &options, &result, &diagnostic));
+    try std.testing.expectEqual(@as(u32, 2), probe.calls);
+    const git_config = try std.fs.path.join(a, &.{ root, ".git", "config" });
+    defer a.free(git_config);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, git_config, .{}));
+
+    const ask_rules = [_]wire.BytesViewV1{sdk.bytesView("Write(secrets/**)")};
+    var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
+    rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
+    rules.ask = &ask_rules;
+    rules.ask_count = ask_rules.len;
+    try std.testing.expectEqual(wire.STATUS_OK, api.sessionControl().updatePermissionRules()(session, &rules, &diagnostic));
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(session, 2, sdk.bytesView("write the secret"), &options, &result, &diagnostic));
+    try std.testing.expectEqual(@as(u32, 3), probe.calls);
+    const secret = try std.fs.path.join(a, &.{ root, "secrets", "key.txt" });
+    defer a.free(secret);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, secret, .{}));
+    const plain = try std.fs.path.join(a, &.{ root, "b.txt" });
+    defer a.free(plain);
+    try std.Io.Dir.cwd().access(std.testing.io, plain, .{});
 }
