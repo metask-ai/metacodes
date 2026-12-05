@@ -75,17 +75,23 @@ class Repo:
         git(self.root, "commit", "-q", "-m", message)
         return git(self.root, "rev-parse", "HEAD")
 
-    def cut(self, version: str = "0.5.0", date: str = "2026-10-11", agentcore: str = "0.13.0") -> None:
+    def cut(self, version: str = "0.5.0", date: str = "2026-10-11") -> None:
         rc.apply_version(self.root, version)
         text = rc.read(self.root, rc.CHANGELOG)
         rc.write(self.root, rc.CHANGELOG, rc.rewrite_changelog(text, version, date)[0])
-        agentcore_release.apply_cut(self.root, agentcore, version, date)
         fake_repin(self.root)
 
-    def reopen(self, version: str = "0.5.1-dev", agentcore: str = "0.13.1-dev") -> None:
+    def reopen(self, version: str = "0.5.1-dev") -> None:
         rc.apply_version(self.root, version)
         rc.write(self.root, rc.CHANGELOG, rc.ensure_unreleased(rc.read(self.root, rc.CHANGELOG)))
-        agentcore_release.apply_reopen(self.root, agentcore)
+        fake_repin(self.root)
+
+    def agentcore_cut(self, version: str = "0.13.0", date: str = "2026-10-11") -> None:
+        agentcore_release.apply_cut(self.root, version, date)
+        fake_repin(self.root)
+
+    def agentcore_reopen(self, target: str = "0.13.1-dev") -> None:
+        agentcore_release.apply_reopen(self.root, target)
         fake_repin(self.root)
 
 
@@ -114,19 +120,14 @@ class VerifyBumpTest(unittest.TestCase):
         reopen = self.repo.commit("chore: reopen 0.5.1-dev")
         self.assertEqual(("reopen", "0.5.1-dev"), fp.verify_bump(self.repo.root, released, reopen, fake_repin))
 
-    def test_a_cut_that_reuses_agentcore_is_a_bump(self) -> None:
-        self.repo.cut()
-        self.repo.commit("release: 0.5.0")
-        self.repo.reopen()
-        base = self.repo.commit("chore: reopen 0.5.1-dev")
-        text = rc.read(self.repo.root, rc.CHANGELOG).replace("## Unreleased\n", "## Unreleased\n\n### Fixed\n\n- a main fix.\n", 1)
-        rc.write(self.repo.root, rc.CHANGELOG, text)
-        fake_repin(self.repo.root)
-        base = self.repo.commit("fix: a main fix")
-        self.repo.cut("0.5.1", "2026-10-12")
-        self.assertEqual(ac.sdk_version(self.repo.root), "0.13.0")
-        candidate = self.repo.commit("release: 0.5.1")
-        self.assertEqual(("cut", "0.5.1"), fp.verify_bump(self.repo.root, base, candidate, fake_repin))
+    def test_a_generated_agentcore_cut_and_reopen_are_bumps(self) -> None:
+        self.repo.agentcore_cut()
+        released = self.repo.commit("release(agentcore): 0.13.0")
+        self.assertEqual(("cut", "AgentCore 0.13.0"), self.verify(released))
+        self.assertEqual(rc.current_versions(self.repo.root)[0], "0.4.1-dev")
+        self.repo.agentcore_reopen()
+        reopen = self.repo.commit("chore: reopen agentcore 0.13.1-dev")
+        self.assertEqual(("reopen", "AgentCore 0.13.1-dev"), fp.verify_bump(self.repo.root, released, reopen, fake_repin))
 
     def test_an_edited_agentcore_file_takes_the_full_path(self) -> None:
         cases = (
@@ -136,35 +137,40 @@ class VerifyBumpTest(unittest.TestCase):
             (ac.PY_PROJECT, lambda text: text.replace('"0.13.0"', '"0.12.0"')),
             (ac.PY_INIT, lambda text: text.replace('"0.13.0"', '"0.12.0"')),
         )
-        self.repo.cut()
-        self.repo.commit("release: 0.5.0")
+        self.repo.agentcore_cut()
+        self.repo.commit("release(agentcore): 0.13.0")
         for rel, forge in cases:
             with self.subTest(rel):
                 original = rc.read(self.repo.root, rel)
                 rc.write(self.repo.root, rel, forge(original))
                 self.assertNotEqual(original, rc.read(self.repo.root, rel))
-                candidate = self.repo.commit(f"release: 0.5.0 with an edited {rel}")
+                candidate = self.repo.commit(f"release(agentcore): 0.13.0 with an edited {rel}")
                 with self.assertRaisesRegex(fp.NotABump, "differs from what release_cut generates"):
                     self.verify(candidate)
                 rc.write(self.repo.root, rel, original)
                 self.repo.commit("restore")
 
-    def test_a_cut_without_agentcore_takes_the_full_path(self) -> None:
-        rc.apply_version(self.repo.root, "0.5.0")
-        text = rc.read(self.repo.root, rc.CHANGELOG)
-        rc.write(self.repo.root, rc.CHANGELOG, rc.rewrite_changelog(text, "0.5.0", "2026-10-11")[0])
-        fake_repin(self.repo.root)
-        candidate = self.repo.commit("release: 0.5.0 still carrying a development AgentCore")
-        with self.assertRaisesRegex(fp.NotABump, "cannot generate it"):
+    def test_a_bump_of_both_products_takes_the_full_path(self) -> None:
+        self.repo.cut()
+        self.repo.agentcore_cut()
+        candidate = self.repo.commit("release: 0.5.0 and AgentCore 0.13.0 together")
+        with self.assertRaisesRegex(fp.NotABump, "exactly one of the main-project and AgentCore versions"):
+            self.verify(candidate)
+
+    def test_a_main_cut_leaves_agentcore_files_alone(self) -> None:
+        self.repo.cut()
+        rc.write(self.repo.root, ac.SDK_CHANGELOG, rc.read(self.repo.root, ac.SDK_CHANGELOG) + "\n- smuggled.\n")
+        candidate = self.repo.commit("release: 0.5.0 with an AgentCore edit")
+        with self.assertRaisesRegex(fp.NotABump, "sdk/CHANGELOG.md differs"):
             self.verify(candidate)
 
     def test_an_agentcore_version_the_rules_refuse_takes_the_full_path(self) -> None:
-        self.repo.cut(agentcore="0.14.0")
-        candidate = self.repo.commit("release: 0.5.0 with a jumped AgentCore")
-        self.assertEqual(("cut", "0.5.0"), self.verify(candidate))  # a raised first version is legal
-        self.repo.reopen(agentcore="0.14.1-dev")
+        self.repo.agentcore_cut("0.14.0")
+        candidate = self.repo.commit("release(agentcore): 0.14.0, a jumped first version")
+        self.assertEqual(("cut", "AgentCore 0.14.0"), self.verify(candidate))
+        self.repo.agentcore_reopen("0.14.1-dev")
         rc.write(self.repo.root, ac.SDK_VERSION, "0.20.0-dev\n")
-        reopen = self.repo.commit("chore: reopen 0.5.1-dev at a jumped floor")
+        reopen = self.repo.commit("chore: reopen agentcore at a jumped floor")
         with self.assertRaisesRegex(fp.NotABump, "cannot generate it"):
             fp.verify_bump(self.repo.root, candidate, reopen, fake_repin)
 

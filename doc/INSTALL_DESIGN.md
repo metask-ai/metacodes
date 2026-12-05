@@ -148,9 +148,12 @@ release.yml on the archives it publishes.
 - **a published release** (no argument; `curl -fsSL
   https://raw.githubusercontent.com/metask-ai/metacodes/main/scripts/install.sh | sh`):
   the latest tag (the `/releases/latest` redirect, no API call) or
-  `--version`, the host's archive (`aarch64-macos`, `x86_64-linux-gnu`) and the
-  matching AgentCore SDK archive, each checked against the release's
-  `metacodes-<tag>-SHA256SUMS`. `--release-base` names a mirror with the same
+  `--version`, the host's archive (`aarch64-macos`, `x86_64-linux-gnu`) and,
+  when the release carries one, the matching AgentCore SDK archive, each
+  checked against the release's `metacodes-<tag>-SHA256SUMS`. AgentCore is
+  released under its own `agentcore-vX.Y.Z` tags, so a release since then has
+  no SDK and the install goes without one; `--sdk <archive>` installs one from
+  an AgentCore release. `--release-base` names a mirror with the same
   `download/<tag>/<asset>` layout. A unit whose manifest is not schema 2 (a
   release before the installer) is refused rather than executed: its
   executable would read `install` as a prompt;

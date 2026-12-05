@@ -65,14 +65,37 @@ def changelog_date(text: str, version: str) -> str:
 
 
 def sdk_changelog_date(root: Path, candidate: str, version: str) -> str:
-    """The date of AgentCore's section in the candidate. A reuse does not use it,
-    and a built release without the section regenerates to different bytes."""
     text = show(root, candidate, agentcore_contract.SDK_CHANGELOG).decode("utf-8")
     for line in text.splitlines():
         match = release_cut.RELEASE_HEADING_RE.match(line)
         if match and match.group(1) == version:
             return match.group(2)
-    return ""
+    raise NotABump(f"{agentcore_contract.SDK_CHANGELOG}: no '## {version} — <date>' heading")
+
+
+def bump_kind(base_version: str, version: str, release: Callable[[str], bool]) -> str:
+    if base_version.endswith("-dev") and release(version):
+        return "cut"
+    if release(base_version) and version.endswith("-dev"):
+        return "reopen"
+    raise NotABump(f"{base_version} -> {version} is neither a cut nor a reopen")
+
+
+def regenerate_main(root: Path, tree: Path, candidate: str, kind: str, version: str) -> None:
+    release_cut.apply_version(tree, version)
+    text = release_cut.read(tree, release_cut.CHANGELOG)
+    if kind == "cut":
+        text = release_cut.rewrite_changelog(text, version, changelog_date(show(root, candidate, release_cut.CHANGELOG).decode("utf-8"), version))[0]
+    else:
+        text = release_cut.ensure_unreleased(text)
+    release_cut.write(tree, release_cut.CHANGELOG, text)
+
+
+def regenerate_agentcore(root: Path, tree: Path, candidate: str, kind: str, version: str) -> None:
+    if kind == "cut":
+        agentcore_release.apply_cut(tree, version, sdk_changelog_date(root, candidate, version))
+    else:
+        agentcore_release.apply_reopen(tree, version)
 
 
 def verify_bump(
@@ -82,7 +105,8 @@ def verify_bump(
     repin: Callable[[Path], None] = release_cut.repin_fingerprint,
 ) -> Tuple[str, str]:
     """(kind, version) when `candidate` is exactly the cut or the reopen that
-    release_cut generates from `base`; NotABump with the reason otherwise."""
+    release_cut generates from `base`, for the main project or for AgentCore;
+    NotABump with the reason otherwise."""
     changed = [p for p in git(root, "diff", "--name-only", "--no-renames", base, candidate).decode("utf-8").splitlines() if p]
     if not changed:
         raise NotABump("the candidate changes nothing against the base")
@@ -90,34 +114,29 @@ def verify_bump(
     if extra:
         shown = ", ".join(extra[:5]) + (f" and {len(extra) - 5} more" if len(extra) > 5 else "")
         raise NotABump(f"it changes files release_cut does not generate: {shown}")
-    base_version = zon_version(show(root, base, release_cut.ZON).decode("utf-8"))
-    version = zon_version(show(root, candidate, release_cut.ZON).decode("utf-8"))
-    if base_version.endswith("-dev") and release_cut.TAG_RE.match(version):
-        kind = "cut"
-        date = changelog_date(show(root, candidate, release_cut.CHANGELOG).decode("utf-8"), version)
-    elif release_cut.TAG_RE.match(base_version) and version.endswith("-dev"):
-        kind = "reopen"
-        date = ""
+    main_moved = release_cut.ZON in changed
+    sdk_moved = agentcore_contract.SDK_VERSION in changed
+    if main_moved == sdk_moved:
+        raise NotABump("a generated bump moves exactly one of the main-project and AgentCore versions")
+    if main_moved:
+        base_version = zon_version(show(root, base, release_cut.ZON).decode("utf-8"))
+        version = zon_version(show(root, candidate, release_cut.ZON).decode("utf-8"))
+        kind = bump_kind(base_version, version, lambda v: release_cut.TAG_RE.match(v) is not None)
+        regenerate = regenerate_main
+        label = version
     else:
-        raise NotABump(f"{base_version} -> {version} is neither a cut nor a reopen")
+        base_version = show(root, base, agentcore_contract.SDK_VERSION).decode("utf-8").strip()
+        version = show(root, candidate, agentcore_contract.SDK_VERSION).decode("utf-8").strip()
+        kind = bump_kind(base_version, version, lambda v: agentcore_contract.BARE_RE.match(v) is not None)
+        regenerate = regenerate_agentcore
+        label = f"AgentCore {version}"
 
-    sdk_version = show(root, candidate, agentcore_contract.SDK_VERSION).decode("utf-8").strip()
     with tempfile.TemporaryDirectory() as scratch:
         tree = Path(scratch) / "base"
         git(root, "worktree", "add", "--detach", "--quiet", str(tree), base)
         try:
             try:
-                release_cut.apply_version(tree, version)
-                text = release_cut.read(tree, release_cut.CHANGELOG)
-                if kind == "cut":
-                    text = release_cut.rewrite_changelog(text, version, date)[0]
-                else:
-                    text = release_cut.ensure_unreleased(text)
-                release_cut.write(tree, release_cut.CHANGELOG, text)
-                if kind == "cut":
-                    agentcore_release.apply_cut(tree, sdk_version, version, sdk_changelog_date(root, candidate, sdk_version))
-                else:
-                    agentcore_release.apply_reopen(tree, sdk_version)
+                regenerate(root, tree, candidate, kind, version)
                 repin(tree)
             except release_cut.CutError as exc:
                 raise NotABump(f"release_cut cannot generate it from the base: {exc}") from None
@@ -126,7 +145,7 @@ def verify_bump(
                     raise NotABump(f"{rel} differs from what release_cut generates from the base")
         finally:
             subprocess.run(["git", "worktree", "remove", "--force", str(tree)], cwd=str(root), capture_output=True, check=False)
-    return kind, version
+    return kind, label
 
 
 def github_json(path: str):

@@ -3,16 +3,45 @@
 AgentCore's own release notes, apart from the main project's `CHANGELOG.md`. It
 versions independently (`sdk/VERSION`, SemVer `MAJOR.MINOR.PATCH`), and
 `sdk/agentcore-releases.json` maps each release to its binary ABI revision and to
-the main-project releases that carry it.
+the tag that built it. AgentCore is released on its own: `scripts/release_cut.py
+--agentcore` opens its release PR and the release is tagged `agentcore-vX.Y.Z`.
 
 Note a change a Host can see under `## Unreleased`, in `### Added`, `### Changed`,
 `### Deprecated`, `### Removed`, `### Fixed` or `### Security`, and what a Host
-must do about it under `### Migration`. `scripts/release_cut.py` turns the block
-into the release's section and the release notes print it. A cut whose AgentCore
-changed refuses an empty block, and one that moves the ABI revision refuses an
+must do about it under `### Migration`. `scripts/release_cut.py --agentcore` turns the block
+into the release's section and the release notes print it. A cut refuses an
+empty block, and one that moves the ABI revision refuses an
 empty `### Migration`.
 
 ## Unreleased
+
+### Added
+
+- ABI revision 31. The Transcript table grows from 40 to 48 bytes and appends
+  `delete_session` (offset 40), which removes a saved session directory for
+  `{"cwd","session_id"}` using the same strict 24-hex id validation as
+  `read_messages`, refuses symlinks without following them, and rejects
+  deletion of a session currently open in the Runtime with
+  `LOGICAL_SESSION_CONFLICT` (`session_open`).
+- `RunResultV1` (offsets 48/52), `CompactResultV1` (offsets 56/60) and
+  `session_control->describe`'s `transcript` object report each transcript
+  flush's outcome (`written`/`failed`) and error category
+  (`permission_denied`, `no_space`, `path_not_found`, `path_too_long`,
+  `lock_busy`, `out_of_memory`, `io_error`), covering `run_input`,
+  `run_input_constrained`, `compact`, `rewind_to_user_message`,
+  `rollback_for_retry`, `append_input`, `run_shell`, and `initialize`.
+
+### Migration
+
+- Pin the revision-31 library, manifest, header and SDK together; a
+  revision-30 (or earlier) consumer is refused at discovery.
+- A hand-written Transcript table declaration expects 48 bytes and appends
+  `delete_session` at offset 40.
+- `RunResultV1` (72 bytes) and `CompactResultV1` (88 bytes) keep their sizes
+  and replace one reserved word with `transcript_outcome_code` and
+  `transcript_error_code` (offsets 48/52 and 56/60).
+
+## 0.19.0 — 2026-12-05
 
 ### Added
 
@@ -151,20 +180,14 @@ empty `### Migration`.
   per-Skill visibility in the project's local settings. Each Skill catalog
   descriptor entry now carries `argument_hint` and `user_invocable`, which a
   Host's `/` completion needs.
-- The Transcript table (48 bytes; 40 bytes in Revision 30, extended to 48 in
-  Revision 31), the root's twelfth:
+- The Transcript table (40 bytes, Revision 30), the root's twelfth:
   `list_sessions`, `resolve_session_id` and `read_messages` list the sessions
   saved for a working directory, resolve an id prefix as `--resume` does and
   read a session's messages a page at a time, each text block marked
   `host_injected` when the Host or the harness added it; `import_session`
   saves a Claude Code, Codex, WorkBuddy or DSH session file as a new session
-  of the directory; Revision 31 appends `delete_session` (offset 40), which
-  removes a saved session directory for `{"cwd","session_id"}` and refuses with
-  `LOGICAL_SESSION_CONFLICT` (`session_open`) while that session is open in the
-  Runtime. Revision 31 also reports each transcript flush's outcome
-  (`written`/`failed`) and error category in `RunResultV1` (offsets 48/52),
-  `CompactResultV1` (offsets 56/60) and `describe.transcript`. The Zig SDK
-  exposes the table as `Api.transcript()`, Rust as `Api::transcript()`.
+  of the directory. The Zig SDK exposes it as `Api.transcript()`, Rust as
+  `Api::transcript()`.
 - `SessionCreateConfigV1.persist_transcript` (offset 40, Revision 30): 1 saves
   the Session's conversation where `transcript` lists it and the CLI resumes
   it. `saved_session_id` (offset 48) opens a saved session, the CLI's, a
@@ -315,6 +338,12 @@ empty `### Migration`.
 
 ### Changed
 
+- AgentCore is released on its own, under `agentcore-vX.Y.Z` tags: the GitHub
+  release of that tag carries the `metask-agentcore-X.Y.Z-*` archives (the C ABI
+  library, `metask/agentcore.h`, the Zig and Rust bindings), the Python wheels
+  and the Node packages, and the metacodes `X.Y.Z` releases no longer do.
+  `agentcore_release.py lock --version` and `fetch-bundle` find each version
+  at the tag the ledger names, so a lock on 0.13.0 to 0.18.0 keeps working.
 - Python and Node Session creation and mode updates accept the canonical,
   underscore, hyphenated and historical names their public permission lookup
   accepts, preserving `full_access`. Shared permission cases cover all SDKs,
@@ -377,12 +406,8 @@ empty `### Migration`.
 - Existing `complete_login` callers need no change. A Host that needs live-session
   rollback may use `action: "store"`, bind its session, then explicitly finish or
   roll back the pending login.
-- Pin the revision-31 library, manifest, header and SDK together; a
-  revision-30 (or earlier) consumer is refused at discovery. A hand-written
-  Transcript table declaration expects 48 bytes and appends `delete_session`
-  at offset 40. `RunResultV1` (72 bytes) and `CompactResultV1` (88 bytes) keep
-  their sizes and replace one reserved word with `transcript_outcome_code` and
-  `transcript_error_code` (offsets 48/52 and 56/60).
+- Pin the revision-30 library, manifest, header and SDK together; a
+  revision-29 consumer is refused at discovery.
 - A hand-written Session callback descriptor expects 88 bytes and appends
   `flags` at offset 72. Leave it zero for the existing event set; idle extended
   observations use a null RunContext. The Session Control table appends

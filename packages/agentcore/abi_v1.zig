@@ -10833,12 +10833,13 @@ test "ABI discovery is versioned" {
     try std.testing.expect(metask_agentcore_get_api(0) == null);
     const raw = metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api: *const wire.ApiV1 = @ptrCast(@alignCast(raw));
-    try std.testing.expectEqual(@as(u32, 30), api.abi_revision);
+    try std.testing.expectEqual(@as(u32, 31), api.abi_revision);
     try std.testing.expectEqual(@as(usize, 144), api.struct_size);
     try std.testing.expectEqual(@as(u32, 40), api.teamwork.?.struct_size);
     try std.testing.expectEqual(@as(u32, 40), api.team.?.struct_size);
     try std.testing.expect(api.team.?.read_inbox != null);
-    try std.testing.expectEqual(@as(u32, 40), api.transcript.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 48), api.transcript.?.struct_size);
+    try std.testing.expect(api.transcript.?.delete_session != null);
     try std.testing.expectEqual(@as(u32, 56), api.jobs.?.struct_size);
     try std.testing.expect(api.jobs.?.stop_all != null);
     try std.testing.expectEqual(@as(u32, 32), api.kg.?.struct_size);
