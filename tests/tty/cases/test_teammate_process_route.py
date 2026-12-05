@@ -59,10 +59,12 @@ def _from_teammate(messages):
 
 
 class _Providers:
-    def __init__(self, lead_turns=LEAD_TURNS):
+    def __init__(self, lead_turns=LEAD_TURNS, teammate_turns=(TEAMMATE_TURN,)):
         self.lead_turns = lead_turns
+        self.teammate_turns = list(teammate_turns)
         self.lead = []
         self.teammate = []
+        self.teammate_bodies = []
         self.first_teammate_messages = None
         self.lock = threading.Lock()
 
@@ -86,7 +88,8 @@ class _Providers:
                         if outer.first_teammate_messages is None:
                             outer.first_teammate_messages = body.get("messages", [])
                         outer.teammate.append(seen)
-                        reply = TEAMMATE_TURN
+                        outer.teammate_bodies.append(body)
+                        reply = outer.teammate_turns[min(len(outer.teammate), len(outer.teammate_turns)) - 1]
                     else:
                         outer.lead.append(seen)
                         reply = outer.lead_turns[min(len(outer.lead), len(outer.lead_turns)) - 1]
@@ -156,7 +159,7 @@ def _run_team(bin_path, global_default, before=(), lead_turns=LEAD_TURNS, provid
         run(bin_path, [READY] + list(before) + ["type:go", "key:enter", wait_for("LEAD-TURN-ENDED", 30), "sleep:0.5",
                                                 wait_for("LEAD-SAW-TEAMMATE", 30), "sleep:0.5"],
             term_size=(ROWS, COLS), env=env, base_url=None, cwd=project, per_key_drain=0.05,
-            extra_args=["--preset", "a", "--teammate-mode", "process"])
+            extra_args=["--preset", "a", "--agent-teams", "--teammate-mode", "process"])
         return list(providers.lead), list(providers.teammate)
 
 
@@ -204,3 +207,27 @@ def test_a_process_teammate_asks_for_the_model_its_task_names_without_the_leads_
         assert seen["path"] == "/a/v1/messages", "the teammate went to another provider: %r" % seen
         assert seen["model"] == "a-model-2", "the teammate did not ask for the model its Task named: %r" % seen
         assert seen["output_config"] is None, "a model the Task names runs at its own default effort: %r" % seen
+
+
+def test_a_process_teammate_works_in_its_own_worktree_that_leaving_removes(bin_path):
+    if os.name == "nt":
+        raise SkipTest("process teammates are POSIX-only")
+    writes = _sse([("text", "writing"), ("tool", ("Write", {"file_path": "member.txt", "content": "from the member"}))])
+    with _Providers(LEAD_TURNS_WITHOUT_A_MESSAGE, (writes, TEAMMATE_TURN)) as providers:
+        env, project = _workspace(providers.origin, True)
+        run(bin_path, [READY, "type:go", "key:enter", wait_for("LEAD-TURN-ENDED", 30), "sleep:0.5",
+                       wait_for("LEAD-SAW-TEAMMATE", 30), "sleep:0.5"],
+            term_size=(ROWS, COLS), env=env, base_url=None, cwd=project, per_key_drain=0.05,
+            extra_args=["--preset", "a", "--agent-teams", "--teammate-mode", "process"])
+        bodies = list(providers.teammate_bodies)
+    assert len(bodies) >= 2, "the teammate never ran its Write: %d requests" % len(bodies)
+    results = [block for message in bodies[1]["messages"] if isinstance(message.get("content"), list)
+               for block in message["content"] if block.get("type") == "tool_result"]
+    assert results and not results[-1].get("is_error"), "the teammate's Write failed: %r" % results
+    written = json.dumps(results[-1])
+    assert "/worktrees/route-team-worker/member.txt" in written, "the teammate wrote outside its worktree: %s" % written
+    assert not os.path.exists(os.path.join(project, "member.txt")), "the teammate wrote into the lead's working tree"
+    state = os.path.join(env["HOME"], ".metacodes")
+    assert not os.path.exists(os.path.join(state, "worktrees", "route-team-worker")), "leaving kept the teammate's worktree"
+    listed = subprocess.run(["git", "-C", project, "worktree", "list"], capture_output=True, text=True, check=True).stdout
+    assert "route-team-worker" not in listed, "git still lists the teammate's worktree: %s" % listed

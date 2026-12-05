@@ -104,7 +104,7 @@ def _run(bin_path, keys, delay):
     with _TeamServer(delay) as srv:
         raw = run(bin_path, [READY, "type:go", "key:enter", wait_for("LEAD-TURN-ENDED", 30), "sleep:0.5"] + keys,
                   term_size=(ROWS, COLS), env={"METACODES_JEV_URL": "off"}, base_url=srv.url,
-                  cwd=case_tmpdir("cc-tty-teammate-wake-"), per_key_drain=0.05)
+                  cwd=case_tmpdir("cc-tty-teammate-wake-"), per_key_drain=0.05, extra_args=["--agent-teams"])
         return TTYAssert(raw, rows=ROWS, cols=COLS), list(srv.lead_requests), srv.teammate_requests
 
 

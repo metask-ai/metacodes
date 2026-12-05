@@ -85,6 +85,7 @@ const abi_run_policy = @import("../app/abi_run_policy.zig");
 const skill_cli_adapter = @import("metacodes-internal").skills.cli_adapter;
 const teamwork = @import("teamwork.zig");
 const feedback_flow_mod = @import("feedback_flow.zig");
+const teammates = @import("teammates.zig");
 
 fn termName() ?[]const u8 {
     return if (std.c.getenv("TERM")) |name| std.mem.span(name) else null;
@@ -264,6 +265,8 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     };
     var frontend = try foreground.Frontend.open(allocator, kernel.api, kernel.runtime, try abi_start.config(app, first_id), .{ .ctx = &abi_start, .send = printAbiNotice });
     defer frontend.close() catch {};
+    var team: teammates.Team = .{ .gpa = allocator, .api = kernel.api, .runtime = kernel.runtime };
+    defer team.close();
     if (app.unbound() != null and first_id == .new) frontend.standIn(.{ .session_id = first_id.new[0..24].* });
     followForeground(app, &frontend);
 
@@ -295,6 +298,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         .history = &history,
         .spawn_tick = spawn_tick,
         .feedback = &feedback_flow,
+        .team = &team,
     };
 
     var teamwork_session: teamwork.Session = .{};
@@ -1267,6 +1271,7 @@ const TurnHost = struct {
     history: *history_mod.History,
     spawn_tick: ?*const fn (u64, []const u8) void,
     feedback: *feedback_flow_mod.Flow,
+    team: *teammates.Team,
 };
 
 /// Who handed this turn to the model. Every kind renders the same way —
@@ -1538,6 +1543,7 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
 
     printAbandonedNotice(host);
     if (gen_region == null) printReply(host, messages_before);
+    startTeammates(host);
     if (integrity_report.renderNotice(allocator) catch null) |notice| {
         defer allocator.free(notice);
         cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{notice});
@@ -1979,6 +1985,28 @@ fn noteRegionText(ctx: *anyopaque, bytes: []const u8) void {
 /// picker opened during the reply stays open after it, so the hand-off to the
 /// next input read is recorded before the region leaves generation. Called
 /// after the watcher has stopped, and once more by the iteration's defer.
+fn startTeammates(host: *const TurnHost) void {
+    const app = host.app;
+    if (!app.config.agent_teams) return;
+    const config = host.start.config(app, .{ .new = "" }) catch return;
+    const project = app.project_dir_or_empty();
+    const worktrees = app.config.teammate_out_of_process and project.len > 0;
+    const worktree_policy = if (worktrees) abiRunPolicyJson(app, host.allocator, false) catch return else "";
+    defer if (worktrees) host.allocator.free(worktree_policy);
+    host.team.fulfil(.{
+        .lead = host.frontend.session(),
+        .config = config,
+        .placement = if (worktrees)
+            .{ .worktree = .{ .state_root = app.stateRoot(), .repo_root = project, .run_policy_json = worktree_policy } }
+        else
+            .shared,
+        .max_turns = maxTurnsFromEnv(),
+    }) catch |err| {
+        const why = host.frontend.session().lastRefusal();
+        cmd_output.print("{s}A teammate was not started: {s}{s}\n", .{ session_theme.theme.danger, if (why.len > 0) why else @errorName(err), session_theme.theme.reset });
+    };
+}
+
 fn printAbandonedNotice(host: *const TurnHost) void {
     printNotice(session_theme.theme.warn, host.frontend.session().takeAbandonedNotice() orelse return);
 }

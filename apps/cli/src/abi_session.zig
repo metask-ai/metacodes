@@ -675,6 +675,40 @@ pub const Session = struct {
         return if (parsed.value.input) |input| try gpa.dupe(u8, input) else null;
     }
 
+    pub const Spawn = struct {
+        name: []const u8,
+        prompt: []const u8,
+        agent_type: ?[]const u8 = null,
+        effort: ?[]const u8 = null,
+        model: ?[]const u8 = null,
+    };
+
+    pub const TakenSpawn = struct { spawn: ?Spawn = null };
+
+    pub fn takeSpawn(self: *Session, gpa: std.mem.Allocator) Error!std.json.Parsed(TakenSpawn) {
+        const bytes = try self.jsonResponse(gpa, self.api.team().takeSpawn(), "{}");
+        defer gpa.free(bytes);
+        return std.json.parseFromSlice(TakenSpawn, gpa, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch error.Refused;
+    }
+
+    pub fn deliverMessage(self: *Session, gpa: std.mem.Allocator, to: []const u8, text: []const u8, summary: []const u8) Error!void {
+        const request = try std.json.Stringify.valueAlloc(gpa, .{ .to = to, .text = text, .summary = summary }, .{});
+        defer gpa.free(request);
+        try self.jsonRequest(self.api.team().deliverMessage(), request);
+    }
+
+    pub fn teamName(self: *Session, gpa: std.mem.Allocator) Error!?[]u8 {
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&out);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        try self.settle(self.api.team().describe()(self.handle, &out, &diagnostic), &diagnostic);
+        const bytes = if (out.ptr) |ptr| ptr[0..@intCast(out.len)] else return error.Refused;
+        const parsed = std.json.parseFromSlice(struct { team: ?struct { name: []const u8 } }, gpa, bytes, .{ .ignore_unknown_fields = true }) catch return error.Refused;
+        defer parsed.deinit();
+        const team = parsed.value.team orelse return null;
+        return try gpa.dupe(u8, team.name);
+    }
+
     fn jsonResponse(self: *Session, gpa: std.mem.Allocator, slot: wire.SessionJsonRequestFnV1, request: []const u8) Error![]u8 {
         var result = std.mem.zeroes(wire.OwnedBytesV1);
         defer self.api.bufferRelease()(&result);

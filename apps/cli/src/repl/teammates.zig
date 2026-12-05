@@ -1,0 +1,232 @@
+const std = @import("std");
+const sdk = @import("agentcore-sdk");
+const process = @import("platform").process;
+const thread = @import("platform").thread;
+const sync = @import("platform").sync;
+const abi_session = @import("../abi_session.zig");
+const transcript = @import("transcript.zig");
+
+pub const Error = abi_session.Error || std.Thread.SpawnError || error{ NoTeam, WorktreeAddFailed, NoRandomBytes };
+
+pub const Placement = union(enum) {
+    shared,
+    worktree: struct { state_root: []const u8, repo_root: []const u8, run_policy_json: []const u8 },
+};
+
+pub const Launch = struct {
+    lead: *abi_session.Session,
+    config: abi_session.Config,
+    placement: Placement,
+    max_turns: u32,
+};
+
+pub const Team = struct {
+    gpa: std.mem.Allocator,
+    api: sdk.Api,
+    runtime: *sdk.types.RuntimeHandle,
+    members: std.ArrayList(*Member) = .empty,
+
+    pub fn fulfil(self: *Team, launch: Launch) Error!void {
+        while (true) {
+            var taken = try launch.lead.takeSpawn(self.gpa);
+            defer taken.deinit();
+            const spawn = taken.value.spawn orelse return;
+            if (self.find(spawn.name)) |member| {
+                try member.submit(spawn.prompt);
+                continue;
+            }
+            const member = try Member.open(self, launch, spawn);
+            errdefer member.close();
+            try self.members.append(self.gpa, member);
+            try member.submit(spawn.prompt);
+        }
+    }
+
+    pub fn close(self: *Team) void {
+        for (self.members.items) |member| member.close();
+        self.members.deinit(self.gpa);
+    }
+
+    fn find(self: *Team, name: []const u8) ?*Member {
+        for (self.members.items) |member| if (std.mem.eql(u8, member.name, name)) return member;
+        return null;
+    }
+};
+
+const Member = struct {
+    team: *Team,
+    arena: std.heap.ArenaAllocator,
+    name: []const u8,
+    session: *abi_session.Session,
+    worktree: ?Worktree,
+    max_turns: u32,
+    mutex: sync.Mutex = .{},
+    prompts: std.ArrayList([]const u8) = .empty,
+    worker: ?std.Thread = null,
+    running_run: std.atomic.Value(u64) = .init(0),
+    stopping: std.atomic.Value(bool) = .init(false),
+
+    const Worktree = struct { path: []const u8, repo_root: []const u8 };
+
+    fn open(team: *Team, launch: Launch, spawn: abi_session.Session.Spawn) Error!*Member {
+        const gpa = team.gpa;
+        const self = try gpa.create(Member);
+        errdefer gpa.destroy(self);
+        self.* = .{ .team = team, .arena = .init(gpa), .name = undefined, .session = undefined, .worktree = null, .max_turns = launch.max_turns };
+        errdefer self.arena.deinit();
+        const a = self.arena.allocator();
+        self.name = try a.dupe(u8, spawn.name);
+        const team_name = (try launch.lead.teamName(a)) orelse return error.NoTeam;
+
+        var config = launch.config;
+        switch (launch.placement) {
+            .shared => {},
+            .worktree => |where| {
+                const path = try std.fmt.allocPrint(a, "{s}/worktrees/{s}-{s}", .{ where.state_root, team_name, spawn.name });
+                const branch = try std.fmt.allocPrint(a, "teammate-{s}", .{spawn.name});
+                try git(a, where.repo_root, &.{ "worktree", "add", "-b", branch, path, "HEAD" });
+                self.worktree = .{ .path = path, .repo_root = try a.dupe(u8, where.repo_root) };
+                config.workspace_root = path;
+                config.skill_catalog = null;
+                config.skill_policy = null;
+                config.run_policy_json = where.run_policy_json;
+            },
+        }
+        errdefer if (self.worktree) |worktree| removeWorktree(a, worktree);
+
+        var lease_bytes: [12]u8 = undefined;
+        if (!@import("platform").rng.randomBytes(&lease_bytes)) return error.NoRandomBytes;
+        const lease = std.fmt.bytesToHex(lease_bytes, .lower);
+        var membership = std.mem.zeroes(sdk.types.TeamConfigV1);
+        membership.struct_size = @sizeOf(sdk.types.TeamConfigV1);
+        membership.role_code = sdk.types.TEAM_ROLE_MEMBER;
+        membership.team_name = sdk.bytesView(team_name);
+        membership.member_name = sdk.bytesView(self.name);
+        membership.lead_session_id = sdk.bytesView(launch.lead.session_id);
+        membership.member_lease = sdk.bytesView(&lease);
+        config.team = &membership;
+        config.saved_session_id = "";
+        config.new_session_id = "";
+        if (spawn.model) |model| {
+            config.model = try a.dupe(u8, model);
+            if (config.dialect) |*dialect| dialect.model = config.model;
+        }
+        config.reasoning_effort = if (spawn.effort) |effort| try a.dupe(u8, effort) else if (spawn.model != null) null else config.reasoning_effort;
+
+        self.session = try abi_session.Session.open(gpa, team.api, team.runtime, config, .{
+            .callbacks = .{ .ctx = self, .on_event = ignoreEvent, .on_ui_request = noUi },
+            .release = keep,
+        });
+        return self;
+    }
+
+    fn submit(self: *Member, prompt: []const u8) Error!void {
+        _ = self.mutex.lock();
+        defer _ = self.mutex.unlock();
+        try self.prompts.append(self.arena.allocator(), try self.arena.allocator().dupe(u8, prompt));
+        if (self.worker != null) return;
+        self.worker = try thread.spawn(.full, work, .{self});
+    }
+
+    fn nextPrompt(self: *Member) ?[]const u8 {
+        _ = self.mutex.lock();
+        defer _ = self.mutex.unlock();
+        if (self.prompts.items.len == 0 or self.stopping.load(.acquire)) {
+            self.worker.?.detach();
+            self.worker = null;
+            return null;
+        }
+        return self.prompts.orderedRemove(0);
+    }
+
+    fn work(self: *Member) void {
+        while (self.nextPrompt()) |prompt| self.runPrompt(prompt);
+    }
+
+    fn runPrompt(self: *Member, prompt: []const u8) void {
+        const gpa = self.team.gpa;
+        const run_id = self.session.last_run_id +| 1;
+        const messages_before = self.session.message_count;
+        var options = std.mem.zeroes(sdk.types.RunOptionsV1);
+        options.struct_size = @sizeOf(sdk.types.RunOptionsV1);
+        options.max_turns = self.max_turns;
+        self.running_run.store(run_id, .release);
+        const outcome = self.session.runText(run_id, prompt, options);
+        self.running_run.store(0, .release);
+        if (self.stopping.load(.acquire)) return;
+        var summary_buffer: [96]u8 = undefined;
+        _ = outcome catch |err| {
+            const why = self.session.lastRefusal();
+            const text = std.fmt.allocPrint(gpa, "teammate {s} stopped: {s}", .{ self.name, if (why.len > 0) why else @errorName(err) }) catch return;
+            defer gpa.free(text);
+            self.report(text, std.fmt.bufPrint(&summary_buffer, "{s} stopped", .{self.name}) catch "stopped");
+            return;
+        };
+        const reply = self.lastReply(messages_before) orelse return;
+        defer gpa.free(reply);
+        self.report(reply, std.fmt.bufPrint(&summary_buffer, "{s} finished", .{self.name}) catch "finished");
+    }
+
+    fn lastReply(self: *Member, messages_before: u64) ?[]u8 {
+        const gpa = self.team.gpa;
+        var stored = transcript.Snapshot.read(gpa, self.session.api, self.session.runtime, self.session.workspace_root, self.session.session_id, 1000) catch return null;
+        defer stored.deinit();
+        var reply: std.ArrayList(u8) = .empty;
+        defer reply.deinit(gpa);
+        for (stored.messages) |message| {
+            if (message.index < messages_before or message.role != .assistant) continue;
+            for (message.blocks) |block| switch (block) {
+                .text => |text| {
+                    if (reply.items.len > 0) reply.appendSlice(gpa, "\n") catch return null;
+                    reply.appendSlice(gpa, text.text) catch return null;
+                },
+                else => {},
+            };
+        }
+        if (reply.items.len == 0) return null;
+        return reply.toOwnedSlice(gpa) catch null;
+    }
+
+    fn report(self: *Member, text: []const u8, summary: []const u8) void {
+        self.session.deliverMessage(self.team.gpa, "team-lead", text, summary) catch {};
+    }
+
+    fn close(self: *Member) void {
+        self.stopping.store(true, .release);
+        const run_id = self.running_run.load(.acquire);
+        if (run_id != 0) self.session.abort(run_id);
+        while (true) {
+            _ = self.mutex.lock();
+            const busy = self.worker != null;
+            _ = self.mutex.unlock();
+            if (!busy) break;
+            std.Thread.yield() catch {};
+        }
+        self.session.close() catch self.session.deferClose();
+        if (self.worktree) |worktree| removeWorktree(self.arena.allocator(), worktree);
+        const gpa = self.team.gpa;
+        self.arena.deinit();
+        gpa.destroy(self);
+    }
+
+    fn ignoreEvent(_: *anyopaque, _: u64, _: *const sdk.CoreEvent, _: []const u8) void {}
+
+    fn noUi(_: *anyopaque, _: u64, _: *const sdk.UiRequest, _: std.mem.Allocator) abi_session.UiResult {
+        return .unavailable;
+    }
+
+    fn keep(_: *anyopaque) void {}
+};
+
+fn git(a: std.mem.Allocator, repo_root: []const u8, args: []const []const u8) Error!void {
+    var argv: std.ArrayList(?[*:0]const u8) = .empty;
+    for ([_][]const u8{ "/usr/bin/env", "git", "-C", repo_root }) |word| try argv.append(a, (try a.dupeZ(u8, word)).ptr);
+    for (args) |word| try argv.append(a, (try a.dupeZ(u8, word)).ptr);
+    try argv.append(a, null);
+    const out = process.capture(argv.items, a, .{ .timeout_ms = 30_000, .max_bytes = 64 * 1024, .inherit_env = true }) catch return error.WorktreeAddFailed;
+    if (out.exit_code != 0) return error.WorktreeAddFailed;
+}
+
+fn removeWorktree(a: std.mem.Allocator, worktree: Member.Worktree) void {
+    git(a, worktree.repo_root, &.{ "worktree", "remove", "--force", worktree.path }) catch {};
+}
