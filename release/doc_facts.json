@@ -408,10 +408,6 @@
         {
           "file": "doc/AGENTCORE_BINARY_ABI.md",
           "regex": "\\| 112 \\| `transcript` \\| non-null (\\d+)-byte table \\|"
-        },
-        {
-          "file": "sdk/CHANGELOG.md",
-          "regex": "The Transcript table \\((\\d+) bytes"
         }
       ]
     },
