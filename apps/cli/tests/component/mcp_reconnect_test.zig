@@ -446,11 +446,11 @@ test "L2 /mcp reconnect disconnects a server whose entry was removed and connect
 
 const AUTH_MOCK = "tests/_harness/mock_mcp_auth_server.py";
 
-const AuthMock = struct {
+pub const AuthMock = struct {
     child: @import("platform").process.PipeChild,
     port: u16,
 
-    fn start() ?AuthMock {
+    pub fn start() ?AuthMock {
         if (builtin.os.tag == .windows) return null;
         if (std.c.access(AUTH_MOCK, 1) != 0) return null;
         const argv = [_]?[*:0]const u8{ AUTH_MOCK, null };
@@ -473,14 +473,14 @@ const AuthMock = struct {
         return .{ .child = child, .port = port };
     }
 
-    fn stop(self: *AuthMock) void {
+    pub fn stop(self: *AuthMock) void {
         self.child.closeStdin();
         self.child.closeStdout();
         self.child.terminate();
     }
 };
 
-const Browser = struct {
+pub const Browser = struct {
     thread: ?std.Thread = null,
     url: ?[]u8 = null,
 
@@ -515,13 +515,13 @@ const Browser = struct {
         _ = client.fetch(.{ .location = .{ .url = callback_buffer[0..size] }, .response_writer = &body.writer }) catch {};
     }
 
-    fn finish(self: *Browser) void {
+    pub fn finish(self: *Browser) void {
         if (self.thread) |thread| thread.join();
         if (self.url) |url| std.testing.allocator.free(url);
         self.* = .{};
     }
 
-    fn opener(self: *Browser) core.mcp_oauth.OpenUrl {
+    pub fn opener(self: *Browser) core.mcp_oauth.OpenUrl {
         return .{ .ctx = self, .open = open };
     }
 };

@@ -164,6 +164,7 @@ pub const mcp = struct {
     pub const schema = @import("mcp/schema.zig");
     pub const startup = @import("mcp/startup.zig");
     pub const test_support = @import("mcp/test_support.zig");
+    pub const watch = @import("mcp/watch.zig");
     pub const tool_invocation = @import("mcp/tool_invocation.zig");
     pub const transport = @import("mcp/transport.zig");
     pub const transport_http = @import("mcp/transport_http.zig");
