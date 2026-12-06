@@ -286,6 +286,10 @@
         {
           "file": "sdk/CHANGELOG.md",
           "regex": "The Runtime table \\((\\d+) bytes"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "tables are respectively\\n  (\\d+),"
         }
       ]
     },
@@ -307,6 +311,10 @@
         {
           "file": "sdk/CHANGELOG.md",
           "regex": "The Auth table \\((\\d+) bytes"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "tables are respectively\\n  (?:\\d+, ){7}(\\d+),"
         }
       ]
     },
@@ -328,6 +336,10 @@
         {
           "file": "sdk/CHANGELOG.md",
           "regex": "The Provider table \\((\\d+) bytes"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "tables are respectively\\n  (?:\\d+, ){8}(\\d+),"
         }
       ]
     },
@@ -349,6 +361,10 @@
         {
           "file": "sdk/CHANGELOG.md",
           "regex": "The Models table \\((\\d+) bytes"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "tables are respectively\\n  (?:\\d+, ){9}(\\d+),"
         }
       ]
     },
@@ -370,6 +386,10 @@
         {
           "file": "sdk/CHANGELOG.md",
           "regex": "The MCP table \\((\\d+) bytes"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "tables are respectively\\n  (?:\\d+, ){4}(\\d+),"
         }
       ]
     },
@@ -391,6 +411,10 @@
         {
           "file": "sdk/CHANGELOG.md",
           "regex": "The Team table \\((\\d+) bytes"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "tables are respectively\\n  (?:\\d+, ){6}(\\d+),"
         }
       ]
     },
@@ -408,6 +432,10 @@
         {
           "file": "doc/AGENTCORE_BINARY_ABI.md",
           "regex": "\\| 112 \\| `transcript` \\| non-null (\\d+)-byte table \\|"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "tables are respectively\\n  (?:\\d+, ){11}(\\d+),"
         }
       ]
     },
@@ -429,6 +457,10 @@
         {
           "file": "sdk/CHANGELOG.md",
           "regex": "The Jobs table \\((\\d+) bytes"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "tables are respectively\\n  (?:\\d+, ){12}(\\d+),"
         }
       ]
     },
