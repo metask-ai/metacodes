@@ -108,6 +108,7 @@ fn block_lines(
             if b.host_injected || m.origin == "host" || text.trim().is_empty() {
                 return Vec::new();
             }
+            let text = crate::commands::macros::command_for(text).unwrap_or(text);
             hanging(text, "❯ ", theme::accent(), Style::default())
         }
         "tool_use" => indented(tool_card::start_lines(&b.name, &b.input)),

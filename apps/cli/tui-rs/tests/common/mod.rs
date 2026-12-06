@@ -539,6 +539,20 @@ impl Driver {
                     );
                     self.apply(fx);
                 }
+                Effect::TerminalSetup(args) => {
+                    let mut full = vec!["terminal-setup".to_string()];
+                    full.extend(args);
+                    let root = metacodes_tui::kernel::Kernel::state_root(&self.kernel);
+                    let result =
+                        metacodes_tui::kernel::run_cli(&mut self.kernel, &full, root.as_deref());
+                    let now = self.state.clock;
+                    let fx = metacodes_tui::app::dispatch(
+                        &mut self.state,
+                        metacodes_tui::app::Event::TerminalSetupDone(result),
+                        now,
+                    );
+                    self.apply(fx);
+                }
                 Effect::RunShell(command) => {
                     let result = self.kernel.run_shell(&command);
                     let now = self.state.clock;

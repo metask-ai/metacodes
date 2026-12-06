@@ -6,6 +6,7 @@ pub mod goal;
 pub mod help;
 pub mod model_picker;
 pub mod pricing;
+pub mod reports;
 pub mod run;
 pub mod sessions;
 pub mod settings;
@@ -224,6 +225,7 @@ pub enum Event {
         input_id: Option<u64>,
     },
     ShellDone(Result<String, String>),
+    TerminalSetupDone(Result<String, String>),
     PermissionModeSet(Result<String, String>),
     AllowRulePersisted(Result<String, String>),
     AgentOutput {
@@ -257,6 +259,7 @@ pub enum Effect {
         text: String,
     },
     RunShell(String),
+    TerminalSetup(Vec<String>),
     SetPermissionMode(String),
     PersistAllowRule {
         places: settings::PermissionPlaces,
@@ -338,6 +341,15 @@ pub struct UiState {
     pub loop_remaining: Option<u32>,
     pub goal_status: Option<String>,
     pub model_prices: Vec<pricing::ModelPrice>,
+    pub effort: Option<String>,
+    pub effort_levels: Option<Vec<String>>,
+    pub current_offer: Option<model_picker::Offer>,
+    pub credential_label: Option<String>,
+    pub context_tokens: u64,
+    pub skill_count: Option<usize>,
+    pub transcript_on: bool,
+    pub kitty: bool,
+    pub additional_dirs: Vec<String>,
 }
 
 impl UiState {
@@ -397,6 +409,15 @@ impl UiState {
             loop_remaining: None,
             goal_status: None,
             model_prices: Vec::new(),
+            effort: None,
+            effort_levels: None,
+            current_offer: None,
+            credential_label: None,
+            context_tokens: 0,
+            skill_count: None,
+            transcript_on: false,
+            kitty: false,
+            additional_dirs: Vec::new(),
         };
         state.push_banner();
         state
@@ -581,6 +602,9 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             vec![Effect::Redraw]
         }
         Event::Offers(json) => {
+            if let Some(j) = &json {
+                reports::adopt_offers(state, j);
+            }
             if let Some(picker) = &mut state.picker {
                 picker.adopt(json.map(|j| model_picker::parse_offers(&j)));
             }
@@ -612,6 +636,21 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             if let Ok(mode) = result {
                 state.info.permission_mode = mode;
             }
+            vec![Effect::Redraw]
+        }
+        Event::TerminalSetupDone(result) => {
+            let (kind, text) = match result {
+                Ok(text) => (CellKind::CommandResult, text),
+                Err(text) => (CellKind::ResultDanger, text),
+            };
+            let text = text.trim_end_matches('\n');
+            let text = if text.is_empty() {
+                "Terminal setup failed"
+            } else {
+                text
+            };
+            state.transcript.push(kind, text);
+            state.transcript.scroll_to_bottom();
             vec![Effect::Redraw]
         }
         Event::ShellDone(result) => {
@@ -881,7 +920,13 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
             }
             state.spinner_fed = false;
         }
-        CoreEvent::Usage(usage) => state.usage.add(&usage),
+        CoreEvent::Usage(usage) => {
+            state.context_tokens = usage.input_tokens
+                + usage.cache_read_input_tokens
+                + usage.cache_creation_input_tokens
+                + usage.output_tokens;
+            state.usage.add(&usage)
+        }
         CoreEvent::ModelError(error) => {
             state.model_error = Some(error);
         }
@@ -1197,7 +1242,8 @@ pub fn replay(state: &mut UiState, messages: &[SavedMessage]) {
                     if !text.is_empty() {
                         text.push('\n');
                     }
-                    text.push_str(strip_host_context(&b.text));
+                    let body = strip_host_context(&b.text);
+                    text.push_str(crate::commands::macros::command_for(body).unwrap_or(body));
                 }
                 "image" => {
                     if !text.is_empty() {

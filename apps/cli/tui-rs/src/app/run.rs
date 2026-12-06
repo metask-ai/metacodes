@@ -96,6 +96,11 @@ where
         std::env::var_os("HOME").map(std::path::PathBuf::from),
     );
     state.offer_in_use = kernel.current_offer();
+    if let Some(json) = kernel.model_offers() {
+        super::reports::adopt_offers(&mut state, &json);
+    }
+    state.transcript_on = kernel.state_root().is_some();
+    state.kitty = guard.kitty_enabled();
     state.debug_keys = options.debug_keys;
     state.verbose = options.verbose;
     state.in_tmux = std::env::var_os("TMUX").is_some();
@@ -385,6 +390,13 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
             ));
         }
         Effect::RunShell(command) => return Some(Event::ShellDone(kernel.run_shell(&command))),
+        Effect::TerminalSetup(args) => {
+            let mut full = vec!["terminal-setup".to_string()];
+            full.extend(args);
+            let root = kernel.state_root();
+            let result = crate::kernel::run_cli(kernel, &full, root.as_deref());
+            return Some(Event::TerminalSetupDone(result));
+        }
         Effect::Abort => kernel.abort(),
         Effect::Answer(response) => kernel.answer(response),
         Effect::NewSession => {

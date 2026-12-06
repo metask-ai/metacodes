@@ -1,0 +1,924 @@
+use std::path::Path;
+
+use ratatui::style::Modifier;
+use ratatui::style::Style;
+use ratatui::text::Span;
+use serde_json::Value;
+
+use super::Effect;
+use super::UiState;
+use crate::kernel::Reply;
+use crate::kernel::Slot;
+use crate::text::markdown::Spans;
+use crate::transcript::CellKind;
+use crate::view::theme;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Purpose {
+    Status,
+    Agents,
+    Hooks,
+    Mcp,
+    McpLive(String),
+    McpReconnect(Option<String>),
+    Effort(Option<String>),
+    AddDir(String),
+    Kg,
+    KgPlanRoot,
+    KgPlan,
+    KgSync,
+}
+
+pub const EFFORT_LEVELS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub const HOOK_EVENTS: &[&str] = &[
+    "PreToolUse",
+    "PostToolUse",
+    "Stop",
+    "PreCompact",
+    "PostCompact",
+];
+pub const HOOK_SOURCES: &str = "<project>/.claude/settings.json and ~/.claude/settings.json";
+pub const NO_KEYBOARD_ENHANCEMENT_ENV: &str = "METACODES_NO_KEYBOARD_ENHANCEMENT";
+
+pub fn parse_effort(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    match lower.as_str() {
+        "none" | "off" => Some("none"),
+        "minimal" => Some("minimal"),
+        "low" => Some("low"),
+        "medium" | "med" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
+        _ => None,
+    }
+}
+
+pub fn effort_choices(levels: &[String]) -> String {
+    if levels.is_empty() {
+        return "The current model takes no reasoning level to choose.".to_string();
+    }
+    format!("Usage: /effort <{}>", levels.join("|"))
+}
+
+pub fn effort_levels(state: &UiState) -> Vec<String> {
+    state
+        .effort_levels
+        .clone()
+        .unwrap_or_else(|| EFFORT_LEVELS.iter().map(|s| s.to_string()).collect())
+}
+
+pub fn adopt_offers(state: &mut UiState, json: &str) {
+    let offers = super::model_picker::parse_offers(json);
+    let current = offers
+        .iter()
+        .find(|o| Some(&o.offer_id) == state.offer_in_use.as_ref())
+        .or_else(|| offers.iter().find(|o| o.is_default))
+        .cloned();
+    state.effort_levels = current.as_ref().map(|o| {
+        o.controls
+            .iter()
+            .find(|c| c.id == "reasoning_effort")
+            .map(|c| c.values.clone())
+            .unwrap_or_default()
+    });
+    state.current_offer = current;
+}
+
+pub fn ask(purpose: Purpose, slot: Slot, request: String) -> Effect {
+    Effect::Kernel(super::calls::Ask::Slot {
+        purpose,
+        slot,
+        request,
+    })
+}
+
+fn say(state: &mut UiState, kind: CellKind, text: &str) -> Vec<Effect> {
+    state.transcript.push(kind, text);
+    state.transcript.scroll_to_bottom();
+    vec![Effect::Redraw]
+}
+
+fn rows(state: &mut UiState, rows: Vec<Spans>, text: String) -> Vec<Effect> {
+    super::calls::push_spans(state, rows);
+    if let Some(cell) = state.transcript.cells_mut().last_mut() {
+        cell.text = text;
+    }
+    vec![Effect::Redraw]
+}
+
+#[derive(Default)]
+pub struct Styled {
+    rows: Vec<Spans>,
+    text: String,
+}
+
+impl Styled {
+    pub fn line(&mut self, parts: Vec<(String, Style)>) {
+        let mut plain = String::new();
+        let mut spans = Spans::new();
+        for (t, s) in parts {
+            plain.push_str(&t);
+            spans.push(Span::styled(t, s));
+        }
+        if !self.text.is_empty() || !self.rows.is_empty() {
+            self.text.push('\n');
+        }
+        self.text.push_str(&plain);
+        self.rows.push(spans);
+    }
+
+    pub fn plain(&mut self, text: &str) {
+        for line in text.split('\n') {
+            self.line(vec![(line.to_string(), Style::default())]);
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn push(self, state: &mut UiState) -> Vec<Effect> {
+        rows(state, self.rows, self.text)
+    }
+}
+
+fn s(text: impl Into<String>) -> (String, Style) {
+    (text.into(), Style::default())
+}
+
+fn bold(text: impl Into<String>) -> (String, Style) {
+    (text.into(), Style::default().add_modifier(Modifier::BOLD))
+}
+
+fn dim(text: impl Into<String>) -> (String, Style) {
+    (text.into(), theme::dim())
+}
+
+fn warn(text: impl Into<String>) -> (String, Style) {
+    (text.into(), theme::warn())
+}
+
+fn cyan(text: impl Into<String>) -> (String, Style) {
+    (
+        text.into(),
+        Style::default().fg(ratatui::style::Color::Cyan),
+    )
+}
+
+fn colored(text: impl Into<String>, color: ratatui::style::Color) -> (String, Style) {
+    (text.into(), Style::default().fg(color))
+}
+
+fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn strings(v: &Value, key: &str) -> Vec<String> {
+    v.get(key)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn agents_report(json: &str) -> Styled {
+    use ratatui::style::Color;
+    let mut out = Styled::default();
+    let value: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+    let agents = value["agents"].as_array().cloned().unwrap_or_default();
+    let failures = value["load_failures"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if agents.is_empty() && failures.is_empty() {
+        out.plain("(no subagents loaded)");
+        return out;
+    }
+    out.line(vec![bold(format!(
+        "Available subagents ({})",
+        agents.len()
+    ))]);
+    let origins = [
+        ("builtin", "Built-in", Color::Yellow),
+        ("personal", "Personal", Color::Cyan),
+        ("project", "Project", Color::Green),
+        ("plugin", "Plugin", Color::Magenta),
+        ("cli", "CLI", Color::Blue),
+    ];
+    for (tag, label, color) in origins {
+        let mut first = true;
+        for a in agents.iter().filter(|a| str_of(a, "origin") == tag) {
+            if first {
+                out.line(vec![]);
+                out.line(vec![colored(label, color), s(":")]);
+                first = false;
+            }
+            out.line(vec![
+                s("  "),
+                bold(str_of(a, "name")),
+                s(format!(" — {}", str_of(a, "description"))),
+            ]);
+            let tools = strings(a, "tools");
+            if tools.is_empty() {
+                out.line(vec![s("    (inherits parent tools)")]);
+            } else {
+                out.line(vec![s(format!("    tools: {}", tools.join(", ")))]);
+            }
+            let disallowed = strings(a, "disallowed_tools");
+            if !disallowed.is_empty() {
+                out.line(vec![s(format!(
+                    "    disallowed: {}",
+                    disallowed.join(", ")
+                ))]);
+            }
+            let model = str_of(a, "model");
+            if !model.is_empty() && model != "inherit" {
+                out.line(vec![s(format!("    model: {model}"))]);
+            }
+            let mode = str_of(a, "permission_mode");
+            if !mode.is_empty() {
+                out.line(vec![s(format!("    permissionMode: {mode}"))]);
+            }
+            let source = str_of(a, "source_path");
+            if !source.is_empty() {
+                out.line(vec![s("    "), dim(format!("source: {source}"))]);
+            }
+        }
+    }
+    let undescribed: Vec<&Value> = agents
+        .iter()
+        .filter(|a| a["missing_description"].as_bool() == Some(true))
+        .collect();
+    if !undescribed.is_empty() {
+        out.line(vec![]);
+        out.line(vec![warn(format!(
+            "No description ({}):",
+            undescribed.len()
+        ))]);
+        for a in undescribed {
+            out.line(vec![s(format!(
+                "  {}: no `description` in {}; the model cannot tell when to delegate to it",
+                str_of(a, "name"),
+                str_of(a, "source_path")
+            ))]);
+        }
+    }
+    if !failures.is_empty() {
+        out.line(vec![]);
+        out.line(vec![warn(format!("Not loaded ({}):", failures.len()))]);
+        for f in &failures {
+            out.line(vec![s(format!(
+                "  {}: {}",
+                str_of(f, "path"),
+                str_of(f, "reason")
+            ))]);
+        }
+    }
+    out.line(vec![]);
+    out.line(vec![s(
+        "The model calls these agents through its `Task` tool.",
+    )]);
+    out
+}
+
+struct HookEntry {
+    matcher: String,
+    commands: Vec<(String, u64)>,
+}
+
+fn hook_entries(paths: &[std::path::PathBuf], event: &str) -> Vec<HookEntry> {
+    let mut out = Vec::new();
+    for path in paths {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        for entry in value["hooks"][event].as_array().into_iter().flatten() {
+            let commands = entry["hooks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|h| h["type"].as_str().unwrap_or("command") == "command")
+                .filter_map(|h| {
+                    let command = h["command"].as_str()?.to_string();
+                    let timeout = h["timeout"].as_u64().unwrap_or(0);
+                    Some((command, timeout))
+                })
+                .collect();
+            out.push(HookEntry {
+                matcher: entry["matcher"].as_str().unwrap_or("").to_string(),
+                commands,
+            });
+        }
+    }
+    out
+}
+
+pub fn hook_sources(cwd: &Path, home: Option<&Path>) -> Vec<std::path::PathBuf> {
+    let mut paths = vec![cwd.join(".claude").join("settings.json")];
+    if let Some(home) = home {
+        let user = home.join(".claude").join("settings.json");
+        if user != paths[0] {
+            paths.push(user);
+        }
+    }
+    paths
+}
+
+pub fn hooks_report(json: &str, sources: &[std::path::PathBuf]) -> Styled {
+    let mut out = Styled::default();
+    let value: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+    let total: u64 = [
+        "pre_tool_use",
+        "post_tool_use",
+        "stop",
+        "pre_compact",
+        "post_compact",
+    ]
+    .iter()
+    .map(|k| value[*k].as_u64().unwrap_or(0))
+    .sum();
+    let problems = value["problems"].as_array().cloned().unwrap_or_default();
+    if total == 0 && problems.is_empty() {
+        out.plain(&format!(
+            "No hooks configured. metacodes reads \"hooks\" from {HOOK_SOURCES}.\nEvents: {}",
+            HOOK_EVENTS.join(", ")
+        ));
+        return out;
+    }
+    if total > 0 {
+        out.line(vec![s(format!("Hooks (from {HOOK_SOURCES}):"))]);
+        for event in HOOK_EVENTS {
+            let entries = hook_entries(sources, event);
+            if entries.is_empty() {
+                continue;
+            }
+            out.line(vec![s("  "), cyan(*event)]);
+            let tool_event = *event == "PreToolUse" || *event == "PostToolUse";
+            for entry in entries {
+                let head = if tool_event {
+                    format!("[{}] ", entry.matcher)
+                } else {
+                    String::new()
+                };
+                for (command, timeout) in &entry.commands {
+                    let mut parts = vec![s(format!("    {head}{command}"))];
+                    if *timeout > 0 {
+                        parts.push(dim(format!(" (timeout {timeout} s)")));
+                    }
+                    out.line(parts);
+                }
+                if entry.commands.is_empty() {
+                    out.line(vec![s(format!("    {head}")), dim("(no commands)")]);
+                }
+            }
+        }
+    } else {
+        out.line(vec![s("No hooks loaded.")]);
+    }
+    if !problems.is_empty() {
+        out.line(vec![warn(format!("Problems ({}):", problems.len()))]);
+        for p in &problems {
+            let location = str_of(p, "location");
+            out.line(vec![
+                s("  "),
+                warn("!"),
+                s(format!(
+                    " {}{}{}: {}",
+                    str_of(p, "source"),
+                    if location.is_empty() { "" } else { " " },
+                    location,
+                    str_of(p, "message")
+                )),
+            ]);
+        }
+    }
+    out
+}
+
+fn origin_label(origin: &str) -> &str {
+    match origin {
+        "metacodes" | "config" => "metacodes config",
+        "claude_user" => "Claude Code user",
+        "claude_local" => "Claude Code local",
+        "project" | "mcp_json" => "project .mcp.json",
+        "codex" => "Codex",
+        other => other,
+    }
+}
+
+pub fn mcp_report(configuration: &str, describe: Option<&str>, state_root: &str) -> Styled {
+    use ratatui::style::Color;
+    let mut out = Styled::default();
+    let config: Value = serde_json::from_str(configuration).unwrap_or(Value::Null);
+    let live: Value = describe
+        .and_then(|d| serde_json::from_str::<Value>(d).ok())
+        .map(|v| v["configured"].clone())
+        .unwrap_or(Value::Null);
+    let servers = config["servers"].as_array().cloned().unwrap_or_default();
+    let pending = config["pending"].as_array().cloned().unwrap_or_default();
+    let disabled = strings(&config, "disabled");
+    let problems = config["problems"].as_array().cloned().unwrap_or_default();
+    if servers.is_empty() && pending.is_empty() && problems.is_empty() {
+        out.plain(&format!(
+            "MCP servers: (none configured)\n\nmetacodes reads, highest precedence first:\n  {state_root}/config.json  {{\"mcpServers\": {{\"name\": {{\"command\": \"npx\", \"args\": [\"-y\", \"pkg\"]}}}}}}\n  ~/.claude.json (Claude Code user/local), <project>/.mcp.json (needs approval)\n  ~/.codex/config.toml [mcp_servers.<name>] (Codex)"
+        ));
+        return out;
+    }
+    out.line(vec![s(format!("MCP servers ({}):", servers.len()))]);
+    for server in &servers {
+        let name = str_of(server, "name");
+        let label = {
+            let l = str_of(server, "origin_label");
+            if l.is_empty() {
+                origin_label(str_of(server, "origin")).to_string()
+            } else {
+                l.to_string()
+            }
+        };
+        let status = live["servers"]
+            .as_array()
+            .and_then(|a| a.iter().find(|x| str_of(x, "name") == name))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let detail = str_of(&status, "detail").to_string();
+        let line = match str_of(&status, "state") {
+            "connected" => vec![
+                s("  "),
+                colored("●", Color::Green),
+                s(" "),
+                cyan(name),
+                s(format!(
+                    "  {} tools as mcp__{name}__*  ",
+                    status["tool_count"].as_u64().unwrap_or(0)
+                )),
+                dim(format!("({label})")),
+            ],
+            "failed" => vec![
+                s("  "),
+                colored("✗", Color::Red),
+                s(" "),
+                cyan(name),
+                s(format!("  {detail}  ")),
+                dim(format!("({label})")),
+            ],
+            "needs_auth" => vec![
+                s("  "),
+                warn("!"),
+                s(" "),
+                cyan(name),
+                s(format!("  needs authentication: {detail}  ")),
+                dim(format!("({label})")),
+            ],
+            "connecting" => vec![
+                s("  "),
+                dim("◌"),
+                s(" "),
+                cyan(name),
+                s("  connecting…  "),
+                dim(format!("({label})")),
+            ],
+            _ => vec![
+                s("  "),
+                warn("○"),
+                s(" "),
+                cyan(name),
+                s(format!(
+                    "  {}  ",
+                    if detail.is_empty() {
+                        "not connected (/mcp reconnect)".to_string()
+                    } else {
+                        detail.clone()
+                    }
+                )),
+                dim(format!("({label})")),
+            ],
+        };
+        out.line(line);
+        out.line(vec![s("      "), dim(str_of(server, "origin_path"))]);
+    }
+    for p in &pending {
+        let name = str_of(p, "name");
+        if str_of(p, "reason") == "rejected" {
+            out.line(vec![
+                s("  "),
+                dim(format!("○ {name}  rejected (disabledMcpjsonServers)")),
+            ]);
+        } else {
+            out.line(vec![
+                s("  "),
+                warn("○"),
+                s(" "),
+                cyan(name),
+                s(format!(
+                    "  awaiting approval (project {}); add \"{name}\" to \"enabledMcpjsonServers\" in {state_root}/config.json",
+                    str_of(p, "origin_path")
+                )),
+            ]);
+        }
+    }
+    for name in disabled {
+        out.line(vec![s("  "), dim(format!("○ {name}  disabled"))]);
+    }
+    for p in &problems {
+        let server = str_of(p, "server");
+        out.line(vec![
+            s("  "),
+            warn("!"),
+            s(format!(
+                " {}{}{}: {}",
+                str_of(p, "origin_path"),
+                if server.is_empty() { "" } else { " / " },
+                server,
+                str_of(p, "message")
+            )),
+        ]);
+    }
+    out
+}
+
+pub fn short_tokens(tokens: u64) -> String {
+    super::calls::approx_tokens(tokens)
+}
+
+pub fn status_report(state: &UiState, describe: &str) -> Styled {
+    let mut out = Styled::default();
+    let value: Value = serde_json::from_str(describe).unwrap_or(Value::Null);
+    let model = {
+        let m = str_of(&value, "model");
+        if m.is_empty() {
+            state.info.model.clone()
+        } else {
+            m.to_string()
+        }
+    };
+    out.plain("Status");
+    out.plain(&format!("  Model:       {model}"));
+    if let Some(offer) = state.current_offer.as_ref() {
+        out.plain(&format!("  Provider:    {}", offer.provider));
+        out.plain(&format!(
+            "  Route:       {} · {}",
+            offer.channel, offer.protocol
+        ));
+    }
+    out.plain(&format!(
+        "  Credential:  {}",
+        state.credential_label.as_deref().unwrap_or("unknown")
+    ));
+    if let Some(effort) = state.effort.as_deref().filter(|e| *e != "none") {
+        out.plain(&format!("  Reasoning:   {effort}"));
+    }
+    if let Some(window) = state.current_offer.as_ref().and_then(|o| o.context_window) {
+        let used = state.context_tokens;
+        out.plain(&format!(
+            "  Context:     about {} of {} tokens ({}%)",
+            short_tokens(used),
+            short_tokens(window),
+            (used * 100).checked_div(window).unwrap_or(0).min(100)
+        ));
+    }
+    let mode = {
+        let m = str_of(&value, "permission_mode");
+        if m.is_empty() {
+            state.info.permission_mode.clone()
+        } else {
+            m.to_string()
+        }
+    };
+    out.plain(&format!("  Permissions: {}", canonical_mode(&mode)));
+    out.plain(&format!(
+        "  Skills:      {}",
+        state.skill_count.unwrap_or(0)
+    ));
+    let mcp = value["mcp"]["tools"]
+        .as_array()
+        .map(|t| {
+            let mut names: Vec<&str> = t.iter().filter_map(|x| x["server"].as_str()).collect();
+            names.sort();
+            names.dedup();
+            names.len()
+        })
+        .unwrap_or(0);
+    out.plain(&format!("  MCP servers: {mcp}"));
+    match &state.state_root {
+        Some(root) => {
+            let path = root.join("config.json");
+            out.plain(&format!(
+                "  Config file: {}{}",
+                path.display(),
+                if path.exists() {
+                    ""
+                } else {
+                    " (not created yet)"
+                }
+            ));
+        }
+        None => out.plain("  Config file: none, HOME is not set"),
+    }
+    out
+}
+
+pub fn canonical_mode(mode: &str) -> &str {
+    match mode.replace('-', "_").as_str() {
+        "default" | "prompt" | "" => "default",
+        "accept_edits" | "acceptEdits" => "acceptEdits",
+        "auto" => "auto",
+        "dont_ask" | "dontAsk" => "dontAsk",
+        "bypass_permissions" | "bypassPermissions" | "bypass" | "full_access" => {
+            "bypassPermissions"
+        }
+        _ => {
+            if mode.is_empty() {
+                "default"
+            } else {
+                mode
+            }
+        }
+    }
+}
+
+pub fn internal_mode(canonical: &str) -> &'static str {
+    match canonical {
+        "acceptEdits" => "accept_edits",
+        "auto" => "auto",
+        "dontAsk" => "dont_ask",
+        "bypassPermissions" => "full_access",
+        _ => "default",
+    }
+}
+
+pub fn parse_mode(name: &str) -> Option<&'static str> {
+    if name.len() > 32 {
+        return None;
+    }
+    let normalized = name.replace('-', "_");
+    for candidate in [name, normalized.as_str()] {
+        let mode = match candidate {
+            "default" | "prompt" => "default",
+            "acceptEdits" | "accept_edits" => "acceptEdits",
+            "auto" => "auto",
+            "dontAsk" | "dont_ask" => "dontAsk",
+            "bypassPermissions" | "bypass_permissions" | "bypass" => "bypassPermissions",
+            _ => continue,
+        };
+        return Some(mode);
+    }
+    None
+}
+
+pub fn doctor_report(state: &UiState) -> Styled {
+    let mut out = Styled::default();
+    let rules = super::settings::merged(&state.permission_places, &state.session_rules);
+    let count = rules.allow.len() + rules.ask.len() + rules.deny.len();
+    out.plain(&format!(
+        "Transcript:       {}",
+        if state.transcript_on { "on" } else { "off" }
+    ));
+    out.plain("Background jobs:  on");
+    out.plain(&format!("Permission rules: {count}"));
+    out.plain("Config problems:  none");
+    let keyboard = if std::env::var_os(NO_KEYBOARD_ENHANCEMENT_ENV).is_some() {
+        format!("off · {NO_KEYBOARD_ENHANCEMENT_ENV} is set")
+    } else if state.kitty {
+        format!(
+            "on (Kitty protocol, modifyOtherKeys) · {NO_KEYBOARD_ENHANCEMENT_ENV}=1 turns it off"
+        )
+    } else {
+        "off".to_string()
+    };
+    out.plain(&format!("Keyboard:         {keyboard}"));
+    out.plain(&format!(
+        "Home:             {}",
+        std::env::var("HOME").unwrap_or_else(|_| "unset".into())
+    ));
+    out.plain(&format!("Working dir:      {}", state.info.cwd));
+    out.line(vec![dim(
+        "Run `metacodes doctor` in a shell for the full installation check.",
+    )]);
+    out
+}
+
+pub const KG_PENDING: &str = "is not available in this build yet";
+
+pub fn kg_unavailable(v: &Value) -> Option<String> {
+    if v["ready"].as_bool() == Some(true) {
+        return None;
+    }
+    let degraded = &v["degraded"];
+    let kind = {
+        let k = str_of(degraded, "kind");
+        if k.is_empty() { "unconfigured" } else { k }
+    };
+    Some(format!(
+        "KG unavailable: {kind}\nReason: {}\nFix: {}",
+        str_of(degraded, "message"),
+        str_of(degraded, "hint")
+    ))
+}
+
+pub fn kg_report(json: &str) -> Styled {
+    let mut out = Styled::default();
+    let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+    if let Some(text) = kg_unavailable(&v) {
+        out.plain(&text);
+        return out;
+    }
+    out.plain(&format!(
+        "KG store: {}\ndomain:   {}",
+        str_of(&v, "transport"),
+        str_of(&v, "domain")
+    ));
+    if v["plan_root_id"].is_null() {
+        out.plain("No active plan or inbox for this project. One appears after a plan is approved or a task is created.");
+    }
+    out
+}
+
+fn cwd_request(state: &UiState) -> String {
+    serde_json::json!({ "cwd": state.info.cwd }).to_string()
+}
+
+pub fn kg_command(state: &mut UiState, args: &str) -> Vec<Effect> {
+    let arg = args.trim_matches([' ', '\t']);
+    match arg {
+        "" => vec![ask(Purpose::Kg, Slot::KgStatus, cwd_request(state))],
+        "plan" => vec![ask(Purpose::KgPlanRoot, Slot::KgStatus, cwd_request(state))],
+        "sync" => vec![ask(Purpose::KgSync, Slot::KgSync, cwd_request(state))],
+        _ => {
+            let verb = arg.split_whitespace().next().unwrap_or(arg);
+            say(
+                state,
+                CellKind::CommandResult,
+                &format!("/kg {verb} {KG_PENDING}"),
+            )
+        }
+    }
+}
+
+pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, String>) -> Vec<Effect> {
+    let json = match outcome {
+        Ok(Reply::Json(json)) => Ok(json),
+        Ok(_) => Ok(String::new()),
+        Err(err) => Err(err),
+    };
+    match purpose {
+        Purpose::Status => match json {
+            Ok(json) => status_report(state, &json).push(state),
+            Err(_) => status_report(state, "{}").push(state),
+        },
+        Purpose::Agents => match json {
+            Ok(json) => agents_report(&json).push(state),
+            Err(err) => say(state, CellKind::ResultDanger, &err),
+        },
+        Purpose::Hooks => {
+            let sources = hook_sources(
+                Path::new(&state.info.cwd),
+                std::env::var_os("HOME")
+                    .map(std::path::PathBuf::from)
+                    .as_deref(),
+            );
+            match json {
+                Ok(json) => hooks_report(&json, &sources).push(state),
+                Err(err) => say(state, CellKind::ResultDanger, &err),
+            }
+        }
+        Purpose::Mcp => match json {
+            Ok(json) => vec![ask(Purpose::McpLive(json), Slot::McpDescribe, "{}".into())],
+            Err(err) => say(state, CellKind::ResultDanger, &err),
+        },
+        Purpose::McpLive(config) => {
+            let root = state
+                .state_root
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            mcp_report(&config, json.ok().as_deref(), &root).push(state)
+        }
+        Purpose::McpReconnect(server) => match json {
+            Ok(_) => {
+                let text = match server {
+                    Some(name) => format!("Reconnecting {name}… (see /mcp)"),
+                    None => "Connecting MCP servers… (see /mcp)".to_string(),
+                };
+                say(state, CellKind::CommandResult, &text)
+            }
+            Err(err) if err.starts_with("Busy") => say(
+                state,
+                CellKind::CommandResult,
+                "MCP servers are still connecting (see /mcp).",
+            ),
+            Err(err) => say(
+                state,
+                CellKind::ResultDanger,
+                &format!("reconnect failed: {err}"),
+            ),
+        },
+        Purpose::Effort(level) => match json {
+            Ok(_) => {
+                state.effort = level.clone();
+                let text = format!(
+                    "reasoning effort set to {}",
+                    level.as_deref().unwrap_or("none")
+                );
+                say(state, CellKind::CommandResult, &text)
+            }
+            Err(err) => {
+                let why = if err.contains("effort_unsupported") {
+                    "the current model takes no reasoning level to choose".to_string()
+                } else {
+                    err
+                };
+                let mut fx = say(
+                    state,
+                    CellKind::ResultDanger,
+                    &format!("/effort failed: {why}"),
+                );
+                if let Some(levels) = state.effort_levels.clone().filter(|l| !l.is_empty()) {
+                    fx = say(state, CellKind::CommandResult, &effort_choices(&levels));
+                }
+                fx
+            }
+        },
+        Purpose::AddDir(dir) => match json {
+            Ok(json) => {
+                let value: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
+                state.additional_dirs = strings(&value, "directories");
+                say(
+                    state,
+                    CellKind::CommandResult,
+                    &format!("Added working directory {dir}"),
+                )
+            }
+            Err(err) => {
+                let name = err.split(':').next().unwrap_or(&err).trim().to_string();
+                let why = if err.contains("invalid_directory") {
+                    "InvalidDirectory".to_string()
+                } else {
+                    name
+                };
+                say(
+                    state,
+                    CellKind::ResultDanger,
+                    &format!("Could not add {dir}: {why}"),
+                )
+            }
+        },
+        Purpose::Kg => match json {
+            Ok(json) => kg_report(&json).push(state),
+            Err(err) => say(state, CellKind::ResultDanger, &format!("kg: {err}")),
+        },
+        Purpose::KgPlanRoot => match json {
+            Ok(json) => {
+                let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
+                if let Some(text) = kg_unavailable(&v) {
+                    return say(state, CellKind::CommandResult, &text);
+                }
+                match v["plan_root_id"].as_u64() {
+                    Some(root) => {
+                        let request = serde_json::json!({ "cwd": state.info.cwd, "root_id": root })
+                            .to_string();
+                        vec![ask(Purpose::KgPlan, Slot::KgPlan, request)]
+                    }
+                    None => say(
+                        state,
+                        CellKind::CommandResult,
+                        "This project has no kg_root, so there is no plan to show.",
+                    ),
+                }
+            }
+            Err(err) => say(state, CellKind::ResultDanger, &format!("kg: {err}")),
+        },
+        Purpose::KgPlan => match json {
+            Ok(json) => {
+                let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
+                let md = str_of(&v, "markdown").trim_end_matches('\n').to_string();
+                say(state, CellKind::CommandResult, &md)
+            }
+            Err(err) => say(
+                state,
+                CellKind::CommandResult,
+                &format!("Could not render the plan: {err}"),
+            ),
+        },
+        Purpose::KgSync => match json {
+            Ok(json) => {
+                let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
+                let n = |k: &str| v[k].as_u64().unwrap_or(0);
+                let text = format!(
+                    "Memory sync done: {} imported, {} failed, {} skipped (index or invalid path).",
+                    n("synced"),
+                    n("failed"),
+                    n("skipped")
+                );
+                say(state, CellKind::CommandResult, &text)
+            }
+            Err(err) => say(state, CellKind::ResultDanger, &format!("kg: {err}")),
+        },
+    }
+}

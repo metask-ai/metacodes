@@ -1,15 +1,28 @@
+mod add_dir;
+mod agents_cmd;
 mod clear;
 mod compact;
 mod config;
 pub mod cost;
+mod doctor;
 mod edit;
+mod effort;
 mod exit;
 mod goal;
 mod help;
+mod hooks;
+mod kg;
+mod loop_cmd;
+pub mod macros;
+mod mcp;
+pub mod memory;
+mod mode;
 mod model;
 mod permissions;
 mod resume;
 mod retry;
+mod status;
+mod terminal_setup;
 mod transcript;
 
 use crate::app::Effect;
@@ -23,21 +36,34 @@ pub struct Command {
     pub run: fn(&mut UiState, &str) -> Vec<Effect>,
 }
 
-pub const STATUS_PENDING: &str = "/status is not available in this build yet";
-
 pub const REGISTRY: &[Command] = &[
+    add_dir::COMMAND,
+    agents_cmd::COMMAND,
     clear::COMMAND,
+    macros::COMMIT,
     compact::COMMAND,
     config::COMMAND,
     cost::COMMAND,
+    doctor::COMMAND,
     edit::COMMAND,
+    effort::COMMAND,
     exit::COMMAND,
     goal::COMMAND,
     help::COMMAND,
+    hooks::COMMAND,
+    macros::INIT,
+    kg::COMMAND,
+    loop_cmd::COMMAND,
+    mcp::COMMAND,
+    memory::COMMAND,
+    mode::COMMAND,
     model::COMMAND,
     permissions::COMMAND,
     resume::COMMAND,
     retry::COMMAND,
+    macros::REVIEW,
+    status::COMMAND,
+    terminal_setup::COMMAND,
     transcript::COMMAND,
 ];
 

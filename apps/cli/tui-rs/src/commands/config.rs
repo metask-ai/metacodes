@@ -15,7 +15,7 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
             Some(root) => root.join("config.json").display().to_string(),
             None => "No state root: HOME is not set.".to_string(),
         },
-        "" | "show" => super::STATUS_PENDING.to_string(),
+        "" | "show" => return vec![super::status::request()],
         _ => "Usage: /config [show|path]".to_string(),
     };
     state.push_result(&text);

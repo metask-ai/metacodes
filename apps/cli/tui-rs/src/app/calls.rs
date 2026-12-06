@@ -29,6 +29,13 @@ pub enum Ask {
     Goal(GoalCall),
     GoalRun(u32),
     GoalContinue,
+    LoopStatus,
+    Mode(Option<String>),
+    Slot {
+        purpose: super::reports::Purpose,
+        slot: crate::kernel::Slot,
+        request: String,
+    },
 }
 
 impl Ask {
@@ -43,11 +50,20 @@ impl Ask {
             Ask::Goal(goal) => Call::Goal(goal.clone()),
             Ask::GoalRun(_) => Call::Goal(GoalCall::Get),
             Ask::GoalContinue => Call::GoalContinue,
+            Ask::LoopStatus => Call::Goal(GoalCall::Get),
+            Ask::Mode(_) => Call::Json(crate::kernel::Slot::Describe, "{}".into()),
+            Ask::Slot { slot, request, .. } => Call::Json(*slot, request.clone()),
         }
     }
 }
 
 pub fn perform<K: Kernel + ?Sized>(kernel: &mut K, ask: Ask) -> Event {
+    if let Ask::Mode(Some(mode)) = &ask {
+        let result = kernel
+            .set_permission_mode(mode)
+            .map(|()| Reply::Json(String::new()));
+        return Event::KernelReply { ask, result };
+    }
     let result = kernel.call(&ask.call());
     Event::KernelReply { ask, result }
 }
@@ -286,6 +302,39 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
         },
         Ask::Goal(call) => super::goal::reply(state, &call, outcome),
         Ask::GoalRun(n) => super::goal::run_reply(state, n, outcome),
+        Ask::LoopStatus => match outcome {
+            Ok(Reply::Json(json)) => {
+                let goal = super::goal::decode(&json);
+                state.goal_status = goal.as_ref().map(|g| g.status.clone());
+                let text = super::goal::loop_status(state, goal.as_ref());
+                result(state, CellKind::CommandResult, &text)
+            }
+            Ok(_) => Vec::new(),
+            Err(err) => result(state, CellKind::ResultDanger, &err),
+        },
+        Ask::Mode(None) => {
+            let mode = match &outcome {
+                Ok(Reply::Json(json)) => serde_json::from_str::<serde_json::Value>(json)
+                    .ok()
+                    .and_then(|v| v["permission_mode"].as_str().map(str::to_string))
+                    .unwrap_or_else(|| state.info.permission_mode.clone()),
+                _ => state.info.permission_mode.clone(),
+            };
+            let text = format!("permission mode: {}", super::reports::canonical_mode(&mode));
+            result(state, CellKind::CommandResult, &text)
+        }
+        Ask::Mode(Some(mode)) => match outcome {
+            Ok(_) => {
+                state.info.permission_mode = super::reports::internal_mode(&mode).to_string();
+                let text = format!(
+                    "permission mode → {}",
+                    super::reports::canonical_mode(&mode)
+                );
+                result(state, CellKind::CommandResult, &text)
+            }
+            Err(err) => result(state, CellKind::ResultDanger, &err),
+        },
+        Ask::Slot { purpose, .. } => super::reports::reply(state, purpose, outcome),
         Ask::GoalContinue => match outcome {
             Ok(_) => {
                 state.start_generating();

@@ -68,6 +68,10 @@ impl Transcript {
         &self.cells
     }
 
+    pub fn cells_mut(&mut self) -> &mut [Cell] {
+        &mut self.cells
+    }
+
     pub fn anchor(&self) -> Option<Anchor> {
         self.anchor
     }

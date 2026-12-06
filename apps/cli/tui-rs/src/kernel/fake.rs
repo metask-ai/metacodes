@@ -264,6 +264,7 @@ pub struct FakeKernel {
     pub compact_report: Option<super::CompactReport>,
     pub goal: Option<serde_json::Value>,
     pub state_root: Option<std::path::PathBuf>,
+    pub json: std::collections::HashMap<super::Slot, Result<String, String>>,
 }
 
 impl FakeKernel {
@@ -304,6 +305,7 @@ impl FakeKernel {
             compact_report: None,
             goal: None,
             state_root: None,
+            json: std::collections::HashMap::new(),
         };
         if kernel.pace == Pace::Instant {
             kernel.run_until_blocked();
@@ -794,6 +796,11 @@ impl Kernel for FakeKernel {
                 None => Err("InvalidArgument: session_not_found".into()),
             },
             Call::Goal(goal) => self.goal_call(goal),
+            Call::Json(slot, _) => match self.json.get(slot) {
+                Some(Ok(json)) => Ok(Reply::Json(json.clone())),
+                Some(Err(err)) => Err(err.clone()),
+                None => Err("Unsupported".into()),
+            },
             Call::GoalContinue => {
                 if self.goal.as_ref().and_then(|g| g["status"].as_str()) != Some("active") {
                     return Err("GoalConflict: GoalNotActive".into());

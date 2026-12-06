@@ -787,6 +787,10 @@ impl Kernel for RealKernel {
         Some(self.config.state_dir.clone())
     }
 
+    fn spawn(&mut self, command: &mut Command) -> std::io::Result<Child> {
+        spawn_locked(command)
+    }
+
     fn list_tasks(&mut self) -> Option<String> {
         let call = self.api.jobs().list_tasks()?;
         let mut out = self.api.owned_buffer();
@@ -1120,6 +1124,7 @@ impl RealKernel {
                 Ok(Reply::Messages(self.read_session(id)))
             }
             Call::Goal(goal) => self.goal(goal),
+            Call::Json(slot, request) => self.slot_json(*slot, request).map(Reply::Json),
             Call::GoalContinue => {
                 self.start_run(raw::METASK_AGENTCORE_RUN_INPUT_GOAL_CONTINUATION, "")
                     .map_err(|detail| KernelError {
@@ -1128,6 +1133,157 @@ impl RealKernel {
                     })?;
                 Ok(Reply::Done)
             }
+        }
+    }
+
+    fn session_query(
+        &self,
+        call: unsafe extern "C" fn(
+            *mut raw::metask_agentcore_session,
+            *mut raw::metask_agentcore_owned_bytes_v1,
+            *mut raw::metask_agentcore_owned_bytes_v1,
+        ) -> u32,
+    ) -> Result<String, KernelError> {
+        let mut out = self.api.owned_buffer();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe { call(self.session, out.as_mut_ptr(), error.as_mut_ptr()) };
+        check(status, &error)?;
+        Ok(buffer_text(&out))
+    }
+
+    fn runtime_query(
+        &self,
+        call: unsafe extern "C" fn(
+            *mut raw::metask_agentcore_runtime,
+            *mut raw::metask_agentcore_owned_bytes_v1,
+            *mut raw::metask_agentcore_owned_bytes_v1,
+        ) -> u32,
+    ) -> Result<String, KernelError> {
+        let mut out = self.api.owned_buffer();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe { call(self.runtime.raw, out.as_mut_ptr(), error.as_mut_ptr()) };
+        check(status, &error)?;
+        Ok(buffer_text(&out))
+    }
+
+    fn session_json(
+        &self,
+        call: unsafe extern "C" fn(
+            *mut raw::metask_agentcore_session,
+            raw::metask_agentcore_bytes_view_v1,
+            *mut raw::metask_agentcore_owned_bytes_v1,
+            *mut raw::metask_agentcore_owned_bytes_v1,
+        ) -> u32,
+        request: &str,
+    ) -> Result<String, KernelError> {
+        let mut out = self.api.owned_buffer();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe {
+            call(
+                self.session,
+                view(request),
+                out.as_mut_ptr(),
+                error.as_mut_ptr(),
+            )
+        };
+        check(status, &error)?;
+        Ok(buffer_text(&out))
+    }
+
+    fn slot_json(&mut self, slot: super::Slot, request: &str) -> Result<String, KernelError> {
+        use super::Slot;
+        let control = self.api.session_control();
+        match slot {
+            Slot::Describe => self.session_query(
+                control
+                    .describe()
+                    .ok_or_else(|| Self::missing("describe"))?,
+            ),
+            Slot::SetReasoningEffort => self.session_json(
+                control
+                    .set_reasoning_effort()
+                    .ok_or_else(|| Self::missing("set_reasoning_effort"))?,
+                request,
+            ),
+            Slot::SetAdditionalDirectories => self.session_json(
+                control
+                    .set_additional_directories()
+                    .ok_or_else(|| Self::missing("set_additional_directories"))?,
+                request,
+            ),
+            Slot::ReloadHooks => self.session_json(
+                control
+                    .reload_hooks()
+                    .ok_or_else(|| Self::missing("reload_hooks"))?,
+                request,
+            ),
+            Slot::Agents => self.runtime_json(
+                self.api
+                    .agents()
+                    .list()
+                    .ok_or_else(|| Self::missing("agents list"))?,
+                request,
+            ),
+            Slot::McpDescribe => self.runtime_query(
+                self.api
+                    .mcp()
+                    .describe()
+                    .ok_or_else(|| Self::missing("mcp describe"))?,
+            ),
+            Slot::McpConfiguration => self.runtime_json(
+                self.api
+                    .mcp()
+                    .list_configuration()
+                    .ok_or_else(|| Self::missing("mcp list_configuration"))?,
+                request,
+            ),
+            Slot::McpConnect => self.runtime_json(
+                self.api
+                    .mcp()
+                    .connect_configured()
+                    .ok_or_else(|| Self::missing("mcp connect_configured"))?,
+                request,
+            ),
+            Slot::AuthStatus => self.runtime_query(
+                self.api
+                    .auth()
+                    .status()
+                    .ok_or_else(|| Self::missing("auth status"))?,
+            ),
+            Slot::AuthLogout => self.runtime_json(
+                self.api
+                    .auth()
+                    .logout()
+                    .ok_or_else(|| Self::missing("auth logout"))?,
+                request,
+            ),
+            Slot::Providers => self.runtime_query(
+                self.api
+                    .provider()
+                    .list()
+                    .ok_or_else(|| Self::missing("provider list"))?,
+            ),
+            Slot::KgStatus => self.runtime_json(
+                self.api
+                    .kg()
+                    .status()
+                    .ok_or_else(|| Self::missing("kg status"))?,
+                request,
+            ),
+            Slot::KgPlan => self.runtime_json(
+                self.api
+                    .kg()
+                    .plan_view()
+                    .ok_or_else(|| Self::missing("kg plan_view"))?,
+                request,
+            ),
+            Slot::KgSync => self.runtime_json(
+                self.api
+                    .kg()
+                    .sync()
+                    .ok_or_else(|| Self::missing("kg sync"))?,
+                request,
+            ),
         }
     }
 

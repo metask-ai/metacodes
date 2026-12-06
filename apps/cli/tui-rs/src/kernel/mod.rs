@@ -148,6 +148,25 @@ pub enum Call {
     Resume(String),
     Goal(GoalCall),
     GoalContinue,
+    Json(Slot, String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Slot {
+    Describe,
+    SetReasoningEffort,
+    SetAdditionalDirectories,
+    ReloadHooks,
+    Agents,
+    McpDescribe,
+    McpConfiguration,
+    McpConnect,
+    AuthStatus,
+    AuthLogout,
+    Providers,
+    KgStatus,
+    KgPlan,
+    KgSync,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -230,5 +249,41 @@ pub trait Kernel {
     }
     fn state_root(&self) -> Option<std::path::PathBuf> {
         None
+    }
+    fn spawn(
+        &mut self,
+        command: &mut std::process::Command,
+    ) -> std::io::Result<std::process::Child> {
+        command.spawn()
+    }
+}
+
+pub const CLI_BIN_ENV: &str = "METACODES_TUI_CLI";
+
+pub fn run_cli<K: Kernel + ?Sized>(
+    kernel: &mut K,
+    args: &[String],
+    state_root: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let program = std::env::var_os(CLI_BIN_ENV).unwrap_or_else(|| "metacodes".into());
+    let mut command = std::process::Command::new(&program);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some(root) = state_root {
+        command.env("METACODES_HOME", root);
+    }
+    let child = kernel
+        .spawn(&mut command)
+        .map_err(|e| format!("{}: {e}", program.to_string_lossy()))?;
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    if output.status.success() {
+        Ok(text)
+    } else {
+        Err(text)
     }
 }
