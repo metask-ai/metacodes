@@ -12,6 +12,39 @@ fn screen_has(s: &Session, needle: &str) -> bool {
     s.lines().iter().any(|l| l.contains(needle))
 }
 
+fn boxed_text(lines: &[String]) -> String {
+    lines
+        .iter()
+        .filter_map(|l| {
+            let inner = l.trim_start().strip_prefix('│')?;
+            let inner = inner.trim_end();
+            let inner = inner.strip_suffix('│').unwrap_or(inner);
+            Some(
+                inner
+                    .strip_prefix(' ')
+                    .unwrap_or(inner)
+                    .trim_end()
+                    .to_string(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_path_folded_inside_a_box_reads_whole() {
+    let lines: Vec<String> = [
+        "╭─ Permission required ───────────",
+        "│ Write                                                            │",
+        "│ {\"content\":\"from the tui\\n\",\"file_path\":\"/tmp/.tmpUjgwxr/note.tx │",
+        "│ t\"}                                                              │",
+        "╰──────────────────────────────────",
+    ]
+    .map(str::to_string)
+    .to_vec();
+    assert!(!lines.iter().any(|l| l.contains("note.txt")));
+    assert!(boxed_text(&lines).contains("\"file_path\":\"/tmp/.tmpUjgwxr/note.txt\"}"));
+}
+
 fn kernel_spawn(
     provider: &MockProvider,
     state: &std::path::Path,
@@ -88,7 +121,11 @@ fn real_kernel_conversation_with_permission_through_the_ui() {
     s.send(ENTER);
     s.wait_for("permission box", |s| s.status().contains("dialog"));
     assert!(screen_has(&s, "Permission required"), "{}", s.dump());
-    assert!(screen_has(&s, "note.txt"), "{}", s.dump());
+    assert!(
+        boxed_text(&s.lines()).contains(&target.display().to_string()),
+        "{}",
+        s.dump()
+    );
     assert!(!target.exists());
     std::thread::sleep(std::time::Duration::from_millis(450));
     s.send(b"y");
