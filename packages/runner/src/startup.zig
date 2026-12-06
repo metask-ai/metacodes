@@ -486,12 +486,11 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
     frontend.vtable.startKernel(allocator, &config, quiet_stderr);
     if (quiet_stderr) warnLocalConfig(allocator, &local_config, .log);
     // The REPL shows its prompt while MCP servers connect and TinyKG comes
-    // up, and joins both before its first request; every other frontend
-    // waits for them in App.init.
-    if (interactive_tui) {
-        config.mcp_connect = .disabled;
-        config.kg_connect = .first_request;
-    }
+    // up, and joins both before its first request. The REPL, --web and serve
+    // run on an AgentCore Session, which connects the configured MCP servers
+    // itself; every other frontend waits for them in App.init.
+    if (interactive_tui) config.kg_connect = .first_request;
+    if (interactive_tui or config.web_port != null or config.serve_port != null) config.mcp_connect = .disabled;
 
     // Introspection builds the same App/Plugin snapshot but cannot issue a
     // provider request, so it neither requires credentials nor consumes the

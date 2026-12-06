@@ -5,7 +5,7 @@ const agent_panel = @import("agent_panel.zig");
 const task_panel = @import("task_panel.zig");
 const sync = @import("platform").sync;
 const transcript = @import("transcript.zig");
-const mcp_status = @import("mcp_status.zig");
+const mcp_status = @import("../mcp_status.zig");
 const transcript_viewer = @import("transcript_viewer.zig");
 const Theme = @import("tui/theme.zig").Theme;
 

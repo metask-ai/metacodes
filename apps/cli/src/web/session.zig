@@ -27,6 +27,7 @@ const kernel_runtime = @import("../kernel_runtime.zig");
 const permission_rules = @import("../permission_rules.zig");
 const session_open = @import("../session_open.zig");
 const model_switch = @import("../model_switch.zig");
+const mcp_status = @import("../mcp_status.zig");
 const sync = @import("platform").sync;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const journal_mod = @import("metacodes-base").util.event_journal;
@@ -681,6 +682,19 @@ pub const WebAbi = struct {
         self.permission_mode = self.session.permission_mode;
     }
 
+    fn followMcp(self: *WebAbi, app: *app_mod.App) void {
+        if (!kernelOwnsMcp(app)) return;
+        var client: mcp_status.Client = .{ .api = self.session.api, .runtime = self.session.runtime, .workspace_root = self.session.workspace_root };
+        client.follow(self.gpa, app.additionalDirs()) catch |err| switch (err) {
+            error.Busy => {},
+            else => {
+                const why = client.lastRefusal();
+                log.warn("mcp", "MCP servers were not checked for changes: {s}", .{if (why.len > 0) why else @errorName(err)});
+            },
+        };
+        waitForMcp(&client, self.gpa, &app.abort);
+    }
+
     fn follow(self: *WebAbi, app: *app_mod.App) abi_session.Error!void {
         const target: model_switch.Target = .{ .route = session_open.route(app) catch return error.Refused, .effort = self.effort };
         if (!self.route.matches(target)) {
@@ -739,17 +753,45 @@ const RunPolicy = struct {
     project_instructions: bool = true,
     session_start_date: bool = true,
     defer_mcp_tools: bool = true,
+    configured_mcp: bool,
     harnessmm: bool,
     rsi: bool,
     request_overrides: session_open.RequestOverrides,
     host_command: []const u8,
 };
 
-fn runPolicyJson(app: *app_mod.App, gpa: std.mem.Allocator) error{OutOfMemory}![]u8 {
+fn kernelOwnsMcp(app: *const app_mod.App) bool {
+    return app.config.mcp_connect == .disabled;
+}
+
+fn mcpSettled(client: *mcp_status.Client, gpa: std.mem.Allocator) bool {
+    var status = client.read(gpa) catch return true;
+    defer status.deinit();
+    return status.ready();
+}
+
+fn waitForMcp(client: *mcp_status.Client, gpa: std.mem.Allocator, abort: *const AbortSignal) void {
+    while (!abort.isAborted() and !mcpSettled(client, gpa)) time.sleepMs(20);
+}
+
+fn connectMcp(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_runtime.Started) bool {
+    if (!kernelOwnsMcp(app)) return false;
+    var client: mcp_status.Client = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = session_open.workspaceRoot(app) };
+    client.connect(gpa, null) catch |err| {
+        const why = client.lastRefusal();
+        log.warn("mcp", "the configured MCP servers were not connected: {s}", .{if (why.len > 0) why else @errorName(err)});
+        return false;
+    };
+    waitForMcp(&client, gpa, &app.abort);
+    return true;
+}
+
+fn runPolicyJson(app: *app_mod.App, gpa: std.mem.Allocator, configured_mcp: bool) error{OutOfMemory}![]u8 {
     const stall = @import("metacodes-internal").core.stall_gate.modeFor(app.config.stall_gate, .interactive);
     const policy: RunPolicy = .{
         .stall_gate = if (stall) |mode| .{ .mode = @tagName(mode) } else null,
         .progress_updates_observe = app.config.progress_updates_observe,
+        .configured_mcp = configured_mcp,
         .harnessmm = app.config.harnessmm,
         .rsi = app.config.rsi,
         .request_overrides = session_open.requestOverrides(app),
@@ -763,7 +805,7 @@ pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_
     errdefer if (!transferred) {
         host.release(host.callbacks.ctx);
     };
-    const policy = try runPolicyJson(app, gpa);
+    const policy = try runPolicyJson(app, gpa, connectMcp(app, gpa, kernel));
     defer gpa.free(policy);
     const rules = permission_rules.Rules.fromApp(gpa, app) catch |err| {
         switch (err) {
@@ -803,6 +845,7 @@ pub fn startAbiSubmission(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_
         journalRejected(wb, submission, abi.session.lastRefusal());
         return false;
     };
+    abi.followMcp(app);
     wb.beginRunAt(run_id);
     wb.journalHost(.{ .user_message = .{ .run_id = run_id, .text = submission.text } });
     return true;

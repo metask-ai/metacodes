@@ -973,6 +973,23 @@ test "L2 web ABI session: a Skill installed for the user is offered to the model
     try std.testing.expect(fx.providerSaw("WEB_SKILL_SENTINEL"));
 }
 
+test "L2 web ABI session: a configured MCP server is connected through the Session and its tools are offered to the model" {
+    const mock_mcp = "zig-out/bin/mock_mcp_server";
+    if (!pfs.exists(mock_mcp)) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = pfs.getCwd(&cwd_buffer) orelse return error.TestNoCwd;
+    const servers = try std.fmt.allocPrint(a, "{{\"mcpServers\":{{\"webmock\":{{\"command\":\"{s}/{s}\"}}}}}}", .{ cwd, mock_mcp });
+    defer a.free(servers);
+    try fx.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = servers });
+    fx.app.config.mcp_connect = .disabled;
+    try runOneWebMessage(&fx);
+    try std.testing.expect(fx.providerSaw("mcp__webmock__"));
+}
+
 test "L2 web ABI commands: edit rewinds the real history and a refused edit starts no run" {
     const a = std.testing.allocator;
     var fx: AppFixture = undefined;
