@@ -1,3 +1,6 @@
+mod catalog;
+pub mod complete;
+pub mod history;
 mod key_hint;
 #[allow(dead_code, clippy::all)]
 mod paste_burst;

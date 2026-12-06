@@ -87,6 +87,15 @@ pub struct ThinkingDiscarded {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct InputAdopted {
+    pub input_id: u64,
+    #[serde(default)]
+    pub sequence: u64,
+    #[serde(default)]
+    pub turn: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct RetryNotice {
     pub attempt: u32,
     pub max: u32,
@@ -301,6 +310,7 @@ pub enum CoreEvent {
     EnvironmentFault(EnvironmentFault),
     AgentLifecycle(AgentLifecycle),
     TasksChanged(TasksChanged),
+    InputAdopted(InputAdopted),
     Other(String),
 }
 
@@ -341,6 +351,7 @@ impl CoreEvent {
             "environment_fault" => CoreEvent::EnvironmentFault(de(data)?),
             "agent_lifecycle" => CoreEvent::AgentLifecycle(de(data)?),
             "tasks_changed" => CoreEvent::TasksChanged(TasksChanged::from_value(data)?),
+            "input_adopted" => CoreEvent::InputAdopted(de(data)?),
             _ => CoreEvent::Other(tag),
         })
     }

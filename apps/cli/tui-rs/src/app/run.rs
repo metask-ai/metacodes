@@ -40,6 +40,7 @@ pub struct RunOptions {
     pub debug_keys: bool,
     pub verbose: bool,
     pub state_dir: Option<String>,
+    pub history_path: Option<std::path::PathBuf>,
 }
 
 enum Incoming {
@@ -79,6 +80,9 @@ where
     let size = terminal.size()?;
     let mut state = UiState::new(kernel.session_info(), size.width, size.height);
     super::replay(&mut state, &kernel.saved_messages());
+    if let Some(path) = &options.history_path {
+        state.history = crate::composer::history::load(path);
+    }
     state.debug_keys = options.debug_keys;
     state.verbose = options.verbose;
     state.in_tmux = std::env::var_os("TMUX").is_some();
@@ -194,6 +198,9 @@ where
 
     if state.is_generating() {
         kernel.abort();
+    }
+    if let Some(path) = &options.history_path {
+        let _ = crate::composer::history::save(path, &state.history);
     }
     let width = state.width;
     titles.write(&mut terminal, title::RESTORE)?;
@@ -326,6 +333,10 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
             if let Err(err) = kernel.run_input(&text) {
                 write_stderr_from_thread(format!("metacodes-tui: run failed: {err}"));
             }
+        }
+        Effect::SubmitInput { local, text } => {
+            let input_id = kernel.submit_input(&text).ok();
+            return Some(Event::InputSubmitted { local, input_id });
         }
         Effect::Abort => kernel.abort(),
         Effect::Answer(response) => kernel.answer(response),

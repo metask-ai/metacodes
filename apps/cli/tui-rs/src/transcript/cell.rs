@@ -20,6 +20,7 @@ pub enum CellKind {
     Error,
     Notice,
     Warning,
+    WarnMark,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +144,7 @@ impl Cell {
             CellKind::Thinking | CellKind::Notice => plain_lines(&self.text, theme::dim()),
             CellKind::Error => plain_lines(&self.text, theme::danger()),
             CellKind::Warning => plain_lines(&self.text, theme::warn()),
+            CellKind::WarnMark => hanging(&self.text, "⏺ ", theme::warn(), Style::default()),
             CellKind::CommandResult => gutter(&self.text, Style::default()),
             CellKind::Tool => self.tool_lines(width),
             CellKind::Banner => self.banner_lines(width),

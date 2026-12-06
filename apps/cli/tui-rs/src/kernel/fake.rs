@@ -13,6 +13,7 @@ use super::UiRequest;
 use super::UiResponse;
 use super::event::AskQuestion;
 use super::event::Disposition;
+use super::event::InputAdopted;
 use super::event::PermissionChoice;
 use super::event::PermissionRequest;
 use super::event::PermissionTool;
@@ -54,6 +55,7 @@ pub enum Step {
     },
     Ask(Vec<AskQuestion>),
     AwaitInput,
+    Adopt,
     End {
         outcome: RunOutcome,
         error: Option<String>,
@@ -159,6 +161,7 @@ impl Script {
                     }
                 }
                 "notice" => Step::Notice(unescape(rest)),
+                "adopt" => Step::Adopt,
                 "tasks" => Step::Tasks(rest.to_string()),
                 "event" => Step::Event(CoreEvent::decode(rest).map_err(|e| err(&e))?),
                 "stderr" => Step::Stderr(unescape(rest)),
@@ -242,6 +245,9 @@ pub struct FakeKernel {
     pub inputs: Vec<String>,
     tasks_json: Option<String>,
     pub answers: Vec<UiResponse>,
+    pub submitted: Vec<(u64, String)>,
+    next_input_id: u64,
+    adopted: u64,
 }
 
 impl FakeKernel {
@@ -263,6 +269,9 @@ impl FakeKernel {
             inputs: Vec::new(),
             tasks_json: None,
             answers: Vec::new(),
+            submitted: Vec::new(),
+            next_input_id: 1,
+            adopted: 0,
         };
         if kernel.pace == Pace::Instant {
             kernel.run_until_blocked();
@@ -423,12 +432,23 @@ impl FakeKernel {
             } => {
                 self.close_segment(Disposition::Final);
                 self.run_active = false;
+                self.submitted.clear();
                 self.send(KernelMsg::RunEnded(match stop {
                     Some(stop) => RunEnd::stopped(stop, turns, tool_calls),
                     None => RunEnd::new(outcome, error),
                 }));
             }
             Step::Notice(text) => self.send(KernelMsg::Script(ScriptAction::Notice(text))),
+            Step::Adopt => {
+                for (input_id, _) in std::mem::take(&mut self.submitted) {
+                    self.adopted += 1;
+                    self.send(KernelMsg::Event(CoreEvent::InputAdopted(InputAdopted {
+                        input_id,
+                        sequence: self.adopted,
+                        turn: 2,
+                    })));
+                }
+            }
             Step::Event(event) => self.send(KernelMsg::Event(event)),
             Step::Tasks(json) => {
                 self.tasks_json = Some(json);
@@ -479,6 +499,7 @@ impl Kernel for FakeKernel {
             self.resume();
         } else if !self.remaining() {
             self.run_active = false;
+            self.submitted.clear();
             self.send(KernelMsg::RunEnded(RunEnd::new(
                 RunOutcome::Completed,
                 None,
@@ -487,9 +508,14 @@ impl Kernel for FakeKernel {
         Ok(())
     }
 
-    fn submit_input(&mut self, text: &str) -> Result<(), String> {
-        self.inputs.push(text.to_string());
-        Ok(())
+    fn submit_input(&mut self, text: &str) -> Result<u64, String> {
+        if !self.run_active {
+            return Err("InvalidState".to_string());
+        }
+        let id = self.next_input_id;
+        self.next_input_id += 1;
+        self.submitted.push((id, text.to_string()));
+        Ok(id)
     }
 
     fn abort(&mut self) {
@@ -500,6 +526,7 @@ impl Kernel for FakeKernel {
         self.blocked = Blocked::No;
         self.pending_request = None;
         self.run_active = false;
+        self.submitted.clear();
         while self.next < self.script.steps.len()
             && !matches!(
                 self.script.steps[self.next],

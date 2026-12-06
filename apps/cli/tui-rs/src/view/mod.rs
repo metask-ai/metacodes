@@ -17,6 +17,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::Phase;
 use crate::app::UiState;
+use crate::composer::complete;
 use crate::text::truncate_to_width;
 use crate::transcript::tool_card;
 
@@ -36,6 +37,7 @@ pub struct Areas {
     pub top_rule: Rect,
     pub input: Rect,
     pub bottom_rule: Rect,
+    pub menu: Rect,
     pub status: Rect,
     pub dialog: Rect,
 }
@@ -55,6 +57,7 @@ pub fn layout(state: &UiState) -> Areas {
             top_rule: empty,
             input: empty,
             bottom_rule: empty,
+            menu: empty,
             status: empty,
             dialog: Rect::new(0, transcript_h, width, dialog_h),
         };
@@ -66,8 +69,10 @@ pub fn layout(state: &UiState) -> Areas {
         .clamp(1, MAX_INPUT_ROWS);
     let fixed = 3u16;
     let input_rows = wanted.min(height.saturating_sub(fixed).max(1));
+    let menu_rows =
+        (menu_lines(state, width).len() as u16).min(height.saturating_sub(fixed + input_rows + 1));
     let notice_rows = u16::from(state.above_box_notice().is_some());
-    let below = input_rows + fixed;
+    let below = input_rows + fixed + menu_rows;
     let activity_wanted = activity_lines(state, width).len() as u16 + notice_rows;
     let activity_rows = activity_wanted.min(height.saturating_sub(below + 1));
     let transcript_h = height.saturating_sub(below + activity_rows);
@@ -84,6 +89,8 @@ pub fn layout(state: &UiState) -> Areas {
     y += input_rows;
     let bottom_rule = Rect::new(0, y, width, 1);
     y += 1;
+    let menu = Rect::new(0, y, width, menu_rows);
+    y += menu_rows;
     let status = Rect::new(0, y, width, 1);
     Areas {
         transcript,
@@ -92,6 +99,7 @@ pub fn layout(state: &UiState) -> Areas {
         top_rule,
         input,
         bottom_rule,
+        menu,
         status,
         dialog: Rect::new(0, height, width, 0),
     }
@@ -154,9 +162,96 @@ fn render_body(state: &UiState, frame: &mut Frame) {
             frame.set_cursor_position(Position::new(x, y));
         }
     }
+    let menu = menu_lines(state, state.width);
+    draw_lines(frame.buffer_mut(), areas.menu.intersection(area), &menu);
     let status = areas.status.intersection(area);
     let footer = footer_line(state);
     draw_lines(frame.buffer_mut(), status, &[footer]);
+}
+
+fn clip(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if text.width() <= max {
+        return text.to_string();
+    }
+    format!("{}…", truncate_to_width(text, max - 1))
+}
+
+pub fn menu_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
+    let slash = state.slash_menu();
+    if !slash.is_empty() {
+        return slash_menu_lines(&slash, state.menu_sel, width);
+    }
+    let at = state.at_menu();
+    at.iter()
+        .take(complete::AT_MENU_MAX_ROWS)
+        .enumerate()
+        .map(|(i, cand)| {
+            let style = if i == state.menu_sel {
+                theme::accent()
+            } else {
+                theme::dim()
+            };
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled(format!("+ {cand}"), style),
+            ])
+        })
+        .collect()
+}
+
+fn slash_menu_lines(
+    matches: &[&complete::SlashCmd],
+    selected: usize,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let total = matches.len();
+    let selected = selected.min(total - 1);
+    let (first, last) = complete::menu_window(total, selected, complete::SLASH_MENU_MAX_ROWS);
+    let cols = if width > 4 { width as usize } else { 80 };
+    let mut name_col = 14;
+    for cmd in &matches[first..last] {
+        let hint = if cmd.hint.is_empty() {
+            0
+        } else {
+            1 + cmd.hint.width()
+        };
+        name_col = name_col.max((cmd.name.width() + hint + 2).min(32));
+    }
+    let desc_col = 2 + name_col;
+    let mut out = Vec::new();
+    for (index, cmd) in matches.iter().enumerate().take(last).skip(first) {
+        let name_style = if index == selected {
+            theme::accent()
+        } else {
+            theme::dim()
+        };
+        let mut spans = vec![Span::raw("  ")];
+        let name = clip(cmd.name, 30);
+        let mut used = 2 + name.width();
+        spans.push(Span::styled(name, name_style));
+        if !cmd.hint.is_empty() && used + 2 < desc_col {
+            let hint = clip(cmd.hint, desc_col - used - 2);
+            used += 1 + hint.width();
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(hint, theme::dim()));
+        }
+        if used >= desc_col {
+            spans.push(Span::raw(" "));
+            used += 1;
+        }
+        if used < desc_col {
+            spans.push(Span::raw(" ".repeat(desc_col - used)));
+            used = desc_col;
+        }
+        if cols > used + 4 {
+            spans.push(Span::styled(clip(cmd.desc, cols - used - 2), theme::dim()));
+        }
+        out.push(Line::from(spans));
+    }
+    out
 }
 
 pub fn rule_width(cols: u16) -> u16 {
@@ -285,8 +380,8 @@ fn generating_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
         }
     }
     let shown = state.queued.len().min(QUEUE_PREVIEW_ROWS);
-    for text in &state.queued[..shown] {
-        let first = text.lines().next().unwrap_or("");
+    for q in &state.queued[..shown] {
+        let first = q.text.lines().next().unwrap_or("");
         let room = (width as usize).saturating_sub(3);
         out.push(Line::styled(
             format!(" ⏳ {}", truncate_to_width(first, room)),

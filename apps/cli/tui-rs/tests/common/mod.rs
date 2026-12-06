@@ -514,6 +514,16 @@ impl Driver {
                 Effect::RunInput(text) => {
                     let _ = self.kernel.run_input(&text);
                 }
+                Effect::SubmitInput { local, text } => {
+                    let input_id = self.kernel.submit_input(&text).ok();
+                    let now = self.state.clock;
+                    let fx = metacodes_tui::app::dispatch(
+                        &mut self.state,
+                        metacodes_tui::app::Event::InputSubmitted { local, input_id },
+                        now,
+                    );
+                    self.apply(fx);
+                }
                 Effect::Abort => self.kernel.abort(),
                 Effect::Answer(r) => self.kernel.answer(r),
                 Effect::NewSession => {

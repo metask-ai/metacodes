@@ -269,8 +269,18 @@ fn messages_typed_during_a_reply_queue_and_run_after_it() {
     let mut d = driver("user q\nassistant a\n");
     d.advance(2);
     let fx = type_and_submit(&mut d, "next one");
-    assert_eq!(fx, vec![Effect::Redraw]);
-    assert_eq!(d.state.queued, vec!["next one".to_string()]);
+    assert_eq!(
+        fx,
+        vec![
+            Effect::SubmitInput {
+                local: 1,
+                text: "next one".into()
+            },
+            Effect::Redraw
+        ]
+    );
+    let queued: Vec<&str> = d.state.queued.iter().map(|q| q.text.as_str()).collect();
+    assert_eq!(queued, vec!["next one"]);
     let lines: Vec<String> = view::activity_lines(&d.state, 80)
         .iter()
         .map(|l| l.to_string())
@@ -351,7 +361,10 @@ fn slash_commands_run_from_the_registry() {
     assert_eq!(fx, vec![Effect::Redraw]);
     assert_eq!(
         last(&d),
-        (CellKind::Assistant, "Unknown command: /nope".into())
+        (
+            CellKind::WarnMark,
+            "Unknown command: /nope. Did you mean /mode?".into()
+        )
     );
 
     let fx = type_and_submit(&mut d, "/clear");
@@ -366,10 +379,11 @@ fn slash_commands_run_from_the_registry() {
 }
 
 #[test]
-fn a_lone_slash_goes_to_the_model() {
+fn a_lone_slash_and_enter_pick_the_first_menu_entry() {
     let mut d = driver("");
     let fx = type_and_submit(&mut d, "/");
-    assert_eq!(fx, vec![Effect::RunInput("/".into()), Effect::RedrawNow]);
+    assert_eq!(fx, vec![Effect::Redraw]);
+    assert_eq!(d.state.composer.text(), "/add-dir ");
 }
 
 fn permission_driver(step: &str) -> Driver {

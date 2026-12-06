@@ -33,9 +33,12 @@ pub fn dispatch(state: &mut UiState, line: &str) -> Option<Vec<Effect>> {
         None => (rest, ""),
     };
     let Some(command) = find(verb) else {
-        state
-            .transcript
-            .push(CellKind::Assistant, &format!("Unknown command: /{verb}"));
+        let head = format!("/{verb}");
+        let text = match closest_command(&head) {
+            Some(suggestion) => format!("Unknown command: {head}. Did you mean {suggestion}?"),
+            None => format!("Unknown command: {head}"),
+        };
+        state.transcript.push(CellKind::WarnMark, &text);
         state.transcript.scroll_to_bottom();
         return Some(vec![Effect::Redraw]);
     };
@@ -45,6 +48,56 @@ pub fn dispatch(state: &mut UiState, line: &str) -> Option<Vec<Effect>> {
         return Some(vec![Effect::Redraw]);
     }
     Some(run(state, trimmed, command.run, args))
+}
+
+pub fn closest_command(query: &str) -> Option<String> {
+    let needle = query.strip_prefix('/')?;
+    if needle.is_empty() {
+        return None;
+    }
+    let mut best = None;
+    let mut best_distance = 3;
+    for command in crate::composer::complete::TABLE {
+        if command.hidden {
+            continue;
+        }
+        let Some(distance) = edit_distance(needle, &command.name[1..]) else {
+            continue;
+        };
+        if distance == 0 || distance >= best_distance || distance >= needle.len() {
+            continue;
+        }
+        best = Some(command.name.to_string());
+        best_distance = distance;
+    }
+    best
+}
+
+pub fn edit_distance(a: &str, b: &str) -> Option<usize> {
+    const MAX: usize = 48;
+    let a: Vec<u8> = a.bytes().map(|c| c.to_ascii_lowercase()).collect();
+    let b: Vec<u8> = b.bytes().map(|c| c.to_ascii_lowercase()).collect();
+    if a.len() > MAX || b.len() > MAX {
+        return None;
+    }
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        d[i][0] = i;
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut v = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                v = v.min(d[i - 2][j - 2] + 1);
+            }
+            d[i][j] = v;
+        }
+    }
+    Some(d[a.len()][b.len()])
 }
 
 fn run(

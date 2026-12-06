@@ -13,6 +13,7 @@ use crossterm::event::KeyModifiers;
 use crate::commands;
 use crate::composer::Composer;
 use crate::composer::ComposerAction;
+use crate::composer::complete;
 use crate::kernel::CoreEvent;
 use crate::kernel::KernelMsg;
 use crate::kernel::RunEnd;
@@ -169,6 +170,14 @@ pub struct Generating {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Queued {
+    pub local: u64,
+    pub text: String,
+    pub sent: bool,
+    pub input_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Phase {
     Input,
     Generating(Generating),
@@ -182,6 +191,7 @@ pub enum Event {
     Tick,
     Kernel(KernelMsg),
     TaskList(String),
+    InputSubmitted { local: u64, input_id: Option<u64> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +201,7 @@ pub enum Effect {
     ClearAndRedraw,
     Quit,
     RunInput(String),
+    SubmitInput { local: u64, text: String },
     Abort,
     Answer(UiResponse),
     NewSession,
@@ -216,7 +227,8 @@ pub struct UiState {
     pub info: SessionInfo,
     pub clock: Instant,
     pub verb_seed: u64,
-    pub queued: Vec<String>,
+    pub queued: Vec<Queued>,
+    pub next_local: u64,
     pub debug_keys: bool,
     pub shift_newline: bool,
     pub segment_cell: Option<usize>,
@@ -232,6 +244,8 @@ pub struct UiState {
     pub task_list_visible: bool,
     pub in_tmux: bool,
     pub hyperlinks: bool,
+    pub menu_sel: usize,
+    pub menu_dismissed: Option<String>,
 }
 
 impl UiState {
@@ -253,6 +267,7 @@ impl UiState {
             clock: Instant::now(),
             verb_seed: 0,
             queued: Vec::new(),
+            next_local: 1,
             debug_keys: false,
             shift_newline: false,
             segment_cell: None,
@@ -268,6 +283,8 @@ impl UiState {
             task_list_visible: true,
             in_tmux: false,
             hyperlinks: false,
+            menu_sel: 0,
+            menu_dismissed: None,
         };
         state.push_banner();
         state
@@ -341,15 +358,7 @@ impl UiState {
     }
 
     pub fn push_history(&mut self, text: &str) {
-        if text.trim().is_empty() {
-            return;
-        }
-        if self.history.last().map(String::as_str) != Some(text) {
-            self.history.push(text.to_string());
-            if self.history.len() > HISTORY_MAX {
-                self.history.remove(0);
-            }
-        }
+        crate::composer::history::append(&mut self.history, text);
         self.history_pos = None;
     }
 
@@ -384,6 +393,7 @@ pub fn dispatch(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> 
                 dialog.paste(&text);
             } else {
                 state.composer.handle_paste(text);
+                state.menu_sel = 0;
             }
             vec![Effect::Redraw]
         }
@@ -409,6 +419,13 @@ pub fn dispatch(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> 
             fx
         }
         Event::Kernel(msg) => dispatch_kernel(state, msg),
+        Event::InputSubmitted { local, input_id } => {
+            if let Some(q) = state.queued.iter_mut().find(|q| q.local == local) {
+                q.input_id = input_id;
+                q.sent = input_id.is_some();
+            }
+            Vec::new()
+        }
         Event::TaskList(json) => {
             if let Ok(entries) = parse_task_list(&json) {
                 set_tasks(state, entries);
@@ -726,6 +743,22 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
                 ),
             );
         }
+        CoreEvent::InputAdopted(adopted) => {
+            let Some(pos) = state
+                .queued
+                .iter()
+                .position(|q| q.input_id == Some(adopted.input_id))
+            else {
+                return Vec::new();
+            };
+            let q = state.queued.remove(pos);
+            if !q.text.trim().is_empty() {
+                state.collapse_thinking();
+                state.close_segment();
+                state.echo_user(&q.text);
+                state.push_history(&q.text);
+            }
+        }
         CoreEvent::StreamDone => {
             state.collapse_thinking();
         }
@@ -818,7 +851,11 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     state.phase = Phase::Input;
     let mut fx = vec![Effect::RedrawNow];
     if !state.queued.is_empty() {
-        let next = state.queued.remove(0);
+        let next = std::mem::take(&mut state.queued)
+            .into_iter()
+            .map(|q| q.text)
+            .collect::<Vec<_>>()
+            .join("\n\n");
         fx.extend(submit(state, next));
     }
     fx
@@ -963,7 +1000,18 @@ pub fn replay(state: &mut UiState, messages: &[SavedMessage]) {
 
 pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
     if state.is_generating() {
-        state.queued.push(text);
+        let local = state.next_local;
+        state.next_local += 1;
+        let send = steerable(&text) && state.queued.iter().all(|q| q.sent);
+        state.queued.push(Queued {
+            local,
+            text: text.clone(),
+            sent: send,
+            input_id: None,
+        });
+        if send {
+            return vec![Effect::SubmitInput { local, text }, Effect::Redraw];
+        }
         return vec![Effect::Redraw];
     }
     state.push_history(&text);
@@ -974,6 +1022,14 @@ pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
     state.agents.retain(AgentJob::running);
     state.start_generating();
     vec![Effect::RunInput(text), Effect::RedrawNow]
+}
+
+pub fn steerable(text: &str) -> bool {
+    let trimmed = text.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+    if trimmed == "exit" || trimmed == "?" || trimmed.starts_with('!') {
+        return false;
+    }
+    !trimmed.starts_with('/') || trimmed == "/"
 }
 
 fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect> {
@@ -1031,6 +1087,9 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
         }
         _ => {}
     }
+    if let Some(fx) = menu_key(state, key) {
+        return fx;
+    }
     let pressed = state.press.map(|p| p.kind);
     match key.code {
         KeyCode::Char('c') if ctrl => {
@@ -1074,13 +1133,155 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     if !ctrl && let Some(fx) = history_key(state, key) {
         return fx;
     }
-    match state.composer.handle_key(key, now) {
+    let before = state.composer.text().len();
+    let action = state.composer.handle_key(key, now);
+    if state.composer.text().len() != before {
+        state.menu_sel = 0;
+    }
+    match action {
         ComposerAction::Submitted(text) => {
             state.history_pos = None;
             submit(state, text)
         }
         ComposerAction::None => vec![Effect::Redraw],
     }
+}
+
+impl UiState {
+    pub fn menus_visible(&self) -> bool {
+        !self.is_generating()
+            && self.dialog.is_none()
+            && self.menu_dismissed.as_deref() != Some(self.composer.text())
+    }
+
+    pub fn slash_menu(&self) -> Vec<&'static complete::SlashCmd> {
+        if !self.menus_visible() {
+            return Vec::new();
+        }
+        complete::slash_matches(self.composer.text())
+    }
+
+    pub fn at_menu(&self) -> Vec<String> {
+        if !self.menus_visible() || !self.slash_menu().is_empty() {
+            return Vec::new();
+        }
+        let text = self.composer.text();
+        let cursor = self.composer.cursor();
+        if !complete::at_menu_active(text, cursor) {
+            return Vec::new();
+        }
+        complete::at_candidates(text, cursor, std::path::Path::new(&self.info.cwd)).candidates
+    }
+
+    fn replace_draft(&mut self, start: usize, end: usize, with: &str) {
+        let text = self.composer.text();
+        let mut next = String::with_capacity(text.len() + with.len());
+        next.push_str(&text[..start]);
+        next.push_str(with);
+        next.push_str(&text[end..]);
+        let cursor = start + with.len();
+        self.composer.set_text(&next);
+        self.composer.set_cursor(cursor);
+    }
+}
+
+fn plain_key(key: &KeyEvent) -> bool {
+    !key.modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT)
+}
+
+fn menu_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
+    if state.dialog.is_some() || !plain_key(&key) {
+        return None;
+    }
+    if state.is_generating() {
+        return (key.code == KeyCode::Tab).then(Vec::new);
+    }
+    let slash = state.slash_menu();
+    if !slash.is_empty() {
+        let n = slash.len();
+        let sel = state.menu_sel.min(n - 1);
+        match key.code {
+            KeyCode::Esc => {
+                state.menu_dismissed = Some(state.composer.text().to_string());
+                return Some(vec![Effect::Redraw]);
+            }
+            KeyCode::Down => state.menu_sel = (sel + 1) % n,
+            KeyCode::Up => state.menu_sel = if sel == 0 { n - 1 } else { sel - 1 },
+            KeyCode::Tab => {
+                state.composer.set_text(&complete::slash_line(slash[sel]));
+                state.menu_sel = 0;
+            }
+            KeyCode::Enter => {
+                let cmd = slash[sel];
+                state.menu_sel = 0;
+                if cmd.takes_args {
+                    state.composer.set_text(&complete::slash_line(cmd));
+                } else {
+                    state.composer.set_text("");
+                    state.history_pos = None;
+                    return Some(submit(state, cmd.name.to_string()));
+                }
+            }
+            _ => return None,
+        }
+        return Some(vec![Effect::Redraw]);
+    }
+    let at = state.at_menu();
+    if !at.is_empty() {
+        let n = at.len();
+        let sel = state.menu_sel.min(n - 1);
+        match key.code {
+            KeyCode::Esc => {
+                state.menu_dismissed = Some(state.composer.text().to_string());
+                return Some(vec![Effect::Redraw]);
+            }
+            KeyCode::Down => state.menu_sel = (sel + 1) % n,
+            KeyCode::Up => state.menu_sel = if sel == 0 { n - 1 } else { sel - 1 },
+            KeyCode::Enter | KeyCode::Tab => {
+                let cursor = state.composer.cursor();
+                let found = complete::at_candidates(
+                    state.composer.text(),
+                    cursor,
+                    std::path::Path::new(&state.info.cwd),
+                );
+                let start = found.replace_start.min(cursor);
+                state.replace_draft(start, cursor, &at[sel]);
+                state.menu_sel = 0;
+            }
+            _ => return None,
+        }
+        return Some(vec![Effect::Redraw]);
+    }
+    if key.code == KeyCode::Tab {
+        tab_complete(state);
+        return Some(vec![Effect::Redraw]);
+    }
+    None
+}
+
+fn tab_complete(state: &mut UiState) {
+    let cursor = state.composer.cursor();
+    let found = complete::compute(
+        state.composer.text(),
+        cursor,
+        std::path::Path::new(&state.info.cwd),
+    );
+    if found.candidates.is_empty() {
+        return;
+    }
+    let start = found.replace_start.min(cursor);
+    if found.candidates.len() == 1 {
+        state.replace_draft(start, cursor, &found.candidates[0]);
+        return;
+    }
+    let prefix = complete::common_prefix(&found.candidates).to_string();
+    if prefix.len() > cursor - start {
+        state.replace_draft(start, cursor, &prefix);
+    }
+    let listing: String = found.candidates.iter().map(|c| format!("  {c}")).collect();
+    state.transcript.push(CellKind::Notice, &listing);
+    state.transcript.scroll_to_bottom();
 }
 
 fn history_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {

@@ -657,7 +657,7 @@ impl Kernel for RealKernel {
         }
     }
 
-    fn submit_input(&mut self, text: &str) -> Result<(), String> {
+    fn submit_input(&mut self, text: &str) -> Result<u64, String> {
         let Some(worker) = &self.worker else {
             return Err(status_name(raw::METASK_AGENTCORE_STATUS_INVALID_STATE));
         };
@@ -685,7 +685,8 @@ impl Kernel for RealKernel {
                 diagnostic.as_mut_ptr(),
             )
         };
-        check(status, &diagnostic).map_err(|e| e.to_string())
+        check(status, &diagnostic).map_err(|e| e.to_string())?;
+        Ok(input.input_id)
     }
 
     fn abort(&mut self) {
