@@ -195,7 +195,7 @@ fn arrows_walk_the_reasoning_level_and_routes_show_the_nearest_they_take() {
         "xhigh and max are one level"
     );
     assert_eq!(p.wanted_instead(&sonnet.controls[0]), None);
-    let lines = text(&view::model_picker::lines(&p, 120));
+    let lines = text(&view::model_picker::lines(&p, 120, false));
     assert!(
         lines
             .iter()
@@ -228,22 +228,35 @@ fn arrows_walk_the_reasoning_level_and_routes_show_the_nearest_they_take() {
 }
 
 #[test]
-fn tab_cycles_the_scope_and_the_header_shows_it() {
+fn tab_cycles_the_scope_and_the_key_line_shows_it() {
     let mut p = picker(None);
     assert_eq!(p.scope, Scope::Session);
-    let header = text(&view::model_picker::lines(&p, 100))[0].clone();
-    assert!(header.starts_with("  Model"), "{header}");
-    assert!(
-        header.ends_with("apply to  [this session]  from now on  this turn   tab"),
-        "{header}"
+    let lines = text(&view::model_picker::lines(&p, 100, false));
+    assert_eq!(lines[0], "  Model  / type to filter");
+    assert_eq!(
+        lines.last().unwrap(),
+        "  enter apply to [this session] · tab scope · esc cancel"
     );
-    assert_eq!(header.chars().count(), 99);
     p.on_key(Key::CycleScope);
     assert_eq!(p.scope, Scope::Global);
+    let lines = text(&view::model_picker::lines(&p, 100, false));
+    assert_eq!(
+        lines.last().unwrap(),
+        "  enter apply to [from now on] · tab scope · esc cancel"
+    );
     p.on_key(Key::CycleScope);
     assert_eq!(p.scope, Scope::Once);
-    let narrow = text(&view::model_picker::lines(&p, 40))[0].clone();
-    assert!(narrow.ends_with("[this turn] · tab"), "{narrow}");
+    let narrow = text(&view::model_picker::lines(&p, 40, false));
+    let keys = narrow
+        .iter()
+        .position(|l| l.starts_with("  enter apply to"))
+        .unwrap();
+    assert_eq!(narrow[keys], "  enter apply to [this turn]");
+    assert_eq!(narrow[keys + 1], "  · tab scope · esc cancel");
+    assert!(
+        narrow.iter().all(|l| l.chars().count() <= 39),
+        "{narrow:#?}"
+    );
     p.on_key(Key::CycleScope);
     assert_eq!(p.scope, Scope::Session);
 }
@@ -254,16 +267,13 @@ fn the_picker_draws_rows_controls_and_keys() {
     p.on_key(Key::Right);
     p.on_key(Key::Right);
     p.on_key(Key::Right);
-    let lines = text(&view::model_picker::lines(&p, 80));
-    assert_eq!(lines[1], "  metask · billed to your metask account");
+    let lines = text(&view::model_picker::lines(&p, 80, false));
+    assert_eq!(lines[0], "  Model  / type to filter");
+    assert_eq!(lines[1], "  metask");
     assert!(lines[2].starts_with("  >* GLM-5"), "{lines:#?}");
-    assert!(lines[2].ends_with("200K   2 routes"), "{lines:#?}");
-    assert!(lines[3].starts_with("   *   ├ cn"), "{lines:#?}");
-    assert!(
-        lines[3].ends_with("OpenAI Chat API · cn   preferred"),
-        "{lines:#?}"
-    );
-    assert!(lines[4].starts_with("       └ global"), "{lines:#?}");
+    assert!(lines[2].ends_with("  200K"), "{lines:#?}");
+    assert_eq!(lines[3], "   *   ├ cn");
+    assert_eq!(lines[4], "       └ global");
     let controls = lines
         .iter()
         .position(|l| l.starts_with("  Reasoning effort"))
@@ -272,14 +282,26 @@ fn the_picker_draws_rows_controls_and_keys() {
         lines[controls].contains("default   none   minimal  [low]"),
         "{lines:#?}"
     );
-    let keys = &lines[lines.len() - 2];
-    assert_eq!(
-        keys,
-        "  enter apply · ←/→ reasoning · tab scope · type to filter · esc cancel"
-    );
+    assert_eq!(lines[controls + 1], "                     max   ←/→");
+    assert_eq!(controls + 3, lines.len(), "{lines:#?}");
     assert_eq!(
         lines.last().unwrap(),
-        "  a change during a reply takes effect on the next turn"
+        "  enter apply to [this session] · tab scope · esc cancel"
+    );
+    let replying = text(&view::model_picker::lines(&p, 80, true));
+    assert_eq!(replying.len(), lines.len() + 1);
+    assert_eq!(
+        replying.last().unwrap(),
+        "  a change takes effect on the next turn"
+    );
+    for _ in 0..4 {
+        p.on_key(Key::Down);
+    }
+    assert_eq!(p.focused_offer().unwrap().offer_id, "o1");
+    let lines = text(&view::model_picker::lines(&p, 80, false));
+    assert!(
+        lines.iter().any(|l| l == "  Reasoning effort   —"),
+        "{lines:#?}"
     );
 }
 
@@ -287,19 +309,67 @@ fn the_picker_draws_rows_controls_and_keys() {
 fn a_long_list_pages_and_says_where_the_cursor_is() {
     let mut p = picker(None);
     p.set_page_rows(4);
-    let lines = text(&view::model_picker::lines(&p, 80));
+    let lines = text(&view::model_picker::lines(&p, 80, false));
+    let keys = lines.last().unwrap();
     assert!(
-        lines.iter().any(|l| l == "  [1/4] · type to filter"),
+        keys.starts_with("  enter apply to [this session] · tab scope · esc cancel  "),
         "{lines:#?}"
     );
+    assert!(keys.ends_with(" 1/4"), "{keys}");
+    assert_eq!(keys.chars().count(), 79);
     p.on_key(Key::PageDown);
     assert_eq!(labels(&p)[p.cursor], "GLM-5 x2");
     assert!(p.window_top > 0);
-    let lines = text(&view::model_picker::lines(&p, 80));
-    assert!(
-        lines.iter().any(|l| l == "  [3/6] · type to filter"),
-        "{lines:#?}"
+    let lines = text(&view::model_picker::lines(&p, 80, false));
+    assert!(lines.last().unwrap().ends_with(" 3/6"), "{lines:#?}");
+}
+
+fn sited(id: &str, provider: &str, channel: &str, region: &str, model: &str) -> String {
+    let region = if region.is_empty() {
+        "null".to_string()
+    } else {
+        format!(r#""{region}""#)
+    };
+    format!(
+        r#"{{"offer_id":"{id}","offer_revision":1,"provider":"{provider}","channel":"{channel}","model":"{model}","display_name":"{model}","protocol":"openai_chat","region":{region},"limits":{{"context_window":262144}},"controls":[]}}"#
+    )
+}
+
+#[test]
+fn routes_open_only_where_the_site_differs_and_a_site_shows_its_route_in_use() {
+    let offers = [
+        sited("d1", "deepseek", "default", "", "deepseek-v4-pro"),
+        sited("d2", "deepseek", "anthropic", "", "deepseek-v4-pro"),
+        sited("k1", "kimi", "cn-openai", "cn", "kimi-k3"),
+        sited("k2", "kimi", "cn-anthropic", "cn", "kimi-k3"),
+        sited("k3", "kimi", "global-openai", "global", "kimi-k3"),
+    ];
+    let json = format!(r#"{{"offers":[{}]}}"#, offers.join(","));
+    let mut p = Picker::open(Some("d2".into()), None);
+    p.adopt(Ok(parse_offers(&json)));
+    assert_eq!(
+        labels(&p),
+        vec!["# deepseek", "deepseek-v4-pro x2", "# kimi", "kimi-k3 x3"],
+        "routes that differ only in protocol stay folded"
     );
+    assert_eq!(p.focused_offer().unwrap().offer_id, "d2");
+    let mut p = Picker::open(Some("k2".into()), None);
+    p.adopt(Ok(parse_offers(&json)));
+    assert_eq!(
+        labels(&p),
+        vec![
+            "# kimi",
+            "kimi-k3 x3",
+            "  - cn-anthropic",
+            "  - global-openai",
+            "# deepseek",
+            "deepseek-v4-pro x2",
+        ],
+        "one route per site, the one in use where there is one"
+    );
+    let lines = text(&view::model_picker::lines(&p, 80, false));
+    assert_eq!(lines[3], "   *   ├ cn");
+    assert_eq!(lines[4], "       └ global");
 }
 
 #[test]
@@ -374,10 +444,10 @@ fn slash_model_opens_the_picker_with_its_argument_as_the_filter() {
 #[test]
 fn an_unreadable_list_says_so() {
     let mut p = Picker::open(None, None);
-    let lines = text(&view::model_picker::lines(&p, 80));
+    let lines = text(&view::model_picker::lines(&p, 80, false));
     assert!(lines[0].starts_with("  Model (loading)"), "{lines:#?}");
     p.adopt(Err("CoreError: offline".into()));
-    let lines = text(&view::model_picker::lines(&p, 80));
+    let lines = text(&view::model_picker::lines(&p, 80, false));
     assert!(
         lines[0].starts_with("  Model (catalog unavailable)"),
         "{lines:#?}"
@@ -430,7 +500,7 @@ fn a_long_list_folds_behind_all_models_and_esc_closes_it_first() {
     assert_eq!(shown.len(), 5);
     p.on_key(Key::End);
     assert_eq!(shown[p.cursor], "more 44 closed");
-    let lines = text(&view::model_picker::lines(&p, 80));
+    let lines = text(&view::model_picker::lines(&p, 80, false));
     assert!(
         lines
             .iter()
@@ -460,11 +530,8 @@ fn a_scrolled_window_keeps_its_provider_heading_on_top() {
     p.on_key(Key::End);
     assert_eq!(p.on_key(Key::Enter), Outcome::Redraw);
     p.on_key(Key::End);
-    let lines = text(&view::model_picker::lines(&p, 80));
-    assert_eq!(
-        lines[1], "  openrouter · billed to your openrouter account",
-        "{lines:#?}"
-    );
+    let lines = text(&view::model_picker::lines(&p, 80, false));
+    assert_eq!(lines[1], "  openrouter", "{lines:#?}");
 }
 
 fn labels_long(p: &Picker) -> Vec<String> {

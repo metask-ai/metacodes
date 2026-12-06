@@ -7,7 +7,6 @@ use super::theme;
 use crate::app::model_picker::Offer;
 use crate::app::model_picker::Picker;
 use crate::app::model_picker::Row;
-use crate::app::model_picker::Scope;
 use crate::app::model_picker::Status;
 use crate::app::model_picker::declared_default;
 use crate::app::model_picker::first_enumeration;
@@ -15,8 +14,9 @@ use crate::app::model_picker::vendor_of;
 use crate::text::truncate_to_width;
 
 const TITLE: &str = "Model";
-const NEXT_TURN: &str = "a change during a reply takes effect on the next turn";
-const NO_LEVEL: &str = "Reasoning effort   — this model takes no level to choose";
+const PLACEHOLDER: &str = "/ type to filter";
+const NEXT_TURN: &str = "a change takes effect on the next turn";
+const NO_LEVEL: &str = "Reasoning effort   —";
 
 fn clip(text: &str, width: usize) -> String {
     truncate_to_width(text, width).to_string()
@@ -60,6 +60,10 @@ fn header(picker: &Picker, cols: usize) -> Line<'static> {
         spans.push(Span::raw("  "));
         spans.push(Span::styled(format!("/{shown}"), dim));
         used += 3 + shown.width();
+    } else if picker.status == Status::Ready && used + 2 + PLACEHOLDER.len() <= room {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(PLACEHOLDER.to_string(), dim));
+        used += 2 + PLACEHOLDER.len();
     }
     let status = clip(status_text(picker), room.saturating_sub(used));
     if !status.is_empty() {
@@ -68,45 +72,9 @@ fn header(picker: &Picker, cols: usize) -> Line<'static> {
         } else {
             dim
         };
-        used += status.width();
         spans.push(Span::styled(status, style));
     }
-    spans.extend(scopes(picker.scope, cols, used));
     Line::from(spans)
-}
-
-fn scopes(scope: Scope, cols: usize, used: usize) -> Vec<Span<'static>> {
-    let dim = theme::dim();
-    let accent = theme::accent();
-    let order = [Scope::Session, Scope::Global, Scope::Once];
-    let mut full = "apply to".len() + "   tab".len() + 2;
-    for s in order {
-        full += 2 + s.label().len();
-    }
-    let room = cols.saturating_sub(1);
-    let mut out = Vec::new();
-    if used + 2 + full <= room {
-        out.push(Span::raw(" ".repeat(room - used - full)));
-        out.push(Span::styled("apply to".to_string(), dim));
-        for s in order {
-            out.push(Span::raw("  "));
-            if s == scope {
-                out.push(Span::styled(format!("[{}]", s.label()), accent));
-            } else {
-                out.push(Span::styled(s.label().to_string(), dim));
-            }
-        }
-        out.push(Span::styled("   tab".to_string(), dim));
-        return out;
-    }
-    let short = 2 + scope.label().len() + " · tab".len();
-    if used + 2 + short > room {
-        return out;
-    }
-    out.push(Span::raw(" ".repeat(room - used - short)));
-    out.push(Span::styled(format!("[{}]", scope.label()), accent));
-    out.push(Span::styled(" · tab".to_string(), dim));
-    out
 }
 
 pub fn compact_tokens(tokens: u64) -> String {
@@ -121,16 +89,6 @@ pub fn compact_tokens(tokens: u64) -> String {
         return format!("{}K", (tokens + 500) / 1_000);
     }
     tokens.to_string()
-}
-
-fn protocol_name(protocol: &str) -> &str {
-    match protocol {
-        "anthropic_messages" => "Anthropic Messages API",
-        "openai_chat" => "OpenAI Chat API",
-        "openai_responses" => "OpenAI Responses API",
-        "gemini_generate" => "Gemini API",
-        other => other,
-    }
 }
 
 fn marker(selected: bool, current: bool) -> Span<'static> {
@@ -154,79 +112,41 @@ fn marker(selected: bool, current: bool) -> Span<'static> {
 struct Layout {
     cols: usize,
     name_width: usize,
-    channel_width: usize,
 }
 
 impl Layout {
     fn of(offers: &[Offer], rows: &[Row], cols: usize) -> Self {
         let mut longest = 12;
-        let mut channel = 0;
-        let mut after = 6;
         for row in rows {
-            match row {
-                Row::Model { offer, count, .. } => {
-                    longest = longest.max(offers[*offer].display_name.width());
-                    if *count > 1 {
-                        after = after.max(6 + format!("   {count} routes").len());
-                    }
-                }
-                Row::Route { offer, .. } => channel = channel.max(offers[*offer].channel.width()),
-                _ => {}
+            if let Row::Model { offer, .. } = row {
+                longest = longest.max(offers[*offer].display_name.width());
             }
         }
-        let room = cols.saturating_sub(1).saturating_sub(5 + after);
+        let room = cols.saturating_sub(1).saturating_sub(5 + WINDOW);
         Self {
             cols,
             name_width: (longest + 2).min(room),
-            channel_width: channel.min(24) + 2,
         }
     }
 }
 
-fn route_tail(offer: &Offer, preferred: bool, width: usize) -> String {
-    let variants = [(true, true), (true, false), (false, false)];
-    let mut text = String::new();
-    for (region, plan) in variants {
-        let mut parts = vec![protocol_name(&offer.protocol).to_string()];
-        if region && let Some(r) = &offer.region {
-            parts.push(r.clone());
-        }
-        if plan && let Some(p) = &offer.plan {
-            parts.push(p.clone());
-        }
-        text = parts.join(" · ");
-        if preferred {
-            text.push_str("   preferred");
-        }
-        if text.width() <= width {
-            return text;
-        }
-    }
-    clip(&text, width)
+const WINDOW: usize = 6;
+
+fn site(offer: &Offer) -> &str {
+    offer.region.as_deref().unwrap_or(&offer.channel)
 }
 
 fn row_line(picker: &Picker, layout: &Layout, row: &Row, selected: bool) -> Line<'static> {
     let dim = theme::dim();
     match row {
         Row::Heading { offer } => {
-            let name = picker.offers[*offer].provider.clone();
-            let room = layout.cols.saturating_sub(3);
-            let shown = clip(&name, room);
-            let tail = clip(
-                &format!(" · billed to your {name} account"),
-                room.saturating_sub(shown.width()),
-            );
+            let name = &picker.offers[*offer].provider;
             Line::from(vec![
                 Span::raw("  "),
-                Span::styled(shown, theme::accent()),
-                Span::styled(tail, dim),
+                Span::styled(clip(name, layout.cols.saturating_sub(3)), theme::accent()),
             ])
         }
-        Row::Model {
-            offer,
-            count,
-            current,
-        } => {
+        Row::Model { offer, current, .. } => {
             let o = &picker.offers[*offer];
             let name = clip(&o.display_name, layout.name_width.saturating_sub(1));
             let pad = layout.name_width.saturating_sub(name.width());
@@ -234,13 +154,10 @@ fn row_line(picker: &Picker, layout: &Layout, row: &Row, selected: bool) -> Line
                 .context_window
                 .map(compact_tokens)
                 .unwrap_or_else(|| "?".into());
-            let mut tail = format!(
+            let tail = format!(
                 "{}{window}",
-                " ".repeat(6usize.saturating_sub(window.len()))
+                " ".repeat(WINDOW.saturating_sub(window.len()))
             );
-            if *count > 1 {
-                tail.push_str(&format!("   {count} routes"));
-            }
             let style = if selected {
                 theme::accent()
             } else {
@@ -255,22 +172,17 @@ fn row_line(picker: &Picker, layout: &Layout, row: &Row, selected: bool) -> Line
         Row::Route {
             offer,
             current,
-            preferred,
             last,
+            ..
         } => {
-            let o = &picker.offers[*offer];
             let room = layout.cols.saturating_sub(1).saturating_sub(9);
-            let cw = layout.channel_width.min(room);
-            let channel = clip(&o.channel, cw.saturating_sub(2));
-            let pad = cw.saturating_sub(channel.width());
             Line::from(vec![
                 marker(selected, *current),
                 Span::styled(
                     format!(
-                        "  {} {channel}{}{}",
+                        "  {} {}",
                         if *last { "└" } else { "├" },
-                        " ".repeat(pad),
-                        route_tail(o, *preferred, room.saturating_sub(cw))
+                        clip(site(&picker.offers[*offer]), room)
                     ),
                     dim,
                 ),
@@ -418,45 +330,62 @@ fn wrapped(text: &str, cols: usize) -> Vec<Line<'static>> {
     out
 }
 
-fn footer(picker: &Picker, applies: bool, cols: usize) -> Vec<Line<'static>> {
-    let mut keys: Vec<&str> = Vec::new();
+fn footer(
+    picker: &Picker,
+    applies: bool,
+    cols: usize,
+    position: Option<(usize, usize)>,
+    replying: bool,
+) -> Vec<Line<'static>> {
+    let dim = theme::dim();
+    let mut keys: Vec<Vec<Span<'static>>> = Vec::new();
     if applies {
-        let reasoning = picker
-            .focused_offer()
-            .is_some_and(|o| first_enumeration(&o.controls).is_some());
-        keys.push("enter apply");
-        if reasoning {
-            keys.push("←/→ reasoning");
-        }
-        keys.push("tab scope");
-        if picker.filter.is_empty() {
-            keys.push("type to filter");
-        }
+        keys.push(vec![
+            Span::styled("enter apply to ".to_string(), dim),
+            Span::styled(format!("[{}]", picker.scope.label()), theme::accent()),
+        ]);
+        keys.push(vec![Span::styled("tab scope".to_string(), dim)]);
     }
-    keys.push(if picker.filter.is_empty() {
-        "esc cancel"
-    } else {
-        "esc clear filter"
-    });
+    keys.push(vec![Span::styled(
+        if picker.filter.is_empty() {
+            "esc cancel"
+        } else {
+            "esc clear filter"
+        }
+        .to_string(),
+        dim,
+    )]);
     let limit = cols.saturating_sub(1);
-    let mut out = Vec::new();
-    let mut line = String::from("  ");
+    let mut out: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut line: Vec<Span<'static>> = vec![Span::raw("  ")];
     let mut at = 2;
-    for (index, key) in keys.iter().enumerate() {
-        let width = key.width();
+    for (index, key) in keys.into_iter().enumerate() {
+        let width: usize = key.iter().map(|s| s.content.width()).sum();
         if index > 0 && at + 3 + width <= limit {
-            line.push_str(" · ");
+            line.push(Span::styled(" · ".to_string(), dim));
             at += 3;
         } else if index > 0 {
-            out.push(Line::styled(std::mem::take(&mut line), theme::dim()));
-            line.push_str("  · ");
+            out.push(std::mem::replace(
+                &mut line,
+                vec![Span::styled("  · ".to_string(), dim)],
+            ));
             at = 4;
         }
-        line.push_str(key);
+        line.extend(key);
         at += width;
     }
-    out.push(Line::styled(line, theme::dim()));
-    out.extend(wrapped(NEXT_TURN, cols));
+    if let Some((at_row, total)) = position {
+        let place = format!("{at_row}/{total}");
+        if at + 2 + place.len() <= limit {
+            line.push(Span::raw(" ".repeat(limit - at - place.len())));
+            line.push(Span::styled(place, dim));
+        }
+    }
+    out.push(line);
+    let mut out: Vec<Line<'static>> = out.into_iter().map(Line::from).collect();
+    if replying {
+        out.extend(wrapped(NEXT_TURN, cols));
+    }
     out
 }
 
@@ -496,7 +425,7 @@ pub fn page_rows(height: u16) -> usize {
     (height as usize).saturating_sub(12).clamp(3, 20)
 }
 
-pub fn lines(picker: &Picker, width: u16) -> Vec<Line<'static>> {
+pub fn lines(picker: &Picker, width: u16, replying: bool) -> Vec<Line<'static>> {
     let cols = if width > 4 { width as usize } else { 80 };
     let mut out = vec![header(picker, cols)];
     if let Some(notice) = &picker.notice {
@@ -526,7 +455,7 @@ pub fn lines(picker: &Picker, width: u16) -> Vec<Line<'static>> {
                     .map(|l| l.style(theme::danger())),
             );
         }
-        out.extend(footer(picker, false, cols));
+        out.extend(footer(picker, false, cols, None, replying));
         return out;
     }
     let window = picker.page_rows.max(1);
@@ -550,8 +479,9 @@ pub fn lines(picker: &Picker, width: u16) -> Vec<Line<'static>> {
             first + index == picker.cursor,
         ));
     }
+    let mut position = None;
     if end < visible.len() || top > 0 {
-        let mut position = 0;
+        let mut at_row = 0;
         let mut total = 0;
         for (index, row) in visible.iter().enumerate() {
             if !row.focusable() {
@@ -559,22 +489,12 @@ pub fn lines(picker: &Picker, width: u16) -> Vec<Line<'static>> {
             }
             total += 1;
             if index <= picker.cursor {
-                position = total;
+                at_row = total;
             }
         }
-        out.push(Line::styled(
-            format!(
-                "  [{position}/{total}]{}",
-                if picker.filter.is_empty() {
-                    " · type to filter"
-                } else {
-                    ""
-                }
-            ),
-            theme::dim(),
-        ));
+        position = Some((at_row, total));
     }
     out.extend(control_lines(picker, cols));
-    out.extend(footer(picker, true, cols));
+    out.extend(footer(picker, true, cols, position, replying));
     out
 }

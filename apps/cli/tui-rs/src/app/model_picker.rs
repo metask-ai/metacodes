@@ -411,13 +411,26 @@ impl Picker {
         if count < 2 {
             return;
         }
-        let routes: Vec<usize> = self
-            .offers
-            .iter()
-            .enumerate()
-            .filter(|(_, o)| o.provider == provider && o.key() == exp_key.as_str())
-            .map(|(i, _)| i)
-            .collect();
+        let mut routes: Vec<usize> = Vec::new();
+        for (index, o) in self.offers.iter().enumerate() {
+            if o.provider != provider || o.key() != exp_key.as_str() {
+                continue;
+            }
+            match routes
+                .iter()
+                .position(|&r| self.offers[r].region == o.region)
+            {
+                Some(site) => {
+                    if self.is_current(o) {
+                        routes[site] = index;
+                    }
+                }
+                None => routes.push(index),
+            }
+        }
+        if routes.len() < 2 {
+            return;
+        }
         let total = routes.len();
         for (n, index) in routes.into_iter().enumerate() {
             out.insert(

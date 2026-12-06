@@ -80,7 +80,7 @@ pub fn overlay_lines(state: &UiState, width: u16) -> Option<Vec<Line<'static>>> 
     state
         .picker
         .as_ref()
-        .map(|picker| model_picker::lines(picker, width))
+        .map(|picker| model_picker::lines(picker, width, state.is_generating()))
 }
 
 pub fn layout(state: &UiState) -> Areas {
