@@ -11,6 +11,14 @@ use common::Spawn;
 
 const LEAVE: &[u8] = b"\x1b[?1049l";
 
+fn signal_name(signal: libc::c_int) -> String {
+    let name = unsafe { libc::strsignal(signal) };
+    assert!(!name.is_null(), "no name for signal {signal}");
+    unsafe { std::ffi::CStr::from_ptr(name) }
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn starting_with_splash(script: &str) -> Session {
     let (mut spec, dir) = Spawn::demo(script, 100, 30);
     spec.env.push((PLAY_SPLASH.to_string(), "1".to_string()));
@@ -40,7 +48,7 @@ fn ctrl_c_while_the_kernel_is_still_starting_restores_the_terminal_and_ends_like
         "{:?}",
         sent.elapsed()
     );
-    assert_eq!(signal.as_deref(), Some("Interrupt: 2"), "{}", s.dump());
+    assert_eq!(signal, Some(signal_name(libc::SIGINT)), "{}", s.dump());
     assert_eq!(s.count(LEAVE), 1, "{}", s.dump());
     assert_eq!(s.count(b"\x1b[?2004l"), 1, "{}", s.dump());
     assert!(s.count(b"\x1b[?25h") >= 1, "{}", s.dump());
