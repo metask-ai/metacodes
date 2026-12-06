@@ -164,10 +164,15 @@ pub const Store = struct {
         var lock = file_lock.acquire(self.path, .{}) catch |err| switch (err) {
             error.LockBusy => return error.LockBusy,
             error.PathTooLong => return error.PathTooLong,
+            error.AccessDenied, error.NoSpace => return error.WriteFailed,
             // A missing parent directory is created below, then retried once.
             error.NoParentDir => blk: {
                 try self.ensureParent();
-                break :blk file_lock.acquire(self.path, .{}) catch return error.LockBusy;
+                break :blk file_lock.acquire(self.path, .{}) catch |retry| switch (retry) {
+                    error.AccessDenied, error.NoSpace => return error.WriteFailed,
+                    error.PathTooLong => return error.PathTooLong,
+                    error.LockBusy, error.NoParentDir => return error.LockBusy,
+                };
             },
         };
         defer lock.release();

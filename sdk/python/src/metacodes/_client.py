@@ -262,6 +262,8 @@ class RunResult:
     input_accepted: int = 0
     input_adopted: int = 0
     model_error: Optional[ModelError] = None
+    transcript_outcome: str = "none"
+    transcript_error: Optional[str] = None
 
 
 class _RunState:
@@ -900,6 +902,8 @@ class Session:
             input_accepted=result.input_accepted_count,
             input_adopted=result.input_adopted_count,
             model_error=state.model_error,
+            transcript_outcome=n.TRANSCRIPT_OUTCOMES.get(result.transcript_outcome_code, str(result.transcript_outcome_code)),
+            transcript_error=n.TRANSCRIPT_ERRORS.get(result.transcript_error_code, str(result.transcript_error_code)),
         )
 
     def stream(

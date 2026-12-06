@@ -11,6 +11,7 @@ const host_injection_meter = @import("metacodes-coding").core.host_injection_met
 const message = @import("metacodes-kernel").message;
 const Conversation = @import("metacodes-kernel").conversation.Conversation;
 const SessionId = @import("metacodes-kernel").session_id.SessionId;
+const AgentRuntime = @import("core_imports.zig").agent_session.AgentRuntime;
 
 const allocator = std.heap.c_allocator;
 const Failure = auth.Failure;
@@ -40,6 +41,11 @@ const ImportRequest = struct {
     cwd: []const u8,
     source: []const u8,
     path: []const u8,
+};
+
+const DeleteRequest = struct {
+    cwd: []const u8,
+    session_id: []const u8,
 };
 
 pub fn importSession(request_json: []const u8, failure: *Failure) Error![]u8 {
@@ -134,6 +140,49 @@ pub fn readMessages(request_json: []const u8, failure: *Failure) Error![]u8 {
     return out.finish() catch auth.outOfMemory(failure);
 }
 
+pub fn deleteSession(core_runtime: *AgentRuntime, request_json: []const u8, failure: *Failure) Error![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const request = try provider.parse(DeleteRequest, arena, request_json, failure);
+    const cwd = try canonicalCwd(arena, request.cwd, failure);
+    const root = try stateRoot(failure);
+    const id = SessionId.fromSlice(request.session_id) orelse return sessionNotFound(failure, request.session_id);
+    if (std.mem.eql(u8, &id.bytes, &SessionId.single.bytes)) return sessionNotFound(failure, request.session_id);
+
+    const reserved = core_runtime.tryReserveSessionId(id) catch |err| return switch (err) {
+        error.OutOfMemory => auth.outOfMemory(failure),
+        error.RuntimeUnavailable => auth.refuse(failure, wire.STATUS_INVALID_STATE, "the runtime is no longer active"),
+    };
+    if (!reserved) {
+        return provider.reject(
+            failure,
+            wire.STATUS_LOGICAL_SESSION_CONFLICT,
+            "the session is currently open in this runtime",
+            "session_open",
+            &.{.{ .key = "session_id", .value = request.session_id }},
+        );
+    }
+    defer core_runtime.releaseSessionIdReservation(id);
+
+    transcript.deleteSession(arena, root, cwd, id) catch |err| return switch (err) {
+        error.NotFound => sessionNotFound(failure, request.session_id),
+        error.OutOfMemory => auth.outOfMemory(failure),
+        else => provider.reject(
+            failure,
+            wire.STATUS_CORE_ERROR,
+            "the saved session cannot be deleted",
+            "transcript_delete_failed",
+            &.{ .{ .key = "session_id", .value = request.session_id }, .{ .key = "cause", .value = @errorName(err) } },
+        ),
+    };
+
+    var out = Writer.init();
+    defer out.deinit();
+    writeDeleted(&out, request.session_id) catch return auth.outOfMemory(failure);
+    return out.finish() catch auth.outOfMemory(failure);
+}
+
 fn stateRoot(failure: *Failure) Error!transcript.StateRoot {
     return .{ .path = try auth.resolvedRoot(failure) };
 }
@@ -158,6 +207,12 @@ fn unreadable(failure: *Failure) Error {
 
 fn sessionNotFound(failure: *Failure, session_id: []const u8) Error {
     return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "no saved session with this id in this directory", "session_not_found", &.{.{ .key = "session_id", .value = session_id }});
+}
+
+fn writeDeleted(out: *Writer, session_id: []const u8) !void {
+    try out.raw("{\"session_id\":");
+    try out.string(session_id);
+    try out.raw(",\"deleted\":true}");
 }
 
 fn writeList(out: *Writer, project_dir: []const u8, sessions: []const transcript.SessionListEntry) !void {

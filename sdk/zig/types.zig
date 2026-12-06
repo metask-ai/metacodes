@@ -464,6 +464,19 @@ pub const RUN_CHECKPOINT_BUDGET_EXHAUSTED: u32 = 2;
 pub const RUN_CHECKPOINT_RESOURCE_LIMIT: u32 = 3;
 pub const RUN_RESULT_COMPACTION_RECOMMENDED: u32 = 1 << 0;
 
+pub const TRANSCRIPT_OUTCOME_NONE: u32 = 0;
+pub const TRANSCRIPT_OUTCOME_WRITTEN: u32 = 1;
+pub const TRANSCRIPT_OUTCOME_FAILED: u32 = 2;
+
+pub const TRANSCRIPT_ERROR_NONE: u32 = 0;
+pub const TRANSCRIPT_ERROR_PERMISSION_DENIED: u32 = 1;
+pub const TRANSCRIPT_ERROR_NO_SPACE: u32 = 2;
+pub const TRANSCRIPT_ERROR_PATH_NOT_FOUND: u32 = 3;
+pub const TRANSCRIPT_ERROR_PATH_TOO_LONG: u32 = 4;
+pub const TRANSCRIPT_ERROR_LOCK_BUSY: u32 = 5;
+pub const TRANSCRIPT_ERROR_OUT_OF_MEMORY: u32 = 6;
+pub const TRANSCRIPT_ERROR_IO: u32 = 7;
+
 pub const MCP_TRANSPORT_STDIO: u32 = 1;
 pub const MCP_TRANSPORT_STREAMABLE_HTTP: u32 = 2;
 pub const MCP_NEGOTIATION_AUTO: u32 = 1;
@@ -1235,7 +1248,9 @@ pub const RunResultV1 = extern struct {
     /// follows acceptance order, so the inputs whose receipt sequence is at
     /// most this count were adopted and the rest never will be.
     input_adopted_count: u32,
-    reserved: [3]u64,
+    transcript_outcome_code: u32,
+    transcript_error_code: u32,
+    reserved: [2]u64,
 };
 
 /// Host input for the active Run (`session.submit_input`, Revision 20).
@@ -1277,7 +1292,9 @@ pub const CompactResultV1 = extern struct {
     /// `COMPACT_NO_CHANGE` with no provider request.
     window_tokens: u64,
     manual_compact_threshold: u64,
-    reserved: [2]u64,
+    transcript_outcome_code: u32,
+    transcript_error_code: u32,
+    reserved: [1]u64,
 };
 
 pub const CheckpointLimitsV1 = extern struct {
@@ -1891,6 +1908,7 @@ pub const TranscriptApiV1 = extern struct {
     read_messages: ?JsonRequestFnV1,
     resolve_session_id: ?JsonRequestFnV1,
     import_session: ?JsonRequestFnV1,
+    delete_session: ?JsonRequestFnV1,
 };
 
 pub const JobsApiV1 = extern struct {
@@ -2005,7 +2023,8 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 112), @offsetOf(ApiV1, "transcript"));
     try std.testing.expectEqual(@as(usize, 120), @offsetOf(ApiV1, "jobs"));
     try std.testing.expectEqual(@as(usize, 128), @offsetOf(ApiV1, "kg"));
-    try std.testing.expectEqual(@as(usize, 40), @sizeOf(TranscriptApiV1));
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(TranscriptApiV1));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(TranscriptApiV1, "delete_session"));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(JobsApiV1));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(JobsApiV1, "list_tasks"));
     try std.testing.expectEqual(@as(usize, 48), @offsetOf(JobsApiV1, "stop_all"));
@@ -2118,11 +2137,16 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(CompactResultV1, "input_tokens"));
     try std.testing.expectEqual(@as(usize, 56), @offsetOf(CompactResultV1, "window_tokens"));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(CompactResultV1, "manual_compact_threshold"));
+    try std.testing.expectEqual(@as(usize, 72), @offsetOf(CompactResultV1, "transcript_outcome_code"));
+    try std.testing.expectEqual(@as(usize, 76), @offsetOf(CompactResultV1, "transcript_error_code"));
+    try std.testing.expectEqual(@as(usize, 80), @offsetOf(CompactResultV1, "reserved"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(RunResultV1, "durable_usage_bytes"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(RunResultV1, "required_checkpoint_bytes"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(RunResultV1, "input_accepted_count"));
     try std.testing.expectEqual(@as(usize, 44), @offsetOf(RunResultV1, "input_adopted_count"));
-    try std.testing.expectEqual(@as(usize, 48), @offsetOf(RunResultV1, "reserved"));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(RunResultV1, "transcript_outcome_code"));
+    try std.testing.expectEqual(@as(usize, 52), @offsetOf(RunResultV1, "transcript_error_code"));
+    try std.testing.expectEqual(@as(usize, 56), @offsetOf(RunResultV1, "reserved"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(SubmittedInputV1, "input_id"));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(SubmittedInputV1, "text"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(SubmittedInputV1, "reserved"));
