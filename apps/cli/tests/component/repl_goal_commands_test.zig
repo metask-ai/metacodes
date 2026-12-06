@@ -390,9 +390,7 @@ test "L2 REPL goal continuation: core owns the prompt and refuses missing paused
     try std.testing.expectError(error.Refused, frontend.run(.goal_continuation, runOptions(), &queue, .{}));
     try std.testing.expectEqual(@as(usize, 0), server.requestCount());
     try std.testing.expectEqual(@as(u64, 0), frontend.session().message_count);
-    var empty = try cc.repl_transcript.Snapshot.read(a, fixture.api, fixture.runtime, fixture.root, frontend.session().session_id, 1);
-    defer empty.deinit();
-    try std.testing.expectEqual(@as(usize, 0), empty.messages.len);
+    try std.testing.expectError(error.Refused, cc.repl_transcript.Snapshot.read(a, fixture.api, fixture.runtime, fixture.root, frontend.session().session_id, 1));
     try client.apply(.resume_goal);
     var native = native_goal.State.init(a);
     defer native.deinit();
