@@ -91,6 +91,16 @@ empty `### Migration`.
   `read_messages`, refuses symlinks without following them, and rejects
   deletion of a session currently open in the Runtime with
   `LOGICAL_SESSION_CONFLICT` (`session_open`).
+- The Transcript table grows to 56 bytes with `export_session` (offset 48),
+  which writes a saved session's `transcript.jsonl`, `meta.json` and
+  `spans.jsonl` into `{"cwd","session_id","dest_dir"}` with secrets masked,
+  the bytes the CLI's `/bug` attaches, and returns each file's name, size and
+  masked lines. It never replaces a file: a `dest_dir` that already holds one
+  of the three names is refused as `dest_dir_occupied`.
+- `transcript->import_session` takes the source `metacodes` with an optional
+  `report_id`: it restores a `transcript.jsonl` that `export_session` or
+  `/bug` wrote (and the `meta.json` beside it) as a new session with its
+  compaction state, titled `[<report_id>] <title>`.
 - `RunResultV1` (offsets 48/52), `CompactResultV1` (offsets 72/76) and
   `session_control->describe`'s `transcript` object report each transcript
   flush's outcome (`written`/`failed`) and error category
@@ -118,9 +128,10 @@ empty `### Migration`.
 
 - ABI revision 31. Revision 30 shipped in 0.19.0 and 0.20.0; a 0.20.0
   library rejects the new `SkillPolicyV1` and `SkillSourceV1` fields as
-  nonzero reserved words, and its Team and Transcript tables are each 8 bytes
-  shorter. A hand-written Transcript table declaration expects 48 bytes and
-  appends `delete_session` at offset 40. `RunResultV1` (72 bytes) and
+  nonzero reserved words, and its Team table is 8 bytes and its Transcript
+  table 16 bytes shorter. A hand-written Transcript table declaration expects
+  56 bytes and appends `delete_session` at offset 40 and `export_session` at
+  offset 48. `RunResultV1` (72 bytes) and
   `CompactResultV1` (88 bytes) keep their sizes and replace reserved words
   with `transcript_outcome_code` and `transcript_error_code` (offsets 48/52 in
   `RunResultV1` and 72/76 in `CompactResultV1`, after `window_tokens` and

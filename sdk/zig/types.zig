@@ -1909,6 +1909,7 @@ pub const TranscriptApiV1 = extern struct {
     resolve_session_id: ?JsonRequestFnV1,
     import_session: ?JsonRequestFnV1,
     delete_session: ?JsonRequestFnV1,
+    export_session: ?JsonRequestFnV1,
 };
 
 pub const JobsApiV1 = extern struct {
@@ -2023,8 +2024,9 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 112), @offsetOf(ApiV1, "transcript"));
     try std.testing.expectEqual(@as(usize, 120), @offsetOf(ApiV1, "jobs"));
     try std.testing.expectEqual(@as(usize, 128), @offsetOf(ApiV1, "kg"));
-    try std.testing.expectEqual(@as(usize, 48), @sizeOf(TranscriptApiV1));
+    try std.testing.expectEqual(@as(usize, 56), @sizeOf(TranscriptApiV1));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(TranscriptApiV1, "delete_session"));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(TranscriptApiV1, "export_session"));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(JobsApiV1));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(JobsApiV1, "list_tasks"));
     try std.testing.expectEqual(@as(usize, 48), @offsetOf(JobsApiV1, "stop_all"));

@@ -1,4 +1,4 @@
-agentcore.h sha256 27a295d75d32a3bab2d89242fd7a5acfff6df5eaa75f6d1a55e0bf6624b77087
+agentcore.h sha256 17f8d3b4971f94b687d1f3fa945661190ccf5f243189b9465fc0d4dad0a6fbd9
 
 opaque metask_agentcore_runtime
 
@@ -786,7 +786,7 @@ struct metask_agentcore_agents_api_v1 size 16 align 8
      4   4 reserved0: u32
      8   8 list: metask_agentcore_auth_logout_fn_v1
 
-struct metask_agentcore_transcript_api_v1 size 48 align 8
+struct metask_agentcore_transcript_api_v1 size 56 align 8
      0   4 struct_size: u32
      4   4 reserved0: u32
      8   8 list_sessions: metask_agentcore_auth_logout_fn_v1
@@ -794,6 +794,7 @@ struct metask_agentcore_transcript_api_v1 size 48 align 8
     24   8 resolve_session_id: metask_agentcore_auth_logout_fn_v1
     32   8 import_session: metask_agentcore_auth_logout_fn_v1
     40   8 delete_session: metask_agentcore_auth_logout_fn_v1
+    48   8 export_session: metask_agentcore_auth_logout_fn_v1
 
 struct metask_agentcore_jobs_api_v1 size 56 align 8
      0   4 struct_size: u32

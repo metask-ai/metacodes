@@ -633,7 +633,7 @@ AuthApi = _slot_table("AuthApi", 9)
 ProviderApi = _slot_table("ProviderApi", 6)
 ModelsApi = _slot_table("ModelsApi", 4)
 AgentsApi = _slot_table("AgentsApi", 1)
-TranscriptApi = _slot_table("TranscriptApi", 5)
+TranscriptApi = _slot_table("TranscriptApi", 6)
 KgApi = _slot_table("KgApi", 3)
 TeamworkApi = _slot_table("TeamworkApi", 4)
 
@@ -684,7 +684,7 @@ assert ctypes.sizeof(RunOptions) == 40, "AgentCore RunOptionsV1 is 40 bytes"
 assert ctypes.sizeof(RunResult) == 72, "AgentCore RunResultV1 is 72 bytes"
 assert RunResult.transcript_outcome_code.offset == 48
 assert RunResult.transcript_error_code.offset == 52
-assert ctypes.sizeof(TranscriptApi) == 48, "AgentCore TranscriptApiV1 is 48 bytes"
+assert ctypes.sizeof(TranscriptApi) == 56, "AgentCore TranscriptApiV1 is 56 bytes"
 
 
 class AgentCoreError(RuntimeError):

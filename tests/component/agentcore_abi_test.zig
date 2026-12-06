@@ -20283,6 +20283,140 @@ test "L2 transcript: delete_session removes a closed session, refuses an open se
     destroyTranscriptSession(&fixture, &session);
 }
 
+fn saveCompactedSession(fixture: *AuthFixture, root: []const u8, secret: []const u8) ![]const u8 {
+    const a = std.testing.allocator;
+    var conversation = core.conversation.Conversation.init(a);
+    defer conversation.deinit();
+    try conversation.appendText(.user, "first question");
+    try conversation.appendText(.assistant, "first answer");
+    try conversation.appendText(.user, try std.fmt.allocPrint(fixture.arena(), "my key is {s}", .{secret}));
+    try conversation.appendText(.assistant, "noted");
+    try conversation.restoreCompactState(2, "they asked a first question");
+    const sid = core.session_id.gen();
+    var writer = try core.transcript.Writer.init(a, root, .{ .path = fixture.settings.root }, "cli-model", sid);
+    defer writer.deinit();
+    writer.flush(&conversation);
+    try std.testing.expect(!writer.needs_repair);
+    return fixture.arena().dupe(u8, sid.asSlice());
+}
+
+fn sessionFileBytes(fixture: *AuthFixture, dir: []const u8, name: []const u8) ![]const u8 {
+    const path = try std.fs.path.join(fixture.arena(), &.{ dir, name });
+    return std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, fixture.arena(), .limited(16 * 1024 * 1024));
+}
+
+test "L2 transcript: export_session writes the masked files /bug attaches, and import_session restores them as a session a Host opens with the same compaction state" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const bodies = [_][]const u8{ teamTextSse("continued the report"), teamTextSse("live reply") };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const root = try transcriptWorkspace(&fixture);
+    const cwd_json = try quoted(&fixture, root);
+    const transcript = fixture.api.transcript();
+    const secret = "sk-abcdefgh12345678";
+
+    const saved_id = try saveCompactedSession(&fixture, root, secret);
+    const saved_dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, root, core.session_id.SessionId.fromSlice(saved_id).?);
+    const outbox = try std.fs.path.join(arena, &.{ fixture.settings.root, "outbox" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, outbox);
+    const export_request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"dest_dir\":{s}}}", .{ cwd_json, saved_id, try quoted(&fixture, outbox) });
+    const exported = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.exportSession(), export_request));
+    try expectFixtureShape(&fixture, exported, "transcript_export_session");
+    try std.testing.expectEqualStrings(saved_id, exported.get("session_id").?.string);
+    try std.testing.expectEqualStrings(outbox, exported.get("dest_dir").?.string);
+    const files = exported.get("files").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), files.len);
+    var total: i64 = 0;
+    for (files, [_][]const u8{ "transcript.jsonl", "meta.json" }, [_]i64{ 1, 0 }) |file, name, masked_lines| {
+        try std.testing.expectEqualStrings(name, file.object.get("name").?.string);
+        try std.testing.expectEqual(masked_lines, file.object.get("masked_lines").?.integer);
+        var attached = try core.api_model_error.redactAlloc(a, try sessionFileBytes(&fixture, saved_dir, name));
+        defer attached.deinit(a);
+        const written = try sessionFileBytes(&fixture, outbox, name);
+        try std.testing.expectEqualStrings(attached.text, written);
+        try std.testing.expectEqual(@as(i64, @intCast(written.len)), file.object.get("bytes").?.integer);
+        try std.testing.expect(std.mem.indexOf(u8, written, secret) == null);
+        total += @intCast(written.len);
+    }
+    try std.testing.expectEqual(total, exported.get("total_bytes").?.integer);
+    try std.testing.expectEqual(@as(usize, 2), try directoryEntryCount(outbox));
+    try std.testing.expect(std.mem.indexOf(u8, try sessionFileBytes(&fixture, saved_dir, "transcript.jsonl"), secret) != null);
+
+    const exported_transcript = try std.fs.path.join(arena, &.{ outbox, "transcript.jsonl" });
+    const import_request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"metacodes\",\"path\":{s},\"report_id\":\"FB-20261205-ABCDEFGH\"}}", .{ cwd_json, try quoted(&fixture, exported_transcript) });
+    const imported = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.importSession(), import_request));
+    try expectFixtureShape(&fixture, imported, "transcript_import_session");
+    try std.testing.expectEqual(@as(i64, 4), imported.get("message_count").?.integer);
+    try std.testing.expectEqualStrings("cli-model", imported.get("model").?.string);
+    try std.testing.expectEqualStrings("[FB-20261205-ABCDEFGH] first question", imported.get("title").?.string);
+    const restored_id = try arena.dupe(u8, imported.get("session_id").?.string);
+    try std.testing.expect(!std.mem.eql(u8, restored_id, saved_id));
+
+    var pages: [2]std.json.ObjectMap = undefined;
+    for ([_][]const u8{ saved_id, restored_id }, &pages) |id, *page| {
+        const read_request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\"}}", .{ cwd_json, id });
+        page.* = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.readMessages(), read_request));
+    }
+    try std.testing.expectEqual(@as(i64, 2), pages[1].get("compact_boundary").?.integer);
+    try std.testing.expectEqual(pages[0].get("compact_boundary").?.integer, pages[1].get("compact_boundary").?.integer);
+    try std.testing.expectEqualStrings("they asked a first question", pages[1].get("compact_summary").?.string);
+    try std.testing.expectEqualStrings(pages[0].get("compact_summary").?.string, pages[1].get("compact_summary").?.string);
+    try std.testing.expectEqual(pages[0].get("total").?.integer, pages[1].get("total").?.integer);
+
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, url, root, 1, restored_id, &session));
+    try runTranscriptText(&fixture, session, 1, "what happened next?");
+    const continued = (server.requestAt(0) orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(std.mem.indexOf(u8, continued, "they asked a first question") != null);
+    try std.testing.expect(std.mem.indexOf(u8, continued, "noted") != null);
+    try std.testing.expect(std.mem.indexOf(u8, continued, "first answer") == null);
+    try std.testing.expect(std.mem.indexOf(u8, continued, secret) == null);
+    destroyTranscriptSession(&fixture, &session);
+
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, url, root, 1, "", &session));
+    try runTranscriptText(&fixture, session, 2, "a live turn");
+    const live_id = try arena.dupe(u8, try describedSessionId(&fixture, session));
+    const live_outbox = try std.fs.path.join(arena, &.{ fixture.settings.root, "live-outbox" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, live_outbox);
+    const live_request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"dest_dir\":{s}}}", .{ cwd_json, live_id, try quoted(&fixture, live_outbox) });
+    const live = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.exportSession(), live_request));
+    try std.testing.expectEqualStrings("transcript.jsonl", live.get("files").?.array.items[0].object.get("name").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, try sessionFileBytes(&fixture, live_outbox, "transcript.jsonl"), "live reply") != null);
+    destroyTranscriptSession(&fixture, &session);
+
+    const notes = try std.fs.path.join(arena, &.{ fixture.settings.root, "notes.jsonl" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = notes, .data = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"a claude code line\"}}\n" });
+    const empty_dest = try std.fs.path.join(arena, &.{ fixture.settings.root, "empty-outbox" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, empty_dest);
+    const empty_dest_json = try quoted(&fixture, empty_dest);
+    const unknown = core.session_id.gen();
+    const refusals = [_]struct { wire.JsonRequestFnV1, []const u8, []const u8 }{
+        .{ transcript.exportSession(), export_request, "dest_dir_occupied" },
+        .{ transcript.exportSession(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"dest_dir\":{s}}}", .{ cwd_json, saved_id, try quoted(&fixture, saved_dir) }), "dest_dir_occupied" },
+        .{ transcript.exportSession(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"../escape\",\"dest_dir\":{s}}}", .{ cwd_json, empty_dest_json }), "session_not_found" },
+        .{ transcript.exportSession(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"dest_dir\":{s}}}", .{ cwd_json, unknown.asSlice(), empty_dest_json }), "session_not_found" },
+        .{ transcript.exportSession(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"dest_dir\":\"outbox\"}}", .{ cwd_json, saved_id }), "invalid_dest_dir" },
+        .{ transcript.exportSession(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"dest_dir\":{s}}}", .{ cwd_json, saved_id, try quoted(&fixture, try std.fs.path.join(arena, &.{ fixture.settings.root, "missing-outbox" })) }), "invalid_dest_dir" },
+        .{ transcript.exportSession(), try std.fmt.allocPrint(arena, "{{\"cwd\":\"relative\",\"session_id\":\"{s}\",\"dest_dir\":{s}}}", .{ saved_id, empty_dest_json }), "invalid_cwd" },
+        .{ transcript.importSession(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"codex\",\"path\":{s},\"report_id\":\"FB-1\"}}", .{ cwd_json, try quoted(&fixture, exported_transcript) }), "report_id_unsupported" },
+        .{ transcript.importSession(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"metacodes\",\"path\":{s},\"report_id\":\"FB\\n1\"}}", .{ cwd_json, try quoted(&fixture, exported_transcript) }), "invalid_report_id" },
+        .{ transcript.importSession(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"metacodes\",\"path\":{s}}}", .{ cwd_json, try quoted(&fixture, notes) }), "not_a_session" },
+        .{ transcript.importSession(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"metacodes\",\"path\":{s}}}", .{ cwd_json, try quoted(&fixture, try std.fs.path.join(arena, &.{ fixture.settings.root, "missing.jsonl" })) }), "file_not_readable" },
+    };
+    for (refusals) |refusal|
+        _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, refusal[0], refusal[1]), wire.STATUS_INVALID_ARGUMENT, refusal[2]);
+    try std.testing.expectEqual(@as(usize, 0), try directoryEntryCount(empty_dest));
+    const listed = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.listSessions(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{cwd_json})));
+    try std.testing.expectEqual(@as(usize, 3), listed.get("sessions").?.array.items.len);
+}
+
 test "L2 transcript: a Session with a background job still running saves its Run" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;

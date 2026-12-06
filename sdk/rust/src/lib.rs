@@ -748,6 +748,9 @@ impl TranscriptApi {
     pub fn delete_session(self) -> raw::metask_agentcore_json_request_fn_v1 {
         self.table().delete_session
     }
+    pub fn export_session(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().export_session
+    }
 }
 
 unsafe fn validate_transcript_api(ptr: *const raw::metask_agentcore_transcript_api_v1) -> bool {
@@ -764,6 +767,7 @@ unsafe fn validate_transcript_api(ptr: *const raw::metask_agentcore_transcript_a
         && table.resolve_session_id.is_some()
         && table.import_session.is_some()
         && table.delete_session.is_some()
+        && table.export_session.is_some()
 }
 
 #[derive(Clone, Copy)]
@@ -1552,7 +1556,11 @@ mod tests {
         assert_eq!(size_of::<raw::metask_agentcore_provider_api_v1>(), 56);
         assert_eq!(size_of::<raw::metask_agentcore_models_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_agents_api_v1>(), 16);
-        assert_eq!(size_of::<raw::metask_agentcore_transcript_api_v1>(), 48);
+        assert_eq!(size_of::<raw::metask_agentcore_transcript_api_v1>(), 56);
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_transcript_api_v1, export_session),
+            48
+        );
         assert_eq!(size_of::<raw::metask_agentcore_jobs_api_v1>(), 56);
         assert_eq!(
             std::mem::offset_of!(raw::metask_agentcore_jobs_api_v1, stop_all),

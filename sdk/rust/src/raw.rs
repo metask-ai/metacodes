@@ -3179,11 +3179,12 @@ pub struct metask_agentcore_transcript_api_v1 {
     pub resolve_session_id: metask_agentcore_json_request_fn_v1,
     pub import_session: metask_agentcore_json_request_fn_v1,
     pub delete_session: metask_agentcore_json_request_fn_v1,
+    pub export_session: metask_agentcore_json_request_fn_v1,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of metask_agentcore_transcript_api_v1"]
-        [::std::mem::size_of::<metask_agentcore_transcript_api_v1>() - 48usize];
+        [::std::mem::size_of::<metask_agentcore_transcript_api_v1>() - 56usize];
     ["Alignment of metask_agentcore_transcript_api_v1"]
         [::std::mem::align_of::<metask_agentcore_transcript_api_v1>() - 8usize];
     ["Offset of field: metask_agentcore_transcript_api_v1::struct_size"]
@@ -3200,6 +3201,8 @@ const _: () = {
         [::std::mem::offset_of!(metask_agentcore_transcript_api_v1, import_session) - 32usize];
     ["Offset of field: metask_agentcore_transcript_api_v1::delete_session"]
         [::std::mem::offset_of!(metask_agentcore_transcript_api_v1, delete_session) - 40usize];
+    ["Offset of field: metask_agentcore_transcript_api_v1::export_session"]
+        [::std::mem::offset_of!(metask_agentcore_transcript_api_v1, export_session) - 48usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

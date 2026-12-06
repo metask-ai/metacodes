@@ -1547,6 +1547,7 @@ typedef struct metask_agentcore_transcript_api_v1 {
     metask_agentcore_json_request_fn_v1 resolve_session_id;
     metask_agentcore_json_request_fn_v1 import_session;
     metask_agentcore_json_request_fn_v1 delete_session;
+    metask_agentcore_json_request_fn_v1 export_session;
 } metask_agentcore_transcript_api_v1;
 
 typedef struct metask_agentcore_jobs_api_v1 {
@@ -1786,6 +1787,7 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
            api->transcript->resolve_session_id != (metask_agentcore_json_request_fn_v1)0 &&
            api->transcript->import_session != (metask_agentcore_json_request_fn_v1)0 &&
            api->transcript->delete_session != (metask_agentcore_json_request_fn_v1)0 &&
+           api->transcript->export_session != (metask_agentcore_json_request_fn_v1)0 &&
            api->jobs != (const metask_agentcore_jobs_api_v1 *)0 &&
            ((uintptr_t)api->jobs % sizeof(void *)) == 0 &&
            api->jobs->struct_size == sizeof(*api->jobs) &&
@@ -1945,8 +1947,9 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_auth_api_v1, 80);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_provider_api_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_models_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_agents_api_v1, 16);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_transcript_api_v1, 48);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_transcript_api_v1, 56);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_transcript_api_v1, delete_session, 40);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_transcript_api_v1, export_session, 48);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_jobs_api_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_kg_api_v1, 32);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_teamwork_api_v1, 40);

@@ -82,8 +82,9 @@ _Static_assert(offsetof(metask_agentcore_api_v1, transcript) == 112 &&
 _Static_assert(offsetof(metask_agentcore_api_v1, teamwork) == 136 &&
                    sizeof(metask_agentcore_teamwork_api_v1) == 40,
                "AgentCore root teamwork table moved");
-_Static_assert(sizeof(metask_agentcore_transcript_api_v1) == 48 &&
+_Static_assert(sizeof(metask_agentcore_transcript_api_v1) == 56 &&
                    offsetof(metask_agentcore_transcript_api_v1, delete_session) == 40 &&
+                   offsetof(metask_agentcore_transcript_api_v1, export_session) == 48 &&
                    offsetof(metask_agentcore_run_result_v1, transcript_outcome_code) == 48 &&
                    offsetof(metask_agentcore_run_result_v1, transcript_error_code) == 52 &&
                    offsetof(metask_agentcore_compact_result_v1, transcript_outcome_code) == 72 &&

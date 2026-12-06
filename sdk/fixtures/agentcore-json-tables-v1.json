@@ -487,6 +487,23 @@
     "session_id": "0196b2c0a1f2000000000001",
     "deleted": true
   },
+  "transcript_export_session": {
+    "session_id": "0196b2c0a1f2000000000001",
+    "dest_dir": "/host/outbox/report-1",
+    "total_bytes": 4608,
+    "files": [
+      {
+        "name": "transcript.jsonl",
+        "bytes": 4096,
+        "masked_lines": 2
+      },
+      {
+        "name": "meta.json",
+        "bytes": 512,
+        "masked_lines": 0
+      }
+    ]
+  },
   "transcript_read_messages": {
     "session_id": "0196b2c0a1f2000000000001",
     "total": 4,
@@ -1018,6 +1035,21 @@
     "transcript_delete_failed": [
       "session_id",
       "cause"
+    ],
+    "invalid_report_id": [
+      "report_id"
+    ],
+    "report_id_unsupported": [
+      "source"
+    ],
+    "invalid_dest_dir": [
+      "dest_dir"
+    ],
+    "dest_dir_occupied": [
+      "dest_dir"
+    ],
+    "export_unwritable": [
+      "dest_dir"
     ],
     "job_not_found": [
       "kind",

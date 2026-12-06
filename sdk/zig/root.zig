@@ -790,6 +790,9 @@ pub const TranscriptApi = struct {
     pub fn deleteSession(self: TranscriptApi) types.JsonRequestFnV1 {
         return self.raw.delete_session.?;
     }
+    pub fn exportSession(self: TranscriptApi) types.JsonRequestFnV1 {
+        return self.raw.export_session.?;
+    }
 };
 
 fn validateTranscriptApi(raw: ?*const types.TranscriptApiV1) bool {
@@ -797,7 +800,7 @@ fn validateTranscriptApi(raw: ?*const types.TranscriptApiV1) bool {
     if (@intFromPtr(api) % @alignOf(types.TranscriptApiV1) != 0) return false;
     return api.struct_size == @sizeOf(types.TranscriptApiV1) and api.reserved0 == 0 and
         api.list_sessions != null and api.read_messages != null and api.resolve_session_id != null and
-        api.import_session != null and api.delete_session != null;
+        api.import_session != null and api.delete_session != null and api.export_session != null;
 }
 
 pub const JobsApi = struct {
