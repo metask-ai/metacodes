@@ -118,6 +118,7 @@ fn finish(state: &mut UiState) -> Vec<Effect> {
     } else {
         dialog.current().provider.id.clone()
     };
+    let shadow_id = provider.clone();
     let adopt = Effect::Kernel(super::calls::Ask::Rebind {
         purpose: Purpose::Rebound(provider.clone()),
         provider,
@@ -143,6 +144,11 @@ fn finish(state: &mut UiState) -> Vec<Effect> {
                 CellKind::CommandResult,
                 &format!("Stored the key for {label} · /model to choose a model"),
             );
+            fx.push(ask(
+                Purpose::KeyShadow(shadow_id),
+                Slot::Providers,
+                String::new(),
+            ));
             fx.push(adopt);
             fx.push(Effect::LoadOffers);
             fx.push(super::reports::menu_rows_request());

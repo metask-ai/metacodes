@@ -265,6 +265,7 @@ pub struct FakeKernel {
     pub unbound: Option<String>,
     pub rebinds: Vec<(String, Option<String>, Option<String>)>,
     pub refuse_rebind: Option<String>,
+    pub refuse_adopt: Option<String>,
     next_input_id: u64,
     adopted: u64,
     pub history: Vec<super::event::SavedMessage>,
@@ -318,6 +319,7 @@ impl FakeKernel {
             unbound: None,
             rebinds: Vec::new(),
             refuse_rebind: None,
+            refuse_adopt: None,
             next_input_id: 1,
             adopted: 0,
             history: Vec::new(),
@@ -890,6 +892,13 @@ impl Kernel for FakeKernel {
         self.offer_in_use = Some(commit.offer_id.clone());
         self.unbound = None;
         Ok(())
+    }
+
+    fn adopt_login(&mut self, _provider: &str) -> Result<bool, String> {
+        match &self.refuse_adopt {
+            Some(why) => Err(why.clone()),
+            None => Ok(false),
+        }
     }
 
     fn rebind(

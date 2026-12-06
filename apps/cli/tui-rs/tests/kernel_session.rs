@@ -214,3 +214,34 @@ fn a_failed_resume_keeps_the_current_session() {
         assert_eq!(provider.bodies().len(), 2);
     });
 }
+
+#[test]
+fn removing_a_provider_without_a_definition_is_refused_with_a_code_the_host_reads() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![]);
+        let (mut kernel, _inbox) = cli_kernel(&sandbox, &provider);
+        for (id, code) in [("kimi", "builtin_id"), ("nobody-here", "not_defined")] {
+            let request =
+                serde_json::json!({"provider": id, "require_definition": true}).to_string();
+            let err = kernel
+                .call(&Call::Json(Slot::ProviderRemove, request))
+                .expect_err("refused");
+            assert!(err.contains(code), "{id}: {err}");
+        }
+    });
+}
+
+#[test]
+fn the_provider_list_names_the_key_variables_logout_reports() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![]);
+        let (mut kernel, _inbox) = cli_kernel(&sandbox, &provider);
+        let Ok(Reply::Json(json)) = kernel.call(&Call::Json(Slot::Providers, String::new())) else {
+            panic!("provider list");
+        };
+        let names = metacodes_tui::app::reports::key_env_names(&json, "kimi");
+        assert!(names.iter().any(|n| n == "MOONSHOT_API_KEY"), "{names:?}");
+    });
+}

@@ -51,6 +51,9 @@ pub enum Purpose {
     MetaskRolledBack(String),
     MetaskCompleted,
     Rebound(String),
+    LoggedOut(String),
+    LogoutVariables(String),
+    KeyShadow(String),
     TeamworkStatus(String),
     TeamworkPrepared,
     TeamworkStarted,
@@ -1033,12 +1036,33 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
         Purpose::Logout => match json {
             Ok(json) => {
                 let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
-                let out = logout_report(&v);
+                let mut out = logout_report(&v);
+                let provider = str_of(&v, "provider").to_string();
+                if provider == "metask"
+                    && let Some(path) = local_variable_path(state, &["METASK_API_KEY".to_string()])
+                {
+                    out.line(vec![warn(format!(
+                        "METASK_API_KEY is still set in {path}; remove it there to stay signed out."
+                    ))]);
+                }
                 let mut fx = if out.text().is_empty() {
                     vec![Effect::Redraw]
                 } else {
                     out.push(state)
                 };
+                if provider != "metask" && v["known"].as_bool() != Some(false) {
+                    fx.push(Effect::Kernel(super::calls::Ask::Rebind {
+                        purpose: Purpose::LoggedOut(provider.clone()),
+                        provider: provider.clone(),
+                        model: None,
+                        effort: None,
+                    }));
+                    fx.push(ask(
+                        Purpose::LogoutVariables(provider),
+                        Slot::Providers,
+                        String::new(),
+                    ));
+                }
                 fx.push(menu_rows_request());
                 fx
             }
@@ -1062,6 +1086,7 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                 let request = serde_json::json!({
                     "provider": id,
                     "expected_revision": v["config_revision"],
+                    "require_definition": true,
                 })
                 .to_string();
                 vec![ask(
@@ -1084,6 +1109,26 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                     .as_ref()
                     .is_some_and(|o| o.provider == id);
                 provider_removed_report(&v, &id, in_use).push(state)
+            }
+            Err(err) if err.contains("builtin_id") || err.contains("not_defined") => {
+                let removed = match &state.state_root {
+                    Some(root) => crate::route::config_store::remove_provider_settings(root, &id),
+                    None => Err("ConfigUnavailable".into()),
+                };
+                match removed {
+                    Ok(_) => {
+                        let in_use = state
+                            .current_offer
+                            .as_ref()
+                            .is_some_and(|o| o.provider == id);
+                        provider_removed_report(&Value::Null, &id, in_use).push(state)
+                    }
+                    Err(why) => say(
+                        state,
+                        CellKind::ResultDanger,
+                        &format!("could not remove '{id}': {why}"),
+                    ),
+                }
             }
             Err(err) => say(
                 state,
@@ -1113,6 +1158,43 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
         Purpose::MetaskRolledBack(why) => super::metask::rolled_back(state, &why, json),
         Purpose::MetaskCompleted => super::metask::completed(state, json),
         Purpose::Rebound(provider) => super::login_flow::rebound(state, &provider, json),
+        Purpose::LoggedOut(provider) => logged_out(state, &provider, json),
+        Purpose::LogoutVariables(provider) => {
+            let Ok(json) = json else {
+                return Vec::new();
+            };
+            let names = key_env_names(&json, &provider);
+            let (local, shell) = logout_variables(state, &names);
+            let mut out = Styled::default();
+            if let Some((name, path)) = local {
+                out.line(vec![dim(format!(
+                    "{name} is set in {path}; remove it there to stop using that key."
+                ))]);
+            }
+            if let Some(name) = shell {
+                out.line(vec![dim(format!(
+                    "{name} is set in your shell; unset it to stop using that key."
+                ))]);
+            }
+            if out.text().is_empty() {
+                return Vec::new();
+            }
+            out.push(state)
+        }
+        Purpose::KeyShadow(provider) => {
+            let Ok(json) = json else {
+                return Vec::new();
+            };
+            let names = key_env_names(&json, &provider);
+            match key_shadow(state, &names) {
+                Some(text) => {
+                    let mut out = Styled::default();
+                    out.line(vec![warn(text)]);
+                    out.push(state)
+                }
+                None => Vec::new(),
+            }
+        }
         Purpose::TeamworkStatus(id) => crate::commands::teamwork::status_report(state, &id, json),
         Purpose::TeamworkPrepared => super::teamwork::prepared(state, json),
         Purpose::TeamworkStarted => super::teamwork::started(state, json),
@@ -1175,6 +1257,98 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
             }
             Err(err) => say(state, CellKind::ResultDanger, &format!("kg: {err}")),
         },
+    }
+}
+
+pub fn key_env_names(providers_json: &str, id: &str) -> Vec<String> {
+    let v: Value = serde_json::from_str(providers_json).unwrap_or(Value::Null);
+    let list = v["providers"].as_array().or_else(|| v.as_array());
+    list.into_iter()
+        .flatten()
+        .find(|p| p["id"].as_str() == Some(id))
+        .and_then(|p| p["key"]["env"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e["name"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn in_shell(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty())
+}
+
+fn dotenv_names(state: &UiState) -> Option<(Vec<String>, String)> {
+    let root = state.state_root.as_deref()?;
+    let path = crate::route::credentials::dotenv::path_in(root);
+    let text = std::fs::read_to_string(&path).ok()?;
+    let names = crate::route::credentials::dotenv::parse(&text)
+        .assignments
+        .into_iter()
+        .map(|a| a.name)
+        .collect();
+    Some((names, path.display().to_string()))
+}
+
+fn local_variable_path(state: &UiState, names: &[String]) -> Option<String> {
+    let (set, path) = dotenv_names(state)?;
+    names.iter().any(|n| set.contains(n)).then_some(path)
+}
+
+pub fn logout_variables(
+    state: &UiState,
+    names: &[String],
+) -> (Option<(String, String)>, Option<String>) {
+    let file = dotenv_names(state);
+    let mut local = None;
+    let mut shell = None;
+    for name in names {
+        if in_shell(name) {
+            shell = Some(name.clone());
+        } else if let Some((set, path)) = &file
+            && set.contains(name)
+        {
+            local = Some((name.clone(), path.clone()));
+        }
+    }
+    (local, shell)
+}
+
+pub fn key_shadow(state: &UiState, names: &[String]) -> Option<String> {
+    if let Some(name) = names.iter().find(|n| in_shell(n)) {
+        return Some(format!(
+            "{name} is set in your shell and is used before the stored key: unset it to use the key you just stored."
+        ));
+    }
+    let (set, path) = dotenv_names(state)?;
+    let name = names.iter().find(|n| set.contains(n))?;
+    Some(format!(
+        "{name} in {path} is used before the stored key: remove it from that file to use the key you just stored."
+    ))
+}
+
+fn logged_out(state: &mut UiState, provider: &str, outcome: Result<String, String>) -> Vec<Effect> {
+    match outcome {
+        Ok(json) if !json.is_empty() => {
+            adopt_route(state, &json);
+            vec![Effect::Redraw]
+        }
+        Ok(_) => Vec::new(),
+        Err(_) => {
+            let on_it = state
+                .current_offer
+                .as_ref()
+                .is_some_and(|o| o.provider == provider);
+            if !on_it {
+                return Vec::new();
+            }
+            let text = format!(
+                "This session was using it: no model is set up now (/model, or /login {provider})."
+            );
+            state.info.unbound = Some(text.clone());
+            let mut out = Styled::default();
+            out.line(vec![warn(text)]);
+            out.push(state)
+        }
     }
 }
 

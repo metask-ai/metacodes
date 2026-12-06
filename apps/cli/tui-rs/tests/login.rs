@@ -123,6 +123,42 @@ fn api_key_login_picks_the_plan_masks_the_key_and_stores_it() {
             "Stored the key for Moonshot Kimi · /model to choose a model".into()
         )
     );
+    assert_eq!(calls(&d, Slot::Providers).len(), 1);
+}
+
+#[test]
+fn a_stored_key_names_a_shell_variable_read_before_it() {
+    let mut d = driver();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join(".env"), "KIMI_FILE_ONLY_M2=sk\n").unwrap();
+    d.state.state_root = Some(home.path().to_path_buf());
+    let fx = metacodes_tui::app::reports::reply(
+        &mut d.state,
+        metacodes_tui::app::reports::Purpose::KeyShadow("kimi".into()),
+        Ok(metacodes_tui::kernel::Reply::Json(r#"{"providers":[{"id":"kimi","key":{"env":[{"name":"KIMI_FILE_ONLY_M2"},{"name":"PATH"}]}}]}"#.into())),
+    );
+    assert!(!fx.is_empty());
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::Lines,
+            "PATH is set in your shell and is used before the stored key: unset it to use the key you just stored.".into()
+        )
+    );
+    metacodes_tui::app::reports::reply(
+        &mut d.state,
+        metacodes_tui::app::reports::Purpose::KeyShadow("kimi".into()),
+        Ok(metacodes_tui::kernel::Reply::Json(
+            r#"{"providers":[{"id":"kimi","key":{"env":[{"name":"KIMI_FILE_ONLY_M2"}]}}]}"#.into(),
+        )),
+    );
+    let path = home.path().join(".env").display().to_string();
+    assert_eq!(
+        last(&d).1,
+        format!(
+            "KIMI_FILE_ONLY_M2 in {path} is used before the stored key: remove it from that file to use the key you just stored."
+        )
+    );
 }
 
 #[test]
@@ -357,18 +393,33 @@ fn providers_remove_sends_the_config_revision() {
         serde_json::from_str(&calls(&d, Slot::ProviderRemove)[0]).unwrap();
     assert_eq!(
         request,
-        serde_json::json!({"provider":"mine","expected_revision":3})
+        serde_json::json!({"provider":"mine","expected_revision":3,"require_definition":true})
     );
     assert_eq!(
         last(&d).1,
         "Removed 'mine': its definition in config.json, its settings, its stored key. It is gone from the next start; this session still lists it.\nThe default model was one of its; it is forgotten."
     );
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"schema_version":1,"config_revision":4,"theme":"dark","providers":{"kimi":{"enabled":false},"glm":{"enabled":true}}}"#,
+    )
+    .unwrap();
+    d.state.state_root = Some(home.path().to_path_buf());
     d.kernel.json.insert(
         Slot::ProviderRemove,
-        Ok(r#"{"provider":"kimi","definition":false}"#.into()),
+        Err(r#"InvalidArgument: {"error":"builtin_id","id":"kimi","builtin":"Kimi"}"#.into()),
     );
     send(&mut d, "/providers remove kimi");
     assert_eq!(last(&d).1, "Removed the configuration for 'kimi'.");
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.path().join("config.json")).unwrap())
+            .unwrap();
+    assert_eq!(doc["config_revision"], 5);
+    assert_eq!(doc["theme"], "dark");
+    assert!(doc["providers"].get("kimi").is_none(), "{doc}");
+    assert_eq!(doc["providers"]["glm"]["enabled"], true);
+    assert!(!home.path().join("config.json.lock").exists());
     d.kernel
         .json
         .insert(Slot::ProviderRemove, Err("StaleRevision".into()));

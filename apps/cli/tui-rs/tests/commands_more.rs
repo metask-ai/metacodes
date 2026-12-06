@@ -787,6 +787,79 @@ fn logout_signs_out_of_metask_or_a_provider() {
 }
 
 #[test]
+fn logout_names_the_key_variables_and_unbinds_a_session_left_without_a_key() {
+    let mut d = driver("");
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join(".env"),
+        "KIMI_LOCAL_ONLY_6F19=sk-test\nMETASK_API_KEY=mk-test\n",
+    )
+    .unwrap();
+    d.state.state_root = Some(home.path().to_path_buf());
+    let env_path = home.path().join(".env").display().to_string();
+    d.kernel.json.insert(
+        Slot::AuthLogout,
+        Ok(r#"{"provider":"metask","known":true,"removed":{"session":true,"auth_file":false,"key":false},"revocation":"none","default_cleared":false,"api_key_env":false}"#.into()),
+    );
+    send(&mut d, "/logout");
+    assert_eq!(
+        last(&d).1,
+        format!(
+            "Signed out of Metask: removed the sign-in.\nMETASK_API_KEY is still set in {env_path}; remove it there to stay signed out."
+        )
+    );
+    d.kernel.json.insert(
+        Slot::AuthStatus,
+        Ok(r#"{"providers":[{"id":"kimi","aliases":[]}]}"#.into()),
+    );
+    d.kernel.json.insert(
+        Slot::Providers,
+        Ok(r#"{"providers":[{"id":"kimi","key":{"env":[{"name":"PATH"},{"name":"KIMI_LOCAL_ONLY_6F19"}]}}]}"#.into()),
+    );
+    d.kernel.json.insert(
+        Slot::AuthLogout,
+        Ok(r#"{"provider":"kimi","known":true,"label":"Moonshot Kimi","key_grant":false,"accepts":{"key":true,"sign_in":false},"removed":{"key":true,"sign_in":false},"revocation":"none","key_manage_url":null}"#.into()),
+    );
+    d.state.current_offer = Some(metacodes_tui::app::model_picker::Offer {
+        offer_id: "o-kimi".into(),
+        provider: "kimi".into(),
+        model: "kimi-k3".into(),
+        ..Default::default()
+    });
+    d.kernel.refuse_adopt = Some("no key for kimi".into());
+    send(&mut d, "/logout kimi");
+    let texts: Vec<String> = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .rev()
+        .take(3)
+        .map(|c| c.text.clone())
+        .collect();
+    assert_eq!(
+        texts.into_iter().rev().collect::<Vec<_>>(),
+        vec![
+            "Removed the stored key for Moonshot Kimi.".to_string(),
+            "This session was using it: no model is set up now (/model, or /login kimi)."
+                .to_string(),
+            format!(
+                "KIMI_LOCAL_ONLY_6F19 is set in {env_path}; remove it there to stop using that key.\nPATH is set in your shell; unset it to stop using that key."
+            ),
+        ]
+    );
+    assert!(d.state.info.unbound.is_some());
+    send(&mut d, "hello");
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::ResultDanger,
+            "This session was using it: no model is set up now (/model, or /login kimi).".into()
+        )
+    );
+}
+
+#[test]
 fn providers_lists_routes_and_checks_its_verbs() {
     let mut d = driver("");
     d.kernel.json.insert(
