@@ -9,6 +9,7 @@ pub mod model_picker;
 pub mod pane;
 pub mod panel;
 pub mod skills;
+pub mod teamwork;
 pub mod theme;
 pub mod viewer;
 
@@ -70,6 +71,9 @@ pub fn overlay_lines(state: &UiState, width: u16) -> Option<Vec<Line<'static>>> 
     }
     if let Some(dialog) = &state.skills_dialog {
         return Some(skills::lines(dialog, width, state.height));
+    }
+    if let Some(p) = state.teamwork.as_ref().filter(|p| p.shows_dialog()) {
+        return Some(teamwork::dialog_lines(p, width));
     }
     state
         .picker
@@ -477,6 +481,11 @@ pub fn activity_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
         out.extend(agents::viewing_lines(state, width));
     } else {
         out.extend(panel::lines(state, width));
+    }
+    if let Some(board) = state.teamwork_board.as_ref().filter(|b| !b.finished())
+        && panel::budget(state.height) > 0
+    {
+        out.extend(teamwork::board_lines(board, width));
     }
     out
 }

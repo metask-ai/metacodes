@@ -27,20 +27,30 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
     if args == "status" || args.starts_with("status ") || args.starts_with("status\t") {
         let id = args["status".len()..].trim_matches([' ', '\t']);
         if id.is_empty() {
-            return say(
-                state,
-                CellKind::CommandResult,
-                &format!("No teamwork run in this session. {USAGE}"),
-            );
+            if let Some(fx) = crate::app::teamwork::board_status(state) {
+                return fx;
+            }
+            let Some(id) = state.teamwork_board.as_ref().map(|b| b.run_id.clone()) else {
+                return say(
+                    state,
+                    CellKind::CommandResult,
+                    &format!("No teamwork run in this session. {USAGE}"),
+                );
+            };
+            return status_ask(&id);
         }
-        let request = serde_json::json!({ "run_id": id }).to_string();
-        return vec![reports::ask(
-            Purpose::TeamworkStatus(id.to_string()),
-            Slot::TeamworkSnapshot,
-            request,
-        )];
+        return status_ask(id);
     }
-    say(state, CellKind::ResultDanger, PREVIEW_OFF)
+    crate::app::teamwork::begin(state, args)
+}
+
+fn status_ask(id: &str) -> Vec<Effect> {
+    let request = serde_json::json!({ "run_id": id }).to_string();
+    vec![reports::ask(
+        Purpose::TeamworkStatus(id.to_string()),
+        Slot::TeamworkSnapshot,
+        request,
+    )]
 }
 
 pub fn status_report(

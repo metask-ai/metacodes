@@ -41,6 +41,7 @@ pub struct RunOptions {
     pub verbose: bool,
     pub state_dir: Option<String>,
     pub state_root: Option<std::path::PathBuf>,
+    pub preview: u64,
 }
 
 enum Incoming {
@@ -88,6 +89,7 @@ where
         state.history = crate::composer::history::load(path);
     }
     state.state_root = options.state_root.clone();
+    state.preview = options.preview;
     if let Some(root) = &state.state_root {
         state.model_prices = super::pricing::load_configured(root);
     }

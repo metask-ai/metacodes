@@ -34,6 +34,7 @@ pub enum Ask {
         run: crate::kernel::SkillRun,
     },
     LoopStatus,
+    TeamworkInterview(String),
     Mode(Option<String>),
     Slot {
         purpose: super::reports::Purpose,
@@ -56,6 +57,7 @@ impl Ask {
             Ask::GoalContinue => Call::GoalContinue,
             Ask::Skill { run, .. } => Call::RunSkill(run.clone()),
             Ask::LoopStatus => Call::Goal(GoalCall::Get),
+            Ask::TeamworkInterview(request) => Call::TeamworkInterview(request.clone()),
             Ask::Mode(_) => Call::Json(crate::kernel::Slot::Describe, "{}".into()),
             Ask::Slot { slot, request, .. } => Call::Json(*slot, request.clone()),
         }
@@ -351,6 +353,7 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                 &format!("/{name}: skill activation failed: {err}"),
             ),
         },
+        Ask::TeamworkInterview(_) => super::teamwork::interview_started(state, outcome.map(|_| ())),
         Ask::GoalContinue => match outcome {
             Ok(_) => {
                 state.start_generating();

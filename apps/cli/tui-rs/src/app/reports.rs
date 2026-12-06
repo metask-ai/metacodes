@@ -48,6 +48,9 @@ pub enum Purpose {
     MetaskCancelled,
     MetaskCompleted,
     TeamworkStatus(String),
+    TeamworkPrepared,
+    TeamworkStarted,
+    TeamworkBoard,
 }
 
 pub const EFFORT_LEVELS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -1061,6 +1064,9 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
         Purpose::MetaskCancelled => Vec::new(),
         Purpose::MetaskCompleted => super::metask::completed(state, json),
         Purpose::TeamworkStatus(id) => crate::commands::teamwork::status_report(state, &id, json),
+        Purpose::TeamworkPrepared => super::teamwork::prepared(state, json),
+        Purpose::TeamworkStarted => super::teamwork::started(state, json),
+        Purpose::TeamworkBoard => super::teamwork::board_polled(state, json),
         Purpose::MenuRows => {
             if let Ok(json) = json {
                 let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);

@@ -804,6 +804,12 @@ impl Kernel for FakeKernel {
             Call::RunSkill(run) => self
                 .run_input(&format!("<skill {}>", run.skill_id))
                 .map(|()| Reply::Done),
+            Call::TeamworkInterview(_) => {
+                if let Some(result) = self.json.get(&super::Slot::TeamworkInterview) {
+                    self.send(KernelMsg::TeamworkInterviewed(result.clone()));
+                }
+                Ok(Reply::Done)
+            }
             Call::GoalContinue => {
                 if self.goal.as_ref().and_then(|g| g["status"].as_str()) != Some("active") {
                     return Err("GoalConflict: GoalNotActive".into());

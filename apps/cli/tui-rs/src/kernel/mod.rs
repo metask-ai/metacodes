@@ -109,6 +109,7 @@ pub enum KernelMsg {
     UiRequest(UiRequest),
     RunEnded(RunEnd),
     Script(ScriptAction),
+    TeamworkInterviewed(Result<String, String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -149,6 +150,7 @@ pub enum Call {
     Goal(GoalCall),
     GoalContinue,
     RunSkill(SkillRun),
+    TeamworkInterview(String),
     Json(Slot, String),
 }
 
@@ -179,6 +181,9 @@ pub enum Slot {
     SkillOverrides,
     SkillBind,
     TeamworkSnapshot,
+    TeamworkPrepare,
+    TeamworkInterview,
+    TeamworkStart,
     ProviderDescribe,
     Offers,
     ProviderRemove,

@@ -93,6 +93,7 @@ pub struct RealConfig {
     pub max_turns: u32,
     pub permission_rules: super::PermissionRules,
     pub model_prices: Vec<crate::app::pricing::ModelPrice>,
+    pub preview: u64,
 }
 
 impl RealConfig {
@@ -120,6 +121,7 @@ impl RealConfig {
             max_turns: DEFAULT_MAX_TURNS,
             permission_rules: super::PermissionRules::default(),
             model_prices: Vec::new(),
+            preview: 0,
         }
     }
 }
@@ -359,6 +361,7 @@ pub struct RealKernel {
     persisted: bool,
     login: *mut raw::metask_agentcore_login,
     skill_query: Option<String>,
+    interview: Option<JoinHandle<()>>,
 }
 
 impl RealKernel {
@@ -387,6 +390,7 @@ impl RealKernel {
             persisted: false,
             login: ptr::null_mut(),
             skill_query: None,
+            interview: None,
         };
         let resume = kernel.config.resume_session_id.clone();
         kernel.persisted = resume.is_some();
@@ -487,6 +491,64 @@ impl RealKernel {
             unsafe { destroy(self.session, diagnostic.as_mut_ptr()) };
         }
         self.session = ptr::null_mut();
+    }
+
+    fn join_interview(&mut self) {
+        if let Some(handle) = self.interview.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn start_interview(&mut self, request: &str) -> Result<(), String> {
+        if self.is_running() {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
+        }
+        self.join_worker();
+        self.join_interview();
+        let call = self
+            .api
+            .teamwork()
+            .interview()
+            .ok_or_else(|| "teamwork interview slot missing".to_string())?;
+        self.running.store(true, Ordering::SeqCst);
+        let api = Shared(self.api);
+        let session = Shared(self.session);
+        let bridge = self.bridge.clone();
+        let running = self.running.clone();
+        let request = request.to_string();
+        let spawned = std::thread::Builder::new()
+            .name("agentcore-teamwork-interview".into())
+            .stack_size(RUN_STACK_BYTES)
+            .spawn(move || {
+                let api = api;
+                let session = session;
+                let mut out = api.0.owned_buffer();
+                let mut error = api.0.owned_buffer();
+                let status = unsafe {
+                    call(
+                        session.0,
+                        view(&request),
+                        out.as_mut_ptr(),
+                        error.as_mut_ptr(),
+                    )
+                };
+                let result = check(status, &error)
+                    .map(|()| buffer_text(&out))
+                    .map_err(|err| err.to_string());
+                running.store(false, Ordering::SeqCst);
+                (bridge.sink)(KernelMsg::TeamworkInterviewed(result));
+            });
+        match spawned {
+            Ok(handle) => {
+                self.interview = Some(handle);
+                self.persisted = true;
+                Ok(())
+            }
+            Err(err) => {
+                self.running.store(false, Ordering::SeqCst);
+                Err(err.to_string())
+            }
+        }
     }
 
     fn join_worker(&mut self) {
@@ -714,6 +776,7 @@ fn create_runtime(api: sys::Api, config: &RealConfig) -> Result<RuntimeHandle, K
     };
     runtime_config.builtin_tool_count = tool_views.len() as u64;
     runtime_config.settings = &settings;
+    runtime_config.preview = config.preview;
     let create = api.runtime().create().ok_or(KernelError {
         status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
         detail: "runtime create slot missing".into(),
@@ -939,6 +1002,7 @@ impl Drop for RealKernel {
         let _ = self.abort_run();
         self.bridge.cancel_pending();
         self.join_worker();
+        self.join_interview();
         self.destroy_session();
     }
 }
@@ -1161,6 +1225,14 @@ impl RealKernel {
                     })?;
                 Ok(Reply::Done)
             }
+            Call::TeamworkInterview(request) => {
+                self.start_interview(request)
+                    .map_err(|detail| KernelError {
+                        status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                        detail,
+                    })?;
+                Ok(Reply::Done)
+            }
             Call::Json(slot, request) => self.slot_json(*slot, request).map(Reply::Json),
             Call::GoalContinue => {
                 self.start_run(raw::METASK_AGENTCORE_RUN_INPUT_GOAL_CONTINUATION, "")
@@ -1330,6 +1402,21 @@ impl RealKernel {
                     .ok_or_else(|| Self::missing("teamwork snapshot"))?,
                 request,
             ),
+            Slot::TeamworkPrepare => self.session_json(
+                self.api
+                    .teamwork()
+                    .prepare()
+                    .ok_or_else(|| Self::missing("teamwork prepare"))?,
+                request,
+            ),
+            Slot::TeamworkStart => self.session_json(
+                self.api
+                    .teamwork()
+                    .start()
+                    .ok_or_else(|| Self::missing("teamwork start"))?,
+                request,
+            ),
+            Slot::TeamworkInterview => Err(Self::missing("teamwork interview")),
             Slot::SkillOverrides => self.runtime_json(
                 self.api
                     .skill()

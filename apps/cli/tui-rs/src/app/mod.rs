@@ -8,12 +8,14 @@ pub mod login;
 pub mod login_flow;
 pub mod metask;
 pub mod model_picker;
+pub mod preview;
 pub mod pricing;
 pub mod reports;
 pub mod run;
 pub mod sessions;
 pub mod settings;
 pub mod skills;
+pub mod teamwork;
 pub mod viewer;
 
 use std::collections::HashMap;
@@ -343,8 +345,11 @@ pub struct UiState {
     pub login_dialog: Option<login::LoginDialog>,
     pub metask_dialog: Option<metask::MetaskDialog>,
     pub metask_kept: Option<metask::KeptBox>,
+    pub teamwork: Option<teamwork::Pending>,
+    pub teamwork_board: Option<teamwork::Board>,
     pub skill_catalog: Option<skills::BoundCatalog>,
     pub skill_rows: Vec<complete::SlashCmd>,
+    pub preview: u64,
     pub slash_rows: Vec<complete::SlashCmd>,
     pub viewer: Option<viewer::Viewer>,
     pub viewer_debounce: viewer::Debounce,
@@ -418,8 +423,11 @@ impl UiState {
             login_dialog: None,
             metask_dialog: None,
             metask_kept: None,
+            teamwork: None,
+            teamwork_board: None,
             skill_catalog: None,
             skill_rows: Vec::new(),
+            preview: 0,
             slash_rows: Vec::new(),
             viewer: None,
             viewer_debounce: viewer::Debounce::default(),
@@ -559,7 +567,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             } else if let Some(dialog) = &mut state.metask_dialog {
                 let action = dialog.paste(&text);
                 return metask::apply(state, action);
-            } else if state.skills_dialog.is_some() {
+            } else if state.skills_dialog.is_some() || teamwork::paste(state, &text) {
             } else if let Some(picker) = &mut state.picker {
                 picker.on_paste(&text);
             } else if state.search.is_some() {
@@ -596,6 +604,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             }
             fx.extend(login_flow::tick(state));
             fx.extend(metask::tick(state));
+            fx.extend(teamwork::tick(state));
             if state.composer.flush_paste_burst_if_due(now) {
                 fx.push(Effect::Redraw);
             }
@@ -782,6 +791,7 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
             vec![Effect::Redraw]
         }
         KernelMsg::RunEnded(end) => run_ended(state, end),
+        KernelMsg::TeamworkInterviewed(outcome) => teamwork::interviewed(state, outcome),
         KernelMsg::Script(action) => match action {
             ScriptAction::Submit(text) => submit(state, text),
             ScriptAction::Notice(text) => {
@@ -1761,6 +1771,9 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
         let action = dialog.key(key);
         return metask::apply(state, action);
     }
+    if let Some(fx) = teamwork::key(state, key) {
+        return fx;
+    }
     if let Some(dialog) = &mut state.skills_dialog {
         return match dialog.key(key) {
             skills::Step::None => Vec::new(),
@@ -1922,7 +1935,11 @@ impl UiState {
             .chain(self.slash_rows.iter())
             .copied()
             .collect();
+        let teamwork = self.preview & preview::TEAMWORK != 0;
         complete::slash_matches_with(self.composer.text(), &rows)
+            .into_iter()
+            .filter(|c| teamwork || c.name != "/teamwork")
+            .collect()
     }
 
     pub fn at_menu(&self) -> Vec<String> {
