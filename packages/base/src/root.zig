@@ -16,6 +16,7 @@ pub const tools = struct {
 };
 pub const util = struct {
     pub const abort = @import("util/abort.zig");
+    pub const command_name = @import("util/command_name.zig");
     pub const controller_git = @import("util/controller_git.zig");
     pub const event_journal = @import("util/event_journal.zig");
     pub const file_lock = @import("util/file_lock.zig");

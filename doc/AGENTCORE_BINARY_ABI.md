@@ -2150,10 +2150,12 @@ Workspace authority; it is not a directory-scan mode switch. The safe Zig SDK
 therefore deliberately aliases this raw table slot as
 `resolveWorkspaceSkillCatalog`. `bind_policy` takes a catalog resolved for the
 Session's own workspace root and home, or for another checkout of the same git
-repository with the same home (the configured-MCP rule in "Run policy, shell
-commands and hooks"): a teammate in its own worktree binds the lead's
-catalog. Any other catalog is refused. On Windows only the Session's own
-workspace counts, as the configured-MCP rule does there.
+repository with the same home: both roots hold their own `.git` and lead to
+the same git directory (a main checkout and its linked worktrees, as
+`git worktree add` makes them). A teammate in its own worktree binds the
+lead's catalog; it reads the Skills from there and still runs its tools in
+its own worktree. Any other catalog is refused. On Windows only the Session's
+own workspace counts: the kernel does not yet recognize a worktree there.
 
 A successful query returns both an immutable catalog handle and a
 library-owned descriptor using schema `metask.skill-catalog/v1`. The descriptor
@@ -3840,7 +3842,7 @@ except `request_background`, writes a JSON result; a refusal writes
 
 | Slot | Request | Result |
 |---|---|---|
-| `session_control->set_run_policy(session, request_json, out_result_json, out_error)` | `{"cost_budget_usd","check_gate":{"command","mode","max_continuations","timeout_ms"},"isolated_verifier":{"mode","model"},"learning_turn":{"mode","task_hint"},"test_integrity":{"mode"},"stall_gate":{"mode","repeat_rounds","repeat_calls","stale_rounds"},"delivery_cadence":{"observe","first","second"},"progress_updates_observe","background_job_notifications","project_instructions","session_start_date","defer_mcp_tools","harnessmm","rsi","rsi_policy","model_tiers":{"low","mid","high"},"configured_mcp","request_overrides":{"temperature","top_p","max_tokens","prompt_cache_key","parallel_tool_calls","response_format"}}` | the policy in effect, every field present |
+| `session_control->set_run_policy(session, request_json, out_result_json, out_error)` | `{"cost_budget_usd","check_gate":{"command","mode","max_continuations","timeout_ms"},"isolated_verifier":{"mode","model"},"learning_turn":{"mode","task_hint"},"test_integrity":{"mode"},"stall_gate":{"mode","repeat_rounds","repeat_calls","stale_rounds"},"delivery_cadence":{"observe","first","second"},"progress_updates_observe","background_job_notifications","project_instructions","session_start_date","defer_mcp_tools","harnessmm","rsi","rsi_policy","model_tiers":{"low","mid","high"},"configured_mcp","request_overrides":{"temperature","top_p","max_tokens","prompt_cache_key","parallel_tool_calls","response_format"},"host_command"}` | the policy in effect, every field present |
 | `session_control->reload_hooks(session, request_json, out_result_json, out_error)` | `{}` | `{"pre_tool_use","post_tool_use","stop","pre_compact","post_compact","problems":[{"kind","source","location","message"}]}` |
 | `session->run_shell(session, request_json, out_result_json, out_error)` | `{"command"}` | `{"result","message_position"}` |
 | `session->request_background(session, run_id, out_error)` | none | none |
@@ -3974,6 +3976,15 @@ a later local date carries one notice of the new date, and the runtime adds no
 `TIME_CONTEXT_UTC_OFFSET` while it is on is `INVALID_ARGUMENT`. Off, each Run
 carries its own `currentDate` block.
 
+`host_command` (absent by default) is the command name the user runs the
+Host by, such as `metacodes`. Given, the Session's main system prompt ends its
+environment section with the CLI's lines that name that command for help
+about itself and for adding, logging in to and listing MCP servers; a
+sub-agent's prompt does not change. It is a bare name of at most 64 bytes, of
+letters, digits and `._+-`, not starting with `-` or `.`; any other value is
+`invalid_run_policy` with `problem` `host_command`. Absent, null or empty, the
+prompt carries neither line.
+
 `defer_mcp_tools` (off by default) defers the Session's MCP tools as the CLI
 does: at the first Run with it on, when no more than 30 MCP tools are
 selected they all stay in the request for the Session's life, otherwise none
@@ -3988,12 +3999,10 @@ prompt; the model fetches its schema with `ToolSearch` and calls it through
 before that call it is `invalid_run_policy` with `problem`
 `configured_mcp`.
 Enabling it for a Session with a different workspace root is
-`invalid_run_policy`, unless both roots are checkouts of one git repository:
-each holds its own `.git`, and they lead to the same git directory (a main
-checkout and its linked worktrees, as `git worktree add` makes them). A
-teammate opened in its own worktree then uses the lead's configured servers,
-connected for the lead's checkout. On Windows the roots must still be the same:
-the kernel does not yet recognize a worktree there. It is mutually exclusive with a nonempty catalog MCP
+`invalid_run_policy`, another checkout of the same repository included: the
+configured servers run in the workspace they were connected for, so a
+teammate in its own worktree would change the lead's checkout through them.
+It is mutually exclusive with a nonempty catalog MCP
 selection, whichever is set first; neither path can extend the other's authority.
 
 `request_overrides` carries the CLI's request parameter flags
@@ -4173,6 +4182,7 @@ CLI's behavior asks for it:
 | MCP servers in the configuration files | not connected | connected at start | `mcp->connect_configured`, then `set_run_policy` `configured_mcp` |
 | Following configuration, login and `tools/list_changed` changes | not followed | before every request, between the requests of one Run too | `mcp->connect_configured` with `"mode":"auto"` before each Run; it takes effect from the next Run, since a Run keeps the connections and tools it started with |
 | HarnessMM and procedural-skill RSI | off | per `--harnessmm`, `--rsi`, `--rsi-policy` | `set_run_policy` `harnessmm`, `rsi`, `rsi_policy` |
+| The lines naming the user's command in the system prompt | none | the command it was run by | `set_run_policy` `host_command` |
 | A call matching an explicit `ask` rule after "always allow" for its Tool | asks: the rule decides first, as for `allow_session` | allowed by the remembered answer | none by design: a standing ask rule is not overridden by one answer; a Host drops or narrows the rule instead |
 
 Some CLI behaviors need no switch, because the kernel decides them or an ABI

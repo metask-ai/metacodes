@@ -4854,6 +4854,7 @@ metacodes-core.system_prompt.SessionPromptInput.memdir_abs: []const u8 = ""
 metacodes-core.system_prompt.SessionPromptInput.kg_ready: bool = false
 metacodes-core.system_prompt.SessionPromptInput.agents: ?*const @import("set.zig").AgentSet = null
 metacodes-core.system_prompt.SessionPromptInput.skills: ?*const @import("skill.zig").SkillSet = null
+metacodes-core.system_prompt.SessionPromptInput.command: []const u8 = ""
 metacodes-core.system_prompt.renderSessionPrompt: fn renderSessionPrompt(allocator: std.mem.Allocator, input: SessionPromptInput) !prompt_sections.Rendered
 metacodes-core.system_prompt.kernel_infos: const = blk: { const fields = std.meta.fields(KernelSection); var infos: [fields.len]prompt_sections.KernelInfo = undefined; for (fields, &infos) |field, *info| { const s = @as(KernelSection, @enumFromInt(field.value)).spec(); info.* = .{ .id = s.id, .class = s.class }; } const result = infos; break :blk result; }
 metacodes-core.system_prompt.validateProfile: fn validateProfile(profile: prompt_sections.Profile) ?prompt_sections.Diagnostic

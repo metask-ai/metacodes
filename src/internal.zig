@@ -427,6 +427,7 @@ pub const tools = struct {
 };
 pub const util = struct {
     pub const abort = @import("metacodes-base").util.abort;
+    pub const command_name = @import("metacodes-base").util.command_name;
     pub const event_journal = @import("metacodes-base").util.event_journal;
     pub const file_lock = @import("metacodes-base").util.file_lock;
     pub const fs = @import("metacodes-base").util.fs;

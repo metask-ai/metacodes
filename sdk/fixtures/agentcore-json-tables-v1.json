@@ -684,7 +684,8 @@
       "parallel_tool_calls": null,
       "response_format": null
     },
-    "model_tiers": null
+    "model_tiers": null,
+    "host_command": null
   },
   "session_run_shell": {
     "result": "<tool result JSON>",

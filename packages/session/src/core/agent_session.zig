@@ -4446,6 +4446,7 @@ pub const AgentSession = struct {
             .kg_ready = kg_inputs.ready,
             .agents = if (self.agents) |*set| set else null,
             .skills = self.run_skills,
+            .command = self.run_policy.policy.host_command orelse "",
         }) catch |err| {
             _ = self.poisonRun();
             return err;
@@ -6531,6 +6532,7 @@ test "AgentSession durable profile crosses isolated executor boundary" {
         .run_journal = .{ .exact_root = root },
     });
     defer self.destroy() catch unreachable;
+    try self.setRunPolicy(.{ .host_command = "metacodes-dev" });
     var sink = SinkProbe{};
     var executor = Executor{};
     var admitted = try self.admitRun(1, sink.sink());

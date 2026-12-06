@@ -17,11 +17,16 @@ empty `### Migration`.
 
 ### Added
 
+- The run policy adds `host_command`, the command name the user runs the
+  Host by. Given, the Session's main system prompt carries the CLI's lines
+  naming that command for help and for managing MCP servers; absent or empty,
+  the prompt is unchanged. `set_run_policy` reports it, `null` when absent.
 - A Session whose workspace is a git worktree of another checkout's
-  repository can use that checkout's configured MCP servers
-  (`set_run_policy` `configured_mcp`) and bind its Skill catalog
-  (`bind_policy`); both still refuse any other workspace. Not on Windows yet:
-  there the workspace roots must still be the same.
+  repository can bind that checkout's Skill catalog (`bind_policy`); any other
+  workspace's catalog is still refused. Not on Windows yet: there the
+  workspace roots must still be the same. `set_run_policy` `configured_mcp`
+  still requires the Session's workspace root to be the one the servers were
+  connected for, another checkout of the same repository included.
 - `session_control->update_permission_mode` is accepted during a Run, from any
   thread including the Run's callbacks, as the CLI's Shift+Tab is: the next
   Tool call the Run decides uses the new mode, under a new policy generation
