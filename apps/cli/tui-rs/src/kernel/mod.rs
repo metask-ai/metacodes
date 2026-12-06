@@ -329,6 +329,12 @@ pub trait Kernel {
         Err("Unsupported".to_string())
     }
     fn mark_unbound(&mut self, _why: &str) {}
+    fn run_finished(&mut self) -> bool {
+        false
+    }
+    fn failure_route(&self) -> Option<crate::app::next_step::Route> {
+        None
+    }
     fn kill_background_shells(&mut self) -> Result<usize, String> {
         Err("Unsupported".to_string())
     }

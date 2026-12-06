@@ -140,7 +140,16 @@ fn the_host_refuses_runs_and_compaction_while_unbound() {
         let provider = MockProvider::start(vec![Step::Text("ok".into()); 4]);
         let (mut kernel, _inbox, _state) = unbound_on(&sandbox, &provider, None);
         assert_eq!(kernel.run_input("hello"), Err(UNBOUND_REFUSAL.to_string()));
-        for call in [Call::GoalContinue, Call::Compact, Call::Retry] {
+        for call in [
+            Call::GoalContinue,
+            Call::Compact,
+            Call::Retry,
+            Call::TeamworkInterview(r#"{"request":"tidy the tree"}"#.into()),
+            Call::Json(
+                metacodes_tui::kernel::Slot::TeamworkStart,
+                r#"{"run_id":"r1","approved_task":"tidy the tree"}"#.into(),
+            ),
+        ] {
             let err = kernel.call(&call).expect_err("refused");
             assert!(err.contains(UNBOUND_REFUSAL), "{call:?}: {err}");
         }

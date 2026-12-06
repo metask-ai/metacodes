@@ -9,6 +9,7 @@ pub mod login;
 pub mod login_flow;
 pub mod metask;
 pub mod model_picker;
+pub mod next_step;
 pub mod preview;
 pub mod pricing;
 pub mod reports;
@@ -298,6 +299,7 @@ pub enum Effect {
     RefreshOffers,
     MarkUnbound(String),
     OpenUrl(String),
+    RunFinished,
     AfterFrame(Box<Effect>),
     UpdatePermissionRules {
         places: settings::PermissionPlaces,
@@ -360,6 +362,7 @@ pub struct UiState {
     pub spinner_fed: bool,
     pub discarded_segment: bool,
     pub model_error: Option<ModelError>,
+    pub failure_route: Option<next_step::Route>,
     pub verbose: bool,
     pub agents: Vec<AgentJob>,
     pub tasks: Vec<TaskRow>,
@@ -453,6 +456,7 @@ impl UiState {
             spinner_fed: false,
             discarded_segment: false,
             model_error: None,
+            failure_route: None,
             verbose: false,
             agents: Vec::new(),
             tasks: Vec::new(),
@@ -1265,6 +1269,29 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
 pub const API_ERROR_NEXT: &str =
     "Retry with /retry, or switch models or compact the context first.";
 
+fn api_error_next(state: &UiState) -> String {
+    let (Some(error), Some(route)) = (&state.model_error, &state.failure_route) else {
+        return API_ERROR_NEXT.to_string();
+    };
+    let env_path = state
+        .state_root
+        .as_ref()
+        .map(|root| {
+            crate::route::credentials::dotenv::path_in(root)
+                .display()
+                .to_string()
+        })
+        .unwrap_or_default();
+    next_step::render(
+        &error.category,
+        error.code.as_deref(),
+        route,
+        &env_path,
+        error.retry_after_ms,
+    )
+    .unwrap_or_else(|| API_ERROR_NEXT.to_string())
+}
+
 fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
     let stop = match end.stop {
         Some(stop) => stop,
@@ -1297,18 +1324,21 @@ fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
             "Stopped: repeated tool failures (see above). Fix the cause, then type your next step."
                 .to_string(),
         )),
-        StopReason::ApiError => Some((
-            CellKind::Error,
-            match state.model_error.as_ref().filter(|e| !e.message.is_empty()) {
-                Some(e) => format!(
-                    "API request failed; the turn stopped.\n  {}\n{API_ERROR_NEXT}",
-                    e.message
-                ),
-                None => format!(
-                    "API request failed (retries exhausted, server error, or context too long); the turn stopped.\n{API_ERROR_NEXT}"
-                ),
-            },
-        )),
+        StopReason::ApiError => {
+            let next = api_error_next(state);
+            Some((
+                CellKind::Error,
+                match state.model_error.as_ref().filter(|e| !e.message.is_empty()) {
+                    Some(e) => format!(
+                        "API request failed; the turn stopped.\n  {}\n{next}",
+                        e.message
+                    ),
+                    None => format!(
+                        "API request failed (retries exhausted, server error, or context too long); the turn stopped.\n{next}"
+                    ),
+                },
+            ))
+        }
         StopReason::ToolError => Some((
             CellKind::Error,
             "A tool failed in a way that cannot be retried; the turn stopped. See the error above."
@@ -1351,7 +1381,7 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     }
     state.model_error = None;
     state.phase = Phase::Input;
-    let mut fx = vec![Effect::RedrawNow];
+    let mut fx = vec![Effect::RunFinished, Effect::RedrawNow];
     if let Some(commit) = state.queued_commit.take() {
         fx.push(Effect::SelectOffer(commit));
     }

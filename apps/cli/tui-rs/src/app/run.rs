@@ -371,6 +371,7 @@ fn prepare_state<K: Kernel>(
     .with_cli(options.cli_permissions.clone());
     state.additional_dirs = options.add_dirs.clone();
     state.offer_in_use = kernel.current_offer();
+    state.failure_route = kernel.failure_route();
     if let Some(route) = kernel.route_summary() {
         state.route_provider = Some(route.provider_name.clone());
         state.route_endpoint = Some(route.endpoint.clone());
@@ -741,6 +742,7 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
         Effect::TakeDue => return Some(Event::CronDue(kernel.take_due())),
         Effect::MarkUnbound(why) => kernel.mark_unbound(&why),
         Effect::OpenUrl(url) => super::terminal::open_url(&url),
+        Effect::RunFinished => return super::calls::finish_run(kernel),
         Effect::RefreshOffers => {
             if let Err(err) = kernel.refresh_offers() {
                 return Some(Event::Kernel(KernelMsg::OffersRefreshed(Err(err))));

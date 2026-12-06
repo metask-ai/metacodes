@@ -118,6 +118,22 @@ pub fn perform<K: Kernel + ?Sized>(kernel: &mut K, ask: Ask) -> Event {
     Event::KernelReply { ask, result }
 }
 
+pub fn finish_run<K: Kernel + ?Sized>(kernel: &mut K) -> Option<Event> {
+    if !kernel.run_finished() {
+        return None;
+    }
+    let result = Ok(Reply::Json(bound_route(&*kernel)));
+    Some(Event::KernelReply {
+        ask: Ask::Rebind {
+            purpose: super::reports::Purpose::Rebound(String::new()),
+            provider: String::new(),
+            model: None,
+            effort: None,
+        },
+        result,
+    })
+}
+
 pub fn scrub(text: &mut String) {
     drop(crate::route::credentials::Secret::new(std::mem::take(text)));
 }
@@ -134,6 +150,7 @@ pub fn bound_route<K: Kernel + ?Sized>(kernel: &K) -> String {
         "credential": route.as_ref().map(|r| r.origin.label()),
         "effort": route.as_ref().and_then(|r| r.effort.clone()),
         "preset": info.preset,
+        "failure_route": kernel.failure_route(),
     })
     .to_string()
 }

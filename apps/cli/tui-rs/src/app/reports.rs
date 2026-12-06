@@ -144,6 +144,7 @@ pub fn adopt_route(state: &mut UiState, json: &str) {
         state.effort = Some(effort.to_string());
     }
     state.info.preset = v["preset"].as_str().map(str::to_string);
+    state.failure_route = serde_json::from_value(v["failure_route"].clone()).ok();
     state.info.unbound = None;
     state.info.first_start = false;
 }

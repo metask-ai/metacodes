@@ -413,6 +413,70 @@ fn a_global_model_choice_switches_this_session_and_is_the_next_start() {
 }
 
 #[test]
+fn a_model_chosen_for_one_turn_goes_back_once_that_turn_ends() {
+    locked(|| {
+        let mut boot = Boot::new().env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555");
+        boot.provider = MockProvider::start(vec![Step::Text("ok".into()); 8]);
+        boot.flags.provider = Some("deepseek".into());
+        boot.flags.model = Some("deepseek-v4-pro".into());
+        boot.flags.channel = Some("anthropic".into());
+        boot.flags.base_url = Some(boot.provider.origin());
+        let mut s = boot.start();
+        let original = s.kernel().current_offer();
+        let (_, body) = s.first_request();
+        assert_eq!(body["model"], "deepseek-v4-pro");
+        let offer = s
+            .offers("deepseek")
+            .into_iter()
+            .find(|o| o["channel"] == "anthropic" && o["model"] == "deepseek-flash")
+            .expect("deepseek anthropic offer");
+        let commit = Commit {
+            offer_id: offer["offer_id"].as_str().unwrap().to_string(),
+            revision: offer["revision"].as_u64().unwrap_or(0),
+            display_name: "deepseek-flash".into(),
+            controls: Vec::new(),
+            scope: Scope::Once,
+            via: None,
+        };
+        s.kernel().select_offer(&commit).expect("select");
+        assert!(!s.kernel().run_finished(), "nothing ran on it yet");
+        assert_eq!(
+            s.kernel().route_summary().expect("route").model,
+            "deepseek-flash"
+        );
+        let (_, body) = s.first_request();
+        assert_eq!(body["model"], "deepseek-flash");
+        let (_, body) = s.first_request();
+        assert_eq!(body["model"], "deepseek-v4-pro");
+        assert_eq!(s.kernel().current_offer(), original);
+
+        s.kernel().select_offer(&commit).expect("select again");
+        let (_, body) = s.first_request();
+        assert_eq!(body["model"], "deepseek-flash");
+        assert!(s.kernel().run_finished());
+        assert_eq!(
+            s.kernel().route_summary().expect("route").model,
+            "deepseek-v4-pro"
+        );
+        assert_eq!(s.kernel().current_offer(), original);
+        assert!(!s.kernel().run_finished());
+        assert!(!s.boot.sandbox.state.join("config.json").exists());
+
+        let session = Commit {
+            scope: Scope::Session,
+            ..commit.clone()
+        };
+        s.kernel().select_offer(&commit).expect("once");
+        s.kernel().select_offer(&session).expect("session");
+        let (_, body) = s.first_request();
+        assert_eq!(body["model"], "deepseek-flash");
+        assert!(!s.kernel().run_finished());
+        let (_, body) = s.first_request();
+        assert_eq!(body["model"], "deepseek-flash");
+    });
+}
+
+#[test]
 fn a_stored_default_without_a_key_is_passed_over_with_a_notice() {
     locked(|| {
         let boot = Boot::new()
@@ -995,5 +1059,173 @@ fn a_session_left_unbound_by_a_logout_refuses_runs_and_sends_nothing() {
             assert!(err.contains(UNBOUND_REFUSAL), "{call:?}: {err}");
         }
         assert_eq!(s.boot.provider.seen().len(), before);
+    });
+}
+
+fn deepseek_answering(steps: Vec<Step>) -> Started {
+    let mut boot = Boot::new().env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555");
+    boot.provider = MockProvider::start(steps);
+    boot.flags.provider = Some("deepseek".into());
+    boot.flags.model = Some("deepseek-v4-pro".into());
+    boot.flags.channel = Some("anthropic".into());
+    boot.flags.base_url = Some(boot.provider.origin());
+    boot.start()
+}
+
+fn failed_turn_notice(s: &mut Started) -> String {
+    use metacodes_tui::app::Event;
+    use metacodes_tui::app::UiState;
+    let before = s.inbox.seen.len();
+    s.kernel().run_input("hello").expect("run");
+    s.inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+    let info = s.kernel().session_info();
+    let mut state = UiState::new(info, 100, 30);
+    state.state_root = Some(s.boot.sandbox.state.clone());
+    state.failure_route = s.kernel().failure_route();
+    for msg in s.inbox.seen[before..].iter().cloned() {
+        let now = state.clock;
+        metacodes_tui::app::dispatch(&mut state, Event::Kernel(msg), now);
+    }
+    state.transcript.cells().last().unwrap().text.clone()
+}
+
+const GENERIC_NEXT: &str = "Retry with /retry, or switch models or compact the context first.";
+
+#[test]
+fn a_rejected_key_names_its_variable_and_the_env_file_to_check() {
+    locked(|| {
+        let mut s = deepseek_answering(vec![Step::Status(
+            401,
+            r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#.into(),
+        )]);
+        let env = s.boot.sandbox.state.join(".env");
+        let text = failed_turn_notice(&mut s);
+        assert!(text.starts_with("API request failed"), "{text}");
+        assert!(
+            text.ends_with(&format!(
+                "\nDeepSeek rejected the API key. Check DEEPSEEK_API_KEY in {} or your shell, then restart.",
+                env.display()
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("sk-shell-deepseek-5555"), "{text}");
+    });
+}
+
+#[test]
+fn a_quota_used_up_says_top_up_and_a_plain_rate_limit_keeps_retry() {
+    locked(|| {
+        let quota = r#"{"type":"error","error":{"type":"rate_limit_error","code":"insufficient_quota","message":"You exceeded your current quota"}}"#;
+        let mut s = deepseek_answering(vec![
+            Step::StatusWith(
+                429,
+                "retry-after: 0".into(),
+                quota.into()
+            );
+            16
+        ]);
+        let text = failed_turn_notice(&mut s);
+        assert!(
+            text.ends_with("\nDeepSeek reports no balance or quota left. Top up with DeepSeek, or switch provider: /model"),
+            "{text}"
+        );
+        drop(s);
+        let busy = r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#;
+        let mut s = deepseek_answering(vec![
+            Step::StatusWith(
+                429,
+                "retry-after: 0".into(),
+                busy.into()
+            );
+            16
+        ]);
+        let text = failed_turn_notice(&mut s);
+        assert!(text.ends_with(&format!("\n{GENERIC_NEXT}")), "{text}");
+    });
+}
+
+#[test]
+fn a_context_too_long_keeps_the_compact_advice() {
+    locked(|| {
+        let long = r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 250000 tokens > 200000 maximum"}}"#;
+        let mut s = deepseek_answering(vec![Step::Status(400, long.into()); 4]);
+        let text = failed_turn_notice(&mut s);
+        assert!(text.ends_with(&format!("\n{GENERIC_NEXT}")), "{text}");
+        assert!(text.contains("prompt is too long"), "{text}");
+    });
+}
+
+#[test]
+fn a_rejected_metask_key_says_sign_in_again() {
+    locked(|| {
+        let mut boot = Boot::new()
+            .aimed_at_mock()
+            .env("METASK_API_KEY", "sk-shell-metask-2222");
+        boot.provider = MockProvider::start(vec![Step::Status(
+            401,
+            r#"{"type":"error","error":{"type":"authentication_error","message":"expired"}}"#
+                .into(),
+        )]);
+        let origin = boot.provider.origin();
+        boot.env.retain(|(k, _)| k != "METACODES_BASE_URL");
+        let mut s = boot.env("METACODES_BASE_URL", &origin).start();
+        let text = failed_turn_notice(&mut s);
+        assert!(
+            text.ends_with("\nYour Metask sign-in is no longer valid. Sign in again: /login"),
+            "{text}"
+        );
+    });
+}
+
+#[test]
+fn a_turn_already_running_when_the_session_is_unbound_sends_its_next_request_nowhere() {
+    use metacodes_tui::kernel::RunOutcome;
+    use metacodes_tui::kernel::UiRequest;
+    use metacodes_tui::kernel::UiResponse;
+    use metacodes_tui::kernel::event::PermissionChoice;
+    locked(|| {
+        let mut boot = Boot::new().env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555");
+        let target = boot.sandbox.workspace.join("note.txt");
+        boot.provider = MockProvider::start(vec![
+            Step::Tool(
+                "Write".into(),
+                json!({"file_path": target.display().to_string(), "content": "hello\n"}),
+            ),
+            Step::Text("written".into()),
+            Step::Text("written".into()),
+        ]);
+        boot.flags.provider = Some("deepseek".into());
+        boot.flags.model = Some("deepseek-v4-pro".into());
+        boot.flags.channel = Some("anthropic".into());
+        boot.flags.base_url = Some(boot.provider.origin());
+        let mut s = boot.start();
+        s.kernel().run_input("write a note").expect("run");
+        let asked = s
+            .inbox
+            .wait_for(|m| matches!(m, KernelMsg::UiRequest(_) | KernelMsg::RunEnded(_)));
+        let KernelMsg::UiRequest(UiRequest::Permission(request)) = asked else {
+            panic!("expected a permission request, saw {:#?}", s.inbox.seen);
+        };
+        assert_eq!(s.boot.provider.seen().len(), 1);
+        s.kernel().mark_unbound("signed out");
+        assert!(!s.kernel().is_running());
+        s.kernel().answer(UiResponse::Permission {
+            choice: PermissionChoice::AllowOnce,
+            request_id: request.request_id.clone(),
+            policy_generation: request.policy_generation,
+            rule_id: None,
+        });
+        let end = s.inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        let KernelMsg::RunEnded(end) = end else {
+            unreachable!()
+        };
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!target.exists(), "the write was never allowed");
+        assert_eq!(
+            s.boot.provider.seen().len(),
+            1,
+            "the turn after the tool reached the provider it was signed out of"
+        );
+        assert_ne!(end.outcome, RunOutcome::Completed, "{end:?}");
     });
 }

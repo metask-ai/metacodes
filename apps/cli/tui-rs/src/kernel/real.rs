@@ -613,6 +613,11 @@ struct Worker {
     run_id: u64,
 }
 
+struct OnceRoute {
+    previous: crate::route::Route,
+    used: bool,
+}
+
 pub struct RealKernel {
     api: sys::Api,
     config: RealConfig,
@@ -627,6 +632,8 @@ pub struct RealKernel {
     login: *mut raw::metask_agentcore_login,
     skill_query: Option<String>,
     interview: Option<JoinHandle<()>>,
+    once: Option<OnceRoute>,
+    failure_route: Option<crate::app::next_step::Route>,
     refresher: Option<JoinHandle<()>>,
     binding: Option<Binding>,
     teamwork_request: Option<String>,
@@ -674,6 +681,8 @@ impl RealKernel {
             login: ptr::null_mut(),
             skill_query: None,
             interview: None,
+            once: None,
+            failure_route: None,
             refresher: None,
             binding: None,
             teamwork_request: None,
@@ -713,6 +722,7 @@ impl RealKernel {
         }
         kernel.prepare_session()?;
         kernel.startup_alerts();
+        kernel.note_failure_route();
         Ok(kernel)
     }
 
@@ -928,6 +938,17 @@ impl RealKernel {
         result
     }
 
+    fn settle_once(&mut self) -> bool {
+        if self.is_running() || !self.once.as_ref().is_some_and(|o| o.used) {
+            return false;
+        }
+        let Some(once) = self.once.take() else {
+            return false;
+        };
+        self.join_worker();
+        self.switch_route(once.previous).is_ok()
+    }
+
     fn switch_route(&mut self, route: crate::route::Route) -> Result<(), String> {
         let previous = self.config.route.replace(route);
         if let Err(err) = self.apply_route() {
@@ -938,7 +959,21 @@ impl RealKernel {
             binding.unbound = None;
             binding.first_start = false;
         }
+        self.note_failure_route();
         Ok(())
+    }
+
+    fn note_failure_route(&mut self) {
+        use crate::route::catalog::Catalog;
+        let Some(id) = self.config.route.as_ref().map(|r| r.provider.clone()) else {
+            self.failure_route = None;
+            return;
+        };
+        let providers = self.providers().unwrap_or_default();
+        let status = self
+            .slot_json(super::Slot::AuthStatus, "")
+            .unwrap_or_default();
+        self.failure_route = crate::app::next_step::route_of(&id, &providers, &status);
     }
 
     pub fn session_id(&self) -> Option<String> {
@@ -1085,6 +1120,9 @@ impl RealKernel {
         if self.is_running() {
             return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
         }
+        if self.is_unbound() {
+            return Err(UNBOUND_REFUSAL.to_string());
+        }
         self.join_worker();
         self.join_interview();
         let call = self
@@ -1192,6 +1230,7 @@ impl RealKernel {
         if self.is_unbound() {
             return Err(UNBOUND_REFUSAL.to_string());
         }
+        self.settle_once();
         self.join_worker();
         let run_fn = self
             .api
@@ -1276,6 +1315,9 @@ impl RealKernel {
             Ok(handle) => {
                 self.worker = Some(Worker { handle, run_id });
                 self.persisted = true;
+                if let Some(once) = &mut self.once {
+                    once.used = true;
+                }
                 Ok(())
             }
             Err(err) => {
@@ -1426,7 +1468,21 @@ pub fn spawn_locked(command: &mut Command) -> std::io::Result<Child> {
 }
 
 impl Kernel for RealKernel {
+    fn run_finished(&mut self) -> bool {
+        self.settle_once()
+    }
+
+    fn failure_route(&self) -> Option<crate::app::next_step::Route> {
+        self.failure_route.clone()
+    }
+
     fn mark_unbound(&mut self, why: &str) {
+        self.once = None;
+        self.failure_route = None;
+        if self.is_running() {
+            let _ = self.abort_run();
+        }
+        self.join_worker();
         if let Some(mut route) = self.config.route.take() {
             route.base_url = UNBOUND_BASE_URL.to_string();
             route.key = crate::route::Secret::new(UNBOUND_KEY);
@@ -1493,9 +1549,19 @@ impl Kernel for RealKernel {
             .iter()
             .find(|(id, _)| id == "reasoning_effort")
             .map(|(_, v)| v.clone());
+        self.settle_once();
         let route = self.route_for(None, Some(&commit.offer_id), None, effort.clone())?;
+        let previous = self.config.route.clone();
         self.switch_route(route)?;
         self.forget_preset();
+        self.once = match (commit.scope, self.once.take(), previous) {
+            (crate::app::model_picker::Scope::Once, Some(kept), _) => Some(kept),
+            (crate::app::model_picker::Scope::Once, None, Some(previous)) => Some(OnceRoute {
+                previous,
+                used: false,
+            }),
+            _ => None,
+        };
         if commit.scope == crate::app::model_picker::Scope::Global {
             let route = self.config.route.as_ref().expect("route just set");
             let request = serde_json::json!({
@@ -1528,6 +1594,7 @@ impl Kernel for RealKernel {
         let route = self.route_for(Some(provider), None, model, effort.map(str::to_string))?;
         self.switch_route(route)?;
         self.forget_preset();
+        self.once = None;
         Ok(())
     }
 
@@ -2290,6 +2357,10 @@ impl RealKernel {
                 drop(previous);
                 result
             }
+            Slot::TeamworkStart if self.is_unbound() => Err(KernelError {
+                status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                detail: UNBOUND_REFUSAL.to_string(),
+            }),
             Slot::TeamworkStart => self.session_json(
                 self.api
                     .teamwork()

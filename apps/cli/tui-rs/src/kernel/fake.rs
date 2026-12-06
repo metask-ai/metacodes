@@ -267,6 +267,8 @@ pub struct FakeKernel {
     pub config_problems: super::ConfigProblems,
     pub offer_in_use: Option<String>,
     pub selections: Vec<crate::app::model_picker::Commit>,
+    pub restore_offer: Option<String>,
+    pub runs_finished: usize,
     pub refuse_selection: Option<String>,
     pub unbound: Option<String>,
     pub rebinds: Vec<(String, Option<String>, Option<String>)>,
@@ -327,6 +329,8 @@ impl FakeKernel {
             config_problems: super::ConfigProblems::default(),
             offer_in_use: None,
             selections: Vec::new(),
+            restore_offer: None,
+            runs_finished: 0,
             refuse_selection: None,
             unbound: None,
             rebinds: Vec::new(),
@@ -937,6 +941,17 @@ impl Kernel for FakeKernel {
         self.unbound = None;
         self.preset = None;
         Ok(())
+    }
+
+    fn run_finished(&mut self) -> bool {
+        self.runs_finished += 1;
+        match self.restore_offer.take() {
+            Some(offer) => {
+                self.offer_in_use = Some(offer);
+                true
+            }
+            None => false,
+        }
     }
 
     fn adopt_login(&mut self, _provider: &str) -> Result<bool, String> {

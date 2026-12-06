@@ -35,6 +35,7 @@ pub enum Step {
     LateJson(std::time::Duration, String),
     Stall(String),
     Status(u16, String),
+    StatusWith(u16, String, String),
     Cut(String),
 }
 
@@ -165,6 +166,15 @@ fn serve(
             Step::Status(code, body) => {
                 let head = format!(
                     "HTTP/1.1 {code} Mock\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = writer.write_all(head.as_bytes());
+                let _ = writer.write_all(body.as_bytes());
+                let _ = writer.flush();
+            }
+            Step::StatusWith(code, extra, body) => {
+                let head = format!(
+                    "HTTP/1.1 {code} Mock\r\ncontent-type: application/json\r\n{extra}\r\ncontent-length: {}\r\n\r\n",
                     body.len()
                 );
                 let _ = writer.write_all(head.as_bytes());

@@ -609,6 +609,48 @@ fn a_commit_the_kernel_refuses_mid_reply_is_applied_when_the_reply_ends() {
 }
 
 #[test]
+fn the_end_of_a_reply_lets_the_host_put_a_one_turn_model_back_before_a_queued_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("user go\nassistant working\nend\n", 80, 30, dir.path());
+    d.kernel.offers = Some(catalog());
+    d.kernel.offer_in_use = Some("o2".into());
+    d.state.offer_in_use = Some("o2".into());
+    d.kernel.restore_offer = Some("o1".into());
+    d.advance(2);
+    assert!(d.state.is_generating());
+    assert_eq!(d.kernel.runs_finished, 0);
+    d.advance(1);
+    assert!(!d.state.is_generating());
+    assert_eq!(d.kernel.runs_finished, 1);
+    assert_eq!(d.state.offer_in_use.as_deref(), Some("o1"));
+    let end =
+        metacodes_tui::kernel::RunEnd::new(metacodes_tui::kernel::RunOutcome::Completed, None);
+    d.state.queued_commit = Some(metacodes_tui::app::model_picker::Commit {
+        offer_id: "o2".into(),
+        revision: 0,
+        display_name: "x".into(),
+        controls: Vec::new(),
+        scope: Scope::Session,
+        via: None,
+    });
+    let now = d.state.clock;
+    let fx = metacodes_tui::app::dispatch(
+        &mut d.state,
+        Event::Kernel(metacodes_tui::kernel::KernelMsg::RunEnded(end)),
+        now,
+    );
+    let finished = fx
+        .iter()
+        .position(|e| matches!(e, metacodes_tui::app::Effect::RunFinished))
+        .expect("the host hears the reply ended");
+    let commit = fx
+        .iter()
+        .position(|e| matches!(e, metacodes_tui::app::Effect::SelectOffer(_)))
+        .expect("queued commit");
+    assert!(finished < commit, "{fx:?}");
+}
+
+#[test]
 fn ctrl_o_and_ctrl_r_refresh_the_list_in_the_background_and_keep_the_cursor() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = Driver::new("", 80, 30, dir.path());

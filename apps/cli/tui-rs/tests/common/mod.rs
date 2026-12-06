@@ -624,6 +624,13 @@ impl Driver {
                     self.apply(fx);
                 }
                 Effect::AfterFrame(inner) => self.apply(vec![*inner]),
+                Effect::RunFinished => {
+                    if let Some(event) = metacodes_tui::app::calls::finish_run(&mut self.kernel) {
+                        let now = self.state.clock;
+                        let fx = metacodes_tui::app::dispatch(&mut self.state, event, now);
+                        self.apply(fx);
+                    }
+                }
                 Effect::MarkUnbound(why) => self.kernel.mark_unbound(&why),
                 Effect::RefreshOffers => {
                     if let Err(err) = self.kernel.refresh_offers() {

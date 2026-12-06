@@ -294,7 +294,7 @@ fn a_refused_request_ends_the_run_with_the_provider_error() {
         assert_eq!(end.stop, Some(metacodes_tui::kernel::StopReason::ApiError));
         let seen = format!("{:?}", inbox.seen);
         assert!(
-            seen.contains("ModelError(ModelError { category: \"invalid_request\", message: \"MOCK-BAD-REQUEST\" })"),
+            seen.contains("ModelError(ModelError { category: \"invalid_request\", message: \"MOCK-BAD-REQUEST\", code: Some(\"invalid_request_error\"), retry_after_ms: None })"),
             "{seen}"
         );
     });
