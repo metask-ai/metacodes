@@ -1450,6 +1450,7 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
         defer allocator.free(notice);
         cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{notice});
     }
+    if (host.evaluation) |evaluation| if (evaluation.budgetExhausted()) return error.EvaluationBudgetExhausted;
     switch (result.stop_reason_code) {
         sdk.types.STOP_END_TURN => if (onMetaskSignIn(app)) {
             g_metask_sign_in_refused = false;

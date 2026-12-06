@@ -13,6 +13,7 @@ pub const Evaluation = struct {
     mutex: sync.Mutex = .{},
     runtime: policy.EvaluationRuntime,
     records: std.ArrayList(*Record) = .empty,
+    request_refused: std.atomic.Value(bool) = .init(false),
 
     pub fn create(gpa: std.mem.Allocator, runtime: policy.EvaluationRuntime) !*Evaluation {
         const self = try gpa.create(Evaluation);
@@ -56,6 +57,10 @@ pub const Evaluation = struct {
         self.retain();
         self.records.appendAssumeCapacity(record);
         return lease;
+    }
+
+    pub fn budgetExhausted(self: *const Evaluation) bool {
+        return self.request_refused.load(.acquire);
     }
 
     pub fn bind(lease: *sdk.RequestGateLease, session: []const u8, run_id: u64) !void {
@@ -104,7 +109,9 @@ const Record = struct {
         var budget = self.budget;
         budget.used_metered_tokens = self.owner.runtime.budget.used_metered_tokens;
         budget.used_cost_usd = self.owner.runtime.budget.used_cost_usd;
-        return budget.allowsRequest(.{ .max_input_tokens = request.max_input_tokens, .max_output_tokens = request.max_output_tokens });
+        const allowed = budget.allowsRequest(.{ .max_input_tokens = request.max_input_tokens, .max_output_tokens = request.max_output_tokens });
+        if (!allowed) self.owner.request_refused.store(true, .release);
+        return allowed;
     }
 
     fn observe(self: *Record, session: SessionId, event: *const sdk.CoreEvent) void {
