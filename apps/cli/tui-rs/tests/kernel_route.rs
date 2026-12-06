@@ -328,6 +328,7 @@ fn a_global_model_choice_switches_this_session_and_is_the_next_start() {
             display_name: "deepseek-flash".into(),
             controls: vec![("reasoning_effort".into(), "high".into())],
             scope: Scope::Global,
+            via: None,
         };
         s.kernel().select_offer(&commit).expect("select");
         assert_eq!(
@@ -374,6 +375,7 @@ fn a_stored_default_without_a_key_is_passed_over_with_a_notice() {
                 display_name: "kimi".into(),
                 controls: Vec::new(),
                 scope: Scope::Global,
+                via: None,
             };
             probe.kernel().select_offer(&commit).expect("select");
             std::fs::read_to_string(probe.boot.sandbox.state.join("config.json")).expect("config")

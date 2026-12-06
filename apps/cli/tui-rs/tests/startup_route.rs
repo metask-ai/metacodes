@@ -92,6 +92,7 @@ fn choosing_a_model_binds_the_session_and_messages_go_out_again() {
         display_name: "glm-5".into(),
         controls: Vec::new(),
         scope: Scope::Session,
+        via: None,
     };
     let route = json!({
         "model": "glm-5",

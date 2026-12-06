@@ -1,5 +1,6 @@
 pub mod add_dir;
 mod agents_cmd;
+pub mod alias;
 mod clear;
 mod compact;
 mod config;
@@ -45,6 +46,7 @@ pub struct Command {
 
 pub const REGISTRY: &[Command] = &[
     add_dir::COMMAND,
+    alias::COMMAND,
     agents_cmd::COMMAND,
     pending::BUG,
     clear::COMMAND,

@@ -197,6 +197,7 @@ pub struct Commit {
     pub display_name: String,
     pub controls: Vec<(String, String)>,
     pub scope: Scope,
+    pub via: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -914,6 +915,7 @@ impl Picker {
             display_name: offer.display_name.clone(),
             controls,
             scope: self.scope,
+            via: None,
         })
     }
 }

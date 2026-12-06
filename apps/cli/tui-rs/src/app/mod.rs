@@ -1567,14 +1567,15 @@ fn model_selected(
                 .find(|(id, v)| id == "reasoning_effort" && v != "none" && v != "off")
                 .map(|(_, v)| format!(" · reasoning {v}"))
                 .unwrap_or_default();
-            state.transcript.push(
-                CellKind::Notice,
-                &format!(
+            let text = match &commit.via {
+                Some(name) => format!("switched to {} via '{name}'", commit.display_name),
+                None => format!(
                     "switched to {} {}{level}",
                     commit.display_name,
                     commit.scope.phrase()
                 ),
-            );
+            };
+            state.transcript.push(CellKind::Notice, &text);
             state.transcript.scroll_to_bottom();
         }
         Err(why) => {

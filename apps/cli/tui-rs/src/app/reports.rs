@@ -54,6 +54,8 @@ pub enum Purpose {
     LoggedOut(String),
     LogoutVariables(String),
     KeyShadow(String),
+    AliasList,
+    AliasUse(String),
     TeamworkStatus(String),
     TeamworkPrepared,
     TeamworkStarted,
@@ -1159,6 +1161,8 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
         Purpose::MetaskCompleted => super::metask::completed(state, json),
         Purpose::Rebound(provider) => super::login_flow::rebound(state, &provider, json),
         Purpose::LoggedOut(provider) => logged_out(state, &provider, json),
+        Purpose::AliasList => crate::commands::alias::listed(state, json),
+        Purpose::AliasUse(name) => crate::commands::alias::used(state, &name, json),
         Purpose::LogoutVariables(provider) => {
             let Ok(json) = json else {
                 return Vec::new();

@@ -912,3 +912,91 @@ fn feedback_bug_and_models_say_what_this_build_lacks() {
         "/models chooses one of the Metask account's API keys, and this session has no account key list. Use /model (or Ctrl+O) to choose a provider, model, and channel."
     );
 }
+
+#[test]
+fn alias_pins_floats_uses_and_removes_routes_in_config_json() {
+    let mut d = driver("");
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"schema_version":1,"config_revision":2,"theme":"dark"}"#,
+    )
+    .unwrap();
+    d.state.state_root = Some(home.path().to_path_buf());
+    d.kernel.json.insert(
+        Slot::Offers,
+        Ok(r#"{"offers":[{"offer_id":"o-kimi","offer_revision":3,"provider":"kimi","channel":"cn","protocol":"openai_chat","model":"kimi-k3"},{"offer_id":"o-g1","provider":"glm","channel":"cn","protocol":"openai_chat","model":"glm-4.6"},{"offer_id":"o-g2","provider":"zai","channel":"global","protocol":"anthropic_messages","model":"glm-4.6"}]}"#.into()),
+    );
+    send(&mut d, "/alias");
+    assert_eq!(
+        last(&d).1,
+        "No aliases. `/alias pin <name>` names the route you are on."
+    );
+    send(&mut d, "/alias pin work");
+    assert_eq!(last(&d).1, metacodes_tui::commands::alias::NO_OFFER);
+    d.state.current_offer = Some(metacodes_tui::app::model_picker::Offer {
+        offer_id: "o-kimi".into(),
+        revision: 3,
+        provider: "kimi".into(),
+        channel: "cn".into(),
+        model: "kimi-k3".into(),
+        ..Default::default()
+    });
+    send(&mut d, "/alias pin work");
+    assert_eq!(last(&d).1, "Pinned 'work' to kimi/cn kimi-k3");
+    send(&mut d, "/alias float fast glm-4.6");
+    assert_eq!(last(&d).1, "'fast' now floats to 'glm-4.6'.");
+    send(&mut d, &format!("/alias pin {}", "n".repeat(49)));
+    assert_eq!(
+        last(&d),
+        (CellKind::ResultDanger, "alias name too long".into())
+    );
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.path().join("config.json")).unwrap())
+            .unwrap();
+    assert_eq!(doc["config_revision"], 4);
+    assert_eq!(doc["theme"], "dark");
+    assert_eq!(
+        doc["aliases"]["work"],
+        serde_json::json!({"policy":"pinned","offer_id":"o-kimi","offer_revision":3})
+    );
+    assert_eq!(
+        doc["aliases"]["fast"],
+        serde_json::json!({"policy":"floating","selector":"glm-4.6"})
+    );
+    send(&mut d, "/alias");
+    assert_eq!(
+        last(&d).1,
+        "  fast [floating] -> glm-4.6  (AmbiguousSelector)\n  work [pinned]  = kimi/cn kimi-k3"
+    );
+    send(&mut d, "/alias use fast");
+    let tail: Vec<String> = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .rev()
+        .take(2)
+        .map(|c| c.text.clone())
+        .collect();
+    assert_eq!(
+        tail,
+        vec![
+            "'fast' matches 2 routes; pin one instead:\n  glm/cn [openai_chat] o-g1\n  zai/global [anthropic_messages] o-g2".to_string(),
+            "'fast' did not resolve: AmbiguousSelector".to_string(),
+        ]
+    );
+    send(&mut d, "/alias use work");
+    assert_eq!(last(&d).1, "switched to kimi-k3 via 'work'");
+    assert_eq!(d.state.offer_in_use.as_deref(), Some("o-kimi"));
+    send(&mut d, "/alias use nope");
+    assert_eq!(last(&d).1, "No alias named 'nope'.");
+    send(&mut d, "/alias remove work");
+    assert_eq!(last(&d).1, "Removed 'work'.");
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.path().join("config.json")).unwrap())
+            .unwrap();
+    assert!(doc["aliases"].get("work").is_none());
+    send(&mut d, "/alias frob");
+    assert!(last(&d).1.starts_with("usage:\n  /alias "));
+}
