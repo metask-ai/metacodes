@@ -744,3 +744,42 @@ fn an_out_of_range_temperature_stops_the_start() {
         assert_eq!(err.detail, "the run policy is not valid");
     });
 }
+
+#[test]
+fn the_cli_session_gives_subagents_the_model_tiers_from_config_json() {
+    locked(|| {
+        let tier = json!({"low": {"model": "deepseek-flash", "effort": "low"}});
+        let mut s = Boot::new()
+            .aimed_at_mock()
+            .env("METACODES_PROVIDER", "deepseek")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .file(
+                "config.json",
+                &json!({"model_tiers": {"openai": tier, "anthropic": tier}}).to_string(),
+            )
+            .start();
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.provider, "deepseek");
+        let policy: Value = serde_json::from_str(&s.kernel().policy().expect("policy")).unwrap();
+        assert_eq!(
+            policy["model_tiers"],
+            json!({"low": {"model": "deepseek-flash", "effort": "low"}}),
+            "{policy}"
+        );
+        no_secret_in(&policy.to_string());
+    });
+}
+
+#[test]
+fn without_a_tier_table_the_session_sends_no_model_tiers() {
+    locked(|| {
+        let mut s = Boot::new()
+            .aimed_at_mock()
+            .env("METACODES_PROVIDER", "deepseek")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .start();
+        assert!(s.kernel().route_summary().is_some());
+        let policy: Value = serde_json::from_str(&s.kernel().policy().expect("policy")).unwrap();
+        assert!(policy.get("model_tiers").is_none(), "{policy}");
+    });
+}
