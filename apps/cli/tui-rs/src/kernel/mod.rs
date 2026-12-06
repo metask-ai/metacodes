@@ -319,6 +319,9 @@ pub trait Kernel {
     fn cancel_agent(&mut self, _id: &str) -> Result<(), String> {
         Err("Unsupported".to_string())
     }
+    fn take_due(&mut self) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
     fn kill_background_shells(&mut self) -> Result<usize, String> {
         Err("Unsupported".to_string())
     }

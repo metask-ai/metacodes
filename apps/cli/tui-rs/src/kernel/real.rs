@@ -1590,6 +1590,26 @@ impl Kernel for RealKernel {
             .map_err(|e| e.to_string())
     }
 
+    fn take_due(&mut self) -> Result<Vec<String>, String> {
+        if self.is_running() {
+            return Ok(Vec::new());
+        }
+        let call = self
+            .api
+            .jobs()
+            .take_due()
+            .ok_or_else(|| Self::missing("jobs take_due").to_string())?;
+        let text = self.json_call(call, r#"{"limit":1}"#)?;
+        let value: serde_json::Value =
+            serde_json::from_str(&text).map_err(|_| "InvalidResponse".to_string())?;
+        Ok(value["prompts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.as_str().map(str::to_string))
+            .collect())
+    }
+
     fn kill_background_shells(&mut self) -> Result<usize, String> {
         let list = self
             .api

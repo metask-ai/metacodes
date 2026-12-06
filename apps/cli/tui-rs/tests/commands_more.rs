@@ -1154,3 +1154,26 @@ fn ctrl_x_ctrl_k_kills_the_background_tasks_and_says_how_many() {
     )));
     assert_eq!(last(&d).1, "[killed 0 background task(s)]");
 }
+
+#[test]
+fn a_due_cron_prompt_runs_as_a_turn_while_idle() {
+    let mut d = driver("");
+    d.state.cron_poll = true;
+    d.kernel.due = vec!["check the build".into(), "tidy the logs".into()];
+    d.event(Event::Tick);
+    assert!(
+        texts(&d)
+            .iter()
+            .any(|t| t == "[cron fired] check the build"),
+        "{:?}",
+        texts(&d)
+    );
+    assert_eq!(d.kernel.inputs, vec!["check the build".to_string()]);
+    d.event(Event::Tick);
+    assert!(!texts(&d).iter().any(|t| t.contains("tidy the logs")));
+    assert_eq!(d.kernel.due, vec!["tidy the logs".to_string()]);
+    d.state.clock += std::time::Duration::from_secs(1);
+    d.event(Event::Tick);
+    assert!(texts(&d).iter().any(|t| t == "[cron fired] tidy the logs"));
+    assert!(d.kernel.due.is_empty());
+}

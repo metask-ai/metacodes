@@ -271,3 +271,56 @@ fn reconnecting_an_unknown_mcp_server_is_an_invalid_argument() {
         assert!(last.starts_with("InvalidArgument"), "{last}");
     });
 }
+
+#[test]
+fn a_refused_request_ends_the_run_with_the_provider_error() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![Step::Status(
+            400,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"MOCK-BAD-REQUEST"}}"#.into(),
+        )]);
+        let (mut kernel, mut inbox) = cli_kernel(&sandbox, &provider);
+        kernel.run_input("hello").expect("run");
+        let ended = inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        let KernelMsg::RunEnded(end) = ended else {
+            unreachable!()
+        };
+        assert_eq!(
+            end.outcome,
+            metacodes_tui::kernel::RunOutcome::Failed,
+            "{end:?}"
+        );
+        assert_eq!(end.stop, Some(metacodes_tui::kernel::StopReason::ApiError));
+        let seen = format!("{:?}", inbox.seen);
+        assert!(
+            seen.contains("ModelError(ModelError { category: \"invalid_request\", message: \"MOCK-BAD-REQUEST\" })"),
+            "{seen}"
+        );
+    });
+}
+
+#[test]
+fn a_stream_cut_mid_reply_is_retried_or_reported() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![
+            Step::Cut("half an ans".into()),
+            Step::Text("the whole answer".into()),
+        ]);
+        let (mut kernel, mut inbox) = cli_kernel(&sandbox, &provider);
+        kernel.run_input("hello").expect("run");
+        let ended = inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        let KernelMsg::RunEnded(end) = ended else {
+            unreachable!()
+        };
+        let requests = provider.bodies().len();
+        match end.outcome {
+            metacodes_tui::kernel::RunOutcome::Completed => assert_eq!(requests, 2),
+            metacodes_tui::kernel::RunOutcome::Failed => {
+                assert!(end.error.is_some_and(|e| !e.is_empty()))
+            }
+            other => panic!("{other:?}"),
+        }
+    });
+}

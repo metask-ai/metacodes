@@ -31,6 +31,8 @@ pub enum Step {
     Text(String),
     Tool(String, Value),
     Stall(String),
+    Status(u16, String),
+    Cut(String),
 }
 
 pub struct MockProvider {
@@ -133,6 +135,26 @@ fn serve(
             Step::Tool(name, input) => write_sse(&mut writer, &tool_events(index, &name, &input)),
             Step::Stall(text) => {
                 stall(&mut writer, index, &text, &stop);
+                return;
+            }
+            Step::Status(code, body) => {
+                let head = format!(
+                    "HTTP/1.1 {code} Mock\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = writer.write_all(head.as_bytes());
+                let _ = writer.write_all(body.as_bytes());
+                let _ = writer.flush();
+            }
+            Step::Cut(text) => {
+                let mut events = vec![start(index)];
+                events.extend(text_block(&text));
+                let body = sse(&events);
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+                let _ = writer.write_all(head.as_bytes());
+                let _ = writer.write_all(format!("{:x}\r\n{body}\r\n", body.len()).as_bytes());
+                let _ = writer.flush();
+                let _ = writer.shutdown(std::net::Shutdown::Both);
                 return;
             }
         }

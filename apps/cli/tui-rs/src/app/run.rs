@@ -168,6 +168,7 @@ where
     } else {
         state.verb_clock = true;
     }
+    state.cron_poll = true;
 
     let startup_text = guard.take_startup_text();
     if !startup_text.is_empty() {
@@ -691,6 +692,7 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
         Effect::Abort => kernel.abort(),
         Effect::Answer(response) => kernel.answer(response),
         Effect::NewSession => return Some(Event::SessionCleared(kernel.new_session())),
+        Effect::TakeDue => return Some(Event::CronDue(kernel.take_due())),
         Effect::KillBackground => {
             return Some(Event::BackgroundKilled(kernel.kill_background_shells()));
         }

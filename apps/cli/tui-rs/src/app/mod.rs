@@ -255,6 +255,7 @@ pub enum Event {
     },
     SessionCleared(Result<(), String>),
     BackgroundKilled(Result<usize, String>),
+    CronDue(Result<Vec<String>, String>),
     PermissionRulesUpdated(Result<(), String>),
     Offers(Result<String, String>),
     ModelSelected {
@@ -291,6 +292,7 @@ pub enum Effect {
         desc: String,
     },
     KillBackground,
+    TakeDue,
     UpdatePermissionRules {
         places: settings::PermissionPlaces,
         session: crate::kernel::PermissionRules,
@@ -334,6 +336,8 @@ pub struct UiState {
     pub clock: Instant,
     pub verb_seed: u64,
     pub verb_clock: bool,
+    pub cron_poll: bool,
+    pub cron_checked: Option<Instant>,
     pub queued: Vec<Queued>,
     pub next_local: u64,
     pub debug_keys: bool,
@@ -420,6 +424,8 @@ impl UiState {
             clock: Instant::now(),
             verb_seed: 0,
             verb_clock: false,
+            cron_poll: false,
+            cron_checked: None,
             queued: Vec::new(),
             next_local: 1,
             debug_keys: false,
@@ -667,6 +673,17 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             fx.extend(login_flow::tick(state));
             fx.extend(metask::tick(state));
             fx.extend(teamwork::tick(state));
+            if state.cron_poll
+                && !state.is_generating()
+                && state.dialog.is_none()
+                && state.info.unbound.is_none()
+                && state
+                    .cron_checked
+                    .is_none_or(|at| now.saturating_duration_since(at) >= CRON_POLL)
+            {
+                state.cron_checked = Some(now);
+                fx.push(Effect::TakeDue);
+            }
             if state.composer.flush_paste_burst_if_due(now) {
                 fx.push(Effect::Redraw);
             }
@@ -731,6 +748,23 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             };
             state.transcript.push(kind, &text);
             vec![Effect::Redraw]
+        }
+        Event::CronDue(result) => {
+            let Ok(prompts) = result else {
+                return Vec::new();
+            };
+            let Some(prompt) = prompts.into_iter().next() else {
+                return Vec::new();
+            };
+            if state.is_generating() {
+                return Vec::new();
+            }
+            state
+                .transcript
+                .push(CellKind::Notice, &format!("[cron fired] {prompt}"));
+            state.transcript.scroll_to_bottom();
+            state.start_generating();
+            vec![Effect::RunInput(prompt), Effect::RedrawNow]
         }
         Event::BackgroundKilled(result) => {
             let (kind, text) = match result {
@@ -1471,6 +1505,8 @@ pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
     let text = paste::expand(state.state_root.as_deref(), &text);
     vec![Effect::RunInput(text), Effect::RedrawNow]
 }
+
+pub const CRON_POLL: Duration = Duration::from_secs(1);
 
 pub fn verb_at(now_ms: u64) -> &'static str {
     VERBS[((now_ms & 0xffff) % VERBS.len() as u64) as usize]

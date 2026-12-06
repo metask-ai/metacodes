@@ -47,3 +47,39 @@ fn killing_background_tasks_stops_the_running_shell_jobs_and_counts_them() {
         assert_eq!(kernel.kill_background_shells(), Ok(0));
     });
 }
+
+#[test]
+fn take_due_answers_with_nothing_due() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![]);
+        let (sink, _inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.cli_session();
+        let mut kernel = RealKernel::start(cfg, sink).expect("start");
+        assert_eq!(kernel.take_due(), Ok(Vec::new()));
+    });
+}
+
+#[test]
+fn a_cron_job_the_model_creates_comes_due_for_the_host() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![
+            Step::Tool(
+                "CronCreate".into(),
+                serde_json::json!({"prompt": "CRON-PROMPT", "delaySeconds": 0}),
+            ),
+            Step::Text("scheduled".into()),
+        ]);
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.cli_session();
+        cfg.permission_mode = "bypassPermissions".into();
+        let mut kernel = RealKernel::start(cfg, sink).expect("start");
+        kernel.run_input("remind me").expect("run");
+        inbox.wait_for(|m| matches!(m, metacodes_tui::kernel::KernelMsg::RunEnded(_)));
+        assert_eq!(kernel.take_due(), Ok(vec!["CRON-PROMPT".to_string()]));
+        assert_eq!(kernel.take_due(), Ok(Vec::new()));
+    });
+}

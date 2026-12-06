@@ -252,6 +252,7 @@ pub struct FakeKernel {
     pub agent_outputs: std::collections::HashMap<String, String>,
     pub cancelled: Vec<String>,
     pub background_shells: usize,
+    pub due: Vec<String>,
     pub offers: Option<String>,
     pub offers_error: String,
     pub refuse_run: Option<String>,
@@ -307,6 +308,7 @@ impl FakeKernel {
             agent_outputs: std::collections::HashMap::new(),
             cancelled: Vec::new(),
             background_shells: 0,
+            due: Vec::new(),
             offers: None,
             offers_error: "Unsupported".to_string(),
             refuse_run: None,
@@ -868,6 +870,13 @@ impl Kernel for FakeKernel {
             return Err(why.clone());
         }
         Ok(self.agent_outputs.get(id).cloned().unwrap_or_default())
+    }
+
+    fn take_due(&mut self) -> Result<Vec<String>, String> {
+        if self.due.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(vec![self.due.remove(0)])
     }
 
     fn kill_background_shells(&mut self) -> Result<usize, String> {
