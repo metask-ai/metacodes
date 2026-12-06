@@ -800,7 +800,17 @@ fn runPolicyJson(app: *app_mod.App, gpa: std.mem.Allocator, configured_mcp: bool
     return std.json.Stringify.valueAlloc(gpa, policy, .{ .emit_null_optional_fields = false });
 }
 
-pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_runtime.Started, host: abi_session.OwnedHost) !*abi_session.Session {
+fn rememberAllow(ctx: *anyopaque, tool: []const u8) void {
+    permission_rules.rememberAllow(@ptrCast(@alignCast(ctx)), tool);
+}
+
+fn rememberDeny(ctx: *anyopaque, tool: []const u8) void {
+    permission_rules.rememberDeny(@ptrCast(@alignCast(ctx)), tool);
+}
+
+pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_runtime.Started, resources: *abi_host.OwnedBackend) !*abi_session.Session {
+    resources.permission_memory = .{ .ctx = app, .allow = rememberAllow, .deny = rememberDeny };
+    const host = resources.callbacks();
     var transferred = false;
     errdefer if (!transferred) {
         host.release(host.callbacks.ctx);
@@ -1178,7 +1188,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
     wb.abort = &app.abort;
     wb.usage_totals = &app.usage;
 
-    const session = openAbiSession(app, web_alloc, kernel, resources.callbacks()) catch |err| {
+    const session = openAbiSession(app, web_alloc, kernel, resources) catch |err| {
         log.err("web", "the agent kernel refused the web session: {s}", .{@errorName(err)});
         return err;
     };

@@ -668,7 +668,7 @@ pub const MultiDaemon = struct {
         slot.wb = &resources.backend;
         slot.wb.abort = &slot.app.abort;
         slot.wb.usage_totals = &slot.app.usage;
-        const session = try web_session.openAbiSession(slot.app, md.gpa, kernel, resources.callbacks());
+        const session = try web_session.openAbiSession(slot.app, md.gpa, kernel, resources);
         errdefer session.close() catch |err| {
             log.err("daemon", "failed wire destroy refused: {s}: {s}", .{ @errorName(err), session.lastRefusal() });
             session.deferClose();

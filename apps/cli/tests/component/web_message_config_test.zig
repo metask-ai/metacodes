@@ -929,6 +929,46 @@ test "L2 web ABI permissions: an allow rule in the settings runs the tool withou
     try expectSettingsRule("{\"permissions\":{\"deny\":[\"Write\"]}}", false);
 }
 
+test "L2 web ABI permissions: always allow is written to the project's local settings" {
+    const a = std.testing.allocator;
+    var target = std.testing.tmpDir(.{});
+    defer target.cleanup();
+    const path = try settingsRulePath(a, target.dir);
+    defer a.free(path);
+    const write_sse = try writeToolSse(a, path);
+    defer a.free(write_sse);
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{ write_sse, TEXT_SSE });
+    defer fx.deinit();
+    var project_buf: [std.fs.max_path_bytes]u8 = undefined;
+    fx.app.permission_ctx.match_ctx.project_root = try fx.arena.allocator().dupe(u8, project_buf[0..try target.dir.realPath(std.testing.io, &project_buf)]);
+
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    defer web.stop() catch {};
+    var before = try getState(a, web.port);
+    defer before.deinit();
+    const ack = try postMessage(a, web.port, "{\"text\":\"write the file\"}");
+    defer a.free(ack);
+    const asked = try eventsFrom(a, web.port, &before, "\"type\":\"ui_request\"");
+    defer a.free(asked);
+    const key = "\"type\":\"ui_request\",\"id\":";
+    const at = std.mem.indexOf(u8, asked, key) orelse return error.TestExpectedUiRequest;
+    const rest = asked[at + key.len ..];
+    const id = try std.fmt.parseInt(i64, rest[0 .. std.mem.indexOfScalar(u8, rest, ',') orelse return error.TestExpectedUiRequest], 10);
+    var answer_buf: [96]u8 = undefined;
+    const answer = try std.fmt.bufPrint(&answer_buf, "{{\"id\":{d},\"choice\":\"allow_always\"}}", .{id});
+    const resp = try request(a, web.port, "POST", "/respond", answer, null);
+    defer a.free(resp);
+    const done = try eventsFrom(a, web.port, &before, "\"run_done\"");
+    defer a.free(done);
+    try std.testing.expect(std.mem.indexOf(u8, done, "\"run_done\"") != null);
+    try std.testing.expect(pfs.exists(path.ptr));
+    const settings = try target.dir.readFileAlloc(std.testing.io, ".claude/settings.local.json", a, .limited(1 << 16));
+    defer a.free(settings);
+    try std.testing.expect(std.mem.indexOf(u8, settings, "\"Write\"") != null);
+}
+
 fn runOneWebMessage(fx: *AppFixture) !void {
     const a = std.testing.allocator;
     var web = WebRun{ .app = fx.app, .port = try freePort() };
@@ -1483,7 +1523,7 @@ const DaemonHost = struct {
         const session = if (saved_default) |saved|
             try openDefaultRunSession(app, saved, resources.callbacks())
         else
-            try cc.web_session.openAbiSession(app, a, kernel, resources.callbacks());
+            try cc.web_session.openAbiSession(app, a, kernel, resources);
         errdefer session.close() catch |err| std.debug.panic("failed daemon fixture destroy: {s}", .{@errorName(err)});
         self.abi = try cc.web_session.WebAbi.init(a, session, app);
         errdefer self.abi.deinit();

@@ -34,7 +34,7 @@ pub fn serve(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mo
     const wb = &resources.backend;
     wb.abort = &app.abort;
     wb.usage_totals = &app.usage;
-    const session = try web_session.openAbiSession(app, web_alloc, kernel, resources.callbacks());
+    const session = try web_session.openAbiSession(app, web_alloc, kernel, resources);
     defer session.close() catch |err| {
         log.err("daemon", "Session destroy refused; retaining callbacks: {s}: {s}", .{ @errorName(err), session.lastRefusal() });
         session.deferClose();

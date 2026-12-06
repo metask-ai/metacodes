@@ -11,9 +11,31 @@ const EventJournal = @import("metacodes-base").util.event_journal.EventJournal;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const SubmissionQueue = @import("submission.zig").SubmissionQueue;
 
+pub const PermissionMemory = struct {
+    ctx: *anyopaque,
+    allow: *const fn (ctx: *anyopaque, tool: []const u8) void,
+    deny: *const fn (ctx: *anyopaque, tool: []const u8) void,
+
+    fn keep(self: PermissionMemory, request: *const sdk.UiRequest, answer: ui_request.UiResponse) void {
+        const tool = switch (request.*) {
+            .permission => |permission| permission.tool.name,
+            .ask_question => return,
+        };
+        switch (answer) {
+            .permission => |choice| switch (choice) {
+                .allow_always => self.allow(self.ctx, tool),
+                .deny_tool_session => self.deny(self.ctx, tool),
+                .allow_once, .deny_once => {},
+            },
+            else => {},
+        }
+    }
+};
+
 pub const OwnedBackend = struct {
     gpa: std.mem.Allocator,
     backend: WebBackend,
+    permission_memory: ?PermissionMemory = null,
     resource_ctx: *anyopaque,
     release_resource: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator) void,
     retired: std.atomic.Value(bool) = .init(false),
@@ -61,11 +83,11 @@ pub const OwnedBackend = struct {
         _ = backend.cond.broadcast();
     }
 
-    fn ownedRequest(ctx: *anyopaque, run_id: u64, request: *const sdk.UiRequest, gpa: std.mem.Allocator) abi_session.UiResult {
+    fn ownedRequest(ctx: *anyopaque, _: u64, request: *const sdk.UiRequest, gpa: std.mem.Allocator) abi_session.UiResult {
         const backend: *WebBackend = @ptrCast(@alignCast(ctx));
         const self: *OwnedBackend = @fieldParentPtr("backend", backend);
         if (self.retired.load(.acquire)) return .unavailable;
-        return onUiRequest(ctx, run_id, request, gpa);
+        return answerRequest(backend, request, gpa, self.permission_memory);
     }
 
     fn release(ctx: *anyopaque) void {
@@ -123,7 +145,10 @@ fn onEvent(ctx: *anyopaque, run_id: u64, event: *const sdk.CoreEvent, event_json
 }
 
 fn onUiRequest(ctx: *anyopaque, _: u64, request: *const sdk.UiRequest, gpa: std.mem.Allocator) abi_session.UiResult {
-    const backend: *WebBackend = @ptrCast(@alignCast(ctx));
+    return answerRequest(@ptrCast(@alignCast(ctx)), request, gpa, null);
+}
+
+fn answerRequest(backend: *WebBackend, request: *const sdk.UiRequest, gpa: std.mem.Allocator, memory: ?PermissionMemory) abi_session.UiResult {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -137,7 +162,11 @@ fn onUiRequest(ctx: *anyopaque, _: u64, request: *const sdk.UiRequest, gpa: std.
         return .unavailable;
     };
     return switch (outcome) {
-        .answered => .{ .answered = toAbiResponse(gpa, arena, request, answer) catch return .unavailable },
+        .answered => answered: {
+            const response = toAbiResponse(gpa, arena, request, answer) catch return .unavailable;
+            if (memory) |kept| kept.keep(request, answer);
+            break :answered .{ .answered = response };
+        },
         .pending, .unavailable, .unrenderable => .unavailable,
     };
 }
