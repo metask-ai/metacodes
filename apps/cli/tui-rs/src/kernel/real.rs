@@ -27,6 +27,10 @@ use super::SessionInfo;
 use super::StopReason;
 use super::UiRequest;
 use super::UiResponse;
+use super::event::SavedMessage;
+use super::event::SavedPage;
+
+const SAVED_PAGE: usize = 1000;
 
 pub const RUN_STACK_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_TURNS: u32 = 400;
@@ -707,6 +711,64 @@ impl Kernel for RealKernel {
         self.session = self.create_session(None, None).map_err(|e| e.to_string())?;
         self.persisted = false;
         Ok(())
+    }
+
+    fn saved_messages(&mut self) -> Vec<SavedMessage> {
+        let Some(id) = self.config.resume_session_id.clone() else {
+            return Vec::new();
+        };
+        let Some(call) = self.api.transcript().read_messages() else {
+            return Vec::new();
+        };
+        let cwd = self.config.workspace_root.display().to_string();
+        let mut messages = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let request = serde_json::json!({
+                "cwd": cwd,
+                "session_id": id,
+                "offset": offset,
+                "limit": SAVED_PAGE,
+            })
+            .to_string();
+            let mut out = self.api.owned_buffer();
+            let mut error = self.api.owned_buffer();
+            let status = unsafe {
+                call(
+                    self.runtime.raw,
+                    view(&request),
+                    out.as_mut_ptr(),
+                    error.as_mut_ptr(),
+                )
+            };
+            if status != raw::METASK_AGENTCORE_STATUS_OK {
+                return messages;
+            }
+            let Ok(page) = serde_json::from_str::<SavedPage>(&buffer_text(&out)) else {
+                return messages;
+            };
+            messages.extend(page.messages);
+            match page.next_offset {
+                Some(next) if next > offset => offset = next,
+                _ => return messages,
+            }
+        }
+    }
+
+    fn list_tasks(&mut self) -> Option<String> {
+        let call = self.api.jobs().list_tasks()?;
+        let mut out = self.api.owned_buffer();
+        let mut error = self.api.owned_buffer();
+        let request = "{}";
+        let status = unsafe {
+            call(
+                self.session,
+                view(request),
+                out.as_mut_ptr(),
+                error.as_mut_ptr(),
+            )
+        };
+        (status == raw::METASK_AGENTCORE_STATUS_OK).then(|| buffer_text(&out))
     }
 
     fn resume_id(&self) -> Option<String> {

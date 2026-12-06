@@ -62,6 +62,7 @@ pub enum Step {
         tool_calls: u32,
     },
     Notice(String),
+    Tasks(String),
     Event(CoreEvent),
     Stderr(String),
     Panic,
@@ -158,6 +159,7 @@ impl Script {
                     }
                 }
                 "notice" => Step::Notice(unescape(rest)),
+                "tasks" => Step::Tasks(rest.to_string()),
                 "event" => Step::Event(CoreEvent::decode(rest).map_err(|e| err(&e))?),
                 "stderr" => Step::Stderr(unescape(rest)),
                 "panic" => Step::Panic,
@@ -238,6 +240,7 @@ pub struct FakeKernel {
     steps_run: usize,
     pending_request: Option<PermissionRequest>,
     pub inputs: Vec<String>,
+    tasks_json: Option<String>,
     pub answers: Vec<UiResponse>,
 }
 
@@ -258,6 +261,7 @@ impl FakeKernel {
             steps_run: 0,
             pending_request: None,
             inputs: Vec::new(),
+            tasks_json: None,
             answers: Vec::new(),
         };
         if kernel.pace == Pace::Instant {
@@ -426,6 +430,12 @@ impl FakeKernel {
             }
             Step::Notice(text) => self.send(KernelMsg::Script(ScriptAction::Notice(text))),
             Step::Event(event) => self.send(KernelMsg::Event(event)),
+            Step::Tasks(json) => {
+                self.tasks_json = Some(json);
+                self.send(KernelMsg::Event(CoreEvent::TasksChanged(
+                    super::event::TasksChanged::Invalidated,
+                )))
+            }
             Step::Stderr(text) => self.send(KernelMsg::Script(ScriptAction::Stderr(text))),
             Step::Panic => self.send(KernelMsg::Script(ScriptAction::Panic)),
         }
@@ -440,6 +450,10 @@ impl FakeKernel {
 }
 
 impl Kernel for FakeKernel {
+    fn list_tasks(&mut self) -> Option<String> {
+        self.tasks_json.clone()
+    }
+
     fn session_info(&self) -> SessionInfo {
         SessionInfo {
             version: env!("CARGO_PKG_VERSION").to_string(),

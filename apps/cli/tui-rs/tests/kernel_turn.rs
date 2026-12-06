@@ -60,6 +60,11 @@ fn one_turn_streams_text_and_ends_completed() {
                 .any(|t| t.contains("hi there"))
         );
         assert!(kernel.session_id().is_some_and(|id| id.len() == 24));
+        let tasks = kernel.list_tasks().expect("list_tasks");
+        assert_eq!(
+            metacodes_tui::kernel::event::parse_task_list(&tasks).expect("task json"),
+            Vec::new()
+        );
         assert!(!kernel.is_running());
 
         kernel.run_input("second").expect("second run");

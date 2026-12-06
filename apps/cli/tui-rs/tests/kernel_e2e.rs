@@ -165,6 +165,9 @@ fn real_kernel_interrupt_and_resume_through_the_ui() {
         dir,
     );
     s.wait_for("first frame", |s| s.status().contains("input"));
+    assert!(screen_has(&s, "❯ b"), "{}", s.dump());
+    assert!(!screen_has(&s, "system-reminder"), "{}", s.dump());
+    assert!(screen_has(&s, "⏺ 第一轮的回答"), "{}", s.dump());
     s.send_slowly(&[b"c"]);
     s.wait_for("draft", |s| s.draft_lines().concat() == "c");
     s.send(ENTER);

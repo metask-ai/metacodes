@@ -151,6 +151,133 @@ pub struct EnvironmentFault {
     pub limit: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentLifecycle {
+    Spawned {
+        id: String,
+        #[serde(default)]
+        agent_type: String,
+        #[serde(default)]
+        desc: String,
+        #[serde(default)]
+        foreground: bool,
+    },
+    Status {
+        id: String,
+        #[serde(default)]
+        state: String,
+        #[serde(default)]
+        turns: u32,
+        #[serde(default)]
+        tool_calls: u32,
+    },
+    Done {
+        id: String,
+        #[serde(default)]
+        state: String,
+        #[serde(default)]
+        turns: u32,
+        #[serde(default)]
+        tool_calls: u32,
+        #[serde(default)]
+        tokens: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TasksChanged {
+    Invalidated,
+    Task { id: String, state: String },
+}
+
+impl TasksChanged {
+    fn from_value(data: Value) -> Result<Self, String> {
+        match data {
+            Value::String(tag) if tag == "invalidated" => Ok(Self::Invalidated),
+            Value::Object(map) => {
+                if map.contains_key("invalidated") {
+                    return Ok(Self::Invalidated);
+                }
+                let task = map.get("task").ok_or("unknown tasks_changed")?;
+                let field = |k: &str| {
+                    task.get(k)
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string()
+                };
+                Ok(Self::Task {
+                    id: field("id"),
+                    state: field("state"),
+                })
+            }
+            _ => Err("unknown tasks_changed".into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct TaskEntry {
+    pub id: String,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub active_form: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub claim_seq: u64,
+}
+
+pub fn parse_task_list(json: &str) -> Result<Vec<TaskEntry>, String> {
+    #[derive(Deserialize)]
+    struct List {
+        tasks: Vec<TaskEntry>,
+    }
+    serde_json::from_str::<List>(json)
+        .map(|l| l.tasks)
+        .map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub struct SavedBlock {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub host_injected: bool,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub input: String,
+    #[serde(default)]
+    pub tool_use_id: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub struct SavedMessage {
+    pub role: String,
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub blocks: Vec<SavedBlock>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SavedPage {
+    #[serde(default)]
+    pub next_offset: Option<usize>,
+    #[serde(default)]
+    pub messages: Vec<SavedMessage>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreEvent {
     TextChunk(String),
@@ -172,6 +299,8 @@ pub enum CoreEvent {
     AutoCompact(AutoCompact),
     ContextWarning(ContextWarning),
     EnvironmentFault(EnvironmentFault),
+    AgentLifecycle(AgentLifecycle),
+    TasksChanged(TasksChanged),
     Other(String),
 }
 
@@ -210,6 +339,8 @@ impl CoreEvent {
             "auto_compact" => CoreEvent::AutoCompact(de(data)?),
             "context_warning" => CoreEvent::ContextWarning(de(data)?),
             "environment_fault" => CoreEvent::EnvironmentFault(de(data)?),
+            "agent_lifecycle" => CoreEvent::AgentLifecycle(de(data)?),
+            "tasks_changed" => CoreEvent::TasksChanged(TasksChanged::from_value(data)?),
             _ => CoreEvent::Other(tag),
         })
     }

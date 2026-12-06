@@ -1,5 +1,6 @@
 pub mod color;
 pub mod dialog;
+pub mod panel;
 pub mod theme;
 
 use ratatui::Frame;
@@ -246,6 +247,12 @@ pub fn spinner_line(state: &UiState) -> Option<Line<'static>> {
 }
 
 pub fn activity_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
+    let mut out = generating_lines(state, width);
+    out.extend(panel::lines(state, width));
+    out
+}
+
+fn generating_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     let Phase::Generating(g) = &state.phase else {
         return out;

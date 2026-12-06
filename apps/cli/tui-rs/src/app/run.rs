@@ -78,8 +78,10 @@ where
     let mut terminal = Terminal::new(backend)?;
     let size = terminal.size()?;
     let mut state = UiState::new(kernel.session_info(), size.width, size.height);
+    super::replay(&mut state, &kernel.saved_messages());
     state.debug_keys = options.debug_keys;
     state.verbose = options.verbose;
+    state.in_tmux = std::env::var_os("TMUX").is_some();
     state.shift_newline = guard.kitty_enabled() && std::env::var_os("TMUX").is_none();
     state.verb_seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -142,9 +144,8 @@ where
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         if batch.is_empty() {
-            for effect in dispatch(&mut state, Event::Tick, Instant::now()) {
-                apply(effect, &mut kernel, &mut pending);
-            }
+            let fx = dispatch(&mut state, Event::Tick, Instant::now());
+            apply_all(&mut state, fx, &mut kernel, &mut pending);
         }
         let mut closed = false;
         while !batch.is_empty() {
@@ -163,9 +164,8 @@ where
                     }
                 };
                 if let Some(event) = event {
-                    for effect in dispatch(&mut state, event, Instant::now()) {
-                        apply(effect, &mut kernel, &mut pending);
-                    }
+                    let fx = dispatch(&mut state, event, Instant::now());
+                    apply_all(&mut state, fx, &mut kernel, &mut pending);
                 }
                 if pending.quit {
                     break;
@@ -285,7 +285,25 @@ pub fn frame_due(pending: &Pending, generating: bool, since_last: Duration) -> b
     pending.dirty && (pending.urgent || !generating || since_last >= FRAME_WINDOW)
 }
 
-fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) {
+fn apply_all<K: Kernel>(
+    state: &mut UiState,
+    effects: Vec<Effect>,
+    kernel: &mut K,
+    pending: &mut Pending,
+) {
+    let mut queue = effects;
+    while !queue.is_empty() {
+        let mut next = Vec::new();
+        for effect in queue {
+            if let Some(event) = apply(effect, kernel, pending) {
+                next.extend(dispatch(state, event, Instant::now()));
+            }
+        }
+        queue = next;
+    }
+}
+
+fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Option<Event> {
     let Pending {
         dirty,
         urgent,
@@ -316,9 +334,11 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) {
         Effect::KernelAdvance => {
             kernel.debug_advance();
         }
+        Effect::RefreshTasks => return kernel.list_tasks().map(Event::TaskList),
         Effect::WriteStderr(text) => write_stderr_from_thread(text),
         Effect::Panic => panic!("demo script requested a panic"),
     }
+    None
 }
 
 fn draw<K: Kernel>(

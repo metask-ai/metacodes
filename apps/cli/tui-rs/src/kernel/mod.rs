@@ -134,4 +134,10 @@ pub trait Kernel {
     fn resume_id(&self) -> Option<String> {
         None
     }
+    fn list_tasks(&mut self) -> Option<String> {
+        None
+    }
+    fn saved_messages(&mut self) -> Vec<event::SavedMessage> {
+        Vec::new()
+    }
 }

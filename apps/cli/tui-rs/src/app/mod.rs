@@ -21,9 +21,16 @@ use crate::kernel::ScriptAction;
 use crate::kernel::SessionInfo;
 use crate::kernel::StopReason;
 use crate::kernel::UiResponse;
+use crate::kernel::event::AgentLifecycle;
 use crate::kernel::event::Disposition;
 use crate::kernel::event::ModelError;
+use crate::kernel::event::SavedMessage;
+use crate::kernel::event::TaskEntry;
+use crate::kernel::event::TasksChanged;
+use crate::kernel::event::ToolResult;
+use crate::kernel::event::ToolStart;
 use crate::kernel::event::Usage;
+use crate::kernel::event::parse_task_list;
 use crate::transcript::Cell;
 use crate::transcript::CellKind;
 use crate::transcript::ToolOutcome;
@@ -109,6 +116,43 @@ pub struct Thinking {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentJob {
+    pub id: String,
+    pub agent_type: String,
+    pub desc: String,
+    pub state: String,
+    pub tool_calls: u32,
+    pub tokens: u64,
+    pub started: Instant,
+}
+
+impl AgentJob {
+    pub fn running(&self) -> bool {
+        self.state == "running"
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRow {
+    pub entry: TaskEntry,
+    pub done_at: Option<Instant>,
+}
+
+pub const TASK_DONE_TTL: Duration = Duration::from_secs(30);
+
+impl TaskRow {
+    pub fn visible(&self, now: Instant) -> bool {
+        match self.entry.status.as_str() {
+            "pending" | "in_progress" => true,
+            "completed" => self
+                .done_at
+                .is_some_and(|at| now.saturating_duration_since(at) <= TASK_DONE_TTL),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveCard {
     pub id: String,
     pub name: String,
@@ -137,6 +181,7 @@ pub enum Event {
     Resize(u16, u16),
     Tick,
     Kernel(KernelMsg),
+    TaskList(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +195,7 @@ pub enum Effect {
     Answer(UiResponse),
     NewSession,
     KernelAdvance,
+    RefreshTasks,
     WriteStderr(String),
     Panic,
 }
@@ -181,6 +227,10 @@ pub struct UiState {
     pub discarded_segment: bool,
     pub model_error: Option<ModelError>,
     pub verbose: bool,
+    pub agents: Vec<AgentJob>,
+    pub tasks: Vec<TaskRow>,
+    pub task_list_visible: bool,
+    pub in_tmux: bool,
 }
 
 impl UiState {
@@ -212,6 +262,10 @@ impl UiState {
             discarded_segment: false,
             model_error: None,
             verbose: false,
+            agents: Vec::new(),
+            tasks: Vec::new(),
+            task_list_visible: true,
+            in_tmux: false,
         };
         state.push_banner();
         state
@@ -347,12 +401,86 @@ pub fn dispatch(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> 
                 state.press = None;
                 fx.push(Effect::Redraw);
             }
-            if state.is_generating() {
+            if state.is_generating() || panel_ticking(state) {
                 fx.push(Effect::Redraw);
             }
             fx
         }
         Event::Kernel(msg) => dispatch_kernel(state, msg),
+        Event::TaskList(json) => {
+            if let Ok(entries) = parse_task_list(&json) {
+                set_tasks(state, entries);
+            }
+            vec![Effect::Redraw]
+        }
+    }
+}
+
+fn panel_ticking(state: &UiState) -> bool {
+    state.agents.iter().any(AgentJob::running) || state.tasks.iter().any(|t| t.done_at.is_some())
+}
+
+fn set_tasks(state: &mut UiState, entries: Vec<TaskEntry>) {
+    let now = state.clock;
+    let old = std::mem::take(&mut state.tasks);
+    state.tasks = entries
+        .into_iter()
+        .map(|entry| {
+            let done_at = (entry.status == "completed").then(|| {
+                old.iter()
+                    .find(|t| t.entry.id == entry.id)
+                    .and_then(|t| t.done_at)
+                    .unwrap_or(now)
+            });
+            TaskRow { entry, done_at }
+        })
+        .collect();
+}
+
+fn agent_event(state: &mut UiState, event: AgentLifecycle) {
+    match event {
+        AgentLifecycle::Spawned {
+            id,
+            agent_type,
+            desc,
+            ..
+        } => {
+            if !state.agents.iter().any(|a| a.id == id) {
+                state.agents.push(AgentJob {
+                    id,
+                    agent_type,
+                    desc,
+                    state: "running".to_string(),
+                    tool_calls: 0,
+                    tokens: 0,
+                    started: state.clock,
+                });
+            }
+        }
+        AgentLifecycle::Status {
+            id,
+            state: s,
+            tool_calls,
+            ..
+        } => {
+            if let Some(a) = state.agents.iter_mut().find(|a| a.id == id) {
+                a.state = s;
+                a.tool_calls = tool_calls;
+            }
+        }
+        AgentLifecycle::Done {
+            id,
+            state: s,
+            tool_calls,
+            tokens,
+            ..
+        } => {
+            if let Some(a) = state.agents.iter_mut().find(|a| a.id == id) {
+                a.state = s;
+                a.tool_calls = tool_calls;
+                a.tokens = tokens;
+            }
+        }
     }
 }
 
@@ -508,6 +636,21 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
         CoreEvent::SetCurrentTool(tool) => {
             if let Some(g) = state.generating_mut() {
                 g.current_tool = Some(tool.name);
+            }
+        }
+        CoreEvent::AgentLifecycle(event) => agent_event(state, event),
+        CoreEvent::TasksChanged(TasksChanged::Invalidated) => {
+            return vec![Effect::RefreshTasks];
+        }
+        CoreEvent::TasksChanged(TasksChanged::Task { id, state: status }) => {
+            match state.tasks.iter_mut().find(|t| t.entry.id == id) {
+                Some(row) => {
+                    if status == "completed" && row.done_at.is_none() {
+                        row.done_at = Some(state.clock);
+                    }
+                    row.entry.status = status;
+                }
+                None => return vec![Effect::RefreshTasks],
             }
         }
         CoreEvent::ClearCurrentTool => {
@@ -679,6 +822,143 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     fx
 }
 
+pub const MAX_REPLAYED_MESSAGES: usize = 200;
+pub const CONTINUE_AFTER_TRUNCATION: &str = "Your previous response was cut off by the token limit. Continue exactly where you left off, without repeating.";
+
+fn has_block(m: &SavedMessage, kind: &str) -> bool {
+    m.blocks.iter().any(|b| b.kind == kind)
+}
+
+fn is_prompt(m: &SavedMessage) -> bool {
+    m.role == "user"
+        && m.origin == "participant"
+        && !has_block(m, "tool_result")
+        && (has_block(m, "text") || has_block(m, "image"))
+}
+
+fn replay_window_start(messages: &[SavedMessage]) -> usize {
+    if messages.len() <= MAX_REPLAYED_MESSAGES {
+        return 0;
+    }
+    let earliest = messages.len() - MAX_REPLAYED_MESSAGES;
+    let tail = &messages[earliest..];
+    tail.iter()
+        .position(is_prompt)
+        .or_else(|| tail.iter().position(|m| m.role == "assistant"))
+        .map(|i| earliest + i)
+        .unwrap_or(messages.len())
+}
+
+pub const HOST_CONTEXT_HEAD: &str =
+    "<system-reminder>\nThe host application provided the following context for this request:\n";
+pub const HOST_CONTEXT_TAIL: &str = "</system-reminder>";
+
+pub fn strip_host_context(text: &str) -> &str {
+    if !text.starts_with(HOST_CONTEXT_HEAD) {
+        return text;
+    }
+    match text.find(HOST_CONTEXT_TAIL) {
+        Some(end) => {
+            let rest = &text[end + HOST_CONTEXT_TAIL.len()..];
+            rest.strip_prefix('\n').unwrap_or(rest)
+        }
+        None => text,
+    }
+}
+
+pub fn replay(state: &mut UiState, messages: &[SavedMessage]) {
+    let calls: HashMap<&str, (&str, &str)> = messages
+        .iter()
+        .flat_map(|m| m.blocks.iter())
+        .filter(|b| b.kind == "tool_use")
+        .map(|b| (b.id.as_str(), (b.name.as_str(), b.input.as_str())))
+        .collect();
+    let start = replay_window_start(messages);
+    if start > 0 {
+        state.transcript.push(
+            CellKind::Notice,
+            &format!("… {start} earlier messages · ctrl+x ctrl+o shows the whole conversation"),
+        );
+    }
+    for m in &messages[start..] {
+        let continuation = m.blocks.len() == 1
+            && m.blocks[0].kind == "text"
+            && m.blocks[0].text == CONTINUE_AFTER_TRUNCATION;
+        if continuation || m.origin == "host" {
+            continue;
+        }
+        if m.role == "assistant" {
+            let text: Vec<&str> = m
+                .blocks
+                .iter()
+                .filter(|b| b.kind == "text")
+                .map(|b| b.text.as_str())
+                .collect();
+            if !text.is_empty() {
+                state.transcript.push(CellKind::Assistant, &text.join("\n"));
+            }
+            for b in m.blocks.iter().filter(|b| b.kind == "tool_use") {
+                dispatch_core_event(
+                    state,
+                    CoreEvent::ToolStart(ToolStart {
+                        id: b.id.clone(),
+                        name: b.name.clone(),
+                        input: b.input.clone(),
+                    }),
+                );
+            }
+            continue;
+        }
+        if has_block(m, "tool_result") {
+            for b in m.blocks.iter().filter(|b| b.kind == "tool_result") {
+                let (name, input) = calls
+                    .get(b.tool_use_id.as_str())
+                    .copied()
+                    .unwrap_or(("", "{}"));
+                dispatch_core_event(
+                    state,
+                    CoreEvent::ToolResult(ToolResult {
+                        id: b.tool_use_id.clone(),
+                        name: name.to_string(),
+                        input: input.to_string(),
+                        content: b.content.clone(),
+                        is_error: b.is_error,
+                        elapsed_ms: 0,
+                    }),
+                );
+            }
+            continue;
+        }
+        if m.blocks.len() == 1 && m.blocks[0].kind == "text" && m.blocks[0].host_injected {
+            continue;
+        }
+        let mut text = String::new();
+        for b in m.blocks.iter().filter(|b| !b.host_injected) {
+            match b.kind.as_str() {
+                "text" => {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(strip_host_context(&b.text));
+                }
+                "image" => {
+                    if !text.is_empty() {
+                        text.push(' ');
+                    }
+                    text.push_str("[image]");
+                }
+                _ => {}
+            }
+        }
+        if !text.is_empty() {
+            state.echo_user(&text);
+        }
+    }
+    state.live_cards.clear();
+    state.spinner_fed = false;
+    state.transcript.scroll_to_bottom();
+}
+
 pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
     if state.is_generating() {
         state.queued.push(text);
@@ -689,6 +969,7 @@ pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
         return fx;
     }
     state.echo_user(&text);
+    state.agents.retain(AgentJob::running);
     state.start_generating();
     vec![Effect::RunInput(text), Effect::RedrawNow]
 }
@@ -730,6 +1011,10 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     let body = state.transcript_height();
     match key.code {
         KeyCode::Char('l') if ctrl => return vec![Effect::ClearAndRedraw],
+        KeyCode::Char('t') if ctrl => {
+            state.task_list_visible = !state.task_list_visible;
+            return vec![Effect::Redraw];
+        }
         KeyCode::PageUp => {
             state.transcript.page_up(width, body);
             return vec![Effect::Redraw];

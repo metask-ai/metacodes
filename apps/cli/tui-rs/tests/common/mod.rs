@@ -522,6 +522,17 @@ impl Driver {
                 Effect::KernelAdvance => {
                     self.kernel.debug_advance();
                 }
+                Effect::RefreshTasks => {
+                    if let Some(json) = self.kernel.list_tasks() {
+                        let now = self.state.clock;
+                        let fx = metacodes_tui::app::dispatch(
+                            &mut self.state,
+                            metacodes_tui::app::Event::TaskList(json),
+                            now,
+                        );
+                        self.apply(fx);
+                    }
+                }
                 Effect::Quit => self.quit = true,
                 Effect::Redraw
                 | Effect::RedrawNow
