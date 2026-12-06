@@ -772,6 +772,31 @@ impl Kernel for RealKernel {
         (status == raw::METASK_AGENTCORE_STATUS_OK).then(|| buffer_text(&out))
     }
 
+    fn run_shell(&mut self, command: &str) -> Result<String, String> {
+        if self.is_running() {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
+        }
+        let call = self
+            .api
+            .session()
+            .run_shell()
+            .ok_or_else(|| "run_shell slot missing".to_string())?;
+        let request = serde_json::json!({ "command": command }).to_string();
+        let mut out = self.api.owned_buffer();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe {
+            call(
+                self.session,
+                view(&request),
+                out.as_mut_ptr(),
+                error.as_mut_ptr(),
+            )
+        };
+        check(status, &error).map_err(|e| e.to_string())?;
+        self.persisted = true;
+        Ok(buffer_text(&out))
+    }
+
     fn resume_id(&self) -> Option<String> {
         self.persisted.then(|| self.session_id()).flatten()
     }

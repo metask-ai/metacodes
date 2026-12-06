@@ -246,6 +246,7 @@ pub struct FakeKernel {
     tasks_json: Option<String>,
     pub answers: Vec<UiResponse>,
     pub submitted: Vec<(u64, String)>,
+    pub shell: Vec<String>,
     next_input_id: u64,
     adopted: u64,
 }
@@ -270,6 +271,7 @@ impl FakeKernel {
             tasks_json: None,
             answers: Vec::new(),
             submitted: Vec::new(),
+            shell: Vec::new(),
             next_input_id: 1,
             adopted: 0,
         };
@@ -550,6 +552,20 @@ impl Kernel for FakeKernel {
 
     fn new_session(&mut self) -> Result<(), String> {
         Ok(())
+    }
+
+    fn run_shell(&mut self, command: &str) -> Result<String, String> {
+        self.shell.push(command.to_string());
+        if command == "false" {
+            return Err("ShellFailed".to_string());
+        }
+        let stdout = if command == "true" {
+            String::new()
+        } else {
+            format!("ran {command}\n")
+        };
+        let inner = serde_json::json!({"stdout": stdout, "stderr": "", "exit_code": 0}).to_string();
+        Ok(serde_json::json!({"result": inner, "message_position": 1}).to_string())
     }
 
     fn debug_advance(&mut self) -> bool {

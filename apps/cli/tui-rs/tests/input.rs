@@ -333,3 +333,289 @@ fn unknown_command_suggestions_cover_the_whole_zig_table() {
     assert_eq!(closest_command("/modle").as_deref(), Some("/mode"));
     assert_eq!(closest_command("/alais"), None);
 }
+
+#[test]
+fn question_mark_on_an_empty_prompt_toggles_the_shortcut_panel_in_the_footer() {
+    let mut d = driver("");
+    d.event(key(KeyCode::Char('?')));
+    assert!(d.state.help_open);
+    assert!(d.state.composer.is_empty());
+    let rows = d.rows();
+    let panel = &rows[rows.len() - 8..];
+    assert_eq!(
+        panel[0],
+        format!("  {:<31}\\ + return for newline", "! for shell mode")
+    );
+    assert_eq!(panel[7], "  ctrl + t to toggle tasks".to_string());
+    assert_eq!(
+        panel[6],
+        format!(
+            "  {:<31}pgup / pgdn, home / end in lists",
+            "ctrl + o to choose a model"
+        )
+    );
+    d.event(key(KeyCode::Esc));
+    assert!(!d.state.help_open);
+    assert!(d.state.composer.is_empty());
+    d.event(key(KeyCode::Char('?')));
+    d.event(key(KeyCode::Char('?')));
+    assert!(!d.state.help_open);
+    d.event(key(KeyCode::Char('?')));
+    typed(&mut d, "x");
+    assert!(!d.state.help_open);
+    assert_eq!(d.state.composer.text(), "x");
+    typed(&mut d, "?");
+    assert_eq!(d.state.composer.text(), "x?");
+    assert!(!d.state.help_open);
+}
+
+#[test]
+fn shortcut_grid_uses_three_columns_when_wide_enough() {
+    use metacodes_tui::view::shortcut_columns;
+    assert_eq!(shortcut_columns(80), 2);
+    assert_eq!(shortcut_columns(98), 3);
+    assert_eq!(shortcut_columns(97), 2);
+    assert_eq!(shortcut_columns(69), 1);
+}
+
+#[test]
+fn a_question_mark_line_prints_the_shortcut_report() {
+    let mut d = driver("");
+    type_and_enter(&mut d, "?");
+    let (kind, text) = last(&d);
+    assert_eq!(kind, CellKind::CommandResult);
+    assert_eq!(text.lines().count(), 8);
+    assert!(text.starts_with("  ! for shell mode"));
+}
+
+#[test]
+fn killing_text_shows_the_ctrl_y_hint_until_the_next_typed_character() {
+    let mut d = driver("");
+    typed(&mut d, "hello world");
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('w'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(d.state.composer.text(), "hello ");
+    assert_eq!(
+        d.state.above_box_notice(),
+        Some("Ctrl+Y to paste deleted text")
+    );
+    let rows = d.rows();
+    assert!(
+        rows.iter()
+            .any(|r| r.ends_with("Ctrl+Y to paste deleted text") && r.starts_with(' '))
+    );
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('y'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(d.state.composer.text(), "hello world");
+    assert!(d.state.paste_hint);
+    typed(&mut d, "!");
+    assert_eq!(d.state.above_box_notice(), None);
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(d.state.paste_hint);
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(d.state.paste_hint);
+    let mut e = driver("");
+    e.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('k'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(!e.state.paste_hint);
+}
+
+#[test]
+fn ctrl_r_searches_history_newest_first_and_enter_takes_the_match() {
+    let mut d = driver("");
+    d.state.history = vec!["git status".into(), "cargo test".into(), "git log".into()];
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('r'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(d.rows().last().unwrap(), "(reverse-search)`':");
+    typed(&mut d, "git");
+    assert_eq!(d.rows().last().unwrap(), "(reverse-search)`git': git log");
+    typed(&mut d, " s");
+    assert_eq!(
+        d.rows().last().unwrap(),
+        "(reverse-search)`git s': git status"
+    );
+    d.event(key(KeyCode::Backspace));
+    d.event(key(KeyCode::Backspace));
+    typed(&mut d, "zz");
+    assert_eq!(d.rows().last().unwrap(), "(reverse-search)`gitzz':");
+    d.event(key(KeyCode::Backspace));
+    d.event(key(KeyCode::Backspace));
+    d.event(key(KeyCode::Enter));
+    assert!(d.state.search.is_none());
+    assert_eq!(d.state.composer.text(), "git log");
+    assert_eq!(d.rows().last().unwrap(), "");
+}
+
+#[test]
+fn esc_arrows_and_ctrl_c_cancel_the_search_and_keep_the_draft() {
+    for cancel in [
+        key(KeyCode::Esc),
+        key(KeyCode::Up),
+        key(KeyCode::Left),
+        Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        Event::Key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT)),
+    ] {
+        let mut d = driver("");
+        d.state.history = vec!["cargo test".into()];
+        typed(&mut d, "draft");
+        d.event(Event::Key(KeyEvent::new(
+            KeyCode::Char('r'),
+            KeyModifiers::CONTROL,
+        )));
+        typed(&mut d, "car");
+        d.event(cancel);
+        assert!(d.state.search.is_none());
+        assert_eq!(d.state.composer.text(), "draft");
+        assert!(!d.quit);
+    }
+}
+
+#[test]
+fn a_large_paste_is_stored_under_the_state_root_and_sent_expanded() {
+    let root = tempfile::tempdir().unwrap();
+    let mut d = driver("");
+    d.state.state_root = Some(root.path().to_path_buf());
+    d.event(Event::Paste("a\nb\nc".into()));
+    assert_eq!(d.state.composer.text(), "a\nb\nc");
+    d.state.composer.set_text("");
+    d.event(Event::Paste("one\ntwo\nthree\nfour".into()));
+    assert_eq!(d.state.composer.text(), "[Pasted text #1 +3 lines]");
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("pastes/1.txt")).unwrap(),
+        "one\ntwo\nthree\nfour"
+    );
+    assert_eq!(d.rows().last().unwrap(), " paste again to expand");
+    typed(&mut d, " please");
+    d.event(key(KeyCode::Enter));
+    assert_eq!(
+        texts(&d, CellKind::User),
+        vec!["[Pasted text #1 +3 lines] please".to_string()]
+    );
+    assert_eq!(
+        d.kernel.inputs.last().unwrap(),
+        "one\ntwo\nthree\nfour please"
+    );
+    assert_eq!(
+        d.state.history.last().unwrap(),
+        "[Pasted text #1 +3 lines] please"
+    );
+
+    std::fs::write(root.path().join("pastes/7.txt"), "x").unwrap();
+    d.event(Event::Paste("y".repeat(1601)));
+    assert_eq!(d.state.composer.text(), "[Pasted text #8 +0 lines]");
+}
+
+#[test]
+fn without_a_state_root_a_large_paste_stays_inline_and_missing_files_keep_the_placeholder() {
+    use metacodes_tui::composer::paste;
+    let mut d = driver("");
+    d.event(Event::Paste("1\n2\n3\n4".into()));
+    assert_eq!(d.state.composer.text(), "1\n2\n3\n4");
+    let root = tempfile::tempdir().unwrap();
+    assert_eq!(
+        paste::expand(
+            Some(root.path()),
+            "see [Pasted text #9 +3 lines] and [Pasted text #x"
+        ),
+        "see [Pasted text #9 +3 lines] and [Pasted text #x"
+    );
+    assert_eq!(
+        paste::expand(None, "[Pasted text #1 +3 lines]"),
+        "[Pasted text #1 +3 lines]"
+    );
+}
+
+fn input_row(d: &Driver) -> String {
+    let rows = d.rows();
+    let mut i = rows.len() - 1;
+    while !rows[i].starts_with("──") {
+        i -= 1;
+    }
+    let mut top = i - 1;
+    while !rows[top].starts_with("──") {
+        top -= 1;
+    }
+    rows[top + 1].clone()
+}
+
+#[test]
+fn bang_on_an_empty_prompt_switches_to_shell_mode_and_backspace_leaves_it() {
+    let mut d = driver("");
+    assert_eq!(input_row(&d), "❯ Try \"fix typecheck errors\"");
+    typed(&mut d, "!");
+    assert!(d.state.shell_mode);
+    assert!(d.state.composer.is_empty());
+    assert_eq!(input_row(&d), "! Try \"fix lint errors\"");
+    let rows = d.rows();
+    let prompt_row = rows.iter().position(|r| r.starts_with("! Try")).unwrap();
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    term.draw(|f| metacodes_tui::view::render(&d.state, f))
+        .unwrap();
+    let cell = &term.backend().buffer()[(0, prompt_row as u16)];
+    assert_eq!(cell.fg, metacodes_tui::view::theme::warn().fg.unwrap());
+    typed(&mut d, "ls -la");
+    assert_eq!(input_row(&d), "! ls -la");
+    assert_eq!(d.rows().last().unwrap(), "");
+    for _ in 0..6 {
+        d.event(key(KeyCode::Backspace));
+    }
+    assert!(d.state.shell_mode);
+    d.event(key(KeyCode::Backspace));
+    assert!(!d.state.shell_mode);
+    assert_eq!(input_row(&d), "❯ Try \"fix typecheck errors\"");
+}
+
+#[test]
+fn a_shell_line_runs_through_the_kernel_and_its_output_hangs_under_the_echo() {
+    let mut d = driver("");
+    typed(&mut d, "!echo hi");
+    d.event(key(KeyCode::Enter));
+    assert!(!d.state.shell_mode);
+    assert_eq!(d.kernel.shell, vec!["echo hi".to_string()]);
+    let cells = d.state.transcript.cells();
+    assert_eq!(cells[cells.len() - 2].kind, CellKind::User);
+    assert_eq!(cells[cells.len() - 2].text, "!echo hi");
+    assert_eq!(last(&d), (CellKind::CommandResult, "ran echo hi".into()));
+    assert!(d.rows().iter().any(|r| r == "  ⎿  ran echo hi"));
+    assert!(!d.state.is_generating());
+    assert!(d.kernel.inputs.is_empty());
+    assert_eq!(d.state.history.last().unwrap(), "!echo hi");
+
+    type_and_enter(&mut d, "!true");
+    assert_eq!(last(&d), (CellKind::CommandResult, "(No output)".into()));
+    type_and_enter(&mut d, "! false ");
+    assert_eq!(last(&d), (CellKind::Error, "! error: ShellFailed".into()));
+
+    d.event(key(KeyCode::Up));
+    assert!(d.state.shell_mode);
+    assert_eq!(d.state.composer.text(), " false");
+    d.event(key(KeyCode::Up));
+    assert_eq!(d.state.composer.text(), "true");
+    d.event(key(KeyCode::Down));
+    d.event(key(KeyCode::Down));
+    assert!(!d.state.shell_mode);
+    assert!(d.state.composer.is_empty());
+}
+
+#[test]
+fn shell_output_text_reads_stdout_and_stderr_from_the_tool_result() {
+    use metacodes_tui::app::shell_output_text;
+    let inner = serde_json::json!({"stdout": "a\n", "stderr": "warn\n"}).to_string();
+    let json = serde_json::json!({"result": inner}).to_string();
+    assert_eq!(shell_output_text(&json), "a\nwarn");
+    assert_eq!(shell_output_text("{}"), "(No output)");
+}

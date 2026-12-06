@@ -24,6 +24,12 @@ pub fn dispatch(state: &mut UiState, line: &str) -> Option<Vec<Effect>> {
     if trimmed == "exit" {
         return Some(run(state, trimmed, exit::COMMAND.run, ""));
     }
+    if trimmed == "?" {
+        let report = crate::view::shortcut_lines(state.width).join("\n");
+        state.echo_user(trimmed);
+        state.push_result(&report);
+        return Some(vec![Effect::Redraw]);
+    }
     let rest = trimmed.strip_prefix('/')?;
     if rest.is_empty() {
         return None;

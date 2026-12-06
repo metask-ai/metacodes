@@ -2,6 +2,7 @@ mod catalog;
 pub mod complete;
 pub mod history;
 mod key_hint;
+pub mod paste;
 #[allow(dead_code, clippy::all)]
 mod paste_burst;
 mod text_element;

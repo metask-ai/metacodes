@@ -23,6 +23,8 @@ use crate::transcript::tool_card;
 
 pub const PROMPT: &str = "❯ ";
 pub const PLACEHOLDER: &str = "Try \"fix typecheck errors\"";
+pub const SHELL_PROMPT: &str = "! ";
+pub const SHELL_PLACEHOLDER: &str = "Try \"fix lint errors\"";
 pub const NEW_CONTENT_HINT: &str = "↓ new content below (Ctrl+End to jump)";
 pub const SPINNER_FRAMES: [&str; 6] = ["✻", "✦", "✶", "✺", "✷", "✸"];
 pub const SHOW_TOKENS_AFTER_MS: u128 = 2_000;
@@ -67,7 +69,12 @@ pub fn layout(state: &UiState) -> Areas {
         .composer
         .desired_height(input_width)
         .clamp(1, MAX_INPUT_ROWS);
-    let fixed = 3u16;
+    let footer_rows = if state.help_open {
+        shortcut_lines(width).len() as u16
+    } else {
+        1
+    };
+    let fixed = 2 + footer_rows;
     let input_rows = wanted.min(height.saturating_sub(fixed).max(1));
     let menu_rows =
         (menu_lines(state, width).len() as u16).min(height.saturating_sub(fixed + input_rows + 1));
@@ -91,7 +98,7 @@ pub fn layout(state: &UiState) -> Areas {
     y += 1;
     let menu = Rect::new(0, y, width, menu_rows);
     y += menu_rows;
-    let status = Rect::new(0, y, width, 1);
+    let status = Rect::new(0, y, width, footer_rows);
     Areas {
         transcript,
         activity,
@@ -134,13 +141,12 @@ fn render_body(state: &UiState, frame: &mut Frame) {
     draw_rule(buf, areas.top_rule, rule_width, area);
     draw_rule(buf, areas.bottom_rule, rule_width, area);
     if areas.input.y < area.bottom() {
-        buf.set_stringn(
-            0,
-            areas.input.y,
-            PROMPT,
-            area.width as usize,
-            theme::accent(),
-        );
+        let (prompt, style) = if state.shell_mode {
+            (SHELL_PROMPT, theme::warn())
+        } else {
+            (PROMPT, theme::accent())
+        };
+        buf.set_stringn(0, areas.input.y, prompt, area.width as usize, style);
     }
     let input = areas.input.intersection(area);
     if state.composer.is_empty() {
@@ -148,7 +154,11 @@ fn render_body(state: &UiState, frame: &mut Frame) {
             buf.set_stringn(
                 input.x,
                 input.y,
-                PLACEHOLDER,
+                if state.shell_mode {
+                    SHELL_PLACEHOLDER
+                } else {
+                    PLACEHOLDER
+                },
                 input.width as usize,
                 theme::dim(),
             );
@@ -165,8 +175,84 @@ fn render_body(state: &UiState, frame: &mut Frame) {
     let menu = menu_lines(state, state.width);
     draw_lines(frame.buffer_mut(), areas.menu.intersection(area), &menu);
     let status = areas.status.intersection(area);
+    if state.help_open {
+        let lines: Vec<Line<'static>> = shortcut_lines(state.width)
+            .into_iter()
+            .map(|l| Line::styled(l, theme::dim()))
+            .collect();
+        draw_lines(frame.buffer_mut(), status, &lines);
+        return;
+    }
+    if let Some(search) = &state.search {
+        let text = truncate_to_width(&search.line(), status.width as usize).to_string();
+        draw_lines(frame.buffer_mut(), status, &[Line::raw(text)]);
+        return;
+    }
     let footer = footer_line(state);
     draw_lines(frame.buffer_mut(), status, &[footer]);
+}
+
+pub const SHORTCUTS: [&str; 15] = [
+    "! for shell mode",
+    "/ for commands",
+    "@ for file paths",
+    "/btw for side question",
+    "double tap esc to clear input",
+    "shift + tab to cycle modes",
+    "ctrl + o to choose a model",
+    "ctrl + t to toggle tasks",
+    "\\ + return for newline",
+    "ctrl + _ to undo",
+    "ctrl + r to search history",
+    "ctrl + g to edit in $EDITOR",
+    "ctrl + x ctrl + o for transcript",
+    "ctrl + b to run a reply in background",
+    "pgup / pgdn, home / end in lists",
+];
+const SHORTCUT_GAP: usize = 2;
+
+fn shortcut_rows(ncol: usize) -> usize {
+    SHORTCUTS.len().div_ceil(ncol)
+}
+
+fn shortcut_column_width(ncol: usize, col: usize) -> usize {
+    let rows = shortcut_rows(ncol);
+    (0..rows)
+        .filter_map(|r| SHORTCUTS.get(col * rows + r))
+        .map(|s| s.width())
+        .max()
+        .unwrap_or(0)
+}
+
+pub fn shortcut_columns(cols: usize) -> usize {
+    (2..=3)
+        .rev()
+        .find(|&n| {
+            2 + (0..n)
+                .map(|c| shortcut_column_width(n, c) + if c + 1 < n { SHORTCUT_GAP } else { 0 })
+                .sum::<usize>()
+                <= cols
+        })
+        .unwrap_or(1)
+}
+
+pub fn shortcut_lines(cols: u16) -> Vec<String> {
+    let ncol = shortcut_columns(cols as usize);
+    let rows = shortcut_rows(ncol);
+    (0..rows)
+        .map(|r| {
+            let mut line = String::from("  ");
+            for c in 0..ncol {
+                let entry = SHORTCUTS.get(c * rows + r).copied().unwrap_or("");
+                line.push_str(entry);
+                if c + 1 < ncol && (c + 1) * rows + r < SHORTCUTS.len() {
+                    let pad = shortcut_column_width(ncol, c) + SHORTCUT_GAP - entry.width();
+                    line.push_str(&" ".repeat(pad));
+                }
+            }
+            line
+        })
+        .collect()
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -455,19 +541,24 @@ pub fn footer_line(state: &UiState) -> Line<'static> {
     }
     let mode = state.info.permission_mode.as_str();
     let title = mode_title(mode);
-    let show_mode = !title.is_empty();
+    let draft_text = state.draft_text();
+    let draft = draft_text.as_str();
+    let paste_placeholder =
+        !state.is_generating() && draft.contains(crate::composer::paste::MARKER);
+    let show_mode = !title.is_empty() && !paste_placeholder;
     let mode_plain = if show_mode {
         format!(" ⏵⏵ {title} on (shift+tab to cycle)")
     } else {
         String::new()
     };
-    let draft = state.composer.text();
     let hint = if state.is_generating() {
         if show_mode {
             " · esc to interrupt".to_string()
         } else {
             " esc to interrupt".to_string()
         }
+    } else if paste_placeholder {
+        " paste again to expand".to_string()
     } else if draft.contains('\n') {
         format!("  {}", newline_hint(state))
     } else if !draft.is_empty() || show_mode {

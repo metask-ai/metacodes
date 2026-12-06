@@ -40,7 +40,7 @@ pub struct RunOptions {
     pub debug_keys: bool,
     pub verbose: bool,
     pub state_dir: Option<String>,
-    pub history_path: Option<std::path::PathBuf>,
+    pub state_root: Option<std::path::PathBuf>,
 }
 
 enum Incoming {
@@ -80,9 +80,14 @@ where
     let size = terminal.size()?;
     let mut state = UiState::new(kernel.session_info(), size.width, size.height);
     super::replay(&mut state, &kernel.saved_messages());
-    if let Some(path) = &options.history_path {
+    let history_path = options
+        .state_root
+        .as_ref()
+        .map(|root| root.join(crate::composer::history::FILE_NAME));
+    if let Some(path) = &history_path {
         state.history = crate::composer::history::load(path);
     }
+    state.state_root = options.state_root.clone();
     state.debug_keys = options.debug_keys;
     state.verbose = options.verbose;
     state.in_tmux = std::env::var_os("TMUX").is_some();
@@ -199,7 +204,7 @@ where
     if state.is_generating() {
         kernel.abort();
     }
-    if let Some(path) = &options.history_path {
+    if let Some(path) = &history_path {
         let _ = crate::composer::history::save(path, &state.history);
     }
     let width = state.width;
@@ -338,6 +343,7 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
             let input_id = kernel.submit_input(&text).ok();
             return Some(Event::InputSubmitted { local, input_id });
         }
+        Effect::RunShell(command) => return Some(Event::ShellDone(kernel.run_shell(&command))),
         Effect::Abort => kernel.abort(),
         Effect::Answer(response) => kernel.answer(response),
         Effect::NewSession => {

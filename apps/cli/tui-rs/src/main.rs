@@ -120,9 +120,7 @@ fn main() -> ExitCode {
             debug_keys: true,
             verbose,
             state_dir: None,
-            history_path: kernel.state_dir.as_ref().map(|dir| {
-                std::path::Path::new(dir).join(metacodes_tui::composer::history::FILE_NAME)
-            }),
+            state_root: kernel.state_dir.as_ref().map(std::path::PathBuf::from),
         },
         move |sink| Ok(FakeKernel::new(script, pace, sink)),
     ) {
@@ -169,7 +167,7 @@ fn run_kernel(args: KernelArgs, probe_kitty: bool, verbose: bool) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let history_path = state_dir.join(metacodes_tui::composer::history::FILE_NAME);
+    let state_root = state_dir.clone();
     let mut config = RealConfig::new(state_dir, workspace, base_url, model);
     if let Some(name) = args.provider {
         match Provider::parse(&name) {
@@ -192,7 +190,7 @@ fn run_kernel(args: KernelArgs, probe_kitty: bool, verbose: bool) -> ExitCode {
             debug_keys: false,
             verbose,
             state_dir: hint_state_dir,
-            history_path: Some(history_path),
+            state_root: Some(state_root),
         },
         |sink| RealKernel::start(config, sink).map_err(|e| format!("cannot start the kernel: {e}")),
     );

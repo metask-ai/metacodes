@@ -14,6 +14,7 @@ use crate::commands;
 use crate::composer::Composer;
 use crate::composer::ComposerAction;
 use crate::composer::complete;
+use crate::composer::paste;
 use crate::kernel::CoreEvent;
 use crate::kernel::KernelMsg;
 use crate::kernel::RunEnd;
@@ -169,6 +170,22 @@ pub struct Generating {
     pub current_tool: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Search {
+    pub query: String,
+    pub matched: Option<String>,
+}
+
+impl Search {
+    pub fn line(&self) -> String {
+        format!(
+            "(reverse-search)`{}': {}",
+            self.query,
+            self.matched.as_deref().unwrap_or("")
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Queued {
     pub local: u64,
@@ -192,6 +209,7 @@ pub enum Event {
     Kernel(KernelMsg),
     TaskList(String),
     InputSubmitted { local: u64, input_id: Option<u64> },
+    ShellDone(Result<String, String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +220,7 @@ pub enum Effect {
     Quit,
     RunInput(String),
     SubmitInput { local: u64, text: String },
+    RunShell(String),
     Abort,
     Answer(UiResponse),
     NewSession,
@@ -246,6 +265,11 @@ pub struct UiState {
     pub hyperlinks: bool,
     pub menu_sel: usize,
     pub menu_dismissed: Option<String>,
+    pub paste_hint: bool,
+    pub help_open: bool,
+    pub search: Option<Search>,
+    pub state_root: Option<std::path::PathBuf>,
+    pub shell_mode: bool,
 }
 
 impl UiState {
@@ -285,6 +309,11 @@ impl UiState {
             hyperlinks: false,
             menu_sel: 0,
             menu_dismissed: None,
+            paste_hint: false,
+            help_open: false,
+            search: None,
+            state_root: None,
+            shell_mode: false,
         };
         state.push_banner();
         state
@@ -322,6 +351,8 @@ impl UiState {
     pub fn above_box_notice(&self) -> Option<&'static str> {
         if self.press_active(PressKind::ClearInput) {
             Some("Esc again to clear")
+        } else if self.paste_hint && !self.is_generating() {
+            Some("Ctrl+Y to paste deleted text")
         } else {
             None
         }
@@ -385,14 +416,26 @@ impl UiState {
 
 pub fn dispatch(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> {
     state.clock = now;
+    let fx = dispatch_inner(state, event, now);
+    state.normalize_shell();
+    fx
+}
+
+fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> {
     match event {
         Event::Key(key) => dispatch_key(state, key, now),
         Event::Paste(text) => {
             state.press = None;
             if let Some(dialog) = &mut state.dialog {
                 dialog.paste(&text);
+            } else if state.search.is_some() {
+                search_append(state, &text);
             } else {
-                state.composer.handle_paste(text);
+                let stored = match &state.state_root {
+                    Some(root) if paste::is_large(&text) => paste::store(root, &text),
+                    _ => None,
+                };
+                state.composer.handle_paste(stored.unwrap_or(text));
                 state.menu_sel = 0;
             }
             vec![Effect::Redraw]
@@ -425,6 +468,18 @@ pub fn dispatch(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> 
                 q.sent = input_id.is_some();
             }
             Vec::new()
+        }
+        Event::ShellDone(result) => {
+            match result {
+                Ok(json) => state.push_result(&shell_output_text(&json)),
+                Err(err) => {
+                    state
+                        .transcript
+                        .push(CellKind::Error, &format!("! error: {err}"));
+                }
+            }
+            state.transcript.scroll_to_bottom();
+            vec![Effect::Redraw]
         }
         Event::TaskList(json) => {
             if let Ok(entries) = parse_task_list(&json) {
@@ -1010,18 +1065,57 @@ pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
             input_id: None,
         });
         if send {
+            let text = paste::expand(state.state_root.as_deref(), &text);
             return vec![Effect::SubmitInput { local, text }, Effect::Redraw];
         }
         return vec![Effect::Redraw];
     }
     state.push_history(&text);
+    state.paste_hint = false;
+    if let Some(command) = shell_command(&text) {
+        state.echo_user(&text);
+        return vec![Effect::RunShell(command), Effect::RedrawNow];
+    }
     if let Some(fx) = commands::dispatch(state, &text) {
         return fx;
     }
     state.echo_user(&text);
     state.agents.retain(AgentJob::running);
     state.start_generating();
+    let text = paste::expand(state.state_root.as_deref(), &text);
     vec![Effect::RunInput(text), Effect::RedrawNow]
+}
+
+pub fn shell_command(text: &str) -> Option<String> {
+    let trimmed = text.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+    let command = trimmed
+        .strip_prefix('!')?
+        .trim_matches(|c| c == ' ' || c == '\t');
+    (!command.is_empty()).then(|| command.to_string())
+}
+
+pub fn shell_output_text(json: &str) -> String {
+    let outer: serde_json::Value = serde_json::from_str(json).unwrap_or(serde_json::Value::Null);
+    let inner: serde_json::Value = match outer.get("result") {
+        Some(serde_json::Value::String(s)) => {
+            serde_json::from_str(s).unwrap_or(serde_json::Value::Null)
+        }
+        Some(v) => v.clone(),
+        None => outer.clone(),
+    };
+    let field = |name: &str| {
+        inner
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let mut out = field("stdout");
+    out.push_str(&field("stderr"));
+    if out.is_empty() {
+        return "(No output)".to_string();
+    }
+    out.trim_end_matches('\n').to_string()
 }
 
 pub fn steerable(text: &str) -> bool {
@@ -1065,10 +1159,20 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
             }
         };
     }
+    if state.search.is_some() {
+        return search_key(state, key);
+    }
     let width = state.width;
     let body = state.transcript_height();
     match key.code {
         KeyCode::Char('l') if ctrl => return vec![Effect::ClearAndRedraw],
+        KeyCode::Char('r') if ctrl => {
+            if !state.is_generating() {
+                state.search = Some(Search::default());
+                return vec![Effect::Redraw];
+            }
+            return Vec::new();
+        }
         KeyCode::Char('t') if ctrl => {
             state.task_list_visible = !state.task_list_visible;
             return vec![Effect::Redraw];
@@ -1087,6 +1191,19 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
         }
         _ => {}
     }
+    let plain = !key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    if plain && key.code == KeyCode::Char('?') && state.composer.is_empty() {
+        state.help_open = !state.help_open;
+        return vec![Effect::Redraw];
+    }
+    if state.help_open {
+        state.help_open = false;
+        if key.code == KeyCode::Esc {
+            return vec![Effect::Redraw];
+        }
+    }
     if let Some(fx) = menu_key(state, key) {
         return fx;
     }
@@ -1094,17 +1211,17 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     match key.code {
         KeyCode::Char('c') if ctrl => {
             if state.is_generating() {
-                state.composer.set_text("");
+                state.set_draft("");
                 state.press = None;
                 return vec![Effect::Abort, Effect::RedrawNow];
             }
             if state.arm(PressKind::ExitCtrlC) {
                 return vec![Effect::Quit];
             }
-            state.composer.set_text("");
+            state.set_draft("");
             return vec![Effect::Redraw];
         }
-        KeyCode::Char('d') if ctrl && state.composer.is_empty() && !state.is_generating() => {
+        KeyCode::Char('d') if ctrl && state.draft_is_empty() && !state.is_generating() => {
             if state.arm(PressKind::ExitCtrlD) {
                 return vec![Effect::Quit];
             }
@@ -1115,13 +1232,13 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
                 state.press = None;
                 return vec![Effect::Abort, Effect::RedrawNow];
             }
-            if state.composer.is_empty() {
+            if state.draft_is_empty() {
                 return Vec::new();
             }
             if state.arm(PressKind::ClearInput) {
-                let draft = state.composer.text().to_string();
+                let draft = state.draft_text();
                 state.push_history(&draft);
-                state.composer.set_text("");
+                state.set_draft("");
             }
             return vec![Effect::Redraw];
         }
@@ -1133,14 +1250,30 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     if !ctrl && let Some(fx) = history_key(state, key) {
         return fx;
     }
+    if state.shell_mode && state.composer.is_empty() && key.code == KeyCode::Backspace {
+        state.shell_mode = false;
+        return vec![Effect::Redraw];
+    }
     let before = state.composer.text().len();
+    if plain && matches!(key.code, KeyCode::Char(_)) {
+        state.paste_hint = false;
+    }
     let action = state.composer.handle_key(key, now);
-    if state.composer.text().len() != before {
+    let after = state.composer.text().len();
+    if after != before {
         state.menu_sel = 0;
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('u' | 'k' | 'w')) && after < before {
+        state.paste_hint = true;
     }
     match action {
         ComposerAction::Submitted(text) => {
             state.history_pos = None;
+            let text = if std::mem::take(&mut state.shell_mode) {
+                format!("!{text}")
+            } else {
+                text
+            };
             submit(state, text)
         }
         ComposerAction::None => vec![Effect::Redraw],
@@ -1171,6 +1304,37 @@ impl UiState {
             return Vec::new();
         }
         complete::at_candidates(text, cursor, std::path::Path::new(&self.info.cwd)).candidates
+    }
+
+    pub fn draft_text(&self) -> String {
+        if self.shell_mode {
+            format!("!{}", self.composer.text())
+        } else {
+            self.composer.text().to_string()
+        }
+    }
+
+    pub fn draft_is_empty(&self) -> bool {
+        !self.shell_mode && self.composer.is_empty()
+    }
+
+    pub fn set_draft(&mut self, text: &str) {
+        self.shell_mode = false;
+        self.composer.set_text(text);
+        self.normalize_shell();
+    }
+
+    fn normalize_shell(&mut self) {
+        if self.dialog.is_some() || self.shell_mode {
+            return;
+        }
+        if let Some(rest) = self.composer.text().strip_prefix('!') {
+            let rest = rest.to_string();
+            let cursor = self.composer.cursor().saturating_sub(1);
+            self.composer.set_text(&rest);
+            self.composer.set_cursor(cursor.min(rest.len()));
+            self.shell_mode = true;
+        }
     }
 
     fn replace_draft(&mut self, start: usize, end: usize, with: &str) {
@@ -1209,16 +1373,16 @@ fn menu_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
             KeyCode::Down => state.menu_sel = (sel + 1) % n,
             KeyCode::Up => state.menu_sel = if sel == 0 { n - 1 } else { sel - 1 },
             KeyCode::Tab => {
-                state.composer.set_text(&complete::slash_line(slash[sel]));
+                state.set_draft(&complete::slash_line(slash[sel]));
                 state.menu_sel = 0;
             }
             KeyCode::Enter => {
                 let cmd = slash[sel];
                 state.menu_sel = 0;
                 if cmd.takes_args {
-                    state.composer.set_text(&complete::slash_line(cmd));
+                    state.set_draft(&complete::slash_line(cmd));
                 } else {
-                    state.composer.set_text("");
+                    state.set_draft("");
                     state.history_pos = None;
                     return Some(submit(state, cmd.name.to_string()));
                 }
@@ -1260,6 +1424,51 @@ fn menu_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
     None
 }
 
+pub fn search_history(history: &[String], query: &str) -> Option<String> {
+    if query.is_empty() {
+        return None;
+    }
+    history.iter().rev().find(|e| e.contains(query)).cloned()
+}
+
+fn search_append(state: &mut UiState, text: &str) {
+    let Some(search) = &mut state.search else {
+        return;
+    };
+    search.query.push_str(text);
+    search.matched = search_history(&state.history, &search.query);
+}
+
+fn search_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Enter => {
+            if let Some(found) = state.search.take().and_then(|s| s.matched) {
+                state.set_draft(&found);
+            }
+        }
+        KeyCode::Esc
+        | KeyCode::Up
+        | KeyCode::Down
+        | KeyCode::Left
+        | KeyCode::Right
+        | KeyCode::Home
+        | KeyCode::End => state.search = None,
+        KeyCode::Char('c') if ctrl => state.search = None,
+        KeyCode::Char('b' | 'f') if alt => state.search = None,
+        KeyCode::Backspace => {
+            if let Some(search) = &mut state.search {
+                search.query.pop();
+                search.matched = search_history(&state.history, &search.query);
+            }
+        }
+        KeyCode::Char(c) if !ctrl && !alt => search_append(state, &c.to_string()),
+        _ => return Vec::new(),
+    }
+    vec![Effect::Redraw]
+}
+
 fn tab_complete(state: &mut UiState) {
     let cursor = state.composer.cursor();
     let found = complete::compute(
@@ -1291,7 +1500,7 @@ fn history_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
         KeyCode::Up if !text[..cursor].contains('\n') && !state.history.is_empty() => {
             let pos = match state.history_pos {
                 None => {
-                    state.history_stash = text.to_string();
+                    state.history_stash = state.draft_text();
                     state.history.len() - 1
                 }
                 Some(0) => 0,
@@ -1299,7 +1508,7 @@ fn history_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
             };
             state.history_pos = Some(pos);
             let entry = state.history[pos].clone();
-            state.composer.set_text(&entry);
+            state.set_draft(&entry);
             Some(vec![Effect::Redraw])
         }
         KeyCode::Down if !text[cursor..].contains('\n') && state.history_pos.is_some() => {
@@ -1307,11 +1516,11 @@ fn history_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
             if pos >= state.history.len() {
                 state.history_pos = None;
                 let stash = std::mem::take(&mut state.history_stash);
-                state.composer.set_text(&stash);
+                state.set_draft(&stash);
             } else {
                 state.history_pos = Some(pos);
                 let entry = state.history[pos].clone();
-                state.composer.set_text(&entry);
+                state.set_draft(&entry);
             }
             Some(vec![Effect::Redraw])
         }

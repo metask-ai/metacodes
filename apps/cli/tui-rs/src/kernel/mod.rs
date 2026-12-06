@@ -140,4 +140,7 @@ pub trait Kernel {
     fn saved_messages(&mut self) -> Vec<event::SavedMessage> {
         Vec::new()
     }
+    fn run_shell(&mut self, _command: &str) -> Result<String, String> {
+        Err("Unsupported".to_string())
+    }
 }
