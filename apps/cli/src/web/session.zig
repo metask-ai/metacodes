@@ -767,21 +767,6 @@ fn nativeMode(mode: sdk.protocol.PermissionMode) std.meta.Child(@FieldType(Submi
     };
 }
 
-const RunPolicy = struct {
-    const Stall = struct { mode: []const u8 };
-    stall_gate: ?Stall = null,
-    progress_updates_observe: bool,
-    background_job_notifications: bool = true,
-    project_instructions: bool = true,
-    session_start_date: bool = true,
-    defer_mcp_tools: bool = true,
-    configured_mcp: bool,
-    harnessmm: bool,
-    rsi: bool,
-    request_overrides: session_open.RequestOverrides,
-    host_command: []const u8,
-};
-
 fn kernelOwnsMcp(app: *const app_mod.App) bool {
     return app.config.mcp_connect == .disabled;
 }
@@ -808,20 +793,6 @@ fn connectMcp(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_runtime.
     return true;
 }
 
-fn runPolicyJson(app: *app_mod.App, gpa: std.mem.Allocator, configured_mcp: bool) error{OutOfMemory}![]u8 {
-    const stall = @import("metacodes-internal").core.stall_gate.modeFor(app.config.stall_gate, .interactive);
-    const policy: RunPolicy = .{
-        .stall_gate = if (stall) |mode| .{ .mode = @tagName(mode) } else null,
-        .progress_updates_observe = app.config.progress_updates_observe,
-        .configured_mcp = configured_mcp,
-        .harnessmm = app.config.harnessmm,
-        .rsi = app.config.rsi,
-        .request_overrides = session_open.requestOverrides(app),
-        .host_command = app.command_name,
-    };
-    return std.json.Stringify.valueAlloc(gpa, policy, .{ .emit_null_optional_fields = false });
-}
-
 fn rememberAllow(ctx: *anyopaque, tool: []const u8) void {
     permission_rules.rememberAllow(@ptrCast(@alignCast(ctx)), tool);
 }
@@ -832,12 +803,15 @@ fn rememberDeny(ctx: *anyopaque, tool: []const u8) void {
 
 pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_runtime.Started, resources: *abi_host.OwnedBackend) !*abi_session.Session {
     resources.permission_memory = .{ .ctx = app, .allow = rememberAllow, .deny = rememberDeny };
-    const host = resources.callbacks();
+    var refusal: abi_session.Refusal = .{};
+    var host = resources.callbacks();
+    host.open_refusal = &refusal;
     var transferred = false;
     errdefer if (!transferred) {
         host.release(host.callbacks.ctx);
     };
-    const policy = try runPolicyJson(app, gpa, connectMcp(app, gpa, kernel));
+    const stall = @import("metacodes-internal").core.stall_gate.modeFor(app.config.stall_gate, .interactive);
+    const policy = try session_open.runPolicyJson(app, gpa, .{ .configured_mcp = connectMcp(app, gpa, kernel), .stall_gate = if (stall) |mode| @tagName(mode) else null });
     defer gpa.free(policy);
     const rules = permission_rules.Rules.fromApp(gpa, app) catch |err| {
         switch (err) {
@@ -864,7 +838,10 @@ pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_
         .policy_json = policy,
     });
     transferred = true;
-    return abi_session.Session.open(gpa, kernel.api, kernel.runtime, config, host);
+    return abi_session.Session.open(gpa, kernel.api, kernel.runtime, config, host) catch |err| {
+        if (refusal.len > 0) log.err("web", "the agent kernel gave this reason for refusing the session: {s}", .{refusal.text()});
+        return err;
+    };
 }
 
 pub fn startAbiSubmission(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_alloc: std.mem.Allocator, submission: *const Submission) bool {

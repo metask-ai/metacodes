@@ -105,6 +105,52 @@ pub fn resolveSkills(app: *app_mod.App, gpa: std.mem.Allocator, kernel: anytype,
     }, &app.skill_runtime);
 }
 
+pub const RunPolicyParts = struct {
+    configured_mcp: bool,
+    stall_gate: ?[]const u8 = null,
+};
+
+const RunPolicy = struct {
+    const Stall = struct { mode: []const u8 };
+    const Tier = struct { model: ?[]const u8 = null, effort: ?[]const u8 = null };
+    const Tiers = struct { low: Tier, mid: Tier, high: Tier };
+
+    stall_gate: ?Stall = null,
+    progress_updates_observe: bool,
+    background_job_notifications: bool = true,
+    project_instructions: bool = true,
+    session_start_date: bool = true,
+    defer_mcp_tools: bool = true,
+    configured_mcp: bool,
+    harnessmm: bool,
+    rsi: bool,
+    rsi_policy: ?[]const u8 = null,
+    model_tiers: ?Tiers = null,
+    request_overrides: RequestOverrides,
+    host_command: []const u8,
+
+    fn tier(spec: anytype) Tier {
+        return .{ .model = spec.model, .effort = if (spec.effort) |effort| @tagName(effort) else null };
+    }
+};
+
+pub fn runPolicyJson(app: *app_mod.App, gpa: std.mem.Allocator, parts: RunPolicyParts) error{OutOfMemory}![]u8 {
+    const rsi_policy: ?[]u8 = if (app.config.rsi) (if (app.config.rsi_policy_path) |path| try std.fs.path.resolve(gpa, &.{ app.cwdAbs(), path }) else null) else null;
+    defer if (rsi_policy) |path| gpa.free(path);
+    const policy: RunPolicy = .{
+        .stall_gate = if (parts.stall_gate) |mode| .{ .mode = mode } else null,
+        .progress_updates_observe = app.config.progress_updates_observe,
+        .configured_mcp = parts.configured_mcp,
+        .harnessmm = app.config.harnessmm,
+        .rsi = app.config.rsi,
+        .rsi_policy = rsi_policy,
+        .model_tiers = if (app.activeModelTiers()) |tiers| .{ .low = RunPolicy.tier(tiers.low), .mid = RunPolicy.tier(tiers.mid), .high = RunPolicy.tier(tiers.high) } else null,
+        .request_overrides = requestOverrides(app),
+        .host_command = app.command_name,
+    };
+    return std.json.Stringify.valueAlloc(gpa, policy, .{ .emit_null_optional_fields = false });
+}
+
 pub const SessionId = union(enum) { new: []const u8, saved: []const u8 };
 
 pub const Parts = struct {

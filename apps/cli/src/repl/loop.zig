@@ -261,7 +261,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     abi_start.skills_stale = abi_start.skills.?.handle == null;
     mcp_client.connect(allocator, null) catch {
         allocator.free(abi_start.policy_json);
-        abi_start.policy_json = try abiRunPolicyJson(app, allocator, false);
+        abi_start.policy_json = try session_open.runPolicyJson(app, allocator, .{ .configured_mcp = false });
     };
     var frontend = try foreground.Frontend.open(allocator, kernel.api, kernel.runtime, try abi_start.config(app, first_id), .{ .ctx = &abi_start, .send = printAbiNotice });
     defer frontend.close() catch {};
@@ -887,31 +887,6 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     if (tty) printResumeHint(app, &frontend);
 }
 
-/// What the generation path needs from the REPL loop that owns it.
-const AbiRunPolicy = struct {
-    progress_updates_observe: bool,
-    background_job_notifications: bool = true,
-    project_instructions: bool = true,
-    session_start_date: bool = true,
-    configured_mcp: bool = true,
-    defer_mcp_tools: bool = true,
-    harnessmm: bool,
-    rsi: bool,
-    request_overrides: session_open.RequestOverrides,
-    host_command: []const u8,
-};
-
-fn abiRunPolicyJson(app: *app_mod.App, gpa: std.mem.Allocator, configured_mcp: bool) error{OutOfMemory}![]u8 {
-    return std.json.Stringify.valueAlloc(gpa, AbiRunPolicy{
-        .configured_mcp = configured_mcp,
-        .progress_updates_observe = app.config.progress_updates_observe,
-        .harnessmm = app.config.harnessmm,
-        .rsi = app.config.rsi,
-        .request_overrides = session_open.requestOverrides(app),
-        .host_command = app.command_name,
-    }, .{});
-}
-
 const abiPermissionCode = session_open.permissionCode;
 
 const AbiStart = struct {
@@ -1044,7 +1019,7 @@ fn startAbi(app: *app_mod.App, gpa: std.mem.Allocator) error{ OutOfMemory, Inval
         },
     };
     errdefer rules.destroy(gpa);
-    return .{ .policy_json = try abiRunPolicyJson(app, gpa, true), .team = team, .rules = rules };
+    return .{ .policy_json = try session_open.runPolicyJson(app, gpa, .{ .configured_mcp = true }), .team = team, .rules = rules };
 }
 
 fn printAbiNotice(_: *anyopaque, message: []const u8) void {
@@ -1893,7 +1868,7 @@ fn startTeammates(host: *const TurnHost) void {
     const config = host.start.config(app, .{ .new = "" }) catch return;
     const project = app.project_dir_or_empty();
     const worktrees = app.config.teammate_out_of_process and project.len > 0;
-    const worktree_policy = if (worktrees) abiRunPolicyJson(app, host.allocator, false) catch return else "";
+    const worktree_policy = if (worktrees) session_open.runPolicyJson(app, host.allocator, .{ .configured_mcp = false }) catch return else "";
     defer if (worktrees) host.allocator.free(worktree_policy);
     host.team.fulfil(.{
         .lead = host.frontend.session(),

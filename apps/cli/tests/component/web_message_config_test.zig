@@ -623,18 +623,25 @@ const WebRun = struct {
     thread: std.Thread = undefined,
     exit_code: u8 = 255,
     failure: ?anyerror = null,
+    ended: std.atomic.Value(bool) = .init(false),
 
     fn start(self: *WebRun) !void {
         self.thread = try std.Thread.spawn(.{}, main, .{self});
         // run() binds the port itself; wait until /state answers.
         var waited: usize = 0;
-        while (waited < 10_000) : (waited += 20) {
+        while (waited < 10_000 and !self.ended.load(.acquire)) : (waited += 20) {
             var st = getState(std.testing.allocator, self.port) catch {
                 core.util_time.sleepMs(20);
                 continue;
             };
             st.deinit();
             return;
+        }
+        if (self.ended.load(.acquire)) {
+            std.debug.print("the web run ended before it listened: {s}; added directories:", .{if (self.failure) |err| @errorName(err) else "no error"});
+            for (self.app.additionalDirs()) |directory| std.debug.print(" [{s}]", .{directory});
+            std.debug.print("\n", .{});
+            self.printOpenRefusal();
         }
         // Stop the loop before reporting: the caller tears the App down next,
         // and a run() still serving on it would read freed memory.
@@ -644,7 +651,35 @@ const WebRun = struct {
         return error.TestWebRunDidNotListen;
     }
 
+    fn printOpenRefusal(self: *WebRun) void {
+        const a = std.testing.allocator;
+        const kernel = cc.kernel_runtime.started() orelse return;
+        const resources = cc.web_abi_host.OwnedBackend.create(a) catch return;
+        var reason: cc.abi_session.Refusal = .{};
+        var host = resources.callbacks();
+        host.open_refusal = &reason;
+        const session = cc.abi_session.Session.open(a, kernel.api, kernel.runtime, .{
+            .provider_kind_code = sdk.types.PROVIDER_ANTHROPIC,
+            .permission_mode_code = sdk.types.PERMISSION_DEFAULT,
+            .api_key = self.app.api_key,
+            .base_url = self.app.api_client.base_url,
+            .workspace_root = self.app.cwdAbs(),
+            .workspace_home = self.app.homeDir(),
+            .model = self.app.activeModel(),
+            .allowed_tools = &cc.host_tools.builtin,
+            .additional_directories = self.app.additionalDirs(),
+            .reload_hooks = false,
+            .callback_flags = sdk.types.CALLBACK_FLAGS_ALL,
+        }, host) catch |err| {
+            std.debug.print("a Session opened with the same directories is refused too: {s}: {s}\n", .{ @errorName(err), reason.text() });
+            return;
+        };
+        std.debug.print("a Session opened with the same directories is accepted\n", .{});
+        session.close() catch {};
+    }
+
     fn main(self: *WebRun) void {
+        defer self.ended.store(true, .release);
         self.exit_code = cc.web_session.run(self.app, self.app.allocator, .{ .address = pnet.loopback(self.port), .version = "0.0.0-test" }) catch |err| {
             self.failure = err;
             return;
@@ -985,13 +1020,19 @@ test "L2 web ABI permissions: always allow is written to the project's local set
 }
 
 fn runOneWebMessage(fx: *AppFixture) !void {
+    return runWebMessage(fx, "hello");
+}
+
+fn runWebMessage(fx: *AppFixture, text: []const u8) !void {
     const a = std.testing.allocator;
     var web = WebRun{ .app = fx.app, .port = try freePort() };
     try web.start();
     defer web.stop() catch {};
     var before = try getState(a, web.port);
     defer before.deinit();
-    const ack = try postMessage(a, web.port, "{\"text\":\"hello\"}");
+    const body = try std.fmt.allocPrint(a, "{{\"text\":{f}}}", .{std.json.fmt(text, .{})});
+    defer a.free(body);
+    const ack = try postMessage(a, web.port, body);
     defer a.free(ack);
     const done = try eventsFrom(a, web.port, &before, "\"run_done\"");
     defer a.free(done);
@@ -1006,6 +1047,39 @@ test "L2 web ABI session: request overrides from the configuration reach the pro
     fx.app.config.max_tokens = 1234;
     try runOneWebMessage(&fx);
     try std.testing.expect(fx.providerSaw("\"max_tokens\":1234,"));
+}
+
+test "L2 web ABI session: --rsi with --rsi-policy opens the Session and runs a turn" {
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    const instruction = "RSI web fixture";
+    const hash = core.harnessmm.sha256(instruction);
+    const policy = try std.fmt.allocPrint(fx.arena.allocator(),
+        \\{{"schema_version":1,"feature_schema":"{s}","model":"test-model","seed":{{"instruction":"{s}","sha256":"{s}","router":{{"instruction_sha256":"{s}","intercept":1,"weights":[0,0,0,0,0],"threshold":0.5,"minimum":[0,0,0,0,0],"maximum":[100,100,1,1,1]}}}}}}
+    , .{ core.skill_rsi.FEATURE_SCHEMA, instruction, &hash, &hash });
+    try fx.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "rsi-policy.json", .data = policy });
+    fx.app.config.rsi = true;
+    fx.app.config.harnessmm = true;
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try fx.tmp.dir.realPath(std.testing.io, &root_buf)];
+    fx.app.config.rsi_policy_path = try std.fs.path.join(fx.arena.allocator(), &.{ root, "rsi-policy.json" });
+    try runWebMessage(&fx, "read before editing");
+    try std.testing.expectEqual(@as(usize, 1), fx.mock.requestCount());
+}
+
+test "L2 session run policy: the provider's model tiers are sent, and a Session accepts them" {
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    fx.app.model_tiers_table = (try core.model_tiers.parseTableFromConfig(fx.app.allocator,
+        \\{"model_tiers":{"anthropic":{"low":{"model":"tier-low-model","effort":"medium"},"high":{"effort":"high"}}}}
+    )).?;
+    const policy = try cc.session_open.runPolicyJson(fx.app, a, .{ .configured_mcp = false });
+    defer a.free(policy);
+    try std.testing.expect(std.mem.indexOf(u8, policy, "\"model_tiers\":{\"low\":{\"model\":\"tier-low-model\",\"effort\":\"medium\"},\"mid\":{},\"high\":{\"effort\":\"high\"}}") != null);
+    try runOneWebMessage(&fx);
 }
 
 test "L2 web ABI session: the route's authentication scheme decides the header the credential travels in" {
