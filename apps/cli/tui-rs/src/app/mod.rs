@@ -293,6 +293,7 @@ pub enum Effect {
     },
     KillBackground,
     TakeDue,
+    RefreshOffers,
     UpdatePermissionRules {
         places: settings::PermissionPlaces,
         session: crate::kernel::PermissionRules,
@@ -338,6 +339,7 @@ pub struct UiState {
     pub verb_clock: bool,
     pub cron_poll: bool,
     pub cron_checked: Option<Instant>,
+    pub providers_refresh: bool,
     pub queued: Vec<Queued>,
     pub next_local: u64,
     pub debug_keys: bool,
@@ -426,6 +428,7 @@ impl UiState {
             verb_clock: false,
             cron_poll: false,
             cron_checked: None,
+            providers_refresh: false,
             queued: Vec::new(),
             next_local: 1,
             debug_keys: false,
@@ -942,6 +945,7 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
         }
         KernelMsg::RunEnded(end) => run_ended(state, end),
         KernelMsg::TeamworkInterviewed(outcome) => teamwork::interviewed(state, outcome),
+        KernelMsg::OffersRefreshed(listed) => offers_refreshed(state, listed),
         KernelMsg::Script(action) => match action {
             ScriptAction::Submit(text) => submit(state, text),
             ScriptAction::Notice(text) => {
@@ -1588,7 +1592,20 @@ pub fn open_picker(state: &mut UiState, filter: &str) -> Vec<Effect> {
         picker.on_paste(filter);
     }
     state.picker = Some(picker);
-    vec![Effect::LoadOffers, Effect::Redraw]
+    vec![Effect::LoadOffers, Effect::RefreshOffers, Effect::Redraw]
+}
+
+fn offers_refreshed(state: &mut UiState, listed: Result<String, String>) -> Vec<Effect> {
+    if let Ok(json) = &listed {
+        reports::adopt_offers(state, json);
+        if let Some(picker) = &mut state.picker {
+            picker.adopt(Ok(model_picker::parse_offers(json)));
+        }
+    }
+    if std::mem::take(&mut state.providers_refresh) {
+        return crate::commands::providers::refreshed(state, listed);
+    }
+    vec![Effect::Redraw]
 }
 
 fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
@@ -1625,6 +1642,7 @@ fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
             vec![Effect::Redraw]
         }
         model_picker::Outcome::Commit(commit) => vec![Effect::SelectOffer(commit), Effect::Redraw],
+        model_picker::Outcome::Refresh => vec![Effect::RefreshOffers, Effect::Redraw],
     }
 }
 

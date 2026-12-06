@@ -123,6 +123,7 @@ pub enum KernelMsg {
     RunEnded(RunEnd),
     Script(ScriptAction),
     TeamworkInterviewed(Result<String, String>),
+    OffersRefreshed(Result<String, String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -252,6 +253,7 @@ pub enum Slot {
     ProviderDescribe,
     Offers,
     ProviderRemove,
+    ProviderSetDefault,
     LoginBegin,
     LoginPoll,
     LoginSubmit,
@@ -321,6 +323,9 @@ pub trait Kernel {
     }
     fn take_due(&mut self) -> Result<Vec<String>, String> {
         Ok(Vec::new())
+    }
+    fn refresh_offers(&mut self) -> Result<(), String> {
+        Err("Unsupported".to_string())
     }
     fn kill_background_shells(&mut self) -> Result<usize, String> {
         Err("Unsupported".to_string())

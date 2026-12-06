@@ -29,11 +29,8 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
         return vec![reports::ask(Purpose::Providers, Slot::Offers, "{}".into())];
     }
     if args == "refresh" {
-        return say(
-            state,
-            CellKind::CommandResult,
-            &format!("/providers refresh {KG_PENDING}"),
-        );
+        state.providers_refresh = true;
+        return vec![Effect::RefreshOffers];
     }
     let mut parts = args.split_whitespace();
     let verb = parts.next().unwrap_or("");
@@ -70,4 +67,40 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
         CellKind::CommandResult,
         &format!("/providers {verb} {KG_PENDING}"),
     )
+}
+
+pub const NOT_SIGNED_IN: &str =
+    "No provider catalog to refresh: Metask is not signed in (/login metask).";
+
+pub fn refreshed(state: &mut UiState, listed: Result<String, String>) -> Vec<Effect> {
+    let json = match listed {
+        Ok(json) => json,
+        Err(err) => {
+            return say(
+                state,
+                CellKind::ResultDanger,
+                &format!("catalog refresh failed: {err}"),
+            );
+        }
+    };
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+    let refresh = &v["refresh"];
+    match refresh["outcome"].as_str() {
+        Some("listed") => say(
+            state,
+            CellKind::CommandResult,
+            "Refreshed 1 provider catalog(s).",
+        ),
+        Some("failed") => {
+            let why = refresh["reason"].as_str().unwrap_or("failed");
+            say(
+                state,
+                CellKind::ResultWarn,
+                &format!(
+                    "one or more catalogs did not refresh ({why}); the previous catalog is still in use"
+                ),
+            )
+        }
+        _ => say(state, CellKind::CommandResult, NOT_SIGNED_IN),
+    }
 }

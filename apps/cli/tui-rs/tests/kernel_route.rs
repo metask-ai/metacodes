@@ -783,3 +783,87 @@ fn without_a_tier_table_the_session_sends_no_model_tiers() {
         assert!(policy.get("model_tiers").is_none(), "{policy}");
     });
 }
+
+const GATEWAY_MODELS: &str = r#"{"data":[{"id":"glm-5.3","max_tokens":8192,"max_input_tokens":200000,"capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}}}},{"id":"qwen4-max","max_tokens":8192,"max_input_tokens":128000,"capabilities":{"endpoints":{"messages":{"supported":false},"chat_completions":{"supported":true}}}},{"id":"seedance-2.0","capabilities":{"endpoints":{"messages":{"supported":false},"videos":{"supported":true}}}}]}"#;
+
+fn signed_in_to(gateway: &MockProvider) -> Value {
+    json!({
+        "schema_version": 1,
+        "access_token": "tok-session-8888",
+        "refresh_token": "refresh",
+        "expires_at": metacodes_tui::route::start::now_seconds() + 3600,
+        "gateway_url": gateway.origin(),
+    })
+}
+
+fn model_list_requests(gateway: &MockProvider) -> usize {
+    gateway
+        .seen()
+        .iter()
+        .filter(|h| h.path.ends_with("/v1/models"))
+        .count()
+}
+
+fn refresh(s: &mut Started) -> Value {
+    s.kernel().refresh_offers().expect("refresh");
+    let msg = s
+        .inbox
+        .wait_for(|m| matches!(m, KernelMsg::OffersRefreshed(_)));
+    let KernelMsg::OffersRefreshed(Ok(json)) = msg else {
+        panic!("refresh failed: {msg:?}")
+    };
+    serde_json::from_str(&json).expect("offers json")
+}
+
+#[test]
+fn a_session_started_on_another_provider_lists_metask_after_the_background_refresh() {
+    locked(|| {
+        let gateway = MockProvider::start(vec![
+            Step::Json(GATEWAY_MODELS.into()),
+            Step::Json(GATEWAY_MODELS.into()),
+        ]);
+        let mut s = Boot::new()
+            .aimed_at_mock()
+            .env("METACODES_PROVIDER", "deepseek")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .file("oauth/metask.json", &signed_in_to(&gateway).to_string())
+            .file(
+                "auth.json",
+                &json!({"selected_model": "glm-5.3"}).to_string(),
+            )
+            .start();
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.provider, "deepseek");
+        assert_eq!(model_list_requests(&gateway), 0);
+        let listed = refresh(&mut s);
+        assert_eq!(listed["refresh"]["outcome"], "listed", "{listed}");
+        assert_eq!(model_list_requests(&gateway), 1);
+        let metask: Vec<&Value> = listed["offers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| o["provider"] == "metask")
+            .collect();
+        let mut models: Vec<&str> = metask.iter().filter_map(|o| o["model"].as_str()).collect();
+        models.sort();
+        models.dedup();
+        assert_eq!(models, vec!["glm-5.3", "qwen4-max"], "{metask:#?}");
+        assert!(
+            listed["offers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["provider"] == "deepseek")
+        );
+        assert!(!s.offers("metask").is_empty());
+        refresh(&mut s);
+        assert_eq!(model_list_requests(&gateway), 2);
+        assert!(
+            s.boot
+                .provider
+                .seen()
+                .iter()
+                .all(|h| !h.path.ends_with("/v1/models"))
+        );
+    });
+}

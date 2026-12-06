@@ -955,9 +955,26 @@ fn providers_lists_routes_and_checks_its_verbs() {
         format!("/providers disable {}", reports::KG_PENDING)
     );
     send(&mut d, "/providers refresh");
+    assert_eq!(d.kernel.refreshes, 1);
     assert_eq!(
         last(&d).1,
-        format!("/providers refresh {}", reports::KG_PENDING)
+        metacodes_tui::commands::providers::NOT_SIGNED_IN
+    );
+    d.kernel.refreshed_offers =
+        Some(r#"{"refresh":{"provider":"metask","outcome":"listed"},"offers":[]}"#.into());
+    send(&mut d, "/providers refresh");
+    assert_eq!(d.kernel.refreshes, 2);
+    assert_eq!(last(&d).1, "Refreshed 1 provider catalog(s).");
+    d.kernel.refreshed_offers = Some(
+        r#"{"refresh":{"provider":"metask","outcome":"failed","reason":"gateway_unreachable"},"offers":[]}"#.into(),
+    );
+    send(&mut d, "/providers refresh");
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::ResultWarn,
+            "one or more catalogs did not refresh (gateway_unreachable); the previous catalog is still in use".into()
+        )
     );
 }
 

@@ -525,3 +525,57 @@ fn a_commit_the_kernel_refuses_mid_reply_is_applied_when_the_reply_ends() {
         "switched to DeepSeek V4 for this session"
     );
 }
+
+#[test]
+fn ctrl_o_and_ctrl_r_refresh_the_list_in_the_background_and_keep_the_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 80, 30, dir.path());
+    let deepseek_only = format!(
+        r#"{{"offers":[{}]}}"#,
+        offer(
+            "d1",
+            "deepseek",
+            "default",
+            "deepseek-flash",
+            "DeepSeek Flash",
+            "[]"
+        )
+    );
+    let with_metask = format!(
+        r#"{{"refresh":{{"provider":"metask","outcome":"listed"}},"offers":[{},{}]}}"#,
+        offer(
+            "d1",
+            "deepseek",
+            "default",
+            "deepseek-flash",
+            "DeepSeek Flash",
+            "[]"
+        ),
+        offer("m9", "metask", "default", "glm-5", "GLM-5", "[]")
+    );
+    d.kernel.offers = Some(deepseek_only);
+    d.kernel.refreshed_offers = Some(with_metask);
+    d.kernel.offer_in_use = Some("d1".into());
+    d.state.offer_in_use = Some("d1".into());
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('o'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(d.kernel.refreshes, 1);
+    let p = d.state.picker.as_ref().expect("open");
+    let shown = labels(p);
+    assert!(shown.contains(&"# metask".to_string()), "{shown:?}");
+    assert!(shown.contains(&"GLM-5 x1".to_string()), "{shown:?}");
+    assert_eq!(p.focused_offer().unwrap().offer_id, "d1");
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('r'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(d.kernel.refreshes, 2);
+    assert!(d.state.picker.is_some());
+    d.event(key(KeyCode::Esc));
+    d.event(Event::Kernel(
+        metacodes_tui::kernel::KernelMsg::OffersRefreshed(Err("late".into())),
+    ));
+    assert!(d.state.picker.is_none());
+}

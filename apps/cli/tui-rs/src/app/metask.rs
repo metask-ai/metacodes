@@ -27,6 +27,7 @@ pub struct Model {
     pub max_input_tokens: Option<u64>,
     pub efforts: Vec<String>,
     pub vocabulary: String,
+    pub chat_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +152,40 @@ pub fn middle_level(efforts: &[String]) -> Option<usize> {
 }
 
 pub fn parse_models(state: &Value) -> Vec<Model> {
+    let mut models = served_on_messages(state);
+    let listed = state["models_json"]
+        .as_str()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .unwrap_or(Value::Null);
+    for entry in listed["data"].as_array().into_iter().flatten() {
+        let Some(id) = entry["id"].as_str() else {
+            continue;
+        };
+        let endpoints = &entry["capabilities"]["endpoints"];
+        let chat = endpoints["chat_completions"]["supported"].as_bool() == Some(true);
+        let messages = endpoints["messages"]["supported"].as_bool() == Some(true);
+        if !chat || messages || models.iter().any(|m| m.id == id) {
+            continue;
+        }
+        models.push(Model {
+            id: id.to_string(),
+            max_input_tokens: entry["max_input_tokens"].as_u64(),
+            efforts: entry["capabilities"]["reasoning"]["efforts"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|e| e.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            vocabulary: "neutral".to_string(),
+            chat_only: true,
+        });
+    }
+    models
+}
+
+fn served_on_messages(state: &Value) -> Vec<Model> {
     state["models"]
         .as_array()
         .map(|models| {
@@ -172,6 +207,7 @@ pub fn parse_models(state: &Value) -> Vec<Model> {
                             .as_str()
                             .unwrap_or("neutral")
                             .to_string(),
+                        chat_only: false,
                     })
                 })
                 .collect()
@@ -231,6 +267,9 @@ impl MetaskDialog {
     }
 
     pub fn complete_request(&self) -> String {
+        if self.chosen_model().is_some_and(|m| m.chat_only) {
+            return json!({ "action": "complete", "model": null, "effort": null }).to_string();
+        }
         json!({
             "action": "store",
             "model": self.chosen_model().map(|m| m.id.clone()),
@@ -578,12 +617,13 @@ pub fn apply(state: &mut UiState, action: Action) -> Vec<Effect> {
             let Some(dialog) = &state.metask_dialog else {
                 return Vec::new();
             };
+            let purpose = if dialog.chosen_model().is_some_and(|m| m.chat_only) {
+                Purpose::MetaskStoredChat
+            } else {
+                Purpose::MetaskStored
+            };
             vec![
-                ask(
-                    Purpose::MetaskStored,
-                    Slot::LoginComplete,
-                    dialog.complete_request(),
-                ),
+                ask(purpose, Slot::LoginComplete, dialog.complete_request()),
                 Effect::Redraw,
             ]
         }
@@ -717,6 +757,83 @@ pub fn stored(state: &mut UiState, outcome: Result<String, String>) -> Vec<Effec
         model: dialog.chosen_model().map(|m| m.id.clone()),
         effort: dialog.effort.clone(),
     })]
+}
+
+pub fn stored_chat(state: &mut UiState, outcome: Result<String, String>) -> Vec<Effect> {
+    let Some(dialog) = &state.metask_dialog else {
+        return Vec::new();
+    };
+    if let Some(why) = refusal(&outcome) {
+        return unchanged(state, &why);
+    }
+    let answer = outcome.unwrap_or_default();
+    vec![Effect::Kernel(super::calls::Ask::Rebind {
+        purpose: Purpose::MetaskChatBound(answer),
+        provider: "metask".to_string(),
+        model: dialog.chosen_model().map(|m| m.id.clone()),
+        effort: dialog.effort.clone(),
+    })]
+}
+
+pub fn chat_bound(
+    state: &mut UiState,
+    answer: String,
+    outcome: Result<String, String>,
+) -> Vec<Effect> {
+    let Some(dialog) = &state.metask_dialog else {
+        return Vec::new();
+    };
+    let model = dialog
+        .chosen_model()
+        .map(|m| m.id.clone())
+        .unwrap_or_default();
+    let effort = dialog.effort.clone();
+    match outcome {
+        Ok(json) => {
+            super::reports::adopt_route(state, &json);
+            let request = json!({
+                "provider": "metask",
+                "model": model,
+                "effort": effort,
+            })
+            .to_string();
+            vec![ask(
+                Purpose::MetaskChatDefault(answer),
+                Slot::ProviderSetDefault,
+                request,
+            )]
+        }
+        Err(why) => {
+            let mut fx = completed(state, Ok(answer));
+            fx.extend(say(
+                state,
+                CellKind::ResultWarn,
+                &format!("This session could not move to {model} ({why}); choose it with Ctrl+O."),
+            ));
+            fx
+        }
+    }
+}
+
+pub fn chat_default(
+    state: &mut UiState,
+    answer: String,
+    outcome: Result<String, String>,
+) -> Vec<Effect> {
+    let model = state
+        .metask_dialog
+        .as_ref()
+        .and_then(|d| d.chosen_model().map(|m| m.id.clone()))
+        .unwrap_or_default();
+    let mut fx = completed(state, Ok(answer));
+    if let Err(why) = outcome {
+        fx.extend(say(
+            state,
+            CellKind::ResultWarn,
+            &format!("{model} could not be stored as the default ({why}); the next start may use another model"),
+        ));
+    }
+    fx
 }
 
 pub fn bound(state: &mut UiState, outcome: Result<String, String>) -> Vec<Effect> {

@@ -622,6 +622,19 @@ impl Driver {
                     let fx = metacodes_tui::app::dispatch(&mut self.state, event, now);
                     self.apply(fx);
                 }
+                Effect::RefreshOffers => {
+                    if let Err(err) = self.kernel.refresh_offers() {
+                        let now = self.state.clock;
+                        let fx = metacodes_tui::app::dispatch(
+                            &mut self.state,
+                            metacodes_tui::app::Event::Kernel(
+                                metacodes_tui::kernel::KernelMsg::OffersRefreshed(Err(err)),
+                            ),
+                            now,
+                        );
+                        self.apply(fx);
+                    }
+                }
                 Effect::LoadOffers => {
                     let json = self.kernel.model_offers();
                     let now = self.state.clock;

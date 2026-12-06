@@ -23,7 +23,7 @@ mod mode;
 mod model;
 mod pending;
 mod permissions;
-mod providers;
+pub mod providers;
 mod resume;
 mod retry;
 mod skills_cmd;

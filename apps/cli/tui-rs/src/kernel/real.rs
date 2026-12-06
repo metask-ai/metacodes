@@ -296,6 +296,7 @@ impl RealConfig {
 }
 
 const UNBOUND_MODEL: &str = "unbound";
+pub const OFFERS_REFRESH: &str = r#"{"refresh":true}"#;
 
 pub const DEFAULT_TOOLS: [&str; 10] = [
     "Read",
@@ -593,6 +594,7 @@ pub struct RealKernel {
     login: *mut raw::metask_agentcore_login,
     skill_query: Option<String>,
     interview: Option<JoinHandle<()>>,
+    refresher: Option<JoinHandle<()>>,
     binding: Option<Binding>,
     teamwork_request: Option<String>,
     hooks: Option<Result<String, String>>,
@@ -638,6 +640,7 @@ impl RealKernel {
             login: ptr::null_mut(),
             skill_query: None,
             interview: None,
+            refresher: None,
             binding: None,
             teamwork_request: None,
             hooks: None,
@@ -1592,6 +1595,47 @@ impl Kernel for RealKernel {
             .map_err(|e| e.to_string())
     }
 
+    fn refresh_offers(&mut self) -> Result<(), String> {
+        if self.refresher.as_ref().is_some_and(|h| !h.is_finished()) {
+            return Ok(());
+        }
+        if let Some(handle) = self.refresher.take() {
+            let _ = handle.join();
+        }
+        let call = self
+            .api
+            .models()
+            .list_offers()
+            .ok_or_else(|| Self::missing("list_offers").to_string())?;
+        let api = Shared(self.api);
+        let runtime = Shared(self.runtime.raw);
+        let sink = self.bridge.sink.clone();
+        let handle = std::thread::Builder::new()
+            .name("agentcore-offers-refresh".into())
+            .stack_size(RUN_STACK_BYTES)
+            .spawn(move || {
+                let api = api;
+                let runtime = runtime;
+                let mut out = api.0.owned_buffer();
+                let mut error = api.0.owned_buffer();
+                let status = unsafe {
+                    call(
+                        runtime.0,
+                        view(OFFERS_REFRESH),
+                        out.as_mut_ptr(),
+                        error.as_mut_ptr(),
+                    )
+                };
+                let result = check(status, &error)
+                    .map(|()| buffer_text(&out))
+                    .map_err(|err| err.to_string());
+                sink(KernelMsg::OffersRefreshed(result));
+            })
+            .map_err(|err| err.to_string())?;
+        self.refresher = Some(handle);
+        Ok(())
+    }
+
     fn take_due(&mut self) -> Result<Vec<String>, String> {
         if self.is_running() {
             return Ok(Vec::new());
@@ -1727,6 +1771,14 @@ impl Drop for RealKernel {
         let _ = self.abort_run();
         self.bridge.cancel_pending();
         self.join_worker();
+        if let Some(handle) = self.refresher.take() {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                std::mem::forget(handle);
+                self.runtime.leak = true;
+            }
+        }
         if let Some(handle) = self.interview.take() {
             if !handle.is_finished() {
                 std::mem::forget(handle);
@@ -2175,6 +2227,13 @@ impl RealKernel {
                     .models()
                     .list_offers()
                     .ok_or_else(|| Self::missing("models list_offers"))?,
+                request,
+            ),
+            Slot::ProviderSetDefault => self.runtime_json(
+                self.api
+                    .provider()
+                    .set_default()
+                    .ok_or_else(|| Self::missing("provider set_default"))?,
                 request,
             ),
             Slot::ProviderRemove => self.runtime_json(

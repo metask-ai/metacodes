@@ -419,3 +419,59 @@ fn a_finish_that_fails_is_reported_and_a_kept_default_is_warned_about() {
         "New sessions start on Metask too (the previous default model is forgotten).".into()
     )));
 }
+
+#[test]
+fn models_only_chat_serves_are_offered_and_a_chosen_one_becomes_the_session_and_the_default() {
+    let mut d = driver(false);
+    send(&mut d, "/login metask");
+    let gateway = serde_json::json!({"data": [
+        {"id": "glm-5", "capabilities": {"endpoints": {"messages": {"supported": true}, "chat_completions": {"supported": true}}}},
+        {"id": "qwen4-max", "max_input_tokens": 128000, "capabilities": {
+            "endpoints": {"messages": {"supported": false}, "chat_completions": {"supported": true}},
+            "reasoning": {"efforts": ["high"]}}},
+        {"id": "seedance-2.0", "capabilities": {"endpoints": {"messages": {"supported": false}, "videos": {"supported": true}}}}
+    ]})
+    .to_string();
+    poll(
+        &mut d,
+        &format!(
+            r#"{{"state":"awaiting_completion","transcript":"",{MODELS},"models_json":{}}}"#,
+            serde_json::Value::String(gateway)
+        ),
+    );
+    let rows = screen(&d);
+    has(&rows, "glm-5");
+    has(&rows, "switch-1");
+    has(&rows, "qwen4-max");
+    assert!(!rows.contains("seedance"), "{rows}");
+    assert_eq!(d.state.metask_dialog.as_ref().unwrap().models.len(), 3);
+    d.kernel.json.insert(
+        Slot::LoginComplete,
+        Ok(r#"{"replaced":"none","default_forgotten":false}"#.into()),
+    );
+    d.kernel
+        .json
+        .insert(Slot::ProviderSetDefault, Ok("{}".into()));
+    key(&mut d, KeyCode::Char('3'));
+    assert_eq!(
+        calls(&d, Slot::LoginComplete),
+        vec![r#"{"action":"complete","effort":null,"model":null}"#.to_string()]
+    );
+    assert_eq!(
+        d.kernel.rebinds,
+        vec![(
+            "metask".to_string(),
+            Some("qwen4-max".to_string()),
+            Some("high".to_string())
+        )]
+    );
+    assert_eq!(
+        calls(&d, Slot::ProviderSetDefault),
+        vec![r#"{"effort":"high","model":"qwen4-max","provider":"metask"}"#.to_string()]
+    );
+    assert!(d.state.metask_dialog.is_none());
+    assert!(texts(&d).contains(&(
+        CellKind::CommandResult,
+        "Signed in to Metask · qwen4-max · reasoning high".into()
+    )));
+}

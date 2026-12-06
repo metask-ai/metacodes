@@ -253,6 +253,8 @@ pub struct FakeKernel {
     pub cancelled: Vec<String>,
     pub background_shells: usize,
     pub due: Vec<String>,
+    pub refreshes: usize,
+    pub refreshed_offers: Option<String>,
     pub offers: Option<String>,
     pub offers_error: String,
     pub refuse_run: Option<String>,
@@ -309,6 +311,8 @@ impl FakeKernel {
             cancelled: Vec::new(),
             background_shells: 0,
             due: Vec::new(),
+            refreshes: 0,
+            refreshed_offers: None,
             offers: None,
             offers_error: "Unsupported".to_string(),
             refuse_run: None,
@@ -881,6 +885,22 @@ impl Kernel for FakeKernel {
 
     fn kill_background_shells(&mut self) -> Result<usize, String> {
         Ok(std::mem::take(&mut self.background_shells))
+    }
+
+    fn refresh_offers(&mut self) -> Result<(), String> {
+        self.refreshes += 1;
+        let listed = match (
+            &self.refreshed_offers,
+            self.json.get(&super::Slot::Offers),
+            &self.offers,
+        ) {
+            (Some(json), _, _) => Ok(json.clone()),
+            (None, Some(result), _) => result.clone(),
+            (None, None, Some(json)) => Ok(json.clone()),
+            (None, None, None) => Err(self.offers_error.clone()),
+        };
+        self.send(KernelMsg::OffersRefreshed(listed));
+        Ok(())
     }
 
     fn cancel_agent(&mut self, id: &str) -> Result<(), String> {

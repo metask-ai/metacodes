@@ -206,6 +206,7 @@ pub enum Outcome {
     Ignored,
     Closed,
     Commit(Commit),
+    Refresh,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -684,7 +685,7 @@ impl Picker {
                 self.scope = self.scope.next();
                 Outcome::Redraw
             }
-            Key::Retry => Outcome::Ignored,
+            Key::Retry => Outcome::Refresh,
             Key::Backspace => {
                 if self.filter.pop().is_none() {
                     return Outcome::Ignored;
