@@ -133,7 +133,9 @@
         "packages/runner/src/feedback.zig: the server's answer becomes an id, a size refusal or a refusal with its reason",
         "packages/runner/src/feedback_bundle.zig: the preview lists each file, its size and the lines that had secrets",
         "packages/runner/src/feedback_bundle.zig: a stored zip reads back through std.zip with every entry intact",
-        "packages/runner/src/feedback_reproduce.zig: the restored meta keeps the reported model and summary, and names the report",
+        "packages/coding/src/core/session_bundle.zig: collect returns the saved files with secrets masked and nothing for a session that was never saved",
+        "packages/coding/src/core/session_bundle.zig: restore copies an exported session into a new one that loads with the same compaction state",
+        "packages/coding/src/core/session_bundle.zig: the restored meta keeps the reported model and summary, and names the report",
         "packages/runner/src/feedback_reproduce.zig: the summary shows the version, model and diagnostics of the report"
       ]
     },

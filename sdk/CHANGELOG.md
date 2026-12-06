@@ -23,8 +23,7 @@ empty `### Migration`.
   the prompt is unchanged. `set_run_policy` reports it, `null` when absent.
 - A Session whose workspace is a git worktree of another checkout's
   repository can bind that checkout's Skill catalog (`bind_policy`); any other
-  workspace's catalog is still refused. Not on Windows yet: there the
-  workspace roots must still be the same. `set_run_policy` `configured_mcp`
+  workspace's catalog is still refused. `set_run_policy` `configured_mcp`
   still requires the Session's workspace root to be the one the servers were
   connected for, another checkout of the same repository included.
 - `session_control->update_permission_mode` is accepted during a Run, from any
@@ -86,6 +85,29 @@ empty `### Migration`.
   explicit deny, Core safety, active Skill narrowing and explicit ask. The
   Zig protocol, Python (`allow_tool()`, `deny_tool()`) and Node
   (`allowTool()`, `denyTool()`) helpers speak them.
+- ABI revision 31. The Transcript table grows from 40 to 48 bytes and appends
+  `delete_session` (offset 40), which removes a saved session directory for
+  `{"cwd","session_id"}` using the same strict 24-hex id validation as
+  `read_messages`, refuses symlinks without following them, and rejects
+  deletion of a session currently open in the Runtime with
+  `LOGICAL_SESSION_CONFLICT` (`session_open`).
+- The Transcript table grows to 56 bytes with `export_session` (offset 48),
+  which writes a saved session's `transcript.jsonl`, `meta.json` and
+  `spans.jsonl` into `{"cwd","session_id","dest_dir"}` with secrets masked,
+  the bytes the CLI's `/bug` attaches, and returns each file's name, size and
+  masked lines. It never replaces a file: a `dest_dir` that already holds one
+  of the three names is refused as `dest_dir_occupied`.
+- `transcript->import_session` takes the source `metacodes` with an optional
+  `report_id`: it restores a `transcript.jsonl` that `export_session` or
+  `/bug` wrote (and the `meta.json` beside it) as a new session with its
+  compaction state, titled `[<report_id>] <title>`.
+- `RunResultV1` (offsets 48/52), `CompactResultV1` (offsets 72/76) and
+  `session_control->describe`'s `transcript` object report each transcript
+  flush's outcome (`written`/`failed`) and error category
+  (`permission_denied`, `no_space`, `path_not_found`, `path_too_long`,
+  `lock_busy`, `out_of_memory`, `io_error`), covering `run_input`,
+  `run_input_constrained`, `compact`, `rewind_to_user_message`,
+  `rollback_for_retry`, `append_input`, `run_shell`, and `initialize`.
 
 ### Changed
 
@@ -106,7 +128,14 @@ empty `### Migration`.
 
 - ABI revision 31. Revision 30 shipped in 0.19.0 and 0.20.0; a 0.20.0
   library rejects the new `SkillPolicyV1` and `SkillSourceV1` fields as
-  nonzero reserved words, and its Team table is 8 bytes shorter. A Host that
+  nonzero reserved words, and its Team table is 8 bytes and its Transcript
+  table 16 bytes shorter. A hand-written Transcript table declaration expects
+  56 bytes and appends `delete_session` at offset 40 and `export_session` at
+  offset 48. `RunResultV1` (72 bytes) and
+  `CompactResultV1` (88 bytes) keep their sizes and replace reserved words
+  with `transcript_outcome_code` and `transcript_error_code` (offsets 48/52 in
+  `RunResultV1` and 72/76 in `CompactResultV1`, after `window_tokens` and
+  `manual_compact_threshold` at offsets 56/64). A Host that
   fulfils spawn requests calls `take_spawn` for each one it starts instead of
   deduplicating `describe` itself. Rebuild against the header, SDK and library of one
   revision-31 bundle and update the lock together.

@@ -152,11 +152,13 @@ pub fn change(gpa: std.mem.Allocator, path: []const u8, name: []const u8, reques
     var lock = file_lock.acquire(path, .{}) catch |err| switch (err) {
         error.LockBusy => return error.LockBusy,
         error.PathTooLong => return error.PathTooLong,
+        error.AccessDenied, error.NoSpace => return error.WriteFailed,
         error.NoParentDir => blk: {
             const parent = std.fs.path.dirname(path) orelse return error.WriteFailed;
             @import("metacodes-base").util.fs.mkdirParents(parent) catch return error.WriteFailed;
             break :blk file_lock.acquire(path, .{}) catch |retry| switch (retry) {
                 error.PathTooLong => return error.PathTooLong,
+                error.AccessDenied, error.NoSpace => return error.WriteFailed,
                 error.LockBusy, error.NoParentDir => return error.LockBusy,
             };
         },

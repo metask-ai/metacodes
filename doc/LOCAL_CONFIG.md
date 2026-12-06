@@ -20,19 +20,35 @@ pasted with `metacodes login --provider <id>`, and a model API of your own
 
 ## Where the file is
 
-Every install has a state root of its own: the directory that also holds
+The state root is the directory that also holds
 `oauth/metask.json` (the Metask sign-in), `auth.json` and `config.json`. The
 file is `.env` in it.
 
 | Install | File |
 |---|---|
-| Release, installed with `scripts/install.sh` | `~/.local/opt/metacodes/state/.env` |
+| Standard release installed with `scripts/install.sh` | `~/.metacodes/.env` |
+| Standard Windows release installed with `scripts/install.ps1` | `%USERPROFILE%\.metacodes\.env` (or `%HOME%\.metacodes\.env` when `HOME` is set) |
+| Release installed at a separate prefix | `<prefix>/state/.env` |
 | Development install, `scripts/install.sh --dev` | `~/.local/opt/metacodes-dev/state/.env` (a linked worktree: `~/.local/opt/metacodes-dev-<worktree directory>/state/.env`) |
 | A build run from a checkout, or an install older than install records | `~/.metacodes/.env` |
 | `--state-dir <dir>`, or `METACODES_HOME=<dir>` | `<dir>/.env` |
 
-Side-by-side installs keep separate files: a key in the release's file is not
-seen by `metacodes-dev`, and the other way round.
+The standard release shares its default state with MetaWork. Side-by-side
+installs keep separate files. When rerunning the installer script upgrades a
+standard install from the old default, the old config, credentials and
+sessions stay in their original directory. To resume an old session, run the
+following from the session's working directory.
+
+```sh
+metacodes --state-dir "$HOME/.local/opt/metacodes/state" --resume <session-id>
+```
+
+On Windows, use the original `%LOCALAPPDATA%\Programs\metacodes\state`
+path with the same leading flag. Use the flag with an interactive start to find
+the ID with `/resume`. On macOS/Linux, `install.sh --uninstall` refuses to remove
+a prefix that still contains old state after switching to an outside root.
+Move the old directory outside the prefix first. An explicit install-time
+`--state-dir` is kept on subsequent upgrades.
 
 `metacodes doctor` shows the state root and the file. `metacodes install` and
 `metacodes update` write a template, `.env.example`, beside it, with one line
@@ -40,7 +56,7 @@ for every built-in provider; they rewrite the template on every install and
 upgrade and never create or change `.env`.
 
 ```sh
-cd ~/.local/opt/metacodes/state
+cd ~/.metacodes
 cp .env.example .env
 chmod 600 .env
 ```
@@ -254,18 +270,18 @@ sets. It also names the providers' keys that are only in the shell, which
 choose nothing:
 
 ```text
-This start uses DeepSeek from /Users/you/.local/opt/metacodes/state/.env.
+This start uses DeepSeek from /Users/you/.metacodes/.env.
 Level 6 of 7 decided; the first that applies wins:
   1 named at start: nothing (METACODES_PROVIDER is not set)
   2 preset named at start: nothing (METACODES_PRESET is not set)
   3 this directory (/Users/you/src/scratch): remembers no preset
   4 stored default: none
   5 Metask sign-in: no session
-      /Users/you/.local/opt/metacodes/state/auth.json: not stored
+      /Users/you/.metacodes/auth.json: not stored
       METASK_API_KEY: not set
-> 6 /Users/you/.local/opt/metacodes/state/.env: read; DEEPSEEK_API_KEY; configures DeepSeek (the one provider whose key it holds)
+> 6 /Users/you/.metacodes/.env: read; DEEPSEEK_API_KEY; configures DeepSeek (the one provider whose key it holds)
   7 nothing: the TUI opens without a model; -p and the rest stop
-Keys in the shell choose no provider: OPENAI_API_KEY (OpenAI). To use one: --provider <id>, or put it in /Users/you/.local/opt/metacodes/state/.env.
+Keys in the shell choose no provider: OPENAI_API_KEY (OpenAI). To use one: --provider <id>, or put it in /Users/you/.metacodes/.env.
 No secret was printed.
 ```
 
@@ -369,7 +385,7 @@ instead of a request:
 No model is chosen for this directory: it remembers no preset, and global_default is off.
   Choose one for this session:  /model
   Or start with a preset:       metacodes --preset <name> (presets: kimi, client-a)
-  Or remember one here:         "/Users/you/src/scratch": "<name>" under directory_presets in /Users/you/.local/opt/metacodes/state/config.json
+  Or remember one here:         "/Users/you/src/scratch": "<name>" under directory_presets in /Users/you/.metacodes/config.json
   How to: https://github.com/metask-ai/metacodes/blob/main/doc/LOCAL_CONFIG.md#presets
 ```
 
@@ -428,7 +444,7 @@ same in a `local_config` object.
 
 ```text
 Local configuration (.env)
-  ✓ ~/.local/opt/metacodes/state/.env  read
+  ✓ ~/.metacodes/.env  read
     reads    DEEPSEEK_API_KEY, METACODES_PROVIDER
 ```
 
@@ -438,5 +454,5 @@ links this page. Keys that are only in your shell are listed by name there,
 never used: choose one of those providers in `/model` to use its key. When the
 provider rejects the key (HTTP 401 or 403), the failed request ends by naming
 the variable and this file: `DeepSeek rejected the API key. Check
-DEEPSEEK_API_KEY in ~/.local/opt/metacodes/state/.env or your shell, then
+DEEPSEEK_API_KEY in ~/.metacodes/.env or your shell, then
 restart.`

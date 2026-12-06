@@ -14,7 +14,7 @@ status, compatibility boundaries, and entry points are defined by
 
 - **AgentCore: a teammate in its own worktree has the lead's skills.** A
   Session opened in a git worktree of the lead's repository can bind the
-  lead's Skill catalog (not yet on Windows). The lead's configured MCP
+  lead's Skill catalog. The lead's configured MCP
   servers stay the lead's: they run in the lead's checkout
   ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **AgentCore: the permission mode can change during a Run.** A Host calls
@@ -61,6 +61,27 @@ status, compatibility boundaries, and entry points are defined by
   refuses them under every mode. Neither is cleared by a rule or mode change,
   so a Host no longer re-sends its remembered Tools as rules mid-Session
   ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore (ABI revision 31) reports shared-session transcript write outcomes and supports deleting saved sessions.**
+  `RunResultV1` and `CompactResultV1` report `transcript_outcome_code` (`none`,
+  `written`, `failed`) and `transcript_error_code` (`permission_denied`,
+  `no_space`, `path_not_found`, `path_too_long`, `lock_busy`, `out_of_memory`,
+  `io_error`), and `session_control->describe` exposes the latest write status
+  under `transcript` (covering `rewind_to_user_message`, `rollback_for_retry`,
+  `compact`, `run_input`, `append_input`, `run_shell`, and `initialize`).
+  `transcript->delete_session` grows the Transcript table from 40 to 48 bytes,
+  deletes a saved session for `{"cwd","session_id"}`, and rejects deletion of a
+  session open in the current Runtime with `LOGICAL_SESSION_CONFLICT`.
+- **AgentCore (ABI revision 31) Hosts attach a session to a bug report and reproduce one.**
+  `transcript->export_session` (the Transcript table is 56 bytes) writes a
+  saved session's `transcript.jsonl`, `meta.json` and `spans.jsonl` into a
+  directory the Host names, with secrets masked, and reports each file's size
+  and masked lines; `/bug` attaches the same bytes through the same code.
+  `transcript->import_session` takes the source `metacodes` and an optional
+  `report_id`: it restores such a transcript as a new session with its
+  compaction state, the restore `metacodes feedback reproduce` now shares
+  ([doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md#saved-sessions)).
+  `feedback reproduce` now refuses a report whose transcript cannot be loaded
+  instead of saving a session that cannot be opened.
 
 ### Changed
 

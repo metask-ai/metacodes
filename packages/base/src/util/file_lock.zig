@@ -29,9 +29,11 @@ const log = @import("log.zig");
 const is_windows = @import("builtin").os.tag == .windows;
 
 pub const LockError = error{
-    LockBusy, // 重试耗尽仍未获得
+    LockBusy,
     PathTooLong,
-    NoParentDir, // 目标目录不存在(锁文件永远建不出来,重试无意义)
+    NoParentDir,
+    AccessDenied,
+    NoSpace,
 };
 
 pub const Options = struct {
@@ -83,10 +85,17 @@ pub fn acquire(target_path: []const u8, opts: Options) LockError!Lock {
 
     var attempt: u32 = 0;
     var backoff: u64 = opts.min_backoff_ms;
+    var last_access_denied = false;
     while (attempt <= opts.retries) : (attempt += 1) {
         if (tryCreate(&lock)) return lock;
-        // 父目录不存在 → 永远建不出锁,立即报错(否则空耗重试后伪装成 LockBusy)。
-        if (pfs.lastErrnoIs(.NOENT)) return error.NoParentDir;
+        if (pfs.lastErrnoIs(.NOENT) or pfs.lastErrnoIs(.NOTDIR)) return error.NoParentDir;
+        const is_access_denied = pfs.lastErrnoIs(.ACCES) or pfs.lastErrnoIs(.PERM) or pfs.lastErrnoIs(.ROFS);
+        last_access_denied = is_access_denied;
+        if (!is_windows and is_access_denied)
+            return error.AccessDenied;
+        if (pfs.lastErrnoIs(.NOSPC) or (if (comptime @hasField(std.c.E, "DQUOT")) pfs.lastErrnoIs(.DQUOT) else false))
+            return error.NoSpace;
+        if (pfs.lastErrnoIs(.NAMETOOLONG)) return error.PathTooLong;
         // 创建失败:现任记录陈旧就接管它(持锁时刻的来源分平台,见 observe)。
         if (observe(lock.pathZ())) |seen| {
             if (nowWallMs() - seen.held_ms > opts.stale_ms and stealObserved(&lock, &seen.record, opts)) return lock;
@@ -113,6 +122,8 @@ pub fn acquire(target_path: []const u8, opts: Options) LockError!Lock {
         });
     }
     lock.lock_path_len = 0; // 未持锁,防误 release
+    if (is_windows and last_access_denied and observe(lock.pathZ()) == null)
+        return error.AccessDenied;
     return error.LockBusy;
 }
 
@@ -497,4 +508,19 @@ test "认领者死在认领窗口里:留下的陈旧认领不会永久卡住接�
     var c1buf: [std.fs.max_path_bytes:0]u8 = undefined;
     try testing.expect(!pfs.exists(claimPath(&c1buf, &probe, &stale.record, 1).ptr)); // 自己那代已收走
     try testing.expect(pfs.exists(claim0.ptr)); // 认领只由创建者删,死者的留着
+}
+
+test "只读目录立即返回 AccessDenied，不空耗重试成 LockBusy" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var dbuf: [256]u8 = undefined;
+    const dir = try testDir(&dbuf);
+    defer test_fs.testing.rmrfBestEffort(dir);
+    var dz: [257]u8 = undefined;
+    const dir_z = try std.fmt.bufPrintZ(&dz, "{s}", .{dir});
+    try testing.expectEqual(@as(c_int, 0), pfs.chmod(dir_z.ptr, 0o555));
+    defer _ = pfs.chmod(dir_z.ptr, 0o700);
+    var pbuf: [256]u8 = undefined;
+    const target = try std.fmt.bufPrint(&pbuf, "{s}/transcript.jsonl", .{dir});
+    try testing.expectError(error.AccessDenied, acquire(target, .{ .retries = 100, .min_backoff_ms = 5, .max_backoff_ms = 100 }));
 }

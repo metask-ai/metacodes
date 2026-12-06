@@ -344,7 +344,8 @@ fn metaskUsesDeviceFlow(mode: LoginMode) bool {
 /// Whether argv[1] is `--help` or `-h`. parseArgsInto stops at that argument
 /// too, so every later argument was already ignored.
 const install_usage =
-    \\usage: metacodes install --prefix <dir> [--state-dir <dir>] [--sdk <agentcore-bundle-dir>]
+    \\usage: metacodes install --prefix <dir> [--state-dir <dir>] [--shared-state]
+    \\                         [--sdk <agentcore-bundle-dir>]
     \\                         [--link <bin-dir> [--link-name <name>]] [--upgrade]
     \\                         [--allow-downgrade] [--force]
     \\                         [--release-base <url> | --checkout <dir>]
@@ -353,6 +354,8 @@ const install_usage =
     \\install: its own state root (default <dir>/state), kernels, TinyKG and, with
     \\--sdk, the AgentCore SDK under <dir>/sdk/agentcore. --link writes a launcher
     \\into a directory on PATH. Ends with the installed `doctor --strict`.
+    \\--shared-state uses the home .metacodes directory for fresh installs and
+    \\upgrades from the relative state directory. --state-dir takes precedence.
     \\--upgrade replaces another version of this product's install (state kept),
     \\but never a newer one with an older one unless --allow-downgrade;
     \\--force also replaces foreign files and an existing launcher.
@@ -379,6 +382,8 @@ fn runInstall(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io
             options.prefix = absolutePath(allocator, value_of.get(args, arg) orelse return 2) orelse return 2;
         } else if (std.mem.eql(u8, arg, "--state-dir")) {
             options.state_dir = absolutePath(allocator, value_of.get(args, arg) orelse return 2) orelse return 2;
+        } else if (std.mem.eql(u8, arg, "--shared-state")) {
+            options.shared_state = true;
         } else if (std.mem.eql(u8, arg, "--sdk")) {
             options.sdk = absolutePath(allocator, value_of.get(args, arg) orelse return 2) orelse return 2;
         } else if (std.mem.eql(u8, arg, "--link")) {
@@ -449,6 +454,7 @@ fn runInstall(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io
             error.InvalidSdkBundle => "--sdk must name an unpacked AgentCore bundle (its manifest.json says \"agentcore\")",
             error.LinkOccupied => "the launcher name is taken by something else; pass --link-name or --force",
             error.LinkOwnedByAnotherInstall => "that launcher belongs to another metacodes install (above). Update that install instead (a development install: scripts/install.sh --dev from its checkout; a release: --prefix <its prefix>), install this one beside it with --link-name <another name>, or pass --force to point the launcher here",
+            error.NoHomeDirectory => "--shared-state needs an absolute home directory; set HOME (or USERPROFILE on Windows) or pass --state-dir",
             error.SelfCheckFailed => "the installed executable's `doctor --strict` failed (output above)",
             else => "",
         };

@@ -386,30 +386,15 @@ pub fn linkedWorktreeGitDir(alloc: std.mem.Allocator, dir: []const u8) ?[]u8 {
     var current: []const u8 = dir;
     while (true) {
         const dot_git = std.fmt.bufPrintZ(&buf, "{s}{s}.git", .{ current, if (std.mem.endsWith(u8, current, "/")) "" else "/" }) catch return null;
-        if (pfs.statMode(dot_git.ptr, false)) |mode| {
+        if (pfs.statNoFollow(dot_git.ptr)) |st| {
             // A `.git` directory is a main checkout; only a file points elsewhere.
-            if (mode & 0o170000 != 0o100000) return null;
-            var line_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
-            const line = readSmall(dot_git, &line_buf) orelse return null;
-            const prefix = "gitdir:";
-            if (!std.mem.startsWith(u8, line, prefix)) return null;
-            const gitdir_raw = std.mem.trim(u8, line[prefix.len..], " \t");
-            var gitdir_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-            const gitdir = (if (std.fs.path.isAbsolute(gitdir_raw))
-                std.fmt.bufPrint(&gitdir_buf, "{s}", .{gitdir_raw})
-            else
-                std.fmt.bufPrint(&gitdir_buf, "{s}/{s}", .{ current, gitdir_raw })) catch return null;
-            const commondir_path = std.fmt.bufPrintZ(&buf, "{s}/commondir", .{gitdir}) catch return null;
+            if (st.kind != .regular) return null;
             var common_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-            const common_raw = readSmall(commondir_path, &common_buf) orelse return null;
-            const common = (if (std.fs.path.isAbsolute(common_raw))
-                std.fmt.bufPrintZ(&buf, "{s}", .{common_raw})
-            else
-                std.fmt.bufPrintZ(&buf, "{s}/{s}", .{ gitdir, common_raw })) catch return null;
+            const common = worktreeCommonDir(current, dot_git, &common_buf) orelse return null;
             var real_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
             const real = pfs.realpath(common.ptr, &real_buf) orelse return null;
             return alloc.dupe(u8, std.mem.span(real)) catch null;
-        }
+        } else |_| {}
         const parent = std.fs.path.dirname(current) orelse return null;
         if (parent.len == current.len) return null;
         current = parent;
@@ -418,20 +403,45 @@ pub fn linkedWorktreeGitDir(alloc: std.mem.Allocator, dir: []const u8) ?[]u8 {
 
 /// The git directory every checkout of a repository shares, for a `dir` that
 /// is the top level of a checkout: the `.git` directory of a main checkout, or
-/// the common directory a linked worktree's `.git` file leads to
-/// (`linkedWorktreeGitDir`). Two checkouts with the same value are worktrees of
+/// the common directory a linked worktree's `.git` file leads to (its gitdir's
+/// `commondir`). Two checkouts with the same value are worktrees of
 /// one repository. Null when `dir` holds no `.git` of its own (a directory
-/// inside a checkout, or no repository), in a submodule, and on Windows, where
-/// `pfs.statMode` reports nothing. Physical path, owned by `alloc`.
+/// inside a checkout, or no repository) and in a submodule. Owned by `alloc`;
+/// `pfs.realpath` form, physical on POSIX and lexical on Windows.
 pub fn checkoutGitDir(alloc: std.mem.Allocator, dir: []const u8) ?[]u8 {
     if (!std.fs.path.isAbsolute(dir)) return null;
     var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const dot_git = std.fmt.bufPrintZ(&buf, "{s}{s}.git", .{ dir, if (std.mem.endsWith(u8, dir, "/")) "" else "/" }) catch return null;
-    const mode = pfs.statMode(dot_git.ptr, false) orelse return null;
-    if (mode & 0o170000 != 0o040000) return linkedWorktreeGitDir(alloc, dir);
+    const kind = (pfs.statNoFollow(dot_git.ptr) catch return null).kind;
     var real_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    const real = pfs.realpath(dot_git.ptr, &real_buf) orelse return null;
+    const git_dir = switch (kind) {
+        .directory => dot_git,
+        .regular => worktreeCommonDir(dir, dot_git, &buf) orelse return null,
+        .symlink, .other => return null,
+    };
+    const real = pfs.realpath(git_dir.ptr, &real_buf) orelse return null;
     return alloc.dupe(u8, std.mem.span(real)) catch null;
+}
+
+fn worktreeCommonDir(dir: []const u8, dot_git: [:0]const u8, out: []u8) ?[:0]const u8 {
+    var line_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
+    const line = readSmall(dot_git, &line_buf) orelse return null;
+    const prefix = "gitdir:";
+    if (!std.mem.startsWith(u8, line, prefix)) return null;
+    const gitdir_raw = std.mem.trim(u8, line[prefix.len..], " \t");
+    var gitdir_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const gitdir = (if (std.fs.path.isAbsolute(gitdir_raw))
+        std.fmt.bufPrint(&gitdir_buf, "{s}", .{gitdir_raw})
+    else
+        std.fmt.bufPrint(&gitdir_buf, "{s}/{s}", .{ dir, gitdir_raw })) catch return null;
+    var commondir_path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const commondir_path = std.fmt.bufPrintZ(&commondir_path_buf, "{s}/commondir", .{gitdir}) catch return null;
+    var common_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const common_raw = readSmall(commondir_path, &common_buf) orelse return null;
+    return (if (std.fs.path.isAbsolute(common_raw))
+        std.fmt.bufPrintZ(out, "{s}", .{common_raw})
+    else
+        std.fmt.bufPrintZ(out, "{s}/{s}", .{ gitdir, common_raw })) catch null;
 }
 
 /// The first line of a small file, trimmed; null when it cannot be read.
@@ -580,7 +590,6 @@ fn runShell(alloc: std.mem.Allocator, cmd: []const u8) ![]u8 {
 }
 
 test "checkoutGitDir: a main checkout and its linked worktree share one git directory; a directory inside either has none" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -616,7 +625,6 @@ test "checkoutGitDir: a main checkout and its linked worktree share one git dire
 }
 
 test "linkedWorktreeGitDir: a linked worktree names its common .git, a main checkout nothing" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -633,7 +641,9 @@ test "linkedWorktreeGitDir: a linked worktree names its common .git, a main chec
     defer alloc.free(pointer);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "wt/.git", .data = pointer });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "rel/.git", .data = "gitdir: ../main/.git/worktrees/wt\n" });
-    const expected = try std.fmt.allocPrint(alloc, "{s}/main/.git", .{root});
+    const main_dir = try std.fmt.allocPrint(alloc, "{s}/main", .{root});
+    defer alloc.free(main_dir);
+    const expected = checkoutGitDir(alloc, main_dir) orelse return error.TestUnexpectedResult;
     defer alloc.free(expected);
 
     for ([_][]const u8{ "wt", "wt/deep/er", "rel" }) |inside| {

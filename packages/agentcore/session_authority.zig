@@ -210,6 +210,17 @@ pub const RestoreReport = struct {
 
 /// Owned/value-only description used to close internal identifier references
 /// before a public ABI representation is selected.
+pub const TranscriptPersistOutcome = union(enum) {
+    none,
+    written,
+    failed: core.transcript.FlushError,
+};
+
+pub const TranscriptDescription = struct {
+    persisting: bool = false,
+    last_outcome: TranscriptPersistOutcome = .none,
+};
+
 pub const SessionDescription = struct {
     arena: std.heap.ArenaAllocator,
     session_id: core.session_id.SessionId,
@@ -246,6 +257,7 @@ pub const SessionDescription = struct {
     prompt_manifest: ?core.prompt_sections.Manifest = null,
     run_control: core.agent_session.RunControlConfig = .{},
     abandoned_run_notice: ?[]const u8 = null,
+    transcript: TranscriptDescription = .{},
 
     pub fn deinit(self: *SessionDescription) void {
         self.arena.deinit();

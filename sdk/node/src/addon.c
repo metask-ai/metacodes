@@ -762,6 +762,10 @@ static void session_call_js(napi_env env, napi_value callback, void *context, vo
         napi_set_named_property(env, result, "inputAccepted", value);
         napi_create_uint32(env, message->result.input_adopted_count, &value);
         napi_set_named_property(env, result, "inputAdopted", value);
+        napi_create_uint32(env, message->result.transcript_outcome_code, &value);
+        napi_set_named_property(env, result, "transcriptOutcomeCode", value);
+        napi_create_uint32(env, message->result.transcript_error_code, &value);
+        napi_set_named_property(env, result, "transcriptErrorCode", value);
         napi_set_named_property(env, result, "diagnostic", make_string(env, &message->data));
         napi_create_string_utf8(env, "done", NAPI_AUTO_LENGTH, &argv[0]);
         argv[1] = result;

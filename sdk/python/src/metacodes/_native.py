@@ -128,6 +128,21 @@ STOP_REASONS = {
     9: "budget",
     10: "backgrounded",
 }
+TRANSCRIPT_OUTCOMES = {
+    0: "none",
+    1: "written",
+    2: "failed",
+}
+TRANSCRIPT_ERRORS = {
+    0: None,
+    1: "permission_denied",
+    2: "no_space",
+    3: "path_not_found",
+    4: "path_too_long",
+    5: "lock_busy",
+    6: "out_of_memory",
+    7: "io_error",
+}
 RUN_INPUT_TEXT = 1
 CALLBACK_FLAG_DIAGNOSTIC_EVENTS = 1
 CALLBACK_FLAG_EXTENDED_EVENTS = 2
@@ -407,7 +422,9 @@ class RunResult(ctypes.Structure):
         ("required_checkpoint_bytes", ctypes.c_uint64),
         ("input_accepted_count", ctypes.c_uint32),
         ("input_adopted_count", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint64 * 3),
+        ("transcript_outcome_code", ctypes.c_uint32),
+        ("transcript_error_code", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint64 * 2),
     ]
 
 
@@ -616,7 +633,7 @@ AuthApi = _slot_table("AuthApi", 9)
 ProviderApi = _slot_table("ProviderApi", 6)
 ModelsApi = _slot_table("ModelsApi", 4)
 AgentsApi = _slot_table("AgentsApi", 1)
-TranscriptApi = _slot_table("TranscriptApi", 4)
+TranscriptApi = _slot_table("TranscriptApi", 6)
 KgApi = _slot_table("KgApi", 3)
 TeamworkApi = _slot_table("TeamworkApi", 4)
 
@@ -664,6 +681,10 @@ assert SessionCallbacks.on_pending_input.offset == 80
 assert SessionControlApi.append_input.offset == 136
 assert SessionCallbacks.flags.offset == 72
 assert ctypes.sizeof(RunOptions) == 40, "AgentCore RunOptionsV1 is 40 bytes"
+assert ctypes.sizeof(RunResult) == 72, "AgentCore RunResultV1 is 72 bytes"
+assert RunResult.transcript_outcome_code.offset == 48
+assert RunResult.transcript_error_code.offset == 52
+assert ctypes.sizeof(TranscriptApi) == 56, "AgentCore TranscriptApiV1 is 56 bytes"
 
 
 class AgentCoreError(RuntimeError):

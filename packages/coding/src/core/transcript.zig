@@ -85,6 +85,81 @@ pub const Metadata = struct {
     title_guess: []const u8, // borrowed
 };
 
+pub const FlushError = enum {
+    permission_denied,
+    no_space,
+    path_not_found,
+    path_too_long,
+    lock_busy,
+    out_of_memory,
+    io_error,
+};
+
+pub const FlushOutcome = union(enum) {
+    written,
+    failed: FlushError,
+};
+
+pub const DeleteError = error{
+    NotFound,
+    NotDirectory,
+    LockBusy,
+    AccessDenied,
+    PathTooLong,
+    DeleteFailed,
+    OutOfMemory,
+};
+
+fn isAccessErrno() bool {
+    return pfs.lastErrnoIs(.ACCES) or pfs.lastErrnoIs(.PERM) or pfs.lastErrnoIs(.ROFS);
+}
+
+fn isNoSpaceErrno() bool {
+    return pfs.lastErrnoIs(.NOSPC) or (if (comptime @hasField(std.c.E, "DQUOT")) pfs.lastErrnoIs(.DQUOT) else false);
+}
+
+fn isNotFoundErrno() bool {
+    return pfs.lastErrnoIs(.NOENT) or pfs.lastErrnoIs(.NOTDIR);
+}
+
+fn errnoOpenError() error{ AccessDenied, NoSpace, NoParentDir, PathTooLong, OpenFailed } {
+    if (isAccessErrno()) return error.AccessDenied;
+    if (isNoSpaceErrno()) return error.NoSpace;
+    if (isNotFoundErrno()) return error.NoParentDir;
+    if (pfs.lastErrnoIs(.NAMETOOLONG)) return error.PathTooLong;
+    return error.OpenFailed;
+}
+
+fn errnoWriteError() error{ AccessDenied, NoSpace, WriteFailed } {
+    if (isNoSpaceErrno()) return error.NoSpace;
+    if (isAccessErrno()) return error.AccessDenied;
+    return error.WriteFailed;
+}
+
+fn errnoSyncError() error{ NoSpace, SyncFailed } {
+    if (isNoSpaceErrno()) return error.NoSpace;
+    return error.SyncFailed;
+}
+
+fn errnoRenameError() error{ AccessDenied, NoSpace, NoParentDir, RenameFailed } {
+    if (isAccessErrno()) return error.AccessDenied;
+    if (isNoSpaceErrno()) return error.NoSpace;
+    if (isNotFoundErrno()) return error.NoParentDir;
+    return error.RenameFailed;
+}
+
+fn classifyFlushError(err: anyerror) FlushError {
+    return switch (err) {
+        error.AccessDenied => .permission_denied,
+        error.NoSpace => .no_space,
+        error.NoParentDir => .path_not_found,
+        error.PathTooLong, error.NoSpaceLeft => .path_too_long,
+        error.LockBusy => .lock_busy,
+        error.OutOfMemory => .out_of_memory,
+        else => .io_error,
+    };
+}
+
 pub const Writer = struct {
     allocator: std.mem.Allocator,
     /// session 目录（owned）。basename 就是 session_id，想展示给用户时从这里 parse。
@@ -161,15 +236,19 @@ pub const Writer = struct {
         self.needs_repair = true;
     }
 
-    /// 把 conversation 里从 flushed_count 起的所有 message 追加到 transcript。
-    /// 同时覆盖写 meta.json。失败不 panic——记录 warn 就行（不影响 session 继续）。
     pub fn flush(self: *Writer, conversation: *const Conversation) void {
+        _ = self.flushWithOutcome(conversation);
+    }
+
+    pub fn flushWithOutcome(self: *Writer, conversation: *const Conversation) FlushOutcome {
         self.flush_mutex.lock();
         defer self.flush_mutex.unlock();
         self.flushImpl(conversation) catch |err| {
             self.needs_repair = true;
             log.warn("transcript", "flush failed: {s}", .{@errorName(err)});
+            return .{ .failed = classifyFlushError(err) };
         };
+        return .written;
     }
 
     fn flushImpl(self: *Writer, conversation: *const Conversation) !void {
@@ -177,6 +256,10 @@ pub const Writer = struct {
         const lock_path = try std.fmt.bufPrint(&lock_buf, "{s}/transcript.jsonl", .{self.dir});
         var lock = try file_lock.acquire(lock_path, .{});
         defer lock.release();
+        defer if (self.fd != FD_UNSET) {
+            _ = pfs.close(self.fd);
+            self.fd = FD_UNSET;
+        };
         // A previous flush may have opened the old inode. Another process can
         // atomically replace the pathname while this writer is idle; reopen
         // under the inter-process lock so appends always target the current
@@ -206,8 +289,8 @@ pub const Writer = struct {
             const path = try std.fmt.bufPrint(&pbuf, "{s}/transcript.jsonl\x00", .{self.dir});
             self.fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o600));
             if (self.fd < 0) {
-                self.fd = FD_UNSET; // 保持 sentinel 语义；下次 flush 会再试
-                return error.OpenFailed;
+                self.fd = FD_UNSET;
+                return errnoOpenError();
             }
         }
 
@@ -228,13 +311,10 @@ pub const Writer = struct {
         // The transcript is the durable source of truth. Do this before
         // replacing meta.json, so a visible session entry never advertises a
         // message that is still only in the kernel page cache.
-        try pfs.fsyncChecked(self.fd);
+        pfs.fsyncChecked(self.fd) catch return errnoSyncError();
         try self.writeMeta(conversation);
     }
 
-    /// 全量重写 transcript.jsonl(见 flushImpl 注)。借用 writeMessage:临时把 self.fd
-    /// 指向 tmp 文件写全量,成功后 renameReplace 原子替换,fd 复位 FD_UNSET(下次 flush
-    /// 重新以 O_APPEND 打开新文件,恢复 append-crash 语义)。任何失败都恢复原 fd 语义。
     fn rewriteAll(self: *Writer, conversation: *const Conversation) !void {
         if (self.fd != FD_UNSET) {
             _ = pfs.close(self.fd);
@@ -243,19 +323,19 @@ pub const Writer = struct {
         var tbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const tmp_path = try std.fmt.bufPrint(&tbuf, "{s}/transcript.jsonl.tmp\x00", .{self.dir});
         const tmp_fd = pfs.open(@ptrCast(tmp_path.ptr), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
-        if (tmp_fd < 0) return error.OpenFailed;
+        if (tmp_fd < 0) return errnoOpenError();
         self.fd = tmp_fd;
         errdefer {
             _ = pfs.close(self.fd);
             self.fd = FD_UNSET;
         }
         for (conversation.messages.items) |*m| try self.writeMessage(m);
-        try pfs.fsyncChecked(self.fd);
+        pfs.fsyncChecked(self.fd) catch return errnoSyncError();
         _ = pfs.close(self.fd);
         self.fd = FD_UNSET;
         var pbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const path = try std.fmt.bufPrint(&pbuf, "{s}/transcript.jsonl\x00", .{self.dir});
-        if (pfs.renameReplace(@ptrCast(tmp_path.ptr), @ptrCast(path.ptr)) != 0) return error.RenameFailed;
+        if (pfs.renameReplace(@ptrCast(tmp_path.ptr), @ptrCast(path.ptr)) != 0) return errnoRenameError();
         self.flushed_count = conversation.messages.items.len;
     }
 
@@ -377,35 +457,35 @@ pub const Writer = struct {
         var tpath_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const tpath = try std.fmt.bufPrint(&tpath_buf, "{s}/meta.json.tmp\x00", .{self.dir});
         const tfd = pfs.open(@ptrCast(tpath.ptr), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
-        if (tfd < 0) return error.OpenFailed;
+        if (tfd < 0) return errnoOpenError();
 
         const bytes = aw.written();
-        var write_ok = true;
+        var write_err: ?anyerror = null;
         var written: usize = 0;
         while (written < bytes.len) {
             const n = pfs.write(tfd, bytes[written..]);
             if (n <= 0) {
-                write_ok = false;
+                write_err = errnoWriteError();
                 break;
             }
             written += @intCast(n);
         }
-        if (write_ok) pfs.fsyncChecked(tfd) catch {
-            write_ok = false;
+        if (write_err == null) pfs.fsyncChecked(tfd) catch {
+            write_err = errnoSyncError();
         };
-        pfs.close(tfd); // **rename 前关**:Windows MoveFileEx 遇源仍打开会共享冲突(POSIX 容忍)。
-        if (!write_ok) return error.WriteFailed;
+        pfs.close(tfd);
+        if (write_err) |err| return err;
 
         var fpath_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const fpath = try std.fmt.bufPrint(&fpath_buf, "{s}/meta.json\x00", .{self.dir});
-        if (pfs.renameReplace(@ptrCast(tpath.ptr), @ptrCast(fpath.ptr)) != 0) return error.RenameFailed;
+        if (pfs.renameReplace(@ptrCast(tpath.ptr), @ptrCast(fpath.ptr)) != 0) return errnoRenameError();
     }
 
     fn writeAllFd(fd: pfs.Fd, bytes: []const u8) !void {
         var written: usize = 0;
         while (written < bytes.len) {
             const n = pfs.write(fd, bytes[written..]);
-            if (n <= 0) return error.WriteFailed;
+            if (n <= 0) return errnoWriteError();
             written += @intCast(n);
         }
     }
@@ -986,6 +1066,54 @@ pub fn freeSessionList(list: []SessionListEntry, allocator: std.mem.Allocator) v
         allocator.free(e.model);
     }
     allocator.free(list);
+}
+
+pub fn deleteSession(
+    allocator: std.mem.Allocator,
+    state_root: StateRoot,
+    cwd: []const u8,
+    id: SessionId,
+) DeleteError!void {
+    const dir = try sessionDir(allocator, state_root, cwd, id);
+    defer allocator.free(dir);
+    const dir_z = try allocator.dupeZ(u8, dir);
+    defer allocator.free(dir_z);
+
+    const st = pfs.statNoFollow(dir_z.ptr) catch |err| return switch (err) {
+        error.NotFound => error.NotFound,
+        error.Unavailable => if (isAccessErrno()) error.AccessDenied else error.DeleteFailed,
+    };
+    if (st.kind != .directory) return error.NotDirectory;
+
+    var lock_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const lock_path = std.fmt.bufPrint(&lock_buf, "{s}/transcript.jsonl", .{dir}) catch return error.PathTooLong;
+    var lock = file_lock.acquire(lock_path, .{}) catch |err| return switch (err) {
+        error.NoParentDir => error.NotFound,
+        error.AccessDenied => error.AccessDenied,
+        error.LockBusy => error.LockBusy,
+        error.PathTooLong => error.PathTooLong,
+        error.NoSpace => error.DeleteFailed,
+    };
+    var lock_held = true;
+    defer if (lock_held) lock.release();
+
+    util_fs.removeTreeNoFollow(allocator, dir, .{
+        .skip_name = "transcript.jsonl.lock",
+        .max_depth = 8,
+    }) catch |err| return switch (err) {
+        error.AccessDenied => error.AccessDenied,
+        error.RemoveFailed => error.DeleteFailed,
+        error.OutOfMemory => error.OutOfMemory,
+    };
+
+    lock.release();
+    lock_held = false;
+
+    if (pfs.rmdir(dir_z.ptr) != 0) {
+        if (pfs.lastErrnoIs(.NOENT)) return;
+        if (isAccessErrno()) return error.AccessDenied;
+        return error.DeleteFailed;
+    }
 }
 
 // ============================================================================
@@ -1641,4 +1769,81 @@ test "origin round-trip: a host message keeps its origin, older and participant 
     try std.testing.expectEqual(msg_mod.Message.Origin.participant, old.origin);
     try std.testing.expectError(error.InvalidTranscript, parseMessageLine("{\"role\":\"user\",\"origin\":\"system\",\"blocks\":[]}", a));
     try std.testing.expectError(error.InvalidTranscript, parseMessageLine("{\"role\":\"user\",\"origin\":true,\"blocks\":[]}", a));
+}
+
+test "flushWithOutcome reports written, permission_denied, path_not_found, and recovers on retry" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root: StateRoot = .{ .path = root_buf[0..root_len] };
+
+    const sid = genSessionId();
+    var writer = try Writer.init(a, "/dummy/cwd", root, "m", sid);
+    defer writer.deinit();
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "first");
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+    try std.testing.expectEqual(Writer.FD_UNSET, writer.fd);
+
+    const is_windows = @import("builtin").os.tag == .windows;
+    if (!is_windows and std.c.geteuid() != 0) {
+        const dir_z = try a.dupeZ(u8, writer.dir);
+        defer a.free(dir_z);
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(dir_z.ptr, 0o555));
+        defer _ = pfs.chmod(dir_z.ptr, 0o700);
+        try conv.appendText(.assistant, "blocked");
+        try std.testing.expectEqual(FlushOutcome{ .failed = .permission_denied }, writer.flushWithOutcome(&conv));
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(dir_z.ptr, 0o700));
+        try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+        try std.testing.expectEqual(Writer.FD_UNSET, writer.fd);
+    }
+
+    try deleteSession(a, root, "/dummy/cwd", sid);
+    try conv.appendText(.user, "after delete");
+    try std.testing.expectEqual(FlushOutcome{ .failed = .path_not_found }, writer.flushWithOutcome(&conv));
+}
+
+test "deleteSession removes saved session and refuses missing or symlink" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root: StateRoot = .{ .path = root_buf[0..root_len] };
+
+    const sid = genSessionId();
+    var writer = try Writer.init(a, "/dummy/cwd", root, "m", sid);
+    defer writer.deinit();
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "delete me");
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+    try std.testing.expectEqual(Writer.FD_UNSET, writer.fd);
+
+    const before = try listSessions("/dummy/cwd", root, a);
+    defer freeSessionList(before, a);
+    try std.testing.expectEqual(@as(usize, 1), before.len);
+
+    try deleteSession(a, root, "/dummy/cwd", sid);
+    const after = try listSessions("/dummy/cwd", root, a);
+    defer freeSessionList(after, a);
+    try std.testing.expectEqual(@as(usize, 0), after.len);
+    try std.testing.expectError(error.NotFound, deleteSession(a, root, "/dummy/cwd", sid));
+
+    if (@import("builtin").os.tag != .windows) {
+        const outside = try std.fs.path.join(a, &.{ root.path, "outside" });
+        defer a.free(outside);
+        try util_fs.mkdirParents(outside);
+        const link_id = genSessionId();
+        const link_dir = try sessionDir(a, root, "/dummy/cwd", link_id);
+        defer a.free(link_dir);
+        try std.Io.Dir.cwd().symLink(std.testing.io, outside, link_dir, .{ .is_directory = true });
+        try std.testing.expectError(error.NotDirectory, deleteSession(a, root, "/dummy/cwd", link_id));
+        const outside_z = try a.dupeZ(u8, outside);
+        defer a.free(outside_z);
+        try std.testing.expect(pfs.exists(outside_z.ptr));
+    }
 }

@@ -67,7 +67,7 @@ def posix_shells():
 # check) and records the arguments of the install it is asked to do.
 STUB = """#!/bin/sh
 if [ "$1" = install ] && [ "$2" = --help ]; then
-  echo "usage: metacodes install --prefix <dir> [--upgrade]{guard_option} [--force]{source_options}" >&2
+  echo "usage: metacodes install --prefix <dir> [--upgrade]{guard_option} [--force]{source_options}{shared_option}" >&2
   exit 0
 fi
 printf '%s\\n' "$@" > "$STUB_ARGV"
@@ -84,7 +84,7 @@ class InstallShTest(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def unit(self, version, guards, sources=False, parent=None):
+    def unit(self, version, guards, sources=False, parent=None, shared_state=False):
         """A release unit of `version`; `guards`: its install refuses
         downgrades; `sources`: it can record where it came from."""
         unit = Path(tempfile.mkdtemp(dir=parent or self.tmp, prefix="unit-"))
@@ -98,7 +98,7 @@ class InstallShTest(unittest.TestCase):
         exe.write_text(
             STUB.replace("{guard_option}", " [--allow-downgrade]" if guards else "").replace(
                 "{source_options}", " [--release-base <url> | --checkout <dir>]" if sources else ""
-            ),
+            ).replace("{shared_option}", " [--shared-state]" if shared_state else ""),
             encoding="utf-8",
         )
         exe.chmod(0o755)
@@ -165,6 +165,60 @@ class InstallShTest(unittest.TestCase):
         )
         argv = argv_file.read_text(encoding="utf-8").splitlines() if argv_file.exists() else None
         return completed.returncode, completed.stderr, argv
+
+    def test_uninstall_protects_previous_state_after_switch_to_shared_state(self):
+        prefix = self.prefix("0.6.0")
+        shared = self.tmp / "home" / ".metacodes"
+        shared.mkdir()
+        shared_session = shared / "shared-session"
+        shared_session.touch()
+        record = prefix / "etc" / "metacodes" / "install.json"
+        record.write_text(record.read_text(encoding="utf-8").replace('"state_root": "state"', f'"state_root": "{shared}"'), encoding="utf-8")
+        legacy = prefix / "state"
+        legacy.mkdir()
+        old_session = legacy / ".old-session"
+        old_session.write_text("history", encoding="utf-8")
+
+        code, err, _ = self.install(None, prefix, "--uninstall")
+        self.assertNotEqual(code, 0, err)
+        self.assertIn(f"previous state remains in {legacy.resolve()}", err)
+        self.assertEqual(old_session.read_text(encoding="utf-8"), "history")
+
+        old_session.rename(self.tmp / "saved-session")
+        unprintable = legacy / "\n"
+        unprintable.touch()
+        code, err, _ = self.install(None, prefix, "--uninstall")
+        self.assertNotEqual(code, 0, err)
+        self.assertTrue(unprintable.is_file())
+
+        unprintable.rename(self.tmp / "saved-other-file")
+        code, err, _ = self.install(None, prefix, "--uninstall")
+        self.assertEqual(code, 0, err)
+        self.assertFalse(prefix.exists())
+        self.assertTrue(shared_session.is_file())
+
+    def test_only_standard_releases_with_support_receive_shared_state(self):
+        home = self.tmp / "home"
+        prefix = home / ".local" / "opt" / "metacodes"
+        unit = self.unit("0.6.0", True, shared_state=True)
+        code, err, argv = self.install(unit, prefix)
+        self.assertEqual(code, 0, err)
+        self.assertIn("--shared-state", argv)
+        self.assertNotIn("--state-dir", argv)
+
+        explicit = str(home / "custom state")
+        code, err, argv = self.install(unit, prefix, "--state-dir", explicit)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("--shared-state", argv)
+        self.assertEqual(argv[argv.index("--state-dir") + 1], explicit)
+
+        code, err, argv = self.install(unit, self.prefix(None))
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("--shared-state", argv)
+
+        code, err, argv = self.install(self.unit("0.5.0", True), prefix)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("--shared-state", argv)
 
     def test_an_earlier_unit_is_held_to_the_installers_version_order(self):
         cases = order_cases()
