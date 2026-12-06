@@ -235,7 +235,7 @@ fn term_dumb_gets_the_line_prompt_and_no_terminal_sequences() {
 
 #[test]
 fn skills_without_a_terminal_print_a_report() {
-    let catalog = r#"{"skills":[{"invocation_name":"tidy","description":"Tidies   files\nquickly","source":{"source_scope":"workspace"},"user_invocable":true},{"invocation_name":"auto","description":"Runs itself","source":{"source_scope":"personal"},"user_invocable":false}],"issues":[{"kind":"invalid"}]}"#;
+    let catalog = r#"{"skills":[{"invocation_name":"tidy","description":"Tidies   files\nquickly","source":{"source_scope":"workspace"},"user_invocable":true},{"invocation_name":"auto","description":"Runs itself","source":{"source_scope":"personal"},"user_invocable":false}],"issues":[{"kind":"invalid","code":"invalid_definition","skill_policy_key":"broken","reason":"missing_name"},{"kind":"conflict","code":"source_conflict","skill_policy_key":null,"reason":null}]}"#;
     let states = r#"{"states":[{"name":"tidy","state":"on"},{"name":"auto","state":"off"}]}"#;
     let run = |catalog: Option<&str>| {
         let (tx, rx) = mpsc::channel::<KernelMsg>();
@@ -268,7 +268,7 @@ fn skills_without_a_terminal_print_a_report() {
     };
     assert_eq!(
         run(Some(catalog)),
-        "> Skills (2):\n  /tidy (project) Tidies files quickly\n  /auto (user [model only] · off) Runs itself\nNot loaded (1):\n> Goodbye!\n"
+        "> Skills (2):\n  /tidy (project) Tidies files quickly\n  /auto (user [model only] · off) Runs itself\nNot loaded (2):\n  broken: invalid_definition / missing_name\n  (invalid name): source_conflict\n> Goodbye!\n"
     );
     assert_eq!(
         run(Some(r#"{"skills":[],"issues":[]}"#)),

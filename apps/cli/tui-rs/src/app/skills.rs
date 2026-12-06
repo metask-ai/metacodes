@@ -64,6 +64,7 @@ pub struct SkillRow {
 pub struct Catalog {
     pub skills: Vec<SkillRow>,
     pub issue_count: usize,
+    pub issues: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -338,10 +339,25 @@ pub fn parse_catalog(json: &str) -> Result<Catalog, String> {
                 .collect()
         })
         .unwrap_or_default();
-    let issue_count = v["issues"].as_array().map(Vec::len).unwrap_or(0);
+    let issues: Vec<String> = v["issues"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .map(|i| {
+                    let name = i["skill_policy_key"].as_str().unwrap_or("(invalid name)");
+                    let code = i["code"].as_str().unwrap_or("");
+                    match i["reason"].as_str() {
+                        Some(reason) => format!("{name}: {code} / {reason}"),
+                        None => format!("{name}: {code}"),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Ok(Catalog {
         skills,
-        issue_count,
+        issue_count: issues.len(),
+        issues,
     })
 }
 

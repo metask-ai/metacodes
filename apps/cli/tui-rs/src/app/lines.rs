@@ -161,6 +161,9 @@ pub fn skills_report(
     }
     if catalog.issue_count != 0 {
         out.push_str(&format!("Not loaded ({}):\n", catalog.issue_count));
+        for issue in &catalog.issues {
+            out.push_str(&format!("  {issue}\n"));
+        }
     }
     out
 }
