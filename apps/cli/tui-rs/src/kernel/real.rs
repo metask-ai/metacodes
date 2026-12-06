@@ -772,6 +772,24 @@ impl Kernel for RealKernel {
         (status == raw::METASK_AGENTCORE_STATUS_OK).then(|| buffer_text(&out))
     }
 
+    fn set_permission_mode(&mut self, mode: &str) -> Result<(), String> {
+        if self.is_running() {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_INVALID_STATE));
+        }
+        let code = sys::permission_mode_code(mode)
+            .ok_or_else(|| format!("unknown permission mode {mode}"))?;
+        let call = self
+            .api
+            .session_control()
+            .update_permission_mode()
+            .ok_or_else(|| "update_permission_mode slot missing".to_string())?;
+        let mut error = self.api.owned_buffer();
+        let status = unsafe { call(self.session, code, error.as_mut_ptr()) };
+        check(status, &error).map_err(|e| e.to_string())?;
+        self.config.permission_mode = mode.to_string();
+        Ok(())
+    }
+
     fn run_shell(&mut self, command: &str) -> Result<String, String> {
         if self.is_running() {
             return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));

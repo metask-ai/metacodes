@@ -143,4 +143,7 @@ pub trait Kernel {
     fn run_shell(&mut self, _command: &str) -> Result<String, String> {
         Err("Unsupported".to_string())
     }
+    fn set_permission_mode(&mut self, _mode: &str) -> Result<(), String> {
+        Err("Unsupported".to_string())
+    }
 }

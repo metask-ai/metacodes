@@ -524,6 +524,16 @@ impl Driver {
                     );
                     self.apply(fx);
                 }
+                Effect::SetPermissionMode(mode) => {
+                    let result = self.kernel.set_permission_mode(&mode).map(|()| mode);
+                    let now = self.state.clock;
+                    let fx = metacodes_tui::app::dispatch(
+                        &mut self.state,
+                        metacodes_tui::app::Event::PermissionModeSet(result),
+                        now,
+                    );
+                    self.apply(fx);
+                }
                 Effect::RunShell(command) => {
                     let result = self.kernel.run_shell(&command);
                     let now = self.state.clock;

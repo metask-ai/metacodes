@@ -343,6 +343,10 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
             let input_id = kernel.submit_input(&text).ok();
             return Some(Event::InputSubmitted { local, input_id });
         }
+        Effect::SetPermissionMode(mode) => {
+            let result = kernel.set_permission_mode(&mode).map(|()| mode);
+            return Some(Event::PermissionModeSet(result));
+        }
         Effect::RunShell(command) => return Some(Event::ShellDone(kernel.run_shell(&command))),
         Effect::Abort => kernel.abort(),
         Effect::Answer(response) => kernel.answer(response),

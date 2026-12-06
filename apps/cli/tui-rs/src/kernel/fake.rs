@@ -247,6 +247,7 @@ pub struct FakeKernel {
     pub answers: Vec<UiResponse>,
     pub submitted: Vec<(u64, String)>,
     pub shell: Vec<String>,
+    pub modes: Vec<String>,
     next_input_id: u64,
     adopted: u64,
 }
@@ -272,6 +273,7 @@ impl FakeKernel {
             answers: Vec::new(),
             submitted: Vec::new(),
             shell: Vec::new(),
+            modes: Vec::new(),
             next_input_id: 1,
             adopted: 0,
         };
@@ -551,6 +553,14 @@ impl Kernel for FakeKernel {
     }
 
     fn new_session(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn set_permission_mode(&mut self, mode: &str) -> Result<(), String> {
+        if self.run_active {
+            return Err("InvalidState".to_string());
+        }
+        self.modes.push(mode.to_string());
         Ok(())
     }
 

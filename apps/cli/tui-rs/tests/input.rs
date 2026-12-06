@@ -619,3 +619,27 @@ fn shell_output_text_reads_stdout_and_stderr_from_the_tool_result() {
     assert_eq!(shell_output_text(&json), "a\nwarn");
     assert_eq!(shell_output_text("{}"), "(No output)");
 }
+
+#[test]
+fn shift_tab_cycles_default_and_accept_edits_while_idle_only() {
+    let mut d = driver("user q\nassistant a\nend\n");
+    d.event(key(KeyCode::BackTab));
+    assert_eq!(d.state.info.permission_mode, "accept_edits");
+    assert_eq!(d.kernel.modes, vec!["accept_edits".to_string()]);
+    assert_eq!(
+        d.rows().last().unwrap(),
+        " ⏵⏵ accept edits on (shift+tab to cycle)"
+    );
+    d.event(key(KeyCode::BackTab));
+    assert_eq!(d.state.info.permission_mode, "default");
+    assert_eq!(d.rows().last().unwrap(), " ? for shortcuts");
+    d.advance(2);
+    assert!(d.state.is_generating());
+    d.event(key(KeyCode::BackTab));
+    assert_eq!(d.state.info.permission_mode, "default");
+    assert_eq!(d.kernel.modes.len(), 2);
+    use metacodes_tui::app::next_permission_mode;
+    assert_eq!(next_permission_mode("auto"), "default");
+    assert_eq!(next_permission_mode("full_access"), "default");
+    assert_eq!(next_permission_mode("prompt"), "accept_edits");
+}

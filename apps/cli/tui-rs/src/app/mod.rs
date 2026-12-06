@@ -210,6 +210,7 @@ pub enum Event {
     TaskList(String),
     InputSubmitted { local: u64, input_id: Option<u64> },
     ShellDone(Result<String, String>),
+    PermissionModeSet(Result<String, String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,6 +222,7 @@ pub enum Effect {
     RunInput(String),
     SubmitInput { local: u64, text: String },
     RunShell(String),
+    SetPermissionMode(String),
     Abort,
     Answer(UiResponse),
     NewSession,
@@ -468,6 +470,12 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 q.sent = input_id.is_some();
             }
             Vec::new()
+        }
+        Event::PermissionModeSet(result) => {
+            if let Ok(mode) = result {
+                state.info.permission_mode = mode;
+            }
+            vec![Effect::Redraw]
         }
         Event::ShellDone(result) => {
             match result {
@@ -1086,6 +1094,13 @@ pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
     vec![Effect::RunInput(text), Effect::RedrawNow]
 }
 
+pub fn next_permission_mode(mode: &str) -> &'static str {
+    match mode {
+        "default" | "prompt" | "" => "accept_edits",
+        _ => "default",
+    }
+}
+
 pub fn shell_command(text: &str) -> Option<String> {
     let trimmed = text.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
     let command = trimmed
@@ -1166,6 +1181,13 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     let body = state.transcript_height();
     match key.code {
         KeyCode::Char('l') if ctrl => return vec![Effect::ClearAndRedraw],
+        KeyCode::BackTab => {
+            if state.is_generating() {
+                return Vec::new();
+            }
+            let next = next_permission_mode(&state.info.permission_mode);
+            return vec![Effect::SetPermissionMode(next.to_string())];
+        }
         KeyCode::Char('r') if ctrl => {
             if !state.is_generating() {
                 state.search = Some(Search::default());
