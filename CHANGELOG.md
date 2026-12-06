@@ -14,7 +14,7 @@ status, compatibility boundaries, and entry points are defined by
 
 - **AgentCore: a teammate in its own worktree has the lead's skills.** A
   Session opened in a git worktree of the lead's repository can bind the
-  lead's Skill catalog (not yet on Windows). The lead's configured MCP
+  lead's Skill catalog. The lead's configured MCP
   servers stay the lead's: they run in the lead's checkout
   ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **AgentCore: the permission mode can change during a Run.** A Host calls

@@ -23,8 +23,7 @@ empty `### Migration`.
   the prompt is unchanged. `set_run_policy` reports it, `null` when absent.
 - A Session whose workspace is a git worktree of another checkout's
   repository can bind that checkout's Skill catalog (`bind_policy`); any other
-  workspace's catalog is still refused. Not on Windows yet: there the
-  workspace roots must still be the same. `set_run_policy` `configured_mcp`
+  workspace's catalog is still refused. `set_run_policy` `configured_mcp`
   still requires the Session's workspace root to be the one the servers were
   connected for, another checkout of the same repository included.
 - `session_control->update_permission_mode` is accepted during a Run, from any
