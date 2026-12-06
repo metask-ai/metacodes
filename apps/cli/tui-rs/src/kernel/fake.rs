@@ -801,6 +801,9 @@ impl Kernel for FakeKernel {
                 Some(Err(err)) => Err(err.clone()),
                 None => Err("Unsupported".into()),
             },
+            Call::RunSkill(run) => self
+                .run_input(&format!("<skill {}>", run.skill_id))
+                .map(|()| Reply::Done),
             Call::GoalContinue => {
                 if self.goal.as_ref().and_then(|g| g["status"].as_str()) != Some("active") {
                     return Err("GoalConflict: GoalNotActive".into());

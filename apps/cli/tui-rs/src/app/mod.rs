@@ -343,6 +343,8 @@ pub struct UiState {
     pub login_dialog: Option<login::LoginDialog>,
     pub metask_dialog: Option<metask::MetaskDialog>,
     pub metask_kept: Option<metask::KeptBox>,
+    pub skill_catalog: Option<skills::BoundCatalog>,
+    pub skill_rows: Vec<complete::SlashCmd>,
     pub slash_rows: Vec<complete::SlashCmd>,
     pub viewer: Option<viewer::Viewer>,
     pub viewer_debounce: viewer::Debounce,
@@ -416,6 +418,8 @@ impl UiState {
             login_dialog: None,
             metask_dialog: None,
             metask_kept: None,
+            skill_catalog: None,
+            skill_rows: Vec::new(),
             slash_rows: Vec::new(),
             viewer: None,
             viewer_debounce: viewer::Debounce::default(),
@@ -1310,6 +1314,9 @@ pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
         state.echo_user(&text);
         return vec![Effect::RunShell(command), Effect::RedrawNow];
     }
+    if let Some(fx) = skills::dispatch(state, &text) {
+        return fx;
+    }
     if let Some(fx) = commands::dispatch(state, &text) {
         return fx;
     }
@@ -1909,7 +1916,13 @@ impl UiState {
         if !self.menus_visible() {
             return Vec::new();
         }
-        complete::slash_matches_with(self.composer.text(), &self.slash_rows)
+        let rows: Vec<complete::SlashCmd> = self
+            .skill_rows
+            .iter()
+            .chain(self.slash_rows.iter())
+            .copied()
+            .collect();
+        complete::slash_matches_with(self.composer.text(), &rows)
     }
 
     pub fn at_menu(&self) -> Vec<String> {

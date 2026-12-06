@@ -368,3 +368,193 @@ pub fn parse_states(json: &str, names: &[String]) -> Result<Vec<SkillState>, Str
         })
         .collect())
 }
+
+pub const MAX_ARGUMENT_VALUES: usize = 64;
+pub const MAX_ARGUMENT_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashSkill {
+    pub name: String,
+    pub skill_id: String,
+    pub description: String,
+    pub hint: String,
+    pub takes_args: bool,
+    pub user_invocable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BoundCatalog {
+    pub revision: String,
+    pub skills: Vec<SlashSkill>,
+    pub off: Vec<String>,
+}
+
+impl BoundCatalog {
+    pub fn find(&self, name: &str) -> Option<&SlashSkill> {
+        self.skills.iter().find(|s| s.name == name)
+    }
+}
+
+pub fn parse_bound(json: &str) -> BoundCatalog {
+    let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+    let skills = v["skills"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|s| {
+                    let hint = s["argument_hint"].as_str().unwrap_or("").to_string();
+                    let named = s["argument_schema"]["names"]
+                        .as_array()
+                        .is_some_and(|n| !n.is_empty());
+                    Some(SlashSkill {
+                        name: s["invocation_name"].as_str()?.to_string(),
+                        skill_id: s["skill_id"].as_str()?.to_string(),
+                        description: s["description"]
+                            .as_str()
+                            .unwrap_or("")
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        takes_args: !hint.is_empty() || named,
+                        hint,
+                        user_invocable: s["user_invocable"].as_bool().unwrap_or(true),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    BoundCatalog {
+        revision: v["catalog_revision"].as_str().unwrap_or("").to_string(),
+        skills,
+        off: Vec::new(),
+    }
+}
+
+pub fn menu_rows(catalog: &BoundCatalog) -> Vec<crate::composer::complete::SlashCmd> {
+    use super::login::intern;
+    use crate::composer::complete::SlashCmd;
+    use crate::composer::complete::TABLE;
+    catalog
+        .skills
+        .iter()
+        .filter(|s| s.user_invocable && !catalog.off.contains(&s.name))
+        .filter(|s| {
+            let name = format!("/{}", s.name);
+            !TABLE.iter().any(|b| b.name == name)
+        })
+        .map(|s| SlashCmd {
+            name: intern(format!("/{}", s.name)),
+            desc: intern(s.description.clone()),
+            hint: intern(s.hint.clone()),
+            takes_args: s.takes_args,
+            hidden: false,
+            arg_of: "",
+        })
+        .collect()
+}
+
+pub fn parse_values(raw: &str) -> Result<Vec<String>, &'static str> {
+    if raw.len() > MAX_ARGUMENT_BYTES {
+        return Err("ResourceLimit");
+    }
+    let mut values = Vec::new();
+    let mut rest = raw;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t']);
+        if rest.is_empty() {
+            break;
+        }
+        if values.len() == MAX_ARGUMENT_VALUES {
+            return Err("InvalidArguments");
+        }
+        if let Some(quoted) = rest.strip_prefix('"') {
+            let Some(end) = quoted.find('"') else {
+                return Err("InvalidArguments");
+            };
+            values.push(quoted[..end].to_string());
+            rest = &quoted[end + 1..];
+        } else {
+            let end = rest.find([' ', '\t']).unwrap_or(rest.len());
+            values.push(rest[..end].to_string());
+            rest = &rest[end..];
+        }
+    }
+    Ok(values)
+}
+
+pub fn adopt_bound(state: &mut super::UiState, json: &str) {
+    let catalog = parse_bound(json);
+    state.skill_rows = menu_rows(&catalog);
+    state.skill_catalog = Some(catalog);
+}
+
+pub fn bound_names(state: &super::UiState) -> Vec<String> {
+    state
+        .skill_catalog
+        .as_ref()
+        .map(|c| c.skills.iter().map(|s| s.name.clone()).collect())
+        .unwrap_or_default()
+}
+
+pub fn adopt_states(state: &mut super::UiState, json: &str) {
+    let names = bound_names(state);
+    let Ok(states) = parse_states(json, &names) else {
+        return;
+    };
+    let Some(catalog) = &mut state.skill_catalog else {
+        return;
+    };
+    catalog.off = names
+        .into_iter()
+        .zip(states)
+        .filter(|(_, s)| *s == SkillState::Off)
+        .map(|(n, _)| n)
+        .collect();
+    state.skill_rows = menu_rows(catalog);
+}
+
+pub const DISABLED_TAIL: &str =
+    "Re-enable it in /skills or remove the override from your settings to run it.";
+
+pub fn dispatch(state: &mut super::UiState, line: &str) -> Option<Vec<super::Effect>> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix('/')?;
+    let end = rest.find([' ', '\t']).unwrap_or(rest.len());
+    let head = &rest[..end];
+    if head.is_empty() || crate::commands::find(head).is_some() {
+        return None;
+    }
+    let catalog = state.skill_catalog.as_ref()?;
+    let skill = catalog.find(head).filter(|s| s.user_invocable)?;
+    if catalog.off.iter().any(|n| n == head) {
+        state.transcript.push(
+            crate::transcript::CellKind::ResultWarn,
+            &format!("Skill \"{head}\" is disabled via skillOverrides. {DISABLED_TAIL}"),
+        );
+        state.transcript.scroll_to_bottom();
+        return Some(vec![super::Effect::Redraw]);
+    }
+    let run = crate::kernel::SkillRun {
+        skill_id: skill.skill_id.clone(),
+        catalog_revision: catalog.revision.clone(),
+        values: Vec::new(),
+    };
+    state.echo_user(trimmed);
+    match parse_values(rest[end..].trim_matches([' ', '\t'])) {
+        Ok(values) => Some(vec![
+            super::Effect::Kernel(super::calls::Ask::Skill {
+                name: head.to_string(),
+                run: crate::kernel::SkillRun { values, ..run },
+            }),
+            super::Effect::RedrawNow,
+        ]),
+        Err(err) => {
+            state.transcript.push(
+                crate::transcript::CellKind::ResultDanger,
+                &format!("/{head}: invalid Skill arguments: {err}"),
+            );
+            state.transcript.scroll_to_bottom();
+            Some(vec![super::Effect::Redraw])
+        }
+    }
+}

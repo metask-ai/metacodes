@@ -878,7 +878,7 @@ whose site creates the key (OpenRouter) asks which way: the browser here,
 or another device (--device-code), whose page shows a code to paste back.
 /logout signs out of Metask; /logout <provider> forgets that provider's key.";
 
-fn intern(text: String) -> &'static str {
+pub fn intern(text: String) -> &'static str {
     use std::collections::HashSet;
     use std::sync::Mutex;
     use std::sync::OnceLock;

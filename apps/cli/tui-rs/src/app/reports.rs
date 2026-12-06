@@ -130,7 +130,8 @@ pub fn close_skills(state: &mut UiState) -> Vec<Effect> {
     if changes.is_empty() {
         return say(state, CellKind::ResultDim, "No changes");
     }
-    let request = super::skills::states_request(&state.info.cwd, &changes, &[]);
+    let names = super::skills::bound_names(state);
+    let request = super::skills::states_request(&state.info.cwd, &changes, &names);
     vec![
         ask(
             Purpose::SkillSaved(changes.len()),
@@ -941,14 +942,17 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
             }
         }
         Purpose::SkillSaved(n) => match json {
-            Ok(_) => say(
-                state,
-                CellKind::ResultDim,
-                &format!(
-                    "Updated {n} skill override{}",
-                    if n == 1 { "" } else { "s" }
-                ),
-            ),
+            Ok(json) => {
+                super::skills::adopt_states(state, &json);
+                say(
+                    state,
+                    CellKind::ResultDim,
+                    &format!(
+                        "Updated {n} skill override{}",
+                        if n == 1 { "" } else { "s" }
+                    ),
+                )
+            }
             Err(err) => say(
                 state,
                 CellKind::ResultDanger,

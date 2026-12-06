@@ -29,6 +29,10 @@ pub enum Ask {
     Goal(GoalCall),
     GoalRun(u32),
     GoalContinue,
+    Skill {
+        name: String,
+        run: crate::kernel::SkillRun,
+    },
     LoopStatus,
     Mode(Option<String>),
     Slot {
@@ -50,6 +54,7 @@ impl Ask {
             Ask::Goal(goal) => Call::Goal(goal.clone()),
             Ask::GoalRun(_) => Call::Goal(GoalCall::Get),
             Ask::GoalContinue => Call::GoalContinue,
+            Ask::Skill { run, .. } => Call::RunSkill(run.clone()),
             Ask::LoopStatus => Call::Goal(GoalCall::Get),
             Ask::Mode(_) => Call::Json(crate::kernel::Slot::Describe, "{}".into()),
             Ask::Slot { slot, request, .. } => Call::Json(*slot, request.clone()),
@@ -335,6 +340,17 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
             Err(err) => result(state, CellKind::ResultDanger, &err),
         },
         Ask::Slot { purpose, .. } => super::reports::reply(state, purpose, outcome),
+        Ask::Skill { name, .. } => match outcome {
+            Ok(_) => {
+                state.start_generating();
+                vec![Effect::RedrawNow]
+            }
+            Err(err) => result(
+                state,
+                CellKind::ResultDanger,
+                &format!("/{name}: skill activation failed: {err}"),
+            ),
+        },
         Ask::GoalContinue => match outcome {
             Ok(_) => {
                 state.start_generating();

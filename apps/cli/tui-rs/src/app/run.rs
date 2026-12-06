@@ -106,6 +106,26 @@ where
         let v: serde_json::Value = serde_json::from_str(&status).unwrap_or_default();
         state.slash_rows = super::login::menu_rows(&v);
     }
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(request) = super::skills::catalog_request(
+        &state.info.cwd,
+        home.as_deref(),
+        state.state_root.as_deref(),
+    ) && let Ok(crate::kernel::Reply::Json(json)) = kernel.call(&crate::kernel::Call::Json(
+        crate::kernel::Slot::SkillBind,
+        request,
+    )) {
+        super::skills::adopt_bound(&mut state, &json);
+        let names = super::skills::bound_names(&state);
+        if let Ok(crate::kernel::Reply::Json(json)) = kernel.call(&crate::kernel::Call::Json(
+            crate::kernel::Slot::SkillOverrides,
+            super::skills::states_request(&state.info.cwd, &[], &names),
+        )) {
+            super::skills::adopt_states(&mut state, &json);
+        }
+    }
     state.transcript_on = kernel.state_root().is_some();
     state.kitty = guard.kitty_enabled();
     state.debug_keys = options.debug_keys;

@@ -358,6 +358,7 @@ pub struct RealKernel {
     worker: Option<Worker>,
     persisted: bool,
     login: *mut raw::metask_agentcore_login,
+    skill_query: Option<String>,
 }
 
 impl RealKernel {
@@ -385,6 +386,7 @@ impl RealKernel {
             worker: None,
             persisted: false,
             login: ptr::null_mut(),
+            skill_query: None,
         };
         let resume = kernel.config.resume_session_id.clone();
         kernel.persisted = resume.is_some();
@@ -531,6 +533,15 @@ impl RealKernel {
     }
 
     fn start_run(&mut self, kind: u32, text: &str) -> Result<(), String> {
+        self.start_run_with(kind, text, None)
+    }
+
+    fn start_run_with(
+        &mut self,
+        kind: u32,
+        text: &str,
+        skill: Option<super::SkillRun>,
+    ) -> Result<(), String> {
         if self.is_running() {
             return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
         }
@@ -549,6 +560,14 @@ impl RealKernel {
         let bridge = self.bridge.clone();
         let running = self.running.clone();
         let text = text.to_string();
+        let skill = skill.map(|run| {
+            let arguments = if run.values.is_empty() {
+                String::new()
+            } else {
+                serde_json::json!({ "values": run.values }).to_string()
+            };
+            (run.skill_id, run.catalog_revision, arguments)
+        });
         let max_turns = self.config.max_turns;
         let spawned = std::thread::Builder::new()
             .name(format!("agentcore-run-{run_id}"))
@@ -561,6 +580,11 @@ impl RealKernel {
                 input.kind_code = kind;
                 if kind == raw::METASK_AGENTCORE_RUN_INPUT_TEXT {
                     input.text = view(&text);
+                }
+                if let Some((skill_id, revision, arguments)) = &skill {
+                    input.skill_id = view(skill_id);
+                    input.catalog_revision = view(revision);
+                    input.arguments_json = view(arguments);
                 }
                 let mut options: raw::metask_agentcore_run_options_v1 =
                     unsafe { std::mem::zeroed() };
@@ -764,6 +788,7 @@ impl Kernel for RealKernel {
         self.session = self.create_session(None, None).map_err(|e| e.to_string())?;
         self.persisted = false;
         self.config.resume_session_id = None;
+        self.rebind_skills();
         Ok(())
     }
 
@@ -1124,9 +1149,18 @@ impl RealKernel {
                 if let Ok(mut slot) = self.bridge.session_id.lock() {
                     *slot = Some(id.clone());
                 }
+                self.rebind_skills();
                 Ok(Reply::Messages(self.read_session(id)))
             }
             Call::Goal(goal) => self.goal(goal),
+            Call::RunSkill(run) => {
+                self.start_run_with(raw::METASK_AGENTCORE_RUN_INPUT_SKILL, "", Some(run.clone()))
+                    .map_err(|detail| KernelError {
+                        status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                        detail,
+                    })?;
+                Ok(Reply::Done)
+            }
             Call::Json(slot, request) => self.slot_json(*slot, request).map(Reply::Json),
             Call::GoalContinue => {
                 self.start_run(raw::METASK_AGENTCORE_RUN_INPUT_GOAL_CONTINUATION, "")
@@ -1288,6 +1322,7 @@ impl RealKernel {
                 request,
             ),
             Slot::SkillCatalog => self.skill_catalog(request),
+            Slot::SkillBind => self.bind_skills(request),
             Slot::SkillOverrides => self.runtime_json(
                 self.api
                     .skill()
@@ -1413,6 +1448,18 @@ impl RealKernel {
     }
 
     fn skill_catalog(&mut self, request: &str) -> Result<String, KernelError> {
+        self.with_skill_catalog(request, |_, _, _| Ok(()))
+    }
+
+    fn with_skill_catalog(
+        &mut self,
+        request: &str,
+        then: impl FnOnce(
+            &mut Self,
+            *mut raw::metask_agentcore_skill_catalog,
+            &str,
+        ) -> Result<(), KernelError>,
+    ) -> Result<String, KernelError> {
         let invalid = |detail: String| KernelError {
             status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
             detail,
@@ -1470,12 +1517,64 @@ impl RealKernel {
                 error.as_mut_ptr(),
             )
         };
+        let text = buffer_text(&out);
+        let bound = if status == raw::METASK_AGENTCORE_STATUS_OK && !handle.is_null() {
+            then(self, handle, &text)
+        } else {
+            Ok(())
+        };
         if !handle.is_null() {
             let mut release_error = self.api.owned_buffer();
             unsafe { release(handle, release_error.as_mut_ptr()) };
         }
         check(status, &error)?;
-        Ok(buffer_text(&out))
+        bound?;
+        Ok(text)
+    }
+
+    fn rebind_skills(&mut self) {
+        if let Some(request) = self.skill_query.clone() {
+            let _ = self.bind_skills(&request);
+        }
+    }
+
+    fn bind_skills(&mut self, request: &str) -> Result<String, KernelError> {
+        let bind = self
+            .api
+            .skill()
+            .bind_policy()
+            .ok_or_else(|| Self::missing("skill bind_policy"))?;
+        let mut query: serde_json::Value = serde_json::from_str(request).unwrap_or_default();
+        query["workspace_home"] = serde_json::Value::String(String::new());
+        let query = query.to_string();
+        let session = self.session;
+        let bound_json = self.with_skill_catalog(&query, move |kernel, handle, json| {
+            let catalog: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+            let ids: Vec<String> = catalog["skills"]
+                .as_array()
+                .map(|skills| {
+                    skills
+                        .iter()
+                        .filter_map(|s| s["skill_id"].as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let views: Vec<raw::metask_agentcore_bytes_view_v1> =
+                ids.iter().map(|id| view(id)).collect();
+            let mut policy: raw::metask_agentcore_skill_policy_v1 = unsafe { std::mem::zeroed() };
+            policy.struct_size = size_of::<raw::metask_agentcore_skill_policy_v1>() as u32;
+            policy.granted_skill_ids = if views.is_empty() {
+                std::ptr::null()
+            } else {
+                views.as_ptr()
+            };
+            policy.granted_skill_id_count = views.len() as u64;
+            let mut error = kernel.api.owned_buffer();
+            let status = unsafe { bind(session, handle, &policy, error.as_mut_ptr()) };
+            check(status, &error)
+        })?;
+        self.skill_query = Some(request.to_string());
+        Ok(bound_json)
     }
 
     fn compact(&mut self) -> Result<super::CompactReport, KernelError> {

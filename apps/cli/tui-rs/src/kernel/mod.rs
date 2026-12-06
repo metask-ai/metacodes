@@ -148,7 +148,15 @@ pub enum Call {
     Resume(String),
     Goal(GoalCall),
     GoalContinue,
+    RunSkill(SkillRun),
     Json(Slot, String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillRun {
+    pub skill_id: String,
+    pub catalog_revision: String,
+    pub values: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -169,6 +177,7 @@ pub enum Slot {
     KgSync,
     SkillCatalog,
     SkillOverrides,
+    SkillBind,
     ProviderDescribe,
     Offers,
     ProviderRemove,
