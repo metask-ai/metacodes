@@ -151,6 +151,9 @@ the legacy App transcript starts at 1 in a new journal. A Run's lines run from i
 {"v":1,"type":"run_done","data":{"run_id":2,"trace_id":null,"stop_reason":"end_turn","error_name":null,"model_error":null}}
 ```
 
+- A `tool_result`'s `file_refs` entries name a file inside the workspace by
+  `workspace_path`, its path relative to the workspace root, and a file
+  outside it by `absolute_path`.
 - Every kernel event journaled while the Run is in progress has `run_id`
   after `type`, and `trace_id` when the submission had one. Events between
   Runs have neither: `session_lifecycle`, `config_changed` from a command
