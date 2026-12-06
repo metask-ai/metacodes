@@ -6,6 +6,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::view::color::DIM;
 use crate::view::color::Syntax;
+use crate::view::hyperlink;
 
 pub type Spans = Vec<Span<'static>>;
 
@@ -130,12 +131,13 @@ fn render_inline(text: &str, base: Style, syn: &Syntax, out: &mut Spans) {
             && markdown_link_target(target)
         {
             flush_plain!(i);
-            push(
-                out,
-                label,
-                syn.link
-                    .patch(Style::default().add_modifier(Modifier::UNDERLINED)),
-            );
+            let mut style = syn
+                .link
+                .patch(Style::default().add_modifier(Modifier::UNDERLINED));
+            if let Some(url) = link_url(target) {
+                style = style.underline_color(hyperlink::marker(&url));
+            }
+            push(out, label, style);
             base = Style::default();
             i = end;
             plain_start = i;
@@ -145,7 +147,12 @@ fn render_inline(text: &str, base: Style, syn: &Syntax, out: &mut Spans) {
             && let Some(close) = text[i + 1..].find('`').map(|p| p + i + 1)
         {
             flush_plain!(i);
-            push(out, &text[i + 1..close], DIM);
+            let code = &text[i + 1..close];
+            let style = match code_span_url(code) {
+                Some(url) => DIM.underline_color(hyperlink::marker(&url)),
+                None => DIM,
+            };
+            push(out, code, style);
             base = Style::default();
             i = close + 1;
             plain_start = i;
@@ -266,6 +273,94 @@ fn markdown_link_target(target: &str) -> bool {
         return false;
     }
     !strip_location(target).is_empty()
+}
+
+fn is_web_url(s: &str) -> bool {
+    s.starts_with("https://") || s.starts_with("http://")
+}
+
+fn is_absolute_path(path: &str) -> bool {
+    path.starts_with('/') || path.starts_with('\\') || is_drive_letter_path(path)
+}
+
+fn is_path_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || !c.is_ascii() || "._-/\\:+@~".contains(c)
+}
+
+fn push_file_url_path(path: &str, out: &mut String) {
+    if is_drive_letter_path(path) {
+        out.push('/');
+    }
+    for &c in path.as_bytes() {
+        if c == b'\\' {
+            out.push('/');
+        } else if c.is_ascii_alphanumeric() || b"-._~/:".contains(&c) {
+            out.push(c as char);
+        } else {
+            out.push_str(&format!("%{c:02X}"));
+        }
+    }
+}
+
+fn file_url(path: &str) -> Option<String> {
+    let mut out = String::from("file://");
+    if is_absolute_path(path) {
+        push_file_url_path(path, &mut out);
+        return Some(out);
+    }
+    let cwd = std::env::current_dir().ok()?;
+    let base = cwd.to_str()?;
+    push_file_url_path(base, &mut out);
+    if !base.ends_with('/') && !base.ends_with('\\') {
+        out.push('/');
+    }
+    let mut relative = path;
+    while let Some(rest) = relative.strip_prefix("./") {
+        relative = rest;
+    }
+    push_file_url_path(relative, &mut out);
+    Some(out)
+}
+
+pub fn link_url(target: &str) -> Option<String> {
+    if !markdown_link_target(target) {
+        return None;
+    }
+    if is_web_url(target) {
+        return Some(target.to_string());
+    }
+    file_url(strip_location(target))
+}
+
+pub fn code_span_url(code: &str) -> Option<String> {
+    if code.is_empty() || !code.chars().all(is_path_char) {
+        return None;
+    }
+    if is_web_url(code) {
+        return Some(code.to_string());
+    }
+    if code.starts_with('-') || code.starts_with('~') {
+        return None;
+    }
+    let path = strip_location(code);
+    if path.is_empty() || path.contains("://") {
+        return None;
+    }
+    if path.contains(':') && !is_drive_letter_path(path) {
+        return None;
+    }
+    let separator = path.rfind(['/', '\\']);
+    if separator.is_none() && path.len() == code.len() {
+        return None;
+    }
+    let base = match separator {
+        Some(sep) => &path[sep + 1..],
+        None => path,
+    };
+    if !is_absolute_path(path) && !base.contains('.') {
+        return None;
+    }
+    file_url(path)
 }
 
 fn classify_lang(lang: &str) -> LangKind {

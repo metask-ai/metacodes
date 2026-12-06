@@ -82,6 +82,7 @@ where
     state.debug_keys = options.debug_keys;
     state.verbose = options.verbose;
     state.in_tmux = std::env::var_os("TMUX").is_some();
+    state.hyperlinks = true;
     state.shift_newline = guard.kitty_enabled() && std::env::var_os("TMUX").is_none();
     state.verb_seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

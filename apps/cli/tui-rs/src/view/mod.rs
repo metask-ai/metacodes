@@ -1,5 +1,6 @@
 pub mod color;
 pub mod dialog;
+pub mod hyperlink;
 pub mod panel;
 pub mod theme;
 
@@ -97,6 +98,11 @@ pub fn layout(state: &UiState) -> Areas {
 }
 
 pub fn render(state: &UiState, frame: &mut Frame) {
+    render_body(state, frame);
+    hyperlink::apply(frame.buffer_mut(), state.hyperlinks);
+}
+
+fn render_body(state: &UiState, frame: &mut Frame) {
     let area = frame.area();
     let areas = layout(state);
     let buf = frame.buffer_mut();

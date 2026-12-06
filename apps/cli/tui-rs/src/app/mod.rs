@@ -231,6 +231,7 @@ pub struct UiState {
     pub tasks: Vec<TaskRow>,
     pub task_list_visible: bool,
     pub in_tmux: bool,
+    pub hyperlinks: bool,
 }
 
 impl UiState {
@@ -266,6 +267,7 @@ impl UiState {
             tasks: Vec::new(),
             task_list_visible: true,
             in_tmux: false,
+            hyperlinks: false,
         };
         state.push_banner();
         state
