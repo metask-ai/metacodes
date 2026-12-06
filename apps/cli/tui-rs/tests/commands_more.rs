@@ -300,6 +300,16 @@ fn status_and_config_show_the_session_status() {
         dir.path().join("config.json").display()
     );
     assert_eq!(last(&d).1, expected);
+    d.state.info.preset = Some("work (from --preset)".into());
+    send(&mut d, "/status");
+    assert!(
+        last(&d).1.starts_with(
+            "Status\n  Model:       claude-x\n  Preset:      work (from --preset)\n  Provider:    metask\n"
+        ),
+        "{}",
+        last(&d).1
+    );
+    d.state.info.preset = None;
     std::fs::write(dir.path().join("config.json"), "{}").unwrap();
     send(&mut d, "/config");
     assert!(
