@@ -6,6 +6,7 @@ const test_integrity = @import("metacodes-coding").core.test_integrity;
 const stall_gate = @import("metacodes-coding").core.stall_gate;
 const delivery_cadence = @import("metacodes-coding").core.delivery_cadence;
 const model_tiers = @import("metacodes-ai").api.model_tiers;
+const command_name = @import("metacodes-base").util.command_name;
 
 pub const Cadence = struct {
     observe: bool = false,
@@ -53,6 +54,7 @@ pub const RunPolicy = struct {
     model_tiers: ?model_tiers.ProviderTiers = null,
     configured_mcp: bool = false,
     request_overrides: RequestOverrides = .{},
+    host_command: ?[]const u8 = null,
 };
 
 pub const Error = error{ OutOfMemory, InvalidRunPolicy };
@@ -80,6 +82,7 @@ pub const Owned = struct {
         }
         if (owned.policy.rsi_policy) |path| owned.policy.rsi_policy = try arena.dupe(u8, path);
         if (owned.policy.request_overrides.prompt_cache_key) |key| owned.policy.request_overrides.prompt_cache_key = try arena.dupe(u8, key);
+        if (owned.policy.host_command) |name| owned.policy.host_command = try arena.dupe(u8, name);
         if (owned.policy.model_tiers) |*tiers| {
             inline for (.{ &tiers.low, &tiers.mid, &tiers.high }) |spec| {
                 if (spec.model) |model| spec.model = try arena.dupe(u8, model);
@@ -103,6 +106,7 @@ pub const Problem = enum {
     model_tiers,
     rsi_policy,
     request_overrides,
+    host_command,
 
     pub fn field(self: Problem) []const u8 {
         return switch (self) {
@@ -114,6 +118,7 @@ pub const Problem = enum {
             .model_tiers => "model_tiers",
             .rsi_policy => "rsi_policy",
             .request_overrides => "request_overrides",
+            .host_command => "host_command",
         };
     }
 };
@@ -137,6 +142,7 @@ pub fn firstProblem(policy: RunPolicy) ?Problem {
     if (overrides.top_p) |value| if (!std.math.isFinite(value) or value < 0 or value > 1) return .request_overrides;
     if (overrides.max_tokens) |value| if (value == 0) return .request_overrides;
     if (overrides.prompt_cache_key) |key| if (key.len == 0) return .request_overrides;
+    if (policy.host_command) |name| if (name.len > 0 and !command_name.isCommandName(name)) return .host_command;
     if (policy.model_tiers) |tiers| {
         for ([_]model_tiers.TierSpec{ tiers.low, tiers.mid, tiers.high }) |spec| {
             if (spec.model) |model| if (std.mem.trim(u8, model, " \t\r\n").len == 0) return .model_tiers;
@@ -189,4 +195,13 @@ test "delivery cadence thresholds that do not rise are refused" {
 test "an empty policy and a complete one have no problem" {
     try std.testing.expectEqual(@as(?Problem, null), firstProblem(.{}));
     try std.testing.expectEqual(@as(?Problem, null), firstProblem(.{ .cost_budget_usd = 1, .check_gate = .{ .command = "make test", .mode = .enforce }, .isolated_verifier = .{ .mode = .observe }, .learning_turn = .{ .mode = .enforce } }));
+}
+
+test "a host command is a bare command name of at most 64 bytes, and an empty one names nothing" {
+    for ([_][]const u8{ "metacodes", "metacodes-dev", "mc_2.1+x", "", "a" ** command_name.max_len }) |name| {
+        try std.testing.expectEqual(@as(?Problem, null), firstProblem(.{ .host_command = name }));
+    }
+    for ([_][]const u8{ "-metacodes", ".metacodes", "bin/metacodes", "meta codes", "metacodes`", "a" ** (command_name.max_len + 1) }) |name| {
+        try std.testing.expectEqual(Problem.host_command, firstProblem(.{ .host_command = name }).?);
+    }
 }

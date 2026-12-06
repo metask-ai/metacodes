@@ -24784,6 +24784,48 @@ test "L2 run policy: project_instructions puts the workspace's CLAUDE.md chain i
     try std.testing.expect(std.mem.indexOf(u8, try firstReminder(body), "PROJECT_RULE_MARKER") != null);
 }
 
+test "L2 run policy: host_command names the Host's command in the system prompt as the CLI does; absent or empty, the prompt is byte for byte the same; an invalid name is refused" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Read")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    const control = fixture.api.sessionControl();
+
+    _ = try host.run("first");
+    const absent = server.requestAt(0).?.jsonField("system").?;
+    try std.testing.expect(std.mem.indexOf(u8, absent, "Your command is") == null);
+
+    const empty = try expectProviderOk(&fixture, try sessionJson(&fixture, control.setRunPolicy(), host.session, "{\"host_command\":\"\"}"));
+    try std.testing.expectEqualStrings("", empty.get("host_command").?.string);
+    _ = try host.run("second");
+    try std.testing.expectEqualStrings(absent, server.requestAt(1).?.jsonField("system").?);
+
+    const named = try expectProviderOk(&fixture, try sessionJson(&fixture, control.setRunPolicy(), host.session, "{\"host_command\":\"metacodes-dev\"}"));
+    try std.testing.expectEqualStrings("metacodes-dev", named.get("host_command").?.string);
+    _ = try host.run("third");
+    const with_command = server.requestAt(2).?.jsonField("system").?;
+    try std.testing.expect(std.mem.indexOf(u8, with_command, "Your command is `metacodes-dev`: use it for anything about yourself (`metacodes-dev --help`).") != null);
+    try std.testing.expect(std.mem.indexOf(u8, with_command, "`metacodes-dev mcp add <name> <url>`") != null);
+
+    for ([_][]const u8{ "{\"host_command\":\"-x\"}", "{\"host_command\":\".x\"}", "{\"host_command\":\"bin/metacodes\"}", "{\"host_command\":\"meta codes\"}", "{\"host_command\":\"" ++ "a" ** 65 ++ "\"}" }) |request| {
+        const refused = try expectProviderRefusal(&fixture, try sessionJson(&fixture, control.setRunPolicy(), host.session, request), wire.STATUS_INVALID_ARGUMENT, "invalid_run_policy");
+        try std.testing.expectEqualStrings("host_command", refused.get("problem").?.string);
+    }
+    _ = try host.run("fourth");
+    try std.testing.expectEqualStrings(with_command, server.requestAt(3).?.jsonField("system").?);
+}
+
 test "L2 task tools: an unknown built-in is refused before publishing a Runtime" {
     const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));

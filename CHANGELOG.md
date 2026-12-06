@@ -12,11 +12,10 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
-- **AgentCore: a teammate in its own worktree has the lead's skills and
-  configured MCP servers.** A Session opened in a git worktree of the lead's
-  repository can bind the lead's Skill catalog and use the lead's configured
-  MCP connections, as a CLI teammate in a worktree loads both (not yet on
-  Windows)
+- **AgentCore: a teammate in its own worktree has the lead's skills.** A
+  Session opened in a git worktree of the lead's repository can bind the
+  lead's Skill catalog (not yet on Windows). The lead's configured MCP
+  servers stay the lead's: they run in the lead's checkout
   ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **AgentCore: the permission mode can change during a Run.** A Host calls
   `update_permission_mode` while the agent works, as Shift+Tab does in the CLI,
