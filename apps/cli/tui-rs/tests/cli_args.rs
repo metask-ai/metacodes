@@ -8,12 +8,18 @@ use std::time::Instant;
 
 fn run(args: &[&str]) -> (i32, String, String) {
     let home = tempfile::tempdir().expect("home");
+    run_with_home(Some(home.path().as_os_str()), args)
+}
+
+fn run_with_home(home: Option<&std::ffi::OsStr>, args: &[&str]) -> (i32, String, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_metacodes-tui"));
     command
         .args(args)
         .env_clear()
-        .env("HOME", home.path())
         .env("PATH", std::env::var("PATH").unwrap_or_default());
+    if let Some(home) = home {
+        command.env("HOME", home);
+    }
     #[cfg(feature = "kernel")]
     command.envs(kernel_support::bundle_tools_env());
     let mut child = command
@@ -121,13 +127,49 @@ fn without_the_kernel_a_plain_start_points_at_the_fake_modes() {
 
 #[cfg(feature = "kernel")]
 #[test]
-fn a_real_start_without_a_state_root_says_what_it_needs() {
-    let (code, _, err) = run(&[]);
-    assert_eq!(code, 2);
-    assert_eq!(
-        err,
-        "metacodes-tui: --state-dir or METACODES_HOME is required\n"
+fn a_real_start_without_any_state_root_or_home_says_what_it_needs() {
+    for home in [None, Some(std::ffi::OsStr::new(""))] {
+        let (code, _, err) = run_with_home(home, &[]);
+        assert_eq!(code, 2);
+        assert_eq!(
+            err,
+            "metacodes-tui: --state-dir, METACODES_HOME or HOME is required\n"
+        );
+    }
+}
+
+#[cfg(feature = "kernel")]
+#[test]
+fn a_real_start_without_a_state_root_uses_dot_metacodes_in_home() {
+    let home = tempfile::tempdir().expect("home");
+    let (code, out, err) = run_with_home(Some(home.path().as_os_str()), &["--preset", "nope"]);
+    assert_eq!(code, 2, "{out}{err}");
+    let config = home.path().join(".metacodes").join("config.json");
+    assert!(
+        err.contains(&format!("{} defines no presets", config.display())),
+        "{err}"
     );
+}
+
+#[test]
+fn the_state_root_prefers_the_flag_then_the_environment_then_home() {
+    use metacodes_tui::kernel::state_root_from;
+    use std::path::PathBuf;
+    let some = |s: &str| Some(std::ffi::OsString::from(s));
+    assert_eq!(
+        state_root_from(some("/f"), some("/e"), some("/h")),
+        Some(PathBuf::from("/f"))
+    );
+    assert_eq!(
+        state_root_from(some(""), some("/e"), some("/h")),
+        Some(PathBuf::from("/e"))
+    );
+    assert_eq!(
+        state_root_from(None, some(""), some("/h")),
+        Some(PathBuf::from("/h/.metacodes"))
+    );
+    assert_eq!(state_root_from(None, None, some("")), None);
+    assert_eq!(state_root_from(None, None, None), None);
 }
 
 #[cfg(feature = "kernel")]

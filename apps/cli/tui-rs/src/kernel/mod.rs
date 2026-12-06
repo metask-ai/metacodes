@@ -381,9 +381,23 @@ pub const CLI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 pub const CLI_PROGRAM: &str = "metacodes";
 
+pub const DEFAULT_STATE_DIR: &str = ".metacodes";
+
 pub fn install_dir_of(exe: &std::path::Path) -> Option<std::path::PathBuf> {
     let dir = exe.canonicalize().ok()?.parent()?.to_path_buf();
     dir.join(CLI_PROGRAM).is_file().then_some(dir)
+}
+
+pub fn state_root_from(
+    flag: Option<std::ffi::OsString>,
+    env: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    let given = |v: Option<std::ffi::OsString>| v.filter(|d| !d.is_empty());
+    given(flag)
+        .or_else(|| given(env))
+        .map(std::path::PathBuf::from)
+        .or_else(|| given(home).map(|h| std::path::Path::new(&h).join(DEFAULT_STATE_DIR)))
 }
 
 pub fn install_dir() -> Option<std::path::PathBuf> {

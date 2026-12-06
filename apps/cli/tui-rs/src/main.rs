@@ -306,13 +306,12 @@ fn run_kernel(args: Args) -> ExitCode {
         }
     };
     let hint_state_dir = args.state_dir.clone();
-    let Some(state_dir) = args
-        .state_dir
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("METACODES_HOME").map(PathBuf::from))
-        .filter(|d| !d.as_os_str().is_empty())
-    else {
-        eprintln!("metacodes-tui: --state-dir or METACODES_HOME is required");
+    let Some(state_dir) = metacodes_tui::kernel::state_root_from(
+        args.state_dir.map(Into::into),
+        std::env::var_os("METACODES_HOME"),
+        std::env::var_os("HOME"),
+    ) else {
+        eprintln!("metacodes-tui: --state-dir, METACODES_HOME or HOME is required");
         return ExitCode::from(2);
     };
     let state_dir = if state_dir.is_absolute() {
