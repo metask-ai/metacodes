@@ -66,7 +66,7 @@ fn catalog() -> String {
 
 fn picker(current: Option<&str>) -> Picker {
     let mut p = Picker::open(current.map(str::to_string), None);
-    p.adopt(Some(parse_offers(&catalog())));
+    p.adopt(Ok(parse_offers(&catalog())));
     p
 }
 
@@ -373,14 +373,15 @@ fn an_unreadable_list_says_so() {
     let mut p = Picker::open(None, None);
     let lines = text(&view::model_picker::lines(&p, 80));
     assert!(lines[0].starts_with("  Model (loading)"), "{lines:#?}");
-    p.adopt(None);
+    p.adopt(Err("CoreError: offline".into()));
     let lines = text(&view::model_picker::lines(&p, 80));
     assert!(
         lines[0].starts_with("  Model (catalog unavailable)"),
         "{lines:#?}"
     );
     assert_eq!(lines[1], "  the model list could not be read");
-    assert_eq!(lines[2], "  esc cancel");
+    assert_eq!(lines[2], "  CoreError: offline");
+    assert_eq!(lines[3], "  esc cancel");
 }
 
 fn long_catalog() -> String {
@@ -411,7 +412,7 @@ fn long_catalog() -> String {
 fn a_long_list_folds_behind_all_models_and_esc_closes_it_first() {
     let mut p = Picker::open(Some("m1".into()), None);
     p.set_page_rows(50);
-    p.adopt(Some(parse_offers(&long_catalog())));
+    p.adopt(Ok(parse_offers(&long_catalog())));
     let shown = labels_long(&p);
     assert_eq!(
         shown[..4],
@@ -452,7 +453,7 @@ fn a_long_list_folds_behind_all_models_and_esc_closes_it_first() {
 fn a_scrolled_window_keeps_its_provider_heading_on_top() {
     let mut p = Picker::open(Some("m1".into()), None);
     p.set_page_rows(6);
-    p.adopt(Some(parse_offers(&long_catalog())));
+    p.adopt(Ok(parse_offers(&long_catalog())));
     p.on_key(Key::End);
     assert_eq!(p.on_key(Key::Enter), Outcome::Redraw);
     p.on_key(Key::End);

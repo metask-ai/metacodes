@@ -12,6 +12,7 @@ pub const FEATURES: [(&str, u64); 5] = [
 
 pub const ALL: u64 = 31;
 pub const TEAMWORK: u64 = 2;
+pub const EXECUTE_CODE: u64 = 1;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Setting {

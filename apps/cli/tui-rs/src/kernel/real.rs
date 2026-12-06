@@ -42,17 +42,89 @@ pub fn max_turns_from(value: Option<&str>) -> u32 {
         .unwrap_or(DEFAULT_MAX_TURNS)
 }
 
+pub fn kernel_log(verbose: bool, stderr_is_terminal: bool) -> KernelLog {
+    match (stderr_is_terminal, verbose) {
+        (true, _) => KernelLog::Suppressed,
+        (false, true) => KernelLog::Verbose,
+        (false, false) => KernelLog::Stderr,
+    }
+}
+
+pub fn kg_service(
+    named: Option<std::ffi::OsString>,
+    path: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let program = PathBuf::from(named.unwrap_or_else(|| "metacodes".into()));
+    if program.is_absolute() {
+        return program.is_file().then_some(program);
+    }
+    if program.components().count() > 1 {
+        return None;
+    }
+    std::env::split_paths(&path?)
+        .map(|dir| dir.join(&program))
+        .find(|candidate| candidate.is_absolute() && candidate.is_file())
+}
+
 pub fn cost_budget_from(value: Option<&str>) -> Option<f64> {
     value
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|b| *b > 0.0)
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SessionSwitches {
+    pub project_instructions: bool,
+    pub background_job_notifications: bool,
+    pub session_start_date: bool,
+    pub configured_mcp: bool,
+    pub defer_mcp_tools: bool,
+    pub model_tiers: Option<serde_json::Value>,
+}
+
+impl SessionSwitches {
+    pub fn cli() -> Self {
+        SessionSwitches {
+            project_instructions: true,
+            background_job_notifications: true,
+            session_start_date: true,
+            configured_mcp: true,
+            defer_mcp_tools: true,
+            model_tiers: None,
+        }
+    }
+}
+
 pub fn run_policy_request(
     budget: Option<f64>,
     overrides: &super::RequestOverrides,
 ) -> Option<String> {
+    policy_request(budget, overrides, &SessionSwitches::default())
+}
+
+pub fn policy_request(
+    budget: Option<f64>,
+    overrides: &super::RequestOverrides,
+    switches: &SessionSwitches,
+) -> Option<String> {
     let mut request = serde_json::Map::new();
+    for (name, on) in [
+        ("project_instructions", switches.project_instructions),
+        (
+            "background_job_notifications",
+            switches.background_job_notifications,
+        ),
+        ("session_start_date", switches.session_start_date),
+        ("configured_mcp", switches.configured_mcp),
+        ("defer_mcp_tools", switches.defer_mcp_tools),
+    ] {
+        if on {
+            request.insert(name.into(), serde_json::Value::Bool(true));
+        }
+    }
+    if let Some(tiers) = &switches.model_tiers {
+        request.insert("model_tiers".into(), tiers.clone());
+    }
     if let Some(budget) = budget {
         request.insert("cost_budget_usd".into(), serde_json::json!(budget));
     }
@@ -133,6 +205,19 @@ pub struct RealConfig {
     pub startup: Option<crate::route::start::StartInput>,
     pub route: Option<crate::route::Route>,
     pub additional_dirs: Vec<String>,
+    pub switches: SessionSwitches,
+    pub full_tools: bool,
+    pub progress_updates: bool,
+    pub kernel_log: KernelLog,
+    pub kg_service: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum KernelLog {
+    #[default]
+    Suppressed,
+    Stderr,
+    Verbose,
 }
 
 impl RealConfig {
@@ -166,6 +251,33 @@ impl RealConfig {
             startup: None,
             route: None,
             additional_dirs: Vec::new(),
+            switches: SessionSwitches::default(),
+            full_tools: false,
+            progress_updates: false,
+            kernel_log: KernelLog::Suppressed,
+            kg_service: None,
+        }
+    }
+
+    pub fn cli_session(&mut self) {
+        self.full_tools = true;
+        self.switches = SessionSwitches::cli();
+        self.progress_updates = true;
+    }
+
+    pub fn builtins(&self) -> Vec<String> {
+        if self.full_tools {
+            cli_tools(self.preview)
+        } else {
+            self.builtin_tools.clone()
+        }
+    }
+
+    pub fn selected(&self) -> Vec<String> {
+        if self.full_tools {
+            cli_tools(self.preview)
+        } else {
+            self.allowed_tools.clone()
         }
     }
 
@@ -176,6 +288,7 @@ impl RealConfig {
     ) -> Self {
         let mut config = RealConfig::new(state_dir, workspace_root, String::new(), String::new());
         config.startup = Some(input);
+        config.cli_session();
         config
     }
 }
@@ -194,6 +307,62 @@ pub const DEFAULT_TOOLS: [&str; 10] = [
     "WebFetch",
     "AskUserQuestion",
 ];
+
+pub const CLI_TOOLS: [&str; 38] = [
+    "Read",
+    "Write",
+    "Edit",
+    "ApplyPatch",
+    "Glob",
+    "Grep",
+    "CodeMap",
+    "FindSymbol",
+    "Bash",
+    "BashOutput",
+    "KillShell",
+    "Monitor",
+    "NotebookEdit",
+    "EnterWorktree",
+    "ExitWorktree",
+    "ListMcpResourcesTool",
+    "ReadMcpResourceTool",
+    "PushNotification",
+    "WebFetch",
+    "WebSearch",
+    "AskUserQuestion",
+    "KgRemember",
+    "KgRecall",
+    "KgContext",
+    "FormalAuditTask",
+    "TaskCreate",
+    "TaskGet",
+    "TaskList",
+    "TaskUpdate",
+    "TaskStop",
+    "TaskOutput",
+    "Task",
+    "TaskBatch",
+    "Agent",
+    "ToolSearch",
+    "CallTool",
+    "ScheduleWakeup",
+    "CronCreate",
+];
+
+pub const CRON_TOOLS: [&str; 4] = ["CronCreate", "CronDelete", "CronList", "ScheduleWakeup"];
+
+pub fn cli_tools(preview: u64) -> Vec<String> {
+    let mut tools: Vec<String> = CLI_TOOLS.iter().map(|t| t.to_string()).collect();
+    for cron in CRON_TOOLS {
+        if !tools.iter().any(|t| t == cron) {
+            tools.push(cron.to_string());
+        }
+    }
+    if preview & crate::app::preview::EXECUTE_CODE != 0 {
+        tools.push("ExecuteCode".to_string());
+    }
+    tools
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelError {
@@ -388,10 +557,14 @@ fn check(status: u32, diagnostic: &sys::OwnedBuffer) -> Result<(), KernelError> 
 struct RuntimeHandle {
     api: sys::Api,
     raw: *mut raw::metask_agentcore_runtime,
+    leak: bool,
 }
 
 impl Drop for RuntimeHandle {
     fn drop(&mut self) {
+        if self.leak {
+            return;
+        }
         let mut diagnostic = self.api.owned_buffer();
         if let Some(destroy) = self.api.runtime().destroy() {
             unsafe { destroy(self.raw, diagnostic.as_mut_ptr()) };
@@ -419,6 +592,11 @@ pub struct RealKernel {
     skill_query: Option<String>,
     interview: Option<JoinHandle<()>>,
     binding: Option<Binding>,
+    teamwork_request: Option<String>,
+    hooks: Option<Result<String, String>>,
+    mcp_connected: bool,
+    alerts: Vec<String>,
+    problems: super::ConfigProblems,
 }
 
 struct Binding {
@@ -459,6 +637,11 @@ impl RealKernel {
             skill_query: None,
             interview: None,
             binding: None,
+            teamwork_request: None,
+            hooks: None,
+            mcp_connected: false,
+            alerts: Vec::new(),
+            problems: super::ConfigProblems::default(),
         };
         if let Some(input) = kernel.config.startup.take() {
             let chosen =
@@ -483,24 +666,135 @@ impl RealKernel {
         let resume = kernel.config.resume_session_id.clone();
         kernel.persisted = resume.is_some();
         let fresh = kernel.config.new_session_id.clone();
+        kernel.connect_mcp();
         kernel.session = kernel.create_session(resume.as_deref(), fresh.as_deref())?;
         if let Some(id) = resume.or(fresh) {
             *kernel.bridge.session_id.lock().unwrap() = Some(id);
         }
         kernel.prepare_session()?;
+        kernel.startup_alerts();
         Ok(kernel)
+    }
+
+    fn startup_alerts(&mut self) {
+        if !self.config.full_tools {
+            return;
+        }
+        let cwd = self.config.workspace_root.display().to_string();
+        if let Some(call) = self.api.kg().status()
+            && let Ok(text) =
+                self.runtime_json(call, &serde_json::json!({ "cwd": cwd }).to_string())
+            && let Some(line) =
+                super::kg_banner_line(&serde_json::from_str(&text).unwrap_or_default())
+        {
+            self.alerts.push(line);
+        }
+        let mut problems = super::ConfigProblems::default();
+        if let Some(Ok(report)) = &self.hooks {
+            let value: serde_json::Value = serde_json::from_str(report).unwrap_or_default();
+            problems.hooks = value["problems"].as_array().map_or(0, Vec::len);
+        }
+        if let Some(call) = self.api.agents().list()
+            && let Ok(text) = self.runtime_json(
+                call,
+                &serde_json::json!({ "workspace_root": cwd }).to_string(),
+            )
+        {
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            problems.agents = value["load_failures"].as_array().map_or(0, Vec::len)
+                + value["agents"].as_array().map_or(0, |agents| {
+                    agents
+                        .iter()
+                        .filter(|a| a["missing_description"].as_bool() == Some(true))
+                        .count()
+                });
+        }
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from);
+        if let Some(request) =
+            crate::app::skills::catalog_request(&cwd, home.as_deref(), Some(&self.config.state_dir))
+            && let Ok(text) = self.skill_catalog(&request)
+        {
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            problems.skills = value["issues"].as_array().map_or(0, Vec::len);
+        }
+        self.problems = problems;
+        if let Some(summary) = problems.summary() {
+            self.alerts
+                .push(format!("{}{summary}", super::CONFIG_PROBLEMS_PREFIX));
+        }
     }
 
     fn prepare_session(&mut self) -> Result<(), KernelError> {
         self.apply_route()?;
         self.apply_directories()?;
+        self.load_hooks();
         self.apply_run_policy()
     }
 
+    fn load_hooks(&mut self) {
+        if !self.config.full_tools {
+            return;
+        }
+        let Some(call) = self.api.session_control().reload_hooks() else {
+            return;
+        };
+        self.hooks = Some(self.session_json(call, "{}").map_err(|e| e.to_string()));
+    }
+
+    fn connect_mcp(&mut self) {
+        if !self.config.switches.configured_mcp {
+            return;
+        }
+        let root = self.config.workspace_root.display().to_string();
+        let request = serde_json::json!({ "workspace_root": root, "cwd": root }).to_string();
+        let connected = match self.api.mcp().connect_configured() {
+            Some(call) => self.runtime_json(call, &request).is_ok(),
+            None => false,
+        };
+        self.mcp_connected = connected;
+    }
+
+    fn model_tiers(&self) -> Option<serde_json::Value> {
+        let route = self.config.route.as_ref()?;
+        let call = self.api.models().resolve_selection()?;
+        let mut tiers = serde_json::Map::new();
+        for tier in ["low", "mid", "high"] {
+            let request =
+                serde_json::json!({ "input": tier, "provider": route.provider }).to_string();
+            let Ok(text) = self.runtime_json(call, &request) else {
+                continue;
+            };
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            let model = value["model"].as_str().filter(|m| !m.trim().is_empty());
+            let Some(model) = model else {
+                continue;
+            };
+            let mut entry = serde_json::json!({ "model": model });
+            if let Some(effort) = value["effort"].as_str().filter(|e| !e.is_empty()) {
+                entry["effort"] = serde_json::Value::String(effort.to_string());
+            }
+            tiers.insert(tier.into(), entry);
+        }
+        (!tiers.is_empty()).then_some(serde_json::Value::Object(tiers))
+    }
+
+    pub fn policy(&self) -> Option<String> {
+        let mut switches = self.config.switches.clone();
+        switches.configured_mcp = switches.configured_mcp && self.mcp_connected;
+        if switches.model_tiers.is_none() && self.config.full_tools {
+            switches.model_tiers = self.model_tiers();
+        }
+        policy_request(
+            self.config.cost_budget_usd,
+            &self.config.request_overrides,
+            &switches,
+        )
+    }
+
     fn apply_run_policy(&mut self) -> Result<(), KernelError> {
-        let Some(request) =
-            run_policy_request(self.config.cost_budget_usd, &self.config.request_overrides)
-        else {
+        let Some(request) = self.policy() else {
             return Ok(());
         };
         let call = self
@@ -622,7 +916,8 @@ impl RealKernel {
     ) -> Result<*mut raw::metask_agentcore_session, KernelError> {
         let cfg = &self.config;
         let workspace = cfg.workspace_root.display().to_string();
-        let tool_views: Vec<_> = cfg.allowed_tools.iter().map(|t| view(t)).collect();
+        let selected = cfg.selected();
+        let tool_views: Vec<_> = selected.iter().map(|t| view(t)).collect();
         let mode = sys::permission_mode_code(&cfg.permission_mode).ok_or(KernelError {
             status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
             detail: format!("unknown permission mode {}", cfg.permission_mode),
@@ -696,15 +991,37 @@ impl RealKernel {
         Ok(session)
     }
 
-    fn destroy_session(&mut self) {
+    fn destroy_session(&mut self) -> Result<(), KernelError> {
         if self.session.is_null() {
-            return;
+            return Ok(());
         }
         let mut diagnostic = self.api.owned_buffer();
-        if let Some(destroy) = self.api.session().destroy() {
-            unsafe { destroy(self.session, diagnostic.as_mut_ptr()) };
-        }
+        let Some(destroy) = self.api.session().destroy() else {
+            return Err(Self::missing("session destroy"));
+        };
+        let status = unsafe { destroy(self.session, diagnostic.as_mut_ptr()) };
+        check(status, &diagnostic)?;
         self.session = ptr::null_mut();
+        Ok(())
+    }
+
+    fn replace_session(
+        &mut self,
+        fresh: *mut raw::metask_agentcore_session,
+    ) -> Result<(), KernelError> {
+        let previous = self.session;
+        match self.destroy_session() {
+            Ok(()) => {
+                self.session = fresh;
+                Ok(())
+            }
+            Err(err) => {
+                self.session = fresh;
+                let _ = self.destroy_session();
+                self.session = previous;
+                Err(err)
+            }
+        }
     }
 
     fn join_interview(&mut self) {
@@ -951,8 +1268,28 @@ fn create_runtime(api: sys::Api, config: &RealConfig) -> Result<RuntimeHandle, K
     let state_dir = config.state_dir.display().to_string();
     let mut settings: raw::metask_agentcore_runtime_settings_v1 = unsafe { std::mem::zeroed() };
     settings.struct_size = size_of::<raw::metask_agentcore_runtime_settings_v1>() as u32;
-    settings.log_level_code = raw::METASK_AGENTCORE_LOG_LEVEL_FROM_ENVIRONMENT;
-    settings.log_stderr_code = raw::METASK_AGENTCORE_LOG_STDERR_SUPPRESSED;
+    let (level, stderr) = match config.kernel_log {
+        KernelLog::Suppressed => (
+            raw::METASK_AGENTCORE_LOG_LEVEL_FROM_ENVIRONMENT,
+            raw::METASK_AGENTCORE_LOG_STDERR_SUPPRESSED,
+        ),
+        KernelLog::Stderr => (
+            raw::METASK_AGENTCORE_LOG_LEVEL_FROM_ENVIRONMENT,
+            raw::METASK_AGENTCORE_LOG_STDERR_ALLOWED,
+        ),
+        KernelLog::Verbose => (
+            raw::METASK_AGENTCORE_LOG_LEVEL_INFO,
+            raw::METASK_AGENTCORE_LOG_STDERR_ALLOWED,
+        ),
+    };
+    settings.log_level_code = level;
+    settings.log_stderr_code = stderr;
+    let kg_service = config
+        .kg_service
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    settings.kg_service_executable = view(&kg_service);
     settings.state_dir = view(&state_dir);
     settings.signal_policy_code = raw::METASK_AGENTCORE_SIGNAL_POLICY_SIGPIPE_IGNORED;
     settings.telemetry_code = raw::METASK_AGENTCORE_TELEMETRY_OFF;
@@ -980,7 +1317,8 @@ fn create_runtime(api: sys::Api, config: &RealConfig) -> Result<RuntimeHandle, K
         settings.model_prices = prices.as_ptr();
         settings.model_price_count = prices.len() as u64;
     }
-    let tool_views: Vec<_> = config.builtin_tools.iter().map(|t| view(t)).collect();
+    let builtins = config.builtins();
+    let tool_views: Vec<_> = builtins.iter().map(|t| view(t)).collect();
     let mut runtime_config: raw::metask_agentcore_runtime_config_v1 = unsafe { std::mem::zeroed() };
     runtime_config.struct_size = size_of::<raw::metask_agentcore_runtime_config_v1>() as u32;
     runtime_config.builtin_tools = if tool_views.is_empty() {
@@ -991,6 +1329,7 @@ fn create_runtime(api: sys::Api, config: &RealConfig) -> Result<RuntimeHandle, K
     runtime_config.builtin_tool_count = tool_views.len() as u64;
     runtime_config.settings = &settings;
     runtime_config.preview = config.preview;
+    runtime_config.progress_updates = u64::from(config.progress_updates);
     let create = api.runtime().create().ok_or(KernelError {
         status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
         detail: "runtime create slot missing".into(),
@@ -1006,7 +1345,11 @@ fn create_runtime(api: sys::Api, config: &RealConfig) -> Result<RuntimeHandle, K
         )
     };
     check(status, &diagnostic)?;
-    Ok(RuntimeHandle { api, raw: runtime })
+    Ok(RuntimeHandle {
+        api,
+        raw: runtime,
+        leak: false,
+    })
 }
 
 pub fn spawn_locked(command: &mut Command) -> std::io::Result<Child> {
@@ -1051,6 +1394,8 @@ impl Kernel for RealKernel {
                 .as_ref()
                 .map(|b| b.notices.clone())
                 .unwrap_or_default(),
+            banner_alerts: self.alerts.clone(),
+            config_problems: self.problems.summary(),
         }
     }
 
@@ -1153,11 +1498,12 @@ impl Kernel for RealKernel {
             return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
         }
         self.join_worker();
-        self.destroy_session();
+        self.join_interview();
+        let fresh = self.create_session(None, None).map_err(|e| e.to_string())?;
+        self.replace_session(fresh).map_err(|e| e.to_string())?;
         if let Ok(mut slot) = self.bridge.session_id.lock() {
             slot.take();
         }
-        self.session = self.create_session(None, None).map_err(|e| e.to_string())?;
         self.prepare_session().map_err(|e| e.to_string())?;
         self.persisted = false;
         self.config.resume_session_id = None;
@@ -1207,16 +1553,28 @@ impl Kernel for RealKernel {
         (status == raw::METASK_AGENTCORE_STATUS_OK).then(|| buffer_text(&out))
     }
 
-    fn agent_output(&mut self, id: &str) -> Option<String> {
-        let call = self.api.jobs().describe()?;
+    fn agent_output(&mut self, id: &str) -> Result<String, String> {
+        let call = self
+            .api
+            .jobs()
+            .describe()
+            .ok_or_else(|| Self::missing("jobs describe").to_string())?;
         let request = serde_json::json!({"kind": "agent", "id": id, "max_output_bytes": 16384});
-        let text = self.json_call(call, &request.to_string()).ok()?;
-        let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-        value["output"]["tail"].as_str().map(str::to_string)
+        let text = self.json_call(call, &request.to_string())?;
+        let value: serde_json::Value =
+            serde_json::from_str(&text).map_err(|_| "InvalidResponse".to_string())?;
+        Ok(value["output"]["tail"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string())
     }
 
-    fn model_offers(&mut self) -> Option<String> {
-        let call = self.api.models().list_offers()?;
+    fn model_offers(&mut self) -> Result<String, String> {
+        let call = self
+            .api
+            .models()
+            .list_offers()
+            .ok_or_else(|| Self::missing("list_offers").to_string())?;
         let mut out = self.api.owned_buffer();
         let mut error = self.api.owned_buffer();
         let status = unsafe {
@@ -1227,7 +1585,9 @@ impl Kernel for RealKernel {
                 error.as_mut_ptr(),
             )
         };
-        (status == raw::METASK_AGENTCORE_STATUS_OK).then(|| buffer_text(&out))
+        check(status, &error)
+            .map(|()| buffer_text(&out))
+            .map_err(|e| e.to_string())
     }
 
     fn cancel_agent(&mut self, id: &str) -> Result<(), String> {
@@ -1312,8 +1672,16 @@ impl Drop for RealKernel {
         let _ = self.abort_run();
         self.bridge.cancel_pending();
         self.join_worker();
-        self.join_interview();
-        self.destroy_session();
+        if let Some(handle) = self.interview.take() {
+            if !handle.is_finished() {
+                std::mem::forget(handle);
+                std::mem::forget(self.teamwork_request.take());
+                self.runtime.leak = true;
+                return;
+            }
+            let _ = handle.join();
+        }
+        let _ = self.destroy_session();
     }
 }
 
@@ -1515,9 +1883,9 @@ impl RealKernel {
                 if self.session_id().as_deref() == Some(id.as_str()) && self.persisted {
                     return Ok(Reply::Messages(self.read_session(id)));
                 }
+                self.join_interview();
                 let fresh = self.create_session(Some(id), None)?;
-                self.destroy_session();
-                self.session = fresh;
+                self.replace_session(fresh)?;
                 self.prepare_session()?;
                 self.persisted = true;
                 self.config.resume_session_id = Some(id.clone());
@@ -1631,12 +1999,19 @@ impl RealKernel {
                     .ok_or_else(|| Self::missing("set_additional_directories"))?,
                 request,
             ),
-            Slot::ReloadHooks => self.session_json(
-                control
-                    .reload_hooks()
-                    .ok_or_else(|| Self::missing("reload_hooks"))?,
-                request,
-            ),
+            Slot::ReloadHooks => match &self.hooks {
+                Some(Ok(report)) => Ok(report.clone()),
+                Some(Err(detail)) => Err(KernelError {
+                    status: raw::METASK_AGENTCORE_STATUS_CORE_ERROR,
+                    detail: detail.clone(),
+                }),
+                None => self.session_json(
+                    control
+                        .reload_hooks()
+                        .ok_or_else(|| Self::missing("reload_hooks"))?,
+                    request,
+                ),
+            },
             Slot::Agents => self.runtime_json(
                 self.api
                     .agents()
@@ -1713,13 +2088,18 @@ impl RealKernel {
                     .ok_or_else(|| Self::missing("teamwork snapshot"))?,
                 request,
             ),
-            Slot::TeamworkPrepare => self.session_json(
-                self.api
+            Slot::TeamworkPrepare => {
+                let call = self
+                    .api
                     .teamwork()
                     .prepare()
-                    .ok_or_else(|| Self::missing("teamwork prepare"))?,
-                request,
-            ),
+                    .ok_or_else(|| Self::missing("teamwork prepare"))?;
+                let previous = self.teamwork_request.replace(request.to_string());
+                let kept = self.teamwork_request.as_deref().unwrap_or_default();
+                let result = self.session_json(call, kept);
+                drop(previous);
+                result
+            }
             Slot::TeamworkStart => self.session_json(
                 self.api
                     .teamwork()

@@ -21,6 +21,9 @@ pub const APPROVE_PROMPT: &str = "Approve and start? [y]es / [e]dit / [n]o: ";
 pub const EDIT_PROMPT: &str = "Type the task statement to approve instead:";
 pub const CANCEL_PENDING: &str =
     "The interview cannot be stopped early; it is cancelled once the interviewer returns.";
+pub const ESCAPED_REQUEST: &str = "The interviewer cannot read a request with quotes, backslashes or line breaks yet. Rephrase it, or put [skip-interview] in front to approve it as typed.";
+pub const STILL_INTERVIEWING: &str =
+    "The interviewer is still drafting the task; send this once it returns.";
 pub const BOARD_POLL: Duration = Duration::from_secs(2);
 pub const TERMINAL_STATES: [&str; 4] = ["done", "failed", "budget_exhausted", "cancelled"];
 
@@ -43,6 +46,12 @@ pub struct Pending {
     pub edit: String,
     pub cancelled: bool,
     pub approved: Option<String>,
+    pub skip_interview: bool,
+    pub escaped: bool,
+}
+
+pub fn needs_escape(text: &str) -> bool {
+    serde_json::to_string(text).is_ok_and(|json| json.contains('\\'))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -106,6 +115,13 @@ fn ended(state: &mut UiState, what: &str, id: &str) -> Vec<Effect> {
     )
 }
 
+pub fn drafting(state: &UiState) -> bool {
+    state
+        .teamwork
+        .as_ref()
+        .is_some_and(|p| matches!(p.stage, Stage::Preparing | Stage::Interviewing))
+}
+
 pub fn busy_run(state: &UiState) -> Option<String> {
     if let Some(p) = &state.teamwork {
         return Some(p.run_id.clone());
@@ -149,6 +165,8 @@ pub fn begin(state: &mut UiState, args: &str) -> Vec<Effect> {
         edit: String::new(),
         cancelled: false,
         approved: None,
+        skip_interview: false,
+        escaped: needs_escape(args),
     });
     let mut fx = say(state, CellKind::CommandResult, PREPARING);
     fx.push(ask(
@@ -175,6 +193,12 @@ pub fn prepared(state: &mut UiState, outcome: Result<String, String>) -> Vec<Eff
     p.terms = v["terms"].as_str().unwrap_or("").to_string();
     if let Some(request) = v["request"].as_str() {
         p.request = request.to_string();
+    }
+    p.skip_interview = v["skip_interview"].as_bool().unwrap_or(false);
+    if p.escaped && !p.skip_interview {
+        p.stage = Stage::Deciding;
+        state.transcript.push(CellKind::ResultWarn, ESCAPED_REQUEST);
+        return decide(state, "reject", None);
     }
     p.stage = Stage::Interviewing;
     let goal = p.request.clone();
@@ -206,13 +230,21 @@ fn decide(state: &mut UiState, decision: &str, text: Option<String>) -> Vec<Effe
         return Vec::new();
     };
     p.stage = Stage::Starting;
-    p.approved = (decision == "approve").then(|| text.clone().unwrap_or(p.proposal.clone()));
-    let request = json!({
+    let approve = decision == "approve";
+    let text = match text {
+        Some(text) => Some(text),
+        None if approve && p.skip_interview && p.escaped => Some(p.request.clone()),
+        None => None,
+    };
+    p.approved = approve.then(|| text.clone().unwrap_or(p.proposal.clone()));
+    let mut request = json!({
         "run_id": p.run_id,
         "decision": decision,
-        "text": text.unwrap_or_default(),
-    })
-    .to_string();
+    });
+    if let Some(text) = text.filter(|_| approve) {
+        request["text"] = Value::String(text);
+    }
+    let request = request.to_string();
     vec![
         ask(Purpose::TeamworkStarted, Slot::TeamworkStart, request),
         Effect::Redraw,
@@ -237,9 +269,13 @@ pub fn interviewed(state: &mut UiState, outcome: Result<String, String>) -> Vec<
     match v["outcome"].as_str().unwrap_or("") {
         "drafted" if cancelled => decide(state, "reject", None),
         "drafted" => {
-            let proposal = v["proposal"].as_str().unwrap_or("").to_string();
             let Some(p) = &mut state.teamwork else {
                 return Vec::new();
+            };
+            let proposal = if p.skip_interview {
+                p.request.clone()
+            } else {
+                v["proposal"].as_str().unwrap_or("").to_string()
             };
             p.proposal = proposal.clone();
             p.stage = Stage::Deciding;
@@ -312,6 +348,10 @@ pub fn key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
         Stage::Editing => Some(match key.code {
             KeyCode::Char('c') if ctrl => decide(state, "reject", None),
             KeyCode::Esc => {
+                p.stage = Stage::Deciding;
+                vec![Effect::Redraw]
+            }
+            KeyCode::Enter if p.edit.trim_matches([' ', '\t', '\r', '\n']).is_empty() => {
                 p.stage = Stage::Deciding;
                 vec![Effect::Redraw]
             }

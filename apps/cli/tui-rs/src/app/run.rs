@@ -345,7 +345,7 @@ fn prepare_state<K: Kernel>(
         state.credential_label = Some(route.origin.label().to_string());
         state.effort = route.effort.clone();
     }
-    if let Some(json) = kernel.model_offers() {
+    if let Ok(json) = kernel.model_offers() {
         super::reports::adopt_offers(&mut state, &json);
     }
     if let Ok(crate::kernel::Reply::Json(status)) = kernel.call(&crate::kernel::Call::Json(
@@ -584,7 +584,7 @@ pub fn frame_due(pending: &Pending, generating: bool, since_last: Duration) -> b
     pending.dirty && (pending.urgent || !generating || since_last >= FRAME_WINDOW)
 }
 
-pub(crate) fn apply_all<K: Kernel>(
+pub fn apply_all<K: Kernel>(
     state: &mut UiState,
     effects: Vec<Effect>,
     kernel: &mut K,
@@ -623,7 +623,9 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
         Effect::Quit => *quit = true,
         Effect::RunInput(text) => {
             if let Err(err) = kernel.run_input(&text) {
-                write_stderr_from_thread(format!("metacodes-tui: run failed: {err}"));
+                return Some(Event::Kernel(crate::kernel::KernelMsg::RunEnded(
+                    crate::kernel::RunEnd::new(crate::kernel::RunOutcome::Failed, Some(err)),
+                )));
             }
         }
         Effect::SubmitInput { local, text } => {
@@ -645,8 +647,8 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
             return Some(Event::AgentOutput { id, text });
         }
         Effect::StopAgent { id, desc } => {
-            let _ = kernel.cancel_agent(&id);
-            return Some(Event::AgentStopped { desc });
+            let result = kernel.cancel_agent(&id);
+            return Some(Event::AgentStopped { desc, result });
         }
         Effect::Kernel(ask) => return Some(super::calls::perform(kernel, ask)),
         Effect::LoadOffers => return Some(Event::Offers(kernel.model_offers())),
@@ -672,9 +674,7 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
         }
         Effect::Abort => kernel.abort(),
         Effect::Answer(response) => kernel.answer(response),
-        Effect::NewSession => {
-            let _ = kernel.new_session();
-        }
+        Effect::NewSession => return Some(Event::SessionCleared(kernel.new_session())),
         Effect::KernelAdvance => {
             kernel.debug_advance();
         }

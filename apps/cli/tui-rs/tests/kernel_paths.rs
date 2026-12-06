@@ -1,0 +1,391 @@
+mod common;
+
+use std::path::Path;
+
+use common::Driver;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyModifiers;
+
+use metacodes_tui::app::Event;
+use metacodes_tui::app::preview;
+use metacodes_tui::app::teamwork::APPROVE_PROMPT;
+use metacodes_tui::app::teamwork::ESCAPED_REQUEST;
+use metacodes_tui::app::teamwork::STILL_INTERVIEWING;
+use metacodes_tui::kernel::Call;
+use metacodes_tui::kernel::KernelMsg;
+use metacodes_tui::kernel::Slot;
+use metacodes_tui::transcript::CellKind;
+
+fn send(d: &mut Driver, text: &str) {
+    d.event(Event::Paste(text.into()));
+    key(d, KeyCode::Enter);
+}
+
+fn key(d: &mut Driver, code: KeyCode) {
+    d.event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+}
+
+fn last(d: &Driver) -> (CellKind, String) {
+    let cell = d.state.transcript.cells().last().unwrap();
+    (cell.kind, cell.text.clone())
+}
+
+fn has(d: &Driver, kind: CellKind, text: &str) -> bool {
+    d.state
+        .transcript
+        .cells()
+        .iter()
+        .any(|c| c.kind == kind && c.text == text)
+}
+
+fn overlay(d: &Driver) -> Vec<String> {
+    metacodes_tui::view::overlay_lines(&d.state, 100)
+        .unwrap_or_default()
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+        .collect()
+}
+
+fn start_calls(d: &Driver) -> Vec<String> {
+    d.kernel
+        .calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Json(Slot::TeamworkStart, request) => Some(request.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn interview_calls(d: &Driver) -> usize {
+    d.kernel
+        .calls
+        .iter()
+        .filter(|c| matches!(c, Call::TeamworkInterview(_)))
+        .count()
+}
+
+fn teamwork(prepared: &str) -> (Driver, tempfile::TempDir) {
+    let home = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 100, 30, Path::new("/work/project"));
+    d.state.preview = preview::TEAMWORK;
+    d.state.state_root = Some(home.path().to_path_buf());
+    d.kernel
+        .json
+        .insert(Slot::TeamworkPrepare, Ok(prepared.into()));
+    d.kernel.json.insert(
+        Slot::TeamworkStart,
+        Ok(r#"{"run_id":"run-7","outcome":"started"}"#.into()),
+    );
+    (d, home)
+}
+
+fn interviewed(d: &mut Driver, json: &str) {
+    d.event(Event::Kernel(KernelMsg::TeamworkInterviewed(Ok(
+        json.into()
+    ))));
+}
+
+#[test]
+fn plain_approve_sends_no_text_so_the_kernel_keeps_the_draft() {
+    let (mut d, _home) = teamwork(
+        r#"{"run_id":"run-7","request":"tidy the tree","skip_interview":false,"terms":"Budget: $5.00"}"#,
+    );
+    send(&mut d, "/teamwork tidy the tree");
+    interviewed(
+        &mut d,
+        r#"{"run_id":"run-7","outcome":"drafted","proposal":"Tidy the tree."}"#,
+    );
+    assert!(
+        overlay(&d)
+            .iter()
+            .any(|l| l.trim() == APPROVE_PROMPT.trim_end())
+    );
+    key(&mut d, KeyCode::Char('y'));
+    assert_eq!(
+        start_calls(&d),
+        vec![r#"{"decision":"approve","run_id":"run-7"}"#.to_string()]
+    );
+    assert!(last(&d).1.starts_with("Teamwork run run-7 has started"));
+}
+
+#[test]
+fn skip_interview_shows_and_approves_the_request_the_host_kept() {
+    let (mut d, _home) = teamwork(
+        r#"{"run_id":"run-7","request":"say \"hi\"","skip_interview":true,"terms":"Budget: $5.00"}"#,
+    );
+    send(&mut d, "/teamwork [skip-interview] say \"hi\"");
+    interviewed(
+        &mut d,
+        r#"{"run_id":"run-7","outcome":"drafted","proposal":"\u0000\u0000\u0000"}"#,
+    );
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::CommandResult,
+            "Proposed task\n\nsay \"hi\"\n\nBudget: $5.00".into()
+        )
+    );
+    key(&mut d, KeyCode::Char('y'));
+    assert_eq!(
+        start_calls(&d),
+        vec![r#"{"decision":"approve","run_id":"run-7","text":"say \"hi\""}"#.to_string()]
+    );
+}
+
+#[test]
+fn a_request_the_interviewer_cannot_read_is_rejected_before_the_interview() {
+    let (mut d, _home) = teamwork(
+        r#"{"run_id":"run-7","request":"fix \"x\"","skip_interview":false,"terms":"Budget: $5.00"}"#,
+    );
+    d.kernel.json.insert(
+        Slot::TeamworkStart,
+        Ok(r#"{"run_id":"run-7","outcome":"rejected"}"#.into()),
+    );
+    send(&mut d, "/teamwork fix \"x\"");
+    assert_eq!(interview_calls(&d), 0);
+    assert_eq!(
+        start_calls(&d),
+        vec![r#"{"decision":"reject","run_id":"run-7"}"#.to_string()]
+    );
+    assert!(has(&d, CellKind::ResultWarn, ESCAPED_REQUEST));
+    assert!(d.state.teamwork.is_none());
+    assert!(last(&d).1.starts_with("Rejected. Nothing was started."));
+}
+
+#[test]
+fn a_prompt_during_the_interview_stays_in_the_input_box() {
+    let (mut d, _home) = teamwork(
+        r#"{"run_id":"run-7","request":"tidy the tree","skip_interview":false,"terms":"Budget: $5.00"}"#,
+    );
+    send(&mut d, "/teamwork tidy the tree");
+    send(&mut d, "what is left?");
+    assert!(d.kernel.inputs.is_empty());
+    assert!(!d.state.is_generating());
+    assert_eq!(d.state.composer.text(), "what is left?");
+    assert_eq!(last(&d), (CellKind::ResultWarn, STILL_INTERVIEWING.into()));
+    interviewed(
+        &mut d,
+        r#"{"run_id":"run-7","outcome":"drafted","proposal":"Tidy the tree."}"#,
+    );
+    key(&mut d, KeyCode::Char('n'));
+    d.state.composer.set_text("");
+    send(&mut d, "what is left?");
+    assert_eq!(d.kernel.inputs, vec!["what is left?".to_string()]);
+}
+
+#[test]
+fn an_empty_edit_goes_back_to_the_question() {
+    let (mut d, _home) = teamwork(
+        r#"{"run_id":"run-7","request":"tidy the tree","skip_interview":false,"terms":"Budget: $5.00"}"#,
+    );
+    send(&mut d, "/teamwork tidy the tree");
+    interviewed(
+        &mut d,
+        r#"{"run_id":"run-7","outcome":"drafted","proposal":"Tidy the tree."}"#,
+    );
+    key(&mut d, KeyCode::Char('e'));
+    d.event(Event::Paste("   ".into()));
+    key(&mut d, KeyCode::Enter);
+    assert!(start_calls(&d).is_empty());
+    assert!(
+        overlay(&d)
+            .iter()
+            .any(|l| l.trim() == APPROVE_PROMPT.trim_end())
+    );
+}
+
+#[test]
+fn a_refused_run_ends_the_turn_with_the_reason() {
+    let mut d = Driver::new("", 100, 30, Path::new("/work/project"));
+    d.kernel.refuse_run = Some("Busy".into());
+    send(&mut d, "hello");
+    assert!(!d.state.is_generating());
+    assert_eq!(last(&d), (CellKind::Error, "Error: Busy".into()));
+    key(&mut d, KeyCode::Esc);
+    assert!(!d.state.is_generating());
+}
+
+#[test]
+fn a_failed_clear_says_so() {
+    let mut d = Driver::new("", 100, 30, Path::new("/work/project"));
+    d.kernel.refuse_new_session = Some("Busy".into());
+    send(&mut d, "/clear");
+    assert_eq!(
+        last(&d),
+        (CellKind::ResultDanger, "/clear failed: Busy".into())
+    );
+}
+
+#[test]
+fn a_failed_agent_stop_says_so_and_a_finished_one_counts_as_stopped() {
+    use metacodes_tui::app::Effect;
+    let mut d = Driver::new("", 100, 30, Path::new("/work/project"));
+    d.kernel.refuse_cancel = Some("Busy".into());
+    d.apply_effects(vec![Effect::StopAgent {
+        id: "a1".into(),
+        desc: "Explore".into(),
+    }]);
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::ResultDanger,
+            "[could not stop agent Explore: Busy]".into()
+        )
+    );
+    d.kernel.refuse_cancel = Some("InvalidState: the job has already ended".into());
+    d.apply_effects(vec![Effect::StopAgent {
+        id: "a1".into(),
+        desc: "Explore".into(),
+    }]);
+    assert_eq!(
+        last(&d),
+        (CellKind::Warning, "[stopped agent Explore]".into())
+    );
+}
+
+#[test]
+fn an_unreadable_agent_output_shows_the_reason() {
+    let mut d = Driver::new("", 100, 30, Path::new("/work/project"));
+    d.kernel.refuse_agent_output = Some("CoreError: spool gone".into());
+    d.apply_effects(vec![metacodes_tui::app::Effect::FetchAgentOutput(
+        "a1".into(),
+    )]);
+    assert_eq!(
+        d.state.switcher.output,
+        Some(("a1".to_string(), "[CoreError: spool gone]".to_string()))
+    );
+}
+
+#[test]
+fn config_problems_read_like_zig() {
+    use metacodes_tui::kernel::ConfigProblems;
+    assert_eq!(ConfigProblems::default().summary(), None);
+    let problems = ConfigProblems {
+        hooks: 2,
+        skills: 1,
+        agents: 0,
+    };
+    assert_eq!(
+        problems.summary().as_deref(),
+        Some("2 hooks, 1 skill · see /hooks /skills")
+    );
+    let one = ConfigProblems {
+        hooks: 0,
+        skills: 0,
+        agents: 1,
+    };
+    assert_eq!(one.summary().as_deref(), Some("1 agent · see /agents"));
+}
+
+#[test]
+fn the_kg_line_names_why_the_graph_is_down() {
+    use metacodes_tui::kernel::kg_banner_line;
+    assert_eq!(kg_banner_line(&serde_json::json!({"ready": true})), None);
+    assert_eq!(
+        kg_banner_line(&serde_json::json!({"ready": false, "degraded": {"kind": "service_down"}}))
+            .as_deref(),
+        Some("KG unavailable: service_down · metacodes doctor")
+    );
+    assert_eq!(
+        kg_banner_line(&serde_json::json!({"ready": false, "degraded": null})).as_deref(),
+        Some("KG unavailable: unconfigured · metacodes doctor")
+    );
+}
+
+#[test]
+fn doctor_and_banner_show_the_counted_problems() {
+    use metacodes_tui::app::UiState;
+    use metacodes_tui::kernel::SessionInfo;
+    let info = SessionInfo {
+        model_line: "m".into(),
+        cwd: "/w".into(),
+        banner_alerts: vec![
+            "KG unavailable: unconfigured · metacodes doctor".into(),
+            "config issues: 1 agent · see /agents".into(),
+        ],
+        config_problems: Some("1 agent · see /agents".into()),
+        ..SessionInfo::default()
+    };
+    let mut state = UiState::new(info, 100, 30);
+    state.push_banner();
+    let banner = state.transcript.cells().last().unwrap().text.clone();
+    assert_eq!(
+        banner,
+        "m\n/w\nKG unavailable: unconfigured · metacodes doctor\nconfig issues: 1 agent · see /agents"
+    );
+    let report = metacodes_tui::app::reports::doctor_report(&state);
+    let lines: Vec<&str> = report.text().lines().collect();
+    assert_eq!(lines[3], "Config problems:  1 agent · see /agents");
+    if state.kitty {
+        assert!(!lines[4].contains("modifyOtherKeys"), "{}", lines[4]);
+    }
+    state.kitty = true;
+    let report = metacodes_tui::app::reports::doctor_report(&state);
+    let keyboard = report.text().lines().nth(4).unwrap().to_string();
+    if std::env::var_os("METACODES_NO_KEYBOARD_ENHANCEMENT").is_none() {
+        assert!(
+            keyboard.starts_with("Keyboard:         on (Kitty protocol) · "),
+            "{keyboard}"
+        );
+    }
+}
+
+#[test]
+fn the_real_loop_turns_refusals_into_visible_lines() {
+    use metacodes_tui::app::Effect;
+    use metacodes_tui::app::UiState;
+    use metacodes_tui::app::run::Pending;
+    use metacodes_tui::app::run::apply_all;
+    use metacodes_tui::kernel::Kernel;
+    use metacodes_tui::kernel::fake::FakeKernel;
+    use metacodes_tui::kernel::fake::Pace;
+    use metacodes_tui::kernel::fake::Script;
+    let mut kernel = FakeKernel::new(
+        Script::parse("").expect("script"),
+        Pace::Manual,
+        std::sync::Arc::new(|_| {}),
+    );
+    kernel.refuse_run = Some("Busy".into());
+    kernel.refuse_new_session = Some("Busy".into());
+    kernel.refuse_cancel = Some("Busy".into());
+    let mut state = UiState::new(kernel.session_info(), 100, 30);
+    let mut pending = Pending::default();
+    let fx = metacodes_tui::app::submit(&mut state, "hello".into());
+    apply_all(&mut state, fx, &mut kernel, &mut pending);
+    assert!(!state.is_generating());
+    let texts: Vec<String> = state
+        .transcript
+        .cells()
+        .iter()
+        .map(|c| c.text.clone())
+        .collect();
+    assert!(texts.contains(&"Error: Busy".to_string()), "{texts:?}");
+    apply_all(
+        &mut state,
+        vec![
+            Effect::NewSession,
+            Effect::StopAgent {
+                id: "a1".into(),
+                desc: "Explore".into(),
+            },
+        ],
+        &mut kernel,
+        &mut pending,
+    );
+    let texts: Vec<String> = state
+        .transcript
+        .cells()
+        .iter()
+        .map(|c| c.text.clone())
+        .collect();
+    assert!(
+        texts.contains(&"/clear failed: Busy".to_string()),
+        "{texts:?}"
+    );
+    assert!(
+        texts.contains(&"[could not stop agent Explore: Busy]".to_string()),
+        "{texts:?}"
+    );
+}

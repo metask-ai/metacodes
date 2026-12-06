@@ -31,7 +31,7 @@ fn the_picker_reads_the_catalog_through_list_offers() {
         assert_eq!(walked.id, "reasoning_effort");
         assert!(walked.values.iter().any(|v| v == "high"));
         let mut picker = Picker::open(None, None);
-        picker.adopt(Some(offers));
+        picker.adopt(Ok(offers));
         let lines = view::model_picker::lines(&picker, 80);
         assert!(!lines.is_empty());
         let commit = metacodes_tui::app::model_picker::Commit {

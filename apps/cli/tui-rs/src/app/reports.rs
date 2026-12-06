@@ -777,13 +777,17 @@ pub fn doctor_report(state: &UiState) -> Styled {
     ));
     out.plain("Background jobs:  on");
     out.plain(&format!("Permission rules: {count}"));
-    out.plain("Config problems:  none");
+    match &state.info.config_problems {
+        Some(problems) => out.line(vec![
+            ("Config problems:  ".to_string(), Style::default()),
+            warn(problems.as_str()),
+        ]),
+        None => out.plain("Config problems:  none"),
+    }
     let keyboard = if std::env::var_os(NO_KEYBOARD_ENHANCEMENT_ENV).is_some() {
         format!("off · {NO_KEYBOARD_ENHANCEMENT_ENV} is set")
     } else if state.kitty {
-        format!(
-            "on (Kitty protocol, modifyOtherKeys) · {NO_KEYBOARD_ENHANCEMENT_ENV}=1 turns it off"
-        )
+        format!("on (Kitty protocol) · {NO_KEYBOARD_ENHANCEMENT_ENV}=1 turns it off")
     } else {
         "off".to_string()
     };

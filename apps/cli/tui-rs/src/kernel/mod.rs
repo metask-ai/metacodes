@@ -135,6 +135,55 @@ pub struct SessionInfo {
     pub unbound: Option<String>,
     pub first_start: bool,
     pub notices: Vec<String>,
+    pub banner_alerts: Vec<String>,
+    pub config_problems: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConfigProblems {
+    pub hooks: usize,
+    pub skills: usize,
+    pub agents: usize,
+}
+
+pub const CONFIG_PROBLEMS_PREFIX: &str = "config issues: ";
+
+impl ConfigProblems {
+    pub fn summary(&self) -> Option<String> {
+        let parts = [
+            (self.hooks, "hook", "/hooks"),
+            (self.skills, "skill", "/skills"),
+            (self.agents, "agent", "/agents"),
+        ];
+        if parts.iter().all(|(count, _, _)| *count == 0) {
+            return None;
+        }
+        let counts: Vec<String> = parts
+            .iter()
+            .filter(|(count, _, _)| *count != 0)
+            .map(|(count, noun, _)| format!("{count} {noun}{}", if *count == 1 { "" } else { "s" }))
+            .collect();
+        let commands: Vec<&str> = parts
+            .iter()
+            .filter(|(count, _, _)| *count != 0)
+            .map(|(_, _, command)| *command)
+            .collect();
+        Some(format!(
+            "{} · see {}",
+            counts.join(", "),
+            commands.join(" ")
+        ))
+    }
+}
+
+pub fn kg_banner_line(status: &serde_json::Value) -> Option<String> {
+    if status["ready"].as_bool() == Some(true) {
+        return None;
+    }
+    let kind = status["degraded"]["kind"]
+        .as_str()
+        .unwrap_or("unconfigured");
+    Some(format!("KG unavailable: {kind} · metacodes doctor"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -264,8 +313,8 @@ pub trait Kernel {
     fn run_shell(&mut self, _command: &str) -> Result<String, String> {
         Err("Unsupported".to_string())
     }
-    fn agent_output(&mut self, _id: &str) -> Option<String> {
-        None
+    fn agent_output(&mut self, _id: &str) -> Result<String, String> {
+        Err("Unsupported".to_string())
     }
     fn cancel_agent(&mut self, _id: &str) -> Result<(), String> {
         Err("Unsupported".to_string())
@@ -276,8 +325,8 @@ pub trait Kernel {
     fn set_permission_mode(&mut self, _mode: &str) -> Result<(), String> {
         Err("Unsupported".to_string())
     }
-    fn model_offers(&mut self) -> Option<String> {
-        None
+    fn model_offers(&mut self) -> Result<String, String> {
+        Err("Unsupported".to_string())
     }
     fn current_offer(&self) -> Option<String> {
         None

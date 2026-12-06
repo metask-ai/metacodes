@@ -524,13 +524,31 @@ impl Driver {
         }
     }
 
+    pub fn apply_effects(&mut self, effects: Vec<metacodes_tui::app::Effect>) {
+        self.apply(effects);
+    }
+
     fn apply(&mut self, effects: Vec<metacodes_tui::app::Effect>) {
         use metacodes_tui::app::Effect;
         use metacodes_tui::kernel::Kernel;
         for effect in effects {
             match effect {
                 Effect::RunInput(text) => {
-                    let _ = self.kernel.run_input(&text);
+                    if let Err(err) = self.kernel.run_input(&text) {
+                        let now = self.state.clock;
+                        let end = metacodes_tui::kernel::RunEnd::new(
+                            metacodes_tui::kernel::RunOutcome::Failed,
+                            Some(err),
+                        );
+                        let fx = metacodes_tui::app::dispatch(
+                            &mut self.state,
+                            metacodes_tui::app::Event::Kernel(
+                                metacodes_tui::kernel::KernelMsg::RunEnded(end),
+                            ),
+                            now,
+                        );
+                        self.apply(fx);
+                    }
                 }
                 Effect::SubmitInput { local, text } => {
                     let input_id = self.kernel.submit_input(&text).ok();
@@ -628,11 +646,11 @@ impl Driver {
                     self.apply(fx);
                 }
                 Effect::StopAgent { id, desc } => {
-                    let _ = self.kernel.cancel_agent(&id);
+                    let result = self.kernel.cancel_agent(&id);
                     let now = self.state.clock;
                     let fx = metacodes_tui::app::dispatch(
                         &mut self.state,
-                        metacodes_tui::app::Event::AgentStopped { desc },
+                        metacodes_tui::app::Event::AgentStopped { desc, result },
                         now,
                     );
                     self.apply(fx);
@@ -651,7 +669,14 @@ impl Driver {
                 Effect::Abort => self.kernel.abort(),
                 Effect::Answer(r) => self.kernel.answer(r),
                 Effect::NewSession => {
-                    let _ = self.kernel.new_session();
+                    let result = self.kernel.new_session();
+                    let now = self.state.clock;
+                    let fx = metacodes_tui::app::dispatch(
+                        &mut self.state,
+                        metacodes_tui::app::Event::SessionCleared(result),
+                        now,
+                    );
+                    self.apply(fx);
                 }
                 Effect::KernelAdvance => {
                     self.kernel.debug_advance();

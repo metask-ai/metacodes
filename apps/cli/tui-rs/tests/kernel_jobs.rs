@@ -15,7 +15,10 @@ fn agent_describe_and_cancel_reach_the_jobs_table() {
         let (sink, _inbox) = kernel_support::channel_sink();
         let mut kernel =
             RealKernel::start(kernel_support::config(&sandbox, &provider), sink).expect("start");
-        assert_eq!(kernel.agent_output("no-such-agent"), None);
+        let err = kernel
+            .agent_output("no-such-agent")
+            .expect_err("unknown agent output");
+        assert!(err.contains("no such job"), "{err}");
         let err = kernel
             .cancel_agent("no-such-agent")
             .expect_err("unknown agent");

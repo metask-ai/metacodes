@@ -247,13 +247,15 @@ pub enum Event {
     ThemeSaved(Result<(), String>),
     AgentOutput {
         id: String,
-        text: Option<String>,
+        text: Result<String, String>,
     },
     AgentStopped {
         desc: String,
+        result: Result<(), String>,
     },
+    SessionCleared(Result<(), String>),
     PermissionRulesUpdated(Result<(), String>),
-    Offers(Option<String>),
+    Offers(Result<String, String>),
     ModelSelected {
         commit: model_picker::Commit,
         result: Result<String, String>,
@@ -484,7 +486,8 @@ impl UiState {
 
     pub fn push_banner(&mut self) {
         let title = format!(" metacodes v{} ", self.info.version);
-        let lines = vec![self.info.model_line.clone(), self.info.cwd.clone()];
+        let mut lines = vec![self.info.model_line.clone(), self.info.cwd.clone()];
+        lines.extend(self.info.banner_alerts.iter().cloned());
         self.transcript.push_cell(Cell::banner(&title, &lines));
     }
 
@@ -676,13 +679,24 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             Vec::new()
         }
         Event::AgentOutput { id, text } => {
-            if let Some(text) = text {
-                state.switcher.output = Some((id, text));
+            match text {
+                Ok(text) if text.is_empty() => {}
+                Ok(text) => state.switcher.output = Some((id, text)),
+                Err(err) => {
+                    if state
+                        .switcher
+                        .output
+                        .as_ref()
+                        .is_none_or(|(shown, _)| shown != &id)
+                    {
+                        state.switcher.output = Some((id, format!("[{err}]")));
+                    }
+                }
             }
             vec![Effect::Redraw]
         }
         Event::Offers(json) => {
-            if let Some(j) = &json {
+            if let Ok(j) = &json {
                 reports::adopt_offers(state, j);
             }
             if let Some(picker) = &mut state.picker {
@@ -691,12 +705,27 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             vec![Effect::Redraw]
         }
         Event::ModelSelected { commit, result } => model_selected(state, commit, result),
-        Event::AgentStopped { desc } => {
-            state
-                .transcript
-                .push(CellKind::Warning, &format!("[stopped agent {desc}]"));
+        Event::AgentStopped { desc, result } => {
+            let (kind, text) = match result {
+                Err(err) if !err.contains("already ended") => (
+                    CellKind::ResultDanger,
+                    format!("[could not stop agent {desc}: {err}]"),
+                ),
+                _ => (CellKind::Warning, format!("[stopped agent {desc}]")),
+            };
+            state.transcript.push(kind, &text);
             vec![Effect::Redraw]
         }
+        Event::SessionCleared(result) => match result {
+            Ok(()) => Vec::new(),
+            Err(err) => {
+                state
+                    .transcript
+                    .push(CellKind::ResultDanger, &format!("/clear failed: {err}"));
+                state.transcript.scroll_to_bottom();
+                vec![Effect::Redraw]
+            }
+        },
         Event::AllowRulePersisted(result) => {
             if let Ok(path) = result {
                 state
@@ -1381,6 +1410,16 @@ pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
     }
     if let Some(fx) = commands::dispatch(state, &text) {
         return fx;
+    }
+    if teamwork::drafting(state) {
+        if state.composer.text().is_empty() {
+            state.composer.set_text(&text);
+        }
+        state
+            .transcript
+            .push(CellKind::ResultWarn, teamwork::STILL_INTERVIEWING);
+        state.transcript.scroll_to_bottom();
+        return vec![Effect::Redraw];
     }
     if let Some(fx) = refuse_unbound(state, &text) {
         return fx;

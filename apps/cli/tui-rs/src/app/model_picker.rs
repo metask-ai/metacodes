@@ -247,6 +247,7 @@ pub struct Picker {
     pub page_rows: usize,
     pub scope: Scope,
     pub notice: Option<String>,
+    pub failure: Option<String>,
     expanded: Option<(String, String)>,
     open_route: Option<String>,
     open_more: Option<String>,
@@ -270,10 +271,10 @@ impl Picker {
         picker
     }
 
-    pub fn adopt(&mut self, offers: Option<Vec<Offer>>) {
+    pub fn adopt(&mut self, offers: Result<Vec<Offer>, String>) {
         let keep = self.cursor_row();
         match offers {
-            Some(list) => {
+            Ok(list) => {
                 if self.current.is_none() {
                     self.current = list
                         .iter()
@@ -283,7 +284,10 @@ impl Picker {
                 self.offers = list;
                 self.status = Status::Ready;
             }
-            None => self.status = Status::Failed,
+            Err(reason) => {
+                self.failure = Some(reason);
+                self.status = Status::Failed;
+            }
         }
         self.refocus(keep);
     }

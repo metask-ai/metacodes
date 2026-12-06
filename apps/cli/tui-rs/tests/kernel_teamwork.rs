@@ -53,6 +53,20 @@ fn start(
     kernel_support::Inbox,
     UiState,
 ) {
+    let (sandbox, kernel, inbox, state, _provider) = start_with(preview_bits, vec![]);
+    (sandbox, kernel, inbox, state)
+}
+
+fn start_with(
+    preview_bits: u64,
+    script: Vec<kernel_support::Step>,
+) -> (
+    kernel_support::Sandbox,
+    RealKernel,
+    kernel_support::Inbox,
+    UiState,
+    MockProvider,
+) {
     let sandbox = kernel_support::sandbox();
     std::fs::write(sandbox.workspace.join("README"), "fixture\n").unwrap();
     for args in [
@@ -82,7 +96,7 @@ fn start(
         r#"{"teamwork":{"budget_usd":2,"max_rounds":1}}"#,
     )
     .unwrap();
-    let provider = MockProvider::start(vec![]);
+    let provider = MockProvider::start(script);
     let (sink, inbox) = kernel_support::channel_sink();
     let mut cfg = kernel_support::config(&sandbox, &provider);
     cfg.preview = preview_bits;
@@ -92,7 +106,7 @@ fn start(
     let mut state = UiState::new(info, 100, 30);
     state.state_root = kernel.state_root();
     state.preview = preview::TEAMWORK;
-    (sandbox, kernel, inbox, state)
+    (sandbox, kernel, inbox, state, provider)
 }
 
 #[test]
@@ -158,5 +172,101 @@ fn teamwork_skip_interview_runs_on_a_worker_thread_and_reject_starts_nothing() {
             )
         );
         assert!(state.teamwork.is_none());
+    });
+}
+
+fn interview_done(state: &mut UiState, kernel: &mut RealKernel, inbox: &mut kernel_support::Inbox) {
+    let msg = inbox.wait_for(|m| matches!(m, KernelMsg::TeamworkInterviewed(_)));
+    let now = state.clock;
+    let fx = metacodes_tui::app::dispatch(state, Event::Kernel(msg), now);
+    pump(state, kernel, fx);
+}
+
+#[test]
+fn the_kept_request_reaches_the_proposal_and_the_interviewer_intact() {
+    kernel_support::run_on_big_stack(|| {
+        let (_sandbox, mut kernel, mut inbox, mut state, _provider) =
+            start_with(preview::TEAMWORK, vec![]);
+        let fx = metacodes_tui::commands::dispatch(
+            &mut state,
+            "/teamwork [skip-interview] tidy the tree",
+        )
+        .unwrap();
+        pump(&mut state, &mut kernel, fx);
+        interview_done(&mut state, &mut kernel, &mut inbox);
+        let (kind, text) = last(&state);
+        assert_eq!(kind, CellKind::CommandResult);
+        assert!(
+            text.starts_with("Proposed task\n\ntidy the tree\n\n"),
+            "{text:?}"
+        );
+        let now = state.clock;
+        let fx = metacodes_tui::app::dispatch(
+            &mut state,
+            Event::Key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)),
+            now,
+        );
+        pump(&mut state, &mut kernel, fx);
+        assert!(last(&state).1.starts_with("Rejected."));
+
+        let fx =
+            metacodes_tui::commands::dispatch(&mut state, "/teamwork sort the imports").unwrap();
+        pump(&mut state, &mut kernel, fx);
+        let fx = metacodes_tui::app::submit(&mut state, "are you there?".into());
+        pump(&mut state, &mut kernel, fx);
+        assert!(!state.is_generating());
+        assert_eq!(
+            last(&state),
+            (
+                CellKind::ResultWarn,
+                metacodes_tui::app::teamwork::STILL_INTERVIEWING.to_string()
+            )
+        );
+        let run_id = state.teamwork.as_ref().unwrap().run_id.clone();
+        interview_done(&mut state, &mut kernel, &mut inbox);
+        assert!(!_provider.bodies().is_empty());
+        let root = kernel.state_root().unwrap().join("teamwork").join(&run_id);
+        let mut seen = Vec::new();
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(text) = std::fs::read_to_string(&path) {
+                    seen.push((path, text));
+                }
+            }
+        }
+        assert!(
+            seen.iter().any(|(_, t)| t.contains("sort the imports")),
+            "{seen:#?}"
+        );
+        assert!(!seen.iter().any(|(_, t)| t.contains('\0')), "{seen:#?}");
+    });
+}
+
+#[test]
+fn leaving_during_the_interview_does_not_wait_for_the_interviewer() {
+    kernel_support::run_on_big_stack(|| {
+        let (_sandbox, mut kernel, _inbox, mut state, provider) = start_with(
+            preview::TEAMWORK,
+            vec![kernel_support::Step::Stall("thinking".into())],
+        );
+        let fx =
+            metacodes_tui::commands::dispatch(&mut state, "/teamwork sort the imports").unwrap();
+        pump(&mut state, &mut kernel, fx);
+        let deadline = std::time::Instant::now() + kernel_support::TIMEOUT;
+        while provider.bodies().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!provider.bodies().is_empty(), "the interviewer is asking");
+        let started = std::time::Instant::now();
+        drop(kernel);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
     });
 }

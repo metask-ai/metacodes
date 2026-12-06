@@ -310,7 +310,7 @@ fn teamwork_reject_and_failed_interviews_start_nothing() {
     key(&mut d, KeyCode::Char('n'), KeyModifiers::NONE);
     assert_eq!(
         start_calls(&d),
-        vec![r#"{"decision":"reject","run_id":"run-7","text":""}"#.to_string()]
+        vec![r#"{"decision":"reject","run_id":"run-7"}"#.to_string()]
     );
     assert_eq!(
         last(&d),
@@ -390,7 +390,7 @@ fn teamwork_ctrl_c_during_the_interview_rejects_the_draft_when_it_returns() {
     interviewed(&mut d, DRAFTED);
     assert_eq!(
         start_calls(&d),
-        vec![r#"{"decision":"reject","run_id":"run-7","text":""}"#.to_string()]
+        vec![r#"{"decision":"reject","run_id":"run-7"}"#.to_string()]
     );
     assert_eq!(
         last(&d),

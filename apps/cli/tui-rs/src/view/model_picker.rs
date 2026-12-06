@@ -515,6 +515,17 @@ pub fn lines(picker: &Picker, width: u16) -> Vec<Line<'static>> {
             Status::Ready => "no model matches the filter",
         };
         out.extend(wrapped(empty, cols));
+        if let Some(reason) = picker
+            .failure
+            .as_ref()
+            .filter(|_| picker.status == Status::Failed)
+        {
+            out.extend(
+                wrapped(reason, cols)
+                    .into_iter()
+                    .map(|l| l.style(theme::danger())),
+            );
+        }
         out.extend(footer(picker, false, cols));
         return out;
     }

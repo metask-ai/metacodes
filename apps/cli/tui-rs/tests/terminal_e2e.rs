@@ -342,6 +342,7 @@ fn keyboard_bytes(env: Vec<(&str, String)>) -> (bool, bool) {
     });
     ready(&mut s);
     quit(&mut s);
+    assert_eq!(s.count(b"\x1b[>4;2m"), 0, "modifyOtherKeys stays off");
     (s.count(KITTY_ASK) > 0, s.count(KITTY_PUSH) > 0)
 }
 

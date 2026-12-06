@@ -252,6 +252,13 @@ pub struct FakeKernel {
     pub agent_outputs: std::collections::HashMap<String, String>,
     pub cancelled: Vec<String>,
     pub offers: Option<String>,
+    pub offers_error: String,
+    pub refuse_run: Option<String>,
+    pub refuse_new_session: Option<String>,
+    pub refuse_cancel: Option<String>,
+    pub refuse_agent_output: Option<String>,
+    pub banner_alerts: Vec<String>,
+    pub config_problems: super::ConfigProblems,
     pub offer_in_use: Option<String>,
     pub selections: Vec<crate::app::model_picker::Commit>,
     pub refuse_selection: Option<String>,
@@ -298,6 +305,13 @@ impl FakeKernel {
             agent_outputs: std::collections::HashMap::new(),
             cancelled: Vec::new(),
             offers: None,
+            offers_error: "Unsupported".to_string(),
+            refuse_run: None,
+            refuse_new_session: None,
+            refuse_cancel: None,
+            refuse_agent_output: None,
+            banner_alerts: Vec::new(),
+            config_problems: super::ConfigProblems::default(),
             offer_in_use: None,
             selections: Vec::new(),
             refuse_selection: None,
@@ -656,10 +670,15 @@ impl Kernel for FakeKernel {
             unbound: self.unbound.clone(),
             first_start: false,
             notices: Vec::new(),
+            banner_alerts: self.banner_alerts.clone(),
+            config_problems: self.config_problems.summary(),
         }
     }
 
     fn run_input(&mut self, text: &str) -> Result<(), String> {
+        if let Some(why) = &self.refuse_run {
+            return Err(why.clone());
+        }
         self.inputs.push(text.to_string());
         self.history.push(super::event::SavedMessage {
             index: self.history.len(),
@@ -732,6 +751,9 @@ impl Kernel for FakeKernel {
     }
 
     fn new_session(&mut self) -> Result<(), String> {
+        if let Some(why) = &self.refuse_new_session {
+            return Err(why.clone());
+        }
         self.history.clear();
         self.goal = None;
         Ok(())
@@ -837,17 +859,23 @@ impl Kernel for FakeKernel {
         }
     }
 
-    fn agent_output(&mut self, id: &str) -> Option<String> {
-        self.agent_outputs.get(id).cloned()
+    fn agent_output(&mut self, id: &str) -> Result<String, String> {
+        if let Some(why) = &self.refuse_agent_output {
+            return Err(why.clone());
+        }
+        Ok(self.agent_outputs.get(id).cloned().unwrap_or_default())
     }
 
     fn cancel_agent(&mut self, id: &str) -> Result<(), String> {
+        if let Some(why) = &self.refuse_cancel {
+            return Err(why.clone());
+        }
         self.cancelled.push(id.to_string());
         Ok(())
     }
 
-    fn model_offers(&mut self) -> Option<String> {
-        self.offers.clone()
+    fn model_offers(&mut self) -> Result<String, String> {
+        self.offers.clone().ok_or_else(|| self.offers_error.clone())
     }
 
     fn current_offer(&self) -> Option<String> {

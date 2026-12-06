@@ -354,6 +354,14 @@ fn run_kernel(args: Args) -> ExitCode {
     config.model_prices = metacodes_tui::app::pricing::load_configured(&config.state_dir);
     config.preview = metacodes_tui::app::preview::resolve(args.preview, Some(&config.state_dir));
     let preview_bits = config.preview;
+    config.kernel_log = metacodes_tui::kernel::real::kernel_log(
+        args.verbose,
+        std::io::IsTerminal::is_terminal(&std::io::stderr()),
+    );
+    config.kg_service = metacodes_tui::kernel::real::kg_service(
+        std::env::var_os(metacodes_tui::kernel::CLI_BIN_ENV),
+        std::env::var_os("PATH"),
+    );
     let refused = std::cell::Cell::new(false);
     let result = run(
         RunOptions {
