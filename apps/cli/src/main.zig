@@ -74,6 +74,7 @@ pub const wire_line = @import("wire_line.zig");
 pub const host_tools = @import("host_tools.zig");
 pub const web_abi_host = @import("web/abi_host.zig");
 pub const repl_abi_host = @import("repl/abi_host.zig");
+pub const permission_rules = @import("permission_rules.zig");
 pub const repl_run_inputs = @import("repl/run_inputs.zig");
 pub const repl_transcript = @import("repl/transcript.zig");
 pub const repl_foreground = @import("repl/foreground.zig");

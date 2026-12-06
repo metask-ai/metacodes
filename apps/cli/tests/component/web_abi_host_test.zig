@@ -80,7 +80,7 @@ fn permissionRequest() sdk.UiRequest {
         .policy_generation = 3,
         .arguments_json = "{\"command\":\"rm -rf build\"}",
         .hard_to_undo = true,
-        .responses = &.{ .allow_once, .allow_session, .deny_once, .deny_session },
+        .responses = &.{ .deny_once, .deny_session, .allow_once, .allow_session, .deny_tool, .allow_tool },
         .candidate = .{ .rule_id = "b" ** 64, .scope = .exact_arguments, .target = null },
     } };
 }
@@ -153,17 +153,17 @@ test "L2 web over ABI: a permission request is announced as a wire ui_request an
     var decoded = try sdk.protocol.decodeUiResponse(a, answer);
     defer decoded.deinit();
     const permission = decoded.value.permission;
-    try std.testing.expectEqual(sdk.protocol.PermissionChoice.deny_session, permission.permission);
+    try std.testing.expectEqual(sdk.protocol.PermissionChoice.deny_tool, permission.permission);
     try std.testing.expectEqualStrings(request.permission.request_id, permission.request_id);
     try std.testing.expectEqual(request.permission.policy_generation, permission.policy_generation);
-    try std.testing.expectEqualStrings(request.permission.candidate.?.rule_id, permission.rule_id.?);
+    try std.testing.expect(permission.rule_id == null);
     const lines = try journalLines(a, &journal);
     defer freeLines(a, lines);
     try std.testing.expect(std.mem.indexOf(u8, lines[0], "\"type\":\"ui_request\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, lines[0], "\"kind\":\"permission\",\"request\":{\"tool\":\"Bash\",\"args\":\"{\\\"command\\\":\\\"rm -rf build\\\"}\"}") != null);
 }
 
-test "L2 web over ABI: all browser permission choices use canonical SDK responses and echo only session rules" {
+test "L2 web over ABI: all browser permission choices use canonical SDK responses and whole-tool choices never become candidate-scoped" {
     const a = std.testing.allocator;
     var journal = EventJournal.init(a);
     defer journal.deinit();
@@ -173,8 +173,8 @@ test "L2 web over ABI: all browser permission choices use canonical SDK response
     const choices = [_]struct { browser: []const u8, abi: sdk.protocol.PermissionChoice }{
         .{ .browser = "allow_once", .abi = .allow_once },
         .{ .browser = "deny_once", .abi = .deny_once },
-        .{ .browser = "allow_always", .abi = .allow_session },
-        .{ .browser = "deny_tool_session", .abi = .deny_session },
+        .{ .browser = "allow_always", .abi = .allow_tool },
+        .{ .browser = "deny_tool_session", .abi = .deny_tool },
     };
     for (choices) |choice| {
         const browser_answer = try std.fmt.allocPrint(a, "{{\"choice\":\"{s}\"}}", .{choice.browser});
@@ -187,10 +187,7 @@ test "L2 web over ABI: all browser permission choices use canonical SDK response
         try std.testing.expectEqual(choice.abi, permission.permission);
         try std.testing.expectEqualStrings(request.permission.request_id, permission.request_id);
         try std.testing.expectEqual(request.permission.policy_generation, permission.policy_generation);
-        switch (choice.abi) {
-            .allow_session, .deny_session => try std.testing.expectEqualStrings(request.permission.candidate.?.rule_id, permission.rule_id.?),
-            else => try std.testing.expect(permission.rule_id == null),
-        }
+        try std.testing.expect(permission.rule_id == null);
     }
 }
 
@@ -201,7 +198,7 @@ test "L2 web over ABI: browser permission answers narrow to offered scopes witho
     var wb = cc.web_backend.WebBackend.init(a, &journal);
     defer wb.deinit();
     const once = [_]sdk.protocol.PermissionChoice{ .allow_once, .deny_once };
-    const full = permissionRequest().permission.responses;
+    const scoped = [_]sdk.protocol.PermissionChoice{ .allow_once, .allow_session, .deny_once, .deny_session };
     const cases = [_]struct {
         offered: []const sdk.protocol.PermissionChoice,
         candidate: bool = true,
@@ -210,8 +207,10 @@ test "L2 web over ABI: browser permission answers narrow to offered scopes witho
     }{
         .{ .offered = &once, .browser = "allow_always", .expected = .allow_once },
         .{ .offered = &once, .browser = "deny_tool_session", .expected = .deny_once },
-        .{ .offered = full, .candidate = false, .browser = "allow_always", .expected = .allow_once },
-        .{ .offered = full, .candidate = false, .browser = "deny_tool_session", .expected = .deny_once },
+        .{ .offered = &scoped, .browser = "allow_always", .expected = .allow_once },
+        .{ .offered = &scoped, .browser = "deny_tool_session", .expected = .deny_once },
+        .{ .offered = &scoped, .candidate = false, .browser = "allow_always", .expected = .allow_once },
+        .{ .offered = &scoped, .candidate = false, .browser = "deny_tool_session", .expected = .deny_once },
         .{ .offered = &.{ .deny_once, .deny_session }, .browser = "allow_always", .expected = null },
         .{ .offered = &.{ .allow_once, .allow_session }, .browser = "deny_tool_session", .expected = null },
     };

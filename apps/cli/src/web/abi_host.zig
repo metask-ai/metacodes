@@ -2,10 +2,10 @@ const std = @import("std");
 const sdk = @import("agentcore-sdk");
 const abi_session = @import("../abi_session.zig");
 const wire_line = @import("../wire_line.zig");
+const permission_rules = @import("../permission_rules.zig");
 const backend_mod = @import("backend.zig");
 const WebBackend = backend_mod.WebBackend;
 const ui_request = backend_mod.ui_request;
-const PermissionChoice = backend_mod.PermissionChoice;
 const log = @import("metacodes-base").util.log;
 const EventJournal = @import("metacodes-base").util.event_journal.EventJournal;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
@@ -187,36 +187,10 @@ fn toInternal(arena: std.mem.Allocator, request: *const sdk.UiRequest) !ui_reque
     };
 }
 
-pub fn abiChoice(request: sdk.PermissionRequest, choice: PermissionChoice) error{InvalidUiResponse}!sdk.protocol.PermissionChoice {
-    const preferences: []const sdk.protocol.PermissionChoice = switch (choice) {
-        .allow_once => &.{.allow_once},
-        .allow_always => &.{ .allow_session, .allow_once },
-        .deny_once => &.{.deny_once},
-        .deny_tool_session => &.{ .deny_session, .deny_once },
-    };
-    for (preferences) |candidate| {
-        if ((candidate == .allow_session or candidate == .deny_session) and request.candidate == null) continue;
-        for (request.responses) |offered| if (candidate == offered) return candidate;
-    }
-    return error.InvalidUiResponse;
-}
-
 fn toAbiResponse(gpa: std.mem.Allocator, arena: std.mem.Allocator, request: *const sdk.UiRequest, answer: ui_request.UiResponse) ![]u8 {
     const response: sdk.UiResponse = switch (request.*) {
         .permission => |permission| switch (answer) {
-            .permission => |choice| blk: {
-                const decision = try abiChoice(permission, choice);
-                const rule_id = switch (decision) {
-                    .allow_session, .deny_session => (permission.candidate orelse return error.InvalidUiResponse).rule_id,
-                    else => null,
-                };
-                break :blk .{ .permission = .{
-                    .permission = decision,
-                    .request_id = permission.request_id,
-                    .policy_generation = permission.policy_generation,
-                    .rule_id = rule_id,
-                } };
-            },
+            .permission => |choice| .{ .permission = permission_rules.response(permission, choice) },
             else => return error.InvalidUiResponse,
         },
         .ask_question => |questions| switch (answer) {

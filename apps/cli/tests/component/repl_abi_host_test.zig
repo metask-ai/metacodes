@@ -98,26 +98,26 @@ test "L2 REPL over ABI: a notification reaches the host without an active render
 test "L2 REPL over ABI: whole-tool choices never become candidate-scoped grants or denials" {
     const a = std.testing.allocator;
     const request = permissionRequest();
-    const response = try cc.repl_abi_host.permissionResponse(request, .allow_once);
+    const response = cc.permission_rules.response(request, .allow_once);
     const bytes = try sdk.protocol.encodeUiResponse(a, .{ .permission = request }, .{ .permission = response });
     defer a.free(bytes);
     var parsed = try sdk.protocol.decodeUiResponse(a, bytes);
     defer parsed.deinit();
     try std.testing.expectEqual(.allow_once, parsed.value.permission.permission);
     try std.testing.expect(parsed.value.permission.rule_id == null);
-    const always = try cc.repl_abi_host.permissionResponse(request, .allow_always);
+    const always = cc.permission_rules.response(request, .allow_always);
     try std.testing.expectEqual(.allow_once, always.permission);
     try std.testing.expect(always.rule_id == null);
-    const denied = try cc.repl_abi_host.permissionResponse(request, .deny_tool_session);
+    const denied = cc.permission_rules.response(request, .deny_tool_session);
     try std.testing.expectEqual(.deny_once, denied.permission);
     try std.testing.expect(denied.rule_id == null);
 
     var whole_tool = request;
     whole_tool.responses = &.{ .deny_once, .deny_session, .allow_once, .allow_session, .deny_tool, .allow_tool };
-    const tool_allowed = try cc.repl_abi_host.permissionResponse(whole_tool, .allow_always);
+    const tool_allowed = cc.permission_rules.response(whole_tool, .allow_always);
     try std.testing.expectEqual(.allow_tool, tool_allowed.permission);
     try std.testing.expect(tool_allowed.rule_id == null);
-    const tool_denied = try cc.repl_abi_host.permissionResponse(whole_tool, .deny_tool_session);
+    const tool_denied = cc.permission_rules.response(whole_tool, .deny_tool_session);
     try std.testing.expectEqual(.deny_tool, tool_denied.permission);
     try std.testing.expect(tool_denied.rule_id == null);
 }

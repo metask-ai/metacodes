@@ -929,7 +929,7 @@ test "L2 web ABI permissions: an allow rule in the settings runs the tool withou
     try expectSettingsRule("{\"permissions\":{\"deny\":[\"Write\"]}}", false);
 }
 
-test "L2 web ABI permissions: always allow is written to the project's local settings" {
+test "L2 web ABI permissions: always allow is written to the project's local settings and covers the tool's later calls in the session" {
     const a = std.testing.allocator;
     var target = std.testing.tmpDir(.{});
     defer target.cleanup();
@@ -937,8 +937,12 @@ test "L2 web ABI permissions: always allow is written to the project's local set
     defer a.free(path);
     const write_sse = try writeToolSse(a, path);
     defer a.free(write_sse);
+    const other_path = try std.fmt.allocPrintSentinel(a, "{s}.other", .{path}, 0);
+    defer a.free(other_path);
+    const other_write_sse = try writeToolSse(a, other_path);
+    defer a.free(other_write_sse);
     var fx: AppFixture = undefined;
-    try fx.setup(&.{ write_sse, TEXT_SSE });
+    try fx.setup(&.{ write_sse, TEXT_SSE, other_write_sse, TEXT_SSE });
     defer fx.deinit();
     var project_buf: [std.fs.max_path_bytes]u8 = undefined;
     fx.app.permission_ctx.match_ctx.project_root = try fx.arena.allocator().dupe(u8, project_buf[0..try target.dir.realPath(std.testing.io, &project_buf)]);
@@ -967,6 +971,16 @@ test "L2 web ABI permissions: always allow is written to the project's local set
     const settings = try target.dir.readFileAlloc(std.testing.io, ".claude/settings.local.json", a, .limited(1 << 16));
     defer a.free(settings);
     try std.testing.expect(std.mem.indexOf(u8, settings, "\"Write\"") != null);
+
+    var between = try getState(a, web.port);
+    defer between.deinit();
+    const again = try postMessage(a, web.port, "{\"text\":\"write another file\"}");
+    defer a.free(again);
+    const second = try eventsFrom(a, web.port, &between, "\"run_done\"");
+    defer a.free(second);
+    try std.testing.expect(std.mem.indexOf(u8, second, "\"run_done\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, second, "\"type\":\"ui_request\"") == null);
+    try std.testing.expect(pfs.exists(other_path.ptr));
 }
 
 fn runOneWebMessage(fx: *AppFixture) !void {

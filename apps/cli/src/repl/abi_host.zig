@@ -138,7 +138,7 @@ fn onUiRequest(ctx: *anyopaque, _: u64, request: *const sdk.UiRequest, gpa: std.
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const response: sdk.UiResponse = switch (request.*) {
-        .permission => |permission| .{ .permission = permissionResponse(permission, askPermission(backend, permission)) catch return .unavailable },
+        .permission => |permission| .{ .permission = permission_rules.response(permission, askPermission(backend, permission)) },
         .ask_question => |questions| return questionResponse(gpa, questions, backend.askQuestionsAbi(arena_state.allocator(), questions)),
     };
     return .{ .answered = sdk.protocol.encodeUiResponse(gpa, request.*, response) catch return .unavailable };
@@ -162,18 +162,4 @@ fn askPermission(backend: *TuiBackend, request: sdk.protocol.PermissionRequest) 
         .allow_once, .deny_once => {},
     }
     return choice;
-}
-
-fn offered(request: sdk.protocol.PermissionRequest, response: sdk.protocol.PermissionChoice) bool {
-    return std.mem.indexOfScalar(sdk.protocol.PermissionChoice, request.responses, response) != null;
-}
-
-pub fn permissionResponse(request: sdk.protocol.PermissionRequest, choice: PermissionChoice) !sdk.protocol.PermissionResponse {
-    const selected: sdk.protocol.PermissionChoice = switch (choice) {
-        .allow_once => .allow_once,
-        .deny_once => .deny_once,
-        .allow_always => if (offered(request, .allow_tool)) .allow_tool else .allow_once,
-        .deny_tool_session => if (offered(request, .deny_tool)) .deny_tool else .deny_once,
-    };
-    return .{ .permission = selected, .request_id = request.request_id, .policy_generation = request.policy_generation };
 }
