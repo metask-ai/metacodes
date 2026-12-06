@@ -100,6 +100,13 @@ impl Transcript {
         self.cells.len() - 1
     }
 
+    pub fn prepend_cell(&mut self, mut cell: Cell) {
+        cell.version = self.bump();
+        self.cells.insert(0, cell);
+        self.layouts.borrow_mut().clear();
+        self.note_new_content();
+    }
+
     pub fn update<F: FnOnce(&mut Cell)>(&mut self, idx: usize, f: F) {
         let version = self.bump();
         if let Some(cell) = self.cells.get_mut(idx) {

@@ -17,6 +17,7 @@ use portable_pty::native_pty_system;
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_metacodes-tui");
 pub const F12: &[u8] = b"\x1b[24~";
+pub const PLAY_SPLASH: &str = "TUI_RS_TEST_PLAY_SPLASH";
 pub const F9: &[u8] = b"\x1b[20~";
 pub const PGUP: &[u8] = b"\x1b[5~";
 pub const PGDN: &[u8] = b"\x1b[6~";
@@ -111,6 +112,9 @@ impl Session {
         cmd.env("LANG", "en_US.UTF-8");
         cmd.env("LC_ALL", "en_US.UTF-8");
         cmd.env("RUST_BACKTRACE", "0");
+        if !spec.env.iter().any(|(k, _)| k == PLAY_SPLASH) {
+            cmd.env("METACODES_NO_STARTUP_ANIMATION", "1");
+        }
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }

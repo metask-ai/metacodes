@@ -102,6 +102,8 @@ where
     };
     let backend = CrosstermBackend::new(BufWriter::with_capacity(64 * 1024, io::stdout()));
     let mut terminal = Terminal::new(backend)?;
+    let settled = settle_variant(variant, guard.background());
+    let wordmark = play_startup_splash(&mut terminal, &options, settled, cap)?;
     let size = terminal.size()?;
     let mut state = prepare_state(
         &mut kernel,
@@ -110,7 +112,12 @@ where
         size.height,
         &mut suggestion,
     );
-    state.theme = crate::view::theme::Theme::new(settle_variant(variant, guard.background()), cap);
+    state.theme = crate::view::theme::Theme::new(settled, cap);
+    if let Some(lines) = wordmark {
+        state
+            .transcript
+            .prepend_cell(super::splash_play::wordmark_cell(lines));
+    }
     let history_path = options
         .state_root
         .as_ref()
@@ -359,6 +366,45 @@ fn run_line_mode<K: Kernel>(
         kernel.abort();
     }
     Ok(())
+}
+
+fn play_startup_splash(
+    terminal: &mut Terminal<Backend>,
+    options: &RunOptions,
+    variant: crate::view::theme::Variant,
+    cap: crate::view::color::ColorCapability,
+) -> io::Result<Option<Vec<ratatui::text::Line<'static>>>> {
+    use crate::view::splash;
+    let gate = splash::Gate {
+        stdin_tty: io::stdin().is_terminal(),
+        stdout_tty: io::stdout().is_terminal(),
+        env_disabled: std::env::var_os(splash::DISABLE_ENV).is_some(),
+        config: options
+            .state_root
+            .as_deref()
+            .and_then(crate::view::theme::persisted_startup_animation),
+        term_dumb: std::env::var("TERM").is_ok_and(|t| t == "dumb"),
+        size: crossterm::terminal::size().ok(),
+    };
+    let Ok(layout) = splash::decide(gate) else {
+        return Ok(None);
+    };
+    let seed = if std::env::var_os(TEST_MARKS_ENV).is_some() {
+        0
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+    };
+    let (_, lines) = super::splash_play::play(
+        terminal,
+        layout,
+        splash::style_for(variant, cap),
+        seed,
+        &mut super::splash_play::RealClock::new(),
+    )?;
+    Ok(lines)
 }
 
 pub const NO_PROBE_ENV: &str = "METACODES_NO_PROBE";

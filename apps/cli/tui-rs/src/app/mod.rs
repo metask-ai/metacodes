@@ -16,6 +16,7 @@ pub mod run;
 pub mod sessions;
 pub mod settings;
 pub mod skills;
+pub mod splash_play;
 pub mod startup;
 pub mod teamwork;
 pub mod viewer;

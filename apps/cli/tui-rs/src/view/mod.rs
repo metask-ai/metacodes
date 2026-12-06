@@ -9,6 +9,7 @@ pub mod model_picker;
 pub mod pane;
 pub mod panel;
 pub mod skills;
+pub mod splash;
 pub mod teamwork;
 pub mod theme;
 pub mod viewer;
