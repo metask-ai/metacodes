@@ -108,6 +108,40 @@ fn a_stale_lock_someone_else_already_replaced_is_left_alone() {
     assert_eq!(leftovers(dir.path()), Vec::<String>::new());
 }
 
+#[test]
+fn a_thief_backs_off_when_someone_else_holds_a_fresh_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = dir.path().join("config.json.lock");
+    std::fs::write(&lock, "1 1000").unwrap();
+    let seen = config_store::record_of(&lock).expect("stale lock");
+    let first = seen.claim(&lock, 0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    std::fs::write(&first, format!("4242 {now}")).unwrap();
+    assert!(!config_store::steal_observed(&lock, &seen));
+    assert!(!seen.claim(&lock, 1).exists());
+    assert!(first.exists());
+    assert_eq!(std::fs::read_to_string(&lock).unwrap(), "1 1000");
+}
+
+#[test]
+fn a_thief_skips_a_stale_claim_and_takes_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = dir.path().join("config.json.lock");
+    std::fs::write(&lock, "1 1000").unwrap();
+    let seen = config_store::record_of(&lock).expect("stale lock");
+    let first = seen.claim(&lock, 0);
+    std::fs::write(&first, "4242 1000").unwrap();
+    assert!(config_store::steal_observed(&lock, &seen));
+    assert_ne!(std::fs::read_to_string(&lock).unwrap(), "1 1000");
+    assert!(!seen.claim(&lock, 1).exists());
+    std::fs::remove_file(&first).unwrap();
+    std::fs::remove_file(&lock).unwrap();
+    assert_eq!(leftovers(dir.path()), Vec::<String>::new());
+}
+
 #[cfg(unix)]
 #[test]
 fn the_config_file_is_written_private_and_whole() {

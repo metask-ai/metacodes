@@ -143,6 +143,12 @@ impl Drop for Claim {
     }
 }
 
+impl Record {
+    pub fn claim(&self, lock: &Path, generation: u8) -> PathBuf {
+        claim_path(lock, self.mtime_ns, self.size, &self.content, generation)
+    }
+}
+
 pub fn record_of(lock: &Path) -> Option<Record> {
     observe(lock).map(|seen| seen.record)
 }
@@ -150,13 +156,7 @@ pub fn record_of(lock: &Path) -> Option<Record> {
 pub fn steal_observed(lock: &Path, observed: &Record) -> bool {
     let mut claim = None;
     for generation in 0..MAX_CLAIM_GENERATIONS {
-        let path = claim_path(
-            lock,
-            observed.mtime_ns,
-            observed.size,
-            &observed.content,
-            generation,
-        );
+        let path = observed.claim(lock, generation);
         match create_record(&path) {
             Ok(()) => {
                 claim = Some(Claim(path));
@@ -231,7 +231,7 @@ fn write_private(target: &Path, text: &str) -> std::io::Result<()> {
     }
     #[cfg(unix)]
     if let Some(parent) = target.parent() {
-        fs::File::open(parent)?.sync_all()?;
+        let _ = fs::File::open(parent).and_then(|dir| dir.sync_all());
     }
     Ok(())
 }
