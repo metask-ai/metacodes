@@ -1127,3 +1127,30 @@ fn terminal_setup_reads_like_the_in_session_command() {
         "Mapped Shift+Enter. Undo with /terminal-setup restore (or metacodes terminal-setup --restore).\n"
     );
 }
+
+#[test]
+fn ctrl_x_ctrl_k_kills_the_background_tasks_and_says_how_many() {
+    let mut d = driver("");
+    d.kernel.background_shells = 2;
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('x'),
+        KeyModifiers::CONTROL,
+    )));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('k'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(
+        last(&d),
+        (CellKind::ResultWarn, "[killed 2 background task(s)]".into())
+    );
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('x'),
+        KeyModifiers::CONTROL,
+    )));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('k'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(last(&d).1, "[killed 0 background task(s)]");
+}

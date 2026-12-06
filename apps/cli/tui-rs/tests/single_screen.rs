@@ -760,6 +760,15 @@ fn panic_restores_terminal() {
         restore < message,
         "panic message printed before the terminal was restored"
     );
+    let echoed = s.raw[restore..]
+        .windows("崩溃之前".len())
+        .position(|w| w == "崩溃之前".as_bytes())
+        .map(|at| at + restore)
+        .expect("the conversation is written to the main screen");
+    assert!(
+        echoed < message,
+        "the conversation comes before the panic message"
+    );
     if let Some(lflag) = s.termios_lflag() {
         let mask = (libc::ICANON | libc::ECHO) as libc::tcflag_t;
         assert_eq!(lflag & mask, mask, "raw mode not undone after panic");

@@ -645,6 +645,16 @@ impl Driver {
                     );
                     self.apply(fx);
                 }
+                Effect::KillBackground => {
+                    let result = self.kernel.kill_background_shells();
+                    let now = self.state.clock;
+                    let fx = metacodes_tui::app::dispatch(
+                        &mut self.state,
+                        metacodes_tui::app::Event::BackgroundKilled(result),
+                        now,
+                    );
+                    self.apply(fx);
+                }
                 Effect::StopAgent { id, desc } => {
                     let result = self.kernel.cancel_agent(&id);
                     let now = self.state.clock;

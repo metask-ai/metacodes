@@ -319,6 +319,9 @@ pub trait Kernel {
     fn cancel_agent(&mut self, _id: &str) -> Result<(), String> {
         Err("Unsupported".to_string())
     }
+    fn kill_background_shells(&mut self) -> Result<usize, String> {
+        Err("Unsupported".to_string())
+    }
     fn update_permission_rules(&mut self, _rules: &PermissionRules) -> Result<(), String> {
         Ok(())
     }

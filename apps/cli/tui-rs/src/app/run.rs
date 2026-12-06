@@ -165,6 +165,8 @@ where
     };
     if marks.enabled {
         state.verb_seed = 0;
+    } else {
+        state.verb_clock = true;
     }
 
     let startup_text = guard.take_startup_text();
@@ -195,96 +197,110 @@ where
     let mut last_frame = Instant::now();
     let mut pending = Pending::default();
 
-    while !pending.quit {
-        let now = Instant::now();
-        let mut timeout = Duration::from_millis(500);
-        if pending.dirty {
-            timeout = timeout.min((last_frame + FRAME_WINDOW).saturating_duration_since(now));
-        }
-        if state.composer.burst_pending() {
-            timeout = timeout.min(Composer::flush_delay());
-        }
-        if state.is_generating() {
-            timeout = timeout.min(SPINNER_TICK);
-        }
-        if let Some(delay) = state.gate.release_delay() {
-            timeout = timeout.min(delay);
-        }
-        if let Some(p) = state.press {
-            let expiry = (p.at + super::DOUBLE_PRESS).saturating_duration_since(now);
-            timeout = timeout.min(expiry + Duration::from_millis(1));
-        }
-        let mut batch = Vec::new();
-        match rx.recv_timeout(timeout) {
-            Ok(msg) => batch.push(msg),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-        if batch.is_empty() {
-            let fx = dispatch(&mut state, Event::Tick, Instant::now());
-            apply_all(&mut state, fx, &mut kernel, &mut pending);
-        }
-        let mut closed = false;
-        while !batch.is_empty() {
-            for incoming in std::mem::take(&mut batch) {
-                let event = match incoming {
-                    Incoming::Term(ev) => translate(ev),
-                    Incoming::Kernel(msg) => Some(Event::Kernel(msg)),
-                    Incoming::Advance => {
-                        kernel.debug_advance();
-                        pending.dirty = true;
-                        None
+    crate::term::defer_panic_message(true);
+    let looped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
+        while !pending.quit {
+            let now = Instant::now();
+            let mut timeout = Duration::from_millis(500);
+            if pending.dirty {
+                timeout = timeout.min((last_frame + FRAME_WINDOW).saturating_duration_since(now));
+            }
+            if state.composer.burst_pending() {
+                timeout = timeout.min(Composer::flush_delay());
+            }
+            if state.is_generating() {
+                timeout = timeout.min(SPINNER_TICK);
+            }
+            if let Some(delay) = state.gate.release_delay() {
+                timeout = timeout.min(delay);
+            }
+            if let Some(p) = state.press {
+                let expiry = (p.at + super::DOUBLE_PRESS).saturating_duration_since(now);
+                timeout = timeout.min(expiry + Duration::from_millis(1));
+            }
+            let mut batch = Vec::new();
+            match rx.recv_timeout(timeout) {
+                Ok(msg) => batch.push(msg),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            if batch.is_empty() {
+                let fx = dispatch(&mut state, Event::Tick, Instant::now());
+                apply_all(&mut state, fx, &mut kernel, &mut pending);
+            }
+            let mut closed = false;
+            while !batch.is_empty() {
+                for incoming in std::mem::take(&mut batch) {
+                    let event = match incoming {
+                        Incoming::Term(ev) => translate(ev),
+                        Incoming::Kernel(msg) => Some(Event::Kernel(msg)),
+                        Incoming::Advance => {
+                            kernel.debug_advance();
+                            pending.dirty = true;
+                            None
+                        }
+                        Incoming::InputClosed => {
+                            closed = true;
+                            None
+                        }
+                    };
+                    if let Some(event) = event {
+                        let fx = dispatch(&mut state, event, Instant::now());
+                        apply_all(&mut state, fx, &mut kernel, &mut pending);
                     }
-                    Incoming::InputClosed => {
-                        closed = true;
-                        None
+                    if pending.quit {
+                        break;
                     }
-                };
-                if let Some(event) = event {
-                    let fx = dispatch(&mut state, event, Instant::now());
-                    apply_all(&mut state, fx, &mut kernel, &mut pending);
                 }
                 if pending.quit {
                     break;
                 }
+                while let Ok(msg) = rx.try_recv() {
+                    batch.push(msg);
+                }
             }
-            if pending.quit {
+            if closed {
                 break;
             }
-            while let Ok(msg) = rx.try_recv() {
-                batch.push(msg);
+            if crate::term::take_continued() {
+                guard.reconcile()?;
+                pending.jobs.push(Effect::Redraw);
+            }
+            for job in std::mem::take(&mut pending.jobs) {
+                let event = run_terminal_job(job, &mut terminal, &guard, &marks, &term_env)?;
+                if let Some(event) = event {
+                    let fx = dispatch(&mut state, event, Instant::now());
+                    apply_all(&mut state, fx, &mut kernel, &mut pending);
+                }
+                if let Ok((w, h)) = crossterm::terminal::size()
+                    && (w, h) != (state.width, state.height)
+                {
+                    let fx = dispatch(&mut state, Event::Resize(w, h), Instant::now());
+                    apply_all(&mut state, fx, &mut kernel, &mut pending);
+                }
+                pending.dirty = true;
+                pending.urgent = true;
+                pending.clear = true;
+            }
+            if !pending.quit && frame_due(&pending, state.is_generating(), last_frame.elapsed()) {
+                titles.update(&mut terminal, &state)?;
+                draw(&mut terminal, &state, pending.clear, &mut marks, &kernel)?;
+                last_frame = Instant::now();
+                pending.dirty = false;
+                pending.urgent = false;
+                pending.clear = false;
             }
         }
-        if closed {
-            break;
-        }
-        if crate::term::take_continued() {
-            guard.reconcile()?;
-            pending.jobs.push(Effect::Redraw);
-        }
-        for job in std::mem::take(&mut pending.jobs) {
-            let event = run_terminal_job(job, &mut terminal, &guard, &marks, &term_env)?;
-            if let Some(event) = event {
-                let fx = dispatch(&mut state, event, Instant::now());
-                apply_all(&mut state, fx, &mut kernel, &mut pending);
-            }
-            if let Ok((w, h)) = crossterm::terminal::size()
-                && (w, h) != (state.width, state.height)
-            {
-                let fx = dispatch(&mut state, Event::Resize(w, h), Instant::now());
-                apply_all(&mut state, fx, &mut kernel, &mut pending);
-            }
-            pending.dirty = true;
-            pending.urgent = true;
-            pending.clear = true;
-        }
-        if !pending.quit && frame_due(&pending, state.is_generating(), last_frame.elapsed()) {
-            titles.update(&mut terminal, &state)?;
-            draw(&mut terminal, &state, pending.clear, &mut marks, &kernel)?;
-            last_frame = Instant::now();
-            pending.dirty = false;
-            pending.urgent = false;
-            pending.clear = false;
+        Ok(())
+    }));
+    crate::term::defer_panic_message(false);
+    match looped {
+        Ok(result) => result?,
+        Err(payload) => {
+            crate::term::restore();
+            let _ = print_transcript(&state, state.width);
+            crate::term::print_deferred_panic();
+            std::panic::resume_unwind(payload);
         }
     }
 
@@ -675,6 +691,9 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
         Effect::Abort => kernel.abort(),
         Effect::Answer(response) => kernel.answer(response),
         Effect::NewSession => return Some(Event::SessionCleared(kernel.new_session())),
+        Effect::KillBackground => {
+            return Some(Event::BackgroundKilled(kernel.kill_background_shells()));
+        }
         Effect::KernelAdvance => {
             kernel.debug_advance();
         }

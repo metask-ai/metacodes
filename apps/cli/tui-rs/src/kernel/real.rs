@@ -1590,6 +1590,39 @@ impl Kernel for RealKernel {
             .map_err(|e| e.to_string())
     }
 
+    fn kill_background_shells(&mut self) -> Result<usize, String> {
+        let list = self
+            .api
+            .jobs()
+            .list()
+            .ok_or_else(|| Self::missing("jobs list").to_string())?;
+        let cancel = self
+            .api
+            .jobs()
+            .cancel()
+            .ok_or_else(|| Self::missing("jobs cancel").to_string())?;
+        let jobs: serde_json::Value = serde_json::from_str(&self.json_call(list, "{}")?)
+            .map_err(|_| "InvalidResponse".to_string())?;
+        let mut killed = 0;
+        for job in jobs["shell"].as_array().into_iter().flatten() {
+            if job["status"].as_str() != Some("running") {
+                continue;
+            }
+            let Some(id) = job["id"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| job["id"].as_u64().map(|n| n.to_string()))
+            else {
+                continue;
+            };
+            let request = serde_json::json!({"kind": "shell", "id": id}).to_string();
+            if self.json_call(cancel, &request).is_ok() {
+                killed += 1;
+            }
+        }
+        Ok(killed)
+    }
+
     fn cancel_agent(&mut self, id: &str) -> Result<(), String> {
         let call = self
             .api

@@ -556,3 +556,12 @@ fn model_errors_and_script_notices_become_cells() {
         )
     );
 }
+
+#[test]
+fn the_spinner_verb_comes_from_the_clock_each_turn_like_zig() {
+    use metacodes_tui::app::verb_at;
+    assert_eq!(verb_at(0), verb_at(0x1_0000));
+    assert_eq!(verb_at(3), verb_at(0x5_0003));
+    assert_ne!(verb_at(0), verb_at(1));
+    assert_eq!(verb_at(50), verb_at(0));
+}

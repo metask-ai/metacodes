@@ -199,6 +199,33 @@ fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore();
+        if DEFER_PANIC.with(std::cell::Cell::get) {
+            let name = std::thread::current()
+                .name()
+                .unwrap_or("<unnamed>")
+                .to_string();
+            if let Ok(mut slot) = DEFERRED_PANIC.lock() {
+                *slot = Some(format!("\nthread '{name}' {info}"));
+                return;
+            }
+        }
         previous(info);
     }));
+}
+
+thread_local! {
+    static DEFER_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+static DEFERRED_PANIC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn defer_panic_message(on: bool) {
+    DEFER_PANIC.with(|d| d.set(on));
+}
+
+pub fn print_deferred_panic() {
+    let message = DEFERRED_PANIC.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(message) = message {
+        eprintln!("{message}");
+    }
 }

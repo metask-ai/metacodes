@@ -254,6 +254,7 @@ pub enum Event {
         result: Result<(), String>,
     },
     SessionCleared(Result<(), String>),
+    BackgroundKilled(Result<usize, String>),
     PermissionRulesUpdated(Result<(), String>),
     Offers(Result<String, String>),
     ModelSelected {
@@ -289,6 +290,7 @@ pub enum Effect {
         id: String,
         desc: String,
     },
+    KillBackground,
     UpdatePermissionRules {
         places: settings::PermissionPlaces,
         session: crate::kernel::PermissionRules,
@@ -331,6 +333,7 @@ pub struct UiState {
     pub info: SessionInfo,
     pub clock: Instant,
     pub verb_seed: u64,
+    pub verb_clock: bool,
     pub queued: Vec<Queued>,
     pub next_local: u64,
     pub debug_keys: bool,
@@ -416,6 +419,7 @@ impl UiState {
             info,
             clock: Instant::now(),
             verb_seed: 0,
+            verb_clock: false,
             queued: Vec::new(),
             next_local: 1,
             debug_keys: false,
@@ -541,8 +545,18 @@ impl UiState {
     }
 
     pub fn start_generating(&mut self) {
-        let verb = VERBS[(self.verb_seed % VERBS.len() as u64) as usize];
-        self.verb_seed = self.verb_seed.wrapping_add(1);
+        let verb = if self.verb_clock {
+            verb_at(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0),
+            )
+        } else {
+            let verb = VERBS[(self.verb_seed % VERBS.len() as u64) as usize];
+            self.verb_seed = self.verb_seed.wrapping_add(1);
+            verb
+        };
         self.phase = Phase::Generating(Generating {
             started: self.clock,
             verb,
@@ -716,6 +730,21 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 _ => (CellKind::Warning, format!("[stopped agent {desc}]")),
             };
             state.transcript.push(kind, &text);
+            vec![Effect::Redraw]
+        }
+        Event::BackgroundKilled(result) => {
+            let (kind, text) = match result {
+                Ok(n) => (
+                    CellKind::ResultWarn,
+                    format!("[killed {n} background task(s)]"),
+                ),
+                Err(err) => (
+                    CellKind::ResultDanger,
+                    format!("[could not stop background tasks: {err}]"),
+                ),
+            };
+            state.transcript.push(kind, &text);
+            state.transcript.scroll_to_bottom();
             vec![Effect::Redraw]
         }
         Event::SessionCleared(result) => match result {
@@ -1443,6 +1472,10 @@ pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
     vec![Effect::RunInput(text), Effect::RedrawNow]
 }
 
+pub fn verb_at(now_ms: u64) -> &'static str {
+    VERBS[((now_ms & 0xffff) % VERBS.len() as u64) as usize]
+}
+
 pub fn refuse_unbound(state: &mut UiState, echo: &str) -> Option<Vec<Effect>> {
     let reminder = state.info.unbound.clone()?;
     state.echo_user(echo);
@@ -1860,7 +1893,7 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
             return open_viewer(state, now);
         }
         if ctrl && key.code == KeyCode::Char('k') {
-            return Vec::new();
+            return vec![Effect::KillBackground];
         }
     } else if ctrl
         && key.code == KeyCode::Char('x')

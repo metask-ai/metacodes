@@ -251,6 +251,7 @@ pub struct FakeKernel {
     pub rule_updates: Vec<super::PermissionRules>,
     pub agent_outputs: std::collections::HashMap<String, String>,
     pub cancelled: Vec<String>,
+    pub background_shells: usize,
     pub offers: Option<String>,
     pub offers_error: String,
     pub refuse_run: Option<String>,
@@ -305,6 +306,7 @@ impl FakeKernel {
             rule_updates: Vec::new(),
             agent_outputs: std::collections::HashMap::new(),
             cancelled: Vec::new(),
+            background_shells: 0,
             offers: None,
             offers_error: "Unsupported".to_string(),
             refuse_run: None,
@@ -866,6 +868,10 @@ impl Kernel for FakeKernel {
             return Err(why.clone());
         }
         Ok(self.agent_outputs.get(id).cloned().unwrap_or_default())
+    }
+
+    fn kill_background_shells(&mut self) -> Result<usize, String> {
+        Ok(std::mem::take(&mut self.background_shells))
     }
 
     fn cancel_agent(&mut self, id: &str) -> Result<(), String> {
