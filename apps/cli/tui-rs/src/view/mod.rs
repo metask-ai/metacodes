@@ -1,3 +1,4 @@
+pub mod agents;
 pub mod color;
 pub mod dialog;
 pub mod hyperlink;
@@ -72,7 +73,7 @@ pub fn layout(state: &UiState) -> Areas {
     let footer_rows = if state.help_open {
         shortcut_lines(width).len() as u16
     } else {
-        1
+        1 + agents::switcher_lines(state, width).len() as u16
     };
     let fixed = 2 + footer_rows;
     let input_rows = wanted.min(height.saturating_sub(fixed).max(1));
@@ -188,8 +189,9 @@ fn render_body(state: &UiState, frame: &mut Frame) {
         draw_lines(frame.buffer_mut(), status, &[Line::raw(text)]);
         return;
     }
-    let footer = footer_line(state);
-    draw_lines(frame.buffer_mut(), status, &[footer]);
+    let mut lines = vec![footer_line(state)];
+    lines.extend(agents::switcher_lines(state, state.width));
+    draw_lines(frame.buffer_mut(), status, &lines);
 }
 
 pub const SHORTCUTS: [&str; 15] = [
@@ -435,7 +437,11 @@ pub fn spinner_line(state: &UiState) -> Option<Line<'static>> {
 
 pub fn activity_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
     let mut out = generating_lines(state, width);
-    out.extend(panel::lines(state, width));
+    if state.switcher.view == crate::app::agents::AgentView::Viewing {
+        out.extend(agents::viewing_lines(state, width));
+    } else {
+        out.extend(panel::lines(state, width));
+    }
     out
 }
 
@@ -551,20 +557,32 @@ pub fn footer_line(state: &UiState) -> Line<'static> {
     } else {
         String::new()
     };
+    let any_agents = !state.agents.is_empty();
+    let running_agents = state.agents.iter().any(|a| a.running());
     let hint = if state.is_generating() {
-        if show_mode {
-            " · esc to interrupt".to_string()
+        let base = if show_mode {
+            " · esc to interrupt"
         } else {
-            " esc to interrupt".to_string()
+            " esc to interrupt"
+        };
+        if running_agents {
+            format!("{base} · ↓ to manage")
+        } else {
+            base.to_string()
         }
     } else if paste_placeholder {
         " paste again to expand".to_string()
     } else if draft.contains('\n') {
         format!("  {}", newline_hint(state))
-    } else if !draft.is_empty() || show_mode {
+    } else if !draft.is_empty() {
         String::new()
     } else {
-        " ? for shortcuts".to_string()
+        let base = if show_mode { "" } else { " ? for shortcuts" };
+        if any_agents {
+            format!("{base} · ← for agents")
+        } else {
+            base.to_string()
+        }
     };
     let mode_shown = truncate_to_width(&mode_plain, room).to_string();
     let left = room.saturating_sub(mode_shown.width());

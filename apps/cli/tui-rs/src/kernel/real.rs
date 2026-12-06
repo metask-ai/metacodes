@@ -780,6 +780,24 @@ impl Kernel for RealKernel {
         (status == raw::METASK_AGENTCORE_STATUS_OK).then(|| buffer_text(&out))
     }
 
+    fn agent_output(&mut self, id: &str) -> Option<String> {
+        let call = self.api.jobs().describe()?;
+        let request = serde_json::json!({"kind": "agent", "id": id, "max_output_bytes": 16384});
+        let text = self.json_call(call, &request.to_string()).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+        value["output"]["tail"].as_str().map(str::to_string)
+    }
+
+    fn cancel_agent(&mut self, id: &str) -> Result<(), String> {
+        let call = self
+            .api
+            .jobs()
+            .cancel()
+            .ok_or_else(|| "jobs cancel slot missing".to_string())?;
+        let request = serde_json::json!({"kind": "agent", "id": id});
+        self.json_call(call, &request.to_string()).map(|_| ())
+    }
+
     fn update_permission_rules(&mut self, rules: &super::PermissionRules) -> Result<(), String> {
         if self.is_running() {
             return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
@@ -852,6 +870,32 @@ impl Drop for RealKernel {
         self.bridge.cancel_pending();
         self.join_worker();
         self.destroy_session();
+    }
+}
+
+impl RealKernel {
+    fn json_call(
+        &self,
+        call: unsafe extern "C" fn(
+            *mut raw::metask_agentcore_session,
+            raw::metask_agentcore_bytes_view_v1,
+            *mut raw::metask_agentcore_owned_bytes_v1,
+            *mut raw::metask_agentcore_owned_bytes_v1,
+        ) -> u32,
+        request: &str,
+    ) -> Result<String, String> {
+        let mut out = self.api.owned_buffer();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe {
+            call(
+                self.session,
+                view(request),
+                out.as_mut_ptr(),
+                error.as_mut_ptr(),
+            )
+        };
+        check(status, &error).map_err(|e| e.to_string())?;
+        Ok(buffer_text(&out))
     }
 }
 

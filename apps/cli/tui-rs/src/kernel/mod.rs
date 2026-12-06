@@ -150,6 +150,12 @@ pub trait Kernel {
     fn run_shell(&mut self, _command: &str) -> Result<String, String> {
         Err("Unsupported".to_string())
     }
+    fn agent_output(&mut self, _id: &str) -> Option<String> {
+        None
+    }
+    fn cancel_agent(&mut self, _id: &str) -> Result<(), String> {
+        Err("Unsupported".to_string())
+    }
     fn update_permission_rules(&mut self, _rules: &PermissionRules) -> Result<(), String> {
         Ok(())
     }

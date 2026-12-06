@@ -249,6 +249,8 @@ pub struct FakeKernel {
     pub shell: Vec<String>,
     pub modes: Vec<String>,
     pub rule_updates: Vec<super::PermissionRules>,
+    pub agent_outputs: std::collections::HashMap<String, String>,
+    pub cancelled: Vec<String>,
     next_input_id: u64,
     adopted: u64,
 }
@@ -276,6 +278,8 @@ impl FakeKernel {
             shell: Vec::new(),
             modes: Vec::new(),
             rule_updates: Vec::new(),
+            agent_outputs: std::collections::HashMap::new(),
+            cancelled: Vec::new(),
             next_input_id: 1,
             adopted: 0,
         };
@@ -555,6 +559,15 @@ impl Kernel for FakeKernel {
     }
 
     fn new_session(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn agent_output(&mut self, id: &str) -> Option<String> {
+        self.agent_outputs.get(id).cloned()
+    }
+
+    fn cancel_agent(&mut self, id: &str) -> Result<(), String> {
+        self.cancelled.push(id.to_string());
         Ok(())
     }
 

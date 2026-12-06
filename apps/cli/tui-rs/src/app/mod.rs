@@ -1,3 +1,4 @@
+pub mod agents;
 pub mod dialog;
 pub mod gate;
 pub mod run;
@@ -215,6 +216,8 @@ pub enum Event {
     ShellDone(Result<String, String>),
     PermissionModeSet(Result<String, String>),
     AllowRulePersisted(Result<String, String>),
+    AgentOutput { id: String, text: Option<String> },
+    AgentStopped { desc: String },
     PermissionRulesUpdated(Result<(), String>),
 }
 
@@ -234,6 +237,11 @@ pub enum Effect {
     PersistAllowRule {
         places: settings::PermissionPlaces,
         rule: String,
+    },
+    FetchAgentOutput(String),
+    StopAgent {
+        id: String,
+        desc: String,
     },
     UpdatePermissionRules {
         places: settings::PermissionPlaces,
@@ -293,6 +301,7 @@ pub struct UiState {
     pub permission_places: settings::PermissionPlaces,
     pub session_rules: crate::kernel::PermissionRules,
     pub rules_dirty: bool,
+    pub switcher: agents::AgentSwitcher,
 }
 
 impl UiState {
@@ -342,6 +351,7 @@ impl UiState {
             permission_places: settings::PermissionPlaces::default(),
             session_rules: crate::kernel::PermissionRules::default(),
             rules_dirty: false,
+            switcher: agents::AgentSwitcher::default(),
         };
         state.push_banner();
         state
@@ -497,6 +507,11 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             if state.is_generating() || panel_ticking(state) {
                 fx.push(Effect::Redraw);
             }
+            if state.switcher.view == agents::AgentView::Viewing
+                && let Some(id) = state.switcher.viewing_id.clone()
+            {
+                fx.push(Effect::FetchAgentOutput(id));
+            }
             fx
         }
         Event::Kernel(msg) => dispatch_kernel(state, msg),
@@ -506,6 +521,18 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 q.sent = input_id.is_some();
             }
             Vec::new()
+        }
+        Event::AgentOutput { id, text } => {
+            if let Some(text) = text {
+                state.switcher.output = Some((id, text));
+            }
+            vec![Effect::Redraw]
+        }
+        Event::AgentStopped { desc } => {
+            state
+                .transcript
+                .push(CellKind::Warning, &format!("[stopped agent {desc}]"));
+            vec![Effect::Redraw]
         }
         Event::AllowRulePersisted(result) => {
             if let Ok(path) = result {
@@ -1149,6 +1176,9 @@ pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
     }
     state.echo_user(&text);
     state.agents.retain(AgentJob::running);
+    if state.switcher.sel > state.agents.len() {
+        state.switcher.close();
+    }
     state.start_generating();
     let text = paste::expand(state.state_root.as_deref(), &text);
     vec![Effect::RunInput(text), Effect::RedrawNow]
@@ -1199,6 +1229,147 @@ pub fn steerable(text: &str) -> bool {
         return false;
     }
     !trimmed.starts_with('/') || trimmed == "/"
+}
+
+fn selected_agent(state: &UiState) -> Option<&AgentJob> {
+    state
+        .switcher
+        .sel
+        .checked_sub(1)
+        .and_then(|i| state.agents.get(i))
+}
+
+fn view_agent(state: &mut UiState) -> Vec<Effect> {
+    let Some(id) = selected_agent(state).map(|a| a.id.clone()) else {
+        return vec![Effect::Redraw];
+    };
+    state.switcher.commit_viewing(id.clone());
+    vec![Effect::FetchAgentOutput(id), Effect::Redraw]
+}
+
+fn stop_agent(state: &UiState) -> Vec<Effect> {
+    match selected_agent(state) {
+        Some(a) => vec![
+            Effect::StopAgent {
+                id: a.id.clone(),
+                desc: a.desc.clone(),
+            },
+            Effect::Redraw,
+        ],
+        None => Vec::new(),
+    }
+}
+
+fn agent_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
+    use agents::AgentView;
+    let count = state.agents.len();
+    let plain = !key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    match state.switcher.view {
+        AgentView::List => {
+            let fx = match key.code {
+                KeyCode::Up => {
+                    state.switcher.select_up();
+                    vec![Effect::Redraw]
+                }
+                KeyCode::Down => {
+                    state.switcher.select_down(count);
+                    vec![Effect::Redraw]
+                }
+                KeyCode::Enter => {
+                    if state.switcher.sel == 0 {
+                        state.switcher.close();
+                        vec![Effect::Redraw]
+                    } else {
+                        state.switcher.view = AgentView::Viewing;
+                        view_agent(state)
+                    }
+                }
+                KeyCode::Esc => {
+                    state.switcher.close();
+                    vec![Effect::Redraw]
+                }
+                KeyCode::Char('x')
+                    if plain && state.switcher.selection_active && state.switcher.sel > 0 =>
+                {
+                    stop_agent(state)
+                }
+                _ => Vec::new(),
+            };
+            Some(fx)
+        }
+        AgentView::Viewing => {
+            let rows = view::agents::view_rows(state);
+            let total = state
+                .switcher
+                .viewing_id
+                .as_deref()
+                .and_then(|id| state.switcher.output_for(id))
+                .map(view::agents::output_total)
+                .unwrap_or(0);
+            let fx = match key.code {
+                KeyCode::Up => {
+                    state.switcher.select_up();
+                    if state.switcher.sel == 0 {
+                        state.switcher.view = AgentView::List;
+                    }
+                    vec![Effect::Redraw]
+                }
+                KeyCode::Down => {
+                    state.switcher.select_down(count);
+                    vec![Effect::Redraw]
+                }
+                KeyCode::Enter => {
+                    if state.switcher.sel > 0 {
+                        view_agent(state)
+                    } else {
+                        vec![Effect::Redraw]
+                    }
+                }
+                KeyCode::PageUp => {
+                    state.switcher.page_up(total, rows);
+                    vec![Effect::Redraw]
+                }
+                KeyCode::PageDown => {
+                    state.switcher.page_down(total, rows);
+                    vec![Effect::Redraw]
+                }
+                KeyCode::Esc => {
+                    state.switcher.view = AgentView::List;
+                    vec![Effect::Redraw]
+                }
+                KeyCode::Char('x') if plain && state.switcher.sel > 0 => stop_agent(state),
+                _ => Vec::new(),
+            };
+            Some(fx)
+        }
+        AgentView::Closed => {
+            if count == 0
+                || key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT)
+            {
+                return None;
+            }
+            if !state.is_generating() && key.code == KeyCode::Left && state.draft_is_empty() {
+                state.switcher = agents::AgentSwitcher {
+                    view: AgentView::List,
+                    ..Default::default()
+                };
+                return Some(vec![Effect::Redraw]);
+            }
+            if state.is_generating() && key.code == KeyCode::Down {
+                state.switcher = agents::AgentSwitcher {
+                    view: AgentView::List,
+                    ..Default::default()
+                };
+                state.switcher.select_down(count);
+                return Some(vec![Effect::Redraw]);
+            }
+            None
+        }
+    }
 }
 
 fn dialog_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect> {
@@ -1299,6 +1470,9 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     }
     if state.search.is_some() {
         return search_key(state, key);
+    }
+    if let Some(fx) = agent_key(state, key) {
+        return fx;
     }
     let width = state.width;
     let body = state.transcript_height();

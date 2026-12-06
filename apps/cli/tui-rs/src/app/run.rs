@@ -360,6 +360,14 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
                 .map_err(|e| e.to_string());
             return Some(Event::AllowRulePersisted(result));
         }
+        Effect::FetchAgentOutput(id) => {
+            let text = kernel.agent_output(&id);
+            return Some(Event::AgentOutput { id, text });
+        }
+        Effect::StopAgent { id, desc } => {
+            let _ = kernel.cancel_agent(&id);
+            return Some(Event::AgentStopped { desc });
+        }
         Effect::UpdatePermissionRules { places, session } => {
             let rules = super::settings::merged(&places, &session);
             return Some(Event::PermissionRulesUpdated(

@@ -561,6 +561,26 @@ impl Driver {
                     );
                     self.apply(fx);
                 }
+                Effect::FetchAgentOutput(id) => {
+                    let text = self.kernel.agent_output(&id);
+                    let now = self.state.clock;
+                    let fx = metacodes_tui::app::dispatch(
+                        &mut self.state,
+                        metacodes_tui::app::Event::AgentOutput { id, text },
+                        now,
+                    );
+                    self.apply(fx);
+                }
+                Effect::StopAgent { id, desc } => {
+                    let _ = self.kernel.cancel_agent(&id);
+                    let now = self.state.clock;
+                    let fx = metacodes_tui::app::dispatch(
+                        &mut self.state,
+                        metacodes_tui::app::Event::AgentStopped { desc },
+                        now,
+                    );
+                    self.apply(fx);
+                }
                 Effect::UpdatePermissionRules { places, session } => {
                     let rules = metacodes_tui::app::settings::merged(&places, &session);
                     let result = self.kernel.update_permission_rules(&rules);
