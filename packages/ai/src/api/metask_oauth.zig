@@ -868,7 +868,9 @@ test "Metask device response and poll errors parse" {
 test "waiting for an answer ends by the clock, however long each sleep takes" {
     const stretched_ms: u64 = 200;
     const Stretched = struct {
+        var sleeps: u64 = 0;
         fn sleep(_: u64) void {
+            sleeps += 1;
             util_time.sleepMs(stretched_ms);
         }
     };
@@ -876,14 +878,13 @@ test "waiting for an answer ends by the clock, however long each sleep takes" {
     const wait_ms: u64 = 300;
     const started = util_time.nowMs();
     waitForAnswer(&unanswered, wait_ms, Stretched.sleep);
-    const waited: u64 = @intCast(util_time.nowMs() - started);
-    try std.testing.expect(waited >= wait_ms);
-    try std.testing.expect(waited <= wait_ms + stretched_ms + 100);
+    try std.testing.expect(util_time.nowMs() - started >= wait_ms);
+    try std.testing.expect(Stretched.sleeps <= std.math.divCeil(u64, wait_ms, stretched_ms) catch unreachable);
 
+    Stretched.sleeps = 0;
     var answered: std.atomic.Value(u8) = .init(1);
-    const again = util_time.nowMs();
     waitForAnswer(&answered, wait_ms, Stretched.sleep);
-    try std.testing.expect(util_time.nowMs() - again < stretched_ms);
+    try std.testing.expectEqual(@as(u64, 0), Stretched.sleeps);
 }
 
 test "the device poll wait ends early on abort" {
