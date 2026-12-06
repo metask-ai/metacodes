@@ -121,9 +121,9 @@ optional-capability negotiation, or compatibility shim:
 - `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 31`;
 - Runtime, Session, Session Control, Skill, MCP, Goal, Team, Auth, Provider,
   Models, Agents, Transcript, Jobs, Kg, and Teamwork tables are respectively
-  40, 72, 144, 40, 104, 40, 48, 80, 56, 40, 16, 56, 56, 32, and 40 bytes;
-- the root plus child tables expose 94 functions: root `buffer_release` and
-  93 domain slots;
+  40, 72, 144, 40, 112, 40, 48, 80, 56, 40, 16, 56, 56, 32, and 40 bytes;
+- the root plus child tables expose 95 functions: root `buffer_release` and
+  94 domain slots;
 - `MAX_CREDENTIAL_BYTES_V1` (16 KiB) bounds one `update_credential` candidate,
   one `auth->submit_login_input` input and one imported token response,
   `MAX_AUTH_REQUEST_BYTES_V1` (4 KiB) one auth request JSON,
