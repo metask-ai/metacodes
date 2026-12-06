@@ -260,6 +260,12 @@ fn teamwork_run_prepares_interviews_in_the_background_and_starts_an_edited_task(
     let polls = d.kernel.calls.len();
     d.event(Event::Tick);
     assert_eq!(d.kernel.calls.len(), polls);
+    assert_eq!(
+        metacodes_tui::app::teamwork::exit_note(&d.state).as_deref(),
+        Some(
+            "Teamwork run run-7 was cancelled with this session. Continue it with: metacodes --preview teamwork resume run-7 --approve (under the same permission mode and sandbox settings)\n"
+        )
+    );
 
     send(&mut d, "/teamwork status");
     assert_eq!(
@@ -279,6 +285,7 @@ fn teamwork_run_prepares_interviews_in_the_background_and_starts_an_edited_task(
     );
     later(&mut d);
     assert!(!activity(&d).iter().any(|l| l.contains("Teamwork")));
+    assert_eq!(metacodes_tui::app::teamwork::exit_note(&d.state), None);
     let polls = d.kernel.calls.len();
     later(&mut d);
     assert_eq!(d.kernel.calls.len(), polls);

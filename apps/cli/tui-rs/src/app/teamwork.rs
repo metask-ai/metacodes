@@ -401,3 +401,14 @@ pub fn board_status(state: &mut UiState) -> Option<Vec<Effect>> {
     let text = crate::view::teamwork::board_text(board);
     Some(say(state, CellKind::CommandResult, &text))
 }
+
+pub fn exit_note(state: &UiState) -> Option<String> {
+    let board = state.teamwork_board.as_ref()?;
+    if board.interviewing || board.finished() {
+        return None;
+    }
+    let id = &board.run_id;
+    Some(format!(
+        "Teamwork run {id} was cancelled with this session. Continue it with: metacodes --preview teamwork resume {id} --approve (under the same permission mode and sandbox settings)\n"
+    ))
+}

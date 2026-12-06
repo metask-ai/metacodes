@@ -257,6 +257,9 @@ where
     drop(terminal);
     guard.leave()?;
     print_transcript(&state, width)?;
+    if let Some(note) = super::teamwork::exit_note(&state) {
+        print!("{note}");
+    }
     if io::stdout().is_terminal()
         && let Some(id) = kernel.resume_id()
     {
