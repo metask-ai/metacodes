@@ -340,15 +340,12 @@ fn tmux_outcomes(
     let conf_path = dir.path().join("tmux.conf");
     std::fs::write(&conf_path, conf).unwrap();
     let socket = format!("mtui-{}-{label}", std::process::id());
-    let guard = Tmux {
-        socket: socket.clone(),
-        tmpdir: dir.path().to_path_buf(),
-    };
+    let tmpdir = dir.path().to_path_buf();
     let spec = Spawn {
         program: tmux.to_str().unwrap(),
         args: vec![
             "-L".into(),
-            socket,
+            socket.clone(),
             "-f".into(),
             conf_path.to_string_lossy().into_owned(),
             "new-session".into(),
@@ -363,6 +360,7 @@ fn tmux_outcomes(
         )],
     };
     let mut s = Session::start(spec, dir);
+    let guard = Tmux { socket, tmpdir };
     s.wait_for("app inside tmux", |s| {
         s.lines().iter().any(|l| l.contains(PLACEHOLDER))
     });
@@ -376,8 +374,8 @@ fn tmux_outcomes(
         let outcome = tmux_shift_enter(&mut s, bytes);
         results.push((name, outcome));
     }
-    drop(s);
     drop(guard);
+    drop(s);
     Some(results)
 }
 
