@@ -365,7 +365,7 @@ const KernelRepl = struct {
         errdefer self.arena.deinit();
         const a = self.arena.allocator();
         resetKernelProcess();
-        try cc.kernel_runtime.start(.{ .state_dir = try std.fs.path.join(a, &.{ ws.root, ".metacodes" }), .release_layout = false, .quiet_stderr = true, .builtin_tools = &cc.host_tools.builtin });
+        try cc.kernel_runtime.start(.{ .state_dir = try std.fs.path.join(a, &.{ ws.root, ".metacodes" }), .release_layout = false, .quiet_stderr = true, .builtin_tools = &cc.host_tools.live });
         errdefer stopKernel();
         const url = try a.dupeZ(u8, base_url);
         var config = cc.parseArgsForTest(&.{ "metacodes", "--permission", "bypassPermissions", "--base-url", url.ptr }, a);

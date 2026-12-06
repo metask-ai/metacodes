@@ -218,7 +218,7 @@ const KernelRepl = struct {
         self.state = try std.fs.path.join(std.testing.allocator, &.{ ws.root, ".metacodes" });
         errdefer std.testing.allocator.free(self.state);
         resetKernelProcess();
-        try cc.kernel_runtime.start(.{ .state_dir = self.state, .release_layout = false, .quiet_stderr = true, .builtin_tools = &cc.host_tools.builtin });
+        try cc.kernel_runtime.start(.{ .state_dir = self.state, .release_layout = false, .quiet_stderr = true, .builtin_tools = &cc.host_tools.live });
         errdefer stopKernel();
         try self.session.init(base_url, .disabled, null);
     }
@@ -270,6 +270,7 @@ test "REPL: the prompt does not wait for an MCP server; the first request has it
         const request = srv.lastRequest().?;
         try std.testing.expect(std.mem.indexOf(u8, request.body(), GATE_TOOL) != null);
         try std.testing.expect(std.mem.indexOf(u8, request.body(), "\"ToolSearch\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, request.body(), "\"ScheduleWakeup\"") != null);
         try std.testing.expectEqual(.connected, try repl.serverState("gate"));
         background_body = try a.dupe(u8, request.body());
     }

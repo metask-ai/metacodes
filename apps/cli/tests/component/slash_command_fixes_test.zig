@@ -129,7 +129,7 @@ const Repl = struct {
         self.io_rt = @import("platform").signal.threadedIo(a, .{});
         errdefer self.io_rt.deinit();
         resetKernelProcess();
-        try cc.kernel_runtime.start(.{ .state_dir = config.state_root, .release_layout = false, .quiet_stderr = true, .builtin_tools = &cc.host_tools.builtin });
+        try cc.kernel_runtime.start(.{ .state_dir = config.state_root, .release_layout = false, .quiet_stderr = true, .builtin_tools = &cc.host_tools.live });
         errdefer stopKernel();
         self.app = try cc.app_module.App.init(a, self.io_rt.io(), config, "test-key");
     }

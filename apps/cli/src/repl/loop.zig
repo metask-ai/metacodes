@@ -936,7 +936,7 @@ fn abiPermissionCode(mode: anytype) u32 {
     };
 }
 
-const team_tools = host_tools.builtin ++ [_][]const u8{ "TeamCreate", "TeamDelete", "SendMessage", "SpawnTeammate" };
+const team_tools = host_tools.live ++ [_][]const u8{ "TeamCreate", "TeamDelete", "SendMessage", "SpawnTeammate" };
 
 const AbiStart = struct {
     policy_json: []u8,
@@ -984,7 +984,7 @@ const AbiStart = struct {
             .workspace_root = if (project_dir.len > 0) project_dir else app.cwdAbs(),
             .workspace_home = app.homeDir(),
             .model = route.model,
-            .allowed_tools = if (app.config.agent_teams) &team_tools else &host_tools.builtin,
+            .allowed_tools = if (app.config.agent_teams) &team_tools else &host_tools.live,
             .saved_session_id = switch (session_id) {
                 .saved => |id| id,
                 .new => "",
