@@ -43,6 +43,8 @@ pub struct RunOptions {
     pub state_root: Option<std::path::PathBuf>,
     pub preview: u64,
     pub no_theme: bool,
+    pub cli_permissions: super::settings::CliPermissions,
+    pub add_dirs: Vec<String>,
 }
 
 enum Incoming {
@@ -333,8 +335,16 @@ fn prepare_state<K: Kernel>(
     state.permission_places = super::settings::PermissionPlaces::discover(
         std::path::Path::new(&state.info.cwd),
         std::env::var_os("HOME").map(std::path::PathBuf::from),
-    );
+    )
+    .with_cli(options.cli_permissions.clone());
+    state.additional_dirs = options.add_dirs.clone();
     state.offer_in_use = kernel.current_offer();
+    if let Some(route) = kernel.route_summary() {
+        state.route_provider = Some(route.provider_name.clone());
+        state.route_endpoint = Some(route.endpoint.clone());
+        state.credential_label = Some(route.origin.label().to_string());
+        state.effort = route.effort.clone();
+    }
     if let Some(json) = kernel.model_offers() {
         super::reports::adopt_offers(&mut state, &json);
     }
@@ -367,6 +377,11 @@ fn prepare_state<K: Kernel>(
     }
     state.transcript_on = kernel.state_root().is_some();
     state.verbose = options.verbose;
+    for notice in state.info.notices.clone() {
+        state
+            .transcript
+            .push(crate::transcript::CellKind::ResultWarn, &notice);
+    }
     if super::startup::starts_unconfigured(&state) {
         super::startup::push_first_start_notice(&mut state);
     }
@@ -636,7 +651,9 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
         Effect::Kernel(ask) => return Some(super::calls::perform(kernel, ask)),
         Effect::LoadOffers => return Some(Event::Offers(kernel.model_offers())),
         Effect::SelectOffer(commit) => {
-            let result = kernel.select_offer(&commit);
+            let result = kernel
+                .select_offer(&commit)
+                .map(|()| super::calls::bound_route(&*kernel));
             return Some(Event::ModelSelected { commit, result });
         }
         Effect::UpdatePermissionRules { places, session } => {

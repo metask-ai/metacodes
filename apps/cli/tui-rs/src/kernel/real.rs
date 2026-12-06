@@ -112,6 +112,9 @@ pub struct RealConfig {
     pub permission_rules: super::PermissionRules,
     pub model_prices: Vec<crate::app::pricing::ModelPrice>,
     pub preview: u64,
+    pub startup: Option<crate::route::start::StartInput>,
+    pub route: Option<crate::route::Route>,
+    pub additional_dirs: Vec<String>,
 }
 
 impl RealConfig {
@@ -141,9 +144,24 @@ impl RealConfig {
             permission_rules: super::PermissionRules::default(),
             model_prices: Vec::new(),
             preview: 0,
+            startup: None,
+            route: None,
+            additional_dirs: Vec::new(),
         }
     }
+
+    pub fn startup(
+        state_dir: PathBuf,
+        workspace_root: PathBuf,
+        input: crate::route::start::StartInput,
+    ) -> Self {
+        let mut config = RealConfig::new(state_dir, workspace_root, String::new(), String::new());
+        config.startup = Some(input);
+        config
+    }
 }
+
+const UNBOUND_MODEL: &str = "unbound";
 
 pub const DEFAULT_TOOLS: [&str; 10] = [
     "Read",
@@ -381,6 +399,17 @@ pub struct RealKernel {
     login: *mut raw::metask_agentcore_login,
     skill_query: Option<String>,
     interview: Option<JoinHandle<()>>,
+    binding: Option<Binding>,
+}
+
+struct Binding {
+    credentials: crate::route::credentials::Credentials,
+    file_key_counts: bool,
+    metask_key_requested: bool,
+    unbound: Option<String>,
+    first_start: bool,
+    notices: Vec<String>,
+    endpoint_override: Option<(String, String)>,
 }
 
 impl RealKernel {
@@ -410,7 +439,28 @@ impl RealKernel {
             login: ptr::null_mut(),
             skill_query: None,
             interview: None,
+            binding: None,
         };
+        if let Some(input) = kernel.config.startup.take() {
+            let chosen =
+                crate::route::start::choose(input, &mut kernel).map_err(|detail| KernelError {
+                    status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
+                    detail,
+                })?;
+            let unbound = chosen.reminder_text();
+            let first_start = chosen.unbound == Some(crate::route::Unbound::NothingConfigured)
+                && chosen.reminder.unchosen_local.is_empty();
+            kernel.config.route = chosen.route;
+            kernel.binding = Some(Binding {
+                credentials: chosen.credentials,
+                file_key_counts: chosen.file_key_counts,
+                metask_key_requested: chosen.metask_key_requested,
+                unbound,
+                first_start,
+                notices: chosen.notices,
+                endpoint_override: chosen.endpoint_override,
+            });
+        }
         let resume = kernel.config.resume_session_id.clone();
         kernel.persisted = resume.is_some();
         let fresh = kernel.config.new_session_id.clone();
@@ -418,6 +468,8 @@ impl RealKernel {
         if let Some(id) = resume.or(fresh) {
             *kernel.bridge.session_id.lock().unwrap() = Some(id);
         }
+        kernel.apply_route()?;
+        kernel.apply_directories()?;
         if let Some(budget) = kernel.config.cost_budget_usd {
             let call = kernel
                 .api
@@ -427,6 +479,102 @@ impl RealKernel {
             kernel.session_json(call, &run_policy_request(budget))?;
         }
         Ok(kernel)
+    }
+
+    fn apply_directories(&mut self) -> Result<(), KernelError> {
+        if self.config.additional_dirs.is_empty() {
+            return Ok(());
+        }
+        let request = serde_json::json!({ "directories": self.config.additional_dirs }).to_string();
+        let call = self
+            .api
+            .session_control()
+            .set_additional_directories()
+            .ok_or_else(|| Self::missing("set_additional_directories"))?;
+        self.session_json(call, &request).map(|_| ())
+    }
+
+    fn apply_route(&mut self) -> Result<(), KernelError> {
+        let Some(route) = self.config.route.as_ref() else {
+            return Ok(());
+        };
+        let request = route.set_route_request();
+        let effort = route.effort.clone();
+        let call = self
+            .api
+            .session_control()
+            .set_route()
+            .ok_or_else(|| Self::missing("set_route"))?;
+        self.session_json(call, request.expose())?;
+        drop(request);
+        if let Some(effort) = effort
+            && let Some(call) = self.api.session_control().set_reasoning_effort()
+        {
+            let _ = self.session_json(
+                call,
+                &serde_json::json!({ "reasoning_effort": effort }).to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    fn route_for(
+        &mut self,
+        provider: Option<&str>,
+        offer: Option<&str>,
+        model: Option<&str>,
+        effort: Option<String>,
+    ) -> Result<crate::route::Route, String> {
+        use crate::route::catalog::Catalog;
+        let binding = self
+            .binding
+            .take()
+            .ok_or_else(|| "Unsupported".to_string())?;
+        let result = (|| {
+            let providers = crate::route::catalog::Providers::parse(&self.providers()?);
+            let want = crate::route::catalog::Want {
+                provider,
+                offer_id: offer,
+                model,
+                channel: None,
+            };
+            let picked = crate::route::catalog::pick(self, &providers, &want)?;
+            let endpoint = binding
+                .endpoint_override
+                .as_ref()
+                .filter(|(owner, _)| owner == &picked.offer.provider)
+                .map(|(_, url)| url.as_str());
+            let binder = crate::route::start::Binder {
+                credentials: &binding.credentials,
+                providers: &providers,
+                now: crate::route::start::now_seconds(),
+                file_key_counts: binding.file_key_counts,
+                metask_key_requested: binding.metask_key_requested,
+            };
+            binder
+                .bind(self, &picked, false, endpoint, effort)
+                .map_err(|refusal| match refusal {
+                    crate::route::start::Bind::Refused(why) => why,
+                    crate::route::start::Bind::Missing(reason) => {
+                        crate::route::short_reason(&reason)
+                    }
+                })
+        })();
+        self.binding = Some(binding);
+        result
+    }
+
+    fn switch_route(&mut self, route: crate::route::Route) -> Result<(), String> {
+        let previous = self.config.route.replace(route);
+        if let Err(err) = self.apply_route() {
+            self.config.route = previous;
+            return Err(err.to_string());
+        }
+        if let Some(binding) = &mut self.binding {
+            binding.unbound = None;
+            binding.first_start = false;
+        }
+        Ok(())
     }
 
     pub fn session_id(&self) -> Option<String> {
@@ -449,18 +597,22 @@ impl RealKernel {
             status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
             detail: format!("unknown permission mode {}", cfg.permission_mode),
         })?;
-        let key = if cfg.api_key.is_empty() {
-            "metacodes-tui-local"
-        } else {
-            cfg.api_key.as_str()
+        let key = match &cfg.route {
+            Some(route) => route.key.expose(),
+            None if cfg.api_key.is_empty() => "metacodes-tui-local",
+            None => cfg.api_key.as_str(),
         };
         let mut host: raw::metask_agentcore_session_host_config_v1 = unsafe { std::mem::zeroed() };
         host.struct_size = size_of::<raw::metask_agentcore_session_host_config_v1>() as u32;
-        host.provider_kind_code = cfg.provider.code();
+        host.provider_kind_code = cfg
+            .route
+            .as_ref()
+            .map_or(cfg.provider.code(), |r| r.provider_kind_code());
+        host.protocol_kind_code = cfg.route.as_ref().map_or(0, |r| r.protocol_kind_code());
         host.permission_mode_code = mode;
         host.shell_policy_code = cfg.shell.code();
         host.api_key = view(key);
-        host.base_url = view(&cfg.base_url);
+        host.base_url = view(cfg.route.as_ref().map_or(&cfg.base_url, |r| &r.base_url));
         host.workspace_root = view(&workspace);
         host.allowed_tools = if tool_views.is_empty() {
             ptr::null()
@@ -478,7 +630,12 @@ impl RealKernel {
             unsafe { std::mem::zeroed() };
         create.struct_size = size_of::<raw::metask_agentcore_session_create_config_v1>() as u32;
         create.host = &host;
-        create.model = view(&cfg.model);
+        let model = match &cfg.route {
+            Some(route) => route.model.as_str(),
+            None if cfg.model.is_empty() => UNBOUND_MODEL,
+            None => cfg.model.as_str(),
+        };
+        create.model = view(model);
         create.persist_transcript = u32::from(cfg.persist_transcript);
         create.saved_session_id = view(saved.unwrap_or(""));
         create.new_session_id = view(fresh.unwrap_or(""));
@@ -838,17 +995,108 @@ pub fn spawn_locked(command: &mut Command) -> std::io::Result<Child> {
 
 impl Kernel for RealKernel {
     fn session_info(&self) -> SessionInfo {
+        let unbound = self.binding.as_ref().and_then(|b| b.unbound.clone());
+        let (model, model_line) = match (&self.config.route, &unbound) {
+            (Some(route), _) => (route.model.clone(), route.model_line()),
+            (None, Some(_)) => (String::new(), crate::app::startup::NOT_SET_LINE.to_string()),
+            (None, None) => (
+                self.config.model.clone(),
+                crate::app::startup::model_line(
+                    &self.config.model,
+                    Some(CREDENTIAL_ORIGIN),
+                    !self.config.api_key.is_empty(),
+                ),
+            ),
+        };
         SessionInfo {
             version: env!("METACODES_VERSION").to_string(),
-            model: self.config.model.clone(),
-            model_line: crate::app::startup::model_line(
-                &self.config.model,
-                Some(CREDENTIAL_ORIGIN),
-                !self.config.api_key.is_empty(),
-            ),
+            model,
+            model_line,
             cwd: self.config.workspace_root.display().to_string(),
             permission_mode: self.config.permission_mode.clone(),
+            unbound,
+            first_start: self.binding.as_ref().is_some_and(|b| b.first_start),
+            notices: self
+                .binding
+                .as_ref()
+                .map(|b| b.notices.clone())
+                .unwrap_or_default(),
         }
+    }
+
+    fn current_offer(&self) -> Option<String> {
+        self.config.route.as_ref().and_then(|r| r.offer_id.clone())
+    }
+
+    fn route_summary(&self) -> Option<crate::route::RouteSummary> {
+        self.config.route.as_ref().map(crate::route::Route::summary)
+    }
+
+    fn select_offer(&mut self, commit: &crate::app::model_picker::Commit) -> Result<(), String> {
+        if self.is_running() {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
+        }
+        self.join_worker();
+        let effort = commit
+            .controls
+            .iter()
+            .find(|(id, _)| id == "reasoning_effort")
+            .map(|(_, v)| v.clone());
+        let route = self.route_for(None, Some(&commit.offer_id), None, effort.clone())?;
+        self.switch_route(route)?;
+        if commit.scope == crate::app::model_picker::Scope::Global {
+            let route = self.config.route.as_ref().expect("route just set");
+            let request = serde_json::json!({
+                "provider": route.provider,
+                "model": route.model,
+                "effort": effort,
+            })
+            .to_string();
+            let call = self
+                .api
+                .provider()
+                .set_default()
+                .ok_or_else(|| Self::missing("provider set_default").to_string())?;
+            self.runtime_json(call, &request)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn rebind(
+        &mut self,
+        provider: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<(), String> {
+        if self.is_running() {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
+        }
+        self.join_worker();
+        let route = self.route_for(Some(provider), None, model, effort.map(str::to_string))?;
+        self.switch_route(route)
+    }
+
+    fn adopt_login(&mut self, provider: &str) -> Result<bool, String> {
+        if provider == "metask" || self.is_running() {
+            return Ok(false);
+        }
+        let Some(current) = self.config.route.as_ref() else {
+            return Ok(false);
+        };
+        if current.provider != provider {
+            return Ok(false);
+        }
+        let offer = current.offer_id.clone();
+        let model = offer.is_none().then(|| current.model.clone());
+        let effort = current.effort.clone();
+        let base_url = current.base_url.clone();
+        let route = self.route_for(Some(provider), offer.as_deref(), model.as_deref(), effort)?;
+        if route.base_url != base_url {
+            return Ok(false);
+        }
+        self.switch_route(route)?;
+        Ok(true)
     }
 
     fn run_input(&mut self, text: &str) -> Result<(), String> {
@@ -880,6 +1128,8 @@ impl Kernel for RealKernel {
             slot.take();
         }
         self.session = self.create_session(None, None).map_err(|e| e.to_string())?;
+        self.apply_route().map_err(|e| e.to_string())?;
+        self.apply_directories().map_err(|e| e.to_string())?;
         self.persisted = false;
         self.config.resume_session_id = None;
         self.rebind_skills();
@@ -1820,4 +2070,24 @@ struct SkillSourceSpec {
     id: String,
     workspace: bool,
     priority: i32,
+}
+
+impl crate::route::catalog::Catalog for RealKernel {
+    fn providers(&mut self) -> Result<String, String> {
+        let call = self
+            .api
+            .provider()
+            .list()
+            .ok_or_else(|| Self::missing("provider list").to_string())?;
+        self.runtime_query(call).map_err(|e| e.to_string())
+    }
+
+    fn offers(&mut self, request: &str) -> Result<String, String> {
+        let call = self
+            .api
+            .models()
+            .list_offers()
+            .ok_or_else(|| Self::missing("models list_offers").to_string())?;
+        self.runtime_json(call, request).map_err(|e| e.to_string())
+    }
 }

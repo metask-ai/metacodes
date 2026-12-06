@@ -36,7 +36,23 @@ pub enum Step {
 pub struct MockProvider {
     pub url: String,
     pub requests: Arc<Mutex<Vec<Value>>>,
+    pub heads: Arc<Mutex<Vec<Head>>>,
     stop: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Head {
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+}
+
+impl Head {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 impl MockProvider {
@@ -44,25 +60,40 @@ impl MockProvider {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock provider");
         let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let heads = Arc::new(Mutex::new(Vec::new()));
         let script = Arc::new(Mutex::new(VecDeque::from(script)));
         let stop = Arc::new(AtomicBool::new(false));
-        let (reqs, stop_flag) = (requests.clone(), stop.clone());
+        let (reqs, seen, stop_flag) = (requests.clone(), heads.clone(), stop.clone());
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { break };
-                let (reqs, script, stop_flag) = (reqs.clone(), script.clone(), stop_flag.clone());
-                thread::spawn(move || serve(stream, reqs, script, stop_flag));
+                let (reqs, seen, script, stop_flag) = (
+                    reqs.clone(),
+                    seen.clone(),
+                    script.clone(),
+                    stop_flag.clone(),
+                );
+                thread::spawn(move || serve(stream, reqs, seen, script, stop_flag));
             }
         });
         MockProvider {
             url,
             requests,
+            heads,
             stop,
         }
     }
 
     pub fn bodies(&self) -> Vec<Value> {
         self.requests.lock().unwrap().clone()
+    }
+
+    pub fn seen(&self) -> Vec<Head> {
+        self.heads.lock().unwrap().clone()
+    }
+
+    pub fn origin(&self) -> String {
+        self.url.trim_end_matches("/v1/messages").to_string()
     }
 }
 
@@ -75,6 +106,7 @@ impl Drop for MockProvider {
 fn serve(
     stream: TcpStream,
     requests: Arc<Mutex<Vec<Value>>>,
+    heads: Arc<Mutex<Vec<Head>>>,
     script: Arc<Mutex<VecDeque<Step>>>,
     stop: Arc<AtomicBool>,
 ) {
@@ -82,9 +114,10 @@ fn serve(
     let mut writer = stream.try_clone().expect("clone stream");
     let mut reader = BufReader::new(stream);
     loop {
-        let Some(body) = read_request(&mut reader) else {
+        let Some((head, body)) = read_request(&mut reader) else {
             return;
         };
+        heads.lock().unwrap().push(head);
         let index = {
             let mut reqs = requests.lock().unwrap();
             reqs.push(serde_json::from_slice(&body).unwrap_or(Value::Null));
@@ -106,10 +139,11 @@ fn serve(
     }
 }
 
-fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Vec<u8>> {
+fn read_request(reader: &mut BufReader<TcpStream>) -> Option<(Head, Vec<u8>)> {
     let mut length = None;
     let mut chunked = false;
     let mut first = true;
+    let mut head = Head::default();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).ok()? == 0 {
@@ -118,10 +152,15 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Vec<u8>> {
         let line = line.trim_end();
         if first {
             first = false;
+            head.path = line.split(' ').nth(1).unwrap_or_default().to_string();
             continue;
         }
         if line.is_empty() {
             break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            head.headers
+                .push((name.trim().to_string(), value.trim().to_string()));
         }
         let lower = line.to_ascii_lowercase();
         if let Some(v) = lower.strip_prefix("content-length:") {
@@ -140,14 +179,14 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Vec<u8>> {
             let mut chunk = vec![0; n + 2];
             reader.read_exact(&mut chunk).ok()?;
             if n == 0 {
-                return Some(body);
+                return Some((head, body));
             }
             body.extend_from_slice(&chunk[..n]);
         }
     }
     let mut body = vec![0; length.unwrap_or(0)];
     reader.read_exact(&mut body).ok()?;
-    Some(body)
+    Some((head, body))
 }
 
 fn sse(events: &[(&str, Value)]) -> String {

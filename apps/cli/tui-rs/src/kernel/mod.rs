@@ -119,6 +119,9 @@ pub struct SessionInfo {
     pub model_line: String,
     pub cwd: String,
     pub permission_mode: String,
+    pub unbound: Option<String>,
+    pub first_start: bool,
+    pub notices: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -268,6 +271,20 @@ pub trait Kernel {
     }
     fn select_offer(&mut self, _commit: &crate::app::model_picker::Commit) -> Result<(), String> {
         Err("Unsupported".to_string())
+    }
+    fn route_summary(&self) -> Option<crate::route::RouteSummary> {
+        None
+    }
+    fn rebind(
+        &mut self,
+        _provider: &str,
+        _model: Option<&str>,
+        _effort: Option<&str>,
+    ) -> Result<(), String> {
+        Err("Unsupported".to_string())
+    }
+    fn adopt_login(&mut self, _provider: &str) -> Result<bool, String> {
+        Ok(false)
     }
     fn call(&mut self, _call: &Call) -> Result<Reply, String> {
         Err("Unsupported".to_string())

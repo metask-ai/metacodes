@@ -1,0 +1,132 @@
+use std::process::Command;
+use std::process::Stdio;
+use std::time::Duration;
+use std::time::Instant;
+
+fn run(args: &[&str]) -> (i32, String, String) {
+    let home = tempfile::tempdir().expect("home");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_metacodes-tui"))
+        .args(args)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while child.try_wait().expect("wait").is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("{args:?} did not exit");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().expect("output");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn the_old_switches_are_gone_and_refused_like_zig_refuses_a_flag() {
+    let (code, _, err) = run(&["--kernel"]);
+    assert_eq!(code, 2);
+    assert_eq!(
+        err,
+        "error: unknown flag '--kernel' (use --help to list supported flags)\n"
+    );
+}
+
+#[test]
+fn flag_values_are_checked_with_the_zig_wording() {
+    for (args, want) in [
+        (vec!["--provider"], "missing value for --provider"),
+        (vec!["--preset"], "missing value for --preset"),
+        (
+            vec!["--permission-mode", "yolo"],
+            "invalid permission mode 'yolo'",
+        ),
+        (
+            vec!["--reasoning-effort", "huge"],
+            "invalid value 'huge' for --reasoning-effort",
+        ),
+        (
+            vec!["--resume", "--demo"],
+            "missing session id for --resume",
+        ),
+        (vec!["--state-dir="], "empty value for --state-dir"),
+    ] {
+        let (code, _, err) = run(&args);
+        assert_eq!(code, 2, "{args:?}");
+        assert_eq!(
+            err,
+            format!("error: {want} (use --help to list supported flags)\n"),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn help_lists_the_zig_flags() {
+    let (code, out, _) = run(&["--help"]);
+    assert_eq!(code, 0);
+    for flag in [
+        "--provider",
+        "--preset",
+        "--api-key",
+        "--settings",
+        "--allowedTools",
+        "--disallowedTools",
+        "--add-dir",
+        "--demo",
+    ] {
+        assert!(out.contains(flag), "{flag}: {out}");
+    }
+    assert!(!out.contains("--kernel"));
+}
+
+#[cfg(not(feature = "kernel"))]
+#[test]
+fn without_the_kernel_a_plain_start_points_at_the_fake_modes() {
+    let (code, _, err) = run(&[]);
+    assert_eq!(code, 2);
+    assert!(err.contains("--demo or --fake-script"), "{err}");
+}
+
+#[cfg(feature = "kernel")]
+#[test]
+fn a_real_start_without_a_state_root_says_what_it_needs() {
+    let (code, _, err) = run(&[]);
+    assert_eq!(code, 2);
+    assert_eq!(
+        err,
+        "metacodes-tui: --state-dir or METACODES_HOME is required\n"
+    );
+}
+
+#[cfg(feature = "kernel")]
+#[test]
+fn an_unknown_provider_stops_the_start_and_never_prints_the_key() {
+    let state = tempfile::tempdir().expect("state");
+    let dir = state.path().display().to_string();
+    let (code, out, err) = run(&[
+        "--state-dir",
+        &dir,
+        "--provider",
+        "nobody",
+        "--api-key",
+        "sk-cli-secret-1234",
+    ]);
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err.starts_with(
+            "error: unknown provider 'nobody'; run with a registered provider id or alias"
+        ),
+        "{err}"
+    );
+    assert!(!err.contains("sk-cli-secret-1234") && !out.contains("sk-cli-secret-1234"));
+}

@@ -107,6 +107,7 @@ fn help_report_lists_visible_commands_and_skills() {
             model_line: "m".into(),
             cwd: "/w".into(),
             permission_mode: "default".into(),
+            ..Default::default()
         },
         80,
         24,

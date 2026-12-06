@@ -46,7 +46,11 @@ pub enum Purpose {
     MetaskSubmitted,
     MetaskPolled,
     MetaskCancelled,
+    MetaskStored,
+    MetaskBound,
+    MetaskRolledBack(String),
     MetaskCompleted,
+    Rebound(String),
     TeamworkStatus(String),
     TeamworkPrepared,
     TeamworkStarted,
@@ -97,7 +101,12 @@ pub fn adopt_offers(state: &mut UiState, json: &str) {
     let current = offers
         .iter()
         .find(|o| Some(&o.offer_id) == state.offer_in_use.as_ref())
-        .or_else(|| offers.iter().find(|o| o.is_default))
+        .or_else(|| {
+            offers
+                .iter()
+                .find(|o| o.is_default)
+                .filter(|_| state.route_provider.is_none() && state.info.unbound.is_none())
+        })
         .cloned();
     state.effort_levels = current.as_ref().map(|o| {
         o.controls
@@ -107,6 +116,25 @@ pub fn adopt_offers(state: &mut UiState, json: &str) {
             .unwrap_or_default()
     });
     state.current_offer = current;
+}
+
+pub fn adopt_route(state: &mut UiState, json: &str) {
+    let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+    if let Some(model) = v["model"].as_str() {
+        state.info.model = model.to_string();
+    }
+    if let Some(line) = v["model_line"].as_str() {
+        state.info.model_line = line.to_string();
+    }
+    state.offer_in_use = v["offer"].as_str().map(str::to_string);
+    state.route_provider = v["provider"].as_str().map(str::to_string);
+    state.route_endpoint = v["endpoint"].as_str().map(str::to_string);
+    state.credential_label = v["credential"].as_str().map(str::to_string);
+    if let Some(effort) = v["effort"].as_str() {
+        state.effort = Some(effort.to_string());
+    }
+    state.info.unbound = None;
+    state.info.first_start = false;
 }
 
 pub fn ask(purpose: Purpose, slot: Slot, request: String) -> Effect {
@@ -600,25 +628,20 @@ pub fn short_tokens(tokens: u64) -> String {
     super::calls::approx_tokens(tokens)
 }
 
-pub fn status_report(state: &UiState, describe: &str) -> Styled {
-    let mut out = Styled::default();
-    let value: Value = serde_json::from_str(describe).unwrap_or(Value::Null);
-    let model = {
-        let m = str_of(&value, "model");
-        if m.is_empty() {
-            state.info.model.clone()
-        } else {
-            m.to_string()
-        }
-    };
-    out.plain("Status");
+fn route_status(out: &mut Styled, state: &UiState, model: &str) {
     out.plain(&format!("  Model:       {model}"));
     if let Some(offer) = state.current_offer.as_ref() {
-        out.plain(&format!("  Provider:    {}", offer.provider));
+        out.plain(&format!(
+            "  Provider:    {}",
+            state.route_provider.as_deref().unwrap_or(&offer.provider)
+        ));
         out.plain(&format!(
             "  Route:       {} · {}",
             offer.channel, offer.protocol
         ));
+        if let Some(endpoint) = &state.route_endpoint {
+            out.plain(&format!("  Endpoint:    {endpoint}"));
+        }
     }
     out.plain(&format!(
         "  Credential:  {}",
@@ -635,6 +658,25 @@ pub fn status_report(state: &UiState, describe: &str) -> Styled {
             short_tokens(window),
             (used * 100).checked_div(window).unwrap_or(0).min(100)
         ));
+    }
+}
+
+pub fn status_report(state: &UiState, describe: &str) -> Styled {
+    let mut out = Styled::default();
+    let value: Value = serde_json::from_str(describe).unwrap_or(Value::Null);
+    let model = {
+        let m = str_of(&value, "model");
+        if m.is_empty() {
+            state.info.model.clone()
+        } else {
+            m.to_string()
+        }
+    };
+    out.plain("Status");
+    if state.info.unbound.is_some() {
+        out.plain(&format!("  Model:       {}", super::startup::NOT_SET_LINE));
+    } else {
+        route_status(&mut out, state, &model);
     }
     let mode = {
         let m = str_of(&value, "permission_mode");
@@ -1062,7 +1104,11 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
         Purpose::MetaskSubmitted => super::metask::submitted(state, json),
         Purpose::MetaskPolled => super::metask::polled(state, json),
         Purpose::MetaskCancelled => Vec::new(),
+        Purpose::MetaskStored => super::metask::stored(state, json),
+        Purpose::MetaskBound => super::metask::bound(state, json),
+        Purpose::MetaskRolledBack(why) => super::metask::rolled_back(state, &why, json),
         Purpose::MetaskCompleted => super::metask::completed(state, json),
+        Purpose::Rebound(provider) => super::login_flow::rebound(state, &provider, json),
         Purpose::TeamworkStatus(id) => crate::commands::teamwork::status_report(state, &id, json),
         Purpose::TeamworkPrepared => super::teamwork::prepared(state, json),
         Purpose::TeamworkStarted => super::teamwork::started(state, json),

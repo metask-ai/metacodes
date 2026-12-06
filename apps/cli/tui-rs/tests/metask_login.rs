@@ -156,7 +156,18 @@ fn browser_sign_in_lists_models_then_levels_and_completes_with_the_choice() {
     key(&mut d, KeyCode::Enter);
     assert_eq!(
         calls(&d, Slot::LoginComplete),
-        vec![r#"{"action":"complete","effort":"medium","model":"glm-5"}"#.to_string()]
+        vec![
+            r#"{"action":"store","effort":"medium","model":"glm-5"}"#.to_string(),
+            r#"{"action":"finish"}"#.to_string(),
+        ]
+    );
+    assert_eq!(
+        d.kernel.rebinds,
+        vec![(
+            "metask".to_string(),
+            Some("glm-5".to_string()),
+            Some("medium".to_string())
+        )]
     );
     assert!(d.state.metask_dialog.is_none());
     let t = texts(&d);
@@ -167,6 +178,10 @@ fn browser_sign_in_lists_models_then_levels_and_completes_with_the_choice() {
     assert!(t.contains(&(
         CellKind::ResultDim,
         "Metask revoked the previous sign-in.".into()
+    )));
+    assert!(t.contains(&(
+        CellKind::ResultDim,
+        "New sessions start on Metask too.".into()
     )));
     assert!(!calls(&d, Slot::LoginCancel).is_empty());
 }
@@ -200,7 +215,7 @@ fn device_code_with_a_single_level_completes_at_once_and_a_refusal_changes_nothi
     key(&mut d, KeyCode::Char('2'));
     assert_eq!(
         calls(&d, Slot::LoginComplete),
-        vec![r#"{"action":"complete","effort":"high","model":"switch-1"}"#.to_string()]
+        vec![r#"{"action":"store","effort":"high","model":"switch-1"}"#.to_string()]
     );
     assert_eq!(
         texts(&d).last().unwrap(),
@@ -210,6 +225,7 @@ fn device_code_with_a_single_level_completes_at_once_and_a_refusal_changes_nothi
         )
     );
     assert!(d.state.metask_dialog.is_none());
+    assert!(d.kernel.rebinds.is_empty());
 }
 
 #[test]
@@ -293,4 +309,113 @@ fn a_stored_sign_in_asks_to_keep_sign_in_again_or_sign_out() {
     send(&mut d, "/login --reauth");
     assert!(d.state.metask_kept.is_none());
     assert!(d.state.metask_dialog.is_some());
+}
+
+fn choose_switch(d: &mut Driver, replies: Vec<Result<String, String>>) {
+    send(d, "/login metask");
+    poll(
+        d,
+        &format!(r#"{{"state":"awaiting_completion","transcript":"",{MODELS}}}"#),
+    );
+    d.kernel
+        .json_queue
+        .insert(Slot::LoginComplete, replies.into_iter().collect());
+    key(d, KeyCode::Char('2'));
+}
+
+#[test]
+fn a_session_that_cannot_move_rolls_the_sign_in_back() {
+    let mut d = driver(false);
+    d.kernel.refuse_rebind = Some("Metask has no API key".into());
+    choose_switch(&mut d, vec![Ok("{}".into()), Ok("{}".into())]);
+    assert_eq!(
+        calls(&d, Slot::LoginComplete),
+        vec![
+            r#"{"action":"store","effort":"high","model":"switch-1"}"#.to_string(),
+            r#"{"action":"rollback"}"#.to_string(),
+        ]
+    );
+    assert_eq!(
+        texts(&d).last().unwrap(),
+        &(
+            CellKind::ResultDanger,
+            "Login failed: Metask has no API key; the previous sign-in, model default, and this session are unchanged".into()
+        )
+    );
+    assert!(d.state.metask_dialog.is_none());
+    assert!(!calls(&d, Slot::LoginCancel).is_empty());
+}
+
+#[test]
+fn a_rollback_that_fails_says_the_previous_sign_in_was_not_restored() {
+    let mut d = driver(false);
+    d.kernel.refuse_rebind = Some("Unbound".into());
+    choose_switch(
+        &mut d,
+        vec![
+            Ok("{}".into()),
+            Ok(r#"{"error":"SignInChanged","step":"session"}"#.into()),
+        ],
+    );
+    assert_eq!(
+        texts(&d).last().unwrap(),
+        &(
+            CellKind::ResultDanger,
+            "Login failed: Unbound; the previous sign-in could not be restored (SignInChanged)"
+                .into()
+        )
+    );
+}
+
+#[test]
+fn a_finish_that_fails_is_reported_and_a_kept_default_is_warned_about() {
+    let mut d = driver(false);
+    choose_switch(&mut d, vec![Ok("{}".into()), Err("SignInChanged".into())]);
+    assert_eq!(
+        texts(&d).last().unwrap(),
+        &(
+            CellKind::ResultDanger,
+            "Login completion failed: SignInChanged".into()
+        )
+    );
+    assert_eq!(
+        d.kernel.rebinds,
+        vec![(
+            "metask".to_string(),
+            Some("switch-1".to_string()),
+            Some("high".to_string())
+        )]
+    );
+
+    let mut d = driver(false);
+    choose_switch(
+        &mut d,
+        vec![
+            Ok("{}".into()),
+            Ok(r#"{"replaced":"nothing_replaced","default_forgotten":false,"default_error":"AccessDenied"}"#.into()),
+        ],
+    );
+    let t = texts(&d);
+    assert!(t.contains(&(
+        CellKind::ResultWarn,
+        "The stored default model could not be cleared (AccessDenied); the next start may use it"
+            .into()
+    )));
+    assert!(
+        !t.iter()
+            .any(|(_, line)| line.starts_with("New sessions start on Metask"))
+    );
+
+    let mut d = driver(false);
+    choose_switch(
+        &mut d,
+        vec![
+            Ok("{}".into()),
+            Ok(r#"{"replaced":"nothing_replaced","default_forgotten":true}"#.into()),
+        ],
+    );
+    assert!(texts(&d).contains(&(
+        CellKind::ResultDim,
+        "New sessions start on Metask too (the previous default model is forgotten).".into()
+    )));
 }

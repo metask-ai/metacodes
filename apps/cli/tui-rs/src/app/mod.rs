@@ -256,7 +256,7 @@ pub enum Event {
     Offers(Option<String>),
     ModelSelected {
         commit: model_picker::Commit,
-        result: Result<(), String>,
+        result: Result<String, String>,
     },
     KernelReply {
         ask: calls::Ask,
@@ -382,6 +382,8 @@ pub struct UiState {
     pub effort_levels: Option<Vec<String>>,
     pub current_offer: Option<model_picker::Offer>,
     pub credential_label: Option<String>,
+    pub route_provider: Option<String>,
+    pub route_endpoint: Option<String>,
     pub context_tokens: u64,
     pub skill_count: Option<usize>,
     pub transcript_on: bool,
@@ -464,6 +466,8 @@ impl UiState {
             effort_levels: None,
             current_offer: None,
             credential_label: None,
+            route_provider: None,
+            route_endpoint: None,
             context_tokens: 0,
             skill_count: None,
             transcript_on: false,
@@ -1378,6 +1382,9 @@ pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
     if let Some(fx) = commands::dispatch(state, &text) {
         return fx;
     }
+    if let Some(fx) = refuse_unbound(state, &text) {
+        return fx;
+    }
     state.echo_user(&text);
     state.agents.retain(AgentJob::running);
     if state.switcher.sel > state.agents.len() {
@@ -1386,6 +1393,21 @@ pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
     state.start_generating();
     let text = paste::expand(state.state_root.as_deref(), &text);
     vec![Effect::RunInput(text), Effect::RedrawNow]
+}
+
+pub fn refuse_unbound(state: &mut UiState, echo: &str) -> Option<Vec<Effect>> {
+    let reminder = state.info.unbound.clone()?;
+    state.echo_user(echo);
+    let reminder = if reminder.trim().is_empty() {
+        "No model is set up: /login, or configure .env".to_string()
+    } else {
+        reminder
+    };
+    for line in reminder.trim_end_matches('\n').split('\n') {
+        state.transcript.push(CellKind::ResultDanger, line);
+    }
+    state.transcript.scroll_to_bottom();
+    Some(vec![Effect::Redraw])
 }
 
 pub fn open_viewer(state: &mut UiState, now: Instant) -> Vec<Effect> {
@@ -1492,11 +1514,12 @@ fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
 fn model_selected(
     state: &mut UiState,
     commit: model_picker::Commit,
-    result: Result<(), String>,
+    result: Result<String, String>,
 ) -> Vec<Effect> {
     match result {
-        Ok(()) => {
+        Ok(route) => {
             state.picker = None;
+            reports::adopt_route(state, &route);
             state.offer_in_use = Some(commit.offer_id.clone());
             state.info.model = commit.display_name.clone();
             let level = commit

@@ -232,7 +232,7 @@ impl MetaskDialog {
 
     pub fn complete_request(&self) -> String {
         json!({
-            "action": "complete",
+            "action": "store",
             "model": self.chosen_model().map(|m| m.id.clone()),
             "effort": self.effort,
         })
@@ -580,7 +580,7 @@ pub fn apply(state: &mut UiState, action: Action) -> Vec<Effect> {
             };
             vec![
                 ask(
-                    Purpose::MetaskCompleted,
+                    Purpose::MetaskStored,
                     Slot::LoginComplete,
                     dialog.complete_request(),
                 ),
@@ -678,30 +678,104 @@ fn replaced_note(replaced: &str) -> Option<(bool, &'static str)> {
     }
 }
 
+fn refusal(outcome: &Result<String, String>) -> Option<String> {
+    match outcome {
+        Err(err) => Some(err.clone()),
+        Ok(json) => serde_json::from_str::<Value>(json)
+            .ok()
+            .and_then(|v| v["error"].as_str().map(str::to_string)),
+    }
+}
+
+fn unchanged(state: &mut UiState, why: &str) -> Vec<Effect> {
+    state.metask_dialog = None;
+    let mut fx = vec![ask(
+        Purpose::MetaskCancelled,
+        Slot::LoginCancel,
+        String::new(),
+    )];
+    fx.extend(say(
+        state,
+        CellKind::ResultDanger,
+        &format!(
+            "Login failed: {why}; the previous sign-in, model default, and this session are unchanged"
+        ),
+    ));
+    fx
+}
+
+pub fn stored(state: &mut UiState, outcome: Result<String, String>) -> Vec<Effect> {
+    let Some(dialog) = &state.metask_dialog else {
+        return Vec::new();
+    };
+    if let Some(why) = refusal(&outcome) {
+        return unchanged(state, &why);
+    }
+    vec![Effect::Kernel(super::calls::Ask::Rebind {
+        purpose: Purpose::MetaskBound,
+        provider: "metask".to_string(),
+        model: dialog.chosen_model().map(|m| m.id.clone()),
+        effort: dialog.effort.clone(),
+    })]
+}
+
+pub fn bound(state: &mut UiState, outcome: Result<String, String>) -> Vec<Effect> {
+    if state.metask_dialog.is_none() {
+        return Vec::new();
+    }
+    match outcome {
+        Ok(json) => {
+            super::reports::adopt_route(state, &json);
+            vec![ask(
+                Purpose::MetaskCompleted,
+                Slot::LoginComplete,
+                json!({"action": "finish"}).to_string(),
+            )]
+        }
+        Err(why) => vec![ask(
+            Purpose::MetaskRolledBack(why),
+            Slot::LoginComplete,
+            json!({"action": "rollback"}).to_string(),
+        )],
+    }
+}
+
+pub fn rolled_back(state: &mut UiState, why: &str, outcome: Result<String, String>) -> Vec<Effect> {
+    let Some(diagnostic) = refusal(&outcome) else {
+        return unchanged(state, why);
+    };
+    state.metask_dialog = None;
+    let mut fx = vec![ask(
+        Purpose::MetaskCancelled,
+        Slot::LoginCancel,
+        String::new(),
+    )];
+    fx.extend(say(
+        state,
+        CellKind::ResultDanger,
+        &format!("Login failed: {why}; the previous sign-in could not be restored ({diagnostic})"),
+    ));
+    fx
+}
+
 pub fn completed(state: &mut UiState, outcome: Result<String, String>) -> Vec<Effect> {
     let Some(dialog) = state.metask_dialog.take() else {
         return Vec::new();
     };
     let cancel = ask(Purpose::MetaskCancelled, Slot::LoginCancel, String::new());
-    let answer: Value = match &outcome {
-        Ok(json) => serde_json::from_str(json).unwrap_or(Value::Null),
-        Err(_) => Value::Null,
-    };
-    let error = match &outcome {
-        Err(err) => Some(err.clone()),
-        Ok(_) => answer["error"].as_str().map(str::to_string),
-    };
-    if let Some(err) = error {
+    if let Some(err) = refusal(&outcome) {
         let mut fx = vec![cancel];
         fx.extend(say(
             state,
             CellKind::ResultDanger,
-            &format!(
-                "Login failed: {err}; the previous sign-in, model default, and this session are unchanged"
-            ),
+            &format!("Login completion failed: {err}"),
         ));
         return fx;
     }
+    let answer: Value = outcome
+        .ok()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or(Value::Null);
     let model = dialog
         .chosen_model()
         .map(|m| m.id.clone())
@@ -727,6 +801,26 @@ pub fn completed(state: &mut UiState, outcome: Result<String, String>) -> Vec<Ef
                 CellKind::ResultDim
             },
             note,
+        ));
+    }
+    if let Some(why) = answer["default_error"].as_str() {
+        fx.extend(say(
+            state,
+            CellKind::ResultWarn,
+            &format!(
+                "The stored default model could not be cleared ({why}); the next start may use it"
+            ),
+        ));
+    } else {
+        let forgotten = if answer["default_forgotten"].as_bool() == Some(true) {
+            " (the previous default model is forgotten)"
+        } else {
+            ""
+        };
+        fx.extend(say(
+            state,
+            CellKind::ResultDim,
+            &format!("New sessions start on Metask too{forgotten}."),
         ));
     }
     fx.push(cancel);

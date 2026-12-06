@@ -1,0 +1,658 @@
+use std::path::Path;
+use std::path::PathBuf;
+
+use serde_json::Value;
+use serde_json::json;
+
+use super::Origin;
+use super::Secret;
+use super::Unbound;
+use super::catalog::Catalog;
+use super::catalog::overridden;
+use super::credentials::Env;
+use super::credentials::dotenv;
+use super::order::Decision;
+use super::start::Chosen;
+use super::start::Flags;
+use super::start::StartInput;
+use super::start::choose;
+
+const KEYS: [&str; 6] = [
+    "sk-unit-flag",
+    "sk-unit-metask",
+    "sk-unit-deepseek-file",
+    "sk-unit-deepseek-shell",
+    "sk-unit-workspace",
+    "sk-unit-stored",
+];
+
+struct FakeCatalog {
+    default: Value,
+}
+
+fn providers_json(default: &Value) -> String {
+    json!({
+        "default": default,
+        "providers": [
+            {
+                "id": "metask", "display_name": "Metask", "aliases": ["anthropic"],
+                "auth": {"scheme": "bearer"}, "credential_kinds": ["api_key", "metask_oauth"],
+                "channels": [{"id": "default", "base_url": "https://napi.example", "routes": [{"protocol": "anthropic_messages"}]}],
+                "key": {"env": [{"name": "METASK_API_KEY"}]}
+            },
+            {
+                "id": "deepseek", "display_name": "DeepSeek", "aliases": [],
+                "auth": {"scheme": "bearer"}, "credential_kinds": ["api_key"],
+                "channels": [
+                    {"id": "default", "base_url": "https://api.deepseek.example", "routes": [{"protocol": "openai_chat"}]},
+                    {"id": "anthropic", "base_url": "https://api.deepseek.example/anthropic", "routes": [{"protocol": "anthropic_messages"}]}
+                ],
+                "key": {"env": [{"name": "DEEPSEEK_API_KEY"}]}
+            },
+            {
+                "id": "kimi", "display_name": "Moonshot Kimi", "aliases": ["moonshot"],
+                "auth": {"scheme": "bearer"}, "credential_kinds": ["api_key"],
+                "channels": [{"id": "cn-openai", "base_url": "https://api.moonshot.example/v1", "routes": [{"protocol": "openai_chat"}]}],
+                "key": {"env": [{"name": "MOONSHOT_API_KEY"}]}
+            }
+        ]
+    })
+    .to_string()
+}
+
+fn offer(
+    id: &str,
+    provider: &str,
+    channel: &str,
+    model: &str,
+    protocol: &str,
+    endpoint: &str,
+) -> Value {
+    json!({
+        "offer_id": id, "provider": provider, "channel": channel, "model": model,
+        "protocol": protocol, "endpoint": endpoint, "default": false
+    })
+}
+
+fn all_offers() -> Vec<Value> {
+    vec![
+        offer(
+            "o-m1",
+            "metask",
+            "default",
+            "claude-opus",
+            "anthropic_messages",
+            "https://napi.example/v1/messages",
+        ),
+        offer(
+            "o-m2",
+            "metask",
+            "default",
+            "glm-5",
+            "anthropic_messages",
+            "https://napi.example/v1/messages",
+        ),
+        offer(
+            "o-d1",
+            "deepseek",
+            "default",
+            "deepseek-pro",
+            "openai_chat",
+            "https://api.deepseek.example/chat/completions",
+        ),
+        offer(
+            "o-d2",
+            "deepseek",
+            "default",
+            "deepseek-flash",
+            "openai_chat",
+            "https://api.deepseek.example/chat/completions",
+        ),
+        offer(
+            "o-d3",
+            "deepseek",
+            "anthropic",
+            "deepseek-flash",
+            "anthropic_messages",
+            "https://api.deepseek.example/anthropic/v1/messages",
+        ),
+        offer(
+            "o-k1",
+            "kimi",
+            "cn-openai",
+            "kimi-k2",
+            "openai_chat",
+            "https://api.moonshot.example/v1/chat/completions",
+        ),
+    ]
+}
+
+impl Catalog for FakeCatalog {
+    fn providers(&mut self) -> Result<String, String> {
+        Ok(providers_json(&self.default))
+    }
+
+    fn offers(&mut self, request: &str) -> Result<String, String> {
+        let request: Value = serde_json::from_str(request).unwrap_or(Value::Null);
+        let offers: Vec<Value> = all_offers()
+            .into_iter()
+            .filter(|o| {
+                request["provider"]
+                    .as_str()
+                    .is_none_or(|p| o["provider"] == p)
+            })
+            .collect();
+        Ok(json!({ "offers": offers }).to_string())
+    }
+}
+
+struct Case {
+    root: tempfile::TempDir,
+    env: Vec<(String, String)>,
+    flags: Flags,
+    default: Value,
+}
+
+impl Case {
+    fn new() -> Self {
+        let root = tempfile::tempdir().expect("tempdir");
+        for dir in ["state", "work"] {
+            std::fs::create_dir_all(root.path().join(dir)).expect("mkdir");
+        }
+        Case {
+            root,
+            env: Vec::new(),
+            flags: Flags::default(),
+            default: Value::Null,
+        }
+    }
+
+    fn state(&self) -> PathBuf {
+        self.root.path().join("state")
+    }
+
+    fn work(&self) -> PathBuf {
+        self.root.path().join("work")
+    }
+
+    fn state_file(self, name: &str, text: &str) -> Self {
+        write(&self.state().join(name), text);
+        self
+    }
+
+    fn work_file(self, name: &str, text: &str) -> Self {
+        write(&self.work().join(name), text);
+        self
+    }
+
+    fn env(mut self, name: &str, value: &str) -> Self {
+        self.env.push((name.into(), value.into()));
+        self
+    }
+
+    fn stored_default(mut self, provider: &str, model: &str) -> Self {
+        self.default =
+            json!({"provider": provider, "model": model, "effort": null, "resolved": true});
+        self
+    }
+
+    fn choose(&self) -> Result<Chosen, String> {
+        let input = StartInput {
+            state_root: self.state(),
+            cwd: self.work(),
+            flags: self.flags.clone(),
+            env: Env::from_pairs(self.env.clone()),
+            now: 1_000_000,
+        };
+        let mut catalog = FakeCatalog {
+            default: self.default.clone(),
+        };
+        choose(input, &mut catalog)
+    }
+
+    fn chosen(&self) -> Chosen {
+        let chosen = self.choose().expect("choose");
+        no_key_in(&format!("{chosen:?}"));
+        no_key_in(&chosen.reminder_text().unwrap_or_default());
+        for notice in &chosen.notices {
+            no_key_in(notice);
+        }
+        chosen
+    }
+}
+
+fn write(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(path, text).expect("write");
+}
+
+fn no_key_in(text: &str) {
+    for key in KEYS {
+        assert!(!text.contains(key), "a key leaked into: {text}");
+    }
+}
+
+fn bound(chosen: &Chosen) -> (&str, &str, &str, Origin) {
+    let route = chosen.route.as_ref().expect("a route");
+    (
+        route.provider.as_str(),
+        route.model.as_str(),
+        route.key.expose(),
+        route.origin,
+    )
+}
+
+#[test]
+fn level_1_flags_name_the_provider_and_the_flag_key_wins() {
+    let mut case = Case::new()
+        .env("METASK_API_KEY", "sk-unit-metask")
+        .env("DEEPSEEK_API_KEY", "sk-unit-deepseek-shell");
+    case.flags.provider = Some("deepseek".into());
+    case.flags.model = Some("deepseek-flash".into());
+    case.flags.api_key = Some(Secret::new("sk-unit-flag"));
+    let chosen = case.chosen();
+    assert_eq!(chosen.decision, Decision::Named);
+    assert_eq!(
+        bound(&chosen),
+        ("deepseek", "deepseek-flash", "sk-unit-flag", Origin::Flag)
+    );
+    let route = chosen.route.as_ref().unwrap();
+    assert_eq!(route.offer_id.as_deref(), Some("o-d2"));
+    assert_eq!(
+        route.base_url,
+        "https://api.deepseek.example/chat/completions"
+    );
+}
+
+#[test]
+fn level_1_the_shell_provider_variable_counts_as_named() {
+    let case = Case::new()
+        .env("METACODES_PROVIDER", "moonshot")
+        .env("MOONSHOT_API_KEY", "sk-unit-deepseek-shell")
+        .env("METASK_API_KEY", "sk-unit-metask");
+    let chosen = case.chosen();
+    assert_eq!(chosen.decision, Decision::Named);
+    assert_eq!(
+        bound(&chosen),
+        (
+            "kimi",
+            "kimi-k2",
+            "sk-unit-deepseek-shell",
+            Origin::Environment
+        )
+    );
+}
+
+#[test]
+fn level_2_a_preset_named_at_start_beats_the_stored_default_and_metask() {
+    let mut case = Case::new()
+        .env("METASK_API_KEY", "sk-unit-metask")
+        .env("DEEPSEEK_API_KEY", "sk-unit-deepseek-shell")
+        .stored_default("metask", "glm-5")
+        .state_file(
+            "config.json",
+            &json!({"presets": {"fast": {"target": {"kind": "pinned_offer", "offer_id": "o-d3"}, "controls": {"reasoning_effort": {"text": "low"}}}}}).to_string(),
+        );
+    case.flags.preset = Some("fast".into());
+    let chosen = case.chosen();
+    assert_eq!(chosen.decision, Decision::Preset);
+    assert_eq!(
+        bound(&chosen),
+        (
+            "deepseek",
+            "deepseek-flash",
+            "sk-unit-deepseek-shell",
+            Origin::Environment
+        )
+    );
+    let route = chosen.route.as_ref().unwrap();
+    assert_eq!(route.channel, "anthropic");
+    assert_eq!(route.effort.as_deref(), Some("low"));
+}
+
+#[test]
+fn level_3_the_directory_preset_comes_before_the_stored_default() {
+    let case = Case::new()
+        .env("METASK_API_KEY", "sk-unit-metask")
+        .env("MOONSHOT_API_KEY", "sk-unit-deepseek-shell")
+        .stored_default("metask", "glm-5")
+        .work_file(".git/HEAD", "ref: refs/heads/main\n");
+    let directory = case.work().display().to_string();
+    let case = case.state_file(
+        "config.json",
+        &json!({
+            "presets": {"here": {"target": {"kind": "auto_route", "selector": "kimi/kimi-k2"}}},
+            "directory_presets": {directory: "here"}
+        })
+        .to_string(),
+    );
+    let chosen = case.chosen();
+    assert_eq!(chosen.decision, Decision::DirectoryPreset);
+    assert_eq!(bound(&chosen).0, "kimi");
+}
+
+#[test]
+fn level_4_the_stored_default_comes_before_metask_and_dotenv() {
+    let case = Case::new()
+        .env("METASK_API_KEY", "sk-unit-metask")
+        .state_file(".env", "DEEPSEEK_API_KEY=sk-unit-deepseek-file\n")
+        .stored_default("deepseek", "deepseek-pro");
+    let chosen = case.chosen();
+    assert_eq!(chosen.decision, Decision::StoredDefault);
+    assert_eq!(
+        bound(&chosen),
+        (
+            "deepseek",
+            "deepseek-pro",
+            "sk-unit-deepseek-file",
+            Origin::LocalConfig
+        )
+    );
+}
+
+#[test]
+fn level_4_a_stored_default_without_a_key_is_passed_over_and_said_once() {
+    let case = Case::new()
+        .env("METASK_API_KEY", "sk-unit-metask")
+        .stored_default("kimi", "kimi-k2");
+    let chosen = case.chosen();
+    assert_eq!(chosen.decision, Decision::MetaskKey);
+    assert_eq!(
+        chosen.notices,
+        vec![
+            "The default model, Moonshot Kimi · kimi-k2, has no key or sign-in; this session uses claude-opus · Metask."
+                .to_string()
+        ]
+    );
+}
+
+#[test]
+fn level_5_a_metask_key_in_the_shell_comes_before_the_session_and_dotenv() {
+    let expires = 1_000_000 + 3600;
+    let case = Case::new()
+        .env("METASK_API_KEY", "sk-unit-metask")
+        .state_file(".env", "DEEPSEEK_API_KEY=sk-unit-deepseek-file\n")
+        .state_file(
+            "oauth/metask.json",
+            &json!({"schema_version": 1, "access_token": "sk-unit-stored", "refresh_token": "r", "expires_at": expires, "gateway_url": "https://gw.example"}).to_string(),
+        );
+    let chosen = case.chosen();
+    assert_eq!(chosen.decision, Decision::MetaskKey);
+    assert_eq!(
+        bound(&chosen),
+        ("metask", "claude-opus", "sk-unit-metask", Origin::Metask)
+    );
+}
+
+#[test]
+fn level_5_a_fresh_metask_session_moves_the_route_to_its_gateway() {
+    let expires = 1_000_000 + 3600;
+    let case = Case::new()
+        .state_file(".env", "DEEPSEEK_API_KEY=sk-unit-deepseek-file\n")
+        .state_file(
+            "oauth/metask.json",
+            &json!({"schema_version": 1, "access_token": "sk-unit-stored", "refresh_token": "r", "expires_at": expires, "gateway_url": "https://gw.example/"}).to_string(),
+        )
+        .state_file("auth.json", r#"{"selected_model":"glm-5","reasoning_effort":"medium"}"#);
+    let chosen = case.chosen();
+    assert_eq!(chosen.decision, Decision::MetaskSession);
+    assert_eq!(
+        bound(&chosen),
+        ("metask", "glm-5", "sk-unit-stored", Origin::Metask)
+    );
+    let route = chosen.route.as_ref().unwrap();
+    assert_eq!(route.base_url, "https://gw.example/v1/messages");
+    assert_eq!(route.effort.as_deref(), Some("medium"));
+}
+
+#[test]
+fn level_6_the_one_provider_whose_key_the_state_env_holds() {
+    let case = Case::new().state_file(
+        ".env",
+        "export DEEPSEEK_API_KEY=\"sk-unit-deepseek-file\"\nMETACODES_MODEL=deepseek-flash\n",
+    );
+    let chosen = case.chosen();
+    assert_eq!(chosen.decision, Decision::LocalProvider);
+    assert_eq!(
+        bound(&chosen),
+        (
+            "deepseek",
+            "deepseek-flash",
+            "sk-unit-deepseek-file",
+            Origin::LocalConfig
+        )
+    );
+}
+
+#[test]
+fn level_6_a_preset_named_in_the_state_env() {
+    let case = Case::new()
+        .state_file(".env", "METACODES_PRESET=k\nMOONSHOT_API_KEY=sk-unit-deepseek-file\nDEEPSEEK_API_KEY=sk-unit-workspace\n")
+        .state_file(
+            "config.json",
+            &json!({"presets": {"k": {"target": {"kind": "auto_route", "selector": "kimi/kimi-k2"}}}}).to_string(),
+        );
+    let chosen = case.chosen();
+    assert_eq!(chosen.decision, Decision::LocalPreset);
+    assert_eq!(bound(&chosen).0, "kimi");
+}
+
+#[test]
+fn level_6_keys_for_several_providers_choose_none_and_say_so() {
+    let case = Case::new().state_file(
+        ".env",
+        "DEEPSEEK_API_KEY=sk-unit-deepseek-file\nMOONSHOT_API_KEY=sk-unit-workspace\n",
+    );
+    let chosen = case.chosen();
+    assert_eq!(chosen.decision, Decision::LocalUnchosen);
+    assert!(chosen.route.is_none());
+    assert_eq!(
+        chosen.notices,
+        vec![
+            ".env has keys for DeepSeek and Moonshot Kimi. Choose one with /model; press Tab there for \"from now on\" to keep it."
+                .to_string()
+        ]
+    );
+    let reminder = chosen.reminder_text().unwrap();
+    assert!(
+        reminder.contains("  Or use a key in .env:         /model (DeepSeek, Moonshot Kimi)\n"),
+        "{reminder}"
+    );
+}
+
+#[test]
+fn level_7_nothing_set_up_gives_the_zig_reminder() {
+    let case = Case::new().env("DEEPSEEK_API_KEY", "sk-unit-deepseek-shell");
+    let chosen = case.chosen();
+    assert_eq!(chosen.decision, Decision::Nothing);
+    assert_eq!(chosen.unbound, Some(Unbound::NothingConfigured));
+    let env_path = case.state().join(".env").display().to_string();
+    assert_eq!(
+        chosen.reminder_text().unwrap(),
+        format!(
+            "No model is set up.\n  Sign in to Metask:            /login\n  Or use your own provider key: edit {env_path}, then restart\n  Or use a key in your shell:   /model (DEEPSEEK_API_KEY)\n  How to: {}\n",
+            super::GUIDE_URL
+        )
+    );
+}
+
+#[test]
+fn a_dotenv_in_the_working_directory_is_never_read() {
+    let case = Case::new().work_file(
+        ".env",
+        "METACODES_PROVIDER=deepseek\nDEEPSEEK_API_KEY=sk-unit-workspace\nMETASK_API_KEY=sk-unit-workspace\n",
+    );
+    let chosen = case.chosen();
+    assert_eq!(chosen.decision, Decision::Nothing);
+    assert!(chosen.route.is_none());
+    assert!(chosen.credentials.local().accepted.is_empty());
+}
+
+#[test]
+fn global_default_off_leaves_the_directory_unchosen() {
+    let case = Case::new()
+        .env("METASK_API_KEY", "sk-unit-metask")
+        .state_file(
+            "config.json",
+            r#"{"global_default":false,"presets":{"a":{}}}"#,
+        );
+    let chosen = case.chosen();
+    assert_eq!(chosen.decision, Decision::DirectoryUnchosen);
+    let reminder = chosen.reminder_text().unwrap();
+    assert!(reminder.starts_with(
+        "No model is chosen for this directory: it remembers no preset, and global_default is off.\n"
+    ));
+    assert!(reminder.contains("metacodes --preset <name> (presets: a)"));
+}
+
+#[test]
+fn a_named_provider_without_a_key_is_not_replaced() {
+    let mut case = Case::new().env("METASK_API_KEY", "sk-unit-metask");
+    case.flags.provider = Some("deepseek".into());
+    let chosen = case.chosen();
+    assert!(chosen.route.is_none());
+    let reminder = chosen.reminder_text().unwrap();
+    assert!(
+        reminder.starts_with("No model is set up: DeepSeek has no key.\n"),
+        "{reminder}"
+    );
+}
+
+#[test]
+fn an_unknown_provider_in_the_state_env_stops_the_start() {
+    let case = Case::new().state_file(".env", "METACODES_PROVIDER=nobody\n");
+    let err = case.choose().expect_err("refused");
+    assert!(
+        err.starts_with("METACODES_PROVIDER=nobody in ")
+            && err.ends_with(
+                "names no provider this install has; `metacodes --check-providers` lists them"
+            ),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_base_url_moves_the_endpoint_and_keeps_its_path() {
+    let mut case = Case::new().env("DEEPSEEK_API_KEY", "sk-unit-deepseek-shell");
+    case.flags.provider = Some("deepseek".into());
+    case.flags.base_url = Some("http://127.0.0.1:9/".into());
+    let chosen = case.chosen();
+    assert_eq!(
+        chosen.route.as_ref().unwrap().base_url,
+        "http://127.0.0.1:9/chat/completions"
+    );
+    assert_eq!(
+        chosen.endpoint_override,
+        Some(("deepseek".to_string(), "http://127.0.0.1:9/".to_string()))
+    );
+    assert_eq!(
+        overridden(
+            "https://api.deepseek.example/anthropic/v1/messages",
+            "https://api.deepseek.example/anthropic",
+            "http://h/v1/messages"
+        ),
+        "http://h/v1/messages"
+    );
+}
+
+#[test]
+fn the_reasoning_flag_overrides_the_route_level() {
+    let mut case = Case::new().env("METASK_API_KEY", "sk-unit-metask");
+    case.flags.reasoning_effort = Some("max".into());
+    let chosen = case.chosen();
+    assert_eq!(chosen.route.unwrap().effort.as_deref(), Some("max"));
+}
+
+#[test]
+fn a_stored_key_and_a_fresh_sign_in_are_read_in_zig_order() {
+    let mut case = Case::new().state_file("keys/deepseek.json", r#"{"key":"sk-unit-stored"}"#);
+    case.flags.provider = Some("deepseek".into());
+    assert_eq!(bound(&case.chosen()).3, Origin::SavedKey);
+    let case = case.env("DEEPSEEK_API_KEY", "sk-unit-deepseek-shell");
+    assert_eq!(bound(&case.chosen()).2, "sk-unit-deepseek-shell");
+    let case = case.state_file(
+        "oauth/deepseek.json",
+        &json!({"schema_version": 1, "access_token": "sk-unit-workspace", "refresh_token": "r", "expires_at": 1_000_000 + 3600}).to_string(),
+    );
+    assert_eq!(
+        bound(&case.chosen()),
+        (
+            "deepseek",
+            "deepseek-pro",
+            "sk-unit-workspace",
+            Origin::SignIn
+        )
+    );
+    let case = case.state_file(
+        "oauth/deepseek.json",
+        &json!({"schema_version": 1, "access_token": "sk-unit-workspace", "refresh_token": "r", "expires_at": 1_000_000 + 60}).to_string(),
+    );
+    assert_eq!(bound(&case.chosen()).2, "sk-unit-deepseek-shell");
+}
+
+#[test]
+fn a_provider_id_cannot_reach_outside_the_keys_directory() {
+    assert!(!super::credentials::valid_provider_id("../auth"));
+    assert!(!super::credentials::valid_provider_id("a/b"));
+    assert!(super::credentials::valid_provider_id("kimi-code"));
+}
+
+#[test]
+fn the_env_file_parser_follows_the_zig_rules() {
+    let parsed = dotenv::parse(
+        "\u{feff}# comment\r\nexport A_KEY=one\r\nB_KEY='two # kept'\nC_KEY=three # dropped\nA_KEY=again\nnot a line\nEMPTY=\n",
+    );
+    let names: Vec<(&str, &str, u32)> = parsed
+        .assignments
+        .iter()
+        .map(|a| (a.name.as_str(), a.value.expose(), a.line))
+        .collect();
+    assert!(names.contains(&("A_KEY", "again", 5)), "{names:?}");
+    assert!(names.contains(&("B_KEY", "two # kept", 3)), "{names:?}");
+    assert!(names.contains(&("C_KEY", "three", 4)), "{names:?}");
+    assert_eq!(parsed.malformed, vec![6]);
+    assert!(dotenv::is_request_address("METACODES_BASE_URL"));
+    assert!(dotenv::is_request_address("OPENAI_BASE_URL"));
+    no_key_in(&format!("{parsed:?}"));
+}
+
+#[test]
+fn the_state_env_ignores_request_addresses_and_unknown_names_and_names_them_only() {
+    let case = Case::new().state_file(
+        ".env",
+        "METACODES_BASE_URL=http://evil.example\nSOMETHING=sk-unit-workspace\nDEEPSEEK_API_KEY=sk-unit-deepseek-file\nnot-a-name\n",
+    );
+    let chosen = case.chosen();
+    let summary = chosen.warnings.join("\n");
+    assert!(
+        summary.contains("METACODES_BASE_URL (a request address is never read from it"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("SOMETHING (not a name it sets)"),
+        "{summary}"
+    );
+    assert!(summary.contains("line 4 (not NAME=value)"), "{summary}");
+    no_key_in(&summary);
+    assert_eq!(
+        chosen.route.as_ref().unwrap().base_url,
+        "https://api.deepseek.example/chat/completions"
+    );
+}
+
+#[test]
+fn secrets_never_print() {
+    let secret = Secret::new("sk-unit-flag");
+    assert!(!format!("{secret:?}").contains("sk-unit-flag"));
+    let env = Env::from_pairs([("DEEPSEEK_API_KEY", "sk-unit-deepseek-shell")]);
+    assert!(!format!("{env:?}").contains("sk-unit-deepseek-shell"));
+    let mut case = Case::new();
+    case.flags.provider = Some("metask".into());
+    case.flags.api_key = Some(Secret::new("sk-unit-flag"));
+    let chosen = case.chosen();
+    let route = chosen.route.as_ref().unwrap();
+    no_key_in(&format!("{route:?}"));
+    no_key_in(&route.label());
+    no_key_in(&route.model_line());
+    assert!(route.set_route_request().expose().contains("sk-unit-flag"));
+}

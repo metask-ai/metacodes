@@ -551,6 +551,9 @@ pub fn dispatch(state: &mut super::UiState, line: &str) -> Option<Vec<super::Eff
         state.transcript.scroll_to_bottom();
         return Some(vec![super::Effect::Redraw]);
     }
+    if state.info.unbound.is_some() {
+        return super::refuse_unbound(state, trimmed);
+    }
     let run = crate::kernel::SkillRun {
         skill_id: skill.skill_id.clone(),
         catalog_revision: catalog.revision.clone(),

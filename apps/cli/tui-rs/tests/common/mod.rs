@@ -615,7 +615,10 @@ impl Driver {
                     self.apply(fx);
                 }
                 Effect::SelectOffer(commit) => {
-                    let result = self.kernel.select_offer(&commit);
+                    let result = self
+                        .kernel
+                        .select_offer(&commit)
+                        .map(|()| metacodes_tui::app::calls::bound_route(&self.kernel));
                     let now = self.state.clock;
                     let fx = metacodes_tui::app::dispatch(
                         &mut self.state,

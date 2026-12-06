@@ -15,6 +15,33 @@ pub use crate::kernel::PermissionRules as Rules;
 pub struct PermissionPlaces {
     pub home: Option<PathBuf>,
     pub project_root: Option<PathBuf>,
+    pub cli: CliPermissions,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliPermissions {
+    pub settings: Option<PathBuf>,
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+}
+
+impl CliPermissions {
+    pub fn add_allowed(&mut self, csv: &str) {
+        push_csv(&mut self.allow, csv);
+    }
+
+    pub fn add_disallowed(&mut self, csv: &str) {
+        push_csv(&mut self.deny, csv);
+    }
+}
+
+fn push_csv(into: &mut Vec<String>, csv: &str) {
+    for rule in csv.split(',') {
+        let rule = rule.trim_matches([' ', '\t']);
+        if !rule.is_empty() && !into.iter().any(|r| r == rule) {
+            into.push(rule.to_string());
+        }
+    }
 }
 
 impl PermissionPlaces {
@@ -22,7 +49,13 @@ impl PermissionPlaces {
         Self {
             home: home.filter(|h| !h.as_os_str().is_empty()),
             project_root: project_root(cwd),
+            cli: CliPermissions::default(),
         }
+    }
+
+    pub fn with_cli(mut self, cli: CliPermissions) -> Self {
+        self.cli = cli;
+        self
     }
 
     pub fn always_comes_back(&self) -> bool {
@@ -31,6 +64,9 @@ impl PermissionPlaces {
 
     pub fn files(&self) -> Vec<PathBuf> {
         let mut out = Vec::new();
+        if let Some(path) = &self.cli.settings {
+            out.push(path.clone());
+        }
         if let Some(root) = &self.project_root {
             out.push(root.join(".claude").join("settings.local.json"));
             out.push(root.join(".claude").join("settings.json"));
@@ -51,6 +87,16 @@ impl PermissionPlaces {
 
     pub fn load(&self) -> Rules {
         let mut rules = Rules::default();
+        for rule in &self.cli.allow {
+            if !rules.allow.contains(rule) {
+                rules.allow.push(rule.clone());
+            }
+        }
+        for rule in &self.cli.deny {
+            if !rules.deny.contains(rule) {
+                rules.deny.push(rule.clone());
+            }
+        }
         for path in self.files() {
             if let Ok(text) = fs::read_to_string(&path) {
                 merge_layer(&mut rules, &text);
@@ -258,6 +304,9 @@ fn strings(values: &[serde_json::Value]) -> Vec<&str> {
 impl PermissionPlaces {
     pub fn layer_files(&self) -> Vec<(&'static str, PathBuf)> {
         let mut out = Vec::new();
+        if let Some(path) = &self.cli.settings {
+            out.push(("cli", path.clone()));
+        }
         if let Some(root) = &self.project_root {
             out.push((
                 "local_project",

@@ -18,11 +18,14 @@ fn kernel_spawn(
     resume: Option<&str>,
 ) -> Spawn<'static> {
     let mut args = vec![
-        "--kernel".to_string(),
+        "--provider".to_string(),
+        "anthropic".to_string(),
         "--base-url".to_string(),
         provider.url.clone(),
         "--model".to_string(),
         "mock-model".to_string(),
+        "--api-key".to_string(),
+        "test-key".to_string(),
         "--state-dir".to_string(),
         state.display().to_string(),
         "--no-kitty".to_string(),
@@ -37,10 +40,7 @@ fn kernel_spawn(
         cols: 80,
         rows: 24,
         answers: Default::default(),
-        env: vec![
-            (MARKS_ENV.to_string(), "1".to_string()),
-            ("METACODES_TUI_API_KEY".to_string(), "test-key".to_string()),
-        ],
+        env: vec![(MARKS_ENV.to_string(), "1".to_string())],
     }
 }
 

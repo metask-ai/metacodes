@@ -1,0 +1,464 @@
+pub mod dotenv;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::path::PathBuf;
+
+use serde_json::Value;
+
+pub const METASK_API_KEY_ENV: &str = "METASK_API_KEY";
+pub const AUTH_FILE_ENV: &str = "METACODES_AUTH_FILE";
+pub const AUTH_PRECEDENCE_ENV: &str = "METACODES_AUTH_PRECEDENCE";
+pub const REFRESH_MARGIN_SECONDS: i64 = 120;
+pub const MAX_CREDENTIAL_FILE_BYTES: u64 = 256 * 1024;
+
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Self {
+        Secret(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn trimmed(&self) -> Secret {
+        Secret::new(self.0.trim_matches([' ', '\t', '\r', '\n']))
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        let bytes = unsafe { self.0.as_bytes_mut() };
+        bytes.fill(0);
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Env {
+    vars: BTreeMap<String, Secret>,
+}
+
+impl std::fmt::Debug for Env {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.vars.keys()).finish()
+    }
+}
+
+impl Env {
+    pub fn process() -> Self {
+        Env::from_pairs(
+            std::env::vars_os()
+                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+        )
+    }
+
+    pub fn from_pairs<I, K, V>(pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        Env {
+            vars: pairs
+                .into_iter()
+                .map(|(k, v)| (k.into(), Secret::new(v)))
+                .collect(),
+        }
+    }
+
+    pub fn is_set(&self, name: &str) -> bool {
+        self.vars.contains_key(name)
+    }
+
+    pub fn non_empty(&self, name: &str) -> Option<&str> {
+        self.vars
+            .get(name)
+            .map(Secret::expose)
+            .filter(|v| !v.is_empty())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    Metask,
+    LocalConfig,
+    Environment,
+    SavedKey,
+    SignIn,
+    Flag,
+}
+
+impl Origin {
+    pub fn label(self) -> &'static str {
+        match self {
+            Origin::Metask => "Metask",
+            Origin::LocalConfig => "from .env",
+            Origin::Environment => "from shell",
+            Origin::SavedKey => "saved key",
+            Origin::SignIn => "signed in",
+            Origin::Flag => "--api-key",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub key: Secret,
+    pub origin: Origin,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthFileState {
+    Absent,
+    Stored,
+    Unreadable,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthFile {
+    pub state: AuthFileState,
+    pub api_key: Option<Secret>,
+    pub oauth_access: Option<Secret>,
+    pub selected_model: Option<String>,
+    pub reasoning_effort: Option<String>,
+}
+
+impl AuthFile {
+    fn absent(state: AuthFileState) -> Self {
+        AuthFile {
+            state,
+            api_key: None,
+            oauth_access: None,
+            selected_model: None,
+            reasoning_effort: None,
+        }
+    }
+
+    pub fn signs_in(&self) -> bool {
+        match self.state {
+            AuthFileState::Absent => false,
+            AuthFileState::Unreadable => true,
+            AuthFileState::Stored => self.api_key.is_some() || self.oauth_access.is_some(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct OAuthLogin {
+    pub access: Secret,
+    pub expires_at: Option<i64>,
+    pub gateway: Option<String>,
+}
+
+impl OAuthLogin {
+    pub fn fresh(&self, now: i64) -> bool {
+        self.expires_at
+            .is_none_or(|at| now + REFRESH_MARGIN_SECONDS < at)
+    }
+}
+
+pub struct Credentials {
+    state_root: PathBuf,
+    env: Env,
+    local: dotenv::Loaded,
+    flag_key: Option<Secret>,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("state_root", &self.state_root)
+            .finish_non_exhaustive()
+    }
+}
+
+pub fn valid_provider_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        && !id.starts_with('-')
+}
+
+fn read_json(path: &Path) -> Result<Option<Value>, ()> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    if !meta.is_file() || meta.len() > MAX_CREDENTIAL_FILE_BYTES {
+        return Err(());
+    }
+    let text = Secret::new(std::fs::read_to_string(path).map_err(|_| ())?);
+    serde_json::from_str(text.expose())
+        .map(Some)
+        .map_err(|_| ())
+}
+
+fn take_string(value: &mut Value, key: &str) -> Option<Secret> {
+    match value.get_mut(key)?.take() {
+        Value::String(s) if !s.is_empty() => Some(Secret::new(s)),
+        Value::String(s) => {
+            drop(Secret::new(s));
+            None
+        }
+        _ => None,
+    }
+}
+
+fn wipe(value: &mut Value) {
+    match value {
+        Value::String(s) => drop(Secret::new(std::mem::take(s))),
+        Value::Array(items) => items.iter_mut().for_each(wipe),
+        Value::Object(map) => map.values_mut().for_each(wipe),
+        _ => {}
+    }
+}
+
+impl Credentials {
+    pub fn new(
+        state_root: PathBuf,
+        env: Env,
+        local: dotenv::Loaded,
+        flag_key: Option<Secret>,
+    ) -> Self {
+        Credentials {
+            state_root,
+            env,
+            local,
+            flag_key: flag_key.filter(|k| !k.is_empty()),
+        }
+    }
+
+    pub fn load(
+        state_root: PathBuf,
+        env: Env,
+        allowlist: &dotenv::Allowlist,
+        flag_key: Option<Secret>,
+    ) -> Self {
+        let local = dotenv::load(Some(&state_root), allowlist);
+        Credentials::new(state_root, env, local, flag_key)
+    }
+
+    pub fn state_root(&self) -> &Path {
+        &self.state_root
+    }
+
+    pub fn env(&self) -> &Env {
+        &self.env
+    }
+
+    pub fn local(&self) -> &dotenv::Loaded {
+        &self.local
+    }
+
+    pub fn flag_key_given(&self) -> bool {
+        self.flag_key.is_some()
+    }
+
+    pub fn api_key_first(&self) -> bool {
+        !matches!(
+            self.env.non_empty(AUTH_PRECEDENCE_ENV),
+            Some("oauth-first" | "oauth_first")
+        )
+    }
+
+    pub fn setting(&self, name: &str) -> Option<String> {
+        self.env
+            .non_empty(name)
+            .or_else(|| self.local.get(name))
+            .map(str::to_string)
+    }
+
+    fn variable(&self, name: &str) -> Option<Found> {
+        if let Some(value) = self.env.non_empty(name) {
+            return Some(Found {
+                key: Secret::new(value),
+                origin: Origin::Environment,
+            });
+        }
+        self.local.get(name).map(|value| Found {
+            key: Secret::new(value),
+            origin: Origin::LocalConfig,
+        })
+    }
+
+    pub fn stored_key(&self, provider: &str) -> Option<Secret> {
+        if !valid_provider_id(provider) {
+            return None;
+        }
+        let path = self
+            .state_root
+            .join("keys")
+            .join(format!("{provider}.json"));
+        let mut value = read_json(&path).ok().flatten()?;
+        let key = take_string(&mut value, "key").map(|k| k.trimmed());
+        wipe(&mut value);
+        key.filter(|k| !k.is_empty())
+    }
+
+    pub fn oauth_login(&self, provider: &str) -> Option<OAuthLogin> {
+        if !valid_provider_id(provider) {
+            return None;
+        }
+        let path = self
+            .state_root
+            .join("oauth")
+            .join(format!("{provider}.json"));
+        let mut value = read_json(&path).ok().flatten()?;
+        let access = take_string(&mut value, "access_token");
+        let refresh = take_string(&mut value, "refresh_token");
+        let expires_at = value.get("expires_at").and_then(Value::as_i64);
+        let gateway = value
+            .get("gateway_url")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        wipe(&mut value);
+        drop(refresh);
+        Some(OAuthLogin {
+            access: access?,
+            expires_at,
+            gateway,
+        })
+    }
+
+    pub fn auth_file_path(&self) -> PathBuf {
+        match self.env.non_empty(AUTH_FILE_ENV) {
+            Some(path) => PathBuf::from(path),
+            None => self.state_root.join("auth.json"),
+        }
+    }
+
+    pub fn auth_file(&self) -> AuthFile {
+        let mut value = match read_json(&self.auth_file_path()) {
+            Ok(None) => return AuthFile::absent(AuthFileState::Absent),
+            Err(()) => return AuthFile::absent(AuthFileState::Unreadable),
+            Ok(Some(value)) => value,
+        };
+        if !value.is_object() {
+            wipe(&mut value);
+            return AuthFile::absent(AuthFileState::Unreadable);
+        }
+        let api_key = take_string(&mut value, "api_key");
+        let oauth_access = value
+            .get_mut("oauth")
+            .and_then(|o| take_string(o, "access_token"));
+        let text = |v: &Value, key: &str| {
+            v.get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let selected_model = text(&value, "selected_model");
+        let reasoning_effort = text(&value, "reasoning_effort");
+        wipe(&mut value);
+        AuthFile {
+            state: AuthFileState::Stored,
+            api_key,
+            oauth_access,
+            selected_model,
+            reasoning_effort,
+        }
+    }
+
+    pub fn metask_session(&self) -> Option<OAuthLogin> {
+        self.oauth_login("metask")
+    }
+
+    pub fn local_metask_key_counts(&self, local_preset_on_metask: Option<bool>) -> bool {
+        if self.local.get(METASK_API_KEY_ENV).is_none() {
+            return false;
+        }
+        if let Some(on_metask) = local_preset_on_metask {
+            return on_metask;
+        }
+        match self.local.get(dotenv::PROVIDER_VARIABLE) {
+            None => true,
+            Some(named) => named == "metask" || named == "anthropic",
+        }
+    }
+
+    pub fn metask_key(&self, file_key_counts: bool) -> Option<Found> {
+        if let Some(key) = &self.flag_key {
+            return Some(Found {
+                key: key.clone(),
+                origin: Origin::Flag,
+            });
+        }
+        if let Some(value) = self.env.non_empty(METASK_API_KEY_ENV) {
+            return Some(Found {
+                key: Secret::new(value),
+                origin: Origin::Metask,
+            });
+        }
+        if file_key_counts && let Some(value) = self.local.get(METASK_API_KEY_ENV) {
+            return Some(Found {
+                key: Secret::new(value),
+                origin: Origin::Metask,
+            });
+        }
+        let auth = self.auth_file();
+        auth.api_key
+            .map(|k| k.trimmed())
+            .filter(|k| !k.is_empty())
+            .or(auth.oauth_access)
+            .map(|key| Found {
+                key,
+                origin: Origin::Metask,
+            })
+    }
+
+    pub fn metask_key_requested(&self, file_key_counts: bool) -> bool {
+        self.flag_key.is_some()
+            || (self.api_key_first()
+                && (self.env.is_set(METASK_API_KEY_ENV)
+                    || (file_key_counts && self.local.get(METASK_API_KEY_ENV).is_some())))
+    }
+
+    pub fn provider_key(
+        &self,
+        provider: &str,
+        env_names: &[String],
+        takes_flag_key: bool,
+        now: i64,
+    ) -> Option<Found> {
+        if takes_flag_key && let Some(key) = &self.flag_key {
+            return Some(Found {
+                key: key.clone(),
+                origin: Origin::Flag,
+            });
+        }
+        if let Some(login) = self.oauth_login(provider).filter(|l| l.fresh(now)) {
+            return Some(Found {
+                key: login.access,
+                origin: Origin::SignIn,
+            });
+        }
+        if let Some(found) = env_names.iter().find_map(|name| self.variable(name)) {
+            return Some(found);
+        }
+        self.stored_key(provider).map(|key| Found {
+            key,
+            origin: Origin::SavedKey,
+        })
+    }
+
+    pub fn provider_signed_in(&self, provider: &str) -> bool {
+        self.oauth_login(provider).is_some()
+    }
+}

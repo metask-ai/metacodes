@@ -113,6 +113,17 @@ fn finish(state: &mut UiState) -> Vec<Effect> {
     let Some(dialog) = state.login_dialog.take() else {
         return Vec::new();
     };
+    let provider = if dialog.choices.is_empty() {
+        String::new()
+    } else {
+        dialog.current().provider.id.clone()
+    };
+    let adopt = Effect::Kernel(super::calls::Ask::Rebind {
+        purpose: Purpose::Rebound(provider.clone()),
+        provider,
+        model: None,
+        effort: None,
+    });
     match dialog.outcome {
         Outcome::Interrupted => say(state, CellKind::CommandResult, "Login interrupted"),
         Outcome::SignedIn(label) => {
@@ -121,6 +132,7 @@ fn finish(state: &mut UiState) -> Vec<Effect> {
                 CellKind::CommandResult,
                 &format!("Signed in to {label} · /model to choose a model"),
             );
+            fx.push(adopt);
             fx.push(Effect::LoadOffers);
             fx.push(super::reports::menu_rows_request());
             fx
@@ -131,11 +143,26 @@ fn finish(state: &mut UiState) -> Vec<Effect> {
                 CellKind::CommandResult,
                 &format!("Stored the key for {label} · /model to choose a model"),
             );
+            fx.push(adopt);
             fx.push(Effect::LoadOffers);
             fx.push(super::reports::menu_rows_request());
             fx
         }
     }
+}
+
+pub fn rebound(
+    state: &mut UiState,
+    _provider: &str,
+    outcome: Result<String, String>,
+) -> Vec<Effect> {
+    if let Ok(json) = outcome
+        && !json.is_empty()
+    {
+        super::reports::adopt_route(state, &json);
+        return vec![Effect::Redraw];
+    }
+    Vec::new()
 }
 
 fn fail(state: &mut UiState, why: &str) -> Vec<Effect> {

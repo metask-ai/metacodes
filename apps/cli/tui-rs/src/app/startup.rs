@@ -135,5 +135,6 @@ pub fn push_suggestion(state: &mut UiState, git_out: &str) {
 }
 
 pub fn starts_unconfigured(state: &UiState) -> bool {
-    state.info.model_line == NOT_SET_LINE
+    state.info.first_start
+        || (state.info.unbound.is_none() && state.info.model_line == NOT_SET_LINE)
 }

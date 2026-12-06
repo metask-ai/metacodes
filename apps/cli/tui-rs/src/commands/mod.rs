@@ -1,4 +1,4 @@
-mod add_dir;
+pub mod add_dir;
 mod agents_cmd;
 mod clear;
 mod compact;
@@ -121,7 +121,20 @@ pub fn dispatch(state: &mut UiState, line: &str) -> Option<Vec<Effect>> {
         state.push_result(&format!("/{verb} takes no arguments"));
         return Some(vec![Effect::Redraw]);
     }
+    if reaches_model(verb, args)
+        && let Some(fx) = crate::app::refuse_unbound(state, trimmed)
+    {
+        return Some(fx);
+    }
     Some(run(state, trimmed, command.run, args))
+}
+
+fn reaches_model(verb: &str, args: &str) -> bool {
+    match verb {
+        "retry" | "init" | "commit" | "review" => true,
+        "edit" => !args.is_empty(),
+        _ => false,
+    }
 }
 
 pub fn closest_command(query: &str) -> Option<String> {

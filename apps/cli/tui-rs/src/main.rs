@@ -1,23 +1,57 @@
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use metacodes_tui::app::run::RunOptions;
 use metacodes_tui::app::run::run;
+use metacodes_tui::app::settings::CliPermissions;
 use metacodes_tui::kernel::fake::FakeKernel;
 use metacodes_tui::kernel::fake::Pace;
 use metacodes_tui::kernel::fake::Script;
+use metacodes_tui::route::Secret;
+use metacodes_tui::route::start::Flags;
 
-const USAGE: &str = "usage: metacodes-tui (--demo | --fake-script <file> | --kernel --base-url <url> --model <name>) [--pace manual|instant|auto:<ms>] [--provider anthropic|openai] [--state-dir <dir>] [--permission-mode <mode>] [--resume <session id>] [--preview | --no-preview | --preview=<list> | --no-preview=<list>] [--no-kitty] [--no-theme] [--verbose]";
+const USAGE: &str = "usage: metacodes-tui [--provider <id>] [--channel <id>] [--offer <id>] [--preset <name>] [--model <name>] [--base-url <url>] [--api-key <key>] [--reasoning-effort <level>] [--permission-mode <mode>] [--settings <file>] [--allowedTools <rules>] [--disallowedTools <rules>] [--add-dir <dir>] [--state-dir <dir>] [--resume <session id>] [--preview | --no-preview | --preview=<list> | --no-preview=<list>] [--no-kitty] [--no-theme] [--verbose]
+       metacodes-tui (--demo | --fake-script <file>) [--pace manual|instant|auto:<ms>] [--state-dir <dir>]";
+
+const STRICT_MODES: [&str; 10] = [
+    "default",
+    "acceptEdits",
+    "auto",
+    "dontAsk",
+    "bypassPermissions",
+    "accept_edits",
+    "dont_ask",
+    "bypass_permissions",
+    "prompt",
+    "bypass",
+];
+
+const EFFORTS: [&str; 9] = [
+    "none", "off", "minimal", "low", "medium", "med", "high", "xhigh", "max",
+];
 
 #[derive(Default)]
-struct KernelArgs {
-    enabled: bool,
-    base_url: Option<String>,
-    model: Option<String>,
-    provider: Option<String>,
+struct Args {
+    demo: bool,
+    script_path: Option<String>,
+    pace: Option<Pace>,
+    probe_kitty: bool,
+    verbose: bool,
+    no_theme: bool,
+    flags: Flags,
     state_dir: Option<String>,
     permission_mode: Option<String>,
     resume: Option<String>,
+    permissions: CliPermissions,
+    add_dirs: Vec<String>,
+    preview: metacodes_tui::app::preview::Setting,
+}
+
+enum Parsed {
+    Run(Box<Args>),
+    Help,
+    Refused(String),
 }
 
 fn parse_pace(text: &str) -> Option<Pace> {
@@ -31,79 +65,153 @@ fn parse_pace(text: &str) -> Option<Pace> {
     }
 }
 
-fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
-    let mut demo = false;
-    let mut script_path = None;
-    let mut pace = None;
-    let mut probe_kitty = true;
-    let mut verbose = false;
-    let mut no_theme = false;
-    let mut kernel = KernelArgs::default();
-    let mut preview = metacodes_tui::app::preview::Setting::default();
+fn normalized_effort(value: &str) -> Option<&'static str> {
+    let lower = value.to_ascii_lowercase();
+    let found = EFFORTS.iter().find(|e| **e == lower)?;
+    Some(match *found {
+        "off" => "none",
+        "med" => "medium",
+        other => other,
+    })
+}
+
+fn parse(argv: Vec<String>) -> Parsed {
+    let mut a = Args {
+        probe_kitty: true,
+        ..Args::default()
+    };
+    let mut args = argv.into_iter();
     while let Some(arg) = args.next() {
-        match preview.apply_arg(&arg) {
+        match a.preview.apply_arg(&arg) {
             Ok(true) => continue,
             Ok(false) => {}
-            Err(err) => {
-                eprintln!("{err}\n{USAGE}");
-                return ExitCode::from(2);
-            }
+            Err(_) => return Parsed::Refused(format!("unknown preview feature in '{arg}'")),
         }
-        let slot = match arg.as_str() {
-            "--base-url" => Some(&mut kernel.base_url),
-            "--model" => Some(&mut kernel.model),
-            "--provider" => Some(&mut kernel.provider),
-            "--state-dir" => Some(&mut kernel.state_dir),
-            "--permission-mode" => Some(&mut kernel.permission_mode),
-            "--resume" => Some(&mut kernel.resume),
-            _ => None,
-        };
-        if let Some(slot) = slot {
-            match args.next() {
-                Some(value) => *slot = Some(value),
-                None => {
-                    eprintln!("{USAGE}");
-                    return ExitCode::from(2);
-                }
+        if let Some(value) = arg.strip_prefix("--state-dir=") {
+            if value.is_empty() {
+                return Parsed::Refused("empty value for --state-dir".into());
             }
+            a.state_dir = Some(value.to_string());
             continue;
         }
+        let missing = || Parsed::Refused(format!("missing value for {arg}"));
         match arg.as_str() {
-            "--kernel" => kernel.enabled = true,
-            "--demo" => demo = true,
-            "--fake-script" | "--demo-script" => {
-                script_path = args.next();
-                if script_path.is_none() {
-                    eprintln!("{USAGE}");
-                    return ExitCode::from(2);
-                }
-            }
-            "--pace" => match args.next().as_deref().and_then(parse_pace) {
-                Some(p) => pace = Some(p),
-                None => {
-                    eprintln!("{USAGE}");
-                    return ExitCode::from(2);
-                }
+            "-h" | "--help" => return Parsed::Help,
+            "--demo" => a.demo = true,
+            "--fake-script" | "--demo-script" => match args.next() {
+                Some(path) => a.script_path = Some(path),
+                None => return missing(),
             },
-            "--no-kitty" => probe_kitty = false,
-            "--verbose" => verbose = true,
-            "--no-theme" => no_theme = true,
-            "-h" | "--help" => {
-                println!("{USAGE}");
-                return ExitCode::SUCCESS;
+            "--pace" => match args.next().as_deref().and_then(parse_pace) {
+                Some(p) => a.pace = Some(p),
+                None => return Parsed::Refused("invalid value for --pace".into()),
+            },
+            "--no-kitty" => a.probe_kitty = false,
+            "--verbose" => a.verbose = true,
+            "--no-theme" => a.no_theme = true,
+            "--model" => {
+                if let Some(v) = args.next() {
+                    a.flags.model = Some(v);
+                }
             }
-            other => {
-                eprintln!("unknown argument: {other}\n{USAGE}");
-                return ExitCode::from(2);
+            "--base-url" => {
+                if let Some(v) = args.next() {
+                    a.flags.base_url = Some(v);
+                }
             }
+            "--api-key" => {
+                if let Some(v) = args.next() {
+                    a.flags.api_key = Some(Secret::new(v));
+                }
+            }
+            "--provider" | "--channel" | "--offer" | "--preset" => {
+                let Some(v) = args.next() else {
+                    return missing();
+                };
+                let slot = match arg.as_str() {
+                    "--provider" => &mut a.flags.provider,
+                    "--channel" => &mut a.flags.channel,
+                    "--offer" => &mut a.flags.offer,
+                    _ => &mut a.flags.preset,
+                };
+                *slot = Some(v);
+            }
+            "--reasoning-effort" | "--thinking" => {
+                let Some(v) = args.next() else {
+                    return missing();
+                };
+                match normalized_effort(&v) {
+                    Some(level) => a.flags.reasoning_effort = Some(level.to_string()),
+                    None => return Parsed::Refused(format!("invalid value '{v}' for {arg}")),
+                }
+            }
+            "--permission" | "--permission-mode" => {
+                let Some(v) = args.next() else {
+                    return missing();
+                };
+                if !STRICT_MODES.contains(&v.as_str()) {
+                    return Parsed::Refused(format!("invalid permission mode '{v}'"));
+                }
+                a.permission_mode = Some(v);
+            }
+            "--settings" => {
+                if let Some(v) = args.next() {
+                    a.permissions.settings = Some(PathBuf::from(v));
+                }
+            }
+            "--allowedTools" | "--allowed-tools" => {
+                if let Some(v) = args.next() {
+                    a.permissions.add_allowed(&v);
+                }
+            }
+            "--disallowedTools" | "--disallowed-tools" => {
+                if let Some(v) = args.next() {
+                    a.permissions.add_disallowed(&v);
+                }
+            }
+            "--add-dir" => {
+                if let Some(v) = args.next() {
+                    a.add_dirs.push(v);
+                }
+            }
+            "--state-dir" => match args.next() {
+                Some(v) if v.is_empty() => {
+                    return Parsed::Refused("empty value for --state-dir".into());
+                }
+                Some(v) => a.state_dir = Some(v),
+                None => return missing(),
+            },
+            "--resume" => match args.next() {
+                Some(v) if !v.is_empty() && !v.starts_with('-') => a.resume = Some(v),
+                _ => return Parsed::Refused("missing session id for --resume".into()),
+            },
+            other => return Parsed::Refused(format!("unknown flag '{other}'")),
         }
     }
-    if kernel.enabled {
-        return run_kernel(kernel, preview, probe_kitty, verbose, no_theme);
+    Parsed::Run(Box::new(a))
+}
+
+fn main() -> ExitCode {
+    let args = match parse(std::env::args().skip(1).collect()) {
+        Parsed::Run(args) => args,
+        Parsed::Help => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Parsed::Refused(why) => {
+            eprintln!("error: {why} (use --help to list supported flags)");
+            return ExitCode::from(2);
+        }
+    };
+    if !args.demo && args.script_path.is_none() {
+        return run_kernel(*args);
     }
-    let (script, default_pace) = match script_path {
-        Some(path) => match std::fs::read_to_string(&path)
+    run_fake(*args)
+}
+
+fn run_fake(args: Args) -> ExitCode {
+    let (script, default_pace) = match &args.script_path {
+        Some(path) => match std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
             .and_then(|src| Script::parse(&src))
         {
@@ -113,13 +221,9 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         },
-        None if demo => (Script::builtin(), Pace::Auto(Duration::from_millis(400))),
-        None => {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
+        None => (Script::builtin(), Pace::Auto(Duration::from_millis(400))),
     };
-    let pace = pace.or(script.pace).unwrap_or(default_pace);
+    let pace = args.pace.or(script.pace).unwrap_or(default_pace);
     let auto_interval = match pace {
         Pace::Auto(interval) => Some(interval),
         Pace::Manual | Pace::Instant => None,
@@ -127,16 +231,18 @@ fn main() -> ExitCode {
     match run(
         RunOptions {
             auto_interval,
-            probe_kitty,
+            probe_kitty: args.probe_kitty,
             debug_keys: true,
-            verbose,
+            verbose: args.verbose,
             state_dir: None,
-            state_root: kernel.state_dir.as_ref().map(std::path::PathBuf::from),
+            state_root: args.state_dir.as_ref().map(PathBuf::from),
             preview: metacodes_tui::app::preview::resolve(
-                preview,
-                kernel.state_dir.as_deref().map(std::path::Path::new),
+                args.preview,
+                args.state_dir.as_deref().map(std::path::Path::new),
             ),
-            no_theme,
+            no_theme: args.no_theme,
+            cli_permissions: args.permissions,
+            add_dirs: Vec::new(),
         },
         move |sink| Ok(FakeKernel::new(script, pace, sink)),
     ) {
@@ -149,33 +255,20 @@ fn main() -> ExitCode {
 }
 
 #[cfg(not(feature = "kernel"))]
-fn run_kernel(
-    _: KernelArgs,
-    _: metacodes_tui::app::preview::Setting,
-    _: bool,
-    _: bool,
-    _: bool,
-) -> ExitCode {
-    eprintln!("metacodes-tui: built without the kernel feature");
+fn run_kernel(_: Args) -> ExitCode {
+    eprintln!(
+        "metacodes-tui: built without the kernel feature; use --demo or --fake-script <file>"
+    );
     ExitCode::from(2)
 }
 
 #[cfg(feature = "kernel")]
-fn run_kernel(
-    args: KernelArgs,
-    preview: metacodes_tui::app::preview::Setting,
-    probe_kitty: bool,
-    verbose: bool,
-    no_theme: bool,
-) -> ExitCode {
-    use metacodes_tui::kernel::real::Provider;
+fn run_kernel(args: Args) -> ExitCode {
     use metacodes_tui::kernel::real::RealConfig;
     use metacodes_tui::kernel::real::RealKernel;
+    use metacodes_tui::route::credentials::Env;
+    use metacodes_tui::route::start::StartInput;
 
-    let (Some(base_url), Some(model)) = (args.base_url, args.model) else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
-    };
     let workspace = match std::env::current_dir().and_then(|d| d.canonicalize()) {
         Ok(dir) => dir,
         Err(err) => {
@@ -184,32 +277,38 @@ fn run_kernel(
         }
     };
     let hint_state_dir = args.state_dir.clone();
-    let state_dir = match args
+    let Some(state_dir) = args
         .state_dir
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("METACODES_HOME").map(std::path::PathBuf::from))
-    {
-        Some(dir) => dir,
-        None => {
-            eprintln!("metacodes-tui: --state-dir or METACODES_HOME is required");
-            return ExitCode::from(2);
-        }
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("METACODES_HOME").map(PathBuf::from))
+        .filter(|d| !d.as_os_str().is_empty())
+    else {
+        eprintln!("metacodes-tui: --state-dir or METACODES_HOME is required");
+        return ExitCode::from(2);
     };
-    let state_root = state_dir.clone();
-    let mut config = RealConfig::new(state_dir, workspace, base_url, model);
-    if let Some(name) = args.provider {
-        match Provider::parse(&name) {
-            Some(p) => config.provider = p,
-            None => {
-                eprintln!("metacodes-tui: unknown provider {name}");
-                return ExitCode::from(2);
-            }
-        }
-    }
+    let state_dir = if state_dir.is_absolute() {
+        state_dir
+    } else {
+        workspace.join(state_dir)
+    };
+    let add_dirs: Vec<String> = args
+        .add_dirs
+        .iter()
+        .map(|d| metacodes_tui::commands::add_dir::resolve(&workspace.display().to_string(), d))
+        .collect();
+    let input = StartInput {
+        state_root: state_dir.clone(),
+        cwd: workspace.clone(),
+        flags: args.flags,
+        env: Env::process(),
+        now: metacodes_tui::route::start::now_seconds(),
+    };
+    let mut config = RealConfig::startup(state_dir.clone(), workspace, input);
     if let Some(mode) = args.permission_mode {
         config.permission_mode = mode;
     }
     config.resume_session_id = args.resume;
+    config.additional_dirs = add_dirs.clone();
     config.max_turns = metacodes_tui::kernel::real::max_turns_from(
         std::env::var("METACODES_MAX_TURNS").ok().as_deref(),
     );
@@ -218,28 +317,40 @@ fn run_kernel(
     );
     config.permission_rules = metacodes_tui::app::settings::PermissionPlaces::discover(
         &config.workspace_root,
-        std::env::var_os("HOME").map(std::path::PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
     )
+    .with_cli(args.permissions.clone())
     .load();
-    config.api_key = std::env::var("METACODES_TUI_API_KEY").unwrap_or_default();
     config.model_prices = metacodes_tui::app::pricing::load_configured(&config.state_dir);
-    config.preview = metacodes_tui::app::preview::resolve(preview, Some(&config.state_dir));
+    config.preview = metacodes_tui::app::preview::resolve(args.preview, Some(&config.state_dir));
     let preview_bits = config.preview;
+    let refused = std::cell::Cell::new(false);
     let result = run(
         RunOptions {
             auto_interval: None,
-            probe_kitty,
+            probe_kitty: args.probe_kitty,
             debug_keys: false,
-            verbose,
+            verbose: args.verbose,
             state_dir: hint_state_dir,
-            state_root: Some(state_root),
+            state_root: Some(state_dir),
             preview: preview_bits,
-            no_theme,
+            no_theme: args.no_theme,
+            cli_permissions: args.permissions,
+            add_dirs,
         },
-        |sink| RealKernel::start(config, sink).map_err(|e| format!("cannot start the kernel: {e}")),
+        |sink| {
+            RealKernel::start(config, sink).map_err(|e| {
+                refused.set(true);
+                e.detail.clone()
+            })
+        },
     );
     match result {
         Ok(()) => ExitCode::SUCCESS,
+        Err(err) if refused.get() => {
+            eprintln!("error: {err}");
+            ExitCode::from(2)
+        }
         Err(err) => {
             eprintln!("metacodes-tui: {err}");
             ExitCode::FAILURE

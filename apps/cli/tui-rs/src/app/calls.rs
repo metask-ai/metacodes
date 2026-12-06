@@ -41,6 +41,12 @@ pub enum Ask {
         slot: crate::kernel::Slot,
         request: String,
     },
+    Rebind {
+        purpose: super::reports::Purpose,
+        provider: String,
+        model: Option<String>,
+        effort: Option<String>,
+    },
 }
 
 impl Ask {
@@ -58,7 +64,9 @@ impl Ask {
             Ask::Skill { run, .. } => Call::RunSkill(run.clone()),
             Ask::LoopStatus => Call::Goal(GoalCall::Get),
             Ask::TeamworkInterview(request) => Call::TeamworkInterview(request.clone()),
-            Ask::Mode(_) => Call::Json(crate::kernel::Slot::Describe, "{}".into()),
+            Ask::Mode(_) | Ask::Rebind { .. } => {
+                Call::Json(crate::kernel::Slot::Describe, "{}".into())
+            }
             Ask::Slot { slot, request, .. } => Call::Json(*slot, request.clone()),
         }
     }
@@ -71,8 +79,44 @@ pub fn perform<K: Kernel + ?Sized>(kernel: &mut K, ask: Ask) -> Event {
             .map(|()| Reply::Json(String::new()));
         return Event::KernelReply { ask, result };
     }
+    if let Ask::Rebind {
+        provider,
+        model,
+        effort,
+        ..
+    } = &ask
+    {
+        let result = match model {
+            None if provider != "metask" => kernel.adopt_login(provider).map(|moved| {
+                if moved {
+                    Reply::Json(bound_route(&*kernel))
+                } else {
+                    Reply::Done
+                }
+            }),
+            _ => kernel
+                .rebind(provider, model.as_deref(), effort.as_deref())
+                .map(|()| Reply::Json(bound_route(&*kernel))),
+        };
+        return Event::KernelReply { ask, result };
+    }
     let result = kernel.call(&ask.call());
     Event::KernelReply { ask, result }
+}
+
+pub fn bound_route<K: Kernel + ?Sized>(kernel: &K) -> String {
+    let info = kernel.session_info();
+    let route = kernel.route_summary();
+    serde_json::json!({
+        "model": info.model,
+        "model_line": info.model_line,
+        "offer": kernel.current_offer(),
+        "provider": route.as_ref().map(|r| r.provider_name.clone()),
+        "endpoint": route.as_ref().map(|r| r.endpoint.clone()),
+        "credential": route.as_ref().map(|r| r.origin.label()),
+        "effort": route.as_ref().and_then(|r| r.effort.clone()),
+    })
+    .to_string()
 }
 
 pub const EDIT_USAGE: &str =
@@ -341,7 +385,9 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
             }
             Err(err) => result(state, CellKind::ResultDanger, &err),
         },
-        Ask::Slot { purpose, .. } => super::reports::reply(state, purpose, outcome),
+        Ask::Slot { purpose, .. } | Ask::Rebind { purpose, .. } => {
+            super::reports::reply(state, purpose, outcome)
+        }
         Ask::Skill { name, .. } => match outcome {
             Ok(_) => {
                 state.start_generating();

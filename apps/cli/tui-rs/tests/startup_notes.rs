@@ -16,6 +16,7 @@ fn info(model_line: &str) -> SessionInfo {
         model_line: model_line.into(),
         cwd: "/work/project".into(),
         permission_mode: "default".into(),
+        ..Default::default()
     }
 }
 

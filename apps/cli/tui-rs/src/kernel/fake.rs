@@ -255,6 +255,9 @@ pub struct FakeKernel {
     pub offer_in_use: Option<String>,
     pub selections: Vec<crate::app::model_picker::Commit>,
     pub refuse_selection: Option<String>,
+    pub unbound: Option<String>,
+    pub rebinds: Vec<(String, Option<String>, Option<String>)>,
+    pub refuse_rebind: Option<String>,
     next_input_id: u64,
     adopted: u64,
     pub history: Vec<super::event::SavedMessage>,
@@ -265,6 +268,8 @@ pub struct FakeKernel {
     pub goal: Option<serde_json::Value>,
     pub state_root: Option<std::path::PathBuf>,
     pub json: std::collections::HashMap<super::Slot, Result<String, String>>,
+    pub json_queue:
+        std::collections::HashMap<super::Slot, std::collections::VecDeque<Result<String, String>>>,
 }
 
 impl FakeKernel {
@@ -296,6 +301,9 @@ impl FakeKernel {
             offer_in_use: None,
             selections: Vec::new(),
             refuse_selection: None,
+            unbound: None,
+            rebinds: Vec::new(),
+            refuse_rebind: None,
             next_input_id: 1,
             adopted: 0,
             history: Vec::new(),
@@ -306,6 +314,7 @@ impl FakeKernel {
             goal: None,
             state_root: None,
             json: std::collections::HashMap::new(),
+            json_queue: std::collections::HashMap::new(),
         };
         if kernel.pace == Pace::Instant {
             kernel.run_until_blocked();
@@ -644,6 +653,9 @@ impl Kernel for FakeKernel {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
             permission_mode: "default".into(),
+            unbound: self.unbound.clone(),
+            first_start: false,
+            notices: Vec::new(),
         }
     }
 
@@ -796,6 +808,12 @@ impl Kernel for FakeKernel {
                 None => Err("InvalidArgument: session_not_found".into()),
             },
             Call::Goal(goal) => self.goal_call(goal),
+            Call::Json(slot, _) if self.json_queue.get(slot).is_some_and(|q| !q.is_empty()) => self
+                .json_queue
+                .get_mut(slot)
+                .and_then(|q| q.pop_front())
+                .expect("queued reply")
+                .map(Reply::Json),
             Call::Json(slot, _) => match self.json.get(slot) {
                 Some(Ok(json)) => Ok(Reply::Json(json.clone())),
                 Some(Err(err)) => Err(err.clone()),
@@ -842,6 +860,25 @@ impl Kernel for FakeKernel {
         }
         self.selections.push(commit.clone());
         self.offer_in_use = Some(commit.offer_id.clone());
+        self.unbound = None;
+        Ok(())
+    }
+
+    fn rebind(
+        &mut self,
+        provider: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(why) = &self.refuse_rebind {
+            return Err(why.clone());
+        }
+        self.rebinds.push((
+            provider.to_string(),
+            model.map(str::to_string),
+            effort.map(str::to_string),
+        ));
+        self.unbound = None;
         Ok(())
     }
 
