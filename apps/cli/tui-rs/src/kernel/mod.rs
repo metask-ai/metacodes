@@ -138,6 +138,7 @@ pub struct SessionInfo {
     pub notices: Vec<String>,
     pub banner_alerts: Vec<String>,
     pub config_problems: Option<String>,
+    pub preset: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

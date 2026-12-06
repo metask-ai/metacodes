@@ -262,6 +262,7 @@ pub struct FakeKernel {
     pub refuse_cancel: Option<String>,
     pub refuse_agent_output: Option<String>,
     pub banner_alerts: Vec<String>,
+    pub preset: Option<String>,
     pub config_problems: super::ConfigProblems,
     pub offer_in_use: Option<String>,
     pub selections: Vec<crate::app::model_picker::Commit>,
@@ -320,6 +321,7 @@ impl FakeKernel {
             refuse_cancel: None,
             refuse_agent_output: None,
             banner_alerts: Vec::new(),
+            preset: None,
             config_problems: super::ConfigProblems::default(),
             offer_in_use: None,
             selections: Vec::new(),
@@ -682,6 +684,7 @@ impl Kernel for FakeKernel {
             notices: Vec::new(),
             banner_alerts: self.banner_alerts.clone(),
             config_problems: self.config_problems.summary(),
+            preset: self.preset.clone(),
         }
     }
 
@@ -926,6 +929,7 @@ impl Kernel for FakeKernel {
         self.selections.push(commit.clone());
         self.offer_in_use = Some(commit.offer_id.clone());
         self.unbound = None;
+        self.preset = None;
         Ok(())
     }
 
@@ -951,6 +955,7 @@ impl Kernel for FakeKernel {
             effort.map(str::to_string),
         ));
         self.unbound = None;
+        self.preset = None;
         Ok(())
     }
 

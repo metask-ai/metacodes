@@ -611,6 +611,7 @@ struct Binding {
     first_start: bool,
     notices: Vec<String>,
     endpoint_override: Option<(String, String)>,
+    preset: Option<String>,
 }
 
 impl RealKernel {
@@ -666,6 +667,7 @@ impl RealKernel {
                 first_start,
                 notices: chosen.notices,
                 endpoint_override: chosen.endpoint_override,
+                preset: chosen.preset,
             });
         }
         let resume = kernel.config.resume_session_id.clone();
@@ -1026,6 +1028,12 @@ impl RealKernel {
                 self.session = previous;
                 Err(err)
             }
+        }
+    }
+
+    fn forget_preset(&mut self) {
+        if let Some(binding) = &mut self.binding {
+            binding.preset = None;
         }
     }
 
@@ -1401,6 +1409,7 @@ impl Kernel for RealKernel {
                 .unwrap_or_default(),
             banner_alerts: self.alerts.clone(),
             config_problems: self.problems.summary(),
+            preset: self.binding.as_ref().and_then(|b| b.preset.clone()),
         }
     }
 
@@ -1424,6 +1433,7 @@ impl Kernel for RealKernel {
             .map(|(_, v)| v.clone());
         let route = self.route_for(None, Some(&commit.offer_id), None, effort.clone())?;
         self.switch_route(route)?;
+        self.forget_preset();
         if commit.scope == crate::app::model_picker::Scope::Global {
             let route = self.config.route.as_ref().expect("route just set");
             let request = serde_json::json!({
@@ -1454,7 +1464,9 @@ impl Kernel for RealKernel {
         }
         self.join_worker();
         let route = self.route_for(Some(provider), None, model, effort.map(str::to_string))?;
-        self.switch_route(route)
+        self.switch_route(route)?;
+        self.forget_preset();
+        Ok(())
     }
 
     fn adopt_login(&mut self, provider: &str) -> Result<bool, String> {

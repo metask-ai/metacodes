@@ -72,6 +72,7 @@ pub struct Chosen {
     pub file_key_counts: bool,
     pub metask_key_requested: bool,
     pub endpoint_override: Option<(String, String)>,
+    pub preset: Option<String>,
 }
 
 impl Chosen {
@@ -539,6 +540,27 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
         .base_url
         .clone()
         .or_else(|| env.non_empty(BASE_URL_ENV).map(str::to_string));
+    let preset_line = match decision {
+        Decision::Preset => preset.found().map(|name| {
+            let from = if named_origin_flag {
+                "--preset".to_string()
+            } else {
+                format!("{} in the shell", dotenv::PRESET_VARIABLE)
+            };
+            format!("{name} (from {from})")
+        }),
+        Decision::DirectoryPreset => directory_preset
+            .found()
+            .map(|name| format!("{name} (from directory_presets for {directory})")),
+        Decision::LocalPreset => local_preset.found().map(|name| {
+            format!(
+                "{name} (from {} in {})",
+                dotenv::PRESET_VARIABLE,
+                credentials.local().path.display()
+            )
+        }),
+        _ => None,
+    };
     let mut unchosen_local = Vec::new();
     let bound: Result<Option<Route>, Bind> = match decision {
         Decision::Named => {
@@ -707,6 +729,7 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
         environment_keys: environment_keys(&providers, env),
         unchosen_local,
     };
+    let preset = route.as_ref().and(preset_line);
     Ok(Chosen {
         route,
         decision,
@@ -718,6 +741,7 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
         file_key_counts,
         metask_key_requested,
         endpoint_override,
+        preset,
     })
 }
 

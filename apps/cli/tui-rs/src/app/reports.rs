@@ -142,6 +142,7 @@ pub fn adopt_route(state: &mut UiState, json: &str) {
     if let Some(effort) = v["effort"].as_str() {
         state.effort = Some(effort.to_string());
     }
+    state.info.preset = v["preset"].as_str().map(str::to_string);
     state.info.unbound = None;
     state.info.first_start = false;
 }
@@ -668,6 +669,9 @@ pub fn short_tokens(tokens: u64) -> String {
 
 fn route_status(out: &mut Styled, state: &UiState, model: &str) {
     out.plain(&format!("  Model:       {model}"));
+    if let Some(preset) = &state.info.preset {
+        out.plain(&format!("  Preset:      {preset}"));
+    }
     if let Some(offer) = state.current_offer.as_ref() {
         out.plain(&format!(
             "  Provider:    {}",

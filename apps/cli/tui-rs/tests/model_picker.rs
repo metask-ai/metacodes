@@ -325,6 +325,8 @@ fn ctrl_o_opens_the_picker_mid_reply_and_a_commit_takes_the_next_turn() {
         d.state.is_generating(),
         "Esc in the picker does not interrupt"
     );
+    d.kernel.preset = Some("work (from --preset)".into());
+    d.state.info.preset = d.kernel.preset.clone();
     d.event(Event::Key(KeyEvent::new(
         KeyCode::Char('o'),
         KeyModifiers::CONTROL,
@@ -340,6 +342,7 @@ fn ctrl_o_opens_the_picker_mid_reply_and_a_commit_takes_the_next_turn() {
     let last = d.state.transcript.cells().last().unwrap();
     assert_eq!(last.kind, CellKind::Notice);
     assert_eq!(last.text, "switched to DeepSeek V4 from now on");
+    assert_eq!(d.state.info.preset, None);
     assert!(d.state.is_generating());
 }
 

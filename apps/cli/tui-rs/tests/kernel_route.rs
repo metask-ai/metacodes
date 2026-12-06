@@ -252,10 +252,18 @@ fn a_preset_named_at_start_beats_the_metask_key() {
         assert_eq!(route.provider, "deepseek");
         assert_eq!(route.model, "deepseek-flash");
         assert_eq!(route.effort.as_deref(), Some("high"));
+        assert_eq!(
+            s.kernel().session_info().preset.as_deref(),
+            Some("work (from --preset)")
+        );
         let (head, body) = s.first_request();
         assert!(carries(&head, "sk-shell-deepseek-5555"), "{head:?}");
         assert_eq!(body["model"], "deepseek-flash");
         assert!(leaks(&head, &body, "sk-shell-deepseek-5555").is_empty());
+        s.kernel()
+            .rebind("deepseek", Some("deepseek-flash"), None)
+            .expect("rebind");
+        assert_eq!(s.kernel().session_info().preset, None);
     });
 }
 
@@ -269,6 +277,7 @@ fn an_unknown_preset_is_reported_and_the_start_goes_on_below_it() {
         let mut s = boot.start();
         let route = s.kernel().route_summary().expect("route");
         assert_eq!(route.provider, "metask");
+        assert_eq!(s.kernel().session_info().preset, None);
         let notices = s.kernel().session_info().notices;
         assert!(
             notices
@@ -292,13 +301,17 @@ fn the_preset_remembered_for_the_directory_comes_next() {
             "config.json",
             &json!({
                 "presets": {"here": {"target": {"kind": "auto_route", "selector": "deepseek/deepseek-flash"}}},
-                "directory_presets": {directory: "here"}
+                "directory_presets": {directory.clone(): "here"}
             })
             .to_string(),
         );
         let mut s = boot.start();
         let route = s.kernel().route_summary().expect("route");
         assert_eq!(route.provider, "deepseek");
+        assert_eq!(
+            s.kernel().session_info().preset,
+            Some(format!("here (from directory_presets for {directory})"))
+        );
         let (head, _) = s.first_request();
         assert!(carries(&head, "sk-shell-deepseek-5555"));
     });

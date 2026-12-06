@@ -115,6 +115,7 @@ pub fn bound_route<K: Kernel + ?Sized>(kernel: &K) -> String {
         "endpoint": route.as_ref().map(|r| r.endpoint.clone()),
         "credential": route.as_ref().map(|r| r.origin.label()),
         "effort": route.as_ref().and_then(|r| r.effort.clone()),
+        "preset": info.preset,
     })
     .to_string()
 }
