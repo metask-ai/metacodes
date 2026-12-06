@@ -1647,9 +1647,12 @@ closes as `cancelled`. Native Session adapters use
 reason-specific `Unanswered` error; questions return `UiCancelled` and fail
 only the tool; custom requests return `InputAborted` and poison the Session.
 AgentCore maps `UI_CANCELLED` through this policy, preserving permission
-provenance `user_cancelled`. Its ABI has no timeout or unreadable status and
-rejects custom requests before invoking the Host callback; invalid callback
-answers still follow the Host failure path.
+provenance `user_cancelled`, and maps `UI_UNRENDERABLE` to
+`RequestOutcome.unrenderable`, so a Host whose frontend declared that it does
+not render a kind gets the same model-visible wording as a native Session.
+Its ABI has no timeout or unreadable status and rejects custom requests
+before invoking the Host callback; invalid callback answers still follow the
+Host failure path.
 
 The wire/terminal interface uses `wire.cancelResponse(request, why)`:
 permissions retain the reason-specific `Unanswered` error, while questions

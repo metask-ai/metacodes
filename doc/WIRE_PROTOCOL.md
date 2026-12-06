@@ -205,7 +205,8 @@ Native SessionHost and AgentCore adapters share
 through `isNoAnswerError(request, err)` to decide whether a callback error
 leaves the Session usable. Permissions and questions leave the Session usable;
 custom requests poison it. AgentCore's `UI_CANCELLED` maps to
-`.cancelled`; the ABI has no timeout/unreadable status and rejects custom
+`.cancelled` and its `UI_UNRENDERABLE` to the `unrenderable` outcome of §2.2;
+the ABI has no timeout/unreadable status and rejects custom
 requests before invoking the Host callback. Invalid callback answers remain
 Host failures. `cancelResponse` retains the wire/terminal
 `InputAborted` result for questions.
@@ -544,8 +545,10 @@ loads.
   listed in `ignored`, so a frontend can declare kinds a newer core would have
   and still be routed correctly by this one.
 - **In-process backends** never declare: the TUI keeps answering `custom`
-  with `error.CustomUiUnsupported`, a run without a requester keeps getting
-  `unavailable`, and the C ABI keeps its own synchronous `UI_UNAVAILABLE`.
+  with `error.CustomUiUnsupported`, and a run without a requester keeps
+  getting `unavailable`. A C ABI Host answers its synchronous `UI_UNAVAILABLE`
+  when it has no way to ask, and `UI_UNRENDERABLE` when its own frontend
+  declared that it does not render the kind.
 
 ## 3. Versioned custom kinds
 

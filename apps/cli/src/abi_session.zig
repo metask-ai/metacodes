@@ -133,6 +133,7 @@ pub const UiResult = union(enum) {
     answered: []u8,
     cancelled,
     unavailable,
+    unrenderable,
 
     pub fn writeResponse(self: UiResult, out: *wire.OwnedBytesV1) u32 {
         out.* = .{ .ptr = null, .len = 0 };
@@ -143,6 +144,7 @@ pub const UiResult = union(enum) {
             },
             .cancelled => wire.UI_CANCELLED,
             .unavailable => wire.UI_UNAVAILABLE,
+            .unrenderable => wire.UI_UNRENDERABLE,
         };
     }
 };

@@ -116,7 +116,7 @@ test "L2 web over ABI: browser Stop cancels permission and question requests at 
     }
 }
 
-test "L2 web over ABI: unrenderable and unreadable requests are unavailable rather than cancelled" {
+test "L2 web over ABI: an unreadable answer is unavailable and an undeclared kind is unrenderable, neither is cancelled" {
     const a = std.testing.allocator;
     for ([_]sdk.UiRequest{ permissionRequest(), questionRequest() }) |request| {
         var journal = EventJournal.init(a);
@@ -134,7 +134,7 @@ test "L2 web over ABI: unrenderable and unreadable requests are unavailable rath
         defer a.free(accepted);
         const host = cc.web_abi_host.host(&wb);
         const unrenderable = host.on_ui_request(host.ctx, 1, &request, a);
-        try std.testing.expectEqual(wire.UI_UNAVAILABLE, unrenderable.writeResponse(&response));
+        try std.testing.expectEqual(wire.UI_UNRENDERABLE, unrenderable.writeResponse(&response));
         try std.testing.expect(response.ptr == null);
         try std.testing.expectEqual(@as(u64, 0), response.len);
         try std.testing.expectEqual(@as(u64, 0), wb.pendingId());

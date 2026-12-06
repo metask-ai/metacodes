@@ -167,7 +167,8 @@ fn answerRequest(backend: *WebBackend, request: *const sdk.UiRequest, gpa: std.m
             if (memory) |kept| kept.keep(request, answer);
             break :answered .{ .answered = response };
         },
-        .pending, .unavailable, .unrenderable => .unavailable,
+        .pending, .unavailable => .unavailable,
+        .unrenderable => .unrenderable,
     };
 }
 
