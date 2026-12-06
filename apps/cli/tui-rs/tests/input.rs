@@ -643,3 +643,100 @@ fn shift_tab_cycles_default_and_accept_edits_while_idle_only() {
     assert_eq!(next_permission_mode("full_access"), "default");
     assert_eq!(next_permission_mode("prompt"), "accept_edits");
 }
+
+fn ctrl_key(c: char) -> Event {
+    Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+}
+
+#[test]
+fn ctrl_underscore_undoes_a_typing_run_as_one_step_and_each_other_edit_on_its_own() {
+    let mut d = driver("");
+    typed(&mut d, "ab");
+    d.event(key(KeyCode::Backspace));
+    assert_eq!(d.state.composer.text(), "a");
+    d.event(ctrl_key('_'));
+    assert_eq!(d.state.composer.text(), "ab");
+    d.event(ctrl_key('_'));
+    assert_eq!(d.state.composer.text(), "");
+    assert_eq!(d.state.composer.cursor(), 0);
+    d.event(ctrl_key('_'));
+    assert_eq!(d.state.composer.text(), "");
+
+    typed(&mut d, "hello world");
+    d.event(ctrl_key('w'));
+    d.event(ctrl_key('a'));
+    d.event(ctrl_key('k'));
+    assert_eq!(d.state.composer.text(), "");
+    d.event(ctrl_key('7'));
+    assert_eq!(d.state.composer.text(), "hello ");
+    assert_eq!(d.state.composer.cursor(), 0);
+    d.event(ctrl_key('/'));
+    assert_eq!(d.state.composer.text(), "hello world");
+    assert_eq!(d.state.composer.cursor(), 11);
+}
+
+#[test]
+fn moving_the_cursor_starts_a_new_typing_step() {
+    let mut d = driver("");
+    typed(&mut d, "abc");
+    d.event(key(KeyCode::Left));
+    typed(&mut d, "X");
+    assert_eq!(d.state.composer.text(), "abXc");
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('-'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    )));
+    assert_eq!(d.state.composer.text(), "abc");
+    assert_eq!(d.state.composer.cursor(), 2);
+    d.event(ctrl_key('_'));
+    assert_eq!(d.state.composer.text(), "");
+}
+
+#[test]
+fn backslash_newline_and_paste_are_undoable() {
+    let mut d = driver("");
+    typed(&mut d, "ab\\");
+    d.event(key(KeyCode::Enter));
+    assert_eq!(d.state.composer.text(), "ab\n");
+    d.event(Event::Paste("xyz".into()));
+    assert_eq!(d.state.composer.text(), "ab\nxyz");
+    d.event(ctrl_key('_'));
+    assert_eq!(d.state.composer.text(), "ab\n");
+    d.event(ctrl_key('_'));
+    assert_eq!(d.state.composer.text(), "ab\\");
+}
+
+#[test]
+fn undo_keeps_the_last_fifty_steps() {
+    let mut d = driver("");
+    for _ in 0..60 {
+        typed(&mut d, "x");
+        d.event(key(KeyCode::Backspace));
+    }
+    assert_eq!(
+        d.state.composer.undo_depth(),
+        metacodes_tui::composer::UNDO_MAX_DEPTH
+    );
+    for _ in 0..130 {
+        d.event(ctrl_key('_'));
+    }
+    assert_eq!(d.state.composer.undo_depth(), 0);
+    assert_eq!(d.state.composer.text(), "");
+}
+
+#[test]
+fn replacing_or_sending_the_line_forgets_the_undo_steps() {
+    let mut d = driver("");
+    typed(&mut d, "one");
+    d.event(key(KeyCode::Enter));
+    assert_eq!(d.state.composer.undo_depth(), 0);
+    d.event(Event::Kernel(metacodes_tui::kernel::KernelMsg::RunEnded(
+        metacodes_tui::kernel::RunEnd::new(metacodes_tui::kernel::RunOutcome::Completed, None),
+    )));
+    typed(&mut d, "draft");
+    assert_eq!(d.state.composer.undo_depth(), 1);
+    d.event(key(KeyCode::Up));
+    assert_eq!(d.state.composer.text(), "one");
+    d.event(ctrl_key('_'));
+    assert_eq!(d.state.composer.text(), "one");
+}

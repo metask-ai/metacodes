@@ -33,10 +33,21 @@ pub enum ComposerAction {
     Submitted(String),
 }
 
+pub const UNDO_MAX_DEPTH: usize = 50;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LastOp {
+    None,
+    Char,
+    Other,
+}
+
 pub struct Composer {
     textarea: TextArea,
     state: std::cell::Cell<TextAreaState>,
     paste_burst: PasteBurst,
+    undo: Vec<(String, usize)>,
+    last_op: LastOp,
 }
 
 impl Default for Composer {
@@ -51,6 +62,45 @@ impl Composer {
             textarea: TextArea::new(),
             state: std::cell::Cell::new(TextAreaState::default()),
             paste_burst: PasteBurst::default(),
+            undo: Vec::new(),
+            last_op: LastOp::None,
+        }
+    }
+
+    pub fn undo_depth(&self) -> usize {
+        self.undo.len()
+    }
+
+    fn snapshot(&self) -> (String, usize) {
+        (self.textarea.text().to_string(), self.textarea.cursor())
+    }
+
+    fn record(&mut self, before: (String, usize), typed: bool) {
+        if before.0 == self.textarea.text() {
+            if !typed {
+                self.last_op = LastOp::Other;
+            }
+            return;
+        }
+        if !typed || self.last_op != LastOp::Char {
+            if self.undo.len() >= UNDO_MAX_DEPTH {
+                self.undo.remove(0);
+            }
+            self.undo.push(before);
+        }
+        self.last_op = if typed { LastOp::Char } else { LastOp::Other };
+    }
+
+    fn clear_undo(&mut self) {
+        self.undo.clear();
+        self.last_op = LastOp::None;
+    }
+
+    fn undo(&mut self) {
+        self.last_op = LastOp::Other;
+        if let Some((text, cursor)) = self.undo.pop() {
+            self.textarea.set_text_clearing_elements(&text);
+            self.textarea.set_cursor(cursor.min(text.len()));
         }
     }
 
@@ -65,6 +115,7 @@ impl Composer {
     pub fn set_text(&mut self, text: &str) {
         self.textarea.set_text_clearing_elements(text);
         self.textarea.set_cursor(text.len());
+        self.clear_undo();
     }
 
     pub fn set_cursor(&mut self, pos: usize) {
@@ -98,6 +149,12 @@ impl Composer {
     }
 
     pub fn handle_paste(&mut self, pasted: String) {
+        let before = self.snapshot();
+        self.insert_paste(pasted);
+        self.record(before, false);
+    }
+
+    fn insert_paste(&mut self, pasted: String) {
         let normalized = pasted.replace("\r\n", "\n").replace('\r', "\n");
         self.textarea.insert_str(&normalized);
         self.paste_burst.clear_after_explicit_paste();
@@ -110,7 +167,9 @@ impl Composer {
                 true
             }
             FlushResult::Typed(ch) => {
+                let before = self.snapshot();
                 self.textarea.insert_str(ch.to_string().as_str());
+                self.record(before, true);
                 true
             }
             FlushResult::None => false,
@@ -122,6 +181,27 @@ impl Composer {
             return ComposerAction::None;
         }
         self.flush_paste_burst_if_due(now);
+        if is_undo_key(&key) {
+            self.flush_burst_before_other_input();
+            self.undo();
+            self.paste_burst.clear_window_after_non_char();
+            return ComposerAction::None;
+        }
+        let typed = matches!(key.code, KeyCode::Char(_)) && !has_ctrl_or_alt(key.modifiers);
+        if !typed && !is_submit_key(&key) {
+            self.flush_burst_before_other_input();
+        }
+        let before = self.snapshot();
+        let action = self.edit(key, now);
+        if matches!(action, ComposerAction::Submitted(_)) {
+            self.clear_undo();
+        } else {
+            self.record(before, typed);
+        }
+        action
+    }
+
+    fn edit(&mut self, key: KeyEvent, now: Instant) -> ComposerAction {
         if is_newline_key(&key) {
             self.flush_burst_before_other_input();
             self.textarea.insert_str("\n");
@@ -235,6 +315,15 @@ impl Composer {
         } else {
             false
         }
+    }
+}
+
+fn is_undo_key(key: &KeyEvent) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Char('_' | '7' | '/') => ctrl,
+        KeyCode::Char('-') => ctrl && key.modifiers.contains(KeyModifiers::SHIFT),
+        _ => false,
     }
 }
 
