@@ -207,3 +207,16 @@ test "L2 链B: additional_dirs 进 sandbox SBPL 可写白名单" {
     const dir_at = std.mem.indexOf(u8, prof, "cczig_adddir_sb").?;
     try std.testing.expect(dir_at > allow_at);
 }
+
+test "L2 add-dir: a path that is absolute on this platform is kept as it is, not joined to the working directory" {
+    const a = std.testing.allocator;
+    const absolute = if (@import("builtin").os.tag == .windows) "D:\\work\\extra" else "/work/extra";
+    const cwd = if (@import("builtin").os.tag == .windows) "D:\\proj" else "/proj";
+    const resolved = try settings_mod.resolveAdditionalDirs(a, &.{absolute}, cwd, "");
+    defer {
+        for (resolved) |d| a.free(d);
+        a.free(resolved);
+    }
+    try std.testing.expectEqual(@as(usize, 1), resolved.len);
+    try std.testing.expectEqualStrings(absolute, resolved[0]);
+}
