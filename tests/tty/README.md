@@ -11,6 +11,7 @@
 ```bash
 # 先编译,再跑(独立 runner,不经 zig build —— PTY 在 build-runner 下时序不稳)
 zig build dev
+zig build runner        # `feedback reproduce` 等内核子命令由同目录的 metacodes-runner 执行
 zig build test:harness  # e2e cases that need mock_mcp_server/replay_server
 TTY_SKIP_MODEL=1 python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-debug
 # 按域过滤(见 tests/tty/domains.json;逗号分隔,空值/未设 = 全量;与 --shard/--jobs 兼容):
@@ -58,7 +59,7 @@ python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-debug --shard 2/3
 `tty-coverage-map` artifact;刷新时把它提交成 `coverage.json`。本地采集(仅 Linux,需要 addr2line):
 
 ```bash
-zig build dev test:harness -Dtty-coverage
+zig build dev runner test:harness -Dtty-coverage
 python3 tests/tty/coverage.py collect --bin zig-out/bin/metacodes-debug --jobs 4
 ```
 

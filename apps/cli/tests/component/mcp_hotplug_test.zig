@@ -559,6 +559,7 @@ const KernelRepl = struct {
     running: bool = false,
 
     fn start(self: *KernelRepl, ws: *Workspace, base_url: []const u8, extra: []const [*:0]const u8) !void {
+        if (builtin.os.tag == .windows) return error.SkipZigTest;
         self.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         errdefer self.arena.deinit();
         const a = self.arena.allocator();

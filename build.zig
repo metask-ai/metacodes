@@ -3238,6 +3238,7 @@ pub fn build(b: *std.Build) void {
         });
         windows_tty_cmd.setEnvironmentVariable("TTY_SKIP_MODEL", "1");
         windows_tty_cmd.step.dependOn(&install_debug.step);
+        windows_tty_cmd.step.dependOn(install_runner);
         windows_tty_cmd.step.dependOn(&install_mock_mcp.step);
         windows_tty_cmd.step.dependOn(&install_replay.step);
         windows_tty_step.dependOn(&windows_tty_cmd.step);

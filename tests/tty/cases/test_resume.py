@@ -311,6 +311,9 @@ def test_an_unbound_resume_opens_the_saved_session_itself_and_leaves_no_other_re
 
 def test_an_evaluation_run_keeps_its_tool_allowlist_and_writes_evidence(bin_path):
     import json
+    from e2e_helpers import SkipTest
+    if os.name == "nt":
+        raise SkipTest("the evaluation metadata and evidence are handed over as inherited file descriptors, which is POSIX")
     from slow_mock_server import text_then_tool, text_turn
     env, cwd = _workspace()
     marker = os.path.join(cwd, "ran.txt")

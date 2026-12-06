@@ -298,15 +298,25 @@ def test_a_skill_added_mid_session_is_offered_on_the_next_turn(bin_path):
         with open(os.path.join(path, "SKILL.md"), "w") as f:
             f.write("---\nname: gamma-skill\ndescription: Gamma arrived mid-session\n---\nDo it.\n")
 
-    timer = threading.Timer(3.0, add_skill)
+    stop = threading.Event()
+
+    def add_skill_after_the_first_request(srv):
+        while not stop.is_set():
+            if srv.requests:
+                add_skill()
+                return
+            stop.wait(0.05)
+
     with SlowMockServer([text_turn("FIRST-ANSWER"), text_turn("SECOND-ANSWER")]) as srv:
-        timer.start()
+        watcher = threading.Thread(target=add_skill_after_the_first_request, args=(srv,))
+        watcher.start()
         try:
             run(bin_path, [READY, "type:hello", "key:enter", wait_for("FIRST-ANSWER", 15),
                            "strictsleep:5", "type:again", "key:enter", wait_for("SECOND-ANSWER", 15)],
                 env={"HOME": home}, cwd=project, base_url=srv.url)
         finally:
-            timer.cancel()
+            stop.set()
+            watcher.join()
         requests = list(srv.requests)
     assert len(requests) == 2, f"expected two turns, got {len(requests)}"
     assert b"gamma-skill" not in requests[0], "gamma-skill did not exist yet"
