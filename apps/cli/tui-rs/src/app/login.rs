@@ -5,7 +5,7 @@ use serde_json::Value;
 use serde_json::json;
 
 pub const MAX_PROVIDERS: usize = 12;
-pub const MAX_KEY_LEN: usize = 512;
+pub const MAX_KEY_LEN: usize = crate::route::credentials::KEY_BUFFER_LEN;
 pub const MAX_ADDRESS_LEN: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,7 +190,7 @@ pub struct LoginDialog {
     pub open_browser: bool,
     pub client_id: Option<String>,
     pub key_page: usize,
-    pub secret: String,
+    pub secret: crate::route::credentials::KeyBuffer,
     pub how_sel: usize,
     pub how_ssh: bool,
     pub start_on_other_device: bool,
@@ -332,7 +332,7 @@ impl LoginDialog {
             open_browser,
             client_id,
             key_page: 0,
-            secret: String::new(),
+            secret: crate::route::credentials::KeyBuffer::new(),
             how_sel: 0,
             how_ssh: false,
             start_on_other_device: false,
@@ -488,7 +488,7 @@ impl LoginDialog {
             return Action::None;
         };
         let page = page.id.clone();
-        let key = crate::route::credentials::Secret::new(std::mem::take(&mut self.secret));
+        let key = self.secret.take_secret();
         self.transcript.clear();
         self.failure.clear();
         self.address.clear();
@@ -505,7 +505,7 @@ impl LoginDialog {
         if !self.active {
             return Action::None;
         }
-        let code = self.secret.trim_matches([' ', '\t']).to_string();
+        let code = self.secret.as_str().trim_matches([' ', '\t']).to_string();
         self.secret.clear();
         self.verification_uri.clear();
         self.transcript.clear();
@@ -528,7 +528,9 @@ impl LoginDialog {
         if c <= ' ' || c == '\u{7f}' || self.secret.len() >= MAX_KEY_LEN {
             return Action::None;
         }
-        self.secret.push(c);
+        if !self.secret.push(c) {
+            return Action::None;
+        }
         Action::Redraw
     }
 
@@ -639,7 +641,7 @@ impl LoginDialog {
                     stop
                 }
                 KeyCode::Backspace => {
-                    if self.secret.pop().is_some() {
+                    if self.secret.pop() {
                         Action::Redraw
                     } else {
                         Action::None
@@ -650,7 +652,7 @@ impl LoginDialog {
                     Action::Redraw
                 }
                 KeyCode::Enter => {
-                    if self.secret.trim_matches([' ', '\t']).is_empty() {
+                    if self.secret.as_str().trim_matches([' ', '\t']).is_empty() {
                         return Action::None;
                     }
                     self.submit_code()
@@ -707,7 +709,7 @@ impl LoginDialog {
                     Action::Redraw
                 }
                 KeyCode::Backspace => {
-                    if self.secret.pop().is_some() {
+                    if self.secret.pop() {
                         Action::Redraw
                     } else {
                         Action::None
@@ -718,7 +720,7 @@ impl LoginDialog {
                     Action::Redraw
                 }
                 KeyCode::Enter => {
-                    if self.secret.trim_matches([' ', '\t']).is_empty() {
+                    if self.secret.as_str().trim_matches([' ', '\t']).is_empty() {
                         return Action::None;
                     }
                     self.submit_key()

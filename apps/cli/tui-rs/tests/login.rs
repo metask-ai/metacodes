@@ -640,3 +640,77 @@ fn a_stored_key_refreshes_the_menu_rows() {
             .any(|r| r.name == "/logout deepseek")
     );
 }
+
+fn key_bytes(d: &Driver) -> Vec<u8> {
+    d.state.login_dialog.as_ref().unwrap().secret.raw().to_vec()
+}
+
+#[test]
+fn the_key_field_is_zeroed_whenever_it_shrinks_or_is_sent() {
+    let plain = "sk-abcdef";
+    let mut d = driver();
+    send(&mut d, "/login moonshot");
+    key(&mut d, KeyCode::Enter);
+    assert_eq!(stage(&d), Some(Stage::KeyEntry));
+    d.event(Event::Paste(plain.into()));
+    let dialog = d.state.login_dialog.as_ref().unwrap();
+    assert_eq!(dialog.secret.as_str(), plain);
+    assert!(!format!("{dialog:?}").contains(plain), "{dialog:?}");
+    assert_eq!(&key_bytes(&d)[..plain.len()], plain.as_bytes());
+
+    key(&mut d, KeyCode::Backspace);
+    let bytes = key_bytes(&d);
+    assert_eq!(
+        &bytes[..plain.len() - 1],
+        &plain.as_bytes()[..plain.len() - 1]
+    );
+    assert!(bytes[plain.len() - 1..].iter().all(|b| *b == 0));
+
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(key_bytes(&d).iter().all(|b| *b == 0));
+
+    d.event(Event::Paste(plain.into()));
+    key(&mut d, KeyCode::Esc);
+    assert!(key_bytes(&d).iter().all(|b| *b == 0));
+
+    key(&mut d, KeyCode::Enter);
+    assert_eq!(stage(&d), Some(Stage::KeyEntry));
+    d.event(Event::Paste(plain.into()));
+    key(&mut d, KeyCode::Enter);
+    assert_eq!(calls(&d, Slot::LoginSubmit), vec![plain.to_string()]);
+    assert!(key_bytes(&d).iter().all(|b| *b == 0));
+}
+
+#[test]
+fn the_key_field_has_a_fixed_size_and_wipes_a_whole_character() {
+    use metacodes_tui::route::credentials::KEY_BUFFER_LEN;
+    use metacodes_tui::route::credentials::KeyBuffer;
+    let mut buffer = KeyBuffer::new();
+    let start = buffer.raw().as_ptr();
+    for _ in 0..KEY_BUFFER_LEN {
+        assert!(buffer.push('k'));
+    }
+    assert!(!buffer.push('k'));
+    assert_eq!(buffer.len(), KEY_BUFFER_LEN);
+    assert_eq!(buffer.raw().as_ptr(), start);
+    buffer.clear();
+    assert!(buffer.raw().iter().all(|b| *b == 0));
+    assert!(buffer.push('é'));
+    assert!(buffer.pop());
+    assert!(buffer.raw().iter().all(|b| *b == 0));
+    assert!(!buffer.pop());
+}
+
+#[test]
+fn scrub_zeroes_the_text_in_place_before_emptying_it() {
+    let mut text = String::from("sk-or-plain-7788");
+    let (at, len) = (text.as_ptr(), text.len());
+    metacodes_tui::app::calls::scrub(&mut text);
+    assert!(text.is_empty());
+    assert_eq!(text.as_ptr(), at);
+    let left = unsafe { std::slice::from_raw_parts(at, len) };
+    assert!(left.iter().all(|b| *b == 0), "{left:?}");
+}

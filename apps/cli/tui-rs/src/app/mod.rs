@@ -678,7 +678,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
         Event::Mouse(ev) => terminal::mouse(state, ev),
         Event::Copied(notice) => terminal::copied(state, notice),
         Event::Edited { target, outcome } => terminal::edited(state, target, outcome),
-        Event::Paste(text) => {
+        Event::Paste(mut text) => {
             state.press = None;
             if let Some(dialog) = &mut state.dialog {
                 if !dialog.paste(&text) {
@@ -686,10 +686,13 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 }
             } else if let Some(dialog) = &mut state.login_dialog {
                 let action = dialog.paste(&text);
+                calls::scrub(&mut text);
                 return login_flow::apply(state, action);
             } else if state.metask_kept.is_some() {
+                calls::scrub(&mut text);
             } else if let Some(dialog) = &mut state.metask_dialog {
                 let action = dialog.paste(&text);
+                calls::scrub(&mut text);
                 return metask::apply(state, action);
             } else if state.skills_dialog.is_some() || teamwork::paste(state, &text) {
             } else if let Some(picker) = &mut state.picker {

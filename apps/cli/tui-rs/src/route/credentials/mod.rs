@@ -41,8 +41,113 @@ impl std::fmt::Debug for Secret {
 
 impl Drop for Secret {
     fn drop(&mut self) {
-        let bytes = unsafe { self.0.as_bytes_mut() };
-        bytes.fill(0);
+        wipe_bytes(unsafe { self.0.as_bytes_mut() });
+    }
+}
+
+pub fn wipe_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+pub const KEY_BUFFER_LEN: usize = 512;
+
+pub struct KeyBuffer {
+    bytes: Box<[u8; KEY_BUFFER_LEN]>,
+    len: usize,
+}
+
+impl KeyBuffer {
+    pub fn new() -> Self {
+        KeyBuffer {
+            bytes: Box::new([0; KEY_BUFFER_LEN]),
+            len: 0,
+        }
+    }
+
+    pub fn push(&mut self, c: char) -> bool {
+        let width = c.len_utf8();
+        if self.len + width > KEY_BUFFER_LEN {
+            return false;
+        }
+        c.encode_utf8(&mut self.bytes[self.len..self.len + width]);
+        self.len += width;
+        true
+    }
+
+    pub fn pop(&mut self) -> bool {
+        let Some(last) = self.as_str().chars().next_back() else {
+            return false;
+        };
+        let start = self.len - last.len_utf8();
+        wipe_bytes(&mut self.bytes[start..self.len]);
+        self.len = start;
+        true
+    }
+
+    pub fn clear(&mut self) {
+        wipe_bytes(&mut self.bytes[..self.len]);
+        self.len = 0;
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn take_secret(&mut self) -> Secret {
+        let mut kept = String::with_capacity(self.len);
+        kept.push_str(self.as_str());
+        self.clear();
+        Secret(kept)
+    }
+
+    pub fn raw(&self) -> &[u8] {
+        &self.bytes[..]
+    }
+}
+
+impl Default for KeyBuffer {
+    fn default() -> Self {
+        KeyBuffer::new()
+    }
+}
+
+impl Clone for KeyBuffer {
+    fn clone(&self) -> Self {
+        let mut copy = KeyBuffer::new();
+        copy.bytes[..self.len].copy_from_slice(&self.bytes[..self.len]);
+        copy.len = self.len;
+        copy
+    }
+}
+
+impl PartialEq for KeyBuffer {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for KeyBuffer {}
+
+impl std::fmt::Debug for KeyBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeyBuffer(<redacted>)")
+    }
+}
+
+impl Drop for KeyBuffer {
+    fn drop(&mut self) {
+        wipe_bytes(&mut self.bytes[..]);
     }
 }
 

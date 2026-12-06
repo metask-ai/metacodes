@@ -135,7 +135,8 @@ pub fn finish_run<K: Kernel + ?Sized>(kernel: &mut K) -> Option<Event> {
 }
 
 pub fn scrub(text: &mut String) {
-    drop(crate::route::credentials::Secret::new(std::mem::take(text)));
+    crate::route::credentials::wipe_bytes(unsafe { text.as_bytes_mut() });
+    text.clear();
 }
 
 pub fn bound_route<K: Kernel + ?Sized>(kernel: &K) -> String {
