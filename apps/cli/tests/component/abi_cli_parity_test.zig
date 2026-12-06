@@ -1386,10 +1386,8 @@ test "L2 configured MCP auto: a server that needed a login connects at the next 
     try std.testing.expectEqualStrings("connected", try fx.serverState("authd"));
 }
 
-test "L2 parity: the TUI's built-in tool list names exactly the built-in tools the CLI App offers" {
+test "L2 parity: the TUI's built-in tool list names the built-in tools the CLI App offers, in the order it offers them" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    state_root.resetForTest();
-    defer state_root.resetForTest();
     const a = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
@@ -1398,16 +1396,6 @@ test "L2 parity: the TUI's built-in tool list names exactly the built-in tools t
     try ws.init();
     defer ws.deinit();
     const offered = try toolNames(arena, try cliRequest(arena));
-    var missing: usize = 0;
-    for (offered) |name| {
-        const listed = for (cc.host_tools.builtin) |entry| {
-            if (std.mem.eql(u8, entry, name)) break true;
-        } else false;
-        if (!listed) {
-            std.debug.print("host_tools.builtin lacks {s}\n", .{name});
-            missing += 1;
-        }
-    }
-    try std.testing.expectEqual(@as(usize, 0), missing);
     try std.testing.expectEqual(offered.len, cc.host_tools.builtin.len);
+    for (offered, cc.host_tools.builtin) |name, entry| try std.testing.expectEqualStrings(name, entry);
 }

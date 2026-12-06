@@ -751,7 +751,7 @@ pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_
     var team = std.mem.zeroes(sdk.types.TeamConfigV1);
     team.struct_size = @sizeOf(sdk.types.TeamConfigV1);
     team.role_code = sdk.types.TEAM_ROLE_LEAD;
-    const team_tools = host_tools.builtin ++ [_][]const u8{ "TeamCreate", "TeamDelete", "SendMessage", "SpawnTeammate" };
+    const team_tools = host_tools.live ++ [_][]const u8{ "TeamCreate", "TeamDelete", "SendMessage", "SpawnTeammate" };
     transferred = true;
     return abi_session.Session.open(gpa, kernel.api, kernel.runtime, .{
         .provider_kind_code = provider_code,
@@ -762,7 +762,7 @@ pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_
         .workspace_root = if (project_dir.len > 0) project_dir else app.cwdAbs(),
         .workspace_home = app.homeDir(),
         .model = app.activeModel(),
-        .allowed_tools = if (app.config.agent_teams) &team_tools else &host_tools.builtin,
+        .allowed_tools = if (app.config.agent_teams) &team_tools else &host_tools.live,
         .saved_session_id = if (app.config.resume_session != null) app.session_id.asSlice() else "",
         .new_session_id = if (app.config.resume_session == null) app.session_id.asSlice() else "",
         .run_control_flags = sdk.types.RUN_CONTROL_ALL,

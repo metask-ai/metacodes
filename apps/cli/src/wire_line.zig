@@ -1,4 +1,5 @@
 const std = @import("std");
+const sdk = @import("agentcore-sdk");
 
 pub const schema_version = 1;
 
@@ -11,8 +12,15 @@ pub fn fromAbiEvent(gpa: std.mem.Allocator, run_id: ?u64, event_json: []const u8
     const w = &out.writer;
     w.print("{{\"v\":{d},\"type\":\"{s}\"", .{ schema_version, event.tag }) catch return error.OutOfMemory;
     if (run_id) |id| w.print(",\"run_id\":{d}", .{id}) catch return error.OutOfMemory;
-    w.print(",\"data\":{s}}}", .{event.payload}) catch return error.OutOfMemory;
+    w.print(",\"data\":{s}}}", .{if (carriesNoPayload(event.tag)) "null" else event.payload}) catch return error.OutOfMemory;
     return out.toOwnedSlice() catch error.OutOfMemory;
+}
+
+fn carriesNoPayload(tag: []const u8) bool {
+    inline for (@typeInfo(sdk.CoreEvent).@"union".fields) |field| {
+        if (field.type == void and std.mem.eql(u8, tag, field.name)) return true;
+    }
+    return false;
 }
 
 const Split = struct { tag: []const u8, payload: []const u8 };
@@ -37,6 +45,9 @@ test "an ABI event becomes a wire v1 line with its tag, run id and payload uncha
     const outside = try fromAbiEvent(a, null, "{\"text_chunk\":\"hi\"}");
     defer a.free(outside);
     try std.testing.expectEqualStrings("{\"v\":1,\"type\":\"text_chunk\",\"data\":\"hi\"}", outside);
+    const done = try fromAbiEvent(a, 3, "{\"stream_done\":{}}");
+    defer a.free(done);
+    try std.testing.expectEqualStrings("{\"v\":1,\"type\":\"stream_done\",\"run_id\":3,\"data\":null}", done);
     try std.testing.expectError(error.InvalidEvent, fromAbiEvent(a, 1, "[]"));
     try std.testing.expectError(error.InvalidEvent, fromAbiEvent(a, 1, "{\"Bad\":1}"));
 }
