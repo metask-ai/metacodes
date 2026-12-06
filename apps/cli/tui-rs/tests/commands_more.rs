@@ -1177,3 +1177,18 @@ fn a_due_cron_prompt_runs_as_a_turn_while_idle() {
     assert!(texts(&d).iter().any(|t| t == "[cron fired] tidy the logs"));
     assert!(d.kernel.due.is_empty());
 }
+
+#[test]
+fn a_session_without_a_model_does_not_fire_cron_prompts() {
+    let mut d = driver("");
+    d.state.cron_poll = true;
+    d.state.info.unbound = Some("no model".into());
+    d.kernel.due = vec!["check the build".into()];
+    d.event(Event::Tick);
+    assert!(d.kernel.inputs.is_empty());
+    assert_eq!(d.kernel.due, vec!["check the build".to_string()]);
+    d.state.info.unbound = None;
+    d.state.clock += std::time::Duration::from_secs(1);
+    d.event(Event::Tick);
+    assert_eq!(d.kernel.inputs, vec!["check the build".to_string()]);
+}

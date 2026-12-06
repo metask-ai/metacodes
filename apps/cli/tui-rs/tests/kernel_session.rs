@@ -324,3 +324,45 @@ fn a_stream_cut_mid_reply_is_retried_or_reported() {
         }
     });
 }
+
+#[test]
+fn kernel_logs_reach_stderr_only_when_it_is_redirected() {
+    use metacodes_tui::kernel::real::KernelLog;
+    use metacodes_tui::kernel::real::kernel_log;
+    assert_eq!(kernel_log(false, true), KernelLog::Suppressed);
+    assert_eq!(kernel_log(true, true), KernelLog::Suppressed);
+    assert_eq!(kernel_log(false, false), KernelLog::Stderr);
+    assert_eq!(kernel_log(true, false), KernelLog::Verbose);
+}
+
+#[test]
+fn the_kg_service_is_found_by_name_on_the_path_or_by_absolute_path() {
+    use metacodes_tui::kernel::real::kg_service;
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("metacodes");
+    std::fs::write(&program, "").unwrap();
+    let path = std::env::join_paths([dir.path()]).unwrap();
+    assert_eq!(kg_service(None, Some(path.clone())), Some(program.clone()));
+    assert_eq!(
+        kg_service(Some(program.clone().into_os_string()), None),
+        Some(program.clone())
+    );
+    assert_eq!(
+        kg_service(Some("bin/metacodes".into()), Some(path.clone())),
+        None
+    );
+    assert_eq!(kg_service(Some("absent".into()), Some(path)), None);
+    assert_eq!(kg_service(None, None), None);
+}
+
+#[test]
+fn only_the_cli_session_asks_for_progress_updates() {
+    let sandbox = kernel_support::sandbox();
+    let provider = MockProvider::start(vec![]);
+    let mut cfg = kernel_support::config(&sandbox, &provider);
+    assert!(!cfg.progress_updates);
+    assert!(!cfg.full_tools);
+    cfg.cli_session();
+    assert!(cfg.progress_updates);
+    assert!(cfg.full_tools);
+}
