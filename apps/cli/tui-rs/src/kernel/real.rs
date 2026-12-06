@@ -92,6 +92,7 @@ pub struct RealConfig {
     pub new_session_id: Option<String>,
     pub max_turns: u32,
     pub permission_rules: super::PermissionRules,
+    pub model_prices: Vec<crate::app::pricing::ModelPrice>,
 }
 
 impl RealConfig {
@@ -118,6 +119,7 @@ impl RealConfig {
             new_session_id: None,
             max_turns: DEFAULT_MAX_TURNS,
             permission_rules: super::PermissionRules::default(),
+            model_prices: Vec::new(),
         }
     }
 }
@@ -164,6 +166,12 @@ pub fn status_name(status: u32) -> String {
         raw::METASK_AGENTCORE_STATUS_CALLBACK_FAILED => "CallbackFailed",
         raw::METASK_AGENTCORE_STATUS_INTERNAL_ERROR => "InternalError",
         raw::METASK_AGENTCORE_STATUS_RESOURCE_LIMIT => "ResourceLimit",
+        raw::METASK_AGENTCORE_STATUS_GOAL_CONFLICT => "GoalConflict",
+        raw::METASK_AGENTCORE_STATUS_MESSAGE_POSITION_OUT_OF_RANGE => "PositionOutOfRange",
+        raw::METASK_AGENTCORE_STATUS_NOT_USER_MESSAGE => "NotUserMessage",
+        raw::METASK_AGENTCORE_STATUS_MESSAGE_POSITION_COMPACTED => "PositionCompacted",
+        raw::METASK_AGENTCORE_STATUS_CHECKPOINT_BUDGET_REQUIRED => "CheckpointBudgetRequired",
+        raw::METASK_AGENTCORE_STATUS_LOGICAL_SESSION_CONFLICT => "LogicalSessionConflict",
         other => return format!("Status{other}"),
     };
     name.to_string()
@@ -519,6 +527,122 @@ impl RealKernel {
     pub fn wait_idle(&mut self) {
         self.join_worker();
     }
+
+    fn start_run(&mut self, kind: u32, text: &str) -> Result<(), String> {
+        if self.is_running() {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
+        }
+        self.join_worker();
+        let run_fn = self
+            .api
+            .session()
+            .run_input()
+            .ok_or_else(|| "run_input slot missing".to_string())?;
+        let run_id = self.next_run;
+        self.next_run += 1;
+        self.running.store(true, Ordering::SeqCst);
+        self.bridge.aborting.store(false, Ordering::SeqCst);
+        let api = Shared(self.api);
+        let session = Shared(self.session);
+        let bridge = self.bridge.clone();
+        let running = self.running.clone();
+        let text = text.to_string();
+        let max_turns = self.config.max_turns;
+        let spawned = std::thread::Builder::new()
+            .name(format!("agentcore-run-{run_id}"))
+            .stack_size(RUN_STACK_BYTES)
+            .spawn(move || {
+                let api = api;
+                let session = session;
+                let mut input: raw::metask_agentcore_run_input_v1 = unsafe { std::mem::zeroed() };
+                input.struct_size = size_of::<raw::metask_agentcore_run_input_v1>() as u32;
+                input.kind_code = kind;
+                if kind == raw::METASK_AGENTCORE_RUN_INPUT_TEXT {
+                    input.text = view(&text);
+                }
+                let mut options: raw::metask_agentcore_run_options_v1 =
+                    unsafe { std::mem::zeroed() };
+                options.struct_size = size_of::<raw::metask_agentcore_run_options_v1>() as u32;
+                options.max_turns = max_turns;
+                let mut result: raw::metask_agentcore_run_result_v1 = unsafe { std::mem::zeroed() };
+                result.struct_size = size_of::<raw::metask_agentcore_run_result_v1>() as u32;
+                let mut diagnostic = api.0.owned_buffer();
+                let status = unsafe {
+                    run_fn(
+                        session.0,
+                        run_id,
+                        &input,
+                        &options,
+                        &mut result,
+                        diagnostic.as_mut_ptr(),
+                    )
+                };
+                let end = if status == raw::METASK_AGENTCORE_STATUS_OK {
+                    RunEnd::stopped(
+                        stop_reason(result.stop_reason_code),
+                        result.turns,
+                        result.tool_calls,
+                    )
+                } else {
+                    RunEnd::new(
+                        RunOutcome::Failed,
+                        Some(
+                            KernelError {
+                                status,
+                                detail: buffer_text(&diagnostic),
+                            }
+                            .to_string(),
+                        ),
+                    )
+                };
+                bridge.cancel_pending();
+                running.store(false, Ordering::SeqCst);
+                (bridge.sink)(KernelMsg::RunEnded(end));
+            });
+        match spawned {
+            Ok(handle) => {
+                self.worker = Some(Worker { handle, run_id });
+                self.persisted = true;
+                Ok(())
+            }
+            Err(err) => {
+                self.running.store(false, Ordering::SeqCst);
+                Err(err.to_string())
+            }
+        }
+    }
+
+    fn submit_while_running(&mut self, text: &str) -> Result<u64, String> {
+        let Some(worker) = &self.worker else {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_INVALID_STATE));
+        };
+        if !self.is_running() {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_INVALID_STATE));
+        }
+        let submit = self
+            .api
+            .session()
+            .submit_input()
+            .ok_or_else(|| "submit_input slot missing".to_string())?;
+        let mut input: raw::metask_agentcore_submitted_input_v1 = unsafe { std::mem::zeroed() };
+        input.struct_size = size_of::<raw::metask_agentcore_submitted_input_v1>() as u32;
+        input.input_id = self.next_input.fetch_add(1, Ordering::SeqCst);
+        input.text = view(text);
+        let mut receipt: raw::metask_agentcore_input_receipt_v1 = unsafe { std::mem::zeroed() };
+        receipt.struct_size = size_of::<raw::metask_agentcore_input_receipt_v1>() as u32;
+        let mut diagnostic = self.api.owned_buffer();
+        let status = unsafe {
+            submit(
+                self.session,
+                worker.run_id,
+                &input,
+                &mut receipt,
+                diagnostic.as_mut_ptr(),
+            )
+        };
+        check(status, &diagnostic).map_err(|e| e.to_string())?;
+        Ok(input.input_id)
+    }
 }
 
 fn create_runtime(api: sys::Api, config: &RealConfig) -> Result<RuntimeHandle, KernelError> {
@@ -530,6 +654,30 @@ fn create_runtime(api: sys::Api, config: &RealConfig) -> Result<RuntimeHandle, K
     settings.state_dir = view(&state_dir);
     settings.signal_policy_code = raw::METASK_AGENTCORE_SIGNAL_POLICY_SIGPIPE_IGNORED;
     settings.telemetry_code = raw::METASK_AGENTCORE_TELEMETRY_OFF;
+    let price_models: Vec<String> = config
+        .model_prices
+        .iter()
+        .map(|p| p.model.clone())
+        .collect();
+    let prices: Vec<raw::metask_agentcore_model_price_v1> = config
+        .model_prices
+        .iter()
+        .zip(&price_models)
+        .map(|(p, model)| {
+            let mut price: raw::metask_agentcore_model_price_v1 = unsafe { std::mem::zeroed() };
+            price.struct_size = size_of::<raw::metask_agentcore_model_price_v1>() as u32;
+            price.model = view(model);
+            price.input_per_mtok = p.rates.input_per_mtok;
+            price.output_per_mtok = p.rates.output_per_mtok;
+            price.cache_read_per_mtok = p.rates.cache_read_per_mtok;
+            price.cache_write_per_mtok = p.rates.cache_write_per_mtok;
+            price
+        })
+        .collect();
+    if !prices.is_empty() {
+        settings.model_prices = prices.as_ptr();
+        settings.model_price_count = prices.len() as u64;
+    }
     let tool_views: Vec<_> = config.builtin_tools.iter().map(|t| view(t)).collect();
     let mut runtime_config: raw::metask_agentcore_runtime_config_v1 = unsafe { std::mem::zeroed() };
     runtime_config.struct_size = size_of::<raw::metask_agentcore_runtime_config_v1>() as u32;
@@ -584,117 +732,11 @@ impl Kernel for RealKernel {
     }
 
     fn run_input(&mut self, text: &str) -> Result<(), String> {
-        if self.is_running() {
-            return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
-        }
-        self.join_worker();
-        let run_fn = self
-            .api
-            .session()
-            .run_input()
-            .ok_or_else(|| "run_input slot missing".to_string())?;
-        let run_id = self.next_run;
-        self.next_run += 1;
-        self.running.store(true, Ordering::SeqCst);
-        self.bridge.aborting.store(false, Ordering::SeqCst);
-        let api = Shared(self.api);
-        let session = Shared(self.session);
-        let bridge = self.bridge.clone();
-        let running = self.running.clone();
-        let text = text.to_string();
-        let max_turns = self.config.max_turns;
-        let spawned = std::thread::Builder::new()
-            .name(format!("agentcore-run-{run_id}"))
-            .stack_size(RUN_STACK_BYTES)
-            .spawn(move || {
-                let api = api;
-                let session = session;
-                let mut input: raw::metask_agentcore_run_input_v1 = unsafe { std::mem::zeroed() };
-                input.struct_size = size_of::<raw::metask_agentcore_run_input_v1>() as u32;
-                input.kind_code = raw::METASK_AGENTCORE_RUN_INPUT_TEXT;
-                input.text = view(&text);
-                let mut options: raw::metask_agentcore_run_options_v1 =
-                    unsafe { std::mem::zeroed() };
-                options.struct_size = size_of::<raw::metask_agentcore_run_options_v1>() as u32;
-                options.max_turns = max_turns;
-                let mut result: raw::metask_agentcore_run_result_v1 = unsafe { std::mem::zeroed() };
-                result.struct_size = size_of::<raw::metask_agentcore_run_result_v1>() as u32;
-                let mut diagnostic = api.0.owned_buffer();
-                let status = unsafe {
-                    run_fn(
-                        session.0,
-                        run_id,
-                        &input,
-                        &options,
-                        &mut result,
-                        diagnostic.as_mut_ptr(),
-                    )
-                };
-                let end = if status == raw::METASK_AGENTCORE_STATUS_OK {
-                    RunEnd::stopped(
-                        stop_reason(result.stop_reason_code),
-                        result.turns,
-                        result.tool_calls,
-                    )
-                } else {
-                    RunEnd::new(
-                        RunOutcome::Failed,
-                        Some(
-                            KernelError {
-                                status,
-                                detail: buffer_text(&diagnostic),
-                            }
-                            .to_string(),
-                        ),
-                    )
-                };
-                bridge.cancel_pending();
-                running.store(false, Ordering::SeqCst);
-                (bridge.sink)(KernelMsg::RunEnded(end));
-            });
-        match spawned {
-            Ok(handle) => {
-                self.worker = Some(Worker { handle, run_id });
-                self.persisted = true;
-                Ok(())
-            }
-            Err(err) => {
-                self.running.store(false, Ordering::SeqCst);
-                Err(err.to_string())
-            }
-        }
+        self.start_run(raw::METASK_AGENTCORE_RUN_INPUT_TEXT, text)
     }
 
     fn submit_input(&mut self, text: &str) -> Result<u64, String> {
-        let Some(worker) = &self.worker else {
-            return Err(status_name(raw::METASK_AGENTCORE_STATUS_INVALID_STATE));
-        };
-        if !self.is_running() {
-            return Err(status_name(raw::METASK_AGENTCORE_STATUS_INVALID_STATE));
-        }
-        let submit = self
-            .api
-            .session()
-            .submit_input()
-            .ok_or_else(|| "submit_input slot missing".to_string())?;
-        let mut input: raw::metask_agentcore_submitted_input_v1 = unsafe { std::mem::zeroed() };
-        input.struct_size = size_of::<raw::metask_agentcore_submitted_input_v1>() as u32;
-        input.input_id = self.next_input.fetch_add(1, Ordering::SeqCst);
-        input.text = view(text);
-        let mut receipt: raw::metask_agentcore_input_receipt_v1 = unsafe { std::mem::zeroed() };
-        receipt.struct_size = size_of::<raw::metask_agentcore_input_receipt_v1>() as u32;
-        let mut diagnostic = self.api.owned_buffer();
-        let status = unsafe {
-            submit(
-                self.session,
-                worker.run_id,
-                &input,
-                &mut receipt,
-                diagnostic.as_mut_ptr(),
-            )
-        };
-        check(status, &diagnostic).map_err(|e| e.to_string())?;
-        Ok(input.input_id)
+        self.submit_while_running(text)
     }
 
     fn abort(&mut self) {
@@ -719,49 +761,30 @@ impl Kernel for RealKernel {
         }
         self.session = self.create_session(None, None).map_err(|e| e.to_string())?;
         self.persisted = false;
+        self.config.resume_session_id = None;
         Ok(())
     }
 
     fn saved_messages(&mut self) -> Vec<SavedMessage> {
-        let Some(id) = self.config.resume_session_id.clone() else {
-            return Vec::new();
-        };
-        let Some(call) = self.api.transcript().read_messages() else {
-            return Vec::new();
-        };
-        let cwd = self.config.workspace_root.display().to_string();
-        let mut messages = Vec::new();
-        let mut offset = 0usize;
-        loop {
-            let request = serde_json::json!({
-                "cwd": cwd,
-                "session_id": id,
-                "offset": offset,
-                "limit": SAVED_PAGE,
-            })
-            .to_string();
-            let mut out = self.api.owned_buffer();
-            let mut error = self.api.owned_buffer();
-            let status = unsafe {
-                call(
-                    self.runtime.raw,
-                    view(&request),
-                    out.as_mut_ptr(),
-                    error.as_mut_ptr(),
-                )
-            };
-            if status != raw::METASK_AGENTCORE_STATUS_OK {
-                return messages;
-            }
-            let Ok(page) = serde_json::from_str::<SavedPage>(&buffer_text(&out)) else {
-                return messages;
-            };
-            messages.extend(page.messages);
-            match page.next_offset {
-                Some(next) if next > offset => offset = next,
-                _ => return messages,
-            }
+        match self.config.resume_session_id.clone() {
+            Some(id) => self.read_session(&id),
+            None => Vec::new(),
         }
+    }
+
+    fn call(&mut self, call: &super::Call) -> Result<super::Reply, String> {
+        if *call == super::Call::Conversation {
+            return self.dispatch_call(call).map_err(|e| e.to_string());
+        }
+        if self.is_running() {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
+        }
+        self.join_worker();
+        self.dispatch_call(call).map_err(|e| e.to_string())
+    }
+
+    fn state_root(&self) -> Option<PathBuf> {
+        Some(self.config.state_dir.clone())
     }
 
     fn list_tasks(&mut self) -> Option<String> {
@@ -946,5 +969,251 @@ impl RuleViews {
         set.deny = ptr_of(&self.deny);
         set.deny_count = self.deny.len() as u64;
         set
+    }
+}
+
+impl RealKernel {
+    fn read_session(&mut self, id: &str) -> Vec<SavedMessage> {
+        let Some(call) = self.api.transcript().read_messages() else {
+            return Vec::new();
+        };
+        let cwd = self.config.workspace_root.display().to_string();
+        let mut messages = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let request = serde_json::json!({
+                "cwd": cwd,
+                "session_id": id,
+                "offset": offset,
+                "limit": SAVED_PAGE,
+            })
+            .to_string();
+            let mut out = self.api.owned_buffer();
+            let mut error = self.api.owned_buffer();
+            let status = unsafe {
+                call(
+                    self.runtime.raw,
+                    view(&request),
+                    out.as_mut_ptr(),
+                    error.as_mut_ptr(),
+                )
+            };
+            if status != raw::METASK_AGENTCORE_STATUS_OK {
+                return messages;
+            }
+            let Ok(page) = serde_json::from_str::<SavedPage>(&buffer_text(&out)) else {
+                return messages;
+            };
+            messages.extend(page.messages);
+            match page.next_offset {
+                Some(next) if next > offset => offset = next,
+                _ => return messages,
+            }
+        }
+    }
+
+    fn runtime_json(
+        &self,
+        call: unsafe extern "C" fn(
+            *mut raw::metask_agentcore_runtime,
+            raw::metask_agentcore_bytes_view_v1,
+            *mut raw::metask_agentcore_owned_bytes_v1,
+            *mut raw::metask_agentcore_owned_bytes_v1,
+        ) -> u32,
+        request: &str,
+    ) -> Result<String, KernelError> {
+        let mut out = self.api.owned_buffer();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe {
+            call(
+                self.runtime.raw,
+                view(request),
+                out.as_mut_ptr(),
+                error.as_mut_ptr(),
+            )
+        };
+        check(status, &error)?;
+        Ok(buffer_text(&out))
+    }
+
+    fn missing(slot: &str) -> KernelError {
+        KernelError {
+            status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+            detail: format!("{slot} slot missing"),
+        }
+    }
+
+    fn dispatch_call(&mut self, call: &super::Call) -> Result<super::Reply, KernelError> {
+        use super::Call;
+        use super::Reply;
+        match call {
+            Call::Conversation => {
+                let id = if self.persisted {
+                    self.session_id()
+                } else {
+                    None
+                };
+                Ok(Reply::Messages(match id {
+                    Some(id) => self.read_session(&id),
+                    None => Vec::new(),
+                }))
+            }
+            Call::Compact => self.compact().map(Reply::Compact),
+            Call::Retry => {
+                let call = self
+                    .api
+                    .session_control()
+                    .rollback_for_retry()
+                    .ok_or_else(|| Self::missing("rollback_for_retry"))?;
+                let mut out = self.api.owned_buffer();
+                let mut error = self.api.owned_buffer();
+                let status = unsafe {
+                    call(
+                        self.session,
+                        view("{}"),
+                        out.as_mut_ptr(),
+                        error.as_mut_ptr(),
+                    )
+                };
+                check(status, &error)?;
+                self.start_run(raw::METASK_AGENTCORE_RUN_INPUT_CONTINUE_HISTORY, "")
+                    .map_err(|detail| KernelError {
+                        status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                        detail,
+                    })?;
+                Ok(Reply::Done)
+            }
+            Call::Rewind(position) => {
+                let call = self
+                    .api
+                    .session_control()
+                    .rewind_to_user_message()
+                    .ok_or_else(|| Self::missing("rewind_to_user_message"))?;
+                let mut error = self.api.owned_buffer();
+                let status = unsafe { call(self.session, *position, error.as_mut_ptr()) };
+                check(status, &error)?;
+                Ok(Reply::Done)
+            }
+            Call::ListSessions => {
+                let call = self
+                    .api
+                    .transcript()
+                    .list_sessions()
+                    .ok_or_else(|| Self::missing("list_sessions"))?;
+                let request =
+                    serde_json::json!({"cwd": self.config.workspace_root.display().to_string()});
+                self.runtime_json(call, &request.to_string())
+                    .map(Reply::Json)
+            }
+            Call::Resume(id) => {
+                if self.session_id().as_deref() == Some(id.as_str()) && self.persisted {
+                    return Ok(Reply::Messages(self.read_session(id)));
+                }
+                let fresh = self.create_session(Some(id), None)?;
+                self.destroy_session();
+                self.session = fresh;
+                self.persisted = true;
+                self.config.resume_session_id = Some(id.clone());
+                if let Ok(mut slot) = self.bridge.session_id.lock() {
+                    *slot = Some(id.clone());
+                }
+                Ok(Reply::Messages(self.read_session(id)))
+            }
+            Call::Goal(goal) => self.goal(goal),
+            Call::GoalContinue => {
+                self.start_run(raw::METASK_AGENTCORE_RUN_INPUT_GOAL_CONTINUATION, "")
+                    .map_err(|detail| KernelError {
+                        status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                        detail,
+                    })?;
+                Ok(Reply::Done)
+            }
+        }
+    }
+
+    fn compact(&mut self) -> Result<super::CompactReport, KernelError> {
+        use super::CompactOutcome;
+        let call = self
+            .api
+            .session_control()
+            .compact()
+            .ok_or_else(|| Self::missing("compact"))?;
+        let mut result: raw::metask_agentcore_compact_result_v1 = unsafe { std::mem::zeroed() };
+        result.struct_size = size_of::<raw::metask_agentcore_compact_result_v1>() as u32;
+        let mut error = self.api.owned_buffer();
+        let compact_id = self.next_run;
+        self.next_run += 1;
+        let status = unsafe { call(self.session, compact_id, &mut result, error.as_mut_ptr()) };
+        check(status, &error)?;
+        self.persisted = true;
+        Ok(super::CompactReport {
+            outcome: match result.outcome_code {
+                raw::METASK_AGENTCORE_COMPACT_COMPACTED => CompactOutcome::Compacted,
+                raw::METASK_AGENTCORE_COMPACT_DEGRADED => CompactOutcome::Degraded,
+                raw::METASK_AGENTCORE_COMPACT_ABORTED => CompactOutcome::Aborted,
+                _ => CompactOutcome::NoChange,
+            },
+            before_tokens: result.before_context_tokens,
+            after_tokens: result.after_context_tokens,
+        })
+    }
+
+    fn goal(&mut self, goal: &super::GoalCall) -> Result<super::Reply, KernelError> {
+        use super::GoalAction;
+        use super::GoalCall;
+        let api = self.api.goal();
+        let mut error = self.api.owned_buffer();
+        match goal {
+            GoalCall::Get => {}
+            GoalCall::Set(objective) => {
+                let set_fn = api.set().ok_or_else(|| Self::missing("goal set"))?;
+                let mut set: raw::metask_agentcore_goal_set_v1 = unsafe { std::mem::zeroed() };
+                set.struct_size = size_of::<raw::metask_agentcore_goal_set_v1>() as u32;
+                set.objective = view(objective);
+                let status = unsafe { set_fn(self.session, &set, error.as_mut_ptr()) };
+                check(status, &error)?;
+            }
+            GoalCall::Edit(_) | GoalCall::Budget(_) | GoalCall::Action(_) => {
+                let update_fn = api.update().ok_or_else(|| Self::missing("goal update"))?;
+                let mut update: raw::metask_agentcore_goal_update_v1 =
+                    unsafe { std::mem::zeroed() };
+                update.struct_size = size_of::<raw::metask_agentcore_goal_update_v1>() as u32;
+                let objective;
+                match goal {
+                    GoalCall::Edit(text) => {
+                        objective = text.clone();
+                        update.fields = raw::METASK_AGENTCORE_GOAL_FIELD_OBJECTIVE;
+                        update.objective = view(&objective);
+                    }
+                    GoalCall::Budget(budget) => {
+                        update.fields = raw::METASK_AGENTCORE_GOAL_FIELD_TOKEN_BUDGET;
+                        update.token_budget = budget.unwrap_or(0);
+                    }
+                    GoalCall::Action(action) => {
+                        update.fields = raw::METASK_AGENTCORE_GOAL_FIELD_ACTION;
+                        update.action_code = match action {
+                            GoalAction::Pause => raw::METASK_AGENTCORE_GOAL_ACTION_PAUSE,
+                            GoalAction::Activate => raw::METASK_AGENTCORE_GOAL_ACTION_ACTIVATE,
+                            GoalAction::Complete => raw::METASK_AGENTCORE_GOAL_ACTION_COMPLETE,
+                            GoalAction::Block => raw::METASK_AGENTCORE_GOAL_ACTION_BLOCK,
+                        };
+                    }
+                    _ => {}
+                }
+                let status = unsafe { update_fn(self.session, &update, error.as_mut_ptr()) };
+                check(status, &error)?;
+            }
+            GoalCall::Clear => {
+                let clear_fn = api.clear().ok_or_else(|| Self::missing("goal clear"))?;
+                let status = unsafe { clear_fn(self.session, error.as_mut_ptr()) };
+                check(status, &error)?;
+            }
+        }
+        let get_fn = api.get().ok_or_else(|| Self::missing("goal get"))?;
+        let mut out = self.api.owned_buffer();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe { get_fn(self.session, out.as_mut_ptr(), error.as_mut_ptr()) };
+        check(status, &error)?;
+        Ok(super::Reply::Json(buffer_text(&out)))
     }
 }

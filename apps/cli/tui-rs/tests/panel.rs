@@ -159,6 +159,7 @@ fn msg(
         role: role.into(),
         origin: origin.into(),
         blocks,
+        ..Default::default()
     }
 }
 

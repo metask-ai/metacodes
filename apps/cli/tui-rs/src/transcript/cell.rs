@@ -21,6 +21,10 @@ pub enum CellKind {
     Notice,
     Warning,
     WarnMark,
+    ResultWarn,
+    ResultDim,
+    ResultDanger,
+    Lines,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +50,7 @@ pub struct Cell {
     pub tool: Option<ToolCell>,
     pub open: bool,
     pub verbose: bool,
+    pub lines: Vec<Logical>,
     pub(super) version: u64,
 }
 
@@ -110,6 +115,7 @@ impl Cell {
             tool: None,
             open: false,
             verbose: false,
+            lines: Vec::new(),
             version: 0,
         }
     }
@@ -146,12 +152,22 @@ impl Cell {
             CellKind::Warning => plain_lines(&self.text, theme::warn()),
             CellKind::WarnMark => hanging(&self.text, "⏺ ", theme::warn(), Style::default()),
             CellKind::CommandResult => gutter(&self.text, Style::default()),
+            CellKind::ResultWarn => gutter(&self.text, theme::warn()),
+            CellKind::ResultDim => gutter(&self.text, theme::dim()),
+            CellKind::ResultDanger => gutter(&self.text, theme::danger()),
+            CellKind::Lines => self.lines.clone(),
             CellKind::Tool => self.tool_lines(width),
             CellKind::Banner => self.banner_lines(width),
         }
     }
 
-    fn assistant_lines(&self, width: u16) -> Vec<Logical> {
+    pub fn lines(lines: Vec<Logical>) -> Self {
+        let mut cell = Self::new(CellKind::Lines, "");
+        cell.lines = lines;
+        cell
+    }
+
+    pub fn assistant_lines(&self, width: u16) -> Vec<Logical> {
         if self.text.is_empty() {
             return Vec::new();
         }
@@ -250,7 +266,7 @@ fn plain_lines(text: &str, style: Style) -> Vec<Logical> {
         .collect()
 }
 
-fn hanging(text: &str, first: &str, prefix_style: Style, style: Style) -> Vec<Logical> {
+pub fn hanging(text: &str, first: &str, prefix_style: Style, style: Style) -> Vec<Logical> {
     text.split('\n')
         .enumerate()
         .map(|(i, l)| {

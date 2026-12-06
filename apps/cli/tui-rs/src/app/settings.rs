@@ -228,3 +228,96 @@ pub fn merged(places: &PermissionPlaces, session: &Rules) -> Rules {
     }
     rules
 }
+
+#[derive(Debug, Default, Deserialize)]
+struct ReportPermissions {
+    #[serde(default)]
+    allow: Vec<serde_json::Value>,
+    #[serde(default)]
+    ask: Vec<serde_json::Value>,
+    #[serde(default)]
+    deny: Vec<serde_json::Value>,
+    #[serde(default, rename = "additionalDirectories")]
+    additional_directories: Vec<serde_json::Value>,
+    #[serde(default, rename = "disableBypassPermissionsMode")]
+    disable_bypass: Option<serde_json::Value>,
+    #[serde(default, rename = "disableAutoMode")]
+    disable_auto: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ReportLayer {
+    #[serde(default)]
+    permissions: Option<ReportPermissions>,
+}
+
+fn strings(values: &[serde_json::Value]) -> Vec<&str> {
+    values.iter().filter_map(|v| v.as_str()).collect()
+}
+
+impl PermissionPlaces {
+    pub fn layer_files(&self) -> Vec<(&'static str, PathBuf)> {
+        let mut out = Vec::new();
+        if let Some(root) = &self.project_root {
+            out.push((
+                "local_project",
+                root.join(".claude").join("settings.local.json"),
+            ));
+            out.push(("shared_project", root.join(".claude").join("settings.json")));
+        }
+        if let Some(home) = &self.home {
+            out.push(("user", home.join(".claude").join("settings.json")));
+        }
+        out
+    }
+}
+
+pub fn permissions_report(mode: &str, places: &PermissionPlaces) -> String {
+    let mut out = format!("Permission mode: {mode} · Shift+Tab to cycle\n");
+    out.push_str("Rules: none · add permissions.allow/ask/deny to .claude/settings.json");
+    let mut layers = Vec::new();
+    for (source, path) in places.layer_files() {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(layer) = serde_json::from_str::<ReportLayer>(&text) else {
+            continue;
+        };
+        layers.push((source, layer.permissions.unwrap_or_default()));
+    }
+    if !layers.is_empty() {
+        out.push_str(&format!("\nSettings layers ({}):", layers.len()));
+    }
+    let mut disable_bypass = false;
+    let mut disable_auto = false;
+    for (source, p) in &layers {
+        let (allow, ask, deny) = (strings(&p.allow), strings(&p.ask), strings(&p.deny));
+        out.push_str(&format!(
+            "\n  [{source}] allow={} ask={} deny={}",
+            allow.len(),
+            ask.len(),
+            deny.len()
+        ));
+        for r in allow {
+            out.push_str(&format!("\n      allow: {r}"));
+        }
+        for r in ask {
+            out.push_str(&format!("\n      ask:   {r}"));
+        }
+        for r in deny {
+            out.push_str(&format!("\n      deny:  {r}"));
+        }
+        for d in strings(&p.additional_directories) {
+            out.push_str(&format!("\n      +dir:  {d}"));
+        }
+        disable_bypass |= p.disable_bypass.as_ref().and_then(|v| v.as_bool()) == Some(true);
+        disable_auto |= p.disable_auto.as_ref().and_then(|v| v.as_bool()) == Some(true);
+    }
+    if disable_bypass {
+        out.push_str("\n  disableBypassPermissionsMode: true");
+    }
+    if disable_auto {
+        out.push_str("\n  disableAutoMode: true");
+    }
+    out
+}

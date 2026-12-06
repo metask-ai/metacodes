@@ -1,10 +1,13 @@
 pub mod agents;
 pub mod color;
 pub mod dialog;
+pub mod help;
 pub mod hyperlink;
 pub mod model_picker;
+pub mod pane;
 pub mod panel;
 pub mod theme;
+pub mod viewer;
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -49,6 +52,9 @@ pub struct Areas {
 pub fn overlay_lines(state: &UiState, width: u16) -> Option<Vec<Line<'static>>> {
     if state.dialog.is_some() {
         return Some(dialog::lines(state, width));
+    }
+    if let Some(help) = &state.help_dialog {
+        return Some(help::lines(help, width, state.height));
     }
     state
         .picker
@@ -133,6 +139,10 @@ fn render_body(state: &UiState, frame: &mut Frame) {
     let area = frame.area();
     let areas = layout(state);
     let buf = frame.buffer_mut();
+    if let Some(v) = &state.viewer {
+        viewer::render(v, area, buf);
+        return;
+    }
     render_transcript(state, areas.transcript.intersection(area), buf);
     if let Some(lines) = overlay_lines(state, state.width) {
         draw_lines(buf, areas.dialog.intersection(area), &lines);

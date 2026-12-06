@@ -1,7 +1,16 @@
 mod clear;
-mod cost;
+mod compact;
+mod config;
+pub mod cost;
+mod edit;
 mod exit;
+mod goal;
+mod help;
 mod model;
+mod permissions;
+mod resume;
+mod retry;
+mod transcript;
 
 use crate::app::Effect;
 use crate::app::UiState;
@@ -14,7 +23,23 @@ pub struct Command {
     pub run: fn(&mut UiState, &str) -> Vec<Effect>,
 }
 
-pub const REGISTRY: &[Command] = &[clear::COMMAND, cost::COMMAND, exit::COMMAND, model::COMMAND];
+pub const STATUS_PENDING: &str = "/status is not available in this build yet";
+
+pub const REGISTRY: &[Command] = &[
+    clear::COMMAND,
+    compact::COMMAND,
+    config::COMMAND,
+    cost::COMMAND,
+    edit::COMMAND,
+    exit::COMMAND,
+    goal::COMMAND,
+    help::COMMAND,
+    model::COMMAND,
+    permissions::COMMAND,
+    resume::COMMAND,
+    retry::COMMAND,
+    transcript::COMMAND,
+];
 
 pub fn find(name: &str) -> Option<&'static Command> {
     REGISTRY.iter().find(|c| c.name == name)

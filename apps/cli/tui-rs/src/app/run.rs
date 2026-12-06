@@ -88,6 +88,9 @@ where
         state.history = crate::composer::history::load(path);
     }
     state.state_root = options.state_root.clone();
+    if let Some(root) = &state.state_root {
+        state.model_prices = super::pricing::load_configured(root);
+    }
     state.permission_places = super::settings::PermissionPlaces::discover(
         std::path::Path::new(&state.info.cwd),
         std::env::var_os("HOME").map(std::path::PathBuf::from),
@@ -369,6 +372,7 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
             let _ = kernel.cancel_agent(&id);
             return Some(Event::AgentStopped { desc });
         }
+        Effect::Kernel(ask) => return Some(super::calls::perform(kernel, ask)),
         Effect::LoadOffers => return Some(Event::Offers(kernel.model_offers())),
         Effect::SelectOffer(commit) => {
             let result = kernel.select_offer(&commit);

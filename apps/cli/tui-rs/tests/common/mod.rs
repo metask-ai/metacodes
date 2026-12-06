@@ -571,6 +571,12 @@ impl Driver {
                     );
                     self.apply(fx);
                 }
+                Effect::Kernel(ask) => {
+                    let event = metacodes_tui::app::calls::perform(&mut self.kernel, ask);
+                    let now = self.state.clock;
+                    let fx = metacodes_tui::app::dispatch(&mut self.state, event, now);
+                    self.apply(fx);
+                }
                 Effect::LoadOffers => {
                     let json = self.kernel.model_offers();
                     let now = self.state.clock;

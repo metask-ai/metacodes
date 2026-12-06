@@ -17,6 +17,7 @@ pub use cell::Logical;
 pub use cell::ToolCell;
 pub use cell::ToolOutcome;
 pub use cell::Wrap;
+pub use cell::hanging;
 
 use crate::text::wrapping::wrap_ranges_trim;
 

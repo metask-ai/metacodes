@@ -257,6 +257,13 @@ pub struct FakeKernel {
     pub refuse_selection: Option<String>,
     next_input_id: u64,
     adopted: u64,
+    pub history: Vec<super::event::SavedMessage>,
+    pub calls: Vec<super::Call>,
+    pub sessions_json: Option<String>,
+    pub saved_sessions: std::collections::HashMap<String, Vec<super::event::SavedMessage>>,
+    pub compact_report: Option<super::CompactReport>,
+    pub goal: Option<serde_json::Value>,
+    pub state_root: Option<std::path::PathBuf>,
 }
 
 impl FakeKernel {
@@ -290,6 +297,13 @@ impl FakeKernel {
             refuse_selection: None,
             next_input_id: 1,
             adopted: 0,
+            history: Vec::new(),
+            calls: Vec::new(),
+            sessions_json: None,
+            saved_sessions: std::collections::HashMap::new(),
+            compact_report: None,
+            goal: None,
+            state_root: None,
         };
         if kernel.pace == Pace::Instant {
             kernel.run_until_blocked();
@@ -340,7 +354,104 @@ impl FakeKernel {
         self.send(KernelMsg::Event(CoreEvent::OutputSegmentBegin(seg)));
     }
 
+    fn record(&mut self, role: &str, block: super::event::SavedBlock) {
+        let joins = self.history.last().is_some_and(|m| {
+            m.role == role
+                && (role == "assistant"
+                    || (block.kind == "tool_result"
+                        && m.blocks.iter().all(|b| b.kind == "tool_result")))
+        });
+        if joins {
+            let last = self.history.last_mut().expect("last");
+            if block.kind == "text"
+                && let Some(prev) = last.blocks.last_mut()
+                && prev.kind == "text"
+            {
+                prev.text.push_str(&block.text);
+                return;
+            }
+            last.blocks.push(block);
+            return;
+        }
+        self.history.push(super::event::SavedMessage {
+            index: self.history.len(),
+            role: role.to_string(),
+            origin: "participant".to_string(),
+            blocks: vec![block],
+        });
+    }
+
+    fn record_text(&mut self, role: &str, text: &str) {
+        self.record(
+            role,
+            super::event::SavedBlock {
+                kind: "text".into(),
+                text: text.to_string(),
+                ..Default::default()
+            },
+        );
+    }
+
+    fn goal_json(&self) -> String {
+        serde_json::json!({ "goal": self.goal.clone() }).to_string()
+    }
+
+    fn goal_call(&mut self, call: &super::GoalCall) -> Result<super::Reply, String> {
+        use super::GoalAction;
+        use super::GoalCall;
+        match call {
+            GoalCall::Get => {}
+            GoalCall::Set(objective) => {
+                let objective = objective.trim();
+                if objective.is_empty() {
+                    return Err("InvalidArgument: EmptyObjective".into());
+                }
+                self.goal = Some(serde_json::json!({
+                    "id": "0123456789abcdef01234567",
+                    "objective": objective,
+                    "status": "active",
+                    "token_budget": null,
+                    "tokens_used": 0,
+                    "time_used_ms": 0,
+                }));
+            }
+            GoalCall::Clear => self.goal = None,
+            GoalCall::Edit(_) | GoalCall::Budget(_) | GoalCall::Action(_) => {
+                let Some(goal) = self.goal.as_mut() else {
+                    return Err("GoalConflict: NoGoal".into());
+                };
+                match call {
+                    GoalCall::Edit(text) => goal["objective"] = text.trim().into(),
+                    GoalCall::Budget(budget) => {
+                        goal["token_budget"] = match budget {
+                            Some(b) if *b > 0 => (*b).into(),
+                            _ => serde_json::Value::Null,
+                        }
+                    }
+                    GoalCall::Action(action) => {
+                        let status = goal["status"].as_str().unwrap_or("").to_string();
+                        goal["status"] = match action {
+                            GoalAction::Pause if status == "active" || status == "paused" => {
+                                "paused".into()
+                            }
+                            GoalAction::Pause => return Err("GoalConflict: GoalNotActive".into()),
+                            GoalAction::Activate => "active".into(),
+                            GoalAction::Complete => "complete".into(),
+                            GoalAction::Block if status == "complete" => {
+                                return Err("GoalConflict: GoalComplete".into());
+                            }
+                            GoalAction::Block => "blocked".into(),
+                        };
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(super::Reply::Json(self.goal_json()))
+    }
+
     fn text(&mut self, text: String) {
+        self.record_text("assistant", &text);
         self.segment_bytes += text.len() as u64;
         self.send(KernelMsg::Event(CoreEvent::TextChunk(text)));
     }
@@ -371,7 +482,17 @@ impl FakeKernel {
                 }
                 self.text(text);
             }
-            Step::Think(text) => self.send(KernelMsg::Event(CoreEvent::ThinkingChunk(text))),
+            Step::Think(text) => {
+                self.record(
+                    "assistant",
+                    super::event::SavedBlock {
+                        kind: "thinking".into(),
+                        thinking: text.clone(),
+                        ..Default::default()
+                    },
+                );
+                self.send(KernelMsg::Event(CoreEvent::ThinkingChunk(text)))
+            }
             Step::Tool { name, input } => {
                 self.close_segment(Disposition::Commentary);
                 self.tool_ids += 1;
@@ -381,6 +502,16 @@ impl FakeKernel {
                     input,
                 };
                 self.last_tool = Some(start.clone());
+                self.record(
+                    "assistant",
+                    super::event::SavedBlock {
+                        kind: "tool_use".into(),
+                        id: start.id.clone(),
+                        name: start.name.clone(),
+                        input: start.input.clone(),
+                        ..Default::default()
+                    },
+                );
                 self.send(KernelMsg::Event(CoreEvent::ToolStart(start)));
             }
             Step::Result { content, is_error } => {
@@ -389,6 +520,16 @@ impl FakeKernel {
                     name: "Tool".into(),
                     input: String::new(),
                 });
+                self.record(
+                    "user",
+                    super::event::SavedBlock {
+                        kind: "tool_result".into(),
+                        tool_use_id: tool.id.clone(),
+                        content: content.clone(),
+                        is_error,
+                        ..Default::default()
+                    },
+                );
                 self.send(KernelMsg::Event(CoreEvent::ToolResult(ToolResult {
                     id: tool.id,
                     name: tool.name,
@@ -506,6 +647,16 @@ impl Kernel for FakeKernel {
 
     fn run_input(&mut self, text: &str) -> Result<(), String> {
         self.inputs.push(text.to_string());
+        self.history.push(super::event::SavedMessage {
+            index: self.history.len(),
+            role: "user".into(),
+            origin: "participant".into(),
+            blocks: vec![super::event::SavedBlock {
+                kind: "text".into(),
+                text: text.to_string(),
+                ..Default::default()
+            }],
+        });
         self.run_active = true;
         let awaiting = self.blocked == Blocked::Input
             || (self.blocked == Blocked::No
@@ -567,7 +718,89 @@ impl Kernel for FakeKernel {
     }
 
     fn new_session(&mut self) -> Result<(), String> {
+        self.history.clear();
+        self.goal = None;
         Ok(())
+    }
+
+    fn state_root(&self) -> Option<std::path::PathBuf> {
+        self.state_root.clone()
+    }
+
+    fn call(&mut self, call: &super::Call) -> Result<super::Reply, String> {
+        use super::Call;
+        use super::Reply;
+        self.calls.push(call.clone());
+        if self.run_active && *call != Call::Conversation {
+            return Err("Busy".into());
+        }
+        match call {
+            Call::Conversation => Ok(Reply::Messages(self.history.clone())),
+            Call::Compact => self
+                .compact_report
+                .map(Reply::Compact)
+                .ok_or_else(|| "Unsupported".to_string()),
+            Call::Retry => {
+                let Some(last) = self
+                    .history
+                    .iter()
+                    .rposition(|m| m.role == "user" && m.blocks.iter().all(|b| b.kind == "text"))
+                else {
+                    return Err("InvalidState: no_user_message".into());
+                };
+                self.history.truncate(last + 1);
+                let text = self.history[last].blocks[0].text.clone();
+                self.inputs.push(text);
+                self.run_active = true;
+                if !self.remaining() {
+                    self.run_active = false;
+                    self.send(KernelMsg::RunEnded(RunEnd::new(
+                        RunOutcome::Completed,
+                        None,
+                    )));
+                } else if self.blocked == Blocked::Input
+                    || matches!(self.script.steps.get(self.next), Some(Step::AwaitInput))
+                {
+                    self.blocked = Blocked::No;
+                    if matches!(self.script.steps.get(self.next), Some(Step::AwaitInput)) {
+                        self.next += 1;
+                        self.steps_run += 1;
+                    }
+                    self.resume();
+                }
+                Ok(Reply::Done)
+            }
+            Call::Rewind(position) => {
+                let index = (*position as usize).wrapping_sub(1);
+                let Some(m) = self.history.get(index) else {
+                    return Err("PositionOutOfRange".into());
+                };
+                if m.role != "user" || m.blocks.iter().any(|b| b.kind == "tool_result") {
+                    return Err("NotUserMessage".into());
+                }
+                self.history.truncate(index);
+                Ok(Reply::Done)
+            }
+            Call::ListSessions => self
+                .sessions_json
+                .clone()
+                .map(Reply::Json)
+                .ok_or_else(|| "Unsupported".to_string()),
+            Call::Resume(id) => match self.saved_sessions.get(id) {
+                Some(messages) => {
+                    self.history = messages.clone();
+                    Ok(Reply::Messages(messages.clone()))
+                }
+                None => Err("InvalidArgument: session_not_found".into()),
+            },
+            Call::Goal(goal) => self.goal_call(goal),
+            Call::GoalContinue => {
+                if self.goal.as_ref().and_then(|g| g["status"].as_str()) != Some("active") {
+                    return Err("GoalConflict: GoalNotActive".into());
+                }
+                self.run_input("<goal continuation>").map(|()| Reply::Done)
+            }
+        }
     }
 
     fn agent_output(&mut self, id: &str) -> Option<String> {

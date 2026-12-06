@@ -188,6 +188,7 @@ fn run_kernel(args: KernelArgs, probe_kitty: bool, verbose: bool) -> ExitCode {
     )
     .load();
     config.api_key = std::env::var("METACODES_TUI_API_KEY").unwrap_or_default();
+    config.model_prices = metacodes_tui::app::pricing::load_configured(&config.state_dir);
     let result = run(
         RunOptions {
             auto_interval: None,

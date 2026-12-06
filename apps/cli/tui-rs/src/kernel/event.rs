@@ -268,10 +268,18 @@ pub struct SavedBlock {
     pub content: String,
     #[serde(default)]
     pub is_error: bool,
+    #[serde(default)]
+    pub thinking: String,
+    #[serde(default)]
+    pub media_type: String,
+    #[serde(default)]
+    pub data: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 pub struct SavedMessage {
+    #[serde(default)]
+    pub index: usize,
     pub role: String,
     #[serde(default)]
     pub origin: String,

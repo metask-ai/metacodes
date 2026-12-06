@@ -1,9 +1,15 @@
 pub mod agents;
+pub mod calls;
 pub mod dialog;
 pub mod gate;
+pub mod goal;
+pub mod help;
 pub mod model_picker;
+pub mod pricing;
 pub mod run;
+pub mod sessions;
 pub mod settings;
+pub mod viewer;
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -233,6 +239,10 @@ pub enum Event {
         commit: model_picker::Commit,
         result: Result<(), String>,
     },
+    KernelReply {
+        ask: calls::Ask,
+        result: Result<crate::kernel::Reply, String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -263,6 +273,7 @@ pub enum Effect {
     },
     LoadOffers,
     SelectOffer(model_picker::Commit),
+    Kernel(calls::Ask),
     Abort,
     Answer(UiResponse),
     NewSession,
@@ -320,6 +331,12 @@ pub struct UiState {
     pub switcher: agents::AgentSwitcher,
     pub picker: Option<model_picker::Picker>,
     pub offer_in_use: Option<String>,
+    pub help_dialog: Option<help::HelpDialog>,
+    pub viewer: Option<viewer::Viewer>,
+    pub viewer_debounce: viewer::Debounce,
+    pub ctrl_x: bool,
+    pub loop_remaining: Option<u32>,
+    pub model_prices: Vec<pricing::ModelPrice>,
 }
 
 impl UiState {
@@ -372,6 +389,12 @@ impl UiState {
             switcher: agents::AgentSwitcher::default(),
             picker: None,
             offer_in_use: None,
+            help_dialog: None,
+            viewer: None,
+            viewer_debounce: viewer::Debounce::default(),
+            ctrl_x: false,
+            loop_remaining: None,
+            model_prices: Vec::new(),
         };
         state.push_banner();
         state
@@ -428,7 +451,7 @@ impl UiState {
         false
     }
 
-    fn start_generating(&mut self) {
+    pub fn start_generating(&mut self) {
         let verb = VERBS[(self.verb_seed % VERBS.len() as u64) as usize];
         self.verb_seed = self.verb_seed.wrapping_add(1);
         self.phase = Phase::Generating(Generating {
@@ -513,7 +536,9 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             }
             vec![Effect::Redraw]
         }
+        Event::KernelReply { ask, result } => calls::reply(state, ask, result),
         Event::Tick => {
+            state.viewer_debounce.note_idle();
             let mut fx = Vec::new();
             if state.dialog.is_some()
                 && let Some(key) = state.gate.release(now)
@@ -1001,7 +1026,7 @@ fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
             CellKind::Warning,
             format!(
                 "Cost budget reached (${:.4} this session); the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET.",
-                state.cost_usd
+                crate::commands::cost::session_cost(state)
             ),
         )),
         StopReason::CheckpointBudgetExhausted | StopReason::CheckpointResourceLimit => {
@@ -1031,6 +1056,12 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
             places: state.permission_places.clone(),
             session: state.session_rules.clone(),
         });
+    }
+    let aborted = end.outcome == RunOutcome::Aborted;
+    if state.queued.is_empty() {
+        fx.extend(goal::after_run(state, aborted));
+    } else {
+        state.loop_remaining = None;
     }
     if !state.queued.is_empty() {
         let next = std::mem::take(&mut state.queued)
@@ -1214,6 +1245,13 @@ pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
     state.start_generating();
     let text = paste::expand(state.state_root.as_deref(), &text);
     vec![Effect::RunInput(text), Effect::RedrawNow]
+}
+
+pub fn open_viewer(state: &mut UiState, now: Instant) -> Vec<Effect> {
+    if state.viewer_debounce.note_and_suppress(now) {
+        return Vec::new();
+    }
+    vec![Effect::Kernel(calls::Ask::Viewer)]
 }
 
 pub fn next_permission_mode(mode: &str) -> &'static str {
@@ -1583,6 +1621,47 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
             gate::Admit::Key(key) => fx.extend(dialog_key(state, key, now)),
         }
         return fx;
+    }
+    if let Some(viewer) = &mut state.viewer {
+        return match viewer.key(key, state.width, state.height) {
+            viewer::Step::None => Vec::new(),
+            viewer::Step::Redraw => vec![Effect::Redraw],
+            viewer::Step::Done => {
+                state.viewer = None;
+                state.viewer_debounce.note_closed(now);
+                vec![Effect::ClearAndRedraw]
+            }
+        };
+    }
+    if state.ctrl_x {
+        state.ctrl_x = false;
+        if ctrl && key.code == KeyCode::Char('o') {
+            return open_viewer(state, now);
+        }
+        if ctrl && key.code == KeyCode::Char('k') {
+            return Vec::new();
+        }
+    } else if ctrl
+        && key.code == KeyCode::Char('x')
+        && state.help_dialog.is_none()
+        && state.picker.is_none()
+    {
+        state.ctrl_x = true;
+        return Vec::new();
+    }
+    if let Some(help) = &mut state.help_dialog {
+        return match help.key(key, state.height as usize) {
+            help::Step::None => Vec::new(),
+            help::Step::Redraw => vec![Effect::Redraw],
+            help::Step::Done => {
+                state.help_dialog = None;
+                state
+                    .transcript
+                    .push(CellKind::ResultDim, crate::view::help::DISMISSED);
+                state.transcript.scroll_to_bottom();
+                vec![Effect::Redraw]
+            }
+        };
     }
     if state.picker.is_some() {
         return picker_key(state, key);

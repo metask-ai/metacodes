@@ -1,0 +1,172 @@
+use ratatui::style::Modifier;
+use ratatui::style::Style;
+use ratatui::text::Line;
+use ratatui::text::Span;
+use unicode_width::UnicodeWidthChar;
+use unicode_width::UnicodeWidthStr;
+
+use super::theme;
+
+pub const INDENT: &str = "  ";
+pub const POINTER: &str = "❯";
+pub const RULE: &str = "▔";
+
+pub struct Pane {
+    pub cols: usize,
+    pub lines: Vec<Line<'static>>,
+}
+
+impl Pane {
+    pub fn new(cols: usize) -> Self {
+        Self {
+            cols: cols.max(20),
+            lines: Vec::new(),
+        }
+    }
+
+    pub fn rule(&mut self) {
+        self.lines
+            .push(Line::styled(RULE.repeat(self.cols), theme::dim()));
+    }
+
+    pub fn blank(&mut self) {
+        self.lines.push(Line::raw(""));
+    }
+
+    pub fn line(&mut self, style: Style, value: &str) {
+        let room = self.cols.saturating_sub(INDENT.len() + 1);
+        let (shown, _) = clipped(value, room);
+        self.lines.push(Line::from(vec![
+            Span::raw(INDENT),
+            Span::styled(shown, style),
+        ]));
+    }
+
+    pub fn title(&mut self, value: &str) {
+        self.line(Style::default().add_modifier(Modifier::BOLD), value);
+    }
+
+    pub fn text(&mut self, value: &str) {
+        self.line(Style::default(), value);
+    }
+
+    pub fn dim(&mut self, value: &str) {
+        self.line(theme::dim(), value);
+    }
+
+    pub fn paragraph(&mut self, style: Style, value: &str) {
+        let width = self.cols.saturating_sub(INDENT.len() + 1);
+        let mut rest = value.trim_matches(' ');
+        while !rest.is_empty() {
+            let word_end = rest.find(' ').unwrap_or(rest.len());
+            if rest[..word_end].width() > width {
+                self.lines.push(Line::raw(rest[..word_end].to_string()));
+                rest = rest[word_end..].trim_start_matches(' ');
+                continue;
+            }
+            let cut = wrap_point(rest, width);
+            self.line(style, rest[..cut].trim_end_matches(' '));
+            rest = rest[cut..].trim_start_matches(' ');
+        }
+    }
+
+    pub fn spans(&mut self, parts: &[(Style, &str)]) {
+        let mut room = self.cols.saturating_sub(INDENT.len() + 1);
+        let mut out = vec![Span::raw(INDENT)];
+        for (style, text) in parts {
+            if room == 0 {
+                break;
+            }
+            let (shown, used) = clipped(text, room);
+            room = room.saturating_sub(used);
+            out.push(Span::styled(shown, *style));
+        }
+        self.lines.push(Line::from(out));
+    }
+
+    pub fn footer(&mut self, hint: &str) {
+        self.line(theme::dim().add_modifier(Modifier::ITALIC), hint);
+    }
+
+    pub fn option(&mut self, number: Option<usize>, selected: bool, label: &str, detail: &str) {
+        let mut out = vec![Span::raw(INDENT)];
+        let mut used = INDENT.len();
+        let style = if selected {
+            theme::accent()
+        } else {
+            Style::default()
+        };
+        out.push(Span::styled(
+            if selected {
+                format!("{POINTER} ")
+            } else {
+                "  ".to_string()
+            },
+            style,
+        ));
+        used += 2;
+        if let Some(n) = number {
+            let num = format!("{n}. ");
+            used += num.len();
+            out.push(Span::styled(num, style));
+        }
+        let (shown, w) = clipped(label, self.cols.saturating_sub(used + 1));
+        used += w;
+        out.push(Span::styled(shown, style));
+        if !detail.is_empty() && used + 4 < self.cols {
+            used += 3;
+            let (shown, _) = clipped(detail, self.cols.saturating_sub(used + 1));
+            out.push(Span::styled(format!(" · {shown}"), theme::dim()));
+        }
+        self.lines.push(Line::from(out));
+    }
+
+    pub fn search(&mut self, query: &str, placeholder: &str) {
+        let prefix = INDENT.len() + 2;
+        let room = self.cols.saturating_sub(prefix + 1);
+        let mut out = vec![Span::raw(INDENT), Span::styled("⌕ ", theme::dim())];
+        if query.is_empty() {
+            out.push(Span::styled(clipped(placeholder, room).0, theme::dim()));
+        } else {
+            out.push(Span::raw(clipped(query, room).0));
+        }
+        self.lines.push(Line::from(out));
+    }
+}
+
+pub fn clipped(value: &str, max_w: usize) -> (String, usize) {
+    let width = value.width();
+    if width <= max_w {
+        return (value.to_string(), width);
+    }
+    if max_w == 0 {
+        return (String::new(), 0);
+    }
+    let cut = wrap_point(value, max_w - 1);
+    let head = &value[..cut];
+    (format!("{head}…"), head.width() + 1)
+}
+
+pub fn wrap_point(s: &str, max_w: usize) -> usize {
+    let mut w = 0;
+    let mut last_space: Option<usize> = None;
+    for (i, ch) in s.char_indices() {
+        let cw = ch.width().unwrap_or(0);
+        if w + cw > max_w {
+            if ch == ' ' && i > 0 {
+                return i;
+            }
+            if let Some(sp) = last_space
+                && sp > 0
+            {
+                return sp + 1;
+            }
+            return if i == 0 { ch.len_utf8() } else { i };
+        }
+        if ch == ' ' {
+            last_space = Some(i);
+        }
+        w += cw;
+    }
+    s.len()
+}

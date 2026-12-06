@@ -120,6 +120,60 @@ pub struct SessionInfo {
     pub permission_mode: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoalCall {
+    Get,
+    Set(String),
+    Edit(String),
+    Budget(Option<u64>),
+    Action(GoalAction),
+    Clear,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoalAction {
+    Pause,
+    Activate,
+    Complete,
+    Block,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Call {
+    Conversation,
+    Compact,
+    Retry,
+    Rewind(u64),
+    ListSessions,
+    Resume(String),
+    Goal(GoalCall),
+    GoalContinue,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompactReport {
+    pub outcome: CompactOutcome,
+    pub before_tokens: u64,
+    pub after_tokens: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CompactOutcome {
+    Compacted,
+    #[default]
+    NoChange,
+    Degraded,
+    Aborted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reply {
+    Done,
+    Json(String),
+    Messages(Vec<event::SavedMessage>),
+    Compact(CompactReport),
+}
+
 pub type KernelSink = Arc<dyn Fn(KernelMsg) + Send + Sync>;
 
 pub trait Kernel {
@@ -170,5 +224,11 @@ pub trait Kernel {
     }
     fn select_offer(&mut self, _commit: &crate::app::model_picker::Commit) -> Result<(), String> {
         Err("Unsupported".to_string())
+    }
+    fn call(&mut self, _call: &Call) -> Result<Reply, String> {
+        Err("Unsupported".to_string())
+    }
+    fn state_root(&self) -> Option<std::path::PathBuf> {
+        None
     }
 }
