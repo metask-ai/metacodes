@@ -461,6 +461,8 @@ pub const AgentJobRegistry = struct {
     // 造 per-job provider 用(dupe 自 App):
     api_key: []u8,
     base_url: ?[]u8,
+    web_search_url: ?[]u8 = null,
+    web_search_model: ?[]u8 = null,
     model: []u8,
     /// P0.5:parent 的 provider 协议 → per-job provider 据此造对应具体 client(子继承父 provider)。
     provider_kind: types_mod.ProviderKind = .anthropic,
@@ -498,6 +500,7 @@ pub const AgentJobRegistry = struct {
         openai_protocol: types_mod.OpenAIProtocol = .chat_completions,
         auth_scheme: ?@import("metacodes-ai").provider.credential.AuthScheme = null,
         dialect: dialect_mod.DialectDeclaration = .{},
+        web_search: ?types_mod.WebSearchRoute = null,
     };
 
     pub const Route = struct {
@@ -514,6 +517,10 @@ pub const AgentJobRegistry = struct {
         var registry = try initWithDialectResolver(std.heap.c_allocator, fixedKey(endpoint.credential), endpoint.base_url, endpoint.model, endpoint.provider_kind, endpoint.openai_protocol, route.dialect_resolver);
         errdefer registry.deinit();
         if (route.limits) |limits| try registry.installLimits(limits);
+        if (endpoint.web_search) |search| {
+            registry.web_search_url = try registry.allocator.dupe(u8, search.url);
+            registry.web_search_model = try registry.allocator.dupe(u8, search.model);
+        }
         registry.auth_scheme = endpoint.auth_scheme;
         registry.dialect = endpoint.dialect;
         registry.credential_cell = credentialCell(endpoint.credential);
@@ -656,6 +663,10 @@ pub const AgentJobRegistry = struct {
         }
         const url_owned: ?[]u8 = if (endpoint.base_url) |url| try self.allocator.dupe(u8, url) else null;
         errdefer if (url_owned) |url| self.allocator.free(url);
+        const search_url: ?[]u8 = if (endpoint.web_search) |search| try self.allocator.dupe(u8, search.url) else null;
+        errdefer if (search_url) |url| self.allocator.free(url);
+        const search_model: ?[]u8 = if (endpoint.web_search) |search| try self.allocator.dupe(u8, search.model) else null;
+        errdefer if (search_model) |name| self.allocator.free(name);
         const model_owned = try self.allocator.dupe(u8, endpoint.model);
         errdefer self.allocator.free(model_owned);
 
@@ -667,10 +678,14 @@ pub const AgentJobRegistry = struct {
         defer self.listUnlock();
         const old_key = self.api_key;
         const old_url = self.base_url;
+        const old_search_url = self.web_search_url;
+        const old_search_model = self.web_search_model;
         const old_model = self.model;
         self.api_key = key_owned;
         self.credential_cell = credentialCell(endpoint.credential);
         self.base_url = url_owned;
+        self.web_search_url = search_url;
+        self.web_search_model = search_model;
         self.model = model_owned;
         self.provider_kind = endpoint.provider_kind;
         self.openai_protocol = endpoint.openai_protocol;
@@ -679,7 +694,13 @@ pub const AgentJobRegistry = struct {
         @memset(old_key, 0);
         self.allocator.free(old_key);
         if (old_url) |url| self.allocator.free(url);
+        if (old_search_url) |url| self.allocator.free(url);
+        if (old_search_model) |name| self.allocator.free(name);
         self.allocator.free(old_model);
+    }
+
+    fn webSearch(self: *const AgentJobRegistry) ?types_mod.WebSearchRoute {
+        return .{ .url = self.web_search_url orelse return null, .model = self.web_search_model orelse return null };
     }
 
     fn listLock(self: *AgentJobRegistry) void {
@@ -858,7 +879,7 @@ pub const AgentJobRegistry = struct {
             self.base_url,
             self.openai_protocol,
             self.dialect_resolver,
-            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = self.limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal, .capability_declarations = self.capability_declarations },
+            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = self.limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal, .capability_declarations = self.capability_declarations, .web_search = self.webSearch() },
         ) catch |err| {
             self.listUnlock();
             return err;
@@ -1421,7 +1442,7 @@ pub const AgentJobRegistry = struct {
             self.base_url,
             self.openai_protocol,
             self.dialect_resolver,
-            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal, .capability_declarations = self.capability_declarations },
+            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal, .capability_declarations = self.capability_declarations, .web_search = self.webSearch() },
         );
     }
 
@@ -1693,6 +1714,8 @@ pub const AgentJobRegistry = struct {
         if (self.catalog_snapshot) |*catalog| catalog.deinit();
         self.allocator.free(self.api_key);
         if (self.base_url) |u| self.allocator.free(u);
+        if (self.web_search_url) |u| self.allocator.free(u);
+        if (self.web_search_model) |m| self.allocator.free(m);
         self.allocator.free(self.model);
     }
 };
@@ -1767,7 +1790,7 @@ fn jobThreadMain(input: *JobInput) void {
     const result = subagent.spawnAgentSink(
         input.allocator,
         input.owned.provider(),
-        input.owned.anthropicClient(),
+        input.owned.webSearchClient(),
         input.tool_defs_owned,
         &ctx_override,
         &e.abort,

@@ -1,4 +1,4 @@
-agentcore.h sha256 4177e4ec09e40d284ca10454f191e4cc76da4e52e9cb94320227eb66f01a3f90
+agentcore.h sha256 17f8d3b4971f94b687d1f3fa945661190ccf5f243189b9465fc0d4dad0a6fbd9
 
 opaque metask_agentcore_runtime
 
@@ -241,7 +241,8 @@ struct metask_agentcore_skill_policy_v1 size 56 align 8
      4   4 reserved0: u32
      8   8 granted_skill_ids: [*c]const metask_agentcore_bytes_view_v1
     16   8 granted_skill_id_count: u64
-    24  32 reserved: [4]u64
+    24   8 granted_skill_states: [*c]const u32
+    32  24 reserved: [3]u64
 
 struct metask_agentcore_permission_rule_set_v1 size 88 align 8
      0   4 struct_size: u32
@@ -377,7 +378,7 @@ struct metask_agentcore_skill_source_v1 size 64 align 8
     24  16 source_instance_id: metask_agentcore_bytes_view_v1
     40   4 priority: i32
     44   4 reserved0: u32
-    48  16 reserved: [2]u64
+    48  16 skill_namespace: metask_agentcore_bytes_view_v1
 
 struct metask_agentcore_skill_catalog_query_v1 size 80 align 8
      0   4 struct_size: u32
@@ -455,9 +456,11 @@ struct metask_agentcore_compact_result_v1 size 88 align 8
     32   8 output_tokens: u64
     40   8 cache_read_input_tokens: u64
     48   8 cache_creation_input_tokens: u64
-    56   4 transcript_outcome_code: u32
-    60   4 transcript_error_code: u32
-    64  24 reserved: [3]u64
+    56   8 window_tokens: u64
+    64   8 manual_compact_threshold: u64
+    72   4 transcript_outcome_code: u32
+    76   4 transcript_error_code: u32
+    80   8 reserved: [1]u64
 
 struct metask_agentcore_checkpoint_limits_v1 size 88 align 8
      0   4 struct_size: u32
@@ -738,13 +741,14 @@ struct metask_agentcore_goal_api_v1 size 40 align 8
     24   8 update: metask_agentcore_goal_update_fn_v1
     32   8 clear: metask_agentcore_session_destroy_fn_v1
 
-struct metask_agentcore_team_api_v1 size 40 align 8
+struct metask_agentcore_team_api_v1 size 48 align 8
      0   4 struct_size: u32
      4   4 reserved0: u32
      8   8 describe: metask_agentcore_session_describe_fn_v1
     16   8 poll: metask_agentcore_session_describe_fn_v1
     24   8 deliver_message: metask_agentcore_session_json_request_fn_v1
     32   8 read_inbox: metask_agentcore_session_json_request_fn_v1
+    40   8 take_spawn: metask_agentcore_session_json_request_fn_v1
 
 struct metask_agentcore_auth_api_v1 size 80 align 8
      0   4 struct_size: u32
@@ -1045,6 +1049,10 @@ const METASK_AGENTCORE_PROMPT_OP_REPLACE = 2
 const METASK_AGENTCORE_PROMPT_OP_REMOVE = 3
 const METASK_AGENTCORE_SKILL_SOURCE_USER = 1
 const METASK_AGENTCORE_SKILL_SOURCE_WORKSPACE = 2
+const METASK_AGENTCORE_SKILL_STATE_ON = 0
+const METASK_AGENTCORE_SKILL_STATE_NAME_ONLY = 1
+const METASK_AGENTCORE_SKILL_STATE_USER_INVOCABLE_ONLY = 2
+const METASK_AGENTCORE_SKILL_STATE_OFF = 3
 const METASK_AGENTCORE_COMPACT_COMPACTED = 1
 const METASK_AGENTCORE_COMPACT_NO_CHANGE = 2
 const METASK_AGENTCORE_COMPACT_DEGRADED = 3

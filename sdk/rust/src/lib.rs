@@ -547,6 +547,9 @@ impl TeamApi {
     pub fn read_inbox(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
         self.table().read_inbox
     }
+    pub fn take_spawn(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().take_spawn
+    }
 }
 
 unsafe fn validate_team_api(ptr: *const raw::metask_agentcore_team_api_v1) -> bool {
@@ -562,6 +565,7 @@ unsafe fn validate_team_api(ptr: *const raw::metask_agentcore_team_api_v1) -> bo
         && table.poll.is_some()
         && table.deliver_message.is_some()
         && table.read_inbox.is_some()
+        && table.take_spawn.is_some()
 }
 
 #[derive(Clone, Copy)]
@@ -1542,7 +1546,7 @@ mod tests {
         assert_eq!(size_of::<raw::metask_agentcore_goal_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_goal_set_v1>(), 56);
         assert_eq!(size_of::<raw::metask_agentcore_goal_update_v1>(), 64);
-        assert_eq!(size_of::<raw::metask_agentcore_team_api_v1>(), 40);
+        assert_eq!(size_of::<raw::metask_agentcore_team_api_v1>(), 48);
         assert_eq!(size_of::<raw::metask_agentcore_team_config_v1>(), 88);
         assert_eq!(raw::METASK_AGENTCORE_TEAM_ROLE_LEAD, 1);
         assert_eq!(raw::METASK_AGENTCORE_TEAM_ROLE_MEMBER, 2);

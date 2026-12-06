@@ -1,6 +1,7 @@
 const std = @import("std");
 const pfs = @import("metacodes-internal").platform.fs;
 const mcp_config = @import("metacodes-internal").mcp.config;
+const configKey = @import("metacodes-internal").mcp.follow.configKey;
 
 pub fn deepCopy(arena: std.mem.Allocator, comptime T: type, value: T) error{OutOfMemory}!T {
     switch (@typeInfo(T)) {
@@ -32,75 +33,12 @@ pub fn deepCopy(arena: std.mem.Allocator, comptime T: type, value: T) error{OutO
     }
 }
 
-pub fn hashValue(hasher: *std.hash.Wyhash, comptime T: type, value: T) void {
-    switch (@typeInfo(T)) {
-        .pointer => |pointer| {
-            if (pointer.size != .slice) @compileError("hashValue hashes slices only");
-            hasher.update(std.mem.asBytes(&value.len));
-            if (pointer.child == u8) {
-                hasher.update(value);
-            } else for (value) |item| hashValue(hasher, pointer.child, item);
-        },
-        .optional => |optional| {
-            hasher.update(&.{@intFromBool(value != null)});
-            if (value) |inner| hashValue(hasher, optional.child, inner);
-        },
-        .@"struct" => |info| inline for (info.fields) |field| hashValue(hasher, field.type, @field(value, field.name)),
-        .@"union" => switch (value) {
-            inline else => |payload, tag| {
-                hasher.update(@tagName(tag));
-                hashValue(hasher, @FieldType(T, @tagName(tag)), payload);
-            },
-        },
-        .@"enum" => hasher.update(@tagName(value)),
-        .int, .bool => hasher.update(std.mem.asBytes(&value)),
-        .void => {},
-        else => @compileError("hashValue cannot hash " ++ @typeName(T)),
-    }
-}
-
-pub fn serverKey(server: mcp_config.Server) u64 {
-    var hasher = std.hash.Wyhash.init(0);
-    hashValue(&hasher, mcp_config.Server, server);
-    return hasher.final();
-}
-
-pub const Observation = struct {
-    present: bool = false,
-    unobservable: bool = false,
-    link: pfs.PathStat = .{ .kind = .other, .size = 0, .modified_ns = 0, .changed_ns = 0, .device = 0, .inode = 0 },
-    target_size: u64 = 0,
-    target_modified_ns: i128 = 0,
-
-    pub fn eql(a: Observation, b: Observation) bool {
-        return a.present == b.present and a.unobservable == b.unobservable and a.link.eql(b.link) and
-            a.target_size == b.target_size and a.target_modified_ns == b.target_modified_ns;
-    }
-};
-
-pub fn observe(path: []const u8) Observation {
-    var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    if (path.len >= buf.len) return .{ .unobservable = true };
-    @memcpy(buf[0..path.len], path);
-    buf[path.len] = 0;
-    const path_z: [*:0]const u8 = @ptrCast(&buf);
-    const link = pfs.statNoFollow(path_z) catch |err| return switch (err) {
-        error.NotFound => .{},
-        error.Unavailable => .{ .unobservable = true },
-    };
-    var seen = Observation{ .present = true, .link = link };
-    if (link.kind == .symlink) {
-        const fd = pfs.openReadShared(path_z);
-        if (fd >= 0) {
-            defer pfs.close(fd);
-            if (pfs.fileInfo(fd)) |info| {
-                seen.target_size = info.size;
-                seen.target_modified_ns = info.modified_wall_ns;
-            } else |_| seen.unobservable = true;
-        } else seen.unobservable = true;
-    }
-    return seen;
-}
+const shared = @import("metacodes-internal").mcp.watch;
+pub const Observation = shared.Observation;
+pub const observe = shared.observe;
+pub const within = shared.within;
+pub const resolvedPath = shared.resolvedPath;
+pub const withinAny = shared.withinAny;
 
 pub const Watch = struct {
     allocator: std.mem.Allocator,
@@ -142,33 +80,6 @@ pub const Watch = struct {
     }
 };
 
-pub fn within(path: []const u8, root: []const u8) bool {
-    const trimmed = std.mem.trimEnd(u8, root, "/\\");
-    if (trimmed.len == 0) return root.len != 0;
-    if (!std.mem.startsWith(u8, path, trimmed)) return false;
-    return path.len == trimmed.len or path[trimmed.len] == '/' or path[trimmed.len] == '\\';
-}
-
-pub fn resolvedPath(buf: *[std.fs.max_path_bytes + 1]u8, path: []const u8) []const u8 {
-    var input: [std.fs.max_path_bytes + 1]u8 = undefined;
-    if (path.len >= input.len) return path;
-    @memcpy(input[0..path.len], path);
-    input[path.len] = 0;
-    const real = pfs.realpath(@ptrCast(&input), buf) orelse return path;
-    return std.mem.span(real);
-}
-
-pub fn withinAny(path: []const u8, roots: []const []const u8) bool {
-    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    const real_path = resolvedPath(&path_buf, path);
-    for (roots) |root| {
-        if (root.len == 0) continue;
-        var root_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-        if (within(real_path, resolvedPath(&root_buf, root)) or within(path, root)) return true;
-    }
-    return false;
-}
-
 const testing = std.testing;
 
 fn sampleServer(arena: std.mem.Allocator) !mcp_config.Server {
@@ -199,7 +110,7 @@ fn sampleServer(arena: std.mem.Allocator) !mcp_config.Server {
 test "a deep copy owns every byte and keeps the server's identity" {
     var source_arena = std.heap.ArenaAllocator.init(testing.allocator);
     const original = try sampleServer(source_arena.allocator());
-    const key = serverKey(original);
+    const key = try configKey(source_arena.allocator(), original);
     var copy_arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer copy_arena.deinit();
     const copy = try deepCopy(copy_arena.allocator(), mcp_config.Server, original);
@@ -207,21 +118,22 @@ test "a deep copy owns every byte and keeps the server's identity" {
     try testing.expectEqualStrings("npx", copy.transport.stdio.command);
     try testing.expectEqualStrings("pkg", copy.transport.stdio.args[1]);
     try testing.expectEqualStrings("V", copy.transport.stdio.env[0].value);
-    try testing.expectEqual(key, serverKey(copy));
+    try testing.expectEqual(key, try configKey(copy_arena.allocator(), copy));
 }
 
 test "the server key moves with any connection field and not otherwise" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const base = try sampleServer(arena.allocator());
-    var same = try sampleServer(arena.allocator());
-    try testing.expectEqual(serverKey(base), serverKey(same));
+    const a = arena.allocator();
+    const base = try configKey(a, try sampleServer(a));
+    var same = try sampleServer(a);
+    try testing.expectEqual(base, try configKey(a, same));
     const other_args = [_][]const u8{ "-y", "other" };
     same.transport.stdio.args = &other_args;
-    try testing.expect(serverKey(base) != serverKey(same));
-    var timeout = try sampleServer(arena.allocator());
+    try testing.expect(!std.mem.eql(u8, &base, &try configKey(a, same)));
+    var timeout = try sampleServer(a);
     timeout.tool_timeout_ms = 5;
-    try testing.expect(serverKey(base) != serverKey(timeout));
+    try testing.expect(!std.mem.eql(u8, &base, &try configKey(a, timeout)));
 }
 
 test "a path is within a root only at a separator boundary" {

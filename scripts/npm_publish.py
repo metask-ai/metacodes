@@ -116,12 +116,12 @@ def package_name(product: Product, target: Optional[str] = None) -> str:
     return base if target is None else f"{base}-{platform_suffix(target)}"
 
 
+def product_package_names(product: Product) -> List[str]:
+    return [package_name(product, target) for target in product.targets] + [package_name(product)]
+
+
 def all_package_names() -> List[str]:
-    names = []
-    for product in PRODUCTS:
-        names.extend(package_name(product, target) for target in product.targets)
-        names.append(package_name(product))
-    return names
+    return [name for product in PRODUCTS for name in product_package_names(product)]
 
 
 def safe_member(name: str, strip: str) -> Optional[PurePosixPath]:
@@ -335,7 +335,8 @@ def pack(packages: Sequence[Package], out: Path, runner: Runner = run) -> List[d
 
 def read_plan(directory: Path) -> List[dict]:
     plan = json.loads((directory / PLAN_FILE).read_text(encoding="utf-8"))["packages"]
-    if [entry["name"] for entry in plan] != all_package_names():
+    publishing_orders = [all_package_names()] + [product_package_names(product) for product in PRODUCTS]
+    if [entry["name"] for entry in plan] not in publishing_orders:
         raise NpmError(f"{PLAN_FILE} does not list the npm packages in publishing order")
     return plan
 

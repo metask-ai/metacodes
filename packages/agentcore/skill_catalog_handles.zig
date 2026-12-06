@@ -19,6 +19,7 @@ pub const MAX_LIVE_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
 /// invalidate otherwise compatible checkpoint Workspace bindings.
 pub const BUNDLE_IDENTITY = "metask-agentcore/abi-v1/revision-5";
 const SCOPE_DOMAIN = "metask.agentcore.skill-catalog.scope/v1";
+const REPOSITORY_DOMAIN = "metask.agentcore.skill-catalog.repository/v1";
 
 pub const Error = error{
     OutOfMemory,
@@ -169,6 +170,36 @@ pub const RuntimeCatalogs = struct {
         return self.scopeIdUnderGuard(workspace);
     }
 
+    /// The scope every checkout of one repository shares with the same home:
+    /// a Session whose workspace is a worktree of a repository may bind a
+    /// catalog queried for another checkout of it (a teammate in its own
+    /// worktree uses the lead's skills). Null when the workspace root is not
+    /// the top level of a checkout (`sandbox_exec.checkoutGitDir`).
+    pub fn repositoryScopeId(
+        self: *RuntimeCatalogs,
+        workspace: *const CanonicalWorkspace,
+    ) Error!?[64]u8 {
+        var call = try self.enterCall();
+        defer call.deinit();
+        return self.repositoryScopeIdUnderGuard(workspace);
+    }
+
+    fn repositoryScopeIdUnderGuard(
+        self: *RuntimeCatalogs,
+        workspace: *const CanonicalWorkspace,
+    ) ?[64]u8 {
+        const git_dir = core.sandbox_exec.checkoutGitDir(self.allocator, workspace.root) orelse return null;
+        defer self.allocator.free(git_dir);
+        var hmac = HmacSha256.init(&self.secret);
+        updateField(&hmac, REPOSITORY_DOMAIN);
+        updateField(&hmac, BUNDLE_IDENTITY);
+        updateField(&hmac, git_dir);
+        updateField(&hmac, workspace.home);
+        var digest: [HmacSha256.mac_length]u8 = undefined;
+        hmac.final(&digest);
+        return std.fmt.bytesToHex(digest, .lower);
+    }
+
     fn scopeIdUnderGuard(
         self: *RuntimeCatalogs,
         workspace: *const CanonicalWorkspace,
@@ -214,6 +245,7 @@ pub const RuntimeCatalogs = struct {
         defer self.build_mutex.unlock();
 
         const scope_id = self.scopeIdUnderGuard(workspace);
+        const repository_scope_id = self.repositoryScopeIdUnderGuard(workspace);
         const snapshot = try catalog.build(
             self.allocator,
             io,
@@ -253,6 +285,7 @@ pub const RuntimeCatalogs = struct {
             .snapshot = snapshot,
             .references = 1,
             .accounted_bytes = cell_bytes,
+            .repository_scope_id = repository_scope_id,
         };
         host.* = .{ .cell = cell };
         return host;
@@ -313,13 +346,19 @@ pub const RuntimeCatalogs = struct {
         self: *RuntimeCatalogs,
         host: *const HostCatalog,
         expected_scope_id: *const [64]u8,
+        repository_scope_id: ?*const [64]u8,
     ) Error!*CatalogCell {
         self.mutex.lock();
         defer self.mutex.unlock();
         if (self.state != .live) return error.RuntimeUnavailable;
         const cell = host.cell;
         if (cell.runtime != self) return error.WrongRuntime;
-        if (!std.mem.eql(u8, &cell.snapshot.scope_id, expected_scope_id))
+        const same_workspace = std.mem.eql(u8, &cell.snapshot.scope_id, expected_scope_id);
+        const same_repository = if (repository_scope_id) |wanted|
+            if (cell.repository_scope_id) |held| std.mem.eql(u8, &held, wanted) else false
+        else
+            false;
+        if (!same_workspace and !same_repository)
             return error.WrongWorkspace;
         std.debug.assert(cell.references > 0);
         cell.references = std.math.add(usize, cell.references, 1) catch
@@ -384,6 +423,7 @@ pub const AdditionalSource = struct {
     scope: AuthorityScope,
     source_instance_id: []const u8,
     priority: i32 = DEFAULT_SOURCE_PRIORITY,
+    namespace: []const u8 = "",
 };
 
 /// Maps a scope and a source priority onto the shared catalog's single
@@ -434,7 +474,8 @@ fn agentCoreSources(
 
     for (additional) |source| {
         if (source.root.len == 0 or !std.fs.path.isAbsolute(source.root) or
-            !validSourceInstanceId(source.source_instance_id))
+            !validSourceInstanceId(source.source_instance_id) or
+            !validNamespace(source.namespace))
             return error.InvalidSource;
         for (sources[0..next]) |existing| {
             if (std.mem.eql(u8, existing.root, source.root) or
@@ -449,10 +490,16 @@ fn agentCoreSources(
             },
             .priority = catalogPriority(source.scope, source.priority),
             .source_instance_id = source.source_instance_id,
+            .namespace = source.namespace,
         };
         next += 1;
     }
     return sources[0..next];
+}
+
+pub fn validNamespace(value: []const u8) bool {
+    if (value.len == 0) return true;
+    return catalog.validInvocationName(value) and std.mem.indexOfScalar(u8, value, ':') == null;
 }
 
 pub fn validSourceInstanceId(value: []const u8) bool {
@@ -480,6 +527,7 @@ pub const CatalogCell = struct {
     snapshot: *catalog.Snapshot,
     references: usize,
     accounted_bytes: usize,
+    repository_scope_id: ?[64]u8 = null,
 };
 
 pub const HostCatalog = struct {
@@ -560,7 +608,7 @@ test "Host and Session catalog references gate Runtime destruction" {
     }};
     const host = try runtime.query(io, &workspace, "epoch", &sources, .{});
     const scope_id = try runtime.scopeId(&workspace);
-    const session_ref = try runtime.retainForSession(host, &scope_id);
+    const session_ref = try runtime.retainForSession(host, &scope_id, null);
     try std.testing.expectError(error.RuntimeBusy, runtime.tryBeginDestroy());
 
     try host.release();
@@ -664,10 +712,10 @@ test "catalog binding rejects cross-Runtime and cross-Workspace handles without 
     const host = try runtime.query(io, &workspace, "epoch", &.{}, .{});
     defer host.release() catch unreachable;
     const scope_id = try runtime.scopeId(&workspace);
-    try std.testing.expectError(error.WrongRuntime, other.retainForSession(host, &scope_id));
+    try std.testing.expectError(error.WrongRuntime, other.retainForSession(host, &scope_id, null));
     var wrong_scope = scope_id;
     wrong_scope[0] = if (wrong_scope[0] == '0') '1' else '0';
-    try std.testing.expectError(error.WrongWorkspace, runtime.retainForSession(host, &wrong_scope));
+    try std.testing.expectError(error.WrongWorkspace, runtime.retainForSession(host, &wrong_scope, null));
     try std.testing.expectEqual(@as(usize, 1), runtime.reference_count);
 }
 

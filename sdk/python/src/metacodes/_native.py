@@ -628,7 +628,7 @@ class McpApi(ctypes.Structure):
         ("connect_configured", JsonRequestFn),
     ]
 GoalApi = _slot_table("GoalApi", 4)
-TeamApi = _slot_table("TeamApi", 4)
+TeamApi = _slot_table("TeamApi", 5)
 AuthApi = _slot_table("AuthApi", 9)
 ProviderApi = _slot_table("ProviderApi", 6)
 ModelsApi = _slot_table("ModelsApi", 4)

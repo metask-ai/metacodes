@@ -733,6 +733,74 @@ test "L2 credential scope: a gateway model served only on Chat Completions is li
     try std.testing.expectEqual(@as(usize, 2), both);
 }
 
+fn commitChatRoute(app: *App, model: []const u8) !void {
+    const host = try app.providerHost();
+    for (host.kernel.catalogSnapshot().items()) |offer| {
+        if (!offer.provider_id.eqlText("metask")) continue;
+        if (!std.mem.eql(u8, offer.request_model_id, model)) continue;
+        if (!std.mem.eql(u8, offer.protocol, "openai_chat")) continue;
+        const outcome = try app.commitModelSelection(.{
+            .offer_id = offer.offer_id,
+            .offer_revision = offer.offer_revision,
+            .controls = .{},
+            .scope = .session,
+        });
+        if (outcome != .committed) return error.CommitRefused;
+        return;
+    }
+    return error.OfferMissing;
+}
+
+fn childSearchUrl(app: *App) !?[]const u8 {
+    var child = try app.agent_jobs.?.makeProvider();
+    defer child.deinit();
+    const client = child.webSearchClient() orelse return null;
+    try std.testing.expect(child.provider().supports(.web_search));
+    return try std.testing.allocator.dupe(u8, client.base_url);
+}
+
+test "L2 credential scope: the Metask sign-in's Chat route offers WebSearch through the gateway's Messages endpoint for a model served there" {
+    const models =
+        \\{"object":"list","data":[
+        \\{"id":"qwen3.8-max","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}}}},
+        \\{"id":"chat-only-model","capabilities":{"endpoints":{"messages":{"supported":false},"chat_completions":{"supported":true}}}}
+        \\]}
+    ;
+    var metask = try harness.MockServer.startCassette(&.{models}, 0);
+    defer metask.stop();
+    var relay = try harness.MockServer.startCassette(&.{ANTHROPIC_END_TURN_SSE}, 0);
+    defer relay.stop();
+
+    var setup = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer setup.deinit();
+    var io_runtime = @import("platform").signal.threadedIo(setup.allocator(), .{});
+    defer io_runtime.deinit();
+    var case: Case = undefined;
+    try case.init(try deviceSessionConfig(setup.allocator(), try originOf(setup.allocator(), relay)));
+    defer case.deinit();
+    const metask_origin = try originOf(setup.allocator(), metask);
+    const app = try deviceSessionApp(&case, metask_origin, io_runtime.io());
+    defer app.deinit();
+    const messages_url = try std.fmt.allocPrint(setup.allocator(), "{s}/v1/messages", .{metask_origin});
+
+    try commitChatRoute(app, "qwen3.8-max");
+    try std.testing.expectEqual(core.types_mod.ProviderKind.openai, app.config.provider_kind);
+    try std.testing.expect(app.provider().supports(.web_search));
+    const child_url = (try childSearchUrl(app)) orelse return error.NoSearchClient;
+    defer std.testing.allocator.free(child_url);
+    try std.testing.expectEqualStrings(messages_url, child_url);
+
+    try app.switchModel("chat-only-model");
+    try std.testing.expect(!app.provider().supports(.web_search));
+    try std.testing.expect((try childSearchUrl(app)) == null);
+
+    try commitChatRoute(app, "qwen3.8-max");
+    try std.testing.expect(app.provider().supports(.web_search));
+    try commitChatRoute(app, "chat-only-model");
+    try std.testing.expect(!app.provider().supports(.web_search));
+    try std.testing.expect((try childSearchUrl(app)) == null);
+}
+
 fn expectCurrentRoute(app: *App, offer: core.provider_ids.OfferId) !void {
     const host = try app.providerHost();
     try std.testing.expect(host.kernel.sessionSelection() == null);

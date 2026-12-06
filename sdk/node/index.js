@@ -183,6 +183,8 @@ class UiRequest {
   allowSession() { return this._permission('allow_session'); }
   denyOnce() { return this._permission('deny_once'); }
   denySession() { return this._permission('deny_session'); }
+  allowTool() { return this._permission('allow_tool'); }
+  denyTool() { return this._permission('deny_tool'); }
 
   /** Answer an ask_question request: one array of chosen labels per question. */
   answer(...values) {

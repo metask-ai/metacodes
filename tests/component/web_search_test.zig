@@ -280,3 +280,96 @@ test "L2: WebSearch 两阶段驱动 progress 回调(query_update + results_recei
     // results_received 的 count:SSE 里 1 个 url → count==1。
     try std.testing.expectEqual(@as(u32, 1), ProgressCapture.last_count);
 }
+
+const CHAT_WEB_SEARCH_CALL_SSE =
+    "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"call_ws\",\"type\":\"function\",\"function\":{\"name\":\"WebSearch\",\"arguments\":\"\"}}]}}]}\n\n" ++
+    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"query\\\":\\\"zig language\\\"}\"}}]}}]}\n\n" ++
+    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+    "data: [DONE]\n\n";
+
+const CHAT_FINAL_SSE =
+    "data: {\"choices\":[{\"delta\":{\"content\":\"See [Zig Lang](https://ziglang.org).\"}}]}\n\n" ++
+    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+    "data: [DONE]\n\n";
+
+const RESPONSES_WEB_SEARCH_CALL_SSE =
+    "event: response.output_item.added\n" ++
+    "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_ws\",\"call_id\":\"call_ws\",\"name\":\"WebSearch\",\"arguments\":\"\"}}\n\n" ++
+    "event: response.function_call_arguments.done\n" ++
+    "data: {\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_ws\",\"output_index\":0,\"arguments\":\"{\\\"query\\\":\\\"zig language\\\"}\"}\n\n" ++
+    "event: response.completed\n" ++
+    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ws\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":1}}}\n\n";
+
+const RESPONSES_FINAL_SSE =
+    "event: response.output_text.delta\n" ++
+    "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"delta\":\"See [Zig Lang](https://ziglang.org).\"}\n\n" ++
+    "event: response.completed\n" ++
+    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_final\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":1}}}\n\n";
+
+fn requestLine(request: harness.CapturedRequest) []const u8 {
+    const end = std.mem.indexOf(u8, request.raw, "\r\n") orelse request.raw.len;
+    return request.raw[0..end];
+}
+
+fn expectSearchThroughGatewayMessages(
+    protocol: cc.types_mod.OpenAIProtocol,
+    main_path: []const u8,
+    call_sse: []const u8,
+    final_sse: []const u8,
+) !void {
+    const a = std.testing.allocator;
+    var srv = try harness.MockServer.startCassette(&[_][]const u8{ call_sse, WEB_SEARCH_SSE, final_sse }, 0);
+    defer srv.stop();
+    const main_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}{s}", .{ srv.port, main_path });
+    defer a.free(main_url);
+    const search_url = try srv.urlOwned(a);
+    defer a.free(search_url);
+
+    var registry = try cc.agent_job_registry.AgentJobRegistry.initForRoute(.{ .endpoint = .{
+        .credential = .{ .fixed = "test-key" },
+        .base_url = main_url,
+        .model = "qwen3.8-max",
+        .provider_kind = .openai,
+        .openai_protocol = protocol,
+        .web_search = .{ .url = search_url, .model = "qwen3.8-max" },
+    } });
+    defer registry.deinit();
+    var main = try cc.api_provider_factory.makeProviderOwningRoute(a, .openai, "test-key", "qwen3.8-max", main_url, protocol, .builtin(), .{ .web_search = .{ .url = search_url, .model = "qwen3.8-max" } });
+    defer main.deinit();
+
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "search the web for zig and cite sources");
+    const perm = cc.permission.createContext(.bypass_permissions, a);
+    const tool_defs = try cc.tools.toToolDefinitions(a);
+    defer a.free(tool_defs);
+    var render = cc.writer_backend.WriterBackend.initNull();
+    const be = render.backend();
+
+    const result = try cc.agent_loop.run(&conv, main.provider(), tool_defs, &perm, .{ .max_turns = 4, .agent_jobs = &registry }, &be, a);
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(@as(usize, 3), srv.requestCount());
+
+    const first = srv.requestAt(0).?;
+    try std.testing.expect(std.mem.indexOf(u8, requestLine(first), main_path) != null);
+    try std.testing.expect(std.mem.indexOf(u8, first.body(), "\"WebSearch\"") != null);
+
+    const search = srv.requestAt(1).?;
+    try std.testing.expect(std.mem.startsWith(u8, requestLine(search), "POST /v1/messages "));
+    try std.testing.expect(std.mem.indexOf(u8, search.body(), "web_search_20250305") != null);
+    try std.testing.expect(std.mem.indexOf(u8, search.body(), "zig language") != null);
+    try std.testing.expect(std.mem.indexOf(u8, search.body(), "\"model\":\"qwen3.8-max\"") != null);
+
+    const last = srv.requestAt(2).?;
+    try std.testing.expect(std.mem.indexOf(u8, requestLine(last), main_path) != null);
+    try std.testing.expect(std.mem.indexOf(u8, last.body(), "https://ziglang.org") != null);
+    try std.testing.expect(std.mem.indexOf(u8, last.body(), "Web search results for query") != null);
+}
+
+test "L2: an OpenAI Chat Completions route searches through its gateway's Messages endpoint" {
+    try expectSearchThroughGatewayMessages(.chat_completions, "/v1/chat/completions", CHAT_WEB_SEARCH_CALL_SSE, CHAT_FINAL_SSE);
+}
+
+test "L2: an OpenAI Responses route searches through its gateway's Messages endpoint" {
+    try expectSearchThroughGatewayMessages(.responses, "/v1/responses", RESPONSES_WEB_SEARCH_CALL_SSE, RESPONSES_FINAL_SSE);
+}

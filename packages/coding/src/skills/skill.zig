@@ -25,6 +25,7 @@ pub const SkillSet = struct {
     /// `skillOverrides` (owned by the App, internally synchronized); null
     /// where no settings apply. Set once before the set is shared.
     overrides: ?*overrides_mod.Overrides = null,
+    listings: std.ArrayList(Listing) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) SkillSet {
         return .{ .allocator = allocator, .skills = .empty };
@@ -32,6 +33,7 @@ pub const SkillSet = struct {
 
     pub fn deinit(self: *SkillSet) void {
         deinitItems(self.allocator, &self.skills);
+        self.listings.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -42,8 +44,12 @@ pub const SkillSet = struct {
     pub fn replaceFromSnapshotView(self: *SkillSet, snapshot: *const catalog.Snapshot, view: @import("runtime/availability.zig").View) !void {
         var replacement: std.ArrayList(Skill) = .empty;
         errdefer deinitItems(self.allocator, &replacement);
+        var listings: std.ArrayList(Listing) = .empty;
+        errdefer listings.deinit(self.allocator);
+        const view_listings = view.listings();
         for (snapshot.skills, 0..) |record, index| {
             if (!view.isEnabledAt(snapshot, index)) continue;
+            try listings.append(self.allocator, if (view_listings) |values| values[index] else .full);
             const projected = try cloneProjection(self.allocator, record);
             errdefer projected.deinit(self.allocator);
             try replacement.append(self.allocator, projected);
@@ -51,6 +57,8 @@ pub const SkillSet = struct {
 
         deinitItems(self.allocator, &self.skills);
         self.skills = replacement;
+        self.listings.deinit(self.allocator);
+        self.listings = listings;
         self.catalog_revision = snapshot.revision;
     }
 
@@ -67,8 +75,12 @@ pub const SkillSet = struct {
 
     /// How the model-facing listings show `name` under `skillOverrides`.
     pub fn listingOf(self: *const SkillSet, name: []const u8) Listing {
-        const overrides = self.overrides orelse return .full;
-        return overrides.stateOf(name).listing();
+        if (self.overrides) |overrides| return overrides.stateOf(name).listing();
+        for (self.skills.items, 0..) |skill, index| {
+            if (!std.mem.eql(u8, skill.name, name)) continue;
+            return if (index < self.listings.items.len) self.listings.items[index] else .full;
+        }
+        return .full;
     }
 };
 

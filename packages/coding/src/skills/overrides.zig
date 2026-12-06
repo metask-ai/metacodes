@@ -21,58 +21,12 @@ const sync = @import("platform").sync;
 const json_merge = @import("metacodes-base").util.json_merge;
 const util_fs = @import("metacodes-base").util.fs;
 const log = @import("metacodes-base").util.log;
+const availability = @import("runtime/availability.zig");
 const model_tool = @import("runtime/model_tool.zig");
 
 pub const SETTINGS_KEY = "skillOverrides";
 
-pub const State = enum {
-    on,
-    name_only,
-    user_invocable_only,
-    off,
-
-    /// `/skills` cycle order (Enter / Space).
-    pub const cycle = [_]State{ .on, .name_only, .user_invocable_only, .off };
-
-    pub fn wireName(self: State) []const u8 {
-        return switch (self) {
-            .on => "on",
-            .name_only => "name-only",
-            .user_invocable_only => "user-invocable-only",
-            .off => "off",
-        };
-    }
-
-    pub fn parse(text: []const u8) ?State {
-        inline for (cycle) |state| {
-            if (std.mem.eql(u8, text, comptime state.wireName())) return state;
-        }
-        return null;
-    }
-
-    pub fn next(self: State) State {
-        return cycle[(@as(usize, @intFromEnum(self)) + 1) % cycle.len];
-    }
-
-    /// How the model-facing listings show the Skill.
-    pub fn listing(self: State) model_tool.Listing {
-        return switch (self) {
-            .on => .full,
-            .name_only => .name_only,
-            .user_invocable_only, .off => .hidden,
-        };
-    }
-
-    /// Whether the Skill tool may activate it.
-    pub fn modelInvocable(self: State) bool {
-        return self == .on or self == .name_only;
-    }
-
-    /// Whether `/name` may run it.
-    pub fn userInvocable(self: State) bool {
-        return self != .off;
-    }
-};
+pub const State = availability.Visibility;
 
 pub const Layer = enum { user, project, local };
 

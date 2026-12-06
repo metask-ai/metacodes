@@ -33,6 +33,7 @@ pub const util = struct {
     pub const time = @import("util/time.zig");
     pub const toml = @import("util/toml.zig");
     pub const toolchain = @import("util/toolchain.zig");
+    pub const url = @import("util/url.zig");
     pub const utf8 = @import("util/utf8.zig");
 };
 pub const kernel_command = @import("kernel_command.zig");

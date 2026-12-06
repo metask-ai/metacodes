@@ -217,6 +217,12 @@ class UiRequest:
     def deny_session(self) -> Dict[str, Any]:
         return self._permission("deny_session")
 
+    def allow_tool(self) -> Dict[str, Any]:
+        return self._permission("allow_tool")
+
+    def deny_tool(self) -> Dict[str, Any]:
+        return self._permission("deny_tool")
+
     def answer(self, *values: Sequence[str]) -> Dict[str, Any]:
         """Answer an ask_question request: one list of chosen labels per question."""
         if self.kind != "ask_question":

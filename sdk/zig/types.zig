@@ -925,8 +925,14 @@ pub const SkillPolicyV1 = extern struct {
     reserved0: u32,
     granted_skill_ids: ?[*]const BytesViewV1,
     granted_skill_id_count: u64,
-    reserved: [4]u64,
+    granted_skill_states: ?[*]const u32 = null,
+    reserved: [3]u64,
 };
+
+pub const SKILL_STATE_ON: u32 = 0;
+pub const SKILL_STATE_NAME_ONLY: u32 = 1;
+pub const SKILL_STATE_USER_INVOCABLE_ONLY: u32 = 2;
+pub const SKILL_STATE_OFF: u32 = 3;
 
 /// Borrowed canonical Tool(specifier) rules. AgentCore validates, copies, and
 /// compiles the complete replacement before publishing it.
@@ -1137,7 +1143,7 @@ pub const SkillSourceV1 = extern struct {
     source_instance_id: BytesViewV1,
     priority: i32,
     reserved0: u32,
-    reserved: [2]u64,
+    skill_namespace: BytesViewV1 = .{ .ptr = null, .len = 0 },
 };
 
 /// Resolves the complete effective Catalog for one Workspace authority.
@@ -1281,9 +1287,14 @@ pub const CompactResultV1 = extern struct {
     output_tokens: u64,
     cache_read_input_tokens: u64,
     cache_creation_input_tokens: u64,
+    /// Revision 31: the model's input window and the context size a
+    /// manual compact acts past (half the window); below it the outcome is
+    /// `COMPACT_NO_CHANGE` with no provider request.
+    window_tokens: u64,
+    manual_compact_threshold: u64,
     transcript_outcome_code: u32,
     transcript_error_code: u32,
-    reserved: [3]u64,
+    reserved: [1]u64,
 };
 
 pub const CheckpointLimitsV1 = extern struct {
@@ -1512,7 +1523,8 @@ pub const SessionSetPromptProfileFnV1 = *const fn (
 ) callconv(.c) u32;
 /// Replaces the Session's permission mode while idle (#236). The code is one
 /// PERMISSION_* value. A change starts a new policy generation and revokes
-/// every Session grant (`allow_session` and `deny_session`); the first
+/// every Session grant (`allow_session` and `deny_session`; the whole-Tool
+/// `allow_tool` and `deny_tool` stay); the first
 /// permission decision after the call returns uses the new mode. Setting the
 /// current mode changes nothing. BUSY, INVALID_STATE and every other failure
 /// leave mode, generation and grants unchanged.
@@ -1583,16 +1595,17 @@ pub const GoalClearFnV1 = *const fn (
 ) callconv(.c) u32;
 /// Revision 24 (issue #277). Writes this Session's team as JSON:
 /// `{"team":null}` or `{"team":{"name","role","members":[{name,session_id,
-/// lease_id,status}],"pending_spawns":[{name,prompt,agent_type,effort}]}}`.
+/// lease_id,status}],"pending_spawns":[{name,prompt,agent_type,effort,model}]}}`.
 /// BUSY like `describe` while a Run, compact, checkpoint or mutation runs.
 pub const TeamDescribeFnV1 = *const fn (
     session: ?*SessionHandle,
     out_team_json: ?*OwnedBytesV1,
     out_diagnostic: ?*OwnedBytesV1,
 ) callconv(.c) u32;
-/// Revision 24. Takes the lead's pending inbox as the model input for its
-/// next Run, marked read: `{"input":null}` or `{"input":"<text>"}`. Idle-only;
-/// a non-lead or team-less Session writes `{"input":null}`.
+/// Revision 24. Takes the Session's pending inbox (the lead's, or from
+/// Revision 31 a member's) as the model input for its next Run, marked read:
+/// `{"input":null}` or `{"input":"<text>"}`. Idle-only; a team-less Session
+/// writes `{"input":null}`.
 pub const TeamPollFnV1 = *const fn (
     session: ?*SessionHandle,
     out_input_json: ?*OwnedBytesV1,
@@ -1843,6 +1856,9 @@ pub const TeamApiV1 = extern struct {
     poll: ?TeamPollFnV1,
     deliver_message: ?SessionJsonRequestFnV1,
     read_inbox: ?SessionJsonRequestFnV1,
+    /// Revision 31: takes the lead's oldest pending spawn request,
+    /// `{"spawn":null}` or `{"spawn":{name,prompt,agent_type,effort,model}}`.
+    take_spawn: ?SessionJsonRequestFnV1,
 };
 
 pub const AuthApiV1 = extern struct {
@@ -1991,8 +2007,9 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(SkillApiV1));
     try std.testing.expectEqual(@as(usize, 112), @sizeOf(McpApiV1));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(GoalApiV1));
-    try std.testing.expectEqual(@as(usize, 40), @sizeOf(TeamApiV1));
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(TeamApiV1));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(TeamApiV1, "read_inbox"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(TeamApiV1, "take_spawn"));
     try std.testing.expectEqual(@as(usize, 88), @sizeOf(TeamConfigV1));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(GoalSetV1));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(GoalUpdateV1));
@@ -2113,15 +2130,18 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 112), @offsetOf(SessionControlApiV1, "set_route"));
     try std.testing.expectEqual(@as(usize, 120), @offsetOf(SessionControlApiV1, "set_additional_directories"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(SkillPolicyV1, "granted_skill_ids"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(SkillPolicyV1, "granted_skill_states"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(PermissionRuleSetV1, "allow"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(PermissionRuleSetV1, "ask"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(PermissionRuleSetV1, "deny"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(McpSelectorV1, "tool_name"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(CompactResultV1, "before_context_tokens"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(CompactResultV1, "input_tokens"));
-    try std.testing.expectEqual(@as(usize, 56), @offsetOf(CompactResultV1, "transcript_outcome_code"));
-    try std.testing.expectEqual(@as(usize, 60), @offsetOf(CompactResultV1, "transcript_error_code"));
-    try std.testing.expectEqual(@as(usize, 64), @offsetOf(CompactResultV1, "reserved"));
+    try std.testing.expectEqual(@as(usize, 56), @offsetOf(CompactResultV1, "window_tokens"));
+    try std.testing.expectEqual(@as(usize, 64), @offsetOf(CompactResultV1, "manual_compact_threshold"));
+    try std.testing.expectEqual(@as(usize, 72), @offsetOf(CompactResultV1, "transcript_outcome_code"));
+    try std.testing.expectEqual(@as(usize, 76), @offsetOf(CompactResultV1, "transcript_error_code"));
+    try std.testing.expectEqual(@as(usize, 80), @offsetOf(CompactResultV1, "reserved"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(RunResultV1, "durable_usage_bytes"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(RunResultV1, "required_checkpoint_bytes"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(RunResultV1, "input_accepted_count"));
@@ -2142,8 +2162,8 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 72), @offsetOf(SkillCatalogQueryV1, "default_user_source_priority"));
     try std.testing.expectEqual(@as(usize, 76), @offsetOf(SkillCatalogQueryV1, "default_workspace_source_priority"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(SkillSourceV1, "priority"));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(SkillSourceV1, "skill_namespace"));
     try std.testing.expectEqual(@as(usize, 44), @offsetOf(SkillSourceV1, "reserved0"));
-    try std.testing.expectEqual(@as(usize, 48), @offsetOf(SkillSourceV1, "reserved"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(RunInputPartV1, "text"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(RunInputPartV1, "media_type"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(RunInputPartV1, "data"));
