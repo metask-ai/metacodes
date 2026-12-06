@@ -637,7 +637,7 @@ impl Kernel for FakeKernel {
 
     fn session_info(&self) -> SessionInfo {
         SessionInfo {
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            version: env!("METACODES_VERSION").to_string(),
             model: "fake-model".into(),
             model_line: "fake-model · scripted kernel".into(),
             cwd: std::env::current_dir()

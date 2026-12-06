@@ -31,6 +31,7 @@ use super::event::SavedMessage;
 use super::event::SavedPage;
 
 const SAVED_PAGE: usize = 1000;
+pub const CREDENTIAL_ORIGIN: &str = "from shell";
 
 pub const RUN_STACK_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_TURNS: u32 = 400;
@@ -812,9 +813,13 @@ pub fn spawn_locked(command: &mut Command) -> std::io::Result<Child> {
 impl Kernel for RealKernel {
     fn session_info(&self) -> SessionInfo {
         SessionInfo {
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            version: env!("METACODES_VERSION").to_string(),
             model: self.config.model.clone(),
-            model_line: self.config.model.clone(),
+            model_line: crate::app::startup::model_line(
+                &self.config.model,
+                Some(CREDENTIAL_ORIGIN),
+                !self.config.api_key.is_empty(),
+            ),
             cwd: self.config.workspace_root.display().to_string(),
             permission_mode: self.config.permission_mode.clone(),
         }

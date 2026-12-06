@@ -69,6 +69,10 @@ where
     ));
     crate::view::color::set_capability(cap);
     let variant = startup_variant(options.no_theme, options.state_root.as_deref());
+    let mut suggestion = match std::env::current_dir() {
+        Ok(cwd) if io::stdout().is_terminal() => super::startup::SuggestionGit::start(&cwd),
+        _ => super::startup::SuggestionGit::off(),
+    };
     let (tx, rx) = mpsc::channel::<Incoming>();
     let kernel_tx = tx.clone();
     let sink: KernelSink = Arc::new(move |msg| {
@@ -79,7 +83,7 @@ where
     let stdin_tty = io::stdin().is_terminal();
     let term_name = std::env::var("TERM").ok();
     if !super::lines::draws_tui(stdin_tty, term_name.as_deref()) {
-        return run_line_mode(kernel, &options, rx, variant, cap);
+        return run_line_mode(kernel, &options, rx, variant, cap, &mut suggestion);
     }
     let guard = match TermGuard::enter(TermOptions {
         probe_kitty: options.probe_kitty,
@@ -93,13 +97,19 @@ where
         Err(_) => {
             crate::term::restore();
             let _ = crossterm::terminal::disable_raw_mode();
-            return run_line_mode(kernel, &options, rx, variant, cap);
+            return run_line_mode(kernel, &options, rx, variant, cap, &mut suggestion);
         }
     };
     let backend = CrosstermBackend::new(BufWriter::with_capacity(64 * 1024, io::stdout()));
     let mut terminal = Terminal::new(backend)?;
     let size = terminal.size()?;
-    let mut state = prepare_state(&mut kernel, &options, size.width, size.height);
+    let mut state = prepare_state(
+        &mut kernel,
+        &options,
+        size.width,
+        size.height,
+        &mut suggestion,
+    );
     state.theme = crate::view::theme::Theme::new(settle_variant(variant, guard.background()), cap);
     let history_path = options
         .state_root
@@ -251,6 +261,7 @@ fn prepare_state<K: Kernel>(
     options: &RunOptions,
     width: u16,
     height: u16,
+    suggestion: &mut super::startup::SuggestionGit,
 ) -> UiState {
     let mut state = UiState::new(kernel.session_info(), width, height);
     super::replay(&mut state, &kernel.saved_messages());
@@ -303,6 +314,15 @@ fn prepare_state<K: Kernel>(
     }
     state.transcript_on = kernel.state_root().is_some();
     state.verbose = options.verbose;
+    if super::startup::starts_unconfigured(&state) {
+        super::startup::push_first_start_notice(&mut state);
+    }
+    let resumed = !kernel.saved_messages().is_empty();
+    if let Some(out) = suggestion.take(super::startup::SUGGESTION_WAIT)
+        && !resumed
+    {
+        super::startup::push_suggestion(&mut state, &out);
+    }
     state
 }
 
@@ -312,6 +332,7 @@ fn run_line_mode<K: Kernel>(
     rx: mpsc::Receiver<Incoming>,
     variant: crate::view::theme::Variant,
     cap: crate::view::color::ColorCapability,
+    suggestion: &mut super::startup::SuggestionGit,
 ) -> io::Result<()> {
     let stdout_tty = io::stdout().is_terminal();
     let width = if stdout_tty {
@@ -319,7 +340,7 @@ fn run_line_mode<K: Kernel>(
     } else {
         80
     };
-    let mut state = prepare_state(&mut kernel, options, width, 24);
+    let mut state = prepare_state(&mut kernel, options, width, 24, suggestion);
     state.theme = crate::view::theme::Theme::new(variant, cap);
     let mut out = io::stdout().lock();
     let mut input = io::stdin().lock();

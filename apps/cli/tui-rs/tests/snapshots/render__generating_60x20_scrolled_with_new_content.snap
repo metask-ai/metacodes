@@ -2,7 +2,7 @@
 source: tests/render.rs
 expression: screen(&d)
 ---
-"╭─ metacodes v0.1.0 ──────────────────────────────────────╮ "
+"╭─ metacodes v0.15.1-dev ─────────────────────────────────╮ "
 "│  fake-model · scripted kernel                           │ "
 "│  /work/project                                          │ "
 "╰─────────────────────────────────────────────────────────╯ "
