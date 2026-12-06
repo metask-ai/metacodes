@@ -354,6 +354,51 @@ pub struct Sandbox {
     pub workspace: PathBuf,
 }
 
+pub const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+pub fn bundle_bin() -> PathBuf {
+    std::env::var_os("METASK_AGENTCORE_BUNDLE_DIR")
+        .map(PathBuf::from)
+        .or_else(|| option_env!("METASK_AGENTCORE_BUNDLE_DIR").map(PathBuf::from))
+        .expect("METASK_AGENTCORE_BUNDLE_DIR names the kernel bundle")
+        .join("bin")
+}
+
+pub fn bundle_tools_env() -> Vec<(String, String)> {
+    let bin = bundle_bin();
+    vec![
+        ("RG_BIN".into(), bin.join("rg").display().to_string()),
+        (
+            "METACODES_SANDBOX_HELPER".into(),
+            bin.join("metacodes-fs-helper").display().to_string(),
+        ),
+        ("PATH".into(), SYSTEM_PATH.into()),
+    ]
+}
+
+pub fn teamwork_unavailable() -> Option<&'static str> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let found = std::env::var_os("METACODES_BWRAP").is_some()
+        || ["/usr/bin/bwrap", "/bin/bwrap"]
+            .iter()
+            .any(|p| std::path::Path::new(p).exists());
+    (!found).then_some(
+        "teamwork needs bubblewrap at /usr/bin/bwrap, /bin/bwrap or $METACODES_BWRAP on Linux",
+    )
+}
+
+pub fn skip_without_teamwork_host() -> bool {
+    match teamwork_unavailable() {
+        Some(why) => {
+            eprintln!("skipped: {why}");
+            true
+        }
+        None => false,
+    }
+}
+
 struct ProcessRoot {
     _dir: tempfile::TempDir,
     state: PathBuf,
@@ -372,6 +417,9 @@ fn process_root() -> &'static ProcessRoot {
         }
         unsafe {
             std::env::set_var("HOME", &home);
+            for (key, value) in bundle_tools_env() {
+                std::env::set_var(key, value);
+            }
             for key in ["METACODES_HOME", "METACODES_LOG", "METACODES_LOG_FILE"] {
                 std::env::remove_var(key);
             }

@@ -127,6 +127,9 @@ fn teamwork_needs_the_runtime_preview_bit() {
 
 #[test]
 fn teamwork_skip_interview_runs_on_a_worker_thread_and_reject_starts_nothing() {
+    if kernel_support::skip_without_teamwork_host() {
+        return;
+    }
     kernel_support::run_on_big_stack(|| {
         let (_sandbox, mut kernel, mut inbox, mut state) = start(preview::TEAMWORK);
         let fx = metacodes_tui::commands::dispatch(
@@ -184,6 +187,9 @@ fn interview_done(state: &mut UiState, kernel: &mut RealKernel, inbox: &mut kern
 
 #[test]
 fn the_kept_request_reaches_the_proposal_and_the_interviewer_intact() {
+    if kernel_support::skip_without_teamwork_host() {
+        return;
+    }
     kernel_support::run_on_big_stack(|| {
         let (_sandbox, mut kernel, mut inbox, mut state, _provider) =
             start_with(preview::TEAMWORK, vec![]);
@@ -248,6 +254,9 @@ fn the_kept_request_reaches_the_proposal_and_the_interviewer_intact() {
 
 #[test]
 fn leaving_during_the_interview_does_not_wait_for_the_interviewer() {
+    if kernel_support::skip_without_teamwork_host() {
+        return;
+    }
     kernel_support::run_on_big_stack(|| {
         let (_sandbox, mut kernel, _inbox, mut state, provider) = start_with(
             preview::TEAMWORK,

@@ -326,6 +326,27 @@ fn color_capability_follows_the_environment() {
         }),
         ColorCapability::Truecolor
     );
+    let forced = |level: &str| {
+        let level = level.to_string();
+        env(&move |e| {
+            e.term = Some("xterm-256color".into());
+            e.colorterm = Some("truecolor".into());
+            e.tty = false;
+            e.force_color = Some(level.clone());
+        })
+    };
+    assert_eq!(forced("0"), ColorCapability::None);
+    assert_eq!(forced("1"), ColorCapability::Basic16);
+    assert_eq!(forced("2"), ColorCapability::Extended256);
+    assert_eq!(forced("3"), ColorCapability::Truecolor);
+    assert_eq!(forced("yes"), ColorCapability::Basic16);
+    assert_eq!(
+        env(&|e| {
+            e.term = Some("xterm-256color".into());
+            e.force_color = Some(String::new());
+        }),
+        ColorCapability::Extended256
+    );
     assert_eq!(env(&|e| e.tty = false), ColorCapability::None);
     assert_eq!(
         env(&|e| e.term = Some("dumb".into())),

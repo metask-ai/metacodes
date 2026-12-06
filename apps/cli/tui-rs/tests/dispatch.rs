@@ -565,3 +565,23 @@ fn the_spinner_verb_comes_from_the_clock_each_turn_like_zig() {
     assert_ne!(verb_at(0), verb_at(1));
     assert_eq!(verb_at(50), verb_at(0));
 }
+
+#[test]
+fn the_live_thinking_row_needs_twelve_columns() {
+    let shown = |cols: u16| {
+        let mut d = Driver::new(
+            "user q\nthink ab\nassistant x\n",
+            cols,
+            24,
+            Path::new("/work/project"),
+        );
+        d.advance(2);
+        assert!(matches!(d.state.phase, Phase::Generating(_)));
+        d.rows().iter().any(|r| r.starts_with("✻ ab"))
+    };
+    assert!(shown(12));
+    assert!(!shown(11));
+    for cols in 1..4 {
+        assert!(!shown(cols));
+    }
+}

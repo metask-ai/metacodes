@@ -584,6 +584,16 @@ fn terminal_setup_runs_the_cli_subcommand() {
     assert!(last(&d).1.ends_with("nothing to restore"));
     send(&mut d, "/terminal-setup now");
     assert_eq!(last(&d).1, "Usage: /terminal-setup [restore | status]");
+    let missing = dir.path().join("no-such-metacodes");
+    unsafe { std::env::set_var(metacodes_tui::kernel::CLI_BIN_ENV, &missing) };
+    send(&mut d, "/terminal-setup status");
+    assert_eq!(last(&d).0, CellKind::ResultDanger);
+    assert!(
+        last(&d).1.starts_with(&format!("{}: ", missing.display())),
+        "{}",
+        last(&d).1
+    );
+    assert!(matches!(d.state.phase, metacodes_tui::app::Phase::Input));
 }
 
 #[test]

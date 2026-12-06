@@ -613,3 +613,45 @@ fn a_drag_over_a_soft_wrap_copies_one_line() {
     );
     quit(&mut s);
 }
+
+fn this_host() -> String {
+    let mut buf = [0u8; 256];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    assert_eq!(rc, 0);
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8(buf[..end].to_vec()).unwrap()
+}
+
+fn link_in_reply(env: Vec<(&str, String)>) -> Session {
+    let mut s = launch(Setup {
+        script: "assistant see `/srv/app/main.rs` now\nend\n",
+        env,
+        ..Setup::default()
+    });
+    s.wait_step(0);
+    s.advance(2, 2);
+    s.wait_for("link written", |s| find(&s.raw, b"\x1b]8;").is_some());
+    s
+}
+
+#[test]
+fn over_ssh_a_file_link_names_this_host() {
+    let mut s = link_in_reply(vec![(
+        "SSH_CONNECTION",
+        "10.0.0.1 5 10.0.0.2 22".to_string(),
+    )]);
+    let want = format!("file://{}/srv/app/main.rs", this_host());
+    assert!(
+        find(&s.raw, want.as_bytes()).is_some(),
+        "link with host {want} in {:?}",
+        String::from_utf8_lossy(&tail_after(&s.raw, b"\x1b]8;"))
+    );
+    quit(&mut s);
+}
+
+#[test]
+fn without_ssh_a_file_link_has_no_host() {
+    let mut s = link_in_reply(Vec::new());
+    assert!(find(&s.raw, b"file:///srv/app/main.rs").is_some());
+    quit(&mut s);
+}

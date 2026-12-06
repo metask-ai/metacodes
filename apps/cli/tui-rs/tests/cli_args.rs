@@ -1,3 +1,6 @@
+#[cfg(feature = "kernel")]
+mod kernel_support;
+
 use std::process::Command;
 use std::process::Stdio;
 use std::time::Duration;
@@ -5,11 +8,15 @@ use std::time::Instant;
 
 fn run(args: &[&str]) -> (i32, String, String) {
     let home = tempfile::tempdir().expect("home");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_metacodes-tui"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_metacodes-tui"));
+    command
         .args(args)
         .env_clear()
         .env("HOME", home.path())
-        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("PATH", std::env::var("PATH").unwrap_or_default());
+    #[cfg(feature = "kernel")]
+    command.envs(kernel_support::bundle_tools_env());
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

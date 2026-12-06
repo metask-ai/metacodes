@@ -40,7 +40,9 @@ fn kernel_spawn(
         cols: 80,
         rows: 24,
         answers: Default::default(),
-        env: vec![(MARKS_ENV.to_string(), "1".to_string())],
+        env: std::iter::once((MARKS_ENV.to_string(), "1".to_string()))
+            .chain(kernel_support::bundle_tools_env())
+            .collect(),
     }
 }
 
@@ -218,4 +220,90 @@ fn clear_starts_a_new_kernel_session() {
     let texts = kernel_support::user_texts(&bodies[1]);
     assert!(texts.iter().any(|t| t.contains("mango")), "{texts:#?}");
     assert!(!texts.iter().any(|t| t.contains("pineapple")), "{texts:#?}");
+}
+
+fn bin_layout(with_rg: bool) -> (tempfile::TempDir, String) {
+    let layout = tempfile::tempdir().expect("layout");
+    let bin = layout.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let program = bin.join("metacodes-tui");
+    std::fs::copy(BIN, &program).expect("copy tui");
+    let bundle = kernel_support::bundle_bin();
+    let mut tools = vec!["metacodes-fs-helper"];
+    if with_rg {
+        tools.push("rg");
+    }
+    for tool in tools {
+        std::fs::copy(bundle.join(tool), bin.join(tool)).expect("copy tool");
+    }
+    (layout, program.display().to_string())
+}
+
+#[test]
+fn a_tui_in_the_bin_directory_finds_the_bundled_rg_without_path() {
+    let (_layout, program) = bin_layout(true);
+    let state = tempfile::tempdir().expect("state");
+    let dir = tempfile::tempdir().expect("workspace");
+    let workspace = dir.path().canonicalize().expect("canonical");
+    std::fs::write(workspace.join("hay.txt"), "needle-in-hay\n").expect("hay");
+    let provider = MockProvider::start(vec![
+        Step::Tool(
+            "Grep".into(),
+            json!({"pattern": "needle-in-hay", "path": workspace.display().to_string()}),
+        ),
+        Step::Text("找完了。".into()),
+    ]);
+    let mut spec = kernel_spawn(&provider, state.path(), None);
+    spec.program = &program;
+    spec.env = vec![
+        (MARKS_ENV.to_string(), "1".to_string()),
+        ("PATH".to_string(), kernel_support::SYSTEM_PATH.to_string()),
+    ];
+    let mut s = Session::start(spec, dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    s.send_slowly(&[b"g", b"o"]);
+    s.wait_for("draft", |s| s.draft_lines().concat() == "go");
+    s.send(ENTER);
+    s.wait_for("final answer", |s| screen_has(s, "⏺ 找完了。"));
+    s.wait_for("run ended", |s| s.status().contains("input"));
+    quit(&mut s);
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 2);
+    let sent = bodies[1]["messages"].to_string();
+    assert!(sent.contains("hay.txt"), "{sent}");
+    assert!(!sent.contains("ripgrep"), "{sent}");
+}
+
+#[test]
+fn without_rg_beside_it_the_start_names_the_missing_ripgrep() {
+    let (_layout, program) = bin_layout(false);
+    let state = tempfile::tempdir().expect("state");
+    let home = tempfile::tempdir().expect("home");
+    let provider = MockProvider::start(Vec::new());
+    let out = std::process::Command::new(&program)
+        .args([
+            "--provider",
+            "anthropic",
+            "--base-url",
+            &provider.url,
+            "--model",
+            "mock-model",
+            "--api-key",
+            "test-key",
+            "--state-dir",
+            &state.path().display().to_string(),
+        ])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", kernel_support::SYSTEM_PATH)
+        .env("TERM", "dumb")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("ToolDependencyUnavailable") && err.contains("ripgrep"),
+        "{err}"
+    );
+    assert!(provider.bodies().is_empty());
 }
