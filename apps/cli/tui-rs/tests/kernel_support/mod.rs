@@ -37,6 +37,7 @@ pub enum Step {
     Status(u16, String),
     StatusWith(u16, String, String),
     Cut(String),
+    After(std::time::Duration, Box<Step>),
 }
 
 pub struct MockProvider {
@@ -134,7 +135,15 @@ fn serve(
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| Step::Text("script exhausted".into()));
+        let step = match step {
+            Step::After(delay, step) => {
+                std::thread::sleep(delay);
+                *step
+            }
+            step => step,
+        };
         match step {
+            Step::After(..) => {}
             Step::Text(text) => write_sse(&mut writer, &text_events(index, &text)),
             Step::Tool(name, input) => {
                 write_sse(&mut writer, &tool_events(index, &[(name, input)]))

@@ -4,6 +4,7 @@ mod kernel_support;
 
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 use std::time::Instant;
 
 use kernel_support::Head;
@@ -1072,21 +1073,29 @@ fn deepseek_answering(steps: Vec<Step>) -> Started {
     boot.start()
 }
 
-fn failed_turn_notice(s: &mut Started) -> String {
+fn started_state(s: &mut Started) -> metacodes_tui::app::UiState {
+    let info = s.kernel().session_info();
+    let mut state = metacodes_tui::app::UiState::new(info, 100, 30);
+    state.state_root = Some(s.boot.sandbox.state.clone());
+    state.failure_route = s.kernel().failure_route();
+    state
+}
+
+fn notice_after_a_turn(s: &mut Started, state: &mut metacodes_tui::app::UiState) -> String {
     use metacodes_tui::app::Event;
-    use metacodes_tui::app::UiState;
     let before = s.inbox.seen.len();
     s.kernel().run_input("hello").expect("run");
     s.inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
-    let info = s.kernel().session_info();
-    let mut state = UiState::new(info, 100, 30);
-    state.state_root = Some(s.boot.sandbox.state.clone());
-    state.failure_route = s.kernel().failure_route();
     for msg in s.inbox.seen[before..].iter().cloned() {
         let now = state.clock;
-        metacodes_tui::app::dispatch(&mut state, Event::Kernel(msg), now);
+        metacodes_tui::app::dispatch(state, Event::Kernel(msg), now);
     }
     state.transcript.cells().last().unwrap().text.clone()
+}
+
+fn failed_turn_notice(s: &mut Started) -> String {
+    let mut state = started_state(s);
+    notice_after_a_turn(s, &mut state)
 }
 
 const GENERIC_NEXT: &str = "Retry with /retry, or switch models or compact the context first.";
@@ -1109,6 +1118,61 @@ fn a_rejected_key_names_its_variable_and_the_env_file_to_check() {
             "{text}"
         );
         assert!(!text.contains("sk-shell-deepseek-5555"), "{text}");
+    });
+}
+
+#[test]
+fn a_rejected_key_after_a_model_switch_names_the_provider_switched_to() {
+    use metacodes_tui::app::Event;
+    locked(|| {
+        let mut boot = Boot::new()
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .env("RELAY_API_KEY", "sk-shell-relay-6666");
+        boot.provider = MockProvider::start(vec![Step::Status(
+            401,
+            r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#.into(),
+        )]);
+        let origin = boot.provider.origin();
+        boot.flags.provider = Some("deepseek".into());
+        boot.flags.model = Some("deepseek-v4-pro".into());
+        boot.flags.channel = Some("anthropic".into());
+        boot.flags.base_url = Some(origin.clone());
+        let config = json!({"custom_providers": {"relay": {
+            "display_name": "House relay",
+            "env_aliases": [{"name": "RELAY_API_KEY", "kind": "api_key", "canonical": true}],
+            "channels": [{"id": "primary", "base_url": origin, "protocol": {"wire": "anthropic_messages"}}],
+            "models": [{"request_model_id": "relay-pro"}]
+        }}});
+        let mut s = boot.file("config.json", &config.to_string()).start();
+        let mut state = started_state(&mut s);
+        assert_eq!(
+            state.failure_route.as_ref().map(|r| r.name.as_str()),
+            Some("DeepSeek")
+        );
+        let offer = s.offers("relay").into_iter().next().expect("relay offer");
+        let commit = Commit {
+            offer_id: offer["offer_id"].as_str().unwrap().to_string(),
+            revision: offer["revision"].as_u64().unwrap_or(0),
+            display_name: "relay-pro".into(),
+            controls: Vec::new(),
+            scope: Scope::Session,
+            via: None,
+        };
+        let result = s
+            .kernel()
+            .select_offer(&commit)
+            .map(|()| metacodes_tui::app::calls::bound_route(s.kernel()));
+        let now = state.clock;
+        metacodes_tui::app::dispatch(&mut state, Event::ModelSelected { commit, result }, now);
+        let env = s.boot.sandbox.state.join(".env");
+        let text = notice_after_a_turn(&mut s, &mut state);
+        assert!(
+            text.ends_with(&format!(
+                "\nHouse relay rejected the API key. Check RELAY_API_KEY in {} or your shell, then restart.",
+                env.display()
+            )),
+            "{text}"
+        );
     });
 }
 
@@ -1174,6 +1238,67 @@ fn a_rejected_metask_key_says_sign_in_again() {
             text.ends_with("\nYour Metask sign-in is no longer valid. Sign in again: /login"),
             "{text}"
         );
+    });
+}
+
+#[test]
+fn a_background_agent_started_before_the_session_is_unbound_sends_nothing_after() {
+    locked(|| {
+        let mut boot = Boot::new()
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .workspace_file("note.txt", "hello\n");
+        let note = boot.sandbox.workspace.join("note.txt");
+        let read = Step::Tool(
+            "Read".into(),
+            json!({"file_path": note.display().to_string()}),
+        );
+        let held = Duration::from_secs(2);
+        boot.provider = MockProvider::start(vec![
+            Step::Tool(
+                "Agent".into(),
+                json!({"description": "look", "prompt": "read the note", "run_in_background": true}),
+            ),
+            Step::After(held, Box::new(read.clone())),
+            Step::After(held, Box::new(read)),
+        ]);
+        boot.flags.provider = Some("deepseek".into());
+        boot.flags.model = Some("deepseek-v4-pro".into());
+        boot.flags.channel = Some("anthropic".into());
+        boot.flags.base_url = Some(boot.provider.origin());
+        let mut s = boot.start();
+        s.kernel().run_input("start a helper").expect("run");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while s.boot.provider.bodies().len() < 3 {
+            assert!(Instant::now() < deadline, "{:#?}", s.boot.provider.bodies());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        s.kernel().mark_unbound("No model is set up now.");
+        std::thread::sleep(held + Duration::from_secs(2));
+        let sent: Vec<String> = s
+            .boot
+            .provider
+            .bodies()
+            .iter()
+            .map(|b| {
+                let last =
+                    &b["messages"].as_array().unwrap()[b["messages"].as_array().unwrap().len() - 1];
+                format!(
+                    "{} | {}",
+                    b["system"]
+                        .as_str()
+                        .unwrap_or("")
+                        .chars()
+                        .take(40)
+                        .collect::<String>(),
+                    last["content"]
+                        .to_string()
+                        .chars()
+                        .take(160)
+                        .collect::<String>()
+                )
+            })
+            .collect();
+        assert_eq!(sent.len(), 3, "{sent:#?}");
     });
 }
 

@@ -938,6 +938,26 @@ impl RealKernel {
         result
     }
 
+    fn cancel_running_agents(&mut self) {
+        let (Some(list), Some(cancel)) = (self.api.jobs().list(), self.api.jobs().cancel()) else {
+            return;
+        };
+        let Ok(text) = self.json_call(list, "{}") else {
+            return;
+        };
+        let jobs: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        for job in jobs["agent"].as_array().into_iter().flatten() {
+            if job["status"].as_str() != Some("running") {
+                continue;
+            }
+            let Some(id) = job["id"].as_str() else {
+                continue;
+            };
+            let request = serde_json::json!({"kind": "agent", "id": id}).to_string();
+            let _ = self.json_call(cancel, &request);
+        }
+    }
+
     fn settle_once(&mut self) -> bool {
         if self.is_running() || !self.once.as_ref().is_some_and(|o| o.used) {
             return false;
@@ -1483,6 +1503,7 @@ impl Kernel for RealKernel {
             let _ = self.abort_run();
         }
         self.join_worker();
+        self.cancel_running_agents();
         if let Some(mut route) = self.config.route.take() {
             route.base_url = UNBOUND_BASE_URL.to_string();
             route.key = crate::route::Secret::new(UNBOUND_KEY);
