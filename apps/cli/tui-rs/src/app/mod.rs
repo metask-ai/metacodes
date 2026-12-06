@@ -757,8 +757,12 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             vec![Effect::Redraw]
         }
         Event::TerminalSetupDone(result) => {
+            let kitty = state.kitty;
             let (kind, text) = match result {
-                Ok(text) => (CellKind::CommandResult, text),
+                Ok(text) => (
+                    CellKind::CommandResult,
+                    crate::commands::terminal_setup::adapt(&text, kitty),
+                ),
                 Err(text) => (CellKind::ResultDanger, text),
             };
             let text = text.trim_end_matches('\n');

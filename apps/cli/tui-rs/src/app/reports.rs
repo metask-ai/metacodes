@@ -55,6 +55,7 @@ pub enum Purpose {
     LogoutVariables(String),
     KeyShadow(String),
     AliasList,
+    McpReconnectWhy(String),
     AliasUse(String),
     TeamworkStatus(String),
     TeamworkPrepared,
@@ -587,7 +588,18 @@ pub fn mcp_report(configuration: &str, describe: Option<&str>, state_root: &str)
             ],
         };
         out.line(line);
-        out.line(vec![s("      "), dim(str_of(server, "origin_path"))]);
+        let log = std::path::Path::new(state_root)
+            .join("logs/mcp")
+            .join(format!("{name}.log"));
+        let log = if !state_root.is_empty() && log.is_file() {
+            format!("  log: {}", log.display())
+        } else {
+            String::new()
+        };
+        out.line(vec![
+            s("      "),
+            dim(format!("{}{log}", str_of(server, "origin_path"))),
+        ]);
     }
     for p in &pending {
         let name = str_of(p, "name");
@@ -627,6 +639,24 @@ pub fn mcp_report(configuration: &str, describe: Option<&str>, state_root: &str)
         ]);
     }
     out
+}
+
+pub fn mcp_not_configured(config: &Value, name: &str, state_root: &str) -> String {
+    let pending = config["pending"]
+        .as_array()
+        .and_then(|a| a.iter().find(|p| str_of(p, "name") == name));
+    if let Some(p) = pending {
+        if str_of(p, "reason") == "rejected" {
+            return format!("'{name}' is rejected by disabledMcpjsonServers.");
+        }
+        return format!(
+            "'{name}' is a project server awaiting approval; add \"{name}\" to \"enabledMcpjsonServers\" in {state_root}/config.json, then reconnect."
+        );
+    }
+    if strings(config, "disabled").iter().any(|d| d == name) {
+        return format!("'{name}' is disabled in the MCP configuration.");
+    }
+    format!("No MCP server named '{name}' is configured (see /mcp; `metacodes mcp add` adds one).")
 }
 
 pub fn short_tokens(tokens: u64) -> String {
@@ -917,12 +947,36 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                 CellKind::CommandResult,
                 "MCP servers are still connecting (see /mcp).",
             ),
+            Err(err) if err.starts_with("InvalidArgument") && server.is_some() => {
+                let request = serde_json::json!({ "workspace_root": state.info.cwd }).to_string();
+                vec![ask(
+                    Purpose::McpReconnectWhy(server.unwrap_or_default()),
+                    Slot::McpConfiguration,
+                    request,
+                )]
+            }
             Err(err) => say(
                 state,
                 CellKind::ResultDanger,
                 &format!("reconnect failed: {err}"),
             ),
         },
+        Purpose::McpReconnectWhy(name) => {
+            let config: Value = json
+                .ok()
+                .and_then(|j| serde_json::from_str(&j).ok())
+                .unwrap_or(Value::Null);
+            let root = state
+                .state_root
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            say(
+                state,
+                CellKind::CommandResult,
+                &mcp_not_configured(&config, &name, &root),
+            )
+        }
         Purpose::Effort(level) => match json {
             Ok(_) => {
                 state.effort = level.clone();

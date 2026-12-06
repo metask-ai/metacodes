@@ -410,6 +410,58 @@ fn mcp_lists_configured_servers_with_their_state() {
 }
 
 #[test]
+fn mcp_names_why_a_reconnect_target_is_refused_and_shows_unloaded_servers() {
+    let mut d = driver("");
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join("logs/mcp")).unwrap();
+    std::fs::write(home.path().join("logs/mcp/files.log"), "started\n").unwrap();
+    let root = home.path().display().to_string();
+    d.state.state_root = Some(home.path().to_path_buf());
+    d.kernel.json.insert(
+        Slot::McpConfiguration,
+        Ok(r#"{"servers":[{"name":"files","origin":"config","origin_label":"metacodes config","origin_path":"/st/config.json"}],"pending":[{"name":"proj","origin_path":"/p/.mcp.json","reason":"needs_approval"},{"name":"bad","origin_path":"/p/.mcp.json","reason":"rejected"}],"disabled":["old"],"problems":[]}"#.into()),
+    );
+    d.kernel.json.insert(
+        Slot::McpDescribe,
+        Ok(r#"{"configured":{"state":"ready","servers":[{"name":"files","state":"not_loaded","detail":"","tool_count":0}]}}"#.into()),
+    );
+    send(&mut d, "/mcp");
+    let text = last(&d).1;
+    assert!(
+        text.contains(&format!("  ○ files  not connected (/mcp reconnect)  (metacodes config)\n      /st/config.json  log: {root}/logs/mcp/files.log\n")),
+        "{text}"
+    );
+    d.kernel.json.insert(
+        Slot::McpConnect,
+        Err(r#"InvalidArgument: unknown server"#.into()),
+    );
+    for (name, said) in [
+        (
+            "nope",
+            "No MCP server named 'nope' is configured (see /mcp; `metacodes mcp add` adds one)."
+                .to_string(),
+        ),
+        (
+            "proj",
+            format!(
+                "'proj' is a project server awaiting approval; add \"proj\" to \"enabledMcpjsonServers\" in {root}/config.json, then reconnect."
+            ),
+        ),
+        (
+            "bad",
+            "'bad' is rejected by disabledMcpjsonServers.".to_string(),
+        ),
+        (
+            "old",
+            "'old' is disabled in the MCP configuration.".to_string(),
+        ),
+    ] {
+        send(&mut d, &format!("/mcp reconnect {name}"));
+        assert_eq!(last(&d).1, said);
+    }
+}
+
+#[test]
 fn doctor_reports_the_local_setup() {
     let mut d = driver("");
     d.state.transcript_on = true;
@@ -999,4 +1051,79 @@ fn alias_pins_floats_uses_and_removes_routes_in_config_json() {
     assert!(doc["aliases"].get("work").is_none());
     send(&mut d, "/alias frob");
     assert!(last(&d).1.starts_with("usage:\n  /alias "));
+}
+
+#[test]
+fn resume_lists_at_most_ten_sessions() {
+    let mut d = driver("");
+    let sessions: Vec<serde_json::Value> = (1..=12)
+        .map(|i| serde_json::json!({"session_id": format!("s-{i:02}"), "title": format!("t{i}")}))
+        .collect();
+    let json = serde_json::json!({ "sessions": sessions }).to_string();
+    metacodes_tui::app::sessions::listed(&mut d.state, "", &json);
+    let cell = d.state.transcript.cells().last().unwrap();
+    let text: String = cell
+        .lines
+        .iter()
+        .map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.to_string())
+                .collect::<String>()
+                + "\n"
+        })
+        .collect();
+    assert!(text.contains("10) "), "{text}");
+    assert!(!text.contains("11) "), "{text}");
+}
+
+#[test]
+fn a_skill_steps_from_name_only_to_user_only() {
+    use metacodes_tui::app::skills::SkillState;
+    let mut state = SkillState::On;
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        state = state.next();
+        seen.push(state.label());
+    }
+    assert_eq!(seen, ["name-only", "user-only", "off", "on"]);
+}
+
+#[test]
+fn add_dir_expands_a_home_relative_path() {
+    let home = std::env::var("HOME").expect("HOME");
+    let want = std::fs::canonicalize(&home).unwrap().display().to_string();
+    assert_eq!(
+        metacodes_tui::commands::add_dir::resolve("/nowhere", "~/"),
+        want
+    );
+    assert_eq!(
+        metacodes_tui::commands::add_dir::resolve("/nowhere", "~/."),
+        want
+    );
+}
+
+#[test]
+fn terminal_setup_reads_like_the_in_session_command() {
+    use metacodes_tui::commands::terminal_setup::adapt;
+    let other = "Terminal: WezTerm. metacodes has no setup for it.\nTo get a newline from Shift+Enter, bind it.\nUntil then, end a line with \\ and press Enter for a newline.\n";
+    assert_eq!(
+        adapt(other, true),
+        "Terminal: WezTerm. metacodes turns its keyboard protocol on for this terminal, so Shift+Enter already inserts a newline. Nothing to set up.\n"
+    );
+    assert_eq!(adapt(other, false), other);
+    assert_eq!(
+        adapt(
+            "Terminal: not recognized (TERM_PROGRAM is not set). metacodes has no setup for it.\n",
+            true
+        ),
+        "Terminal: not named (TERM_PROGRAM is not set). metacodes turns its keyboard protocol on for this terminal, so Shift+Enter already inserts a newline. Nothing to set up.\n"
+    );
+    assert_eq!(
+        adapt(
+            "Mapped Shift+Enter. Undo with metacodes terminal-setup --restore.\n",
+            true
+        ),
+        "Mapped Shift+Enter. Undo with /terminal-setup restore (or metacodes terminal-setup --restore).\n"
+    );
 }

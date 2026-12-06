@@ -29,7 +29,7 @@ mod retry;
 mod skills_cmd;
 mod status;
 pub mod teamwork;
-mod terminal_setup;
+pub mod terminal_setup;
 mod theme;
 mod transcript;
 

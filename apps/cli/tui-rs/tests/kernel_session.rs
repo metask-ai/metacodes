@@ -245,3 +245,29 @@ fn the_provider_list_names_the_key_variables_logout_reports() {
         assert!(names.iter().any(|n| n == "MOONSHOT_API_KEY"), "{names:?}");
     });
 }
+
+#[test]
+fn reconnecting_an_unknown_mcp_server_is_an_invalid_argument() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![]);
+        let (mut kernel, _inbox) = cli_kernel(&sandbox, &provider);
+        let root = sandbox.workspace.display().to_string();
+        let request = serde_json::json!({"workspace_root": root, "cwd": root, "server": "nope"});
+        let mut last = String::new();
+        for _ in 0..50 {
+            match kernel.call(&Call::Json(Slot::McpConnect, request.to_string())) {
+                Err(err) if err.starts_with("Busy") => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    last = err;
+                }
+                Err(err) => {
+                    last = err;
+                    break;
+                }
+                Ok(reply) => panic!("{reply:?}"),
+            }
+        }
+        assert!(last.starts_with("InvalidArgument"), "{last}");
+    });
+}

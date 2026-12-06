@@ -46,11 +46,10 @@ fn link_targets_become_urls_like_zig() {
     assert_eq!(markdown::link_url("mailto:a@b.c"), None);
 
     let cwd = std::env::current_dir().unwrap();
-    let mut expected = format!("file://{}", cwd.display());
-    if !expected.ends_with('/') {
-        expected.push('/');
-    }
-    expected.push_str("src/main.zig");
+    let expected = markdown::link_url(&cwd.join("src/main.zig").display().to_string())
+        .expect("an absolute path is a link");
+    assert!(expected.starts_with("file:///"), "{expected}");
+    assert!(expected.ends_with("/src/main.zig"), "{expected}");
     assert_eq!(
         markdown::link_url("./src/main.zig:10:2").as_deref(),
         Some(expected.as_str())

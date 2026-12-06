@@ -4,7 +4,7 @@ use std::time::Instant;
 use crossterm::event::KeyEvent;
 
 pub const QUIET: Duration = Duration::from_millis(400);
-pub const PASTE_GAP: Duration = Duration::from_millis(8);
+pub const PASTE_GAP: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timing {

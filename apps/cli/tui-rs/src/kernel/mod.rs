@@ -364,6 +364,8 @@ pub trait Kernel {
 
 pub const CLI_BIN_ENV: &str = "METACODES_TUI_CLI";
 
+pub const CLI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 pub fn run_cli<K: Kernel + ?Sized>(
     kernel: &mut K,
     args: &[String],
@@ -382,7 +384,27 @@ pub fn run_cli<K: Kernel + ?Sized>(
     let child = kernel
         .spawn(&mut command)
         .map_err(|e| format!("{}: {e}", program.to_string_lossy()))?;
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let output = match rx.recv_timeout(CLI_TIMEOUT) {
+        Ok(output) => output.map_err(|e| e.to_string())?,
+        Err(_) => {
+            if let Ok(pid) = libc::pid_t::try_from(pid) {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+            return Err(format!(
+                "{} {} did not finish in {} s",
+                program.to_string_lossy(),
+                args.join(" "),
+                CLI_TIMEOUT.as_secs()
+            ));
+        }
+    };
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     if output.status.success() {

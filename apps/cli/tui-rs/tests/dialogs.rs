@@ -115,7 +115,8 @@ fn gate_holds_a_key_until_the_paste_gap_passes_and_a_burst_is_no_answer() {
     let y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
     assert_eq!(gate.key(y, t0 + ms(500)), Admit::Held);
     assert_eq!(gate.release(t0 + ms(505)), None);
-    assert_eq!(gate.release(t0 + ms(510)), Some(y));
+    assert_eq!(gate.release(t0 + ms(510)), None);
+    assert_eq!(gate.release(t0 + ms(511)), Some(y));
     assert_eq!(gate.key(y, t0 + ms(600)), Admit::Held);
     assert_eq!(gate.key(y, t0 + ms(603)), Admit::Burst);
     assert!(!gate.is_open());
@@ -608,4 +609,47 @@ fn ask_paste_goes_into_the_free_text_answer_only() {
         panic!()
     };
     assert_eq!(a.states[0].other, "two lines");
+}
+
+#[test]
+fn arguments_fold_only_past_ten_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    for (n, folds) in [(10, false), (11, true)] {
+        let script = format!("user q\npermission Bash {}\nend\n", long_args(n));
+        let mut d = permission_driver(dir.path(), &script);
+        d.advance(2);
+        let text = dialog_text(&d).join("\n");
+        assert_eq!(
+            text.contains(&format!("tab to show all {n} lines")),
+            folds,
+            "{text}"
+        );
+        assert!(text.contains("line 10"), "{text}");
+        assert!(!text.contains("line 11"), "{text}");
+    }
+}
+
+#[test]
+fn resizing_the_window_closes_the_gate_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = permission_driver(
+        dir.path(),
+        "user q\npermission Bash {\"command\":\"ls\"}\nend\n",
+    );
+    d.state.answer_timing = Timing::INTERACTIVE;
+    d.advance(2);
+    advance_clock(&mut d, ms(450));
+    d.event(Event::Resize(100, 30));
+    d.event(key(KeyCode::Char('y')));
+    advance_clock(&mut d, ms(20));
+    d.event(Event::Tick);
+    assert!(
+        d.state.dialog.is_some(),
+        "the resize reopened the quiet wait"
+    );
+    advance_clock(&mut d, ms(450));
+    d.event(key(KeyCode::Char('y')));
+    advance_clock(&mut d, ms(20));
+    d.event(Event::Tick);
+    assert!(d.state.dialog.is_none());
 }
