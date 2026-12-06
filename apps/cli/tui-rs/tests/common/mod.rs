@@ -360,6 +360,10 @@ impl Session {
         }
     }
 
+    pub fn pid(&self) -> Option<u32> {
+        self.child.process_id()
+    }
+
     pub fn termios_lflag(&self) -> Option<libc::tcflag_t> {
         let fd = self.master.as_raw_fd()?;
         let mut t: libc::termios = unsafe { std::mem::zeroed() };
@@ -387,6 +391,9 @@ impl Session {
     pub fn draft_lines(&self) -> Vec<String> {
         let lines = self.lines();
         let (a, b) = self.input_rows();
+        if a > b {
+            return Vec::new();
+        }
         lines[a..b]
             .iter()
             .map(|l| l.chars().skip(2).collect::<String>())
@@ -453,6 +460,7 @@ pub struct Driver {
     pub kernel: metacodes_tui::kernel::fake::FakeKernel,
     pub inbox: std::sync::Arc<std::sync::Mutex<Vec<metacodes_tui::kernel::KernelMsg>>>,
     pub quit: bool,
+    pub terminal: Vec<metacodes_tui::app::Effect>,
 }
 
 impl Driver {
@@ -479,6 +487,7 @@ impl Driver {
             kernel,
             inbox,
             quit: false,
+            terminal: Vec::new(),
         }
     }
 
@@ -667,6 +676,9 @@ impl Driver {
                     self.apply(fx);
                 }
                 Effect::Quit => self.quit = true,
+                Effect::Suspend | Effect::ExternalEdit { .. } | Effect::CopySelection(_) => {
+                    self.terminal.push(effect)
+                }
                 Effect::Redraw
                 | Effect::RedrawNow
                 | Effect::ClearAndRedraw

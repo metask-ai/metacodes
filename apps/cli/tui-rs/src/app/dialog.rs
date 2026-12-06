@@ -22,6 +22,7 @@ pub enum DialogOutcome {
     Pending,
     Refused,
     Done(UiResponse),
+    EditNote(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +105,13 @@ impl Dialog {
     pub fn paste(&mut self, text: &str) -> bool {
         match self {
             Dialog::Ask(d) => d.paste(text),
+            Dialog::Permission(_) => false,
+        }
+    }
+
+    pub fn set_note(&mut self, edited: &str) -> bool {
+        match self {
+            Dialog::Ask(d) => d.set_note(edited),
             Dialog::Permission(_) => false,
         }
     }
@@ -520,6 +528,24 @@ impl AskDialog {
         false
     }
 
+    pub fn set_note(&mut self, edited: &str) -> bool {
+        if self.on_submit() {
+            return false;
+        }
+        let st = &mut self.states[self.view];
+        if !st.editing_note {
+            return false;
+        }
+        let line = edited.split('\n').next().unwrap_or("");
+        match st.notes.get_mut(st.selected) {
+            Some(note) => {
+                *note = line.to_string();
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn paste(&mut self, text: &str) -> bool {
         let mut typed = false;
         for c in text.chars() {
@@ -578,6 +604,11 @@ impl AskDialog {
         let nq = self.questions.len();
         let st = &mut self.states[self.view];
         if st.editing_note {
+            if ctrl && key.code == KeyCode::Char('g') {
+                return DialogOutcome::EditNote(
+                    st.notes.get(st.selected).cloned().unwrap_or_default(),
+                );
+            }
             match key.code {
                 KeyCode::Enter | KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right => {
                     st.editing_note = false;

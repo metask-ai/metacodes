@@ -99,11 +99,10 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
             ));
             return vec![Effect::Redraw];
         }
-        state.push_result(&format!(
-            "Opening an editor from the full-screen view is not available in this build yet. File is at:\n  {}",
-            path.display()
-        ));
-        return vec![Effect::Redraw];
+        return vec![Effect::ExternalEdit {
+            target: crate::app::terminal::EditTarget::Memory(path),
+            text: String::new(),
+        }];
     }
     listing(home.as_deref(), &cwd).push(state)
 }

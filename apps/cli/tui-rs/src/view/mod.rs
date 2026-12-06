@@ -156,6 +156,42 @@ pub fn render(state: &UiState, frame: &mut Frame) {
     let area = frame.area();
     theme::apply(frame.buffer_mut(), area, state.theme.look);
     hyperlink::apply(frame.buffer_mut(), state.hyperlinks);
+    if let Some(sel) = &state.selection {
+        let buf = frame.buffer_mut();
+        for row in area.top()..area.bottom() {
+            for col in area.left()..area.right() {
+                if sel.contains(col, row) {
+                    let cell = &mut buf[(col, row)];
+                    cell.modifier.insert(ratatui::style::Modifier::REVERSED);
+                }
+            }
+        }
+    }
+}
+
+pub fn complex_emoji(symbol: &str) -> bool {
+    symbol.chars().count() > 1
+        && symbol
+            .chars()
+            .any(|c| matches!(c as u32, 0x200D | 0xFE0F | 0x1F3FB..=0x1F3FF | 0x1F1E6..=0x1F1FF))
+}
+
+pub fn complex_rows(buf: &ratatui::buffer::Buffer) -> Vec<(u16, String)> {
+    let area = buf.area;
+    let mut rows = Vec::new();
+    for row in area.top()..area.bottom() {
+        let mut text = String::new();
+        let mut complex = false;
+        for col in area.left()..area.right() {
+            let symbol = buf[(col, row)].symbol();
+            complex |= complex_emoji(symbol);
+            text.push_str(symbol);
+        }
+        if complex {
+            rows.push((row, text));
+        }
+    }
+    rows
 }
 
 fn render_body(state: &UiState, frame: &mut Frame) {

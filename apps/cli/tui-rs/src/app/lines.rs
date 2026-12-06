@@ -285,12 +285,7 @@ impl<'a, K: Kernel> LineMode<'a, K> {
     }
 
     fn submit(&mut self, text: String, recv: &mut dyn FnMut(Duration) -> Recv) -> bool {
-        let mut pending = Pending {
-            dirty: false,
-            urgent: false,
-            clear: false,
-            quit: false,
-        };
+        let mut pending = Pending::default();
         let fx = super::submit(self.state, text);
         super::run::apply_all(self.state, fx, self.kernel, &mut pending);
         loop {

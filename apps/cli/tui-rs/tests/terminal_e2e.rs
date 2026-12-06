@@ -1,0 +1,386 @@
+mod common;
+
+use std::path::Path;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use common::*;
+
+const MOUSE_ON: &[u8] = b"\x1b[?1002h\x1b[?1006h";
+const MOUSE_OFF: &[u8] = b"\x1b[?1006l\x1b[?1002l";
+const ALT_ON: &[u8] = b"\x1b[?1049h";
+const ALT_OFF: &[u8] = b"\x1b[?1049l";
+const KITTY_PUSH: &[u8] = b"\x1b[>1u";
+const KITTY_ASK: &[u8] = b"\x1b[?u";
+const CTRL_Z: &[u8] = b"\x1a";
+const CTRL_G: &[u8] = b"\x07";
+
+struct Setup<'a> {
+    script: &'a str,
+    env: Vec<(&'a str, String)>,
+    answers: Answers,
+    config: Option<&'a str>,
+    editor: Option<&'a str>,
+}
+
+impl Default for Setup<'_> {
+    fn default() -> Self {
+        Self {
+            script: "await-input\nassistant hello\nend\n",
+            env: Vec::new(),
+            answers: Answers::default(),
+            config: None,
+            editor: None,
+        }
+    }
+}
+
+fn launch(setup: Setup<'_>) -> Session {
+    let (mut spec, dir) = Spawn::demo(setup.script, 80, 24);
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    if let Some(config) = setup.config {
+        std::fs::write(state.join("config.json"), config).unwrap();
+    }
+    spec.args.push("--state-dir".into());
+    spec.args.push(state.to_string_lossy().into_owned());
+    spec.answers = setup.answers;
+    spec.env
+        .push(("TMPDIR".into(), dir.path().to_string_lossy().into_owned()));
+    if let Some(body) = setup.editor {
+        let path = dir.path().join("editor.sh");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        spec.env
+            .push(("EDITOR".into(), path.to_string_lossy().into_owned()));
+    }
+    for (k, v) in setup.env {
+        spec.env.push((k.to_string(), v));
+    }
+    Session::start(spec, dir)
+}
+
+fn ready(s: &mut Session) {
+    s.wait_for("first frame", |s| s.first_frame_at.is_some());
+    s.wait_for("placeholder", |s| s.draft_lines() == [""]);
+}
+
+fn type_draft(s: &mut Session, text: &str) {
+    s.send(text.as_bytes());
+    let want = text.to_string();
+    s.wait_for("draft", move |s| s.draft_lines() == [want.clone()]);
+}
+
+fn quit(s: &mut Session) {
+    for _ in 0..4 {
+        s.send(CTRL_C);
+        s.settle(Duration::from_millis(60));
+        if s.try_wait_for(Duration::from_millis(100), |s| {
+            find(&s.raw, b"\x1b[?1049l").is_some()
+                && s.count(b"\x1b[?1049l") >= s.count(b"\x1b[?1049h")
+        }) {
+            break;
+        }
+    }
+    s.wait_exit();
+}
+
+fn columns(line: &str, from: usize, to: usize) -> String {
+    let mut out = String::new();
+    let mut col = 0;
+    for c in line.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if col >= from && col <= to {
+            out.push(c);
+        }
+        col += w;
+    }
+    out
+}
+
+fn tail_after(raw: &[u8], needle: &[u8]) -> Vec<u8> {
+    match find(raw, needle) {
+        Some(at) => raw[at + needle.len()..].to_vec(),
+        None => Vec::new(),
+    }
+}
+
+#[test]
+fn ctrl_z_hands_the_terminal_back_and_redraws_after_resume() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    type_draft(&mut s, "abc");
+    assert_eq!(s.count(ALT_ON), 1);
+    s.send(CTRL_Z);
+    s.settle(Duration::from_millis(200));
+    if let Some(pid) = s.pid() {
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGCONT);
+        }
+    }
+    s.wait_for("alternate screen entered again", |s| s.count(ALT_ON) == 2);
+    let leave = find(&s.raw, ALT_OFF).expect("left the alternate screen");
+    let back = s
+        .raw
+        .windows(ALT_ON.len())
+        .rposition(|w| w == ALT_ON)
+        .unwrap();
+    assert!(leave < back, "left before coming back");
+    s.wait_for("redrawn with the draft", |s| {
+        s.draft_lines() == ["abc"] && s.lines().iter().any(|l| l.contains("metacodes v"))
+    });
+    let lflag = s.termios_lflag().unwrap();
+    assert_eq!(lflag & libc::ICANON, 0, "raw again after resume");
+    s.send(b"d");
+    s.wait_for("typing still works", |s| s.draft_lines() == ["abcd"]);
+    quit(&mut s);
+}
+
+#[test]
+fn ctrl_g_edits_the_draft_in_the_editor_with_a_private_buffer_file() {
+    let mut s = launch(Setup {
+        editor: Some(
+            "ls -l \"$1\" | cut -c1-10 > \"$(dirname \"$0\")/mode.txt\"\nprintf '%s+edited\\n' \"$(cat \"$1\")\" > \"$1\"",
+        ),
+        ..Setup::default()
+    });
+    ready(&mut s);
+    type_draft(&mut s, "abc");
+    s.send(CTRL_G);
+    s.wait_for("screen taken back", |s| s.count(ALT_ON) == 2);
+    s.wait_for("edited draft", |s| s.draft_lines() == ["abc+edited"]);
+    let dir = s.dir.path().to_path_buf();
+    let mode = std::fs::read_to_string(dir.join("mode.txt")).unwrap();
+    assert_eq!(mode.trim(), "-rw-------");
+    let leftovers: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.to_string_lossy().contains("metacodes-edit-buffer-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    assert_eq!(s.count(ALT_ON), 2, "lent the screen and took it back");
+    s.send(ENTER);
+    s.wait_for("submitted", |s| {
+        s.lines().iter().any(|l| l == "❯ abc+edited")
+    });
+    quit(&mut s);
+}
+
+#[test]
+fn ctrl_g_without_an_editor_leaves_the_draft_alone() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    type_draft(&mut s, "abc");
+    s.send(CTRL_G);
+    s.settle(Duration::from_millis(150));
+    assert_eq!(s.draft_lines(), ["abc"]);
+    assert_eq!(s.count(ALT_ON), 1);
+    quit(&mut s);
+}
+
+fn memory_file(dir: &Path) -> PathBuf {
+    dir.join("CLAUDE.md")
+}
+
+#[test]
+fn memory_edit_opens_the_editor_on_the_slot_file() {
+    let mut s = launch(Setup {
+        editor: Some("printf 'remember this\\n' >> \"$1\""),
+        ..Setup::default()
+    });
+    ready(&mut s);
+    s.send(b"/memory edit project");
+    s.settle(Duration::from_millis(60));
+    s.send(ENTER);
+    s.wait_for("edited note", |s| {
+        s.lines()
+            .iter()
+            .any(|l| l.contains("(restart or /model to reload into context)"))
+    });
+    let body = std::fs::read_to_string(memory_file(s.dir.path())).unwrap();
+    assert_eq!(body, "remember this\n");
+    quit(&mut s);
+}
+
+#[test]
+fn memory_edit_reports_an_editor_that_fails() {
+    let mut s = launch(Setup {
+        editor: Some("exit 3"),
+        ..Setup::default()
+    });
+    ready(&mut s);
+    s.send(b"/memory edit local");
+    s.settle(Duration::from_millis(60));
+    s.send(ENTER);
+    s.wait_for("failure note", |s| {
+        s.lines()
+            .iter()
+            .any(|l| l.contains("editor exited non-zero (rc=768); file is at:"))
+    });
+    assert!(s.dir.path().join("CLAUDE.local.md").exists());
+    quit(&mut s);
+}
+
+#[test]
+fn mouse_reporting_stays_off_without_the_config_switch() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    quit(&mut s);
+    assert_eq!(s.count(MOUSE_ON), 0);
+    for env in [
+        vec![("STY", "1.pts".to_string())],
+        vec![("METACODES_NO_MOUSE", "1".to_string())],
+    ] {
+        let mut s = launch(Setup {
+            config: Some(r#"{"mouse": true}"#),
+            env,
+            ..Setup::default()
+        });
+        ready(&mut s);
+        quit(&mut s);
+        assert_eq!(s.count(MOUSE_ON), 0);
+    }
+}
+
+#[test]
+fn mouse_on_scrolls_with_the_wheel_and_copies_a_drag_through_osc52() {
+    let script = format!("{}end\n", stream_script(60));
+    let mut s = launch(Setup {
+        script: &script,
+        config: Some(r#"{"theme": "dark", "mouse": true}"#),
+        env: vec![("SSH_TTY", "/dev/pts/9".to_string())],
+        ..Setup::default()
+    });
+    s.wait_step(0);
+    assert_eq!(s.count(MOUSE_ON), 1);
+    s.advance(63, 63);
+    s.send(b"\x1b[<64;5;5M");
+    s.wait_for("scrolled by the wheel", |s| s.status().contains("scrolled"));
+    s.send(b"\x1b[<65;5;5M\x1b[<65;5;5M\x1b[<65;5;5M");
+    s.wait_for("back at the bottom", |s| s.status().contains("follow"));
+    s.settle(Duration::from_millis(60));
+    let row = columns(&s.lines()[3], 2, 11);
+    s.send(b"\x1b[<0;3;4M\x1b[<32;8;4M\x1b[<32;12;4M\x1b[<0;12;4m");
+    s.wait_for("osc 52", |s| find(&s.raw, b"\x1b]52;c;").is_some());
+    let payload = tail_after(&s.raw, b"\x1b]52;c;");
+    let end = payload.iter().position(|&b| b == 0x07).unwrap();
+    let sent = String::from_utf8(payload[..end].to_vec()).unwrap();
+    assert_eq!(
+        sent,
+        metacodes_tui::term::clipboard::base64(row.trim_end().as_bytes())
+    );
+    s.wait_for("copy notice", |s| {
+        s.lines()
+            .iter()
+            .any(|l| l.ends_with("Sent to the terminal's clipboard"))
+    });
+    s.send(b"x");
+    s.wait_for("notice gone after a key", |s| {
+        !s.lines()
+            .iter()
+            .any(|l| l.contains("Sent to the terminal's clipboard"))
+    });
+    quit(&mut s);
+    let tail = tail_after(&s.raw, b"\x1b]52;c;");
+    assert!(
+        find(&tail, MOUSE_OFF).is_some(),
+        "mouse reporting turned off on exit"
+    );
+}
+
+#[test]
+fn keys_typed_while_the_probe_waits_land_in_the_draft_without_submitting() {
+    let mut s = launch(Setup {
+        answers: Answers {
+            kitty: false,
+            da1: false,
+        },
+        ..Setup::default()
+    });
+    s.send(b"hi\rthere");
+    s.wait_for("first frame", |s| s.first_frame_at.is_some());
+    s.wait_for("typed text kept as a draft", |s| {
+        s.draft_lines() == ["hi", "there"]
+    });
+    assert!(
+        !s.transcript_rows().iter().any(|l| l == "❯ hi"),
+        "{}",
+        s.dump()
+    );
+    quit(&mut s);
+}
+
+#[test]
+fn a_late_probe_answer_is_swallowed_not_typed() {
+    let mut s = launch(Setup {
+        answers: Answers {
+            kitty: false,
+            da1: false,
+        },
+        ..Setup::default()
+    });
+    s.wait_for("query", |s| find(&s.raw, b"\x1b[c").is_some());
+    s.settle(Duration::from_millis(170));
+    assert!(s.first_frame_at.is_none(), "still inside the late tail");
+    s.send(b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c");
+    ready(&mut s);
+    s.settle(Duration::from_millis(100));
+    assert_eq!(s.draft_lines(), [""]);
+    assert!(
+        !s.lines()
+            .iter()
+            .any(|l| l.contains("rgb:") || l.contains("62;22"))
+    );
+    quit(&mut s);
+}
+
+fn keyboard_bytes(env: Vec<(&str, String)>) -> (bool, bool) {
+    let mut s = launch(Setup {
+        env,
+        ..Setup::default()
+    });
+    ready(&mut s);
+    quit(&mut s);
+    (s.count(KITTY_ASK) > 0, s.count(KITTY_PUSH) > 0)
+}
+
+#[test]
+fn keyboard_protocol_is_asked_pushed_or_left_alone_by_terminal() {
+    assert_eq!(keyboard_bytes(Vec::new()), (true, true));
+    assert_eq!(
+        keyboard_bytes(vec![("TERM_PROGRAM", "Apple_Terminal".into())]),
+        (false, false)
+    );
+    assert_eq!(
+        keyboard_bytes(vec![("TERM_PROGRAM", "iTerm.app".into())]),
+        (false, true)
+    );
+    assert_eq!(
+        keyboard_bytes(vec![("METACODES_NO_KEYBOARD_ENHANCEMENT", "1".into())]),
+        (false, false)
+    );
+    assert_eq!(
+        keyboard_bytes(vec![("TERM", "screen-256color".into())]),
+        (false, false)
+    );
+}
+
+#[test]
+fn refused_full_screen_falls_back_to_the_line_prompt() {
+    let (mut spec, dir) = Spawn::demo("await-input\nassistant hello\nend\n", 80, 24);
+    spec.args.push("--pace".into());
+    spec.args.push("instant".into());
+    spec.env
+        .push(("METACODES_TUI_TEST_FAIL_RAW".into(), "1".into()));
+    let mut s = Session::start(spec, dir);
+    s.wait_for("line prompt", |s| s.lines().iter().any(|l| l == ">"));
+    assert_eq!(s.count(ALT_ON), 0);
+    s.send(b"hi\r");
+    s.wait_for("answer", |s| s.lines().iter().any(|l| l.contains("hello")));
+    s.send(b"/exit\r");
+    s.wait_for("goodbye", |s| {
+        s.lines().iter().any(|l| l.contains("Goodbye!"))
+    });
+    assert_eq!(s.wait_exit(), 0);
+}

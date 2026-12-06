@@ -465,6 +465,7 @@ fn urgent_frames_skip_the_merge_window() {
         urgent,
         clear: false,
         quit: false,
+        jobs: Vec::new(),
     };
     let soon = Duration::from_millis(2);
     let later = Duration::from_millis(20);

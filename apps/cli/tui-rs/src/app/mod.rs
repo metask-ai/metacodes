@@ -19,6 +19,7 @@ pub mod skills;
 pub mod splash_play;
 pub mod startup;
 pub mod teamwork;
+pub mod terminal;
 pub mod viewer;
 
 use std::collections::HashMap;
@@ -224,7 +225,13 @@ pub enum Phase {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Key(KeyEvent),
+    Mouse(crossterm::event::MouseEvent),
     Paste(String),
+    Copied(Option<crate::term::clipboard::CopyNotice>),
+    Edited {
+        target: terminal::EditTarget,
+        outcome: terminal::EditOutcome,
+    },
     Resize(u16, u16),
     Tick,
     Kernel(KernelMsg),
@@ -298,6 +305,12 @@ pub enum Effect {
         variant: crate::view::theme::Variant,
     },
     Panic,
+    Suspend,
+    ExternalEdit {
+        target: terminal::EditTarget,
+        text: String,
+    },
+    CopySelection(terminal::Selection),
 }
 
 pub struct UiState {
@@ -375,6 +388,9 @@ pub struct UiState {
     pub kitty: bool,
     pub additional_dirs: Vec<String>,
     pub theme: crate::view::theme::Theme,
+    pub mouse: bool,
+    pub selection: Option<terminal::Selection>,
+    pub copied: Option<crate::term::clipboard::CopyNotice>,
 }
 
 impl UiState {
@@ -454,6 +470,9 @@ impl UiState {
             kitty: false,
             additional_dirs: Vec::new(),
             theme: crate::view::theme::Theme::default(),
+            mouse: false,
+            selection: None,
+            copied: None,
         };
         state.push_banner();
         state
@@ -491,6 +510,8 @@ impl UiState {
     pub fn above_box_notice(&self) -> Option<&'static str> {
         if self.press_active(PressKind::ClearInput) {
             Some("Esc again to clear")
+        } else if let Some(notice) = self.copied.filter(|_| !self.is_generating()) {
+            Some(notice.text())
         } else if self.paste_hint && !self.is_generating() {
             Some("Ctrl+Y to paste deleted text")
         } else {
@@ -563,7 +584,15 @@ pub fn dispatch(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> 
 
 fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> {
     match event {
-        Event::Key(key) => dispatch_key(state, key, now),
+        Event::Key(key) => {
+            if key.kind != KeyEventKind::Release {
+                state.copied = None;
+            }
+            dispatch_key(state, key, now)
+        }
+        Event::Mouse(ev) => terminal::mouse(state, ev),
+        Event::Copied(notice) => terminal::copied(state, notice),
+        Event::Edited { target, outcome } => terminal::edited(state, target, outcome),
         Event::Paste(text) => {
             state.press = None;
             if let Some(dialog) = &mut state.dialog {
@@ -1645,6 +1674,10 @@ fn dialog_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect> {
     };
     match dialog.handle_key(key, cols, rows) {
         DialogOutcome::Pending => vec![Effect::Redraw],
+        DialogOutcome::EditNote(text) => vec![Effect::ExternalEdit {
+            target: terminal::EditTarget::Note,
+            text,
+        }],
         DialogOutcome::Refused => {
             state.gate.close(now);
             vec![Effect::Redraw]
@@ -1765,6 +1798,13 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
         state.ctrl_x = true;
         return Vec::new();
     }
+    if ctrl && key.code == KeyCode::Char('z') {
+        return if cfg!(unix) {
+            vec![Effect::Suspend]
+        } else {
+            Vec::new()
+        };
+    }
     if let Some(help) = &mut state.help_dialog {
         return match help.key(key, state.height as usize) {
             help::Step::None => Vec::new(),
@@ -1815,6 +1855,12 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     let width = state.width;
     let body = state.transcript_height();
     match key.code {
+        KeyCode::Char('g') if ctrl && !state.is_generating() => {
+            return vec![Effect::ExternalEdit {
+                target: terminal::EditTarget::Draft,
+                text: state.composer.text().to_string(),
+            }];
+        }
         KeyCode::Char('l') if ctrl => return vec![Effect::ClearAndRedraw],
         KeyCode::BackTab => {
             if state.is_generating() {

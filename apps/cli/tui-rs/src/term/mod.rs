@@ -1,3 +1,6 @@
+pub mod clipboard;
+pub mod env;
+pub mod input;
 pub mod probe;
 pub mod title;
 
@@ -19,40 +22,73 @@ use crossterm::terminal::LeaveAlternateScreen;
 use crossterm::terminal::disable_raw_mode;
 use crossterm::terminal::enable_raw_mode;
 
+pub const MOUSE_ENABLE: &str = "\x1b[?1002h\x1b[?1006h";
+pub const MOUSE_DISABLE: &str = "\x1b[?1006l\x1b[?1002l";
+pub const FAIL_RAW_ENV: &str = "METACODES_TUI_TEST_FAIL_RAW";
+
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static KITTY: AtomicBool = AtomicBool::new(false);
+static MOUSE: AtomicBool = AtomicBool::new(false);
 
 pub struct TermOptions {
-    pub probe_kitty: bool,
+    pub keyboard: env::KeyboardPolicy,
     pub probe_background: bool,
+    pub mouse: bool,
 }
 
 pub struct TermGuard {
     background: Option<(u8, u8, u8)>,
+    kitty: bool,
+    mouse: bool,
+    startup_text: String,
 }
 
 impl TermGuard {
     pub fn enter(options: TermOptions) -> io::Result<Self> {
         enable_raw_mode()?;
-        let background = if options.probe_background {
-            probe::background(probe::BUDGET)
-        } else {
-            None
+        let ask = probe::Ask {
+            background: options.probe_background,
+            kitty: options.keyboard == env::KeyboardPolicy::Probe,
         };
-        let kitty = options.probe_kitty
-            && crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
+        let answer = probe::run(ask, probe::BUDGET, probe::LATE_TAIL);
+        let kitty = match options.keyboard {
+            env::KeyboardPolicy::Enable => true,
+            env::KeyboardPolicy::Disable => false,
+            env::KeyboardPolicy::Probe => answer.kitty_flags.is_some(),
+        };
+        let guard = Self {
+            background: answer.background,
+            kitty,
+            mouse: options.mouse,
+            startup_text: probe::startup_text(&answer.typed),
+        };
+        if std::env::var_os(FAIL_RAW_ENV).is_some() {
+            let _ = disable_raw_mode();
+            return Err(io::Error::other("raw mode refused for the test"));
+        }
+        guard.engage()?;
+        install_panic_hook();
+        Ok(guard)
+    }
+
+    fn engage(&self) -> io::Result<()> {
+        enable_raw_mode()?;
         let mut out = io::stdout();
+        ACTIVE.store(true, Ordering::SeqCst);
         execute!(out, EnterAlternateScreen, EnableBracketedPaste)?;
-        if kitty {
+        if self.kitty {
             execute!(
                 out,
                 PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
             )?;
         }
-        KITTY.store(kitty, Ordering::SeqCst);
-        ACTIVE.store(true, Ordering::SeqCst);
-        install_panic_hook();
-        Ok(Self { background })
+        KITTY.store(self.kitty, Ordering::SeqCst);
+        if self.mouse {
+            out.write_all(MOUSE_ENABLE.as_bytes())?;
+            out.flush()?;
+        }
+        MOUSE.store(self.mouse, Ordering::SeqCst);
+        Ok(())
     }
 
     pub fn background(&self) -> Option<(u8, u8, u8)> {
@@ -60,7 +96,29 @@ impl TermGuard {
     }
 
     pub fn kitty_enabled(&self) -> bool {
-        KITTY.load(Ordering::SeqCst)
+        self.kitty
+    }
+
+    pub fn mouse_enabled(&self) -> bool {
+        self.mouse
+    }
+
+    pub fn take_startup_text(&mut self) -> String {
+        std::mem::take(&mut self.startup_text)
+    }
+
+    pub fn lend(&self) {
+        restore();
+    }
+
+    pub fn take_back(&self) -> io::Result<()> {
+        self.engage()
+    }
+
+    pub fn suspend(&self) -> io::Result<()> {
+        self.lend();
+        stop_self();
+        self.take_back()
     }
 
     pub fn leave(self) -> io::Result<()> {
@@ -75,12 +133,25 @@ impl Drop for TermGuard {
     }
 }
 
+#[cfg(unix)]
+pub fn stop_self() {
+    unsafe {
+        libc::raise(libc::SIGTSTP);
+    }
+}
+
+#[cfg(not(unix))]
+pub fn stop_self() {}
+
 pub fn restore() {
     if !ACTIVE.swap(false, Ordering::SeqCst) {
         return;
     }
     let mut out = io::stdout();
     let _ = execute!(out, EndSynchronizedUpdate);
+    if MOUSE.swap(false, Ordering::SeqCst) {
+        let _ = out.write_all(MOUSE_DISABLE.as_bytes());
+    }
     if KITTY.swap(false, Ordering::SeqCst) {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
     }

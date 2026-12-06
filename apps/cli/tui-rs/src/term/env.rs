@@ -1,0 +1,186 @@
+pub const NO_KEYBOARD_ENHANCEMENT_ENV: &str = "METACODES_NO_KEYBOARD_ENHANCEMENT";
+pub const NO_MOUSE_ENV: &str = "METACODES_NO_MOUSE";
+pub const SSH_VARIABLES: [&str; 3] = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"];
+
+const KITTY_DENY_TERM_PROGRAMS: [&str; 3] = ["Apple_Terminal", "vscode", "Hyper"];
+const KITTY_TERM_PROGRAMS: [&str; 4] = ["iTerm.app", "WezTerm", "ghostty", "WarpTerminal"];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TerminalEnv {
+    pub term: Option<String>,
+    pub term_program: Option<String>,
+    pub lc_terminal: Option<String>,
+    pub tmux: bool,
+    pub sty: bool,
+    pub zellij: bool,
+    pub ssh: bool,
+    pub no_keyboard_enhancement: bool,
+    pub no_mouse: bool,
+    pub windows: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Multiplexer {
+    None,
+    Tmux,
+    GnuScreen,
+    Zellij,
+    RemoteTmux,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyboardPolicy {
+    Enable,
+    Disable,
+    Probe,
+}
+
+impl TerminalEnv {
+    pub fn from_process() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let non_empty = |name: &str| get(name).is_some_and(|v| !v.is_empty());
+        Self {
+            term: get("TERM"),
+            term_program: get("TERM_PROGRAM"),
+            lc_terminal: get("LC_TERMINAL"),
+            tmux: non_empty("TMUX"),
+            sty: non_empty("STY"),
+            zellij: get("ZELLIJ").is_some(),
+            ssh: SSH_VARIABLES.iter().any(|name| non_empty(name)),
+            no_keyboard_enhancement: get(NO_KEYBOARD_ENHANCEMENT_ENV).is_some(),
+            no_mouse: get(NO_MOUSE_ENV).is_some(),
+            windows: cfg!(windows),
+        }
+    }
+
+    pub fn inner_multiplexer(&self) -> Multiplexer {
+        if self.tmux {
+            return Multiplexer::Tmux;
+        }
+        if self.wrapped_by_gnu_screen() {
+            return Multiplexer::GnuScreen;
+        }
+        if self.zellij {
+            return Multiplexer::Zellij;
+        }
+        if self.term.as_deref().is_some_and(|t| t.starts_with("tmux")) {
+            return Multiplexer::RemoteTmux;
+        }
+        Multiplexer::None
+    }
+
+    pub fn inside_tmux(&self) -> bool {
+        self.inner_multiplexer() == Multiplexer::Tmux
+    }
+
+    pub fn inside_gnu_screen(&self) -> bool {
+        self.inner_multiplexer() == Multiplexer::GnuScreen
+    }
+
+    pub fn wrapped_by_gnu_screen(&self) -> bool {
+        if self.sty {
+            return true;
+        }
+        match &self.term {
+            Some(term) => !self.tmux && term.starts_with("screen"),
+            None => false,
+        }
+    }
+
+    pub fn resolved_term_program(&self) -> Option<&str> {
+        if let Some(program) = self.term_program.as_deref().filter(|p| !p.is_empty()) {
+            return Some(program);
+        }
+        if self.lc_terminal.as_deref() == Some("iTerm2") {
+            return Some("iTerm.app");
+        }
+        None
+    }
+
+    pub fn keyboard_policy(&self) -> KeyboardPolicy {
+        if self.no_keyboard_enhancement || self.windows {
+            return KeyboardPolicy::Disable;
+        }
+        let mux = match self.inner_multiplexer() {
+            Multiplexer::Tmux => MuxClass::Tmux,
+            Multiplexer::None => MuxClass::None,
+            Multiplexer::GnuScreen | Multiplexer::Zellij | Multiplexer::RemoteTmux => {
+                MuxClass::Other
+            }
+        };
+        classify_kitty_keyboard(self.resolved_term_program(), self.term.as_deref(), mux)
+    }
+
+    pub fn mouse_allowed(&self) -> bool {
+        !self.windows && !self.no_mouse && !self.inside_gnu_screen()
+    }
+
+    pub fn copies_natively(&self) -> bool {
+        cfg!(target_os = "macos") && !self.ssh
+    }
+
+    pub fn link_host(&self) -> Option<String> {
+        if self.windows || !self.ssh {
+            return None;
+        }
+        hostname().filter(|h| !h.is_empty() && h.len() <= 255)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MuxClass {
+    None,
+    Tmux,
+    Other,
+}
+
+pub fn classify_kitty_keyboard(
+    term_program: Option<&str>,
+    term: Option<&str>,
+    mux: MuxClass,
+) -> KeyboardPolicy {
+    let Some(term) = term.filter(|t| !t.is_empty() && *t != "dumb") else {
+        return KeyboardPolicy::Disable;
+    };
+    if mux == MuxClass::Tmux {
+        return KeyboardPolicy::Enable;
+    }
+    if kitty_term(term) {
+        return KeyboardPolicy::Enable;
+    }
+    if mux == MuxClass::Other {
+        return KeyboardPolicy::Disable;
+    }
+    if let Some(tp) = term_program {
+        if KITTY_DENY_TERM_PROGRAMS.contains(&tp) {
+            return KeyboardPolicy::Disable;
+        }
+        if KITTY_TERM_PROGRAMS.contains(&tp) {
+            return KeyboardPolicy::Enable;
+        }
+    }
+    KeyboardPolicy::Probe
+}
+
+fn kitty_term(term: &str) -> bool {
+    term.contains("kitty") || term == "xterm-ghostty"
+}
+
+#[cfg(unix)]
+fn hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8(buf[..end].to_vec()).ok()
+}
+
+#[cfg(not(unix))]
+fn hostname() -> Option<String> {
+    None
+}

@@ -235,6 +235,10 @@ impl Transcript {
 
     pub fn page_up(&mut self, width: u16, height: u16) {
         let step = (height as usize).saturating_sub(1).max(1);
+        self.scroll_up_by(width, height, step);
+    }
+
+    pub fn scroll_up_by(&mut self, width: u16, height: u16, step: usize) {
         let top = self.top_index(width, height);
         let next = top.saturating_sub(step);
         if let Some(anchor) = self.anchor_at(width, next) {
@@ -246,10 +250,14 @@ impl Transcript {
     }
 
     pub fn page_down(&mut self, width: u16, height: u16) {
+        let step = (height as usize).saturating_sub(1).max(1);
+        self.scroll_down_by(width, height, step);
+    }
+
+    pub fn scroll_down_by(&mut self, width: u16, height: u16, step: usize) {
         if self.anchor.is_none() {
             return;
         }
-        let step = (height as usize).saturating_sub(1).max(1);
         let total = self.total_lines(width);
         let bottom_top = total.saturating_sub(height as usize);
         let next = self.top_index(width, height) + step;

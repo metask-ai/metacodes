@@ -57,6 +57,9 @@ type Backend = CrosstermBackend<BufWriter<Stdout>>;
 struct Marks {
     enabled: bool,
     frames: u64,
+    keep_snapshot: bool,
+    snapshot: Option<ratatui::buffer::Buffer>,
+    complex: Vec<(u16, String)>,
 }
 
 pub fn run<K, F>(options: RunOptions, make_kernel: F) -> io::Result<()>
@@ -85,13 +88,27 @@ where
     if !super::lines::draws_tui(stdin_tty, term_name.as_deref()) {
         return run_line_mode(kernel, &options, rx, variant, cap, &mut suggestion);
     }
-    let guard = match TermGuard::enter(TermOptions {
-        probe_kitty: options.probe_kitty,
+    let term_env = crate::term::env::TerminalEnv::from_process();
+    crate::text::markdown::set_link_host(term_env.link_host());
+    let mouse_wanted = term_env.mouse_allowed()
+        && options
+            .state_root
+            .as_deref()
+            .and_then(crate::view::theme::persisted_mouse)
+            .unwrap_or(false);
+    let keyboard = if options.probe_kitty {
+        term_env.keyboard_policy()
+    } else {
+        crate::term::env::KeyboardPolicy::Disable
+    };
+    let mut guard = match TermGuard::enter(TermOptions {
+        keyboard,
         probe_background: wants_background_probe(
             variant,
             cap,
             std::env::var_os(NO_PROBE_ENV).is_some(),
         ),
+        mouse: mouse_wanted,
     }) {
         Ok(guard) => guard,
         Err(_) => {
@@ -100,6 +117,9 @@ where
             return run_line_mode(kernel, &options, rx, variant, cap, &mut suggestion);
         }
     };
+    if guard.mouse_enabled() && term_env.inside_tmux() {
+        crate::term::clipboard::ask_tmux_in_background();
+    }
     let backend = CrosstermBackend::new(BufWriter::with_capacity(64 * 1024, io::stdout()));
     let mut terminal = Terminal::new(backend)?;
     let settled = settle_variant(variant, guard.background());
@@ -124,6 +144,7 @@ where
         .map(|root| root.join(crate::composer::history::FILE_NAME));
     state.transcript_on = kernel.state_root().is_some();
     state.kitty = guard.kitty_enabled();
+    state.mouse = guard.mouse_enabled();
     state.debug_keys = options.debug_keys;
     state.verbose = options.verbose;
     state.in_tmux = std::env::var_os("TMUX").is_some();
@@ -136,11 +157,20 @@ where
     let mut marks = Marks {
         enabled: std::env::var_os(TEST_MARKS_ENV).is_some(),
         frames: 0,
+        keep_snapshot: state.mouse,
+        snapshot: None,
+        complex: Vec::new(),
     };
     if marks.enabled {
         state.verb_seed = 0;
     }
 
+    let startup_text = guard.take_startup_text();
+    if !startup_text.is_empty() {
+        let fx = dispatch(&mut state, Event::Paste(startup_text), Instant::now());
+        let mut ignored = Pending::default();
+        apply_all(&mut state, fx, &mut kernel, &mut ignored);
+    }
     spawn_input_thread(tx.clone());
     if let Some(interval) = options.auto_interval {
         spawn_ticker(tx, interval);
@@ -160,12 +190,7 @@ where
     titles.update(&mut terminal, &state)?;
     draw(&mut terminal, &state, false, &mut marks, &kernel)?;
     let mut last_frame = Instant::now();
-    let mut pending = Pending {
-        dirty: false,
-        urgent: false,
-        clear: false,
-        quit: false,
-    };
+    let mut pending = Pending::default();
 
     while !pending.quit {
         let now = Instant::now();
@@ -229,6 +254,22 @@ where
         }
         if closed {
             break;
+        }
+        for job in std::mem::take(&mut pending.jobs) {
+            let event = run_terminal_job(job, &mut terminal, &guard, &marks, &term_env)?;
+            if let Some(event) = event {
+                let fx = dispatch(&mut state, event, Instant::now());
+                apply_all(&mut state, fx, &mut kernel, &mut pending);
+            }
+            if let Ok((w, h)) = crossterm::terminal::size()
+                && (w, h) != (state.width, state.height)
+            {
+                let fx = dispatch(&mut state, Event::Resize(w, h), Instant::now());
+                apply_all(&mut state, fx, &mut kernel, &mut pending);
+            }
+            pending.dirty = true;
+            pending.urgent = true;
+            pending.clear = true;
         }
         if !pending.quit && frame_due(&pending, state.is_generating(), last_frame.elapsed()) {
             titles.update(&mut terminal, &state)?;
@@ -510,11 +551,13 @@ pub fn title_phase(state: &UiState) -> title::Phase {
     }
 }
 
+#[derive(Default)]
 pub struct Pending {
     pub dirty: bool,
     pub urgent: bool,
     pub clear: bool,
     pub quit: bool,
+    pub jobs: Vec<Effect>,
 }
 
 pub fn frame_due(pending: &Pending, generating: bool, since_last: Duration) -> bool {
@@ -545,6 +588,7 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
         urgent,
         clear: clear_pending,
         quit,
+        jobs,
     } = pending;
     match effect {
         Effect::Redraw => *dirty = true,
@@ -620,6 +664,9 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
             return Some(Event::ThemeSaved(result));
         }
         Effect::Panic => panic!("demo script requested a panic"),
+        Effect::Suspend | Effect::ExternalEdit { .. } | Effect::CopySelection(_) => {
+            jobs.push(effect)
+        }
     }
     None
 }
@@ -636,7 +683,23 @@ fn draw<K: Kernel>(
         let size = terminal.size()?;
         terminal.resize(Rect::new(0, 0, size.width, size.height))?;
     }
-    terminal.draw(|frame| view::render(state, frame))?;
+    let mut complex = Vec::new();
+    let mut snapshot = None;
+    let keep = marks.keep_snapshot;
+    terminal.draw(|frame| {
+        view::render(state, frame);
+        complex = view::complex_rows(frame.buffer_mut());
+        if keep {
+            snapshot = Some(frame.buffer_mut().clone());
+        }
+    })?;
+    if !clear && complex != marks.complex {
+        let size = terminal.size()?;
+        terminal.resize(Rect::new(0, 0, size.width, size.height))?;
+        terminal.draw(|frame| view::render(state, frame))?;
+    }
+    marks.complex = complex;
+    marks.snapshot = snapshot;
     if marks.enabled {
         marks.frames += 1;
         let follow = if state.transcript.is_following() {
@@ -673,26 +736,66 @@ fn translate(ev: crossterm::event::Event) -> Option<Event> {
         Ce::Key(key) => Some(Event::Key(key)),
         Ce::Paste(text) => Some(Event::Paste(text)),
         Ce::Resize(w, h) => Some(Event::Resize(w, h)),
-        Ce::FocusGained | Ce::FocusLost | Ce::Mouse(_) => None,
+        Ce::Mouse(m) => Some(Event::Mouse(m)),
+        Ce::FocusGained | Ce::FocusLost => None,
     }
 }
 
 fn spawn_input_thread(tx: mpsc::Sender<Incoming>) {
-    thread::spawn(move || {
-        loop {
-            match crossterm::event::read() {
-                Ok(ev) => {
-                    if tx.send(Incoming::Term(ev)).is_err() {
-                        return;
-                    }
-                }
-                Err(_) => {
-                    let _ = tx.send(Incoming::InputClosed);
-                    return;
-                }
-            }
+    crate::term::input::spawn(move |read| match read {
+        crate::term::input::Read::Event(ev) => tx.send(Incoming::Term(ev)).is_ok(),
+        crate::term::input::Read::Closed => {
+            let _ = tx.send(Incoming::InputClosed);
+            false
         }
     });
+}
+
+fn run_terminal_job(
+    job: Effect,
+    terminal: &mut Terminal<Backend>,
+    guard: &TermGuard,
+    marks: &Marks,
+    env: &crate::term::env::TerminalEnv,
+) -> io::Result<Option<Event>> {
+    match job {
+        Effect::Suspend => {
+            crate::term::input::pause();
+            terminal.backend_mut().flush()?;
+            let result = guard.suspend();
+            crate::term::input::resume();
+            result?;
+            Ok(None)
+        }
+        Effect::ExternalEdit { target, text } => {
+            if super::terminal::editor_command().is_none() {
+                return Ok(Some(Event::Edited {
+                    target,
+                    outcome: super::terminal::EditOutcome::NoEditor,
+                }));
+            }
+            crate::term::input::pause();
+            terminal.backend_mut().flush()?;
+            guard.lend();
+            let outcome = super::terminal::run_editor(&target, &text);
+            let back = guard.take_back();
+            crate::term::input::resume();
+            back?;
+            Ok(Some(Event::Edited { target, outcome }))
+        }
+        Effect::CopySelection(sel) => {
+            let Some(buffer) = &marks.snapshot else {
+                return Ok(None);
+            };
+            let text = super::terminal::selected_text(buffer, &sel);
+            if text.is_empty() {
+                return Ok(None);
+            }
+            let notice = crate::term::clipboard::copy(&text, env, terminal.backend_mut());
+            Ok(Some(Event::Copied(Some(notice))))
+        }
+        _ => Ok(None),
+    }
 }
 
 fn spawn_ticker(tx: mpsc::Sender<Incoming>, interval: Duration) {

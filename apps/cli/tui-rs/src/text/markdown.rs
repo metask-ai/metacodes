@@ -302,8 +302,21 @@ fn push_file_url_path(path: &str, out: &mut String) {
     }
 }
 
+static LINK_HOST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+pub fn set_link_host(host: Option<String>) {
+    let _ = LINK_HOST.set(host);
+}
+
 fn file_url(path: &str) -> Option<String> {
+    file_url_on(LINK_HOST.get().and_then(Option::as_deref), path)
+}
+
+pub fn file_url_on(host: Option<&str>, path: &str) -> Option<String> {
     let mut out = String::from("file://");
+    if let Some(host) = host {
+        out.push_str(host);
+    }
     if is_absolute_path(path) {
         push_file_url_path(path, &mut out);
         return Some(out);

@@ -224,6 +224,12 @@ pub fn persisted_startup_animation(state_root: &Path) -> Option<bool> {
     value.get("startupAnimation")?.as_bool()
 }
 
+pub fn persisted_mouse(state_root: &Path) -> Option<bool> {
+    let text = std::fs::read_to_string(state_root.join("config.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value.get("mouse")?.as_bool()
+}
+
 pub fn save_variant(state_root: &Path, variant: Variant) -> std::io::Result<()> {
     std::fs::create_dir_all(state_root)?;
     let path = state_root.join("config.json");

@@ -62,5 +62,6 @@ fn startup_to_first_frame() {
     }
     assert!(kitty < Duration::from_secs(1), "{report}");
     assert!(plain < Duration::from_secs(1), "{report}");
-    assert!(silent >= Duration::from_millis(1900), "{report}");
+    assert!(silent >= Duration::from_millis(300), "{report}");
+    assert!(silent < Duration::from_millis(1000), "{report}");
 }

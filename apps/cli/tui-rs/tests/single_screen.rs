@@ -264,7 +264,7 @@ fn check4_cjk_and_emoji_leave_no_ghosts() {
             })
             .count()
     };
-    assert_eq!(cjk_only(&ghosts), 0, "{report}");
+    assert!(ghosts.is_empty(), "{report}");
     assert_eq!(cjk_only(&model_diff), 0, "{report}");
     if let Some(dir) = Session::evidence_dir() {
         let _ = std::fs::write(dir.join("check4-report.txt"), &report);
