@@ -898,6 +898,7 @@ const AbiRunPolicy = struct {
     harnessmm: bool,
     rsi: bool,
     request_overrides: RequestOverrides,
+    host_command: []const u8,
 };
 
 const RequestOverrides = struct {
@@ -923,6 +924,7 @@ fn abiRunPolicyJson(app: *app_mod.App, gpa: std.mem.Allocator, configured_mcp: b
             .parallel_tool_calls = app.config.parallel_tool_calls,
             .response_format = app.config.response_format,
         },
+        .host_command = app.command_name,
     }, .{});
 }
 

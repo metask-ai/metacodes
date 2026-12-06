@@ -721,6 +721,7 @@ const RunPolicy = struct {
     defer_mcp_tools: bool = true,
     harnessmm: bool,
     rsi: bool,
+    host_command: []const u8,
 };
 
 fn runPolicyJson(app: *app_mod.App, gpa: std.mem.Allocator) error{OutOfMemory}![]u8 {
@@ -730,6 +731,7 @@ fn runPolicyJson(app: *app_mod.App, gpa: std.mem.Allocator) error{OutOfMemory}![
         .progress_updates_observe = app.config.progress_updates_observe,
         .harnessmm = app.config.harnessmm,
         .rsi = app.config.rsi,
+        .host_command = app.command_name,
     };
     return std.json.Stringify.valueAlloc(gpa, policy, .{ .emit_null_optional_fields = false });
 }

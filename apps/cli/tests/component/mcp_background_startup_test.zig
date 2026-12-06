@@ -295,6 +295,27 @@ test "REPL: the prompt does not wait for an MCP server; the first request has it
     }
 }
 
+test "REPL: the first request's system prompt names the command the REPL was run by, as the CLI's does" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    var srv = try harness.MockServer.startCassette(&.{REPLY_SSE}, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var repl: KernelRepl = undefined;
+    try repl.init(&ws, url);
+    defer repl.deinit();
+    repl.session.app.command_name = "metacodes-dev";
+    try repl.session.repl(&ws, PROMPT);
+    try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+    const body = srv.lastRequest().?.body();
+    try std.testing.expect(std.mem.indexOf(u8, body, "Your command is `metacodes-dev`: use it for anything about yourself (`metacodes-dev --help`).") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "`metacodes-dev mcp add <name> <url>`") != null);
+}
+
 test "headless and every other frontend: App.init returns with every MCP server registered" {
     if (builtin.os.tag == .windows) return error.SkipZigTest; // /bin/sh gate
     if (!pfs.exists(MOCK_MCP)) return error.SkipZigTest;
