@@ -17,6 +17,10 @@ empty `### Migration`.
 
 ### Added
 
+- The run policy adds `host_command`, the command name the user runs the
+  Host by. Given, the Session's main system prompt carries the CLI's lines
+  naming that command for help and for managing MCP servers; absent or empty,
+  the prompt is unchanged. `set_run_policy` reports it, `null` when absent.
 - A Session whose workspace is a git worktree of another checkout's
   repository can bind that checkout's Skill catalog (`bind_policy`); any other
   workspace's catalog is still refused. Not on Windows yet: there the

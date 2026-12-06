@@ -168,10 +168,16 @@ pub fn accountName(allocator: std.mem.Allocator, site: []const u8, access_token:
     };
     thread.detach();
     defer job.release();
-    var waited: u64 = 0;
-    while (waited < wait_ms and job.done.load(.acquire) == 0) : (waited += 50) util_time.sleepMs(50);
+    waitForAnswer(&job.done, wait_ms, util_time.sleepMs);
     if (job.done.load(.acquire) == 0 or job.name_len == 0) return null;
     return allocator.dupe(u8, job.name_buf[0..job.name_len]) catch null;
+}
+
+const answer_poll_ms: u64 = 50;
+
+fn waitForAnswer(answer: *const std.atomic.Value(u8), wait_ms: u64, comptime sleep: fn (u64) void) void {
+    const started = util_time.nowMs();
+    while (answer.load(.acquire) == 0 and util_time.nowMs() - started < wait_ms) sleep(answer_poll_ms);
 }
 
 /// One userinfo request, shared by the caller and its thread; the last one
@@ -377,8 +383,7 @@ pub fn revokeRefreshToken(site: []const u8, refresh_token: []const u8, wait_ms: 
         return .failed;
     };
     thread.detach();
-    var waited: u64 = 0;
-    while (waited < wait_ms and job.result.load(.acquire) == 0) : (waited += 50) util_time.sleepMs(50);
+    waitForAnswer(&job.result, wait_ms, util_time.sleepMs);
     const result = job.result.load(.acquire);
     job.release();
     return switch (result) {
@@ -858,6 +863,27 @@ test "Metask device response and poll errors parse" {
     try std.testing.expectEqual(@as(u32, 7), grant.interval);
     try std.testing.expectEqual(error.AuthorizationPending, parsePollError("{\"error\":\"authorization_pending\"}"));
     try std.testing.expectEqual(error.InvalidGrant, parsePollError("{\"error\":\"invalid_grant\"}"));
+}
+
+test "waiting for an answer ends by the clock, however long each sleep takes" {
+    const stretched_ms: u64 = 200;
+    const Stretched = struct {
+        fn sleep(_: u64) void {
+            util_time.sleepMs(stretched_ms);
+        }
+    };
+    var unanswered: std.atomic.Value(u8) = .init(0);
+    const wait_ms: u64 = 300;
+    const started = util_time.nowMs();
+    waitForAnswer(&unanswered, wait_ms, Stretched.sleep);
+    const waited: u64 = @intCast(util_time.nowMs() - started);
+    try std.testing.expect(waited >= wait_ms);
+    try std.testing.expect(waited <= wait_ms + stretched_ms + 100);
+
+    var answered: std.atomic.Value(u8) = .init(1);
+    const again = util_time.nowMs();
+    waitForAnswer(&answered, wait_ms, Stretched.sleep);
+    try std.testing.expect(util_time.nowMs() - again < stretched_ms);
 }
 
 test "the device poll wait ends early on abort" {

@@ -87,6 +87,7 @@ const PolicyRequest = struct {
     model_tiers: ?TiersRequest = null,
     configured_mcp: bool = false,
     request_overrides: run_policy.RequestOverrides = .{},
+    host_command: ?[]const u8 = null,
 };
 
 pub fn parsePolicy(arena: std.mem.Allocator, request_json: []const u8, failure: *Failure) Error!run_policy.RunPolicy {
@@ -129,6 +130,7 @@ fn policyFromRequest(request: PolicyRequest) run_policy.RunPolicy {
         .defer_mcp_tools = request.defer_mcp_tools,
         .configured_mcp = request.configured_mcp,
         .request_overrides = request.request_overrides,
+        .host_command = request.host_command,
         .harnessmm = request.harnessmm,
         .rsi = request.rsi,
         .rsi_policy = request.rsi_policy,
@@ -287,6 +289,8 @@ pub fn writePolicy(out: *Writer, policy: run_policy.RunPolicy) !void {
         try writeTier(out, tiers.high);
         try out.raw("}");
     } else try out.raw("null");
+    try out.raw(",\"host_command\":");
+    try out.optionalString(policy.host_command);
     try out.raw("}");
 }
 
