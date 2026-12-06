@@ -25,6 +25,7 @@ const abi_session = @import("../abi_session.zig");
 const abi_host = @import("abi_host.zig");
 const kernel_runtime = @import("../kernel_runtime.zig");
 const host_tools = @import("../host_tools.zig");
+const permission_rules = @import("../repl/permission_rules.zig");
 const sync = @import("platform").sync;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const journal_mod = @import("metacodes-base").util.event_journal;
@@ -743,6 +744,15 @@ pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_
     };
     const policy = try runPolicyJson(app, gpa);
     defer gpa.free(policy);
+    const rules = permission_rules.Rules.fromApp(gpa, app) catch |err| {
+        switch (err) {
+            error.InvalidRule => log.err("web", "a permission rule in the settings or --allowedTools/--disallowedTools cannot be parsed; fix it and start again", .{}),
+            error.ResourceLimit => log.err("web", "the permission rules exceed the limit (at most 1024 rules, 64 KiB each, 1 MiB in total); trim them and start again", .{}),
+            error.OutOfMemory => {},
+        }
+        return err;
+    };
+    defer rules.destroy(gpa);
     const provider_code: u32, const base_url: []const u8 = switch (app.config.provider_kind) {
         .anthropic => .{ sdk.types.PROVIDER_ANTHROPIC, app.api_client.base_url },
         .openai => .{ sdk.types.PROVIDER_OPENAI, app.openai_client.?.base_url orelse "" },
@@ -759,6 +769,7 @@ pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_
         .provider_kind_code = provider_code,
         .protocol_kind_code = if (app.config.provider_kind == .openai and app.config.openai_protocol == .responses) sdk.types.OPENAI_PROTOCOL_RESPONSES else sdk.types.PROTOCOL_DEFAULT,
         .permission_mode_code = permissionCode(app.permMode()),
+        .permission_rules = &rules.set,
         .api_key = app.api_key,
         .base_url = base_url,
         .workspace_root = if (project_dir.len > 0) project_dir else app.cwdAbs(),

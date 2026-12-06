@@ -886,6 +886,49 @@ test "L2 web ABI controls: added directories authorize writes and snapshots keep
     try std.testing.expectEqualStrings(added, directories[1].string);
 }
 
+fn settingsRulePath(a: std.mem.Allocator, dir: std.Io.Dir) ![:0]u8 {
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try dir.realPath(std.testing.io, &root_buf)];
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/rule.txt", .{root}, 0);
+    for (path) |*c| {
+        if (c.* == '\\') c.* = '/';
+    }
+    return path;
+}
+
+fn expectSettingsRule(settings_json: []const u8, written: bool) !void {
+    const a = std.testing.allocator;
+    var target = std.testing.tmpDir(.{});
+    defer target.cleanup();
+    const path = try settingsRulePath(a, target.dir);
+    defer a.free(path);
+    const write_sse = try writeToolSse(a, path);
+    defer a.free(write_sse);
+    var fx: AppFixture = undefined;
+    try fx.setupWithSettings(&.{ write_sse, TEXT_SSE }, settings_json);
+    defer fx.deinit();
+
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    defer web.stop() catch {};
+    var before = try getState(a, web.port);
+    defer before.deinit();
+    const ack = try postMessage(a, web.port, "{\"text\":\"write the file\"}");
+    defer a.free(ack);
+    const done = try eventsFrom(a, web.port, &before, "\"run_done\"");
+    defer a.free(done);
+    if (std.mem.indexOf(u8, done, "\"run_done\"") == null) std.debug.print("the run did not finish; journal: {s}\n", .{done});
+    try std.testing.expect(std.mem.indexOf(u8, done, "\"run_done\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, done, "\"kind\":\"permission\"") == null);
+    try std.testing.expectEqual(written, pfs.exists(path.ptr));
+    try std.testing.expectEqual(@as(usize, 2), fx.mock.requestCount());
+}
+
+test "L2 web ABI permissions: an allow rule in the settings runs the tool without asking and a deny rule refuses it without asking" {
+    try expectSettingsRule("{\"permissions\":{\"allow\":[\"Write\"]}}", true);
+    try expectSettingsRule("{\"permissions\":{\"deny\":[\"Write\"]}}", false);
+}
+
 test "L2 web ABI commands: edit rewinds the real history and a refused edit starts no run" {
     const a = std.testing.allocator;
     var fx: AppFixture = undefined;
