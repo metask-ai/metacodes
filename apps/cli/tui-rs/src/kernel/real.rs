@@ -220,6 +220,7 @@ pub struct RealConfig {
     pub kernel_log: KernelLog,
     pub kg_service: Option<PathBuf>,
     pub install_layout: bool,
+    pub workspace_home: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -267,7 +268,17 @@ impl RealConfig {
             kernel_log: KernelLog::Suppressed,
             kg_service: None,
             install_layout: false,
+            workspace_home: std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(PathBuf::from),
         }
+    }
+
+    pub fn home_text(&self) -> String {
+        self.workspace_home
+            .as_ref()
+            .map(|h| h.display().to_string())
+            .unwrap_or_default()
     }
 
     pub fn cli_session(&mut self) {
@@ -971,6 +982,8 @@ impl RealKernel {
             &cfg.base_url,
         ));
         host.workspace_root = view(&workspace);
+        let home = cfg.home_text();
+        host.workspace_home = view(&home);
         host.allowed_tools = if tool_views.is_empty() {
             ptr::null()
         } else {
@@ -2514,20 +2527,7 @@ impl RealKernel {
             .bind_policy()
             .ok_or_else(|| Self::missing("skill bind_policy"))?;
         let mut query: serde_json::Value = serde_json::from_str(request).unwrap_or_default();
-        if let Some(home) = query["workspace_home"].as_str().filter(|h| !h.is_empty()) {
-            let agents = std::path::Path::new(home).join(".agents/skills");
-            if agents.is_dir()
-                && let Some(sources) = query["sources"].as_array_mut()
-            {
-                sources.push(serde_json::json!({
-                    "root": agents.display().to_string(),
-                    "id": "agents.user",
-                    "workspace": false,
-                    "priority": 3,
-                }));
-            }
-        }
-        query["workspace_home"] = serde_json::Value::String(String::new());
+        query["workspace_home"] = serde_json::Value::String(self.config.home_text());
         let query = query.to_string();
         let session = self.session;
         let bound_json = self.with_skill_catalog(&query, move |kernel, handle, json| {

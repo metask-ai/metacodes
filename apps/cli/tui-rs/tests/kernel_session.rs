@@ -387,3 +387,40 @@ fn only_the_cli_session_asks_for_progress_updates() {
     assert!(cfg.progress_updates);
     assert!(cfg.full_tools);
 }
+
+#[test]
+fn a_custom_agent_in_the_home_claude_directory_runs_as_a_subagent() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let home = sandbox.dir.path().canonicalize().unwrap().join("own-home");
+        let agents = home.join(".claude/agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("scout.md"),
+            "---\nname: scout\ndescription: Scouts the tree\n---\nYou are the scout. SCOUT-PROMPT-7Q\n",
+        )
+        .unwrap();
+        let provider = MockProvider::start(vec![
+            Step::Tool(
+                "Agent".into(),
+                serde_json::json!({"subagent_type": "scout", "description": "look", "prompt": "look around"}),
+            ),
+            Step::Text("scouted".into()),
+            Step::Text("done".into()),
+        ]);
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.cli_session();
+        cfg.permission_mode = "bypassPermissions".into();
+        cfg.workspace_home = Some(home);
+        let mut kernel = RealKernel::start(cfg, sink).expect("start");
+        run(&mut kernel, &mut inbox, "send the scout");
+        let bodies = provider.bodies();
+        assert!(
+            bodies
+                .iter()
+                .any(|b| b["system"].to_string().contains("SCOUT-PROMPT-7Q")),
+            "{bodies:#?}"
+        );
+    });
+}
