@@ -132,6 +132,11 @@ const RunPolicy = struct {
     fn tier(spec: anytype) Tier {
         return .{ .model = spec.model, .effort = if (spec.effort) |effort| @tagName(effort) else null };
     }
+
+    fn tiers(app: *const app_mod.App) ?Tiers {
+        const configured = app.activeModelTiers() orelse return null;
+        return .{ .low = tier(configured.low), .mid = tier(configured.mid), .high = tier(configured.high) };
+    }
 };
 
 pub fn runPolicyJson(app: *app_mod.App, gpa: std.mem.Allocator, parts: RunPolicyParts) error{OutOfMemory}![]u8 {
@@ -144,11 +149,28 @@ pub fn runPolicyJson(app: *app_mod.App, gpa: std.mem.Allocator, parts: RunPolicy
         .harnessmm = app.config.harnessmm,
         .rsi = app.config.rsi,
         .rsi_policy = rsi_policy,
-        .model_tiers = if (app.activeModelTiers()) |tiers| .{ .low = RunPolicy.tier(tiers.low), .mid = RunPolicy.tier(tiers.mid), .high = RunPolicy.tier(tiers.high) } else null,
+        .model_tiers = RunPolicy.tiers(app),
         .request_overrides = requestOverrides(app),
         .host_command = app.command_name,
     };
     return std.json.Stringify.valueAlloc(gpa, policy, .{ .emit_null_optional_fields = false });
+}
+
+pub fn followModelTiers(app: *const app_mod.App, gpa: std.mem.Allocator, session: *abi_session.Session) abi_session.Error!void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const held = if (session.run_policy_json.len > 0) session.run_policy_json else "{}";
+    var policy = std.json.parseFromSliceLeaky(std.json.Value, arena, held, .{}) catch return error.Refused;
+    if (policy != .object) return error.Refused;
+    const before = try std.json.Stringify.valueAlloc(arena, policy, .{});
+    if (RunPolicy.tiers(app)) |tiers| {
+        const text = try std.json.Stringify.valueAlloc(arena, tiers, .{ .emit_null_optional_fields = false });
+        try policy.object.put(arena, "model_tiers", std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch return error.Refused);
+    } else _ = policy.object.orderedRemove("model_tiers");
+    const after = try std.json.Stringify.valueAlloc(arena, policy, .{});
+    if (std.mem.eql(u8, before, after)) return;
+    try session.setRunPolicy(after);
 }
 
 pub const SessionId = union(enum) { new: []const u8, saved: []const u8 };

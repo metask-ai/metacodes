@@ -224,6 +224,7 @@ pub const Session = struct {
     starting_inputs: []const []const u8 = &.{},
     input_failure: ?Error = null,
     directories_json: []u8 = &.{},
+    run_policy_json: []u8 = &.{},
     workspace_root: []u8 = &.{},
     next_deferred: ?*Session = null,
     deferred: bool = false,
@@ -410,6 +411,7 @@ pub const Session = struct {
         self.gpa.free(self.model_error_json);
         self.gpa.free(self.abandoned_notice);
         self.gpa.free(self.directories_json);
+        self.gpa.free(self.run_policy_json);
         self.gpa.free(self.workspace_root);
     }
 
@@ -596,7 +598,11 @@ pub const Session = struct {
     }
 
     pub fn setRunPolicy(self: *Session, policy_json: []const u8) Error!void {
+        const held = try self.gpa.dupe(u8, policy_json);
+        errdefer self.gpa.free(held);
         try self.jsonRequest(self.api.sessionControl().setRunPolicy(), policy_json);
+        self.gpa.free(self.run_policy_json);
+        self.run_policy_json = held;
     }
 
     pub fn setReasoningEffort(self: *Session, effort: ?[]const u8) Error!void {

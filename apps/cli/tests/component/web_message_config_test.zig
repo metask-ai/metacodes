@@ -1082,6 +1082,44 @@ test "L2 session run policy: the provider's model tiers are sent, and a Session 
     try runOneWebMessage(&fx);
 }
 
+test "L2 web ABI session: a sub-agent asked for the low tier gets the tier in force when its run starts" {
+    const a = std.testing.allocator;
+    const delegate = try taskToolSse(a, "Task", "{\"description\":\"tiered child\",\"prompt\":\"answer\",\"model\":\"low\"}");
+    defer a.free(delegate);
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{ delegate, TEXT_SSE, TEXT_SSE, delegate, TEXT_SSE, TEXT_SSE });
+    defer fx.deinit();
+    fx.app.model_tiers_table = (try core.model_tiers.parseTableFromConfig(fx.app.allocator,
+        \\{"model_tiers":{"anthropic":{"low":{"model":"tier-low-model"}}}}
+    )).?;
+
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    defer web.stop() catch {};
+    const message = "{\"text\":\"delegate\",\"permission_mode\":\"bypassPermissions\"}";
+    var before = try getState(a, web.port);
+    defer before.deinit();
+    const first_ack = try postMessage(a, web.port, message);
+    defer a.free(first_ack);
+    const first = try eventsFrom(a, web.port, &before, "\"run_done\"");
+    defer a.free(first);
+    try std.testing.expect(std.mem.indexOf(u8, first, "\"run_done\"") != null);
+    try std.testing.expectEqual(@as(usize, 3), fx.mock.requestCount());
+    try std.testing.expectEqualStrings("\"tier-low-model\"", try requestModel(fx.mock, 1));
+
+    fx.app.model_tiers_table.?.deinit();
+    fx.app.model_tiers_table = null;
+    var between = try getState(a, web.port);
+    defer between.deinit();
+    const second_ack = try postMessage(a, web.port, message);
+    defer a.free(second_ack);
+    const second = try eventsFrom(a, web.port, &between, "\"run_done\"");
+    defer a.free(second);
+    try std.testing.expect(std.mem.indexOf(u8, second, "\"run_done\"") != null);
+    try std.testing.expectEqual(@as(usize, 6), fx.mock.requestCount());
+    try std.testing.expectEqualStrings("\"" ++ START_MODEL ++ "\"", try requestModel(fx.mock, 4));
+}
+
 test "L2 web ABI session: the route's authentication scheme decides the header the credential travels in" {
     var fx: AppFixture = undefined;
     try fx.setup(&.{TEXT_SSE});

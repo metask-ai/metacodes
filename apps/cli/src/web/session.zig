@@ -732,6 +732,7 @@ pub const WebAbi = struct {
             }
             self.route.store(target) catch self.route.forget();
         }
+        try session_open.followModelTiers(app, self.gpa, self.session);
         const code = permissionCode(app.permMode());
         if (code != modeCode(self.session.permission_mode)) try self.session.setPermissionMode(code);
         try self.publish();

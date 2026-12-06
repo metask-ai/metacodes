@@ -1369,6 +1369,13 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
         cmd_output.print("\x1b[31mThis turn did not start: the session is not on the selected model yet.\x1b[0m\n", .{});
         return;
     }
+    host.frontend.session().forgetRefusal();
+    session_open.followModelTiers(app, allocator, host.frontend.session()) catch |err| {
+        if (gen_region) |r| leaveGenerationRegion(app, r);
+        const why = host.frontend.session().lastRefusal();
+        cmd_output.print("\x1b[31mThis turn did not start: the session's sub-agent model tiers could not be updated ({s}).\x1b[0m\n", .{if (why.len > 0) why else foreground.failureText(err)});
+        return;
+    };
     var skill_reason: skill_catalog.Reason = .{};
     if (!syncAbiSkills(host, &skill_reason)) {
         if (gen_region) |r| leaveGenerationRegion(app, r);
