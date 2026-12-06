@@ -25,6 +25,16 @@ fn a_bound_skill_runs_from_its_slash_row() {
             "---\nname: greet\ndescription: Greets\n  someone by name\nargument-hint: <who>\n---\nSay hello to $ARGUMENTS politely.\n",
         )
         .unwrap();
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap();
+        let personal = home.join(".agents/skills/wave");
+        std::fs::create_dir_all(&personal).unwrap();
+        std::fs::write(
+            personal.join("SKILL.md"),
+            "---\nname: wave\ndescription: Waves\n---\nWave.\n",
+        )
+        .unwrap();
         let provider = MockProvider::start(vec![Step::Text("hello".into())]);
         let (sink, mut inbox) = kernel_support::channel_sink();
         let mut kernel =
@@ -53,6 +63,8 @@ fn a_bound_skill_runs_from_its_slash_row() {
         assert_eq!(greet.hint, "<who>");
         assert!(greet.takes_args);
         assert!(state.skill_rows.iter().any(|r| r.name == "/greet"));
+        assert!(catalog.find("wave").is_some(), "{json}");
+        assert_eq!(state.skill_count, Some(2));
 
         let now = state.clock;
         let effects = metacodes_tui::app::submit(&mut state, "/greet Ada".into());

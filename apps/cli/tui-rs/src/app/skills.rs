@@ -484,6 +484,7 @@ pub fn parse_values(raw: &str) -> Result<Vec<String>, &'static str> {
 
 pub fn adopt_bound(state: &mut super::UiState, json: &str) {
     let catalog = parse_bound(json);
+    state.skill_count = Some(catalog.skills.len());
     state.skill_rows = menu_rows(&catalog);
     state.skill_catalog = Some(catalog);
 }

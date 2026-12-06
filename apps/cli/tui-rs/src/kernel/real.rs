@@ -1323,6 +1323,13 @@ impl RealKernel {
             ),
             Slot::SkillCatalog => self.skill_catalog(request),
             Slot::SkillBind => self.bind_skills(request),
+            Slot::TeamworkSnapshot => self.runtime_json(
+                self.api
+                    .teamwork()
+                    .snapshot()
+                    .ok_or_else(|| Self::missing("teamwork snapshot"))?,
+                request,
+            ),
             Slot::SkillOverrides => self.runtime_json(
                 self.api
                     .skill()
@@ -1545,6 +1552,19 @@ impl RealKernel {
             .bind_policy()
             .ok_or_else(|| Self::missing("skill bind_policy"))?;
         let mut query: serde_json::Value = serde_json::from_str(request).unwrap_or_default();
+        if let Some(home) = query["workspace_home"].as_str().filter(|h| !h.is_empty()) {
+            let agents = std::path::Path::new(home).join(".agents/skills");
+            if agents.is_dir()
+                && let Some(sources) = query["sources"].as_array_mut()
+            {
+                sources.push(serde_json::json!({
+                    "root": agents.display().to_string(),
+                    "id": "agents.user",
+                    "workspace": false,
+                    "priority": 3,
+                }));
+            }
+        }
         query["workspace_home"] = serde_json::Value::String(String::new());
         let query = query.to_string();
         let session = self.session;

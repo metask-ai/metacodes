@@ -27,6 +27,7 @@ mod resume;
 mod retry;
 mod skills_cmd;
 mod status;
+pub mod teamwork;
 mod terminal_setup;
 mod transcript;
 
@@ -75,6 +76,7 @@ pub const REGISTRY: &[Command] = &[
     macros::REVIEW,
     skills_cmd::COMMAND,
     status::COMMAND,
+    teamwork::COMMAND,
     terminal_setup::COMMAND,
     transcript::COMMAND,
 ];

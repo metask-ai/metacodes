@@ -294,7 +294,7 @@ pub const TABLE: &[SlashCmd] = &[
         desc: "Interview, approve and run a teamwork task (preview)",
         hint: "[skip-interview] <request> | status",
         takes_args: true,
-        hidden: false,
+        hidden: true,
         arg_of: "",
     },
     SlashCmd {

@@ -180,6 +180,18 @@ fn slot_commands_against_the_real_kernel() {
         assert!(text.contains(" route(s), catalog revision "), "{text}");
         let (_, text) = run(&mut state, &mut kernel, "/logout");
         assert_eq!(text, "No Metask sign-in was stored.");
+        let (kind, text) = run(&mut state, &mut kernel, "/teamwork status Bad");
+        assert_eq!(
+            (kind, text.as_str()),
+            (CellKind::ResultDanger, "Invalid run id: Bad")
+        );
+        let (kind, text) = run(&mut state, &mut kernel, "/teamwork status run-nope");
+        assert_eq!(kind, CellKind::ResultDanger, "{text}");
+        assert!(
+            text.starts_with("/teamwork status run-nope: ")
+                && text.contains("no teamwork run with this id"),
+            "{text}"
+        );
         let (kind, text) = run(&mut state, &mut kernel, "/logout no-such-provider");
         assert_eq!(
             (kind, text.as_str()),

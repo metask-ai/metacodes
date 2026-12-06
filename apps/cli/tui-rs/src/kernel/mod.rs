@@ -178,6 +178,7 @@ pub enum Slot {
     SkillCatalog,
     SkillOverrides,
     SkillBind,
+    TeamworkSnapshot,
     ProviderDescribe,
     Offers,
     ProviderRemove,
