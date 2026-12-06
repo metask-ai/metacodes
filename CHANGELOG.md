@@ -94,8 +94,9 @@ status, compatibility boundaries, and entry points are defined by
     to ask, `git push` now asks. A remembered "always allow" does not
     override an explicit ask rule either.
   - "Always allow" for an MCP tool answers that one call; the rule still
-    goes to the settings file and holds from the next session on. For
-    built-in tools it covers the tool for the rest of the session, as before.
+    goes to the settings file and holds from the next session on. "Deny for
+    the rest of this session" on an MCP tool also answers that one call. For
+    built-in tools both cover the tool for the rest of the session, as before.
   - A change to the MCP configuration, or a Skill added, edited or removed,
     takes effect at the start of the next turn, not between two requests of
     the turn in progress.

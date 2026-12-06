@@ -182,7 +182,11 @@ def test_retry_sends_the_last_request_again_and_says_when_there_is_nothing_to_re
     if len(requests) != 2:
         a._fail(f"expected the turn and its retry, got {len(requests)} requests")
     if requests[0] != requests[1]:
-        a._fail("/retry should send the dropped answer's request byte for byte")
+        first, second = requests
+        at = next((i for i, (x, y) in enumerate(zip(first, second)) if x != y), min(len(first), len(second)))
+        a._fail("/retry should send the dropped answer's request byte for byte; "
+                f"lengths {len(first)} and {len(second)}, first difference at byte {at}: "
+                f"{first[max(0, at - 120):at + 120]!r} against {second[max(0, at - 120):at + 120]!r}")
     a.assert_prose_contains("No user message to retry")
     a.assert_prose_contains("RETRIED-ANSWER")
 
