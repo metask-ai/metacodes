@@ -374,6 +374,7 @@ pub const SessionPromptInput = struct {
     kg_ready: bool = false,
     agents: ?*const @import("../agents/set.zig").AgentSet = null,
     skills: ?*const @import("../skills/skill.zig").SkillSet = null,
+    command: []const u8 = "",
 };
 
 pub fn renderSessionPrompt(allocator: std.mem.Allocator, input: SessionPromptInput) !prompt_sections.Rendered {
@@ -391,6 +392,7 @@ pub fn renderSessionPrompt(allocator: std.mem.Allocator, input: SessionPromptInp
         kernel_identity,
     );
     defer generated.deinit(allocator);
+    try generated.appendCommandLines(allocator, input.command);
     var kernel = kernelSections(&generated, kernel_identity, input.preview.comment_guard);
     return renderProfile(allocator, &kernel, input.profile, input.model, input.cwd, prompt_sections.separator);
 }
@@ -642,13 +644,8 @@ pub const CliPromptInput = struct {
 
     fn generate(input: CliPromptInput, allocator: std.mem.Allocator) !GeneratedSections {
         var generated = try GeneratedSections.init(allocator, input.model, input.skills, input.agents, input.enabled_tool_names, input.memdir_abs, input.kg_ready, input.cwd, input.tool_defs, true);
-        if (input.command.len == 0) return generated;
         errdefer generated.deinit(allocator);
-        const lines = try commandLines(allocator, input.command);
-        defer allocator.free(lines);
-        const env = try std.mem.concat(allocator, u8, &.{ generated.env, lines });
-        allocator.free(generated.env);
-        generated.env = env;
+        try generated.appendCommandLines(allocator, input.command);
         return generated;
     }
 
@@ -759,6 +756,15 @@ const GeneratedSections = struct {
             .deferred_tools = deferred_section,
             .kg = kg_section,
         };
+    }
+
+    fn appendCommandLines(self: *GeneratedSections, allocator: std.mem.Allocator, command: []const u8) !void {
+        if (command.len == 0) return;
+        const lines = try commandLines(allocator, command);
+        defer allocator.free(lines);
+        const env = try std.mem.concat(allocator, u8, &.{ self.env, lines });
+        allocator.free(self.env);
+        self.env = env;
     }
 
     fn deinit(self: *GeneratedSections, allocator: std.mem.Allocator) void {
