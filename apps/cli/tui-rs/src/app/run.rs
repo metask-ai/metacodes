@@ -96,7 +96,7 @@ where
             .state_root
             .as_deref()
             .and_then(crate::view::theme::persisted_mouse)
-            .unwrap_or(false);
+            .unwrap_or(true);
     let no_probe = std::env::var_os(NO_PROBE_ENV).is_some();
     let keyboard = match term_env.keyboard_policy() {
         _ if !options.probe_kitty => crate::term::env::KeyboardPolicy::Disable,

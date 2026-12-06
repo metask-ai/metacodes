@@ -227,17 +227,19 @@ fn memory_edit_reports_an_editor_that_fails() {
 }
 
 #[test]
-fn mouse_reporting_stays_off_without_the_config_switch() {
+fn mouse_reporting_is_on_by_default_and_off_by_config_or_env() {
     let mut s = launch(Setup::default());
     ready(&mut s);
     quit(&mut s);
-    assert_eq!(s.count(MOUSE_ON), 0);
-    for env in [
-        vec![("STY", "1.pts".to_string())],
-        vec![("METACODES_NO_MOUSE", "1".to_string())],
+    assert!(s.count(MOUSE_ON) >= 1);
+    assert!(s.count(MOUSE_OFF) >= 1);
+    for (config, env) in [
+        (Some(r#"{"mouse": false}"#), vec![]),
+        (None, vec![("STY", "1.pts".to_string())]),
+        (None, vec![("METACODES_NO_MOUSE", "1".to_string())]),
     ] {
         let mut s = launch(Setup {
-            config: Some(r#"{"mouse": true}"#),
+            config,
             env,
             ..Setup::default()
         });
@@ -530,7 +532,7 @@ fn a_fatal_signal_gives_the_terminal_back_before_the_process_dies() {
     }
     s.wait_exit();
     let tail = s.raw[mark..].to_vec();
-    let want = metacodes_tui::term::rescue::sequence(false, true);
+    let want = metacodes_tui::term::rescue::sequence(true, true);
     assert!(
         find(&tail, want.as_bytes()).is_some(),
         "{:?}",
@@ -549,7 +551,7 @@ fn a_stop_signal_from_outside_gives_the_terminal_back_until_continued() {
     unsafe {
         libc::kill(pid, libc::SIGTSTP);
     }
-    let want = metacodes_tui::term::rescue::sequence(false, true);
+    let want = metacodes_tui::term::rescue::sequence(true, true);
     s.wait_for("rescue bytes", |s| {
         find(&s.raw[mark..], want.as_bytes()).is_some()
     });
