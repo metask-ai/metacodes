@@ -677,3 +677,72 @@ fn pane_rows_draw_the_rule_options_search_and_footer() {
     assert_eq!(rows[4], "  ⌕ son");
     assert_eq!(rows[5], "  Esc to cancel");
 }
+
+#[test]
+fn goal_title_is_bold() {
+    use ratatui::style::Modifier;
+    let mut d = driver("");
+    send(&mut d, "/goal set Ship");
+    let cell = d.state.transcript.cells().last().unwrap();
+    assert_eq!(cell.kind, CellKind::Lines);
+    let title = &cell.lines[1];
+    assert_eq!(title.spans[0].content, "Goal");
+    assert!(title.spans[0].style.add_modifier.contains(Modifier::BOLD));
+    assert_eq!(title.spans[1].content, " [active]");
+    assert!(screen(&d).contains("     Goal [active]"), "{}", screen(&d));
+}
+
+#[test]
+fn goal_budget_reached_ends_the_loop() {
+    let mut d = driver(
+        "assistant step\nevent {\"goal_updated\":{\"id\":\"0123456789abcdef01234567\",\"objective\":\"Ship\",\"status\":\"budget_limited\",\"token_budget\":100,\"tokens_used\":120}}\nend\nawait-input\nassistant never\nend\n",
+    );
+    send(&mut d, "/goal set Ship");
+    send(&mut d, "/goal run 3");
+    assert!(d.state.is_generating());
+    d.advance(3);
+    assert!(!d.state.is_generating());
+    assert_eq!(
+        last(&d),
+        (CellKind::ResultDim, "[goal budget reached]".into())
+    );
+    assert_eq!(d.state.loop_remaining, None);
+    assert_eq!(d.kernel.inputs.len(), 1, "{:?}", d.kernel.inputs);
+}
+
+#[test]
+fn permissions_lists_config_json_rules_and_the_user_layer() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("p");
+    let home = dir.path().join("home");
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        home.join(".claude/settings.json"),
+        r#"{"permissions":{"ask":["WebFetch"],"additionalDirectories":["~/notes"],"disableBypassPermissionsMode":true}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        state.join("config.json"),
+        r#"{"permission_rules":[{"match":{"tool":"Bash","command_prefix":"git "},"decision":"allow"},{"match":{"tool":"Edit","path_glob":"src/**"},"decision":"ask"},{"match":{"tool":"Read"},"decision":"maybe"},{"decision":"deny"}]}"#,
+    )
+    .unwrap();
+    let mut d = Driver::new("", 80, 24, &project);
+    d.state.state_root = Some(state.clone());
+    d.state.permission_places =
+        metacodes_tui::app::settings::PermissionPlaces::discover(&project, Some(home));
+    send(&mut d, "/permissions");
+    assert_eq!(
+        last(&d).1,
+        "Permission mode: default · Shift+Tab to cycle\nRules (2):\n  [allow] tool=Bash command_prefix=\"git \"\n  [ask] tool=Edit path_glob=\"src/**\"\nSettings layers (1):\n  [user] allow=0 ask=1 deny=0\n      ask:   WebFetch\n      +dir:  ~/notes\n  disableBypassPermissionsMode: true"
+    );
+    std::fs::write(state.join("config.json"), r#"{"permission_rules":[]}"#).unwrap();
+    send(&mut d, "/permissions");
+    assert!(
+        last(&d).1.contains("\nRules: none\nSettings layers (1):"),
+        "{}",
+        last(&d).1
+    );
+}

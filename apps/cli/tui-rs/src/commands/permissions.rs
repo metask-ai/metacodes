@@ -13,6 +13,7 @@ fn run(state: &mut UiState, _args: &str) -> Vec<Effect> {
     let text = crate::app::settings::permissions_report(
         &state.info.permission_mode,
         &state.permission_places,
+        state.state_root.as_deref(),
     );
     state.push_result(&text);
     vec![Effect::Redraw]

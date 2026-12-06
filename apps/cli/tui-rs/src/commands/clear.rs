@@ -13,6 +13,8 @@ fn run(state: &mut UiState, _args: &str) -> Vec<Effect> {
     state.transcript.clear();
     state.tool_cells.clear();
     state.segment_cell = None;
+    state.goal_status = None;
+    state.loop_remaining = None;
     state.push_banner();
     state.echo_user("/clear");
     vec![Effect::NewSession, Effect::ClearAndRedraw]

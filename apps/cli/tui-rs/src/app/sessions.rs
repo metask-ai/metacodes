@@ -101,6 +101,8 @@ pub fn resumed(state: &mut UiState, line: &str, messages: &[SavedMessage]) -> Ve
     state.transcript.clear();
     state.tool_cells.clear();
     state.segment_cell = None;
+    state.goal_status = None;
+    state.loop_remaining = None;
     state.push_banner();
     super::replay(state, messages);
     state.echo_user(line);

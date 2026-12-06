@@ -272,9 +272,58 @@ impl PermissionPlaces {
     }
 }
 
-pub fn permissions_report(mode: &str, places: &PermissionPlaces) -> String {
+pub fn legacy_rule_lines(state_root: &Path) -> Option<Vec<String>> {
+    let text = fs::read_to_string(state_root.join("config.json")).ok()?;
+    let root: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let rules = root.as_object()?.get("permission_rules")?.as_array()?;
+    let mut out = Vec::new();
+    for rule in rules {
+        let Some(rule) = rule.as_object() else {
+            continue;
+        };
+        let (Some(matcher), Some(decision)) = (
+            rule.get("match").and_then(|m| m.as_object()),
+            rule.get("decision").and_then(|d| d.as_str()),
+        ) else {
+            continue;
+        };
+        let Some(tool) = matcher.get("tool").and_then(|t| t.as_str()) else {
+            continue;
+        };
+        if !matches!(decision, "allow" | "deny" | "ask") {
+            continue;
+        }
+        let mut line = format!("  [{decision}] tool={tool}");
+        if let Some(prefix) = matcher.get("command_prefix").and_then(|v| v.as_str()) {
+            line.push_str(&format!(" command_prefix=\"{prefix}\""));
+        }
+        if let Some(glob) = matcher.get("path_glob").and_then(|v| v.as_str()) {
+            line.push_str(&format!(" path_glob=\"{glob}\""));
+        }
+        out.push(line);
+    }
+    Some(out)
+}
+
+pub fn permissions_report(
+    mode: &str,
+    places: &PermissionPlaces,
+    state_root: Option<&Path>,
+) -> String {
     let mut out = format!("Permission mode: {mode} · Shift+Tab to cycle\n");
-    out.push_str("Rules: none · add permissions.allow/ask/deny to .claude/settings.json");
+    match state_root.and_then(legacy_rule_lines) {
+        None => {
+            out.push_str("Rules: none · add permissions.allow/ask/deny to .claude/settings.json")
+        }
+        Some(rules) if rules.is_empty() => out.push_str("Rules: none"),
+        Some(rules) => {
+            out.push_str(&format!("Rules ({}):", rules.len()));
+            for line in rules {
+                out.push('\n');
+                out.push_str(&line);
+            }
+        }
+    }
     let mut layers = Vec::new();
     for (source, path) in places.layer_files() {
         let Ok(text) = fs::read_to_string(&path) else {

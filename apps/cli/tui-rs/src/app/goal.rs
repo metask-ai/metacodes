@@ -6,7 +6,14 @@ use super::calls::Ask;
 use crate::kernel::GoalAction;
 use crate::kernel::GoalCall;
 use crate::kernel::Reply;
+use crate::transcript::Cell;
 use crate::transcript::CellKind;
+use crate::transcript::Logical;
+use crate::transcript::Wrap;
+use crate::view::theme;
+use ratatui::style::Modifier;
+use ratatui::style::Style;
+use ratatui::text::Span;
 
 pub const USAGE: &str = "usage: /goal [view|set <objective>|edit <objective>|budget <tokens|none>|pause|resume|run [n]|stop|complete|blocked|clear]";
 pub const HELP: &str = "Goal commands:
@@ -20,6 +27,7 @@ pub const HELP: &str = "Goal commands:
   /goal complete|blocked        Mark final status
   /goal clear                   Remove the goal";
 pub const MAX_OBJECTIVE_CODEPOINTS: usize = 4000;
+pub const BUDGET_REACHED: &str = "[goal budget reached]";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GoalCommand {
@@ -213,6 +221,29 @@ pub fn command(state: &mut UiState, args: &str) -> Vec<Effect> {
     vec![Effect::Kernel(Ask::Goal(call))]
 }
 
+fn show(state: &mut UiState, text: &str) -> Vec<Effect> {
+    let lines = text
+        .split('\n')
+        .enumerate()
+        .map(|(i, line)| {
+            let lead = if i == 0 { "  ⎿  " } else { "     " };
+            let spans = match line.strip_prefix("Goal [") {
+                Some(rest) => vec![
+                    Span::styled("Goal", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::raw(format!(" [{rest}")),
+                ],
+                None => vec![Span::raw(line.to_string())],
+            };
+            Logical::spans(lead, "     ", theme::dim(), spans, Wrap::Word)
+        })
+        .collect();
+    let mut cell = Cell::lines(lines);
+    cell.text = text.to_string();
+    state.transcript.push_cell(cell);
+    state.transcript.scroll_to_bottom();
+    vec![Effect::Redraw]
+}
+
 pub fn reply(state: &mut UiState, call: &GoalCall, outcome: Result<Reply, String>) -> Vec<Effect> {
     let json = match outcome {
         Ok(Reply::Json(json)) => json,
@@ -220,13 +251,14 @@ pub fn reply(state: &mut UiState, call: &GoalCall, outcome: Result<Reply, String
         Err(err) => return failed(state, &err),
     };
     let goal = decode(&json);
+    state.goal_status = goal.as_ref().map(|g| g.status.clone());
     let text = match call {
         GoalCall::Clear => "Goal cleared.".to_string(),
         GoalCall::Set(_) => format!("Goal set.\n{}", describe(goal.as_ref())),
         GoalCall::Edit(_) => format!("Goal updated.\n{}", describe(goal.as_ref())),
         GoalCall::Get | GoalCall::Budget(_) | GoalCall::Action(_) => describe(goal.as_ref()),
     };
-    say(state, CellKind::CommandResult, &text)
+    show(state, &text)
 }
 
 pub fn loop_status(state: &UiState, goal: Option<&Goal>) -> String {
@@ -248,6 +280,7 @@ pub fn run_reply(state: &mut UiState, n: u32, outcome: Result<Reply, String>) ->
         Err(err) => return failed(state, &err),
     };
     let goal = decode(&json);
+    state.goal_status = goal.as_ref().map(|g| g.status.clone());
     let Some(g) = goal.as_ref() else {
         return say(
             state,
@@ -287,8 +320,17 @@ pub fn next_continuation(state: &mut UiState) -> Vec<Effect> {
 }
 
 pub fn after_run(state: &mut UiState, aborted: bool) -> Vec<Effect> {
+    if state.loop_remaining.is_some() && state.goal_status.as_deref() == Some("budget_limited") {
+        state.loop_remaining = None;
+        state.transcript.push(CellKind::ResultDim, BUDGET_REACHED);
+        return Vec::new();
+    }
     match state.loop_remaining {
         None => Vec::new(),
+        Some(_) if state.goal_status.as_deref().is_some_and(|s| s != "active") => {
+            state.loop_remaining = None;
+            Vec::new()
+        }
         Some(_) if aborted => {
             state.loop_remaining = None;
             Vec::new()

@@ -86,6 +86,20 @@ pub struct ThinkingDiscarded {
     pub bytes: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub struct GoalUpdated {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub objective: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub token_budget: Option<u64>,
+    #[serde(default)]
+    pub tokens_used: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct InputAdopted {
     pub input_id: u64,
@@ -319,6 +333,7 @@ pub enum CoreEvent {
     AgentLifecycle(AgentLifecycle),
     TasksChanged(TasksChanged),
     InputAdopted(InputAdopted),
+    GoalUpdated(GoalUpdated),
     Other(String),
 }
 
@@ -360,6 +375,7 @@ impl CoreEvent {
             "agent_lifecycle" => CoreEvent::AgentLifecycle(de(data)?),
             "tasks_changed" => CoreEvent::TasksChanged(TasksChanged::from_value(data)?),
             "input_adopted" => CoreEvent::InputAdopted(de(data)?),
+            "goal_updated" => CoreEvent::GoalUpdated(de(data)?),
             _ => CoreEvent::Other(tag),
         })
     }

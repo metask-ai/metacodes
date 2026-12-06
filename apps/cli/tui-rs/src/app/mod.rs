@@ -336,6 +336,7 @@ pub struct UiState {
     pub viewer_debounce: viewer::Debounce,
     pub ctrl_x: bool,
     pub loop_remaining: Option<u32>,
+    pub goal_status: Option<String>,
     pub model_prices: Vec<pricing::ModelPrice>,
 }
 
@@ -394,6 +395,7 @@ impl UiState {
             viewer_debounce: viewer::Debounce::default(),
             ctrl_x: false,
             loop_remaining: None,
+            goal_status: None,
             model_prices: Vec::new(),
         };
         state.push_banner();
@@ -962,6 +964,10 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
         }
         CoreEvent::StreamDone => {
             state.collapse_thinking();
+        }
+        CoreEvent::GoalUpdated(goal) => {
+            state.goal_status = Some(goal.status);
+            return Vec::new();
         }
         CoreEvent::RunState(_) | CoreEvent::StreamBegin | CoreEvent::Other(_) => {
             return Vec::new();

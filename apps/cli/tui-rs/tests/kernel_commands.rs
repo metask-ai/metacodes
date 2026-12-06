@@ -223,3 +223,33 @@ fn goal_calls_round_trip_through_the_kernel() {
         assert!(get(&mut kernel, GoalCall::Clear).unwrap().is_none());
     });
 }
+
+#[test]
+fn a_spent_goal_budget_arrives_as_a_goal_updated_event() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![Step::Text("working".into())]);
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut kernel =
+            RealKernel::start(kernel_support::config(&sandbox, &provider), sink).expect("start");
+        kernel
+            .call(&Call::Goal(GoalCall::Set("Ship it".into())))
+            .expect("set");
+        kernel
+            .call(&Call::Goal(GoalCall::Budget(Some(5))))
+            .expect("budget");
+        kernel.call(&Call::GoalContinue).expect("continue");
+        let msg = inbox.wait_for(|m| {
+            matches!(
+                m,
+                KernelMsg::Event(metacodes_tui::kernel::event::CoreEvent::GoalUpdated(g))
+                    if g.status == "budget_limited"
+            )
+        });
+        let KernelMsg::Event(metacodes_tui::kernel::event::CoreEvent::GoalUpdated(g)) = msg else {
+            unreachable!()
+        };
+        assert!(g.tokens_used >= 5, "{g:?}");
+        ended(&mut inbox);
+    });
+}
