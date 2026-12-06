@@ -48,8 +48,25 @@ pub fn cost_budget_from(value: Option<&str>) -> Option<f64> {
         .filter(|b| *b > 0.0)
 }
 
-pub fn run_policy_request(budget: f64) -> String {
-    serde_json::json!({ "cost_budget_usd": budget }).to_string()
+pub fn run_policy_request(
+    budget: Option<f64>,
+    overrides: &super::RequestOverrides,
+) -> Option<String> {
+    let mut request = serde_json::Map::new();
+    if let Some(budget) = budget {
+        request.insert("cost_budget_usd".into(), serde_json::json!(budget));
+    }
+    if !overrides.is_empty() {
+        request.insert(
+            "request_overrides".into(),
+            serde_json::json!({
+                "temperature": overrides.temperature,
+                "top_p": overrides.top_p,
+                "max_tokens": overrides.max_tokens,
+            }),
+        );
+    }
+    (!request.is_empty()).then(|| serde_json::Value::Object(request).to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +126,7 @@ pub struct RealConfig {
     pub new_session_id: Option<String>,
     pub max_turns: u32,
     pub cost_budget_usd: Option<f64>,
+    pub request_overrides: super::RequestOverrides,
     pub permission_rules: super::PermissionRules,
     pub model_prices: Vec<crate::app::pricing::ModelPrice>,
     pub preview: u64,
@@ -141,6 +159,7 @@ impl RealConfig {
             new_session_id: None,
             max_turns: DEFAULT_MAX_TURNS,
             cost_budget_usd: None,
+            request_overrides: super::RequestOverrides::default(),
             permission_rules: super::PermissionRules::default(),
             model_prices: Vec::new(),
             preview: 0,
@@ -468,17 +487,28 @@ impl RealKernel {
         if let Some(id) = resume.or(fresh) {
             *kernel.bridge.session_id.lock().unwrap() = Some(id);
         }
-        kernel.apply_route()?;
-        kernel.apply_directories()?;
-        if let Some(budget) = kernel.config.cost_budget_usd {
-            let call = kernel
-                .api
-                .session_control()
-                .set_run_policy()
-                .ok_or_else(|| Self::missing("set_run_policy"))?;
-            kernel.session_json(call, &run_policy_request(budget))?;
-        }
+        kernel.prepare_session()?;
         Ok(kernel)
+    }
+
+    fn prepare_session(&mut self) -> Result<(), KernelError> {
+        self.apply_route()?;
+        self.apply_directories()?;
+        self.apply_run_policy()
+    }
+
+    fn apply_run_policy(&mut self) -> Result<(), KernelError> {
+        let Some(request) =
+            run_policy_request(self.config.cost_budget_usd, &self.config.request_overrides)
+        else {
+            return Ok(());
+        };
+        let call = self
+            .api
+            .session_control()
+            .set_run_policy()
+            .ok_or_else(|| Self::missing("set_run_policy"))?;
+        self.session_json(call, &request).map(|_| ())
     }
 
     fn apply_directories(&mut self) -> Result<(), KernelError> {
@@ -1128,8 +1158,7 @@ impl Kernel for RealKernel {
             slot.take();
         }
         self.session = self.create_session(None, None).map_err(|e| e.to_string())?;
-        self.apply_route().map_err(|e| e.to_string())?;
-        self.apply_directories().map_err(|e| e.to_string())?;
+        self.prepare_session().map_err(|e| e.to_string())?;
         self.persisted = false;
         self.config.resume_session_id = None;
         self.rebind_skills();
@@ -1489,6 +1518,7 @@ impl RealKernel {
                 let fresh = self.create_session(Some(id), None)?;
                 self.destroy_session();
                 self.session = fresh;
+                self.prepare_session()?;
                 self.persisted = true;
                 self.config.resume_session_id = Some(id.clone());
                 if let Ok(mut slot) = self.bridge.session_id.lock() {

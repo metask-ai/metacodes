@@ -5,13 +5,15 @@ use std::time::Duration;
 use metacodes_tui::app::run::RunOptions;
 use metacodes_tui::app::run::run;
 use metacodes_tui::app::settings::CliPermissions;
+use metacodes_tui::kernel::RequestOverrides;
 use metacodes_tui::kernel::fake::FakeKernel;
 use metacodes_tui::kernel::fake::Pace;
 use metacodes_tui::kernel::fake::Script;
 use metacodes_tui::route::Secret;
 use metacodes_tui::route::start::Flags;
 
-const USAGE: &str = "usage: metacodes-tui [--provider <id>] [--channel <id>] [--offer <id>] [--preset <name>] [--model <name>] [--base-url <url>] [--api-key <key>] [--reasoning-effort <level>] [--permission-mode <mode>] [--settings <file>] [--allowedTools <rules>] [--disallowedTools <rules>] [--add-dir <dir>] [--state-dir <dir>] [--resume <session id>] [--preview | --no-preview | --preview=<list> | --no-preview=<list>] [--no-kitty] [--no-theme] [--verbose]
+const USAGE: &str = "usage: metacodes-tui [--provider <id>] [--channel <id>] [--offer <id>] [--preset <name>] [--model <name>] [--base-url <url>] [--api-key <key>] [--reasoning-effort <level>] [--temperature <n>] [--top-p <n>] [--max-tokens <n>] [--permission <mode>] [--settings <file>] [--allowedTools <rules>] [--disallowedTools <rules>] [--add-dir <dir>] [--state-dir <dir>] [--resume <session id>] [--preview | --no-preview | --preview=<list> | --no-preview=<list>] [--no-kitty] [--no-theme] [--verbose]
+       metacodes-tui --version
        metacodes-tui (--demo | --fake-script <file>) [--pace manual|instant|auto:<ms>] [--state-dir <dir>]";
 
 const STRICT_MODES: [&str; 10] = [
@@ -45,6 +47,8 @@ struct Args {
     resume: Option<String>,
     permissions: CliPermissions,
     add_dirs: Vec<String>,
+    request: RequestOverrides,
+    show_version: bool,
     preview: metacodes_tui::app::preview::Setting,
 }
 
@@ -97,6 +101,27 @@ fn parse(argv: Vec<String>) -> Parsed {
         let missing = || Parsed::Refused(format!("missing value for {arg}"));
         match arg.as_str() {
             "-h" | "--help" => return Parsed::Help,
+            "--version" => a.show_version = true,
+            "--temperature" | "--top-p" | "--max-tokens" => {
+                let Some(v) = args.next() else {
+                    return missing();
+                };
+                let invalid = || Parsed::Refused(format!("invalid value '{v}' for {arg}"));
+                match arg.as_str() {
+                    "--temperature" => match v.parse::<f32>() {
+                        Ok(n) => a.request.temperature = Some(n),
+                        Err(_) => return invalid(),
+                    },
+                    "--top-p" => match v.parse::<f32>() {
+                        Ok(n) => a.request.top_p = Some(n),
+                        Err(_) => return invalid(),
+                    },
+                    _ => match v.parse::<u32>() {
+                        Ok(n) => a.request.max_tokens = Some(n),
+                        Err(_) => return invalid(),
+                    },
+                }
+            }
             "--demo" => a.demo = true,
             "--fake-script" | "--demo-script" => match args.next() {
                 Some(path) => a.script_path = Some(path),
@@ -203,6 +228,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if args.show_version {
+        println!("metacodes {}", env!("METACODES_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     if !args.demo && args.script_path.is_none() {
         return run_kernel(*args);
     }
@@ -315,6 +344,7 @@ fn run_kernel(args: Args) -> ExitCode {
     config.cost_budget_usd = metacodes_tui::kernel::real::cost_budget_from(
         std::env::var("METACODES_COST_BUDGET").ok().as_deref(),
     );
+    config.request_overrides = args.request;
     config.permission_rules = metacodes_tui::app::settings::PermissionPlaces::discover(
         &config.workspace_root,
         std::env::var_os("HOME").map(PathBuf::from),

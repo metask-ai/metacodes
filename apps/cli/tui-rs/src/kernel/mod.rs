@@ -16,6 +16,19 @@ pub struct PermissionRules {
     pub deny: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RequestOverrides {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub max_tokens: Option<u32>,
+}
+
+impl RequestOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.temperature.is_none() && self.top_p.is_none() && self.max_tokens.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunOutcome {
     Completed,

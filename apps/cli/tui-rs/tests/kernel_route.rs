@@ -17,6 +17,7 @@ use metacodes_tui::kernel::Call;
 use metacodes_tui::kernel::Kernel;
 use metacodes_tui::kernel::KernelMsg;
 use metacodes_tui::kernel::Reply;
+use metacodes_tui::kernel::RequestOverrides;
 use metacodes_tui::kernel::Slot;
 use metacodes_tui::kernel::real::RealConfig;
 use metacodes_tui::kernel::real::RealKernel;
@@ -48,6 +49,7 @@ struct Boot {
     workspace_files: Vec<(String, String)>,
     env: Vec<(String, String)>,
     flags: Flags,
+    request: RequestOverrides,
 }
 
 impl Boot {
@@ -59,6 +61,7 @@ impl Boot {
             workspace_files: Vec::new(),
             env: Vec::new(),
             flags: Flags::default(),
+            request: RequestOverrides::default(),
         }
     }
 
@@ -103,7 +106,8 @@ impl Boot {
             env: Env::from_pairs(self.env.clone()),
             now: metacodes_tui::route::start::now_seconds(),
         };
-        let config = RealConfig::startup(state.clone(), self.sandbox.workspace.clone(), input);
+        let mut config = RealConfig::startup(state.clone(), self.sandbox.workspace.clone(), input);
+        config.request_overrides = self.request;
         let (sink, inbox) = kernel_support::channel_sink();
         let kernel = RealKernel::start(config, sink);
         Started {
@@ -654,5 +658,87 @@ fn directories_added_at_start_are_editable_without_asking_in_a_new_session_too()
         assert!(quiet(&inbox), "{:#?}", inbox.seen);
         assert_eq!(std::fs::read_to_string(&second).expect("second"), "two\n");
         drop(boot);
+    });
+}
+
+fn flag_routed(provider: &str, request: RequestOverrides) -> Boot {
+    let mut boot = Boot::new();
+    let origin = boot.provider.origin();
+    boot.flags = Flags {
+        provider: Some(provider.into()),
+        model: Some("flag-model".into()),
+        api_key: Some(Secret::new("sk-flag-1111")),
+        base_url: Some(origin),
+        reasoning_effort: Some("none".into()),
+        ..Flags::default()
+    };
+    boot.request = request;
+    boot
+}
+
+const SAMPLING: RequestOverrides = RequestOverrides {
+    temperature: Some(0.25),
+    top_p: Some(0.5),
+    max_tokens: Some(777),
+};
+
+#[test]
+fn request_flags_reach_the_provider_and_survive_a_new_session() {
+    locked(|| {
+        let mut s = flag_routed("deepseek", SAMPLING).start();
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/chat/completions");
+        assert_eq!(body["temperature"], 0.25, "{body}");
+        assert_eq!(body["top_p"], 0.5, "{body}");
+        let saved = s.kernel().resume_id().expect("a saved session");
+        s.kernel().new_session().expect("new session");
+        let (_, body) = s.first_request();
+        assert_eq!(body["temperature"], 0.25, "{body}");
+        assert_eq!(body["top_p"], 0.5, "{body}");
+        s.kernel()
+            .call(&Call::Resume(saved))
+            .expect("resume the first session");
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/chat/completions");
+        assert_eq!(body["temperature"], 0.25, "{body}");
+
+        let mut s = flag_routed("metask", SAMPLING).start();
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/v1/messages");
+        assert_eq!(body["max_tokens"], 777, "{body}");
+        s.kernel().new_session().expect("new session");
+        let (_, body) = s.first_request();
+        assert_eq!(body["max_tokens"], 777, "{body}");
+    });
+}
+
+#[test]
+fn without_request_flags_the_provider_gets_its_usual_request() {
+    locked(|| {
+        let mut s = flag_routed("deepseek", RequestOverrides::default()).start();
+        let (_, body) = s.first_request();
+        assert!(body.get("temperature").is_none(), "{body}");
+        assert!(body.get("top_p").is_none(), "{body}");
+        let mut s = flag_routed("metask", RequestOverrides::default()).start();
+        let (_, body) = s.first_request();
+        assert_ne!(body["max_tokens"], 777, "{body}");
+    });
+}
+
+#[test]
+fn an_out_of_range_temperature_stops_the_start() {
+    locked(|| {
+        let s = flag_routed(
+            "deepseek",
+            RequestOverrides {
+                temperature: Some(5.0),
+                ..RequestOverrides::default()
+            },
+        )
+        .start();
+        let Err(err) = s.kernel else {
+            panic!("a temperature of 5 started");
+        };
+        assert_eq!(err.detail, "the run policy is not valid");
     });
 }

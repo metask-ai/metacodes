@@ -59,6 +59,16 @@ fn flag_values_are_checked_with_the_zig_wording() {
             "missing session id for --resume",
         ),
         (vec!["--state-dir="], "empty value for --state-dir"),
+        (vec!["--temperature"], "missing value for --temperature"),
+        (
+            vec!["--temperature", "warm"],
+            "invalid value 'warm' for --temperature",
+        ),
+        (vec!["--top-p", "x"], "invalid value 'x' for --top-p"),
+        (
+            vec!["--max-tokens", "-3"],
+            "invalid value '-3' for --max-tokens",
+        ),
     ] {
         let (code, _, err) = run(&args);
         assert_eq!(code, 2, "{args:?}");
@@ -82,6 +92,11 @@ fn help_lists_the_zig_flags() {
         "--allowedTools",
         "--disallowedTools",
         "--add-dir",
+        "--permission",
+        "--temperature",
+        "--top-p",
+        "--max-tokens",
+        "--version",
         "--demo",
     ] {
         assert!(out.contains(flag), "{flag}: {out}");
@@ -129,4 +144,22 @@ fn an_unknown_provider_stops_the_start_and_never_prints_the_key() {
         "{err}"
     );
     assert!(!err.contains("sk-cli-secret-1234") && !out.contains("sk-cli-secret-1234"));
+}
+
+#[test]
+fn version_prints_the_zig_first_line_and_needs_no_state_root() {
+    let (code, out, err) = run(&["--version"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, format!("metacodes {}\n", env!("METACODES_VERSION")));
+    assert!(err.is_empty(), "{err}");
+}
+
+#[test]
+fn the_zig_name_for_the_permission_flag_is_accepted() {
+    let (code, _, err) = run(&["--permission", "yolo"]);
+    assert_eq!(code, 2);
+    assert_eq!(
+        err,
+        "error: invalid permission mode 'yolo' (use --help to list supported flags)\n"
+    );
 }
