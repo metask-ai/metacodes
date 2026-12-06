@@ -1,0 +1,296 @@
+mod common;
+
+use std::path::Path;
+
+use common::Driver;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyModifiers;
+use metacodes_tui::app::Event;
+use metacodes_tui::app::metask::Stage;
+use metacodes_tui::kernel::Call;
+use metacodes_tui::kernel::Slot;
+use metacodes_tui::transcript::CellKind;
+
+const PROVIDERS: &str = r#""providers":[
+{"id":"metask","label":"Metask","aliases":["anthropic"],"key":null,"oauth":true,"oauth_support":"documented","key_grant":null,"key_setup":null,"methods":["browser","device_code"]},
+{"id":"deepseek","label":"DeepSeek","aliases":[],"key":null,"oauth":false,"oauth_support":"documented","key_grant":null,"key_setup":{"note":null,"default_page":"platform","pages":[{"id":"platform","label":"DeepSeek Platform","url":"https://platform.deepseek.com/api_keys"}]},"methods":["api_key"]},
+{"id":"chatgpt-codex","label":"ChatGPT (Codex)","aliases":[],"key":null,"oauth":true,"oauth_support":"unofficial","key_grant":null,"key_setup":null,"methods":["browser"]}]"#;
+
+const MODELS: &str = r#""models":[
+{"id":"glm-5","max_input_tokens":200000,"max_output_tokens":8192,"efforts":["none","low","medium","high"],"effort_vocabulary":"neutral"},
+{"id":"switch-1","max_input_tokens":null,"max_output_tokens":null,"efforts":["high"],"effort_vocabulary":"on_off"}]"#;
+
+fn driver(signed_in: bool) -> Driver {
+    let mut d = Driver::new("", 100, 40, Path::new("/work/project"));
+    let session = if signed_in {
+        r#"{"path":"/s/oauth/metask.json","gateway":"https://gw.example","expires_at":1}"#
+    } else {
+        "null"
+    };
+    d.kernel.json.insert(
+        Slot::AuthStatus,
+        Ok(format!(
+            r#"{{"metask":{{"session":{session}}},{PROVIDERS}}}"#
+        )),
+    );
+    d.kernel.json.insert(Slot::LoginBegin, Ok("{}".into()));
+    d.kernel.json.insert(Slot::LoginSubmit, Ok("{}".into()));
+    d.kernel.json.insert(Slot::LoginCancel, Ok("{}".into()));
+    d.kernel.json.insert(Slot::AuthLogout, Ok("{}".into()));
+    d
+}
+
+fn key(d: &mut Driver, code: KeyCode) {
+    d.event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+}
+
+fn send(d: &mut Driver, text: &str) {
+    d.event(Event::Paste(text.into()));
+    key(d, KeyCode::Enter);
+}
+
+fn poll(d: &mut Driver, json: &str) {
+    d.kernel.json.insert(Slot::LoginPoll, Ok(json.into()));
+    d.event(Event::Tick);
+}
+
+fn screen(d: &Driver) -> String {
+    d.rows().join("\n")
+}
+
+fn texts(d: &Driver) -> Vec<(CellKind, String)> {
+    d.state
+        .transcript
+        .cells()
+        .iter()
+        .map(|c| (c.kind, c.text.clone()))
+        .collect()
+}
+
+fn calls(d: &Driver, slot: Slot) -> Vec<String> {
+    d.kernel
+        .calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Json(s, request) if *s == slot => Some(request.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn stage(d: &Driver) -> Option<Stage> {
+    d.state.metask_dialog.as_ref().map(|m| m.stage)
+}
+
+fn open_in_browser(d: &mut Driver) {
+    send(d, "/login");
+    if stage(d) == Some(Stage::ChooseWay) {
+        key(d, KeyCode::Char('1'));
+    }
+    assert_eq!(stage(d), Some(Stage::SigningIn));
+}
+
+fn has(rows: &str, want: &str) {
+    assert!(rows.contains(want), "missing {want:?} in\n{rows}");
+}
+
+#[test]
+fn browser_sign_in_lists_models_then_levels_and_completes_with_the_choice() {
+    let mut d = driver(false);
+    open_in_browser(&mut d);
+    assert_eq!(
+        calls(&d, Slot::LoginBegin),
+        vec![r#"{"method":"browser","open_browser":true,"provider":"metask"}"#.to_string()]
+    );
+    let rows = screen(&d);
+    has(&rows, "  Sign in to Metask\n");
+    has(&rows, "Starting the sign-in…");
+    poll(
+        &mut d,
+        r#"{"state":"running","transcript":"Opening your browser to sign in:\nhttps://metask.example/authorize?x=1\n","accepts_pasted_address":true,"paste_refusal":null}"#,
+    );
+    let rows = screen(&d);
+    for want in [
+        "Sign in in your browser; you come back here to choose a model and a reasoning level.",
+        "Opening your browser to sign in:",
+        "https://metask.example/authorize?x=1",
+        "Browser on another computer?",
+        "Address: (paste it here)",
+        "No browser on this machine? /login metask signs in with a short code instead.",
+        "Another provider instead: /login <provider> (deepseek, chatgpt-codex)",
+        "Esc to cancel",
+    ] {
+        has(&rows, want);
+    }
+    send(&mut d, "http://127.0.0.1:9/callback?code=abc");
+    assert_eq!(
+        calls(&d, Slot::LoginSubmit),
+        vec!["http://127.0.0.1:9/callback?code=abc".to_string()]
+    );
+    poll(
+        &mut d,
+        &format!(
+            r#"{{"state":"awaiting_completion","transcript":"","accepts_pasted_address":false,"account":"dev@example.com",{MODELS}}}"#
+        ),
+    );
+    assert_eq!(stage(&d), Some(Stage::ChooseModel));
+    let rows = screen(&d);
+    has(&rows, "Select a model:");
+    has(&rows, "glm-5");
+    has(&rows, "context 200000");
+    has(&rows, "switch-1");
+    has(&rows, "↑/↓ to select · Enter to choose · Esc to cancel");
+    let polls = calls(&d, Slot::LoginPoll).len();
+    d.event(Event::Tick);
+    assert_eq!(calls(&d, Slot::LoginPoll).len(), polls);
+    key(&mut d, KeyCode::Enter);
+    assert_eq!(stage(&d), Some(Stage::ChooseEffort));
+    let rows = screen(&d);
+    has(&rows, "Select a reasoning level:");
+    has(&rows, "❯ 3. medium");
+    d.kernel.json.insert(
+        Slot::LoginComplete,
+        Ok(r#"{"replaced":"revoked","default_forgotten":false}"#.into()),
+    );
+    key(&mut d, KeyCode::Enter);
+    assert_eq!(
+        calls(&d, Slot::LoginComplete),
+        vec![r#"{"action":"complete","effort":"medium","model":"glm-5"}"#.to_string()]
+    );
+    assert!(d.state.metask_dialog.is_none());
+    let t = texts(&d);
+    assert!(t.contains(&(
+        CellKind::CommandResult,
+        "Signed in to Metask as dev@example.com · glm-5 · reasoning medium".into()
+    )));
+    assert!(t.contains(&(
+        CellKind::ResultDim,
+        "Metask revoked the previous sign-in.".into()
+    )));
+    assert!(!calls(&d, Slot::LoginCancel).is_empty());
+}
+
+#[test]
+fn device_code_with_a_single_level_completes_at_once_and_a_refusal_changes_nothing() {
+    let mut d = driver(false);
+    send(&mut d, "/login metask");
+    assert_eq!(
+        calls(&d, Slot::LoginBegin),
+        vec![r#"{"method":"device_code","open_browser":true,"provider":"metask"}"#.to_string()]
+    );
+    poll(
+        &mut d,
+        r#"{"state":"running","transcript":"Open https://metask.example/device and enter ABCD-EFGH\n","accepts_pasted_address":false}"#,
+    );
+    let rows = screen(&d);
+    has(
+        &rows,
+        "Confirm the code below in a browser on any device; then choose a model and a reasoning",
+    );
+    has(&rows, "ABCD-EFGH");
+    assert!(!rows.contains("Address:"));
+    poll(
+        &mut d,
+        &format!(r#"{{"state":"awaiting_completion","transcript":"",{MODELS}}}"#),
+    );
+    d.kernel
+        .json
+        .insert(Slot::LoginComplete, Err("ModelNotOffered".into()));
+    key(&mut d, KeyCode::Char('2'));
+    assert_eq!(
+        calls(&d, Slot::LoginComplete),
+        vec![r#"{"action":"complete","effort":"high","model":"switch-1"}"#.to_string()]
+    );
+    assert_eq!(
+        texts(&d).last().unwrap(),
+        &(
+            CellKind::ResultDanger,
+            "Login failed: ModelNotOffered; the previous sign-in, model default, and this session are unchanged".into()
+        )
+    );
+    assert!(d.state.metask_dialog.is_none());
+}
+
+#[test]
+fn a_failed_sign_in_says_so_and_enter_starts_again() {
+    let mut d = driver(false);
+    open_in_browser(&mut d);
+    poll(
+        &mut d,
+        r#"{"state":"failed","transcript":"","failure":"CallbackTimedOut"}"#,
+    );
+    assert_eq!(stage(&d), Some(Stage::Failed));
+    let rows = screen(&d);
+    has(&rows, "Sign-in failed: CallbackTimedOut");
+    has(&rows, "Nothing was stored.");
+    has(&rows, "Enter to retry · Esc to close");
+    assert_eq!(calls(&d, Slot::LoginBegin).len(), 1);
+    key(&mut d, KeyCode::Enter);
+    assert_eq!(calls(&d, Slot::LoginBegin).len(), 2);
+    assert_eq!(stage(&d), Some(Stage::SigningIn));
+    poll(
+        &mut d,
+        r#"{"state":"awaiting_completion","transcript":"","models":[]}"#,
+    );
+    assert_eq!(stage(&d), Some(Stage::Failed));
+    has(
+        &screen(&d),
+        "Sign-in failed: no model this account can chat with",
+    );
+    key(&mut d, KeyCode::Esc);
+    assert!(d.state.metask_dialog.is_none());
+    assert_eq!(
+        texts(&d).last().unwrap().1,
+        "Login interrupted · nothing was changed"
+    );
+}
+
+#[test]
+fn a_stored_sign_in_asks_to_keep_sign_in_again_or_sign_out() {
+    let mut d = driver(true);
+    send(&mut d, "/login");
+    assert!(d.state.metask_kept.is_some());
+    let rows = screen(&d);
+    for want in [
+        "  Sign in to Metask\n",
+        "Signed in to Metask",
+        "❯ 1. Keep this sign-in",
+        "2. Sign in again (another account, or a fresh sign-in)",
+        "3. Sign out",
+        "Signing in again ends this sign-in at Metask",
+        "↑/↓ to select · Enter to choose · Esc to keep",
+    ] {
+        has(&rows, want);
+    }
+    key(&mut d, KeyCode::Esc);
+    assert!(d.state.metask_kept.is_none());
+    assert_eq!(
+        texts(&d).last().unwrap().1,
+        "Still signed in to Metask · /model to change the model"
+    );
+    assert!(calls(&d, Slot::LoginBegin).is_empty());
+
+    send(&mut d, "/login");
+    key(&mut d, KeyCode::Down);
+    key(&mut d, KeyCode::Enter);
+    assert!(d.state.metask_kept.is_none());
+    assert!(d.state.metask_dialog.is_some());
+    if stage(&d) == Some(Stage::ChooseWay) {
+        key(&mut d, KeyCode::Char('1'));
+    }
+    assert_eq!(calls(&d, Slot::LoginBegin).len(), 1);
+    key(&mut d, KeyCode::Esc);
+    assert!(d.state.metask_dialog.is_none());
+
+    send(&mut d, "/login");
+    key(&mut d, KeyCode::Char('3'));
+    assert_eq!(
+        calls(&d, Slot::AuthLogout),
+        vec![r#"{"provider":"metask"}"#.to_string()]
+    );
+
+    send(&mut d, "/login --reauth");
+    assert!(d.state.metask_kept.is_none());
+    assert!(d.state.metask_dialog.is_some());
+}

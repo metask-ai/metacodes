@@ -4,6 +4,8 @@ use crate::app::UiState;
 use crate::app::login::LoginParse;
 use crate::app::login::USAGE;
 use crate::app::login::parse_args;
+use crate::app::login::ssh_session;
+use crate::app::metask::MetaskArgs;
 use crate::app::reports;
 use crate::app::reports::Purpose;
 use crate::kernel::Slot;
@@ -15,8 +17,6 @@ pub const COMMAND: Command = Command {
     takes_args: true,
     run,
 };
-
-pub const METASK_PENDING: &str = "Signing in to Metask from the full-screen view is not available in this build yet: run `metacodes login` in a shell, then restart.";
 
 fn say(state: &mut UiState, kind: CellKind, text: &str) -> Vec<Effect> {
     state.transcript.push(kind, text);
@@ -42,7 +42,17 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
         Some(name) => (name == "metask" || name == "anthropic") && parsed.client_id.is_none(),
     };
     if metask {
-        return say(state, CellKind::CommandResult, METASK_PENDING);
+        let args = MetaskArgs {
+            open_browser: parsed.open_browser,
+            device_code: parsed.provider.is_some(),
+            over_ssh: parsed.provider.is_none() && parsed.open_browser && ssh_session(),
+            reauth: parsed.reauth,
+        };
+        return vec![reports::ask(
+            Purpose::MetaskStatus(args),
+            Slot::AuthStatus,
+            String::new(),
+        )];
     }
     if parsed.reauth {
         return say(

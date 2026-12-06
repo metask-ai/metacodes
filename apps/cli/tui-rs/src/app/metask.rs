@@ -1,0 +1,736 @@
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyModifiers;
+use serde_json::Value;
+use serde_json::json;
+
+use super::Effect;
+use super::UiState;
+use super::login::MAX_ADDRESS_LEN;
+use super::login::parse_providers;
+use super::reports::Purpose;
+use super::reports::ask;
+use crate::kernel::Slot;
+use crate::transcript::CellKind;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetaskArgs {
+    pub open_browser: bool,
+    pub device_code: bool,
+    pub over_ssh: bool,
+    pub reauth: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Model {
+    pub id: String,
+    pub max_input_tokens: Option<u64>,
+    pub efforts: Vec<String>,
+    pub vocabulary: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    ChooseWay,
+    SigningIn,
+    ChooseModel,
+    ChooseEffort,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    None,
+    Redraw,
+    Begin,
+    Submit(String),
+    Cancel,
+    Close,
+    CancelAndClose,
+    Complete,
+}
+
+pub const KEPT_LABELS: [&str; 3] = [
+    "Keep this sign-in",
+    "Sign in again (another account, or a fresh sign-in)",
+    "Sign out",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptBox {
+    pub model_and_level: String,
+    pub refused: bool,
+    pub sel: usize,
+    pub args: MetaskArgs,
+    pub others: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    Keep,
+    SignInAgain,
+    SignOut,
+}
+
+impl KeptBox {
+    pub fn key(&mut self, key: KeyEvent) -> Option<Option<Kept>> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let pick = |i: usize| match i {
+            0 => Kept::Keep,
+            1 => Kept::SignInAgain,
+            _ => Kept::SignOut,
+        };
+        match key.code {
+            KeyCode::Esc => Some(Some(Kept::Keep)),
+            KeyCode::Char('c') if ctrl => Some(Some(Kept::Keep)),
+            KeyCode::Up => {
+                self.sel = if self.sel == 0 {
+                    KEPT_LABELS.len() - 1
+                } else {
+                    self.sel - 1
+                };
+                Some(None)
+            }
+            KeyCode::Down => {
+                self.sel = (self.sel + 1) % KEPT_LABELS.len();
+                Some(None)
+            }
+            KeyCode::Enter => Some(Some(pick(self.sel))),
+            KeyCode::Char(c @ '1'..='3') if !ctrl => Some(Some(pick(c as usize - '1' as usize))),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetaskDialog {
+    pub stage: Stage,
+    pub sel: usize,
+    pub way_sel: usize,
+    pub open_browser: bool,
+    pub device_code: bool,
+    pub active: bool,
+    pub polling: bool,
+    pub completing: bool,
+    pub accepts_paste: bool,
+    pub address: String,
+    pub refusal: String,
+    pub transcript: String,
+    pub failure: String,
+    pub others: String,
+    pub models: Vec<Model>,
+    pub account: Option<String>,
+    pub model_index: usize,
+    pub effort: Option<String>,
+    pub chosen: bool,
+}
+
+pub fn effort_active(effort: &str) -> bool {
+    !matches!(effort, "none" | "minimal")
+}
+
+pub fn effort_label(vocabulary: &str, effort: &str) -> String {
+    match vocabulary {
+        "on_off" => if effort_active(effort) { "on" } else { "off" }.to_string(),
+        "max" if effort == "xhigh" => "max".to_string(),
+        _ => effort.to_string(),
+    }
+}
+
+pub fn middle_level(efforts: &[String]) -> Option<usize> {
+    let active: Vec<usize> = efforts
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| effort_active(e))
+        .map(|(i, _)| i)
+        .collect();
+    if active.is_empty() {
+        return None;
+    }
+    Some(active[(active.len() - 1) / 2])
+}
+
+pub fn parse_models(state: &Value) -> Vec<Model> {
+    state["models"]
+        .as_array()
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|m| {
+                    Some(Model {
+                        id: m["id"].as_str()?.to_string(),
+                        max_input_tokens: m["max_input_tokens"].as_u64(),
+                        efforts: m["efforts"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|e| e.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        vocabulary: m["effort_vocabulary"]
+                            .as_str()
+                            .unwrap_or("neutral")
+                            .to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+impl MetaskDialog {
+    pub fn new(args: MetaskArgs, others: String) -> Self {
+        Self {
+            stage: Stage::SigningIn,
+            sel: 0,
+            way_sel: 1,
+            open_browser: args.open_browser,
+            device_code: args.device_code,
+            active: false,
+            polling: false,
+            completing: false,
+            accepts_paste: false,
+            address: String::new(),
+            refusal: String::new(),
+            transcript: String::new(),
+            failure: String::new(),
+            others,
+            models: Vec::new(),
+            account: None,
+            model_index: 0,
+            effort: None,
+            chosen: false,
+        }
+    }
+
+    pub fn offer_ways(&mut self) {
+        self.way_sel = 1;
+        self.stage = Stage::ChooseWay;
+    }
+
+    pub fn start(&mut self) -> Action {
+        self.address.clear();
+        self.refusal.clear();
+        self.transcript.clear();
+        self.models.clear();
+        self.account = None;
+        self.active = true;
+        self.polling = false;
+        self.stage = Stage::SigningIn;
+        Action::Begin
+    }
+
+    pub fn begin_request(&self) -> String {
+        json!({
+            "provider": "metask",
+            "method": if self.device_code { "device_code" } else { "browser" },
+            "open_browser": self.open_browser,
+        })
+        .to_string()
+    }
+
+    pub fn complete_request(&self) -> String {
+        json!({
+            "action": "complete",
+            "model": self.chosen_model().map(|m| m.id.clone()),
+            "effort": self.effort,
+        })
+        .to_string()
+    }
+
+    pub fn chosen_model(&self) -> Option<&Model> {
+        self.models.get(self.model_index)
+    }
+
+    pub fn efforts(&self) -> &[String] {
+        self.chosen_model()
+            .map(|m| m.efforts.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn choice_count(&self) -> usize {
+        match self.stage {
+            Stage::ChooseModel => self.models.len(),
+            Stage::ChooseEffort => self.efforts().len(),
+            _ => 0,
+        }
+    }
+
+    pub fn set_failure(&mut self, why: &str) {
+        self.active = false;
+        self.accepts_paste = false;
+        self.failure = why.chars().take(96).collect();
+        self.stage = Stage::Failed;
+    }
+
+    pub fn takes_paste(&self) -> bool {
+        !self.device_code && self.accepts_paste
+    }
+
+    pub fn wants_poll(&self) -> bool {
+        self.active && !self.polling && self.stage == Stage::SigningIn
+    }
+
+    fn choose_way(&mut self, index: usize) -> Action {
+        self.device_code = index == 1;
+        self.open_browser = self.open_browser && !self.device_code;
+        self.start()
+    }
+
+    fn choose_model(&mut self, index: usize) -> Action {
+        self.model_index = index;
+        if self.efforts().len() == 1 {
+            return self.choose_effort(0);
+        }
+        self.stage = Stage::ChooseEffort;
+        self.sel = middle_level(self.efforts()).unwrap_or(0);
+        Action::Redraw
+    }
+
+    fn choose_effort(&mut self, index: usize) -> Action {
+        self.effort = self.efforts().get(index).cloned();
+        self.chosen = true;
+        self.completing = true;
+        Action::Complete
+    }
+
+    fn pick(&mut self, index: usize) -> Action {
+        if index >= self.choice_count() {
+            return Action::None;
+        }
+        match self.stage {
+            Stage::ChooseModel => self.choose_model(index),
+            Stage::ChooseEffort => self.choose_effort(index),
+            _ => Action::None,
+        }
+    }
+
+    fn stop(&mut self) -> Action {
+        if self.completing {
+            return Action::None;
+        }
+        self.chosen = false;
+        if self.active || matches!(self.stage, Stage::ChooseModel | Stage::ChooseEffort) {
+            self.active = false;
+            Action::CancelAndClose
+        } else {
+            Action::Close
+        }
+    }
+
+    pub fn key(&mut self, key: KeyEvent) -> Action {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let code = key.code;
+        if code == KeyCode::Esc || (ctrl && code == KeyCode::Char('c')) {
+            return self.stop();
+        }
+        if self.completing {
+            return Action::None;
+        }
+        match self.stage {
+            Stage::ChooseModel | Stage::ChooseEffort => {
+                let count = self.choice_count();
+                if count == 0 {
+                    return Action::None;
+                }
+                match code {
+                    KeyCode::Up => {
+                        self.sel = if self.sel == 0 {
+                            count - 1
+                        } else {
+                            self.sel - 1
+                        };
+                        Action::Redraw
+                    }
+                    KeyCode::Down => {
+                        self.sel = (self.sel + 1) % count;
+                        Action::Redraw
+                    }
+                    KeyCode::Enter => self.pick(self.sel),
+                    KeyCode::Char(c @ '1'..='9') if !ctrl => self.pick(c as usize - '1' as usize),
+                    _ => Action::None,
+                }
+            }
+            Stage::Failed => match code {
+                KeyCode::Enter => self.start(),
+                _ => Action::None,
+            },
+            Stage::ChooseWay => match code {
+                KeyCode::Up | KeyCode::Down => {
+                    self.way_sel = 1 - self.way_sel;
+                    Action::Redraw
+                }
+                KeyCode::Enter => self.choose_way(self.way_sel),
+                KeyCode::Char(c @ '1'..='2') if !ctrl => self.choose_way(c as usize - '1' as usize),
+                _ => Action::None,
+            },
+            Stage::SigningIn => {
+                if !self.takes_paste() {
+                    return Action::None;
+                }
+                match code {
+                    KeyCode::Backspace => {
+                        if self.address.pop().is_some() {
+                            Action::Redraw
+                        } else {
+                            Action::None
+                        }
+                    }
+                    KeyCode::Char('u') if ctrl => {
+                        self.address.clear();
+                        Action::Redraw
+                    }
+                    KeyCode::Enter => {
+                        if self.address.trim_matches([' ', '\t']).is_empty() {
+                            return Action::None;
+                        }
+                        self.refusal.clear();
+                        Action::Submit(std::mem::take(&mut self.address))
+                    }
+                    KeyCode::Char(c) if !ctrl => {
+                        if self.address.len() >= MAX_ADDRESS_LEN {
+                            return Action::None;
+                        }
+                        self.address.push(c);
+                        Action::Redraw
+                    }
+                    _ => Action::None,
+                }
+            }
+        }
+    }
+
+    pub fn paste(&mut self, text: &str) -> Action {
+        if self.stage != Stage::SigningIn || !self.takes_paste() {
+            return Action::None;
+        }
+        for c in text.chars() {
+            if c >= ' ' && c != '\u{7f}' && self.address.len() < MAX_ADDRESS_LEN {
+                self.address.push(c);
+            }
+        }
+        Action::Redraw
+    }
+
+    pub fn polled(&mut self, state: &Value) -> Action {
+        self.polling = false;
+        if !self.active || self.stage != Stage::SigningIn {
+            return Action::None;
+        }
+        let transcript = state["transcript"].as_str().unwrap_or("").to_string();
+        let changed = transcript != self.transcript;
+        self.transcript = transcript;
+        self.accepts_paste = state["accepts_pasted_address"].as_bool().unwrap_or(false);
+        match state["state"].as_str().unwrap_or("") {
+            "awaiting_completion" => {
+                self.models = parse_models(state);
+                self.account = state["account"].as_str().map(str::to_string);
+                if self.models.is_empty() {
+                    self.set_failure("no model this account can chat with");
+                    return Action::Cancel;
+                }
+                self.active = false;
+                self.sel = 0;
+                self.model_index = 0;
+                self.stage = Stage::ChooseModel;
+                return Action::Redraw;
+            }
+            "failed" => {
+                let why = state["failure"].as_str().unwrap_or("failed").to_string();
+                self.set_failure(&why);
+                return Action::Cancel;
+            }
+            "cancelled" => {
+                self.active = false;
+                self.chosen = false;
+                return Action::Close;
+            }
+            _ => {}
+        }
+        let refusal = state["paste_refusal"].as_str().unwrap_or("").to_string();
+        let refused = self.takes_paste() && refusal != self.refusal;
+        if refused {
+            self.refusal = refusal;
+        }
+        if changed || refused {
+            Action::Redraw
+        } else {
+            Action::None
+        }
+    }
+}
+
+fn say(state: &mut UiState, kind: CellKind, text: &str) -> Vec<Effect> {
+    state.transcript.push(kind, text);
+    state.transcript.scroll_to_bottom();
+    vec![Effect::Redraw]
+}
+
+fn metask_session_stored(status: &Value) -> bool {
+    status["metask"]["session"].is_object()
+}
+
+fn others_of(status: &Value) -> String {
+    parse_providers(status)
+        .into_iter()
+        .filter(|p| !p.is_metask() && (p.offers("browser") || p.offers("api_key")))
+        .map(|p| p.id)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub fn open(state: &mut UiState, args: MetaskArgs, json: Result<String, String>) -> Vec<Effect> {
+    let status: Value = json
+        .ok()
+        .and_then(|j| serde_json::from_str(&j).ok())
+        .unwrap_or(Value::Null);
+    let others = others_of(&status);
+    if !args.reauth && metask_session_stored(&status) {
+        state.metask_kept = Some(KeptBox {
+            model_and_level: String::new(),
+            refused: false,
+            sel: 0,
+            args,
+            others,
+        });
+        return vec![Effect::Redraw];
+    }
+    open_dialog(state, args, others)
+}
+
+fn open_dialog(state: &mut UiState, args: MetaskArgs, others: String) -> Vec<Effect> {
+    let mut dialog = MetaskDialog::new(args, others);
+    let action = if args.over_ssh {
+        dialog.offer_ways();
+        Action::Redraw
+    } else {
+        dialog.start()
+    };
+    state.metask_dialog = Some(dialog);
+    let mut fx = apply(state, action);
+    fx.push(Effect::Redraw);
+    fx
+}
+
+pub fn kept_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
+    let Some(kept) = &mut state.metask_kept else {
+        return Vec::new();
+    };
+    match kept.key(key) {
+        None => Vec::new(),
+        Some(None) => vec![Effect::Redraw],
+        Some(Some(choice)) => {
+            let Some(kept) = state.metask_kept.take() else {
+                return Vec::new();
+            };
+            match choice {
+                Kept::Keep => say(
+                    state,
+                    CellKind::CommandResult,
+                    if kept.refused {
+                        "Kept the stored Metask sign-in · /login --reauth signs in again"
+                    } else {
+                        "Still signed in to Metask · /model to change the model"
+                    },
+                ),
+                Kept::SignOut => {
+                    let mut fx = (crate::commands::logout::COMMAND.run)(state, "");
+                    fx.push(Effect::Redraw);
+                    fx
+                }
+                Kept::SignInAgain => open_dialog(state, kept.args, kept.others),
+            }
+        }
+    }
+}
+
+pub fn apply(state: &mut UiState, action: Action) -> Vec<Effect> {
+    let cancel = || ask(Purpose::MetaskCancelled, Slot::LoginCancel, String::new());
+    match action {
+        Action::None => Vec::new(),
+        Action::Redraw => vec![Effect::Redraw],
+        Action::Begin => {
+            let Some(dialog) = &state.metask_dialog else {
+                return Vec::new();
+            };
+            vec![
+                ask(
+                    Purpose::MetaskBegun,
+                    Slot::LoginBegin,
+                    dialog.begin_request(),
+                ),
+                Effect::Redraw,
+            ]
+        }
+        Action::Submit(text) => vec![
+            ask(Purpose::MetaskSubmitted, Slot::LoginSubmit, text),
+            Effect::Redraw,
+        ],
+        Action::Cancel => vec![cancel(), Effect::Redraw],
+        Action::Close => interrupted(state),
+        Action::CancelAndClose => {
+            let mut fx = vec![cancel()];
+            fx.extend(interrupted(state));
+            fx
+        }
+        Action::Complete => {
+            let Some(dialog) = &state.metask_dialog else {
+                return Vec::new();
+            };
+            vec![
+                ask(
+                    Purpose::MetaskCompleted,
+                    Slot::LoginComplete,
+                    dialog.complete_request(),
+                ),
+                Effect::Redraw,
+            ]
+        }
+    }
+}
+
+fn interrupted(state: &mut UiState) -> Vec<Effect> {
+    state.metask_dialog = None;
+    say(
+        state,
+        CellKind::CommandResult,
+        "Login interrupted · nothing was changed",
+    )
+}
+
+fn fail(state: &mut UiState, why: &str) -> Vec<Effect> {
+    if let Some(dialog) = &mut state.metask_dialog {
+        dialog.set_failure(why);
+    }
+    vec![
+        ask(Purpose::MetaskCancelled, Slot::LoginCancel, String::new()),
+        Effect::Redraw,
+    ]
+}
+
+pub fn begun(state: &mut UiState, outcome: Result<String, String>) -> Vec<Effect> {
+    if state.metask_dialog.is_none() {
+        return vec![ask(
+            Purpose::MetaskCancelled,
+            Slot::LoginCancel,
+            String::new(),
+        )];
+    }
+    match outcome {
+        Ok(_) => vec![Effect::Redraw],
+        Err(err) => fail(state, &err),
+    }
+}
+
+pub fn submitted(state: &mut UiState, outcome: Result<String, String>) -> Vec<Effect> {
+    match outcome {
+        Ok(_) => vec![Effect::Redraw],
+        Err(_) if state.metask_dialog.is_none() => Vec::new(),
+        Err(err) => fail(state, &err),
+    }
+}
+
+pub fn polled(state: &mut UiState, outcome: Result<String, String>) -> Vec<Effect> {
+    let Some(dialog) = &mut state.metask_dialog else {
+        return Vec::new();
+    };
+    match outcome {
+        Ok(json) => {
+            let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
+            let action = dialog.polled(&v);
+            apply(state, action)
+        }
+        Err(_) => {
+            dialog.polling = false;
+            Vec::new()
+        }
+    }
+}
+
+pub fn tick(state: &mut UiState) -> Vec<Effect> {
+    let Some(dialog) = &mut state.metask_dialog else {
+        return Vec::new();
+    };
+    if !dialog.wants_poll() {
+        return Vec::new();
+    }
+    dialog.polling = true;
+    vec![ask(Purpose::MetaskPolled, Slot::LoginPoll, String::new())]
+}
+
+fn replaced_note(replaced: &str) -> Option<(bool, &'static str)> {
+    match replaced {
+        "revoked" => Some((false, "Metask revoked the previous sign-in.")),
+        "failed" => Some((
+            true,
+            "Metask could not revoke the previous sign-in; it stays valid there until it expires.",
+        )),
+        "timed_out" => Some((
+            true,
+            "Metask did not answer the revocation of the previous sign-in in time; it may stay valid there until it expires.",
+        )),
+        "other_site" => Some((
+            true,
+            "The previous sign-in is from another Metask site, so it was not revoked; it stays valid there until it expires.",
+        )),
+        _ => None,
+    }
+}
+
+pub fn completed(state: &mut UiState, outcome: Result<String, String>) -> Vec<Effect> {
+    let Some(dialog) = state.metask_dialog.take() else {
+        return Vec::new();
+    };
+    let cancel = ask(Purpose::MetaskCancelled, Slot::LoginCancel, String::new());
+    let answer: Value = match &outcome {
+        Ok(json) => serde_json::from_str(json).unwrap_or(Value::Null),
+        Err(_) => Value::Null,
+    };
+    let error = match &outcome {
+        Err(err) => Some(err.clone()),
+        Ok(_) => answer["error"].as_str().map(str::to_string),
+    };
+    if let Some(err) = error {
+        let mut fx = vec![cancel];
+        fx.extend(say(
+            state,
+            CellKind::ResultDanger,
+            &format!(
+                "Login failed: {err}; the previous sign-in, model default, and this session are unchanged"
+            ),
+        ));
+        return fx;
+    }
+    let model = dialog
+        .chosen_model()
+        .map(|m| m.id.clone())
+        .unwrap_or_default();
+    let mut line = String::from("Signed in to Metask");
+    if let Some(name) = &dialog.account {
+        line.push_str(&format!(" as {name}"));
+    }
+    line.push_str(&format!(" · {model}"));
+    if let (Some(effort), Some(chosen)) = (&dialog.effort, dialog.chosen_model()) {
+        line.push_str(&format!(
+            " · reasoning {}",
+            effort_label(&chosen.vocabulary, effort)
+        ));
+    }
+    let mut fx = say(state, CellKind::CommandResult, &line);
+    if let Some((warn, note)) = replaced_note(answer["replaced"].as_str().unwrap_or("")) {
+        fx.extend(say(
+            state,
+            if warn {
+                CellKind::ResultWarn
+            } else {
+                CellKind::ResultDim
+            },
+            note,
+        ));
+    }
+    fx.push(cancel);
+    fx.push(Effect::LoadOffers);
+    fx.push(super::reports::menu_rows_request());
+    fx
+}

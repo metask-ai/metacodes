@@ -6,6 +6,7 @@ pub mod goal;
 pub mod help;
 pub mod login;
 pub mod login_flow;
+pub mod metask;
 pub mod model_picker;
 pub mod pricing;
 pub mod reports;
@@ -340,6 +341,8 @@ pub struct UiState {
     pub help_dialog: Option<help::HelpDialog>,
     pub skills_dialog: Option<skills::SkillsDialog>,
     pub login_dialog: Option<login::LoginDialog>,
+    pub metask_dialog: Option<metask::MetaskDialog>,
+    pub metask_kept: Option<metask::KeptBox>,
     pub slash_rows: Vec<complete::SlashCmd>,
     pub viewer: Option<viewer::Viewer>,
     pub viewer_debounce: viewer::Debounce,
@@ -411,6 +414,8 @@ impl UiState {
             help_dialog: None,
             skills_dialog: None,
             login_dialog: None,
+            metask_dialog: None,
+            metask_kept: None,
             slash_rows: Vec::new(),
             viewer: None,
             viewer_debounce: viewer::Debounce::default(),
@@ -546,6 +551,10 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             } else if let Some(dialog) = &mut state.login_dialog {
                 let action = dialog.paste(&text);
                 return login_flow::apply(state, action);
+            } else if state.metask_kept.is_some() {
+            } else if let Some(dialog) = &mut state.metask_dialog {
+                let action = dialog.paste(&text);
+                return metask::apply(state, action);
             } else if state.skills_dialog.is_some() {
             } else if let Some(picker) = &mut state.picker {
                 picker.on_paste(&text);
@@ -582,6 +591,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 fx.extend(dialog_key(state, key, now));
             }
             fx.extend(login_flow::tick(state));
+            fx.extend(metask::tick(state));
             if state.composer.flush_paste_burst_if_due(now) {
                 fx.push(Effect::Redraw);
             }
@@ -1712,6 +1722,8 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
         && state.help_dialog.is_none()
         && state.skills_dialog.is_none()
         && state.login_dialog.is_none()
+        && state.metask_dialog.is_none()
+        && state.metask_kept.is_none()
         && state.picker.is_none()
     {
         state.ctrl_x = true;
@@ -1734,6 +1746,13 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     if let Some(dialog) = &mut state.login_dialog {
         let action = dialog.key(key);
         return login_flow::apply(state, action);
+    }
+    if state.metask_kept.is_some() {
+        return metask::kept_key(state, key);
+    }
+    if let Some(dialog) = &mut state.metask_dialog {
+        let action = dialog.key(key);
+        return metask::apply(state, action);
     }
     if let Some(dialog) = &mut state.skills_dialog {
         return match dialog.key(key) {

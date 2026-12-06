@@ -242,24 +242,28 @@ fn signing_in(p: &mut Pane, d: &LoginDialog) {
     }
     p.blank();
     if d.takes_paste() {
-        p.paragraph(Style::default(), PASTE_ADDRESS);
-        if d.address.is_empty() {
-            p.text("Address: (paste it here)");
-        } else {
-            let head_end = d.address.find('?').unwrap_or(d.address.len()).min(80);
-            let head: String = d.address.chars().take(head_end).collect();
-            let n = d.address.len();
-            p.text(&format!(
-                "Address: {head}… ({n} {}) · Enter to use it",
-                if n == 1 { "character" } else { "characters" }
-            ));
-        }
-        if !d.refusal.is_empty() {
-            p.paragraph(theme::warn(), &paste_refusal_text(&d.refusal));
-        }
-        p.blank();
+        pasted(p, &d.address, &d.refusal);
     }
     p.footer("Esc to cancel");
+}
+
+pub fn pasted(p: &mut Pane, address: &str, refusal: &str) {
+    p.paragraph(Style::default(), PASTE_ADDRESS);
+    if address.is_empty() {
+        p.text("Address: (paste it here)");
+    } else {
+        let head_end = address.find('?').unwrap_or(address.len()).min(80);
+        let head: String = address.chars().take(head_end).collect();
+        let n = address.len();
+        p.text(&format!(
+            "Address: {head}… ({n} {}) · Enter to use it",
+            if n == 1 { "character" } else { "characters" }
+        ));
+    }
+    if !refusal.is_empty() {
+        p.paragraph(theme::warn(), &paste_refusal_text(refusal));
+    }
+    p.blank();
 }
 
 fn failed(p: &mut Pane, d: &LoginDialog) {

@@ -41,6 +41,12 @@ pub enum Purpose {
     LoginPolled,
     LoginCancelled,
     MenuRows,
+    MetaskStatus(super::metask::MetaskArgs),
+    MetaskBegun,
+    MetaskSubmitted,
+    MetaskPolled,
+    MetaskCancelled,
+    MetaskCompleted,
 }
 
 pub const EFFORT_LEVELS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -1043,6 +1049,12 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
         Purpose::LoginSubmitted => super::login_flow::submitted(state, json),
         Purpose::LoginPolled => super::login_flow::polled(state, json),
         Purpose::LoginCancelled => Vec::new(),
+        Purpose::MetaskStatus(args) => super::metask::open(state, args, json),
+        Purpose::MetaskBegun => super::metask::begun(state, json),
+        Purpose::MetaskSubmitted => super::metask::submitted(state, json),
+        Purpose::MetaskPolled => super::metask::polled(state, json),
+        Purpose::MetaskCancelled => Vec::new(),
+        Purpose::MetaskCompleted => super::metask::completed(state, json),
         Purpose::MenuRows => {
             if let Ok(json) = json {
                 let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);

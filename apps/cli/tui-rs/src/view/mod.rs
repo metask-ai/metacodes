@@ -4,6 +4,7 @@ pub mod dialog;
 pub mod help;
 pub mod hyperlink;
 pub mod login;
+pub mod metask;
 pub mod model_picker;
 pub mod pane;
 pub mod panel;
@@ -60,6 +61,12 @@ pub fn overlay_lines(state: &UiState, width: u16) -> Option<Vec<Line<'static>>> 
     }
     if let Some(dialog) = &state.login_dialog {
         return Some(login::lines(dialog, width));
+    }
+    if let Some(kept) = &state.metask_kept {
+        return Some(metask::kept_lines(kept, width));
+    }
+    if let Some(dialog) = &state.metask_dialog {
+        return Some(metask::lines(dialog, width, state.height));
     }
     if let Some(dialog) = &state.skills_dialog {
         return Some(skills::lines(dialog, width, state.height));

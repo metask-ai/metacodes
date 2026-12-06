@@ -311,10 +311,14 @@ fn login_arguments_and_metask() {
         .map(|c| c.text.clone())
         .collect();
     assert!(texts.contains(&"Unknown /login argument 'b'".to_string()));
-    send(&mut d, "/login");
-    assert_eq!(last(&d).1, metacodes_tui::commands::LOGIN_METASK_PENDING);
-    send(&mut d, "/login metask");
-    assert_eq!(last(&d).1, metacodes_tui::commands::LOGIN_METASK_PENDING);
+    for line in ["/login", "/login metask", "/login anthropic"] {
+        send(&mut d, line);
+        assert!(d.state.login_dialog.is_none());
+        assert!(d.state.metask_dialog.is_some());
+        key(&mut d, KeyCode::Esc);
+        assert!(d.state.metask_dialog.is_none());
+        assert_eq!(last(&d).1, "Login interrupted · nothing was changed");
+    }
     send(&mut d, "/login kimi --reauth");
     assert_eq!(
         last(&d),
@@ -329,9 +333,10 @@ fn login_arguments_and_metask() {
         last(&d),
         (CellKind::ResultDanger, "Unknown provider 'nope'".into())
     );
+    let begun = calls(&d, Slot::LoginBegin).len();
     send(&mut d, "/login --device-code");
     assert_eq!(stage(&d), Some(Stage::Choose));
-    assert!(calls(&d, Slot::LoginBegin).is_empty());
+    assert_eq!(calls(&d, Slot::LoginBegin).len(), begun);
     key(&mut d, KeyCode::Esc);
     assert_eq!(last(&d).1, "Login interrupted");
 }
