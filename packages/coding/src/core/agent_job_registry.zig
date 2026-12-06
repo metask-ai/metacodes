@@ -377,7 +377,7 @@ const JobInput = struct {
     // 自有拷贝:
     prompt: []u8,
     system_prompt: []u8,
-    tool_defs_owned: []json_mod.ToolDefinition, // dupe 的 slice;description 和 input_schema 深拷贝(见下),name/server_type 借静态注册表
+    tool_defs_owned: []json_mod.ToolDefinition, // dupe 的 slice;description、input_schema、model_activation 的参数深拷贝(见下),name/server_type 借静态注册表
     /// 被 redescribeForContext 重写的 description 是父 execute 期分配的,execute 返回即释放。
     /// 后台 job 寿命更长 → 必须深拷贝进 job 内存,否则 UAF。这里持有这些拷贝,cleanup 时 free。
     desc_copies: [][]u8,
@@ -900,8 +900,9 @@ pub const AgentJobRegistry = struct {
         const defs_owned = try a.dupe(json_mod.ToolDefinition, p.tool_defs);
         errdefer if (!committed) a.free(defs_owned);
         // 深拷贝每个 description 进 job 内存(父 execute 返回后原串被释放 → 否则 UAF)。
-        // input_schema 同样深拷贝:Run 期间拼出来的工具(例如 AgentCore 的 Skill 工具)的 schema 在
-        // Run 结束时释放,后台 job 活得更久。name/server_type 指向静态注册表,浅拷贝即可。
+        // input_schema 和 model_activation 的参数同样深拷贝:Run 期间拼出来的工具(例如 AgentCore 的
+        // Skill 工具)的 schema 在 Run 结束时释放,激活参数指向技能目录快照、重新绑定技能时释放,
+        // 后台 job 活得更久。name/server_type 指向静态注册表,浅拷贝即可。
         const desc_copies = try a.alloc([]u8, defs_owned.len);
         errdefer if (!committed) a.free(desc_copies);
         var nd: usize = 0;
@@ -914,7 +915,13 @@ pub const AgentJobRegistry = struct {
         }
         var schema_arena = std.heap.ArenaAllocator.init(a);
         errdefer if (!committed) schema_arena.deinit();
-        for (defs_owned) |*d| d.input_schema = try tool_catalog.cloneInputSchema(schema_arena.allocator(), d.input_schema);
+        for (defs_owned) |*d| {
+            d.input_schema = try tool_catalog.cloneInputSchema(schema_arena.allocator(), d.input_schema);
+            if (d.model_activation) |*activation| {
+                if (activation.argument_name) |value| activation.argument_name = try schema_arena.allocator().dupe(u8, value);
+                if (activation.argument_value) |value| activation.argument_value = try schema_arena.allocator().dupe(u8, value);
+            }
+        }
         const pdir_owned = try a.dupe(u8, p.project_dir);
         errdefer if (!committed) a.free(pdir_owned);
         const pmodel_owned = try a.dupe(u8, p.parent_model);
