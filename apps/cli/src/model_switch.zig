@@ -55,6 +55,14 @@ pub const Synced = struct {
         return self.sameEndpoint(route) and std.mem.eql(u8, self.api_key, route.api_key) and sameShape(self.shape, route);
     }
 
+    pub fn onlyCredentialDiffers(self: *const Synced, target: Target) bool {
+        return self.sameEndpoint(target.route) and
+            std.mem.eql(u8, self.model, target.route.model) and
+            optionalEql(self.effort, target.effort) and
+            sameShape(self.shape, target.route) and
+            !std.mem.eql(u8, self.api_key, target.route.api_key);
+    }
+
     pub fn forget(self: *Synced) void {
         self.release();
         self.* = .{ .gpa = self.gpa };

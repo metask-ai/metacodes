@@ -696,10 +696,13 @@ pub const WebAbi = struct {
     }
 
     fn follow(self: *WebAbi, app: *app_mod.App) abi_session.Error!void {
+        _ = app.refreshRouteCredential() catch |err| log.warn("web", "the provider credential was not refreshed ({s}); continuing with the current one", .{@errorName(err)});
         const target: model_switch.Target = .{ .route = session_open.route(app) catch return error.Refused, .effort = self.effort };
         if (!self.route.matches(target)) {
             if (self.route.sameConnection(target.route)) {
                 try self.session.setModel(target.route.model);
+            } else if (self.route.onlyCredentialDiffers(target)) {
+                try self.session.updateCredential(target.route.api_key);
             } else {
                 self.route.forget();
                 model_switch.apply(self.session, target) catch |err| return switch (err) {

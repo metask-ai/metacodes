@@ -1003,6 +1003,35 @@ test "L2 web ABI session: the route's authentication scheme decides the header t
     try std.testing.expect(std.ascii.indexOfIgnoreCase(sent.raw, "x-relay-key: test-key") != null);
 }
 
+test "L2 web ABI session: a credential the session replaced between runs is the one the next request carries" {
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    defer web.stop() catch {};
+    var before = try getState(a, web.port);
+    defer before.deinit();
+    const first_ack = try postMessage(a, web.port, "{\"text\":\"first\"}");
+    defer a.free(first_ack);
+    const first = try eventsFrom(a, web.port, &before, "\"run_done\"");
+    defer a.free(first);
+    var idle = try getState(a, web.port);
+    defer idle.deinit();
+    fx.app.api_key = "rotated-test-key";
+    const second_ack = try postMessage(a, web.port, "{\"text\":\"second\"}");
+    defer a.free(second_ack);
+    const second = try eventsFrom(a, web.port, &idle, "\"run_done\"");
+    defer a.free(second);
+    try std.testing.expectEqual(@as(usize, 2), fx.mock.requestCount());
+    const earlier = fx.mock.requestAt(0) orelse return error.TestExpectedProviderRequest;
+    const later = fx.mock.requestAt(1) orelse return error.TestExpectedProviderRequest;
+    try std.testing.expect(std.mem.indexOf(u8, earlier.raw, "Bearer test-key") != null);
+    try std.testing.expect(std.mem.indexOf(u8, later.raw, "Bearer rotated-test-key") != null);
+    try std.testing.expect(std.mem.indexOf(u8, later.body(), "first") != null);
+}
+
 test "L2 web ABI session: a Skill installed for the user is offered to the model" {
     var fx: AppFixture = undefined;
     try fx.setup(&.{TEXT_SSE});
