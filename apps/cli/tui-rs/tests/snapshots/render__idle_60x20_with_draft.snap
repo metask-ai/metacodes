@@ -12,8 +12,8 @@ expression: screen(&d)
 "  that must wrap on a sixty column screen without breaking  "
 "  words in half.                                            "
 "                                                            "
-"⏺ Read                                                      "
-"  ⎿  fn main() {}                                           "
+"⏺ Read 1 file                                               "
+"  ⎿  main.rs                                                "
 "                                                            "
 "⏺ 读完了。                                                  " Hidden by multi-width symbols: [(3, " "), (5, " "), (7, " "), (9, " ")]
 "                                                            "

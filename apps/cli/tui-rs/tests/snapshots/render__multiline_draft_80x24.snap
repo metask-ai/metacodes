@@ -12,8 +12,8 @@ expression: screen(&d)
 "⏺ 好的。This is a long English sentence mixed with 中文字符 that must wrap on a " Hidden by multi-width symbols: [(3, " "), (5, " "), (7, " "), (52, " "), (54, " "), (56, " "), (58, " ")]
 "  sixty column screen without breaking words in half.                           "
 "                                                                                "
-"⏺ Read                                                                          "
-"  ⎿  fn main() {}                                                               "
+"⏺ Read 1 file                                                                   "
+"  ⎿  main.rs                                                                    "
 "                                                                                "
 "⏺ 读完了。                                                                      " Hidden by multi-width symbols: [(3, " "), (5, " "), (7, " "), (9, " ")]
 "                                                                                "

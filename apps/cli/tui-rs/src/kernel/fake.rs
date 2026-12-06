@@ -8,6 +8,7 @@ use super::RunEnd;
 use super::RunOutcome;
 use super::ScriptAction;
 use super::SessionInfo;
+use super::StopReason;
 use super::UiRequest;
 use super::UiResponse;
 use super::event::AskQuestion;
@@ -56,6 +57,9 @@ pub enum Step {
     End {
         outcome: RunOutcome,
         error: Option<String>,
+        stop: Option<StopReason>,
+        turns: u32,
+        tool_calls: u32,
     },
     Notice(String),
     Event(CoreEvent),
@@ -126,15 +130,31 @@ impl Script {
                 "await-input" => Step::AwaitInput,
                 "end" => {
                     let (kind, msg) = rest.split_once(' ').unwrap_or((rest, ""));
+                    let mut nums = msg.split_whitespace().map(str::parse::<u32>);
+                    let turns = nums.next().and_then(Result::ok).unwrap_or(0);
+                    let tool_calls = nums.next().and_then(Result::ok).unwrap_or(0);
+                    let stop = match kind {
+                        "max_turns" => Some(StopReason::MaxTurns),
+                        "tool_error" => Some(StopReason::ToolError),
+                        "api_error" => Some(StopReason::ApiError),
+                        "tool_loop" => Some(StopReason::ToolLoop),
+                        "budget" => Some(StopReason::Budget),
+                        "stopped_aborted" => Some(StopReason::Aborted),
+                        _ => None,
+                    };
                     let outcome = match kind {
                         "" | "completed" => RunOutcome::Completed,
                         "aborted" => RunOutcome::Aborted,
                         "failed" => RunOutcome::Failed,
+                        _ if stop.is_some() => RunOutcome::Completed,
                         _ => return Err(err("bad end")),
                     };
                     Step::End {
                         outcome,
-                        error: (!msg.is_empty()).then(|| unescape(msg)),
+                        error: (stop.is_none() && !msg.is_empty()).then(|| unescape(msg)),
+                        stop,
+                        turns,
+                        tool_calls,
                     }
                 }
                 "notice" => Step::Notice(unescape(rest)),
@@ -390,10 +410,19 @@ impl FakeKernel {
                 self.steps_run -= 1;
                 return false;
             }
-            Step::End { outcome, error } => {
+            Step::End {
+                outcome,
+                error,
+                stop,
+                turns,
+                tool_calls,
+            } => {
                 self.close_segment(Disposition::Final);
                 self.run_active = false;
-                self.send(KernelMsg::RunEnded(RunEnd { outcome, error }));
+                self.send(KernelMsg::RunEnded(match stop {
+                    Some(stop) => RunEnd::stopped(stop, turns, tool_calls),
+                    None => RunEnd::new(outcome, error),
+                }));
             }
             Step::Notice(text) => self.send(KernelMsg::Script(ScriptAction::Notice(text))),
             Step::Event(event) => self.send(KernelMsg::Event(event)),
@@ -436,10 +465,10 @@ impl Kernel for FakeKernel {
             self.resume();
         } else if !self.remaining() {
             self.run_active = false;
-            self.send(KernelMsg::RunEnded(RunEnd {
-                outcome: RunOutcome::Completed,
-                error: None,
-            }));
+            self.send(KernelMsg::RunEnded(RunEnd::new(
+                RunOutcome::Completed,
+                None,
+            )));
         }
         Ok(())
     }
@@ -465,10 +494,7 @@ impl Kernel for FakeKernel {
         {
             self.next += 1;
         }
-        self.send(KernelMsg::RunEnded(RunEnd {
-            outcome: RunOutcome::Aborted,
-            error: None,
-        }));
+        self.send(KernelMsg::RunEnded(RunEnd::new(RunOutcome::Aborted, None)));
         self.resume();
     }
 

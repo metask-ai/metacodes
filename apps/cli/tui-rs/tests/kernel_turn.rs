@@ -8,6 +8,7 @@ use metacodes_tui::kernel::CoreEvent;
 use metacodes_tui::kernel::Kernel;
 use metacodes_tui::kernel::KernelMsg;
 use metacodes_tui::kernel::RunOutcome;
+use metacodes_tui::kernel::StopReason;
 use metacodes_tui::kernel::real::RealKernel;
 use metacodes_tui::kernel::real::spawn_locked;
 
@@ -26,6 +27,16 @@ fn one_turn_streams_text_and_ends_completed() {
             unreachable!()
         };
         assert_eq!(end.outcome, RunOutcome::Completed, "{:#?}", inbox.seen);
+        assert_eq!(end.stop, Some(StopReason::EndTurn));
+        assert_eq!(end.turns, 1);
+        assert!(
+            inbox
+                .seen
+                .iter()
+                .any(|m| matches!(m, KernelMsg::Event(CoreEvent::StreamBegin))),
+            "{:#?}",
+            inbox.seen
+        );
         let text: String = inbox
             .seen
             .iter()

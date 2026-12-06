@@ -16,10 +16,76 @@ pub enum RunOutcome {
     Failed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    EndTurn,
+    MaxTurns,
+    Aborted,
+    ToolError,
+    ApiError,
+    ToolLoop,
+    CheckpointBudgetExhausted,
+    CheckpointResourceLimit,
+    Budget,
+    Backgrounded,
+}
+
+impl StopReason {
+    pub fn name(self) -> &'static str {
+        match self {
+            StopReason::EndTurn => "EndTurn",
+            StopReason::MaxTurns => "MaxTurns",
+            StopReason::Aborted => "Aborted",
+            StopReason::ToolError => "ToolError",
+            StopReason::ApiError => "ApiError",
+            StopReason::ToolLoop => "ToolLoop",
+            StopReason::CheckpointBudgetExhausted => "CheckpointBudgetExhausted",
+            StopReason::CheckpointResourceLimit => "CheckpointResourceLimit",
+            StopReason::Budget => "Budget",
+            StopReason::Backgrounded => "Backgrounded",
+        }
+    }
+
+    pub fn outcome(self) -> RunOutcome {
+        match self {
+            StopReason::EndTurn | StopReason::Backgrounded | StopReason::MaxTurns => {
+                RunOutcome::Completed
+            }
+            StopReason::Aborted => RunOutcome::Aborted,
+            _ => RunOutcome::Failed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunEnd {
     pub outcome: RunOutcome,
     pub error: Option<String>,
+    pub stop: Option<StopReason>,
+    pub turns: u32,
+    pub tool_calls: u32,
+}
+
+impl RunEnd {
+    pub fn new(outcome: RunOutcome, error: Option<String>) -> Self {
+        Self {
+            outcome,
+            error,
+            stop: None,
+            turns: 0,
+            tool_calls: 0,
+        }
+    }
+
+    pub fn stopped(stop: StopReason, turns: u32, tool_calls: u32) -> Self {
+        Self {
+            outcome: stop.outcome(),
+            error: None,
+            stop: Some(stop),
+            turns,
+            tool_calls,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,5 +130,8 @@ pub trait Kernel {
     }
     fn debug_steps(&self) -> usize {
         0
+    }
+    fn resume_id(&self) -> Option<String> {
+        None
     }
 }

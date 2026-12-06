@@ -110,6 +110,47 @@ pub struct ModelError {
     pub message: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ToolName {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AutoCompact {
+    #[serde(default)]
+    pub dropped: u64,
+    #[serde(default)]
+    pub kept: u64,
+    #[serde(default)]
+    pub cause: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ContextWarning {
+    #[serde(default)]
+    pub current_tokens: u64,
+    #[serde(default)]
+    pub warning_threshold: u64,
+    #[serde(default)]
+    pub auto_compact_threshold: u64,
+    #[serde(default)]
+    pub blocking_limit: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct EnvironmentFault {
+    #[serde(default)]
+    pub tool: String,
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub count: u32,
+    #[serde(default)]
+    pub limit: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreEvent {
     TextChunk(String),
@@ -125,6 +166,12 @@ pub enum CoreEvent {
     RunState(RunState),
     ModelError(ModelError),
     StreamDone,
+    StreamBegin,
+    SetCurrentTool(ToolName),
+    ClearCurrentTool,
+    AutoCompact(AutoCompact),
+    ContextWarning(ContextWarning),
+    EnvironmentFault(EnvironmentFault),
     Other(String),
 }
 
@@ -157,6 +204,12 @@ impl CoreEvent {
             "run_state" => CoreEvent::RunState(de(data)?),
             "model_error" => CoreEvent::ModelError(de(data)?),
             "stream_done" => CoreEvent::StreamDone,
+            "stream_begin" => CoreEvent::StreamBegin,
+            "set_current_tool" => CoreEvent::SetCurrentTool(de(data)?),
+            "clear_current_tool" => CoreEvent::ClearCurrentTool,
+            "auto_compact" => CoreEvent::AutoCompact(de(data)?),
+            "context_warning" => CoreEvent::ContextWarning(de(data)?),
+            "environment_fault" => CoreEvent::EnvironmentFault(de(data)?),
             _ => CoreEvent::Other(tag),
         })
     }

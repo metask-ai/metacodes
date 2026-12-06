@@ -1,15 +1,22 @@
 mod cell;
+pub mod tool_card;
 
 use std::cell::RefCell;
 
 use ratatui::style::Style;
+use ratatui::text::Span;
 use textwrap::Options;
+use unicode_width::UnicodeWidthChar;
 use unicode_width::UnicodeWidthStr;
+
+use crate::text::markdown::Spans;
 
 pub use cell::Cell;
 pub use cell::CellKind;
 pub use cell::Logical;
 pub use cell::ToolCell;
+pub use cell::ToolOutcome;
+pub use cell::Wrap;
 
 use crate::text::wrapping::wrap_ranges_trim;
 
@@ -28,7 +35,7 @@ pub struct VisualLine {
     pub prefix: String,
     pub prefix_style: Style,
     pub text: String,
-    pub style: Style,
+    pub spans: Spans,
 }
 
 struct CellLayout {
@@ -254,6 +261,42 @@ impl Transcript {
     }
 }
 
+fn char_ranges(text: &str, avail: usize) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut used = 0;
+    for (i, ch) in text.char_indices() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > avail && i > start {
+            out.push(start..i);
+            start = i;
+            used = 0;
+        }
+        used += w;
+    }
+    out.push(start..text.len());
+    out
+}
+
+pub fn slice_spans(spans: &[Span<'_>], range: std::ops::Range<usize>) -> Spans {
+    let mut out = Spans::new();
+    let mut offset = 0;
+    for span in spans {
+        let len = span.content.len();
+        let (s, e) = (offset, offset + len);
+        offset = e;
+        let lo = range.start.max(s);
+        let hi = range.end.min(e);
+        if lo < hi {
+            out.push(Span::styled(
+                span.content[lo - s..hi - s].to_string(),
+                span.style,
+            ));
+        }
+    }
+    out
+}
+
 fn layout_cell(idx: usize, cell: &Cell, width: u16) -> Vec<VisualLine> {
     let logicals = cell.logical_lines(width);
     if logicals.is_empty() {
@@ -261,15 +304,20 @@ fn layout_cell(idx: usize, cell: &Cell, width: u16) -> Vec<VisualLine> {
     }
     let mut out = Vec::new();
     for (line_idx, logical) in logicals.iter().enumerate() {
+        let text = logical.text();
         let prefix_width = logical
             .first_prefix
             .width()
             .max(logical.rest_prefix.width());
         let wrap_width = (width as usize).saturating_sub(prefix_width).max(1);
-        let ranges = if logical.text.is_empty() || !logical.wrap {
-            std::iter::once(0..logical.text.len()).collect()
+        let ranges = if text.is_empty() {
+            std::iter::once(0..0).collect::<Vec<_>>()
         } else {
-            wrap_ranges_trim(&logical.text, Options::new(wrap_width))
+            match logical.wrap {
+                Wrap::None => std::iter::once(0..text.len()).collect(),
+                Wrap::Word => wrap_ranges_trim(&text, Options::new(wrap_width)),
+                Wrap::Char => char_ranges(&text, wrap_width),
+            }
         };
         for (n, range) in ranges.into_iter().enumerate() {
             let prefix = if n == 0 {
@@ -283,8 +331,8 @@ fn layout_cell(idx: usize, cell: &Cell, width: u16) -> Vec<VisualLine> {
                 start: range.start,
                 prefix: prefix.clone(),
                 prefix_style: logical.prefix_style,
-                text: logical.text[range].to_string(),
-                style: logical.style,
+                text: text[range.clone()].to_string(),
+                spans: slice_spans(&logical.spans, range),
             });
         }
     }
@@ -295,7 +343,7 @@ fn layout_cell(idx: usize, cell: &Cell, width: u16) -> Vec<VisualLine> {
         prefix: String::new(),
         prefix_style: Style::default(),
         text: String::new(),
-        style: Style::default(),
+        spans: Spans::new(),
     });
     out
 }

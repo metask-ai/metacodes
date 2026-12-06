@@ -1,5 +1,6 @@
 use std::io;
 use std::io::BufWriter;
+use std::io::IsTerminal;
 use std::io::Stdout;
 use std::io::Write;
 use std::sync::Arc;
@@ -26,6 +27,7 @@ use crate::kernel::KernelMsg;
 use crate::kernel::KernelSink;
 use crate::term::TermGuard;
 use crate::term::TermOptions;
+use crate::term::title;
 use crate::view;
 
 const FRAME_WINDOW: Duration = Duration::from_millis(16);
@@ -36,6 +38,8 @@ pub struct RunOptions {
     pub auto_interval: Option<Duration>,
     pub probe_kitty: bool,
     pub debug_keys: bool,
+    pub verbose: bool,
+    pub state_dir: Option<String>,
 }
 
 enum Incoming {
@@ -57,6 +61,9 @@ where
     K: Kernel,
     F: FnOnce(KernelSink) -> Result<K, String>,
 {
+    crate::view::color::set_capability(crate::view::color::detect(
+        &crate::view::color::ColorEnv::from_process(io::stdout().is_terminal()),
+    ));
     let (tx, rx) = mpsc::channel::<Incoming>();
     let kernel_tx = tx.clone();
     let sink: KernelSink = Arc::new(move |msg| {
@@ -72,6 +79,7 @@ where
     let size = terminal.size()?;
     let mut state = UiState::new(kernel.session_info(), size.width, size.height);
     state.debug_keys = options.debug_keys;
+    state.verbose = options.verbose;
     state.shift_newline = guard.kitty_enabled() && std::env::var_os("TMUX").is_none();
     state.verb_seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -92,16 +100,29 @@ where
         drop(tx);
     }
 
+    let mut titles = Titles {
+        enabled: title::enabled(
+            io::stdout().is_terminal(),
+            std::env::var_os(title::DISABLE_ENV).is_some(),
+        ),
+        dir: title::dir_label(&state.info.cwd).to_string(),
+        last: None,
+    };
+    titles.write(&mut terminal, title::SAVE)?;
+    titles.update(&mut terminal, &state)?;
     draw(&mut terminal, &state, false, &mut marks, &kernel)?;
     let mut last_frame = Instant::now();
-    let mut dirty = false;
-    let mut clear_pending = false;
-    let mut quit = false;
+    let mut pending = Pending {
+        dirty: false,
+        urgent: false,
+        clear: false,
+        quit: false,
+    };
 
-    while !quit {
+    while !pending.quit {
         let now = Instant::now();
         let mut timeout = Duration::from_millis(500);
-        if dirty {
+        if pending.dirty {
             timeout = timeout.min((last_frame + FRAME_WINDOW).saturating_duration_since(now));
         }
         if state.composer.burst_pending() {
@@ -122,13 +143,7 @@ where
         }
         if batch.is_empty() {
             for effect in dispatch(&mut state, Event::Tick, Instant::now()) {
-                apply(
-                    effect,
-                    &mut kernel,
-                    &mut dirty,
-                    &mut clear_pending,
-                    &mut quit,
-                );
+                apply(effect, &mut kernel, &mut pending);
             }
         }
         let mut closed = false;
@@ -139,7 +154,7 @@ where
                     Incoming::Kernel(msg) => Some(Event::Kernel(msg)),
                     Incoming::Advance => {
                         kernel.debug_advance();
-                        dirty = true;
+                        pending.dirty = true;
                         None
                     }
                     Incoming::InputClosed => {
@@ -149,20 +164,14 @@ where
                 };
                 if let Some(event) = event {
                     for effect in dispatch(&mut state, event, Instant::now()) {
-                        apply(
-                            effect,
-                            &mut kernel,
-                            &mut dirty,
-                            &mut clear_pending,
-                            &mut quit,
-                        );
+                        apply(effect, &mut kernel, &mut pending);
                     }
                 }
-                if quit {
+                if pending.quit {
                     break;
                 }
             }
-            if quit {
+            if pending.quit {
                 break;
             }
             while let Ok(msg) = rx.try_recv() {
@@ -172,11 +181,13 @@ where
         if closed {
             break;
         }
-        if dirty && !quit && Instant::now() >= last_frame + FRAME_WINDOW {
-            draw(&mut terminal, &state, clear_pending, &mut marks, &kernel)?;
+        if !pending.quit && frame_due(&pending, state.is_generating(), last_frame.elapsed()) {
+            titles.update(&mut terminal, &state)?;
+            draw(&mut terminal, &state, pending.clear, &mut marks, &kernel)?;
             last_frame = Instant::now();
-            dirty = false;
-            clear_pending = false;
+            pending.dirty = false;
+            pending.urgent = false;
+            pending.clear = false;
         }
     }
 
@@ -184,20 +195,109 @@ where
         kernel.abort();
     }
     let width = state.width;
+    titles.write(&mut terminal, title::RESTORE)?;
     drop(terminal);
     guard.leave()?;
-    print_transcript(&state, width)
+    print_transcript(&state, width)?;
+    if io::stdout().is_terminal()
+        && let Some(id) = kernel.resume_id()
+    {
+        let dim = crate::view::color::capability() != crate::view::color::ColorCapability::None;
+        eprint!("{}", resume_hint(&id, options.state_dir.as_deref(), dim));
+    }
+    Ok(())
 }
 
-fn apply<K: Kernel>(
-    effect: Effect,
-    kernel: &mut K,
-    dirty: &mut bool,
-    clear_pending: &mut bool,
-    quit: &mut bool,
-) {
+pub fn resume_hint(session_id: &str, state_dir: Option<&str>, dim: bool) -> String {
+    let (on, off) = if dim {
+        ("\x1b[2m", "\x1b[0m")
+    } else {
+        ("", "")
+    };
+    let mut out = format!("\n{on}Resume this session with:{off}\n{on}metacodes ");
+    if let Some(dir) = state_dir {
+        out.push_str("--state-dir ");
+        out.push_str(&shell_word(dir));
+        out.push(' ');
+    }
+    out.push_str(&format!("--resume {session_id}{off}\n"));
+    out
+}
+
+fn shell_word(word: &str) -> String {
+    let bare = !word.is_empty()
+        && word
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"/._-+,:@%=".contains(&c));
+    if bare {
+        return word.to_string();
+    }
+    format!("'{}'", word.replace('\'', "'\\''"))
+}
+
+struct Titles {
+    enabled: bool,
+    dir: String,
+    last: Option<title::Phase>,
+}
+
+impl Titles {
+    fn write(&self, terminal: &mut Terminal<Backend>, bytes: &str) -> io::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let out = terminal.backend_mut();
+        out.write_all(bytes.as_bytes())?;
+        out.flush()
+    }
+
+    fn update(&mut self, terminal: &mut Terminal<Backend>, state: &UiState) -> io::Result<()> {
+        let phase = title_phase(state);
+        if self.last == Some(phase) {
+            return Ok(());
+        }
+        self.last = Some(phase);
+        match title::sequence(&title::compose(&self.dir, phase)) {
+            Some(seq) => self.write(terminal, &seq),
+            None => Ok(()),
+        }
+    }
+}
+
+pub fn title_phase(state: &UiState) -> title::Phase {
+    if state.dialog.is_some() {
+        title::Phase::ActionRequired
+    } else if state.is_generating() {
+        title::Phase::Working
+    } else {
+        title::Phase::Idle
+    }
+}
+
+pub struct Pending {
+    pub dirty: bool,
+    pub urgent: bool,
+    pub clear: bool,
+    pub quit: bool,
+}
+
+pub fn frame_due(pending: &Pending, generating: bool, since_last: Duration) -> bool {
+    pending.dirty && (pending.urgent || !generating || since_last >= FRAME_WINDOW)
+}
+
+fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) {
+    let Pending {
+        dirty,
+        urgent,
+        clear: clear_pending,
+        quit,
+    } = pending;
     match effect {
         Effect::Redraw => *dirty = true,
+        Effect::RedrawNow => {
+            *dirty = true;
+            *urgent = true;
+        }
         Effect::ClearAndRedraw => {
             *dirty = true;
             *clear_pending = true;

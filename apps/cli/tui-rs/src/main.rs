@@ -7,7 +7,7 @@ use metacodes_tui::kernel::fake::FakeKernel;
 use metacodes_tui::kernel::fake::Pace;
 use metacodes_tui::kernel::fake::Script;
 
-const USAGE: &str = "usage: metacodes-tui (--demo | --fake-script <file> | --kernel --base-url <url> --model <name>) [--pace manual|instant|auto:<ms>] [--provider anthropic|openai] [--state-dir <dir>] [--permission-mode <mode>] [--resume <session id>] [--no-kitty]";
+const USAGE: &str = "usage: metacodes-tui (--demo | --fake-script <file> | --kernel --base-url <url> --model <name>) [--pace manual|instant|auto:<ms>] [--provider anthropic|openai] [--state-dir <dir>] [--permission-mode <mode>] [--resume <session id>] [--no-kitty] [--verbose]";
 
 #[derive(Default)]
 struct KernelArgs {
@@ -37,6 +37,7 @@ fn main() -> ExitCode {
     let mut script_path = None;
     let mut pace = None;
     let mut probe_kitty = true;
+    let mut verbose = false;
     let mut kernel = KernelArgs::default();
     while let Some(arg) = args.next() {
         let slot = match arg.as_str() {
@@ -76,6 +77,7 @@ fn main() -> ExitCode {
                 }
             },
             "--no-kitty" => probe_kitty = false,
+            "--verbose" => verbose = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
@@ -87,7 +89,7 @@ fn main() -> ExitCode {
         }
     }
     if kernel.enabled {
-        return run_kernel(kernel, probe_kitty);
+        return run_kernel(kernel, probe_kitty, verbose);
     }
     let (script, default_pace) = match script_path {
         Some(path) => match std::fs::read_to_string(&path)
@@ -116,6 +118,8 @@ fn main() -> ExitCode {
             auto_interval,
             probe_kitty,
             debug_keys: true,
+            verbose,
+            state_dir: None,
         },
         move |sink| Ok(FakeKernel::new(script, pace, sink)),
     ) {
@@ -128,13 +132,13 @@ fn main() -> ExitCode {
 }
 
 #[cfg(not(feature = "kernel"))]
-fn run_kernel(_: KernelArgs, _: bool) -> ExitCode {
+fn run_kernel(_: KernelArgs, _: bool, _: bool) -> ExitCode {
     eprintln!("metacodes-tui: built without the kernel feature");
     ExitCode::from(2)
 }
 
 #[cfg(feature = "kernel")]
-fn run_kernel(args: KernelArgs, probe_kitty: bool) -> ExitCode {
+fn run_kernel(args: KernelArgs, probe_kitty: bool, verbose: bool) -> ExitCode {
     use metacodes_tui::kernel::real::Provider;
     use metacodes_tui::kernel::real::RealConfig;
     use metacodes_tui::kernel::real::RealKernel;
@@ -150,6 +154,7 @@ fn run_kernel(args: KernelArgs, probe_kitty: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let hint_state_dir = args.state_dir.clone();
     let state_dir = match args
         .state_dir
         .map(std::path::PathBuf::from)
@@ -181,6 +186,8 @@ fn run_kernel(args: KernelArgs, probe_kitty: bool) -> ExitCode {
             auto_interval: None,
             probe_kitty,
             debug_keys: false,
+            verbose,
+            state_dir: hint_state_dir,
         },
         |sink| RealKernel::start(config, sink).map_err(|e| format!("cannot start the kernel: {e}")),
     );

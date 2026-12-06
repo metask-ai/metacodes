@@ -1,10 +1,13 @@
 use ratatui::style::Style;
+use ratatui::text::Span;
 use unicode_width::UnicodeWidthStr;
 
+use super::tool_card;
+use crate::text::markdown;
+use crate::text::markdown::Spans;
 use crate::text::truncate_to_width;
+use crate::view::color;
 use crate::view::theme;
-
-pub const MAX_TOOL_OUTPUT_LINES: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellKind {
@@ -16,6 +19,14 @@ pub enum CellKind {
     Banner,
     Error,
     Notice,
+    Warning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOutcome {
+    pub content: String,
+    pub is_error: bool,
+    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,7 +34,7 @@ pub struct ToolCell {
     pub id: String,
     pub name: String,
     pub input: String,
-    pub result: Option<(String, bool)>,
+    pub outcome: Option<ToolOutcome>,
 }
 
 #[derive(Debug, Clone)]
@@ -32,40 +43,60 @@ pub struct Cell {
     pub text: String,
     pub title: String,
     pub tool: Option<ToolCell>,
+    pub open: bool,
+    pub verbose: bool,
     pub(super) version: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wrap {
+    Word,
+    Char,
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Logical {
     pub first_prefix: String,
     pub rest_prefix: String,
     pub prefix_style: Style,
-    pub text: String,
-    pub style: Style,
-    pub wrap: bool,
+    pub spans: Spans,
+    pub wrap: Wrap,
 }
 
 impl Logical {
-    fn new(first: &str, rest: &str, prefix_style: Style, text: &str, style: Style) -> Self {
+    pub fn spans(first: &str, rest: &str, prefix_style: Style, spans: Spans, wrap: Wrap) -> Self {
         Self {
             first_prefix: first.to_string(),
             rest_prefix: rest.to_string(),
             prefix_style,
-            text: text.to_string(),
-            style,
-            wrap: true,
+            spans,
+            wrap,
         }
     }
 
+    fn new(first: &str, rest: &str, prefix_style: Style, text: &str, style: Style) -> Self {
+        Self::spans(
+            first,
+            rest,
+            prefix_style,
+            vec![Span::styled(text.to_string(), style)],
+            Wrap::Word,
+        )
+    }
+
     fn fixed(text: String, style: Style) -> Self {
-        Self {
-            first_prefix: String::new(),
-            rest_prefix: String::new(),
-            prefix_style: Style::default(),
-            text,
-            style,
-            wrap: false,
-        }
+        Self::spans(
+            "",
+            "",
+            Style::default(),
+            vec![Span::styled(text, style)],
+            Wrap::None,
+        )
+    }
+
+    pub fn text(&self) -> String {
+        markdown::plain(&self.spans)
     }
 }
 
@@ -76,6 +107,8 @@ impl Cell {
             text: text.to_string(),
             title: String::new(),
             tool: None,
+            open: false,
+            verbose: false,
             version: 0,
         }
     }
@@ -92,7 +125,7 @@ impl Cell {
             id: id.to_string(),
             name: name.to_string(),
             input: input.to_string(),
-            result: None,
+            outcome: None,
         });
         cell
     }
@@ -106,57 +139,76 @@ impl Cell {
                 theme::accent(),
                 Style::default(),
             ),
-            CellKind::Assistant => {
-                if self.text.is_empty() {
-                    return Vec::new();
-                }
-                hanging(&self.text, "⏺ ", theme::accent(), Style::default())
-            }
-            CellKind::Thinking | CellKind::Notice => self
-                .text
-                .split('\n')
-                .map(|l| Logical::new("", "", Style::default(), l, theme::dim()))
-                .collect(),
-            CellKind::Error => self
-                .text
-                .split('\n')
-                .map(|l| Logical::new("", "", Style::default(), l, theme::danger()))
-                .collect(),
+            CellKind::Assistant => self.assistant_lines(width),
+            CellKind::Thinking | CellKind::Notice => plain_lines(&self.text, theme::dim()),
+            CellKind::Error => plain_lines(&self.text, theme::danger()),
+            CellKind::Warning => plain_lines(&self.text, theme::warn()),
             CellKind::CommandResult => gutter(&self.text, Style::default()),
-            CellKind::Tool => self.tool_lines(),
+            CellKind::Tool => self.tool_lines(width),
             CellKind::Banner => self.banner_lines(width),
         }
     }
 
-    fn tool_lines(&self) -> Vec<Logical> {
+    fn assistant_lines(&self, width: u16) -> Vec<Logical> {
+        if self.text.is_empty() {
+            return Vec::new();
+        }
+        let cols = width as usize;
+        let avail = cols.saturating_sub(2);
+        let syn = color::syntax();
+        let md = markdown::render_assistant(&self.text, avail, self.open, &syn);
+        let wrap = if cols > 6 { Wrap::Word } else { Wrap::None };
+        md.into_iter()
+            .enumerate()
+            .map(|(i, line)| {
+                let lead = if i == 0 { "⏺ " } else { "  " };
+                Logical::spans(
+                    lead,
+                    "  ",
+                    theme::accent(),
+                    line.spans,
+                    if line.wrap { wrap } else { Wrap::None },
+                )
+            })
+            .collect()
+    }
+
+    fn tool_lines(&self, width: u16) -> Vec<Logical> {
         let Some(tool) = &self.tool else {
             return Vec::new();
         };
-        let mut out = vec![Logical::new(
-            "⏺ ",
-            "  ",
-            theme::accent(),
-            &tool.name,
-            theme::bold(),
-        )];
-        if let Some((content, is_error)) = &tool.result {
-            let style = if *is_error {
-                theme::danger()
-            } else {
-                Style::default()
+        let opts = tool_card::Opts {
+            cols: width,
+            verbose: self.verbose,
+            transcript: false,
+        };
+        let name = tool.name.as_str();
+        if tool_card::uses_live_card(name) {
+            return match &tool.outcome {
+                Some(o) => tool_card::live_done_lines(
+                    name,
+                    &tool.input,
+                    &o.content,
+                    o.is_error,
+                    o.elapsed_ms,
+                    opts,
+                ),
+                None => Vec::new(),
             };
-            let lines: Vec<&str> = content.trim_end_matches('\n').split('\n').collect();
-            let shown = lines.len().min(MAX_TOOL_OUTPUT_LINES);
-            out.extend(gutter(&lines[..shown].join("\n"), style));
-            if lines.len() > MAX_TOOL_OUTPUT_LINES {
-                out.push(Logical::new(
-                    "     ",
-                    "     ",
-                    Style::default(),
-                    &format!("… +{} lines", lines.len() - MAX_TOOL_OUTPUT_LINES),
-                    theme::dim(),
-                ));
-            }
+        }
+        let mut out = Vec::new();
+        if tool_card::show_start_card(name) {
+            out.extend(tool_card::start_lines(name, &tool.input));
+        }
+        if let Some(o) = &tool.outcome {
+            out.extend(tool_card::result_lines(
+                name,
+                &tool.input,
+                &o.content,
+                o.is_error,
+                o.elapsed_ms,
+                opts,
+            ));
         }
         out
     }
@@ -177,18 +229,23 @@ impl Cell {
             let avail = inner.saturating_sub(2);
             let shown = truncate_to_width(line, avail);
             let pad = inner.saturating_sub(2 + shown.width());
-            out.push(Logical {
-                first_prefix: "│".into(),
-                rest_prefix: "│".into(),
-                prefix_style: style,
-                text: format!("  {shown}{}│", " ".repeat(pad)),
-                style: Style::default(),
-                wrap: false,
-            });
+            out.push(Logical::spans(
+                "│",
+                "│",
+                style,
+                vec![Span::raw(format!("  {shown}{}│", " ".repeat(pad)))],
+                Wrap::None,
+            ));
         }
         out.push(Logical::fixed(format!("╰{}╯", "─".repeat(inner)), style));
         out
     }
+}
+
+fn plain_lines(text: &str, style: Style) -> Vec<Logical> {
+    text.split('\n')
+        .map(|l| Logical::new("", "", Style::default(), l, style))
+        .collect()
 }
 
 fn hanging(text: &str, first: &str, prefix_style: Style, style: Style) -> Vec<Logical> {

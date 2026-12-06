@@ -19,12 +19,16 @@ use crate::kernel::RunEnd;
 use crate::kernel::RunOutcome;
 use crate::kernel::ScriptAction;
 use crate::kernel::SessionInfo;
+use crate::kernel::StopReason;
 use crate::kernel::UiResponse;
 use crate::kernel::event::Disposition;
+use crate::kernel::event::ModelError;
 use crate::kernel::event::Usage;
 use crate::transcript::Cell;
 use crate::transcript::CellKind;
+use crate::transcript::ToolOutcome;
 use crate::transcript::Transcript;
+use crate::transcript::tool_card;
 use crate::view;
 use dialog::Dialog;
 use dialog::DialogOutcome;
@@ -105,6 +109,14 @@ pub struct Thinking {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveCard {
+    pub id: String,
+    pub name: String,
+    pub input: String,
+    pub progress: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Generating {
     pub started: Instant,
     pub verb: &'static str,
@@ -130,6 +142,7 @@ pub enum Event {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     Redraw,
+    RedrawNow,
     ClearAndRedraw,
     Quit,
     RunInput(String),
@@ -161,7 +174,13 @@ pub struct UiState {
     pub debug_keys: bool,
     pub shift_newline: bool,
     pub segment_cell: Option<usize>,
+    pub continue_cell: Option<usize>,
     pub tool_cells: HashMap<String, usize>,
+    pub live_cards: Vec<LiveCard>,
+    pub spinner_fed: bool,
+    pub discarded_segment: bool,
+    pub model_error: Option<ModelError>,
+    pub verbose: bool,
 }
 
 impl UiState {
@@ -186,7 +205,13 @@ impl UiState {
             debug_keys: false,
             shift_newline: false,
             segment_cell: None,
+            continue_cell: None,
             tool_cells: HashMap::new(),
+            live_cards: Vec::new(),
+            spinner_fed: false,
+            discarded_segment: false,
+            model_error: None,
+            verbose: false,
         };
         state.push_banner();
         state
@@ -352,6 +377,30 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
     }
 }
 
+impl UiState {
+    fn close_segment(&mut self) {
+        if let Some(idx) = self.segment_cell.take() {
+            self.transcript.update(idx, |cell| cell.open = false);
+        }
+    }
+
+    fn push_tool_cell(&mut self, id: &str, name: &str, input: &str) -> usize {
+        let mut cell = Cell::tool(id, name, input);
+        cell.verbose = self.verbose;
+        self.transcript.push_cell(cell)
+    }
+
+    fn feed_spinner(&mut self, name: &str) {
+        if self.spinner_fed {
+            return;
+        }
+        if let Some(g) = self.generating_mut() {
+            g.current_tool = Some(name.to_string());
+        }
+        self.spinner_fed = true;
+    }
+}
+
 fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
     match event {
         CoreEvent::TextChunk(text) => {
@@ -359,21 +408,29 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
             let idx = match state.segment_cell {
                 Some(idx) => idx,
                 None => {
-                    let idx = state.transcript.push(CellKind::Assistant, "");
+                    let mut cell = Cell::new(CellKind::Assistant, "");
+                    cell.open = true;
+                    let idx = state.transcript.push_cell(cell);
                     state.segment_cell = Some(idx);
                     idx
                 }
             };
             state.transcript.append_to(idx, &text);
         }
-        CoreEvent::OutputSegmentBegin(_) => state.segment_cell = None,
-        CoreEvent::OutputSegmentEnd(end) => {
-            if end.disposition == Disposition::Discarded
-                && let Some(idx) = state.segment_cell
-            {
-                state.transcript.update(idx, |cell| cell.text.clear());
+        CoreEvent::OutputSegmentBegin(_) => {
+            state.close_segment();
+            if let Some(idx) = state.continue_cell.take() {
+                state.transcript.update(idx, |cell| cell.open = true);
+                state.segment_cell = Some(idx);
             }
-            state.segment_cell = None;
+        }
+        CoreEvent::OutputSegmentEnd(end) => {
+            match end.disposition {
+                Disposition::Continued => state.continue_cell = state.segment_cell,
+                Disposition::Discarded => state.discarded_segment = true,
+                _ => {}
+            }
+            state.close_segment();
         }
         CoreEvent::ThinkingChunk(text) => {
             let clock = state.clock;
@@ -399,58 +456,222 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
         }
         CoreEvent::ToolStart(start) => {
             state.collapse_thinking();
-            state.segment_cell = None;
-            let idx = state
-                .transcript
-                .push_cell(Cell::tool(&start.id, &start.name, &start.input));
-            state.tool_cells.insert(start.id.clone(), idx);
-            if let Some(g) = state.generating_mut() {
-                g.current_tool = Some(start.name);
+            state.close_segment();
+            let name = start.name.as_str();
+            if tool_card::uses_dynamic_card(name) {
+                state.live_cards.push(LiveCard {
+                    id: start.id.clone(),
+                    name: start.name.clone(),
+                    input: start.input.clone(),
+                    progress: None,
+                });
+                if tool_card::uses_live_card(name) {
+                    state.feed_spinner(name);
+                }
+            } else if tool_card::show_start_card(name) {
+                let idx = state.push_tool_cell(&start.id, name, &start.input);
+                state.tool_cells.insert(start.id.clone(), idx);
+                state.feed_spinner(name);
+            }
+        }
+        CoreEvent::ToolProgress(progress) => {
+            if let Some(card) = state.live_cards.iter_mut().find(|c| c.id == progress.id) {
+                card.progress = Some(progress.text);
             }
         }
         CoreEvent::ToolResult(result) => {
+            state.close_segment();
+            let name = result.name.as_str();
+            let outcome = ToolOutcome {
+                content: result.content.clone(),
+                is_error: result.is_error,
+                elapsed_ms: result.elapsed_ms,
+            };
+            let live = tool_card::uses_live_card(name);
+            if live || tool_card::has_progress_card(name) {
+                state.live_cards.retain(|c| c.id != result.id);
+            }
+            if tool_card::has_progress_card(name) && !live {
+                return vec![Effect::RedrawNow];
+            }
             let idx = match state.tool_cells.get(&result.id) {
-                Some(&idx) => idx,
-                None => {
-                    state
-                        .transcript
-                        .push_cell(Cell::tool(&result.id, &result.name, &result.input))
-                }
+                Some(&idx) if !live => idx,
+                _ => state.push_tool_cell(&result.id, name, &result.input),
             };
             state.transcript.update(idx, |cell| {
                 if let Some(tool) = &mut cell.tool {
-                    tool.result = Some((result.content.clone(), result.is_error));
+                    tool.outcome = Some(outcome);
                 }
             });
+            return vec![Effect::RedrawNow];
+        }
+        CoreEvent::SetCurrentTool(tool) => {
+            if let Some(g) = state.generating_mut() {
+                g.current_tool = Some(tool.name);
+            }
+        }
+        CoreEvent::ClearCurrentTool => {
             if let Some(g) = state.generating_mut() {
                 g.current_tool = None;
             }
+            state.spinner_fed = false;
         }
         CoreEvent::Usage(usage) => state.usage.add(&usage),
         CoreEvent::ModelError(error) => {
-            state.transcript.push(CellKind::Error, &error.message);
+            state.model_error = Some(error);
         }
-        CoreEvent::ToolProgress(_)
-        | CoreEvent::RetryNotice(_)
-        | CoreEvent::RunState(_)
-        | CoreEvent::StreamDone
-        | CoreEvent::Other(_) => return Vec::new(),
+        CoreEvent::RetryNotice(r) => {
+            let secs = r.delay_ms.div_ceil(1000);
+            if state.discarded_segment {
+                state.discarded_segment = false;
+                state.transcript.push(
+                    CellKind::Notice,
+                    &format!(
+                        "  ⎿  The reply above broke off and is discarded. Retrying in {secs}s… (attempt {}/{})",
+                        r.attempt, r.max
+                    ),
+                );
+            } else if r.attempt >= 3 {
+                state.transcript.push(
+                    CellKind::Notice,
+                    &format!("Retrying in {secs}s… (attempt {}/{})", r.attempt, r.max),
+                );
+            } else {
+                return Vec::new();
+            }
+        }
+        CoreEvent::AutoCompact(c) => {
+            let text = if c.cause.starts_with("context_window_exceeded") {
+                format!(
+                    "[context-window recovery ({}): dropped {} oldest messages, kept {}]",
+                    c.cause, c.dropped, c.kept
+                )
+            } else {
+                format!(
+                    "[auto-compacted {} old messages, kept last {}; cause={}]",
+                    c.dropped, c.kept, c.cause
+                )
+            };
+            state.transcript.push(CellKind::Warning, &text);
+        }
+        CoreEvent::ContextWarning(w) => {
+            state.transcript.push(
+                CellKind::Warning,
+                &format!(
+                    "[context warning: {}/{} tokens, auto-compact at {}, blocking at {}]",
+                    w.current_tokens,
+                    w.warning_threshold,
+                    w.auto_compact_threshold,
+                    w.blocking_limit
+                ),
+            );
+        }
+        CoreEvent::EnvironmentFault(f) => {
+            let detail: String = f.detail.chars().take(400).collect();
+            let tail = if f.count >= f.limit {
+                " — stopping this run; fix the environment, then continue."
+            } else {
+                ""
+            };
+            state.transcript.push(
+                CellKind::Warning,
+                &format!(
+                    "⚠ environment fault {}/{} [{} · {}]: {detail}{tail}",
+                    f.count, f.limit, f.tool, f.code
+                ),
+            );
+        }
+        CoreEvent::StreamDone => {
+            state.collapse_thinking();
+        }
+        CoreEvent::RunState(_) | CoreEvent::StreamBegin | CoreEvent::Other(_) => {
+            return Vec::new();
+        }
     }
     vec![Effect::Redraw]
 }
 
+pub const API_ERROR_NEXT: &str =
+    "Retry with /retry, or switch models or compact the context first.";
+
+fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
+    let stop = match end.stop {
+        Some(stop) => stop,
+        None => {
+            return match end.outcome {
+                RunOutcome::Failed => Some((
+                    CellKind::Error,
+                    format!(
+                        "Error: {}",
+                        end.error.clone().unwrap_or_else(|| "RunFailed".to_string())
+                    ),
+                )),
+                RunOutcome::Aborted => Some((CellKind::Notice, INTERRUPTED.to_string())),
+                RunOutcome::Completed => None,
+            };
+        }
+    };
+    match stop {
+        StopReason::EndTurn | StopReason::Backgrounded => None,
+        StopReason::Aborted => Some((CellKind::Notice, INTERRUPTED.to_string())),
+        StopReason::MaxTurns => Some((
+            CellKind::Warning,
+            format!(
+                "Stopped after {} turns ({} tool calls); the task may be unfinished.\nType your next step to continue, or change direction.",
+                end.turns, end.tool_calls
+            ),
+        )),
+        StopReason::ToolLoop => Some((
+            CellKind::Warning,
+            "Stopped: repeated tool failures (see above). Fix the cause, then type your next step."
+                .to_string(),
+        )),
+        StopReason::ApiError => Some((
+            CellKind::Error,
+            match state.model_error.as_ref().filter(|e| !e.message.is_empty()) {
+                Some(e) => format!(
+                    "API request failed; the turn stopped.\n  {}\n{API_ERROR_NEXT}",
+                    e.message
+                ),
+                None => format!(
+                    "API request failed (retries exhausted, server error, or context too long); the turn stopped.\n{API_ERROR_NEXT}"
+                ),
+            },
+        )),
+        StopReason::ToolError => Some((
+            CellKind::Error,
+            "A tool failed in a way that cannot be retried; the turn stopped. See the error above."
+                .to_string(),
+        )),
+        StopReason::Budget => Some((
+            CellKind::Warning,
+            format!(
+                "Cost budget reached (${:.4} this session); the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET.",
+                state.cost_usd
+            ),
+        )),
+        StopReason::CheckpointBudgetExhausted | StopReason::CheckpointResourceLimit => {
+            Some((CellKind::Error, format!("Error: {}", stop.name())))
+        }
+    }
+}
+
+pub const INTERRUPTED: &str = "  ⎿  Interrupted · What should metacodes do instead?";
+
 fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     state.collapse_thinking();
-    state.segment_cell = None;
+    state.close_segment();
+    state.continue_cell = None;
+    state.discarded_segment = false;
     state.dialog = None;
-    if end.outcome == RunOutcome::Failed {
-        let name = end.error.unwrap_or_else(|| "RunFailed".to_string());
-        state
-            .transcript
-            .push(CellKind::Error, &format!("Error: {name}"));
+    state.live_cards.clear();
+    state.spinner_fed = false;
+    if let Some((kind, text)) = stop_notice(state, &end) {
+        state.transcript.push(kind, &text);
     }
+    state.model_error = None;
     state.phase = Phase::Input;
-    let mut fx = vec![Effect::Redraw];
+    let mut fx = vec![Effect::RedrawNow];
     if !state.queued.is_empty() {
         let next = state.queued.remove(0);
         fx.extend(submit(state, next));
@@ -469,7 +690,7 @@ pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
     }
     state.echo_user(&text);
     state.start_generating();
-    vec![Effect::RunInput(text), Effect::Redraw]
+    vec![Effect::RunInput(text), Effect::RedrawNow]
 }
 
 fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect> {
@@ -529,7 +750,7 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
             if state.is_generating() {
                 state.composer.set_text("");
                 state.press = None;
-                return vec![Effect::Abort, Effect::Redraw];
+                return vec![Effect::Abort, Effect::RedrawNow];
             }
             if state.arm(PressKind::ExitCtrlC) {
                 return vec![Effect::Quit];
@@ -546,7 +767,7 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
         KeyCode::Esc => {
             if state.is_generating() {
                 state.press = None;
-                return vec![Effect::Abort, Effect::Redraw];
+                return vec![Effect::Abort, Effect::RedrawNow];
             }
             if state.composer.is_empty() {
                 return Vec::new();

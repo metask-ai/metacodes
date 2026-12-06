@@ -1,3 +1,4 @@
+pub mod color;
 pub mod dialog;
 pub mod theme;
 
@@ -15,6 +16,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::app::Phase;
 use crate::app::UiState;
 use crate::text::truncate_to_width;
+use crate::transcript::tool_card;
 
 pub const PROMPT: &str = "❯ ";
 pub const PLACEHOLDER: &str = "Try \"fix typecheck errors\"";
@@ -183,12 +185,12 @@ fn render_transcript(state: &UiState, area: Rect, buf: &mut Buffer) {
             line.prefix_style,
         );
         let used = (x - area.x) as usize;
-        buf.set_stringn(
+        let rest = Line::from(line.spans.clone());
+        buf.set_line(
             x,
             y,
-            &line.text,
-            (area.width as usize).saturating_sub(used),
-            line.style,
+            &rest,
+            (area.width as usize).saturating_sub(used) as u16,
         );
     }
     if viewport.show_new_content_hint {
@@ -251,12 +253,23 @@ pub fn activity_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
     if let Some(thinking) = &g.thinking
         && width >= 12
     {
-        for row in thinking_rows(&thinking.text, width as usize) {
-            out.push(Line::styled(row, theme::dim()));
+        for (k, row) in thinking_rows(&thinking.text, width as usize - 4)
+            .into_iter()
+            .enumerate()
+        {
+            let lead = if k == 0 { "✻ " } else { "  " };
+            out.push(Line::styled(format!("{lead}{row}"), theme::dim()));
         }
     }
     if let Some(line) = spinner_line(state) {
         out.push(line);
+    }
+    for card in &state.live_cards {
+        for spans in
+            tool_card::live_card_lines(&card.name, &card.input, card.progress.as_deref(), width)
+        {
+            out.push(Line::from(spans));
+        }
     }
     let shown = state.queued.len().min(QUEUE_PREVIEW_ROWS);
     for text in &state.queued[..shown] {

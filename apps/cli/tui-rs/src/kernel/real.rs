@@ -24,6 +24,7 @@ use super::KernelSink;
 use super::RunEnd;
 use super::RunOutcome;
 use super::SessionInfo;
+use super::StopReason;
 use super::UiRequest;
 use super::UiResponse;
 
@@ -162,19 +163,20 @@ pub fn status_name(status: u32) -> String {
     name.to_string()
 }
 
-fn stop_outcome(code: u32) -> (RunOutcome, Option<String>) {
+fn stop_reason(code: u32) -> StopReason {
     match code {
-        raw::METASK_AGENTCORE_STOP_ABORTED => (RunOutcome::Aborted, None),
-        raw::METASK_AGENTCORE_STOP_TOOL_ERROR => (RunOutcome::Failed, Some("ToolError".into())),
-        raw::METASK_AGENTCORE_STOP_API_ERROR => (RunOutcome::Failed, Some("ApiError".into())),
-        raw::METASK_AGENTCORE_STOP_TOOL_LOOP => (RunOutcome::Failed, Some("ToolLoop".into())),
+        raw::METASK_AGENTCORE_STOP_MAX_TURNS => StopReason::MaxTurns,
+        raw::METASK_AGENTCORE_STOP_ABORTED => StopReason::Aborted,
+        raw::METASK_AGENTCORE_STOP_TOOL_ERROR => StopReason::ToolError,
+        raw::METASK_AGENTCORE_STOP_API_ERROR => StopReason::ApiError,
+        raw::METASK_AGENTCORE_STOP_TOOL_LOOP => StopReason::ToolLoop,
         raw::METASK_AGENTCORE_STOP_CHECKPOINT_BUDGET_EXHAUSTED => {
-            (RunOutcome::Failed, Some("CheckpointBudgetExhausted".into()))
+            StopReason::CheckpointBudgetExhausted
         }
-        raw::METASK_AGENTCORE_STOP_CHECKPOINT_RESOURCE_LIMIT => {
-            (RunOutcome::Failed, Some("CheckpointResourceLimit".into()))
-        }
-        _ => (RunOutcome::Completed, None),
+        raw::METASK_AGENTCORE_STOP_CHECKPOINT_RESOURCE_LIMIT => StopReason::CheckpointResourceLimit,
+        raw::METASK_AGENTCORE_STOP_BUDGET => StopReason::Budget,
+        raw::METASK_AGENTCORE_STOP_BACKGROUNDED => StopReason::Backgrounded,
+        _ => StopReason::EndTurn,
     }
 }
 
@@ -340,6 +342,7 @@ pub struct RealKernel {
     next_run: u64,
     next_input: AtomicU64,
     worker: Option<Worker>,
+    persisted: bool,
 }
 
 impl RealKernel {
@@ -365,8 +368,10 @@ impl RealKernel {
             next_run: 1,
             next_input: AtomicU64::new(1),
             worker: None,
+            persisted: false,
         };
         let resume = kernel.config.resume_session_id.clone();
+        kernel.persisted = resume.is_some();
         let fresh = kernel.config.new_session_id.clone();
         kernel.session = kernel.create_session(resume.as_deref(), fresh.as_deref())?;
         if let Some(id) = resume.or(fresh) {
@@ -429,6 +434,7 @@ impl RealKernel {
         callbacks.on_event = Some(on_event);
         callbacks.on_ui_request = Some(on_ui_request);
         callbacks.release_response = Some(release_response);
+        callbacks.flags = raw::METASK_AGENTCORE_CALLBACK_FLAG_EXTENDED_EVENTS;
         let mut session = ptr::null_mut();
         let mut diagnostic = self.api.owned_buffer();
         let create_fn = self.api.session().create().ok_or(KernelError {
@@ -613,19 +619,22 @@ impl Kernel for RealKernel {
                     )
                 };
                 let end = if status == raw::METASK_AGENTCORE_STATUS_OK {
-                    let (outcome, error) = stop_outcome(result.stop_reason_code);
-                    RunEnd { outcome, error }
+                    RunEnd::stopped(
+                        stop_reason(result.stop_reason_code),
+                        result.turns,
+                        result.tool_calls,
+                    )
                 } else {
-                    RunEnd {
-                        outcome: RunOutcome::Failed,
-                        error: Some(
+                    RunEnd::new(
+                        RunOutcome::Failed,
+                        Some(
                             KernelError {
                                 status,
                                 detail: buffer_text(&diagnostic),
                             }
                             .to_string(),
                         ),
-                    }
+                    )
                 };
                 bridge.cancel_pending();
                 running.store(false, Ordering::SeqCst);
@@ -634,6 +643,7 @@ impl Kernel for RealKernel {
         match spawned {
             Ok(handle) => {
                 self.worker = Some(Worker { handle, run_id });
+                self.persisted = true;
                 Ok(())
             }
             Err(err) => {
@@ -695,7 +705,12 @@ impl Kernel for RealKernel {
             slot.take();
         }
         self.session = self.create_session(None, None).map_err(|e| e.to_string())?;
+        self.persisted = false;
         Ok(())
+    }
+
+    fn resume_id(&self) -> Option<String> {
+        self.persisted.then(|| self.session_id()).flatten()
     }
 }
 

@@ -1,5 +1,6 @@
 #[allow(dead_code, clippy::all)]
 pub mod line_utils;
+pub mod markdown;
 #[allow(dead_code, clippy::all)]
 pub mod wrapping;
 

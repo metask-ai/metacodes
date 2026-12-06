@@ -91,6 +91,8 @@ fn real_kernel_conversation_with_permission_through_the_ui() {
     s.send(b"y");
     s.wait_for("final answer", |s| screen_has(s, "⏺ 写好了。"));
     s.wait_for("run ended", |s| s.status().contains("input"));
+    assert!(screen_has(&s, "⏺ Write(note.txt)"), "{}", s.dump());
+    assert!(screen_has(&s, "Wrote 1 line to note.txt"), "{}", s.dump());
     assert_eq!(
         std::fs::read_to_string(&target).expect("written"),
         "from the tui\n"
@@ -101,6 +103,14 @@ fn real_kernel_conversation_with_permission_through_the_ui() {
     let main_screen = s.lines().join("\n");
     assert!(main_screen.contains("❯ hi"), "{main_screen}");
     assert!(main_screen.contains("⏺ 写好了。"), "{main_screen}");
+    assert!(
+        main_screen.contains("Resume this session with:"),
+        "{main_screen}"
+    );
+    assert!(
+        main_screen.contains("metacodes --state-dir ") && main_screen.contains(" --resume "),
+        "{main_screen}"
+    );
     assert_eq!(provider.bodies().len(), 3);
 }
 

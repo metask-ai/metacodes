@@ -524,6 +524,7 @@ impl Driver {
                 }
                 Effect::Quit => self.quit = true,
                 Effect::Redraw
+                | Effect::RedrawNow
                 | Effect::ClearAndRedraw
                 | Effect::WriteStderr(_)
                 | Effect::Panic => {}

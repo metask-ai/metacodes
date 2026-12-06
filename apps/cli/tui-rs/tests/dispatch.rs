@@ -16,6 +16,7 @@ use metacodes_tui::kernel::CoreEvent;
 use metacodes_tui::kernel::KernelMsg;
 use metacodes_tui::kernel::RunEnd;
 use metacodes_tui::kernel::RunOutcome;
+use metacodes_tui::kernel::StopReason;
 use metacodes_tui::kernel::UiResponse;
 use metacodes_tui::kernel::event::ASK_CHAT_SENTINEL;
 use metacodes_tui::kernel::event::PermissionChoice;
@@ -60,7 +61,7 @@ fn submit_echoes_the_user_and_starts_a_run() {
     let fx = type_and_submit(&mut d, "hello 世界");
     assert_eq!(
         fx,
-        vec![Effect::RunInput("hello 世界".into()), Effect::Redraw]
+        vec![Effect::RunInput("hello 世界".into()), Effect::RedrawNow]
     );
     assert_eq!(d.state.composer.text(), "");
     assert_eq!(last(&d), (CellKind::User, "hello 世界".into()));
@@ -93,17 +94,26 @@ fn ctrl_j_submits_like_enter() {
 
 #[test]
 fn streamed_text_lands_in_one_assistant_cell_and_discarded_segments_vanish() {
+    let retry = r#"event {"retry_notice":{"attempt":1,"max":4,"delay_ms":1500}}"#;
     let mut d = driver("user q\nassistant 第一段\nstream ，接着\nend\n");
     d.advance(3);
     assert_eq!(last(&d), (CellKind::Assistant, "第一段，接着".into()));
     assert!(d.state.is_generating());
     d.advance(1);
     assert!(!d.state.is_generating());
-    let mut d = driver(
-        "user q\nassistant 撤回的\nevent {\"output_segment_end\":{\"index\":0,\"turn\":1,\"group\":0,\"disposition\":\"discarded\",\"bytes\":9}}\n",
+    let mut d = driver(&format!(
+        "user q\nassistant 撤回的\nevent {{\"output_segment_end\":{{\"index\":0,\"turn\":1,\"group\":0,\"disposition\":\"discarded\",\"bytes\":9}}}}\n{retry}\n"
+    ));
+    d.advance(4);
+    let cells = d.state.transcript.cells();
+    assert_eq!(cells[cells.len() - 2].text, "撤回的");
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::Notice,
+            "  ⎿  The reply above broke off and is discarded. Retrying in 2s… (attempt 1/4)".into()
+        )
     );
-    d.advance(3);
-    assert_eq!(last(&d), (CellKind::Assistant, String::new()));
 }
 
 #[test]
@@ -143,10 +153,17 @@ fn tool_start_and_result_fill_one_card() {
     d.advance(1);
     let cell = d.state.transcript.cells().last().unwrap();
     assert_eq!(cell.kind, CellKind::Tool);
+    let outcome = cell.tool.as_ref().unwrap().outcome.as_ref().unwrap();
     assert_eq!(
-        cell.tool.as_ref().unwrap().result,
-        Some(("a\nb".into(), false))
+        (outcome.content.as_str(), outcome.is_error),
+        ("a\nb", false)
     );
+    let lines = d.state.transcript.plain_lines(80);
+    let at = lines
+        .iter()
+        .position(|l| l == "⏺ Ran 1 shell command")
+        .unwrap();
+    assert_eq!(lines[at + 1], "  ⎿  $ ls");
 }
 
 #[test]
@@ -201,7 +218,7 @@ fn ctrl_c_and_esc_while_generating_abort_the_run() {
     let now = d.state.clock;
     assert_eq!(
         dispatch(&mut d.state, ctrl('c'), now),
-        vec![Effect::Abort, Effect::Redraw]
+        vec![Effect::Abort, Effect::RedrawNow]
     );
     let mut d = driver("user q\nassistant partial\nstream more\n");
     d.advance(2);
@@ -229,10 +246,10 @@ fn up_and_down_walk_the_history_and_restore_the_draft() {
     let mut d = driver("");
     for text in ["one", "two"] {
         type_and_submit(&mut d, text);
-        d.event(Event::Kernel(KernelMsg::RunEnded(RunEnd {
-            outcome: RunOutcome::Completed,
-            error: None,
-        })));
+        d.event(Event::Kernel(KernelMsg::RunEnded(RunEnd::new(
+            RunOutcome::Completed,
+            None,
+        ))));
     }
     d.event(Event::Paste("draft".into()));
     d.event(key(KeyCode::Up));
@@ -259,10 +276,10 @@ fn messages_typed_during_a_reply_queue_and_run_after_it() {
         .map(|l| l.to_string())
         .collect();
     assert_eq!(lines[1], " ⏳ next one");
-    d.event(Event::Kernel(KernelMsg::RunEnded(RunEnd {
-        outcome: RunOutcome::Completed,
-        error: None,
-    })));
+    d.event(Event::Kernel(KernelMsg::RunEnded(RunEnd::new(
+        RunOutcome::Completed,
+        None,
+    ))));
     assert!(d.state.queued.is_empty());
     assert_eq!(last(&d), (CellKind::User, "next one".into()));
     assert_eq!(d.kernel.inputs.last().map(String::as_str), Some("next one"));
@@ -352,7 +369,7 @@ fn slash_commands_run_from_the_registry() {
 fn a_lone_slash_goes_to_the_model() {
     let mut d = driver("");
     let fx = type_and_submit(&mut d, "/");
-    assert_eq!(fx, vec![Effect::RunInput("/".into()), Effect::Redraw]);
+    assert_eq!(fx, vec![Effect::RunInput("/".into()), Effect::RedrawNow]);
 }
 
 fn permission_driver(step: &str) -> Driver {
@@ -504,5 +521,17 @@ fn model_errors_and_script_notices_become_cells() {
         )
         .unwrap(),
     )));
-    assert_eq!(last(&d), (CellKind::Error, "Too many requests".into()));
+    assert_eq!(last(&d).0, CellKind::Banner);
+    d.event(Event::Kernel(KernelMsg::RunEnded(RunEnd::stopped(
+        StopReason::ApiError,
+        1,
+        0,
+    ))));
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::Error,
+            "API request failed; the turn stopped.\n  Too many requests\nRetry with /retry, or switch models or compact the context first.".into()
+        )
+    );
 }

@@ -30,3 +30,7 @@ pub fn mode(mode: &str) -> Style {
         _ => dim(),
     }
 }
+
+pub fn success() -> Style {
+    Style::default().fg(Color::Green)
+}

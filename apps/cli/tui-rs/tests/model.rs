@@ -16,6 +16,7 @@ use metacodes_tui::kernel::fake::Script;
 use metacodes_tui::kernel::fake::Step;
 use metacodes_tui::transcript::Cell;
 use metacodes_tui::transcript::CellKind;
+use metacodes_tui::transcript::ToolOutcome;
 use metacodes_tui::transcript::Transcript;
 
 fn long_transcript(n: usize) -> Transcript {
@@ -76,9 +77,13 @@ fn cell_prefixes_follow_the_zig_scrollback() {
     t.push(CellKind::Assistant, "回答\n下一行");
     t.push(CellKind::CommandResult, "Goodbye!\nsecond");
     t.push(CellKind::Error, "Error: Boom");
-    let mut tool = Cell::tool("t1", "Bash", "{}");
+    let mut tool = Cell::tool("t1", "CustomTool", "{}");
     let output: Vec<String> = (1..=12).map(|i| format!("out {i}")).collect();
-    tool.tool.as_mut().unwrap().result = Some((output.join("\n"), false));
+    tool.tool.as_mut().unwrap().outcome = Some(ToolOutcome {
+        content: output.join("\n"),
+        is_error: false,
+        elapsed_ms: 0,
+    });
     t.push_cell(tool);
     let lines = t.plain_lines(40);
     let expected = [
@@ -93,7 +98,7 @@ fn cell_prefixes_follow_the_zig_scrollback() {
         "",
         "Error: Boom",
         "",
-        "⏺ Bash",
+        "⏺ CustomTool",
         "  ⎿  out 1",
     ];
     assert_eq!(&lines[..expected.len()], &expected);
