@@ -740,3 +740,53 @@ fn replacing_or_sending_the_line_forgets_the_undo_steps() {
     d.event(ctrl_key('_'));
     assert_eq!(d.state.composer.text(), "one");
 }
+
+#[test]
+fn a_line_is_a_command_only_when_a_valid_name_follows_the_slash() {
+    use metacodes_tui::commands::REGISTRY;
+    use metacodes_tui::commands::is_command_line;
+    for c in REGISTRY {
+        assert!(is_command_line(&format!("/{}", c.name)), "{}", c.name);
+    }
+    for line in [
+        "/clear",
+        "/clera now",
+        "/地址库",
+        "/a:b",
+        "/a-b x",
+        "  /help  ",
+    ] {
+        assert!(is_command_line(line), "{line}");
+    }
+    for line in [
+        "/",
+        "/usr/bin/env",
+        "/Users/me/Desktop/some-project 读取这个项目",
+        "/-x",
+        "/:x",
+        "/a.b",
+        "/a\u{200b}b",
+        "hello /clear",
+    ] {
+        assert!(!is_command_line(line), "{line}");
+    }
+}
+
+#[test]
+fn an_absolute_path_at_the_start_of_a_prompt_goes_to_the_model() {
+    let mut d = driver("");
+    let prompt = "/Users/me/Desktop/some-project 读取这个项目，告诉我这个项目是干啥";
+    type_and_enter(&mut d, prompt);
+    assert_eq!(texts(&d, CellKind::User), vec![prompt.to_string()]);
+    assert!(
+        texts(&d, CellKind::WarnMark).is_empty(),
+        "{:?}",
+        texts(&d, CellKind::WarnMark)
+    );
+    type_and_enter(&mut d, "/usr/bin/env");
+    assert!(
+        texts(&d, CellKind::WarnMark).is_empty(),
+        "{:?}",
+        texts(&d, CellKind::WarnMark)
+    );
+}

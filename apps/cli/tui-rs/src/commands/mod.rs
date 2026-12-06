@@ -89,6 +89,41 @@ pub fn find(name: &str) -> Option<&'static Command> {
     REGISTRY.iter().find(|c| c.name == name)
 }
 
+pub fn invocation_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 128 {
+        return false;
+    }
+    name.chars().enumerate().all(|(i, c)| {
+        if c.is_ascii() {
+            c.is_ascii_alphanumeric() || c == '_' || (i > 0 && (c == ':' || c == '-'))
+        } else {
+            u32::from(c) > 0x9f && !unicode_space_or_format(c)
+        }
+    })
+}
+
+fn unicode_space_or_format(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0xa0 | 0xad
+            | 0x1680
+            | 0x180e
+            | 0x2000..=0x200f
+            | 0x2028..=0x202f
+            | 0x205f..=0x206f
+            | 0x3000
+            | 0xfeff
+    )
+}
+
+pub fn is_command_line(line: &str) -> bool {
+    let Some(rest) = line.trim().strip_prefix('/') else {
+        return false;
+    };
+    let end = rest.find([' ', '\t']).unwrap_or(rest.len());
+    invocation_name(&rest[..end])
+}
+
 pub fn dispatch(state: &mut UiState, line: &str) -> Option<Vec<Effect>> {
     let trimmed = line.trim();
     if trimmed == "exit" {
@@ -108,6 +143,9 @@ pub fn dispatch(state: &mut UiState, line: &str) -> Option<Vec<Effect>> {
         Some((v, a)) => (v, a.trim()),
         None => (rest, ""),
     };
+    if !invocation_name(verb) {
+        return None;
+    }
     let Some(command) = find(verb) else {
         let head = format!("/{verb}");
         let text = match closest_command(&head) {

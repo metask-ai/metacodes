@@ -253,7 +253,7 @@ impl<'a, K: Kernel> LineMode<'a, K> {
                 out.write_all(help_report(self.state, self.width).as_bytes())?;
                 continue;
             }
-            let text = if trimmed.starts_with('/') {
+            let text = if crate::commands::is_command_line(trimmed) {
                 trimmed.to_string()
             } else {
                 let mut acc = Accumulator::default();
