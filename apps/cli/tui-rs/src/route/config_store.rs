@@ -41,16 +41,153 @@ impl Drop for Lock {
     }
 }
 
-fn held_since(lock: &Path) -> Option<u128> {
-    let text = fs::read_to_string(lock).ok()?;
-    let wall = text.split_whitespace().nth(1)?.parse().ok();
-    wall.or_else(|| {
-        fs::metadata(lock)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis())
+const MAX_CLAIM_GENERATIONS: u8 = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    mtime_ns: i128,
+    size: u64,
+    content: Vec<u8>,
+}
+
+struct Observation {
+    record: Record,
+    held_ms: u128,
+}
+
+pub fn fingerprint(mtime_ns: i128, size: u64, content: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let head = format!("{mtime_ns}|{size}|");
+    for &byte in head.as_bytes().iter().chain(content) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+pub fn claim_path(
+    lock: &Path,
+    mtime_ns: i128,
+    size: u64,
+    content: &[u8],
+    generation: u8,
+) -> PathBuf {
+    let mut name = lock.as_os_str().to_owned();
+    name.push(format!(
+        ".claim.{:016x}.{generation}",
+        fingerprint(mtime_ns, size, content)
+    ));
+    PathBuf::from(name)
+}
+
+fn parse_wall_ms(content: &[u8]) -> Option<u128> {
+    let text = std::str::from_utf8(content).ok()?;
+    text.split_once(' ')?.1.trim().parse().ok()
+}
+
+#[cfg(unix)]
+fn mtime_ns(meta: &fs::Metadata) -> i128 {
+    use std::os::unix::fs::MetadataExt;
+    i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec())
+}
+
+#[cfg(not(unix))]
+fn mtime_ns(meta: &fs::Metadata) -> i128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos() as i128)
+}
+
+fn new_file(path: &Path, mode: u32) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    options.open(path)
+}
+
+fn observe(path: &Path) -> Option<Observation> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    let mtime_ns = mtime_ns(&meta);
+    let mut buf = [0u8; 64];
+    let n = file.read(&mut buf).unwrap_or(0);
+    let content = buf[..n].to_vec();
+    let held_ms = parse_wall_ms(&content)
+        .unwrap_or_else(|| u128::try_from(mtime_ns / 1_000_000).unwrap_or(0));
+    Some(Observation {
+        record: Record {
+            mtime_ns,
+            size: meta.len(),
+            content,
+        },
+        held_ms,
     })
+}
+
+fn create_record(path: &Path) -> std::io::Result<()> {
+    let mut file = new_file(path, 0o644)?;
+    let _ = write!(file, "{} {}", std::process::id(), now_ms());
+    Ok(())
+}
+
+struct Claim(PathBuf);
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+pub fn record_of(lock: &Path) -> Option<Record> {
+    observe(lock).map(|seen| seen.record)
+}
+
+pub fn steal_observed(lock: &Path, observed: &Record) -> bool {
+    let mut claim = None;
+    for generation in 0..MAX_CLAIM_GENERATIONS {
+        let path = claim_path(
+            lock,
+            observed.mtime_ns,
+            observed.size,
+            &observed.content,
+            generation,
+        );
+        match create_record(&path) {
+            Ok(()) => {
+                claim = Some(Claim(path));
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                let Some(claimant) = observe(&path) else {
+                    return false;
+                };
+                if now_ms().saturating_sub(claimant.held_ms) <= STALE_MS {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    let Some(_claim) = claim else {
+        return false;
+    };
+    let Some(current) = observe(lock) else {
+        return create_record(lock).is_ok();
+    };
+    if current.record != *observed {
+        return false;
+    }
+    match fs::remove_file(lock) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    create_record(lock).is_ok()
 }
 
 fn acquire(target: &Path) -> Result<Lock, String> {
@@ -59,19 +196,14 @@ fn acquire(target: &Path) -> Result<Lock, String> {
     let lock = PathBuf::from(lock);
     let mut backoff = 5u64;
     for _ in 0..=100 {
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock)
-        {
-            Ok(mut file) => {
-                let _ = write!(file, "{} {}", std::process::id(), now_ms());
-                return Ok(Lock(lock));
-            }
+        match create_record(&lock) {
+            Ok(()) => return Ok(Lock(lock)),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                if held_since(&lock).is_some_and(|t| now_ms().saturating_sub(t) > STALE_MS) {
-                    let _ = fs::remove_file(&lock);
-                    continue;
+                if let Some(seen) = observe(&lock)
+                    && now_ms().saturating_sub(seen.held_ms) > STALE_MS
+                    && steal_observed(&lock, &seen.record)
+                {
+                    return Ok(Lock(lock));
                 }
                 std::thread::sleep(Duration::from_millis(backoff));
                 backoff = (backoff * 2).min(100);
@@ -80,6 +212,28 @@ fn acquire(target: &Path) -> Result<Lock, String> {
         }
     }
     Err("LockBusy".into())
+}
+
+fn write_private(target: &Path, text: &str) -> std::io::Result<()> {
+    let mut tmp = target.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let _ = fs::remove_file(&tmp);
+    let written = new_file(&tmp, 0o600)
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&tmp, target));
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    #[cfg(unix)]
+    if let Some(parent) = target.parent() {
+        fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 pub fn load(state_root: &Path) -> Result<Map<String, Value>, String> {
@@ -115,14 +269,7 @@ pub fn commit(
     let next = revision(&doc) + 1;
     doc.insert("config_revision".into(), Value::from(next));
     let text = serde_json::to_string_pretty(&Value::Object(doc)).map_err(|e| e.to_string())?;
-    let mut tmp = target.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    let written = fs::write(&tmp, format!("{text}\n")).and_then(|()| fs::rename(&tmp, &target));
-    if let Err(e) = written {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("{:?}", e.kind()));
-    }
+    write_private(&target, &format!("{text}\n")).map_err(|e| format!("{:?}", e.kind()))?;
     Ok(next)
 }
 
