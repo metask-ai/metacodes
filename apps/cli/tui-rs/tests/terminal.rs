@@ -490,7 +490,7 @@ fn mouse_events_do_nothing_unless_the_mouse_is_on() {
 }
 
 #[test]
-fn wheel_scrolls_three_lines_and_a_drag_copies_on_release() {
+fn wheel_scrolls_one_line_per_notch_and_a_drag_copies_on_release() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = Driver::new(
         &format!("{}end\n", common::stream_script(80)),
@@ -506,14 +506,14 @@ fn wheel_scrolls_three_lines_and_a_drag_copies_on_release() {
     assert!(!d.state.transcript.is_following());
     let after = d.rows();
     assert_eq!(
-        after[3..body],
-        before[..body - 3],
-        "one notch moves the text down exactly three rows"
+        after[1..body],
+        before[..body - 1],
+        "one notch moves the text down exactly one row"
     );
-    assert_ne!(after[2], before[0]);
+    assert_ne!(after[0], before[0]);
     d.event(mouse(MouseEventKind::ScrollUp, 5, 5));
     let twice = d.rows();
-    assert_eq!(twice[6..body], before[..body - 6]);
+    assert_eq!(twice[2..body], before[..body - 2]);
     d.event(mouse(MouseEventKind::ScrollDown, 5, 5));
     assert_eq!(d.rows()[..body], after[..body]);
     d.event(mouse(MouseEventKind::ScrollDown, 5, 5));

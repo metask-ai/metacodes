@@ -12,7 +12,7 @@ use super::UiState;
 use crate::term::clipboard::CopyNotice;
 use crate::transcript::CellKind;
 
-pub const WHEEL_LINES: usize = 3;
+pub const WHEEL_LINES: usize = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Selection {
