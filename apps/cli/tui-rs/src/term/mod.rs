@@ -3,6 +3,8 @@ pub mod clipboard;
 pub mod env;
 pub mod input;
 pub mod probe;
+#[cfg(unix)]
+pub mod rescue;
 pub mod title;
 
 use std::io;
@@ -72,6 +74,8 @@ pub struct TermGuard {
 
 impl TermGuard {
     pub fn enter(options: TermOptions) -> io::Result<Self> {
+        #[cfg(unix)]
+        rescue::keep_mode();
         enable_raw_mode()?;
         let ask = probe::Ask {
             background: options.probe_background,
@@ -116,6 +120,8 @@ impl TermGuard {
             out.flush()?;
         }
         MOUSE.store(self.mouse, Ordering::SeqCst);
+        #[cfg(unix)]
+        rescue::arm(self.mouse, self.kitty);
         Ok(())
     }
 
@@ -179,6 +185,8 @@ pub fn stop_self() {
 pub fn stop_self() {}
 
 pub fn restore() {
+    #[cfg(unix)]
+    rescue::disarm();
     if !ACTIVE.swap(false, Ordering::SeqCst) {
         return;
     }

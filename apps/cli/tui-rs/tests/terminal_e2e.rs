@@ -512,6 +512,69 @@ fn a_stop_and_continue_from_outside_takes_the_terminal_back() {
     );
 }
 
+fn cooked(s: &Session) -> bool {
+    let lflag = s.termios_lflag().expect("termios");
+    lflag & libc::ICANON != 0 && lflag & libc::ECHO != 0
+}
+
+#[test]
+fn a_fatal_signal_gives_the_terminal_back_before_the_process_dies() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    type_draft(&mut s, "abc");
+    assert!(!cooked(&s), "raw while running");
+    let mark = s.raw.len();
+    let pid = s.pid().expect("pid") as libc::pid_t;
+    unsafe {
+        libc::kill(pid, libc::SIGABRT);
+    }
+    s.wait_exit();
+    let tail = s.raw[mark..].to_vec();
+    let want = metacodes_tui::term::rescue::sequence(false, true);
+    assert!(
+        find(&tail, want.as_bytes()).is_some(),
+        "{:?}",
+        String::from_utf8_lossy(&tail)
+    );
+    assert!(cooked(&s), "terminal mode restored");
+}
+
+#[test]
+fn a_stop_signal_from_outside_gives_the_terminal_back_until_continued() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    type_draft(&mut s, "abc");
+    let mark = s.raw.len();
+    let pid = s.pid().expect("pid") as libc::pid_t;
+    unsafe {
+        libc::kill(pid, libc::SIGTSTP);
+    }
+    let want = metacodes_tui::term::rescue::sequence(false, true);
+    s.wait_for("rescue bytes", |s| {
+        find(&s.raw[mark..], want.as_bytes()).is_some()
+    });
+    s.settle(Duration::from_millis(100));
+    assert!(cooked(&s), "cooked while stopped");
+    unsafe {
+        libc::kill(pid, libc::SIGCONT);
+    }
+    s.wait_for("alternate screen entered again", |s| s.count(ALT_ON) == 2);
+    s.wait_for("redrawn with the draft", |s| s.draft_lines() == ["abc"]);
+    assert!(!cooked(&s), "raw again");
+    s.send(b"d");
+    s.wait_for("typing still works", |s| s.draft_lines() == ["abcd"]);
+    let offs = s.count(ALT_OFF);
+    s.send(CTRL_C);
+    s.wait_for("draft cleared", |s| s.draft_lines() == [""]);
+    s.send(CTRL_C);
+    if !s.try_wait_for(Duration::from_millis(400), |s| s.count(ALT_OFF) > offs) {
+        s.send(CTRL_C);
+    }
+    s.wait_for("left the screen", |s| s.count(ALT_OFF) > offs);
+    s.wait_exit();
+    assert!(cooked(&s));
+}
+
 #[test]
 fn a_drag_over_a_soft_wrap_copies_one_line() {
     let words: Vec<String> = (0..24).map(|i| format!("word{i:02}")).collect();
