@@ -88,6 +88,10 @@ where
         state.history = crate::composer::history::load(path);
     }
     state.state_root = options.state_root.clone();
+    state.permission_places = super::settings::PermissionPlaces::discover(
+        std::path::Path::new(&state.info.cwd),
+        std::env::var_os("HOME").map(std::path::PathBuf::from),
+    );
     state.debug_keys = options.debug_keys;
     state.verbose = options.verbose;
     state.in_tmux = std::env::var_os("TMUX").is_some();
@@ -142,6 +146,9 @@ where
         }
         if state.is_generating() {
             timeout = timeout.min(SPINNER_TICK);
+        }
+        if let Some(delay) = state.gate.release_delay() {
+            timeout = timeout.min(delay);
         }
         if let Some(p) = state.press {
             let expiry = (p.at + super::DOUBLE_PRESS).saturating_duration_since(now);
@@ -346,6 +353,18 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
         Effect::SetPermissionMode(mode) => {
             let result = kernel.set_permission_mode(&mode).map(|()| mode);
             return Some(Event::PermissionModeSet(result));
+        }
+        Effect::PersistAllowRule { places, rule } => {
+            let result = super::settings::add_allow_rule(&places, &rule)
+                .map(|p| p.display().to_string())
+                .map_err(|e| e.to_string());
+            return Some(Event::AllowRulePersisted(result));
+        }
+        Effect::UpdatePermissionRules { places, session } => {
+            let rules = super::settings::merged(&places, &session);
+            return Some(Event::PermissionRulesUpdated(
+                kernel.update_permission_rules(&rules),
+            ));
         }
         Effect::RunShell(command) => return Some(Event::ShellDone(kernel.run_shell(&command))),
         Effect::Abort => kernel.abort(),

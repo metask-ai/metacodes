@@ -1,5 +1,7 @@
 pub mod dialog;
+pub mod gate;
 pub mod run;
+pub mod settings;
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -26,6 +28,7 @@ use crate::kernel::UiResponse;
 use crate::kernel::event::AgentLifecycle;
 use crate::kernel::event::Disposition;
 use crate::kernel::event::ModelError;
+use crate::kernel::event::PermissionChoice;
 use crate::kernel::event::SavedMessage;
 use crate::kernel::event::TaskEntry;
 use crate::kernel::event::TasksChanged;
@@ -211,6 +214,8 @@ pub enum Event {
     InputSubmitted { local: u64, input_id: Option<u64> },
     ShellDone(Result<String, String>),
     PermissionModeSet(Result<String, String>),
+    AllowRulePersisted(Result<String, String>),
+    PermissionRulesUpdated(Result<(), String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,9 +225,20 @@ pub enum Effect {
     ClearAndRedraw,
     Quit,
     RunInput(String),
-    SubmitInput { local: u64, text: String },
+    SubmitInput {
+        local: u64,
+        text: String,
+    },
     RunShell(String),
     SetPermissionMode(String),
+    PersistAllowRule {
+        places: settings::PermissionPlaces,
+        rule: String,
+    },
+    UpdatePermissionRules {
+        places: settings::PermissionPlaces,
+        session: crate::kernel::PermissionRules,
+    },
     Abort,
     Answer(UiResponse),
     NewSession,
@@ -272,6 +288,11 @@ pub struct UiState {
     pub search: Option<Search>,
     pub state_root: Option<std::path::PathBuf>,
     pub shell_mode: bool,
+    pub gate: gate::Gate,
+    pub answer_timing: gate::Timing,
+    pub permission_places: settings::PermissionPlaces,
+    pub session_rules: crate::kernel::PermissionRules,
+    pub rules_dirty: bool,
 }
 
 impl UiState {
@@ -316,6 +337,11 @@ impl UiState {
             search: None,
             state_root: None,
             shell_mode: false,
+            gate: gate::Gate::new(gate::Timing::INTERACTIVE),
+            answer_timing: gate::Timing::INTERACTIVE,
+            permission_places: settings::PermissionPlaces::default(),
+            session_rules: crate::kernel::PermissionRules::default(),
+            rules_dirty: false,
         };
         state.push_banner();
         state
@@ -429,7 +455,9 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
         Event::Paste(text) => {
             state.press = None;
             if let Some(dialog) = &mut state.dialog {
-                dialog.paste(&text);
+                if !dialog.paste(&text) {
+                    state.gate.close(now);
+                }
             } else if state.search.is_some() {
                 search_append(state, &text);
             } else {
@@ -445,10 +473,18 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
         Event::Resize(width, height) => {
             state.width = width;
             state.height = height;
+            if state.dialog.is_some() {
+                state.gate.close(now);
+            }
             vec![Effect::Redraw]
         }
         Event::Tick => {
             let mut fx = Vec::new();
+            if state.dialog.is_some()
+                && let Some(key) = state.gate.release(now)
+            {
+                fx.extend(dialog_key(state, key, now));
+            }
             if state.composer.flush_paste_burst_if_due(now) {
                 fx.push(Effect::Redraw);
             }
@@ -468,6 +504,21 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             if let Some(q) = state.queued.iter_mut().find(|q| q.local == local) {
                 q.input_id = input_id;
                 q.sent = input_id.is_some();
+            }
+            Vec::new()
+        }
+        Event::AllowRulePersisted(result) => {
+            if let Ok(path) = result {
+                state
+                    .transcript
+                    .push(CellKind::Notice, &format!("(persisted to {path})"));
+                return vec![Effect::Redraw];
+            }
+            Vec::new()
+        }
+        Event::PermissionRulesUpdated(result) => {
+            if result.is_ok() {
+                state.rules_dirty = false;
             }
             Vec::new()
         }
@@ -571,7 +622,10 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
         KernelMsg::Event(event) => dispatch_core_event(state, event),
         KernelMsg::UiRequest(request) => {
             state.collapse_thinking();
-            state.dialog = Some(Dialog::new(request));
+            let always = state.permission_places.always_comes_back();
+            state.dialog = Some(Dialog::new(request, always));
+            state.gate = gate::Gate::new(state.answer_timing);
+            state.gate.shown(state.clock);
             vec![Effect::Redraw]
         }
         KernelMsg::RunEnded(end) => run_ended(state, end),
@@ -913,6 +967,12 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     state.model_error = None;
     state.phase = Phase::Input;
     let mut fx = vec![Effect::RedrawNow];
+    if state.rules_dirty {
+        fx.push(Effect::UpdatePermissionRules {
+            places: state.permission_places.clone(),
+            session: state.session_rules.clone(),
+        });
+    }
     if !state.queued.is_empty() {
         let next = std::mem::take(&mut state.queued)
             .into_iter()
@@ -1141,6 +1201,59 @@ pub fn steerable(text: &str) -> bool {
     !trimmed.starts_with('/') || trimmed == "/"
 }
 
+fn dialog_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect> {
+    let (cols, rows) = (state.width, state.height);
+    let Some(dialog) = &mut state.dialog else {
+        return Vec::new();
+    };
+    match dialog.handle_key(key, cols, rows) {
+        DialogOutcome::Pending => vec![Effect::Redraw],
+        DialogOutcome::Refused => {
+            state.gate.close(now);
+            vec![Effect::Redraw]
+        }
+        DialogOutcome::Done(answer) => {
+            let tool = match &state.dialog {
+                Some(Dialog::Permission(d)) => Some(d.request.tool.name.clone()),
+                _ => None,
+            };
+            state.dialog = None;
+            let mut fx = Vec::new();
+            if let (Some(tool), UiResponse::Permission { choice, .. }) = (tool, &answer) {
+                remember_session_rule(state, &tool, *choice, &mut fx);
+            }
+            fx.push(Effect::Answer(answer));
+            fx.push(Effect::Redraw);
+            fx
+        }
+    }
+}
+
+fn remember_session_rule(
+    state: &mut UiState,
+    tool: &str,
+    choice: PermissionChoice,
+    fx: &mut Vec<Effect>,
+) {
+    let push = |list: &mut Vec<String>| {
+        if !list.iter().any(|r| r == tool) {
+            list.push(tool.to_string());
+        }
+    };
+    match choice {
+        PermissionChoice::AllowSession => {
+            push(&mut state.session_rules.allow);
+            state.rules_dirty = true;
+            fx.push(Effect::PersistAllowRule {
+                places: state.permission_places.clone(),
+                rule: tool.to_string(),
+            });
+        }
+        PermissionChoice::DenySession => push(&mut state.session_rules.deny),
+        PermissionChoice::AllowOnce | PermissionChoice::DenyOnce => {}
+    }
+}
+
 fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect> {
     if key.kind == KeyEventKind::Release {
         return Vec::new();
@@ -1166,13 +1279,23 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
         if ctrl && key.code == KeyCode::Char('l') {
             return vec![Effect::ClearAndRedraw];
         }
-        return match dialog.handle_key(key) {
-            DialogOutcome::Pending => vec![Effect::Redraw],
-            DialogOutcome::Done(answer) => {
-                state.dialog = None;
-                vec![Effect::Answer(answer), Effect::Redraw]
+        let bypass = dialog.bypasses_gate(&key);
+        let mut fx = Vec::new();
+        if let Some(held) = state.gate.release(now) {
+            fx.extend(dialog_key(state, held, now));
+            if state.dialog.is_none() {
+                return fx;
             }
-        };
+        }
+        if bypass {
+            fx.extend(dialog_key(state, key, now));
+            return fx;
+        }
+        match state.gate.key(key, now) {
+            gate::Admit::Refused | gate::Admit::Held | gate::Admit::Burst => {}
+            gate::Admit::Key(key) => fx.extend(dialog_key(state, key, now)),
+        }
+        return fx;
     }
     if state.search.is_some() {
         return search_key(state, key);

@@ -248,6 +248,7 @@ pub struct FakeKernel {
     pub submitted: Vec<(u64, String)>,
     pub shell: Vec<String>,
     pub modes: Vec<String>,
+    pub rule_updates: Vec<super::PermissionRules>,
     next_input_id: u64,
     adopted: u64,
 }
@@ -274,6 +275,7 @@ impl FakeKernel {
             submitted: Vec::new(),
             shell: Vec::new(),
             modes: Vec::new(),
+            rule_updates: Vec::new(),
             next_input_id: 1,
             adopted: 0,
         };
@@ -553,6 +555,14 @@ impl Kernel for FakeKernel {
     }
 
     fn new_session(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn update_permission_rules(&mut self, rules: &super::PermissionRules) -> Result<(), String> {
+        if self.run_active {
+            return Err("Busy".to_string());
+        }
+        self.rule_updates.push(rules.clone());
         Ok(())
     }
 

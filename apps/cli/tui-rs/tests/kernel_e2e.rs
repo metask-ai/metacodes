@@ -88,6 +88,7 @@ fn real_kernel_conversation_with_permission_through_the_ui() {
     assert!(screen_has(&s, "Permission required"), "{}", s.dump());
     assert!(screen_has(&s, "note.txt"), "{}", s.dump());
     assert!(!target.exists());
+    std::thread::sleep(std::time::Duration::from_millis(450));
     s.send(b"y");
     s.wait_for("final answer", |s| screen_has(s, "⏺ 写好了。"));
     s.wait_for("run ended", |s| s.status().contains("input"));

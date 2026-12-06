@@ -468,11 +468,16 @@ fn ask_dialog_walks_the_questions_and_answers_all_at_once() {
     let Some(Dialog::Ask(a)) = &d.state.dialog else {
         panic!("dialog closed early")
     };
-    assert_eq!(a.current, 1);
+    assert_eq!(a.view, 1);
     d.event(key(KeyCode::Char(' ')));
     d.event(key(KeyCode::Down));
     d.event(key(KeyCode::Down));
     d.event(key(KeyCode::Char(' ')));
+    d.event(key(KeyCode::Enter));
+    let Some(Dialog::Ask(a)) = &d.state.dialog else {
+        panic!("the submit page did not show")
+    };
+    assert!(a.on_submit());
     d.event(key(KeyCode::Enter));
     assert_eq!(
         d.kernel.answers.last(),
@@ -501,6 +506,8 @@ fn ask_dialog_offers_free_text_and_chat() {
     );
     d.advance(1);
     d.event(key(KeyCode::Char('3')));
+    assert!(d.state.dialog.is_some());
+    d.event(key(KeyCode::Enter));
     assert_eq!(
         d.kernel.answers.last(),
         Some(&UiResponse::Answers(vec![vec![ASK_CHAT_SENTINEL.into()]]))

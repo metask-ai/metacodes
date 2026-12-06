@@ -182,6 +182,11 @@ fn run_kernel(args: KernelArgs, probe_kitty: bool, verbose: bool) -> ExitCode {
         config.permission_mode = mode;
     }
     config.resume_session_id = args.resume;
+    config.permission_rules = metacodes_tui::app::settings::PermissionPlaces::discover(
+        &config.workspace_root,
+        std::env::var_os("HOME").map(std::path::PathBuf::from),
+    )
+    .load();
     config.api_key = std::env::var("METACODES_TUI_API_KEY").unwrap_or_default();
     let result = run(
         RunOptions {

@@ -91,6 +91,7 @@ pub struct RealConfig {
     pub resume_session_id: Option<String>,
     pub new_session_id: Option<String>,
     pub max_turns: u32,
+    pub permission_rules: super::PermissionRules,
 }
 
 impl RealConfig {
@@ -116,6 +117,7 @@ impl RealConfig {
             resume_session_id: None,
             new_session_id: None,
             max_turns: DEFAULT_MAX_TURNS,
+            permission_rules: super::PermissionRules::default(),
         }
     }
 }
@@ -423,6 +425,12 @@ impl RealKernel {
             tool_views.as_ptr()
         };
         host.allowed_tool_count = tool_views.len() as u64;
+        let rule_views = RuleViews::new(&cfg.permission_rules);
+        let rule_set = rule_views.set();
+        let has_rules = !cfg.permission_rules.allow.is_empty()
+            || !cfg.permission_rules.ask.is_empty()
+            || !cfg.permission_rules.deny.is_empty();
+        host.permission_rules = if has_rules { &rule_set } else { ptr::null() };
         let mut create: raw::metask_agentcore_session_create_config_v1 =
             unsafe { std::mem::zeroed() };
         create.struct_size = size_of::<raw::metask_agentcore_session_create_config_v1>() as u32;
@@ -772,6 +780,24 @@ impl Kernel for RealKernel {
         (status == raw::METASK_AGENTCORE_STATUS_OK).then(|| buffer_text(&out))
     }
 
+    fn update_permission_rules(&mut self, rules: &super::PermissionRules) -> Result<(), String> {
+        if self.is_running() {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
+        }
+        let call = self
+            .api
+            .session_control()
+            .update_permission_rules()
+            .ok_or_else(|| "update_permission_rules slot missing".to_string())?;
+        let views = RuleViews::new(rules);
+        let set = views.set();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe { call(self.session, &set, error.as_mut_ptr()) };
+        check(status, &error).map_err(|e| e.to_string())?;
+        self.config.permission_rules = rules.clone();
+        Ok(())
+    }
+
     fn set_permission_mode(&mut self, mode: &str) -> Result<(), String> {
         if self.is_running() {
             return Err(status_name(raw::METASK_AGENTCORE_STATUS_INVALID_STATE));
@@ -826,5 +852,40 @@ impl Drop for RealKernel {
         self.bridge.cancel_pending();
         self.join_worker();
         self.destroy_session();
+    }
+}
+
+struct RuleViews {
+    allow: Vec<raw::metask_agentcore_bytes_view_v1>,
+    ask: Vec<raw::metask_agentcore_bytes_view_v1>,
+    deny: Vec<raw::metask_agentcore_bytes_view_v1>,
+}
+
+impl RuleViews {
+    fn new(rules: &super::PermissionRules) -> Self {
+        Self {
+            allow: rules.allow.iter().map(|r| view(r)).collect(),
+            ask: rules.ask.iter().map(|r| view(r)).collect(),
+            deny: rules.deny.iter().map(|r| view(r)).collect(),
+        }
+    }
+
+    fn set(&self) -> raw::metask_agentcore_permission_rule_set_v1 {
+        let ptr_of = |v: &Vec<raw::metask_agentcore_bytes_view_v1>| {
+            if v.is_empty() {
+                ptr::null()
+            } else {
+                v.as_ptr()
+            }
+        };
+        let mut set: raw::metask_agentcore_permission_rule_set_v1 = unsafe { std::mem::zeroed() };
+        set.struct_size = size_of::<raw::metask_agentcore_permission_rule_set_v1>() as u32;
+        set.allow = ptr_of(&self.allow);
+        set.allow_count = self.allow.len() as u64;
+        set.ask = ptr_of(&self.ask);
+        set.ask_count = self.ask.len() as u64;
+        set.deny = ptr_of(&self.deny);
+        set.deny_count = self.deny.len() as u64;
+        set
     }
 }

@@ -66,6 +66,11 @@ fn full_conversation_from_start_to_exit() {
     assert!(screen_has(&s, "{\"command\":\"ls\"}"), "{}", s.dump());
 
     s.send(b"y");
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    s.pump();
+    assert!(s.status().contains("dialog"), "{}", s.dump());
+    std::thread::sleep(std::time::Duration::from_millis(450));
+    s.send(b"y");
     s.wait_for("dialog closed", |s| !s.status().contains("dialog"));
     assert!(!screen_has(&s, "Permission required"), "{}", s.dump());
     s.send(F12);

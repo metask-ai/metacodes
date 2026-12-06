@@ -9,6 +9,13 @@ pub use event::CoreEvent;
 pub use event::UiRequest;
 pub use event::UiResponse;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PermissionRules {
+    pub allow: Vec<String>,
+    pub ask: Vec<String>,
+    pub deny: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunOutcome {
     Completed,
@@ -142,6 +149,9 @@ pub trait Kernel {
     }
     fn run_shell(&mut self, _command: &str) -> Result<String, String> {
         Err("Unsupported".to_string())
+    }
+    fn update_permission_rules(&mut self, _rules: &PermissionRules) -> Result<(), String> {
+        Ok(())
     }
     fn set_permission_mode(&mut self, _mode: &str) -> Result<(), String> {
         Err("Unsupported".to_string())

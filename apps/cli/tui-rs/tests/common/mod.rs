@@ -469,6 +469,7 @@ impl Driver {
             .to_string();
         let mut state = metacodes_tui::app::UiState::new(info, cols, rows);
         state.debug_keys = true;
+        state.answer_timing = metacodes_tui::app::gate::Timing::IMMEDIATE;
         Self {
             state,
             kernel,
@@ -544,6 +545,29 @@ impl Driver {
                     let fx = metacodes_tui::app::dispatch(
                         &mut self.state,
                         metacodes_tui::app::Event::ShellDone(result),
+                        now,
+                    );
+                    self.apply(fx);
+                }
+                Effect::PersistAllowRule { places, rule } => {
+                    let result = metacodes_tui::app::settings::add_allow_rule(&places, &rule)
+                        .map(|p| p.display().to_string())
+                        .map_err(|e| e.to_string());
+                    let now = self.state.clock;
+                    let fx = metacodes_tui::app::dispatch(
+                        &mut self.state,
+                        metacodes_tui::app::Event::AllowRulePersisted(result),
+                        now,
+                    );
+                    self.apply(fx);
+                }
+                Effect::UpdatePermissionRules { places, session } => {
+                    let rules = metacodes_tui::app::settings::merged(&places, &session);
+                    let result = self.kernel.update_permission_rules(&rules);
+                    let now = self.state.clock;
+                    let fx = metacodes_tui::app::dispatch(
+                        &mut self.state,
+                        metacodes_tui::app::Event::PermissionRulesUpdated(result),
                         now,
                     );
                     self.apply(fx);
