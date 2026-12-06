@@ -1,0 +1,296 @@
+use serde::Deserialize;
+use serde::Serialize;
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Disposition {
+    Commentary,
+    Final,
+    Continued,
+    Partial,
+    Discarded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Segment {
+    pub index: u32,
+    pub turn: u32,
+    pub group: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub struct Usage {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_input_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_input_tokens: u64,
+}
+
+impl Usage {
+    pub fn add(&mut self, other: &Usage) {
+        self.input_tokens += other.input_tokens;
+        self.output_tokens += other.output_tokens;
+        self.cache_read_input_tokens += other.cache_read_input_tokens;
+        self.cache_creation_input_tokens += other.cache_creation_input_tokens;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ToolStart {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub input: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ToolProgress {
+    pub id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ToolResult {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub input: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub is_error: bool,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SegmentEnd {
+    pub index: u32,
+    pub turn: u32,
+    pub group: u32,
+    pub disposition: Disposition,
+    #[serde(default)]
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ThinkingDiscarded {
+    pub index: u32,
+    pub turn: u32,
+    pub group: u32,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RetryNotice {
+    pub attempt: u32,
+    pub max: u32,
+    pub delay_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RunState {
+    pub run_id: u64,
+    pub transition_seq: u64,
+    pub phase: String,
+    pub turn: u32,
+    pub tool_calls: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ModelError {
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreEvent {
+    TextChunk(String),
+    ThinkingChunk(String),
+    OutputSegmentBegin(Segment),
+    OutputSegmentEnd(SegmentEnd),
+    ThinkingDiscarded(ThinkingDiscarded),
+    ToolStart(ToolStart),
+    ToolProgress(ToolProgress),
+    ToolResult(ToolResult),
+    Usage(Usage),
+    RetryNotice(RetryNotice),
+    RunState(RunState),
+    ModelError(ModelError),
+    StreamDone,
+    Other(String),
+}
+
+impl CoreEvent {
+    pub fn decode(json: &str) -> Result<Self, String> {
+        let value: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        let Value::Object(map) = value else {
+            return Err("event is not an object".into());
+        };
+        if map.len() != 1 {
+            return Err(format!("event has {} tags", map.len()));
+        }
+        let Some((tag, data)) = map.into_iter().next() else {
+            return Err("empty event".into());
+        };
+        fn de<T: serde::de::DeserializeOwned>(data: Value) -> Result<T, String> {
+            serde_json::from_value(data).map_err(|e| e.to_string())
+        }
+        Ok(match tag.as_str() {
+            "text_chunk" => CoreEvent::TextChunk(de(data)?),
+            "thinking_chunk" => CoreEvent::ThinkingChunk(de(data)?),
+            "output_segment_begin" => CoreEvent::OutputSegmentBegin(de(data)?),
+            "output_segment_end" => CoreEvent::OutputSegmentEnd(de(data)?),
+            "thinking_discarded" => CoreEvent::ThinkingDiscarded(de(data)?),
+            "tool_start" => CoreEvent::ToolStart(de(data)?),
+            "tool_progress" => CoreEvent::ToolProgress(de(data)?),
+            "tool_result" => CoreEvent::ToolResult(de(data)?),
+            "usage" => CoreEvent::Usage(de(data)?),
+            "retry_notice" => CoreEvent::RetryNotice(de(data)?),
+            "run_state" => CoreEvent::RunState(de(data)?),
+            "model_error" => CoreEvent::ModelError(de(data)?),
+            "stream_done" => CoreEvent::StreamDone,
+            _ => CoreEvent::Other(tag),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AskOption {
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AskQuestion {
+    pub question: String,
+    #[serde(default)]
+    pub header: String,
+    #[serde(default)]
+    pub multi: bool,
+    pub options: Vec<AskOption>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionChoice {
+    AllowOnce,
+    AllowSession,
+    DenyOnce,
+    DenySession,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PermissionTool {
+    #[serde(default)]
+    pub namespace: String,
+    pub name: String,
+    #[serde(default)]
+    pub binding: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PermissionCandidate {
+    pub rule_id: String,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PermissionRequest {
+    #[serde(default)]
+    pub request_id: String,
+    #[serde(default)]
+    pub tool_call_id: String,
+    #[serde(default)]
+    pub hard_to_undo: bool,
+    pub tool: PermissionTool,
+    #[serde(default)]
+    pub policy_generation: u64,
+    #[serde(default)]
+    pub arguments_json: String,
+    #[serde(default)]
+    pub responses: Vec<PermissionChoice>,
+    #[serde(default)]
+    pub candidate: Option<PermissionCandidate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiRequest {
+    AskQuestion(Vec<AskQuestion>),
+    Permission(Box<PermissionRequest>),
+}
+
+impl UiRequest {
+    pub fn decode(json: &str) -> Result<Self, String> {
+        let value: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        if value.get("type").and_then(Value::as_str) == Some("permission") {
+            return serde_json::from_value(value)
+                .map(|r| UiRequest::Permission(Box::new(r)))
+                .map_err(|e| e.to_string());
+        }
+        if let Some(questions) = value.get("ask_question") {
+            return serde_json::from_value(questions.clone())
+                .map(UiRequest::AskQuestion)
+                .map_err(|e| e.to_string());
+        }
+        Err("unknown ui request".into())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiResponse {
+    Answers(Vec<Vec<String>>),
+    Permission {
+        choice: PermissionChoice,
+        request_id: String,
+        policy_generation: u64,
+        rule_id: Option<String>,
+    },
+    Unavailable,
+}
+
+pub const ASK_CHAT_SENTINEL: &str = "\u{0}__cc_chat_about_this__";
+
+impl UiResponse {
+    pub fn encode(&self) -> Option<String> {
+        let value = match self {
+            UiResponse::Answers(answers) => serde_json::json!({
+                "answers": answers
+                    .iter()
+                    .map(|values| serde_json::json!({ "values": values }))
+                    .collect::<Vec<_>>()
+            }),
+            UiResponse::Permission {
+                choice,
+                request_id,
+                policy_generation,
+                rule_id,
+            } => {
+                let mut v = serde_json::json!({
+                    "permission": choice,
+                    "request_id": request_id,
+                    "policy_generation": policy_generation,
+                });
+                if let Some(rule) = rule_id {
+                    v["rule_id"] = Value::String(rule.clone());
+                }
+                v
+            }
+            UiResponse::Unavailable => return None,
+        };
+        Some(value.to_string())
+    }
+}

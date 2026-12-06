@@ -25,6 +25,8 @@ pub const CTRL_L: &[u8] = b"\x0c";
 pub const CTRL_C: &[u8] = b"\x03";
 pub const LEFT: &[u8] = b"\x1b[D";
 pub const ENTER: &[u8] = b"\r";
+pub const MARKS_ENV: &str = "METACODES_TUI_TEST_MARKS";
+pub const PLACEHOLDER: &str = "Try \"fix typecheck errors\"";
 pub const STEP_TIMEOUT: Duration = Duration::from_secs(6);
 pub const SESSION_LIMIT: Duration = Duration::from_secs(20);
 
@@ -77,13 +79,13 @@ impl<'a> Spawn<'a> {
             Self {
                 program: BIN,
                 args: vec![
-                    "--demo-script".to_string(),
+                    "--fake-script".to_string(),
                     path.to_string_lossy().into_owned(),
                 ],
                 cols,
                 rows,
                 answers: Answers::default(),
-                env: Vec::new(),
+                env: vec![(MARKS_ENV.to_string(), "1".to_string())],
             },
             dir,
         )
@@ -268,11 +270,37 @@ impl Session {
     }
 
     pub fn status(&self) -> String {
+        self.mark()
+    }
+
+    pub fn footer(&self) -> String {
         self.lines().last().cloned().unwrap_or_default()
     }
 
+    pub fn mark(&self) -> String {
+        let needle = b"\x1b]7717;";
+        let Some(pos) = self.raw.windows(needle.len()).rposition(|w| w == needle) else {
+            return String::new();
+        };
+        let rest = &self.raw[pos + needle.len()..];
+        let end = rest.iter().position(|&b| b == 0x07).unwrap_or(rest.len());
+        format!("{};", String::from_utf8_lossy(&rest[..end]))
+    }
+
+    pub fn body_rows(&self) -> usize {
+        self.mark()
+            .split(';')
+            .find_map(|f| f.strip_prefix("body=").and_then(|v| v.parse().ok()))
+            .unwrap_or(0)
+    }
+
+    pub fn transcript_rows(&self) -> Vec<String> {
+        let lines = self.lines();
+        lines[..self.body_rows().min(lines.len())].to_vec()
+    }
+
     pub fn wait_step(&mut self, step: usize) {
-        let needle = format!("step {step} ");
+        let needle = format!("steps={step};");
         self.wait_for(&format!("status `{needle}`"), |s| {
             s.status().contains(&needle)
         });
@@ -301,7 +329,7 @@ impl Session {
                 pixel_height: 0,
             })
             .expect("resize");
-        let needle = format!(" {cols}x{rows} ");
+        let needle = format!("size={cols}x{rows};");
         self.wait_for(&format!("status `{needle}`"), |s| {
             s.status().contains(&needle)
         });
@@ -354,6 +382,7 @@ impl Session {
         lines[a..b]
             .iter()
             .map(|l| l.chars().skip(2).collect::<String>())
+            .map(|l| if l == PLACEHOLDER { String::new() } else { l })
             .collect()
     }
 
@@ -409,4 +438,133 @@ pub fn stream_script(lines: usize) -> String {
         ));
     }
     s
+}
+
+pub struct Driver {
+    pub state: metacodes_tui::app::UiState,
+    pub kernel: metacodes_tui::kernel::fake::FakeKernel,
+    pub inbox: std::sync::Arc<std::sync::Mutex<Vec<metacodes_tui::kernel::KernelMsg>>>,
+    pub quit: bool,
+}
+
+impl Driver {
+    pub fn new(script: &str, cols: u16, rows: u16, cwd: &Path) -> Self {
+        use metacodes_tui::kernel::Kernel;
+        use metacodes_tui::kernel::fake::{FakeKernel, Pace, Script};
+        let inbox = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_box = inbox.clone();
+        let kernel = FakeKernel::new(
+            Script::parse(script).expect("script"),
+            Pace::Manual,
+            std::sync::Arc::new(move |m| sink_box.lock().unwrap().push(m)),
+        );
+        let mut info = kernel.session_info();
+        info.cwd = std::fs::canonicalize(cwd)
+            .unwrap_or_else(|_| cwd.to_path_buf())
+            .display()
+            .to_string();
+        let mut state = metacodes_tui::app::UiState::new(info, cols, rows);
+        state.debug_keys = true;
+        Self {
+            state,
+            kernel,
+            inbox,
+            quit: false,
+        }
+    }
+
+    pub fn event(&mut self, event: metacodes_tui::app::Event) {
+        let now = self.state.clock;
+        let effects = metacodes_tui::app::dispatch(&mut self.state, event, now);
+        self.apply(effects);
+        self.drain();
+    }
+
+    pub fn advance(&mut self, steps: usize) {
+        use metacodes_tui::kernel::Kernel;
+        for _ in 0..steps {
+            self.kernel.debug_advance();
+            self.drain();
+        }
+    }
+
+    fn drain(&mut self) {
+        loop {
+            let msgs: Vec<_> = std::mem::take(&mut *self.inbox.lock().unwrap());
+            if msgs.is_empty() {
+                return;
+            }
+            for msg in msgs {
+                let now = self.state.clock;
+                let effects = metacodes_tui::app::dispatch(
+                    &mut self.state,
+                    metacodes_tui::app::Event::Kernel(msg),
+                    now,
+                );
+                self.apply(effects);
+            }
+        }
+    }
+
+    fn apply(&mut self, effects: Vec<metacodes_tui::app::Effect>) {
+        use metacodes_tui::app::Effect;
+        use metacodes_tui::kernel::Kernel;
+        for effect in effects {
+            match effect {
+                Effect::RunInput(text) => {
+                    let _ = self.kernel.run_input(&text);
+                }
+                Effect::Abort => self.kernel.abort(),
+                Effect::Answer(r) => self.kernel.answer(r),
+                Effect::NewSession => {
+                    let _ = self.kernel.new_session();
+                }
+                Effect::KernelAdvance => {
+                    self.kernel.debug_advance();
+                }
+                Effect::Quit => self.quit = true,
+                Effect::Redraw
+                | Effect::ClearAndRedraw
+                | Effect::WriteStderr(_)
+                | Effect::Panic => {}
+            }
+        }
+    }
+
+    pub fn rows(&self) -> Vec<String> {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (cols, rows) = (self.state.width, self.state.height);
+        let mut term = Terminal::new(TestBackend::new(cols, rows)).unwrap();
+        term.draw(|f| metacodes_tui::view::render(&self.state, f))
+            .unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..rows)
+            .map(|y| {
+                let mut line = String::new();
+                let mut skip = 0;
+                for x in 0..cols {
+                    if skip > 0 {
+                        skip -= 1;
+                        continue;
+                    }
+                    let sym = buf[(x, y)].symbol();
+                    line.push_str(sym);
+                    skip = unicode_width::UnicodeWidthStr::width(sym).saturating_sub(1);
+                }
+                line.trim_end().to_string()
+            })
+            .collect()
+    }
+}
+
+pub fn drive(
+    script: &str,
+    cols: u16,
+    rows: u16,
+    steps: usize,
+    cwd: &Path,
+) -> metacodes_tui::app::UiState {
+    let mut d = Driver::new(script, cols, rows, cwd);
+    d.advance(steps);
+    d.state
 }

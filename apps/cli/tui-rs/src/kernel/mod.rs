@@ -1,0 +1,66 @@
+pub mod event;
+pub mod fake;
+
+use std::sync::Arc;
+
+pub use event::CoreEvent;
+pub use event::UiRequest;
+pub use event::UiResponse;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOutcome {
+    Completed,
+    Aborted,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunEnd {
+    pub outcome: RunOutcome,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScriptAction {
+    Submit(String),
+    Notice(String),
+    Stderr(String),
+    Panic,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KernelMsg {
+    Event(CoreEvent),
+    UiRequest(UiRequest),
+    RunEnded(RunEnd),
+    Script(ScriptAction),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionInfo {
+    pub version: String,
+    pub model: String,
+    pub model_line: String,
+    pub cwd: String,
+    pub permission_mode: String,
+}
+
+pub type KernelSink = Arc<dyn Fn(KernelMsg) + Send + Sync>;
+
+pub trait Kernel {
+    fn session_info(&self) -> SessionInfo;
+    fn run_input(&mut self, text: &str) -> Result<(), String>;
+    fn submit_input(&mut self, text: &str) -> Result<(), String>;
+    fn abort(&mut self);
+    fn answer(&mut self, response: UiResponse);
+    fn new_session(&mut self) -> Result<(), String>;
+    fn cost_usd(&self) -> f64 {
+        0.0
+    }
+    fn debug_advance(&mut self) -> bool {
+        false
+    }
+    fn debug_steps(&self) -> usize {
+        0
+    }
+}

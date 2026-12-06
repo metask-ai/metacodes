@@ -1,21 +1,22 @@
-use std::time::Instant;
+use std::sync::Arc;
+use std::sync::Mutex;
 
-use crossterm::event::KeyCode;
-use crossterm::event::KeyEvent;
-use crossterm::event::KeyModifiers;
-use metacodes_tui::app::Effect;
-use metacodes_tui::app::Event;
-use metacodes_tui::app::UiState;
-use metacodes_tui::app::dispatch;
-use metacodes_tui::demo::Script;
+use metacodes_tui::kernel::CoreEvent;
+use metacodes_tui::kernel::Kernel;
+use metacodes_tui::kernel::KernelMsg;
+use metacodes_tui::kernel::RunOutcome;
+use metacodes_tui::kernel::ScriptAction;
+use metacodes_tui::kernel::UiRequest;
+use metacodes_tui::kernel::UiResponse;
+use metacodes_tui::kernel::event::Disposition;
+use metacodes_tui::kernel::event::PermissionChoice;
+use metacodes_tui::kernel::fake::FakeKernel;
+use metacodes_tui::kernel::fake::Pace;
+use metacodes_tui::kernel::fake::Script;
+use metacodes_tui::kernel::fake::Step;
+use metacodes_tui::transcript::Cell;
 use metacodes_tui::transcript::CellKind;
 use metacodes_tui::transcript::Transcript;
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
-
-fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
-    Event::Key(KeyEvent::new(code, modifiers))
-}
 
 fn long_transcript(n: usize) -> Transcript {
     let mut t = Transcript::new();
@@ -68,122 +69,230 @@ fn page_up_at_top_stays_at_top() {
     assert_eq!(top_text(&t, 80, 4), "L000 head");
 }
 
-fn state(script: &str) -> UiState {
-    UiState::new(Script::parse(script).unwrap(), 80, 24)
+#[test]
+fn cell_prefixes_follow_the_zig_scrollback() {
+    let mut t = Transcript::new();
+    t.push(CellKind::User, "  第一行\n第二行\n");
+    t.push(CellKind::Assistant, "回答\n下一行");
+    t.push(CellKind::CommandResult, "Goodbye!\nsecond");
+    t.push(CellKind::Error, "Error: Boom");
+    let mut tool = Cell::tool("t1", "Bash", "{}");
+    let output: Vec<String> = (1..=12).map(|i| format!("out {i}")).collect();
+    tool.tool.as_mut().unwrap().result = Some((output.join("\n"), false));
+    t.push_cell(tool);
+    let lines = t.plain_lines(40);
+    let expected = [
+        "❯ 第一行",
+        "  第二行",
+        "",
+        "⏺ 回答",
+        "  下一行",
+        "",
+        "  ⎿  Goodbye!",
+        "     second",
+        "",
+        "Error: Boom",
+        "",
+        "⏺ Bash",
+        "  ⎿  out 1",
+    ];
+    assert_eq!(&lines[..expected.len()], &expected);
+    assert_eq!(lines[lines.len() - 2], "     … +2 lines");
 }
 
 #[test]
-fn submit_appends_user_cell_and_clears_draft() {
-    let mut s = state("");
-    let now = Instant::now();
-    dispatch(&mut s, Event::Paste("hello 世界".into()), now);
-    let fx = dispatch(&mut s, key(KeyCode::Enter, KeyModifiers::NONE), now);
-    assert_eq!(fx, vec![Effect::Redraw]);
-    assert_eq!(s.composer.text(), "");
-    assert_eq!(s.transcript.cells().last().unwrap().text, "hello 世界");
+fn user_echo_wraps_with_a_two_column_hanging_indent() {
+    let mut t = Transcript::new();
+    t.push(CellKind::User, "一二三四五六七八九十一二三四五六七八九十");
+    let lines = t.plain_lines(20);
+    assert_eq!(lines[0], "❯ 一二三四五六七八九");
+    assert_eq!(lines[1], "  十一二三四五六七八");
 }
 
 #[test]
-fn newline_keys_do_not_submit() {
-    let now = Instant::now();
-    for ev in [
-        key(KeyCode::Enter, KeyModifiers::SHIFT),
-        key(KeyCode::Enter, KeyModifiers::ALT),
-    ] {
-        let mut s = state("");
-        dispatch(&mut s, Event::Paste("a".into()), now);
-        dispatch(&mut s, ev, now);
-        assert_eq!(s.composer.text(), "a\n");
-        assert!(s.transcript.cells().is_empty());
+fn banner_is_a_box_as_wide_as_the_rule() {
+    let mut t = Transcript::new();
+    t.push_cell(Cell::banner(
+        " metacodes v1.2.3 ",
+        &["model line".into(), "/work".into()],
+    ));
+    let lines = t.plain_lines(30);
+    assert_eq!(lines[0], "╭─ metacodes v1.2.3 ────────╮");
+    assert_eq!(lines[1], "│  model line               │");
+    assert_eq!(lines[3], "╰───────────────────────────╯");
+    assert_eq!(lines[0].chars().count(), 29);
+}
+
+#[test]
+fn empty_assistant_cells_take_no_rows() {
+    let mut t = Transcript::new();
+    t.push(CellKind::Assistant, "");
+    assert!(t.plain_lines(40).is_empty());
+}
+
+#[test]
+fn core_events_decode_from_tagged_json() {
+    assert_eq!(
+        CoreEvent::decode(r#"{"text_chunk":"你好"}"#).unwrap(),
+        CoreEvent::TextChunk("你好".into())
+    );
+    match CoreEvent::decode(
+        r#"{"output_segment_end":{"index":2,"turn":1,"group":2,"disposition":"discarded","bytes":9}}"#,
+    )
+    .unwrap()
+    {
+        CoreEvent::OutputSegmentEnd(end) => {
+            assert_eq!(end.disposition, Disposition::Discarded);
+            assert_eq!(end.bytes, 9);
+        }
+        other => panic!("{other:?}"),
     }
-}
-
-#[test]
-fn backslash_enter_inserts_newline() {
-    let mut s = state("");
-    let now = Instant::now();
-    dispatch(&mut s, Event::Paste("a\\".into()), now);
-    dispatch(&mut s, key(KeyCode::Enter, KeyModifiers::NONE), now);
-    assert_eq!(s.composer.text(), "a\n");
-    assert!(s.transcript.cells().is_empty());
-}
-
-#[test]
-fn ctrl_j_submits_like_enter() {
-    let mut s = state("");
-    let now = Instant::now();
-    dispatch(&mut s, Event::Paste("go".into()), now);
-    dispatch(&mut s, key(KeyCode::Char('j'), KeyModifiers::CONTROL), now);
-    assert_eq!(s.transcript.cells().len(), 1);
-}
-
-#[test]
-fn ctrl_l_and_stderr_effects() {
-    let mut s = state("stderr hello\n");
-    let now = Instant::now();
+    match CoreEvent::decode(
+        r#"{"tool_result":{"id":"a","name":"Bash","input":"{}","content":"ok","is_error":true,"elapsed_ms":5,"extra":1}}"#,
+    )
+    .unwrap()
+    {
+        CoreEvent::ToolResult(r) => assert!(r.is_error),
+        other => panic!("{other:?}"),
+    }
     assert_eq!(
-        dispatch(&mut s, key(KeyCode::Char('l'), KeyModifiers::CONTROL), now),
-        vec![Effect::ClearAndRedraw]
+        CoreEvent::decode(r#"{"stream_done":{}}"#).unwrap(),
+        CoreEvent::StreamDone
     );
     assert_eq!(
-        dispatch(&mut s, Event::Advance, now),
-        vec![Effect::WriteStderr("hello".into()), Effect::Redraw]
+        CoreEvent::decode(r#"{"prompt_manifest":{"x":1}}"#).unwrap(),
+        CoreEvent::Other("prompt_manifest".into())
     );
-    assert_eq!(dispatch(&mut s, Event::Advance, now), vec![]);
+    assert!(CoreEvent::decode(r#"{"a":1,"b":2}"#).is_err());
+    assert!(CoreEvent::decode("[]").is_err());
 }
 
 #[test]
-fn ctrl_c_clears_then_quits() {
-    let mut s = state("");
-    let now = Instant::now();
-    dispatch(&mut s, Event::Paste("x".into()), now);
-    let ctrl_c = key(KeyCode::Char('c'), KeyModifiers::CONTROL);
-    assert_eq!(dispatch(&mut s, ctrl_c.clone(), now), vec![Effect::Redraw]);
-    assert_eq!(dispatch(&mut s, ctrl_c, now), vec![Effect::Quit]);
+fn ui_requests_decode_and_responses_encode() {
+    let perm = UiRequest::decode(
+        r#"{"type":"permission","request_id":"r1","session_id":"s","run_id":1,"tool_call_id":"t","hard_to_undo":true,"tool":{"namespace":"builtin","name":"Bash","binding":""},"canonical_arguments_digest":"d","policy_generation":7,"arguments_json":"{\"command\":\"rm -rf x\"}","responses":["allow_once","deny_once"],"candidate":null}"#,
+    )
+    .unwrap();
+    match perm {
+        UiRequest::Permission(p) => {
+            assert!(p.hard_to_undo);
+            assert_eq!(p.tool.name, "Bash");
+            assert_eq!(
+                p.responses,
+                vec![PermissionChoice::AllowOnce, PermissionChoice::DenyOnce]
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    let ask = UiRequest::decode(
+        r#"{"ask_question":[{"question":"Which?","header":"Pick","multi":false,"options":[{"label":"A","description":"","preview":""}]}]}"#,
+    )
+    .unwrap();
+    assert!(matches!(ask, UiRequest::AskQuestion(q) if q[0].options[0].label == "A"));
+
+    let answer = UiResponse::Answers(vec![vec!["A".into()], vec!["x".into(), "y".into()]]);
+    assert_eq!(
+        answer.encode().unwrap(),
+        r#"{"answers":[{"values":["A"]},{"values":["x","y"]}]}"#
+    );
+    let permission = UiResponse::Permission {
+        choice: PermissionChoice::DenySession,
+        request_id: "r1".into(),
+        policy_generation: 7,
+        rule_id: Some("rule".into()),
+    };
+    let value: serde_json::Value = serde_json::from_str(&permission.encode().unwrap()).unwrap();
+    assert_eq!(value["permission"], "deny_session");
+    assert_eq!(value["request_id"], "r1");
+    assert_eq!(value["policy_generation"], 7);
+    assert_eq!(value["rule_id"], "rule");
+    assert_eq!(UiResponse::Unavailable.encode(), None);
 }
 
 #[test]
 fn script_parses_escapes_and_rejects_unknown_steps() {
-    let mut script = Script::parse("assistant a\\nb\\\\c\n# note\nstream x\n").unwrap();
-    assert_eq!(script.len(), 2);
-    assert_eq!(
-        script.advance(),
-        Some(metacodes_tui::demo::Step::Push(
-            CellKind::Assistant,
-            "a\nb\\c".into()
-        ))
-    );
+    let script = Script::parse("assistant a\\nb\\\\c\n# note\nstream x\npace instant\n").unwrap();
+    assert_eq!(script.steps.len(), 2);
+    assert_eq!(script.steps[0], Step::Segment("a\nb\\c".into()));
+    assert_eq!(script.pace, Some(Pace::Instant));
     assert!(Script::parse("bogus line\n").is_err());
+    assert!(Script::parse("usage 1\n").is_err());
 }
 
-fn render(script: &str, steps: usize, draft: &str, w: u16, h: u16) -> String {
-    let mut s = UiState::new(Script::parse(script).unwrap(), w, h);
-    let now = Instant::now();
-    for _ in 0..steps {
-        dispatch(&mut s, Event::Advance, now);
-    }
-    if !draft.is_empty() {
-        dispatch(&mut s, Event::Paste(draft.into()), now);
-    }
-    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-    term.draw(|f| metacodes_tui::view::render(&s, f)).unwrap();
-    term.backend().to_string()
-}
-
-const SNAP: &str = "user 你好，帮我看看这个很长的问题，它会在窄屏上折行，看看提示符后面的缩进对不对\nassistant 好的。This is a long English sentence mixed with 中文字符 that must wrap on a sixty column screen without breaking words in half.\ncode let x = 1;\n";
-
-#[test]
-fn snapshot_80x24() {
-    insta::assert_snapshot!(render(SNAP, 3, "草稿第一行\n第二行", 80, 24));
+fn collect(script: &str, pace: Pace) -> (FakeKernel, Arc<Mutex<Vec<KernelMsg>>>) {
+    let inbox = Arc::new(Mutex::new(Vec::new()));
+    let sink = inbox.clone();
+    let kernel = FakeKernel::new(
+        Script::parse(script).unwrap(),
+        pace,
+        Arc::new(move |m| sink.lock().unwrap().push(m)),
+    );
+    (kernel, inbox)
 }
 
 #[test]
-fn snapshot_60x20() {
-    insta::assert_snapshot!(render(
-        SNAP,
-        3,
-        "很长很长的草稿内容会在六十列的输入框里折行显示出来看看光标和折行是否正确",
-        60,
-        20
+fn fake_kernel_waits_for_input_and_answers() {
+    let (mut k, inbox) = collect(
+        "await-input\nassistant hi\npermission Bash {}\nresult done\nend\n",
+        Pace::Instant,
+    );
+    assert!(inbox.lock().unwrap().is_empty());
+    k.run_input("go").unwrap();
+    let msgs = std::mem::take(&mut *inbox.lock().unwrap());
+    assert!(matches!(
+        msgs.last(),
+        Some(KernelMsg::UiRequest(UiRequest::Permission(_)))
     ));
+    assert!(msgs.contains(&KernelMsg::Event(CoreEvent::TextChunk("hi".into()))));
+    k.answer(UiResponse::Unavailable);
+    let msgs = std::mem::take(&mut *inbox.lock().unwrap());
+    assert!(
+        matches!(msgs.last(), Some(KernelMsg::RunEnded(e)) if e.outcome == RunOutcome::Completed)
+    );
+}
+
+#[test]
+fn fake_kernel_without_steps_ends_the_run_at_once() {
+    let (mut k, inbox) = collect("", Pace::Manual);
+    k.run_input("hi").unwrap();
+    assert!(matches!(
+        inbox.lock().unwrap().last(),
+        Some(KernelMsg::RunEnded(e)) if e.outcome == RunOutcome::Completed
+    ));
+}
+
+#[test]
+fn fake_kernel_abort_closes_the_segment_and_skips_to_the_next_turn() {
+    let (mut k, inbox) = collect("user a\nassistant x\nstream y\nuser b\n", Pace::Manual);
+    k.debug_advance();
+    k.run_input("a").unwrap();
+    k.debug_advance();
+    k.abort();
+    let msgs = std::mem::take(&mut *inbox.lock().unwrap());
+    assert!(msgs.iter().any(|m| matches!(
+        m,
+        KernelMsg::Event(CoreEvent::OutputSegmentEnd(e)) if e.disposition == Disposition::Partial
+    )));
+    assert!(
+        matches!(msgs.last(), Some(KernelMsg::RunEnded(e)) if e.outcome == RunOutcome::Aborted)
+    );
+    k.debug_advance();
+    assert_eq!(
+        inbox.lock().unwrap().last(),
+        Some(&KernelMsg::Script(ScriptAction::Submit("b".into())))
+    );
+}
+
+#[test]
+fn manual_fake_kernel_consumes_await_input_it_has_not_reached_yet() {
+    let (mut k, inbox) = collect("await-input\nassistant hi\nend\n", Pace::Manual);
+    k.run_input("go").unwrap();
+    assert_eq!(k.debug_steps(), 1);
+    assert!(k.debug_advance());
+    assert!(
+        inbox
+            .lock()
+            .unwrap()
+            .contains(&KernelMsg::Event(CoreEvent::TextChunk("hi".into())))
+    );
 }

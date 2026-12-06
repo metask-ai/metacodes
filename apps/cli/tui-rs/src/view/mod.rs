@@ -1,3 +1,6 @@
+pub mod dialog;
+pub mod theme;
+
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Position;
@@ -5,24 +8,53 @@ use ratatui::layout::Rect;
 use ratatui::style::Color;
 use ratatui::style::Modifier;
 use ratatui::style::Style;
+use ratatui::text::Line;
+use ratatui::text::Span;
+use unicode_width::UnicodeWidthStr;
 
+use crate::app::Phase;
 use crate::app::UiState;
+use crate::text::truncate_to_width;
 
 pub const PROMPT: &str = "❯ ";
+pub const PLACEHOLDER: &str = "Try \"fix typecheck errors\"";
 pub const NEW_CONTENT_HINT: &str = "↓ new content below (Ctrl+End to jump)";
+pub const SPINNER_FRAMES: [&str; 6] = ["✻", "✦", "✶", "✺", "✷", "✸"];
+pub const SHOW_TOKENS_AFTER_MS: u128 = 2_000;
+pub const THINKING_ROWS: usize = 3;
+pub const QUEUE_PREVIEW_ROWS: usize = 3;
 const MAX_INPUT_ROWS: u16 = 8;
 
 pub struct Areas {
     pub transcript: Rect,
+    pub activity: Rect,
+    pub notice: Rect,
     pub top_rule: Rect,
     pub input: Rect,
     pub bottom_rule: Rect,
     pub status: Rect,
+    pub dialog: Rect,
 }
 
 pub fn layout(state: &UiState) -> Areas {
     let width = state.width;
     let height = state.height;
+    if state.dialog.is_some() {
+        let lines = dialog::lines(state, width).len() as u16;
+        let dialog_h = lines.min(height.saturating_sub(1));
+        let transcript_h = height - dialog_h;
+        let empty = Rect::new(0, transcript_h, width, 0);
+        return Areas {
+            transcript: Rect::new(0, 0, width, transcript_h),
+            activity: empty,
+            notice: empty,
+            top_rule: empty,
+            input: empty,
+            bottom_rule: empty,
+            status: empty,
+            dialog: Rect::new(0, transcript_h, width, dialog_h),
+        };
+    }
     let input_width = width.saturating_sub(2).max(1);
     let wanted = state
         .composer
@@ -30,11 +62,18 @@ pub fn layout(state: &UiState) -> Areas {
         .clamp(1, MAX_INPUT_ROWS);
     let fixed = 3u16;
     let input_rows = wanted.min(height.saturating_sub(fixed).max(1));
+    let notice_rows = u16::from(state.above_box_notice().is_some());
     let below = input_rows + fixed;
-    let transcript_h = height.saturating_sub(below);
+    let activity_wanted = activity_lines(state, width).len() as u16 + notice_rows;
+    let activity_rows = activity_wanted.min(height.saturating_sub(below + 1));
+    let transcript_h = height.saturating_sub(below + activity_rows);
     let mut y = 0;
     let transcript = Rect::new(0, y, width, transcript_h);
     y += transcript_h;
+    let activity = Rect::new(0, y, width, activity_rows.saturating_sub(notice_rows));
+    y += activity.height;
+    let notice = Rect::new(0, y, width, activity_rows - activity.height);
+    y += notice.height;
     let top_rule = Rect::new(0, y, width, 1);
     y += 1;
     let input = Rect::new(2.min(width), y, input_width.min(width), input_rows);
@@ -44,10 +83,13 @@ pub fn layout(state: &UiState) -> Areas {
     let status = Rect::new(0, y, width, 1);
     Areas {
         transcript,
+        activity,
+        notice,
         top_rule,
         input,
         bottom_rule,
         status,
+        dialog: Rect::new(0, height, width, 0),
     }
 }
 
@@ -55,33 +97,75 @@ pub fn render(state: &UiState, frame: &mut Frame) {
     let area = frame.area();
     let areas = layout(state);
     let buf = frame.buffer_mut();
-    render_transcript(state, areas.transcript, buf);
-    let rule_style = Style::default().fg(Color::DarkGray);
-    draw_rule(buf, areas.top_rule, rule_style, area);
-    draw_rule(buf, areas.bottom_rule, rule_style, area);
+    render_transcript(state, areas.transcript.intersection(area), buf);
+    if state.dialog.is_some() {
+        let lines = dialog::lines(state, state.width);
+        draw_lines(buf, areas.dialog.intersection(area), &lines);
+        return;
+    }
+    let activity = activity_lines(state, state.width);
+    draw_lines(buf, areas.activity.intersection(area), &activity);
+    if let Some(notice) = state.above_box_notice() {
+        let rect = areas.notice.intersection(area);
+        if rect.height > 0 {
+            let w = notice.width() as u16;
+            let x = rect.width.saturating_sub(w);
+            buf.set_stringn(x, rect.y, notice, rect.width as usize, theme::dim());
+        }
+    }
+    let rule_width = rule_width(state.width);
+    draw_rule(buf, areas.top_rule, rule_width, area);
+    draw_rule(buf, areas.bottom_rule, rule_width, area);
     if areas.input.y < area.bottom() {
         buf.set_stringn(
             0,
             areas.input.y,
             PROMPT,
             area.width as usize,
-            Style::default().fg(Color::Cyan),
+            theme::accent(),
         );
     }
     let input = areas.input.intersection(area);
-    state.composer.render(input, buf);
-    render_status(state, areas.status.intersection(area), buf);
-    if let Some((x, y)) = state.composer.cursor_pos(input) {
-        frame.set_cursor_position(Position::new(x, y));
+    if state.composer.is_empty() {
+        if input.height > 0 {
+            buf.set_stringn(
+                input.x,
+                input.y,
+                PLACEHOLDER,
+                input.width as usize,
+                theme::dim(),
+            );
+        }
+        if input.height > 0 && input.width > 0 {
+            frame.set_cursor_position(Position::new(input.x, input.y));
+        }
+    } else {
+        state.composer.render(input, buf);
+        if let Some((x, y)) = state.composer.cursor_pos(input) {
+            frame.set_cursor_position(Position::new(x, y));
+        }
     }
+    let status = areas.status.intersection(area);
+    let footer = footer_line(state);
+    draw_lines(frame.buffer_mut(), status, &[footer]);
 }
 
-fn draw_rule(buf: &mut Buffer, rule: Rect, style: Style, area: Rect) {
-    if rule.y >= area.bottom() {
+pub fn rule_width(cols: u16) -> u16 {
+    if cols > 4 { cols - 1 } else { cols }
+}
+
+fn draw_rule(buf: &mut Buffer, rule: Rect, width: u16, area: Rect) {
+    if rule.y >= area.bottom() || rule.height == 0 {
         return;
     }
-    let line = "─".repeat(rule.width as usize);
-    buf.set_stringn(rule.x, rule.y, line, rule.width as usize, style);
+    let line = "─".repeat(width as usize);
+    buf.set_stringn(rule.x, rule.y, line, width as usize, theme::accent());
+}
+
+fn draw_lines(buf: &mut Buffer, area: Rect, lines: &[Line<'_>]) {
+    for (row, line) in lines.iter().take(area.height as usize).enumerate() {
+        buf.set_line(area.x, area.y + row as u16, line, area.width);
+    }
 }
 
 fn render_transcript(state: &UiState, area: Rect, buf: &mut Buffer) {
@@ -91,7 +175,13 @@ fn render_transcript(state: &UiState, area: Rect, buf: &mut Buffer) {
     let viewport = state.transcript.viewport(area.width, area.height);
     for (row, line) in viewport.lines.iter().enumerate() {
         let y = area.y + row as u16;
-        let (x, _) = buf.set_stringn(area.x, y, line.prefix, area.width as usize, line.style);
+        let (x, _) = buf.set_stringn(
+            area.x,
+            y,
+            &line.prefix,
+            area.width as usize,
+            line.prefix_style,
+        );
         let used = (x - area.x) as usize;
         buf.set_stringn(
             x,
@@ -116,24 +206,161 @@ fn render_transcript(state: &UiState, area: Rect, buf: &mut Buffer) {
     }
 }
 
-fn render_status(state: &UiState, area: Rect, buf: &mut Buffer) {
-    if area.height == 0 {
-        return;
-    }
-    let mode = if state.transcript.is_following() {
-        "follow"
+pub fn format_tokens(n: u64) -> String {
+    if n < 1000 {
+        n.to_string()
+    } else if n < 1_000_000 {
+        format!("{:.1}K", n as f64 / 1000.0)
     } else {
-        "scrolled"
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    }
+}
+
+pub fn spinner_line(state: &UiState) -> Option<Line<'static>> {
+    let Phase::Generating(g) = &state.phase else {
+        return None;
     };
-    let text = format!(
-        "demo · step {} · {}x{} · {}",
-        state.steps_run, state.width, state.height, mode
-    );
-    buf.set_stringn(
-        area.x,
-        area.y,
-        text,
-        area.width as usize,
-        Style::default().fg(Color::DarkGray),
-    );
+    let elapsed = state.clock.saturating_duration_since(g.started).as_millis();
+    let frame = SPINNER_FRAMES[(elapsed / 100) as usize % SPINNER_FRAMES.len()];
+    let label = match &g.current_tool {
+        Some(tool) => format!("{} · {tool}", g.verb),
+        None => g.verb.to_string(),
+    };
+    let mut spans = vec![
+        Span::styled(frame.to_string(), theme::accent()),
+        Span::raw(format!(" {label}…")),
+    ];
+    if elapsed >= SHOW_TOKENS_AFTER_MS {
+        let secs = (elapsed as f64 / 1000.0).round() as u64;
+        let out = state.usage.output_tokens;
+        let meta = if out > 0 {
+            format!(" ({secs}s · ↓ {} tokens)", format_tokens(out))
+        } else {
+            format!(" ({secs}s)")
+        };
+        spans.push(Span::styled(meta, theme::dim()));
+    }
+    Some(Line::from(spans))
+}
+
+pub fn activity_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    let Phase::Generating(g) = &state.phase else {
+        return out;
+    };
+    if let Some(thinking) = &g.thinking
+        && width >= 12
+    {
+        for row in thinking_rows(&thinking.text, width as usize) {
+            out.push(Line::styled(row, theme::dim()));
+        }
+    }
+    if let Some(line) = spinner_line(state) {
+        out.push(line);
+    }
+    let shown = state.queued.len().min(QUEUE_PREVIEW_ROWS);
+    for text in &state.queued[..shown] {
+        let first = text.lines().next().unwrap_or("");
+        let room = (width as usize).saturating_sub(3);
+        out.push(Line::styled(
+            format!(" ⏳ {}", truncate_to_width(first, room)),
+            theme::dim(),
+        ));
+    }
+    if state.queued.len() > QUEUE_PREVIEW_ROWS {
+        out.push(Line::styled(
+            format!("    +{} more", state.queued.len() - QUEUE_PREVIEW_ROWS),
+            theme::dim(),
+        ));
+    }
+    out
+}
+
+pub fn thinking_rows(text: &str, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    for logical in text.split('\n') {
+        let trimmed = logical.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut current = String::new();
+        let mut used = 0;
+        for ch in trimmed.chars() {
+            if ch.is_control() {
+                continue;
+            }
+            let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used > 0 && used + w > width {
+                rows.push(std::mem::take(&mut current));
+                used = 0;
+                if ch == ' ' {
+                    continue;
+                }
+            }
+            current.push(ch);
+            used += w;
+        }
+        if !current.is_empty() {
+            rows.push(current);
+        }
+    }
+    let skip = rows.len().saturating_sub(THINKING_ROWS);
+    rows.split_off(skip)
+}
+
+fn mode_title(mode: &str) -> &'static str {
+    match mode {
+        "accept_edits" => "accept edits",
+        "full_access" => "bypass permissions",
+        "dont_ask" => "don't ask",
+        "auto" => "auto mode",
+        _ => "",
+    }
+}
+
+pub fn newline_hint(state: &UiState) -> &'static str {
+    if state.shift_newline {
+        "shift + ⏎ for newline"
+    } else {
+        "\\ + ⏎ for newline"
+    }
+}
+
+pub fn footer_line(state: &UiState) -> Line<'static> {
+    let room = (state.width as usize).saturating_sub(1);
+    if let Some(text) = state.exit_hint() {
+        let shown = truncate_to_width(text, room.saturating_sub(1));
+        return Line::styled(format!(" {shown}"), theme::dim());
+    }
+    let mode = state.info.permission_mode.as_str();
+    let title = mode_title(mode);
+    let show_mode = !title.is_empty();
+    let mode_plain = if show_mode {
+        format!(" ⏵⏵ {title} on (shift+tab to cycle)")
+    } else {
+        String::new()
+    };
+    let draft = state.composer.text();
+    let hint = if state.is_generating() {
+        if show_mode {
+            " · esc to interrupt".to_string()
+        } else {
+            " esc to interrupt".to_string()
+        }
+    } else if draft.contains('\n') {
+        format!("  {}", newline_hint(state))
+    } else if !draft.is_empty() || show_mode {
+        String::new()
+    } else {
+        " ? for shortcuts".to_string()
+    };
+    let mode_shown = truncate_to_width(&mode_plain, room).to_string();
+    let left = room.saturating_sub(mode_shown.width());
+    let hint_shown = truncate_to_width(&hint, left).to_string();
+    let mut spans = Vec::new();
+    if show_mode {
+        spans.push(Span::styled(mode_shown, theme::mode(mode)));
+    }
+    spans.push(Span::styled(hint_shown, theme::dim()));
+    Line::from(spans)
 }

@@ -1,28 +1,17 @@
+mod cell;
+
 use std::cell::RefCell;
 
-use ratatui::style::Color;
-use ratatui::style::Modifier;
 use ratatui::style::Style;
 use textwrap::Options;
 use unicode_width::UnicodeWidthStr;
 
+pub use cell::Cell;
+pub use cell::CellKind;
+pub use cell::Logical;
+pub use cell::ToolCell;
+
 use crate::text::wrapping::wrap_ranges_trim;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CellKind {
-    User,
-    Assistant,
-    Code,
-    Table,
-    Notice,
-}
-
-#[derive(Debug, Clone)]
-pub struct Cell {
-    pub kind: CellKind,
-    pub text: String,
-    version: u64,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Anchor {
@@ -36,7 +25,8 @@ pub struct VisualLine {
     pub cell: usize,
     pub line: usize,
     pub start: usize,
-    pub prefix: &'static str,
+    pub prefix: String,
+    pub prefix_style: Style,
     pub text: String,
     pub style: Style,
 }
@@ -87,32 +77,44 @@ impl Transcript {
         self.next_version
     }
 
-    pub fn push(&mut self, kind: CellKind, text: &str) {
-        let version = self.bump();
-        self.cells.push(Cell {
-            kind,
-            text: text.to_string(),
-            version,
-        });
+    pub fn push(&mut self, kind: CellKind, text: &str) -> usize {
+        self.push_cell(Cell::new(kind, text))
+    }
+
+    pub fn push_cell(&mut self, mut cell: Cell) -> usize {
+        cell.version = self.bump();
+        self.cells.push(cell);
         self.note_new_content();
+        self.cells.len() - 1
+    }
+
+    pub fn update<F: FnOnce(&mut Cell)>(&mut self, idx: usize, f: F) {
+        let version = self.bump();
+        if let Some(cell) = self.cells.get_mut(idx) {
+            f(cell);
+            cell.version = version;
+            self.note_new_content();
+        }
+    }
+
+    pub fn append_to(&mut self, idx: usize, text: &str) {
+        self.update(idx, |cell| cell.text.push_str(text));
     }
 
     pub fn append_to_last(&mut self, text: &str) {
-        let version = self.bump();
-        match self.cells.last_mut() {
-            Some(cell) => {
-                cell.text.push_str(text);
-                cell.version = version;
+        match self.cells.len() {
+            0 => {
+                self.push(CellKind::Assistant, text);
             }
-            None => {
-                self.cells.push(Cell {
-                    kind: CellKind::Assistant,
-                    text: text.to_string(),
-                    version,
-                });
-            }
+            n => self.append_to(n - 1, text),
         }
-        self.note_new_content();
+    }
+
+    pub fn clear(&mut self) {
+        self.cells.clear();
+        self.layouts.borrow_mut().clear();
+        self.anchor = None;
+        self.unseen = false;
     }
 
     fn note_new_content(&mut self) {
@@ -252,60 +254,46 @@ impl Transcript {
     }
 }
 
-fn style_for(kind: CellKind) -> Style {
-    match kind {
-        CellKind::User => Style::default().fg(Color::Cyan),
-        CellKind::Assistant => Style::default(),
-        CellKind::Code => Style::default().fg(Color::Yellow),
-        CellKind::Table => Style::default().fg(Color::Green),
-        CellKind::Notice => Style::default()
-            .fg(Color::DarkGray)
-            .add_modifier(Modifier::ITALIC),
-    }
-}
-
-fn prefixes(kind: CellKind) -> (&'static str, &'static str) {
-    match kind {
-        CellKind::User => ("❯ ", "  "),
-        CellKind::Assistant => ("", ""),
-        CellKind::Code => ("  ", "  "),
-        CellKind::Table => ("", ""),
-        CellKind::Notice => ("", ""),
-    }
-}
-
 fn layout_cell(idx: usize, cell: &Cell, width: u16) -> Vec<VisualLine> {
-    let style = style_for(cell.kind);
-    let (first_prefix, rest_prefix) = prefixes(cell.kind);
-    let prefix_width = first_prefix.width().max(rest_prefix.width());
-    let wrap_width = (width as usize).saturating_sub(prefix_width).max(1);
+    let logicals = cell.logical_lines(width);
+    if logicals.is_empty() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
-    let mut first = true;
-    for (line_idx, logical) in cell.text.split('\n').enumerate() {
-        let ranges = if logical.is_empty() {
-            std::iter::once(0..0).collect()
+    for (line_idx, logical) in logicals.iter().enumerate() {
+        let prefix_width = logical
+            .first_prefix
+            .width()
+            .max(logical.rest_prefix.width());
+        let wrap_width = (width as usize).saturating_sub(prefix_width).max(1);
+        let ranges = if logical.text.is_empty() || !logical.wrap {
+            std::iter::once(0..logical.text.len()).collect()
         } else {
-            wrap_ranges_trim(logical, Options::new(wrap_width))
+            wrap_ranges_trim(&logical.text, Options::new(wrap_width))
         };
-        for range in ranges {
-            let prefix = if first { first_prefix } else { rest_prefix };
-            first = false;
+        for (n, range) in ranges.into_iter().enumerate() {
+            let prefix = if n == 0 {
+                &logical.first_prefix
+            } else {
+                &logical.rest_prefix
+            };
             out.push(VisualLine {
                 cell: idx,
                 line: line_idx,
                 start: range.start,
-                prefix,
-                text: logical[range].to_string(),
-                style,
+                prefix: prefix.clone(),
+                prefix_style: logical.prefix_style,
+                text: logical.text[range].to_string(),
+                style: logical.style,
             });
         }
     }
-    let gap_line = cell.text.split('\n').count();
     out.push(VisualLine {
         cell: idx,
-        line: gap_line,
+        line: logicals.len(),
         start: 0,
-        prefix: "",
+        prefix: String::new(),
+        prefix_style: Style::default(),
         text: String::new(),
         style: Style::default(),
     });

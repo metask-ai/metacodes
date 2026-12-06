@@ -1,0 +1,26 @@
+---
+source: tests/render.rs
+expression: screen(&d)
+---
+"╭─ metacodes v0.1.0 ──────────────────────────────────────╮ "
+"│  fake-model · scripted kernel                           │ "
+"│  /work/project                                          │ "
+"╰─────────────────────────────────────────────────────────╯ "
+"                                                            "
+"❯ 翻页                                                      " Hidden by multi-width symbols: [(3, " "), (5, " ")]
+"                                                            "
+"⏺ L000                                                      "
+"  L001 第1行                                                " Hidden by multi-width symbols: [(8, " "), (11, " ")]
+"  L002 第2行                                                " Hidden by multi-width symbols: [(8, " "), (11, " ")]
+"  L003 第3行                                                " Hidden by multi-width symbols: [(8, " "), (11, " ")]
+"  L004 第4行                                                " Hidden by multi-width symbols: [(8, " "), (11, " ")]
+"  L005 第5行                                                " Hidden by multi-width symbols: [(8, " "), (11, " ")]
+"  L006 第6行                                                " Hidden by multi-width symbols: [(8, " "), (11, " ")]
+"↓ new content below (Ctrl+End to jump)                      "
+"✻ Thinking…                                                 "
+"─────────────────────────────────────────────────────────── "
+"❯ Try "fix typecheck errors"                                "
+"─────────────────────────────────────────────────────────── "
+" esc to interrupt                                           "
+
+cursor: Some(Position { x: 2, y: 17 })

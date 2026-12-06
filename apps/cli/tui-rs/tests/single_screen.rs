@@ -12,9 +12,7 @@ fn start(script: &str, cols: u16, rows: u16) -> Session {
 }
 
 fn transcript_rows(s: &Session) -> Vec<String> {
-    let lines = s.lines();
-    let (input_top, _) = s.input_rows();
-    lines[..input_top - 1].to_vec()
+    s.transcript_rows()
 }
 
 #[test]
@@ -28,10 +26,10 @@ fn check1_reading_position_survives_streaming_and_resize() {
     let before = transcript_rows(&s);
     let top = before[0].clone();
     assert!(
-        top.starts_with('L'),
+        top.trim_start().starts_with('L'),
         "top row should be a marked line: {top:?}"
     );
-    let marker: String = top.chars().take(4).collect();
+    let marker: String = top.chars().take(6).collect();
     assert!(
         before.iter().any(|l| l.contains("new content below")),
         "hint row missing\n{}",
@@ -55,7 +53,7 @@ fn check1_reading_position_survives_streaming_and_resize() {
     s.wait_for("follow again", |s| s.status().contains("follow"));
     let rows = transcript_rows(&s);
     assert!(
-        rows.iter().any(|l| l.starts_with("L076")),
+        rows.iter().any(|l| l.trim_start().starts_with("L076")),
         "bottom should show the newest line\n{}",
         s.dump()
     );
@@ -64,7 +62,11 @@ fn check1_reading_position_survives_streaming_and_resize() {
 fn assert_box_at_bottom(s: &Session, draft_rows: usize) {
     let lines = s.lines();
     let h = lines.len();
-    assert!(lines[h - 1].starts_with("demo · step"), "\n{}", s.dump());
+    assert!(
+        !lines[h - 1].starts_with('─') && lines[h - 1].chars().count() < s.cols as usize,
+        "footer row\n{}",
+        s.dump()
+    );
     assert!(
         lines[h - 2].chars().all(|c| c == '─') && !lines[h - 2].is_empty(),
         "\n{}",
@@ -148,8 +150,8 @@ fn check3_draft_and_cursor_survive_resize() {
 
 #[test]
 fn check9_ctrl_l_repairs_stray_stderr() {
-    let mut s = start(&stream_script(20), 80, 24);
-    s.advance(12, 12);
+    let mut s = start(&format!("{}end\n", stream_script(20)), 80, 24);
+    s.advance(23, 23);
     s.send(b"\x1b[200~draft text\x1b[201~");
     s.wait_for("draft", |s| s.draft_lines().concat().contains("draft text"));
     s.settle(Duration::from_millis(60));
@@ -181,6 +183,7 @@ assistant 宽字收尾测试：一二三四五六七八九十一二三四五六�
 stream 😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀
 user 第二轮
 assistant 再来一段：🇨🇳🇨🇳🇨🇳 👨‍👩‍👧‍👦👨‍👩‍👧‍👦 中文中文中文
+end
 ";
 
 fn full_redraw(s: &mut Session) -> Vec<String> {
@@ -195,15 +198,11 @@ fn expected_rows(
     script: &str,
     cols: u16,
     rows: u16,
-    events: &[metacodes_tui::app::Event],
+    steps: usize,
+    cwd: &std::path::Path,
 ) -> Vec<String> {
-    use metacodes_tui::app::{UiState, dispatch};
-    use metacodes_tui::demo::Script;
     use ratatui::{Terminal, backend::TestBackend};
-    let mut state = UiState::new(Script::parse(script).unwrap(), cols, rows);
-    for ev in events {
-        dispatch(&mut state, ev.clone(), std::time::Instant::now());
-    }
+    let state = drive(script, cols, rows, steps, cwd);
     let mut term = Terminal::new(TestBackend::new(cols, rows)).unwrap();
     term.draw(|f| metacodes_tui::view::render(&state, f))
         .unwrap();
@@ -237,13 +236,10 @@ fn diff_rows(a: &[String], b: &[String]) -> Vec<(usize, String, String)> {
 
 #[test]
 fn check4_cjk_and_emoji_leave_no_ghosts() {
-    use metacodes_tui::app::Event;
     let steps = RICH.lines().count();
     let mut s = start(RICH, 70, 22);
-    let mut events = Vec::new();
     for i in 1..=steps {
         s.advance(1, i);
-        events.push(Event::Advance);
     }
     s.send(PGUP);
     s.wait_for("scrolled", |s| s.status().contains("scrolled"));
@@ -252,7 +248,7 @@ fn check4_cjk_and_emoji_leave_no_ghosts() {
     let incremental = s.lines();
     let redrawn = full_redraw(&mut s);
     let ghosts = diff_rows(&incremental, &redrawn);
-    let expected = expected_rows(RICH, 70, 22, &events);
+    let expected = expected_rows(RICH, 70, 22, steps, s.dir.path());
     let model_diff = diff_rows(&redrawn, &expected);
     s.save_raw("check4-emoji.bytes");
     let report = format!(
@@ -356,7 +352,7 @@ fn tmux_outcomes(
             "-f".into(),
             conf_path.to_string_lossy().into_owned(),
             "new-session".into(),
-            format!("{pane_prefix}exec {BIN} --demo-script {}", script.display()),
+            format!("{pane_prefix}exec {BIN} --fake-script {}", script.display()),
         ],
         cols: 80,
         rows: 24,
@@ -368,7 +364,7 @@ fn tmux_outcomes(
     };
     let mut s = Session::start(spec, dir);
     s.wait_for("app inside tmux", |s| {
-        s.lines().iter().any(|l| l.starts_with("demo · step 0"))
+        s.lines().iter().any(|l| l.contains(PLACEHOLDER))
     });
     s.settle(Duration::from_millis(200));
     let mut results = Vec::new();
@@ -387,17 +383,18 @@ fn tmux_outcomes(
 
 fn tmux_draft(s: &Session) -> Vec<String> {
     let lines = s.lines();
-    let status = lines
-        .iter()
-        .rposition(|l| l.starts_with("demo · step"))
-        .unwrap_or(0);
-    let mut top = status.saturating_sub(2);
-    while top > 0 && !lines[top].starts_with("──") {
+    let is_rule = |l: &String| !l.is_empty() && l.chars().all(|c| c == '─');
+    let Some(bottom) = lines.iter().rposition(is_rule) else {
+        return Vec::new();
+    };
+    let mut top = bottom.saturating_sub(1);
+    while top > 0 && !is_rule(&lines[top]) {
         top -= 1;
     }
-    lines[top + 1..status - 1]
+    lines[top + 1..bottom]
         .iter()
         .map(|l| l.chars().skip(2).collect::<String>())
+        .map(|l| if l == PLACEHOLDER { String::new() } else { l })
         .collect()
 }
 
@@ -703,10 +700,14 @@ fn check8_every_frame_is_synchronized_and_hides_cursor_first() {
 
 #[test]
 fn exit_restores_terminal_and_prints_transcript() {
-    let (spec, dir) = Spawn::demo("user 退出前的最后一句\nassistant 再见 goodbye\n", 80, 24);
+    let (spec, dir) = Spawn::demo(
+        "user 退出前的最后一句\nassistant 再见 goodbye\nend\n",
+        80,
+        24,
+    );
     let mut s = Session::start(spec, dir);
     s.wait_step(0);
-    s.advance(2, 2);
+    s.advance(3, 3);
     assert!(s.screen().alternate_screen());
     if let Some(lflag) = s.termios_lflag() {
         assert_eq!(
@@ -715,6 +716,10 @@ fn exit_restores_terminal_and_prints_transcript() {
             "pty should be raw while running"
         );
     }
+    s.send(CTRL_C);
+    s.wait_for("exit hint", |s| {
+        s.footer().contains("Press Ctrl-C again to exit")
+    });
     s.send(CTRL_C);
     let code = s.wait_exit();
     assert_eq!(code, 0);

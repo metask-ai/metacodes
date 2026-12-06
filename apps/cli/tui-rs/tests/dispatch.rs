@@ -1,0 +1,508 @@
+mod common;
+
+use std::path::Path;
+use std::time::Duration;
+
+use common::Driver;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyModifiers;
+use metacodes_tui::app::Effect;
+use metacodes_tui::app::Event;
+use metacodes_tui::app::Phase;
+use metacodes_tui::app::dialog::Dialog;
+use metacodes_tui::app::dispatch;
+use metacodes_tui::kernel::CoreEvent;
+use metacodes_tui::kernel::KernelMsg;
+use metacodes_tui::kernel::RunEnd;
+use metacodes_tui::kernel::RunOutcome;
+use metacodes_tui::kernel::UiResponse;
+use metacodes_tui::kernel::event::ASK_CHAT_SENTINEL;
+use metacodes_tui::kernel::event::PermissionChoice;
+use metacodes_tui::transcript::CellKind;
+use metacodes_tui::view;
+
+fn key(code: KeyCode) -> Event {
+    Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn ctrl(c: char) -> Event {
+    Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+}
+
+fn driver(script: &str) -> Driver {
+    Driver::new(script, 80, 24, Path::new("/work/project"))
+}
+
+fn last(d: &Driver) -> (CellKind, String) {
+    let cell = d.state.transcript.cells().last().unwrap();
+    (cell.kind, cell.text.clone())
+}
+
+fn type_and_submit(d: &mut Driver, text: &str) -> Vec<Effect> {
+    d.event(Event::Paste(text.into()));
+    let now = d.state.clock;
+    dispatch(&mut d.state, key(KeyCode::Enter), now)
+}
+
+#[test]
+fn startup_shows_the_banner() {
+    let d = driver("");
+    let cell = &d.state.transcript.cells()[0];
+    assert_eq!(cell.kind, CellKind::Banner);
+    assert!(cell.title.starts_with(" metacodes v"));
+    assert!(cell.text.contains("/work/project"));
+}
+
+#[test]
+fn submit_echoes_the_user_and_starts_a_run() {
+    let mut d = driver("");
+    let fx = type_and_submit(&mut d, "hello 世界");
+    assert_eq!(
+        fx,
+        vec![Effect::RunInput("hello 世界".into()), Effect::Redraw]
+    );
+    assert_eq!(d.state.composer.text(), "");
+    assert_eq!(last(&d), (CellKind::User, "hello 世界".into()));
+    assert!(d.state.is_generating());
+    assert_eq!(d.state.history, vec!["hello 世界".to_string()]);
+}
+
+#[test]
+fn newline_keys_do_not_submit() {
+    for modifiers in [KeyModifiers::SHIFT, KeyModifiers::ALT] {
+        let mut d = driver("");
+        d.event(Event::Paste("a".into()));
+        d.event(Event::Key(KeyEvent::new(KeyCode::Enter, modifiers)));
+        assert_eq!(d.state.composer.text(), "a\n");
+        assert!(!d.state.is_generating());
+    }
+    let mut d = driver("");
+    d.event(Event::Paste("a\\".into()));
+    d.event(key(KeyCode::Enter));
+    assert_eq!(d.state.composer.text(), "a\n");
+}
+
+#[test]
+fn ctrl_j_submits_like_enter() {
+    let mut d = driver("");
+    d.event(Event::Paste("go".into()));
+    d.event(ctrl('j'));
+    assert_eq!(last(&d), (CellKind::User, "go".into()));
+}
+
+#[test]
+fn streamed_text_lands_in_one_assistant_cell_and_discarded_segments_vanish() {
+    let mut d = driver("user q\nassistant 第一段\nstream ，接着\nend\n");
+    d.advance(3);
+    assert_eq!(last(&d), (CellKind::Assistant, "第一段，接着".into()));
+    assert!(d.state.is_generating());
+    d.advance(1);
+    assert!(!d.state.is_generating());
+    let mut d = driver(
+        "user q\nassistant 撤回的\nevent {\"output_segment_end\":{\"index\":0,\"turn\":1,\"group\":0,\"disposition\":\"discarded\",\"bytes\":9}}\n",
+    );
+    d.advance(3);
+    assert_eq!(last(&d), (CellKind::Assistant, String::new()));
+}
+
+#[test]
+fn thinking_shows_live_then_collapses_when_the_answer_starts() {
+    let mut d = driver("user q\nthink 先想想\nthink \\n再想想\nassistant 答\n");
+    d.advance(3);
+    match &d.state.phase {
+        Phase::Generating(g) => assert_eq!(g.thinking.as_ref().unwrap().text, "先想想\n再想想"),
+        Phase::Input => panic!("not generating"),
+    }
+    let later = d.state.clock + Duration::from_millis(3_400);
+    dispatch(&mut d.state, Event::Tick, later);
+    d.advance(1);
+    let kinds: Vec<_> = d.state.transcript.cells().iter().map(|c| c.kind).collect();
+    assert_eq!(
+        &kinds[kinds.len() - 2..],
+        &[CellKind::Thinking, CellKind::Assistant]
+    );
+    assert_eq!(
+        d.state.transcript.cells()[kinds.len() - 2].text,
+        "✻ Thought for 3s"
+    );
+}
+
+#[test]
+fn tool_start_and_result_fill_one_card() {
+    let mut d = driver("user q\ntool Bash {\"command\":\"ls\"}\nresult a\\nb\nend\n");
+    d.advance(2);
+    match &d.state.phase {
+        Phase::Generating(g) => assert_eq!(g.current_tool.as_deref(), Some("Bash")),
+        Phase::Input => panic!("not generating"),
+    }
+    assert_eq!(
+        view::spinner_line(&d.state).unwrap().to_string(),
+        "✻ Thinking · Bash…"
+    );
+    d.advance(1);
+    let cell = d.state.transcript.cells().last().unwrap();
+    assert_eq!(cell.kind, CellKind::Tool);
+    assert_eq!(
+        cell.tool.as_ref().unwrap().result,
+        Some(("a\nb".into(), false))
+    );
+}
+
+#[test]
+fn a_failed_run_prints_the_error_and_returns_to_input() {
+    let mut d = driver("user q\nend failed ProviderTimeout\n");
+    d.advance(2);
+    assert_eq!(last(&d), (CellKind::Error, "Error: ProviderTimeout".into()));
+    assert_eq!(d.state.phase, Phase::Input);
+}
+
+#[test]
+fn ctrl_c_discards_the_draft_then_exits_on_a_second_press() {
+    let mut d = driver("");
+    d.event(Event::Paste("draft".into()));
+    d.event(ctrl('c'));
+    assert_eq!(d.state.composer.text(), "");
+    assert!(d.state.history.is_empty());
+    assert_eq!(d.state.exit_hint(), Some("Press Ctrl-C again to exit"));
+    assert_eq!(
+        view::footer_line(&d.state).to_string(),
+        " Press Ctrl-C again to exit"
+    );
+    d.event(ctrl('c'));
+    assert!(d.quit);
+}
+
+#[test]
+fn ctrl_c_presses_too_far_apart_do_not_exit() {
+    let mut d = driver("");
+    d.event(ctrl('c'));
+    let later = d.state.clock + Duration::from_millis(900);
+    let fx = dispatch(&mut d.state, Event::Tick, later);
+    assert!(fx.contains(&Effect::Redraw));
+    assert_eq!(d.state.exit_hint(), None);
+    d.event(ctrl('c'));
+    assert!(!d.quit);
+}
+
+#[test]
+fn ctrl_d_on_an_empty_prompt_exits_on_a_second_press() {
+    let mut d = driver("");
+    d.event(ctrl('d'));
+    assert_eq!(d.state.exit_hint(), Some("Press Ctrl-D again to exit"));
+    d.event(ctrl('d'));
+    assert!(d.quit);
+}
+
+#[test]
+fn ctrl_c_and_esc_while_generating_abort_the_run() {
+    let mut d = driver("user q\nassistant partial\nstream more\n");
+    d.advance(2);
+    let now = d.state.clock;
+    assert_eq!(
+        dispatch(&mut d.state, ctrl('c'), now),
+        vec![Effect::Abort, Effect::Redraw]
+    );
+    let mut d = driver("user q\nassistant partial\nstream more\n");
+    d.advance(2);
+    d.event(key(KeyCode::Esc));
+    assert_eq!(d.state.phase, Phase::Input);
+    assert!(!d.quit);
+}
+
+#[test]
+fn esc_twice_clears_the_draft_into_history() {
+    let mut d = driver("");
+    d.event(key(KeyCode::Esc));
+    assert_eq!(d.state.above_box_notice(), None);
+    d.event(Event::Paste("keep me".into()));
+    d.event(key(KeyCode::Esc));
+    assert_eq!(d.state.above_box_notice(), Some("Esc again to clear"));
+    assert_eq!(d.state.composer.text(), "keep me");
+    d.event(key(KeyCode::Esc));
+    assert_eq!(d.state.composer.text(), "");
+    assert_eq!(d.state.history, vec!["keep me".to_string()]);
+}
+
+#[test]
+fn up_and_down_walk_the_history_and_restore_the_draft() {
+    let mut d = driver("");
+    for text in ["one", "two"] {
+        type_and_submit(&mut d, text);
+        d.event(Event::Kernel(KernelMsg::RunEnded(RunEnd {
+            outcome: RunOutcome::Completed,
+            error: None,
+        })));
+    }
+    d.event(Event::Paste("draft".into()));
+    d.event(key(KeyCode::Up));
+    assert_eq!(d.state.composer.text(), "two");
+    d.event(key(KeyCode::Up));
+    assert_eq!(d.state.composer.text(), "one");
+    d.event(key(KeyCode::Up));
+    assert_eq!(d.state.composer.text(), "one");
+    d.event(key(KeyCode::Down));
+    assert_eq!(d.state.composer.text(), "two");
+    d.event(key(KeyCode::Down));
+    assert_eq!(d.state.composer.text(), "draft");
+}
+
+#[test]
+fn messages_typed_during_a_reply_queue_and_run_after_it() {
+    let mut d = driver("user q\nassistant a\n");
+    d.advance(2);
+    let fx = type_and_submit(&mut d, "next one");
+    assert_eq!(fx, vec![Effect::Redraw]);
+    assert_eq!(d.state.queued, vec!["next one".to_string()]);
+    let lines: Vec<String> = view::activity_lines(&d.state, 80)
+        .iter()
+        .map(|l| l.to_string())
+        .collect();
+    assert_eq!(lines[1], " ⏳ next one");
+    d.event(Event::Kernel(KernelMsg::RunEnded(RunEnd {
+        outcome: RunOutcome::Completed,
+        error: None,
+    })));
+    assert!(d.state.queued.is_empty());
+    assert_eq!(last(&d), (CellKind::User, "next one".into()));
+    assert_eq!(d.kernel.inputs.last().map(String::as_str), Some("next one"));
+}
+
+#[test]
+fn footer_follows_the_phase_and_the_draft() {
+    let mut d = driver("user q\nassistant a\n");
+    assert_eq!(view::footer_line(&d.state).to_string(), " ? for shortcuts");
+    d.event(Event::Paste("a\nb".into()));
+    assert_eq!(
+        view::footer_line(&d.state).to_string(),
+        "  \\ + ⏎ for newline"
+    );
+    d.state.shift_newline = true;
+    assert_eq!(
+        view::footer_line(&d.state).to_string(),
+        "  shift + ⏎ for newline"
+    );
+    d.event(ctrl('c'));
+    d.event(Event::Paste("x".into()));
+    assert_eq!(view::footer_line(&d.state).to_string(), "");
+    d.advance(1);
+    assert_eq!(view::footer_line(&d.state).to_string(), " esc to interrupt");
+    d.state.info.permission_mode = "accept_edits".into();
+    assert_eq!(
+        view::footer_line(&d.state).to_string(),
+        " ⏵⏵ accept edits on (shift+tab to cycle) · esc to interrupt"
+    );
+}
+
+#[test]
+fn spinner_shows_time_and_tokens_after_two_seconds() {
+    let mut d = driver("user q\nusage 10 1234\n");
+    d.advance(2);
+    assert_eq!(
+        view::spinner_line(&d.state).unwrap().to_string(),
+        "✻ Thinking…"
+    );
+    let later = d.state.clock + Duration::from_millis(2_100);
+    dispatch(&mut d.state, Event::Tick, later);
+    assert_eq!(
+        view::spinner_line(&d.state).unwrap().to_string(),
+        "✺ Thinking… (2s · ↓ 1.2K tokens)"
+    );
+}
+
+#[test]
+fn slash_commands_run_from_the_registry() {
+    let mut d = driver("user q\nusage 100 20\nend\n");
+    d.advance(3);
+    type_and_submit(&mut d, "/cost");
+    let cells = d.state.transcript.cells();
+    assert_eq!(cells[cells.len() - 2].text, "/cost");
+    assert_eq!(
+        last(&d).1,
+        "Total cost:  $0.0000\nUsage:       100 input, 20 output, 0 cache read, 0 cache write\nModel:       fake-model"
+    );
+    assert!(!d.state.is_generating());
+
+    let fx = type_and_submit(&mut d, "/exit now");
+    assert_eq!(fx, vec![Effect::Redraw]);
+    assert_eq!(
+        last(&d),
+        (CellKind::CommandResult, "/exit takes no arguments".into())
+    );
+
+    let fx = type_and_submit(&mut d, "/nope");
+    assert_eq!(fx, vec![Effect::Redraw]);
+    assert_eq!(
+        last(&d),
+        (CellKind::Assistant, "Unknown command: /nope".into())
+    );
+
+    let fx = type_and_submit(&mut d, "/clear");
+    assert_eq!(fx, vec![Effect::NewSession, Effect::ClearAndRedraw]);
+    let kinds: Vec<_> = d.state.transcript.cells().iter().map(|c| c.kind).collect();
+    assert_eq!(kinds, vec![CellKind::Banner, CellKind::User]);
+
+    let fx = type_and_submit(&mut d, "exit");
+    assert_eq!(fx, vec![Effect::Quit]);
+    assert_eq!(last(&d), (CellKind::CommandResult, "Goodbye!".into()));
+    assert_eq!(d.state.history.last().map(String::as_str), Some("exit"));
+}
+
+#[test]
+fn a_lone_slash_goes_to_the_model() {
+    let mut d = driver("");
+    let fx = type_and_submit(&mut d, "/");
+    assert_eq!(fx, vec![Effect::RunInput("/".into()), Effect::Redraw]);
+}
+
+fn permission_driver(step: &str) -> Driver {
+    let mut d = driver(&format!("user q\n{step}\nresult ok\nend\n"));
+    d.advance(2);
+    assert!(
+        matches!(d.state.dialog, Some(Dialog::Permission(_))),
+        "{:?}",
+        d.state.dialog
+    );
+    d
+}
+
+#[test]
+fn permission_dialog_answers_with_the_request_identity() {
+    let mut d = permission_driver("permission Bash {\"command\":\"ls\"}");
+    let Some(Dialog::Permission(p)) = &d.state.dialog else {
+        unreachable!()
+    };
+    let keys: Vec<char> = p.options.iter().map(|o| o.key).collect();
+    assert_eq!(keys, vec!['y', 'n', 'd']);
+    assert_eq!(p.selected, 0);
+    assert_eq!(
+        p.label(PermissionChoice::DenySession),
+        "No, and deny Bash for the rest of this session"
+    );
+    let request_id = p.request.request_id.clone();
+    let now = d.state.clock;
+    let fx = dispatch(&mut d.state, key(KeyCode::Char('y')), now);
+    assert_eq!(
+        fx,
+        vec![
+            Effect::Answer(UiResponse::Permission {
+                choice: PermissionChoice::AllowOnce,
+                request_id,
+                policy_generation: 1,
+                rule_id: None,
+            }),
+            Effect::Redraw
+        ]
+    );
+    assert!(d.state.dialog.is_none());
+}
+
+#[test]
+fn permission_dialog_defaults_to_no_for_hard_to_undo_calls_and_esc_denies() {
+    let mut d = permission_driver("permission-hard Bash {\"command\":\"rm -rf /\"}");
+    let Some(Dialog::Permission(p)) = &d.state.dialog else {
+        unreachable!()
+    };
+    assert_eq!(p.options[p.selected].choice, PermissionChoice::DenyOnce);
+    d.event(key(KeyCode::Down));
+    d.event(key(KeyCode::Esc));
+    assert!(matches!(
+        d.kernel.answers.last(),
+        Some(UiResponse::Permission {
+            choice: PermissionChoice::DenyOnce,
+            ..
+        })
+    ));
+    assert!(d.state.dialog.is_none());
+    d.advance(2);
+    assert!(!d.state.is_generating());
+}
+
+#[test]
+fn ctrl_c_in_a_dialog_denies_and_interrupts() {
+    let mut d = permission_driver("permission Bash {}");
+    d.event(ctrl('c'));
+    assert!(d.state.dialog.is_none());
+    assert_eq!(d.state.phase, Phase::Input);
+}
+
+const ASK: &str = r#"ask [{"question":"Which color?","header":"Color","multi":false,"options":[{"label":"Red","description":"a warm color","preview":""},{"label":"Green","description":"","preview":""}]},{"question":"Which sizes?","header":"Size","multi":true,"options":[{"label":"S","description":"","preview":""},{"label":"M","description":"","preview":""},{"label":"L","description":"","preview":""}]}]"#;
+
+#[test]
+fn ask_dialog_walks_the_questions_and_answers_all_at_once() {
+    let mut d = driver(&format!("user q\n{ASK}\nend\n"));
+    d.advance(2);
+    d.event(key(KeyCode::Down));
+    d.event(key(KeyCode::Enter));
+    let Some(Dialog::Ask(a)) = &d.state.dialog else {
+        panic!("dialog closed early")
+    };
+    assert_eq!(a.current, 1);
+    d.event(key(KeyCode::Char(' ')));
+    d.event(key(KeyCode::Down));
+    d.event(key(KeyCode::Down));
+    d.event(key(KeyCode::Char(' ')));
+    d.event(key(KeyCode::Enter));
+    assert_eq!(
+        d.kernel.answers.last(),
+        Some(&UiResponse::Answers(vec![
+            vec!["Green".into()],
+            vec!["S".into(), "L".into()]
+        ]))
+    );
+    d.advance(1);
+    assert!(!d.state.is_generating());
+}
+
+#[test]
+fn ask_dialog_offers_free_text_and_chat() {
+    let one = r#"ask [{"question":"Q?","header":"H","multi":false,"options":[{"label":"A","description":"","preview":""}]}]"#;
+    let mut d = driver(&format!("user q\n{one}\n{one}\nend\n"));
+    d.advance(2);
+    d.event(key(KeyCode::Char('2')));
+    for ch in "自由".chars() {
+        d.event(key(KeyCode::Char(ch)));
+    }
+    d.event(key(KeyCode::Enter));
+    assert_eq!(
+        d.kernel.answers.last(),
+        Some(&UiResponse::Answers(vec![vec!["自由".into()]]))
+    );
+    d.advance(1);
+    d.event(key(KeyCode::Char('3')));
+    assert_eq!(
+        d.kernel.answers.last(),
+        Some(&UiResponse::Answers(vec![vec![ASK_CHAT_SENTINEL.into()]]))
+    );
+}
+
+#[test]
+fn ctrl_l_and_debug_keys_map_to_effects() {
+    let mut d = driver("");
+    let now = d.state.clock;
+    assert_eq!(
+        dispatch(&mut d.state, ctrl('l'), now),
+        vec![Effect::ClearAndRedraw]
+    );
+    assert_eq!(
+        dispatch(&mut d.state, key(KeyCode::F(12)), now),
+        vec![Effect::KernelAdvance, Effect::Redraw]
+    );
+    d.state.debug_keys = false;
+    assert_ne!(
+        dispatch(&mut d.state, key(KeyCode::F(12)), now),
+        vec![Effect::KernelAdvance, Effect::Redraw]
+    );
+}
+
+#[test]
+fn model_errors_and_script_notices_become_cells() {
+    let mut d = driver("");
+    d.event(Event::Kernel(KernelMsg::Event(
+        CoreEvent::decode(
+            r#"{"model_error":{"category":"rate_limit","message":"Too many requests"}}"#,
+        )
+        .unwrap(),
+    )));
+    assert_eq!(last(&d), (CellKind::Error, "Too many requests".into()));
+}

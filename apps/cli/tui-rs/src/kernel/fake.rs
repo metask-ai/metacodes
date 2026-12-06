@@ -1,0 +1,514 @@
+use std::time::Duration;
+
+use super::CoreEvent;
+use super::Kernel;
+use super::KernelMsg;
+use super::KernelSink;
+use super::RunEnd;
+use super::RunOutcome;
+use super::ScriptAction;
+use super::SessionInfo;
+use super::UiRequest;
+use super::UiResponse;
+use super::event::AskQuestion;
+use super::event::Disposition;
+use super::event::PermissionChoice;
+use super::event::PermissionRequest;
+use super::event::PermissionTool;
+use super::event::Segment;
+use super::event::SegmentEnd;
+use super::event::ToolResult;
+use super::event::ToolStart;
+use super::event::Usage;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pace {
+    Manual,
+    Instant,
+    Auto(Duration),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    User(String),
+    Segment(String),
+    Stream(String),
+    Think(String),
+    Tool {
+        name: String,
+        input: String,
+    },
+    Result {
+        content: String,
+        is_error: bool,
+    },
+    Usage {
+        input: u64,
+        output: u64,
+    },
+    Permission {
+        tool: String,
+        args: String,
+        hard: bool,
+    },
+    Ask(Vec<AskQuestion>),
+    AwaitInput,
+    End {
+        outcome: RunOutcome,
+        error: Option<String>,
+    },
+    Notice(String),
+    Event(CoreEvent),
+    Stderr(String),
+    Panic,
+}
+
+#[derive(Debug, Clone)]
+pub struct Script {
+    pub steps: Vec<Step>,
+    pub pace: Option<Pace>,
+    pub cycle: bool,
+}
+
+impl Script {
+    pub fn parse(source: &str) -> Result<Self, String> {
+        let mut steps = Vec::new();
+        let mut pace = None;
+        for (no, raw) in source.lines().enumerate() {
+            let line = raw.trim_end_matches('\r');
+            if line.trim().is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+            let err = |msg: &str| format!("line {}: {msg}", no + 1);
+            let step = match word {
+                "pace" => {
+                    pace = Some(parse_pace(rest).ok_or_else(|| err("bad pace"))?);
+                    continue;
+                }
+                "user" => Step::User(unescape(rest)),
+                "assistant" | "code" | "table" => Step::Segment(unescape(rest)),
+                "stream" => Step::Stream(unescape(rest)),
+                "think" => Step::Think(unescape(rest)),
+                "tool" => {
+                    let (name, input) = rest.split_once(' ').unwrap_or((rest, ""));
+                    Step::Tool {
+                        name: name.to_string(),
+                        input: unescape(input),
+                    }
+                }
+                "result" => Step::Result {
+                    content: unescape(rest),
+                    is_error: false,
+                },
+                "error" => Step::Result {
+                    content: unescape(rest),
+                    is_error: true,
+                },
+                "usage" => {
+                    let mut it = rest.split_whitespace().map(str::parse::<u64>);
+                    match (it.next(), it.next()) {
+                        (Some(Ok(input)), Some(Ok(output))) => Step::Usage { input, output },
+                        _ => return Err(err("usage needs two numbers")),
+                    }
+                }
+                "permission" | "permission-hard" => {
+                    let (tool, args) = rest.split_once(' ').unwrap_or((rest, ""));
+                    Step::Permission {
+                        tool: tool.to_string(),
+                        args: unescape(args),
+                        hard: word == "permission-hard",
+                    }
+                }
+                "ask" => Step::Ask(
+                    serde_json::from_str(rest).map_err(|e| err(&format!("bad ask json: {e}")))?,
+                ),
+                "await-input" => Step::AwaitInput,
+                "end" => {
+                    let (kind, msg) = rest.split_once(' ').unwrap_or((rest, ""));
+                    let outcome = match kind {
+                        "" | "completed" => RunOutcome::Completed,
+                        "aborted" => RunOutcome::Aborted,
+                        "failed" => RunOutcome::Failed,
+                        _ => return Err(err("bad end")),
+                    };
+                    Step::End {
+                        outcome,
+                        error: (!msg.is_empty()).then(|| unescape(msg)),
+                    }
+                }
+                "notice" => Step::Notice(unescape(rest)),
+                "event" => Step::Event(CoreEvent::decode(rest).map_err(|e| err(&e))?),
+                "stderr" => Step::Stderr(unescape(rest)),
+                "panic" => Step::Panic,
+                other => return Err(err(&format!("unknown step `{other}`"))),
+            };
+            steps.push(step);
+        }
+        Ok(Self {
+            steps,
+            pace,
+            cycle: false,
+        })
+    }
+
+    pub fn builtin() -> Self {
+        let mut script = Self::parse(BUILTIN).unwrap_or(Self {
+            steps: Vec::new(),
+            pace: None,
+            cycle: false,
+        });
+        script.cycle = true;
+        script
+    }
+}
+
+fn parse_pace(text: &str) -> Option<Pace> {
+    let mut it = text.split_whitespace();
+    match it.next()? {
+        "manual" => Some(Pace::Manual),
+        "instant" => Some(Pace::Instant),
+        "auto" => Some(Pace::Auto(Duration::from_millis(it.next()?.parse().ok()?))),
+        _ => None,
+    }
+}
+
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('s') => out.push(' '),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Blocked {
+    No,
+    Input,
+    Answer,
+}
+
+pub struct FakeKernel {
+    script: Script,
+    next: usize,
+    sink: KernelSink,
+    pace: Pace,
+    run_active: bool,
+    blocked: Blocked,
+    segment: Option<Segment>,
+    segment_bytes: u64,
+    next_segment: u32,
+    tool_ids: u32,
+    last_tool: Option<ToolStart>,
+    steps_run: usize,
+    pending_request: Option<PermissionRequest>,
+    pub inputs: Vec<String>,
+    pub answers: Vec<UiResponse>,
+}
+
+impl FakeKernel {
+    pub fn new(script: Script, pace: Pace, sink: KernelSink) -> Self {
+        let mut kernel = Self {
+            script,
+            next: 0,
+            sink,
+            pace,
+            run_active: false,
+            blocked: Blocked::No,
+            segment: None,
+            segment_bytes: 0,
+            next_segment: 0,
+            tool_ids: 0,
+            last_tool: None,
+            steps_run: 0,
+            pending_request: None,
+            inputs: Vec::new(),
+            answers: Vec::new(),
+        };
+        if kernel.pace == Pace::Instant {
+            kernel.run_until_blocked();
+        }
+        kernel
+    }
+
+    pub fn pace(&self) -> Pace {
+        self.pace
+    }
+
+    fn send(&self, msg: KernelMsg) {
+        (self.sink)(msg);
+    }
+
+    fn remaining(&self) -> bool {
+        self.next < self.script.steps.len() || (self.script.cycle && !self.script.steps.is_empty())
+    }
+
+    fn run_until_blocked(&mut self) {
+        let mut budget = 10_000;
+        while budget > 0 && self.step() {
+            budget -= 1;
+        }
+    }
+
+    fn close_segment(&mut self, disposition: Disposition) {
+        if let Some(seg) = self.segment.take() {
+            self.send(KernelMsg::Event(CoreEvent::OutputSegmentEnd(SegmentEnd {
+                index: seg.index,
+                turn: seg.turn,
+                group: seg.group,
+                disposition,
+                bytes: self.segment_bytes,
+            })));
+        }
+    }
+
+    fn open_segment(&mut self) {
+        let seg = Segment {
+            index: self.next_segment,
+            turn: 1,
+            group: self.next_segment,
+        };
+        self.next_segment += 1;
+        self.segment = Some(seg);
+        self.segment_bytes = 0;
+        self.send(KernelMsg::Event(CoreEvent::OutputSegmentBegin(seg)));
+    }
+
+    fn text(&mut self, text: String) {
+        self.segment_bytes += text.len() as u64;
+        self.send(KernelMsg::Event(CoreEvent::TextChunk(text)));
+    }
+
+    fn step(&mut self) -> bool {
+        if self.blocked != Blocked::No {
+            return false;
+        }
+        if self.next >= self.script.steps.len() {
+            if !self.script.cycle || self.script.steps.is_empty() {
+                return false;
+            }
+            self.next = 0;
+        }
+        let step = self.script.steps[self.next].clone();
+        self.next += 1;
+        self.steps_run += 1;
+        match step {
+            Step::User(text) => self.send(KernelMsg::Script(ScriptAction::Submit(text))),
+            Step::Segment(text) => {
+                self.close_segment(Disposition::Commentary);
+                self.open_segment();
+                self.text(text);
+            }
+            Step::Stream(text) => {
+                if self.segment.is_none() {
+                    self.open_segment();
+                }
+                self.text(text);
+            }
+            Step::Think(text) => self.send(KernelMsg::Event(CoreEvent::ThinkingChunk(text))),
+            Step::Tool { name, input } => {
+                self.close_segment(Disposition::Commentary);
+                self.tool_ids += 1;
+                let start = ToolStart {
+                    id: format!("toolu_{}", self.tool_ids),
+                    name,
+                    input,
+                };
+                self.last_tool = Some(start.clone());
+                self.send(KernelMsg::Event(CoreEvent::ToolStart(start)));
+            }
+            Step::Result { content, is_error } => {
+                let tool = self.last_tool.clone().unwrap_or(ToolStart {
+                    id: "toolu_0".into(),
+                    name: "Tool".into(),
+                    input: String::new(),
+                });
+                self.send(KernelMsg::Event(CoreEvent::ToolResult(ToolResult {
+                    id: tool.id,
+                    name: tool.name,
+                    input: tool.input,
+                    content,
+                    is_error,
+                    elapsed_ms: 10,
+                })));
+            }
+            Step::Usage { input, output } => self.send(KernelMsg::Event(CoreEvent::Usage(Usage {
+                input_tokens: input,
+                output_tokens: output,
+                ..Usage::default()
+            }))),
+            Step::Permission { tool, args, hard } => {
+                self.close_segment(Disposition::Commentary);
+                let request = PermissionRequest {
+                    request_id: format!("perm_{}", self.steps_run),
+                    tool_call_id: format!("toolu_{}", self.tool_ids),
+                    hard_to_undo: hard,
+                    tool: PermissionTool {
+                        namespace: "builtin".into(),
+                        name: tool,
+                        binding: String::new(),
+                    },
+                    policy_generation: 1,
+                    arguments_json: args,
+                    responses: vec![
+                        PermissionChoice::AllowOnce,
+                        PermissionChoice::AllowSession,
+                        PermissionChoice::DenyOnce,
+                        PermissionChoice::DenySession,
+                    ],
+                    candidate: None,
+                };
+                self.pending_request = Some(request.clone());
+                self.blocked = Blocked::Answer;
+                self.send(KernelMsg::UiRequest(UiRequest::Permission(Box::new(
+                    request,
+                ))));
+            }
+            Step::Ask(questions) => {
+                self.close_segment(Disposition::Commentary);
+                self.blocked = Blocked::Answer;
+                self.send(KernelMsg::UiRequest(UiRequest::AskQuestion(questions)));
+            }
+            Step::AwaitInput => {
+                self.blocked = Blocked::Input;
+                self.next -= 1;
+                self.steps_run -= 1;
+                return false;
+            }
+            Step::End { outcome, error } => {
+                self.close_segment(Disposition::Final);
+                self.run_active = false;
+                self.send(KernelMsg::RunEnded(RunEnd { outcome, error }));
+            }
+            Step::Notice(text) => self.send(KernelMsg::Script(ScriptAction::Notice(text))),
+            Step::Event(event) => self.send(KernelMsg::Event(event)),
+            Step::Stderr(text) => self.send(KernelMsg::Script(ScriptAction::Stderr(text))),
+            Step::Panic => self.send(KernelMsg::Script(ScriptAction::Panic)),
+        }
+        true
+    }
+
+    fn resume(&mut self) {
+        if self.pace == Pace::Instant {
+            self.run_until_blocked();
+        }
+    }
+}
+
+impl Kernel for FakeKernel {
+    fn session_info(&self) -> SessionInfo {
+        SessionInfo {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            model: "fake-model".into(),
+            model_line: "fake-model · scripted kernel".into(),
+            cwd: std::env::current_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            permission_mode: "default".into(),
+        }
+    }
+
+    fn run_input(&mut self, text: &str) -> Result<(), String> {
+        self.inputs.push(text.to_string());
+        self.run_active = true;
+        let awaiting = self.blocked == Blocked::Input
+            || (self.blocked == Blocked::No
+                && matches!(self.script.steps.get(self.next), Some(Step::AwaitInput)));
+        if awaiting {
+            self.blocked = Blocked::No;
+            self.next += 1;
+            self.steps_run += 1;
+            self.resume();
+        } else if !self.remaining() {
+            self.run_active = false;
+            self.send(KernelMsg::RunEnded(RunEnd {
+                outcome: RunOutcome::Completed,
+                error: None,
+            }));
+        }
+        Ok(())
+    }
+
+    fn submit_input(&mut self, text: &str) -> Result<(), String> {
+        self.inputs.push(text.to_string());
+        Ok(())
+    }
+
+    fn abort(&mut self) {
+        if !self.run_active && self.blocked != Blocked::Answer {
+            return;
+        }
+        self.close_segment(Disposition::Partial);
+        self.blocked = Blocked::No;
+        self.pending_request = None;
+        self.run_active = false;
+        while self.next < self.script.steps.len()
+            && !matches!(
+                self.script.steps[self.next],
+                Step::AwaitInput | Step::User(_)
+            )
+        {
+            self.next += 1;
+        }
+        self.send(KernelMsg::RunEnded(RunEnd {
+            outcome: RunOutcome::Aborted,
+            error: None,
+        }));
+        self.resume();
+    }
+
+    fn answer(&mut self, response: UiResponse) {
+        self.answers.push(response);
+        self.pending_request = None;
+        if self.blocked == Blocked::Answer {
+            self.blocked = Blocked::No;
+            self.resume();
+        }
+    }
+
+    fn new_session(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn debug_advance(&mut self) -> bool {
+        self.step()
+    }
+
+    fn debug_steps(&self) -> usize {
+        self.steps_run
+    }
+}
+
+const BUILTIN: &str = r"# built-in demo, one step per tick
+user 给我讲讲这个仓库的终端界面是怎么画的
+think 先看看界面分几块。
+assistant 终端界面分成三块：
+stream 上面是对话区，下面是多行输入框，
+stream 最下面一行是提示行。\n对话区会跟着新内容往下走；
+stream 你按 PgUp 翻上去以后，它就停在你看的那一行，
+stream 新内容继续在后面追加，不会把你带跑。
+tool Read {\x22file_path\x22:\x22src/view/mod.rs\x22}
+result fn render()\nfn layout()\nfn render_footer()
+assistant Mixed 中英混排 line: the renderer wraps 中文 by display width, keeps URLs like https://example.com/a/very/long/path/that/should/not/break intact, and treats 全角标点，句号。as wide glyphs while English words stay whole.
+code fn main() {\n    println!(\x22你好, world\x22);\n    let v: Vec<u32> = (0..10).collect();\n}
+table ┌────────┬──────────┬────────┐\n│ 名字   │ 状态     │ 用时   │\n├────────┼──────────┼────────┤\n│ build  │ 通过 ✅  │ 12.3s  │\n│ test   │ 失败 ❌  │ 4.0s   │\n└────────┴──────────┴────────┘
+assistant 表情行：👨‍👩‍👧‍👦 家庭 · 🏳️‍🌈 彩虹旗 · 🇨🇳 🇺🇸 🇯🇵 国旗 · 👍🏽 肤色 · 🧑‍💻 程序员
+usage 1200 340
+end
+notice (demo) streaming continues…
+";
