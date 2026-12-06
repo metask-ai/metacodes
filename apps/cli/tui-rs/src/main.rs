@@ -273,7 +273,12 @@ fn run_fake(args: Args) -> ExitCode {
             cli_permissions: args.permissions,
             add_dirs: Vec::new(),
         },
-        move |sink| Ok(FakeKernel::new(script, pace, sink)),
+        move |sink| {
+            if let Some(wait) = script.startup {
+                std::thread::sleep(wait);
+            }
+            Ok(FakeKernel::new(script, pace, sink))
+        },
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

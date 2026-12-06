@@ -36,6 +36,7 @@ pub trait Clock {
 pub struct RealClock {
     start: Instant,
     stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    readable: fn(Duration) -> bool,
 }
 
 impl RealClock {
@@ -43,13 +44,22 @@ impl RealClock {
         Self {
             start: Instant::now(),
             stop: None,
+            readable: stdin_readable,
         }
     }
 
     pub fn stoppable(stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self::with_input(stop, stdin_readable)
+    }
+
+    pub fn with_input(
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        readable: fn(Duration) -> bool,
+    ) -> Self {
         Self {
             start: Instant::now(),
             stop: Some(stop),
+            readable,
         }
     }
 
@@ -76,7 +86,7 @@ impl Clock for RealClock {
             return true;
         }
         let left = until.saturating_sub(self.start.elapsed());
-        stdin_readable(left) || self.stopped()
+        (self.readable)(left) || self.stopped()
     }
 
     fn size(&mut self) -> Option<(u16, u16)> {

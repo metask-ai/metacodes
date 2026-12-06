@@ -75,12 +75,14 @@ pub struct Script {
     pub steps: Vec<Step>,
     pub pace: Option<Pace>,
     pub cycle: bool,
+    pub startup: Option<Duration>,
 }
 
 impl Script {
     pub fn parse(source: &str) -> Result<Self, String> {
         let mut steps = Vec::new();
         let mut pace = None;
+        let mut startup = None;
         for (no, raw) in source.lines().enumerate() {
             let line = raw.trim_end_matches('\r');
             if line.trim().is_empty() || line.starts_with('#') {
@@ -91,6 +93,11 @@ impl Script {
             let step = match word {
                 "pace" => {
                     pace = Some(parse_pace(rest).ok_or_else(|| err("bad pace"))?);
+                    continue;
+                }
+                "startup" => {
+                    let ms = rest.trim().parse().map_err(|_| err("bad startup"))?;
+                    startup = Some(Duration::from_millis(ms));
                     continue;
                 }
                 "user" => Step::User(unescape(rest)),
@@ -174,6 +181,7 @@ impl Script {
             steps,
             pace,
             cycle: false,
+            startup,
         })
     }
 
@@ -182,6 +190,7 @@ impl Script {
             steps: Vec::new(),
             pace: None,
             cycle: false,
+            startup: None,
         });
         script.cycle = true;
         script

@@ -346,13 +346,17 @@ impl Session {
     }
 
     pub fn wait_exit(&mut self) -> u32 {
+        self.wait_end().0
+    }
+
+    pub fn wait_end(&mut self) -> (u32, Option<String>) {
         let deadline = Instant::now() + STEP_TIMEOUT;
         loop {
             self.pump();
             if let Ok(Some(status)) = self.child.try_wait() {
                 self.settle(Duration::from_millis(80));
                 self.exited = Some(status.exit_code());
-                return status.exit_code();
+                return (status.exit_code(), status.signal().map(str::to_string));
             }
             if Instant::now() > deadline {
                 panic!("child did not exit\n{}", self.dump());

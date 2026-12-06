@@ -118,12 +118,19 @@ impl AnswerFilter {
     }
 }
 
-pub fn spawn<F>(mut deliver: F)
+pub fn spawn<F>(held: Vec<Event>, mut deliver: F)
 where
     F: FnMut(Read) -> bool + Send + 'static,
 {
     thread::spawn(move || {
         let mut filter = AnswerFilter::default();
+        for ev in held {
+            for ev in filter.feed(ev) {
+                if !deliver(Read::Event(ev)) {
+                    return;
+                }
+            }
+        }
         loop {
             if PAUSED.load(Ordering::SeqCst) {
                 IDLE.store(true, Ordering::SeqCst);

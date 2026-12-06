@@ -125,8 +125,14 @@ where
     let mut terminal = Terminal::new(backend)?;
     let settled = settle_variant(variant, guard.background());
     let size = terminal.size()?;
-    let (wordmark, started) = alongside(
-        |stop| play_startup_splash(&mut terminal, &options, settled, cap, stop),
+    let (shown, started) = alongside(
+        |startup: Startup| {
+            let wordmark = play_startup_splash(&mut terminal, &options, settled, cap, startup.stop);
+            match wait_for_start(&startup.done, &mut next_term_event) {
+                Waited::Ready(held) => (wordmark, held),
+                Waited::Interrupted => interrupt(),
+            }
+        },
         || {
             let mut kernel = make_kernel(sink)?;
             let state = prepare_state(
@@ -139,6 +145,7 @@ where
             Ok::<_, String>((kernel, state))
         },
     );
+    let (wordmark, held) = shown;
     let (mut kernel, mut state) = started.map_err(io::Error::other)?;
     let wordmark = wordmark?;
     let settled_size = terminal.size()?;
@@ -188,7 +195,7 @@ where
         apply_all(&mut state, fx, &mut kernel, &mut ignored);
     }
     crate::term::install_continue_handler();
-    spawn_input_thread(tx.clone());
+    spawn_input_thread(tx.clone(), held);
     if let Some(interval) = options.auto_interval {
         spawn_ticker(tx, interval);
     } else {
@@ -462,21 +469,78 @@ fn run_line_mode<K: Kernel>(
     Ok(())
 }
 
+#[derive(Clone, Default)]
+pub struct Startup {
+    pub stop: Arc<std::sync::atomic::AtomicBool>,
+    pub done: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Waited {
+    Ready(Vec<crossterm::event::Event>),
+    Interrupted,
+}
+
+pub fn wait_for_start(
+    done: &std::sync::atomic::AtomicBool,
+    next: &mut dyn FnMut(std::time::Duration) -> Option<crossterm::event::Event>,
+) -> Waited {
+    let mut held = Vec::new();
+    while !done.load(std::sync::atomic::Ordering::SeqCst) {
+        match next(std::time::Duration::from_millis(50)) {
+            Some(crossterm::event::Event::Key(key))
+                if key.code == crossterm::event::KeyCode::Char('c')
+                    && key
+                        .modifiers
+                        .contains(crossterm::event::KeyModifiers::CONTROL)
+                    && key.kind != crossterm::event::KeyEventKind::Release =>
+            {
+                return Waited::Interrupted;
+            }
+            Some(event) => held.push(event),
+            None => {}
+        }
+    }
+    Waited::Ready(held)
+}
+
+fn next_term_event(wait: std::time::Duration) -> Option<crossterm::event::Event> {
+    match crossterm::event::poll(wait) {
+        Ok(true) => crossterm::event::read().ok(),
+        _ => None,
+    }
+}
+
+fn interrupt() -> ! {
+    crate::term::restore();
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_DFL);
+        libc::raise(libc::SIGINT);
+    }
+    std::process::exit(130)
+}
+
 pub fn alongside<S, R, E>(
-    splash: impl FnOnce(Arc<std::sync::atomic::AtomicBool>) -> S + Send,
+    splash: impl FnOnce(Startup) -> S + Send,
     start: impl FnOnce() -> Result<R, E>,
 ) -> (S, Result<R, E>)
 where
     S: Send,
 {
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let for_splash = stop.clone();
+    let startup = Startup::default();
+    let for_splash = startup.clone();
     std::thread::scope(|scope| {
         let playing = scope.spawn(move || splash(for_splash));
         let started = start();
         if started.is_err() {
-            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            startup
+                .stop
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
+        startup
+            .done
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let shown = match playing.join() {
             Ok(shown) => shown,
             Err(panic) => std::panic::resume_unwind(panic),
@@ -842,8 +906,8 @@ fn translate(ev: crossterm::event::Event) -> Option<Event> {
     }
 }
 
-fn spawn_input_thread(tx: mpsc::Sender<Incoming>) {
-    crate::term::input::spawn(move |read| match read {
+fn spawn_input_thread(tx: mpsc::Sender<Incoming>, held: Vec<crossterm::event::Event>) {
+    crate::term::input::spawn(held, move |read| match read {
         crate::term::input::Read::Event(ev) => tx.send(Incoming::Term(ev)).is_ok(),
         crate::term::input::Read::Closed => {
             let _ = tx.send(Incoming::InputClosed);
