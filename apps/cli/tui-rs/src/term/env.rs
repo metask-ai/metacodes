@@ -114,6 +114,10 @@ impl TerminalEnv {
         classify_kitty_keyboard(self.resolved_term_program(), self.term.as_deref(), mux)
     }
 
+    pub fn shift_enter_newline(&self, kitty: bool) -> bool {
+        kitty && !self.inside_tmux()
+    }
+
     pub fn mouse_allowed(&self) -> bool {
         !self.windows && !self.no_mouse && !self.inside_gnu_screen()
     }

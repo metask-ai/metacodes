@@ -110,6 +110,15 @@ fn keyboard_policy_follows_the_terminal_and_the_multiplexer() {
 }
 
 #[test]
+fn inside_tmux_shift_enter_is_not_promised_as_a_newline() {
+    let plain = env_of(&[("TERM", "xterm-kitty")]);
+    assert!(plain.shift_enter_newline(true));
+    assert!(!plain.shift_enter_newline(false));
+    let tmux = env_of(&[("TERM", "tmux-256color"), ("TMUX", "/tmp/t,1,0")]);
+    assert!(!tmux.shift_enter_newline(true));
+}
+
+#[test]
 fn multiplexer_layers_are_told_apart() {
     let m = |pairs: &[(&str, &str)]| env_of(pairs).inner_multiplexer();
     assert_eq!(m(&[("TERM", "xterm")]), Multiplexer::None);

@@ -147,9 +147,9 @@ where
     state.mouse = guard.mouse_enabled();
     state.debug_keys = options.debug_keys;
     state.verbose = options.verbose;
-    state.in_tmux = std::env::var_os("TMUX").is_some();
+    state.in_tmux = term_env.inside_tmux();
     state.hyperlinks = true;
-    state.shift_newline = guard.kitty_enabled() && std::env::var_os("TMUX").is_none();
+    state.shift_newline = term_env.shift_enter_newline(guard.kitty_enabled());
     state.verb_seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
