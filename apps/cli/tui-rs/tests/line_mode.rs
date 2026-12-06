@@ -232,3 +232,50 @@ fn term_dumb_gets_the_line_prompt_and_no_terminal_sequences() {
     assert_eq!(lines[4], "", "{lines:#?}");
     assert!(lines[5].starts_with('>'), "{lines:#?}");
 }
+
+#[test]
+fn skills_without_a_terminal_print_a_report() {
+    let catalog = r#"{"skills":[{"invocation_name":"tidy","description":"Tidies   files\nquickly","source":{"source_scope":"workspace"},"user_invocable":true},{"invocation_name":"auto","description":"Runs itself","source":{"source_scope":"personal"},"user_invocable":false}],"issues":[{"kind":"invalid"}]}"#;
+    let states = r#"{"states":[{"name":"tidy","state":"on"},{"name":"auto","state":"off"}]}"#;
+    let run = |catalog: Option<&str>| {
+        let (tx, rx) = mpsc::channel::<KernelMsg>();
+        let mut kernel = FakeKernel::new(
+            Script::parse("").unwrap(),
+            Pace::Instant,
+            std::sync::Arc::new(move |m| {
+                let _ = tx.send(m);
+            }),
+        );
+        use metacodes_tui::kernel::Slot;
+        match catalog {
+            Some(c) => kernel.json.insert(Slot::SkillCatalog, Ok(c.into())),
+            None => kernel.json.insert(Slot::SkillCatalog, Err("down".into())),
+        };
+        kernel.json.insert(Slot::SkillOverrides, Ok(states.into()));
+        let mut state = UiState::new(kernel.session_info(), 80, 24);
+        state.state_root = Some("/state".into());
+        let mut out = Vec::new();
+        let mut reader = std::io::Cursor::new(b"/skills\n".to_vec());
+        let mut recv = |wait: Duration| match rx.recv_timeout(wait) {
+            Ok(m) => Recv::Msg(m),
+            Err(mpsc::RecvTimeoutError::Timeout) => Recv::Timeout,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Recv::Closed,
+        };
+        let mut mode = LineMode::new(&mut state, &mut kernel, 80);
+        mode.run(&mut reader, &mut out, &mut recv).unwrap();
+        assert!(state.skills_dialog.is_none());
+        String::from_utf8(out).unwrap()
+    };
+    assert_eq!(
+        run(Some(catalog)),
+        "> Skills (2):\n  /tidy (project) Tidies files quickly\n  /auto (user [model only] · off) Runs itself\nNot loaded (1):\n> Goodbye!\n"
+    );
+    assert_eq!(
+        run(Some(r#"{"skills":[],"issues":[]}"#)),
+        "> No skills installed. Put <name>/SKILL.md under any of:\n  /state/skills  ~/.agents/skills  ~/.claude/skills  ~/.codex/skills\n  <project>/.metacodes/skills  .agents/skills  .claude/skills  .codex/skills\n> Goodbye!\n"
+    );
+    assert_eq!(
+        run(None),
+        "> Skills unavailable (catalog not loaded; run with METACODES_LOG=warn for the reason)\n> Goodbye!\n"
+    );
+}

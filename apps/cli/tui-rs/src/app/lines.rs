@@ -119,6 +119,76 @@ fn command_list<'a>(
     out.push('\n');
 }
 
+pub fn skills_report(
+    dialog: &crate::app::skills::SkillsDialog,
+    state_root: Option<&str>,
+) -> String {
+    let Some(catalog) = &dialog.catalog else {
+        return "Skills unavailable (catalog not loaded; run with METACODES_LOG=warn for the reason)\n"
+            .to_string();
+    };
+    if catalog.skills.is_empty() && catalog.issue_count == 0 {
+        return format!(
+            "No skills installed. Put <name>/SKILL.md under any of:\n  {}/skills  ~/.agents/skills  ~/.claude/skills  ~/.codex/skills\n  <project>/.metacodes/skills  .agents/skills  .claude/skills  .codex/skills\n",
+            state_root.unwrap_or("~/.metacodes")
+        );
+    }
+    let mut out = format!("Skills ({}):\n", catalog.skills.len());
+    for (i, skill) in catalog.skills.iter().enumerate() {
+        let scope = match skill.scope.as_str() {
+            "personal" => "user",
+            other => other,
+        };
+        let flags = if skill.user_invocable {
+            ""
+        } else {
+            " [model only]"
+        };
+        let state = dialog
+            .initial
+            .get(i)
+            .copied()
+            .unwrap_or(crate::app::skills::SkillState::On);
+        let over = match state {
+            crate::app::skills::SkillState::On => String::new(),
+            other => format!(" · {}", other.wire()),
+        };
+        out.push_str(&format!(
+            "  /{} ({scope}{flags}{over}) {}\n",
+            skill.name,
+            one_line(&skill.description, 96)
+        ));
+    }
+    if catalog.issue_count != 0 {
+        out.push_str(&format!("Not loaded ({}):\n", catalog.issue_count));
+    }
+    out
+}
+
+fn one_line(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    for word in text.split_whitespace() {
+        let need = word.len() + usize::from(!out.is_empty());
+        if out.len() + need > max {
+            if !out.is_empty() && out.len() < max {
+                out.push(' ');
+            }
+            for c in word.chars() {
+                if out.len() + c.len_utf8() > max {
+                    break;
+                }
+                out.push(c);
+            }
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
 pub struct LineMode<'a, K: Kernel> {
     pub state: &'a mut UiState,
     pub kernel: &'a mut K,
@@ -195,6 +265,14 @@ impl<'a, K: Kernel> LineMode<'a, K> {
             };
             let quit = self.submit(text, recv);
             self.flush_cells(out)?;
+            if let Some(dialog) = self.state.skills_dialog.take() {
+                let root = self
+                    .state
+                    .state_root
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned());
+                out.write_all(skills_report(&dialog, root.as_deref()).as_bytes())?;
+            }
             if quit {
                 out.write_all(GOODBYE.as_bytes())?;
                 break;
