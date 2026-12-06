@@ -251,7 +251,7 @@ fn result_bodies_follow_the_tool_policy() {
     ));
     assert_eq!(
         aborted,
-        vec!["  ⎿  Interrupted · What should Claude do instead?"]
+        vec!["  ⎿  Interrupted · What should metacodes do instead?"]
     );
     let long: String = (1..=20).map(|i| format!("l{i}\n")).collect();
     let folded = texts(tool_card::result_lines(
@@ -698,7 +698,7 @@ fn web_search_and_task_cards_match_zig() {
         opts(),
     );
     assert!(
-        ab.contains("Interrupted · What should Claude do instead?"),
+        ab.contains("Interrupted · What should metacodes do instead?"),
         "{ab}"
     );
     assert_eq!(
@@ -946,4 +946,157 @@ fn a_cut_mcp_error_shows_its_first_text_like_zig() {
     ));
     let s = body("mcp__plc__echo", "{}", &half, true, opts());
     assert!(s.contains("ends in \u{FFFD}"), "{s}");
+}
+
+fn tool_start(d: &mut Driver, id: &str, name: &str, input: &str) {
+    let json = serde_json::json!({"tool_start": {"id": id, "name": name, "input": input}});
+    kernel_event(d, &json.to_string());
+}
+
+fn tool_result(d: &mut Driver, id: &str, name: &str, input: &str, content: &str, is_error: bool) {
+    let json = serde_json::json!({"tool_result": {
+        "id": id, "name": name, "input": input, "content": content, "is_error": is_error}});
+    kernel_event(d, &json.to_string());
+}
+
+fn plain(d: &Driver) -> Vec<String> {
+    d.state.transcript.plain_lines(80)
+}
+
+const ABORTED: &str = r#"{"error":{"code":"aborted","category":"interrupted","detail":"Edit failed with Aborted","recoverable":true}}"#;
+
+#[test]
+fn an_interrupted_edit_reads_as_interrupted_whatever_the_code_case() {
+    for code in ["aborted", "Aborted", "ABORTED"] {
+        let mut d = driver("");
+        let input = r#"{"file_path":"/work/project/a.txt","old_string":"a","new_string":"b"}"#;
+        tool_start(&mut d, "t1", "Edit", input);
+        let content = ABORTED.replace("\"aborted\"", &format!("\"{code}\""));
+        tool_result(&mut d, "t1", "Edit", input, &content, true);
+        let lines = plain(&d);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Interrupted · What should metacodes do instead?")),
+            "{code}: {lines:#?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("failed with Aborted")),
+            "{lines:#?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains("Claude")), "{lines:#?}");
+    }
+}
+
+#[test]
+fn parallel_edits_take_their_own_results_in_any_order() {
+    let mut d = driver("");
+    let a = r#"{"file_path":"/work/project/a.txt","old_string":"alpha","new_string":"ALPHA"}"#;
+    let b = r#"{"file_path":"/work/project/b.txt","old_string":"beta","new_string":"BETA"}"#;
+    let patch = |path: &str, old: &str, new: &str| {
+        serde_json::json!({"file_path": path, "success": true,
+            "gitDiff": format!("--- a/{path}\n+++ b/{path}\n@@ -1,1 +1,1 @@\n-{old}\n+{new}\n")})
+        .to_string()
+    };
+    tool_start(&mut d, "e_a", "Edit", a);
+    tool_start(&mut d, "e_b", "Edit", b);
+    tool_result(
+        &mut d,
+        "e_b",
+        "Edit",
+        b,
+        &patch("/work/project/b.txt", "beta", "BETA"),
+        false,
+    );
+    tool_result(
+        &mut d,
+        "e_a",
+        "Edit",
+        a,
+        &patch("/work/project/a.txt", "alpha", "ALPHA"),
+        false,
+    );
+    let lines = plain(&d);
+    let at = |needle: &str| {
+        let hits: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.contains(needle))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(hits.len(), 1, "{needle}: {lines:#?}");
+        hits[0]
+    };
+    let (head_a, head_b) = (at("a.txt"), at("b.txt"));
+    let (diff_a, diff_b) = (at("ALPHA"), at("BETA"));
+    assert!(
+        head_a < diff_a && diff_a < head_b && head_b < diff_b,
+        "{lines:#?}"
+    );
+}
+
+#[test]
+fn esc_on_two_queued_commands_marks_both_unfinished() {
+    let mut d = driver("");
+    let first = r#"{"command":"sleep 5; touch FIRST"}"#;
+    let second = r#"{"command":"touch SECOND"}"#;
+    tool_start(&mut d, "b1", "Bash", first);
+    tool_start(&mut d, "b2", "Bash", second);
+    let aborted = ABORTED.replace("Edit failed", "Bash failed");
+    tool_result(&mut d, "b1", "Bash", first, &aborted, true);
+    tool_result(&mut d, "b2", "Bash", second, &aborted, true);
+    end(&mut d, RunEnd::stopped(StopReason::Aborted, 1, 2));
+    let lines = plain(&d);
+    let unfinished = lines
+        .iter()
+        .filter(|l| l.contains("Did not finish 1 shell command"))
+        .count();
+    assert_eq!(unfinished, 2, "{lines:#?}");
+    assert!(
+        !lines.iter().any(|l| l.contains("Ran 1 shell command")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("$ touch SECOND")),
+        "{lines:#?}"
+    );
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::Notice,
+            metacodes_tui::app::INTERRUPTED.to_string()
+        )
+    );
+}
+
+#[test]
+fn every_running_command_gets_a_card_and_a_finished_one_stops_turning() {
+    let mut d = Driver::new("", 80, 40, Path::new("/work/project"));
+    d.state.start_generating();
+    for i in 0..8 {
+        tool_start(
+            &mut d,
+            &format!("b{i}"),
+            "Bash",
+            &format!(r#"{{"command":"step {i}"}}"#),
+        );
+    }
+    let ids: Vec<&str> = d.state.live_cards.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids.len(), 8, "{ids:?} {:?}", d.state.phase);
+    let shown = screen(&d);
+    assert!(
+        shown.matches("Running 1 shell command").count() == 8,
+        "{shown}"
+    );
+    tool_result(
+        &mut d,
+        "b0",
+        "Bash",
+        r#"{"command":"step 0"}"#,
+        r#"{"stdout":"ok","stderr":"","exit_code":0}"#,
+        false,
+    );
+    assert_eq!(d.state.live_cards.len(), 7);
+    assert!(!d.state.live_cards.iter().any(|c| c.id == "b0"));
+    assert!(plain(&d).iter().any(|l| l.contains("Ran 1 shell command")));
 }

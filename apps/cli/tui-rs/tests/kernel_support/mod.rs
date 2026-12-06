@@ -30,6 +30,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(20);
 pub enum Step {
     Text(String),
     Tool(String, Value),
+    Tools(Vec<(String, Value)>),
     Stall(String),
     Status(u16, String),
     Cut(String),
@@ -132,7 +133,10 @@ fn serve(
             .unwrap_or_else(|| Step::Text("script exhausted".into()));
         match step {
             Step::Text(text) => write_sse(&mut writer, &text_events(index, &text)),
-            Step::Tool(name, input) => write_sse(&mut writer, &tool_events(index, &name, &input)),
+            Step::Tool(name, input) => {
+                write_sse(&mut writer, &tool_events(index, &[(name, input)]))
+            }
+            Step::Tools(calls) => write_sse(&mut writer, &tool_events(index, &calls)),
             Step::Stall(text) => {
                 stall(&mut writer, index, &text, &stop);
                 return;
@@ -262,22 +266,29 @@ fn text_events(index: usize, text: &str) -> String {
     sse(&events)
 }
 
-fn tool_events(index: usize, name: &str, input: &Value) -> String {
+fn tool_events(index: usize, calls: &[(String, Value)]) -> String {
     let mut events = vec![start(index)];
-    events.push((
-        "content_block_start",
-        json!({"type": "content_block_start", "index": 0, "content_block": {
-            "type": "tool_use", "id": format!("toolu_{index}"), "name": name, "input": {}}}),
-    ));
-    events.push((
-        "content_block_delta",
-        json!({"type": "content_block_delta", "index": 0, "delta": {
-            "type": "input_json_delta", "partial_json": input.to_string()}}),
-    ));
-    events.push((
-        "content_block_stop",
-        json!({"type": "content_block_stop", "index": 0}),
-    ));
+    for (block, (name, input)) in calls.iter().enumerate() {
+        let id = if calls.len() == 1 {
+            format!("toolu_{index}")
+        } else {
+            format!("toolu_{index}_{block}")
+        };
+        events.push((
+            "content_block_start",
+            json!({"type": "content_block_start", "index": block, "content_block": {
+                "type": "tool_use", "id": id, "name": name, "input": {}}}),
+        ));
+        events.push((
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": block, "delta": {
+                "type": "input_json_delta", "partial_json": input.to_string()}}),
+        ));
+        events.push((
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": block}),
+        ));
+    }
     events.extend(finish("tool_use"));
     sse(&events)
 }

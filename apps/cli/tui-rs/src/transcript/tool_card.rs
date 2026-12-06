@@ -166,6 +166,22 @@ fn not_run_title(name: &str) -> Option<&'static str> {
     }
 }
 
+fn not_finished_title(name: &str) -> Option<&'static str> {
+    match name {
+        "Bash" => Some("Did not finish 1 shell command"),
+        "Read" => Some("Did not finish reading 1 file"),
+        "Grep" => Some("Did not finish searching for 1 pattern"),
+        "Glob" => Some("Did not finish looking for files"),
+        _ => None,
+    }
+}
+
+pub fn is_aborted(content: &str) -> bool {
+    extract_field(content, "code").is_some_and(|code| code.eq_ignore_ascii_case("aborted"))
+}
+
+pub const TOOL_INTERRUPTED: &str = "Interrupted · What should metacodes do instead?";
+
 fn pattern(key: &str) -> String {
     format!("\"{key}\":")
 }
@@ -597,9 +613,13 @@ pub fn live_done_lines(
         return out;
     }
     let denied = is_error && content.contains("\"code\":\"permission_denied\"");
-    let title = match not_run_title(name).filter(|_| denied) {
-        Some(words) => words.to_string(),
-        None => done_title(name, content),
+    let aborted = is_error && is_aborted(content);
+    let title = match (
+        not_run_title(name).filter(|_| denied),
+        not_finished_title(name).filter(|_| aborted),
+    ) {
+        (Some(words), _) | (None, Some(words)) => words.to_string(),
+        (None, None) => done_title(name, content),
     };
     let mut out = vec![header(&title)];
     let mut body = Body::new();
@@ -794,12 +814,8 @@ fn result_body(
 }
 
 fn error_body(content: &str, opts: Opts, out: &mut Body) {
-    if extract_field(content, "code") == Some("Aborted") {
-        line(
-            out,
-            "Interrupted · What should Claude do instead?",
-            theme::dim(),
-        );
+    if is_aborted(content) {
+        line(out, TOOL_INTERRUPTED, theme::dim());
         return;
     }
     let human = extract_field(content, "detail")
