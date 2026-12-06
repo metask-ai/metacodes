@@ -7,7 +7,7 @@ use metacodes_tui::kernel::fake::FakeKernel;
 use metacodes_tui::kernel::fake::Pace;
 use metacodes_tui::kernel::fake::Script;
 
-const USAGE: &str = "usage: metacodes-tui (--demo | --fake-script <file> | --kernel --base-url <url> --model <name>) [--pace manual|instant|auto:<ms>] [--provider anthropic|openai] [--state-dir <dir>] [--permission-mode <mode>] [--resume <session id>] [--preview | --no-preview | --preview=<list> | --no-preview=<list>] [--no-kitty] [--verbose]";
+const USAGE: &str = "usage: metacodes-tui (--demo | --fake-script <file> | --kernel --base-url <url> --model <name>) [--pace manual|instant|auto:<ms>] [--provider anthropic|openai] [--state-dir <dir>] [--permission-mode <mode>] [--resume <session id>] [--preview | --no-preview | --preview=<list> | --no-preview=<list>] [--no-kitty] [--no-theme] [--verbose]";
 
 #[derive(Default)]
 struct KernelArgs {
@@ -38,6 +38,7 @@ fn main() -> ExitCode {
     let mut pace = None;
     let mut probe_kitty = true;
     let mut verbose = false;
+    let mut no_theme = false;
     let mut kernel = KernelArgs::default();
     let mut preview = metacodes_tui::app::preview::Setting::default();
     while let Some(arg) = args.next() {
@@ -87,6 +88,7 @@ fn main() -> ExitCode {
             },
             "--no-kitty" => probe_kitty = false,
             "--verbose" => verbose = true,
+            "--no-theme" => no_theme = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
@@ -98,7 +100,7 @@ fn main() -> ExitCode {
         }
     }
     if kernel.enabled {
-        return run_kernel(kernel, preview, probe_kitty, verbose);
+        return run_kernel(kernel, preview, probe_kitty, verbose, no_theme);
     }
     let (script, default_pace) = match script_path {
         Some(path) => match std::fs::read_to_string(&path)
@@ -134,6 +136,7 @@ fn main() -> ExitCode {
                 preview,
                 kernel.state_dir.as_deref().map(std::path::Path::new),
             ),
+            no_theme,
         },
         move |sink| Ok(FakeKernel::new(script, pace, sink)),
     ) {
@@ -151,6 +154,7 @@ fn run_kernel(
     _: metacodes_tui::app::preview::Setting,
     _: bool,
     _: bool,
+    _: bool,
 ) -> ExitCode {
     eprintln!("metacodes-tui: built without the kernel feature");
     ExitCode::from(2)
@@ -162,6 +166,7 @@ fn run_kernel(
     preview: metacodes_tui::app::preview::Setting,
     probe_kitty: bool,
     verbose: bool,
+    no_theme: bool,
 ) -> ExitCode {
     use metacodes_tui::kernel::real::Provider;
     use metacodes_tui::kernel::real::RealConfig;
@@ -223,6 +228,7 @@ fn run_kernel(
             state_dir: hint_state_dir,
             state_root: Some(state_root),
             preview: preview_bits,
+            no_theme,
         },
         |sink| RealKernel::start(config, sink).map_err(|e| format!("cannot start the kernel: {e}")),
     );

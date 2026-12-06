@@ -36,6 +36,7 @@ pub const SHELL_PROMPT: &str = "! ";
 pub const SHELL_PLACEHOLDER: &str = "Try \"fix lint errors\"";
 pub const NEW_CONTENT_HINT: &str = "↓ new content below (Ctrl+End to jump)";
 pub const SPINNER_FRAMES: [&str; 6] = ["✻", "✦", "✶", "✺", "✷", "✸"];
+pub const SPINNER_FRAMES_ASCII: [&str; 4] = ["|", "/", "-", "\\"];
 pub const SHOW_TOKENS_AFTER_MS: u128 = 2_000;
 pub const THINKING_ROWS: usize = 3;
 pub const QUEUE_PREVIEW_ROWS: usize = 3;
@@ -151,6 +152,8 @@ pub fn layout(state: &UiState) -> Areas {
 
 pub fn render(state: &UiState, frame: &mut Frame) {
     render_body(state, frame);
+    let area = frame.area();
+    theme::apply(frame.buffer_mut(), area, state.theme.look);
     hyperlink::apply(frame.buffer_mut(), state.hyperlinks);
 }
 
@@ -453,7 +456,12 @@ pub fn spinner_line(state: &UiState) -> Option<Line<'static>> {
         return None;
     };
     let elapsed = state.clock.saturating_duration_since(g.started).as_millis();
-    let frame = SPINNER_FRAMES[(elapsed / 100) as usize % SPINNER_FRAMES.len()];
+    let tick = (elapsed / 100) as usize;
+    let frame = if state.theme.unicode() {
+        SPINNER_FRAMES[tick % SPINNER_FRAMES.len()]
+    } else {
+        SPINNER_FRAMES_ASCII[tick % SPINNER_FRAMES_ASCII.len()]
+    };
     let label = match &g.current_tool {
         Some(tool) => format!("{} · {tool}", g.verb),
         None => g.verb.to_string(),
@@ -466,7 +474,8 @@ pub fn spinner_line(state: &UiState) -> Option<Line<'static>> {
         let secs = (elapsed as f64 / 1000.0).round() as u64;
         let out = state.usage.output_tokens;
         let meta = if out > 0 {
-            format!(" ({secs}s · ↓ {} tokens)", format_tokens(out))
+            let arrow = if state.theme.unicode() { "↓" } else { "v" };
+            format!(" ({secs}s · {arrow} {} tokens)", format_tokens(out))
         } else {
             format!(" ({secs}s)")
         };

@@ -42,6 +42,7 @@ pub struct RunOptions {
     pub state_dir: Option<String>,
     pub state_root: Option<std::path::PathBuf>,
     pub preview: u64,
+    pub no_theme: bool,
 }
 
 enum Incoming {
@@ -63,9 +64,11 @@ where
     K: Kernel,
     F: FnOnce(KernelSink) -> Result<K, String>,
 {
-    crate::view::color::set_capability(crate::view::color::detect(
-        &crate::view::color::ColorEnv::from_process(io::stdout().is_terminal()),
+    let cap = crate::view::color::detect(&crate::view::color::ColorEnv::from_process(
+        io::stdout().is_terminal(),
     ));
+    crate::view::color::set_capability(cap);
+    let variant = startup_variant(options.no_theme, options.state_root.as_deref());
     let (tx, rx) = mpsc::channel::<Incoming>();
     let kernel_tx = tx.clone();
     let sink: KernelSink = Arc::new(move |msg| {
@@ -73,61 +76,35 @@ where
     });
     let mut kernel = make_kernel(sink).map_err(io::Error::other)?;
 
-    let guard = TermGuard::enter(TermOptions {
+    let stdin_tty = io::stdin().is_terminal();
+    let term_name = std::env::var("TERM").ok();
+    if !super::lines::draws_tui(stdin_tty, term_name.as_deref()) {
+        return run_line_mode(kernel, &options, rx, variant, cap);
+    }
+    let guard = match TermGuard::enter(TermOptions {
         probe_kitty: options.probe_kitty,
-    })?;
+        probe_background: wants_background_probe(
+            variant,
+            cap,
+            std::env::var_os(NO_PROBE_ENV).is_some(),
+        ),
+    }) {
+        Ok(guard) => guard,
+        Err(_) => {
+            crate::term::restore();
+            let _ = crossterm::terminal::disable_raw_mode();
+            return run_line_mode(kernel, &options, rx, variant, cap);
+        }
+    };
     let backend = CrosstermBackend::new(BufWriter::with_capacity(64 * 1024, io::stdout()));
     let mut terminal = Terminal::new(backend)?;
     let size = terminal.size()?;
-    let mut state = UiState::new(kernel.session_info(), size.width, size.height);
-    super::replay(&mut state, &kernel.saved_messages());
+    let mut state = prepare_state(&mut kernel, &options, size.width, size.height);
+    state.theme = crate::view::theme::Theme::new(settle_variant(variant, guard.background()), cap);
     let history_path = options
         .state_root
         .as_ref()
         .map(|root| root.join(crate::composer::history::FILE_NAME));
-    if let Some(path) = &history_path {
-        state.history = crate::composer::history::load(path);
-    }
-    state.state_root = options.state_root.clone();
-    state.preview = options.preview;
-    if let Some(root) = &state.state_root {
-        state.model_prices = super::pricing::load_configured(root);
-    }
-    state.permission_places = super::settings::PermissionPlaces::discover(
-        std::path::Path::new(&state.info.cwd),
-        std::env::var_os("HOME").map(std::path::PathBuf::from),
-    );
-    state.offer_in_use = kernel.current_offer();
-    if let Some(json) = kernel.model_offers() {
-        super::reports::adopt_offers(&mut state, &json);
-    }
-    if let Ok(crate::kernel::Reply::Json(status)) = kernel.call(&crate::kernel::Call::Json(
-        crate::kernel::Slot::AuthStatus,
-        String::new(),
-    )) {
-        let v: serde_json::Value = serde_json::from_str(&status).unwrap_or_default();
-        state.slash_rows = super::login::menu_rows(&v);
-    }
-    let home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(std::path::PathBuf::from);
-    if let Some(request) = super::skills::catalog_request(
-        &state.info.cwd,
-        home.as_deref(),
-        state.state_root.as_deref(),
-    ) && let Ok(crate::kernel::Reply::Json(json)) = kernel.call(&crate::kernel::Call::Json(
-        crate::kernel::Slot::SkillBind,
-        request,
-    )) {
-        super::skills::adopt_bound(&mut state, &json);
-        let names = super::skills::bound_names(&state);
-        if let Ok(crate::kernel::Reply::Json(json)) = kernel.call(&crate::kernel::Call::Json(
-            crate::kernel::Slot::SkillOverrides,
-            super::skills::states_request(&state.info.cwd, &[], &names),
-        )) {
-            super::skills::adopt_states(&mut state, &json);
-        }
-    }
     state.transcript_on = kernel.state_root().is_some();
     state.kitty = guard.kitty_enabled();
     state.debug_keys = options.debug_keys;
@@ -269,6 +246,137 @@ where
     Ok(())
 }
 
+fn prepare_state<K: Kernel>(
+    kernel: &mut K,
+    options: &RunOptions,
+    width: u16,
+    height: u16,
+) -> UiState {
+    let mut state = UiState::new(kernel.session_info(), width, height);
+    super::replay(&mut state, &kernel.saved_messages());
+    let history_path = options
+        .state_root
+        .as_ref()
+        .map(|root| root.join(crate::composer::history::FILE_NAME));
+    if let Some(path) = &history_path {
+        state.history = crate::composer::history::load(path);
+    }
+    state.state_root = options.state_root.clone();
+    state.preview = options.preview;
+    if let Some(root) = &state.state_root {
+        state.model_prices = super::pricing::load_configured(root);
+    }
+    state.permission_places = super::settings::PermissionPlaces::discover(
+        std::path::Path::new(&state.info.cwd),
+        std::env::var_os("HOME").map(std::path::PathBuf::from),
+    );
+    state.offer_in_use = kernel.current_offer();
+    if let Some(json) = kernel.model_offers() {
+        super::reports::adopt_offers(&mut state, &json);
+    }
+    if let Ok(crate::kernel::Reply::Json(status)) = kernel.call(&crate::kernel::Call::Json(
+        crate::kernel::Slot::AuthStatus,
+        String::new(),
+    )) {
+        let v: serde_json::Value = serde_json::from_str(&status).unwrap_or_default();
+        state.slash_rows = super::login::menu_rows(&v);
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(request) = super::skills::catalog_request(
+        &state.info.cwd,
+        home.as_deref(),
+        state.state_root.as_deref(),
+    ) && let Ok(crate::kernel::Reply::Json(json)) = kernel.call(&crate::kernel::Call::Json(
+        crate::kernel::Slot::SkillBind,
+        request,
+    )) {
+        super::skills::adopt_bound(&mut state, &json);
+        let names = super::skills::bound_names(&state);
+        if let Ok(crate::kernel::Reply::Json(json)) = kernel.call(&crate::kernel::Call::Json(
+            crate::kernel::Slot::SkillOverrides,
+            super::skills::states_request(&state.info.cwd, &[], &names),
+        )) {
+            super::skills::adopt_states(&mut state, &json);
+        }
+    }
+    state.transcript_on = kernel.state_root().is_some();
+    state.verbose = options.verbose;
+    state
+}
+
+fn run_line_mode<K: Kernel>(
+    mut kernel: K,
+    options: &RunOptions,
+    rx: mpsc::Receiver<Incoming>,
+    variant: crate::view::theme::Variant,
+    cap: crate::view::color::ColorCapability,
+) -> io::Result<()> {
+    let stdout_tty = io::stdout().is_terminal();
+    let width = if stdout_tty {
+        crossterm::terminal::size().map(|(w, _)| w).unwrap_or(80)
+    } else {
+        80
+    };
+    let mut state = prepare_state(&mut kernel, options, width, 24);
+    state.theme = crate::view::theme::Theme::new(variant, cap);
+    let mut out = io::stdout().lock();
+    let mut input = io::stdin().lock();
+    let mut mode = super::lines::LineMode::new(&mut state, &mut kernel, width);
+    mode.banner(stdout_tty, &mut out)?;
+    let mut recv = |wait: Duration| loop {
+        match rx.recv_timeout(wait) {
+            Ok(Incoming::Kernel(msg)) => return super::lines::Recv::Msg(msg),
+            Ok(_) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => return super::lines::Recv::Timeout,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return super::lines::Recv::Closed,
+        }
+    };
+    mode.run(&mut input, &mut out, &mut recv)?;
+    if state.is_generating() {
+        kernel.abort();
+    }
+    Ok(())
+}
+
+pub const NO_PROBE_ENV: &str = "METACODES_NO_PROBE";
+
+pub fn startup_variant(
+    no_theme: bool,
+    state_root: Option<&std::path::Path>,
+) -> crate::view::theme::Variant {
+    use crate::view::theme::Variant;
+    if no_theme {
+        return Variant::Monochrome;
+    }
+    state_root
+        .and_then(crate::view::theme::persisted_variant)
+        .unwrap_or(Variant::Auto)
+}
+
+pub fn wants_background_probe(
+    variant: crate::view::theme::Variant,
+    cap: crate::view::color::ColorCapability,
+    no_probe: bool,
+) -> bool {
+    !no_probe
+        && variant == crate::view::theme::Variant::Auto
+        && cap != crate::view::color::ColorCapability::None
+}
+
+pub fn settle_variant(
+    variant: crate::view::theme::Variant,
+    background: Option<(u8, u8, u8)>,
+) -> crate::view::theme::Variant {
+    use crate::view::theme::Variant;
+    match (variant, background) {
+        (Variant::Auto, Some((r, g, b))) if crate::view::theme::is_light(r, g, b) => Variant::Light,
+        (Variant::Auto, Some(_)) => Variant::Dark,
+        (other, _) => other,
+    }
+}
+
 pub fn resume_hint(session_id: &str, state_dir: Option<&str>, dim: bool) -> String {
     let (on, off) = if dim {
         ("\x1b[2m", "\x1b[0m")
@@ -346,7 +454,7 @@ pub fn frame_due(pending: &Pending, generating: bool, since_last: Duration) -> b
     pending.dirty && (pending.urgent || !generating || since_last >= FRAME_WINDOW)
 }
 
-fn apply_all<K: Kernel>(
+pub(crate) fn apply_all<K: Kernel>(
     state: &mut UiState,
     effects: Vec<Effect>,
     kernel: &mut K,
@@ -439,6 +547,11 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
         }
         Effect::RefreshTasks => return kernel.list_tasks().map(Event::TaskList),
         Effect::WriteStderr(text) => write_stderr_from_thread(text),
+        Effect::SaveTheme { root, variant } => {
+            let result = crate::view::theme::save_variant(&root, variant)
+                .map_err(|e| format!("{:?}", e.kind()));
+            return Some(Event::ThemeSaved(result));
+        }
         Effect::Panic => panic!("demo script requested a panic"),
     }
     None

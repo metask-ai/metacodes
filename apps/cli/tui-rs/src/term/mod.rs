@@ -1,3 +1,4 @@
+pub mod probe;
 pub mod title;
 
 use std::io;
@@ -23,15 +24,21 @@ static KITTY: AtomicBool = AtomicBool::new(false);
 
 pub struct TermOptions {
     pub probe_kitty: bool,
+    pub probe_background: bool,
 }
 
 pub struct TermGuard {
-    _private: (),
+    background: Option<(u8, u8, u8)>,
 }
 
 impl TermGuard {
     pub fn enter(options: TermOptions) -> io::Result<Self> {
         enable_raw_mode()?;
+        let background = if options.probe_background {
+            probe::background(probe::BUDGET)
+        } else {
+            None
+        };
         let kitty = options.probe_kitty
             && crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
         let mut out = io::stdout();
@@ -45,7 +52,11 @@ impl TermGuard {
         KITTY.store(kitty, Ordering::SeqCst);
         ACTIVE.store(true, Ordering::SeqCst);
         install_panic_hook();
-        Ok(Self { _private: () })
+        Ok(Self { background })
+    }
+
+    pub fn background(&self) -> Option<(u8, u8, u8)> {
+        self.background
     }
 
     pub fn kitty_enabled(&self) -> bool {

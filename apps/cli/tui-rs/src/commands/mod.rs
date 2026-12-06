@@ -29,6 +29,7 @@ mod skills_cmd;
 mod status;
 pub mod teamwork;
 mod terminal_setup;
+mod theme;
 mod transcript;
 
 use crate::app::Effect;
@@ -78,6 +79,7 @@ pub const REGISTRY: &[Command] = &[
     status::COMMAND,
     teamwork::COMMAND,
     terminal_setup::COMMAND,
+    theme::COMMAND,
     transcript::COMMAND,
 ];
 

@@ -22,7 +22,7 @@ const PREVIEW_MAXLINES: usize = 6;
 pub fn lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
     match &state.dialog {
         Some(Dialog::Permission(d)) => permission_lines(d, width, state.height),
-        Some(Dialog::Ask(d)) => ask_lines(d, width),
+        Some(Dialog::Ask(d)) => ask_lines(d, width, state.theme.unicode()),
         None => Vec::new(),
     }
 }
@@ -145,7 +145,7 @@ fn dialog_width(cols: u16) -> usize {
     if (20..=200).contains(&cols) { cols } else { 80 }
 }
 
-pub fn nav_bar(d: &AskDialog, width: usize) -> Line<'static> {
+pub fn nav_bar(d: &AskDialog, width: usize, unicode: bool) -> Line<'static> {
     let dim = theme::dim();
     let accent = theme::accent();
     let on_submit = d.on_submit();
@@ -153,8 +153,14 @@ pub fn nav_bar(d: &AskDialog, width: usize) -> Line<'static> {
     for q in &d.questions {
         est += 3 + q.header.width().min(12) + 2;
     }
-    let chip = |answered: bool| if answered { "☒" } else { "☐" };
-    let mut spans = vec![Span::styled("←".to_string(), dim), Span::raw("  ")];
+    let chip = |answered: bool| match (unicode, answered) {
+        (true, true) => "☒",
+        (true, false) => "☐",
+        (false, true) => "[x]",
+        (false, false) => "[ ]",
+    };
+    let left = if unicode { "←" } else { "<" };
+    let mut spans = vec![Span::styled(left.to_string(), dim), Span::raw("  ")];
     if est > width {
         if !on_submit {
             let header = truncate_with_ellipsis(&d.questions[d.view].header, 12);
@@ -183,18 +189,21 @@ pub fn nav_bar(d: &AskDialog, width: usize) -> Line<'static> {
         }
     }
     spans.push(Span::styled(
-        "✔ Submit".to_string(),
+        if unicode { "✔ Submit" } else { "v Submit" }.to_string(),
         if on_submit { accent } else { dim },
     ));
     spans.push(Span::raw("  "));
-    spans.push(Span::styled("→".to_string(), dim));
+    spans.push(Span::styled(
+        if unicode { "→" } else { ">" }.to_string(),
+        dim,
+    ));
     Line::from(spans)
 }
 
-fn submit_lines(d: &AskDialog, width: usize) -> Vec<Line<'static>> {
+fn submit_lines(d: &AskDialog, width: usize, unicode: bool) -> Vec<Line<'static>> {
     let dim = theme::dim();
     let accent = theme::accent();
-    let mut out = vec![nav_bar(d, width), Line::raw("Review your answers")];
+    let mut out = vec![nav_bar(d, width, unicode), Line::raw("Review your answers")];
     if !d.all_answered() {
         out.push(Line::styled(
             "⚠ You have not answered all questions".to_string(),
@@ -204,7 +213,11 @@ fn submit_lines(d: &AskDialog, width: usize) -> Vec<Line<'static>> {
     out.push(Line::raw("Ready to submit your answers?"));
     for (i, label) in ["Submit answers", "Cancel"].iter().enumerate() {
         if i == d.submit_sel {
-            out.push(Line::styled(format!("❯ {}. {label}", i + 1), accent));
+            let pointer = if unicode { "❯" } else { ">" };
+            out.push(Line::styled(
+                format!("{pointer} {}. {label}", i + 1),
+                accent,
+            ));
         } else {
             out.push(Line::raw(format!("  {}. {label}", i + 1)));
         }
@@ -289,10 +302,10 @@ fn beside(
     out
 }
 
-pub fn ask_lines(d: &AskDialog, cols: u16) -> Vec<Line<'static>> {
+pub fn ask_lines(d: &AskDialog, cols: u16, unicode: bool) -> Vec<Line<'static>> {
     let width = dialog_width(cols);
     if d.on_submit() {
-        return submit_lines(d, width);
+        return submit_lines(d, width, unicode);
     }
     let sep_w = width;
     let dim = theme::dim();
@@ -301,11 +314,18 @@ pub fn ask_lines(d: &AskDialog, cols: u16) -> Vec<Line<'static>> {
     let st = d.state();
     let mut out: Vec<Line<'static>> = Vec::new();
     if d.multi_question() {
-        out.push(nav_bar(d, width));
+        out.push(nav_bar(d, width, unicode));
     } else {
         out.push(Line::from(vec![
             Span::raw(" "),
-            Span::styled(format!("☐ {}", truncate_with_ellipsis(&q.header, 12)), dim),
+            Span::styled(
+                format!(
+                    "{} {}",
+                    if unicode { "☐" } else { "[ ]" },
+                    truncate_with_ellipsis(&q.header, 12)
+                ),
+                dim,
+            ),
         ]));
         out.push(Line::styled(
             format!("╰{}╯", "─".repeat(sep_w.saturating_sub(2))),
@@ -319,11 +339,19 @@ pub fn ask_lines(d: &AskDialog, cols: u16) -> Vec<Line<'static>> {
     for idx in 0..real + 2 {
         let selected = idx == st.selected;
         let mut text = String::new();
-        text.push_str(if selected { "❯ " } else { "  " });
+        text.push_str(match (selected, unicode) {
+            (false, _) => "  ",
+            (true, true) => "❯ ",
+            (true, false) => "> ",
+        });
         text.push_str(&format!("{}. ", idx + 1));
         if q.multi && idx < real + 1 {
             let on = idx < real && st.checked[idx];
-            text.push_str(if on { "[✔] " } else { "[ ] " });
+            text.push_str(match (on, unicode) {
+                (false, _) => "[ ] ",
+                (true, true) => "[✔] ",
+                (true, false) => "[x] ",
+            });
         }
         if idx == real {
             text.push_str(if st.other.is_empty() {
@@ -332,7 +360,7 @@ pub fn ask_lines(d: &AskDialog, cols: u16) -> Vec<Line<'static>> {
                 &st.other
             });
             if selected {
-                text.push('▏');
+                text.push(if unicode { '▏' } else { '_' });
             }
         } else if idx == real + 1 {
             text.push_str(CHAT_LABEL);

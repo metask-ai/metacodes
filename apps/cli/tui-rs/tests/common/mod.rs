@@ -651,6 +651,17 @@ impl Driver {
                         self.apply(fx);
                     }
                 }
+                Effect::SaveTheme { root, variant } => {
+                    let result = metacodes_tui::view::theme::save_variant(&root, variant)
+                        .map_err(|e| format!("{:?}", e.kind()));
+                    let now = self.state.clock;
+                    let fx = metacodes_tui::app::dispatch(
+                        &mut self.state,
+                        metacodes_tui::app::Event::ThemeSaved(result),
+                        now,
+                    );
+                    self.apply(fx);
+                }
                 Effect::Quit => self.quit = true,
                 Effect::Redraw
                 | Effect::RedrawNow

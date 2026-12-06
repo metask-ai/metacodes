@@ -199,10 +199,11 @@ pub fn task_list(state: &UiState, width: u16, max_lines: usize) -> Vec<Line<'sta
     let mut out = Vec::new();
     for i in &rows {
         let entry = &state.tasks[*i].entry;
+        let unicode = state.theme.unicode();
         let (icon, style) = match entry.status.as_str() {
-            "in_progress" => ("◼", theme::warn()),
-            "pending" => ("◻", theme::dim()),
-            "completed" => ("✓", theme::success()),
+            "in_progress" => (if unicode { "◼" } else { "[*]" }, theme::warn()),
+            "pending" => (if unicode { "◻" } else { "[ ]" }, theme::dim()),
+            "completed" => (if unicode { "✓" } else { "[x]" }, theme::success()),
             _ => ("", theme::dim()),
         };
         let label = entry

@@ -1,0 +1,272 @@
+use std::io;
+use std::io::BufRead;
+use std::io::Write;
+use std::time::Duration;
+use std::time::Instant;
+
+use super::Event;
+use super::UiState;
+use super::dispatch;
+use super::run::Pending;
+use crate::kernel::Kernel;
+use crate::kernel::KernelMsg;
+use crate::transcript::CellKind;
+use crate::transcript::Transcript;
+
+pub const PROMPT: &str = "> ";
+pub const GOODBYE: &str = "Goodbye!\n";
+pub const PLAIN_BANNER: &str = "metacodes\nType your message or /help for commands\n\n";
+pub const HELP_INTRO: &str = "metacodes understands your codebase, makes edits with your permission, and runs commands from your terminal.\n\n";
+const WAIT: Duration = Duration::from_millis(100);
+
+pub enum Recv {
+    Msg(KernelMsg),
+    Timeout,
+    Closed,
+}
+
+pub fn draws_tui(stdin_tty: bool, term: Option<&str>) -> bool {
+    stdin_tty && term != Some("dumb")
+}
+
+#[derive(Debug, Default)]
+pub struct Accumulator {
+    buffer: String,
+    in_block: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Done,
+    More,
+}
+
+impl Accumulator {
+    pub fn feed_line(&mut self, line: &str) -> Status {
+        let trimmed = line.trim_end_matches([' ', '\t', '\r']);
+        if trimmed == "\"\"\"" {
+            if self.in_block {
+                self.in_block = false;
+                return Status::Done;
+            }
+            self.in_block = true;
+            return Status::More;
+        }
+        if self.in_block {
+            self.buffer.push_str(line);
+            self.buffer.push('\n');
+            return Status::More;
+        }
+        if let Some(head) = trimmed.strip_suffix('\\') {
+            self.buffer.push_str(head);
+            self.buffer.push('\n');
+            return Status::More;
+        }
+        self.buffer.push_str(line);
+        Status::Done
+    }
+
+    pub fn finish(&mut self) -> String {
+        self.in_block = false;
+        std::mem::take(&mut self.buffer)
+    }
+}
+
+pub fn help_report(state: &UiState, cols: u16) -> String {
+    let mut out = String::from(HELP_INTRO);
+    command_list(
+        &mut out,
+        crate::composer::complete::TABLE.iter(),
+        "Commands",
+    );
+    command_list(&mut out, state.skill_rows.iter(), "Skills");
+    out.push_str("Shortcuts\n");
+    for line in crate::view::shortcut_lines(cols) {
+        out.push_str(&crate::view::theme::fold_ascii(&line));
+        out.push('\n');
+    }
+    out
+}
+
+fn command_list<'a>(
+    out: &mut String,
+    rows: impl Iterator<Item = &'a crate::composer::complete::SlashCmd> + Clone,
+    title: &str,
+) {
+    use unicode_width::UnicodeWidthStr;
+    let shown: Vec<_> = rows.filter(|c| !c.hidden).collect();
+    if shown.is_empty() {
+        return;
+    }
+    let head = |c: &crate::composer::complete::SlashCmd| {
+        if c.hint.is_empty() {
+            c.name.to_string()
+        } else {
+            format!("{} {}", c.name, c.hint)
+        }
+    };
+    let width = shown.iter().map(|c| head(c).width()).max().unwrap_or(0);
+    out.push_str(title);
+    out.push('\n');
+    for c in shown {
+        let h = head(c);
+        out.push_str(&format!(
+            "  {h}{}{}\n",
+            " ".repeat(width + 2 - h.width()),
+            c.desc
+        ));
+    }
+    out.push('\n');
+}
+
+pub struct LineMode<'a, K: Kernel> {
+    pub state: &'a mut UiState,
+    pub kernel: &'a mut K,
+    pub width: u16,
+    printed: usize,
+}
+
+impl<'a, K: Kernel> LineMode<'a, K> {
+    pub fn new(state: &'a mut UiState, kernel: &'a mut K, width: u16) -> Self {
+        let printed = state.transcript.cells().len();
+        Self {
+            state,
+            kernel,
+            width,
+            printed,
+        }
+    }
+
+    pub fn banner(&self, stdout_tty: bool, out: &mut dyn Write) -> io::Result<()> {
+        if !stdout_tty {
+            return out.write_all(PLAIN_BANNER.as_bytes());
+        }
+        let mut t = Transcript::new();
+        for cell in self.state.transcript.cells() {
+            t.push_cell(cell.clone());
+        }
+        let mut rows: Vec<String> = t
+            .plain_lines(self.width)
+            .into_iter()
+            .map(|l| l.trim_end().to_string())
+            .collect();
+        while rows.last().is_some_and(String::is_empty) {
+            rows.pop();
+        }
+        for line in rows {
+            writeln!(out, "{line}")?;
+        }
+        writeln!(out)
+    }
+
+    pub fn run(
+        &mut self,
+        input: &mut dyn BufRead,
+        out: &mut dyn Write,
+        recv: &mut dyn FnMut(Duration) -> Recv,
+    ) -> io::Result<()> {
+        loop {
+            out.write_all(PROMPT.as_bytes())?;
+            out.flush()?;
+            let Some(line) = read_line(input)? else {
+                out.write_all(GOODBYE.as_bytes())?;
+                break;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed == "/help" {
+                out.write_all(help_report(self.state, self.width).as_bytes())?;
+                continue;
+            }
+            let text = if trimmed.starts_with('/') {
+                trimmed.to_string()
+            } else {
+                let mut acc = Accumulator::default();
+                let mut status = acc.feed_line(&line);
+                while status == Status::More {
+                    let Some(next) = read_line(input)? else {
+                        break;
+                    };
+                    status = acc.feed_line(&next);
+                }
+                acc.finish()
+            };
+            let quit = self.submit(text, recv);
+            self.flush_cells(out)?;
+            if quit {
+                out.write_all(GOODBYE.as_bytes())?;
+                break;
+            }
+        }
+        out.flush()
+    }
+
+    fn submit(&mut self, text: String, recv: &mut dyn FnMut(Duration) -> Recv) -> bool {
+        let mut pending = Pending {
+            dirty: false,
+            urgent: false,
+            clear: false,
+            quit: false,
+        };
+        let fx = super::submit(self.state, text);
+        super::run::apply_all(self.state, fx, self.kernel, &mut pending);
+        loop {
+            self.refuse_dialog(&mut pending);
+            if pending.quit || !self.state.is_generating() {
+                return pending.quit;
+            }
+            let event = match recv(WAIT) {
+                Recv::Msg(msg) => Event::Kernel(msg),
+                Recv::Timeout => Event::Tick,
+                Recv::Closed => return true,
+            };
+            let fx = dispatch(self.state, event, Instant::now());
+            super::run::apply_all(self.state, fx, self.kernel, &mut pending);
+        }
+    }
+
+    fn refuse_dialog(&mut self, pending: &mut Pending) {
+        let Some(dialog) = self.state.dialog.take() else {
+            return;
+        };
+        let response = dialog.cancel_response();
+        super::run::apply_all(
+            self.state,
+            vec![super::Effect::Answer(response)],
+            self.kernel,
+            pending,
+        );
+    }
+
+    fn flush_cells(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        let cells = self.state.transcript.cells();
+        let mut t = Transcript::new();
+        for cell in &cells[self.printed.min(cells.len())..] {
+            if cell.kind == CellKind::User {
+                continue;
+            }
+            t.push_cell(cell.clone());
+        }
+        self.printed = cells.len();
+        for line in t.plain_lines(self.width) {
+            writeln!(out, "{}", line.trim_end())?;
+        }
+        out.flush()
+    }
+}
+
+fn read_line(input: &mut dyn BufRead) -> io::Result<Option<String>> {
+    let mut line = String::new();
+    if input.read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
+    if line.ends_with('\n') {
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+    }
+    Ok(Some(line))
+}

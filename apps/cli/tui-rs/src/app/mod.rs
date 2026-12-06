@@ -4,6 +4,7 @@ pub mod dialog;
 pub mod gate;
 pub mod goal;
 pub mod help;
+pub mod lines;
 pub mod login;
 pub mod login_flow;
 pub mod metask;
@@ -234,6 +235,7 @@ pub enum Event {
     TerminalSetupDone(Result<String, String>),
     PermissionModeSet(Result<String, String>),
     AllowRulePersisted(Result<String, String>),
+    ThemeSaved(Result<(), String>),
     AgentOutput {
         id: String,
         text: Option<String>,
@@ -289,6 +291,10 @@ pub enum Effect {
     KernelAdvance,
     RefreshTasks,
     WriteStderr(String),
+    SaveTheme {
+        root: std::path::PathBuf,
+        variant: crate::view::theme::Variant,
+    },
     Panic,
 }
 
@@ -366,6 +372,7 @@ pub struct UiState {
     pub transcript_on: bool,
     pub kitty: bool,
     pub additional_dirs: Vec<String>,
+    pub theme: crate::view::theme::Theme,
 }
 
 impl UiState {
@@ -444,6 +451,7 @@ impl UiState {
             transcript_on: false,
             kitty: false,
             additional_dirs: Vec::new(),
+            theme: crate::view::theme::Theme::default(),
         };
         state.push_banner();
         state
@@ -659,6 +667,15 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 state
                     .transcript
                     .push(CellKind::Notice, &format!("(persisted to {path})"));
+                return vec![Effect::Redraw];
+            }
+            Vec::new()
+        }
+        Event::ThemeSaved(result) => {
+            if let Err(err) = result {
+                state
+                    .transcript
+                    .push(CellKind::ResultWarn, &format!("Not saved: {err}"));
                 return vec![Effect::Redraw];
             }
             Vec::new()
