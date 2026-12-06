@@ -84,6 +84,10 @@ impl Pane {
         self.lines.push(Line::from(out));
     }
 
+    pub fn raw(&mut self, value: &str) {
+        self.lines.push(Line::raw(value.to_string()));
+    }
+
     pub fn footer(&mut self, hint: &str) {
         self.line(theme::dim().add_modifier(Modifier::ITALIC), hint);
     }

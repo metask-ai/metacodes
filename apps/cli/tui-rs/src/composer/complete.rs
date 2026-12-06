@@ -13,6 +13,7 @@ pub struct SlashCmd {
     pub hint: &'static str,
     pub takes_args: bool,
     pub hidden: bool,
+    pub arg_of: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +38,9 @@ fn match_tier(cmd: &SlashCmd, query: &str) -> u8 {
     if cmd.hidden {
         return u8::from(cmd.name == query);
     }
+    if !cmd.arg_of.is_empty() {
+        return u8::from(query.starts_with(cmd.arg_of) && cmd.name.starts_with(query));
+    }
     if cmd.name.starts_with(query) {
         return 1;
     }
@@ -58,6 +62,23 @@ pub fn slash_matches(line: &str) -> Vec<&'static SlashCmd> {
     let mut out = Vec::new();
     for tier in [1, 2] {
         out.extend(TABLE.iter().filter(|c| match_tier(c, query) == tier));
+    }
+    out
+}
+
+pub fn slash_matches_with(line: &str, extra: &[SlashCmd]) -> Vec<SlashCmd> {
+    let Some(query) = slash_query(line) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for tier in [1, 2] {
+        out.extend(
+            TABLE
+                .iter()
+                .chain(extra.iter())
+                .filter(|c| match_tier(c, query) == tier)
+                .copied(),
+        );
     }
     out
 }

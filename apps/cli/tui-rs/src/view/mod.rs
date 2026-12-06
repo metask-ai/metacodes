@@ -3,6 +3,7 @@ pub mod color;
 pub mod dialog;
 pub mod help;
 pub mod hyperlink;
+pub mod login;
 pub mod model_picker;
 pub mod pane;
 pub mod panel;
@@ -56,6 +57,9 @@ pub fn overlay_lines(state: &UiState, width: u16) -> Option<Vec<Line<'static>>> 
     }
     if let Some(help) = &state.help_dialog {
         return Some(help::lines(help, width, state.height));
+    }
+    if let Some(dialog) = &state.login_dialog {
+        return Some(login::lines(dialog, width));
     }
     if let Some(dialog) = &state.skills_dialog {
         return Some(skills::lines(dialog, width, state.height));
@@ -294,7 +298,8 @@ fn clip(text: &str, max: usize) -> String {
 pub fn menu_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
     let slash = state.slash_menu();
     if !slash.is_empty() {
-        return slash_menu_lines(&slash, state.menu_sel, width);
+        let rows: Vec<&complete::SlashCmd> = slash.iter().collect();
+        return slash_menu_lines(&rows, state.menu_sel, width);
     }
     let at = state.at_menu();
     at.iter()

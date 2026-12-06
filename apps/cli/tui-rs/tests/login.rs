@@ -1,0 +1,459 @@
+mod common;
+
+use std::path::Path;
+
+use common::Driver;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyModifiers;
+use metacodes_tui::app::Event;
+use metacodes_tui::app::login::Stage;
+use metacodes_tui::kernel::Call;
+use metacodes_tui::kernel::Slot;
+use metacodes_tui::transcript::CellKind;
+
+const STATUS: &str = r#"{"metask":{"session":null},"providers":[
+{"id":"metask","label":"Metask","aliases":["anthropic"],"key":null,"oauth":true,"oauth_support":"documented","key_grant":null,"key_setup":null,"methods":["browser","device_code"]},
+{"id":"deepseek","label":"DeepSeek","aliases":[],"key":null,"oauth":false,"oauth_support":"documented","key_grant":null,"key_setup":{"note":null,"default_page":"platform","pages":[{"id":"platform","label":"DeepSeek Platform","url":"https://platform.deepseek.com/api_keys"}]},"methods":["api_key"]},
+{"id":"kimi","label":"Moonshot Kimi","aliases":["moonshot"],"key":null,"oauth":false,"oauth_support":"documented","key_grant":null,"key_setup":{"note":"Create the key on the Kimi API Platform.","default_page":"cn","pages":[{"id":"cn","label":"China · Kimi API Platform","url":"https://platform.kimi.com/console/api-keys"},{"id":"global","label":"Global · Kimi API Platform","url":"https://platform.kimi.ai/console/api-keys"}]},"methods":["api_key"]},
+{"id":"chatgpt-codex","label":"ChatGPT (Codex)","aliases":[],"key":null,"oauth":true,"oauth_support":"unofficial","key_grant":null,"key_setup":null,"methods":["browser"]},
+{"id":"openrouter","label":"OpenRouter","aliases":[],"key":{"state":"stored"},"oauth":false,"oauth_support":"documented","key_grant":{"origin":"https://openrouter.ai"},"key_setup":{"note":null,"default_page":"keys","pages":[{"id":"keys","label":"OpenRouter API keys","url":"https://openrouter.ai/keys"}]},"methods":["browser","device_code","api_key"]}]}"#;
+
+fn driver() -> Driver {
+    let mut d = Driver::new("", 100, 40, Path::new("/work/project"));
+    d.kernel.json.insert(Slot::AuthStatus, Ok(STATUS.into()));
+    d.kernel.json.insert(Slot::LoginBegin, Ok("{}".into()));
+    d.kernel.json.insert(Slot::LoginSubmit, Ok("{}".into()));
+    d.kernel.json.insert(Slot::LoginCancel, Ok("{}".into()));
+    d
+}
+
+fn key(d: &mut Driver, code: KeyCode) {
+    d.event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+}
+
+fn send(d: &mut Driver, text: &str) {
+    d.event(Event::Paste(text.into()));
+    key(d, KeyCode::Enter);
+}
+
+fn poll(d: &mut Driver, json: &str) {
+    d.kernel.json.insert(Slot::LoginPoll, Ok(json.into()));
+    d.event(Event::Tick);
+}
+
+fn screen(d: &Driver) -> String {
+    d.rows().join("\n")
+}
+
+fn last(d: &Driver) -> (CellKind, String) {
+    let cell = d.state.transcript.cells().last().unwrap();
+    (cell.kind, cell.text.clone())
+}
+
+fn calls(d: &Driver, slot: Slot) -> Vec<String> {
+    d.kernel
+        .calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Json(s, request) if *s == slot => Some(request.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn stage(d: &Driver) -> Option<Stage> {
+    d.state.login_dialog.as_ref().map(|l| l.stage)
+}
+
+#[test]
+fn api_key_login_picks_the_plan_masks_the_key_and_stores_it() {
+    let mut d = driver();
+    send(&mut d, "/login moonshot");
+    assert_eq!(stage(&d), Some(Stage::KeyPage));
+    let rows = screen(&d);
+    for want in [
+        "  Login\n",
+        "  Create an API key for Moonshot Kimi\n",
+        "  Create the key on the Kimi API Platform.\n",
+        "  Which plan is the key for?\n",
+        "  ❯ 1. China · Kimi API Platform\n",
+        "    2. Global · Kimi API Platform\n",
+        "  ↑/↓ to select · Enter to continue · Esc to go back",
+    ] {
+        assert!(rows.contains(want), "{want}\n{rows}");
+    }
+    key(&mut d, KeyCode::Down);
+    key(&mut d, KeyCode::Enter);
+    assert_eq!(stage(&d), Some(Stage::KeyEntry));
+    let rows = screen(&d);
+    assert!(rows.contains("  Create a key on this page, then paste it here:\n\nhttps://platform.kimi.ai/console/api-keys\n"), "{rows}");
+    assert!(
+        rows.contains("  Key: (paste it; it is not shown)"),
+        "{rows}"
+    );
+    assert!(
+        rows.contains("  Enter to check and store · Esc to go back"),
+        "{rows}"
+    );
+    d.event(Event::Paste(" sk-abc\n".into()));
+    let rows = screen(&d);
+    assert!(rows.contains("  Key: ••••••  (6 characters)"), "{rows}");
+    assert!(!rows.contains("sk-abc"), "{rows}");
+    key(&mut d, KeyCode::Enter);
+    let begin: serde_json::Value = serde_json::from_str(&calls(&d, Slot::LoginBegin)[0]).unwrap();
+    assert_eq!(begin["provider"], "kimi");
+    assert_eq!(begin["method"], "api_key");
+    assert_eq!(begin["key_page"], "global");
+    assert_eq!(begin["check"], true);
+    assert_eq!(calls(&d, Slot::LoginSubmit), vec!["sk-abc".to_string()]);
+    assert_eq!(stage(&d), Some(Stage::SigningIn));
+    assert!(screen(&d).contains("  Signing in to Moonshot Kimi…\n\n  Waiting for the provider…"));
+    poll(
+        &mut d,
+        r#"{"state":"running","transcript":"Checking the key with Moonshot Kimi…"}"#,
+    );
+    assert!(screen(&d).contains("  Checking the key with Moonshot Kimi…"));
+    poll(&mut d, r#"{"state":"succeeded","transcript":""}"#);
+    assert!(d.state.login_dialog.is_none());
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::CommandResult,
+            "Stored the key for Moonshot Kimi · /model to choose a model".into()
+        )
+    );
+}
+
+#[test]
+fn a_refused_key_says_why_and_retries_on_the_same_page() {
+    let mut d = driver();
+    send(&mut d, "/login deepseek");
+    key(&mut d, KeyCode::Enter);
+    d.event(Event::Paste("sk-bad".into()));
+    key(&mut d, KeyCode::Enter);
+    let cancels = calls(&d, Slot::LoginCancel).len();
+    poll(
+        &mut d,
+        r#"{"state":"failed","failure":"KeyRefused","failure_cause":null,"transcript":""}"#,
+    );
+    assert_eq!(stage(&d), Some(Stage::Failed));
+    assert_eq!(calls(&d, Slot::LoginCancel).len(), cancels + 1);
+    let rows = screen(&d);
+    assert!(
+        rows.contains("  The key for DeepSeek was not stored: KeyRefused\n"),
+        "{rows}"
+    );
+    assert!(rows.contains("  The provider refused this key. Check that it was copied whole and that it is a key for the plan\n  you chose."), "{rows}");
+    assert!(rows.contains("  Enter to retry · Esc to cancel"), "{rows}");
+    key(&mut d, KeyCode::Enter);
+    assert_eq!(stage(&d), Some(Stage::KeyEntry));
+    assert!(screen(&d).contains("  Key: (paste it; it is not shown)"));
+    key(&mut d, KeyCode::Esc);
+    assert_eq!(stage(&d), Some(Stage::KeyPage));
+    key(&mut d, KeyCode::Esc);
+    assert_eq!(stage(&d), Some(Stage::Choose));
+    let rows = screen(&d);
+    assert!(
+        rows.contains(
+            "  Sign in to a provider; the login is stored on this machine and used by new sessions."
+        ),
+        "{rows}"
+    );
+    assert!(
+        rows.contains("  ❯ 1. deepseek       DeepSeek         API key"),
+        "{rows}"
+    );
+    assert!(
+        rows.contains("    3. chatgpt-codex  ChatGPT (Codex)  browser sign-in · unofficial"),
+        "{rows}"
+    );
+    assert!(!rows.contains("metask "), "{rows}");
+    key(&mut d, KeyCode::Esc);
+    assert!(d.state.login_dialog.is_none());
+    assert_eq!(
+        last(&d),
+        (CellKind::CommandResult, "Login interrupted".into())
+    );
+}
+
+#[test]
+fn key_grant_on_another_device_takes_the_code_back() {
+    let mut d = driver();
+    send(&mut d, "/login openrouter");
+    assert_eq!(stage(&d), Some(Stage::How));
+    let rows = screen(&d);
+    assert!(rows.contains("  Sign in to OpenRouter\n"), "{rows}");
+    assert!(rows.contains("  OpenRouter creates an API key on your account; what you use is billed to your OpenRouter credits."), "{rows}");
+    assert!(
+        rows.contains("1. Sign in with the browser on this computer"),
+        "{rows}"
+    );
+    assert!(
+        rows.contains("2. Sign in on another device (SSH, no browser here)"),
+        "{rows}"
+    );
+    assert!(
+        rows.contains("3. Paste an API key you already have"),
+        "{rows}"
+    );
+    key(&mut d, KeyCode::Char('2'));
+    assert_eq!(stage(&d), Some(Stage::Starting));
+    let begin: serde_json::Value = serde_json::from_str(&calls(&d, Slot::LoginBegin)[0]).unwrap();
+    assert_eq!(begin["method"], "device_code");
+    poll(
+        &mut d,
+        r#"{"state":"awaiting_input","transcript":"","verification_uri":"https://openrouter.ai/auth?code=XY"}"#,
+    );
+    assert_eq!(stage(&d), Some(Stage::CodeEntry));
+    let rows = screen(&d);
+    for want in [
+        "  Sign in to OpenRouter on another device\n",
+        "  1. Open this URL on any device:\nhttps://openrouter.ai/auth?code=XY\n",
+        "  2. Approve the new API key. OpenRouter then shows a code.\n",
+        "  3. Paste the code here (it works once, for 10 minutes):\n",
+        "  Code: (paste it; it is not shown)",
+        "  Enter to finish · Esc to go back",
+    ] {
+        assert!(rows.contains(want), "{want}\n{rows}");
+    }
+    for c in "c0de".chars() {
+        key(&mut d, KeyCode::Char(c));
+    }
+    assert!(screen(&d).contains("  Code: ••••  (4 characters)"));
+    key(&mut d, KeyCode::Enter);
+    assert_eq!(calls(&d, Slot::LoginSubmit), vec!["c0de".to_string()]);
+    assert_eq!(stage(&d), Some(Stage::SigningIn));
+    poll(
+        &mut d,
+        r#"{"state":"failed","failure":"KeyGrantCodeExpired","failure_cause":null}"#,
+    );
+    assert!(
+        screen(&d)
+            .contains("  That code expired (codes last 10 minutes). Run /login openrouter again.")
+    );
+    key(&mut d, KeyCode::Enter);
+    assert_eq!(stage(&d), Some(Stage::How));
+    key(&mut d, KeyCode::Char('2'));
+    poll(
+        &mut d,
+        r#"{"state":"awaiting_input","verification_uri":"https://openrouter.ai/auth?code=Z"}"#,
+    );
+    d.event(Event::Paste("c1".into()));
+    key(&mut d, KeyCode::Enter);
+    poll(&mut d, r#"{"state":"succeeded"}"#);
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::CommandResult,
+            "Signed in to OpenRouter · /model to choose a model".into()
+        )
+    );
+}
+
+#[test]
+fn browser_sign_in_takes_a_pasted_address_and_esc_cancels() {
+    let mut d = driver();
+    send(&mut d, "/login chatgpt-codex --no-browser");
+    assert_eq!(stage(&d), Some(Stage::SigningIn));
+    let begin: serde_json::Value = serde_json::from_str(&calls(&d, Slot::LoginBegin)[0]).unwrap();
+    assert_eq!(begin["method"], "browser");
+    assert_eq!(begin["open_browser"], false);
+    poll(
+        &mut d,
+        "{\"state\":\"running\",\"transcript\":\"Open this page to sign in:\\nhttps://auth.example/start\\n\",\"accepts_pasted_address\":true}",
+    );
+    let rows = screen(&d);
+    assert!(rows.contains("  Signing in to ChatGPT (Codex)…\n\n  Open this page to sign in:\nhttps://auth.example/start\n"), "{rows}");
+    assert!(rows.contains("  Browser on another computer? Once you sign in there, it ends on a page that does not load: paste"), "{rows}");
+    assert!(rows.contains("  Address: (paste it here)"), "{rows}");
+    d.event(Event::Paste("http://localhost:1455/cb?state=1".into()));
+    assert!(
+        screen(&d)
+            .contains("  Address: http://localhost:1455/cb… (32 characters) · Enter to use it")
+    );
+    key(&mut d, KeyCode::Enter);
+    assert_eq!(
+        calls(&d, Slot::LoginSubmit),
+        vec!["http://localhost:1455/cb?state=1".to_string()]
+    );
+    poll(
+        &mut d,
+        "{\"state\":\"running\",\"transcript\":\"Open this page to sign in:\\nhttps://auth.example/start\\n\",\"accepts_pasted_address\":true,\"paste_refusal\":\"no_code\"}",
+    );
+    assert!(screen(&d).contains("  That address carries no code. Paste the address the browser ended on after you signed in."));
+    let cancels = calls(&d, Slot::LoginCancel).len();
+    key(&mut d, KeyCode::Esc);
+    assert_eq!(calls(&d, Slot::LoginCancel).len(), cancels + 1);
+    assert!(d.state.login_dialog.is_none());
+    assert_eq!(last(&d).1, "Login interrupted");
+}
+
+#[test]
+fn login_arguments_and_metask() {
+    let mut d = driver();
+    send(&mut d, "/login --bogus");
+    let texts: Vec<String> = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .map(|c| c.text.clone())
+        .collect();
+    assert!(texts.contains(&"Unknown /login argument '--bogus'".to_string()));
+    assert!(last(&d).1.starts_with("Usage: /login [--no-browser] [--reauth]\n       /login <provider> [--device-code] [--no-browser] [--client-id <id>]\n"));
+    send(&mut d, "/login a b");
+    let texts: Vec<String> = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .map(|c| c.text.clone())
+        .collect();
+    assert!(texts.contains(&"Unknown /login argument 'b'".to_string()));
+    send(&mut d, "/login");
+    assert_eq!(last(&d).1, metacodes_tui::commands::LOGIN_METASK_PENDING);
+    send(&mut d, "/login metask");
+    assert_eq!(last(&d).1, metacodes_tui::commands::LOGIN_METASK_PENDING);
+    send(&mut d, "/login kimi --reauth");
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::ResultDanger,
+            "--reauth goes with the Metask sign-in: /login --reauth, or /login metask --reauth"
+                .into()
+        )
+    );
+    send(&mut d, "/login nope");
+    assert_eq!(
+        last(&d),
+        (CellKind::ResultDanger, "Unknown provider 'nope'".into())
+    );
+    send(&mut d, "/login --device-code");
+    assert_eq!(stage(&d), Some(Stage::Choose));
+    assert!(calls(&d, Slot::LoginBegin).is_empty());
+    key(&mut d, KeyCode::Esc);
+    assert_eq!(last(&d).1, "Login interrupted");
+}
+
+#[test]
+fn providers_remove_sends_the_config_revision() {
+    let mut d = driver();
+    d.kernel.json.insert(
+        Slot::Providers,
+        Ok(r#"{"config_revision":3,"providers":[]}"#.into()),
+    );
+    d.kernel.json.insert(
+        Slot::ProviderRemove,
+        Ok(r#"{"provider":"mine","definition":true,"settings":true,"default_forgotten":true,"key":{"removed":true},"login":{"removed":false}}"#.into()),
+    );
+    send(&mut d, "/providers remove mine");
+    let request: serde_json::Value =
+        serde_json::from_str(&calls(&d, Slot::ProviderRemove)[0]).unwrap();
+    assert_eq!(
+        request,
+        serde_json::json!({"provider":"mine","expected_revision":3})
+    );
+    assert_eq!(
+        last(&d).1,
+        "Removed 'mine': its definition in config.json, its settings, its stored key. It is gone from the next start; this session still lists it.\nThe default model was one of its; it is forgotten."
+    );
+    d.kernel.json.insert(
+        Slot::ProviderRemove,
+        Ok(r#"{"provider":"kimi","definition":false}"#.into()),
+    );
+    send(&mut d, "/providers remove kimi");
+    assert_eq!(last(&d).1, "Removed the configuration for 'kimi'.");
+    d.kernel
+        .json
+        .insert(Slot::ProviderRemove, Err("StaleRevision".into()));
+    send(&mut d, "/providers remove kimi");
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::ResultDanger,
+            "could not remove 'kimi': StaleRevision".into()
+        )
+    );
+}
+
+#[test]
+fn menu_offers_login_and_logout_rows_once_the_command_is_typed() {
+    let mut d = driver();
+    let status: serde_json::Value = serde_json::from_str(STATUS).unwrap();
+    d.state.slash_rows = metacodes_tui::app::login::menu_rows(&status);
+    d.event(Event::Paste("/login".into()));
+    let names: Vec<&str> = d.state.slash_menu().iter().map(|c| c.name).collect();
+    assert_eq!(
+        names,
+        vec![
+            "/login",
+            "/login openrouter",
+            "/login deepseek",
+            "/login kimi",
+            "/login chatgpt-codex"
+        ]
+    );
+    let rows = screen(&d);
+    assert!(
+        rows.contains("Sign in to OpenRouter: in the browser, on another device, or with a key"),
+        "{rows}"
+    );
+    assert!(rows.contains("Store a DeepSeek API key"), "{rows}");
+    assert!(rows.contains("Sign in to ChatGPT (Codex)"), "{rows}");
+    key(&mut d, KeyCode::Down);
+    key(&mut d, KeyCode::Down);
+    key(&mut d, KeyCode::Enter);
+    assert_eq!(stage(&d), Some(Stage::KeyPage));
+    assert!(screen(&d).contains("Create an API key for DeepSeek"));
+    key(&mut d, KeyCode::Esc);
+    key(&mut d, KeyCode::Esc);
+    assert!(d.state.login_dialog.is_none());
+
+    d.event(Event::Paste("/lo".into()));
+    let names: Vec<&str> = d.state.slash_menu().iter().map(|c| c.name).collect();
+    assert!(!names.iter().any(|n| n.contains(' ')), "{names:?}");
+    for _ in 0..3 {
+        key(&mut d, KeyCode::Backspace);
+    }
+    d.event(Event::Paste("/logout".into()));
+    let names: Vec<&str> = d.state.slash_menu().iter().map(|c| c.name).collect();
+    assert_eq!(names, vec!["/logout", "/logout openrouter"]);
+    assert!(screen(&d).contains("Forget the OpenRouter key stored here"));
+}
+
+#[test]
+fn a_stored_key_refreshes_the_menu_rows() {
+    let mut d = driver();
+    send(&mut d, "/login deepseek");
+    key(&mut d, KeyCode::Enter);
+    d.event(Event::Paste("sk-1".into()));
+    key(&mut d, KeyCode::Enter);
+    let before = d
+        .kernel
+        .calls
+        .iter()
+        .filter(|c| matches!(c, Call::Json(Slot::AuthStatus, _)))
+        .count();
+    d.kernel.json.insert(
+        Slot::AuthStatus,
+        Ok(STATUS.replace(
+            r#""id":"deepseek","label":"DeepSeek","aliases":[],"key":null"#,
+            r#""id":"deepseek","label":"DeepSeek","aliases":[],"key":{"state":"stored"}"#,
+        )),
+    );
+    poll(&mut d, r#"{"state":"succeeded"}"#);
+    let after = d
+        .kernel
+        .calls
+        .iter()
+        .filter(|c| matches!(c, Call::Json(Slot::AuthStatus, _)))
+        .count();
+    assert_eq!(after, before + 1);
+    assert!(
+        d.state
+            .slash_rows
+            .iter()
+            .any(|r| r.name == "/logout deepseek")
+    );
+}

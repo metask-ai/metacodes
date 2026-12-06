@@ -357,6 +357,7 @@ pub struct RealKernel {
     next_input: AtomicU64,
     worker: Option<Worker>,
     persisted: bool,
+    login: *mut raw::metask_agentcore_login,
 }
 
 impl RealKernel {
@@ -383,6 +384,7 @@ impl RealKernel {
             next_input: AtomicU64::new(1),
             worker: None,
             persisted: false,
+            login: ptr::null_mut(),
         };
         let resume = kernel.config.resume_session_id.clone();
         kernel.persisted = resume.is_some();
@@ -908,6 +910,7 @@ impl Kernel for RealKernel {
 
 impl Drop for RealKernel {
     fn drop(&mut self) {
+        self.release_login();
         let _ = self.abort_run();
         self.bridge.cancel_pending();
         self.join_worker();
@@ -1299,6 +1302,57 @@ impl RealKernel {
                     .ok_or_else(|| Self::missing("models list_offers"))?,
                 request,
             ),
+            Slot::ProviderRemove => self.runtime_json(
+                self.api
+                    .provider()
+                    .remove_custom()
+                    .ok_or_else(|| Self::missing("provider remove_custom"))?,
+                request,
+            ),
+            Slot::LoginBegin => self.login_begin(request),
+            Slot::LoginPoll => {
+                let call = self
+                    .api
+                    .auth()
+                    .poll_login()
+                    .ok_or_else(|| Self::missing("auth poll_login"))?;
+                let login = self.active_login()?;
+                let mut out = self.api.owned_buffer();
+                let mut error = self.api.owned_buffer();
+                let status = unsafe { call(login, out.as_mut_ptr(), error.as_mut_ptr()) };
+                check(status, &error)?;
+                Ok(buffer_text(&out))
+            }
+            Slot::LoginSubmit => {
+                let call = self
+                    .api
+                    .auth()
+                    .submit_login_input()
+                    .ok_or_else(|| Self::missing("auth submit_login_input"))?;
+                let login = self.active_login()?;
+                let mut error = self.api.owned_buffer();
+                let status = unsafe { call(login, view(request), error.as_mut_ptr()) };
+                check(status, &error)?;
+                Ok("{}".to_string())
+            }
+            Slot::LoginComplete => {
+                let call = self
+                    .api
+                    .auth()
+                    .complete_login()
+                    .ok_or_else(|| Self::missing("auth complete_login"))?;
+                let login = self.active_login()?;
+                let mut out = self.api.owned_buffer();
+                let mut error = self.api.owned_buffer();
+                let status =
+                    unsafe { call(login, view(request), out.as_mut_ptr(), error.as_mut_ptr()) };
+                check(status, &error)?;
+                Ok(buffer_text(&out))
+            }
+            Slot::LoginCancel => {
+                self.release_login();
+                Ok("{}".to_string())
+            }
             Slot::ProviderDescribe => self.runtime_json(
                 self.api
                     .provider()
@@ -1307,6 +1361,55 @@ impl RealKernel {
                 request,
             ),
         }
+    }
+
+    fn active_login(&self) -> Result<*mut raw::metask_agentcore_login, KernelError> {
+        if self.login.is_null() {
+            return Err(KernelError {
+                status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                detail: "NoSignIn".to_string(),
+            });
+        }
+        Ok(self.login)
+    }
+
+    fn release_login(&mut self) {
+        if self.login.is_null() {
+            return;
+        }
+        let login = std::mem::replace(&mut self.login, ptr::null_mut());
+        if let Some(cancel) = self.api.auth().cancel_login() {
+            let mut error = self.api.owned_buffer();
+            unsafe { cancel(login, error.as_mut_ptr()) };
+        }
+        if let Some(release) = self.api.auth().release_login() {
+            unsafe { release(login) };
+        }
+    }
+
+    fn login_begin(&mut self, request: &str) -> Result<String, KernelError> {
+        self.release_login();
+        let begin = self
+            .api
+            .auth()
+            .begin_login()
+            .ok_or_else(|| Self::missing("auth begin_login"))?;
+        let mut login: *mut raw::metask_agentcore_login = ptr::null_mut();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe {
+            begin(
+                self.runtime.raw,
+                view(request),
+                &mut login,
+                error.as_mut_ptr(),
+            )
+        };
+        check(status, &error)?;
+        if login.is_null() {
+            return Err(Self::missing("login handle"));
+        }
+        self.login = login;
+        Ok("{}".to_string())
     }
 
     fn skill_catalog(&mut self, request: &str) -> Result<String, KernelError> {

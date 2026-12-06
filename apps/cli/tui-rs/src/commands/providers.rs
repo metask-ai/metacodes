@@ -58,6 +58,13 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
             &format!("invalid provider id '{target}'"),
         );
     }
+    if verb == "remove" {
+        return vec![reports::ask(
+            Purpose::ProviderRemoveRevision(target.to_string()),
+            Slot::Providers,
+            String::new(),
+        )];
+    }
     say(
         state,
         CellKind::CommandResult,

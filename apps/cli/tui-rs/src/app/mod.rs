@@ -4,6 +4,8 @@ pub mod dialog;
 pub mod gate;
 pub mod goal;
 pub mod help;
+pub mod login;
+pub mod login_flow;
 pub mod model_picker;
 pub mod pricing;
 pub mod reports;
@@ -337,6 +339,8 @@ pub struct UiState {
     pub offer_in_use: Option<String>,
     pub help_dialog: Option<help::HelpDialog>,
     pub skills_dialog: Option<skills::SkillsDialog>,
+    pub login_dialog: Option<login::LoginDialog>,
+    pub slash_rows: Vec<complete::SlashCmd>,
     pub viewer: Option<viewer::Viewer>,
     pub viewer_debounce: viewer::Debounce,
     pub ctrl_x: bool,
@@ -406,6 +410,8 @@ impl UiState {
             offer_in_use: None,
             help_dialog: None,
             skills_dialog: None,
+            login_dialog: None,
+            slash_rows: Vec::new(),
             viewer: None,
             viewer_debounce: viewer::Debounce::default(),
             ctrl_x: false,
@@ -537,6 +543,9 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 if !dialog.paste(&text) {
                     state.gate.close(now);
                 }
+            } else if let Some(dialog) = &mut state.login_dialog {
+                let action = dialog.paste(&text);
+                return login_flow::apply(state, action);
             } else if state.skills_dialog.is_some() {
             } else if let Some(picker) = &mut state.picker {
                 picker.on_paste(&text);
@@ -572,6 +581,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             {
                 fx.extend(dialog_key(state, key, now));
             }
+            fx.extend(login_flow::tick(state));
             if state.composer.flush_paste_burst_if_due(now) {
                 fx.push(Effect::Redraw);
             }
@@ -1701,6 +1711,7 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
         && key.code == KeyCode::Char('x')
         && state.help_dialog.is_none()
         && state.skills_dialog.is_none()
+        && state.login_dialog.is_none()
         && state.picker.is_none()
     {
         state.ctrl_x = true;
@@ -1719,6 +1730,10 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
                 vec![Effect::Redraw]
             }
         };
+    }
+    if let Some(dialog) = &mut state.login_dialog {
+        let action = dialog.key(key);
+        return login_flow::apply(state, action);
     }
     if let Some(dialog) = &mut state.skills_dialog {
         return match dialog.key(key) {
@@ -1871,11 +1886,11 @@ impl UiState {
             && self.menu_dismissed.as_deref() != Some(self.composer.text())
     }
 
-    pub fn slash_menu(&self) -> Vec<&'static complete::SlashCmd> {
+    pub fn slash_menu(&self) -> Vec<complete::SlashCmd> {
         if !self.menus_visible() {
             return Vec::new();
         }
-        complete::slash_matches(self.composer.text())
+        complete::slash_matches_with(self.composer.text(), &self.slash_rows)
     }
 
     pub fn at_menu(&self) -> Vec<String> {
@@ -1957,14 +1972,14 @@ fn menu_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
             KeyCode::Down => state.menu_sel = (sel + 1) % n,
             KeyCode::Up => state.menu_sel = if sel == 0 { n - 1 } else { sel - 1 },
             KeyCode::Tab => {
-                state.set_draft(&complete::slash_line(slash[sel]));
+                state.set_draft(&complete::slash_line(&slash[sel]));
                 state.menu_sel = 0;
             }
             KeyCode::Enter => {
                 let cmd = slash[sel];
                 state.menu_sel = 0;
                 if cmd.takes_args {
-                    state.set_draft(&complete::slash_line(cmd));
+                    state.set_draft(&complete::slash_line(&cmd));
                 } else {
                     state.set_draft("");
                     state.history_pos = None;

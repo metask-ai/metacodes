@@ -12,6 +12,8 @@ mod goal;
 mod help;
 mod hooks;
 mod kg;
+mod login;
+pub use login::METASK_PENDING as LOGIN_METASK_PENDING;
 mod logout;
 mod loop_cmd;
 pub mod macros;
@@ -60,6 +62,7 @@ pub const REGISTRY: &[Command] = &[
     macros::INIT,
     kg::COMMAND,
     loop_cmd::COMMAND,
+    login::COMMAND,
     logout::COMMAND,
     mcp::COMMAND,
     memory::COMMAND,

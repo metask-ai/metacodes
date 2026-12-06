@@ -753,7 +753,11 @@ fn logout_signs_out_of_metask_or_a_provider() {
     );
     send(&mut d, "/logout openrouter");
     assert_eq!(
-        json_calls(&d).pop().unwrap().1,
+        json_calls(&d)
+            .into_iter()
+            .rfind(|(s, _)| *s == Slot::AuthLogout)
+            .unwrap()
+            .1,
         serde_json::json!({"provider":"openrouter"})
     );
     assert_eq!(
@@ -766,7 +770,11 @@ fn logout_signs_out_of_metask_or_a_provider() {
     );
     send(&mut d, "/logout moonshot");
     assert_eq!(
-        json_calls(&d).pop().unwrap().1,
+        json_calls(&d)
+            .into_iter()
+            .rfind(|(s, _)| *s == Slot::AuthLogout)
+            .unwrap()
+            .1,
         serde_json::json!({"provider":"kimi"})
     );
     assert_eq!(last(&d).1, "No key is stored for Moonshot Kimi.");

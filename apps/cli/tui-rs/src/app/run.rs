@@ -99,6 +99,13 @@ where
     if let Some(json) = kernel.model_offers() {
         super::reports::adopt_offers(&mut state, &json);
     }
+    if let Ok(crate::kernel::Reply::Json(status)) = kernel.call(&crate::kernel::Call::Json(
+        crate::kernel::Slot::AuthStatus,
+        String::new(),
+    )) {
+        let v: serde_json::Value = serde_json::from_str(&status).unwrap_or_default();
+        state.slash_rows = super::login::menu_rows(&v);
+    }
     state.transcript_on = kernel.state_root().is_some();
     state.kitty = guard.kitty_enabled();
     state.debug_keys = options.debug_keys;

@@ -33,6 +33,14 @@ pub enum Purpose {
     LogoutResolve(String),
     Logout,
     Providers,
+    ProviderRemoveRevision(String),
+    ProviderRemoved(String),
+    LoginProviders(super::login::LoginArgs),
+    LoginBegun(Option<String>),
+    LoginSubmitted,
+    LoginPolled,
+    LoginCancelled,
+    MenuRows,
 }
 
 pub const EFFORT_LEVELS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -966,10 +974,13 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
             Ok(json) => {
                 let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
                 let out = logout_report(&v);
-                if out.text().is_empty() {
-                    return vec![Effect::Redraw];
-                }
-                out.push(state)
+                let mut fx = if out.text().is_empty() {
+                    vec![Effect::Redraw]
+                } else {
+                    out.push(state)
+                };
+                fx.push(menu_rows_request());
+                fx
             }
             Err(err) => say(
                 state,
@@ -985,6 +996,60 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                 &format!("model.list failed: {err}"),
             ),
         },
+        Purpose::ProviderRemoveRevision(id) => match json {
+            Ok(json) => {
+                let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
+                let request = serde_json::json!({
+                    "provider": id,
+                    "expected_revision": v["config_revision"],
+                })
+                .to_string();
+                vec![ask(
+                    Purpose::ProviderRemoved(id),
+                    Slot::ProviderRemove,
+                    request,
+                )]
+            }
+            Err(err) => say(
+                state,
+                CellKind::ResultDanger,
+                &format!("could not remove '{id}': {err}"),
+            ),
+        },
+        Purpose::ProviderRemoved(id) => match json {
+            Ok(json) => {
+                let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
+                let in_use = state
+                    .current_offer
+                    .as_ref()
+                    .is_some_and(|o| o.provider == id);
+                provider_removed_report(&v, &id, in_use).push(state)
+            }
+            Err(err) => say(
+                state,
+                CellKind::ResultDanger,
+                &format!("could not remove '{id}': {err}"),
+            ),
+        },
+        Purpose::LoginProviders(args) => match json {
+            Ok(json) => super::login_flow::open(state, &args, &json),
+            Err(err) => say(
+                state,
+                CellKind::ResultDanger,
+                &format!("The provider registry is unavailable: {err}"),
+            ),
+        },
+        Purpose::LoginBegun(then_submit) => super::login_flow::begun(state, then_submit, json),
+        Purpose::LoginSubmitted => super::login_flow::submitted(state, json),
+        Purpose::LoginPolled => super::login_flow::polled(state, json),
+        Purpose::LoginCancelled => Vec::new(),
+        Purpose::MenuRows => {
+            if let Ok(json) = json {
+                let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
+                state.slash_rows = super::login::menu_rows(&v);
+            }
+            Vec::new()
+        }
         Purpose::Kg => match json {
             Ok(json) => kg_report(&json).push(state),
             Err(err) => say(state, CellKind::ResultDanger, &format!("kg: {err}")),
@@ -1162,4 +1227,31 @@ pub fn providers_report(json: &str, current: Option<&str>) -> Styled {
             .unwrap_or_else(|| str_of(&v, "catalog_revision").to_string())
     ));
     out
+}
+
+pub fn provider_removed_report(v: &Value, id: &str, in_use: bool) -> Styled {
+    let mut out = Styled::default();
+    let flag = |key: &str| v[key].as_bool().unwrap_or(false);
+    let removed = |key: &str| v[key]["removed"].as_bool().unwrap_or(false);
+    if flag("definition") {
+        out.plain(&format!(
+            "Removed '{id}': its definition in config.json{}{}{}. It is gone from the next start; this session still lists it.",
+            if flag("settings") { ", its settings" } else { "" },
+            if removed("key") { ", its stored key" } else { "" },
+            if removed("login") { ", its stored login" } else { "" },
+        ));
+        if flag("default_forgotten") {
+            out.plain("The default model was one of its; it is forgotten.");
+        }
+    } else {
+        out.plain(&format!("Removed the configuration for '{id}'."));
+    }
+    if in_use {
+        out.plain("This session is still routed through it until you pick another route.");
+    }
+    out
+}
+
+pub fn menu_rows_request() -> Effect {
+    ask(Purpose::MenuRows, Slot::AuthStatus, String::new())
 }

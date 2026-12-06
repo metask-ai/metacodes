@@ -150,6 +150,28 @@ fn slot_commands_against_the_real_kernel() {
         let (_, text) = run(&mut state, &mut kernel, "/status");
         assert!(text.contains("\n  Skills:      1"), "{text}");
 
+        use metacodes_tui::kernel::Call;
+        use metacodes_tui::kernel::Reply;
+        use metacodes_tui::kernel::Slot;
+        let begin = serde_json::json!({"provider":"kimi","method":"api_key","open_browser":false,"key_page":"cn","check":true,"progress":true,"list_models":false}).to_string();
+        assert!(kernel.call(&Call::Json(Slot::LoginBegin, begin)).is_ok());
+        let Ok(Reply::Json(polled)) = kernel.call(&Call::Json(Slot::LoginPoll, String::new()))
+        else {
+            panic!("poll_login");
+        };
+        let polled: serde_json::Value = serde_json::from_str(&polled).unwrap();
+        assert_eq!(polled["state"], "awaiting_input", "{polled}");
+        assert!(
+            kernel
+                .call(&Call::Json(Slot::LoginCancel, String::new()))
+                .is_ok()
+        );
+        assert!(
+            kernel
+                .call(&Call::Json(Slot::LoginPoll, String::new()))
+                .is_err()
+        );
+
         let (_, text) = run(&mut state, &mut kernel, "/providers");
         assert!(
             text.contains("  metask/default [anthropic_messages] "),

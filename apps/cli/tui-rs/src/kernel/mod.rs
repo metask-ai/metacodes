@@ -171,6 +171,12 @@ pub enum Slot {
     SkillOverrides,
     ProviderDescribe,
     Offers,
+    ProviderRemove,
+    LoginBegin,
+    LoginPoll,
+    LoginSubmit,
+    LoginComplete,
+    LoginCancel,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
