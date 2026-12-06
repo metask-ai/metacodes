@@ -5,7 +5,7 @@ const TuiBackend = @import("tui/tui_backend.zig").TuiBackend;
 const PermissionChoice = @import("tui/dialog/permission.zig").PermissionChoice;
 const run_inputs = @import("run_inputs.zig");
 const paste = @import("paste.zig");
-const permission_rules = @import("permission_rules.zig");
+const permission_rules = @import("../permission_rules.zig");
 
 pub const Notifications = struct {
     ctx: *anyopaque,

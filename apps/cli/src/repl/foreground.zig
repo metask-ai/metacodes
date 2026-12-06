@@ -9,8 +9,8 @@ const MsgQueue = @import("msg_queue.zig").MsgQueue;
 const TuiBackend = @import("tui/tui_backend.zig").TuiBackend;
 pub const footer = @import("footer.zig");
 const scheduled = @import("scheduled.zig");
-const model_switch = @import("model_switch.zig");
-const skill_catalog = @import("skill_catalog.zig");
+const model_switch = @import("../model_switch.zig");
+const skill_catalog = @import("../skill_catalog.zig");
 pub const agent_panel = @import("agent_panel.zig");
 pub const run_policy = @import("../app/abi_run_policy.zig");
 

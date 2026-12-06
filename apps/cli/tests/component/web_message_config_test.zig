@@ -259,7 +259,7 @@ const DefaultRunHost = struct {
         const resources = try cc.web_abi_host.OwnedBackend.create(a);
         resources.backend.abort = &app.abort;
         const session = try openDefaultRunSession(app, saved, resources.callbacks());
-        return .{ .resources = resources, .abi = .{ .gpa = a, .session = session } };
+        return .{ .resources = resources, .abi = try cc.web_session.WebAbi.init(a, session, app) };
     }
 
     fn close(self: *DefaultRunHost) !void {
@@ -929,6 +929,50 @@ test "L2 web ABI permissions: an allow rule in the settings runs the tool withou
     try expectSettingsRule("{\"permissions\":{\"deny\":[\"Write\"]}}", false);
 }
 
+fn runOneWebMessage(fx: *AppFixture) !void {
+    const a = std.testing.allocator;
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    defer web.stop() catch {};
+    var before = try getState(a, web.port);
+    defer before.deinit();
+    const ack = try postMessage(a, web.port, "{\"text\":\"hello\"}");
+    defer a.free(ack);
+    const done = try eventsFrom(a, web.port, &before, "\"run_done\"");
+    defer a.free(done);
+    if (std.mem.indexOf(u8, done, "\"run_done\"") == null) std.debug.print("the run did not finish; journal: {s}\n", .{done});
+    try std.testing.expect(std.mem.indexOf(u8, done, "\"run_done\"") != null);
+}
+
+test "L2 web ABI session: request overrides from the configuration reach the provider request" {
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    fx.app.config.max_tokens = 1234;
+    try runOneWebMessage(&fx);
+    try std.testing.expect(fx.providerSaw("\"max_tokens\":1234,"));
+}
+
+test "L2 web ABI session: the route's authentication scheme decides the header the credential travels in" {
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    fx.app.config.auth_scheme = .{ .api_key_header = "x-relay-key" };
+    try runOneWebMessage(&fx);
+    const sent = fx.mock.requestAt(0) orelse return error.TestExpectedProviderRequest;
+    try std.testing.expect(std.ascii.indexOfIgnoreCase(sent.raw, "x-relay-key: test-key") != null);
+}
+
+test "L2 web ABI session: a Skill installed for the user is offered to the model" {
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    try fx.tmp.dir.createDirPath(std.testing.io, ".agents/skills/web-offered");
+    try fx.tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".agents/skills/web-offered/SKILL.md", .data = "---\nname: web-offered\ndescription: WEB_SKILL_SENTINEL for the web session\n---\nFollow the web skill.\n" });
+    try runOneWebMessage(&fx);
+    try std.testing.expect(fx.providerSaw("WEB_SKILL_SENTINEL"));
+}
+
 test "L2 web ABI commands: edit rewinds the real history and a refused edit starts no run" {
     const a = std.testing.allocator;
     var fx: AppFixture = undefined;
@@ -1424,7 +1468,7 @@ const DaemonHost = struct {
         else
             try cc.web_session.openAbiSession(app, a, kernel, resources.callbacks());
         errdefer session.close() catch |err| std.debug.panic("failed daemon fixture destroy: {s}", .{@errorName(err)});
-        self.abi = .{ .gpa = a, .session = session };
+        self.abi = try cc.web_session.WebAbi.init(a, session, app);
         errdefer self.abi.deinit();
         try self.abi.publish();
         self.dctx = .{ .app = app, .wb = self.wb, .abi = &self.abi };

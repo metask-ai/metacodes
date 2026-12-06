@@ -5,7 +5,7 @@ const thread = @import("platform").thread;
 const sync = @import("platform").sync;
 const abi_session = @import("../abi_session.zig");
 const transcript = @import("transcript.zig");
-const model_switch = @import("model_switch.zig");
+const model_switch = @import("../model_switch.zig");
 const foreground = @import("foreground.zig");
 
 pub const Error = abi_session.Error || model_switch.Error || std.Thread.SpawnError || error{ NoRandomBytes, WorktreeAddFailed };

@@ -24,8 +24,9 @@ const sdk = @import("agentcore-sdk");
 const abi_session = @import("../abi_session.zig");
 const abi_host = @import("abi_host.zig");
 const kernel_runtime = @import("../kernel_runtime.zig");
-const host_tools = @import("../host_tools.zig");
-const permission_rules = @import("../repl/permission_rules.zig");
+const permission_rules = @import("../permission_rules.zig");
+const session_open = @import("../session_open.zig");
+const model_switch = @import("../model_switch.zig");
 const sync = @import("platform").sync;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const journal_mod = @import("metacodes-base").util.event_journal;
@@ -549,6 +550,18 @@ pub const WebAbi = struct {
     directories_json: []u8 = &.{},
     last_mail_poll_ms: time.Millis = 0,
     span_directory: ?[]u8 = null,
+    route: model_switch.Synced,
+    effort: ?[]const u8 = null,
+
+    pub fn init(gpa: std.mem.Allocator, session: *abi_session.Session, app: *app_mod.App) error{OutOfMemory}!WebAbi {
+        var self: WebAbi = .{ .gpa = gpa, .session = session, .route = .{ .gpa = gpa } };
+        self.effort = if (app.config.reasoning_effort) |effort| effort.name() else null;
+        var opened = session_open.route(app) catch return self;
+        opened.auth_scheme = .{};
+        opened.dialect = null;
+        try self.route.store(.{ .route = opened, .effort = self.effort });
+        return self;
+    }
 
     pub const View = struct {
         model: []u8,
@@ -568,6 +581,7 @@ pub const WebAbi = struct {
         self.gpa.free(self.session_id);
         self.gpa.free(self.directories_json);
         if (self.span_directory) |directory| self.gpa.free(directory);
+        self.route.deinit();
     }
 
     pub fn readJobs(self: *WebAbi, allocator: std.mem.Allocator) abi_session.Error![]u8 {
@@ -668,22 +682,27 @@ pub const WebAbi = struct {
     }
 
     fn follow(self: *WebAbi, app: *app_mod.App) abi_session.Error!void {
-        if (!std.mem.eql(u8, self.session.model, app.activeModel())) try self.session.setModel(app.activeModel());
+        const target: model_switch.Target = .{ .route = session_open.route(app) catch return error.Refused, .effort = self.effort };
+        if (!self.route.matches(target)) {
+            if (self.route.sameConnection(target.route)) {
+                try self.session.setModel(target.route.model);
+            } else {
+                self.route.forget();
+                model_switch.apply(self.session, target) catch |err| return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.Busy => error.Busy,
+                    error.Refused => error.Refused,
+                };
+            }
+            self.route.store(target) catch self.route.forget();
+        }
         const code = permissionCode(app.permMode());
         if (code != modeCode(self.session.permission_mode)) try self.session.setPermissionMode(code);
         try self.publish();
     }
 };
 
-fn permissionCode(mode: anytype) u32 {
-    return switch (mode) {
-        .default, .prompt => sdk.types.PERMISSION_DEFAULT,
-        .accept_edits => sdk.types.PERMISSION_ACCEPT_EDITS,
-        .auto => sdk.types.PERMISSION_AUTO,
-        .dont_ask => sdk.types.PERMISSION_DONT_ASK,
-        .bypass_permissions, .bypass => sdk.types.PERMISSION_FULL_ACCESS,
-    };
-}
+const permissionCode = session_open.permissionCode;
 
 fn modeCode(mode: sdk.protocol.PermissionMode) u32 {
     return switch (mode) {
@@ -722,6 +741,7 @@ const RunPolicy = struct {
     defer_mcp_tools: bool = true,
     harnessmm: bool,
     rsi: bool,
+    request_overrides: session_open.RequestOverrides,
     host_command: []const u8,
 };
 
@@ -732,6 +752,7 @@ fn runPolicyJson(app: *app_mod.App, gpa: std.mem.Allocator) error{OutOfMemory}![
         .progress_updates_observe = app.config.progress_updates_observe,
         .harnessmm = app.config.harnessmm,
         .rsi = app.config.rsi,
+        .request_overrides = session_open.requestOverrides(app),
         .host_command = app.command_name,
     };
     return std.json.Stringify.valueAlloc(gpa, policy, .{ .emit_null_optional_fields = false });
@@ -753,39 +774,23 @@ pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_
         return err;
     };
     defer rules.destroy(gpa);
-    const provider_code: u32, const base_url: []const u8 = switch (app.config.provider_kind) {
-        .anthropic => .{ sdk.types.PROVIDER_ANTHROPIC, app.api_client.base_url },
-        .openai => .{ sdk.types.PROVIDER_OPENAI, app.openai_client.?.base_url orelse "" },
-        .gemini => .{ sdk.types.PROVIDER_GEMINI, app.gemini_client.?.base_url },
-        .bedrock => return error.ProviderNotOnAbi,
-    };
-    const project_dir = app.project_dir_or_empty();
+    const route = try session_open.route(app);
+    const skills = try session_open.resolveSkills(app, gpa, kernel, session_open.workspaceRoot(app), app.homeDir());
+    defer skills.destroy(gpa);
     var team = std.mem.zeroes(sdk.types.TeamConfigV1);
     team.struct_size = @sizeOf(sdk.types.TeamConfigV1);
     team.role_code = sdk.types.TEAM_ROLE_LEAD;
-    const team_tools = host_tools.live ++ [_][]const u8{ "TeamCreate", "TeamDelete", "SendMessage", "SpawnTeammate" };
-    transferred = true;
-    return abi_session.Session.open(gpa, kernel.api, kernel.runtime, .{
-        .provider_kind_code = provider_code,
-        .protocol_kind_code = if (app.config.provider_kind == .openai and app.config.openai_protocol == .responses) sdk.types.OPENAI_PROTOCOL_RESPONSES else sdk.types.PROTOCOL_DEFAULT,
+    const config = session_open.config(app, .{
+        .route = route,
+        .session_id = if (app.config.resume_session != null) .{ .saved = app.session_id.asSlice() } else .{ .new = app.session_id.asSlice() },
         .permission_mode_code = permissionCode(app.permMode()),
-        .permission_rules = &rules.set,
-        .api_key = app.api_key,
-        .base_url = base_url,
-        .workspace_root = if (project_dir.len > 0) project_dir else app.cwdAbs(),
-        .workspace_home = app.homeDir(),
-        .model = app.activeModel(),
-        .allowed_tools = if (app.config.agent_teams) &team_tools else &host_tools.live,
-        .saved_session_id = if (app.config.resume_session != null) app.session_id.asSlice() else "",
-        .new_session_id = if (app.config.resume_session == null) app.session_id.asSlice() else "",
-        .run_control_flags = sdk.types.RUN_CONTROL_ALL,
-        .run_journal_mode_code = sdk.types.RUN_JOURNAL_DURABLE_WORKSPACE,
-        .team = if (app.config.agent_teams) &team else null,
-        .run_policy_json = policy,
-        .reasoning_effort = if (app.config.reasoning_effort) |effort| effort.name() else null,
-        .additional_directories = app.additionalDirs(),
-        .callback_flags = sdk.types.CALLBACK_FLAGS_ALL,
-    }, host);
+        .rules = &rules.set,
+        .skills = skills,
+        .team = &team,
+        .policy_json = policy,
+    });
+    transferred = true;
+    return abi_session.Session.open(gpa, kernel.api, kernel.runtime, config, host);
 }
 
 pub fn startAbiSubmission(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_alloc: std.mem.Allocator, submission: *const Submission) bool {
@@ -879,6 +884,8 @@ pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_allo
                     abiCommandFailed(abi, wb, "effort", err);
                     return;
                 };
+                abi.effort = effort.name();
+                abi.route.storeEffort(abi.effort) catch abi.route.forget();
                 wb.journalEvent(.{ .config_changed = .{ .reasoning = effort } });
                 wb.journalHost(.{ .command_result = .{ .command = "effort", .ok = true, .message = effort.name() } });
                 return;
@@ -1136,7 +1143,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
         log.err("web", "Session destroy refused; retaining callbacks: {s}: {s}", .{ @errorName(err), session.lastRefusal() });
         session.deferClose();
     };
-    var abi = WebAbi{ .gpa = web_alloc, .session = session };
+    var abi = try WebAbi.init(web_alloc, session, app);
     defer abi.deinit();
     try abi.publish();
 

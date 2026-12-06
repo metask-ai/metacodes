@@ -17,8 +17,9 @@ const Conversation = @import("metacodes-internal").core.conversation.Conversatio
 const tools = @import("metacodes-internal").tools_root;
 const agent_loop = @import("metacodes-internal").core.agent_loop;
 const side_query = @import("side_query.zig");
-const permission_rules = @import("permission_rules.zig");
-const skill_catalog = @import("skill_catalog.zig");
+const permission_rules = @import("../permission_rules.zig");
+const skill_catalog = @import("../skill_catalog.zig");
+const session_open = @import("../session_open.zig");
 const input = @import("input.zig");
 const copy_select = @import("tui/copy_select.zig");
 const complete = @import("complete.zig");
@@ -59,7 +60,7 @@ const tee_backend_mod = @import("metacodes-internal").core.tee_backend;
 const diagnostics_backend_mod = @import("metacodes-internal").core.diagnostics_backend;
 pub const run_policy = @import("../app/run_policy.zig");
 pub const goal_commands = @import("goal_commands.zig");
-pub const model_switch = @import("model_switch.zig");
+pub const model_switch = @import("../model_switch.zig");
 pub const history_commands = @import("history_commands.zig");
 pub const mcp_status = @import("mcp_status.zig");
 pub const loop_control = @import("loop_control.zig");
@@ -80,7 +81,6 @@ const saved_transcript = @import("transcript.zig");
 const kernel_runtime = @import("../kernel_runtime.zig");
 const abi_session = @import("../abi_session.zig");
 const foreground = @import("foreground.zig");
-const host_tools = @import("../host_tools.zig");
 const abi_run_policy = @import("../app/abi_run_policy.zig");
 const skill_cli_adapter = @import("metacodes-internal").skills.cli_adapter;
 const teamwork = @import("teamwork.zig");
@@ -897,17 +897,8 @@ const AbiRunPolicy = struct {
     defer_mcp_tools: bool = true,
     harnessmm: bool,
     rsi: bool,
-    request_overrides: RequestOverrides,
+    request_overrides: session_open.RequestOverrides,
     host_command: []const u8,
-};
-
-const RequestOverrides = struct {
-    temperature: ?f32,
-    top_p: ?f32,
-    max_tokens: ?u32,
-    prompt_cache_key: ?[]const u8,
-    parallel_tool_calls: ?bool,
-    response_format: ?[]const u8,
 };
 
 fn abiRunPolicyJson(app: *app_mod.App, gpa: std.mem.Allocator, configured_mcp: bool) error{OutOfMemory}![]u8 {
@@ -916,29 +907,12 @@ fn abiRunPolicyJson(app: *app_mod.App, gpa: std.mem.Allocator, configured_mcp: b
         .progress_updates_observe = app.config.progress_updates_observe,
         .harnessmm = app.config.harnessmm,
         .rsi = app.config.rsi,
-        .request_overrides = .{
-            .temperature = app.config.temperature,
-            .top_p = app.config.top_p,
-            .max_tokens = app.config.max_tokens,
-            .prompt_cache_key = app.config.prompt_cache_key,
-            .parallel_tool_calls = app.config.parallel_tool_calls,
-            .response_format = app.config.response_format,
-        },
+        .request_overrides = session_open.requestOverrides(app),
         .host_command = app.command_name,
     }, .{});
 }
 
-fn abiPermissionCode(mode: anytype) u32 {
-    return switch (mode) {
-        .default, .prompt => sdk.types.PERMISSION_DEFAULT,
-        .accept_edits => sdk.types.PERMISSION_ACCEPT_EDITS,
-        .auto => sdk.types.PERMISSION_AUTO,
-        .dont_ask => sdk.types.PERMISSION_DONT_ASK,
-        .bypass_permissions, .bypass => sdk.types.PERMISSION_FULL_ACCESS,
-    };
-}
-
-const team_tools = host_tools.live ++ [_][]const u8{ "TeamCreate", "TeamDelete", "SendMessage", "SpawnTeammate" };
+const abiPermissionCode = session_open.permissionCode;
 
 const AbiStart = struct {
     policy_json: []u8,
@@ -957,9 +931,7 @@ const AbiStart = struct {
     }
 
     fn config(self: *const AbiStart, app: *app_mod.App, session_id: AbiSessionId) error{ProviderNotOnAbi}!abi_session.Config {
-        const route = try abiRoute(app);
-        const project_dir = app.project_dir_or_empty();
-        var built = try self.boundConfig(app, session_id, route, project_dir);
+        var built = self.boundConfig(app, session_id, try abiRoute(app));
         if (app.unbound() != null and session_id == .new) {
             built.saved_session_id = "";
             built.new_session_id = "";
@@ -970,90 +942,22 @@ const AbiStart = struct {
         return built;
     }
 
-    fn boundConfig(self: *const AbiStart, app: *app_mod.App, session_id: AbiSessionId, route: abi_session.Route, project_dir: []const u8) error{ProviderNotOnAbi}!abi_session.Config {
-        return .{
-            .provider_kind_code = route.provider_kind_code,
-            .protocol_kind_code = route.protocol_kind_code,
+    fn boundConfig(self: *const AbiStart, app: *app_mod.App, session_id: AbiSessionId, route: abi_session.Route) abi_session.Config {
+        return session_open.config(app, .{
+            .route = route,
+            .session_id = session_id,
             .permission_mode_code = abiPermissionCode(if (self.mode) |mode| AbiMode.read(mode) else app.permMode()),
-            .permission_rules = &self.rules.set,
-            .api_key = route.api_key,
-            .base_url = route.base_url,
-            .auth_scheme = route.auth_scheme,
-            .dialect = route.dialect,
-            .skill_catalog = if (self.skills) |skills| skills.handle else null,
-            .skill_policy = if (self.skills) |skills| &skills.policy else null,
-            .skill_policy_version = if (self.skills) |skills| skills.version else 0,
-            .workspace_root = if (project_dir.len > 0) project_dir else app.cwdAbs(),
-            .workspace_home = app.homeDir(),
-            .model = route.model,
-            .allowed_tools = if (app.config.agent_teams) &team_tools else &host_tools.live,
-            .saved_session_id = switch (session_id) {
-                .saved => |id| id,
-                .new => "",
-            },
-            .new_session_id = switch (session_id) {
-                .saved => "",
-                .new => |id| id,
-            },
-            .run_control_flags = sdk.types.RUN_CONTROL_ALL,
-            .run_journal_mode_code = sdk.types.RUN_JOURNAL_DURABLE_WORKSPACE,
-            .team = if (app.config.agent_teams) &self.team else null,
-            .run_policy_json = self.policy_json,
-            .reasoning_effort = if (app.config.reasoning_effort) |effort| effort.name() else null,
-            .additional_directories = app.additionalDirs(),
-            .callback_flags = sdk.types.CALLBACK_FLAGS_ALL,
-        };
+            .rules = &self.rules.set,
+            .skills = self.skills,
+            .team = &self.team,
+            .policy_json = self.policy_json,
+        });
     }
 };
 
-const AbiSessionId = union(enum) { new: []const u8, saved: []const u8 };
+const AbiSessionId = session_open.SessionId;
 
-const unbound_credential = "none";
-const unbound_model = "unbound";
-
-fn abiRoute(app: *app_mod.App) error{ProviderNotOnAbi}!abi_session.Route {
-    const provider_code: u32, const base_url: []const u8 = switch (app.config.provider_kind) {
-        .anthropic => .{ sdk.types.PROVIDER_ANTHROPIC, app.api_client.base_url },
-        .openai => .{ sdk.types.PROVIDER_OPENAI, app.openai_client.?.base_url orelse "" },
-        .gemini => .{ sdk.types.PROVIDER_GEMINI, app.gemini_client.?.base_url },
-        .bedrock => .{ sdk.types.PROVIDER_BEDROCK, app.bedrock_client.?.base_url },
-    };
-    const unbound = app.unbound() != null;
-    var scheme_buffer: [256]u8 = undefined;
-    const scheme_text = if (unbound) null else authSchemeText(app.config.auth_scheme, &scheme_buffer) orelse return error.ProviderNotOnAbi;
-    return .{
-        .provider_kind_code = provider_code,
-        .protocol_kind_code = if (app.config.provider_kind == .openai and app.config.openai_protocol == .responses) sdk.types.OPENAI_PROTOCOL_RESPONSES else sdk.types.PROTOCOL_DEFAULT,
-        .base_url = base_url,
-        .api_key = if (unbound or app.api_key.len == 0) unbound_credential else app.api_key,
-        .model = if (unbound or app.activeModel().len == 0) unbound_model else app.activeModel(),
-        .auth_scheme = abi_session.AuthScheme.of(scheme_text) catch return error.ProviderNotOnAbi,
-        .dialect = if (unbound) null else abiDialect(app.config.dialect),
-    };
-}
-
-fn authSchemeText(scheme: anytype, buffer: *[256]u8) ??[]const u8 {
-    const value = scheme orelse return @as(?[]const u8, null);
-    var writer: std.Io.Writer = .fixed(buffer);
-    const written = switch (value) {
-        .bearer => writer.writeAll("bearer"),
-        .api_key_header => |name| writer.print("header:{s}", .{name}),
-        .custom_header => |header| writer.print("header:{s}:{s}", .{ header.name, header.value_prefix }),
-        .signed_adapter => |name| writer.print("signed:{s}", .{name}),
-    };
-    written catch return null;
-    return writer.buffered();
-}
-
-fn abiDialect(declaration: anytype) ?abi_session.Dialect {
-    const dialect: abi_session.Dialect = .{
-        .route = if (declaration.route) |vendor| @tagName(vendor) else null,
-        .model = if (declaration.model) |vendor| @tagName(vendor) else null,
-        .request_profile = if (declaration.request_profile) |profile| @tagName(profile) else null,
-    };
-    if (dialect.route == null and dialect.model == null and dialect.request_profile == null) return null;
-    return dialect;
-}
+const abiRoute = session_open.route;
 
 fn abiRouteTarget(app: *app_mod.App) error{ProviderNotOnAbi}!model_switch.Target {
     return .{
@@ -1122,21 +1026,7 @@ fn syncAbiRoute(host: *const TurnHost) bool {
     return true;
 }
 
-fn resolveSkills(app: *app_mod.App, gpa: std.mem.Allocator, kernel: anytype, workspace_root: []const u8, workspace_home: []const u8) error{OutOfMemory}!*skill_catalog.Catalog {
-    const cwd = app.cwdAbs();
-    const repo_root = @import("metacodes-base").util.path.findRepoRoot(gpa, cwd) catch try gpa.dupe(u8, cwd);
-    defer gpa.free(repo_root);
-    return skill_catalog.Catalog.resolve(gpa, kernel.api, kernel.runtime, .{
-        .workspace_root = workspace_root,
-        .workspace_home = workspace_home,
-        .cwd = cwd,
-        .repo_root = repo_root,
-        .state_root = app.stateRoot(),
-        .codex_home = @import("platform").paths.codexHomeEnv() orelse "",
-        .additional_dirs = app.additionalDirs(),
-        .plugin_sources = if (app.plugin_snapshot) |snapshot| snapshot.skill_sources else &.{},
-    }, &app.skill_runtime);
-}
+const resolveSkills = session_open.resolveSkills;
 
 fn startAbi(app: *app_mod.App, gpa: std.mem.Allocator) error{ OutOfMemory, InvalidPermissionRules }!AbiStart {
     var team = std.mem.zeroes(sdk.types.TeamConfigV1);

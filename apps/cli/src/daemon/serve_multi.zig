@@ -673,7 +673,7 @@ pub const MultiDaemon = struct {
             log.err("daemon", "failed wire destroy refused: {s}: {s}", .{ @errorName(err), session.lastRefusal() });
             session.deferClose();
         };
-        slot.abi = .{ .gpa = md.gpa, .session = session };
+        slot.abi = try web_session.WebAbi.init(md.gpa, session, slot.app);
         errdefer slot.abi.deinit();
         try slot.abi.publish();
         slot.dctx = .{ .app = slot.app, .wb = slot.wb, .abi = &slot.abi };

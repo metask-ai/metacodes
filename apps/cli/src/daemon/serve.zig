@@ -39,7 +39,7 @@ pub fn serve(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mo
         log.err("daemon", "Session destroy refused; retaining callbacks: {s}: {s}", .{ @errorName(err), session.lastRefusal() });
         session.deferClose();
     };
-    var abi = web_session.WebAbi{ .gpa = web_alloc, .session = session };
+    var abi = try web_session.WebAbi.init(web_alloc, session, app);
     defer abi.deinit();
     try abi.publish();
     dctx = .{ .app = app, .wb = wb, .abi = &abi };

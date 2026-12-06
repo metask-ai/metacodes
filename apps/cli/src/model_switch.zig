@@ -1,5 +1,5 @@
 const std = @import("std");
-const abi_session = @import("../abi_session.zig");
+const abi_session = @import("abi_session.zig");
 const secure = @import("metacodes-base").util.secure;
 const Session = abi_session.Session;
 
@@ -51,6 +51,10 @@ pub const Synced = struct {
             std.mem.eql(u8, self.base_url, route.base_url);
     }
 
+    pub fn sameConnection(self: *const Synced, route: abi_session.Route) bool {
+        return self.sameEndpoint(route) and std.mem.eql(u8, self.api_key, route.api_key) and sameShape(self.shape, route);
+    }
+
     pub fn forget(self: *Synced) void {
         self.release();
         self.* = .{ .gpa = self.gpa };
@@ -79,6 +83,12 @@ pub const Synced = struct {
             .effort = effort,
             .shape = shape,
         };
+    }
+
+    pub fn storeEffort(self: *Synced, effort: ?[]const u8) error{OutOfMemory}!void {
+        const stored = if (effort) |value| try self.gpa.dupe(u8, value) else null;
+        if (self.effort) |value| self.gpa.free(value);
+        self.effort = stored;
     }
 
     pub fn storeCredential(self: *Synced, credential: []const u8) error{OutOfMemory}!void {
