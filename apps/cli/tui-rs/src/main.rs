@@ -210,6 +210,12 @@ fn run_kernel(
         config.permission_mode = mode;
     }
     config.resume_session_id = args.resume;
+    config.max_turns = metacodes_tui::kernel::real::max_turns_from(
+        std::env::var("METACODES_MAX_TURNS").ok().as_deref(),
+    );
+    config.cost_budget_usd = metacodes_tui::kernel::real::cost_budget_from(
+        std::env::var("METACODES_COST_BUDGET").ok().as_deref(),
+    );
     config.permission_rules = metacodes_tui::app::settings::PermissionPlaces::discover(
         &config.workspace_root,
         std::env::var_os("HOME").map(std::path::PathBuf::from),

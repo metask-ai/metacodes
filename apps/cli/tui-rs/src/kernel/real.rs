@@ -36,6 +36,22 @@ pub const CREDENTIAL_ORIGIN: &str = "from shell";
 pub const RUN_STACK_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_TURNS: u32 = 400;
 
+pub fn max_turns_from(value: Option<&str>) -> u32 {
+    value
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_MAX_TURNS)
+}
+
+pub fn cost_budget_from(value: Option<&str>) -> Option<f64> {
+    value
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|b| *b > 0.0)
+}
+
+pub fn run_policy_request(budget: f64) -> String {
+    serde_json::json!({ "cost_budget_usd": budget }).to_string()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provider {
     Anthropic,
@@ -92,6 +108,7 @@ pub struct RealConfig {
     pub resume_session_id: Option<String>,
     pub new_session_id: Option<String>,
     pub max_turns: u32,
+    pub cost_budget_usd: Option<f64>,
     pub permission_rules: super::PermissionRules,
     pub model_prices: Vec<crate::app::pricing::ModelPrice>,
     pub preview: u64,
@@ -120,6 +137,7 @@ impl RealConfig {
             resume_session_id: None,
             new_session_id: None,
             max_turns: DEFAULT_MAX_TURNS,
+            cost_budget_usd: None,
             permission_rules: super::PermissionRules::default(),
             model_prices: Vec::new(),
             preview: 0,
@@ -399,6 +417,14 @@ impl RealKernel {
         kernel.session = kernel.create_session(resume.as_deref(), fresh.as_deref())?;
         if let Some(id) = resume.or(fresh) {
             *kernel.bridge.session_id.lock().unwrap() = Some(id);
+        }
+        if let Some(budget) = kernel.config.cost_budget_usd {
+            let call = kernel
+                .api
+                .session_control()
+                .set_run_policy()
+                .ok_or_else(|| Self::missing("set_run_policy"))?;
+            kernel.session_json(call, &run_policy_request(budget))?;
         }
         Ok(kernel)
     }

@@ -29,6 +29,30 @@ pub const FAIL_RAW_ENV: &str = "METACODES_TUI_TEST_FAIL_RAW";
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static KITTY: AtomicBool = AtomicBool::new(false);
 static MOUSE: AtomicBool = AtomicBool::new(false);
+static CONTINUED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn on_continue(_: libc::c_int) {
+    CONTINUED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+pub fn install_continue_handler() {
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = on_continue as extern "C" fn(libc::c_int) as usize;
+        libc::sigemptyset(&mut action.sa_mask);
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigaction(libc::SIGCONT, &action, std::ptr::null_mut());
+    }
+}
+
+#[cfg(not(unix))]
+pub fn install_continue_handler() {}
+
+pub fn take_continued() -> bool {
+    CONTINUED.swap(false, Ordering::SeqCst)
+}
 
 pub struct TermOptions {
     pub keyboard: env::KeyboardPolicy,
@@ -118,7 +142,14 @@ impl TermGuard {
     pub fn suspend(&self) -> io::Result<()> {
         self.lend();
         stop_self();
-        self.take_back()
+        let back = self.take_back();
+        take_continued();
+        back
+    }
+
+    pub fn reconcile(&self) -> io::Result<()> {
+        restore();
+        self.engage()
     }
 
     pub fn leave(self) -> io::Result<()> {

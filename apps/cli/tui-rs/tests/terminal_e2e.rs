@@ -384,3 +384,29 @@ fn refused_full_screen_falls_back_to_the_line_prompt() {
     });
     assert_eq!(s.wait_exit(), 0);
 }
+
+#[test]
+fn a_stop_and_continue_from_outside_takes_the_terminal_back() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    type_draft(&mut s, "abc");
+    let pid = s.pid().expect("pid") as libc::pid_t;
+    unsafe {
+        libc::kill(pid, libc::SIGSTOP);
+    }
+    s.settle(Duration::from_millis(100));
+    unsafe {
+        libc::kill(pid, libc::SIGCONT);
+    }
+    s.wait_for("alternate screen entered again", |s| s.count(ALT_ON) == 2);
+    s.wait_for("redrawn with the draft", |s| s.draft_lines() == ["abc"]);
+    s.send(b"d");
+    s.wait_for("typing still works", |s| s.draft_lines() == ["abcd"]);
+    quit(&mut s);
+    assert_eq!(s.count(ALT_OFF), 2);
+    assert_eq!(
+        s.count(b"\x1b[<1u"),
+        s.count(KITTY_PUSH),
+        "every push popped"
+    );
+}

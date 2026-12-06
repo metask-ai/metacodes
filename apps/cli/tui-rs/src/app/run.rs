@@ -171,6 +171,7 @@ where
         let mut ignored = Pending::default();
         apply_all(&mut state, fx, &mut kernel, &mut ignored);
     }
+    crate::term::install_continue_handler();
     spawn_input_thread(tx.clone());
     if let Some(interval) = options.auto_interval {
         spawn_ticker(tx, interval);
@@ -254,6 +255,10 @@ where
         }
         if closed {
             break;
+        }
+        if crate::term::take_continued() {
+            guard.reconcile()?;
+            pending.jobs.push(Effect::Redraw);
         }
         for job in std::mem::take(&mut pending.jobs) {
             let event = run_terminal_job(job, &mut terminal, &guard, &marks, &term_env)?;
