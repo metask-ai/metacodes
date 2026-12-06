@@ -142,13 +142,19 @@ fn a_real_start_without_any_state_root_or_home_says_what_it_needs() {
 #[test]
 fn a_real_start_without_a_state_root_uses_dot_metacodes_in_home() {
     let home = tempfile::tempdir().expect("home");
-    let (code, out, err) = run_with_home(Some(home.path().as_os_str()), &["--preset", "nope"]);
-    assert_eq!(code, 2, "{out}{err}");
-    let config = home.path().join(".metacodes").join("config.json");
-    assert!(
-        err.contains(&format!("{} defines no presets", config.display())),
-        "{err}"
+    let (code, out, err) = run_with_home(Some(home.path().as_os_str()), &[]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(home.path().join(".metacodes/projects").is_dir());
+
+    let other = tempfile::tempdir().expect("home");
+    let given = home.path().join("given");
+    let (code, out, err) = run_with_home(
+        Some(other.path().as_os_str()),
+        &["--state-dir", given.to_str().unwrap()],
     );
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(given.join("projects").is_dir());
+    assert!(!other.path().join(".metacodes").exists());
 }
 
 #[test]
