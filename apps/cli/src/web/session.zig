@@ -861,8 +861,6 @@ pub fn startAbiSubmission(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_
     return true;
 }
 
-const unavailable_verbs = [_][]const u8{"retry"};
-
 pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_alloc: std.mem.Allocator, cmd: []const u8, batch: *CommandBatch) void {
     const trimmed = std.mem.trim(u8, cmd, " \t\r\n");
     switch (session_service_mod.service_intent.parse(trimmed)) {
@@ -974,16 +972,10 @@ pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_allo
                 abiCompactResult(abi, wb);
                 return;
             }
-            for (unavailable_verbs) |verb| if (std.mem.eql(u8, verb, command.verb)) {
-                var buf: [128]u8 = undefined;
-                wb.journalHost(.{ .command_result = .{
-                    .command = command.verb,
-                    .ok = false,
-                    .error_name = "CommandUnsupported",
-                    .message = std.fmt.bufPrint(&buf, "not available yet on this session: /{s}", .{command.verb}) catch "not available yet on this session",
-                } });
+            if (std.mem.eql(u8, command.verb, "retry")) {
+                abiRetry(abi, wb, web_alloc, batch);
                 return;
-            };
+            }
         },
         else => {},
     }
@@ -1023,6 +1015,25 @@ fn abiCommandFailed(abi: *WebAbi, wb: *WebBackend, command: []const u8, err: any
         .error_name = @errorName(err),
         .message = if (err == error.Refused) nonEmpty(abi.session.lastRefusal()) else null,
     } });
+}
+
+fn abiRetry(abi: *WebAbi, wb: *WebBackend, allocator: std.mem.Allocator, batch: *CommandBatch) void {
+    batch.appendInputs(abi.session, allocator) catch |err| {
+        abiCommandFailed(abi, wb, "retry", err);
+        return;
+    };
+    if (abi.session.message_count == 0) {
+        wb.journalHost(.{ .command_result = .{ .command = "retry", .ok = false, .error_name = "CommandRefused", .message = "no user message to retry" } });
+        return;
+    }
+    abi.session.forgetRefusal();
+    abi.session.rollbackForRetry() catch |err| {
+        abiCommandFailed(abi, wb, "retry", err);
+        return;
+    };
+    batch.run_kind = .history;
+    batch.run_planned = true;
+    wb.journalHost(.{ .command_result = .{ .command = "retry", .ok = true, .message = "queued for run" } });
 }
 
 fn abiEdit(abi: *WebAbi, wb: *WebBackend, allocator: std.mem.Allocator, args: []const u8, batch: *CommandBatch) void {

@@ -1062,6 +1062,44 @@ test "L2 web ABI commands: edit rewinds the real history and a refused edit star
     try std.testing.expect(std.mem.indexOf(u8, body, "done here") == null);
 }
 
+test "L2 web ABI commands: retry reruns the last user message without the answer it replaces, and refuses an empty history" {
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    defer web.stop() catch {};
+    var before = try getState(a, web.port);
+    defer before.deinit();
+    const empty = try commandResult(a, web.port, "/retry", &before);
+    defer a.free(empty);
+    try std.testing.expect(std.mem.indexOf(u8, empty, "\"ok\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, empty, "no user message to retry") != null);
+    try std.testing.expectEqual(@as(usize, 0), fx.mock.requestCount());
+
+    var asked = try getState(a, web.port);
+    defer asked.deinit();
+    const ack = try postMessage(a, web.port, "{\"text\":\"question-to-retry-unique\"}");
+    defer a.free(ack);
+    const first = try eventsFrom(a, web.port, &asked, "\"run_done\"");
+    defer a.free(first);
+    var idle = try getState(a, web.port);
+    defer idle.deinit();
+    const retried = try commandResult(a, web.port, "/retry", &idle);
+    defer a.free(retried);
+    try std.testing.expect(std.mem.indexOf(u8, retried, "\"ok\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, retried, "queued for run") != null);
+    const second = try eventsFrom(a, web.port, &idle, "\"run_done\"");
+    defer a.free(second);
+    try std.testing.expect(std.mem.indexOf(u8, second, "\"run_id\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, second, "\"type\":\"user_message\"") == null);
+    try std.testing.expectEqual(@as(usize, 2), fx.mock.requestCount());
+    const body = (fx.mock.requestAt(1) orelse return error.TestExpectedProviderRequest).body();
+    try std.testing.expect(std.mem.indexOf(u8, body, "question-to-retry-unique") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "done here") == null);
+}
+
 test "L2 web ABI state: tasks created and updated by the kernel appear in the HTTP snapshot" {
     const a = std.testing.allocator;
     const create = try taskToolSse(a, "TaskCreate", "{\"subject\":\"original ABI task\",\"description\":\"from the kernel\",\"activeForm\":\"working\"}");
