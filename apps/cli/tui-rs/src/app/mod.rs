@@ -1,6 +1,7 @@
 pub mod agents;
 pub mod dialog;
 pub mod gate;
+pub mod model_picker;
 pub mod run;
 pub mod settings;
 
@@ -212,13 +213,26 @@ pub enum Event {
     Tick,
     Kernel(KernelMsg),
     TaskList(String),
-    InputSubmitted { local: u64, input_id: Option<u64> },
+    InputSubmitted {
+        local: u64,
+        input_id: Option<u64>,
+    },
     ShellDone(Result<String, String>),
     PermissionModeSet(Result<String, String>),
     AllowRulePersisted(Result<String, String>),
-    AgentOutput { id: String, text: Option<String> },
-    AgentStopped { desc: String },
+    AgentOutput {
+        id: String,
+        text: Option<String>,
+    },
+    AgentStopped {
+        desc: String,
+    },
     PermissionRulesUpdated(Result<(), String>),
+    Offers(Option<String>),
+    ModelSelected {
+        commit: model_picker::Commit,
+        result: Result<(), String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,6 +261,8 @@ pub enum Effect {
         places: settings::PermissionPlaces,
         session: crate::kernel::PermissionRules,
     },
+    LoadOffers,
+    SelectOffer(model_picker::Commit),
     Abort,
     Answer(UiResponse),
     NewSession,
@@ -302,6 +318,8 @@ pub struct UiState {
     pub session_rules: crate::kernel::PermissionRules,
     pub rules_dirty: bool,
     pub switcher: agents::AgentSwitcher,
+    pub picker: Option<model_picker::Picker>,
+    pub offer_in_use: Option<String>,
 }
 
 impl UiState {
@@ -352,6 +370,8 @@ impl UiState {
             session_rules: crate::kernel::PermissionRules::default(),
             rules_dirty: false,
             switcher: agents::AgentSwitcher::default(),
+            picker: None,
+            offer_in_use: None,
         };
         state.push_banner();
         state
@@ -468,6 +488,8 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 if !dialog.paste(&text) {
                     state.gate.close(now);
                 }
+            } else if let Some(picker) = &mut state.picker {
+                picker.on_paste(&text);
             } else if state.search.is_some() {
                 search_append(state, &text);
             } else {
@@ -485,6 +507,9 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             state.height = height;
             if state.dialog.is_some() {
                 state.gate.close(now);
+            }
+            if let Some(picker) = &mut state.picker {
+                picker.set_page_rows(crate::view::model_picker::page_rows(height));
             }
             vec![Effect::Redraw]
         }
@@ -528,6 +553,13 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             }
             vec![Effect::Redraw]
         }
+        Event::Offers(json) => {
+            if let Some(picker) = &mut state.picker {
+                picker.adopt(json.map(|j| model_picker::parse_offers(&j)));
+            }
+            vec![Effect::Redraw]
+        }
+        Event::ModelSelected { commit, result } => model_selected(state, commit, result),
         Event::AgentStopped { desc } => {
             state
                 .transcript
@@ -1231,6 +1263,90 @@ pub fn steerable(text: &str) -> bool {
     !trimmed.starts_with('/') || trimmed == "/"
 }
 
+pub fn open_picker(state: &mut UiState, filter: &str) -> Vec<Effect> {
+    let mut picker = model_picker::Picker::open(state.offer_in_use.clone(), None);
+    picker.set_page_rows(crate::view::model_picker::page_rows(state.height));
+    if !filter.is_empty() {
+        picker.on_paste(filter);
+    }
+    state.picker = Some(picker);
+    vec![Effect::LoadOffers, Effect::Redraw]
+}
+
+fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
+    use model_picker::Key as K;
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let mapped = match key.code {
+        KeyCode::Char('c') if ctrl => K::Cancel,
+        KeyCode::Char('l') if ctrl => return vec![Effect::ClearAndRedraw],
+        KeyCode::Char('r') if ctrl => K::Retry,
+        KeyCode::Char(_) if ctrl => return Vec::new(),
+        KeyCode::Char(c) => K::Char(c),
+        KeyCode::Up => K::Up,
+        KeyCode::Down => K::Down,
+        KeyCode::PageUp => K::PageUp,
+        KeyCode::PageDown => K::PageDown,
+        KeyCode::Home => K::Home,
+        KeyCode::End => K::End,
+        KeyCode::Left => K::Left,
+        KeyCode::Right => K::Right,
+        KeyCode::Enter => K::Enter,
+        KeyCode::Esc => K::Escape,
+        KeyCode::Backspace => K::Backspace,
+        KeyCode::Tab => K::CycleScope,
+        _ => return Vec::new(),
+    };
+    let Some(picker) = &mut state.picker else {
+        return Vec::new();
+    };
+    match picker.on_key(mapped) {
+        model_picker::Outcome::Ignored => Vec::new(),
+        model_picker::Outcome::Redraw => vec![Effect::Redraw],
+        model_picker::Outcome::Closed => {
+            state.picker = None;
+            vec![Effect::Redraw]
+        }
+        model_picker::Outcome::Commit(commit) => vec![Effect::SelectOffer(commit), Effect::Redraw],
+    }
+}
+
+fn model_selected(
+    state: &mut UiState,
+    commit: model_picker::Commit,
+    result: Result<(), String>,
+) -> Vec<Effect> {
+    match result {
+        Ok(()) => {
+            state.picker = None;
+            state.offer_in_use = Some(commit.offer_id.clone());
+            state.info.model = commit.display_name.clone();
+            let level = commit
+                .controls
+                .iter()
+                .find(|(id, v)| id == "reasoning_effort" && v != "none" && v != "off")
+                .map(|(_, v)| format!(" · reasoning {v}"))
+                .unwrap_or_default();
+            state.transcript.push(
+                CellKind::Notice,
+                &format!(
+                    "switched to {} {}{level}",
+                    commit.display_name,
+                    commit.scope.phrase()
+                ),
+            );
+            state.transcript.scroll_to_bottom();
+        }
+        Err(why) => {
+            if let Some(picker) = &mut state.picker {
+                picker.notice = Some(format!(
+                    "switch failed ({why}); the previous route is still active"
+                ));
+            }
+        }
+    }
+    vec![Effect::Redraw]
+}
+
 fn selected_agent(state: &UiState) -> Option<&AgentJob> {
     state
         .switcher
@@ -1467,6 +1583,12 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
             gate::Admit::Key(key) => fx.extend(dialog_key(state, key, now)),
         }
         return fx;
+    }
+    if state.picker.is_some() {
+        return picker_key(state, key);
+    }
+    if ctrl && key.code == KeyCode::Char('o') {
+        return open_picker(state, "");
     }
     if state.search.is_some() {
         return search_key(state, key);

@@ -788,6 +788,21 @@ impl Kernel for RealKernel {
         value["output"]["tail"].as_str().map(str::to_string)
     }
 
+    fn model_offers(&mut self) -> Option<String> {
+        let call = self.api.models().list_offers()?;
+        let mut out = self.api.owned_buffer();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe {
+            call(
+                self.runtime.raw,
+                view("{}"),
+                out.as_mut_ptr(),
+                error.as_mut_ptr(),
+            )
+        };
+        (status == raw::METASK_AGENTCORE_STATUS_OK).then(|| buffer_text(&out))
+    }
+
     fn cancel_agent(&mut self, id: &str) -> Result<(), String> {
         let call = self
             .api

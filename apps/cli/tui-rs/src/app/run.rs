@@ -92,6 +92,7 @@ where
         std::path::Path::new(&state.info.cwd),
         std::env::var_os("HOME").map(std::path::PathBuf::from),
     );
+    state.offer_in_use = kernel.current_offer();
     state.debug_keys = options.debug_keys;
     state.verbose = options.verbose;
     state.in_tmux = std::env::var_os("TMUX").is_some();
@@ -367,6 +368,11 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
         Effect::StopAgent { id, desc } => {
             let _ = kernel.cancel_agent(&id);
             return Some(Event::AgentStopped { desc });
+        }
+        Effect::LoadOffers => return Some(Event::Offers(kernel.model_offers())),
+        Effect::SelectOffer(commit) => {
+            let result = kernel.select_offer(&commit);
+            return Some(Event::ModelSelected { commit, result });
         }
         Effect::UpdatePermissionRules { places, session } => {
             let rules = super::settings::merged(&places, &session);

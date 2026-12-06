@@ -251,6 +251,10 @@ pub struct FakeKernel {
     pub rule_updates: Vec<super::PermissionRules>,
     pub agent_outputs: std::collections::HashMap<String, String>,
     pub cancelled: Vec<String>,
+    pub offers: Option<String>,
+    pub offer_in_use: Option<String>,
+    pub selections: Vec<crate::app::model_picker::Commit>,
+    pub refuse_selection: Option<String>,
     next_input_id: u64,
     adopted: u64,
 }
@@ -280,6 +284,10 @@ impl FakeKernel {
             rule_updates: Vec::new(),
             agent_outputs: std::collections::HashMap::new(),
             cancelled: Vec::new(),
+            offers: None,
+            offer_in_use: None,
+            selections: Vec::new(),
+            refuse_selection: None,
             next_input_id: 1,
             adopted: 0,
         };
@@ -568,6 +576,23 @@ impl Kernel for FakeKernel {
 
     fn cancel_agent(&mut self, id: &str) -> Result<(), String> {
         self.cancelled.push(id.to_string());
+        Ok(())
+    }
+
+    fn model_offers(&mut self) -> Option<String> {
+        self.offers.clone()
+    }
+
+    fn current_offer(&self) -> Option<String> {
+        self.offer_in_use.clone()
+    }
+
+    fn select_offer(&mut self, commit: &crate::app::model_picker::Commit) -> Result<(), String> {
+        if let Some(why) = &self.refuse_selection {
+            return Err(why.clone());
+        }
+        self.selections.push(commit.clone());
+        self.offer_in_use = Some(commit.offer_id.clone());
         Ok(())
     }
 

@@ -162,4 +162,13 @@ pub trait Kernel {
     fn set_permission_mode(&mut self, _mode: &str) -> Result<(), String> {
         Err("Unsupported".to_string())
     }
+    fn model_offers(&mut self) -> Option<String> {
+        None
+    }
+    fn current_offer(&self) -> Option<String> {
+        None
+    }
+    fn select_offer(&mut self, _commit: &crate::app::model_picker::Commit) -> Result<(), String> {
+        Err("Unsupported".to_string())
+    }
 }

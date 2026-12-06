@@ -2,6 +2,7 @@ pub mod agents;
 pub mod color;
 pub mod dialog;
 pub mod hyperlink;
+pub mod model_picker;
 pub mod panel;
 pub mod theme;
 
@@ -45,11 +46,21 @@ pub struct Areas {
     pub dialog: Rect,
 }
 
+pub fn overlay_lines(state: &UiState, width: u16) -> Option<Vec<Line<'static>>> {
+    if state.dialog.is_some() {
+        return Some(dialog::lines(state, width));
+    }
+    state
+        .picker
+        .as_ref()
+        .map(|picker| model_picker::lines(picker, width))
+}
+
 pub fn layout(state: &UiState) -> Areas {
     let width = state.width;
     let height = state.height;
-    if state.dialog.is_some() {
-        let lines = dialog::lines(state, width).len() as u16;
+    if let Some(overlay) = overlay_lines(state, width) {
+        let lines = overlay.len() as u16;
         let dialog_h = lines.min(height.saturating_sub(1));
         let transcript_h = height - dialog_h;
         let empty = Rect::new(0, transcript_h, width, 0);
@@ -123,8 +134,7 @@ fn render_body(state: &UiState, frame: &mut Frame) {
     let areas = layout(state);
     let buf = frame.buffer_mut();
     render_transcript(state, areas.transcript.intersection(area), buf);
-    if state.dialog.is_some() {
-        let lines = dialog::lines(state, state.width);
+    if let Some(lines) = overlay_lines(state, state.width) {
         draw_lines(buf, areas.dialog.intersection(area), &lines);
         return;
     }

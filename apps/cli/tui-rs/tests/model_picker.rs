@@ -1,0 +1,494 @@
+mod common;
+
+use common::Driver;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyModifiers;
+use metacodes_tui::app::Event;
+use metacodes_tui::app::model_picker::Key;
+use metacodes_tui::app::model_picker::Outcome;
+use metacodes_tui::app::model_picker::Picker;
+use metacodes_tui::app::model_picker::Row;
+use metacodes_tui::app::model_picker::Scope;
+use metacodes_tui::app::model_picker::matches;
+use metacodes_tui::app::model_picker::nearest_level;
+use metacodes_tui::app::model_picker::parse_offers;
+use metacodes_tui::transcript::CellKind;
+use metacodes_tui::view;
+
+const SEVEN: &str = r#"[{"id":"reasoning_effort","label":"Reasoning effort","kind":"enumeration","values":["none","minimal","low","medium","high","xhigh","max"]}]"#;
+const FOUR: &str = r#"[{"id":"reasoning_effort","label":"Reasoning effort","kind":"enumeration","values":["low","medium","high","max"],"warning":"max costs more"}]"#;
+
+fn offer(
+    id: &str,
+    provider: &str,
+    channel: &str,
+    model: &str,
+    name: &str,
+    controls: &str,
+) -> String {
+    format!(
+        r#"{{"offer_id":"{id}","offer_revision":3,"provider":"{provider}","channel":"{channel}","model":"{model}","display_name":"{name}","protocol":"openai_chat","region":"{channel}","limits":{{"context_window":200000}},"controls":{controls}}}"#
+    )
+}
+
+fn catalog() -> String {
+    let offers = [
+        offer(
+            "o1",
+            "openrouter",
+            "main",
+            "google/gemini-3",
+            "Gemini 3",
+            "[]",
+        ),
+        offer(
+            "o2",
+            "openrouter",
+            "main",
+            "deepseek/v4",
+            "DeepSeek V4",
+            FOUR,
+        ),
+        offer("m1", "metask", "cn", "glm-5", "GLM-5", SEVEN),
+        offer("m2", "metask", "global", "glm-5", "GLM-5", SEVEN),
+        offer(
+            "m3",
+            "metask",
+            "cn",
+            "claude-sonnet-5",
+            "Claude Sonnet 5",
+            FOUR,
+        ),
+    ];
+    format!(r#"{{"offers":[{}]}}"#, offers.join(","))
+}
+
+fn picker(current: Option<&str>) -> Picker {
+    let mut p = Picker::open(current.map(str::to_string), None);
+    p.adopt(Some(parse_offers(&catalog())));
+    p
+}
+
+fn labels(p: &Picker) -> Vec<String> {
+    labels_long(p)
+}
+
+fn text(lines: &[ratatui::text::Line<'_>]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+        .collect()
+}
+
+fn key(code: KeyCode) -> Event {
+    Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+#[test]
+fn models_group_by_canonical_id_under_their_provider_with_the_one_in_use_first() {
+    let p = picker(Some("m2"));
+    assert_eq!(
+        labels(&p),
+        vec![
+            "# metask",
+            "GLM-5 x2",
+            "  - cn",
+            "  - global",
+            "Claude Sonnet 5 x1",
+            "# openrouter",
+            "Gemini 3 x1",
+            "DeepSeek V4 x1",
+        ]
+    );
+    assert_eq!(p.cursor, 1, "the picker opens on the model in use");
+    assert_eq!(
+        p.focused_offer().unwrap().offer_id,
+        "m2",
+        "Enter keeps the route in use"
+    );
+}
+
+#[test]
+fn the_cursor_skips_headings_and_lists_routes_only_for_the_model_it_is_on() {
+    let mut p = picker(None);
+    assert_eq!(labels(&p)[1], "Gemini 3 x1");
+    assert_eq!(p.cursor, 1);
+    assert_eq!(p.on_key(Key::Down), Outcome::Redraw);
+    assert_eq!(p.on_key(Key::Down), Outcome::Redraw);
+    assert_eq!(labels(&p)[p.cursor], "GLM-5 x2");
+    assert_eq!(labels(&p)[p.cursor + 1], "  - cn");
+    p.on_key(Key::Down);
+    assert_eq!(labels(&p)[p.cursor], "  - cn");
+    p.on_key(Key::Down);
+    p.on_key(Key::Down);
+    assert_eq!(labels(&p)[p.cursor], "Claude Sonnet 5 x1");
+    assert!(
+        !labels(&p).iter().any(|l| l.starts_with("  - ")),
+        "{:?}",
+        labels(&p)
+    );
+    p.on_key(Key::Down);
+    assert_eq!(
+        labels(&p)[p.cursor],
+        "Gemini 3 x1",
+        "the list wraps past the last row"
+    );
+    p.on_key(Key::End);
+    assert_eq!(labels(&p)[p.cursor], "Claude Sonnet 5 x1");
+    p.on_key(Key::Home);
+    assert_eq!(labels(&p)[p.cursor], "Gemini 3 x1");
+}
+
+#[test]
+fn typing_filters_whole_matches_first_and_esc_clears_before_closing() {
+    let mut p = picker(Some("o1"));
+    for c in "glm".chars() {
+        p.on_key(Key::Char(c));
+    }
+    assert_eq!(
+        labels(&p),
+        vec![
+            "# metask",
+            "GLM-5 x2",
+            "  - cn",
+            "  - global",
+            "# openrouter",
+            "Gemini 3 x1"
+        ],
+        "google/gemini holds g, l, m in order and comes after the whole match"
+    );
+    p.on_key(Key::Backspace);
+    p.on_key(Key::Backspace);
+    p.on_key(Key::Char('e'));
+    let shown = labels(&p);
+    assert_eq!(shown[0], "# openrouter", "{shown:?}");
+    assert_eq!(p.on_key(Key::Escape), Outcome::Redraw);
+    assert!(p.filter.is_empty());
+    assert_eq!(p.on_key(Key::Escape), Outcome::Closed);
+    assert!(matches("g46", "GLM-4.6"));
+    assert!(!matches("x", "GLM"));
+}
+
+#[test]
+fn arrows_walk_the_reasoning_level_and_routes_show_the_nearest_they_take() {
+    let mut p = picker(Some("m1"));
+    let spec = p.focused_offer().unwrap().controls[0].clone();
+    assert_eq!(
+        p.effective_value(&spec),
+        None,
+        "unset sits before the first value"
+    );
+    assert_eq!(p.on_key(Key::Left), Outcome::Ignored);
+    for _ in 0..6 {
+        p.on_key(Key::Right);
+    }
+    assert_eq!(p.effective_value(&spec), Some("xhigh"));
+    p.on_key(Key::Down);
+    p.on_key(Key::Down);
+    p.on_key(Key::Down);
+    let sonnet = p.focused_offer().unwrap().clone();
+    assert_eq!(sonnet.display_name, "Claude Sonnet 5");
+    assert_eq!(
+        p.effective_value(&sonnet.controls[0]),
+        Some("max"),
+        "xhigh and max are one level"
+    );
+    assert_eq!(p.wanted_instead(&sonnet.controls[0]), None);
+    let lines = text(&view::model_picker::lines(&p, 120));
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.ends_with("[max]  ←/→  max costs more")),
+        "{lines:#?}"
+    );
+    let Outcome::Commit(commit) = p.on_key(Key::Enter) else {
+        panic!("enter commits");
+    };
+    assert_eq!(commit.offer_id, "m3");
+    assert_eq!(commit.revision, 3);
+    assert_eq!(
+        commit.controls,
+        vec![("reasoning_effort".into(), "max".into())]
+    );
+    let four = vec![
+        "low".to_string(),
+        "medium".into(),
+        "high".into(),
+        "max".into(),
+    ];
+    assert_eq!(nearest_level(&four, "minimal"), Some("low"));
+    assert_eq!(nearest_level(&four, "none"), Some("low"));
+    let gap = vec!["low".to_string(), "high".into()];
+    assert_eq!(
+        nearest_level(&gap, "medium"),
+        Some("low"),
+        "a tie goes to the lower level"
+    );
+}
+
+#[test]
+fn tab_cycles_the_scope_and_the_header_shows_it() {
+    let mut p = picker(None);
+    assert_eq!(p.scope, Scope::Session);
+    let header = text(&view::model_picker::lines(&p, 100))[0].clone();
+    assert!(header.starts_with("  Model"), "{header}");
+    assert!(
+        header.ends_with("apply to  [this session]  from now on  this turn   tab"),
+        "{header}"
+    );
+    assert_eq!(header.chars().count(), 99);
+    p.on_key(Key::CycleScope);
+    assert_eq!(p.scope, Scope::Global);
+    p.on_key(Key::CycleScope);
+    assert_eq!(p.scope, Scope::Once);
+    let narrow = text(&view::model_picker::lines(&p, 40))[0].clone();
+    assert!(narrow.ends_with("[this turn] · tab"), "{narrow}");
+    p.on_key(Key::CycleScope);
+    assert_eq!(p.scope, Scope::Session);
+}
+
+#[test]
+fn the_picker_draws_rows_controls_and_keys() {
+    let mut p = picker(Some("m1"));
+    p.on_key(Key::Right);
+    p.on_key(Key::Right);
+    p.on_key(Key::Right);
+    let lines = text(&view::model_picker::lines(&p, 80));
+    assert_eq!(lines[1], "  metask · billed to your metask account");
+    assert!(lines[2].starts_with("  >* GLM-5"), "{lines:#?}");
+    assert!(lines[2].ends_with("200K   2 routes"), "{lines:#?}");
+    assert!(lines[3].starts_with("   *   ├ cn"), "{lines:#?}");
+    assert!(
+        lines[3].ends_with("OpenAI Chat API · cn   preferred"),
+        "{lines:#?}"
+    );
+    assert!(lines[4].starts_with("       └ global"), "{lines:#?}");
+    let controls = lines
+        .iter()
+        .position(|l| l.starts_with("  Reasoning effort"))
+        .unwrap();
+    assert!(
+        lines[controls].contains("default   none   minimal  [low]"),
+        "{lines:#?}"
+    );
+    let keys = &lines[lines.len() - 2];
+    assert_eq!(
+        keys,
+        "  enter apply · ←/→ reasoning · tab scope · type to filter · esc cancel"
+    );
+    assert_eq!(
+        lines.last().unwrap(),
+        "  a change during a reply takes effect on the next turn"
+    );
+}
+
+#[test]
+fn a_long_list_pages_and_says_where_the_cursor_is() {
+    let mut p = picker(None);
+    p.set_page_rows(4);
+    let lines = text(&view::model_picker::lines(&p, 80));
+    assert!(
+        lines.iter().any(|l| l == "  [1/4] · type to filter"),
+        "{lines:#?}"
+    );
+    p.on_key(Key::PageDown);
+    assert_eq!(labels(&p)[p.cursor], "GLM-5 x2");
+    assert!(p.window_top > 0);
+    let lines = text(&view::model_picker::lines(&p, 80));
+    assert!(
+        lines.iter().any(|l| l == "  [3/6] · type to filter"),
+        "{lines:#?}"
+    );
+}
+
+#[test]
+fn ctrl_o_opens_the_picker_mid_reply_and_a_commit_takes_the_next_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("user go\nassistant working\nend\n", 80, 30, dir.path());
+    d.kernel.offers = Some(catalog());
+    d.kernel.offer_in_use = Some("o1".into());
+    d.state.offer_in_use = Some("o1".into());
+    d.advance(2);
+    assert!(d.state.is_generating());
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('o'),
+        KeyModifiers::CONTROL,
+    )));
+    let p = d.state.picker.as_ref().expect("open");
+    assert_eq!(p.focused_offer().unwrap().offer_id, "o1");
+    let overlay = text(&view::overlay_lines(&d.state, 80).unwrap());
+    assert!(overlay[0].starts_with("  Model"));
+    d.event(key(KeyCode::Esc));
+    assert!(d.state.picker.is_none(), "Esc closes the picker");
+    assert!(
+        d.state.is_generating(),
+        "Esc in the picker does not interrupt"
+    );
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('o'),
+        KeyModifiers::CONTROL,
+    )));
+    d.event(Event::Paste("deep".into()));
+    d.event(key(KeyCode::Tab));
+    d.event(key(KeyCode::Enter));
+    assert!(d.state.picker.is_none());
+    assert_eq!(d.kernel.selections.len(), 1);
+    assert_eq!(d.kernel.selections[0].offer_id, "o2");
+    assert_eq!(d.kernel.selections[0].scope, Scope::Global);
+    assert_eq!(d.state.offer_in_use.as_deref(), Some("o2"));
+    let last = d.state.transcript.cells().last().unwrap();
+    assert_eq!(last.kind, CellKind::Notice);
+    assert_eq!(last.text, "switched to DeepSeek V4 from now on");
+    assert!(d.state.is_generating());
+}
+
+#[test]
+fn slash_model_opens_the_picker_with_its_argument_as_the_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 80, 30, dir.path());
+    d.kernel.offers = Some(catalog());
+    d.event(Event::Paste("/model sonnet".into()));
+    d.event(key(KeyCode::Enter));
+    let p = d.state.picker.as_ref().expect("open");
+    assert_eq!(p.filter, "sonnet");
+    assert_eq!(p.focused_offer().unwrap().offer_id, "m3");
+    d.kernel.refuse_selection = Some("NoCredential".into());
+    d.event(key(KeyCode::Enter));
+    let p = d
+        .state
+        .picker
+        .as_ref()
+        .expect("a refused switch keeps the picker open");
+    assert_eq!(
+        p.notice.as_deref(),
+        Some("switch failed (NoCredential); the previous route is still active")
+    );
+    let overlay = text(&view::overlay_lines(&d.state, 80).unwrap());
+    assert!(overlay[1].starts_with("  switch failed"), "{overlay:#?}");
+}
+
+#[test]
+fn an_unreadable_list_says_so() {
+    let mut p = Picker::open(None, None);
+    let lines = text(&view::model_picker::lines(&p, 80));
+    assert!(lines[0].starts_with("  Model (loading)"), "{lines:#?}");
+    p.adopt(None);
+    let lines = text(&view::model_picker::lines(&p, 80));
+    assert!(
+        lines[0].starts_with("  Model (catalog unavailable)"),
+        "{lines:#?}"
+    );
+    assert_eq!(lines[1], "  the model list could not be read");
+    assert_eq!(lines[2], "  esc cancel");
+}
+
+fn long_catalog() -> String {
+    let mut offers = vec![offer("m1", "metask", "cn", "glm-5", "GLM-5", SEVEN)];
+    offers.push(offer(
+        "r0",
+        "openrouter",
+        "main",
+        "~anthropic/claude-latest",
+        "Anthropic: Claude (latest)",
+        "[]",
+    ));
+    for i in 0..44 {
+        let vendor = if i % 2 == 0 { "zhipu" } else { "anthropic" };
+        offers.push(offer(
+            &format!("r{}", i + 1),
+            "openrouter",
+            "main",
+            &format!("{vendor}/m{i}"),
+            &format!("M{i}"),
+            "[]",
+        ));
+    }
+    format!(r#"{{"offers":[{}]}}"#, offers.join(","))
+}
+
+#[test]
+fn a_long_list_folds_behind_all_models_and_esc_closes_it_first() {
+    let mut p = Picker::open(Some("m1".into()), None);
+    p.set_page_rows(50);
+    p.adopt(Some(parse_offers(&long_catalog())));
+    let shown = labels_long(&p);
+    assert_eq!(
+        shown[..4],
+        [
+            "# metask",
+            "GLM-5 x1",
+            "# openrouter",
+            "Anthropic: Claude (latest) x1"
+        ]
+    );
+    assert_eq!(shown[4], "more 44 closed");
+    assert_eq!(shown.len(), 5);
+    p.on_key(Key::End);
+    assert_eq!(shown[p.cursor], "more 44 closed");
+    let lines = text(&view::model_picker::lines(&p, 80));
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("All models · 44 more · enter to show")),
+        "{lines:#?}"
+    );
+    p.on_key(Key::Enter);
+    let open = labels_long(&p);
+    assert_eq!(open[4], "more 44 open");
+    assert_eq!(open[5], "vendor anthropic");
+    assert_eq!(open[6], "M1 x1");
+    assert!(open.contains(&"vendor zhipu".to_string()));
+    assert_eq!(open.len(), 5 + 2 + 44);
+    p.on_key(Key::Down);
+    assert_eq!(open[p.cursor], "M1 x1", "the cursor steps over vendor rows");
+    assert_eq!(p.on_key(Key::Escape), Outcome::Redraw);
+    assert_eq!(labels_long(&p).len(), 5);
+    assert_eq!(labels_long(&p)[p.cursor], "more 44 closed");
+    assert_eq!(p.on_key(Key::Escape), Outcome::Closed);
+}
+
+#[test]
+fn a_scrolled_window_keeps_its_provider_heading_on_top() {
+    let mut p = Picker::open(Some("m1".into()), None);
+    p.set_page_rows(6);
+    p.adopt(Some(parse_offers(&long_catalog())));
+    p.on_key(Key::End);
+    assert_eq!(p.on_key(Key::Enter), Outcome::Redraw);
+    p.on_key(Key::End);
+    let lines = text(&view::model_picker::lines(&p, 80));
+    assert_eq!(
+        lines[1], "  openrouter · billed to your openrouter account",
+        "{lines:#?}"
+    );
+}
+
+fn labels_long(p: &Picker) -> Vec<String> {
+    p.rows()
+        .iter()
+        .map(|row| match row {
+            Row::Heading { offer } => format!("# {}", p.offers[*offer].provider),
+            Row::Model { offer, count, .. } => {
+                format!("{} x{count}", p.offers[*offer].display_name)
+            }
+            Row::Route { offer, .. } => format!("  - {}", p.offers[*offer].channel),
+            Row::More { hidden, open, .. } => {
+                format!("more {hidden} {}", if *open { "open" } else { "closed" })
+            }
+            Row::Vendor { offer } => format!(
+                "vendor {}",
+                p.offers[*offer].model.split('/').next().unwrap_or("")
+            ),
+        })
+        .collect()
+}
+
+#[test]
+fn a_window_reads_as_people_say_it() {
+    use view::model_picker::compact_tokens;
+    assert_eq!(compact_tokens(1_048_576), "1M");
+    assert_eq!(compact_tokens(1_050_000), "1.1M");
+    assert_eq!(compact_tokens(200_000), "200K");
+    assert_eq!(compact_tokens(128_000), "128K");
+    assert_eq!(compact_tokens(512), "512");
+}

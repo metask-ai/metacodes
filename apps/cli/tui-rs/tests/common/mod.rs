@@ -571,6 +571,26 @@ impl Driver {
                     );
                     self.apply(fx);
                 }
+                Effect::LoadOffers => {
+                    let json = self.kernel.model_offers();
+                    let now = self.state.clock;
+                    let fx = metacodes_tui::app::dispatch(
+                        &mut self.state,
+                        metacodes_tui::app::Event::Offers(json),
+                        now,
+                    );
+                    self.apply(fx);
+                }
+                Effect::SelectOffer(commit) => {
+                    let result = self.kernel.select_offer(&commit);
+                    let now = self.state.clock;
+                    let fx = metacodes_tui::app::dispatch(
+                        &mut self.state,
+                        metacodes_tui::app::Event::ModelSelected { commit, result },
+                        now,
+                    );
+                    self.apply(fx);
+                }
                 Effect::StopAgent { id, desc } => {
                     let _ = self.kernel.cancel_agent(&id);
                     let now = self.state.clock;

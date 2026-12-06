@@ -1,6 +1,7 @@
 mod clear;
 mod cost;
 mod exit;
+mod model;
 
 use crate::app::Effect;
 use crate::app::UiState;
@@ -13,7 +14,7 @@ pub struct Command {
     pub run: fn(&mut UiState, &str) -> Vec<Effect>,
 }
 
-pub const REGISTRY: &[Command] = &[clear::COMMAND, cost::COMMAND, exit::COMMAND];
+pub const REGISTRY: &[Command] = &[clear::COMMAND, cost::COMMAND, exit::COMMAND, model::COMMAND];
 
 pub fn find(name: &str) -> Option<&'static Command> {
     REGISTRY.iter().find(|c| c.name == name)
