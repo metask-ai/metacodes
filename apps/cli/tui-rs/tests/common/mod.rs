@@ -369,11 +369,15 @@ impl Session {
     pub fn input_rows(&self) -> (usize, usize) {
         let lines = self.lines();
         let h = lines.len();
-        let mut top = h - 3;
+        let mut bottom = h - 2;
+        while bottom > 0 && !lines[bottom].starts_with("──") {
+            bottom -= 1;
+        }
+        let mut top = bottom.saturating_sub(1);
         while top > 0 && !lines[top].starts_with("──") {
             top -= 1;
         }
-        (top + 1, h - 2)
+        (top + 1, bottom)
     }
 
     pub fn draft_lines(&self) -> Vec<String> {
