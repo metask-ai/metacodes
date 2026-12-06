@@ -28,6 +28,8 @@ const KEYS: [&str; 6] = [
 
 struct FakeCatalog {
     default: Value,
+    renewal: Option<(PathBuf, String)>,
+    refreshed: usize,
 }
 
 fn providers_json(default: &Value) -> String {
@@ -134,6 +136,12 @@ impl Catalog for FakeCatalog {
 
     fn offers(&mut self, request: &str) -> Result<String, String> {
         let request: Value = serde_json::from_str(request).unwrap_or(Value::Null);
+        if request["refresh"] == true {
+            self.refreshed += 1;
+            if let Some((path, text)) = &self.renewal {
+                write(path, text);
+            }
+        }
         let offers: Vec<Value> = all_offers()
             .into_iter()
             .filter(|o| {
@@ -151,6 +159,7 @@ struct Case {
     env: Vec<(String, String)>,
     flags: Flags,
     default: Value,
+    renewal: Option<String>,
 }
 
 impl Case {
@@ -164,6 +173,7 @@ impl Case {
             env: Vec::new(),
             flags: Flags::default(),
             default: Value::Null,
+            renewal: None,
         }
     }
 
@@ -196,7 +206,16 @@ impl Case {
         self
     }
 
+    fn renewed_with(mut self, text: &str) -> Self {
+        self.renewal = Some(text.to_string());
+        self
+    }
+
     fn choose(&self) -> Result<Chosen, String> {
+        self.choose_counting().0
+    }
+
+    fn choose_counting(&self) -> (Result<Chosen, String>, usize) {
         let input = StartInput {
             state_root: self.state(),
             cwd: self.work(),
@@ -206,8 +225,14 @@ impl Case {
         };
         let mut catalog = FakeCatalog {
             default: self.default.clone(),
+            renewal: self
+                .renewal
+                .clone()
+                .map(|text| (self.state().join("oauth/metask.json"), text)),
+            refreshed: 0,
         };
-        choose(input, &mut catalog)
+        let chosen = choose(input, &mut catalog);
+        (chosen, catalog.refreshed)
     }
 
     fn chosen(&self) -> Chosen {
@@ -655,4 +680,35 @@ fn secrets_never_print() {
     no_key_in(&route.label());
     no_key_in(&route.model_line());
     assert!(route.set_route_request().expose().contains("sk-unit-flag"));
+}
+
+#[test]
+fn a_metask_session_about_to_expire_is_renewed_through_the_catalog_refresh() {
+    let stale = json!({"schema_version": 1, "access_token": "sk-unit-metask", "refresh_token": "r", "expires_at": 1_000_000 + 10, "gateway_url": "https://gw.example/"}).to_string();
+    let renewed = json!({"schema_version": 1, "access_token": "sk-unit-stored", "refresh_token": "r2", "expires_at": crate::route::start::now_seconds() + 3600, "gateway_url": "https://gw.example/"}).to_string();
+    let case = Case::new()
+        .state_file(".env", "DEEPSEEK_API_KEY=sk-unit-deepseek-file\n")
+        .state_file("oauth/metask.json", &stale)
+        .state_file("auth.json", r#"{"selected_model":"glm-5"}"#)
+        .renewed_with(&renewed);
+    let (chosen, refreshed) = case.choose_counting();
+    let chosen = chosen.expect("choose");
+    assert_eq!(refreshed, 1);
+    assert_eq!(chosen.decision, Decision::MetaskSession);
+    assert_eq!(
+        bound(&chosen),
+        ("metask", "glm-5", "sk-unit-stored", Origin::Metask)
+    );
+    no_key_in(&format!("{chosen:?}"));
+
+    let case = Case::new()
+        .state_file(".env", "DEEPSEEK_API_KEY=sk-unit-deepseek-file\n")
+        .state_file("oauth/metask.json", &stale)
+        .state_file("auth.json", r#"{"selected_model":"glm-5"}"#);
+    let (chosen, refreshed) = case.choose_counting();
+    let chosen = chosen.expect("choose");
+    assert_eq!(refreshed, 1);
+    assert_eq!(chosen.decision, Decision::MetaskSession);
+    assert!(chosen.route.is_none(), "{chosen:?}");
+    no_key_in(&format!("{chosen:?}"));
 }
