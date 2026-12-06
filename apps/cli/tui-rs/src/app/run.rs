@@ -83,11 +83,10 @@ where
     let sink: KernelSink = Arc::new(move |msg| {
         let _ = kernel_tx.send(Incoming::Kernel(msg));
     });
-    let mut kernel = make_kernel(sink).map_err(io::Error::other)?;
-
     let stdin_tty = io::stdin().is_terminal();
     let term_name = std::env::var("TERM").ok();
     if !super::lines::draws_tui(stdin_tty, term_name.as_deref()) {
+        let kernel = make_kernel(sink).map_err(io::Error::other)?;
         return run_line_mode(kernel, &options, rx, variant, cap, &mut suggestion);
     }
     let term_env = crate::term::env::TerminalEnv::from_process();
@@ -115,6 +114,7 @@ where
         Err(_) => {
             crate::term::restore();
             let _ = crossterm::terminal::disable_raw_mode();
+            let kernel = make_kernel(sink).map_err(io::Error::other)?;
             return run_line_mode(kernel, &options, rx, variant, cap, &mut suggestion);
         }
     };
@@ -124,15 +124,26 @@ where
     let backend = Backend::new(BufWriter::with_capacity(64 * 1024, io::stdout()));
     let mut terminal = Terminal::new(backend)?;
     let settled = settle_variant(variant, guard.background());
-    let wordmark = play_startup_splash(&mut terminal, &options, settled, cap)?;
     let size = terminal.size()?;
-    let mut state = prepare_state(
-        &mut kernel,
-        &options,
-        size.width,
-        size.height,
-        &mut suggestion,
+    let (wordmark, started) = alongside(
+        |stop| play_startup_splash(&mut terminal, &options, settled, cap, stop),
+        || {
+            let mut kernel = make_kernel(sink)?;
+            let state = prepare_state(
+                &mut kernel,
+                &options,
+                size.width,
+                size.height,
+                &mut suggestion,
+            );
+            Ok::<_, String>((kernel, state))
+        },
     );
+    let (mut kernel, mut state) = started.map_err(io::Error::other)?;
+    let wordmark = wordmark?;
+    let settled_size = terminal.size()?;
+    state.width = settled_size.width;
+    state.height = settled_size.height;
     state.theme = crate::view::theme::Theme::new(settled, cap);
     if let Some(lines) = wordmark {
         state
@@ -450,11 +461,35 @@ fn run_line_mode<K: Kernel>(
     Ok(())
 }
 
+pub fn alongside<S, R, E>(
+    splash: impl FnOnce(Arc<std::sync::atomic::AtomicBool>) -> S + Send,
+    start: impl FnOnce() -> Result<R, E>,
+) -> (S, Result<R, E>)
+where
+    S: Send,
+{
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let for_splash = stop.clone();
+    std::thread::scope(|scope| {
+        let playing = scope.spawn(move || splash(for_splash));
+        let started = start();
+        if started.is_err() {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let shown = match playing.join() {
+            Ok(shown) => shown,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
+        (shown, started)
+    })
+}
+
 fn play_startup_splash(
     terminal: &mut Terminal<Backend>,
     options: &RunOptions,
     variant: crate::view::theme::Variant,
     cap: crate::view::color::ColorCapability,
+    stop: Arc<std::sync::atomic::AtomicBool>,
 ) -> io::Result<Option<Vec<ratatui::text::Line<'static>>>> {
     use crate::view::splash;
     let gate = splash::Gate {
@@ -484,7 +519,7 @@ fn play_startup_splash(
         layout,
         splash::style_for(variant, cap),
         seed,
-        &mut super::splash_play::RealClock::new(),
+        &mut super::splash_play::RealClock::stoppable(stop),
     )?;
     Ok(lines)
 }

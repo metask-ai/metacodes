@@ -35,13 +35,28 @@ pub trait Clock {
 
 pub struct RealClock {
     start: Instant,
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl RealClock {
     pub fn new() -> Self {
         Self {
             start: Instant::now(),
+            stop: None,
         }
+    }
+
+    pub fn stoppable(stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            start: Instant::now(),
+            stop: Some(stop),
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop
+            .as_ref()
+            .is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst))
     }
 }
 
@@ -57,8 +72,11 @@ impl Clock for RealClock {
     }
 
     fn wait_key(&mut self, until: Duration) -> bool {
+        if self.stopped() {
+            return true;
+        }
         let left = until.saturating_sub(self.start.elapsed());
-        stdin_readable(left)
+        stdin_readable(left) || self.stopped()
     }
 
     fn size(&mut self) -> Option<(u16, u16)> {
