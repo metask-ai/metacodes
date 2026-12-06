@@ -32,6 +32,7 @@ pub enum Step {
     Tool(String, Value),
     Tools(Vec<(String, Value)>),
     Json(String),
+    LateJson(std::time::Duration, String),
     Stall(String),
     Status(u16, String),
     Cut(String),
@@ -138,6 +139,16 @@ fn serve(
                 write_sse(&mut writer, &tool_events(index, &[(name, input)]))
             }
             Step::Tools(calls) => write_sse(&mut writer, &tool_events(index, &calls)),
+            Step::LateJson(delay, body) => {
+                std::thread::sleep(delay);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = writer.write_all(head.as_bytes());
+                let _ = writer.write_all(body.as_bytes());
+                let _ = writer.flush();
+            }
             Step::Json(body) => {
                 let head = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
@@ -472,7 +483,7 @@ pub fn config(sandbox: &Sandbox, provider: &MockProvider) -> RealConfig {
         provider.url.clone(),
         "mock-model".into(),
     );
-    cfg.api_key = "test-key".into();
+    cfg.api_key = metacodes_tui::route::Secret::new("test-key");
     cfg
 }
 

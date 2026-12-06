@@ -352,8 +352,11 @@ fn run_kernel(args: Args) -> ExitCode {
         args.verbose,
         std::io::IsTerminal::is_terminal(&std::io::stderr()),
     );
+    let install = metacodes_tui::kernel::install_dir();
+    config.install_layout = install.is_some();
     config.kg_service = metacodes_tui::kernel::real::kg_service(
         std::env::var_os(metacodes_tui::kernel::CLI_BIN_ENV),
+        install.as_deref(),
         std::env::var_os("PATH"),
     );
     let refused = std::cell::Cell::new(false);

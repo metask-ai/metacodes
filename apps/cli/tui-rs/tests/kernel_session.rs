@@ -342,17 +342,38 @@ fn the_kg_service_is_found_by_name_on_the_path_or_by_absolute_path() {
     let program = dir.path().join("metacodes");
     std::fs::write(&program, "").unwrap();
     let path = std::env::join_paths([dir.path()]).unwrap();
-    assert_eq!(kg_service(None, Some(path.clone())), Some(program.clone()));
     assert_eq!(
-        kg_service(Some(program.clone().into_os_string()), None),
+        kg_service(None, None, Some(path.clone())),
         Some(program.clone())
     );
     assert_eq!(
-        kg_service(Some("bin/metacodes".into()), Some(path.clone())),
+        kg_service(Some(program.clone().into_os_string()), None, None),
+        Some(program.clone())
+    );
+    assert_eq!(
+        kg_service(Some("bin/metacodes".into()), None, Some(path.clone())),
         None
     );
-    assert_eq!(kg_service(Some("absent".into()), Some(path)), None);
-    assert_eq!(kg_service(None, None), None);
+    assert_eq!(
+        kg_service(Some("absent".into()), None, Some(path.clone())),
+        None
+    );
+    assert_eq!(kg_service(None, None, None), None);
+    let install = tempfile::tempdir().unwrap();
+    let beside = install.path().join("metacodes");
+    std::fs::write(&beside, "").unwrap();
+    assert_eq!(
+        kg_service(None, Some(install.path()), Some(path.clone())),
+        Some(beside.clone())
+    );
+    assert_eq!(
+        kg_service(
+            Some(program.clone().into_os_string()),
+            Some(install.path()),
+            Some(path)
+        ),
+        Some(program)
+    );
 }
 
 #[test]

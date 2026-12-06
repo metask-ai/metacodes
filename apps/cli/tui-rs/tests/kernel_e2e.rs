@@ -223,6 +223,10 @@ fn clear_starts_a_new_kernel_session() {
 }
 
 fn bin_layout(with_rg: bool) -> (tempfile::TempDir, String) {
+    bin_layout_with(with_rg, false)
+}
+
+fn bin_layout_with(with_rg: bool, with_cli: bool) -> (tempfile::TempDir, String) {
     let layout = tempfile::tempdir().expect("layout");
     let bin = layout.path().join("bin");
     std::fs::create_dir_all(&bin).expect("bin");
@@ -235,6 +239,9 @@ fn bin_layout(with_rg: bool) -> (tempfile::TempDir, String) {
     }
     for tool in tools {
         std::fs::copy(bundle.join(tool), bin.join(tool)).expect("copy tool");
+    }
+    if with_cli {
+        executable(&bin.join("metacodes"), "#!/bin/sh\nexit 0\n");
     }
     (layout, program.display().to_string())
 }
@@ -306,4 +313,61 @@ fn without_rg_beside_it_the_start_names_the_missing_ripgrep() {
         "{err}"
     );
     assert!(provider.bodies().is_empty());
+}
+
+fn executable(path: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, body).expect("write");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+fn grep_with_an_old_rg_on_path(with_cli: bool) -> String {
+    let (_layout, program) = bin_layout_with(true, with_cli);
+    let old = tempfile::tempdir().expect("old rg");
+    executable(
+        &old.path().join("rg"),
+        "#!/bin/sh\necho 'old-rg-was-used' >&2\nexit 2\n",
+    );
+    let state = tempfile::tempdir().expect("state");
+    let dir = tempfile::tempdir().expect("workspace");
+    let workspace = dir.path().canonicalize().expect("canonical");
+    std::fs::write(workspace.join("hay.txt"), "needle-in-hay\n").expect("hay");
+    let provider = MockProvider::start(vec![
+        Step::Tool(
+            "Grep".into(),
+            json!({"pattern": "needle-in-hay", "path": workspace.display().to_string()}),
+        ),
+        Step::Text("找完了。".into()),
+    ]);
+    let mut spec = kernel_spawn(&provider, state.path(), None);
+    spec.program = &program;
+    spec.env = vec![
+        (MARKS_ENV.to_string(), "1".to_string()),
+        (
+            "PATH".to_string(),
+            format!("{}:{}", old.path().display(), kernel_support::SYSTEM_PATH),
+        ),
+    ];
+    let mut s = Session::start(spec, dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    s.send_slowly(&[b"g", b"o"]);
+    s.wait_for("draft", |s| s.draft_lines().concat() == "go");
+    s.send(ENTER);
+    s.wait_for("final answer", |s| screen_has(s, "⏺ 找完了。"));
+    s.wait_for("run ended", |s| s.status().contains("input"));
+    quit(&mut s);
+    provider.bodies()[1]["messages"].to_string()
+}
+
+#[test]
+fn installed_beside_metacodes_the_bundled_rg_beats_an_old_one_on_path() {
+    let sent = grep_with_an_old_rg_on_path(true);
+    assert!(sent.contains("hay.txt"), "{sent}");
+    assert!(!sent.contains("old-rg-was-used"), "{sent}");
+}
+
+#[test]
+fn a_development_build_takes_the_rg_on_path_first() {
+    let sent = grep_with_an_old_rg_on_path(false);
+    assert!(!sent.contains("hay.txt"), "{sent}");
 }

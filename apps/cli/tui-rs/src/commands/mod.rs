@@ -133,8 +133,10 @@ pub fn dispatch(state: &mut UiState, line: &str) -> Option<Vec<Effect>> {
 
 fn reaches_model(verb: &str, args: &str) -> bool {
     match verb {
-        "retry" | "init" | "commit" | "review" => true,
+        "retry" | "init" | "commit" | "review" | "compact" => true,
         "edit" => !args.is_empty(),
+        "goal" => args.trim_start().starts_with("run"),
+        "loop" => args.trim_start().starts_with("on"),
         _ => false,
     }
 }

@@ -250,6 +250,7 @@ pub struct Picker {
     pub scope: Scope,
     pub notice: Option<String>,
     pub failure: Option<String>,
+    pub receipt_on_cancel: bool,
     expanded: Option<(String, String)>,
     open_route: Option<String>,
     open_more: Option<String>,

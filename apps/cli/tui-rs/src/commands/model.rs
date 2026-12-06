@@ -10,5 +10,9 @@ pub const COMMAND: Command = Command {
 };
 
 fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
-    crate::app::open_picker(state, args)
+    let fx = crate::app::open_picker(state, args);
+    if let Some(picker) = &mut state.picker {
+        picker.receipt_on_cancel = true;
+    }
+    fx
 }

@@ -231,6 +231,49 @@ fn a_flag_route_beats_every_key_and_sends_the_flag_key_and_model() {
     });
 }
 
+fn started_on_the_work_preset() -> Started {
+    let mut boot = Boot::new()
+        .aimed_at_mock()
+        .env("METASK_API_KEY", "sk-shell-metask-2222")
+        .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+        .file(
+            "config.json",
+            &json!({"presets": {"work": {
+                "target": {"kind": "auto_route", "selector": "deepseek/deepseek-flash"},
+                "controls": {"reasoning_effort": {"text": "high"}}
+            }}})
+            .to_string(),
+        );
+    boot.flags.preset = Some("work".into());
+    boot.start()
+}
+
+#[test]
+fn choosing_a_model_in_the_picker_drops_the_start_preset() {
+    locked(|| {
+        let mut s = started_on_the_work_preset();
+        assert_eq!(
+            s.kernel().session_info().preset.as_deref(),
+            Some("work (from --preset)")
+        );
+        let offer = s
+            .offers("deepseek")
+            .into_iter()
+            .find(|o| o["model"] == "deepseek-flash")
+            .expect("deepseek flash offer");
+        let commit = Commit {
+            offer_id: offer["offer_id"].as_str().unwrap().to_string(),
+            revision: offer["revision"].as_u64().unwrap_or(0),
+            display_name: "deepseek-flash".into(),
+            controls: Vec::new(),
+            scope: Scope::Session,
+            via: None,
+        };
+        s.kernel().select_offer(&commit).expect("select");
+        assert_eq!(s.kernel().session_info().preset, None);
+    });
+}
+
 #[test]
 fn a_preset_named_at_start_beats_the_metask_key() {
     locked(|| {
@@ -878,5 +921,43 @@ fn a_session_started_on_another_provider_lists_metask_after_the_background_refre
                 .iter()
                 .all(|h| !h.path.ends_with("/v1/models"))
         );
+    });
+}
+
+#[test]
+fn signing_out_of_metask_while_its_list_downloads_leaves_no_metask_models() {
+    locked(|| {
+        let gateway = MockProvider::start(vec![Step::LateJson(
+            std::time::Duration::from_secs(2),
+            GATEWAY_MODELS.into(),
+        )]);
+        let mut s = Boot::new()
+            .aimed_at_mock()
+            .env("METACODES_PROVIDER", "deepseek")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .file("oauth/metask.json", &signed_in_to(&gateway).to_string())
+            .start();
+        s.kernel().refresh_offers().expect("refresh");
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while model_list_requests(&gateway) == 0 {
+            assert!(Instant::now() < deadline, "the list download never started");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        s.kernel()
+            .call(&Call::Json(
+                Slot::AuthLogout,
+                json!({"provider": "metask"}).to_string(),
+            ))
+            .expect("logout");
+        s.inbox
+            .wait_for(|m| matches!(m, KernelMsg::OffersRefreshed(_)));
+        let downloaded: Vec<String> = s
+            .offers("metask")
+            .iter()
+            .filter_map(|o| o["model"].as_str())
+            .filter(|m| ["glm-5.3", "qwen4-max"].contains(m))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(downloaded, Vec::<String>::new());
     });
 }

@@ -309,6 +309,10 @@ pub fn next_continuation(state: &mut UiState) -> Vec<Effect> {
     if n == 0 || state.is_generating() || !state.queued.is_empty() {
         return Vec::new();
     }
+    if state.info.unbound.is_some() {
+        state.loop_remaining = None;
+        return crate::app::refuse_unbound(state, "").unwrap_or_default();
+    }
     let left = n - 1;
     state.loop_remaining = Some(left);
     state.transcript.push(

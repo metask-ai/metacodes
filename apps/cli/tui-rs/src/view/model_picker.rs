@@ -480,7 +480,7 @@ pub fn lines(picker: &Picker, width: u16, replying: bool) -> Vec<Line<'static>> 
         ));
     }
     let mut position = None;
-    if end < visible.len() || top > 0 {
+    {
         let mut at_row = 0;
         let mut total = 0;
         for (index, row) in visible.iter().enumerate() {
@@ -492,7 +492,9 @@ pub fn lines(picker: &Picker, width: u16, replying: bool) -> Vec<Line<'static>> 
                 at_row = total;
             }
         }
-        position = Some((at_row, total));
+        if total > 0 {
+            position = Some((at_row, total));
+        }
     }
     out.extend(control_lines(picker, cols));
     out.extend(footer(picker, true, cols, position, replying));

@@ -52,9 +52,18 @@ pub fn kernel_log(verbose: bool, stderr_is_terminal: bool) -> KernelLog {
 
 pub fn kg_service(
     named: Option<std::ffi::OsString>,
+    install: Option<&std::path::Path>,
     path: Option<std::ffi::OsString>,
 ) -> Option<PathBuf> {
-    let program = PathBuf::from(named.unwrap_or_else(|| "metacodes".into()));
+    if named.is_none()
+        && let Some(dir) = install
+    {
+        let beside = dir.join(super::CLI_PROGRAM);
+        if beside.is_file() {
+            return Some(beside);
+        }
+    }
+    let program = PathBuf::from(named.unwrap_or_else(|| super::CLI_PROGRAM.into()));
     if program.is_absolute() {
         return program.is_file().then_some(program);
     }
@@ -187,7 +196,7 @@ pub struct RealConfig {
     pub workspace_root: PathBuf,
     pub provider: Provider,
     pub base_url: String,
-    pub api_key: String,
+    pub api_key: crate::route::Secret,
     pub model: String,
     pub permission_mode: String,
     pub shell: ShellPolicy,
@@ -210,6 +219,7 @@ pub struct RealConfig {
     pub progress_updates: bool,
     pub kernel_log: KernelLog,
     pub kg_service: Option<PathBuf>,
+    pub install_layout: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -233,7 +243,7 @@ impl RealConfig {
             workspace_root,
             provider: Provider::Anthropic,
             base_url,
-            api_key: String::new(),
+            api_key: crate::route::Secret::default(),
             model,
             permission_mode: "default".into(),
             shell: ShellPolicy::Unrestricted,
@@ -256,6 +266,7 @@ impl RealConfig {
             progress_updates: false,
             kernel_log: KernelLog::Suppressed,
             kg_service: None,
+            install_layout: false,
         }
     }
 
@@ -296,6 +307,16 @@ impl RealConfig {
 }
 
 const UNBOUND_MODEL: &str = "unbound";
+pub const UNBOUND_BASE_URL: &str = "http://127.0.0.1:9/";
+pub const UNBOUND_REFUSAL: &str = "No model is set up: /login, or configure .env";
+
+pub fn session_base_url<'a>(route_base: Option<&'a str>, configured: &'a str) -> &'a str {
+    match route_base {
+        Some(base) => base,
+        None if configured.is_empty() => UNBOUND_BASE_URL,
+        None => configured,
+    }
+}
 pub const OFFERS_REFRESH: &str = r#"{"refresh":true}"#;
 
 pub const DEFAULT_TOOLS: [&str; 10] = [
@@ -932,7 +953,7 @@ impl RealKernel {
         let key = match &cfg.route {
             Some(route) => route.key.expose(),
             None if cfg.api_key.is_empty() => "metacodes-tui-local",
-            None => cfg.api_key.as_str(),
+            None => cfg.api_key.expose(),
         };
         let mut host: raw::metask_agentcore_session_host_config_v1 = unsafe { std::mem::zeroed() };
         host.struct_size = size_of::<raw::metask_agentcore_session_host_config_v1>() as u32;
@@ -944,7 +965,10 @@ impl RealKernel {
         host.permission_mode_code = mode;
         host.shell_policy_code = cfg.shell.code();
         host.api_key = view(key);
-        host.base_url = view(cfg.route.as_ref().map_or(&cfg.base_url, |r| &r.base_url));
+        host.base_url = view(session_base_url(
+            cfg.route.as_ref().map(|r| r.base_url.as_str()),
+            &cfg.base_url,
+        ));
         host.workspace_root = view(&workspace);
         host.allowed_tools = if tool_views.is_empty() {
             ptr::null()
@@ -1151,6 +1175,9 @@ impl RealKernel {
         if self.is_running() {
             return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
         }
+        if self.is_unbound() {
+            return Err(UNBOUND_REFUSAL.to_string());
+        }
         self.join_worker();
         let run_fn = self
             .api
@@ -1306,6 +1333,11 @@ fn create_runtime(api: sys::Api, config: &RealConfig) -> Result<RuntimeHandle, K
     settings.state_dir = view(&state_dir);
     settings.signal_policy_code = raw::METASK_AGENTCORE_SIGNAL_POLICY_SIGPIPE_IGNORED;
     settings.telemetry_code = raw::METASK_AGENTCORE_TELEMETRY_OFF;
+    settings.install_layout_code = if config.install_layout {
+        raw::METASK_AGENTCORE_INSTALL_LAYOUT_RELEASE
+    } else {
+        raw::METASK_AGENTCORE_INSTALL_LAYOUT_DEVELOPMENT
+    };
     let price_models: Vec<String> = config
         .model_prices
         .iter()
@@ -1953,6 +1985,12 @@ impl RealKernel {
             }
             Call::Compact => self.compact().map(Reply::Compact),
             Call::Retry => {
+                if self.is_unbound() {
+                    return Err(KernelError {
+                        status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                        detail: UNBOUND_REFUSAL.to_string(),
+                    });
+                }
                 let call = self
                     .api
                     .session_control()
@@ -2099,6 +2137,9 @@ impl RealKernel {
 
     fn slot_json(&mut self, slot: super::Slot, request: &str) -> Result<String, KernelError> {
         use super::Slot;
+        if matches!(slot, Slot::AuthLogout | Slot::LoginComplete) {
+            self.settle_refresh();
+        }
         let control = self.api.session_control();
         match slot {
             Slot::Describe => self.session_query(
@@ -2501,8 +2542,24 @@ impl RealKernel {
         Ok(bound_json)
     }
 
+    fn settle_refresh(&mut self) {
+        if let Some(handle) = self.refresher.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn is_unbound(&self) -> bool {
+        self.binding.as_ref().is_some_and(|b| b.unbound.is_some())
+    }
+
     fn compact(&mut self) -> Result<super::CompactReport, KernelError> {
         use super::CompactOutcome;
+        if self.is_unbound() {
+            return Err(KernelError {
+                status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                detail: UNBOUND_REFUSAL.to_string(),
+            });
+        }
         let call = self
             .api
             .session_control()

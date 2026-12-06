@@ -68,7 +68,18 @@ fn a_message_without_a_model_stays_in_history_and_gets_the_reminder() {
 
 #[test]
 fn commands_that_reach_a_model_are_refused_too() {
-    for line in ["/retry", "/init", "/review", "/commit", "/edit 1 again"] {
+    for line in [
+        "/retry",
+        "/init",
+        "/review",
+        "/commit",
+        "/edit 1 again",
+        "/compact",
+        "/goal run",
+        "/goal run 2",
+        "/loop on",
+        "/loop on 3",
+    ] {
         let mut d = unbound();
         send(&mut d, line);
         assert!(d.kernel.inputs.is_empty(), "{line}: {:?}", d.kernel.inputs);
@@ -78,9 +89,17 @@ fn commands_that_reach_a_model_are_refused_too() {
             texts(&d)
         );
     }
-    let mut d = unbound();
-    send(&mut d, "/help");
-    assert!(!texts(&d).ends_with(&reminder_lines()));
+    for line in [
+        "/help",
+        "/goal set tidy up",
+        "/goal",
+        "/loop off",
+        "/loop status",
+    ] {
+        let mut d = unbound();
+        send(&mut d, line);
+        assert!(!texts(&d).ends_with(&reminder_lines()), "{line}");
+    }
 }
 
 #[test]

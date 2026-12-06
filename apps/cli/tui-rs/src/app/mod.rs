@@ -163,6 +163,8 @@ pub struct TaskRow {
 }
 
 pub const TASK_DONE_TTL: Duration = Duration::from_secs(30);
+pub const OFFERS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+pub const WAITING_FOR_OFFERS: &str = "Waiting for the model list to finish downloading…";
 
 impl TaskRow {
     pub fn visible(&self, now: Instant) -> bool {
@@ -294,6 +296,7 @@ pub enum Effect {
     KillBackground,
     TakeDue,
     RefreshOffers,
+    AfterFrame(Box<Effect>),
     UpdatePermissionRules {
         places: settings::PermissionPlaces,
         session: crate::kernel::PermissionRules,
@@ -339,7 +342,11 @@ pub struct UiState {
     pub verb_clock: bool,
     pub cron_poll: bool,
     pub cron_checked: Option<Instant>,
+    pub pending_cron: std::collections::VecDeque<String>,
     pub providers_refresh: bool,
+    pub offers_refreshing: bool,
+    pub offers_wait_shown: bool,
+    pub offers_refreshed_at: Option<Instant>,
     pub queued: Vec<Queued>,
     pub next_local: u64,
     pub debug_keys: bool,
@@ -428,7 +435,11 @@ impl UiState {
             verb_clock: false,
             cron_poll: false,
             cron_checked: None,
+            pending_cron: std::collections::VecDeque::new(),
             providers_refresh: false,
+            offers_refreshing: false,
+            offers_wait_shown: false,
+            offers_refreshed_at: None,
             queued: Vec::new(),
             next_local: 1,
             debug_keys: false,
@@ -611,7 +622,43 @@ pub fn dispatch(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> 
     state.clock = now;
     let fx = dispatch_inner(state, event, now);
     state.normalize_shell();
-    fx
+    settle_offers_first(state, fx)
+}
+
+fn waits_for_offers(effect: &Effect) -> bool {
+    matches!(
+        effect,
+        Effect::Kernel(calls::Ask::Slot {
+            slot: crate::kernel::Slot::AuthLogout | crate::kernel::Slot::LoginComplete,
+            ..
+        })
+    )
+}
+
+fn settle_offers_first(state: &mut UiState, fx: Vec<Effect>) -> Vec<Effect> {
+    if fx.iter().any(|e| matches!(e, Effect::RefreshOffers)) {
+        state.offers_refreshing = true;
+    }
+    if !state.offers_refreshing || state.offers_wait_shown || !fx.iter().any(waits_for_offers) {
+        return fx;
+    }
+    state.offers_wait_shown = true;
+    state
+        .transcript
+        .push(CellKind::ResultDim, WAITING_FOR_OFFERS);
+    state.transcript.scroll_to_bottom();
+    let mut held: Vec<Effect> = fx
+        .into_iter()
+        .map(|e| {
+            if waits_for_offers(&e) {
+                Effect::AfterFrame(Box::new(e))
+            } else {
+                e
+            }
+        })
+        .collect();
+    held.push(Effect::RedrawNow);
+    held
 }
 
 fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> {
@@ -676,10 +723,14 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             fx.extend(login_flow::tick(state));
             fx.extend(metask::tick(state));
             fx.extend(teamwork::tick(state));
-            if state.cron_poll
-                && !state.is_generating()
+            let idle = !state.is_generating()
                 && state.dialog.is_none()
                 && state.info.unbound.is_none()
+                && state.queued.is_empty();
+            if idle && let Some(prompt) = state.pending_cron.pop_front() {
+                fx.extend(fire_cron(state, prompt));
+            } else if state.cron_poll
+                && idle
                 && state
                     .cron_checked
                     .is_none_or(|at| now.saturating_duration_since(at) >= CRON_POLL)
@@ -759,15 +810,11 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             let Some(prompt) = prompts.into_iter().next() else {
                 return Vec::new();
             };
-            if state.is_generating() {
+            if state.is_generating() || state.dialog.is_some() || !state.queued.is_empty() {
+                state.pending_cron.push_back(prompt);
                 return Vec::new();
             }
-            state
-                .transcript
-                .push(CellKind::Notice, &format!("[cron fired] {prompt}"));
-            state.transcript.scroll_to_bottom();
-            state.start_generating();
-            vec![Effect::RunInput(prompt), Effect::RedrawNow]
+            fire_cron(state, prompt)
         }
         Event::BackgroundKilled(result) => {
             let (kind, text) = match result {
@@ -1280,6 +1327,15 @@ fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
 
 pub const INTERRUPTED: &str = "  ⎿  Interrupted · What should metacodes do instead?";
 
+fn fire_cron(state: &mut UiState, prompt: String) -> Vec<Effect> {
+    state
+        .transcript
+        .push(CellKind::Notice, &format!("[cron fired] {prompt}"));
+    state.transcript.scroll_to_bottom();
+    state.start_generating();
+    vec![Effect::RunInput(prompt), Effect::RedrawNow]
+}
+
 fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     state.collapse_thinking();
     state.close_segment();
@@ -1518,7 +1574,9 @@ pub fn verb_at(now_ms: u64) -> &'static str {
 
 pub fn refuse_unbound(state: &mut UiState, echo: &str) -> Option<Vec<Effect>> {
     let reminder = state.info.unbound.clone()?;
-    state.echo_user(echo);
+    if !echo.is_empty() {
+        state.echo_user(echo);
+    }
     let reminder = if reminder.trim().is_empty() {
         "No model is set up: /login, or configure .env".to_string()
     } else {
@@ -1592,11 +1650,20 @@ pub fn open_picker(state: &mut UiState, filter: &str) -> Vec<Effect> {
         picker.on_paste(filter);
     }
     state.picker = Some(picker);
+    let fresh = state
+        .offers_refreshed_at
+        .is_some_and(|at| state.clock.saturating_duration_since(at) < OFFERS_REFRESH_INTERVAL);
+    if fresh {
+        return vec![Effect::LoadOffers, Effect::Redraw];
+    }
     vec![Effect::LoadOffers, Effect::RefreshOffers, Effect::Redraw]
 }
 
 fn offers_refreshed(state: &mut UiState, listed: Result<String, String>) -> Vec<Effect> {
+    state.offers_refreshing = false;
+    state.offers_wait_shown = false;
     if let Ok(json) = &listed {
+        state.offers_refreshed_at = Some(state.clock);
         reports::adopt_offers(state, json);
         if let Some(picker) = &mut state.picker {
             picker.adopt(Ok(model_picker::parse_offers(json)));
@@ -1638,7 +1705,18 @@ fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
         model_picker::Outcome::Ignored => Vec::new(),
         model_picker::Outcome::Redraw => vec![Effect::Redraw],
         model_picker::Outcome::Closed => {
-            state.picker = None;
+            if let Some(picker) = state.picker.take().filter(|p| p.receipt_on_cancel) {
+                let name = picker
+                    .current
+                    .as_ref()
+                    .and_then(|id| picker.offers.iter().find(|o| &o.offer_id == id))
+                    .map(|o| o.display_name.clone())
+                    .unwrap_or_else(|| state.info.model.clone());
+                state
+                    .transcript
+                    .push(CellKind::Notice, &format!("Kept model as {name}"));
+                state.transcript.scroll_to_bottom();
+            }
             vec![Effect::Redraw]
         }
         model_picker::Outcome::Commit(commit) => vec![Effect::SelectOffer(commit), Effect::Redraw],

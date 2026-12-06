@@ -235,14 +235,20 @@ fn tab_cycles_the_scope_and_the_key_line_shows_it() {
     assert_eq!(lines[0], "  Model  / type to filter");
     assert_eq!(
         lines.last().unwrap(),
-        "  enter apply to [this session] · tab scope · esc cancel"
+        &format!(
+            "  enter apply to [this session] · tab scope · esc cancel{}1/4",
+            " ".repeat(40)
+        )
     );
     p.on_key(Key::CycleScope);
     assert_eq!(p.scope, Scope::Global);
     let lines = text(&view::model_picker::lines(&p, 100, false));
     assert_eq!(
         lines.last().unwrap(),
-        "  enter apply to [from now on] · tab scope · esc cancel"
+        &format!(
+            "  enter apply to [from now on] · tab scope · esc cancel{}1/4",
+            " ".repeat(41)
+        )
     );
     p.on_key(Key::CycleScope);
     assert_eq!(p.scope, Scope::Once);
@@ -252,7 +258,10 @@ fn tab_cycles_the_scope_and_the_key_line_shows_it() {
         .position(|l| l.starts_with("  enter apply to"))
         .unwrap();
     assert_eq!(narrow[keys], "  enter apply to [this turn]");
-    assert_eq!(narrow[keys + 1], "  · tab scope · esc cancel");
+    assert_eq!(
+        narrow[keys + 1],
+        format!("  · tab scope · esc cancel{}1/4", " ".repeat(10))
+    );
     assert!(
         narrow.iter().all(|l| l.chars().count() <= 39),
         "{narrow:#?}"
@@ -286,7 +295,10 @@ fn the_picker_draws_rows_controls_and_keys() {
     assert_eq!(controls + 3, lines.len(), "{lines:#?}");
     assert_eq!(
         lines.last().unwrap(),
-        "  enter apply to [this session] · tab scope · esc cancel"
+        &format!(
+            "  enter apply to [this session] · tab scope · esc cancel{}1/6",
+            " ".repeat(20)
+        )
     );
     let replying = text(&view::model_picker::lines(&p, 80, true));
     assert_eq!(replying.len(), lines.len() + 1);
@@ -600,27 +612,25 @@ fn a_commit_the_kernel_refuses_mid_reply_is_applied_when_the_reply_ends() {
 fn ctrl_o_and_ctrl_r_refresh_the_list_in_the_background_and_keep_the_cursor() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = Driver::new("", 80, 30, dir.path());
-    let deepseek_only = format!(
-        r#"{{"offers":[{}]}}"#,
-        offer(
-            "d1",
-            "deepseek",
-            "default",
-            "deepseek-flash",
-            "DeepSeek Flash",
-            "[]"
-        )
+    let flash = offer(
+        "d1",
+        "deepseek",
+        "default",
+        "deepseek-flash",
+        "DeepSeek Flash",
+        "[]",
     );
+    let pro = offer(
+        "d2",
+        "deepseek",
+        "default",
+        "deepseek-pro",
+        "DeepSeek Pro",
+        "[]",
+    );
+    let deepseek_only = format!(r#"{{"offers":[{flash},{pro}]}}"#);
     let with_metask = format!(
-        r#"{{"refresh":{{"provider":"metask","outcome":"listed"}},"offers":[{},{}]}}"#,
-        offer(
-            "d1",
-            "deepseek",
-            "default",
-            "deepseek-flash",
-            "DeepSeek Flash",
-            "[]"
-        ),
+        r#"{{"refresh":{{"provider":"metask","outcome":"listed"}},"offers":[{},{flash},{pro}]}}"#,
         offer("m9", "metask", "default", "glm-5", "GLM-5", "[]")
     );
     d.kernel.offers = Some(deepseek_only);
@@ -637,15 +647,85 @@ fn ctrl_o_and_ctrl_r_refresh_the_list_in_the_background_and_keep_the_cursor() {
     assert!(shown.contains(&"# metask".to_string()), "{shown:?}");
     assert!(shown.contains(&"GLM-5 x1".to_string()), "{shown:?}");
     assert_eq!(p.focused_offer().unwrap().offer_id, "d1");
+    d.event(key(KeyCode::Down));
+    let p = d.state.picker.as_ref().expect("open");
+    assert_eq!(p.focused_offer().unwrap().offer_id, "d2");
+    d.kernel.refreshed_offers = Some(format!(
+        r#"{{"refresh":{{"provider":"metask","outcome":"listed"}},"offers":[{},{},{flash},{pro}]}}"#,
+        offer("m9", "metask", "default", "glm-5", "GLM-5", "[]"),
+        offer("m8", "metask", "default", "kimi-k3", "Kimi K3", "[]")
+    ));
     d.event(Event::Key(KeyEvent::new(
         KeyCode::Char('r'),
         KeyModifiers::CONTROL,
     )));
     assert_eq!(d.kernel.refreshes, 2);
-    assert!(d.state.picker.is_some());
+    let p = d.state.picker.as_ref().expect("open");
+    assert!(
+        labels(p).contains(&"Kimi K3 x1".to_string()),
+        "{:?}",
+        labels(p)
+    );
+    assert_eq!(p.focused_offer().unwrap().offer_id, "d2");
     d.event(key(KeyCode::Esc));
     d.event(Event::Kernel(
         metacodes_tui::kernel::KernelMsg::OffersRefreshed(Err("late".into())),
     ));
     assert!(d.state.picker.is_none());
+}
+
+fn ctrl_o() -> Event {
+    Event::Key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL))
+}
+
+#[test]
+fn esc_leaves_a_kept_receipt_only_when_slash_model_opened_the_picker() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 80, 30, dir.path());
+    d.kernel.offers = Some(catalog());
+    d.state.offer_in_use = Some("m3".into());
+    d.event(ctrl_o());
+    d.event(key(KeyCode::Esc));
+    assert!(d.state.picker.is_none());
+    let kept = |d: &Driver| {
+        d.state
+            .transcript
+            .cells()
+            .iter()
+            .filter(|c| c.text.starts_with("Kept model as"))
+            .map(|c| c.text.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(kept(&d), Vec::<String>::new());
+    d.event(Event::Paste("/model".into()));
+    d.event(key(KeyCode::Enter));
+    d.event(key(KeyCode::Esc));
+    assert!(d.state.picker.is_none());
+    assert_eq!(kept(&d), vec!["Kept model as Claude Sonnet 5".to_string()]);
+}
+
+#[test]
+fn opening_the_picker_again_within_a_minute_reuses_the_last_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 80, 30, dir.path());
+    d.kernel.offers = Some(catalog());
+    d.event(ctrl_o());
+    assert_eq!(d.kernel.refreshes, 1);
+    d.event(key(KeyCode::Esc));
+    d.state.clock += std::time::Duration::from_secs(59);
+    d.event(ctrl_o());
+    assert_eq!(d.kernel.refreshes, 1);
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('r'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(d.kernel.refreshes, 2);
+    d.event(key(KeyCode::Esc));
+    d.state.clock += std::time::Duration::from_secs(59);
+    d.event(ctrl_o());
+    assert_eq!(d.kernel.refreshes, 2);
+    d.event(key(KeyCode::Esc));
+    d.state.clock += std::time::Duration::from_secs(2);
+    d.event(ctrl_o());
+    assert_eq!(d.kernel.refreshes, 3);
 }

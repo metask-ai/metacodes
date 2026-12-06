@@ -378,12 +378,36 @@ pub const CLI_BIN_ENV: &str = "METACODES_TUI_CLI";
 
 pub const CLI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
+pub const CLI_PROGRAM: &str = "metacodes";
+
+pub fn install_dir_of(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let dir = exe.canonicalize().ok()?.parent()?.to_path_buf();
+    dir.join(CLI_PROGRAM).is_file().then_some(dir)
+}
+
+pub fn install_dir() -> Option<std::path::PathBuf> {
+    install_dir_of(&std::env::current_exe().ok()?)
+}
+
+pub fn cli_program_in(
+    named: Option<std::ffi::OsString>,
+    install: Option<&std::path::Path>,
+) -> std::ffi::OsString {
+    if let Some(named) = named {
+        return named;
+    }
+    match install {
+        Some(dir) => dir.join(CLI_PROGRAM).into_os_string(),
+        None => CLI_PROGRAM.into(),
+    }
+}
+
 pub fn run_cli<K: Kernel + ?Sized>(
     kernel: &mut K,
     args: &[String],
     state_root: Option<&std::path::Path>,
 ) -> Result<String, String> {
-    let program = std::env::var_os(CLI_BIN_ENV).unwrap_or_else(|| "metacodes".into());
+    let program = cli_program_in(std::env::var_os(CLI_BIN_ENV), install_dir().as_deref());
     let mut command = std::process::Command::new(&program);
     command
         .args(args)

@@ -291,6 +291,10 @@ where
                 pending.urgent = false;
                 pending.clear = false;
             }
+            if !pending.quit && !pending.after_frame.is_empty() {
+                let fx = std::mem::take(&mut pending.after_frame);
+                apply_all(&mut state, fx, &mut kernel, &mut pending);
+            }
         }
         Ok(())
     }));
@@ -595,6 +599,7 @@ pub struct Pending {
     pub clear: bool,
     pub quit: bool,
     pub jobs: Vec<Effect>,
+    pub after_frame: Vec<Effect>,
 }
 
 pub fn frame_due(pending: &Pending, generating: bool, since_last: Duration) -> bool {
@@ -626,9 +631,15 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
         clear: clear_pending,
         quit,
         jobs,
+        after_frame,
     } = pending;
     match effect {
         Effect::Redraw => *dirty = true,
+        Effect::AfterFrame(inner) => {
+            after_frame.push(*inner);
+            *dirty = true;
+            *urgent = true;
+        }
         Effect::RedrawNow => {
             *dirty = true;
             *urgent = true;

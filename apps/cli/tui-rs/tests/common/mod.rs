@@ -622,6 +622,7 @@ impl Driver {
                     let fx = metacodes_tui::app::dispatch(&mut self.state, event, now);
                     self.apply(fx);
                 }
+                Effect::AfterFrame(inner) => self.apply(vec![*inner]),
                 Effect::RefreshOffers => {
                     if let Err(err) = self.kernel.refresh_offers() {
                         let now = self.state.clock;

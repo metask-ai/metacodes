@@ -1229,3 +1229,140 @@ fn a_session_without_a_model_does_not_fire_cron_prompts() {
     d.event(Event::Tick);
     assert_eq!(d.kernel.inputs, vec!["check the build".to_string()]);
 }
+
+#[test]
+fn a_cron_prompt_taken_while_a_reply_streams_runs_after_it() {
+    let mut d = driver("user q\nassistant 一半\nassistant 完\nend\n");
+    d.state.cron_poll = true;
+    d.advance(2);
+    assert!(d.state.is_generating());
+    d.event(Event::CronDue(Ok(vec!["check the build".into()])));
+    assert!(!texts(&d).iter().any(|t| t.contains("check the build")));
+    d.event(Event::Tick);
+    assert!(!texts(&d).iter().any(|t| t.contains("check the build")));
+    d.advance(2);
+    assert!(!d.state.is_generating());
+    d.event(Event::Tick);
+    assert!(
+        texts(&d)
+            .iter()
+            .any(|t| t == "[cron fired] check the build"),
+        "{:?}",
+        texts(&d)
+    );
+    assert_eq!(
+        d.kernel.inputs.last().map(String::as_str),
+        Some("check the build")
+    );
+    assert!(d.state.pending_cron.is_empty());
+}
+
+#[test]
+fn the_cli_beside_the_installed_program_comes_before_the_path() {
+    use metacodes_tui::kernel::cli_program_in;
+    use metacodes_tui::kernel::install_dir_of;
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().canonicalize().unwrap().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let tui = bin.join("metacodes-tui");
+    std::fs::write(&tui, "").unwrap();
+    assert_eq!(install_dir_of(&tui), None);
+    std::fs::write(bin.join("metacodes"), "").unwrap();
+    assert_eq!(install_dir_of(&tui), Some(bin.clone()));
+    let link = dir.path().join("linked-tui");
+    std::os::unix::fs::symlink(&tui, &link).unwrap();
+    assert_eq!(install_dir_of(&link), Some(bin.clone()));
+    assert_eq!(cli_program_in(None, None), "metacodes");
+    assert_eq!(
+        cli_program_in(None, Some(&bin)),
+        bin.join("metacodes").into_os_string()
+    );
+    assert_eq!(
+        cli_program_in(Some("/opt/other".into()), Some(&bin)),
+        "/opt/other"
+    );
+}
+
+#[test]
+fn an_unbound_session_never_asks_the_kernel_to_continue_a_goal_or_compact() {
+    use metacodes_tui::app::Effect;
+    use metacodes_tui::app::calls::Ask;
+    let mut d = driver("");
+    d.state.info.unbound = Some("no model".into());
+    let mut asked = Vec::new();
+    for line in [
+        "/goal set tidy the tree",
+        "/goal run 2",
+        "/loop on 2",
+        "/compact",
+    ] {
+        let fx = metacodes_tui::commands::dispatch(&mut d.state, line).expect("a command");
+        asked.extend(fx.into_iter().filter(|e| {
+            matches!(
+                e,
+                Effect::Kernel(Ask::GoalContinue) | Effect::Kernel(Ask::Compact)
+            )
+        }));
+    }
+    assert_eq!(asked.len(), 0);
+    assert_eq!(d.state.loop_remaining, None);
+    d.state.goal_status = Some("active".into());
+    d.state.loop_remaining = Some(2);
+    let fx = metacodes_tui::app::goal::after_run(&mut d.state, false);
+    assert!(
+        !fx.iter()
+            .any(|e| matches!(e, Effect::Kernel(Ask::GoalContinue)))
+    );
+    assert_eq!(d.state.loop_remaining, None);
+}
+
+#[test]
+fn signing_out_while_the_model_list_downloads_waits_for_it_first() {
+    use metacodes_tui::app::Effect;
+    use metacodes_tui::app::WAITING_FOR_OFFERS;
+    use metacodes_tui::app::calls::Ask;
+    use metacodes_tui::kernel::KernelMsg;
+    let mut d = driver("");
+    let now = d.state.clock;
+    let ctrl_o = Event::Key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    let fx = metacodes_tui::app::dispatch(&mut d.state, ctrl_o, now);
+    assert!(fx.iter().any(|e| matches!(e, Effect::RefreshOffers)));
+    let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    metacodes_tui::app::dispatch(&mut d.state, esc, now);
+    let logout = |d: &mut Driver| {
+        metacodes_tui::app::dispatch(&mut d.state, Event::Paste("/logout".into()), now);
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        metacodes_tui::app::dispatch(&mut d.state, enter, now)
+    };
+    let is_logout = |e: &Effect| {
+        matches!(
+            e,
+            Effect::Kernel(Ask::Slot {
+                slot: Slot::AuthLogout,
+                ..
+            })
+        )
+    };
+    let fx = logout(&mut d);
+    assert!(!fx.iter().any(is_logout), "{fx:?}");
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, Effect::AfterFrame(inner) if is_logout(inner))),
+        "{fx:?}"
+    );
+    assert_eq!(
+        texts(&d)
+            .iter()
+            .filter(|t| t.as_str() == WAITING_FOR_OFFERS)
+            .count(),
+        1
+    );
+    let fx = metacodes_tui::app::dispatch(
+        &mut d.state,
+        Event::Kernel(KernelMsg::OffersRefreshed(Ok(r#"{"offers":[]}"#.into()))),
+        now,
+    );
+    assert!(!fx.iter().any(|e| matches!(e, Effect::AfterFrame(_))));
+    let fx = logout(&mut d);
+    assert!(fx.iter().any(is_logout), "{fx:?}");
+}
