@@ -8,7 +8,7 @@ use crossterm::queue;
 use crossterm::terminal::BeginSynchronizedUpdate;
 use crossterm::terminal::EndSynchronizedUpdate;
 use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::Backend;
 use ratatui::text::Line;
 
 use crate::transcript::Cell;
@@ -82,8 +82,8 @@ fn stdin_readable(wait: Duration) -> bool {
     crossterm::event::poll(wait).unwrap_or(false)
 }
 
-pub fn play<W: Write>(
-    terminal: &mut Terminal<CrosstermBackend<W>>,
+pub fn play<B: Backend<Error = io::Error> + Write>(
+    terminal: &mut Terminal<B>,
     layout: Layout,
     style: SplashStyle,
     seed: u64,
@@ -117,8 +117,8 @@ pub fn play<W: Write>(
     Ok((outcome, Some(lines)))
 }
 
-fn draw<W: Write>(
-    terminal: &mut Terminal<CrosstermBackend<W>>,
+fn draw<B: Backend<Error = io::Error> + Write>(
+    terminal: &mut Terminal<B>,
     lines: &[Line<'static>],
 ) -> io::Result<()> {
     queue!(terminal.backend_mut(), BeginSynchronizedUpdate, Hide)?;

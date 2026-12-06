@@ -266,6 +266,7 @@ fn check4_cjk_and_emoji_leave_no_ghosts() {
     };
     assert!(ghosts.is_empty(), "{report}");
     assert_eq!(cjk_only(&model_diff), 0, "{report}");
+    assert_eq!(moves_after_joined_emoji(&s.raw), Vec::<String>::new());
     if let Some(dir) = Session::evidence_dir() {
         let _ = std::fs::write(dir.join("check4-report.txt"), &report);
     }

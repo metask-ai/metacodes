@@ -169,6 +169,33 @@ pub fn render(state: &UiState, frame: &mut Frame) {
     }
 }
 
+pub fn soft_wraps(state: &UiState) -> Vec<crate::app::terminal::Joint> {
+    if state.viewer.is_some() {
+        return Vec::new();
+    }
+    let area = layout(state)
+        .transcript
+        .intersection(Rect::new(0, 0, state.width, state.height));
+    if area.height == 0 || area.width == 0 {
+        return Vec::new();
+    }
+    let viewport = state.transcript.viewport(area.width, area.height);
+    let mut joints = Vec::new();
+    for (row, pair) in viewport.lines.windows(2).enumerate() {
+        let (prev, line) = (&pair[0], &pair[1]);
+        if line.start == 0 || line.cell != prev.cell || line.line != prev.line {
+            continue;
+        }
+        let prev_end = prev.start + prev.text.len();
+        joints.push(crate::app::terminal::Joint {
+            row: area.y + row as u16 + 1,
+            skip: line.prefix.width() as u16,
+            gap: " ".repeat(line.start.saturating_sub(prev_end)),
+        });
+    }
+    joints
+}
+
 pub fn complex_emoji(symbol: &str) -> bool {
     symbol.chars().count() > 1
         && symbol

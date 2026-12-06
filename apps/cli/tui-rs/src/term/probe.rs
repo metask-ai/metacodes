@@ -7,10 +7,10 @@ pub const BUDGET: Duration = Duration::from_millis(120);
 pub const LATE_TAIL: Duration = Duration::from_millis(200);
 pub const SETTLE_MIN: Duration = Duration::from_millis(50);
 pub const SETTLE_MAX: Duration = Duration::from_millis(500);
-pub const OSC11_QUERY: &str = "\x1b]11;?\x1b\\";
+pub const OSC11_QUERY: &str = "\x1b]11;?\x07";
 pub const KITTY_QUERY: &str = "\x1b[?u";
 pub const DA1_QUERY: &str = "\x1b[c";
-pub const QUERY: &str = "\x1b]11;?\x1b\\\x1b[c";
+pub const QUERY: &str = "\x1b]11;?\x07\x1b[c";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Ask {
@@ -63,6 +63,28 @@ fn piece(bytes: &[u8]) -> Piece {
                 if bytes[j] == 0x07 {
                     return Piece::Osc(j + 1);
                 }
+                if bytes[j] == 0x1b {
+                    if j + 1 >= bytes.len() {
+                        return Piece::Incomplete;
+                    }
+                    if bytes[j + 1] == b'\\' {
+                        return Piece::Osc(j + 2);
+                    }
+                    return Piece::Other;
+                }
+                j += 1;
+            }
+            Piece::Incomplete
+        }
+        b'P' => {
+            if bytes.len() < 3 {
+                return Piece::Incomplete;
+            }
+            if !(bytes[2] == b'>' || bytes[2].is_ascii_digit()) {
+                return Piece::Other;
+            }
+            let mut j = 3;
+            while j < bytes.len() {
                 if bytes[j] == 0x1b {
                     if j + 1 >= bytes.len() {
                         return Piece::Incomplete;
@@ -221,17 +243,18 @@ fn read_until(got: &mut Vec<u8>, deadline: Instant, stop: impl Fn(&[u8]) -> bool
 
 #[cfg(unix)]
 pub fn run(ask: Ask, budget: Duration, late_tail: Duration) -> Answer {
-    let mut early = Vec::new();
-    while wait_readable(Duration::ZERO) && read_some(&mut early) {}
+    let mut queued = Vec::new();
+    while wait_readable(Duration::ZERO) && read_some(&mut queued) {}
+    let early = scan(&queued).typed;
     let Some(query) = ask.query() else {
         let mut answer = Answer {
             typed: early,
             ..Answer::default()
         };
-        if !answer.typed.is_empty() {
+        if !queued.is_empty() {
             let mut more = Vec::new();
             read_quiet(&mut more, settle_for(None));
-            answer.typed.extend(more);
+            answer.typed.extend(scan(&more).typed);
         }
         return answer;
     };
@@ -250,7 +273,8 @@ pub fn run(ask: Ask, budget: Duration, late_tail: Duration) -> Answer {
     let mut got = Vec::new();
     read_until(&mut got, started + budget, |b| scan(b).done);
     let on_time = scan(&got).done;
-    let round_trip = on_time.then(|| started.elapsed());
+    let took = started.elapsed();
+    let waited = if on_time { took } else { took.max(budget) };
     if !on_time {
         read_until(&mut got, Instant::now() + late_tail, |b| scan(b).done);
     }
@@ -259,12 +283,12 @@ pub fn run(ask: Ask, budget: Duration, late_tail: Duration) -> Answer {
         answer.background = None;
         answer.kitty_flags = None;
     }
-    answer.round_trip = round_trip;
-    let mut typed = early;
-    typed.append(&mut answer.typed);
-    if !typed.is_empty() {
-        read_quiet(&mut typed, settle_for(round_trip));
+    answer.round_trip = on_time.then(|| started.elapsed());
+    if !early.is_empty() || !answer.typed.is_empty() {
+        read_quiet(&mut got, settle_for(Some(waited)));
     }
+    let mut typed = early;
+    typed.extend(scan(&got).typed);
     answer.typed = typed;
     answer
 }

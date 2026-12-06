@@ -14,7 +14,6 @@ use crossterm::queue;
 use crossterm::terminal::BeginSynchronizedUpdate;
 use crossterm::terminal::EndSynchronizedUpdate;
 use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 
 use super::Effect;
@@ -54,13 +53,14 @@ enum Incoming {
     InputClosed,
 }
 
-type Backend = CrosstermBackend<BufWriter<Stdout>>;
+type Backend = crate::term::backend::RowBackend<BufWriter<Stdout>>;
 
 struct Marks {
     enabled: bool,
     frames: u64,
     keep_snapshot: bool,
     snapshot: Option<ratatui::buffer::Buffer>,
+    joints: Vec<super::terminal::Joint>,
     complex: Vec<(u16, String)>,
 }
 
@@ -98,18 +98,17 @@ where
             .as_deref()
             .and_then(crate::view::theme::persisted_mouse)
             .unwrap_or(false);
-    let keyboard = if options.probe_kitty {
-        term_env.keyboard_policy()
-    } else {
-        crate::term::env::KeyboardPolicy::Disable
+    let no_probe = std::env::var_os(NO_PROBE_ENV).is_some();
+    let keyboard = match term_env.keyboard_policy() {
+        _ if !options.probe_kitty => crate::term::env::KeyboardPolicy::Disable,
+        crate::term::env::KeyboardPolicy::Probe if no_probe => {
+            crate::term::env::KeyboardPolicy::Disable
+        }
+        policy => policy,
     };
     let mut guard = match TermGuard::enter(TermOptions {
         keyboard,
-        probe_background: wants_background_probe(
-            variant,
-            cap,
-            std::env::var_os(NO_PROBE_ENV).is_some(),
-        ),
+        probe_background: wants_background_probe(variant, cap, no_probe),
         mouse: mouse_wanted,
     }) {
         Ok(guard) => guard,
@@ -122,7 +121,7 @@ where
     if guard.mouse_enabled() && term_env.inside_tmux() {
         crate::term::clipboard::ask_tmux_in_background();
     }
-    let backend = CrosstermBackend::new(BufWriter::with_capacity(64 * 1024, io::stdout()));
+    let backend = Backend::new(BufWriter::with_capacity(64 * 1024, io::stdout()));
     let mut terminal = Terminal::new(backend)?;
     let settled = settle_variant(variant, guard.background());
     let wordmark = play_startup_splash(&mut terminal, &options, settled, cap)?;
@@ -161,6 +160,7 @@ where
         frames: 0,
         keep_snapshot: state.mouse,
         snapshot: None,
+        joints: Vec::new(),
         complex: Vec::new(),
     };
     if marks.enabled {
@@ -742,6 +742,9 @@ fn draw<K: Kernel>(
         terminal.draw(|frame| view::render(state, frame))?;
     }
     marks.complex = complex;
+    if keep {
+        marks.joints = view::soft_wraps(state);
+    }
     marks.snapshot = snapshot;
     if marks.enabled {
         marks.frames += 1;
@@ -830,7 +833,7 @@ fn run_terminal_job(
             let Some(buffer) = &marks.snapshot else {
                 return Ok(None);
             };
-            let text = super::terminal::selected_text(buffer, &sel);
+            let text = super::terminal::selected_text(buffer, &sel, &marks.joints);
             if text.is_empty() {
                 return Ok(None);
             }

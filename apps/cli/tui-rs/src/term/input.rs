@@ -1,4 +1,9 @@
 use std::sync::atomic::AtomicBool;
+
+use crossterm::event::Event;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEventKind;
+use crossterm::event::KeyModifiers;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
@@ -15,11 +20,110 @@ pub enum Read {
     Closed,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    #[default]
+    Ground,
+    OscLead,
+    OscCode,
+    DcsLead,
+    Body,
+}
+
+#[derive(Debug, Default)]
+pub struct AnswerFilter {
+    stage: Stage,
+    held: Vec<Event>,
+}
+
+fn key_of(ev: &Event) -> Option<(KeyCode, KeyModifiers)> {
+    match ev {
+        Event::Key(k) if k.kind == KeyEventKind::Press => Some((k.code, k.modifiers)),
+        _ => None,
+    }
+}
+
+impl AnswerFilter {
+    pub fn feed(&mut self, ev: Event) -> Vec<Event> {
+        let key = key_of(&ev);
+        match self.stage {
+            Stage::Ground => match key {
+                Some((KeyCode::Char(']'), m)) if m.contains(KeyModifiers::ALT) => {
+                    self.stage = Stage::OscLead;
+                    self.held.push(ev);
+                    Vec::new()
+                }
+                Some((KeyCode::Char('P'), m)) if m.contains(KeyModifiers::ALT) => {
+                    self.stage = Stage::DcsLead;
+                    self.held.push(ev);
+                    Vec::new()
+                }
+                _ => vec![ev],
+            },
+            Stage::OscLead | Stage::OscCode => match key {
+                Some((KeyCode::Char(c), KeyModifiers::NONE)) if c.is_ascii_digit() => {
+                    self.stage = Stage::OscCode;
+                    self.held.push(ev);
+                    Vec::new()
+                }
+                Some((KeyCode::Char(';'), KeyModifiers::NONE)) if self.stage == Stage::OscCode => {
+                    self.stage = Stage::Body;
+                    self.held.clear();
+                    Vec::new()
+                }
+                _ => self.give_back(ev),
+            },
+            Stage::DcsLead => match key {
+                Some((KeyCode::Char(c), m))
+                    if (c == '>' || c.is_ascii_digit())
+                        && !m.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+                {
+                    self.stage = Stage::Body;
+                    self.held.clear();
+                    Vec::new()
+                }
+                _ => self.give_back(ev),
+            },
+            Stage::Body => match key {
+                Some((KeyCode::Char('g'), KeyModifiers::CONTROL)) => {
+                    self.stage = Stage::Ground;
+                    Vec::new()
+                }
+                Some((KeyCode::Char('\\'), m)) if m.contains(KeyModifiers::ALT) => {
+                    self.stage = Stage::Ground;
+                    Vec::new()
+                }
+                Some((KeyCode::Char(_), m)) if (m - KeyModifiers::SHIFT).is_empty() => Vec::new(),
+                _ => {
+                    self.stage = Stage::Ground;
+                    vec![ev]
+                }
+            },
+        }
+    }
+
+    pub fn flush(&mut self) -> Vec<Event> {
+        let stage = std::mem::take(&mut self.stage);
+        let held = std::mem::take(&mut self.held);
+        match stage {
+            Stage::Body | Stage::Ground => Vec::new(),
+            _ => held,
+        }
+    }
+
+    fn give_back(&mut self, ev: Event) -> Vec<Event> {
+        let mut out = self.flush();
+        out.extend(self.feed(ev));
+        out
+    }
+}
+
 pub fn spawn<F>(mut deliver: F)
 where
     F: FnMut(Read) -> bool + Send + 'static,
 {
     thread::spawn(move || {
+        let mut filter = AnswerFilter::default();
         loop {
             if PAUSED.load(Ordering::SeqCst) {
                 IDLE.store(true, Ordering::SeqCst);
@@ -27,11 +131,19 @@ where
                 continue;
             }
             match crossterm::event::poll(POLL) {
-                Ok(false) => {}
-                Ok(true) => match crossterm::event::read() {
-                    Ok(ev) => {
+                Ok(false) => {
+                    for ev in filter.flush() {
                         if !deliver(Read::Event(ev)) {
                             return;
+                        }
+                    }
+                }
+                Ok(true) => match crossterm::event::read() {
+                    Ok(ev) => {
+                        for ev in filter.feed(ev) {
+                            if !deliver(Read::Event(ev)) {
+                                return;
+                            }
                         }
                     }
                     Err(_) => {

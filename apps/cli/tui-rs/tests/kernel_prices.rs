@@ -10,6 +10,40 @@ use metacodes_tui::kernel::RunOutcome;
 use metacodes_tui::kernel::real::RealKernel;
 
 #[test]
+fn the_turn_limit_and_cost_budget_are_read_from_the_startup_environment() {
+    use metacodes_tui::kernel::real::RealConfig;
+    use metacodes_tui::route::credentials::Env;
+    use metacodes_tui::route::start::StartInput;
+    let start = |pairs: Vec<(&str, &str)>| {
+        let dir = tempfile::tempdir().unwrap();
+        let input = StartInput {
+            state_root: dir.path().to_path_buf(),
+            cwd: dir.path().to_path_buf(),
+            flags: Default::default(),
+            env: Env::from_pairs(pairs),
+            now: 0,
+        };
+        let config = RealConfig::startup(dir.path().to_path_buf(), dir.path().to_path_buf(), input);
+        (config.max_turns, config.cost_budget_usd)
+    };
+    assert_eq!(
+        start(vec![
+            ("METACODES_MAX_TURNS", "7"),
+            ("METACODES_COST_BUDGET", "0.5")
+        ]),
+        (7, Some(0.5))
+    );
+    assert_eq!(start(Vec::new()), (400, None));
+    assert_eq!(
+        start(vec![
+            ("METACODES_MAX_TURNS", "x"),
+            ("METACODES_COST_BUDGET", "0")
+        ]),
+        (400, None)
+    );
+}
+
+#[test]
 fn configured_model_prices_reach_the_runtime() {
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();

@@ -66,6 +66,10 @@ fn ready(s: &mut Session) {
     s.wait_for("placeholder", |s| s.draft_lines() == [""]);
 }
 
+fn ready_with_draft(s: &mut Session) {
+    s.wait_for("first frame", |s| s.first_frame_at.is_some());
+}
+
 fn type_draft(s: &mut Session, text: &str) {
     s.send(text.as_bytes());
     let want = text.to_string();
@@ -335,6 +339,37 @@ fn a_late_probe_answer_is_swallowed_not_typed() {
     quit(&mut s);
 }
 
+#[test]
+fn answers_that_arrive_long_after_the_probe_never_reach_the_draft() {
+    let mut s = launch(Setup {
+        editor: Some("echo opened > \"$1.opened\""),
+        ..Setup::default()
+    });
+    ready(&mut s);
+    s.settle(Duration::from_millis(1000));
+    s.send(b"\x1b]11;rgb:ffff/ffff/ffff\x07");
+    s.settle(Duration::from_millis(30));
+    s.send(b"\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\");
+    s.settle(Duration::from_millis(30));
+    s.send(b"\x1b[?62;22c\x1b[?1u\x1b[12;40R\x1bP>|kitty(0.51.1)\x1b\\");
+    s.settle(Duration::from_millis(300));
+    assert_eq!(s.draft_lines(), [""], "{}", s.dump());
+    assert!(
+        !s.lines()
+            .iter()
+            .any(|l| l.contains("rgb") || l.contains("kitty")),
+        "{}",
+        s.dump()
+    );
+    type_draft(&mut s, "ok");
+    quit(&mut s);
+    let opened = std::fs::read_dir(s.dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|e| e.file_name().to_string_lossy().ends_with(".opened"));
+    assert!(!opened, "the BEL that ends an answer is not Ctrl+G");
+}
+
 fn keyboard_bytes(env: Vec<(&str, String)>) -> (bool, bool) {
     let mut s = launch(Setup {
         env,
@@ -365,6 +400,71 @@ fn keyboard_protocol_is_asked_pushed_or_left_alone_by_terminal() {
         keyboard_bytes(vec![("TERM", "screen-256color".into())]),
         (false, false)
     );
+    assert_eq!(
+        keyboard_bytes(vec![("METACODES_NO_PROBE", "1".into())]),
+        (false, false)
+    );
+    assert_eq!(
+        keyboard_bytes(vec![
+            ("METACODES_NO_PROBE", "1".into()),
+            ("TERM_PROGRAM", "iTerm.app".into())
+        ]),
+        (false, true)
+    );
+}
+
+#[test]
+fn no_probe_asks_the_terminal_nothing() {
+    let mut s = launch(Setup {
+        env: vec![("METACODES_NO_PROBE", "1".into())],
+        ..Setup::default()
+    });
+    ready(&mut s);
+    quit(&mut s);
+    assert_eq!(s.count(b"\x1b[c"), 0);
+    assert_eq!(s.count(b"\x1b]11;?"), 0);
+    assert_eq!(s.count(KITTY_ASK), 0);
+}
+
+#[test]
+fn a_stale_answer_queued_before_the_query_is_dropped_and_the_typing_kept() {
+    let mut s = launch(Setup::default());
+    s.send(b"\x1b]11;rgb:1e1e/1e1e/1e1e\x07\x1bP>|old(1)\x1b\\hi");
+    ready_with_draft(&mut s);
+    s.wait_for("typing kept", |s| s.draft_lines() == ["hi"]);
+    assert!(
+        !s.lines()
+            .iter()
+            .any(|l| l.contains("rgb") || l.contains("old(1)"))
+    );
+    quit(&mut s);
+}
+
+#[test]
+fn a_probe_that_times_out_waits_for_typing_as_long_as_it_waited_for_the_answer() {
+    let mut s = launch(Setup {
+        answers: Answers {
+            kitty: false,
+            da1: false,
+        },
+        ..Setup::default()
+    });
+    s.send(b"x");
+    s.wait_for("query", |s| find(&s.raw, b"\x1b[c").is_some());
+    s.settle(Duration::from_millis(430));
+    assert!(
+        s.first_frame_at.is_none(),
+        "still collecting startup typing"
+    );
+    s.send(b"\ry");
+    ready_with_draft(&mut s);
+    s.wait_for("one draft of two lines", |s| s.draft_lines() == ["x", "y"]);
+    assert!(
+        !s.transcript_rows().iter().any(|l| l == "❯ x"),
+        "{}",
+        s.dump()
+    );
+    quit(&mut s);
 }
 
 #[test]
@@ -410,4 +510,43 @@ fn a_stop_and_continue_from_outside_takes_the_terminal_back() {
         s.count(KITTY_PUSH),
         "every push popped"
     );
+}
+
+#[test]
+fn a_drag_over_a_soft_wrap_copies_one_line() {
+    let words: Vec<String> = (0..24).map(|i| format!("word{i:02}")).collect();
+    let text = words.join(" ");
+    let script = format!("assistant {text}\nend\n");
+    let mut s = launch(Setup {
+        script: &script,
+        config: Some(r#"{"theme": "dark", "mouse": true}"#),
+        env: vec![("SSH_TTY", "/dev/pts/9".to_string())],
+        ..Setup::default()
+    });
+    s.wait_step(0);
+    s.advance(2, 2);
+    s.wait_for("answer drawn", |s| {
+        s.lines().iter().any(|l| l.contains("word23"))
+    });
+    s.settle(Duration::from_millis(60));
+    let lines = s.lines();
+    let top = lines.iter().position(|l| l.contains("word00")).unwrap();
+    let bottom = lines.iter().position(|l| l.contains("word23")).unwrap();
+    assert!(bottom > top, "wrapped: {}", s.dump());
+    let col = |line: &str, word: &str| line[..line.find(word).unwrap()].chars().count();
+    let from = col(&lines[top], "word00");
+    let to = col(&lines[bottom], "word23") + "word23".len() - 1;
+    let press = format!("\x1b[<0;{};{}M", from + 1, top + 1);
+    let drag = format!("\x1b[<32;{};{}M", to + 1, bottom + 1);
+    let release = format!("\x1b[<0;{};{}m", to + 1, bottom + 1);
+    s.send(format!("{press}{drag}{release}").as_bytes());
+    s.wait_for("osc 52", |s| find(&s.raw, b"\x1b]52;c;").is_some());
+    let payload = tail_after(&s.raw, b"\x1b]52;c;");
+    let end = payload.iter().position(|&b| b == 0x07).unwrap();
+    let sent = String::from_utf8(payload[..end].to_vec()).unwrap();
+    assert_eq!(
+        sent,
+        metacodes_tui::term::clipboard::base64(text.as_bytes())
+    );
+    quit(&mut s);
 }

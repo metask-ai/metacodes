@@ -366,7 +366,8 @@ fn osc11_answers_parse_like_zig() {
     assert!(silent.done);
     assert_eq!(silent.background, None);
     assert!(!probe::scan(b"\x1b]11;rgb:0000/0000/0000\x1b\\").done);
-    assert_eq!(probe::QUERY, "\x1b]11;?\x1b\\\x1b[c");
+    assert_eq!(probe::QUERY, "\x1b]11;?\x07\x1b[c");
+    assert_eq!(probe::OSC11_QUERY, "\x1b]11;?\x07");
 }
 
 #[test]

@@ -6,7 +6,6 @@ use crossterm::event::MouseButton;
 use crossterm::event::MouseEvent;
 use crossterm::event::MouseEventKind;
 use ratatui::buffer::Buffer;
-use unicode_width::UnicodeWidthStr;
 
 use super::Effect;
 use super::UiState;
@@ -141,12 +140,25 @@ pub fn edited(state: &mut UiState, target: EditTarget, outcome: EditOutcome) -> 
     vec![Effect::ClearAndRedraw]
 }
 
-pub fn selected_text(buffer: &Buffer, sel: &Selection) -> String {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Joint {
+    pub row: u16,
+    pub skip: u16,
+    pub gap: String,
+}
+
+pub fn selected_text(buffer: &Buffer, sel: &Selection, joints: &[Joint]) -> String {
+    use ratatui::buffer::CellWidth;
     let area = buffer.area;
     let ((sc, sr), (ec, er)) = sel.ordered();
-    let mut lines = Vec::new();
+    let mut out = String::new();
     for row in sr..=er.min(area.bottom().saturating_sub(1)) {
-        let from = if row == sr { sc } else { 0 };
+        let joint = joints.iter().find(|j| j.row == row).filter(|_| row > sr);
+        let from = match (row == sr, joint) {
+            (true, _) => sc,
+            (false, Some(j)) => j.skip,
+            (false, None) => 0,
+        };
         let to = if row == er {
             ec.min(area.right().saturating_sub(1))
         } else {
@@ -156,23 +168,30 @@ pub fn selected_text(buffer: &Buffer, sel: &Selection) -> String {
         let mut col = 0u16;
         while col < area.right() {
             let cell = &buffer[(col, row)];
-            let symbol = cell.symbol();
-            let width = symbol.width().max(1) as u16;
             if col >= from && col <= to {
-                line.push_str(symbol);
+                line.push_str(crate::term::backend::visible_symbol(cell.symbol()));
             }
-            col += width;
+            col += cell.cell_width().max(1);
         }
-        lines.push(line.trim_end().to_string());
+        if row > sr {
+            match joint {
+                Some(j) => out.push_str(&j.gap),
+                None => out.push('\n'),
+            }
+        }
+        out.push_str(line.trim_end());
     }
-    lines.join("\n")
+    out
 }
 
 pub fn editor_command() -> Option<String> {
-    std::env::var("VISUAL")
-        .ok()
-        .or_else(|| std::env::var("EDITOR").ok())
+    editor_from(std::env::var("VISUAL").ok(), std::env::var("EDITOR").ok())
+}
+
+pub fn editor_from(visual: Option<String>, editor: Option<String>) -> Option<String> {
+    visual
         .filter(|e| !e.is_empty())
+        .or_else(|| editor.filter(|e| !e.is_empty()))
 }
 
 pub fn shell_quote_single(s: &str) -> String {

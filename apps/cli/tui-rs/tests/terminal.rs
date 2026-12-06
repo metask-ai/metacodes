@@ -178,10 +178,7 @@ fn probe_asks_everything_in_one_write_and_only_what_it_needs() {
         background: true,
         kitty: true,
     };
-    assert_eq!(
-        both.query().as_deref(),
-        Some("\x1b]11;?\x1b\\\x1b[?u\x1b[c")
-    );
+    assert_eq!(both.query().as_deref(), Some("\x1b]11;?\x07\x1b[?u\x1b[c"));
     let kitty = probe::Ask {
         background: false,
         kitty: true,
@@ -197,6 +194,8 @@ fn probe_answers_are_taken_out_and_typed_keys_kept() {
     assert_eq!(a.kitty_flags, Some(5));
     assert!(a.done);
     assert_eq!(a.typed, b"hi!");
+    let xtversion = probe::scan(b"a\x1bP>|kitty(0.51.1)\x1b\\b\x1bPq");
+    assert_eq!(xtversion.typed, b"ab\x1bPq");
     let half = probe::scan(b"x\x1b]11;rgb:00");
     assert!(!half.done);
     assert_eq!(half.typed, b"x");
@@ -286,7 +285,7 @@ fn selection_reads_the_drawn_cells_across_rows_and_wide_characters() {
         focus: (5, 1),
     };
     assert_eq!(
-        metacodes_tui::app::terminal::selected_text(&buf, &sel),
+        metacodes_tui::app::terminal::selected_text(&buf, &sel, &[]),
         "world\n中文 t"
     );
     let back = Selection {
@@ -296,8 +295,69 @@ fn selection_reads_the_drawn_cells_across_rows_and_wide_characters() {
     assert_eq!(back.ordered(), ((0, 1), (3, 2)));
     assert!(back.contains(11, 1) && back.contains(0, 2) && !back.contains(4, 2));
     assert_eq!(
-        metacodes_tui::app::terminal::selected_text(&buf, &back),
+        metacodes_tui::app::terminal::selected_text(&buf, &back, &[]),
         "中文 text\nlast"
+    );
+}
+
+fn drawn(d: &Driver) -> ratatui::buffer::Buffer {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut term = Terminal::new(TestBackend::new(d.state.width, d.state.height)).unwrap();
+    term.draw(|f| metacodes_tui::view::render(&d.state, f))
+        .unwrap();
+    term.backend().buffer().clone()
+}
+
+fn find_cell(buf: &ratatui::buffer::Buffer, word: &str) -> (u16, u16) {
+    let area = buf.area;
+    for y in area.top()..area.bottom() {
+        let row: String = (0..area.width).map(|x| buf[(x, y)].symbol()).collect();
+        if let Some(at) = row.find(word) {
+            return (row[..at].chars().count() as u16, y);
+        }
+    }
+    panic!("{word} not drawn")
+}
+
+#[test]
+fn a_selection_over_a_soft_wrap_copies_the_line_without_the_break() {
+    let text = "alpha beta gamma delta epsilon zeta eta theta";
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new(
+        &format!("await-input\nassistant {text}\nend\n"),
+        22,
+        24,
+        dir.path(),
+    );
+    d.event(Event::Paste("go".into()));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    d.advance(4);
+    let buf = drawn(&d);
+    let joints = metacodes_tui::view::soft_wraps(&d.state);
+    let start = find_cell(&buf, "alpha");
+    let end = find_cell(&buf, "theta");
+    assert!(
+        end.1 >= start.1 + 2,
+        "wrapped over three rows: {:?}",
+        d.rows()
+    );
+    let sel = Selection {
+        anchor: start,
+        focus: (end.0 + 4, end.1),
+    };
+    assert_eq!(
+        metacodes_tui::app::terminal::selected_text(&buf, &sel, &joints),
+        text
+    );
+    assert_eq!(
+        metacodes_tui::app::terminal::selected_text(&buf, &sel, &[])
+            .matches('\n')
+            .count(),
+        (end.1 - start.1) as usize,
+        "without the joints every row break is a newline"
     );
 }
 
@@ -440,8 +500,22 @@ fn wheel_scrolls_three_lines_and_a_drag_copies_on_release() {
     );
     d.state.mouse = true;
     d.advance(200);
+    let body = metacodes_tui::view::layout(&d.state).transcript.height as usize;
+    let before = d.rows();
     d.event(mouse(MouseEventKind::ScrollUp, 5, 5));
     assert!(!d.state.transcript.is_following());
+    let after = d.rows();
+    assert_eq!(
+        after[3..body],
+        before[..body - 3],
+        "one notch moves the text down exactly three rows"
+    );
+    assert_ne!(after[2], before[0]);
+    d.event(mouse(MouseEventKind::ScrollUp, 5, 5));
+    let twice = d.rows();
+    assert_eq!(twice[6..body], before[..body - 6]);
+    d.event(mouse(MouseEventKind::ScrollDown, 5, 5));
+    assert_eq!(d.rows()[..body], after[..body]);
     d.event(mouse(MouseEventKind::ScrollDown, 5, 5));
     assert!(d.state.transcript.is_following());
     d.event(mouse(MouseEventKind::Down(MouseButton::Left), 2, 1));
@@ -469,4 +543,15 @@ fn wheel_scrolls_three_lines_and_a_drag_copies_on_release() {
     assert_eq!(d.state.above_box_notice(), Some("Copied to clipboard"));
     d.event(key(KeyCode::Char('a')));
     assert_eq!(d.state.above_box_notice(), None);
+}
+
+#[test]
+fn an_empty_visual_falls_back_to_editor() {
+    use metacodes_tui::app::terminal::editor_from;
+    let s = |v: &str| Some(v.to_string());
+    assert_eq!(editor_from(s("code -w"), s("vi")), s("code -w"));
+    assert_eq!(editor_from(s(""), s("vi")), s("vi"));
+    assert_eq!(editor_from(None, s("vi")), s("vi"));
+    assert_eq!(editor_from(s(""), s("")), None);
+    assert_eq!(editor_from(None, None), None);
 }

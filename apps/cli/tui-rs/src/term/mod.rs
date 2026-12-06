@@ -1,3 +1,4 @@
+pub mod backend;
 pub mod clipboard;
 pub mod env;
 pub mod input;
@@ -24,6 +25,8 @@ use crossterm::terminal::enable_raw_mode;
 
 pub const MOUSE_ENABLE: &str = "\x1b[?1002h\x1b[?1006h";
 pub const MOUSE_DISABLE: &str = "\x1b[?1006l\x1b[?1002l";
+pub const AUTOWRAP_OFF: &str = "\x1b[?7l";
+pub const AUTOWRAP_ON: &str = "\x1b[?7h";
 pub const FAIL_RAW_ENV: &str = "METACODES_TUI_TEST_FAIL_RAW";
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -100,6 +103,7 @@ impl TermGuard {
         let mut out = io::stdout();
         ACTIVE.store(true, Ordering::SeqCst);
         execute!(out, EnterAlternateScreen, EnableBracketedPaste)?;
+        out.write_all(AUTOWRAP_OFF.as_bytes())?;
         if self.kitty {
             execute!(
                 out,
@@ -186,6 +190,7 @@ pub fn restore() {
     if KITTY.swap(false, Ordering::SeqCst) {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
     }
+    let _ = out.write_all(AUTOWRAP_ON.as_bytes());
     let _ = execute!(out, DisableBracketedPaste, LeaveAlternateScreen, Show);
     let _ = out.flush();
     let _ = disable_raw_mode();

@@ -773,3 +773,70 @@ pub fn drive(
     d.advance(steps);
     d.state
 }
+
+pub fn joined_emoji(grapheme: &str) -> bool {
+    grapheme.chars().count() > 1
+        && grapheme
+            .chars()
+            .any(|c| matches!(c as u32, 0x200D | 0xFE0F | 0x1F3FB..=0x1F3FF | 0x1F1E6..=0x1F1FF))
+}
+
+pub fn moves_after_joined_emoji(raw: &[u8]) -> Vec<String> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let text = String::from_utf8_lossy(raw);
+    let chars: Vec<char> = text.chars().collect();
+    let mut printed = String::new();
+    let mut offenses = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c != '\x1b' {
+            if !c.is_control() {
+                printed.push(c);
+            }
+            i += 1;
+            continue;
+        }
+        let Some(&kind) = chars.get(i + 1) else {
+            break;
+        };
+        let mut j = i + 2;
+        match kind {
+            '[' => {
+                while j < chars.len() && !('\x40'..='\x7e').contains(&chars[j]) {
+                    j += 1;
+                }
+                let final_byte = chars.get(j).copied().unwrap_or('\0');
+                j += 1;
+                if final_byte == 'K' {
+                    printed.clear();
+                }
+                if matches!(final_byte, 'H' | 'f' | 'G' | 'A' | 'B' | 'C' | 'D' | 'd') {
+                    if let Some(last) = printed.graphemes(true).next_back()
+                        && joined_emoji(last)
+                    {
+                        let seq: String = chars[i..j].iter().collect();
+                        offenses.push(format!("{last}{}", seq.replace('\x1b', "ESC")));
+                    }
+                    printed.clear();
+                }
+            }
+            ']' | 'P' | '_' | '^' | 'X' => {
+                while j < chars.len() {
+                    if chars[j] == '\x07' {
+                        j += 1;
+                        break;
+                    }
+                    if chars[j] == '\x1b' && chars.get(j + 1) == Some(&'\\') {
+                        j += 2;
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+            _ => {}
+        }
+        i = j;
+    }
+    offenses
+}

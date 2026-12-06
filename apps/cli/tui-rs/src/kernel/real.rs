@@ -287,6 +287,8 @@ impl RealConfig {
         input: crate::route::start::StartInput,
     ) -> Self {
         let mut config = RealConfig::new(state_dir, workspace_root, String::new(), String::new());
+        config.max_turns = max_turns_from(input.env.non_empty("METACODES_MAX_TURNS"));
+        config.cost_budget_usd = cost_budget_from(input.env.non_empty("METACODES_COST_BUDGET"));
         config.startup = Some(input);
         config.cli_session();
         config
