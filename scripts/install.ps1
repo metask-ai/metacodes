@@ -30,7 +30,7 @@ param(
     [Parameter(Mandatory = $true, Position = 0)][string]$Unit,
     # Install here (default: %LOCALAPPDATA%\Programs\metacodes).
     [string]$Prefix = (Join-Path $env:LOCALAPPDATA 'Programs\metacodes'),
-    # Keep this install's state there (default: <Prefix>\state).
+    # State directory (standard release: home .metacodes; custom prefix: <Prefix>\state).
     [string]$StateDir,
     # Also install the AgentCore SDK (archive or directory) under <Prefix>\sdk\agentcore.
     [string]$Sdk,
@@ -186,6 +186,9 @@ try {
     # older one unless -AllowDowngrade), never foreign files.
     $installArgs = @('install', '--prefix', $Prefix, '--upgrade')
     if ($StateDir) { $installArgs += @('--state-dir', $StateDir) }
+    elseif ($Prefix -eq (Join-Path $env:LOCALAPPDATA 'Programs\metacodes') -and $help -match '--shared-state') {
+        $installArgs += '--shared-state'
+    }
     if ($Sdk) { $installArgs += @('--sdk', (Expand-Unit $Sdk 'sdk' $work)) }
     if ($LinkDir) { $installArgs += @('--link', $LinkDir, '--link-name', $LinkName) }
     if ($Force) { $installArgs += '--force' }

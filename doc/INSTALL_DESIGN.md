@@ -105,12 +105,10 @@ run from an extracted release unit or one staged from source (`release:verify`):
    refuses a bad `--sdk` bundle and a taken launcher name (step 5) before it
    writes anything; writes only under `<prefix>`, the state root and the
    `--link` directory;
-2. writes `etc/metacodes/install.json` (`"state_root": "state"`, or the
-   absolute `--state-dir`) and creates the state root (0700), first, so a copy
-   that fails half way can be retried without `--force`. A reinstall or
-   upgrade without `--state-dir` keeps the root the existing record names:
-   rerunning the installer never re-points an install at an empty root. The
-   same holds for the update source: `--release-base` (a releases mirror) or
+2. writes the chosen state root into `etc/metacodes/install.json` and creates
+   the state root (0700), first, so a copy that fails half way can be
+   retried without `--force`. A reinstall or upgrade keeps the existing root
+   by default. The same holds for the update source: `--release-base` (a releases mirror) or
    `--checkout` (the checkout that built a development unit) records one, and
    without either the record keeps what it had;
 3. copies every file the unit's `manifest.json` lists and re-hashes it at the
@@ -138,10 +136,22 @@ run from an extracted release unit or one staged from source (`release:verify`):
 `scripts/install.sh` (macOS/Linux; default prefix `~/.local/opt/metacodes`,
 launcher in `~/.local/bin`) and `scripts/install.ps1` (Windows; default prefix
 `%LOCALAPPDATA%\Programs\metacodes`, `<prefix>\bin` added to the user PATH
-unless `-NoPath`) only obtain a unit, check its digests, unpack it, and call
-steps 1–6 with `--upgrade`, so the install logic exists once, in Zig and a
-rerun upgrades. CI runs both scripts on the verified release unit, and
-release.yml on the archives it publishes.
+unless `-NoPath`) obtain a unit, check its digests, unpack it, and call
+steps 1–6 with `--upgrade`, so the install logic exists once, in Zig.
+For release installs at the default prefix, both scripts pass
+`--shared-state` when the release unit supports it and no state directory
+was specified. On macOS/Linux this also requires the standard launcher name.
+The installer gives an explicit `--state-dir` first priority, followed by
+a recorded absolute root or a custom relative root. With `--shared-state`,
+a fresh install or an upgrade from the relative root `state` uses the
+home directory's `.metacodes` instead. Other fresh installs use
+`<prefix>/state`. The original state stays available with a leading
+`--state-dir` on CLI invocations. Rerun the installer script to switch an
+existing standard install to this default. `metacodes update` uses the
+recorded root. CI runs both scripts on the verified release unit, and
+release.yml on the archives it publishes. For an isolated install with no
+local config or stored credentials, `install.sh` suggests how to reuse an
+existing authenticated home state directory.
 
 `install.sh` obtains the unit one of three ways:
 
@@ -185,10 +195,10 @@ got the unit — `--release-base <the base it downloaded from>`, or with `--dev`
 selection) removes an install: only a prefix holding this product's install
 record, never while a process runs from it, together with its launcher when
 that launcher is this install's own. A state root inside the prefix goes with
-it; an outside `--state-dir` root is kept. Neither imports an existing
-`~/.metacodes`; when one exists and the new root is empty, the script says how
-to reuse it (`--state-dir ~/.metacodes`, or copying `config.json`, `auth.json`
-and `models.toml`).
+it when it is still the active state root. An outside root such as
+`~/.metacodes` is kept. With an outside root, uninstall refuses to remove the
+prefix while its old `state` directory still has files. Move the old state
+outside the prefix before uninstalling.
 
 ## 5. Kernels in release builds
 
