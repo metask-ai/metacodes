@@ -297,6 +297,7 @@ pub enum Effect {
     TakeDue,
     RefreshOffers,
     MarkUnbound(String),
+    OpenUrl(String),
     AfterFrame(Box<Effect>),
     UpdatePermissionRules {
         places: settings::PermissionPlaces,

@@ -16,12 +16,64 @@ pub struct KeyPage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Granted {
+    pub id: String,
+    pub label: String,
+    pub origin: String,
+    pub previous: Option<String>,
+}
+
+pub fn key_description(key: &Value) -> String {
+    if key["described"].as_bool() != Some(true) {
+        return String::new();
+    }
+    let mut out = match key["label"].as_str() {
+        Some(label) => format!(" · key {label} on your account"),
+        None => " · a new key on your account".to_string(),
+    };
+    match key["limit_usd"].as_f64() {
+        Some(limit) => out.push_str(&format!(" · spending limit ${limit:.2}")),
+        None => out.push_str(" · no spending limit"),
+    }
+    match key["expires_at"].as_str() {
+        Some(when) => out.push_str(&format!(" · expires {}", when.get(..10).unwrap_or(when))),
+        None => out.push_str(" · never expires"),
+    }
+    out
+}
+
+pub fn after_sign_in(
+    label: &str,
+    origin: &str,
+    key: &Value,
+    previous: Option<&str>,
+    current: Option<&str>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if key["free_tier"].as_bool() == Some(true) {
+        lines.push(format!(
+            "Your {label} account has no credits yet: only free models (:free) answer until you add some at {origin}/credits"
+        ));
+    }
+    if let Some(old) = previous
+        && current != Some(old)
+    {
+        lines.push(format!(
+            "The key from your previous sign-in may still work on {label}; delete it there if you no longer need it: {old}"
+        ));
+    }
+    lines
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Provider {
     pub id: String,
     pub label: String,
     pub aliases: Vec<String>,
     pub methods: Vec<String>,
     pub key_grant: bool,
+    pub grant_origin: Option<String>,
+    pub manage_url: Option<String>,
     pub oauth: bool,
     pub unofficial: bool,
     pub note: Option<String>,
@@ -112,9 +164,10 @@ pub enum Action {
     Begin {
         method: &'static str,
         key_page: Option<String>,
-        then_submit: Option<String>,
+        then_submit: Option<crate::route::credentials::Secret>,
     },
     Submit(String),
+    OpenPage(String),
     Cancel,
     CancelAndClose,
 }
@@ -173,6 +226,8 @@ pub fn parse_providers(status: &Value) -> Vec<Provider> {
                 aliases: strings(&p["aliases"]),
                 methods: strings(&p["methods"]),
                 key_grant: !p["key_grant"].is_null(),
+                grant_origin: p["key_grant"]["origin"].as_str().map(str::to_string),
+                manage_url: p["key"]["manage_url"].as_str().map(str::to_string),
                 oauth: p["oauth"].as_bool().unwrap_or(false),
                 unofficial: p["oauth_support"].as_str() == Some("unofficial"),
                 note: setup["note"].as_str().map(str::to_string),
@@ -433,7 +488,7 @@ impl LoginDialog {
             return Action::None;
         };
         let page = page.id.clone();
-        let key = std::mem::take(&mut self.secret);
+        let key = crate::route::credentials::Secret::new(std::mem::take(&mut self.secret));
         self.transcript.clear();
         self.failure.clear();
         self.address.clear();
@@ -623,11 +678,12 @@ impl LoginDialog {
                     }
                 }
                 KeyCode::Enter => {
-                    if self.key_pages().is_empty() {
+                    let Some(page) = self.key_pages().get(self.key_page) else {
                         return Action::None;
-                    }
+                    };
+                    let url = page.url.clone().filter(|_| self.open_browser);
                     self.stage = Stage::KeyEntry;
-                    Action::Redraw
+                    url.map_or(Action::Redraw, Action::OpenPage)
                 }
                 _ => match digit {
                     Some(i) if i < self.key_pages().len() => {

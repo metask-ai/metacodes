@@ -112,6 +112,7 @@ impl Session {
         cmd.env("LANG", "en_US.UTF-8");
         cmd.env("LC_ALL", "en_US.UTF-8");
         cmd.env("RUST_BACKTRACE", "0");
+        cmd.env("BROWSER", "true");
         if !spec.env.iter().any(|(k, _)| k == PLAY_SPLASH) {
             cmd.env("METACODES_NO_STARTUP_ANIMATION", "1");
         }
@@ -739,9 +740,10 @@ impl Driver {
                     self.apply(fx);
                 }
                 Effect::Quit => self.quit = true,
-                Effect::Suspend | Effect::ExternalEdit { .. } | Effect::CopySelection(_) => {
-                    self.terminal.push(effect)
-                }
+                Effect::Suspend
+                | Effect::ExternalEdit { .. }
+                | Effect::CopySelection(_)
+                | Effect::OpenUrl(_) => self.terminal.push(effect),
                 Effect::Redraw
                 | Effect::RedrawNow
                 | Effect::ClearAndRedraw

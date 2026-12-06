@@ -93,6 +93,7 @@ pub fn apply(state: &mut UiState, action: Action) -> Vec<Effect> {
             ask(Purpose::LoginSubmitted, Slot::LoginSubmit, text),
             Effect::Redraw,
         ],
+        Action::OpenPage(url) => vec![Effect::OpenUrl(url), Effect::Redraw],
         Action::Cancel => vec![
             ask(Purpose::LoginCancelled, Slot::LoginCancel, String::new()),
             Effect::Redraw,
@@ -113,11 +114,8 @@ fn finish(state: &mut UiState) -> Vec<Effect> {
     let Some(dialog) = state.login_dialog.take() else {
         return Vec::new();
     };
-    let provider = if dialog.choices.is_empty() {
-        String::new()
-    } else {
-        dialog.current().provider.id.clone()
-    };
+    let chosen = (!dialog.choices.is_empty()).then(|| dialog.current().provider.clone());
+    let provider = chosen.as_ref().map(|p| p.id.clone()).unwrap_or_default();
     let shadow_id = provider.clone();
     let adopt = Effect::Kernel(super::calls::Ask::Rebind {
         purpose: Purpose::Rebound(provider.clone()),
@@ -125,6 +123,27 @@ fn finish(state: &mut UiState) -> Vec<Effect> {
         model: None,
         effort: None,
     });
+    if let (Outcome::SignedIn(_) | Outcome::KeyStored(_), Some(chosen)) = (&dialog.outcome, &chosen)
+        && chosen.key_grant
+    {
+        let granted = super::login::Granted {
+            id: chosen.id.clone(),
+            label: chosen.label.clone(),
+            origin: chosen.grant_origin.clone().unwrap_or_default(),
+            previous: chosen.manage_url.clone(),
+        };
+        return vec![
+            ask(
+                Purpose::KeyGranted(granted),
+                Slot::AuthStatus,
+                String::new(),
+            ),
+            adopt,
+            Effect::LoadOffers,
+            super::reports::menu_rows_request(),
+            Effect::Redraw,
+        ];
+    }
     match dialog.outcome {
         Outcome::Interrupted => say(state, CellKind::CommandResult, "Login interrupted"),
         Outcome::SignedIn(label) => {
@@ -157,6 +176,59 @@ fn finish(state: &mut UiState) -> Vec<Effect> {
     }
 }
 
+pub fn granted(
+    state: &mut UiState,
+    granted: super::login::Granted,
+    outcome: Result<String, String>,
+) -> Vec<Effect> {
+    let status: Value = outcome
+        .ok()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or(Value::Null);
+    let key = status["providers"]
+        .as_array()
+        .and_then(|list| list.iter().find(|p| p["id"].as_str() == Some(&granted.id)))
+        .map(|p| p["key"].clone())
+        .unwrap_or(Value::Null);
+    let pasted = key["obtained"].as_str() == Some("pasted");
+    let head = format!(
+        "{} {}{}",
+        if pasted {
+            "Stored the key for"
+        } else {
+            "Signed in to"
+        },
+        granted.label,
+        super::login::key_description(&key)
+    );
+    let mut fx = say(state, CellKind::CommandResult, &head);
+    let current = if key.is_null() {
+        None
+    } else {
+        key["manage_url"].as_str()
+    };
+    for line in super::login::after_sign_in(
+        &granted.label,
+        &granted.origin,
+        &key,
+        granted.previous.as_deref(),
+        current,
+    ) {
+        state.transcript.push(CellKind::ResultWarn, &line);
+    }
+    fx.push(ask(
+        Purpose::KeyShadow(granted.id),
+        Slot::Providers,
+        String::new(),
+    ));
+    let free = key["free_tier"].as_bool() == Some(true);
+    fx.extend(super::open_picker(state, if free { ":free" } else { "" }));
+    if let Some(picker) = &mut state.picker {
+        picker.scope = super::model_picker::Scope::Global;
+    }
+    fx
+}
+
 pub fn rebound(
     state: &mut UiState,
     _provider: &str,
@@ -183,7 +255,7 @@ fn fail(state: &mut UiState, why: &str) -> Vec<Effect> {
 
 pub fn begun(
     state: &mut UiState,
-    then_submit: Option<String>,
+    then_submit: Option<crate::route::credentials::Secret>,
     outcome: Result<String, String>,
 ) -> Vec<Effect> {
     if state.login_dialog.is_none() {
@@ -195,7 +267,11 @@ pub fn begun(
     }
     match outcome {
         Ok(_) => match then_submit {
-            Some(text) => vec![ask(Purpose::LoginSubmitted, Slot::LoginSubmit, text)],
+            Some(key) => vec![ask(
+                Purpose::LoginSubmitted,
+                Slot::LoginSubmit,
+                key.expose().to_string(),
+            )],
             None => vec![Effect::Redraw],
         },
         Err(err) => fail(state, &err),

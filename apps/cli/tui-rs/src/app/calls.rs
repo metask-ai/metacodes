@@ -100,8 +100,26 @@ pub fn perform<K: Kernel + ?Sized>(kernel: &mut K, ask: Ask) -> Event {
         };
         return Event::KernelReply { ask, result };
     }
-    let result = kernel.call(&ask.call());
+    let mut ask = ask;
+    let mut call = ask.call();
+    let result = kernel.call(&call);
+    if let (
+        Ask::Slot {
+            slot: crate::kernel::Slot::LoginSubmit,
+            request,
+            ..
+        },
+        Call::Json(_, sent),
+    ) = (&mut ask, &mut call)
+    {
+        scrub(request);
+        scrub(sent);
+    }
     Event::KernelReply { ask, result }
+}
+
+pub fn scrub(text: &mut String) {
+    drop(crate::route::credentials::Secret::new(std::mem::take(text)));
 }
 
 pub fn bound_route<K: Kernel + ?Sized>(kernel: &K) -> String {

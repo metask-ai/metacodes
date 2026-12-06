@@ -17,7 +17,7 @@ const STATUS: &str = r#"{"metask":{"session":null},"providers":[
 {"id":"deepseek","label":"DeepSeek","aliases":[],"key":null,"oauth":false,"oauth_support":"documented","key_grant":null,"key_setup":{"note":null,"default_page":"platform","pages":[{"id":"platform","label":"DeepSeek Platform","url":"https://platform.deepseek.com/api_keys"}]},"methods":["api_key"]},
 {"id":"kimi","label":"Moonshot Kimi","aliases":["moonshot"],"key":null,"oauth":false,"oauth_support":"documented","key_grant":null,"key_setup":{"note":"Create the key on the Kimi API Platform.","default_page":"cn","pages":[{"id":"cn","label":"China · Kimi API Platform","url":"https://platform.kimi.com/console/api-keys"},{"id":"global","label":"Global · Kimi API Platform","url":"https://platform.kimi.ai/console/api-keys"}]},"methods":["api_key"]},
 {"id":"chatgpt-codex","label":"ChatGPT (Codex)","aliases":[],"key":null,"oauth":true,"oauth_support":"unofficial","key_grant":null,"key_setup":null,"methods":["browser"]},
-{"id":"openrouter","label":"OpenRouter","aliases":[],"key":{"state":"stored"},"oauth":false,"oauth_support":"documented","key_grant":{"origin":"https://openrouter.ai"},"key_setup":{"note":null,"default_page":"keys","pages":[{"id":"keys","label":"OpenRouter API keys","url":"https://openrouter.ai/keys"}]},"methods":["browser","device_code","api_key"]}]}"#;
+{"id":"openrouter","label":"OpenRouter","aliases":[],"key":{"state":"stored","manage_url":"https://openrouter.ai/settings/keys/old"},"oauth":false,"oauth_support":"documented","key_grant":{"origin":"https://openrouter.ai"},"key_setup":{"note":null,"default_page":"keys","pages":[{"id":"keys","label":"OpenRouter API keys","url":"https://openrouter.ai/keys"}]},"methods":["browser","device_code","api_key"]}]}"#;
 
 fn driver() -> Driver {
     let mut d = Driver::new("", 100, 40, Path::new("/work/project"));
@@ -277,14 +277,141 @@ fn key_grant_on_another_device_takes_the_code_back() {
     );
     d.event(Event::Paste("c1".into()));
     key(&mut d, KeyCode::Enter);
+    let after = STATUS.replace(
+        r#""key":{"state":"stored","manage_url":"https://openrouter.ai/settings/keys/old"}"#,
+        r#""key":{"state":"stored","obtained":"key_grant","described":true,"label":"metacodes","limit_usd":5,"expires_at":"2027-01-31T00:00:00Z","free_tier":true,"manage_url":"https://openrouter.ai/settings/keys/new"}"#,
+    );
+    d.kernel.json.insert(Slot::AuthStatus, Ok(after));
+    poll(&mut d, r#"{"state":"succeeded"}"#);
+    let tail: Vec<(CellKind, String)> = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .rev()
+        .take(3)
+        .rev()
+        .map(|c| (c.kind, c.text.clone()))
+        .collect();
+    assert_eq!(
+        tail,
+        vec![
+            (
+                CellKind::CommandResult,
+                "Signed in to OpenRouter · key metacodes on your account · spending limit $5.00 · expires 2027-01-31".into()
+            ),
+            (
+                CellKind::ResultWarn,
+                "Your OpenRouter account has no credits yet: only free models (:free) answer until you add some at https://openrouter.ai/credits".into()
+            ),
+            (
+                CellKind::ResultWarn,
+                "The key from your previous sign-in may still work on OpenRouter; delete it there if you no longer need it: https://openrouter.ai/settings/keys/old".into()
+            ),
+        ]
+    );
+    let picker = d.state.picker.as_ref().expect("the model picker opens");
+    assert_eq!(picker.filter, ":free");
+    assert_eq!(
+        picker.scope,
+        metacodes_tui::app::model_picker::Scope::Global
+    );
+    assert_eq!(calls(&d, Slot::Providers).len(), 1);
+}
+
+#[test]
+fn a_key_grant_on_an_account_with_credits_opens_model_unfiltered() {
+    let mut d = driver();
+    send(&mut d, "/login openrouter");
+    key(&mut d, KeyCode::Char('2'));
+    poll(
+        &mut d,
+        r#"{"state":"awaiting_input","verification_uri":"https://openrouter.ai/auth?code=Z"}"#,
+    );
+    let after = STATUS.replace(
+        r#""key":{"state":"stored","manage_url":"https://openrouter.ai/settings/keys/old"}"#,
+        r#""key":{"state":"stored","obtained":"pasted","described":true,"limit_usd":null,"free_tier":false,"manage_url":"https://openrouter.ai/settings/keys/old"}"#,
+    );
+    d.kernel.json.insert(Slot::AuthStatus, Ok(after));
+    d.event(Event::Paste("c1".into()));
+    key(&mut d, KeyCode::Enter);
     poll(&mut d, r#"{"state":"succeeded"}"#);
     assert_eq!(
         last(&d),
         (
             CellKind::CommandResult,
-            "Signed in to OpenRouter · /model to choose a model".into()
+            "Stored the key for OpenRouter · a new key on your account · no spending limit · never expires".into()
         )
     );
+    let picker = d.state.picker.as_ref().expect("the model picker opens");
+    assert_eq!(picker.filter, "");
+    assert_eq!(
+        picker.scope,
+        metacodes_tui::app::model_picker::Scope::Global
+    );
+}
+
+#[test]
+fn the_key_page_opens_in_the_browser_unless_told_not_to() {
+    use metacodes_tui::app::Effect;
+    let opened = |d: &Driver| -> Vec<String> {
+        d.terminal
+            .iter()
+            .filter_map(|e| match e {
+                Effect::OpenUrl(url) => Some(url.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut d = driver();
+    send(&mut d, "/login moonshot");
+    key(&mut d, KeyCode::Down);
+    key(&mut d, KeyCode::Enter);
+    assert_eq!(stage(&d), Some(Stage::KeyEntry));
+    assert_eq!(
+        opened(&d),
+        vec!["https://platform.kimi.ai/console/api-keys".to_string()]
+    );
+    let mut d = driver();
+    send(&mut d, "/login moonshot --no-browser");
+    key(&mut d, KeyCode::Enter);
+    assert_eq!(stage(&d), Some(Stage::KeyEntry));
+    assert!(opened(&d).is_empty());
+}
+
+#[test]
+fn a_pasted_login_key_never_prints_and_is_wiped_once_sent() {
+    use metacodes_tui::app::Event as AppEvent;
+    use metacodes_tui::app::calls::Ask;
+    use metacodes_tui::app::login::Action;
+    use metacodes_tui::app::reports::Purpose;
+    use metacodes_tui::route::credentials::Secret;
+    let plain = "sk-or-plain-7788";
+    let begun = Purpose::LoginBegun(Some(Secret::new(plain)));
+    assert!(!format!("{begun:?}").contains(plain), "{begun:?}");
+    let action = Action::Begin {
+        method: "api_key",
+        key_page: None,
+        then_submit: Some(Secret::new(plain)),
+    };
+    assert!(!format!("{action:?}").contains(plain), "{action:?}");
+    let mut d = driver();
+    let ask = Ask::Slot {
+        purpose: Purpose::LoginSubmitted,
+        slot: Slot::LoginSubmit,
+        request: plain.to_string(),
+    };
+    let event = metacodes_tui::app::calls::perform(&mut d.kernel, ask);
+    assert_eq!(calls(&d, Slot::LoginSubmit), vec![plain.to_string()]);
+    let AppEvent::KernelReply {
+        ask: Ask::Slot { request, .. },
+        ..
+    } = &event
+    else {
+        panic!("{event:?}");
+    };
+    assert!(request.is_empty());
+    assert!(!format!("{event:?}").contains(plain));
 }
 
 #[test]

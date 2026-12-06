@@ -213,6 +213,27 @@ fn status_code(status: std::process::ExitStatus) -> i32 {
     status.code().unwrap_or(-1)
 }
 
+pub fn url_opener(browser: Option<std::ffi::OsString>) -> std::ffi::OsString {
+    match browser.filter(|b| !b.is_empty()) {
+        Some(browser) => browser,
+        None if cfg!(target_os = "macos") => "open".into(),
+        None => "xdg-open".into(),
+    }
+}
+
+pub fn open_url(url: &str) {
+    let spawned = Command::new("/usr/bin/env")
+        .arg(url_opener(std::env::var_os("BROWSER")))
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if let Ok(mut child) = spawned {
+        std::thread::spawn(move || child.wait());
+    }
+}
+
 fn shell(command: &str) -> Option<std::process::ExitStatus> {
     Command::new("/bin/sh").arg("-c").arg(command).status().ok()
 }
