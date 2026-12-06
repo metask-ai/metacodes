@@ -20,6 +20,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const pfs = @import("metacodes-internal").platform.fs;
+const command_name = @import("metacodes-internal").util.command_name;
 const launcher_script = @import("launcher.zig");
 
 const is_windows = builtin.os.tag == .windows;
@@ -52,8 +53,7 @@ pub fn commandName(scratch: std.mem.Allocator, observed: Observed) []const u8 {
 }
 
 /// The command `path` names: its last component, without `.exe` or `.cmd` on
-/// Windows. Null unless a shell reads it back as that one word: letters,
-/// digits and `._+-`, not starting with `-` or `.`.
+/// Windows. Null unless `command_name.isCommandName` takes it as one shell word.
 pub fn nameOf(path: []const u8) ?[]const u8 {
     var name = std.fs.path.basename(path);
     if (is_windows) for ([_][]const u8{ ".exe", ".cmd" }) |extension| {
@@ -62,12 +62,7 @@ pub fn nameOf(path: []const u8) ?[]const u8 {
             break;
         }
     };
-    if (name.len == 0 or name[0] == '-' or name[0] == '.') return null;
-    for (name) |c| switch (c) {
-        'a'...'z', 'A'...'Z', '0'...'9', '.', '_', '+', '-' => {},
-        else => return null,
-    };
-    return name;
+    return if (command_name.isCommandName(name)) name else null;
 }
 
 /// Whether `launcher` is a launcher `metacodes install` wrote whose target is
@@ -119,7 +114,8 @@ test "nameOf takes the last component and refuses what a shell would misread (#4
     try testing.expectEqualStrings("metacodes-dev", nameOf("/Users/someone/.local/bin/metacodes-dev").?);
     try testing.expectEqualStrings("metacodes-dev-fix_482.b", nameOf("./metacodes-dev-fix_482.b").?);
     try testing.expectEqualStrings("metacodes", nameOf("/Users/someone/.local/opt/metacodes-dev/bin/metacodes").?);
-    for ([_][]const u8{ "", "/", "-zsh", ".hidden", "my metacodes", "mc;rm", "mc$x", "mc`x`", "it's", "a\nb" }) |path| {
+    try testing.expectEqualStrings("a" ** command_name.max_len, nameOf("/opt/bin/" ++ "a" ** command_name.max_len).?);
+    for ([_][]const u8{ "", "/", "-zsh", ".hidden", "my metacodes", "mc;rm", "mc$x", "mc`x`", "it's", "a\nb", "a" ** (command_name.max_len + 1) }) |path| {
         try testing.expectEqual(@as(?[]const u8, null), nameOf(path));
     }
     if (is_windows) {

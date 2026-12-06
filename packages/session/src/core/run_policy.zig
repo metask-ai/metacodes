@@ -6,6 +6,7 @@ const test_integrity = @import("metacodes-coding").core.test_integrity;
 const stall_gate = @import("metacodes-coding").core.stall_gate;
 const delivery_cadence = @import("metacodes-coding").core.delivery_cadence;
 const model_tiers = @import("metacodes-ai").api.model_tiers;
+const command_name = @import("metacodes-base").util.command_name;
 
 pub const Cadence = struct {
     observe: bool = false,
@@ -55,17 +56,6 @@ pub const RunPolicy = struct {
     request_overrides: RequestOverrides = .{},
     host_command: ?[]const u8 = null,
 };
-
-pub const host_command_max_len = 64;
-
-pub fn isHostCommand(name: []const u8) bool {
-    if (name.len == 0 or name.len > host_command_max_len or name[0] == '-' or name[0] == '.') return false;
-    for (name) |c| switch (c) {
-        'a'...'z', 'A'...'Z', '0'...'9', '.', '_', '+', '-' => {},
-        else => return false,
-    };
-    return true;
-}
 
 pub const Error = error{ OutOfMemory, InvalidRunPolicy };
 
@@ -152,7 +142,7 @@ pub fn firstProblem(policy: RunPolicy) ?Problem {
     if (overrides.top_p) |value| if (!std.math.isFinite(value) or value < 0 or value > 1) return .request_overrides;
     if (overrides.max_tokens) |value| if (value == 0) return .request_overrides;
     if (overrides.prompt_cache_key) |key| if (key.len == 0) return .request_overrides;
-    if (policy.host_command) |name| if (name.len > 0 and !isHostCommand(name)) return .host_command;
+    if (policy.host_command) |name| if (name.len > 0 and !command_name.isCommandName(name)) return .host_command;
     if (policy.model_tiers) |tiers| {
         for ([_]model_tiers.TierSpec{ tiers.low, tiers.mid, tiers.high }) |spec| {
             if (spec.model) |model| if (std.mem.trim(u8, model, " \t\r\n").len == 0) return .model_tiers;
@@ -208,10 +198,10 @@ test "an empty policy and a complete one have no problem" {
 }
 
 test "a host command is a bare command name of at most 64 bytes, and an empty one names nothing" {
-    for ([_][]const u8{ "metacodes", "metacodes-dev", "mc_2.1+x", "", "a" ** host_command_max_len }) |name| {
+    for ([_][]const u8{ "metacodes", "metacodes-dev", "mc_2.1+x", "", "a" ** command_name.max_len }) |name| {
         try std.testing.expectEqual(@as(?Problem, null), firstProblem(.{ .host_command = name }));
     }
-    for ([_][]const u8{ "-metacodes", ".metacodes", "bin/metacodes", "meta codes", "metacodes`", "a" ** (host_command_max_len + 1) }) |name| {
+    for ([_][]const u8{ "-metacodes", ".metacodes", "bin/metacodes", "meta codes", "metacodes`", "a" ** (command_name.max_len + 1) }) |name| {
         try std.testing.expectEqual(Problem.host_command, firstProblem(.{ .host_command = name }).?);
     }
 }
