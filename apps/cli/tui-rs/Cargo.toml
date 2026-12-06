@@ -15,7 +15,11 @@ path = "src/main.rs"
 name = "metacodes_tui"
 path = "src/lib.rs"
 
+[features]
+kernel = ["dep:agentcore-sys"]
+
 [dependencies]
+agentcore-sys = { package = "metacodes-tui-agentcore-sys", path = "agentcore-sys", optional = true }
 crossterm = { version = "0.29", features = ["bracketed-paste"] }
 libc = "0.2"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache", "underline-color", "unstable-widget-ref"] }

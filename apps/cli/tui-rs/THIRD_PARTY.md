@@ -21,3 +21,11 @@ Source paths are relative to the metacode-rust root.
 `src/composer/mod.rs` is new code; its paste-burst call sequence follows
 `ChatComposer::handle_input_basic_with_time` in
 `metacode-rs/tui/src/bottom_pane/chat_composer.rs`.
+
+## In-repository sources
+
+`agentcore-sys/build.rs` adapts the link step and `parse_link_config` /
+`valid_name` of this repository's `sdk/rust/build.rs` (baseline `c6d3b991c`):
+it reads the bundle root from `METASK_AGENTCORE_BUNDLE_DIR` only and, instead of
+building the bundle's crate, includes the bundle's `bindings/rust/src` files at
+build time. Nothing from the bundle is checked in here.

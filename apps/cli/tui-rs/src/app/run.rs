@@ -55,14 +55,14 @@ struct Marks {
 pub fn run<K, F>(options: RunOptions, make_kernel: F) -> io::Result<()>
 where
     K: Kernel,
-    F: FnOnce(KernelSink) -> K,
+    F: FnOnce(KernelSink) -> Result<K, String>,
 {
     let (tx, rx) = mpsc::channel::<Incoming>();
     let kernel_tx = tx.clone();
     let sink: KernelSink = Arc::new(move |msg| {
         let _ = kernel_tx.send(Incoming::Kernel(msg));
     });
-    let mut kernel = make_kernel(sink);
+    let mut kernel = make_kernel(sink).map_err(io::Error::other)?;
 
     let guard = TermGuard::enter(TermOptions {
         probe_kitty: options.probe_kitty,

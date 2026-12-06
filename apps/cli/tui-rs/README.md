@@ -1,20 +1,22 @@
 # metacodes-tui (Rust)
 
-A full-screen terminal UI for metacodes, built on ratatui and crossterm. At this
-stage it runs against a scripted fake kernel; the real AgentCore kernel is wired
-in a later step.
+A full-screen terminal UI for metacodes, built on ratatui and crossterm. It runs
+against a scripted fake kernel by default, or against the real AgentCore kernel
+through its C ABI (revision 30) when built with the `kernel` feature.
 
 ## Module layout
 
 | Module | Role |
 |---|---|
-| `src/main.rs` | Argument parsing; starts the run loop with a `FakeKernel` |
+| `src/main.rs` | Argument parsing; starts the run loop with a `FakeKernel` or, with `--kernel`, a `RealKernel` |
 | `src/app/mod.rs` | `UiState`, `Event`, `Effect` and the pure `dispatch(state, event, now)` |
 | `src/app/dialog.rs` | Permission and question dialogs: selection, keys, responses |
 | `src/app/run.rs` | Run loop: terminal events, kernel messages, frame pacing, effects, exit |
 | `src/kernel/mod.rs` | `Kernel` trait, `KernelMsg`, `SessionInfo`, run outcomes |
 | `src/kernel/event.rs` | AgentCore ABI events, UI requests and UI responses (JSON codec) |
 | `src/kernel/fake.rs` | `FakeKernel` and its line-based script format |
+| `src/kernel/real.rs` | `RealKernel` (feature `kernel`): Runtime and Session lifetimes, callbacks into the run loop, Runs on a 64 MiB stack thread, abort, submit, resume, `spawn_locked` |
+| `agentcore-sys/` | Build-time shim over an AgentCore bundle's `bindings/rust` sources; links the bundle's static library |
 | `src/transcript/` | Transcript cells, per-width layout cache, reading anchor and viewport |
 | `src/composer/` | Multi-line input editor, paste-burst detection, key helpers |
 | `src/commands/` | Slash command registry (`/clear`, `/cost`, `/exit`) |
@@ -35,6 +37,25 @@ cargo run -- --fake-script path/to/script --pace auto:300
 
 `--pace` is `manual` (default for a script file; F12 advances one step),
 `instant`, or `auto:<ms>`. `--no-kitty` skips the keyboard protocol probe.
+
+### Real kernel
+
+Build an AgentCore bundle for the host target from the repository root, then
+point `METASK_AGENTCORE_BUNDLE_DIR` at it:
+
+```sh
+zig build agentcore:rust -Dtarget=aarch64-macos -Doptimize=ReleaseSafe --prefix zig-out/tui-rs-kernel
+export METASK_AGENTCORE_BUNDLE_DIR="$PWD/zig-out/tui-rs-kernel/agentcore/<bundle triple>"
+cd apps/cli/tui-rs
+cargo run --features kernel -- --kernel --base-url <endpoint> --model <model> --state-dir <dir>
+```
+
+`--provider anthropic|openai` (default `anthropic`), `--permission-mode <mode>`,
+`--resume <session id>`; the credential comes from `METACODES_TUI_API_KEY`.
+These flags are a stopgap until `/login` and `/model` are ported. The kernel
+writes its state under `--state-dir` (or `METACODES_HOME`) and saves the
+transcript there. Without the feature the crate builds and tests without any
+bundle.
 
 ### Fake script format
 
@@ -73,6 +94,12 @@ cargo test
 | `tests/single_screen.rs` | Real binary in a pty, parsed with vt100; tmux cases run when tmux is installed |
 | `tests/e2e.rs` | Full conversation in a pty: type, submit, stream, permission, exit |
 | `tests/startup.rs` | Startup timing |
+| `tests/kernel_turn.rs`, `kernel_permission.rs`, `kernel_abort.rs`, `kernel_resume.rs` | Feature `kernel`: `RealKernel` against a loopback mock Anthropic SSE server (`tests/kernel_support/`) |
+| `tests/kernel_e2e.rs` | Feature `kernel`: the real binary in a pty with `--kernel`: permission, interrupt, resume, `/clear` |
+
+Kernel tests run with `cargo test --features kernel` and need
+`METASK_AGENTCORE_BUNDLE_DIR`. Runtime settings are process-wide, so the
+kernel tests of one binary share one state root.
 
 Snapshots live in `tests/snapshots/`. To accept changed snapshots, run
 `INSTA_UPDATE=always cargo test --test render` and review the diff.

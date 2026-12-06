@@ -1,0 +1,709 @@
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
+use std::path::PathBuf;
+use std::process::Child;
+use std::process::Command;
+use std::ptr;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+
+use agentcore_sys as sys;
+use agentcore_sys::raw;
+
+use super::CoreEvent;
+use super::Kernel;
+use super::KernelMsg;
+use super::KernelSink;
+use super::RunEnd;
+use super::RunOutcome;
+use super::SessionInfo;
+use super::UiRequest;
+use super::UiResponse;
+
+pub const RUN_STACK_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_TURNS: u32 = 400;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provider {
+    Anthropic,
+    OpenAi,
+}
+
+impl Provider {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "anthropic" => Some(Provider::Anthropic),
+            "openai" => Some(Provider::OpenAi),
+            _ => None,
+        }
+    }
+
+    fn code(self) -> u32 {
+        match self {
+            Provider::Anthropic => raw::METASK_AGENTCORE_PROVIDER_ANTHROPIC,
+            Provider::OpenAi => raw::METASK_AGENTCORE_PROVIDER_OPENAI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellPolicy {
+    Disabled,
+    Sandboxed,
+    Unrestricted,
+}
+
+impl ShellPolicy {
+    fn code(self) -> u32 {
+        match self {
+            ShellPolicy::Disabled => raw::METASK_AGENTCORE_SHELL_DISABLED,
+            ShellPolicy::Sandboxed => raw::METASK_AGENTCORE_SHELL_SANDBOXED,
+            ShellPolicy::Unrestricted => raw::METASK_AGENTCORE_SHELL_UNRESTRICTED,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RealConfig {
+    pub state_dir: PathBuf,
+    pub workspace_root: PathBuf,
+    pub provider: Provider,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub permission_mode: String,
+    pub shell: ShellPolicy,
+    pub builtin_tools: Vec<String>,
+    pub allowed_tools: Vec<String>,
+    pub persist_transcript: bool,
+    pub resume_session_id: Option<String>,
+    pub new_session_id: Option<String>,
+    pub max_turns: u32,
+}
+
+impl RealConfig {
+    pub fn new(
+        state_dir: PathBuf,
+        workspace_root: PathBuf,
+        base_url: String,
+        model: String,
+    ) -> Self {
+        let tools: Vec<String> = DEFAULT_TOOLS.iter().map(|t| t.to_string()).collect();
+        RealConfig {
+            state_dir,
+            workspace_root,
+            provider: Provider::Anthropic,
+            base_url,
+            api_key: String::new(),
+            model,
+            permission_mode: "default".into(),
+            shell: ShellPolicy::Unrestricted,
+            builtin_tools: tools.clone(),
+            allowed_tools: tools,
+            persist_transcript: true,
+            resume_session_id: None,
+            new_session_id: None,
+            max_turns: DEFAULT_MAX_TURNS,
+        }
+    }
+}
+
+pub const DEFAULT_TOOLS: [&str; 10] = [
+    "Read",
+    "Write",
+    "Edit",
+    "Glob",
+    "Grep",
+    "Bash",
+    "BashOutput",
+    "KillShell",
+    "WebFetch",
+    "AskUserQuestion",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelError {
+    pub status: u32,
+    pub detail: String,
+}
+
+impl std::fmt::Display for KernelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.detail.is_empty() {
+            write!(f, "{}", status_name(self.status))
+        } else {
+            write!(f, "{}: {}", status_name(self.status), self.detail)
+        }
+    }
+}
+
+pub fn status_name(status: u32) -> String {
+    let name = match status {
+        raw::METASK_AGENTCORE_STATUS_OK => "Ok",
+        raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT => "InvalidArgument",
+        raw::METASK_AGENTCORE_STATUS_OUT_OF_MEMORY => "OutOfMemory",
+        raw::METASK_AGENTCORE_STATUS_BUSY => "Busy",
+        raw::METASK_AGENTCORE_STATUS_STALE_RUN => "StaleRun",
+        raw::METASK_AGENTCORE_STATUS_TOO_LATE => "TooLate",
+        raw::METASK_AGENTCORE_STATUS_INVALID_STATE => "InvalidState",
+        raw::METASK_AGENTCORE_STATUS_CORE_ERROR => "CoreError",
+        raw::METASK_AGENTCORE_STATUS_CALLBACK_FAILED => "CallbackFailed",
+        raw::METASK_AGENTCORE_STATUS_INTERNAL_ERROR => "InternalError",
+        raw::METASK_AGENTCORE_STATUS_RESOURCE_LIMIT => "ResourceLimit",
+        other => return format!("Status{other}"),
+    };
+    name.to_string()
+}
+
+fn stop_outcome(code: u32) -> (RunOutcome, Option<String>) {
+    match code {
+        raw::METASK_AGENTCORE_STOP_ABORTED => (RunOutcome::Aborted, None),
+        raw::METASK_AGENTCORE_STOP_TOOL_ERROR => (RunOutcome::Failed, Some("ToolError".into())),
+        raw::METASK_AGENTCORE_STOP_API_ERROR => (RunOutcome::Failed, Some("ApiError".into())),
+        raw::METASK_AGENTCORE_STOP_TOOL_LOOP => (RunOutcome::Failed, Some("ToolLoop".into())),
+        raw::METASK_AGENTCORE_STOP_CHECKPOINT_BUDGET_EXHAUSTED => {
+            (RunOutcome::Failed, Some("CheckpointBudgetExhausted".into()))
+        }
+        raw::METASK_AGENTCORE_STOP_CHECKPOINT_RESOURCE_LIMIT => {
+            (RunOutcome::Failed, Some("CheckpointResourceLimit".into()))
+        }
+        _ => (RunOutcome::Completed, None),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Shared<T>(T);
+
+unsafe impl<T> Send for Shared<T> {}
+unsafe impl<T> Sync for Shared<T> {}
+
+struct Bridge {
+    sink: KernelSink,
+    pending: Mutex<Option<mpsc::Sender<UiResponse>>>,
+    session_id: Mutex<Option<String>>,
+    aborting: AtomicBool,
+}
+
+impl Bridge {
+    fn note_run(&self, run: *const raw::metask_agentcore_run_context_v1) {
+        if run.is_null() {
+            return;
+        }
+        let view = unsafe { (*run).session_id };
+        if let Ok(bytes) = unsafe { sys::borrowed_bytes(view) }
+            && !bytes.is_empty()
+            && let Ok(mut slot) = self.session_id.lock()
+        {
+            *slot = Some(String::from_utf8_lossy(bytes).into_owned());
+        }
+    }
+
+    fn cancel_pending(&self) {
+        if let Ok(mut slot) = self.pending.lock() {
+            slot.take();
+        }
+    }
+}
+
+unsafe extern "C" fn on_event(
+    ctx: *mut c_void,
+    run: *const raw::metask_agentcore_run_context_v1,
+    json: raw::metask_agentcore_bytes_view_v1,
+) -> u32 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let bridge = unsafe { &*(ctx as *const Bridge) };
+        bridge.note_run(run);
+        let Ok(bytes) = (unsafe { sys::borrowed_bytes(json) }) else {
+            return;
+        };
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return;
+        };
+        if let Ok(event) = CoreEvent::decode(text) {
+            (bridge.sink)(KernelMsg::Event(event));
+        }
+    }));
+    match result {
+        Ok(()) => raw::METASK_AGENTCORE_EVENT_CONTINUE,
+        Err(_) => raw::METASK_AGENTCORE_EVENT_FATAL,
+    }
+}
+
+unsafe extern "C" fn on_ui_request(
+    ctx: *mut c_void,
+    run: *const raw::metask_agentcore_run_context_v1,
+    json: raw::metask_agentcore_bytes_view_v1,
+    out: *mut raw::metask_agentcore_owned_bytes_v1,
+) -> u32 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let bridge = unsafe { &*(ctx as *const Bridge) };
+        bridge.note_run(run);
+        let Ok(bytes) = (unsafe { sys::borrowed_bytes(json) }) else {
+            return raw::METASK_AGENTCORE_UI_UNAVAILABLE;
+        };
+        let Ok(request) = std::str::from_utf8(bytes)
+            .map_err(|e| e.to_string())
+            .and_then(UiRequest::decode)
+        else {
+            return raw::METASK_AGENTCORE_UI_UNAVAILABLE;
+        };
+        let (tx, rx) = mpsc::channel();
+        match bridge.pending.lock() {
+            Ok(_) if bridge.aborting.load(Ordering::SeqCst) => {
+                return raw::METASK_AGENTCORE_UI_CANCELLED;
+            }
+            Ok(mut slot) => *slot = Some(tx),
+            Err(_) => return raw::METASK_AGENTCORE_UI_UNAVAILABLE,
+        }
+        (bridge.sink)(KernelMsg::UiRequest(request));
+        let Ok(response) = rx.recv() else {
+            return raw::METASK_AGENTCORE_UI_CANCELLED;
+        };
+        match response.encode() {
+            Some(body) => {
+                unsafe { *out = sys::host_bytes_from_vec(body.into_bytes()) };
+                raw::METASK_AGENTCORE_UI_ANSWERED
+            }
+            None => raw::METASK_AGENTCORE_UI_UNAVAILABLE,
+        }
+    }));
+    result.unwrap_or(raw::METASK_AGENTCORE_UI_FATAL)
+}
+
+unsafe extern "C" fn release_response(
+    _: *mut c_void,
+    bytes: *mut raw::metask_agentcore_owned_bytes_v1,
+) {
+    if bytes.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        let _ = sys::release_host_bytes(&mut *bytes);
+    }));
+}
+
+fn view(text: &str) -> raw::metask_agentcore_bytes_view_v1 {
+    sys::bytes_view(text.as_bytes())
+}
+
+fn buffer_text(buffer: &sys::OwnedBuffer) -> String {
+    buffer
+        .as_bytes()
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_default()
+}
+
+fn check(status: u32, diagnostic: &sys::OwnedBuffer) -> Result<(), KernelError> {
+    if status == raw::METASK_AGENTCORE_STATUS_OK {
+        Ok(())
+    } else {
+        Err(KernelError {
+            status,
+            detail: buffer_text(diagnostic),
+        })
+    }
+}
+
+struct RuntimeHandle {
+    api: sys::Api,
+    raw: *mut raw::metask_agentcore_runtime,
+}
+
+impl Drop for RuntimeHandle {
+    fn drop(&mut self) {
+        let mut diagnostic = self.api.owned_buffer();
+        if let Some(destroy) = self.api.runtime().destroy() {
+            unsafe { destroy(self.raw, diagnostic.as_mut_ptr()) };
+        }
+    }
+}
+
+struct Worker {
+    handle: JoinHandle<()>,
+    run_id: u64,
+}
+
+pub struct RealKernel {
+    api: sys::Api,
+    config: RealConfig,
+    bridge: Arc<Bridge>,
+    session: *mut raw::metask_agentcore_session,
+    runtime: RuntimeHandle,
+    running: Arc<AtomicBool>,
+    next_run: u64,
+    next_input: AtomicU64,
+    worker: Option<Worker>,
+}
+
+impl RealKernel {
+    pub fn start(config: RealConfig, sink: KernelSink) -> Result<Self, KernelError> {
+        let api = sys::Api::discover().map_err(|e| KernelError {
+            status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+            detail: format!("{e:?}"),
+        })?;
+        let runtime = create_runtime(api, &config)?;
+        let bridge = Arc::new(Bridge {
+            sink,
+            pending: Mutex::new(None),
+            session_id: Mutex::new(None),
+            aborting: AtomicBool::new(false),
+        });
+        let mut kernel = RealKernel {
+            api,
+            config,
+            bridge,
+            session: ptr::null_mut(),
+            runtime,
+            running: Arc::new(AtomicBool::new(false)),
+            next_run: 1,
+            next_input: AtomicU64::new(1),
+            worker: None,
+        };
+        let resume = kernel.config.resume_session_id.clone();
+        let fresh = kernel.config.new_session_id.clone();
+        kernel.session = kernel.create_session(resume.as_deref(), fresh.as_deref())?;
+        if let Some(id) = resume.or(fresh) {
+            *kernel.bridge.session_id.lock().unwrap() = Some(id);
+        }
+        Ok(kernel)
+    }
+
+    pub fn session_id(&self) -> Option<String> {
+        self.bridge.session_id.lock().ok().and_then(|s| s.clone())
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    fn create_session(
+        &self,
+        saved: Option<&str>,
+        fresh: Option<&str>,
+    ) -> Result<*mut raw::metask_agentcore_session, KernelError> {
+        let cfg = &self.config;
+        let workspace = cfg.workspace_root.display().to_string();
+        let tool_views: Vec<_> = cfg.allowed_tools.iter().map(|t| view(t)).collect();
+        let mode = sys::permission_mode_code(&cfg.permission_mode).ok_or(KernelError {
+            status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
+            detail: format!("unknown permission mode {}", cfg.permission_mode),
+        })?;
+        let key = if cfg.api_key.is_empty() {
+            "metacodes-tui-local"
+        } else {
+            cfg.api_key.as_str()
+        };
+        let mut host: raw::metask_agentcore_session_host_config_v1 = unsafe { std::mem::zeroed() };
+        host.struct_size = size_of::<raw::metask_agentcore_session_host_config_v1>() as u32;
+        host.provider_kind_code = cfg.provider.code();
+        host.permission_mode_code = mode;
+        host.shell_policy_code = cfg.shell.code();
+        host.api_key = view(key);
+        host.base_url = view(&cfg.base_url);
+        host.workspace_root = view(&workspace);
+        host.allowed_tools = if tool_views.is_empty() {
+            ptr::null()
+        } else {
+            tool_views.as_ptr()
+        };
+        host.allowed_tool_count = tool_views.len() as u64;
+        let mut create: raw::metask_agentcore_session_create_config_v1 =
+            unsafe { std::mem::zeroed() };
+        create.struct_size = size_of::<raw::metask_agentcore_session_create_config_v1>() as u32;
+        create.host = &host;
+        create.model = view(&cfg.model);
+        create.persist_transcript = u32::from(cfg.persist_transcript);
+        create.saved_session_id = view(saved.unwrap_or(""));
+        create.new_session_id = view(fresh.unwrap_or(""));
+        let mut callbacks: raw::metask_agentcore_session_callbacks_v1 =
+            unsafe { std::mem::zeroed() };
+        callbacks.struct_size = size_of::<raw::metask_agentcore_session_callbacks_v1>() as u32;
+        callbacks.ctx = Arc::as_ptr(&self.bridge) as *mut c_void;
+        callbacks.on_event = Some(on_event);
+        callbacks.on_ui_request = Some(on_ui_request);
+        callbacks.release_response = Some(release_response);
+        let mut session = ptr::null_mut();
+        let mut diagnostic = self.api.owned_buffer();
+        let create_fn = self.api.session().create().ok_or(KernelError {
+            status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+            detail: "session create slot missing".into(),
+        })?;
+        let status = unsafe {
+            create_fn(
+                self.runtime.raw,
+                &create,
+                &callbacks,
+                &mut session,
+                diagnostic.as_mut_ptr(),
+            )
+        };
+        check(status, &diagnostic)?;
+        Ok(session)
+    }
+
+    fn destroy_session(&mut self) {
+        if self.session.is_null() {
+            return;
+        }
+        let mut diagnostic = self.api.owned_buffer();
+        if let Some(destroy) = self.api.session().destroy() {
+            unsafe { destroy(self.session, diagnostic.as_mut_ptr()) };
+        }
+        self.session = ptr::null_mut();
+    }
+
+    fn join_worker(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.handle.join();
+        }
+    }
+
+    pub fn abort_run(&mut self) -> Result<(), KernelError> {
+        let Some(worker) = &self.worker else {
+            return Ok(());
+        };
+        if !self.is_running() {
+            return Ok(());
+        }
+        let run_id = worker.run_id;
+        if let Ok(mut slot) = self.bridge.pending.lock() {
+            self.bridge.aborting.store(true, Ordering::SeqCst);
+            slot.take();
+        }
+        let mut diagnostic = self.api.owned_buffer();
+        let abort = self.api.session().abort().ok_or(KernelError {
+            status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+            detail: "abort slot missing".into(),
+        })?;
+        let status = unsafe {
+            abort(
+                self.session,
+                run_id,
+                raw::METASK_AGENTCORE_ABORT_USER_REQUEST,
+                diagnostic.as_mut_ptr(),
+            )
+        };
+        match status {
+            raw::METASK_AGENTCORE_STATUS_STALE_RUN | raw::METASK_AGENTCORE_STATUS_TOO_LATE => {
+                Ok(())
+            }
+            other => check(other, &diagnostic),
+        }
+    }
+
+    pub fn wait_idle(&mut self) {
+        self.join_worker();
+    }
+}
+
+fn create_runtime(api: sys::Api, config: &RealConfig) -> Result<RuntimeHandle, KernelError> {
+    let state_dir = config.state_dir.display().to_string();
+    let mut settings: raw::metask_agentcore_runtime_settings_v1 = unsafe { std::mem::zeroed() };
+    settings.struct_size = size_of::<raw::metask_agentcore_runtime_settings_v1>() as u32;
+    settings.log_level_code = raw::METASK_AGENTCORE_LOG_LEVEL_FROM_ENVIRONMENT;
+    settings.log_stderr_code = raw::METASK_AGENTCORE_LOG_STDERR_SUPPRESSED;
+    settings.state_dir = view(&state_dir);
+    settings.signal_policy_code = raw::METASK_AGENTCORE_SIGNAL_POLICY_SIGPIPE_IGNORED;
+    settings.telemetry_code = raw::METASK_AGENTCORE_TELEMETRY_OFF;
+    let tool_views: Vec<_> = config.builtin_tools.iter().map(|t| view(t)).collect();
+    let mut runtime_config: raw::metask_agentcore_runtime_config_v1 = unsafe { std::mem::zeroed() };
+    runtime_config.struct_size = size_of::<raw::metask_agentcore_runtime_config_v1>() as u32;
+    runtime_config.builtin_tools = if tool_views.is_empty() {
+        ptr::null()
+    } else {
+        tool_views.as_ptr()
+    };
+    runtime_config.builtin_tool_count = tool_views.len() as u64;
+    runtime_config.settings = &settings;
+    let create = api.runtime().create().ok_or(KernelError {
+        status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+        detail: "runtime create slot missing".into(),
+    })?;
+    let mut runtime = ptr::null_mut();
+    let mut diagnostic = api.owned_buffer();
+    let status = unsafe {
+        create(
+            &runtime_config,
+            ptr::null(),
+            &mut runtime,
+            diagnostic.as_mut_ptr(),
+        )
+    };
+    check(status, &diagnostic)?;
+    Ok(RuntimeHandle { api, raw: runtime })
+}
+
+pub fn spawn_locked(command: &mut Command) -> std::io::Result<Child> {
+    let api = sys::Api::discover()
+        .map_err(|e| std::io::Error::other(format!("agentcore discovery failed: {e:?}")))?;
+    let runtime = api.runtime();
+    let (Some(lock), Some(unlock)) = (runtime.lock_process_spawn(), runtime.unlock_process_spawn())
+    else {
+        return command.spawn();
+    };
+    unsafe { lock() };
+    let child = command.spawn();
+    unsafe { unlock() };
+    child
+}
+
+impl Kernel for RealKernel {
+    fn session_info(&self) -> SessionInfo {
+        SessionInfo {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            model: self.config.model.clone(),
+            model_line: self.config.model.clone(),
+            cwd: self.config.workspace_root.display().to_string(),
+            permission_mode: self.config.permission_mode.clone(),
+        }
+    }
+
+    fn run_input(&mut self, text: &str) -> Result<(), String> {
+        if self.is_running() {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
+        }
+        self.join_worker();
+        let run_fn = self
+            .api
+            .session()
+            .run_input()
+            .ok_or_else(|| "run_input slot missing".to_string())?;
+        let run_id = self.next_run;
+        self.next_run += 1;
+        self.running.store(true, Ordering::SeqCst);
+        self.bridge.aborting.store(false, Ordering::SeqCst);
+        let api = Shared(self.api);
+        let session = Shared(self.session);
+        let bridge = self.bridge.clone();
+        let running = self.running.clone();
+        let text = text.to_string();
+        let max_turns = self.config.max_turns;
+        let spawned = std::thread::Builder::new()
+            .name(format!("agentcore-run-{run_id}"))
+            .stack_size(RUN_STACK_BYTES)
+            .spawn(move || {
+                let api = api;
+                let session = session;
+                let mut input: raw::metask_agentcore_run_input_v1 = unsafe { std::mem::zeroed() };
+                input.struct_size = size_of::<raw::metask_agentcore_run_input_v1>() as u32;
+                input.kind_code = raw::METASK_AGENTCORE_RUN_INPUT_TEXT;
+                input.text = view(&text);
+                let mut options: raw::metask_agentcore_run_options_v1 =
+                    unsafe { std::mem::zeroed() };
+                options.struct_size = size_of::<raw::metask_agentcore_run_options_v1>() as u32;
+                options.max_turns = max_turns;
+                let mut result: raw::metask_agentcore_run_result_v1 = unsafe { std::mem::zeroed() };
+                result.struct_size = size_of::<raw::metask_agentcore_run_result_v1>() as u32;
+                let mut diagnostic = api.0.owned_buffer();
+                let status = unsafe {
+                    run_fn(
+                        session.0,
+                        run_id,
+                        &input,
+                        &options,
+                        &mut result,
+                        diagnostic.as_mut_ptr(),
+                    )
+                };
+                let end = if status == raw::METASK_AGENTCORE_STATUS_OK {
+                    let (outcome, error) = stop_outcome(result.stop_reason_code);
+                    RunEnd { outcome, error }
+                } else {
+                    RunEnd {
+                        outcome: RunOutcome::Failed,
+                        error: Some(
+                            KernelError {
+                                status,
+                                detail: buffer_text(&diagnostic),
+                            }
+                            .to_string(),
+                        ),
+                    }
+                };
+                bridge.cancel_pending();
+                running.store(false, Ordering::SeqCst);
+                (bridge.sink)(KernelMsg::RunEnded(end));
+            });
+        match spawned {
+            Ok(handle) => {
+                self.worker = Some(Worker { handle, run_id });
+                Ok(())
+            }
+            Err(err) => {
+                self.running.store(false, Ordering::SeqCst);
+                Err(err.to_string())
+            }
+        }
+    }
+
+    fn submit_input(&mut self, text: &str) -> Result<(), String> {
+        let Some(worker) = &self.worker else {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_INVALID_STATE));
+        };
+        if !self.is_running() {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_INVALID_STATE));
+        }
+        let submit = self
+            .api
+            .session()
+            .submit_input()
+            .ok_or_else(|| "submit_input slot missing".to_string())?;
+        let mut input: raw::metask_agentcore_submitted_input_v1 = unsafe { std::mem::zeroed() };
+        input.struct_size = size_of::<raw::metask_agentcore_submitted_input_v1>() as u32;
+        input.input_id = self.next_input.fetch_add(1, Ordering::SeqCst);
+        input.text = view(text);
+        let mut receipt: raw::metask_agentcore_input_receipt_v1 = unsafe { std::mem::zeroed() };
+        receipt.struct_size = size_of::<raw::metask_agentcore_input_receipt_v1>() as u32;
+        let mut diagnostic = self.api.owned_buffer();
+        let status = unsafe {
+            submit(
+                self.session,
+                worker.run_id,
+                &input,
+                &mut receipt,
+                diagnostic.as_mut_ptr(),
+            )
+        };
+        check(status, &diagnostic).map_err(|e| e.to_string())
+    }
+
+    fn abort(&mut self) {
+        let _ = self.abort_run();
+    }
+
+    fn answer(&mut self, response: UiResponse) {
+        let sender = self.bridge.pending.lock().ok().and_then(|mut s| s.take());
+        if let Some(tx) = sender {
+            let _ = tx.send(response);
+        }
+    }
+
+    fn new_session(&mut self) -> Result<(), String> {
+        if self.is_running() {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
+        }
+        self.join_worker();
+        self.destroy_session();
+        if let Ok(mut slot) = self.bridge.session_id.lock() {
+            slot.take();
+        }
+        self.session = self.create_session(None, None).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+impl Drop for RealKernel {
+    fn drop(&mut self) {
+        let _ = self.abort_run();
+        self.bridge.cancel_pending();
+        self.join_worker();
+        self.destroy_session();
+    }
+}

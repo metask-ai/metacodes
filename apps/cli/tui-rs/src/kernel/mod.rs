@@ -1,5 +1,7 @@
 pub mod event;
 pub mod fake;
+#[cfg(feature = "kernel")]
+pub mod real;
 
 use std::sync::Arc;
 

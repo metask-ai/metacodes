@@ -796,6 +796,7 @@ dependencies = [
  "crossterm",
  "insta",
  "libc",
+ "metacodes-tui-agentcore-sys",
  "portable-pty",
  "ratatui",
  "serde",
@@ -806,6 +807,10 @@ dependencies = [
  "unicode-width",
  "vt100",
 ]
+
+[[package]]
+name = "metacodes-tui-agentcore-sys"
+version = "0.1.0"
 
 [[package]]
 name = "minimal-lexical"
