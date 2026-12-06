@@ -383,6 +383,7 @@ pub struct UiState {
     pub effort: Option<String>,
     pub effort_levels: Option<Vec<String>>,
     pub current_offer: Option<model_picker::Offer>,
+    pub queued_commit: Option<model_picker::Commit>,
     pub credential_label: Option<String>,
     pub route_provider: Option<String>,
     pub route_endpoint: Option<String>,
@@ -467,6 +468,7 @@ impl UiState {
             effort: None,
             effort_levels: None,
             current_offer: None,
+            queued_commit: None,
             credential_label: None,
             route_provider: None,
             route_endpoint: None,
@@ -1225,6 +1227,9 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     state.model_error = None;
     state.phase = Phase::Input;
     let mut fx = vec![Effect::RedrawNow];
+    if let Some(commit) = state.queued_commit.take() {
+        fx.push(Effect::SelectOffer(commit));
+    }
     if state.rules_dirty {
         fx.push(Effect::UpdatePermissionRules {
             places: state.permission_places.clone(),
@@ -1581,6 +1586,10 @@ fn model_selected(
             };
             state.transcript.push(CellKind::Notice, &text);
             state.transcript.scroll_to_bottom();
+        }
+        Err(why) if why.starts_with("Busy") && state.is_generating() => {
+            state.picker = None;
+            state.queued_commit = Some(commit);
         }
         Err(why) => {
             if let Some(picker) = &mut state.picker {

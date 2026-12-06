@@ -245,22 +245,39 @@ pub fn json_unescape(s: &str) -> String {
             '"' => out.push('"'),
             '\\' => out.push('\\'),
             '/' => out.push('/'),
-            'u' => {
-                let hex: String = chars.clone().take(4).collect();
-                match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-                    Some(ch) if hex.len() == 4 => {
-                        out.push(ch);
-                        for _ in 0..4 {
-                            chars.next();
+            'u' => match unit(&mut chars) {
+                Some(high @ 0xD800..=0xDBFF) => {
+                    let mut ahead = chars.clone();
+                    let low = (ahead.next() == Some('\\') && ahead.next() == Some('u'))
+                        .then(|| unit(&mut ahead))
+                        .flatten()
+                        .filter(|low| (0xDC00..=0xDFFF).contains(low));
+                    match low {
+                        Some(low) => {
+                            chars = ahead;
+                            let code = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00);
+                            out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
                         }
+                        None => out.push('\u{FFFD}'),
                     }
-                    _ => out.push('u'),
                 }
-            }
+                Some(code) => out.push(char::from_u32(code).unwrap_or('\u{FFFD}')),
+                None => out.push('\u{FFFD}'),
+            },
             other => out.push(other),
         }
     }
     out
+}
+
+fn unit(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<u32> {
+    let mut code = 0u32;
+    for _ in 0..4 {
+        let digit = chars.peek()?.to_digit(16)?;
+        chars.next();
+        code = code * 16 + digit;
+    }
+    Some(code)
 }
 
 fn append_printable(out: &mut String, text: &str) {

@@ -493,3 +493,35 @@ fn a_window_reads_as_people_say_it() {
     assert_eq!(compact_tokens(128_000), "128K");
     assert_eq!(compact_tokens(512), "512");
 }
+
+#[test]
+fn a_commit_the_kernel_refuses_mid_reply_is_applied_when_the_reply_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("user go\nassistant working\nend\n", 80, 30, dir.path());
+    d.kernel.offers = Some(catalog());
+    d.kernel.offer_in_use = Some("o1".into());
+    d.state.offer_in_use = Some("o1".into());
+    d.advance(2);
+    assert!(d.state.is_generating());
+    d.kernel.refuse_selection = Some("Busy".into());
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('o'),
+        KeyModifiers::CONTROL,
+    )));
+    d.event(Event::Paste("deep".into()));
+    d.event(key(KeyCode::Enter));
+    assert!(d.state.picker.is_none());
+    assert!(d.kernel.selections.is_empty());
+    assert_eq!(d.state.offer_in_use.as_deref(), Some("o1"));
+    assert!(d.state.queued_commit.is_some());
+    d.kernel.refuse_selection = None;
+    d.advance(1);
+    assert!(!d.state.is_generating());
+    assert_eq!(d.kernel.selections.len(), 1);
+    assert_eq!(d.kernel.selections[0].offer_id, "o2");
+    assert_eq!(d.state.offer_in_use.as_deref(), Some("o2"));
+    assert_eq!(
+        d.state.transcript.cells().last().unwrap().text,
+        "switched to DeepSeek V4 for this session"
+    );
+}

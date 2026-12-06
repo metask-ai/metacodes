@@ -824,3 +824,105 @@ fn tables_align_columns_and_wrap_cells_when_narrow() {
     );
     assert!(narrow.len() > wide.len(), "{narrow:#?}");
 }
+
+#[test]
+fn hidden_tools_show_neither_a_start_card_nor_a_result() {
+    for name in [
+        "AskUserQuestion",
+        "Skill",
+        "TaskGet",
+        "TaskList",
+        "TaskOutput",
+        "TaskBatch",
+    ] {
+        assert!(!tool_card::show_start_card(name), "{name}");
+        assert!(
+            tool_card::result_lines(name, "{}", r#"{"ok":true}"#, false, 10, opts()).is_empty(),
+            "{name}"
+        );
+    }
+    assert!(tool_card::show_start_card("Task"));
+    assert!(tool_card::result_lines("Task", "{}", r#"{"ok":true}"#, false, 10, opts()).is_empty());
+    assert!(!tool_card::show_start_card("TaskCreate"));
+    assert!(tool_card::show_start_card("Read"));
+}
+
+#[test]
+fn bash_headers_mark_a_failed_exit_and_a_command_moved_to_the_background() {
+    let transcript = tool_card::Opts {
+        transcript: true,
+        ..opts()
+    };
+    let input = r#"{"command":"make"}"#;
+    let failed = texts(tool_card::result_lines(
+        "Bash",
+        input,
+        r#"{"stdout":"","stderr":"boom","exit_code":2}"#,
+        false,
+        1200,
+        transcript,
+    ));
+    assert!(failed[0].ends_with("✗ 1.2s"), "{failed:?}");
+    let ok = texts(tool_card::result_lines(
+        "Bash",
+        input,
+        r#"{"stdout":"done","stderr":"","exit_code":0}"#,
+        false,
+        1200,
+        transcript,
+    ));
+    assert!(ok[0].ends_with("✓ 1.2s"), "{ok:?}");
+    let moved = r#"{"job_id":"7","auto_backgrounded":true}"#;
+    let auto = texts(tool_card::result_lines(
+        "Bash", input, moved, false, 15000, transcript,
+    ));
+    assert!(auto[0].ends_with("⏺ 15.0s"), "{auto:?}");
+    let live = texts(tool_card::live_done_lines(
+        "Bash",
+        input,
+        moved,
+        false,
+        15000,
+        opts(),
+    ));
+    assert!(
+        live.iter()
+            .any(|l| l.contains("▶ moved to background job 7 (exceeded 15s)")),
+        "{live:?}"
+    );
+}
+
+fn mcp_error(detail: &str) -> String {
+    serde_json::json!({"error": {"code": "other", "category": "user_error", "detail": detail, "recoverable": true}})
+        .to_string()
+}
+
+#[test]
+fn a_cut_mcp_error_shows_its_first_text_like_zig() {
+    let note = "\n[MCP error truncated: original_bytes=70000]";
+    let cut = mcp_error(&format!(
+        "{}{note}",
+        r#"{"content":[{"type":"text","text":"disk \u001b[2J full\nfirst block goes on and o"#
+    ));
+    let s = body("mcp__plc__echo", "{}", &cut, true, opts());
+    assert!(s.contains("disk \u{FFFD}[2J full"), "{s}");
+    assert!(!s.contains('\x1b'), "{s}");
+    assert!(!s.contains("first block"), "{s}");
+    assert!(!s.contains("truncated"), "{s}");
+    let paired = mcp_error(&format!(
+        "{}{note}",
+        r#"{"content":[{"type":"text","text":"build 😀 failed; lone \ud83d, \ude00; doubled \ud83d😀\nmore text goes o"#
+    ));
+    let s = body("mcp__plc__echo", "{}", &paired, true, opts());
+    assert!(
+        s.contains("build \u{1F600} failed; lone \u{FFFD}, \u{FFFD}; doubled \u{FFFD}\u{1F600}"),
+        "{s}"
+    );
+    assert!(!s.contains("more text"), "{s}");
+    let half = mcp_error(&format!(
+        "{}{note}",
+        r#"{"content":[{"type":"text","text":"ends in \ud83d\ude"#
+    ));
+    let s = body("mcp__plc__echo", "{}", &half, true, opts());
+    assert!(s.contains("ends in \u{FFFD}"), "{s}");
+}

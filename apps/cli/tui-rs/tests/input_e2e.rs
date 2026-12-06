@@ -74,3 +74,24 @@ fn history_is_written_to_the_state_root_on_exit_and_read_back_on_start() {
         "\"plain old entry\"\n\"two\\nlines\"\n"
     );
 }
+
+#[test]
+fn legacy_key_sequences_edit_the_input_box() {
+    let state = tempfile::tempdir().unwrap();
+    let mut s = start_with_state(tempfile::tempdir().unwrap(), state.path());
+    s.send_slowly(&[
+        b"abc def", b"\x1b[1~", b"X", b"\x1b[4~", b"Y", b"\x1bb", b"Z", b"\x1b[3~",
+    ]);
+    s.settle(Duration::from_millis(150));
+    s.send(ENTER);
+    s.wait_for("tilde and alt forms", |s| {
+        s.lines().iter().any(|l| l == "❯ Xabc ZefY")
+    });
+    s.send_slowly(&[b"ab", b"\x1b[7~", b"!", b"\x1b[8~", b"?"]);
+    s.settle(Duration::from_millis(150));
+    s.send(ENTER);
+    s.wait_for("rxvt home and end", |s| {
+        s.lines().iter().any(|l| l == "❯ !ab?")
+    });
+    quit(&mut s);
+}
