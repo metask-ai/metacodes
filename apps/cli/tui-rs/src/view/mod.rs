@@ -6,6 +6,7 @@ pub mod hyperlink;
 pub mod model_picker;
 pub mod pane;
 pub mod panel;
+pub mod skills;
 pub mod theme;
 pub mod viewer;
 
@@ -55,6 +56,9 @@ pub fn overlay_lines(state: &UiState, width: u16) -> Option<Vec<Line<'static>>> 
     }
     if let Some(help) = &state.help_dialog {
         return Some(help::lines(help, width, state.height));
+    }
+    if let Some(dialog) = &state.skills_dialog {
+        return Some(skills::lines(dialog, width, state.height));
     }
     state
         .picker

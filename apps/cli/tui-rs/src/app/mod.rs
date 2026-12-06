@@ -10,6 +10,7 @@ pub mod reports;
 pub mod run;
 pub mod sessions;
 pub mod settings;
+pub mod skills;
 pub mod viewer;
 
 use std::collections::HashMap;
@@ -335,6 +336,7 @@ pub struct UiState {
     pub picker: Option<model_picker::Picker>,
     pub offer_in_use: Option<String>,
     pub help_dialog: Option<help::HelpDialog>,
+    pub skills_dialog: Option<skills::SkillsDialog>,
     pub viewer: Option<viewer::Viewer>,
     pub viewer_debounce: viewer::Debounce,
     pub ctrl_x: bool,
@@ -403,6 +405,7 @@ impl UiState {
             picker: None,
             offer_in_use: None,
             help_dialog: None,
+            skills_dialog: None,
             viewer: None,
             viewer_debounce: viewer::Debounce::default(),
             ctrl_x: false,
@@ -534,6 +537,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 if !dialog.paste(&text) {
                     state.gate.close(now);
                 }
+            } else if state.skills_dialog.is_some() {
             } else if let Some(picker) = &mut state.picker {
                 picker.on_paste(&text);
             } else if state.search.is_some() {
@@ -1696,6 +1700,7 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     } else if ctrl
         && key.code == KeyCode::Char('x')
         && state.help_dialog.is_none()
+        && state.skills_dialog.is_none()
         && state.picker.is_none()
     {
         state.ctrl_x = true;
@@ -1713,6 +1718,13 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
                 state.transcript.scroll_to_bottom();
                 vec![Effect::Redraw]
             }
+        };
+    }
+    if let Some(dialog) = &mut state.skills_dialog {
+        return match dialog.key(key) {
+            skills::Step::None => Vec::new(),
+            skills::Step::Redraw => vec![Effect::Redraw],
+            skills::Step::Done => reports::close_skills(state),
         };
     }
     if state.picker.is_some() {

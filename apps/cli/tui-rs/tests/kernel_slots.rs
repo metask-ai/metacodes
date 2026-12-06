@@ -2,15 +2,37 @@
 
 mod kernel_support;
 
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyModifiers;
 use kernel_support::MockProvider;
 use metacodes_tui::app::Effect;
+use metacodes_tui::app::Event;
 use metacodes_tui::app::UiState;
 use metacodes_tui::kernel::Kernel;
 use metacodes_tui::kernel::real::RealKernel;
 use metacodes_tui::transcript::CellKind;
 
 fn run(state: &mut UiState, kernel: &mut RealKernel, line: &str) -> (CellKind, String) {
-    let mut effects = metacodes_tui::commands::dispatch(state, line).expect("a command");
+    let effects = metacodes_tui::commands::dispatch(state, line).expect("a command");
+    pump(state, kernel, effects)
+}
+
+fn press(state: &mut UiState, kernel: &mut RealKernel, code: KeyCode) -> (CellKind, String) {
+    let now = state.clock;
+    let effects = metacodes_tui::app::dispatch(
+        state,
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+        now,
+    );
+    pump(state, kernel, effects)
+}
+
+fn pump(
+    state: &mut UiState,
+    kernel: &mut RealKernel,
+    mut effects: Vec<Effect>,
+) -> (CellKind, String) {
     while let Some(effect) = effects.pop() {
         if let Effect::Kernel(ask) = effect {
             let event = metacodes_tui::app::calls::perform(kernel, ask);
@@ -27,6 +49,12 @@ fn slot_commands_against_the_real_kernel() {
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();
         std::fs::create_dir_all(sandbox.workspace.join(".claude/agents")).unwrap();
+        std::fs::create_dir_all(sandbox.workspace.join(".claude/skills/tidy-skill")).unwrap();
+        std::fs::write(
+            sandbox.workspace.join(".claude/skills/tidy-skill/SKILL.md"),
+            "---\nname: tidy-skill\ndescription: Tidies the tree\n---\nTidy.\n",
+        )
+        .unwrap();
         std::fs::write(
             sandbox.workspace.join(".claude/settings.json"),
             r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo checked"}]}]}}"#,
@@ -92,5 +120,51 @@ fn slot_commands_against_the_real_kernel() {
 
         let (_, text) = run(&mut state, &mut kernel, "/kg");
         assert!(text.starts_with("KG unavailable: "), "{text}");
+
+        let (_, text) = run(&mut state, &mut kernel, "/skills");
+        let dialog = state.skills_dialog.clone().expect("skills dialog");
+        assert!(dialog.catalog.is_some(), "{text}");
+        let names: Vec<&str> = dialog.records().iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["tidy-skill"]);
+        assert_eq!(dialog.records()[0].scope, "project");
+        assert_eq!(dialog.records()[0].description, "Tidies the tree");
+        press(&mut state, &mut kernel, KeyCode::Enter);
+        let (kind, text) = press(&mut state, &mut kernel, KeyCode::Esc);
+        assert_eq!(
+            (kind, text.as_str()),
+            (CellKind::ResultDim, "Updated 1 skill override")
+        );
+        let settings =
+            std::fs::read_to_string(sandbox.workspace.join(".claude/settings.local.json")).unwrap();
+        assert!(
+            settings.contains("tidy-skill") && settings.contains("name-only"),
+            "{settings}"
+        );
+        run(&mut state, &mut kernel, "/skills");
+        assert_eq!(
+            state.skills_dialog.as_ref().unwrap().current,
+            vec![metacodes_tui::app::skills::SkillState::NameOnly]
+        );
+        let (_, text) = press(&mut state, &mut kernel, KeyCode::Esc);
+        assert_eq!(text, "No changes");
+        let (_, text) = run(&mut state, &mut kernel, "/status");
+        assert!(text.contains("\n  Skills:      1"), "{text}");
+
+        let (_, text) = run(&mut state, &mut kernel, "/providers");
+        assert!(
+            text.contains("  metask/default [anthropic_messages] "),
+            "{text}"
+        );
+        assert!(text.contains(" route(s), catalog revision "), "{text}");
+        let (_, text) = run(&mut state, &mut kernel, "/logout");
+        assert_eq!(text, "No Metask sign-in was stored.");
+        let (kind, text) = run(&mut state, &mut kernel, "/logout no-such-provider");
+        assert_eq!(
+            (kind, text.as_str()),
+            (
+                CellKind::ResultDanger,
+                "Unknown provider 'no-such-provider'"
+            )
+        );
     });
 }

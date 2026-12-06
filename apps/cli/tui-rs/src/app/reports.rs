@@ -27,6 +27,12 @@ pub enum Purpose {
     KgPlanRoot,
     KgPlan,
     KgSync,
+    SkillCatalog,
+    SkillStates(super::skills::Catalog),
+    SkillSaved(usize),
+    LogoutResolve(String),
+    Logout,
+    Providers,
 }
 
 pub const EFFORT_LEVELS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -91,6 +97,34 @@ pub fn ask(purpose: Purpose, slot: Slot, request: String) -> Effect {
         slot,
         request,
     })
+}
+
+fn open_skills(
+    state: &mut UiState,
+    catalog: Option<super::skills::Catalog>,
+    states: Vec<super::skills::SkillState>,
+) -> Vec<Effect> {
+    state.skills_dialog = Some(super::skills::SkillsDialog::new(catalog, states));
+    vec![Effect::Redraw]
+}
+
+pub fn close_skills(state: &mut UiState) -> Vec<Effect> {
+    let Some(dialog) = state.skills_dialog.take() else {
+        return Vec::new();
+    };
+    let changes = dialog.changes();
+    if changes.is_empty() {
+        return say(state, CellKind::ResultDim, "No changes");
+    }
+    let request = super::skills::states_request(&state.info.cwd, &changes, &[]);
+    vec![
+        ask(
+            Purpose::SkillSaved(changes.len()),
+            Slot::SkillOverrides,
+            request,
+        ),
+        Effect::Redraw,
+    ]
 }
 
 fn say(state: &mut UiState, kind: CellKind, text: &str) -> Vec<Effect> {
@@ -869,6 +903,88 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                 )
             }
         },
+        Purpose::SkillCatalog => match json.and_then(|j| super::skills::parse_catalog(&j)) {
+            Ok(catalog) => {
+                state.skill_count = Some(catalog.skills.len());
+                if catalog.skills.is_empty() {
+                    return open_skills(state, Some(catalog), Vec::new());
+                }
+                let names: Vec<String> = catalog.skills.iter().map(|s| s.name.clone()).collect();
+                let request = super::skills::states_request(&state.info.cwd, &[], &names);
+                vec![ask(
+                    Purpose::SkillStates(catalog),
+                    Slot::SkillOverrides,
+                    request,
+                )]
+            }
+            Err(_) => open_skills(state, None, Vec::new()),
+        },
+        Purpose::SkillStates(catalog) => {
+            let names: Vec<String> = catalog.skills.iter().map(|s| s.name.clone()).collect();
+            match json.and_then(|j| super::skills::parse_states(&j, &names)) {
+                Ok(states) => open_skills(state, Some(catalog), states),
+                Err(_) => open_skills(state, None, Vec::new()),
+            }
+        }
+        Purpose::SkillSaved(n) => match json {
+            Ok(_) => say(
+                state,
+                CellKind::ResultDim,
+                &format!(
+                    "Updated {n} skill override{}",
+                    if n == 1 { "" } else { "s" }
+                ),
+            ),
+            Err(err) => say(
+                state,
+                CellKind::ResultDanger,
+                &format!("Skill overrides not saved: {err}"),
+            ),
+        },
+        Purpose::LogoutResolve(name) => match json {
+            Ok(json) => {
+                let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
+                match find_provider(&v, &name) {
+                    Some(id) => {
+                        let request = serde_json::json!({ "provider": id }).to_string();
+                        vec![ask(Purpose::Logout, Slot::AuthLogout, request)]
+                    }
+                    None => say(
+                        state,
+                        CellKind::ResultDanger,
+                        &format!("Unknown provider '{name}'"),
+                    ),
+                }
+            }
+            Err(err) => say(
+                state,
+                CellKind::ResultDanger,
+                &format!("The provider registry is unavailable: {err}"),
+            ),
+        },
+        Purpose::Logout => match json {
+            Ok(json) => {
+                let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
+                let out = logout_report(&v);
+                if out.text().is_empty() {
+                    return vec![Effect::Redraw];
+                }
+                out.push(state)
+            }
+            Err(err) => say(
+                state,
+                CellKind::ResultDanger,
+                &format!("Logout failed: {err}"),
+            ),
+        },
+        Purpose::Providers => match json {
+            Ok(json) => providers_report(&json, state.offer_in_use.as_deref()).push(state),
+            Err(err) => say(
+                state,
+                CellKind::ResultDanger,
+                &format!("model.list failed: {err}"),
+            ),
+        },
         Purpose::Kg => match json {
             Ok(json) => kg_report(&json).push(state),
             Err(err) => say(state, CellKind::ResultDanger, &format!("kg: {err}")),
@@ -921,4 +1037,129 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
             Err(err) => say(state, CellKind::ResultDanger, &format!("kg: {err}")),
         },
     }
+}
+
+pub fn find_provider(status: &Value, name: &str) -> Option<String> {
+    status["providers"].as_array()?.iter().find_map(|p| {
+        let id = p["id"].as_str()?;
+        let alias = p["aliases"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(name)));
+        (id == name || alias).then(|| id.to_string())
+    })
+}
+
+fn revocation_lines(out: &mut Styled, who: &str, revocation: &str) {
+    match revocation {
+        "revoked" => out.line(vec![dim(format!("{who} revoked it too."))]),
+        "failed" => out.line(vec![warn(format!(
+            "{who} could not revoke it; it stays valid there until it expires."
+        ))]),
+        "timed_out" => out.line(vec![warn(format!(
+            "{who} did not answer the revocation in time; it may stay valid there until it expires."
+        ))]),
+        _ => {}
+    }
+}
+
+pub fn logout_report(v: &Value) -> Styled {
+    let mut out = Styled::default();
+    for key in ["config_warning", "shadowed_notice"] {
+        if let Some(text) = v[key].as_str() {
+            out.line(vec![warn(text)]);
+        }
+    }
+    let removed = &v["removed"];
+    let flag = |key: &str| removed[key].as_bool().unwrap_or(false);
+    if v["provider"].as_str() == Some("metask") {
+        if flag("session") {
+            out.plain("Signed out of Metask: removed the sign-in.");
+        } else if flag("auth_file") {
+            out.plain("Signed out of Metask: removed the browser sign-in.");
+        } else if !flag("key") {
+            out.plain("No Metask sign-in was stored.");
+        }
+        revocation_lines(&mut out, "Metask", str_of(v, "revocation"));
+        if flag("key") {
+            out.plain("Removed the stored key for Metask.");
+        }
+        if v["default_cleared"].as_bool().unwrap_or(false) {
+            out.plain("Forgot the default model, which was a Metask one.");
+        }
+        if v["api_key_env"].as_bool().unwrap_or(false) {
+            out.line(vec![warn(
+                "METASK_API_KEY is still set in your shell: the next start signs in with it.",
+            )]);
+        }
+        return out;
+    }
+    if v["known"].as_bool() == Some(false) {
+        out.line(vec![(
+            format!("Unknown provider '{}'", str_of(v, "provider")),
+            theme::danger(),
+        )]);
+        return out;
+    }
+    let label = str_of(v, "label");
+    if flag("sign_in") {
+        out.plain(&format!("Signed out of {label}: removed the sign-in."));
+        revocation_lines(&mut out, label, str_of(v, "revocation"));
+    }
+    if flag("key") && v["key_grant"].as_bool().unwrap_or(false) {
+        out.plain(&format!("Removed the {label} key stored on this machine."));
+        if let Some(url) = v["key_manage_url"].as_str() {
+            out.plain(&format!(
+                "It still works on {label} until you delete it there: {url}"
+            ));
+        }
+    } else if flag("key") {
+        out.plain(&format!("Removed the stored key for {label}."));
+    } else if !flag("sign_in") {
+        let accepts = &v["accepts"];
+        let key = accepts["key"].as_bool().unwrap_or(false);
+        let sign_in = accepts["sign_in"].as_bool().unwrap_or(false);
+        let what = if sign_in && !key {
+            "No sign-in"
+        } else if sign_in && key {
+            "No key or sign-in"
+        } else {
+            "No key"
+        };
+        out.plain(&format!("{what} is stored for {label}."));
+    }
+    out
+}
+
+pub fn providers_report(json: &str, current: Option<&str>) -> Styled {
+    let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+    let mut out = Styled::default();
+    let offers = v["offers"].as_array().cloned().unwrap_or_default();
+    for offer in &offers {
+        let is_current = current.is_some_and(|c| offer["offer_id"].as_str() == Some(c));
+        let mut line = format!(
+            "{} {}/{} [{}] {}",
+            if is_current { "*" } else { " " },
+            str_of(offer, "provider"),
+            str_of(offer, "channel"),
+            str_of(offer, "protocol"),
+            str_of(offer, "model"),
+        );
+        match offer["limits"]["context_window"].as_u64() {
+            Some(window) => line.push_str(&format!(" ctx={window}")),
+            None => line.push_str(" ctx=?"),
+        }
+        if offer["price"].is_null() {
+            line.push_str(" price=?");
+        }
+        out.plain(&line);
+    }
+    let total = v["total"].as_u64().unwrap_or(offers.len() as u64);
+    out.plain(&format!(
+        "{total} route(s), catalog revision {}. Ctrl+O or /model to choose one.",
+        v["catalog_revision"]
+            .as_u64()
+            .map(|r| r.to_string())
+            .unwrap_or_else(|| str_of(&v, "catalog_revision").to_string())
+    ));
+    out
 }

@@ -12,15 +12,19 @@ mod goal;
 mod help;
 mod hooks;
 mod kg;
+mod logout;
 mod loop_cmd;
 pub mod macros;
 mod mcp;
 pub mod memory;
 mod mode;
 mod model;
+mod pending;
 mod permissions;
+mod providers;
 mod resume;
 mod retry;
+mod skills_cmd;
 mod status;
 mod terminal_setup;
 mod transcript;
@@ -39,6 +43,7 @@ pub struct Command {
 pub const REGISTRY: &[Command] = &[
     add_dir::COMMAND,
     agents_cmd::COMMAND,
+    pending::BUG,
     clear::COMMAND,
     macros::COMMIT,
     compact::COMMAND,
@@ -48,20 +53,25 @@ pub const REGISTRY: &[Command] = &[
     edit::COMMAND,
     effort::COMMAND,
     exit::COMMAND,
+    pending::FEEDBACK,
     goal::COMMAND,
     help::COMMAND,
     hooks::COMMAND,
     macros::INIT,
     kg::COMMAND,
     loop_cmd::COMMAND,
+    logout::COMMAND,
     mcp::COMMAND,
     memory::COMMAND,
     mode::COMMAND,
     model::COMMAND,
+    pending::MODELS,
     permissions::COMMAND,
+    providers::COMMAND,
     resume::COMMAND,
     retry::COMMAND,
     macros::REVIEW,
+    skills_cmd::COMMAND,
     status::COMMAND,
     terminal_setup::COMMAND,
     transcript::COMMAND,

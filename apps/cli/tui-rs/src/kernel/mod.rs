@@ -167,6 +167,10 @@ pub enum Slot {
     KgStatus,
     KgPlan,
     KgSync,
+    SkillCatalog,
+    SkillOverrides,
+    ProviderDescribe,
+    Offers,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

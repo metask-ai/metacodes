@@ -545,3 +545,289 @@ fn vim_and_test_hooks_are_unknown_commands() {
     send(&mut d, "/md-test");
     assert_eq!(last(&d).0, CellKind::WarnMark);
 }
+
+fn key(d: &mut Driver, code: KeyCode) {
+    d.event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+}
+
+const SKILL_CATALOG: &str = r#"{"schema":"metask.skill-catalog/v1","health":"healthy","skills":[{"invocation_name":"tidy","description":"Tidies files","source":{"source_scope":"workspace"},"user_invocable":true},{"invocation_name":"release","description":"Cuts a release after checking the changelog, bumping every version file and tagging the commit","source":{"source_scope":"user"},"user_invocable":true}],"issues":[{"kind":"invalid"}]}"#;
+
+#[test]
+fn skills_dialog_cycles_searches_and_saves_overrides() {
+    let mut d = driver("");
+    d.kernel
+        .json
+        .insert(Slot::SkillCatalog, Ok(SKILL_CATALOG.into()));
+    d.kernel.json.insert(
+        Slot::SkillOverrides,
+        Ok(r#"{"settings_path":"/work/project/.claude/settings.local.json","states":[{"name":"tidy","state":"on"},{"name":"release","state":"user-invocable-only"}]}"#.into()),
+    );
+    send(&mut d, "/skills");
+    let calls = json_calls(&d);
+    let (slot, catalog) = &calls[0];
+    assert_eq!(*slot, Slot::SkillCatalog);
+    assert_eq!(catalog["workspace_root"], "/work/project");
+    assert_eq!(catalog["user_priority"], 3);
+    assert_eq!(catalog["workspace_priority"], 3);
+    assert_eq!(calls[1].0, Slot::SkillOverrides);
+    assert_eq!(calls[1].1["names"], serde_json::json!(["tidy", "release"]));
+    assert_eq!(d.state.skill_count, Some(2));
+    let rows = d.rows().join("\n");
+    assert!(rows.contains("  Skills\n"), "{rows}");
+    assert!(
+        rows.contains("2 skills · enter/space to cycle, / to search, Esc to close"),
+        "{rows}"
+    );
+    assert!(rows.contains("⌕ Search skills…"), "{rows}");
+    assert!(
+        rows.contains("❯ ✔ on         tidy · project · < 20 tok"),
+        "{rows}"
+    );
+    assert!(
+        rows.contains("  ◯ user-only  release · user · ~27 tok"),
+        "{rows}"
+    );
+    assert!(rows.contains("1 skill did not load · /doctor"), "{rows}");
+
+    key(&mut d, KeyCode::Enter);
+    key(&mut d, KeyCode::Down);
+    key(&mut d, KeyCode::Char(' '));
+    let rows = d.rows().join("\n");
+    assert!(rows.contains("  ● name-only  tidy"), "{rows}");
+    assert!(rows.contains("❯ ✘ off        release"), "{rows}");
+
+    key(&mut d, KeyCode::Char('/'));
+    for c in "tid".chars() {
+        key(&mut d, KeyCode::Char(c));
+    }
+    let rows = d.rows().join("\n");
+    assert!(
+        rows.contains("1/2 skills · type to filter · ↓/enter to select · esc to clear"),
+        "{rows}"
+    );
+    assert!(!rows.contains("release"), "{rows}");
+    key(&mut d, KeyCode::Char('x'));
+    assert!(d.rows().join("\n").contains("No skills match \"tidx\""));
+    key(&mut d, KeyCode::Esc);
+    key(&mut d, KeyCode::Esc);
+    assert!(d.state.skills_dialog.is_some());
+    key(&mut d, KeyCode::Esc);
+    assert!(d.state.skills_dialog.is_none());
+    let (slot, saved) = json_calls(&d).pop().unwrap();
+    assert_eq!(slot, Slot::SkillOverrides);
+    assert_eq!(
+        saved["changes"],
+        serde_json::json!([{"name":"tidy","state":"name-only"},{"name":"release","state":"off"}])
+    );
+    assert_eq!(
+        last(&d),
+        (CellKind::ResultDim, "Updated 2 skill overrides".into())
+    );
+
+    send(&mut d, "/skills");
+    key(&mut d, KeyCode::Esc);
+    assert_eq!(last(&d), (CellKind::ResultDim, "No changes".into()));
+
+    d.kernel.json.insert(
+        Slot::SkillCatalog,
+        Ok(r#"{"skills":[],"issues":[]}"#.into()),
+    );
+    send(&mut d, "/skills");
+    let rows = d.rows().join("\n");
+    assert!(
+        rows.contains("No skills installed. Add one at .claude/skills/<name>/SKILL.md"),
+        "{rows}"
+    );
+    assert!(
+        rows.contains(
+            "(also read: ~/.claude/skills, .agents/skills, .codex/skills, .metacodes/skills)"
+        ),
+        "{rows}"
+    );
+    key(&mut d, KeyCode::Esc);
+
+    d.kernel
+        .json
+        .insert(Slot::SkillCatalog, Err("SkillCatalogIncomplete".into()));
+    send(&mut d, "/skills");
+    assert!(
+        d.rows()
+            .join("\n")
+            .contains("The skill catalog did not load; run with METACODES_LOG=warn to see why.")
+    );
+}
+
+#[test]
+fn skill_sources_keep_existing_directories_by_priority() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let work = root.join("work");
+    let home = root.join("home");
+    let state = root.join("state");
+    for p in [
+        work.join(".metacodes/skills"),
+        work.join(".codex/skills"),
+        home.join(".claude/skills"),
+        state.join("skills"),
+    ] {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    let request = metacodes_tui::app::skills::catalog_request(
+        &work.display().to_string(),
+        Some(&home),
+        Some(&state),
+    )
+    .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&request).unwrap();
+    let sources: Vec<(String, bool, i64)> = v["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["id"].as_str().unwrap().to_string(),
+                s["workspace"].as_bool().unwrap(),
+                s["priority"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sources,
+        vec![
+            ("metacodes.workspace".into(), true, 4),
+            ("codex.workspace".into(), true, 1),
+            ("metacodes.user".into(), false, 4),
+            ("claude.user".into(), false, 2),
+        ]
+    );
+    assert_eq!(v["workspace_home"], home.display().to_string());
+    assert!(metacodes_tui::app::skills::catalog_request("/w", None, None).is_none());
+}
+
+#[test]
+fn logout_signs_out_of_metask_or_a_provider() {
+    let mut d = driver("");
+    d.kernel.json.insert(
+        Slot::AuthLogout,
+        Ok(r#"{"provider":"metask","known":true,"removed":{"session":true,"auth_file":false,"key":true},"revocation":"failed","default_cleared":true,"api_key_env":true,"config_warning":null,"shadowed_notice":null}"#.into()),
+    );
+    send(&mut d, "/logout");
+    assert_eq!(
+        json_calls(&d)[0].1,
+        serde_json::json!({"provider":"metask"})
+    );
+    assert_eq!(
+        last(&d).1,
+        "Signed out of Metask: removed the sign-in.\nMetask could not revoke it; it stays valid there until it expires.\nRemoved the stored key for Metask.\nForgot the default model, which was a Metask one.\nMETASK_API_KEY is still set in your shell: the next start signs in with it."
+    );
+    d.kernel.json.insert(
+        Slot::AuthLogout,
+        Ok(r#"{"provider":"metask","known":true,"removed":{"session":false,"auth_file":false,"key":false},"revocation":"none","default_cleared":false,"api_key_env":false}"#.into()),
+    );
+    send(&mut d, "/logout");
+    assert_eq!(last(&d).1, "No Metask sign-in was stored.");
+
+    send(&mut d, "/logout a b");
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::CommandResult,
+            "Usage: /logout [<provider>]".into()
+        )
+    );
+    send(&mut d, "/logout -x");
+    assert_eq!(last(&d).1, "Usage: /logout [<provider>]");
+
+    d.kernel.json.insert(
+        Slot::AuthStatus,
+        Ok(r#"{"providers":[{"id":"metask","aliases":["anthropic"]},{"id":"openrouter","aliases":[]},{"id":"kimi","aliases":["moonshot"]}]}"#.into()),
+    );
+    send(&mut d, "/logout nope");
+    assert_eq!(
+        last(&d),
+        (CellKind::ResultDanger, "Unknown provider 'nope'".into())
+    );
+    d.kernel.json.insert(
+        Slot::AuthLogout,
+        Ok(r#"{"provider":"openrouter","known":true,"label":"OpenRouter","key_grant":true,"accepts":{"key":true,"sign_in":false},"removed":{"key":true,"sign_in":false},"revocation":"none","key_manage_url":"https://openrouter.ai/keys"}"#.into()),
+    );
+    send(&mut d, "/logout openrouter");
+    assert_eq!(
+        json_calls(&d).pop().unwrap().1,
+        serde_json::json!({"provider":"openrouter"})
+    );
+    assert_eq!(
+        last(&d).1,
+        "Removed the OpenRouter key stored on this machine.\nIt still works on OpenRouter until you delete it there: https://openrouter.ai/keys"
+    );
+    d.kernel.json.insert(
+        Slot::AuthLogout,
+        Ok(r#"{"provider":"kimi","known":true,"label":"Moonshot Kimi","key_grant":false,"accepts":{"key":true,"sign_in":false},"removed":{"key":false,"sign_in":false},"revocation":"none","key_manage_url":null}"#.into()),
+    );
+    send(&mut d, "/logout moonshot");
+    assert_eq!(
+        json_calls(&d).pop().unwrap().1,
+        serde_json::json!({"provider":"kimi"})
+    );
+    assert_eq!(last(&d).1, "No key is stored for Moonshot Kimi.");
+    d.kernel.json.insert(Slot::AuthLogout, Err("Busy".into()));
+    send(&mut d, "/logout kimi");
+    assert_eq!(
+        last(&d),
+        (CellKind::ResultDanger, "Logout failed: Busy".into())
+    );
+}
+
+#[test]
+fn providers_lists_routes_and_checks_its_verbs() {
+    let mut d = driver("");
+    d.kernel.json.insert(
+        Slot::Offers,
+        Ok(r#"{"catalog_revision":7,"total":2,"offers":[{"offer_id":"o1","provider":"metask","channel":"default","protocol":"anthropic_messages","model":"claude-opus-4-6","limits":{"context_window":200000},"price":{"input":1}},{"offer_id":"o2","provider":"kimi","channel":"cn-openai","protocol":"openai_chat","model":"kimi-k3","limits":{"context_window":null},"price":null}]}"#.into()),
+    );
+    d.state.offer_in_use = Some("o1".into());
+    send(&mut d, "/providers");
+    assert_eq!(
+        last(&d).1,
+        "* metask/default [anthropic_messages] claude-opus-4-6 ctx=200000\n  kimi/cn-openai [openai_chat] kimi-k3 ctx=? price=?\n2 route(s), catalog revision 7. Ctrl+O or /model to choose one."
+    );
+    send(&mut d, "/providers enable");
+    assert_eq!(
+        last(&d).1,
+        "usage: /providers [refresh | enable <id> | disable <id> | remove <id>]"
+    );
+    send(&mut d, "/providers frob kimi");
+    assert_eq!(
+        last(&d).1,
+        "usage: /providers [refresh | enable <id> | disable <id> | remove <id>]"
+    );
+    send(&mut d, "/providers disable Kimi");
+    assert_eq!(
+        last(&d),
+        (CellKind::ResultDanger, "invalid provider id 'Kimi'".into())
+    );
+    send(&mut d, "/providers disable kimi");
+    assert_eq!(
+        last(&d).1,
+        format!("/providers disable {}", reports::KG_PENDING)
+    );
+    send(&mut d, "/providers refresh");
+    assert_eq!(
+        last(&d).1,
+        format!("/providers refresh {}", reports::KG_PENDING)
+    );
+}
+
+#[test]
+fn feedback_bug_and_models_say_what_this_build_lacks() {
+    let mut d = driver("");
+    send(&mut d, "/feedback the menu is slow");
+    assert_eq!(last(&d).1, format!("/feedback {}", reports::KG_PENDING));
+    send(&mut d, "/bug");
+    assert_eq!(last(&d).1, format!("/bug {}", reports::KG_PENDING));
+    send(&mut d, "/models");
+    assert_eq!(
+        last(&d).1,
+        "/models chooses one of the Metask account's API keys, and this session has no account key list. Use /model (or Ctrl+O) to choose a provider, model, and channel."
+    );
+}

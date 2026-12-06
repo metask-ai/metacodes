@@ -1284,7 +1284,95 @@ impl RealKernel {
                     .ok_or_else(|| Self::missing("kg sync"))?,
                 request,
             ),
+            Slot::SkillCatalog => self.skill_catalog(request),
+            Slot::SkillOverrides => self.runtime_json(
+                self.api
+                    .skill()
+                    .set_overrides()
+                    .ok_or_else(|| Self::missing("skill set_overrides"))?,
+                request,
+            ),
+            Slot::Offers => self.runtime_json(
+                self.api
+                    .models()
+                    .list_offers()
+                    .ok_or_else(|| Self::missing("models list_offers"))?,
+                request,
+            ),
+            Slot::ProviderDescribe => self.runtime_json(
+                self.api
+                    .provider()
+                    .describe()
+                    .ok_or_else(|| Self::missing("provider describe"))?,
+                request,
+            ),
         }
+    }
+
+    fn skill_catalog(&mut self, request: &str) -> Result<String, KernelError> {
+        let invalid = |detail: String| KernelError {
+            status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
+            detail,
+        };
+        let query: SkillQuery =
+            serde_json::from_str(request).map_err(|e| invalid(e.to_string()))?;
+        let resolve = self
+            .api
+            .skill()
+            .resolve_catalog()
+            .ok_or_else(|| Self::missing("skill resolve_catalog"))?;
+        let release = self
+            .api
+            .skill()
+            .release_catalog()
+            .ok_or_else(|| Self::missing("skill release_catalog"))?;
+        let sources: Vec<raw::metask_agentcore_skill_source_v1> = query
+            .sources
+            .iter()
+            .map(|source| raw::metask_agentcore_skill_source_v1 {
+                struct_size: size_of::<raw::metask_agentcore_skill_source_v1>() as u32,
+                scope_code: if source.workspace {
+                    raw::METASK_AGENTCORE_SKILL_SOURCE_WORKSPACE
+                } else {
+                    raw::METASK_AGENTCORE_SKILL_SOURCE_USER
+                },
+                root: view(&source.root),
+                source_instance_id: view(&source.id),
+                priority: source.priority,
+                reserved0: 0,
+                reserved: [0; 2],
+            })
+            .collect();
+        let mut q: raw::metask_agentcore_skill_catalog_query_v1 = unsafe { std::mem::zeroed() };
+        q.struct_size = size_of::<raw::metask_agentcore_skill_catalog_query_v1>() as u32;
+        q.workspace_root = view(&query.workspace_root);
+        q.workspace_home = view(&query.workspace_home);
+        q.additional_sources = if sources.is_empty() {
+            std::ptr::null()
+        } else {
+            sources.as_ptr()
+        };
+        q.additional_source_count = sources.len() as u64;
+        q.default_user_source_priority = query.user_priority;
+        q.default_workspace_source_priority = query.workspace_priority;
+        let mut handle: *mut raw::metask_agentcore_skill_catalog = std::ptr::null_mut();
+        let mut out = self.api.owned_buffer();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe {
+            resolve(
+                self.runtime.raw,
+                &q,
+                &mut handle,
+                out.as_mut_ptr(),
+                error.as_mut_ptr(),
+            )
+        };
+        if !handle.is_null() {
+            let mut release_error = self.api.owned_buffer();
+            unsafe { release(handle, release_error.as_mut_ptr()) };
+        }
+        check(status, &error)?;
+        Ok(buffer_text(&out))
     }
 
     fn compact(&mut self) -> Result<super::CompactReport, KernelError> {
@@ -1372,4 +1460,24 @@ impl RealKernel {
         check(status, &error)?;
         Ok(super::Reply::Json(buffer_text(&out)))
     }
+}
+
+#[derive(serde::Deserialize)]
+struct SkillQuery {
+    workspace_root: String,
+    workspace_home: String,
+    #[serde(default)]
+    user_priority: i32,
+    #[serde(default)]
+    workspace_priority: i32,
+    #[serde(default)]
+    sources: Vec<SkillSourceSpec>,
+}
+
+#[derive(serde::Deserialize)]
+struct SkillSourceSpec {
+    root: String,
+    id: String,
+    workspace: bool,
+    priority: i32,
 }
