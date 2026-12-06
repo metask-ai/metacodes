@@ -978,6 +978,7 @@ test "L2 web ABI permissions: always allow is written to the project's local set
     defer a.free(again);
     const second = try eventsFrom(a, web.port, &between, "\"run_done\"");
     defer a.free(second);
+    if (std.mem.indexOf(u8, second, "\"run_done\"") == null) std.debug.print("the second run did not finish; journal: {s}\n", .{second});
     try std.testing.expect(std.mem.indexOf(u8, second, "\"run_done\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, second, "\"type\":\"ui_request\"") == null);
     try std.testing.expect(pfs.exists(other_path.ptr));
@@ -1054,6 +1055,35 @@ test "L2 web ABI session: a Skill installed for the user is offered to the model
     try fx.tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".agents/skills/web-offered/SKILL.md", .data = "---\nname: web-offered\ndescription: WEB_SKILL_SENTINEL for the web session\n---\nFollow the web skill.\n" });
     try runOneWebMessage(&fx);
     try std.testing.expect(fx.providerSaw("WEB_SKILL_SENTINEL"));
+}
+
+test "L2 web ABI session: a Skill installed between two runs is offered to the model on the next run" {
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{ TEXT_SSE, TEXT_SSE });
+    defer fx.deinit();
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    defer web.stop() catch {};
+    var before = try getState(a, web.port);
+    defer before.deinit();
+    const first_ack = try postMessage(a, web.port, "{\"text\":\"hello\"}");
+    defer a.free(first_ack);
+    const first = try eventsFrom(a, web.port, &before, "\"run_done\"");
+    defer a.free(first);
+    try std.testing.expect(std.mem.indexOf(u8, first, "\"run_done\"") != null);
+    try std.testing.expect(!fx.providerSaw("WEB_LATE_SKILL_SENTINEL"));
+
+    try fx.tmp.dir.createDirPath(std.testing.io, ".agents/skills/web-late");
+    try fx.tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".agents/skills/web-late/SKILL.md", .data = "---\nname: web-late\ndescription: WEB_LATE_SKILL_SENTINEL for the web session\n---\nFollow the late web skill.\n" });
+    var between = try getState(a, web.port);
+    defer between.deinit();
+    const second_ack = try postMessage(a, web.port, "{\"text\":\"hello again\"}");
+    defer a.free(second_ack);
+    const second = try eventsFrom(a, web.port, &between, "\"run_done\"");
+    defer a.free(second);
+    try std.testing.expect(std.mem.indexOf(u8, second, "\"run_done\"") != null);
+    try std.testing.expect(fx.providerSaw("WEB_LATE_SKILL_SENTINEL"));
 }
 
 test "L2 web ABI session: a configured MCP server is connected through the Session and its tools are offered to the model" {

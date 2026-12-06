@@ -26,6 +26,7 @@ const abi_host = @import("abi_host.zig");
 const kernel_runtime = @import("../kernel_runtime.zig");
 const permission_rules = @import("../permission_rules.zig");
 const session_open = @import("../session_open.zig");
+const skill_catalog = @import("../skill_catalog.zig");
 const model_switch = @import("../model_switch.zig");
 const mcp_status = @import("../mcp_status.zig");
 const sync = @import("platform").sync;
@@ -553,6 +554,7 @@ pub const WebAbi = struct {
     span_directory: ?[]u8 = null,
     route: model_switch.Synced,
     effort: ?[]const u8 = null,
+    skills_stale: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, session: *abi_session.Session, app: *app_mod.App) error{OutOfMemory}!WebAbi {
         var self: WebAbi = .{ .gpa = gpa, .session = session, .route = .{ .gpa = gpa } };
@@ -693,6 +695,23 @@ pub const WebAbi = struct {
             },
         };
         waitForMcp(&client, self.gpa, &app.abort);
+    }
+
+    fn followSkills(self: *WebAbi, app: *app_mod.App) void {
+        const before = app.currentSkills();
+        app.pollSkillChanges();
+        if (app.currentSkills() != before) self.skills_stale = true;
+        if (!self.skills_stale) return;
+        const kernel = kernel_runtime.started() orelse return;
+        const next = session_open.resolveSkills(app, self.gpa, kernel, self.session.workspace_root, app.homeDir()) catch return;
+        defer next.destroy(self.gpa);
+        if (next.handle == null) return;
+        var reason: skill_catalog.Reason = .{};
+        if (next.bindPolicy(self.session.handle, &reason)) {
+            self.skills_stale = false;
+            return;
+        }
+        log.warn("skill", "the session keeps its earlier Skills: the changed ones were not bound ({s})", .{if (reason.len > 0) reason.text() else "refused"});
     }
 
     fn follow(self: *WebAbi, app: *app_mod.App) abi_session.Error!void {
@@ -859,6 +878,7 @@ pub fn startAbiSubmission(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_
         return false;
     };
     abi.followMcp(app);
+    abi.followSkills(app);
     wb.beginRunAt(run_id);
     wb.journalHost(.{ .user_message = .{ .run_id = run_id, .text = submission.text } });
     return true;
