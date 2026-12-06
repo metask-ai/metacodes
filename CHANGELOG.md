@@ -85,6 +85,32 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **The interactive CLI, `--web` and `serve` run on AgentCore Sessions.** The
+  three hosts open an AgentCore C ABI Session and drive each turn through
+  it, as an embedding Host does, instead of the in-process session they
+  shared with `metacodes-runner`. What a user can notice:
+  - Explicit permission rules are ranked deny, then ask, then allow (before:
+    deny, allow, ask). With `Bash(git *)` allowed and `Bash(git push *)` set
+    to ask, `git push` now asks. A remembered "always allow" does not
+    override an explicit ask rule either.
+  - "Always allow" for an MCP tool answers that one call; the rule still
+    goes to the settings file and holds from the next session on. For
+    built-in tools it covers the tool for the rest of the session, as before.
+  - A change to the MCP configuration, or a Skill added, edited or removed,
+    takes effect at the start of the next turn, not between two requests of
+    the turn in progress.
+  - `/compact` reports context tokens instead of message counts, and above
+    its threshold it asks the model for a summary.
+  - Without a terminal (piped output, `TERM=dumb`) the reply is printed when
+    the turn ends rather than streamed.
+  - `--teammate-mode process` runs each teammate as a Session inside the
+    lead's process, still in its own git worktree; headless `-p` keeps
+    separate processes.
+- **AgentCore: `on_ui_request` can say the frontend does not render the
+  request.** `METASK_AGENTCORE_UI_UNRENDERABLE` tells the model that the
+  question or permission prompt was never shown, where
+  `METASK_AGENTCORE_UI_UNAVAILABLE` says the Host cannot ask at all
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **A CLI session without `ToolSearch` is now told when its MCP servers
   change.** When servers connect, fail, need a login, are removed or change
   their tools during the session, the next request opens with the same
