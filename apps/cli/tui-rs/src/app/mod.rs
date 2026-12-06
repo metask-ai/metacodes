@@ -296,6 +296,7 @@ pub enum Effect {
     KillBackground,
     TakeDue,
     RefreshOffers,
+    MarkUnbound(String),
     AfterFrame(Box<Effect>),
     UpdatePermissionRules {
         places: settings::PermissionPlaces,
@@ -1662,8 +1663,14 @@ pub fn open_picker(state: &mut UiState, filter: &str) -> Vec<Effect> {
 fn offers_refreshed(state: &mut UiState, listed: Result<String, String>) -> Vec<Effect> {
     state.offers_refreshing = false;
     state.offers_wait_shown = false;
+    state.offers_refreshed_at = None;
     if let Ok(json) = &listed {
-        state.offers_refreshed_at = Some(state.clock);
+        let outcome = serde_json::from_str::<serde_json::Value>(json)
+            .ok()
+            .and_then(|v| v["refresh"]["outcome"].as_str().map(str::to_string));
+        if outcome.as_deref() == Some("listed") {
+            state.offers_refreshed_at = Some(state.clock);
+        }
         reports::adopt_offers(state, json);
         if let Some(picker) = &mut state.picker {
             picker.adopt(Ok(model_picker::parse_offers(json)));

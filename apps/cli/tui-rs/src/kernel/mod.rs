@@ -328,6 +328,7 @@ pub trait Kernel {
     fn refresh_offers(&mut self) -> Result<(), String> {
         Err("Unsupported".to_string())
     }
+    fn mark_unbound(&mut self, _why: &str) {}
     fn kill_background_shells(&mut self) -> Result<usize, String> {
         Err("Unsupported".to_string())
     }

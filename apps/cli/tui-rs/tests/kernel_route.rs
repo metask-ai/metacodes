@@ -961,3 +961,39 @@ fn signing_out_of_metask_while_its_list_downloads_leaves_no_metask_models() {
         assert_eq!(downloaded, Vec::<String>::new());
     });
 }
+
+#[test]
+fn a_session_left_unbound_by_a_logout_refuses_runs_and_sends_nothing() {
+    use metacodes_tui::kernel::real::UNBOUND_REFUSAL;
+    locked(|| {
+        let mut s = Boot::new()
+            .aimed_at_mock()
+            .env("METACODES_PROVIDER", "deepseek")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .start();
+        assert_eq!(
+            s.kernel().route_summary().expect("route").provider,
+            "deepseek"
+        );
+        let before = s.boot.provider.seen().len();
+        s.kernel().mark_unbound("signed out of deepseek");
+        assert_eq!(
+            s.kernel().session_info().unbound.as_deref(),
+            Some("signed out of deepseek")
+        );
+        assert_eq!(s.kernel().route_summary(), None);
+        let run = s.kernel().run_input("hello");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        assert_eq!(
+            s.boot.provider.seen().len(),
+            before,
+            "a request reached the signed-out provider"
+        );
+        assert_eq!(run, Err(UNBOUND_REFUSAL.to_string()));
+        for call in [Call::GoalContinue, Call::Compact, Call::Retry] {
+            let err = s.kernel().call(&call).expect_err("refused");
+            assert!(err.contains(UNBOUND_REFUSAL), "{call:?}: {err}");
+        }
+        assert_eq!(s.boot.provider.seen().len(), before);
+    });
+}

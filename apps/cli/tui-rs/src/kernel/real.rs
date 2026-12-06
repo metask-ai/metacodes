@@ -308,6 +308,7 @@ impl RealConfig {
 
 const UNBOUND_MODEL: &str = "unbound";
 pub const UNBOUND_BASE_URL: &str = "http://127.0.0.1:9/";
+pub const UNBOUND_KEY: &str = "metacodes-tui-local";
 pub const UNBOUND_REFUSAL: &str = "No model is set up: /login, or configure .env";
 
 pub fn session_base_url<'a>(route_base: Option<&'a str>, configured: &'a str) -> &'a str {
@@ -952,7 +953,7 @@ impl RealKernel {
         })?;
         let key = match &cfg.route {
             Some(route) => route.key.expose(),
-            None if cfg.api_key.is_empty() => "metacodes-tui-local",
+            None if cfg.api_key.is_empty() => UNBOUND_KEY,
             None => cfg.api_key.expose(),
         };
         let mut host: raw::metask_agentcore_session_host_config_v1 = unsafe { std::mem::zeroed() };
@@ -1412,6 +1413,22 @@ pub fn spawn_locked(command: &mut Command) -> std::io::Result<Child> {
 }
 
 impl Kernel for RealKernel {
+    fn mark_unbound(&mut self, why: &str) {
+        if let Some(mut route) = self.config.route.take() {
+            route.base_url = UNBOUND_BASE_URL.to_string();
+            route.key = crate::route::Secret::new(UNBOUND_KEY);
+            self.config.route = Some(route);
+            let _ = self.apply_route();
+            self.config.route = None;
+        }
+        self.config.api_key = crate::route::Secret::default();
+        self.config.base_url.clear();
+        if let Some(binding) = &mut self.binding {
+            binding.unbound = Some(why.to_string());
+            binding.endpoint_override = None;
+        }
+    }
+
     fn session_info(&self) -> SessionInfo {
         let unbound = self.binding.as_ref().and_then(|b| b.unbound.clone());
         let (model, model_line) = match (&self.config.route, &unbound) {

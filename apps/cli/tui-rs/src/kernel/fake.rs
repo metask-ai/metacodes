@@ -254,6 +254,7 @@ pub struct FakeKernel {
     pub background_shells: usize,
     pub due: Vec<String>,
     pub refreshes: usize,
+    pub unbound_marks: Vec<String>,
     pub refreshed_offers: Option<String>,
     pub offers: Option<String>,
     pub offers_error: String,
@@ -313,6 +314,7 @@ impl FakeKernel {
             background_shells: 0,
             due: Vec::new(),
             refreshes: 0,
+            unbound_marks: Vec::new(),
             refreshed_offers: None,
             offers: None,
             offers_error: "Unsupported".to_string(),
@@ -877,6 +879,10 @@ impl Kernel for FakeKernel {
             return Err(why.clone());
         }
         Ok(self.agent_outputs.get(id).cloned().unwrap_or_default())
+    }
+
+    fn mark_unbound(&mut self, why: &str) {
+        self.unbound_marks.push(why.to_string());
     }
 
     fn take_due(&mut self) -> Result<Vec<String>, String> {

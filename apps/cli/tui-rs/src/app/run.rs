@@ -704,6 +704,7 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
         Effect::Answer(response) => kernel.answer(response),
         Effect::NewSession => return Some(Event::SessionCleared(kernel.new_session())),
         Effect::TakeDue => return Some(Event::CronDue(kernel.take_due())),
+        Effect::MarkUnbound(why) => kernel.mark_unbound(&why),
         Effect::RefreshOffers => {
             if let Err(err) = kernel.refresh_offers() {
                 return Some(Event::Kernel(KernelMsg::OffersRefreshed(Err(err))));

@@ -1414,8 +1414,10 @@ fn logged_out(state: &mut UiState, provider: &str, outcome: Result<String, Strin
             );
             state.info.unbound = Some(text.clone());
             let mut out = Styled::default();
-            out.line(vec![warn(text)]);
-            out.push(state)
+            out.line(vec![warn(text.clone())]);
+            let mut fx = vec![Effect::MarkUnbound(text)];
+            fx.extend(out.push(state));
+            fx
         }
     }
 }

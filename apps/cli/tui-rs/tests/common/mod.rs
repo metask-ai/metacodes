@@ -623,6 +623,7 @@ impl Driver {
                     self.apply(fx);
                 }
                 Effect::AfterFrame(inner) => self.apply(vec![*inner]),
+                Effect::MarkUnbound(why) => self.kernel.mark_unbound(&why),
                 Effect::RefreshOffers => {
                     if let Err(err) = self.kernel.refresh_offers() {
                         let now = self.state.clock;

@@ -921,6 +921,13 @@ fn logout_names_the_key_variables_and_unbinds_a_session_left_without_a_key() {
         ]
     );
     assert!(d.state.info.unbound.is_some());
+    assert_eq!(
+        d.kernel.unbound_marks,
+        vec![
+            "This session was using it: no model is set up now (/model, or /login kimi)."
+                .to_string()
+        ]
+    );
     send(&mut d, "hello");
     assert_eq!(
         last(&d),

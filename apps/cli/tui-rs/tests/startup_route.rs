@@ -95,6 +95,8 @@ fn commands_that_reach_a_model_are_refused_too() {
         "/goal",
         "/loop off",
         "/loop status",
+        "/goal runway",
+        "/loop once",
     ] {
         let mut d = unbound();
         send(&mut d, line);

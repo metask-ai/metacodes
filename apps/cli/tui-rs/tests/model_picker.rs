@@ -709,6 +709,7 @@ fn opening_the_picker_again_within_a_minute_reuses_the_last_download() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = Driver::new("", 80, 30, dir.path());
     d.kernel.offers = Some(catalog());
+    d.kernel.refreshed_offers = Some(refreshed("listed"));
     d.event(ctrl_o());
     assert_eq!(d.kernel.refreshes, 1);
     d.event(key(KeyCode::Esc));
@@ -728,4 +729,27 @@ fn opening_the_picker_again_within_a_minute_reuses_the_last_download() {
     d.state.clock += std::time::Duration::from_secs(2);
     d.event(ctrl_o());
     assert_eq!(d.kernel.refreshes, 3);
+    d.event(key(KeyCode::Esc));
+    let ctrl_r = || Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    for outcome in ["failed", "not_signed_in"] {
+        d.kernel.refreshed_offers = Some(refreshed("listed"));
+        d.event(ctrl_o());
+        d.event(ctrl_r());
+        d.kernel.refreshed_offers = Some(refreshed(outcome));
+        let before = d.kernel.refreshes;
+        d.event(ctrl_r());
+        d.event(key(KeyCode::Esc));
+        d.state.clock += std::time::Duration::from_secs(1);
+        d.event(ctrl_o());
+        assert_eq!(d.kernel.refreshes, before + 2, "{outcome}");
+        d.event(key(KeyCode::Esc));
+    }
+}
+
+fn refreshed(outcome: &str) -> String {
+    catalog().replacen(
+        "{",
+        &format!(r#"{{"refresh":{{"provider":"metask","outcome":"{outcome}"}},"#),
+        1,
+    )
 }

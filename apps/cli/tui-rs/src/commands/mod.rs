@@ -135,8 +135,8 @@ fn reaches_model(verb: &str, args: &str) -> bool {
     match verb {
         "retry" | "init" | "commit" | "review" | "compact" => true,
         "edit" => !args.is_empty(),
-        "goal" => args.trim_start().starts_with("run"),
-        "loop" => args.trim_start().starts_with("on"),
+        "goal" => args.split_whitespace().next() == Some("run"),
+        "loop" => args.split_whitespace().next() == Some("on"),
         _ => false,
     }
 }
