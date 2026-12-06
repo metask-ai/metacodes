@@ -2154,8 +2154,7 @@ repository with the same home: both roots hold their own `.git` and lead to
 the same git directory (a main checkout and its linked worktrees, as
 `git worktree add` makes them). A teammate in its own worktree binds the
 lead's catalog; it reads the Skills from there and still runs its tools in
-its own worktree. Any other catalog is refused. On Windows only the Session's
-own workspace counts: the kernel does not yet recognize a worktree there.
+its own worktree. Any other catalog is refused.
 
 A successful query returns both an immutable catalog handle and a
 library-owned descriptor using schema `metask.skill-catalog/v1`. The descriptor
