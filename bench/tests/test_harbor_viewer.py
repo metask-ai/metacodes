@@ -21,6 +21,7 @@ from unittest.mock import patch
 from bench.harbor.bench import data, results, trace_cards
 from bench.harbor.bench.workbench import Workbench, model_comparison
 from bench.harbor.viewer import server
+from bench.tests.posix_only import POSIX
 
 
 def _write(path: Path, value) -> None:
@@ -258,7 +259,7 @@ class TraceCardsTest(unittest.TestCase):
         self.assertTrue(prompt.startswith(trace_cards.EXPLAIN_RUBRIC))
         self.assertIn("### j1 · t1__b：fail", prompt)
 
-    @unittest.skipIf(shutil.which("bash") is None, "the stand-in metacodes is a bash script")
+    @unittest.skipIf(shutil.which("bash") is None or not POSIX, "the stand-in metacodes is a bash script")
     def test_explain_runs_metacodes_headless_without_tools_and_returns_its_answer(self):
         from bench.harbor import cli
         root = Path(tempfile.mkdtemp())
