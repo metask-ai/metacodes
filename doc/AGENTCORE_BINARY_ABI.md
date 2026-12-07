@@ -3443,7 +3443,10 @@ When nothing changed it starts nothing and returns the current description,
   generation settles without its new list, so later `connect_configured`
   calls and Runs are not held up by it. The `notifications/cancelled` sent
   to a stdio or HTTP+SSE server for the timed-out list has at most one
-  second more, whether or not the server takes it.
+  second more, whether or not the server takes it. When that leaves a
+  partial message on a stdio server's input, its connection is closed
+  rather than kept, and the server's tools are gone until it is
+  reconnected.
 
 The working directories are `workspace_root`, `cwd` and
 `additional_directories`, absolute paths; `connect_configured` belongs to the
@@ -3454,6 +3457,8 @@ in the CLI's words: `'<name>' connected (<n> tools).`, `'<name>' was removed
 from the configuration; its tools are gone.`, `'<name>' changed its tools.`,
 `'<name>' announced changed tools but did not list them (<error>); its
 previous tools stay.` (`McpRequestTimeout` when the startup timeout ran out),
+`'<name>' announced changed tools but did not list them (<error>), and its
+connection could not be kept; its tools are gone.`,
 and `'<name>' was added in <file>, inside this session's working
 directories, so it was not connected automatically; the user loads it with
 `<reconnect_command> <name>`.` (`changed in` for a changed one).

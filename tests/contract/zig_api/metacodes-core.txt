@@ -11699,6 +11699,7 @@ metacodes-core.mcp_client.Transport.setAbort: fn setAbort(self: *Transport, abor
 metacodes-core.mcp_client.Transport.close: fn close(self: *Transport) void
 metacodes-core.mcp_client.Transport.isHttp: fn isHttp(self: *const Transport) bool
 metacodes-core.mcp_client.Transport.cancelsItself: fn cancelsItself(self: *const Transport) bool
+metacodes-core.mcp_client.Transport.frameTorn: fn frameTorn(self: *const Transport) bool
 metacodes-core.mcp_client.Transport.singleResponse: fn singleResponse(self: *const Transport) bool
 metacodes-core.mcp_client.Transport.requestWritten: fn requestWritten(self: *const Transport) bool
 metacodes-core.mcp_client.Transport.lastHttpStatus: fn lastHttpStatus(self: *const Transport) ?u32

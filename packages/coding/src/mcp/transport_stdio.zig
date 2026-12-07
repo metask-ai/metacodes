@@ -35,6 +35,7 @@ pub const StdioTransport = struct {
     /// caller forever; with a deadline the read fails instead. `null` keeps the
     /// original blocking behaviour.
     deadline_ms: ?i64 = null,
+    torn: bool = false,
 
     /// spawn 子进程。argv 以 null 结尾，argv[0] 是绝对路径或在 PATH 内。
     /// 走可移植 platform/process.spawnPipes（POSIX fork+pipe / Windows CreateProcessW+CreatePipe）。
@@ -70,9 +71,11 @@ pub const StdioTransport = struct {
     /// 写一行 JSON。自动追加 '\n'。设了 `deadline_ms` 时,写前先 poll:子进程
     /// 停止排空 stdin 会让管道写在填满后阻塞,没有这一步 deadline 只覆盖读半程。
     pub fn send(self: *StdioTransport, json: []const u8) !void {
+        if (self.torn) return error.McpConnectionFatal;
         var total: usize = 0;
         while (total < json.len) {
             try self.awaitWritable();
+            self.torn = true;
             const n = self.child.writeWithDeadline(json[total..], self.deadline_ms) catch |err| return switch (err) {
                 error.Timeout => error.Timeout,
                 error.WriteFailed => error.WriteFailed,
@@ -86,6 +89,7 @@ pub const StdioTransport = struct {
             error.WriteFailed => error.WriteFailed,
         };
         if (newline_n == 0) return error.WriteFailed;
+        self.torn = false;
     }
 
     fn awaitWritable(self: *StdioTransport) !void {
@@ -279,4 +283,20 @@ test "StdioTransport: Windows blocked stdin write honors deadline" {
     t.deadline_ms = util_time.nowMs() + 250;
     const payload = "x" ** (2 * 1024 * 1024);
     try testing.expectError(error.Timeout, t.send(payload));
+}
+
+test "StdioTransport: a send its deadline cut short refuses every later send" {
+    const allocator = testing.allocator;
+    const argv: []const ?[*:0]const u8 = if (@import("builtin").os.tag == .windows)
+        &.{ "cmd.exe", "/c", "for /L %i in (1,1,10000000) do @rem", null }
+    else
+        &.{ "/bin/sh", "-c", "exec sleep 30", null };
+    var t = try StdioTransport.spawn(allocator, argv);
+    defer t.close();
+    t.deadline_ms = util_time.nowMs() + 250;
+    const payload = "x" ** (2 * 1024 * 1024);
+    try testing.expectError(error.Timeout, t.send(payload));
+    try testing.expect(t.torn);
+    t.deadline_ms = util_time.nowMs() + 250;
+    try testing.expectError(error.McpConnectionFatal, t.send("{}"));
 }

@@ -430,17 +430,35 @@ pub const PipeChild = struct {
 
     pub const WriteError = error{ Timeout, WriteFailed };
 
-    /// Write one chunk, honoring an absolute monotonic deadline when the
-    /// Windows stdin endpoint is overlapped.  Anonymous pipes cannot be made
+    /// Write one chunk, honoring an absolute monotonic deadline on POSIX and
+    /// when the Windows stdin endpoint is overlapped.  Anonymous pipes cannot be made
     /// overlapped, hence spawnPipesWindows uses a named pipe for this endpoint.
     /// The operation is always completed (or cancelled and drained) before
     /// returning, so closing/terminating a child cannot leave a worker or an
     /// in-flight OVERLAPPED touching freed memory.
     pub fn writeWithDeadline(self: *const PipeChild, data: []const u8, deadline_ms: ?i64) WriteError!usize {
         if (is_windows and self.stdin_overlapped) return self.writeWithDeadlineWindows(data, deadline_ms);
+        if (!is_windows) if (deadline_ms) |deadline| return self.writeWithDeadlinePosix(data, deadline);
         const n = self.write(data);
         if (n <= 0) return error.WriteFailed;
         return @intCast(n);
+    }
+
+    fn writeWithDeadlinePosix(self: *const PipeChild, data: []const u8, deadline_ms: i64) WriteError!usize {
+        const flags = std.c.fcntl(self.stdin_h, std.c.F.GETFL);
+        if (flags < 0) return error.WriteFailed;
+        const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
+        if (std.c.fcntl(self.stdin_h, std.c.F.SETFL, flags | nonblock) < 0) return error.WriteFailed;
+        defer _ = std.c.fcntl(self.stdin_h, std.c.F.SETFL, flags);
+        while (true) {
+            const n = std.c.write(self.stdin_h, data.ptr, data.len);
+            if (n > 0) return @intCast(n);
+            if (n == 0 or !(pfs.lastErrnoIs(.AGAIN) or pfs.lastErrnoIs(.INTR))) return error.WriteFailed;
+            const left = deadline_ms - nowMs();
+            if (left <= 0) return error.Timeout;
+            var pfds = [_]std.c.pollfd{.{ .fd = self.stdin_h, .events = std.c.POLL.OUT, .revents = 0 }};
+            _ = std.c.poll(&pfds, 1, @intCast(@min(left, 100)));
+        }
     }
 
     fn writeWithDeadlineWindows(self: *const PipeChild, data: []const u8, deadline_ms: ?i64) WriteError!usize {

@@ -995,7 +995,7 @@ pub const McpClient = struct {
     }
 
     fn releaseRequest(self: *McpClient) void {
-        if (self.retire_requested.load(.acquire)) self.retire();
+        if (self.retire_requested.load(.acquire) or (self.connection_live and self.transport.frameTorn())) self.retire();
         self.request_mutex.unlock();
     }
 

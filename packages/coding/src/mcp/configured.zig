@@ -472,10 +472,14 @@ pub const Servers = struct {
             if (replaced) |connection| {
                 self.connections.appendAssumeCapacity(connection);
                 if (std.fmt.allocPrint(a, "'{s}' changed its tools.", .{relist.server.name}) catch null) |event| self.events.append(a, event) catch {};
-            } else |err| {
+            } else |err| if (relist.client().isUsable()) {
                 relist.predecessor.retain();
                 self.connections.appendAssumeCapacity(relist.predecessor);
                 if (std.fmt.allocPrint(a, "'{s}' announced changed tools but did not list them ({s}); its previous tools stay.", .{ relist.server.name, @errorName(err) }) catch null) |event| self.events.append(a, event) catch {};
+            } else {
+                const detail = std.fmt.allocPrint(a, "its connection broke while its changed tools were listed ({s}); reconnect this server explicitly", .{@errorName(err)}) catch "its connection broke while its changed tools were listed; reconnect this server explicitly";
+                self.hold(relist.server, .failed, detail) catch {};
+                if (std.fmt.allocPrint(a, "'{s}' announced changed tools but did not list them ({s}), and its connection could not be kept; its tools are gone.", .{ relist.server.name, @errorName(err) }) catch null) |event| self.events.append(a, event) catch {};
             }
         }
         var statuses = std.ArrayList(startup.ServerStatus).initCapacity(a, self.startup.jobs.len) catch null;
