@@ -187,10 +187,17 @@ function stabilityKeys(s) {
   const keys = Object.keys(s?.pass_at_k || {});
   return keys.sort((a, b) => Number(a) - Number(b));
 }
+function primaryStabilityKey(s, keys = stabilityKeys(s)) {
+  if (!keys.length) return null;
+  const cov = s?.stability_coverage || {};
+  const target = s?.multi_attempt_tasks || 0;
+  const full = target > 0 ? keys.filter((k) => cov[k] === target) : [];
+  return full.length ? full[full.length - 1] : keys[keys.length - 1];
+}
 function stabilityValues(s, field) {
   const keys = stabilityKeys(s);
   if (!keys.length || !(s?.multi_attempt_tasks > 0)) return { main: '需多次尝试', note: field === 'pass_at_k' ? '需每题 ≥2 次有效尝试' : '衡量多次运行一致性', keys: [] };
-  const primary = keys[keys.length - 1];
+  const primary = primaryStabilityKey(s, keys);
   const map = s[field] || {};
   const cov = s.stability_coverage || {};
   const parts = keys.map((k) => `k=${k}: ${pct(map[k])}${field === 'pass_at_k' && cov[k] ? ` (${cov[k]}题)` : ''}`);
@@ -234,6 +241,7 @@ function agentMetricsZone(s, extraEffectCards = []) {
   const toolCalls = s.tool_exec_total || 0;
   const toolErrors = s.tool_exec_errors || 0;
   const errOpp = s.tool_error_opportunities || 0;
+  const cleanDenom = s.clean_valid ?? (s.clean_passed != null ? s.valid : 0);
   const effectCards = [
     metric('一次性完成率', pct(s.one_shot_pass_rate), `${s.counts?.pass || 0} 通过 / ${s.valid || 0} 有效 · 均权 ${pct(s.task_pass_rate)} · 95% CI ${ciText(s.pass_rate_ci95)}`, true),
     metric('首轮满分率', pct(s.first_pass_rate), `${s.first_passed || 0} 首次满分 / ${s.first_valid || 0} 首次有效 · 无效 ${s.first_invalid || 0}`),
@@ -241,7 +249,8 @@ function agentMetricsZone(s, extraEffectCards = []) {
     metric('平均得分', rewardText(s.mean_reward), '有效尝试 reward 均值'),
     metric(passAt.primary ? `pass@${passAt.primary}（无偏估计）` : 'pass@k（无偏估计）', passAt.main, passAt.note),
     metric(passPow.primary ? `pass^${passPow.primary}（连续稳定）` : 'pass^k（连续稳定）', passPow.main, passPow.note),
-    metric('干净完成率', pct(s.clean_completion_rate), `${s.clean_passed || 0}/${s.valid || 0} 有效尝试无空回复/无动作/改后即停通过`),
+    metric('干净完成率', s.clean_completion_rate != null ? pct(s.clean_completion_rate) : '未采集',
+      s.clean_completion_rate != null ? `${s.clean_passed || 0}/${cleanDenom} 有效尝试无空回复/无动作/改后即停通过` : '无干净完成数据'),
     metric('单测通过率', s.tests_total > 0 ? pct(s.test_pass_rate) : '未采集',
       s.tests_total > 0 ? `${int(s.tests_passed)}/${int(s.tests_total)} 通过 · ${s.test_trials || 0} 次含报告` : '无 CTRF 单测报告'),
     ...extraEffectCards,
@@ -296,6 +305,7 @@ function agentMetricsZone(s, extraEffectCards = []) {
 }
 function providerMetricsZone(s) {
   const reqs = s.requests || 0;
+  const serviceReqs = s.service_requests ?? (s.request_service_error_rate != null ? reqs : 0);
   return h('section', { class: 'metric-zone zone-provider', 'aria-label': 'Provider / 模型服务指标' },
     h('div', { class: 'metric-zone-hd' },
       h('div', { class: 'metric-zone-title' }, h('span', { class: 'tag warn', text: 'Provider / 模型服务' }), h('h2', { text: 'Provider / 模型服务指标' })),
@@ -304,8 +314,8 @@ function providerMetricsZone(s) {
       metric('TPS（生成）', tps(s.tps), `${s.profiled_requests || 0}/${reqs} 个完整请求`),
       metric('TTFT（均值）', ttft(s.ttft_ms), `P50 ${ttft(s.ttft_p50_ms)} · P95 ${ttft(s.ttft_p95_ms)} · ${s.ttft_count ?? s.ttft_samples_ms?.length ?? 0} 个请求`),
       metric('单请求平均耗时', s.request_duration_ms == null ? '未采集' : msf(s.request_duration_ms), `${s.request_duration_count || 0} 个完整请求`),
-      metric('服务错误 / 中断率', reqs > 0 ? pct(s.request_service_error_rate, 1) : '未采集',
-        reqs > 0 ? `429: ${int(s.request_http_429 || 0)} · 5xx: ${int(s.request_http_5xx || 0)} · 中断: ${int(s.request_incomplete || 0)} / ${int(reqs)}` : '无请求级指标'),
+      metric('服务错误 / 中断率', s.request_service_error_rate != null ? pct(s.request_service_error_rate, 1) : '未采集',
+        s.request_service_error_rate != null ? `429: ${int(s.request_http_429 || 0)} · 5xx: ${int(s.request_http_5xx || 0)} · 中断: ${int(s.request_incomplete || 0)} / ${int(serviceReqs)}` : '无请求级指标'),
       metric('Provider 侧无效数', int(s.provider_invalid_trials || 0), `总无效 ${int(s.counts?.invalid || 0)} 次`)));
 }
 function separatedMetricsZones(s, extraEffectCards = []) {
@@ -1249,7 +1259,7 @@ async function renderProfile(id) {
             h('div', { class: 'kv-grid' },
               h('div', { class: 'kv-box' }, h('span', { text: '生成 TPS' }), h('strong', { text: tps(s.tps) })),
               h('div', { class: 'kv-box' }, h('span', { text: 'TTFT 均值 / P95' }), h('strong', { text: `${ttft(s.ttft_ms)} / ${ttft(s.ttft_p95_ms)}` })),
-              h('div', { class: 'kv-box' }, h('span', { text: '服务错误 / 中断率' }), h('strong', { text: s.requests > 0 ? pct(s.request_service_error_rate, 1) : '未采集' }))))),
+              h('div', { class: 'kv-box' }, h('span', { text: '服务错误 / 中断率' }), h('strong', { text: s.request_service_error_rate != null ? pct(s.request_service_error_rate, 1) : '未采集' }))))),
         h('details', { class: 'call', 'data-key': 'profile-metrics' }, h('summary', { text: '展开全部 Agent / Harness 与 Provider 指标' }),
           h('div', { style: 'padding:12px 14px' },
             separatedMetricsZones(s, [
@@ -2601,8 +2611,8 @@ function trialBody(t, jobName, suite = null) {
         metric('TPS（生成）', tps(r.tps), `${r.profiled_requests || 0}/${reqs} 个完整请求`),
         metric('TTFT（均值）', ttft(r.ttft_ms), `P50 ${ttft(r.ttft_p50_ms)} · P95 ${ttft(r.ttft_p95_ms)}`),
         metric('单请求平均耗时', r.request_duration_ms == null ? '未采集' : msf(r.request_duration_ms), `${r.request_duration_count || 0} 个完整请求`),
-        metric('服务错误 / 中断率', reqs > 0 ? pct(r.request_service_error_rate, 1) : '未采集',
-          reqs > 0 ? `429: ${int(r.request_http_429 || 0)} · 5xx: ${int(r.request_http_5xx || 0)} · 中断: ${int(r.request_incomplete || 0)}` : '无请求级指标'))));
+        metric('服务错误 / 中断率', r.request_service_error_rate != null ? pct(r.request_service_error_rate, 1) : '未采集',
+          r.request_service_error_rate != null ? `429: ${int(r.request_http_429 || 0)} · 5xx: ${int(r.request_http_5xx || 0)} · 中断: ${int(r.request_incomplete || 0)}` : '无请求级指标'))));
   const parts = [metrics, identityPanel(t, jobName, suite)];
   const breakdown = priceStrip(t.costs_by_schedule, t.pricing?.schedule || state.priceSchedule, 'cost_usd', true);
   if (breakdown) parts.push(panel('多口径成本对照', t.pricing?.label || null, h('div', { class: 'panel-body' }, breakdown)));
@@ -3603,7 +3613,11 @@ async function renderCompare(names, profileId) {
     const baseCommonCost = points[0]?.cost;
     const baseSummary = jobs[0].summary || {};
     const commonKs = stabilityKeys(baseSummary).filter((k) => jobs.every((j) => j.summary?.pass_at_k?.[k] != null));
-    const compareK = commonKs.length ? commonKs[commonKs.length - 1] : null;
+    const fullCommonKs = commonKs.filter((k) => jobs.every((j) => {
+      const target = j.summary?.multi_attempt_tasks || 0;
+      return target > 0 && j.summary?.stability_coverage?.[k] === target;
+    }));
+    const compareK = fullCommonKs.length ? fullCommonKs[fullCommonKs.length - 1] : (commonKs.length ? commonKs[commonKs.length - 1] : null);
     const summaryRows = jobs.map((j, i) => {
       const s = j.summary;
       const isBase = i === 0;
@@ -3700,8 +3714,8 @@ async function renderCompare(names, profileId) {
           h('span', { class: 'sub mono', text: `P50 ${ttft(s.ttft_p50_ms)} · P95 ${ttft(s.ttft_p95_ms)}` })),
         h('td', { class: 'num mono', text: s.request_duration_ms == null ? '未采集' : msf(s.request_duration_ms) }),
         h('td', { class: 'num mono' + ((s.request_service_error_rate || 0) > 0 ? ' warn' : '') },
-          s.requests > 0 ? pct(s.request_service_error_rate, 1) : '未采集',
-          s.requests > 0 ? h('span', { class: 'sub mono', text: `429:${int(s.request_http_429 || 0)} · 5xx:${int(s.request_http_5xx || 0)} · 中断:${int(s.request_incomplete || 0)}` }) : null),
+          s.request_service_error_rate != null ? pct(s.request_service_error_rate, 1) : '未采集',
+          s.request_service_error_rate != null ? h('span', { class: 'sub mono', text: `429:${int(s.request_http_429 || 0)} · 5xx:${int(s.request_http_5xx || 0)} · 中断:${int(s.request_incomplete || 0)}` }) : null),
         h('td', { class: 'num mono' + ((s.provider_invalid_trials || 0) > 0 ? ' warn' : '') },
           int(s.provider_invalid_trials || 0),
           h('span', { class: 'sub mono', text: `总无效 ${int(s.counts?.invalid || 0)}` })));

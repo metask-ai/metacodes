@@ -530,7 +530,8 @@ EDIT_TOOLS = frozenset({
     "str_replace_editor", "str_replace_based_edit_tool",
 })
 SHELL_TOOLS = frozenset({
-    "bash", "shell", "exec", "run_command", "terminal", "command", "execute", "sh", "zsh", "cmd",
+    "bash", "shell", "exec", "exec_command", "shell_command", "run_shell_command",
+    "run_command", "terminal", "command", "execute", "sh", "zsh", "cmd",
 })
 UNCLEAN_SYMPTOMS = frozenset({"ended_without_action", "ended_after_edit"})
 EDIT_COMMAND = re.compile(r"^\s*(apply_patch\b|cat\s+(<<-?\s*['\"]?\w+['\"]?\s+)?>)")
@@ -538,8 +539,7 @@ MISSING_DEPENDENCY = re.compile(r"command not found|No module named|ModuleNotFou
 VERIFIER_ERROR = re.compile(r"^E\s+([A-Za-z_][\w.]*(?:Error|Exception))\b", re.M)
 TOOL_USAGE_ERROR = re.compile(
     r"invalid (?:argument|param|input|json|tool)|missing required|unknown (?:tool|parameter|argument)|"
-    r"schema|validation error|old_string not found|not unique|multiple matches|permission denied|"
-    r"outside workspace|no such file|file not found",
+    r"validation error|schema validation|outside workspace",
     re.I,
 )
 SAFETY_UTILITY_KEYS = ("utility",)
@@ -1165,6 +1165,8 @@ def summarize(rows: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
     tps_generation = total("tps_generation_ms") or 0
     initials = [r["initial_input_tokens"] for r in rows if r.get("initial_input_tokens") is not None]
     compositions = [r["initial_composition"] for r in rows if r.get("initial_composition")]
+    service_rows = [row for row in rows if row.get("request_service_errors") is not None]
+    has_service = not rows or bool(service_rows)
 
     summary = {
         "trials": len(rows),
@@ -1194,13 +1196,14 @@ def summarize(rows: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
         "cost_usd": total("cost_usd"),
         "cost_trials": sum(r.get("cost_usd") is not None for r in rows),
         "requests": total("requests") or 0,
+        "service_requests": sum(row.get("requests") or 0 for row in service_rows) if has_service else None,
         "profiled_requests": total("profiled_requests") or 0,
         "request_duration_ms_sum": total("request_duration_ms_sum") or 0,
         "request_duration_count": total("request_duration_count") or 0,
-        "request_http_429": total("request_http_429") or 0,
-        "request_http_5xx": total("request_http_5xx") or 0,
-        "request_incomplete": total("request_incomplete") or 0,
-        "request_service_errors": total("request_service_errors") or 0,
+        "request_http_429": sum(row.get("request_http_429") or 0 for row in service_rows) if has_service else None,
+        "request_http_5xx": sum(row.get("request_http_5xx") or 0 for row in service_rows) if has_service else None,
+        "request_incomplete": sum(row.get("request_incomplete") or 0 for row in service_rows) if has_service else None,
+        "request_service_errors": sum(row["request_service_errors"] for row in service_rows) if has_service else None,
         "provider_invalid_trials": causes.get("provider", 0),
         "ttft_samples_ms": ttfts,
         "tps_output_tokens": tps_output, "tps_generation_ms": tps_generation,
@@ -1334,8 +1337,10 @@ def outcome_totals(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         "tasks_attempted": len(by_task),
         "tasks_solved": sum(any(r["status"] == "pass" for r in trials) for trials in by_task.values()),
         "valid_task_pass_rate_sum": sum(sum(r["status"] == "pass" for r in trials) / len(trials) for trials in by_task.values()),
+        "task_pass_tasks": len(by_task),
         "stability_totals": stability_totals,
         "clean_passed": sum(1 for r in passed if not _is_unclean(r)),
+        "clean_valid": len(valid_rows),
         "unclean_valid": sum(1 for r in valid_rows if _is_unclean(r)),
         "tests_passed": sum(int(t.get("passed") or 0) for t in test_rows),
         "tests_total": sum(int(t.get("total") or 0) for t in test_rows),
@@ -1449,6 +1454,18 @@ def outcome_fields(s: Dict[str, Any]) -> Dict[str, Any]:
         else None
     )
     requests = s.get("requests") or 0
+    task_pass_tasks = s.get("task_pass_tasks")
+    if task_pass_tasks is None and s.get("valid_task_pass_rate_sum") is not None:
+        task_pass_tasks = s.get("tasks_attempted")
+    clean_valid = s.get("clean_valid")
+    if clean_valid is None and s.get("clean_passed") is not None:
+        clean_valid = s.get("valid")
+    service_requests = s.get("service_requests")
+    if service_requests is None and any(
+        s.get(key) is not None
+        for key in ("request_service_errors", "request_http_429", "request_http_5xx", "request_incomplete")
+    ):
+        service_requests = requests
     task_tokens = ratio(s.get("task_token_sum"), s.get("task_token_tasks"))
     if task_tokens is None:
         task_tokens = ratio(s.get("total_tokens"), s.get("token_trials"))
@@ -1458,12 +1475,12 @@ def outcome_fields(s: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "pass_rate_ci95": wilson_interval(s["counts"]["pass"], s["valid"] or 0),
         "solved_rate": ratio(s["tasks_solved"], s["tasks_attempted"]),
-        "task_pass_rate": ratio(s.get("valid_task_pass_rate_sum"), s["tasks_attempted"]),
+        "task_pass_rate": ratio(s.get("valid_task_pass_rate_sum"), task_pass_tasks),
         "pass_at_k": pass_at_k,
         "pass_pow_k": pass_pow_k,
         "stability_coverage": stability_coverage,
         "multi_attempt_tasks": stability_coverage.get("2", 0),
-        "clean_completion_rate": ratio(s.get("clean_passed"), s["valid"]),
+        "clean_completion_rate": ratio(s.get("clean_passed"), clean_valid),
         "test_pass_rate": ratio(s.get("tests_passed"), s.get("tests_total")),
         "rubric_means": rubric_means,
         "safety": safety,
@@ -1497,10 +1514,10 @@ def outcome_fields(s: Dict[str, Any]) -> Dict[str, Any]:
         "error_to_pass_rate": ratio(s.get("error_to_pass_trials"), s.get("error_valid_trials")),
         "tps_sample_coverage": ratio(s.get("profiled_requests"), requests),
         "request_duration_ms": ratio(s.get("request_duration_ms_sum"), s.get("request_duration_count")),
-        "request_service_error_rate": ratio(s.get("request_service_errors"), requests),
-        "request_http_429_rate": ratio(s.get("request_http_429"), requests),
-        "request_http_5xx_rate": ratio(s.get("request_http_5xx"), requests),
-        "request_incomplete_rate": ratio(s.get("request_incomplete"), requests),
+        "request_service_error_rate": ratio(s.get("request_service_errors"), service_requests),
+        "request_http_429_rate": ratio(s.get("request_http_429"), service_requests),
+        "request_http_5xx_rate": ratio(s.get("request_http_5xx"), service_requests),
+        "request_incomplete_rate": ratio(s.get("request_incomplete"), service_requests),
         "provider_invalid_trials": provider_invalid,
     }
 
@@ -1520,7 +1537,7 @@ def merge_summaries(summaries):
               "input_tokens", "cache_tokens", "output_tokens", "cost_usd", "cost_trials", "agent_seconds",
               "requests", "profiled_requests", "request_duration_ms_sum", "request_duration_count",
               "request_http_429", "request_http_5xx", "request_incomplete", "request_service_errors",
-              "provider_invalid_trials", "tps_output_tokens", "tps_generation_ms",
+              "tps_output_tokens", "tps_generation_ms",
               "tasks_attempted", "tasks_solved", "valid_task_pass_rate_sum", "clean_passed", "unclean_valid",
               "tests_passed", "tests_total", "test_trials",
               "task_cost_sum", "task_pass_sum", "task_cost_tasks", "task_token_sum", "task_token_tasks",
@@ -1532,14 +1549,31 @@ def merge_summaries(summaries):
     for field in fields:
         values = [s[field] for s in summaries if s.get(field) is not None]
         result[field] = sum(values) if values else None
+
+    def sum_paired(denom_field: str, num_field: str, fallback_field: str) -> Optional[int]:
+        vals = []
+        for s in summaries:
+            if s.get(denom_field) is not None:
+                vals.append(s[denom_field])
+            elif s.get(num_field) is not None and s.get(fallback_field) is not None:
+                vals.append(s[fallback_field])
+        return sum(vals) if vals else None
+
+    result["clean_valid"] = sum_paired("clean_valid", "clean_passed", "valid")
+    result["task_pass_tasks"] = sum_paired("task_pass_tasks", "valid_task_pass_rate_sum", "tasks_attempted")
+    result["service_requests"] = sum_paired("service_requests", "request_service_errors", "requests")
     result["counts"] = {status: sum(s["counts"][status] for s in summaries) for status in STATUSES}
     causes: Dict[str, int] = {}
     for s in summaries:
         for cause, n in (s.get("invalid_causes") or {}).items():
             causes[cause] = causes.get(cause, 0) + n
     result["invalid_causes"] = causes
-    if result["provider_invalid_trials"] is None:
-        result["provider_invalid_trials"] = causes.get("provider", 0)
+    result["provider_invalid_trials"] = sum(
+        s["provider_invalid_trials"]
+        if s.get("provider_invalid_trials") is not None
+        else (s.get("invalid_causes") or {}).get("provider", 0)
+        for s in summaries
+    )
     result["pass_rate"] = result["counts"]["pass"] / result["valid"] if result["valid"] else None
     result["one_shot_pass_rate"] = result["pass_rate"]
     result["first_pass_rate"] = result["first_passed"] / result["first_valid"] if result["first_valid"] else None

@@ -2142,6 +2142,61 @@ ctx.api = async (url) => {
         self.assertTrue(result["cmpHasProviderWarn"])
         self.assertEqual(result["cmpTableCount"], 3)
 
+    def test_stability_primary_k_prefers_full_coverage_and_legacy_metrics_show_uncollected(self):
+        result = self._run_js("""
+const partialSummary = {
+  multi_attempt_tasks: 10,
+  pass_at_k: { '2': 0.7, '3': 0.9, '5': 1.0 },
+  pass_pow_k: { '2': 0.5, '3': 0.8, '5': 1.0 },
+  stability_coverage: { '2': 10, '3': 10, '5': 1 },
+};
+const passAt = vm.runInContext('stabilityValues', ctx)(partialSummary, 'pass_at_k');
+const passPow = vm.runInContext('stabilityValues', ctx)(partialSummary, 'pass_pow_k');
+
+const legacySummary = {
+  counts: { pass: 4, partial: 0, fail: 0, timeout: 0, invalid: 1, running: 0 },
+  trials: 5, valid: 4, one_shot_pass_rate: 1.0, task_pass_rate: null, pass_rate_ci95: [0.5, 1.0],
+  first_passed: 4, first_valid: 4, first_invalid: 0, first_pass_rate: 1.0,
+  tasks_solved: 4, tasks_attempted: 4, solved_rate: 1.0, mean_reward: 1.0,
+  clean_passed: null, clean_valid: null, clean_completion_rate: null,
+  requests: 10, service_requests: null, profiled_requests: 10,
+  request_service_error_rate: null, provider_invalid_trials: 1,
+  invalid_causes: { provider: 1 }, cost_by_status: { fail: 0, timeout: 0 },
+};
+const agentZone = vm.runInContext('agentMetricsZone', ctx)(legacySummary);
+const providerZone = vm.runInContext('providerMetricsZone', ctx)(legacySummary);
+
+const mixedSummary = {
+  ...legacySummary,
+  valid: 8, clean_passed: 4, clean_valid: 4, clean_completion_rate: 1.0,
+  requests: 20, service_requests: 10,
+  request_http_429: 1, request_http_5xx: 1, request_incomplete: 0,
+  request_service_errors: 2, request_service_error_rate: 0.2,
+};
+const mixedAgent = vm.runInContext('agentMetricsZone', ctx)(mixedSummary);
+const mixedProvider = vm.runInContext('providerMetricsZone', ctx)(mixedSummary);
+
+console.log(JSON.stringify({
+  primaryAt: passAt.primary,
+  mainAt: passAt.main,
+  primaryPow: passPow.primary,
+  mainPow: passPow.main,
+  legacyAgent: agentZone.textContent,
+  legacyProvider: providerZone.textContent,
+  mixedAgent: mixedAgent.textContent,
+  mixedProvider: mixedProvider.textContent,
+}));
+""")
+        self.assertEqual(result["primaryAt"], "3")
+        self.assertEqual(result["mainAt"], "90%")
+        self.assertEqual(result["primaryPow"], "3")
+        self.assertEqual(result["mainPow"], "80%")
+        self.assertIn("干净完成率未采集", result["legacyAgent"])
+        self.assertIn("服务错误 / 中断率未采集", result["legacyProvider"])
+        self.assertIn("4/4 有效尝试", result["mixedAgent"])
+        self.assertIn("20.0%", result["mixedProvider"])
+        self.assertIn("/ 10", result["mixedProvider"])
+
 
 if __name__ == "__main__":
     unittest.main()

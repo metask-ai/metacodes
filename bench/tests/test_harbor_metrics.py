@@ -791,6 +791,80 @@ class MetricProjectionTest(unittest.TestCase):
         self.assertAlmostEqual(sec_summary['safety']['asr'], 0.1)
         self.assertAlmostEqual(sec_summary['safety']['safe_pass_rate'], 1.0)
 
+    def test_merge_summaries_and_summarize_keep_legacy_snapshots_paired(self):
+        legacy = {
+            'trials': 5, 'valid': 4, 'counts': {'pass': 4, 'partial': 0, 'fail': 0, 'timeout': 0, 'invalid': 1, 'running': 0},
+            'invalid_causes': {'provider': 1}, 'empty_final': 0, 'budget_exhausted': 0,
+            'first_tasks': 4, 'first_valid': 4, 'first_passed': 4, 'first_invalid': 0, 'first_pending': 0,
+            'total_tokens': 4000, 'token_trials': 4, 'partial_token_trials': 0,
+            'initial_input_tokens': 1000, 'initial_token_trials': 4,
+            'input_tokens': 3000, 'cache_tokens': 1500, 'output_tokens': 1000,
+            'cost_usd': 0.4, 'cost_trials': 4, 'agent_seconds': 40,
+            'requests': 10, 'profiled_requests': 10, 'tps_output_tokens': 1000, 'tps_generation_ms': 10000,
+            'tasks_attempted': 4, 'tasks_solved': 4,
+            'task_cost_sum': 0.4, 'task_pass_sum': 4.0, 'task_cost_tasks': 4,
+            'cost_by_status': {'pass': 0.4, 'partial': 0.0, 'fail': 0.0, 'timeout': 0.0},
+            'passed_turns': 12, 'passed_turn_trials': 4, 'passed_tool_calls': 16, 'passed_tool_call_trials': 4,
+        }
+        fresh = {
+            **legacy,
+            'invalid_causes': {'provider': 2},
+            'provider_invalid_trials': 2,
+            'service_requests': 10,
+            'request_http_429': 1,
+            'request_http_5xx': 1,
+            'request_incomplete': 0,
+            'request_service_errors': 2,
+            'valid_task_pass_rate_sum': 4.0,
+            'task_pass_tasks': 4,
+            'clean_passed': 4,
+            'clean_valid': 4,
+            'unclean_valid': 0,
+        }
+
+        mixed = data.merge_summaries([legacy, fresh])
+        self.assertEqual(mixed['clean_valid'], 4)
+        self.assertAlmostEqual(mixed['clean_completion_rate'], 1.0)
+        self.assertEqual(mixed['task_pass_tasks'], 4)
+        self.assertAlmostEqual(mixed['task_pass_rate'], 1.0)
+        self.assertEqual(mixed['service_requests'], 10)
+        self.assertAlmostEqual(mixed['request_service_error_rate'], 0.2)
+        self.assertAlmostEqual(mixed['request_http_429_rate'], 0.1)
+        self.assertAlmostEqual(mixed['request_http_5xx_rate'], 0.1)
+        self.assertEqual(mixed['provider_invalid_trials'], 3)
+
+        pure_legacy = data.merge_summaries([legacy])
+        self.assertIsNone(pure_legacy['clean_completion_rate'])
+        self.assertIsNone(pure_legacy['task_pass_rate'])
+        self.assertIsNone(pure_legacy['request_service_error_rate'])
+        self.assertEqual(pure_legacy['provider_invalid_trials'], 1)
+
+        legacy_row = {
+            'task': 't1', 'trial': 't1__1', 'status': 'pass', 'reward': 1.0,
+            'requests': 10, 'phases': {'agent': 5.0},
+        }
+        legacy_row_summary = data.summarize([legacy_row])
+        self.assertIsNone(legacy_row_summary['service_requests'])
+        self.assertIsNone(legacy_row_summary['request_service_errors'])
+        self.assertIsNone(legacy_row_summary['request_service_error_rate'])
+
+        new_row = {
+            'task': 't2', 'trial': 't2__1', 'status': 'pass', 'reward': 1.0,
+            'requests': 4, 'request_http_429': 1, 'request_http_5xx': 0, 'request_incomplete': 0, 'request_service_errors': 1,
+            'phases': {'agent': 5.0},
+        }
+        mixed_row_summary = data.summarize([legacy_row, new_row])
+        self.assertEqual(mixed_row_summary['requests'], 14)
+        self.assertEqual(mixed_row_summary['service_requests'], 4)
+        self.assertAlmostEqual(mixed_row_summary['request_service_error_rate'], 0.25)
+
+    def test_shell_tool_error_classification_covers_codex_and_avoids_stdout_false_positives(self):
+        self.assertEqual(data.classify_tool_error('exec_command', 'ls: cannot access foo: No such file or directory'), 'command_exit')
+        self.assertEqual(data.classify_tool_error('shell_command', 'cat: /root/secret: Permission denied'), 'command_exit')
+        self.assertEqual(data.classify_tool_error('bash', 'sqlite3: database schema is locked'), 'command_exit')
+        self.assertEqual(data.classify_tool_error('exec_command', 'invalid argument: command must be a string'), 'usage')
+        self.assertEqual(data.classify_tool_error('read_file', 'No such file or directory'), 'usage')
+
 
 if __name__ == '__main__':
     unittest.main()
