@@ -123,7 +123,7 @@ impl TerminalEnv {
     }
 
     pub fn copies_natively(&self) -> bool {
-        cfg!(target_os = "macos") && !self.ssh
+        (cfg!(target_os = "macos") || cfg!(windows)) && !self.ssh
     }
 
     pub fn link_host(&self) -> Option<String> {

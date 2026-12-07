@@ -423,12 +423,33 @@ pub const CLI_BIN_ENV: &str = "METACODES_TUI_CLI";
 
 pub const CLI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
-pub const CLI_PROGRAM: &str = "metacodes";
+pub const CLI_PROGRAM: &str = if cfg!(windows) {
+    "metacodes.exe"
+} else {
+    "metacodes"
+};
 
 pub const DEFAULT_STATE_DIR: &str = ".metacodes";
 
+pub fn without_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return std::path::PathBuf::from(format!(r"\\{rest}"));
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => std::path::PathBuf::from(rest),
+        _ => path,
+    }
+}
+
+pub fn real_path(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    path.canonicalize().map(without_verbatim)
+}
+
 pub fn install_dir_of(exe: &std::path::Path) -> Option<std::path::PathBuf> {
-    let dir = exe.canonicalize().ok()?.parent()?.to_path_buf();
+    let dir = real_path(exe).ok()?.parent()?.to_path_buf();
     dir.join(CLI_PROGRAM).is_file().then_some(dir)
 }
 
@@ -549,6 +570,24 @@ fn trim_trailing_separators(path: std::path::PathBuf) -> std::path::PathBuf {
     std::path::PathBuf::from(&text[..end])
 }
 
+pub fn home_from(
+    home: Option<std::ffi::OsString>,
+    profile: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    home.filter(|h| !h.is_empty())
+        .or_else(|| profile.filter(|p| !p.is_empty()))
+        .map(std::path::PathBuf::from)
+}
+
+pub fn home_dir() -> Option<std::path::PathBuf> {
+    let profile = if cfg!(windows) {
+        std::env::var_os("USERPROFILE")
+    } else {
+        None
+    };
+    home_from(std::env::var_os("HOME"), profile)
+}
+
 pub fn install_dir() -> Option<std::path::PathBuf> {
     install_dir_of(&std::env::current_exe().ok()?)
 }
@@ -592,11 +631,7 @@ pub fn run_cli<K: Kernel + ?Sized>(
     let output = match rx.recv_timeout(CLI_TIMEOUT) {
         Ok(output) => output.map_err(|e| e.to_string())?,
         Err(_) => {
-            if let Ok(pid) = libc::pid_t::try_from(pid) {
-                unsafe {
-                    libc::kill(pid, libc::SIGKILL);
-                }
-            }
+            kill_pid(pid);
             return Err(format!(
                 "{} {} did not finish in {} s",
                 program.to_string_lossy(),
@@ -611,5 +646,29 @@ pub fn run_cli<K: Kernel + ?Sized>(
         Ok(text)
     } else {
         Err(text)
+    }
+}
+
+#[cfg(unix)]
+fn kill_pid(pid: u32) {
+    if let Ok(pid) = libc::pid_t::try_from(pid) {
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn kill_pid(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::OpenProcess;
+    use windows_sys::Win32::System::Threading::PROCESS_TERMINATE;
+    use windows_sys::Win32::System::Threading::TerminateProcess;
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !handle.is_null() {
+            TerminateProcess(handle, 1);
+            CloseHandle(handle);
+        }
     }
 }

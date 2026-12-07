@@ -1,6 +1,9 @@
+#[cfg(unix)]
 use std::io;
+#[cfg(unix)]
 use std::io::Write;
 use std::time::Duration;
+#[cfg(unix)]
 use std::time::Instant;
 
 pub const BUDGET: Duration = Duration::from_millis(120);

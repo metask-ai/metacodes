@@ -387,7 +387,7 @@ fn prepare_state<K: Kernel>(
     }
     state.permission_places = super::settings::PermissionPlaces::discover(
         std::path::Path::new(&state.info.cwd),
-        std::env::var_os("HOME").map(std::path::PathBuf::from),
+        crate::kernel::home_dir(),
     )
     .with_cli(options.cli_permissions.clone());
     state.additional_dirs = options.add_dirs.clone();
@@ -410,9 +410,7 @@ fn prepare_state<K: Kernel>(
         let v: serde_json::Value = serde_json::from_str(&status).unwrap_or_default();
         state.slash_rows = super::login::menu_rows(&v);
     }
-    let home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(std::path::PathBuf::from);
+    let home = crate::kernel::home_dir();
     if let Some(request) = super::skills::catalog_request(
         &state.info.cwd,
         home.as_deref(),
@@ -528,6 +526,8 @@ fn next_term_event(wait: std::time::Duration) -> Option<crossterm::event::Event>
 
 fn interrupt() -> ! {
     crate::term::restore();
+    #[cfg(windows)]
+    crate::term::console::restore();
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGINT, libc::SIG_DFL);

@@ -360,9 +360,7 @@ impl RealConfig {
             kernel_log: KernelLog::Suppressed,
             kg_service: None,
             install_layout: false,
-            workspace_home: std::env::var_os("HOME")
-                .filter(|h| !h.is_empty())
-                .map(PathBuf::from),
+            workspace_home: super::home_dir(),
         }
     }
 
@@ -861,9 +859,7 @@ impl RealKernel {
                         .count()
                 });
         }
-        let home = std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(PathBuf::from);
+        let home = super::home_dir();
         if let Some(request) =
             crate::app::skills::catalog_request(&cwd, home.as_deref(), Some(&self.config.state_dir))
             && let Ok(text) = self.skill_catalog(&request)

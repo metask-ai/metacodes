@@ -147,6 +147,57 @@ pub fn pipe_to(program: &Path, text: &str) -> bool {
 pub fn copy(text: &str, env: &super::env::TerminalEnv, out: &mut impl Write) -> CopyNotice {
     let _ = out.write_all(osc52(text).as_bytes());
     let _ = out.flush();
-    let native = env.copies_natively() && pipe_to(Path::new(PBCOPY), text);
+    let native = env.copies_natively() && copy_natively(text);
     notice_for(native, known_tmux())
+}
+
+#[cfg(not(windows))]
+fn copy_natively(text: &str) -> bool {
+    pipe_to(Path::new(PBCOPY), text)
+}
+
+#[cfg(windows)]
+fn copy_natively(text: &str) -> bool {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::CloseClipboard;
+    use windows_sys::Win32::System::DataExchange::EmptyClipboard;
+    use windows_sys::Win32::System::DataExchange::OpenClipboard;
+    use windows_sys::Win32::System::DataExchange::SetClipboardData;
+    use windows_sys::Win32::System::Memory::GMEM_MOVEABLE;
+    use windows_sys::Win32::System::Memory::GlobalAlloc;
+    use windows_sys::Win32::System::Memory::GlobalLock;
+    use windows_sys::Win32::System::Memory::GlobalUnlock;
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let deadline = Instant::now() + NATIVE_TIMEOUT;
+    while unsafe { OpenClipboard(std::ptr::null_mut()) } == 0 {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let copied = unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
+        if memory.is_null() {
+            false
+        } else {
+            let target = GlobalLock(memory).cast::<u16>();
+            if target.is_null() {
+                GlobalFree(memory);
+                false
+            } else {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), target, wide.len());
+                GlobalUnlock(memory);
+                let placed = EmptyClipboard() != 0
+                    && !SetClipboardData(u32::from(CF_UNICODETEXT), memory).is_null();
+                if !placed {
+                    GlobalFree(memory);
+                }
+                placed
+            }
+        }
+    };
+    unsafe { CloseClipboard() };
+    copied
 }

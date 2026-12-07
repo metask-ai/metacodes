@@ -845,7 +845,7 @@ pub fn doctor_report(state: &UiState) -> Styled {
     out.plain(&format!("Keyboard:         {keyboard}"));
     out.plain(&format!(
         "Home:             {}",
-        std::env::var("HOME").unwrap_or_else(|_| "unset".into())
+        crate::kernel::home_dir().map_or_else(|| "unset".into(), |h| h.display().to_string())
     ));
     out.plain(&format!("Working dir:      {}", state.info.cwd));
     out.line(vec![dim(
@@ -929,9 +929,7 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
         Purpose::Hooks => {
             let sources = hook_sources(
                 Path::new(&state.info.cwd),
-                std::env::var_os("HOME")
-                    .map(std::path::PathBuf::from)
-                    .as_deref(),
+                crate::kernel::home_dir().as_deref(),
             );
             match json {
                 Ok(json) => hooks_report(&json, &sources).push(state),

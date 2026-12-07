@@ -234,10 +234,43 @@ pub fn url_opener(browser: Option<std::ffi::OsString>) -> std::ffi::OsString {
     }
 }
 
+#[cfg(not(windows))]
+fn url_command(browser: Option<std::ffi::OsString>, url: &str) -> Option<Command> {
+    let mut command = Command::new("/usr/bin/env");
+    command.arg(url_opener(browser)).arg(url);
+    Some(command)
+}
+
+pub fn web_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    (lower.starts_with("https://") || lower.starts_with("http://"))
+        && !url.chars().any(|c| c.is_control() || c == ' ' || c == '"')
+}
+
+#[cfg(windows)]
+fn url_command(browser: Option<std::ffi::OsString>, url: &str) -> Option<Command> {
+    if !web_url(url) {
+        return None;
+    }
+    match browser.filter(|b| !b.is_empty()) {
+        Some(browser) => {
+            let mut command = Command::new(browser);
+            command.arg(url);
+            Some(command)
+        }
+        None => {
+            let mut command = Command::new("rundll32.exe");
+            command.arg("url.dll,FileProtocolHandler").arg(url);
+            Some(command)
+        }
+    }
+}
+
 pub fn open_url(url: &str) {
-    let spawned = Command::new("/usr/bin/env")
-        .arg(url_opener(std::env::var_os("BROWSER")))
-        .arg(url)
+    let Some(mut command) = url_command(std::env::var_os("BROWSER"), url) else {
+        return;
+    };
+    let spawned = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -247,8 +280,28 @@ pub fn open_url(url: &str) {
     }
 }
 
+#[cfg(not(windows))]
 fn shell(command: &str) -> Option<std::process::ExitStatus> {
     Command::new("/bin/sh").arg("-c").arg(command).status().ok()
+}
+
+#[cfg(windows)]
+fn shell(command: &str) -> Option<std::process::ExitStatus> {
+    use std::os::windows::process::CommandExt;
+    Command::new("cmd.exe")
+        .raw_arg(format!("/D /S /C \"{command}\""))
+        .status()
+        .ok()
+}
+
+#[cfg(not(windows))]
+pub fn quote_path(path: &str) -> String {
+    shell_quote_single(path)
+}
+
+#[cfg(windows)]
+pub fn quote_path(path: &str) -> String {
+    format!("\"{path}\"")
 }
 
 pub fn run_editor(target: &EditTarget, text: &str) -> EditOutcome {
@@ -269,10 +322,7 @@ fn edit_file(editor: &str, path: &Path) -> EditOutcome {
         .write(true)
         .create_new(true)
         .open(path);
-    let command = format!(
-        "{editor} {}",
-        shell_quote_single(&path.display().to_string())
-    );
+    let command = format!("{editor} {}", quote_path(&path.display().to_string()));
     match shell(&command) {
         Some(status) => EditOutcome::Status(status_code(status)),
         None => EditOutcome::Failed,

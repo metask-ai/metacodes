@@ -16,7 +16,7 @@ pub const COMMAND: Command = Command {
 
 pub fn resolve(cwd: &str, dir: &str) -> String {
     let expanded = match dir.strip_prefix("~/") {
-        Some(rest) => match std::env::var_os("HOME") {
+        Some(rest) => match crate::kernel::home_dir() {
             Some(home) => Path::new(&home).join(rest),
             None => Path::new(dir).to_path_buf(),
         },

@@ -77,7 +77,7 @@ pub fn edit_target(home: Option<&Path>, cwd: &str, slot: &str) -> Result<PathBuf
 }
 
 fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crate::kernel::home_dir();
     let cwd = state.info.cwd.clone();
     if args == "edit" || args.starts_with("edit ") {
         let slot = args[4..].trim_matches([' ', '\t']);

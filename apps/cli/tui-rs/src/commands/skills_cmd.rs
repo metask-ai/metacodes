@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use super::Command;
 use crate::app::Effect;
 use crate::app::UiState;
@@ -16,9 +14,7 @@ pub const COMMAND: Command = Command {
 };
 
 fn run(state: &mut UiState, _args: &str) -> Vec<Effect> {
-    let home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from);
+    let home = crate::kernel::home_dir();
     match skills::catalog_request(
         &state.info.cwd,
         home.as_deref(),

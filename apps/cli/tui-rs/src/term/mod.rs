@@ -1,11 +1,17 @@
 pub mod backend;
 pub mod clipboard;
+#[cfg(windows)]
+pub mod console;
 pub mod env;
 pub mod input;
 pub mod probe;
 #[cfg(unix)]
 pub mod rescue;
+#[cfg(windows)]
+#[path = "rescue_windows.rs"]
+pub mod rescue;
 pub mod title;
+pub mod undo;
 
 use std::io;
 use std::io::Write;
@@ -30,6 +36,7 @@ pub const MOUSE_DISABLE: &str = "\x1b[?1006l\x1b[?1002l";
 pub const AUTOWRAP_OFF: &str = "\x1b[?7l";
 pub const AUTOWRAP_ON: &str = "\x1b[?7h";
 pub const FAIL_RAW_ENV: &str = "METACODES_TUI_TEST_FAIL_RAW";
+pub const NO_VT: &str = "this console does not take VT sequences";
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static KITTY: AtomicBool = AtomicBool::new(false);
@@ -55,17 +62,17 @@ pub fn install_continue_handler() {
 #[cfg(not(unix))]
 pub fn install_continue_handler() {}
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn ended_by() -> Option<i32> {
     rescue::ended_by()
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn ended_by() -> Option<i32> {
     None
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn spawn_ending_watch(wake: impl FnOnce() + Send + 'static) {
     std::thread::spawn(move || {
         rescue::wait_for_ending();
@@ -73,15 +80,15 @@ pub fn spawn_ending_watch(wake: impl FnOnce() + Send + 'static) {
     });
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn spawn_ending_watch(_: impl FnOnce() + Send + 'static) {}
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn end_like(sig: i32) {
     rescue::end_like(sig);
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn end_like(_: i32) {}
 
 pub fn take_continued() -> bool {
@@ -103,13 +110,17 @@ pub struct TermGuard {
 
 impl TermGuard {
     pub fn enter(options: TermOptions) -> io::Result<Self> {
-        #[cfg(unix)]
+        #[cfg(windows)]
+        if !console::vt() {
+            return Err(io::Error::other(NO_VT));
+        }
+        #[cfg(any(unix, windows))]
         {
             rescue::keep_mode();
             rescue::arm_mode_only();
         }
         if let Err(err) = enable_raw_mode() {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             rescue::disarm();
             return Err(err);
         }
@@ -131,7 +142,7 @@ impl TermGuard {
         };
         if std::env::var_os(FAIL_RAW_ENV).is_some() {
             let _ = disable_raw_mode();
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             rescue::disarm();
             return Err(io::Error::other("raw mode refused for the test"));
         }
@@ -144,7 +155,8 @@ impl TermGuard {
         enable_raw_mode()?;
         let mut out = io::stdout();
         ACTIVE.store(true, Ordering::SeqCst);
-        execute!(out, EnterAlternateScreen, EnableBracketedPaste)?;
+        execute!(out, EnterAlternateScreen)?;
+        let _ = execute!(out, EnableBracketedPaste);
         out.write_all(AUTOWRAP_OFF.as_bytes())?;
         if self.kitty {
             execute!(
@@ -158,7 +170,7 @@ impl TermGuard {
             out.flush()?;
         }
         MOUSE.store(self.mouse, Ordering::SeqCst);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         rescue::arm(self.mouse, self.kitty);
         Ok(())
     }
@@ -223,7 +235,7 @@ pub fn stop_self() {
 pub fn stop_self() {}
 
 pub fn restore() {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     rescue::disarm();
     if !ACTIVE.swap(false, Ordering::SeqCst) {
         return;

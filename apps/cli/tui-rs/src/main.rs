@@ -217,6 +217,8 @@ fn parse(argv: Vec<String>) -> Parsed {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    let _console = metacodes_tui::term::console::begin();
     let args = match parse(std::env::args().skip(1).collect()) {
         Parsed::Run(args) => args,
         Parsed::Help => {
@@ -308,7 +310,8 @@ fn run_kernel(args: Args) -> ExitCode {
     use metacodes_tui::route::credentials::Env;
     use metacodes_tui::route::start::StartInput;
 
-    let workspace = match std::env::current_dir().and_then(|d| d.canonicalize()) {
+    let workspace = match std::env::current_dir().and_then(|d| metacodes_tui::kernel::real_path(&d))
+    {
         Ok(dir) => dir,
         Err(err) => {
             eprintln!("metacodes-tui: cannot resolve the working directory: {err}");
@@ -324,7 +327,7 @@ fn run_kernel(args: Args) -> ExitCode {
         flag.as_deref(),
         std::env::var_os(metacodes_tui::kernel::STATE_ENV),
         exe.as_deref(),
-        std::env::var_os("HOME"),
+        metacodes_tui::kernel::home_dir().map(Into::into),
     ) {
         Ok(dir) => dir,
         Err(err) => {
@@ -353,7 +356,7 @@ fn run_kernel(args: Args) -> ExitCode {
     config.request_overrides = args.request;
     config.permission_rules = metacodes_tui::app::settings::PermissionPlaces::discover(
         &config.workspace_root,
-        std::env::var_os("HOME").map(PathBuf::from),
+        metacodes_tui::kernel::home_dir(),
     )
     .with_cli(args.permissions.clone())
     .load();
