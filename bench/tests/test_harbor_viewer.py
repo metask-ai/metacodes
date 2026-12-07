@@ -2755,6 +2755,231 @@ ctx.api = async () => profile;
         self.assertFalse(result["hasUncleanText"])
         self.assertEqual(result["radars"], [])
 
+    def test_overview_uses_aligned_suite_grid_without_horizontal_table_and_drills_into_suite(self):
+        result = self._run_js("""
+const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+const mkSuite = (id, name, pass, valid) => ({
+  suite: id, suite_name: name,
+  summary: { counts: { pass, partial: 0, fail: valid - pass, timeout: 0, invalid: 0, running: 0 }, trials: valid, valid, one_shot_pass_rate: pass / valid, mean_reward: pass / valid },
+  by_model: [{ model: 'glm-5.1', summary: { counts: { pass, partial: 0, fail: valid - pass, timeout: 0, invalid: 0, running: 0 }, trials: valid, valid, one_shot_pass_rate: pass / valid, mean_reward: pass / valid } }],
+});
+const fullSummary = {
+  counts: { pass: 8, partial: 0, fail: 4, timeout: 0, invalid: 0, running: 0 },
+  trials: 12, valid: 12, one_shot_pass_rate: 8 / 12,
+  cost_per_pass: 0.42, cost_per_task: 0.28, non_pass_cost_share: 0.25,
+  turns_per_pass_p50: 6, turns_per_pass_p95: 14, cache_hit_rate: 0.9,
+  initial_input_tokens_mean: 12000, tps: 55, ttft_p95_ms: 1800,
+};
+const suites6 = [
+  ['tb', 'Terminal-Bench 2.0 (官方)', 2, 2],
+  ['mm', 'MiniMax SWE', 1, 2],
+  ['wb', 'WorkBuddy Office', 2, 2],
+  ['osw', 'OSWorld Verified', 1, 2],
+  ['web', 'WebArena Verified', 1, 2],
+  ['swe', 'SWE-bench Multilingual', 1, 2],
+];
+const payload = {
+  can_run: true, jobs: [], runs: [],
+  profiles: [
+    {
+      id: 'p-full', name: 'glm51-full', status: 'finished', last_run_at: '2026-12-07T09:00:00Z',
+      profile_version_label: 'v0.12.0', models: ['glm-5.1'], features: [], items: [],
+      summary: fullSummary,
+      by_model: [{ model: 'glm-5.1', summary: fullSummary }],
+      by_suite: suites6.map(([id, name, pass, valid]) => mkSuite(id, name, pass, valid)),
+    },
+    {
+      id: 'p-partial', name: 'glm51-partial', status: 'finished', last_run_at: '2026-12-07T08:00:00Z',
+      profile_version_label: 'v0.12.0', models: ['glm-5.1'], features: [], items: [],
+      summary: fullSummary,
+      by_model: [{ model: 'glm-5.1', summary: fullSummary }],
+      by_suite: suites6.slice(0, 2).map(([id, name, pass, valid]) => mkSuite(id, name, pass, valid)),
+    },
+  ],
+};
+ctx.api = async () => payload;
+(async () => {
+  const root = await vm.runInContext('renderOverview', ctx)();
+  const group = walk(root).find((n) => n.className === 'ov-model-group');
+  const hasTableScroll = walk(group).some((n) => (n.className || '').split(' ').includes('table-scroll'));
+  const hasTable = walk(group).some((n) => n.tagName === 'table');
+  const rows = walk(group).filter((n) => (n.className || '').split(' ').includes('ov-row'));
+  const rowSuites = rows.map((r) => {
+    const grid = walk(r).find((n) => n.className === 'ov-suites');
+    const tiles = walk(grid).filter((n) => (n.className || '').split(' ').includes('ov-suite'));
+    return {
+      cols: grid.attrs['data-cols'],
+      count: tiles.length,
+      emptyCount: tiles.filter((t) => (t.className || '').split(' ').includes('empty')).length,
+      names: tiles.map((t) => walk(t).find((n) => n.className === 'ov-suite-name').textContent),
+    };
+  });
+  const st = vm.runInContext('state', ctx);
+  const thirdTile = walk(rows[0]).filter((n) => (n.className || '').split(' ').includes('ov-suite'))[2];
+  thirdTile.dispatch('click');
+  const afterTile = { hash: ctx.location.hash, suite: st.profileSuite, model: st.profileModel };
+  rows[1].dispatch('click');
+  const afterRow = { hash: ctx.location.hash, suite: st.profileSuite, model: st.profileModel };
+  console.log(JSON.stringify({ hasTableScroll, hasTable, rowSuites, afterTile, afterRow }));
+})();
+""")
+        self.assertFalse(result["hasTableScroll"])
+        self.assertFalse(result["hasTable"])
+        self.assertEqual(result["rowSuites"][0]["cols"], "6")
+        self.assertEqual(result["rowSuites"][0]["count"], 6)
+        self.assertEqual(result["rowSuites"][0]["emptyCount"], 0)
+        self.assertEqual(result["rowSuites"][1]["count"], 6)
+        self.assertEqual(result["rowSuites"][1]["emptyCount"], 4)
+        self.assertEqual(result["rowSuites"][0]["names"], result["rowSuites"][1]["names"])
+        self.assertEqual(result["afterTile"], {"hash": "#/profile/p-full", "suite": "wb", "model": "glm-5.1"})
+        self.assertEqual(result["afterRow"], {"hash": "#/profile/p-partial", "suite": "all", "model": "glm-5.1"})
+
+    def test_purpose_driven_metrics_explain_takeaways_and_drill_directly_into_actions(self):
+        result = self._run_js("""
+const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+const textOf = (n) => {
+  let out = n.textContent || '';
+  for (const c of n.children || []) out += ' ' + textOf(c);
+  return out;
+};
+const badSummary = {
+  counts: { pass: 2, partial: 0, fail: 2, timeout: 3, invalid: 3, running: 0 },
+  trials: 10, valid: 7, first_valid: 7, one_shot_pass_rate: 2 / 7,
+  cost_per_pass: 2.5, cost_per_task: 0.75, non_pass_cost_share: 0.68,
+  cost_by_status: { pass: 2.4, fail: 1.5, timeout: 3.6 },
+  turns_per_pass_p50: 6, turns_per_pass_p95: 20, cache_hit_rate: 0.85,
+  initial_input_tokens_mean: 14000, tps: 42.0, ttft_p50_ms: 1500, ttft_p95_ms: 11200,
+  request_service_error_rate: 0.08, provider_invalid_trials: 2,
+  invalid_causes: { rate_limit_429: 2, env_error: 1 },
+  tool_error_top: [
+    { name: 'edit_file', calls: 20, errors: 8, error_rate: 0.4, usage_errors: 7, command_exit_errors: 1 },
+    { name: 'bash', calls: 30, errors: 9, error_rate: 0.3, usage_errors: 0, command_exit_errors: 9 },
+  ],
+};
+const okSummary = {
+  counts: { pass: 12, partial: 0, fail: 0, timeout: 0, invalid: 0, running: 0 },
+  trials: 12, valid: 12, first_valid: 12, one_shot_pass_rate: 1.0,
+  cost_per_pass: 0.35, cost_per_task: 0.35, non_pass_cost_share: 0.05,
+  turns_per_pass_p50: 5, turns_per_pass_p95: 9, cache_hit_rate: 0.92,
+  initial_input_tokens_mean: 11000, tps: 60.0, ttft_p50_ms: 800, ttft_p95_ms: 1900,
+  request_service_error_rate: 0.0, provider_invalid_trials: 0,
+};
+const jobsPayload = {
+  can_run: true, jobs: [], runs: [],
+  profiles: [
+    {
+      id: 'p-bad', name: 'bad-prof', status: 'finished', last_run_at: '2026-12-07T09:00:00Z',
+      profile_version_label: 'v0.17.0', models: ['glm-5.1'], features: [], items: [],
+      summary: badSummary, by_model: [{ model: 'glm-5.1', summary: badSummary }],
+      by_suite: [{ suite: 'tb', suite_name: 'Terminal-Bench', summary: badSummary, by_model: [{ model: 'glm-5.1', summary: badSummary }] }],
+    },
+    {
+      id: 'p-ok', name: 'ok-prof', status: 'finished', last_run_at: '2026-12-07T08:00:00Z',
+      profile_version_label: 'v0.16.0', models: ['glm-5.1'], features: [], items: [],
+      summary: okSummary, by_model: [{ model: 'glm-5.1', summary: okSummary }],
+      by_suite: [{ suite: 'tb', suite_name: 'Terminal-Bench', summary: okSummary, by_model: [{ model: 'glm-5.1', summary: okSummary }] }],
+    },
+  ],
+};
+const profilePayload = {
+  ...jobsPayload.profiles[0],
+  can_run: true, authoritative: {}, auto_rerun_invalid: true,
+  tasks: [
+    { suite: 'tb', suite_name: 'Terminal-Bench', model: 'glm-5.1', task: 't-inv', first_status: 'invalid', status: 'invalid', attempts: [] },
+    { suite: 'tb', suite_name: 'Terminal-Bench', model: 'glm-5.1', task: 't-tout', first_status: 'timeout', status: 'timeout', attempts: [] },
+    { suite: 'tb', suite_name: 'Terminal-Bench', model: 'glm-5.1', task: 't-fail', first_status: 'fail', status: 'fail', attempts: [] },
+  ],
+};
+ctx.api = async (url) => (String(url).startsWith('/api/profile') ? profilePayload : jobsPayload);
+(async () => {
+  const ov = await vm.runInContext('renderOverview', ctx)();
+  const rows = walk(ov).filter((n) => (n.className || '').split(' ').includes('ov-row'));
+  const badRow = rows.find((r) => textOf(r).includes('bad-prof'));
+  const okRow = rows.find((r) => textOf(r).includes('ok-prof'));
+  const badMetrics = walk(badRow).filter((n) => (n.className || '').split(' ').includes('ov-metric'));
+  const badCta = walk(badRow).find((n) => (n.className || '').split(' ').includes('ov-next-cta'));
+  const okCta = walk(okRow).find((n) => (n.className || '').split(' ').includes('ov-next-cta'));
+  const badSuiteHint = walk(badRow).find((n) => (n.className || '').split(' ').includes('ov-suite-hint')).textContent;
+  const okSuiteHint = walk(okRow).find((n) => (n.className || '').split(' ').includes('ov-suite-hint')).textContent;
+
+  const st = vm.runInContext('state', ctx);
+  badMetrics[1].dispatch('click');
+  const afterCostClick = { filter: st.taskFilter, sort: st.taskSort, expanded: st.profileExpanded, hash: ctx.location.hash };
+  badCta.dispatch('click');
+  const afterCtaClick = { filter: st.taskFilter, sort: st.taskSort, expanded: st.profileExpanded, hash: ctx.location.hash };
+  okRow.dispatch('click');
+  const afterNormalClick = { filter: st.taskFilter, sort: st.taskSort, expanded: st.profileExpanded, hash: ctx.location.hash };
+
+  st.profileSuite = 'all';
+  st.profileModel = 'all';
+  st.taskFilter = 'all';
+  st.taskSort = 'default';
+  st.profileExpanded = false;
+  const prof = await vm.runInContext('renderProfile', ctx)('p-bad');
+  const ribbonKpis = walk(prof).filter((n) => (n.className || '').split(' ').includes('ribbon-kpi'));
+  const guides = walk(prof).filter((n) => (n.className || '').split(' ').includes('ribbon-guide')).map((n) => n.textContent);
+  const radarNexts = walk(prof).filter((n) => (n.className || '').split(' ').includes('radar-next')).map((n) => n.textContent);
+  const suiteTakeaway = walk(prof).find((n) => (n.className || '').split(' ').includes('suite-takeaway')).textContent;
+  const hotspotAdvices = walk(prof).filter((n) => (n.className || '').split(' ').includes('hotspot-advice')).map((n) => n.textContent);
+
+  const ttftKpi = ribbonKpis.find((k) => textOf(k).includes('TTFT P50 / P95'));
+  ttftKpi.dispatch('click');
+  const afterTtftClick = { expanded: st.profileExpanded };
+
+  const wasteRadar = walk(prof).find((n) => (n.className || '').split(' ').includes('radar-card') && textOf(n).includes('未通过成本浪费'));
+  wasteRadar.dispatch('click');
+  const afterWasteRadar = { filter: st.taskFilter, sort: st.taskSort };
+
+  console.log(JSON.stringify({
+    badMetricsText: badMetrics.map((m) => textOf(m)),
+    badCtaText: badCta.textContent,
+    okCtaText: okCta.textContent,
+    badSuiteHint,
+    okSuiteHint,
+    afterCostClick,
+    afterCtaClick,
+    afterNormalClick,
+    guidesCount: guides.length,
+    guidesText: guides.join(' | '),
+    radarNexts,
+    suiteTakeaway,
+    hotspotAdvices,
+    afterTtftClick,
+    afterWasteRadar,
+  }));
+})();
+""")
+        self.assertIn("服务商污染", result["badMetricsText"][0])
+        self.assertIn("超时烧钱大头", result["badMetricsText"][1])
+        self.assertIn("edit_file 误用 7次", result["badMetricsText"][2])
+        self.assertIn("服务商波动污染", result["badMetricsText"][3])
+        self.assertIn("无效题", result["badCtaText"])
+        self.assertIn("状态健康", result["okCtaText"])
+        self.assertIn("先重跑", result["badSuiteHint"])
+        self.assertIn("全通过", result["okSuiteHint"])
+        self.assertEqual(
+            result["afterCostClick"],
+            {"filter": "timeout", "sort": "tokens-desc", "expanded": False, "hash": "#/profile/p-bad"},
+        )
+        self.assertEqual(
+            result["afterCtaClick"],
+            {"filter": "invalid", "sort": "default", "expanded": False, "hash": "#/profile/p-bad"},
+        )
+        self.assertEqual(
+            result["afterNormalClick"],
+            {"filter": "all", "sort": "default", "expanded": False, "hash": "#/profile/p-ok"},
+        )
+        self.assertEqual(result["guidesCount"], 7)
+        self.assertIn("无效样本过多导致分数失真", result["guidesText"])
+        self.assertIn("长尾 3.3× 试错", result["guidesText"])
+        self.assertNotIn("edit_file 误用 7次", result["guidesText"])
+        self.assertTrue(all(x.startswith("下一步：") for x in result["radarNexts"]))
+        self.assertIn("先重跑", result["suiteTakeaway"])
+        self.assertIn("参数/Schema 误用为主", result["hotspotAdvices"][0])
+        self.assertIn("调试命令非零退出", result["hotspotAdvices"][1])
+        self.assertTrue(result["afterTtftClick"]["expanded"])
+        self.assertEqual(result["afterWasteRadar"], {"filter": "timeout", "sort": "tokens-desc"})
+
 
 class PillarMatrixAndSecurityMetricsTest(unittest.TestCase):
     def setUp(self):
