@@ -10,6 +10,7 @@ pub mod login_flow;
 pub mod metask;
 pub mod model_picker;
 pub mod next_step;
+pub mod openrouter;
 pub mod preview;
 pub mod pricing;
 pub mod reports;
@@ -261,6 +262,7 @@ pub enum Event {
     CronDue(Result<Vec<String>, String>),
     PermissionRulesUpdated(Result<(), String>),
     Offers(Result<String, String>, crate::kernel::ReadinessCheck),
+    OpenRouterStarted(openrouter::Trigger, Result<bool, String>),
     ModelSelected {
         commit: model_picker::Commit,
         result: Result<String, String>,
@@ -297,6 +299,7 @@ pub enum Effect {
     KillBackground,
     TakeDue,
     RefreshOffers,
+    RefreshOpenRouter(openrouter::Trigger),
     MarkUnbound(String),
     OpenUrl(String),
     RunFinished,
@@ -349,6 +352,8 @@ pub struct UiState {
     pub cron_checked: Option<Instant>,
     pub pending_cron: std::collections::VecDeque<String>,
     pub providers_refresh: bool,
+    pub listing: Option<openrouter::ListNote>,
+    pub listing_trigger: Option<openrouter::Trigger>,
     pub offers_refreshing: bool,
     pub offers_wait_shown: bool,
     pub offers_refreshed_at: Option<Instant>,
@@ -443,6 +448,8 @@ impl UiState {
             cron_checked: None,
             pending_cron: std::collections::VecDeque::new(),
             providers_refresh: false,
+            listing: None,
+            listing_trigger: None,
             offers_refreshing: false,
             offers_wait_shown: false,
             offers_refreshed_at: None,
@@ -810,6 +817,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             }
             vec![Effect::Redraw]
         }
+        Event::OpenRouterStarted(trigger, result) => openrouter::started(state, trigger, result),
         Event::ModelSelected { commit, result } => model_selected(state, commit, result),
         Event::AgentStopped { desc, result } => {
             let (kind, text) = match result {
@@ -1012,6 +1020,7 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
         KernelMsg::RunEnded(end) => run_ended(state, end),
         KernelMsg::TeamworkInterviewed(outcome) => teamwork::interviewed(state, outcome),
         KernelMsg::OffersRefreshed(listed) => offers_refreshed(state, listed),
+        KernelMsg::OpenRouterListed(result) => openrouter::listed(state, result),
         KernelMsg::Script(action) => match action {
             ScriptAction::Submit(text) => submit(state, text),
             ScriptAction::Notice(text) => {
@@ -1714,6 +1723,7 @@ pub fn open_picker(state: &mut UiState, filter: &str) -> Vec<Effect> {
         picker.on_paste(filter);
     }
     state.picker = Some(picker);
+    openrouter::sync(state);
     let fresh = state
         .offers_refreshed_at
         .is_some_and(|at| state.clock.saturating_duration_since(at) < OFFERS_REFRESH_INTERVAL);
@@ -1796,6 +1806,10 @@ fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
         }
         model_picker::Outcome::Commit(commit) => vec![Effect::SelectOffer(commit), Effect::Redraw],
         model_picker::Outcome::Refresh => vec![Effect::RefreshOffers, Effect::Redraw],
+        model_picker::Outcome::RetryList => vec![
+            Effect::RefreshOpenRouter(openrouter::Trigger::Retry),
+            Effect::Redraw,
+        ],
     }
 }
 

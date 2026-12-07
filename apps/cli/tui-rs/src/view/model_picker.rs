@@ -446,6 +446,19 @@ pub fn lines(picker: &Picker, width: u16, replying: bool) -> Vec<Line<'static>> 
                 .map(|l| l.style(theme::warn())),
         );
     }
+    match picker.shown_list_note() {
+        Some(note @ crate::app::openrouter::ListNote::Downloading) => out.extend(
+            wrapped(&note.text(), cols)
+                .into_iter()
+                .map(|l| l.style(theme::dim())),
+        ),
+        Some(note) => out.extend(
+            wrapped(&note.text(), cols)
+                .into_iter()
+                .map(|l| l.style(theme::warn())),
+        ),
+        None => {}
+    }
     let visible = picker.rows();
     if visible.is_empty() {
         let empty = match picker.status {
@@ -456,6 +469,12 @@ pub fn lines(picker: &Picker, width: u16, replying: bool) -> Vec<Line<'static>> 
                 picker.local_config.as_deref().unwrap_or(".env")
             ),
             Status::Ready if picker.filter.is_empty() => "no models configured".to_string(),
+            Status::Ready
+                if picker.shown_list_note()
+                    == Some(crate::app::openrouter::ListNote::Downloading) =>
+            {
+                crate::app::openrouter::still_downloading_text()
+            }
             Status::Ready => "no model matches the filter".to_string(),
         };
         out.extend(wrapped(&empty, cols));

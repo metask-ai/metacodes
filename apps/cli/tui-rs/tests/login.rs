@@ -755,3 +755,50 @@ fn a_pasted_address_never_shows_its_query_or_fragment() {
         assert!(!rows.contains("code="), "{rows}");
     }
 }
+
+#[test]
+fn an_openrouter_sign_in_downloads_the_account_listing_and_model_shows_it_when_it_lands() {
+    use metacodes_tui::kernel::KernelMsg;
+    use metacodes_tui::kernel::fake::FakeListing;
+    use metacodes_tui::route::openrouter_listing::When;
+    let mut d = driver();
+    d.kernel.listing = FakeListing::Held;
+    d.kernel.offers = Some(r#"{"offers":[]}"#.into());
+    send(&mut d, "/login openrouter");
+    key(&mut d, KeyCode::Char('2'));
+    poll(
+        &mut d,
+        r#"{"state":"awaiting_input","verification_uri":"https://openrouter.ai/auth?code=Z"}"#,
+    );
+    d.event(Event::Paste("c1".into()));
+    key(&mut d, KeyCode::Enter);
+    let after = STATUS.replace(
+        r#""key":{"state":"stored","manage_url":"https://openrouter.ai/settings/keys/old"}"#,
+        r#""key":{"state":"stored","obtained":"key_grant","described":true,"label":"metacodes","limit_usd":null,"free_tier":true,"manage_url":"https://openrouter.ai/settings/keys/new"}"#,
+    );
+    d.kernel.json.insert(Slot::AuthStatus, Ok(after));
+    poll(&mut d, r#"{"state":"succeeded"}"#);
+    assert_eq!(d.kernel.listing_asks, vec![When::Always]);
+    let shown = screen(&d);
+    assert!(
+        shown.contains("Downloading the models your OpenRouter account can use…"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("nothing matches yet — OpenRouter's models are still downloading"),
+        "{shown}"
+    );
+    d.kernel.offers = Some(
+        r#"{"offers":[{"offer_id":"f1","offer_revision":1,"provider":"openrouter","channel":"main","model":"probe/alpha:free","display_name":"Probe Alpha (free)","protocol":"openai_chat"},{"offer_id":"p1","offer_revision":1,"provider":"openrouter","channel":"main","model":"probe/beta","display_name":"Probe Beta","protocol":"openai_chat"}]}"#
+            .into(),
+    );
+    d.inbox
+        .lock()
+        .unwrap()
+        .push(KernelMsg::OpenRouterListed(Ok(2)));
+    d.event(Event::Tick);
+    let shown = screen(&d);
+    assert!(shown.contains("Probe Alpha (free)"), "{shown}");
+    assert!(!shown.contains("Probe Beta"), "{shown}");
+    assert!(!shown.contains("Downloading the models"), "{shown}");
+}

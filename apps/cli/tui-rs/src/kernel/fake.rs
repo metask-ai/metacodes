@@ -237,6 +237,14 @@ enum Blocked {
     Answer,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FakeListing {
+    NoKey,
+    Refused(String),
+    Held,
+    Answer(Result<usize, crate::route::openrouter_listing::Failure>),
+}
+
 pub struct FakeKernel {
     script: Script,
     next: usize,
@@ -265,6 +273,10 @@ pub struct FakeKernel {
     pub refreshes: usize,
     pub unbound_marks: Vec<String>,
     pub refreshed_offers: Option<String>,
+    pub listing: FakeListing,
+    pub listing_fresh: bool,
+    pub listing_asks: Vec<crate::route::openrouter_listing::When>,
+    pub listed_offers: Option<String>,
     pub offers: Option<String>,
     pub readiness: super::ReadinessCheck,
     pub offers_error: String,
@@ -328,6 +340,10 @@ impl FakeKernel {
             refreshes: 0,
             unbound_marks: Vec::new(),
             refreshed_offers: None,
+            listing: FakeListing::NoKey,
+            listing_fresh: false,
+            listing_asks: Vec::new(),
+            listed_offers: None,
             offers: None,
             readiness: super::ReadinessCheck::Unsupported,
             offers_error: "Unsupported".to_string(),
@@ -909,6 +925,30 @@ impl Kernel for FakeKernel {
 
     fn kill_background_shells(&mut self) -> Result<usize, String> {
         Ok(std::mem::take(&mut self.background_shells))
+    }
+
+    fn refresh_openrouter(
+        &mut self,
+        when: crate::route::openrouter_listing::When,
+    ) -> Result<bool, String> {
+        self.listing_asks.push(when);
+        if when == crate::route::openrouter_listing::When::MissingOrStale && self.listing_fresh {
+            return Ok(false);
+        }
+        match self.listing.clone() {
+            FakeListing::NoKey => Ok(false),
+            FakeListing::Refused(why) => Err(why),
+            FakeListing::Held => Ok(true),
+            FakeListing::Answer(result) => {
+                if result.is_ok()
+                    && let Some(json) = &self.listed_offers
+                {
+                    self.offers = Some(json.clone());
+                }
+                self.send(KernelMsg::OpenRouterListed(result));
+                Ok(true)
+            }
+        }
     }
 
     fn refresh_offers(&mut self) -> Result<(), String> {

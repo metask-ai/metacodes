@@ -636,6 +636,16 @@ impl Driver {
                     }
                 }
                 Effect::MarkUnbound(why) => self.kernel.mark_unbound(&why),
+                Effect::RefreshOpenRouter(trigger) => {
+                    let started = self.kernel.refresh_openrouter(trigger.when());
+                    let now = self.state.clock;
+                    let fx = metacodes_tui::app::dispatch(
+                        &mut self.state,
+                        metacodes_tui::app::Event::OpenRouterStarted(trigger, started),
+                        now,
+                    );
+                    self.apply(fx);
+                }
                 Effect::RefreshOffers => {
                     if let Err(err) = self.kernel.refresh_offers() {
                         let now = self.state.clock;

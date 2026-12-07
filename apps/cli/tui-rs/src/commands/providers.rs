@@ -30,7 +30,10 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
     }
     if args == "refresh" {
         state.providers_refresh = true;
-        return vec![Effect::RefreshOffers];
+        return vec![
+            Effect::RefreshOpenRouter(crate::app::openrouter::Trigger::Providers),
+            Effect::RefreshOffers,
+        ];
     }
     let mut parts = args.split_whitespace();
     let verb = parts.next().unwrap_or("");

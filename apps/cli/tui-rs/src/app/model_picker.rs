@@ -207,6 +207,7 @@ pub enum Outcome {
     Closed,
     Commit(Commit),
     Refresh,
+    RetryList,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,6 +259,7 @@ pub struct Picker {
     focus_current: bool,
     ready: Option<Vec<String>>,
     pub local_config: Option<String>,
+    pub list_note: Option<super::openrouter::ListNote>,
 }
 
 impl Picker {
@@ -321,6 +323,15 @@ impl Picker {
                 ))
             }
         }
+    }
+
+    pub fn shown_list_note(&self) -> Option<super::openrouter::ListNote> {
+        let provider = crate::route::openrouter_listing::PROVIDER;
+        let listed = self
+            .ready
+            .as_ref()
+            .is_none_or(|ready| ready.iter().any(|id| id.eq_ignore_ascii_case(provider)));
+        self.list_note.filter(|_| listed)
     }
 
     pub fn none_configured(&self) -> bool {
@@ -731,7 +742,13 @@ impl Picker {
                 self.scope = self.scope.next();
                 Outcome::Redraw
             }
-            Key::Retry => Outcome::Refresh,
+            Key::Retry => {
+                if self.shown_list_note().is_some_and(|n| n.retryable()) {
+                    Outcome::RetryList
+                } else {
+                    Outcome::Refresh
+                }
+            }
             Key::Backspace => {
                 if self.filter.pop().is_none() {
                     return Outcome::Ignored;

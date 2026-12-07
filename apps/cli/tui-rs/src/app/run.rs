@@ -402,6 +402,7 @@ fn prepare_state<K: Kernel>(
     if let Ok(json) = kernel.model_offers() {
         super::reports::adopt_offers(&mut state, &json);
     }
+    super::openrouter::at_start(&mut state, kernel);
     if let Ok(crate::kernel::Reply::Json(status)) = kernel.call(&crate::kernel::Call::Json(
         crate::kernel::Slot::AuthStatus,
         String::new(),
@@ -824,6 +825,10 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
         Effect::MarkUnbound(why) => kernel.mark_unbound(&why),
         Effect::OpenUrl(url) => super::terminal::open_url(&url),
         Effect::RunFinished => return super::calls::finish_run(kernel),
+        Effect::RefreshOpenRouter(trigger) => {
+            let started = kernel.refresh_openrouter(trigger.when());
+            return Some(Event::OpenRouterStarted(trigger, started));
+        }
         Effect::RefreshOffers => {
             if let Err(err) = kernel.refresh_offers() {
                 return Some(Event::Kernel(KernelMsg::OffersRefreshed(Err(err))));

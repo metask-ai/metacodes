@@ -124,6 +124,7 @@ pub enum KernelMsg {
     Script(ScriptAction),
     TeamworkInterviewed(Result<String, String>),
     OffersRefreshed(Result<String, String>),
+    OpenRouterListed(Result<usize, crate::route::openrouter_listing::Failure>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -350,6 +351,12 @@ pub trait Kernel {
     }
     fn refresh_offers(&mut self) -> Result<(), String> {
         Err("Unsupported".to_string())
+    }
+    fn refresh_openrouter(
+        &mut self,
+        _when: crate::route::openrouter_listing::When,
+    ) -> Result<bool, String> {
+        Ok(false)
     }
     fn mark_unbound(&mut self, _why: &str) {}
     fn run_finished(&mut self) -> bool {

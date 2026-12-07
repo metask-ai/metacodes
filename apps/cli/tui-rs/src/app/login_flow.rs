@@ -216,11 +216,17 @@ pub fn granted(
     ) {
         state.transcript.push(CellKind::ResultWarn, &line);
     }
+    let openrouter = granted.id == crate::route::openrouter_listing::PROVIDER;
     fx.push(ask(
         Purpose::KeyShadow(granted.id),
         Slot::Providers,
         String::new(),
     ));
+    if openrouter {
+        fx.push(Effect::RefreshOpenRouter(
+            super::openrouter::Trigger::SignIn,
+        ));
+    }
     let free = key["free_tier"].as_bool() == Some(true);
     fx.extend(super::open_picker(state, if free { ":free" } else { "" }));
     if let Some(picker) = &mut state.picker {

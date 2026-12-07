@@ -1,6 +1,7 @@
 pub mod catalog;
 pub mod config_store;
 pub mod credentials;
+pub mod openrouter_listing;
 pub mod order;
 pub mod start;
 

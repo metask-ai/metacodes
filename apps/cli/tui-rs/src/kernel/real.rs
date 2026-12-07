@@ -635,6 +635,7 @@ pub struct RealKernel {
     once: Option<OnceRoute>,
     failure_route: Option<crate::app::next_step::Route>,
     refresher: Option<JoinHandle<()>>,
+    listing: Option<JoinHandle<()>>,
     binding: Option<Binding>,
     teamwork_request: Option<String>,
     hooks: Option<Result<String, String>>,
@@ -684,6 +685,7 @@ impl RealKernel {
             once: None,
             failure_route: None,
             refresher: None,
+            listing: None,
             binding: None,
             teamwork_request: None,
             hooks: None,
@@ -1836,6 +1838,69 @@ impl Kernel for RealKernel {
             .map_err(|err| err.to_string())?;
         self.refresher = Some(handle);
         Ok(())
+    }
+
+    fn refresh_openrouter(
+        &mut self,
+        when: crate::route::openrouter_listing::When,
+    ) -> Result<bool, String> {
+        use crate::route::catalog::Catalog;
+        use crate::route::openrouter_listing as listing;
+        if self.listing.as_ref().is_some_and(|h| !h.is_finished()) {
+            return Ok(true);
+        }
+        if let Some(handle) = self.listing.take() {
+            let _ = handle.join();
+        }
+        let key_env = self
+            .providers()
+            .ok()
+            .map(|listed| crate::route::catalog::Providers::parse(&listed))
+            .and_then(|providers| {
+                providers
+                    .list
+                    .into_iter()
+                    .find(|entry| entry.id == listing::PROVIDER)
+            })
+            .map(|entry| entry.key_env)
+            .filter(|names| !names.is_empty())
+            .unwrap_or_else(|| vec![listing::DEFAULT_KEY_ENV.to_string()]);
+        let Some(binding) = &self.binding else {
+            return Ok(false);
+        };
+        let now = crate::route::start::now_seconds();
+        let Some(found) = binding
+            .credentials
+            .provider_key(listing::PROVIDER, &key_env, now)
+        else {
+            return Ok(false);
+        };
+        let state_root = self.config.state_dir.clone();
+        let url = listing::listing_url();
+        if when == listing::When::MissingOrStale
+            && listing::kept(&state_root, &url, now) == listing::Kept::Fresh
+        {
+            return Ok(false);
+        }
+        let sink = self.bridge.sink.clone();
+        let handle = std::thread::Builder::new()
+            .name("openrouter-listing".into())
+            .spawn(move || {
+                let result = listing::refresh(
+                    spawn_locked,
+                    listing::CURL,
+                    &state_root,
+                    &url,
+                    found.key.expose(),
+                    listing::RETRY_PAUSE,
+                    crate::route::start::now_seconds,
+                );
+                drop(found);
+                sink(KernelMsg::OpenRouterListed(result));
+            })
+            .map_err(|err| err.to_string())?;
+        self.listing = Some(handle);
+        Ok(true)
     }
 
     fn take_due(&mut self) -> Result<Vec<String>, String> {
