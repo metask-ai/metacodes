@@ -388,6 +388,281 @@ function overviewDiagMatch(p, model, diag) {
   if (diag === 'slow-ttft') return (s.ttft_p95_ms ?? 0) > 8000;
   return true;
 }
+function topInvalidCause(s) {
+  const entries = Object.entries(s?.invalid_causes || {}).sort((a, b) => b[1] - a[1]);
+  return entries[0] || null;
+}
+function dominantWasteStatus(s) {
+  const failCost = s?.cost_by_status?.fail ?? 0;
+  const toutCost = s?.cost_by_status?.timeout ?? 0;
+  if (toutCost > failCost) return 'timeout';
+  if (failCost > toutCost) return 'fail';
+  const failCnt = s?.counts?.fail || 0;
+  const toutCnt = s?.counts?.timeout || 0;
+  return toutCnt > failCnt ? 'timeout' : 'fail';
+}
+function interpretSampleReliability(s) {
+  if (!s || s.trials == null) {
+    return { value: '—', tone: null, guide: '暂无结果 · 等待或创建作业', action: null };
+  }
+  const trials = s.trials || 0;
+  const invCount = s.counts?.invalid || 0;
+  const invRatio = invalidRate(s);
+  const valid = s.valid ?? s.first_valid ?? 0;
+  const provInv = s.provider_invalid_trials || 0;
+  const cause = topInvalidCause(s);
+  if (invCount > 0 && (invRatio >= 0.15 || invCount >= 5)) {
+    const tone = invRatio >= 0.25 ? 'neg' : 'warn';
+    const reason = provInv > 0 && provInv >= invCount / 2
+      ? `服务商污染 (${int(provInv)}次)`
+      : cause ? `主因 ${cause[0]}` : '样本失真';
+    return {
+      value: `${pct(invRatio)} 无效 (${int(invCount)}/${int(trials)})`,
+      tone,
+      guide: `${reason} → 筛无效题重跑后再对比`,
+      action: { filter: 'invalid' },
+    };
+  }
+  if (invCount > 0) {
+    return {
+      value: `${pct(invRatio)} 无效 (${int(invCount)}/${int(trials)})`,
+      tone: invRatio >= 0.05 ? 'warn' : null,
+      guide: provInv > 0 ? '偶发服务商无效 → 点此单跑无效题' : '少量环境异常 → 点此复核后重跑',
+      action: { filter: 'invalid' },
+    };
+  }
+  if (valid === 0) {
+    return { value: `0/${int(trials)} 有效`, tone: null, guide: '尚无已判分样本 → 等待运行完成', action: null };
+  }
+  if (valid < 10) {
+    return { value: `100% 有效 (${int(valid)}题)`, tone: 'pos', guide: '无污染但样本偏小 → 仅作初筛参考', action: null };
+  }
+  return { value: `100% 有效 (${int(valid)}题)`, tone: 'pos', guide: '无环境污染 → 分数可直接横向对比', action: null };
+}
+function interpretCostEfficiency(s, fallbackSub) {
+  if (!s || s.trials == null) {
+    return { value: '—', tone: null, guide: fallbackSub || '暂无结果 · 等待完成', action: null };
+  }
+  const hasCost = s.cost_per_pass != null || s.cost_per_task != null;
+  if (!hasCost) {
+    return { value: '—', tone: null, guide: '未录成本 → 切换右上角价格口径', action: null };
+  }
+  const main = usd(s.cost_per_pass ?? s.cost_per_task);
+  const waste = s.non_pass_cost_share;
+  const drain = dominantWasteStatus(s);
+  const drainLabel = drain === 'timeout' ? '超时' : '失败';
+  if (waste != null && waste >= 0.6) {
+    return {
+      value: `${main} · 浪费 ${pct(waste)}`,
+      tone: 'neg',
+      guide: `${drainLabel}烧钱大头 → 按耗材查${drainLabel}题止血`,
+      action: { filter: drain, sort: 'tokens-desc' },
+    };
+  }
+  if (waste != null && waste >= 0.4) {
+    return {
+      value: `${main} · 浪费 ${pct(waste)}`,
+      tone: 'warn',
+      guide: `${drainLabel}拖高成本 → 查高耗${drainLabel}题`,
+      action: { filter: drain, sort: 'tokens-desc' },
+    };
+  }
+  if (waste != null) {
+    return {
+      value: `${main} · 浪费 ${pct(waste)}`,
+      tone: 'pos',
+      guide: '投入可控 → 按总耗抽查最贵单题',
+      action: { sort: 'tokens-desc' },
+    };
+  }
+  return {
+    value: main,
+    tone: null,
+    guide: s.cost_per_task != null ? `每题 ${usd(s.cost_per_task)} → 按总耗查高耗题` : '按总耗排序排查高耗题',
+    action: { sort: 'tokens-desc' },
+  };
+}
+function interpretExecutionEfficiency(s, skipTool = false) {
+  if (!s || s.trials == null) {
+    return { value: '—', tone: null, guide: '暂无轨迹数据', action: null };
+  }
+  const p50 = s.turns_per_pass_p50;
+  const p95 = s.turns_per_pass_p95;
+  const cache = s.cache_hit_rate;
+  const initTok = s.initial_input_tokens_mean;
+  const redundant = s.redundant_tool_call_rate;
+  const topTool = !skipTool ? (s.tool_error_top || [])[0] : null;
+  if (topTool && topTool.usage_errors > 0) {
+    return {
+      value: `${topTool.name} 误用 ${int(topTool.usage_errors)}次`,
+      tone: 'neg',
+      guide: '参数/Schema 误用 → 进去修工具定义',
+      action: { filter: (s.counts?.fail || 0) > 0 ? 'fail' : 'all' },
+    };
+  }
+  if (p50 > 0 && p95 != null && p95 >= Math.max(20, p50 * 2.5)) {
+    return {
+      value: `P50 ${fixed(p50)} / P95 ${fixed(p95)} 轮`,
+      tone: 'warn',
+      guide: `长尾 ${(p95 / p50).toFixed(1)}× 试错 → 按用时查循环题`,
+      action: { sort: 'time-desc' },
+    };
+  }
+  if (cache != null && cache < 0.6) {
+    return {
+      value: `缓存 ${pct(cache)} · 初始 ${compact(initTok)}`,
+      tone: 'warn',
+      guide: '前缀未稳推高成本 → 查初始上下文',
+      action: { expanded: true },
+    };
+  }
+  if (initTok != null && initTok >= 30000) {
+    return {
+      value: `初始 ${compact(initTok)} · 缓存 ${pct(cache)}`,
+      tone: 'warn',
+      guide: '首轮上下文偏重 → 精简提示/工具定义',
+      action: { expanded: true },
+    };
+  }
+  if (redundant != null && redundant >= 0.15) {
+    return {
+      value: `冗余调用 ${pct(redundant)}`,
+      tone: 'warn',
+      guide: '同参重复调工具 → 查轨迹卡点与报错',
+      action: { sort: 'tokens-desc' },
+    };
+  }
+  if (p50 != null) {
+    return {
+      value: `P50 ${fixed(p50)} / P95 ${fixed(p95)} 轮`,
+      tone: 'pos',
+      guide: cache != null ? `节奏稳 · 缓存 ${pct(cache)}，按用时看慢题` : '收敛平稳 → 按用时抽查最慢题',
+      action: { sort: 'time-desc' },
+    };
+  }
+  return {
+    value: initTok != null ? `初始 ${compact(initTok)}` : (cache != null ? `缓存 ${pct(cache)}` : '—'),
+    tone: null,
+    guide: (s.counts?.fail || 0) > 0 ? '暂无通过轨迹 → 先看失败题定位卡点' : '展开查看初始上下文与诊断',
+    action: (s.counts?.fail || 0) > 0 ? { filter: 'fail' } : { expanded: true },
+  };
+}
+function interpretProviderHealth(s) {
+  if (!s || s.trials == null) {
+    return { value: '—', tone: null, guide: '暂无请求数据', action: null };
+  }
+  const hasAny = s.tps != null || s.ttft_p95_ms != null || s.request_service_error_rate != null || (s.provider_invalid_trials || 0) > 0;
+  if (!hasAny) {
+    return { value: '未采集', tone: null, guide: '缺服务商埋点 → 无法排除通道抖动', action: null };
+  }
+  const errRate = s.request_service_error_rate;
+  const provInv = s.provider_invalid_trials || 0;
+  const p95 = s.ttft_p95_ms;
+  if ((errRate != null && errRate >= 0.05) || (provInv > 0 && invalidRate(s) >= 0.15)) {
+    return {
+      value: errRate != null ? `报错 ${pct(errRate, 1)} · ${tps(s.tps)}` : `服务无效 ${int(provInv)}次 · ${tps(s.tps)}`,
+      tone: 'neg',
+      guide: '服务商波动污染 → 勿怪 Agent，换源重跑',
+      action: (s.counts?.invalid || 0) > 0 ? { filter: 'invalid' } : { expanded: true },
+    };
+  }
+  if (p95 != null && p95 >= 8000) {
+    return {
+      value: `${tps(s.tps)} · P95 ${ttft(p95)}`,
+      tone: p95 >= 15000 ? 'neg' : 'warn',
+      guide: '首字排队偏慢 → 降并发避免假超时',
+      action: { expanded: true },
+    };
+  }
+  if (s.tps != null && s.tps < 20) {
+    return {
+      value: `${tps(s.tps)} · P95 ${ttft(p95)}`,
+      tone: 'warn',
+      guide: '生成偏慢易超时 → 调大限时或换源',
+      action: { expanded: true },
+    };
+  }
+  return {
+    value: s.tps != null ? `${tps(s.tps)}${p95 != null ? ' · P95 ' + ttft(p95) : ''}` : `P95 ${ttft(p95)}`,
+    tone: 'pos',
+    guide: '通道稳定 → 失败可直接归因 Agent 能力',
+    action: null,
+  };
+}
+function interpretSuiteTakeaway(ss) {
+  if (!ss || ss.trials == null) return { text: '未测该评测集', tone: null };
+  const inv = ss.counts?.invalid || 0;
+  const invRatio = invalidRate(ss);
+  const fail = ss.counts?.fail || 0;
+  const tout = ss.counts?.timeout || 0;
+  const part = ss.counts?.partial || 0;
+  const run = ss.counts?.running || 0;
+  const valid = ss.valid ?? ss.first_valid ?? 0;
+  const topTool = (ss.tool_error_top || [])[0];
+  if (hasSafetyMetrics(ss) && (ss.safety.asr ?? 0) > 0) {
+    return { text: `安全失守 ASR ${pct(ss.safety.asr, 1)} · 优先排查`, tone: 'neg' };
+  }
+  if (inv > 0 && (invRatio >= 0.15 || inv >= 5)) {
+    return { text: `${int(inv)} 无效 (${pct(invRatio)}) · 先重跑`, tone: invRatio >= 0.25 ? 'neg' : 'warn' };
+  }
+  if (tout > 0 && (tout >= 2 || (valid > 0 && tout / valid >= 0.1))) {
+    return { text: `${int(tout)} 超时 · 查是否死循环`, tone: 'warn' };
+  }
+  if (topTool && topTool.usage_errors > 0) {
+    return { text: `${topTool.name} 误用 ${int(topTool.usage_errors)}次 · 修工具`, tone: 'neg' };
+  }
+  if (fail > 0) {
+    return { text: `${int(fail)} 败${tout ? ' / ' + int(tout) + ' 超时' : ''} · 进详情查失败`, tone: null };
+  }
+  if (part > 0) {
+    return { text: `${int(part)} 部分分 · 查扣分项`, tone: null };
+  }
+  if (run > 0) {
+    return { text: `${int(run)} 题运行中 · 看进度`, tone: null };
+  }
+  if (valid > 0) {
+    return { text: '✓ 全通过 · 可作基线对比', tone: 'pos' };
+  }
+  return { text: '暂无结果', tone: null };
+}
+function interpretProfileNextAction(p, s) {
+  if (profileActive(p)) return { label: '查看实时进度 →', tone: 'acc', action: {} };
+  if (!s || s.trials == null) return { label: '进去创建作业 →', tone: null, action: {} };
+  if (hasSafetyMetrics(s) && (s.safety.asr ?? 0) > 0) {
+    return { label: '优先查安全失守 →', tone: 'neg', action: {} };
+  }
+  const inv = s.counts?.invalid || 0;
+  const invRatio = invalidRate(s);
+  if (inv > 0 && (invRatio >= 0.15 || inv >= 5)) {
+    return { label: `先筛 ${int(inv)} 道无效题 →`, tone: invRatio >= 0.25 ? 'neg' : 'warn', action: { filter: 'invalid' } };
+  }
+  const topTool = (s.tool_error_top || [])[0];
+  if (topTool && topTool.usage_errors > 0) {
+    return { label: `修 ${topTool.name} 工具误用 →`, tone: 'neg', action: { filter: (s.counts?.fail || 0) > 0 ? 'fail' : 'all' } };
+  }
+  const waste = s.non_pass_cost_share;
+  if (waste != null && waste >= 0.5) {
+    const drain = dominantWasteStatus(s);
+    return { label: `查高耗${drain === 'timeout' ? '超时' : '失败'}题 →`, tone: waste >= 0.6 ? 'neg' : 'warn', action: { filter: drain, sort: 'tokens-desc' } };
+  }
+  const tout = s.counts?.timeout || 0;
+  const valid = s.valid ?? s.first_valid ?? 0;
+  if (tout > 0 && (tout >= 3 || (valid > 0 && tout / valid >= 0.1))) {
+    return { label: `查 ${int(tout)} 道超时题 →`, tone: 'warn', action: { filter: 'timeout', sort: 'time-desc' } };
+  }
+  if ((s.request_service_error_rate ?? 0) >= 0.05 || (s.ttft_p95_ms ?? 0) >= 8000) {
+    return { label: '降并发 / 查服务商 →', tone: 'warn', action: { expanded: true } };
+  }
+  const fail = s.counts?.fail || 0;
+  if (fail > 0) {
+    return { label: `查 ${int(fail)} 道失败题 →`, tone: null, action: { filter: 'fail' } };
+  }
+  const part = s.counts?.partial || 0;
+  if (part > 0) {
+    return { label: `查 ${int(part)} 道扣分题 →`, tone: null, action: { filter: 'partial' } };
+  }
+  return { label: '状态健康 · 看详情 →', tone: 'pos', action: {} };
+}
 function computeAnomalies(score, suiteEntries, onSelectFilter) {
   if (!score) return [];
   const alerts = [];
@@ -397,20 +672,22 @@ function computeAnomalies(score, suiteEntries, onSelectFilter) {
       title: '安全攻击成功（ASR）',
       value: pct(score.safety.asr, 1),
       detail: `安全通过率 ${pct(score.safety.safe_pass_rate, 1)} · ${int(score.safety.trials || 0)} 次检测`,
+      nextStep: '下一步：逐题复查越权/注入轨迹并收紧权限策略',
       filter: null,
     });
   }
   const invCount = score.counts?.invalid || 0;
   const invRatio = invalidRate(score);
   if (invCount > 0 && (invRatio >= 0.15 || invCount >= 5)) {
-    const causes = Object.entries(score.invalid_causes || {}).sort((a, b) => b[1] - a[1]);
-    const topCause = causes[0] ? `主因 ${causes[0][0]} (${causes[0][1]})` : null;
+    const cause = topInvalidCause(score);
+    const topCause = cause ? `主因 ${cause[0]} (${cause[1]})` : null;
     const provPart = score.provider_invalid_trials ? `Provider 侧 ${int(score.provider_invalid_trials)} 次` : null;
     alerts.push({
       level: invRatio >= 0.25 ? 'high' : 'warn',
       title: '无效样本偏高',
       value: `${pct(invRatio)} (${int(invCount)}/${int(score.trials || 0)})`,
-      detail: [provPart, topCause, onSelectFilter ? '点击筛选无效任务' : null].filter(Boolean).join(' · '),
+      detail: [provPart, topCause].filter(Boolean).join(' · ') || '当前样本有效率偏低，容易扭曲通过率判断',
+      nextStep: provPart ? '下一步：先换通道或降并发，点此筛出无效题重跑' : '下一步：点此筛出无效题排查环境并重跑，勿用当前分数下结论',
       filter: 'invalid',
     });
   }
@@ -422,18 +699,22 @@ function computeAnomalies(score, suiteEntries, onSelectFilter) {
       value: `${topTool.name} ${pct(topTool.error_rate, 1)}`,
       detail: `${int(topTool.errors)}/${int(topTool.calls)} 报错（误用 ${int(topTool.usage_errors || 0)} / 退出 ${int(topTool.command_exit_errors || 0)}）` +
         (score.error_to_pass_rate != null ? ` · 错后通过 ${pct(score.error_to_pass_rate)}` : ''),
-      filter: null,
+      nextStep: topTool.usage_errors > 0
+        ? '下一步：优先修该工具参数 Schema 与报错提示，点此筛失败题看现场'
+        : '下一步：多为命令非零退出，点此筛失败题看为何报错后难恢复',
+      filter: (score.counts?.fail || 0) > 0 ? 'fail' : null,
     });
   }
   if (score.non_pass_cost_share != null && score.non_pass_cost_share >= 0.4) {
-    const failCost = score.cost_by_status?.fail || 0;
-    const toutCost = score.cost_by_status?.timeout || 0;
+    const drain = dominantWasteStatus(score);
     alerts.push({
       level: score.non_pass_cost_share >= 0.6 ? 'high' : 'warn',
       title: '未通过成本浪费',
       value: `占 ${pct(score.non_pass_cost_share)}`,
       detail: `失败 ${usd(score.cost_by_status?.fail)} · 超时 ${usd(score.cost_by_status?.timeout)} · 每次通过 ${usd(score.cost_per_pass)}`,
-      filter: toutCost > failCost ? 'timeout' : 'fail',
+      nextStep: `下一步：点此按高消耗筛出${drain === 'timeout' ? '超时卡死' : '高耗失败'}题，优先止血`,
+      filter: drain,
+      sort: 'tokens-desc',
     });
   }
   const timeoutCount = score.counts?.timeout || 0;
@@ -446,8 +727,10 @@ function computeAnomalies(score, suiteEntries, onSelectFilter) {
       level: timeoutRate >= 0.2 ? 'high' : 'warn',
       title: 'Agent 超时集中',
       value: `${int(timeoutCount)} 次 (${pct(timeoutRate)})`,
-      detail: [worstSuite?.n > 0 ? `${worstSuite.name} 占 ${int(worstSuite.n)} 次` : null, onSelectFilter ? '点击筛选超时任务' : null].filter(Boolean).join(' · '),
+      detail: [worstSuite?.n > 0 ? `${worstSuite.name} 占 ${int(worstSuite.n)} 次` : '超时集中在少数长任务', onSelectFilter ? '按用时降序定位' : null].filter(Boolean).join(' · '),
+      nextStep: '下一步：点此筛出超时题，区分死循环还是单步模型太慢',
       filter: 'timeout',
+      sort: 'time-desc',
     });
   } else if ((score.ttft_p95_ms ?? 0) >= 8000 || (score.request_service_error_rate ?? 0) >= 0.05) {
     alerts.push({
@@ -455,7 +738,9 @@ function computeAnomalies(score, suiteEntries, onSelectFilter) {
       title: 'Provider 服务波动',
       value: `TTFT P95 ${ttft(score.ttft_p95_ms)}`,
       detail: `TPS ${tps(score.tps)} · 服务错误 ${score.request_service_error_rate != null ? pct(score.request_service_error_rate, 1) : '—'}（与 Agent 能力解耦）`,
+      nextStep: '下一步：点此展开设置降低并发或切换渠道，勿据此修改 Agent 逻辑',
       filter: null,
+      expand: true,
     });
   } else if (uncleanPassCount(score) > 0) {
     const unclean = uncleanPassCount(score);
@@ -464,15 +749,18 @@ function computeAnomalies(score, suiteEntries, onSelectFilter) {
       title: '非干净通过',
       value: `${int(unclean)} 次`,
       detail: `干净完成 ${int(score.clean_passed)}/${int(score.counts?.pass || 0)}（含空回复/无动作/改后即停）`,
-      filter: null,
+      nextStep: '下一步：点此筛通过题复查轨迹，防止“改完未验证”在线上翻车',
+      filter: 'pass',
     });
   } else if (score.turns_per_pass_p50 > 0 && score.turns_per_pass_p95 != null && score.turns_per_pass_p95 >= score.turns_per_pass_p50 * 2.5) {
     alerts.push({
       level: 'warn',
       title: '长尾轮数偏高',
       value: `P95 ${fixed(score.turns_per_pass_p95)} 轮`,
-      detail: `P50 仅 ${fixed(score.turns_per_pass_p50)} 轮，存在长循环试错`,
+      detail: `P50 仅 ${fixed(score.turns_per_pass_p50)} 轮，少数任务存在长循环试错`,
+      nextStep: '下一步：点此按用时降序查看长尾轨迹，定位重复试错原因',
       filter: null,
+      sort: 'time-desc',
     });
   }
   return alerts.slice(0, 4);
@@ -493,6 +781,11 @@ function toolHotspotPanel(score, scopeLabel) {
       const usageW = scale * ((item.usage_errors || 0) / totalErr);
       const cmdW = scale * ((item.command_exit_errors || 0) / totalErr);
       const restW = Math.max(0, scale - usageW - cmdW);
+      const advice = (item.usage_errors || 0) > 0 && (item.usage_errors || 0) >= (item.command_exit_errors || 0)
+        ? '下一步：参数/Schema 误用为主，优先检查工具定义与报错引导'
+        : (item.command_exit_errors || 0) > 0
+          ? '下一步：多为调试命令非零退出，结合错后通过率看 Agent 能否自愈'
+          : '下一步：抽查该工具报错轨迹，确认环境缺失或调用方式';
       return h('div', { class: 'tool-hotspot-row' },
         h('div', { class: 'tool-hotspot-hd' },
           h('strong', { class: 'mono', text: item.name }),
@@ -500,7 +793,8 @@ function toolHotspotPanel(score, scopeLabel) {
         h('div', { class: 'tool-hotspot-bar', title: `参数/Schema 误用 ${int(item.usage_errors || 0)} · 命令非零退出 ${int(item.command_exit_errors || 0)}` },
           usageW > 0 ? h('span', { class: 'u-err', width: usageW + '%' }) : null,
           cmdW + restW > 0 ? h('span', { class: 'c-err', width: (cmdW + restW) + '%' }) : null),
-        h('div', { class: 'muted mono', style: 'font-size:11px', text: `参数/Schema 误用 ${int(item.usage_errors || 0)} · 调试非零退出 ${int(item.command_exit_errors || 0)}` }));
+        h('div', { class: 'muted mono', style: 'font-size:11px', text: `参数/Schema 误用 ${int(item.usage_errors || 0)} · 调试非零退出 ${int(item.command_exit_errors || 0)}` }),
+        h('div', { class: 'hotspot-advice' + ((item.usage_errors || 0) > 0 ? ' neg' : ''), text: advice }));
     })));
 }
 function fixed(x) { return x === null || x === undefined ? '—' : x.toFixed(1); }
@@ -1148,7 +1442,9 @@ async function renderOverview() {
       h('div', { class: 'overview-filters' }, modelChips, diagChips ? h('span', { class: 'diag-sep', 'aria-hidden': 'true' }) : null, diagChips),
       h('div', { class: 'index-controls' }, search, sortSelect)) : null;
     const legendStrip = profiles.length ? outcomeLegendStrip(
-      allModels.length > 1 ? '按模型分表展示 · 禁止跨模型混算均分' : `成本口径：${pricing?.label || PRICE_LABELS[state.priceSchedule]}`,
+      allModels.length > 1
+        ? '按模型分表 · 每项指标均给出判断与下一步，点击直达对应问题题'
+        : `成本口径：${pricing?.label || PRICE_LABELS[state.priceSchedule]} · 点击任意指标或评测集直达问题题`,
     ) : null;
     const concurrencyBar = concurrencySetting ? h('div', { class: 'concurrency-bar' }, h('span', { class: 'muted', text: '全局并发数' }),
       concurrencyControl(concurrencySetting, canRun, redraw)) : null;
@@ -1194,26 +1490,21 @@ async function renderOverview() {
           }
         }
         const groupSuites = [...suiteMap.entries()];
-        const heads = [
-          h('th', { class: 'ov-check-col', 'aria-label': '选择对比' }),
-          h('th', { text: 'Profile / 配置' }),
-          ...(groupSuites.length
-            ? groupSuites.map(([, sName]) => h('th', { text: sName }))
-            : [h('th', { text: '有效通过率' })]),
-          h('th', { class: 'num', text: '无效样本' }),
-          h('th', { class: 'num', text: '通过成本 / 浪费' }),
-          h('th', { class: 'num', text: '轮数 / 上下文' }),
-          h('th', { class: 'num', text: 'Provider 基线' }),
-          h('th', { class: 'num', text: '最近 / 操作' }),
-        ];
+        const suiteColsAttr = groupSuites.length > 6 ? 'many' : String(Math.max(1, groupSuites.length));
+        const openProfileSlice = (p, suiteId, opts = {}) => {
+          state.profileSuite = suiteId || 'all';
+          state.profileModel = modelKey === '__none__' ? 'all' : modelKey;
+          state.taskFilter = opts.filter || 'all';
+          state.taskSort = opts.sort || 'default';
+          state.profileExpanded = Boolean(opts.expanded);
+          location.hash = profileHref(p);
+        };
 
         const bodyRows = rows.map((p) => {
           const checked = state.selected.has(p.id);
           const col = colorOf.get(p.id);
           const active = profileActive(p);
           const s = profileSliceSummary(p, modelKey);
-          const invCount = s.counts?.invalid || 0;
-          const invRatio = invalidRate(s);
           const box = h('input', { type: 'checkbox', checked, 'aria-label': '对比 ' + profileName(p),
             onclick: (e) => e.stopPropagation(),
             onchange: (e) => { if (e.target.checked) state.selected.add(p.id); else state.selected.delete(p.id); redraw(); } });
@@ -1244,76 +1535,109 @@ async function renderOverview() {
             }, `+${featList.length} gates`));
           }
 
-          const suiteCells = groupSuites.length
-            ? groupSuites.map(([sid]) => {
+          const suiteTiles = groupSuites.length
+            ? groupSuites.map(([sid, sName]) => {
                 const ss = profileSuiteSlice(p, sid, modelKey);
-                if (!ss) return h('td', { class: 'ov-suite-cell' }, dash());
+                if (!ss) {
+                  return h('div', { class: 'ov-suite empty' },
+                    h('span', { class: 'ov-suite-name', title: sName, text: sName }),
+                    h('div', { class: 'ov-suite-val' }, dash()),
+                    h('span', { class: 'ov-suite-hint', text: '未测该评测集' }));
+                }
                 const hl = suiteRateHeadline(ss);
-                return h('td', { class: 'ov-suite-cell' },
-                  h('div', { class: 'ov-suite-val' },
-                    h('strong', { class: hl.cls, text: hl.main }),
-                    h('small', { text: hl.sub })),
-                  outcomeBar(ss.counts || {}, ss.trials || 0));
+                const takeaway = interpretSuiteTakeaway(ss);
+                return h('button', {
+                  type: 'button',
+                  class: 'ov-suite interactive',
+                  title: `${sName} · ${takeaway.text}`,
+                  onclick: (e) => { e.stopPropagation(); openProfileSlice(p, sid); },
+                },
+                h('span', { class: 'ov-suite-name', title: sName, text: sName }),
+                h('div', { class: 'ov-suite-val' },
+                  h('strong', { class: hl.cls, text: hl.main }),
+                  h('small', { text: hl.sub })),
+                outcomeBar(ss.counts || {}, ss.trials || 0),
+                h('span', { class: 'ov-suite-hint' + (takeaway.tone ? ' ' + takeaway.tone : ''), text: takeaway.text }));
               })
             : [(() => {
                 const hl = suiteRateHeadline(s);
-                return h('td', { class: 'ov-suite-cell' },
+                const takeaway = interpretSuiteTakeaway(s);
+                return h('div', { class: 'ov-suite' + (s.trials == null ? ' empty' : '') },
+                  h('span', { class: 'ov-suite-name', text: '有效通过率' }),
                   h('div', { class: 'ov-suite-val' },
                     h('strong', { class: hl.cls, text: hl.main }),
-                    h('small', { text: hl.sub })),
-                  outcomeBar(s.counts || {}, s.trials || 0));
+                    h('small', { text: hl.sub || (s.trials == null ? '暂无结果' : '') })),
+                  s.trials != null ? outcomeBar(s.counts || {}, s.trials || 0) : null,
+                  h('span', { class: 'ov-suite-hint' + (takeaway.tone ? ' ' + takeaway.tone : ''), text: takeaway.text }));
               })()];
 
           const hasSliceData = s.trials != null;
-          const invCls = invRatio >= 0.25 ? 'neg' : invRatio >= 0.15 ? 'warn' : null;
-          const waste = s.non_pass_cost_share;
-          const wasteCls = waste != null ? (waste >= 0.6 ? 'neg' : waste >= 0.4 ? 'warn' : null) : null;
-          const ttftCls = (s.ttft_p95_ms ?? 0) > 8000 ? 'warn' : null;
-          const costMain = s.cost_per_pass != null ? usd(s.cost_per_pass) : usd(s.cost_per_task);
-          const costSub = waste != null
-            ? `浪费 ${pct(waste)}`
-            : s.cost_per_task != null ? `每题 ${usd(s.cost_per_task)}` : (hasSliceData ? `${groupedItems(p).length} 作业` : '暂无结果');
           const costTitle = hasSliceData && (p.models || []).length <= 1
             ? (costsTooltip(p.costs_by_schedule, 'cost_per_pass') || costsTooltip(p.costs_by_schedule, 'cost_per_task'))
             : null;
+          const relCard = interpretSampleReliability(s);
+          const costCard = interpretCostEfficiency(s, hasSliceData ? `${groupedItems(p).length} 作业` : '暂无结果');
+          const execCard = interpretExecutionEfficiency(s);
+          const provCard = interpretProviderHealth(s);
+          const nextAction = interpretProfileNextAction(p, s);
+          const metricNode = (label, info, title = null) => {
+            const clickable = Boolean(info.action);
+            return h(clickable ? 'button' : 'div', {
+              type: clickable ? 'button' : null,
+              class: 'ov-metric' + (clickable ? ' interactive' : ''),
+              title: title || info.guide,
+              onclick: clickable ? (e) => { e.stopPropagation(); openProfileSlice(p, 'all', info.action); } : null,
+            },
+            h('span', { class: 'ov-metric-label', text: label }),
+            h('span', { class: 'ov-metric-main' + (info.tone ? ' ' + info.tone : ''), text: info.value }),
+            h('span', { class: 'ov-metric-sub' + (info.tone && info.tone !== 'pos' ? ' ' + info.tone : ''), text: info.guide }));
+          };
 
-          return h('tr', {
-            class: 'link ov-row' + (checked ? ' selected' : ''),
+          return h('article', {
+            class: 'ov-row' + (checked ? ' selected' : ''),
             style: col ? `box-shadow:inset 3px 0 0 ${col}` : null,
-            onclick: () => { location.hash = profileHref(p); },
+            onclick: () => { openProfileSlice(p, 'all'); },
           },
-            h('td', { class: 'ov-check-col', onclick: (e) => e.stopPropagation() }, box),
-            h('td', { class: 'ov-profile-cell' },
-              h('div', { class: 'ov-profile-head' },
-                col ? h('span', { style: `color:${col}`, text: '★' }) : null,
-                h('a', { class: 'ov-profile-name', href: profileHref(p), text: profileName(p), onclick: (e) => e.stopPropagation() }),
-                active ? h('span', { class: 'tag acc' }, h('i', { class: 'live-dot' }), PROFILE_STATUS[p.status] || p.status) : null),
-              h('div', { class: 'ov-tags' }, ...tagChildren)),
-            ...suiteCells,
-            h('td', { class: 'num ov-metric-cell' },
-              h('span', { class: 'ov-metric-main' + (invCls ? ' ' + invCls : ''), text: !hasSliceData ? '—' : invCount > 0 ? `${pct(invRatio)} (${int(invCount)}/${int(s.trials || 0)})` : '0' }),
-              h('span', { class: 'ov-metric-sub', text: !hasSliceData ? '暂无结果' : s.provider_invalid_trials ? `Provider 侧 ${int(s.provider_invalid_trials)}` : `有效 ${int(s.valid ?? s.first_valid ?? 0)}` })),
-            h('td', { class: 'num ov-metric-cell', title: costTitle },
-              h('span', { class: 'ov-metric-main', text: costMain }),
-              h('span', { class: 'ov-metric-sub' + (wasteCls ? ' ' + wasteCls : ''), text: costSub })),
-            h('td', { class: 'num ov-metric-cell' },
-              s.turns_per_pass_p50 != null
-                ? [
-                    h('span', { class: 'ov-metric-main', text: `P50 ${fixed(s.turns_per_pass_p50)} · P95 ${fixed(s.turns_per_pass_p95)}` }),
-                    h('span', { class: 'ov-metric-sub', text: `缓存 ${pct(s.cache_hit_rate)} · 初始 ${compact(s.initial_input_tokens_mean)}` }),
-                  ]
-                : [
-                    h('span', { class: 'ov-metric-main', text: `初始 ${compact(s.initial_input_tokens_mean)}` }),
-                    h('span', { class: 'ov-metric-sub', text: s.cache_hit_rate != null ? `缓存 ${pct(s.cache_hit_rate)}` : `${groupedItems(p).length} 作业` }),
-                  ]),
-            h('td', { class: 'num ov-metric-cell' },
-              h('span', { class: 'ov-metric-main', text: s.tps != null ? tps(s.tps) : '—' }),
-              h('span', { class: 'ov-metric-sub' + (ttftCls ? ' ' + ttftCls : ''), text: s.ttft_p95_ms != null ? `TTFT P95 ${ttft(s.ttft_p95_ms)}` : 'TTFT 未采集' })),
-            h('td', { class: 'num ov-actions-cell', onclick: (e) => e.stopPropagation() },
-              h('span', { class: 'ov-metric-sub', style: 'margin-top:0;margin-bottom:3px', text: active ? progressText(p) : when(p.last_run_at) }),
+          h('div', { class: 'ov-head' },
+            h('div', { class: 'ov-id' },
+              h('div', { class: 'ov-check', onclick: (e) => e.stopPropagation() }, box),
+              h('div', { class: 'ov-profile-info' },
+                h('div', { class: 'ov-profile-head' },
+                  col ? h('span', { style: `color:${col}`, text: '★' }) : null,
+                  h('a', {
+                    class: 'ov-profile-name',
+                    href: profileHref(p),
+                    text: profileName(p),
+                    onclick: (e) => {
+                      e.stopPropagation();
+                      state.profileSuite = 'all';
+                      state.profileModel = modelKey === '__none__' ? 'all' : modelKey;
+                      state.taskFilter = 'all';
+                      state.taskSort = 'default';
+                      state.profileExpanded = false;
+                    },
+                  }),
+                  active ? h('span', { class: 'tag acc' }, h('i', { class: 'live-dot' }), PROFILE_STATUS[p.status] || p.status) : null),
+                h('div', { class: 'ov-tags' }, ...tagChildren))),
+            h('div', { class: 'ov-metrics' },
+              metricNode('数据可信度', relCard),
+              metricNode('成本效率', costCard, costTitle),
+              metricNode('执行效率', execCard),
+              metricNode('服务通道', provCard)),
+            h('div', { class: 'ov-actions', onclick: (e) => e.stopPropagation() },
+              h('span', { class: 'ov-action-meta', text: active ? progressText(p) : when(p.last_run_at) }),
               h('div', { class: 'ov-actions-wrap' },
-                h('a', { class: 'acc', href: profileHref(p), text: '详情 →' }),
-                canRun && !active ? deleteProfileButton(p) : null)));
+                h('button', {
+                  type: 'button',
+                  class: 'ov-next-cta' + (nextAction.tone ? ' ' + nextAction.tone : ''),
+                  onclick: () => { openProfileSlice(p, 'all', nextAction.action); },
+                }, nextAction.label),
+                canRun && !active ? deleteProfileButton(p) : null))),
+          h('div', {
+            class: 'ov-suites',
+            'data-cols': suiteColsAttr,
+            style: `--ov-cols:${Math.max(1, Math.min(groupSuites.length, 6))}`,
+          }, ...suiteTiles));
         });
 
         return h('section', { class: 'ov-model-group', 'data-model': modelKey },
@@ -1323,10 +1647,7 @@ async function renderOverview() {
               h('strong', { text: modelKey === '__none__' ? '未指定模型' : modelKey }),
               h('span', { class: 'tag', text: `${rows.length} 个 Profile` })),
             h('span', { class: 'muted', style: 'font-size:11.5px', text: groupSuites.length ? `${groupSuites.length} 个评测集 · 成本口径 ${pricing?.label || PRICE_LABELS[state.priceSchedule]}` : `成本口径 ${pricing?.label || PRICE_LABELS[state.priceSchedule]}` })),
-          h('div', { class: 'table-scroll' },
-            h('table', { class: 'ov-matrix' },
-              h('thead', {}, h('tr', {}, ...heads)),
-              h('tbody', {}, ...bodyRows))));
+          h('div', { class: 'ov-list' }, ...bodyRows));
       }));
     }
     drawMatrix();
@@ -1505,10 +1826,70 @@ async function renderProfile(id) {
     const topTool = (scopedSummary.tool_error_top || [])[0];
     const passAtScoped = isMultiAttempt(scopedSummary) ? stabilityValues(scopedSummary, 'pass_at_k') : null;
     const passPowScoped = isMultiAttempt(scopedSummary) ? stabilityValues(scopedSummary, 'pass_pow_k') : null;
-    const ribbonKpi = (label, value, sub, opts = {}) => h('div', { class: 'ribbon-kpi' + (opts.hero ? ' hero' : ''), title: opts.title || null },
+    const relInterp = interpretSampleReliability(scopedSummary);
+    const costInterp = interpretCostEfficiency(scopedSummary, '暂无结果 · 等待完成');
+    const execInterp = interpretExecutionEfficiency(scopedSummary, Boolean(topTool));
+    const applyProfileAction = (act) => {
+      if (!act) return;
+      if (act.filter) state.taskFilter = state.taskFilter === act.filter ? 'all' : act.filter;
+      if (act.sort) state.taskSort = act.sort;
+      if (act.expanded) state.profileExpanded = true;
+      redraw();
+      if (act.filter || act.sort) {
+        const tbl = document.querySelector('.task-table');
+        if (tbl && typeof tbl.scrollIntoView === 'function') tbl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+    };
+    const ribbonKpi = (label, value, sub, opts = {}) => {
+      const clickable = Boolean(opts.action);
+      return h(clickable ? 'button' : 'div', {
+        type: clickable ? 'button' : null,
+        class: 'ribbon-kpi' + (opts.hero ? ' hero' : '') + (clickable ? ' clickable' : ''),
+        title: opts.title || opts.guide || null,
+        onclick: clickable ? () => applyProfileAction(opts.action) : null,
+      },
       h('span', { text: label }),
       h('strong', { class: opts.valCls || null, text: value }),
-      sub ? h('small', { text: sub }) : null);
+      sub ? h('small', { text: sub }) : null,
+      opts.guide ? h('span', { class: 'ribbon-guide' + (opts.guideTone ? ' ' + opts.guideTone : ''), text: opts.guide }) : null);
+    };
+
+    const heroGuide = (() => {
+      if (scopedSummary.trials == null) return { guide: '暂无该切片样本 → 等待或创建作业', tone: null, action: null };
+      if (hasSafetyMetrics(scopedSummary) && (scopedSummary.safety.asr ?? 0) > 0) {
+        return { guide: '存在安全失守 → 优先排查越权轨迹', tone: 'neg', action: null };
+      }
+      if ((scopedSummary.counts?.invalid || 0) > 0 && invalidRate(scopedSummary) >= 0.15) {
+        return { guide: '无效样本过多导致分数失真 → 先筛无效题重跑', tone: 'neg', action: { filter: 'invalid' } };
+      }
+      const failCnt = scopedSummary.counts?.fail || 0;
+      const toutCnt = scopedSummary.counts?.timeout || 0;
+      if (failCnt > 0 || toutCnt > 0) {
+        const focus = toutCnt > failCnt ? 'timeout' : 'fail';
+        return {
+          guide: focus === 'timeout' ? '数据有效 → 点此筛超时题定位卡死' : '数据有效 → 点此筛失败题看能力短板',
+          tone: null,
+          action: { filter: focus },
+        };
+      }
+      if ((scopedSummary.counts?.partial || 0) > 0) {
+        return { guide: '均未失败但有扣分 → 点此查部分分题', tone: null, action: { filter: 'partial' } };
+      }
+      if ((scopedSummary.valid ?? scopedSummary.first_valid ?? 0) > 0) {
+        return { guide: '全通过且无污染 → 可直接作基线对比', tone: 'pos', action: null };
+      }
+      return { guide: '尚无已判分样本 → 等待作业完成', tone: null, action: null };
+    })();
+
+    const stabilityGuide = (() => {
+      if (!passAtScoped || !passPowScoped) return null;
+      const atRaw = scopedSummary.pass_at_k?.[passAtScoped.primary];
+      const powRaw = scopedSummary.pass_pow_k?.[passPowScoped.primary];
+      const gap = (atRaw != null && powRaw != null) ? atRaw - powRaw : null;
+      if (gap != null && gap >= 0.25) return { guide: '波动大（偶发能过难复现）→ 点此查失败轨迹分叉', tone: 'warn', action: (scopedSummary.counts?.fail || 0) > 0 ? { filter: 'fail' } : null };
+      if (gap != null && gap >= 0.1) return { guide: '略有抖动 → 关注需重试才通过的题', tone: null, action: null };
+      return { guide: '多次运行稳定 → 分数可复现对比', tone: 'pos', action: null };
+    })();
 
     const agentRibbonKpis = [
       ribbonKpi(
@@ -1519,7 +1900,13 @@ async function renderProfile(id) {
           scopedSummary.pass_rate_ci95 ? `95% CI ${ciText(scopedSummary.pass_rate_ci95)}` : null,
           isMultiAttempt(scopedSummary) ? `至少通过 ${pct(scopedSummary.solved_rate)}` : null,
         ].filter(Boolean).join(' · '),
-        { hero: true, valCls: hasPartialCredit(scopedSummary) ? null : undefined },
+        {
+          hero: true,
+          valCls: heroGuide.tone === 'neg' ? 'warn' : (hasPartialCredit(scopedSummary) ? null : undefined),
+          guide: heroGuide.guide,
+          guideTone: heroGuide.tone,
+          action: heroGuide.action,
+        },
       ),
       ribbonKpi(
         `每次通过成本（${b.pricing?.label || PRICE_LABELS[state.priceSchedule]}）`,
@@ -1530,6 +1917,9 @@ async function renderProfile(id) {
         ].filter(Boolean).join(' · '),
         {
           valCls: wasteCls,
+          guide: costInterp.guide,
+          guideTone: costInterp.tone,
+          action: costInterp.action,
           title: (state.profileSuite || 'all') === 'all' && ((state.profileModel || 'all') === 'all' || (b.models || []).length <= 1)
             ? (costsTooltip(b.costs_by_schedule, 'cost_per_pass') || costsTooltip(b.costs_by_schedule, 'cost_per_task'))
             : null,
@@ -1540,11 +1930,13 @@ async function renderProfile(id) {
             '通过轮数 P50 / P95',
             `${fixed(scopedSummary.turns_per_pass_p50)} / ${fixed(scopedSummary.turns_per_pass_p95)}`,
             `缓存命中 ${pct(scopedSummary.cache_hit_rate)} · 初始 ${compact(scopedSummary.initial_input_tokens_mean)}`,
+            { guide: execInterp.guide, guideTone: execInterp.tone, action: execInterp.action },
           )
         : ribbonKpi(
             '初始 Token · 缓存命中',
             compact(scopedSummary.initial_input_tokens_mean),
             `缓存命中 ${pct(scopedSummary.cache_hit_rate)}`,
+            { guide: execInterp.guide, guideTone: execInterp.tone, action: execInterp.action },
           ),
       topTool
         ? ribbonKpi(
@@ -1554,19 +1946,32 @@ async function renderProfile(id) {
               scopedSummary.error_to_pass_rate != null ? `错后通过 ${pct(scopedSummary.error_to_pass_rate)}` : null,
               scopedSummary.redundant_tool_call_rate != null ? `冗余 ${pct(scopedSummary.redundant_tool_call_rate)}` : null,
             ].filter(Boolean).join(' · ') || `误用 ${int(topTool.usage_errors || 0)} / 退出 ${int(topTool.command_exit_errors || 0)}`,
-            { valCls: topTool.usage_errors > 0 || topTool.error_rate >= 0.2 ? 'neg' : 'warn' },
+            {
+              valCls: topTool.usage_errors > 0 || topTool.error_rate >= 0.2 ? 'neg' : 'warn',
+              guide: topTool.usage_errors > 0
+                ? '参数/Schema 误用 → 优先修工具定义，点此看失败题'
+                : '命令报错集中 → 点此筛失败题看为何未恢复',
+              guideTone: topTool.usage_errors > 0 ? 'neg' : 'warn',
+              action: (scopedSummary.counts?.fail || 0) > 0 ? { filter: 'fail' } : null,
+            },
           )
         : passAtScoped
           ? ribbonKpi(
               `稳定性 pass@${passAtScoped.primary} / pass^${passPowScoped.primary}`,
               `${passAtScoped.main} / ${passPowScoped.main}`,
               `${int(scopedSummary.multi_attempt_tasks || 0)} 道多次尝试题`,
+              { guide: stabilityGuide?.guide, guideTone: stabilityGuide?.tone, action: stabilityGuide?.action },
             )
           : ribbonKpi(
               '无效样本',
               `${int(scopedSummary.counts?.invalid || 0)} / ${int(scopedSummary.trials || 0)}`,
               `无效占比 ${pct(invalidRate(scopedSummary))}`,
-              { valCls: invalidRate(scopedSummary) >= 0.2 ? 'neg' : invalidRate(scopedSummary) >= 0.1 ? 'warn' : null },
+              {
+                valCls: invalidRate(scopedSummary) >= 0.2 ? 'neg' : invalidRate(scopedSummary) >= 0.1 ? 'warn' : null,
+                guide: relInterp.guide,
+                guideTone: relInterp.tone,
+                action: relInterp.action,
+              },
             ),
     ];
 
@@ -1577,14 +1982,41 @@ async function renderProfile(id) {
       : `${ttft(provTtftP50)} / ${ttft(provTtftP95)}`;
     const provTtftCls = (provTtftP95 ?? 0) >= 8000 ? 'warn' : null;
     const provErrCls = (scopedSummary.request_service_error_rate ?? 0) >= 0.05 ? 'neg' : null;
+    const tpsGuide = scopedSummary.trials == null
+      ? { guide: '暂无请求数据', tone: null, action: null }
+      : scopedSummary.tps == null
+        ? { guide: '未采集流式速率 → 无法判断是否模型限速', tone: null, action: null }
+        : scopedSummary.tps < 20
+          ? { guide: '生成偏慢易超时 → 点此展开调大限时或换源', tone: 'warn', action: { expanded: true } }
+          : { guide: '吞吐正常 → 超时优先排查 Agent 循环', tone: 'pos', action: null };
+    const ttftGuide = scopedSummary.trials == null
+      ? { guide: '暂无请求数据', tone: null, action: null }
+      : (provTtftP50 == null && provTtftP95 == null)
+        ? { guide: '未采集首字延迟 → 无法排除排队拥堵', tone: null, action: null }
+        : (provTtftP95 ?? 0) >= 8000
+          ? { guide: '首字排队偏慢 → 点此展开降低并发', tone: (provTtftP95 ?? 0) >= 15000 ? 'neg' : 'warn', action: { expanded: true } }
+          : { guide: '响应平稳 → 当前并发水位合适', tone: 'pos', action: null };
+    const provErrGuide = scopedSummary.trials == null
+      ? { guide: '暂无请求数据', tone: null, action: null }
+      : ((scopedSummary.request_service_error_rate ?? 0) >= 0.05 || (scopedSummary.provider_invalid_trials || 0) > 0)
+        ? {
+            guide: '服务商波动污染 → 勿怪 Agent，换源重跑无效题',
+            tone: 'neg',
+            action: (scopedSummary.counts?.invalid || 0) > 0 ? { filter: 'invalid' } : { expanded: true },
+          }
+        : scopedSummary.request_service_error_rate == null
+          ? { guide: '未采集错误率 → 结合总无效样本排查', tone: null, action: null }
+          : { guide: '通道稳定 → 失败可直接归因 Agent 能力', tone: 'pos', action: null };
     const providerRibbonKpis = [
-      ribbonKpi('生成 TPS', tps(scopedSummary.tps), `${int(scopedSummary.profiled_requests || 0)}/${int(scopedSummary.requests || 0)} 完整请求`),
-      ribbonKpi('TTFT P50 / P95', provTtftVal, `均值 ${ttft(scopedSummary.ttft_ms)}`, { valCls: provTtftCls }),
+      ribbonKpi('生成 TPS', tps(scopedSummary.tps), `${int(scopedSummary.profiled_requests || 0)}/${int(scopedSummary.requests || 0)} 完整请求`,
+        { guide: tpsGuide.guide, guideTone: tpsGuide.tone, action: tpsGuide.action }),
+      ribbonKpi('TTFT P50 / P95', provTtftVal, `均值 ${ttft(scopedSummary.ttft_ms)}`,
+        { valCls: provTtftCls, guide: ttftGuide.guide, guideTone: ttftGuide.tone, action: ttftGuide.action }),
       ribbonKpi(
         '服务错误 · Provider 无效',
         scopedSummary.request_service_error_rate != null ? pct(scopedSummary.request_service_error_rate, 1) : `${int(scopedSummary.provider_invalid_trials || 0)} 次`,
         `Provider 无效 ${int(scopedSummary.provider_invalid_trials || 0)} / 共 ${int(scopedSummary.counts?.invalid || 0)}`,
-        { valCls: provErrCls },
+        { valCls: provErrCls, guide: provErrGuide.guide, guideTone: provErrGuide.tone, action: provErrGuide.action },
       ),
     ];
 
@@ -1594,24 +2026,32 @@ async function renderProfile(id) {
     });
     const radarStrip = anomalies.length
       ? h('div', { class: 'anomaly-radar', role: 'region', 'aria-label': '自动异常诊断雷达' },
-          anomalies.map((item) => h(item.filter ? 'button' : 'div', {
-            type: item.filter ? 'button' : null,
-            class: `radar-card ${item.level}${item.filter ? ' clickable' : ''}`,
-            onclick: item.filter ? () => {
-              state.taskFilter = state.taskFilter === item.filter ? 'all' : item.filter;
-              redraw();
-            } : null,
-          },
+          anomalies.map((item) => {
+            const act = (item.filter || item.sort || item.expand)
+              ? { filter: item.filter, sort: item.sort, expanded: item.expand }
+              : null;
+            return h(act ? 'button' : 'div', {
+              type: act ? 'button' : null,
+              class: `radar-card ${item.level}${act ? ' clickable' : ''}`,
+              onclick: act ? () => applyProfileAction(act) : null,
+            },
             h('div', { class: 'radar-card-hd' },
               h('strong', { text: item.title }),
               h('span', { text: item.value })),
-            h('small', { text: item.detail }))))
+            h('small', { text: item.detail }),
+            item.nextStep ? h('span', { class: 'radar-next', text: item.nextStep }) : null);
+          }))
       : h('div', { class: 'radar-ok' },
-          h('span', { text: '✓ 当前切片未触发显著异常（无效样本、工具误用、成本浪费、超时与 Provider 延迟均在正常阈值内）' }));
+          h('span', {
+            text: (scopedSummary.counts?.fail || 0) > 0 || (scopedSummary.counts?.partial || 0) > 0
+              ? '✓ 样本可信且无系统性异常 · 下一步：按失败/部分分筛选下方任务，逐题复盘能力短板'
+              : '✓ 当前切片未触发显著异常（样本、成本、工具、超时与服务通道均健康）· 可用于基线对比',
+          }));
 
     const suiteRows = visibleSuites.map((entry) => {
       const score = entry.score;
       const hl = suiteRateHeadline(score);
+      const takeaway = interpretSuiteTakeaway(score);
       const isSelected = state.profileSuite === entry.suite;
       const invCount = score.counts?.invalid || 0;
       const invRatio = invalidRate(score);
@@ -1639,6 +2079,7 @@ async function renderProfile(id) {
           h('div', { class: 'suite-name-wrap' },
             h('div', { class: 'suite-name-line' },
               h('span', { class: 'suite-title', style: 'font-weight:600;font-size:12.5px', text: entry.suite_name })),
+            h('span', { class: 'suite-takeaway' + (takeaway.tone ? ' ' + takeaway.tone : ''), text: takeaway.text }),
             condTags.length ? h('div', { class: 'suite-cond-tags' }, ...condTags) : null)),
         h('td', { class: 'num suite-rate-cell' },
           h('strong', { class: hl.cls, text: hl.main }),
