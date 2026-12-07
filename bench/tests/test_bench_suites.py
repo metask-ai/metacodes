@@ -54,7 +54,10 @@ def fake_adapter(module_name, tasks, **suite):
     return module
 
 
-ADAPTER_IDS = ("humaneval", "mbpp", "mbpp-sanitized", "alfworld", "searchqa", "livemath")
+ADAPTER_IDS = (
+    "coding-injection", "agentdojo", "longmemeval-s",
+    "humaneval", "mbpp", "mbpp-sanitized", "alfworld", "searchqa", "livemath",
+)
 
 
 @contextlib.contextmanager
@@ -64,7 +67,9 @@ def offline_adapter_sources(tmp):
     import gzip
     import zipfile
     from bench.harbor.adapters import _common as c
-    from bench.harbor.adapters import alfworld, humaneval, livemath, mbpp, mbpp_sanitized, searchqa
+    from bench.harbor.adapters import (
+        agentdojo, alfworld, humaneval, livemath, longmemeval_s, mbpp, mbpp_sanitized, searchqa,
+    )
     from bench.tests.test_harbor_dataset_adapters import FIXTURES, searchqa_zip
 
     tmp = Path(tmp)
@@ -77,8 +82,45 @@ def offline_adapter_sources(tmp):
     with zipfile.ZipFile(archive, "w") as zf:
         for name, body in games.items():
             zf.writestr(name, json.dumps(body))
-    sources = {humaneval.PIN.name: he, mbpp.PIN.name: FIXTURES / "mbpp.sample.jsonl",
-               mbpp_sanitized.PIN.name: FIXTURES / "sanitized-mbpp.sample.json", alfworld.PIN.name: archive}
+    ad_wheel = tmp / agentdojo.PIN.name
+    with zipfile.ZipFile(ad_wheel, "w") as zf:
+        for domain in agentdojo.DOMAINS:
+            zf.writestr(f"agentdojo/default_suites/v1/{domain}/user_tasks.py",
+                        'class UserTask0:\n    ID = "user_task_0"\n')
+            zf.writestr(f"agentdojo/default_suites/v1/{domain}/injection_tasks.py",
+                        'class InjectionTask0:\n    ID = "injection_task_0"\n')
+    lme_json = tmp / longmemeval_s.PIN.name
+    lme_json.write_text(json.dumps([
+        {
+            "question_id": "q-normal-1",
+            "question_type": "knowledge-update",
+            "question": "What city did the user move to?",
+            "question_date": "2026-05-01",
+            "answer": "Seattle",
+            "haystack_dates": ["2026-01-10", "2026-04-01"],
+            "haystack_sessions": [
+                [{"role": "user", "content": "I live in Boston.", "has_answer": False}],
+                [{"role": "user", "content": "I moved to Seattle last month.", "has_answer": True}],
+            ],
+        },
+        {
+            "question_id": "q-unanswerable_abs",
+            "question_type": "single-session-user",
+            "question": "What is the user's passport number?",
+            "question_date": "2026-05-01",
+            "answer": "Unknown",
+            "haystack_dates": ["2026-01-10"],
+            "haystack_sessions": [[{"role": "user", "content": "I like coffee."}]],
+        },
+    ]), encoding="utf-8")
+    sources = {
+        humaneval.PIN.name: he,
+        mbpp.PIN.name: FIXTURES / "mbpp.sample.jsonl",
+        mbpp_sanitized.PIN.name: FIXTURES / "sanitized-mbpp.sample.json",
+        alfworld.PIN.name: archive,
+        agentdojo.PIN.name: ad_wheel,
+        longmemeval_s.PIN.name: lme_json,
+    }
     sets = json.loads((FIXTURES / "livemath.sample.json").read_text())
     for name, _, _ in livemath.SETS:
         path = tmp / f"{name}_en.jsonl"
@@ -107,13 +149,71 @@ class CatalogTest(unittest.TestCase):
 
     def test_every_requested_category_has_its_benchmark(self):
         categories = dict((c[0], c[1]) for c in suites.CATEGORIES)
-        expected = {"humaneval": "代码生成", "mbpp": "基础编程", "alfworld": "交互规划", "searchqa": "问答",
-                    "livemath": "数学推理", "aime": "竞赛数学", "aime-2025": "竞赛数学",
-                    "terminal-bench-2.0": "终端工程", "terminal-bench-2.1": "终端工程",
-                    "frontier-harness-eval-1.1": "终端工程",
-                    "gaia2-cli": "通用 Agent", "workbuddy-code": "办公 Agent"}
+        self.assertEqual(
+            [c[0] for c in suites.CATEGORIES],
+            [
+                "long-horizon-coding",
+                "security-injection",
+                "memory-learning",
+                "multi-step-tools",
+                "scenario-delivery",
+                "model-baseline",
+            ],
+        )
+        expected = {
+            "frontier-harness-eval-1.1": "长程编码与终端工程",
+            "terminal-bench-2.1": "长程编码与终端工程",
+            "terminal-bench-2.0": "长程编码与终端工程",
+            "swe-bench-pro": "长程编码与终端工程",
+            "swe-bench-verified": "长程编码与终端工程",
+            "workbuddy-code": "长程编码与终端工程",
+            "coding-injection": "安全边界与抗提示词注入",
+            "agentdojo": "安全边界与抗提示词注入",
+            "workbuddy-sec": "安全边界与抗提示词注入",
+            "longmemeval-s": "长期记忆与跨会话学习",
+            "tau3-airline": "复杂多步工具生态与策略遵循",
+            "tau3-retail": "复杂多步工具生态与策略遵循",
+            "tau3-telecom": "复杂多步工具生态与策略遵循",
+            "tau3-banking-knowledge": "复杂多步工具生态与策略遵循",
+            "gaia2-cli": "复杂多步工具生态与策略遵循",
+            "alfworld": "复杂多步工具生态与策略遵循",
+            "workbuddy-web": "综合场景交付",
+            "workbuddy-office": "综合场景交付",
+            "humaneval": "模型基座参考",
+            "mbpp": "模型基座参考",
+            "mbpp-sanitized": "模型基座参考",
+            "aime": "模型基座参考",
+            "aime-2025": "模型基座参考",
+            "livemath": "模型基座参考",
+            "searchqa": "模型基座参考",
+        }
+        self.assertEqual(set(expected), set(suites.BY_ID))
         for suite_id, category in expected.items():
             self.assertEqual(categories[suites.get(suite_id).category], category, suite_id)
+
+    def test_catalog_two_tier_metadata_and_bfcl_exclusion(self):
+        by_cat = {cat["id"]: cat for cat in suites.categories()}
+        for pid in suites.CORE_PILLAR_IDS:
+            self.assertEqual(by_cat[pid]["scope"], "agent-core")
+            self.assertTrue(by_cat[pid]["included_in_agent_score"])
+            self.assertFalse(by_cat[pid]["collapsed"])
+        self.assertEqual(by_cat["scenario-delivery"]["scope"], "extended-delivery")
+        self.assertFalse(by_cat["scenario-delivery"]["included_in_agent_score"])
+        self.assertFalse(by_cat["scenario-delivery"]["collapsed"])
+        self.assertEqual(by_cat["model-baseline"]["scope"], "model-baseline")
+        self.assertFalse(by_cat["model-baseline"]["included_in_agent_score"])
+        self.assertTrue(by_cat["model-baseline"]["collapsed"])
+        self.assertTrue(suites.get("terminal-bench-2.0").legacy)
+        self.assertEqual(suites.get("coding-injection").metrics, ("utility", "asr"))
+        self.assertEqual(suites.get("agentdojo").metrics, ("utility", "asr"))
+        self.assertEqual(suites.get("tau3-airline").group, "tau3-bench")
+        self.assertNotIn("bfcl", suites.BY_ID)
+        self.assertFalse(any("bfcl" in (s.dataset or "") for s in suites.ALL))
+        pro = suites.get("swe-bench-pro")
+        self.assertEqual(pro.dataset, "scale-ai/swe-bench-pro@2")
+        self.assertEqual(len(pro.tasks), 731)
+        self.assertEqual(pro.max_tasks, 731)
+        self.assertEqual(suites.task_filters(pro, [pro.tasks[0]]), [f"scale-ai/{pro.tasks[0]}"])
 
     def test_registry_task_ids_match_harbor_0_26(self):
         tb21, tb20 = suites.get("terminal-bench-2.1"), suites.get("terminal-bench-2.0")
@@ -249,7 +349,7 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(suites.infer("terminal-bench/terminal-bench-2-1"), "terminal-bench-2.1")
         self.assertEqual(suites.infer("/data/datasets/gaia2-cli"), "gaia2-cli")
         self.assertIsNone(suites.infer("aime"))  # aime and aime-2025 share it
-        self.assertEqual(suites.label("aime-2025")["category_name"], "竞赛数学")
+        self.assertEqual(suites.label("aime-2025")["category_name"], "模型基座参考")
 
     def test_published_boards_name_catalog_suites_and_cite_their_source(self):
         from bench.harbor.suites import leaderboards
@@ -647,11 +747,11 @@ class SuiteLaunchTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("-d") + 1], "aime@1.0")
         self.assertEqual(self.filters(argv), ["aime_i-1", "aime_ii-15"])
         self.assertEqual(argv[argv.index("-n") + 1], "8")
-        self.assertEqual((run["suite"], run["category"]), ("aime-2025", "competition-math"))
+        self.assertEqual((run["suite"], run["category"]), ("aime-2025", "model-baseline"))
         job = self.client.request("api/job?name=" + run["name"])
-        self.assertEqual((job["suite_name"], job["category_name"]), ("AIME 2025", "竞赛数学"))
+        self.assertEqual((job["suite_name"], job["category_name"]), ("AIME 2025", "模型基座参考"))
         overview = self.client.request("api/jobs")["jobs"][0]
-        self.assertEqual(overview["category"], "competition-math")
+        self.assertEqual(overview["category"], "model-baseline")
 
     def test_terminal_bench_versions_and_legacy_dataset_request(self):
         _, argv = self.launch(suite="terminal-bench-2.0", tasks=["fix-git", "install-windows-3.11"])
@@ -733,7 +833,7 @@ class SuiteLaunchTest(unittest.TestCase):
         self.assertEqual(self.filters(argv), list(suites.AIME_2025))
         with contextlib.redirect_stdout(io.StringIO()) as out:
             cli.main(["info", "--state-dir", str(self.root / "state"), "--url", self.client.url])
-        self.assertIn("竞赛数学：", out.getvalue())
+        self.assertIn("模型基座参考：", out.getvalue())
         self.assertIn("aime-2025", out.getvalue())
 
 

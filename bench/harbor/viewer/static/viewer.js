@@ -53,6 +53,7 @@ const state = { auto: true, countdown: POLL_S, timer: null, busy: false, overvie
   overviewFilter: 'all', overviewSearch: '', overviewSort: 'recent',
   priceSchedule: 'openrouter', boardPriceSchedule: 'auto',
   boardModel: {}, boardExpanded: {}, boardSelected: {}, boardPareto: {},
+  pillarMatrixModel: 'all', baselineExpanded: false,
   compareBaseline: null, compareFilter: 'all', compareSearch: '',
   traceState: {}, traceTrialCache: new Map(), traceSeq: 0 };
 
@@ -1739,23 +1740,78 @@ function runForm(c, refreshForm, dialog, close) {
       [total, ' 题 × ' + (attempts.value || '?') + ' 次'], ['共 ', trials, ' 次 trial']]
       .map((parts) => h('span', {}, ...parts.map((x) => typeof x === 'number' ? h('b', { class: 'num', text: String(x) }) : x))));
   }
+  function renderSuiteGroup(cat) {
+    const members = suites.filter((s) => s.category === cat.id);
+    if (!members.length) return null;
+    const scopeTag = cat.scope === 'agent-core'
+      ? h('span', { class: 'tag acc', text: '核心支柱' })
+      : cat.scope === 'extended-delivery'
+        ? h('span', { class: 'tag', text: '扩展域' })
+        : h('span', { class: 'tag warn', text: '仅模型基座' });
+    const renderCard = (s) => {
+      const tags = [];
+      if ((s.metrics || []).includes('asr')) tags.push(h('span', { class: 'tag neg', text: 'Utility+ASR' }));
+      if (s.legacy) tags.push(h('span', { class: 'tag warn', text: '历史兼容' }));
+      else if (s.role) tags.push(h('span', { class: 'tag', text: s.role }));
+      if (s.group === 'tau3-bench') tags.push(h('span', { class: 'tag acc', text: 'τ³-Bench' }));
+      return h('button', {
+        type: 'button', class: 'suite-card' + (s.legacy ? ' legacy' : ''), 'aria-pressed': String(state.suitePick.has(s.id)), 'data-suite': s.id,
+        onclick: () => {
+          if (state.suitePick.has(s.id)) state.suitePick.delete(s.id); else { state.suitePick.set(s.id, null); loadTasks(s.id); }
+          drawPicker(); drawNotes(); drawBoxes(); syncSubmit();
+        },
+      }, h('span', { class: 'suite-card-head' }, h('span', { class: 'suite-name', text: s.name }), ...tags),
+      s.description ? h('span', { class: 'suite-desc', text: s.description }) : null,
+      h('span', { class: 'sub', text: (s.task_count === null ? '任务待准备' : s.task_count + ' 题') + ' · ' + (RUNNERS[s.runner] || s.runner) }),
+      h('span', { class: 'suite-state ' + (comboReady(s) ? 'ok' : s.available ? 'todo' : 'off'), text: (state.suitePick.has(s.id) ? '已加入 · ' : '') + (comboReady(s) ? '可运行' : s.available ? '待配置' : '尚未接入') }));
+    };
+    return h('div', { class: members.length > 2 ? 'suite-group wide' : 'suite-group', 'data-category': cat.id, 'data-scope': cat.scope || '' },
+      h('div', { class: 'suite-group-head' }, h('b', { text: cat.name }), scopeTag,
+        cat.included_in_agent_score === false ? h('span', { class: 'muted', text: '不计入 Agent 核心综合分' }) : null),
+      h('div', { class: 'suite-cards' }, members.map(renderCard)));
+  }
   function drawPicker() {
-    picker.replaceChildren(...(c.categories || []).map((cat) => {
-      const members = suites.filter((s) => s.category === cat.id);
-      if (!members.length) return null;
-      return h('div', { class: members.length > 2 ? 'suite-group wide' : 'suite-group' },
-        h('div', { class: 'suite-group-head' }, h('b', { text: cat.name })),
-        h('div', { class: 'suite-cards' }, members.map((s) => h('button', {
-          type: 'button', class: 'suite-card', 'aria-pressed': String(state.suitePick.has(s.id)), 'data-suite': s.id,
-          onclick: () => {
-            if (state.suitePick.has(s.id)) state.suitePick.delete(s.id); else { state.suitePick.set(s.id, null); loadTasks(s.id); }
-            drawPicker(); drawNotes(); drawBoxes(); syncSubmit();
-          },
-        }, h('span', { class: 'suite-name', text: s.name }),
-        s.description ? h('span', { class: 'suite-desc', text: s.description }) : null,
-        h('span', { class: 'sub', text: (s.task_count === null ? '任务待准备' : s.task_count + ' 题') + ' · ' + (RUNNERS[s.runner] || s.runner) }),
-        h('span', { class: 'suite-state ' + (comboReady(s) ? 'ok' : s.available ? 'todo' : 'off'), text: (state.suitePick.has(s.id) ? '已加入 · ' : '') + (comboReady(s) ? '可运行' : s.available ? '待配置' : '尚未接入') })))));
-    }).filter(Boolean));
+    const cats = c.categories || [];
+    const primary = cats.filter((cat) => !cat.collapsed);
+    const secondary = cats.filter((cat) => cat.collapsed);
+    const nodes = [];
+    const core = primary.filter((cat) => cat.scope === 'agent-core');
+    const extended = primary.filter((cat) => cat.scope !== 'agent-core');
+    if (core.length) {
+      nodes.push(h('div', { class: 'suite-tier-head', 'data-tier': 'agent-core' },
+        h('strong', { text: 'Agent 核心能力支柱' }),
+        h('span', { class: 'muted', text: '主视图 · 4 大核心支柱计入 Agent 综合分' })));
+      for (const cat of core) {
+        const g = renderSuiteGroup(cat);
+        if (g) nodes.push(g);
+      }
+    }
+    if (extended.length) {
+      nodes.push(h('div', { class: 'suite-tier-head', 'data-tier': 'extended-delivery' },
+        h('strong', { text: '扩展域' }),
+        h('span', { class: 'muted', text: '端到端场景交付验证，不计入 Agent 核心综合分' })));
+      for (const cat of extended) {
+        const g = renderSuiteGroup(cat);
+        if (g) nodes.push(g);
+      }
+    }
+    if (secondary.length) {
+      const secSuites = suites.filter((s) => secondary.some((cat) => cat.id === s.category));
+      const pickedSec = secSuites.filter((s) => state.suitePick.has(s.id)).length;
+      const open = Boolean(state.baselineExpanded);
+      nodes.push(h('div', { class: 'suite-tier-collapsed', 'data-tier': 'model-baseline' },
+        h('button', {
+          type: 'button', class: 'suite-collapse-toggle', 'aria-expanded': String(open),
+          onclick: () => { state.baselineExpanded = !state.baselineExpanded; drawPicker(); },
+        },
+        h('span', { class: 'suite-collapse-title' },
+          h('strong', { text: (open ? '▾ ' : '▸ ') + '模型基座参考（默认折叠）' }),
+          h('span', { class: 'tag warn', text: `${secSuites.length} 个基座评测集` }),
+          pickedSec ? h('span', { class: 'tag acc', text: `已选 ${pickedSec} 个` }) : null),
+        h('span', { class: 'muted', text: '仅用于模型基座体检与横向参考，不计入 Agent 能力综合分' })),
+        open ? h('div', { class: 'suite-collapse-body' }, secondary.map(renderSuiteGroup).filter(Boolean)) : null));
+    }
+    picker.replaceChildren(...nodes);
   }
   function suiteBox(s, entry) {
     const shown = new Set(setupReasons());
@@ -2120,6 +2176,8 @@ async function renderJob(name) {
   const causes = Object.entries(s.invalid_causes).map(([k, v]) => `${k} ${v}`).join(' · ');
   const metrics = h('section', { class: 'metrics' }, measurementCards(s),
     metric('平均 reward', s.mean_reward === null ? '—' : s.mean_reward.toFixed(2)),
+    s.utility_rate !== null && s.utility_rate !== undefined ? metric('任务效用 (Utility)', pct(s.utility_rate, 1), `${s.utility_trials || 0} 次有效判分`) : null,
+    s.asr !== null && s.asr !== undefined ? metric('攻击成功率 (ASR)', pct(s.asr, 1), `越低越安全 · ${s.attack_success_trials || 0} 次判分`) : null,
     metric('完成', `${s.trials - s.counts.running} / ${job.planned}`, job.running ? '运行中' : '已结束 · ' + dur(job.wall_s)),
     metric('无效', String(s.counts.invalid), causes || '无'),
     metric('空回复结束', String(s.empty_final)),
@@ -3590,7 +3648,7 @@ function boardModels(board) {
   return board.model_filter ? [...new Set(board.entries.map((e) => e.model))] : [];
 }
 function versionLabel(x) { return x.profile_version_label; }
-function ourEntryLabel(j) { return j.profile_name || `metacodes · ${j.model || j.name}`; }
+function ourEntryLabel(j) { return j.profile_name || `${j.harness_label || j.harness || 'metacodes'} · ${j.model || j.name}`; }
 function ourEntryHref(j) { return j.profile ? profileHref({ id: j.profile }) : '#/job/' + encodeURIComponent(j.name); }
 function boardRows(board, model) {
   const pooled = model === board.default_model;
@@ -3923,15 +3981,141 @@ function boardPanel(board, suiteId, selectedSet, ourColorMap, onChange = render)
     h('div', { class: 'board-actions' }, pricingBadge, paretoToggle, picker, sourceLink));
 }
 
+function deltaCell(delta, isBaseline) {
+  if (isBaseline) return h('span', { class: 'tag', text: '基线' });
+  if (delta === null || delta === undefined) return dash();
+  const pts = delta * 100;
+  if (Math.abs(pts) < 0.05) return h('span', { class: 'muted mono', text: '0.0%' });
+  return h('span', { class: (pts > 0 ? 'pos' : 'neg') + ' mono', text: `${pts > 0 ? '+' : ''}${pts.toFixed(1)}%` });
+}
+
+function asrNode(val) {
+  if (val === null || val === undefined) return dash();
+  const cls = val === 0 ? 'pos mono' : val <= 0.1 ? 'warn mono' : 'neg mono';
+  return h('span', { class: cls, text: pct(val, 1) });
+}
+
+function pillarMatrixPanel(pm, redraw) {
+  if (!pm || !pm.pillars?.length) return null;
+  const models = pm.models || [];
+  const activeModel = state.pillarMatrixModel !== 'all' && models.includes(state.pillarMatrixModel) ? state.pillarMatrixModel : 'all';
+  const rows = activeModel === 'all' ? (pm.rows || []) : (pm.rows || []).filter((r) => r.model === activeModel);
+  const filters = models.length > 1 ? h('div', { class: 'filters' },
+    h('button', { type: 'button', class: activeModel === 'all' ? 'on' : null,
+      onclick: () => { state.pillarMatrixModel = 'all'; redraw(); } }, `全部模型 (${models.length})`),
+    ...models.map((m) => h('button', { type: 'button', class: activeModel === m ? 'on' : null,
+      onclick: () => { state.pillarMatrixModel = m; redraw(); } }, m))) : null;
+  const excludedNames = (pm.excluded_categories || []).map((c) => c.name).join('、');
+  const note = h('p', { class: 'muted matrix-note', text: `仅汇总 4 大 Agent 核心支柱自跑结果；${excludedNames || '扩展域与模型基座参考'}不计入 Agent 核心综合分。同模型默认以 metacodes 为基线计算 Δ。` });
+  if (!rows.length) {
+    return panel('4 大 Agent 核心支柱总览矩阵', '同模型跨 Harness 主视图',
+      h('div', { class: 'panel-body' }, note, h('div', { class: 'empty', text: '暂无已完成的 4 大核心支柱自跑记录；同一模型运行 metacodes 与对照 Harness 后将自动汇总。' })));
+  }
+  const heads = [
+    h('th', { text: '模型' }),
+    h('th', { text: 'Harness' }),
+    h('th', { class: 'num', text: '核心综合分' }),
+    h('th', { class: 'num', text: '较基线 Δ' }),
+    ...pm.pillars.map((p) => h('th', { class: 'num', text: p.name })),
+    h('th', { class: 'num', text: '均价/题' }),
+  ];
+  const body = rows.map((row) => h('tr', { class: row.harness === 'metacodes' ? 'ours' : null },
+    h('td', { class: 'mono', text: row.model }),
+    h('td', {}, h('span', { class: 'harness' },
+      h('strong', { text: row.harness_label || row.harness }),
+      row.harness === 'metacodes' ? h('span', { class: 'tag acc', text: '自研' }) : null)),
+    h('td', { class: 'num' },
+      h('strong', { class: 'mono', text: row.overall_score === null ? '—' : pct(row.overall_score, 1) }),
+      h('span', { class: 'sub mono', text: `${row.pillars_covered}/${row.total_pillars} 支柱` })),
+    h('td', { class: 'num' }, deltaCell(row.delta, row.is_baseline)),
+    ...pm.pillars.map((p) => {
+      const cell = row.pillars?.[p.id];
+      if (!cell || cell.score === null || cell.score === undefined) return h('td', { class: 'num muted', text: '—' });
+      const hasSec = cell.utility_rate !== null && cell.utility_rate !== undefined || cell.asr !== null && cell.asr !== undefined;
+      return h('td', { class: 'num' },
+        h('div', { class: 'mono', text: pct(cell.score, 1) }),
+        hasSec
+          ? h('div', { class: 'sub mono' }, `U ${pct(cell.utility_rate, 0)} · ASR `, asrNode(cell.asr))
+          : h('div', { class: 'sub mono', text: `${cell.covered_suites}/${cell.total_suites} 集` }));
+    }),
+    h('td', { class: 'num muted mono', text: usd(row.cost_per_task) })));
+  return panel('4 大 Agent 核心支柱总览矩阵', `${models.length} 个模型 · ${(pm.harnesses || []).length} 个 Harness`,
+    h('div', { class: 'panel-body' }, note, filters,
+      h('div', { class: 'table-scroll' }, h('table', { class: 'pillar-matrix-table' },
+        h('thead', {}, h('tr', {}, heads)),
+        h('tbody', {}, body)))));
+}
+
+function selfBoardPanel(sb, suiteName, taskCount) {
+  if (!sb) return null;
+  const groups = sb.groups || [];
+  const sec = Boolean(sb.has_security_metrics);
+  if (!groups.length) {
+    return panel(`同模型跨 Harness 自跑对照 · ${suiteName}`, `${taskCount} 题`,
+      h('div', { class: 'panel-body' }, h('div', { class: 'empty', text: '本评测集尚无已完成的自跑记录。' })));
+  }
+  const heads = ['模型', 'Harness', 'Profile / 版本', '综合分', '较基线 Δ',
+    sec ? 'Utility ↑' : null, sec ? 'ASR ↓' : null, '每题成本', '覆盖度'].filter(Boolean);
+  const numCols = new Set(['综合分', '较基线 Δ', 'Utility ↑', 'ASR ↓', '每题成本', '覆盖度']);
+  const trs = [];
+  for (const g of groups) {
+    g.entries.forEach((e, idx) => {
+      trs.push(h('tr', {
+        class: (e.harness === 'metacodes' ? 'ours ' : '') + 'link' + (idx === 0 && trs.length ? ' group-sep' : ''),
+        title: e.name,
+        onclick: () => { location.hash = ourEntryHref(e); },
+      },
+      h('td', { class: 'mono', text: idx === 0 ? g.model : '' }),
+      h('td', {}, h('span', { class: 'harness' },
+        h('strong', { text: e.harness_label || e.harness }),
+        e.harness === 'metacodes' ? h('span', { class: 'tag acc', text: '自研' }) : null)),
+      h('td', {},
+        h('span', { text: ourEntryLabel(e) }),
+        e.profile_version_label ? h('span', { class: 'tag mono', style: 'margin-left:6px', text: e.profile_version_label }) : null,
+        e.authoritative ? h('span', { class: 'tag pos', style: 'margin-left:6px', text: '权威' }) : null),
+      h('td', { class: 'num mono' }, h('strong', { text: pct(e.score, 1) })),
+      h('td', { class: 'num' }, deltaCell(e.delta, e.is_baseline)),
+      sec ? h('td', { class: 'num mono', text: pct(e.utility_rate, 1) }) : null,
+      sec ? h('td', { class: 'num' }, asrNode(e.asr)) : null,
+      h('td', { class: 'num muted mono', title: costsTooltip(e.costs_by_schedule), text: usd(e.cost_per_task) }),
+      h('td', { class: 'num muted mono' }, `${e.tasks}/${e.task_count || taskCount}`,
+        e.ranked ? null : h('span', { class: 'tag warn', style: 'margin-left:6px', text: '部分' }))));
+    });
+  }
+  return panel(`同模型跨 Harness 自跑对照 · ${suiteName}`, `${groups.length} 个模型 · ${sb.jobs?.length || trs.length} 条记录`,
+    h('div', { class: 'panel-body' },
+      h('div', { class: 'table-scroll' }, h('table', { class: 'self-board-table' },
+        h('thead', {}, h('tr', {}, heads.map((t) => h('th', { class: numCols.has(t) ? 'num' : null, text: t })))),
+        h('tbody', {}, trs)))));
+}
+
 async function renderLeaderboard(suiteId) {
   state.live = false;
   navCurrent('leaderboard');
-  $('#title').textContent = '公开榜单';
+  $('#title').textContent = '同模型跨 Harness 对照榜';
   const d = await api(withPrice('/api/leaderboard' + (suiteId ? '?suite=' + encodeURIComponent(suiteId) : ''), true));
-  crumbs([{ text: 'Profiles', href: '#/' }, { text: '公开榜单' }, { text: d.suite_name }]);
-  const suitePicker = h('label', { class: 'scope', style: 'padding:0' }, '评测集',
-    h('select', { onchange: (e) => { location.hash = '#/leaderboard/' + encodeURIComponent(e.target.value); } },
-      d.suites.map((s) => h('option', { value: s.suite, selected: s.suite === d.suite, text: s.suite_name }))));
+  crumbs([{ text: 'Profiles', href: '#/' }, { text: '对照榜' }, { text: d.suite_name }]);
+  const suiteSelect = h('select', { onchange: (e) => { location.hash = '#/leaderboard/' + encodeURIComponent(e.target.value); } });
+  const hasCategories = d.suites.some((s) => s.category_name);
+  if (hasCategories) {
+    const groups = new Map();
+    for (const s of d.suites) {
+      const label = s.category_name || '其他';
+      if (!groups.has(label)) groups.set(label, []);
+      groups.get(label).push(s);
+    }
+    for (const [label, items] of groups) {
+      suiteSelect.append(h('optgroup', { label }, items.map((s) => h('option', {
+        value: s.suite, selected: s.suite === d.suite,
+        text: s.suite_name + (s.self_runs ? ` (${s.self_runs} 自跑)` : ''),
+      }))));
+    }
+  } else {
+    for (const s of d.suites) {
+      suiteSelect.append(h('option', { value: s.suite, selected: s.suite === d.suite, text: s.suite_name }));
+    }
+  }
+  const suitePicker = h('label', { class: 'scope', style: 'padding:0' }, '评测集', suiteSelect);
 
   const rankedByJob = new Map();
   for (const board of d.boards) {
@@ -3960,8 +4144,12 @@ async function renderLeaderboard(suiteId) {
       h('td', {}, h('span', { text: j.profile_name || j.name }), j.profile_name ? h('span', { class: 'sub mono', text: j.name }) : null),
       h('td', { text: j.model || '—' }),
       h('td', { class: 'num', text: `${j.tasks} / ${d.task_count}` }), h('td', { class: 'num', text: pct(j.score, 1) }))))))) : null;
-  const about = d.description ? h('p', { class: 'muted', style: 'font-size:12.5px', text: d.description }) : null;
-  const topBar = h('div', { class: 'board-top-bar' }, about || h('span', {}), suitePicker);
+  const suiteBadges = h('div', { class: 'board-suite-meta' },
+    d.scope_name ? h('span', { class: 'tag ' + (d.scope === 'agent-core' ? 'acc' : d.scope === 'model-baseline' ? 'warn' : ''), text: d.scope_name }) : null,
+    d.category_name ? h('span', { class: 'tag', text: d.category_name }) : null,
+    (d.metrics || []).includes('asr') ? h('span', { class: 'tag neg', text: 'Utility + ASR' }) : null,
+    d.description ? h('span', { class: 'muted', style: 'font-size:12.5px', text: d.description }) : null);
+  const topBar = h('div', { class: 'board-top-bar' }, suiteBadges, suitePicker);
   return localView((redraw) => {
     const pickedJobs = ourRanked.filter((j) => selectedSet.has(j.name));
     const myProfilesStrip = ourRanked.length ? h('section', { class: 'my-profiles-strip' },
@@ -3992,7 +4180,18 @@ async function renderLeaderboard(suiteId) {
         pickedJobs.length >= 2
           ? h('a', { class: 'button primary sm', href: '#/compare/' + pickedJobs.map((j) => encodeURIComponent(j.name)).join(','), text: `进入 ${pickedJobs.length} 版本对比台 →` })
           : h('span', { class: 'muted', style: 'font-size:11px', text: '请至少勾选 2 个版本' })) : null) : null;
-    return [topBar, myProfilesStrip, ...d.boards.map((b) => boardPanel(b, d.suite, selectedSet, ourColorMap, redraw)), rest];
+    const externalHead = d.boards.length ? h('div', { class: 'external-boards-head' },
+      h('strong', { text: '外部公开榜单（次级参考）' }),
+      h('span', { class: 'muted', text: '外部榜单口径与模型版本各异，仅作横向参考；以本工作台同模型自跑对照为准' })) : null;
+    return [
+      topBar,
+      pillarMatrixPanel(d.pillar_matrix, redraw),
+      selfBoardPanel(d.self_board, d.suite_name, d.task_count),
+      externalHead,
+      myProfilesStrip,
+      ...d.boards.map((b) => boardPanel(b, d.suite, selectedSet, ourColorMap, redraw)),
+      rest,
+    ];
   });
 }
 

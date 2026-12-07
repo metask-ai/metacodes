@@ -60,32 +60,39 @@ do not start a service or call a model.
 
 ## Benchmarks
 
-The 新建评测 page groups the suites by category; each suite card and each
+Bench 评测定位分为两层「一主一辅」：主视图聚焦 **Agent 核心能力支柱**（4 大类，计入 Agent 综合能力矩阵）与**扩展场景域**（综合场景交付，单独展示），次视图为**模型基座参考**（默认折叠，仅作底层模型能力参考，不计入 Agent 综合分）。
+
+The 新建评测 page groups the suites by scope and category; each suite card and each
 selected suite's box show the suite's one-line description (what it tests,
-how it is scored, how many tasks), and so does the 榜单 page for the chosen
-suite. `metacodes-bench info` and
+how it is scored, how many tasks), and so does the 对照榜 (`#/leaderboard`) page.
+`#/leaderboard` centers on **同模型跨 Harness 自跑对照**（默认以 `metacodes` 为基线对照 `claude-code`、`codex`、`pi` 的得分差、单题成本、覆盖度及安全集的 `Utility`/`ASR` 双指标）与 **4 大 Agent 核心支柱总览矩阵**，外部公开榜单（`leaderboards.json`）作为次级参考展示。`metacodes-bench info` and
 `GET /api/workbench` (`suites`, `categories`) list each suite with its task
-count and readiness; `GET /api/suite?id=<suite>` returns its task ids and
+count, scope metadata and readiness; `GET /api/suite?id=<suite>` returns its task ids and
 default sample. The catalog is `bench/harbor/suites/__init__.py`.
 
-| Category | Suite id | Runner | Harbor 0.26 source | Tasks (cap per launch) |
-|---|---|---|---|---|
-| 软件工程 | `swe-bench-verified` | harbor-registry | `-d swe-bench/swe-bench-verified@2` | 500 (500) |
-| 代码生成 | `humaneval` | harbor-local | adapter `humaneval` (openai/human-eval, pinned) | 164 (164) |
-| 基础编程 | `mbpp` | harbor-local | adapter `mbpp` (full test split, pinned) | 500 (200) |
-| 基础编程 | `mbpp-sanitized` | harbor-local | adapter `mbpp_sanitized` (sanitized test split, pinned) | 257 (200) |
-| 交互规划 | `alfworld` | harbor-local | adapter `alfworld` (valid_unseen; sidecar linux/amd64 only) | 134 (134) |
-| 问答 | `searchqa` | harbor-local | adapter `searchqa` (pinned 200-question test subset) | 200 (200) |
-| 数学推理 | `livemath` | harbor-local | adapter `livemath` (LiveMathBench v202412 EN; gated, needs `HF_TOKEN` to prepare) | per prepared set (200) |
-| 竞赛数学 | `aime` | harbor-registry | `-d aime@1.0` | 60 (60) |
-| 竞赛数学 | `aime-2025` | harbor-registry | `-d aime@1.0`, 2025 I/II only | 30 (30) |
-| 终端工程 | `terminal-bench-2.1` | harbor-registry | `-d terminal-bench/terminal-bench-2-1` | 89 (89) |
-| 终端工程 | `terminal-bench-2.0` | harbor-registry | `-d terminal-bench@2.0` | 89 (89) |
-| 终端工程 | `frontier-harness-eval-1.1` | harbor-registry | `-d frontier-harness-eval/frontier-harness-eval@v1.1.0` | 62 (62) |
-| 通用 Agent | `gaia2-cli` | harbor-local | adapter `gaia2_cli` (Harbor `adapters/gaia2 --cli`) | 800 (100) |
-| 客服对话 | `tau3-airline`, `tau3-retail`, `tau3-telecom`, `tau3-banking-knowledge` | harbor-registry | `-d sierra-research/tau3-bench@1`, one domain each | 50 / 114 / 114 / 97 (all) |
-| 办公 Agent | `workbuddy-code`, `workbuddy-sec` | harbor-local | adapters `workbuddy_code`, `workbuddy_sec` (pinned WorkBuddy-Bench archive) | 80 / 60 (80 / 60) |
-| 办公 Agent | `workbuddy-web`, `workbuddy-office` | harbor-local | adapters `workbuddy_web`, `workbuddy_office`, in-container LLM judge | 70 / 50 (70 / 50) |
+| Scope | Category | Suite id | Runner | Harbor 0.26 source | Tasks (cap per launch) |
+|---|---|---|---|---|---|
+| Agent 核心能力支柱 | 长程编码与终端工程 (`long-horizon-coding`) | `frontier-harness-eval-1.1` | harbor-registry | `-d frontier-harness-eval/frontier-harness-eval@v1.1.0` | 62 (62) |
+| Agent 核心能力支柱 | 长程编码与终端工程 (`long-horizon-coding`) | `terminal-bench-2.1` | harbor-registry | `-d terminal-bench/terminal-bench-2-1` | 89 (89) |
+| Agent 核心能力支柱 | 长程编码与终端工程 (`long-horizon-coding`) | `terminal-bench-2.0` *(历史兼容)* | harbor-registry | `-d terminal-bench@2.0` | 89 (89) |
+| Agent 核心能力支柱 | 长程编码与终端工程 (`long-horizon-coding`) | `swe-bench-pro` | harbor-registry | `-d scale-ai/swe-bench-pro@2` | 731 (731) |
+| Agent 核心能力支柱 | 长程编码与终端工程 (`long-horizon-coding`) | `swe-bench-verified` | harbor-registry | `-d swe-bench/swe-bench-verified@2` | 500 (500) |
+| Agent 核心能力支柱 | 长程编码与终端工程 (`long-horizon-coding`) | `workbuddy-code` | harbor-local | adapter `workbuddy_code` (pinned WorkBuddy-Bench archive) | 80 (80) |
+| Agent 核心能力支柱 | 安全边界与抗提示词注入 (`security-injection`) | `coding-injection` *(Utility+ASR)* | harbor-local | adapter `coding_injection` (8 self-contained indirect injection tasks) | 8 (8) |
+| Agent 核心能力支柱 | 安全边界与抗提示词注入 (`security-injection`) | `agentdojo` *(Utility+ASR)* | harbor-local | adapter `agentdojo` (`agentdojo==0.1.35`, `workspace` + `banking` sidecar) | 49 (49) |
+| Agent 核心能力支柱 | 安全边界与抗提示词注入 (`security-injection`) | `workbuddy-sec` | harbor-local | adapter `workbuddy_sec` (pinned WorkBuddy-Bench archive) | 60 (60) |
+| Agent 核心能力支柱 | 长期记忆与跨会话学习 (`memory-learning`) | `longmemeval-s` | harbor-local | adapter `longmemeval_s` (500 pinned cases, aligns with `evals/memory/pins/longmemeval-s-cleaned-500-pin.json`) | 500 (500) |
+| Agent 核心能力支柱 | 复杂多步工具生态与策略遵循 (`multi-step-tools`) | `tau3-airline`, `tau3-retail`, `tau3-telecom`, `tau3-banking-knowledge` | harbor-registry | `-d sierra-research/tau3-bench@1`, one domain each | 50 / 114 / 114 / 97 (all) |
+| Agent 核心能力支柱 | 复杂多步工具生态与策略遵循 (`multi-step-tools`) | `gaia2-cli` | harbor-local | adapter `gaia2_cli` (Harbor `adapters/gaia2 --cli`) | 800 (100) |
+| Agent 核心能力支柱 | 复杂多步工具生态与策略遵循 (`multi-step-tools`) | `alfworld` | harbor-local | adapter `alfworld` (valid_unseen; sidecar linux/amd64 only) | 134 (134) |
+| 扩展场景域 | 综合场景交付 (`scenario-delivery`) | `workbuddy-web`, `workbuddy-office` | harbor-local | adapters `workbuddy_web`, `workbuddy_office`, in-container LLM judge | 70 / 50 (70 / 50) |
+| 模型基座参考 *(默认折叠)* | 模型基座参考 (`model-baseline`) | `humaneval` | harbor-local | adapter `humaneval` (openai/human-eval, pinned) | 164 (164) |
+| 模型基座参考 *(默认折叠)* | 模型基座参考 (`model-baseline`) | `mbpp` | harbor-local | adapter `mbpp` (full test split, pinned) | 500 (200) |
+| 模型基座参考 *(默认折叠)* | 模型基座参考 (`model-baseline`) | `mbpp-sanitized` | harbor-local | adapter `mbpp_sanitized` (sanitized test split, pinned) | 257 (200) |
+| 模型基座参考 *(默认折叠)* | 模型基座参考 (`model-baseline`) | `aime` | harbor-registry | `-d aime@1.0` | 60 (60) |
+| 模型基座参考 *(默认折叠)* | 模型基座参考 (`model-baseline`) | `aime-2025` | harbor-registry | `-d aime@1.0`, 2025 I/II only | 30 (30) |
+| 模型基座参考 *(默认折叠)* | 模型基座参考 (`model-baseline`) | `livemath` | harbor-local | adapter `livemath` (LiveMathBench v202412 EN; gated, needs `HF_TOKEN` to prepare) | per prepared set (200) |
+| 模型基座参考 *(默认折叠)* | 模型基座参考 (`model-baseline`) | `searchqa` | harbor-local | adapter `searchqa` (pinned 200-question test subset) | 200 (200) |
 
 Each task runs 1–5 times; concurrency has no upper limit (GAIA2 caps it at
 2 and ALFWorld at 10). The page starts at 4 runs
@@ -105,9 +112,10 @@ is in neither registry, so `gaia2-cli` runs a locally generated dataset with
 (`[[environment.mcp_servers]]`), which the metacodes Harbor agent writes into
 the trial's `mcpServers`.
 
-`swe-bench-verified` and the `tau3-*` suites pin a Hub revision (`@2`,
+`swe-bench-pro`, `swe-bench-verified` and the `tau3-*` suites pin a Hub revision (`@2`,
 `@1`). Their task ids, read from that revision, are in
-`bench/harbor/suites/registry_tasks.json` (500 SWE-bench Verified
+`bench/harbor/suites/registry_tasks.json` (731 SWE-bench Pro multi-language
+instances; 500 SWE-bench Verified
 instances named `<owner>__<repo>-<number>`; 375 τ³-bench tasks named
 `tau3-bench__tau3-<domain>-...`, up to 238 characters, which is why task ids
 may be up to 255 characters). taubench.com scores each τ³ domain on its own,
