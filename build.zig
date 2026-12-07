@@ -1438,6 +1438,7 @@ pub fn build(b: *std.Build) void {
             const staged_binary = stage.addOutputFileArg(bin_name);
             stage.addArg("--receipt");
             const staged_receipt = stage.addOutputFileArg("tinykg.provenance.json");
+            agentcore.isolateHome(stage, "tinykg-stage");
             const install_binary = b.addInstallFileWithDir(
                 staged_binary,
                 .{ .custom = "vendor/tinykg" },
@@ -1474,6 +1475,7 @@ pub fn build(b: *std.Build) void {
                 const staged_daemon = daemon_stage.addOutputFileArg(daemon_name);
                 daemon_stage.addArg("--receipt");
                 const staged_daemon_receipt = daemon_stage.addOutputFileArg("tinykgd.provenance.json");
+                agentcore.isolateHome(daemon_stage, "tinykgd-stage");
                 const install_daemon = b.addInstallFileWithDir(staged_daemon, .{ .custom = "vendor/tinykg" }, daemon_name);
                 const install_daemon_receipt = b.addInstallFileWithDir(staged_daemon_receipt, .{ .custom = "vendor/tinykg" }, "tinykgd.provenance.json");
                 // Not part of the default (development) install step; the
@@ -1505,6 +1507,7 @@ pub fn build(b: *std.Build) void {
             const staged_binary = stage.addOutputFileArg(bin_name);
             stage.addArg("--receipt");
             const staged_receipt = stage.addOutputFileArg("tinykg.provenance.json");
+            agentcore.isolateHome(stage, "tinykg-stage");
             const install_binary = b.addInstallFileWithDir(
                 staged_binary,
                 .{ .custom = "vendor/tinykg" },
@@ -1874,6 +1877,7 @@ pub fn build(b: *std.Build) void {
     const http_status_gate_run = b.addRunArtifact(http_status_gate_exe);
     http_status_gate_run.setCwd(b.path("."));
     http_status_gate_run.addArg(".");
+    agentcore.isolateHome(http_status_gate_run, "http-status-boundary-gate");
     const http_status_gate_unit = addRecordedTest(b, .{
         .name = "http-status-boundary-gate-unit",
         .root_module = http_status_gate_mod,
@@ -1883,7 +1887,9 @@ pub fn build(b: *std.Build) void {
         "Enforce the unique HTTP response status boundary",
     );
     http_status_gate_step.dependOn(&http_status_gate_run.step);
-    http_status_gate_step.dependOn(&addTestRunArtifact(b, http_status_gate_unit).step);
+    const http_status_gate_unit_run = addTestRunArtifact(b, http_status_gate_unit);
+    agentcore.isolateHome(http_status_gate_unit_run, "http-status-boundary-gate-unit");
+    http_status_gate_step.dependOn(&http_status_gate_unit_run.step);
 
     // One-shot paid feasibility probe for the isolated rule-author adapter.
     // It is intentionally absent from the default install graph; the Python
@@ -2909,6 +2915,7 @@ pub fn build(b: *std.Build) void {
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
     const dispatcher_metadata_run = addTestRunArtifact(b, dispatcher_metadata_test);
+    agentcore.isolateHome(dispatcher_metadata_run, "tool-dispatcher-metadata");
     const dispatcher_metadata_step = b.step("test:dispatcher-metadata", "Run the ToolDispatcher metadata acceptance suite");
     dispatcher_metadata_step.dependOn(&dispatcher_metadata_run.step);
     agentcore_package_test_step.dependOn(&dispatcher_metadata_run.step);
@@ -3260,6 +3267,7 @@ pub fn build(b: *std.Build) void {
         .exclude_paths = &.{},
     });
 
+    agentcore.requireIsolatedHomes(b, agentcore_outputs.agentcore_gate_step);
     addLayerCheck(b, gate_static_step, units_test_step);
     addScriptSuiteInventoryCheck(b, gate_static_step);
 }
