@@ -926,7 +926,7 @@ impl RealKernel {
                 metask_key_requested: binding.metask_key_requested,
             };
             binder
-                .bind(self, &picked, false, endpoint, effort)
+                .bind(self, &picked, endpoint, effort)
                 .map_err(|refusal| match refusal {
                     crate::route::start::Bind::Refused(why) => why,
                     crate::route::start::Bind::Missing(reason) => {
@@ -1769,19 +1769,12 @@ impl Kernel for RealKernel {
                 file_key_counts: binding.file_key_counts,
                 metask_key_requested: binding.metask_key_requested,
             };
-            let mut ready: Vec<String> = providers
+            let ready: Vec<String> = providers
                 .list
                 .iter()
                 .filter(|entry| binder.has_credential(entry))
                 .map(|entry| entry.id.clone())
                 .collect();
-            if binding.unbound.is_none()
-                && let Some(route) = &self.config.route
-                && route.origin == crate::route::credentials::Origin::Flag
-                && !ready.contains(&route.provider)
-            {
-                ready.push(route.provider.clone());
-            }
             let local =
                 crate::route::credentials::dotenv::path_in(binding.credentials.state_root());
             Some(super::Readiness {

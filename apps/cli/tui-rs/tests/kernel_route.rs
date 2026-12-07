@@ -24,6 +24,7 @@ use metacodes_tui::kernel::real::RealConfig;
 use metacodes_tui::kernel::real::RealKernel;
 use metacodes_tui::route::Secret;
 use metacodes_tui::route::credentials::Env;
+use metacodes_tui::route::credentials::Origin;
 use metacodes_tui::route::start::Flags;
 use metacodes_tui::route::start::StartInput;
 use serde_json::Value;
@@ -229,6 +230,67 @@ fn a_flag_route_beats_every_key_and_sends_the_flag_key_and_model() {
         assert_eq!(body["model"], "flag-model");
         assert_eq!(head.path, "/v1/messages");
         assert!(leaks(&head, &body, "sk-flag-1111").is_empty());
+    });
+}
+
+fn pick(offer: &Value) -> Commit {
+    Commit {
+        offer_id: offer["offer_id"].as_str().unwrap().to_string(),
+        revision: offer["revision"].as_u64().unwrap_or(0),
+        display_name: offer["model"].as_str().unwrap_or_default().to_string(),
+        controls: Vec::new(),
+        scope: Scope::Session,
+        via: None,
+    }
+}
+
+#[test]
+fn the_api_key_flag_belongs_only_to_the_provider_the_session_started_on() {
+    locked(|| {
+        let mut boot = Boot::new().env("MOONSHOT_API_KEY", "sk-kimi-9999");
+        boot.flags = Flags {
+            provider: Some("deepseek".into()),
+            api_key: Some(Secret::new("sk-flag-1111")),
+            ..Flags::default()
+        };
+        let mut s = boot.start();
+        assert_eq!(s.kernel().session_info().unbound, None);
+        let origin = |s: &mut Started| s.kernel().route_summary().expect("bound").origin;
+        assert_eq!(origin(&mut s), Origin::Flag);
+        let ready = s.kernel().readiness().expect("judged");
+        assert!(
+            ready.providers.contains(&"deepseek".to_string()),
+            "{ready:?}"
+        );
+        assert!(ready.providers.contains(&"kimi".to_string()), "{ready:?}");
+        assert!(
+            !ready.providers.contains(&"metask".to_string()),
+            "{ready:?}"
+        );
+        let current = s.kernel().current_offer().expect("an offer");
+        let other = s
+            .offers("deepseek")
+            .into_iter()
+            .find(|o| o["offer_id"].as_str() != Some(current.as_str()))
+            .expect("a second deepseek offer");
+        s.kernel()
+            .select_offer(&pick(&other))
+            .expect("another model of the same provider keeps the flag key");
+        assert_eq!(origin(&mut s), Origin::Flag);
+        let kimi = s.offers("kimi").into_iter().next().expect("a kimi offer");
+        s.kernel()
+            .select_offer(&pick(&kimi))
+            .expect("kimi has its own key");
+        assert_ne!(origin(&mut s), Origin::Flag);
+        shows_no_secret(s.kernel());
+        let metask = s
+            .offers("metask")
+            .into_iter()
+            .next()
+            .expect("a metask offer");
+        let refused = s.kernel().select_offer(&pick(&metask));
+        assert!(refused.is_err(), "the deepseek key never reaches metask");
+        assert_ne!(origin(&mut s), Origin::Flag);
     });
 }
 

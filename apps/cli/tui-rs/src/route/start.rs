@@ -264,7 +264,10 @@ fn preset_provider(config: &ConfigFacts, name: &str, catalog: &mut dyn Catalog) 
     if let Some(provider) = target.provider {
         return Some(provider);
     }
-    let id = target.offer?;
+    offer_provider(catalog, &target.offer?)
+}
+
+fn offer_provider(catalog: &mut dyn Catalog, id: &str) -> Option<String> {
     let json = catalog.offers("{}").ok()?;
     parse_offers(&json)
         .into_iter()
@@ -306,7 +309,6 @@ impl Binder<'_> {
     pub fn credential(
         &self,
         entry: &ProviderEntry,
-        takes_flag_key: bool,
         catalog: &mut dyn Catalog,
     ) -> Option<(Found, Option<String>)> {
         if entry.id == METASK {
@@ -321,7 +323,7 @@ impl Binder<'_> {
             return self.metask_session_key(catalog).or_else(key);
         }
         self.credentials
-            .provider_key(&entry.id, &entry.key_env, takes_flag_key, self.now)
+            .provider_key(&entry.id, &entry.key_env, self.now)
             .map(|found| (found, None))
     }
 
@@ -331,7 +333,7 @@ impl Binder<'_> {
                 || self.credentials.metask_session().is_some();
         }
         self.credentials
-            .provider_key(&entry.id, &entry.key_env, false, self.now)
+            .provider_key(&entry.id, &entry.key_env, self.now)
             .is_some()
             || self.credentials.provider_signed_in(&entry.id)
     }
@@ -357,14 +359,13 @@ impl Binder<'_> {
         &self,
         catalog: &mut dyn Catalog,
         picked: &Picked,
-        takes_flag_key: bool,
         base_url: Option<&str>,
         effort: Option<String>,
     ) -> Result<Route, Bind> {
         let entry = self.providers.find(&picked.offer.provider).ok_or_else(|| {
             Bind::Refused(format!("unknown provider '{}'", picked.offer.provider))
         })?;
-        let Some((found, gateway)) = self.credential(entry, takes_flag_key, catalog) else {
+        let Some((found, gateway)) = self.credential(entry, catalog) else {
             return Err(Bind::Missing(self.missing(entry)));
         };
         let mut route =
@@ -405,7 +406,7 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
     let config = read_config(&input.state_root);
     let allowlist = providers.allowlist(config.other_env.clone());
     let flags = input.flags;
-    let credentials = Credentials::load(
+    let mut credentials = Credentials::load(
         input.state_root.clone(),
         input.env.clone(),
         &allowlist,
@@ -426,6 +427,17 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
         .or_else(|| env.non_empty(dotenv::MODEL_VARIABLE).map(str::to_string));
     let named = named_provider.is_some() || flags.offer.is_some();
     let named_origin_flag = flags.preset.is_some();
+    let flag_owner = if !named {
+        Some(METASK.to_string())
+    } else if let Some(name) = named_provider.as_deref() {
+        providers.find(name).map(|entry| entry.id.clone())
+    } else {
+        flags
+            .offer
+            .as_deref()
+            .and_then(|id| offer_provider(catalog, id))
+    };
+    credentials.own_flag_key(flag_owner);
     let preset_name = flags
         .preset
         .clone()
@@ -572,7 +584,7 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
             };
             let picked = pick(catalog, &providers, &want)?;
             binder
-                .bind(catalog, &picked, true, base_url.as_deref(), None)
+                .bind(catalog, &picked, base_url.as_deref(), None)
                 .map(Some)
         }
         Decision::Preset | Decision::DirectoryPreset | Decision::LocalPreset => {
@@ -593,7 +605,7 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
             };
             match pick(catalog, &providers, &want) {
                 Ok(picked) => binder
-                    .bind(catalog, &picked, false, base_url.as_deref(), target.effort)
+                    .bind(catalog, &picked, base_url.as_deref(), target.effort)
                     .map(Some),
                 Err(why) => Err(Bind::Missing(Unbound::PresetUnavailable {
                     name,
@@ -613,13 +625,7 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
             };
             let picked = pick(catalog, &providers, &want)?;
             binder
-                .bind(
-                    catalog,
-                    &picked,
-                    false,
-                    base_url.as_deref(),
-                    stored.effort.clone(),
-                )
+                .bind(catalog, &picked, base_url.as_deref(), stored.effort.clone())
                 .map(Some)
         }
         Decision::MetaskKey | Decision::MetaskSession => {
@@ -686,7 +692,7 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
             };
             let picked = pick(catalog, &providers, &want)?;
             binder
-                .bind(catalog, &picked, false, base_url.as_deref(), None)
+                .bind(catalog, &picked, base_url.as_deref(), None)
                 .map(Some)
         }
         Decision::LocalUnchosen => {

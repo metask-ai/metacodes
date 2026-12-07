@@ -11,6 +11,7 @@ pub const AUTH_FILE_ENV: &str = "METACODES_AUTH_FILE";
 pub const AUTH_PRECEDENCE_ENV: &str = "METACODES_AUTH_PRECEDENCE";
 pub const REFRESH_MARGIN_SECONDS: i64 = 120;
 pub const MAX_CREDENTIAL_FILE_BYTES: u64 = 256 * 1024;
+const METASK_PROVIDER: &str = "metask";
 
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct Secret(String);
@@ -280,6 +281,7 @@ pub struct Credentials {
     env: Env,
     local: dotenv::Loaded,
     flag_key: Option<Secret>,
+    flag_owner: Option<String>,
 }
 
 impl std::fmt::Debug for Credentials {
@@ -346,7 +348,19 @@ impl Credentials {
             env,
             local,
             flag_key: flag_key.filter(|k| !k.is_empty()),
+            flag_owner: Some(METASK_PROVIDER.to_string()),
         }
+    }
+
+    pub fn own_flag_key(&mut self, provider: Option<String>) {
+        self.flag_owner = provider;
+    }
+
+    fn flag_key_for(&self, provider: &str) -> Option<&Secret> {
+        let owner = self.flag_owner.as_deref()?;
+        self.flag_key
+            .as_ref()
+            .filter(|_| owner.eq_ignore_ascii_case(provider))
     }
 
     pub fn load(
@@ -499,7 +513,7 @@ impl Credentials {
     }
 
     pub fn metask_key(&self, file_key_counts: bool) -> Option<Found> {
-        if let Some(key) = &self.flag_key {
+        if let Some(key) = self.flag_key_for(METASK_PROVIDER) {
             return Some(Found {
                 key: key.clone(),
                 origin: Origin::Flag,
@@ -529,20 +543,14 @@ impl Credentials {
     }
 
     pub fn metask_key_requested(&self, file_key_counts: bool) -> bool {
-        self.flag_key.is_some()
+        self.flag_key_for(METASK_PROVIDER).is_some()
             || (self.api_key_first()
                 && (self.env.is_set(METASK_API_KEY_ENV)
                     || (file_key_counts && self.local.get(METASK_API_KEY_ENV).is_some())))
     }
 
-    pub fn provider_key(
-        &self,
-        provider: &str,
-        env_names: &[String],
-        takes_flag_key: bool,
-        now: i64,
-    ) -> Option<Found> {
-        if takes_flag_key && let Some(key) = &self.flag_key {
+    pub fn provider_key(&self, provider: &str, env_names: &[String], now: i64) -> Option<Found> {
+        if let Some(key) = self.flag_key_for(provider) {
             return Some(Found {
                 key: key.clone(),
                 origin: Origin::Flag,
