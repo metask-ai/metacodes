@@ -28,7 +28,6 @@ status, compatibility boundaries, and entry points are defined by
   reasoning before its first tool call in all 4 trials of
   `torch-tensor-parallelism`
   ([bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md#other-harnesses)).
-
 - **AgentCore: a teammate in its own worktree has the lead's skills.** A
   Session opened in a git worktree of the lead's repository can bind the
   lead's Skill catalog. The lead's configured MCP
