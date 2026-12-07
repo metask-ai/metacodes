@@ -103,5 +103,19 @@ class CodexHarness(RelayRouted, Codex):
 class PiHarness(RelayRouted, Pi):
     harness = "pi"
 
-    def __init__(self, logs_dir: Path, *args: Any, **kwargs: Any):
+    @classmethod
+    def parse_options(cls, kwargs: Optional[Mapping[str, Any]] = None, env: Optional[Mapping[str, str]] = None) -> Any:
+        options = {k: v for k, v in (kwargs or {}).items() if k != "max_tokens"}
+        return super().parse_options(options, env)
+
+    def __init__(self, logs_dir: Path, *args: Any, max_tokens: Optional[int] = None, **kwargs: Any):
+        self._max_tokens = int(max_tokens) if max_tokens is not None else None
         super().__init__(logs_dir, *args, model_api="openai-completions", **kwargs)
+
+    def _build_custom_models_json(self, access: Any, model_id: str) -> Optional[dict]:
+        models = super()._build_custom_models_json(access, model_id)
+        if models is not None and self._max_tokens is not None:
+            for provider in models["providers"].values():
+                for model in provider["models"]:
+                    model["maxTokens"] = self._max_tokens
+        return models

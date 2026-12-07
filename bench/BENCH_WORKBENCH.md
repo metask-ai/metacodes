@@ -1787,16 +1787,20 @@ runs Claude Code with: `max_turns` 256, `reasoning_effort` `max`,
 `ExitPlanMode` hook and the telemetry and update switches), which the
 disallowed tools complete as its `permissions.deny`. Codex CLI
 (`reasoning_effort`, `reasoning_summary`, `web_search`) and Pi
-(`reasoning_effort`, `max_turns`) have no defaults: a setting left empty is
+(`reasoning_effort`, `max_turns`, `max_tokens`) have no defaults: a setting left empty is
 the harness's own, except the reasoning effort, which falls back to the
-account's on both paths. A profile's own reasoning effort replaces the account's. The
+account's on both paths. Pi's `max_tokens` is the `maxTokens` of the model
+in the `models.json` Pi reads; left empty, Pi caps every reply of a custom
+endpoint at its own default of 16384 tokens, which a model that reasons at
+length can spend before its first tool call (set 32000 to match metacodes'
+default output limit). A profile's own reasoning effort replaces the account's. The
 profile's id is derived from the name, version and settings, so the same
 version with the same settings is always the same profile, and one request
 can compare one version under several settings. A profile created before
 agent settings has none recorded: its runs keep the behaviour it was
 created with (Harbor's defaults). A harness profile has no bundle, frozen copy or
-advanced features, and a request that names a bundle, features or
-`max_tokens` with it is refused.
+advanced features, and a request that names a bundle, features or the
+profile-level `max_tokens` with it is refused.
 
 Every harness also runs the WorkBuddy suites, through the same Harbor
 agent as any other suite, so a profile's agent settings, Pi's `max_turns`
