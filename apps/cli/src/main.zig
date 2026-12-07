@@ -83,6 +83,7 @@ pub const repl_skill_catalog = @import("skill_catalog.zig");
 pub const repl_teammates = @import("repl/teammates.zig");
 pub const tui_agent_tree = @import("repl/tui/widget/agent_tree.zig");
 const runner_forward = @import("runner_forward.zig");
+const tui_handoff = @import("tui_handoff.zig");
 const host_shutdown = @import("host_shutdown.zig");
 pub const permission_names = @import("permission_names.zig");
 const kernel_auth = @import("kernel_auth.zig");
@@ -179,6 +180,7 @@ test "compact summary module tests are reachable from root" {
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
+    tui_handoff.begin(allocator, collectArgv(init, allocator));
     forwardKernelCommand(init, allocator);
     @atomicStore(?*const fn () void, &app_mod.interrupt_listener, host_shutdown.request, .seq_cst);
     startup.initializeProcess(init, null, printHelp);
@@ -193,6 +195,14 @@ pub fn main(init: std.process.Init) !void {
 
     var terminal: Terminal = .{};
     try startup.start(init, leading_state_dir, terminal.frontend());
+}
+
+fn collectArgv(init: std.process.Init, allocator: std.mem.Allocator) []const [:0]const u8 {
+    var argv: std.ArrayList([:0]const u8) = .empty;
+    var args = argsIter(init);
+    defer args.deinit();
+    while (args.next()) |arg| argv.append(allocator, allocator.dupeZ(u8, arg) catch std.process.exit(2)) catch std.process.exit(2);
+    return argv.items;
 }
 
 fn forwardKernelCommand(init: std.process.Init, allocator: std.mem.Allocator) void {
@@ -219,7 +229,7 @@ const Terminal = struct {
     const vtable: startup.Frontend.VTable = .{
         .printHelp = printHelp,
         .refuse = refuse,
-        .offerUpdate = offerUpdate,
+        .offerUpdate = offerUpdateThenHandOver,
         .startKernel = startKernel,
         .beforeApp = beforeApp,
         .afterApp = afterApp,
@@ -579,7 +589,13 @@ fn runUpdate(args: *std.process.Args.Iterator, init: std.process.Init, allocator
     return 0;
 }
 
-fn offerUpdate(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) void {
+fn offerUpdateThenHandOver(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) void {
+    const tui = tui_handoff.target(allocator);
+    offerUpdate(init, allocator, state_root, tui != null);
+    if (tui) |path| tui_handoff.handOver(allocator, path, startup.invokedCommand(allocator));
+}
+
+fn offerUpdate(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8, handing_over: bool) void {
     const update_notice = @import("app/update_notice.zig");
     if (state_root.len == 0 or !terminal_prompt.interactive()) return;
     if (std.c.getenv("METACODES_NO_PROBE") != null or std.c.getenv(update_notice.opt_out_env) != null) return;
@@ -601,7 +617,8 @@ fn offerUpdate(init: std.process.Init, allocator: std.mem.Allocator, state_root:
             .skip => {},
         }
     }
-    if (update_notice.due(found, cache, util_time.nowUnix())) update_notice.startCheck(found, state_root, cache);
+    if (!update_notice.due(found, cache, util_time.nowUnix())) return;
+    if (handing_over) update_notice.startCheckOutliving(found, state_root, cache) else update_notice.startCheck(found, state_root, cache);
 }
 
 fn installOfferedUpdate(init: std.process.Init, allocator: std.mem.Allocator, prefix: []const u8, state_root: []const u8) bool {
@@ -2312,6 +2329,7 @@ test {
     _ = &@import("web/abi_host.zig");
     _ = &@import("kernel_auth.zig");
     _ = &@import("runner_forward.zig");
+    _ = &@import("tui_handoff.zig");
     _ = &@import("host_shutdown.zig");
     _ = &@import("permission_names.zig");
     _ = &@import("repl/loop.zig");

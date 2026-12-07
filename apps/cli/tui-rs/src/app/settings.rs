@@ -1,0 +1,421 @@
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::path::PathBuf;
+
+use serde::Deserialize;
+use serde::de::MapAccess;
+use serde::de::Visitor;
+use serde_json::value::RawValue;
+
+pub use crate::kernel::PermissionRules as Rules;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PermissionPlaces {
+    pub home: Option<PathBuf>,
+    pub project_root: Option<PathBuf>,
+    pub cli: CliPermissions,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliPermissions {
+    pub settings: Option<PathBuf>,
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+}
+
+impl CliPermissions {
+    pub fn add_allowed(&mut self, csv: &str) {
+        push_csv(&mut self.allow, csv);
+    }
+
+    pub fn add_disallowed(&mut self, csv: &str) {
+        push_csv(&mut self.deny, csv);
+    }
+}
+
+fn push_csv(into: &mut Vec<String>, csv: &str) {
+    for rule in csv.split(',') {
+        let rule = rule.trim_matches([' ', '\t']);
+        if !rule.is_empty() && !into.iter().any(|r| r == rule) {
+            into.push(rule.to_string());
+        }
+    }
+}
+
+impl PermissionPlaces {
+    pub fn discover(cwd: &Path, home: Option<PathBuf>) -> Self {
+        Self {
+            home: home.filter(|h| !h.as_os_str().is_empty()),
+            project_root: project_root(cwd),
+            cli: CliPermissions::default(),
+        }
+    }
+
+    pub fn with_cli(mut self, cli: CliPermissions) -> Self {
+        self.cli = cli;
+        self
+    }
+
+    pub fn always_comes_back(&self) -> bool {
+        self.home.is_some() && self.project_root.is_some()
+    }
+
+    pub fn files(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Some(path) = &self.cli.settings {
+            out.push(path.clone());
+        }
+        if let Some(root) = &self.project_root {
+            out.push(root.join(".claude").join("settings.local.json"));
+            out.push(root.join(".claude").join("settings.json"));
+        }
+        if let Some(home) = &self.home {
+            out.push(home.join(".claude").join("settings.json"));
+        }
+        out
+    }
+
+    pub fn write_target(&self) -> Option<PathBuf> {
+        match (&self.project_root, &self.home) {
+            (Some(root), _) => Some(root.join(".claude").join("settings.local.json")),
+            (None, Some(home)) => Some(home.join(".claude").join("settings.json")),
+            (None, None) => None,
+        }
+    }
+
+    pub fn load(&self) -> Rules {
+        let mut rules = Rules::default();
+        for rule in &self.cli.allow {
+            if !rules.allow.contains(rule) {
+                rules.allow.push(rule.clone());
+            }
+        }
+        for rule in &self.cli.deny {
+            if !rules.deny.contains(rule) {
+                rules.deny.push(rule.clone());
+            }
+        }
+        for path in self.files() {
+            if let Ok(text) = fs::read_to_string(&path) {
+                merge_layer(&mut rules, &text);
+            }
+        }
+        rules
+    }
+}
+
+pub fn project_root(cwd: &Path) -> Option<PathBuf> {
+    let mut dir = Some(cwd);
+    while let Some(d) = dir {
+        if d.join(".git").exists() {
+            return Some(d.to_path_buf());
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+#[derive(Deserialize, Default)]
+struct Layer {
+    #[serde(default)]
+    permissions: Option<LayerPermissions>,
+}
+
+#[derive(Deserialize, Default)]
+struct LayerPermissions {
+    #[serde(default)]
+    allow: Vec<serde_json::Value>,
+    #[serde(default)]
+    ask: Vec<serde_json::Value>,
+    #[serde(default)]
+    deny: Vec<serde_json::Value>,
+}
+
+fn merge_layer(rules: &mut Rules, text: &str) {
+    let Ok(layer) = serde_json::from_str::<Layer>(text) else {
+        return;
+    };
+    let Some(p) = layer.permissions else {
+        return;
+    };
+    let take = |list: Vec<serde_json::Value>, into: &mut Vec<String>| {
+        for v in list {
+            if let Some(s) = v.as_str()
+                && !s.is_empty()
+                && !into.iter().any(|r| r == s)
+            {
+                into.push(s.to_string());
+            }
+        }
+    };
+    take(p.allow, &mut rules.allow);
+    take(p.ask, &mut rules.ask);
+    take(p.deny, &mut rules.deny);
+}
+
+struct Ordered(Vec<(String, Box<RawValue>)>);
+
+impl<'de> Deserialize<'de> for Ordered {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Ordered;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Ordered, A::Error> {
+                let mut out = Vec::new();
+                while let Some((k, v)) = map.next_entry::<String, Box<RawValue>>()? {
+                    out.push((k, v));
+                }
+                Ok(Ordered(out))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+fn quoted(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn with_rule(allow: Option<&RawValue>, rule: &str) -> String {
+    let existing: Vec<Box<RawValue>> = allow
+        .and_then(|raw| serde_json::from_str(raw.get()).ok())
+        .unwrap_or_default();
+    let present = existing
+        .iter()
+        .any(|v| serde_json::from_str::<String>(v.get()).ok().as_deref() == Some(rule));
+    let mut items: Vec<String> = existing.iter().map(|v| v.get().to_string()).collect();
+    if !present {
+        items.push(quoted(rule));
+    }
+    format!("[{}]", items.join(","))
+}
+
+fn permissions_with_rule(perms: &RawValue, rule: &str) -> String {
+    let Ok(Ordered(entries)) = serde_json::from_str::<Ordered>(perms.get()) else {
+        return format!("{{\"allow\":[{}]}}", quoted(rule));
+    };
+    let mut parts = Vec::new();
+    let mut saw_allow = false;
+    for (k, v) in &entries {
+        let value = if k == "allow" {
+            saw_allow = true;
+            with_rule(Some(v), rule)
+        } else {
+            v.get().to_string()
+        };
+        parts.push(format!("{}:{}", quoted(k), value));
+    }
+    if !saw_allow {
+        parts.push(format!("\"allow\":{}", with_rule(None, rule)));
+    }
+    format!("{{{}}}", parts.join(","))
+}
+
+pub fn rewrite_with_allow(existing: Option<&str>, rule: &str) -> Result<String, String> {
+    let Some(text) = existing else {
+        return Ok(format!(
+            "{{\"permissions\":{{\"allow\":[{}]}}}}\n",
+            quoted(rule)
+        ));
+    };
+    let Ordered(entries) =
+        serde_json::from_str::<Ordered>(text).map_err(|_| "MalformedSettings".to_string())?;
+    let mut parts = Vec::new();
+    let mut saw = false;
+    for (k, v) in &entries {
+        let value = if k == "permissions" {
+            saw = true;
+            permissions_with_rule(v, rule)
+        } else {
+            v.get().to_string()
+        };
+        parts.push(format!("{}:{}", quoted(k), value));
+    }
+    if !saw {
+        parts.push(format!("\"permissions\":{{\"allow\":[{}]}}", quoted(rule)));
+    }
+    Ok(format!("{{{}}}\n", parts.join(",")))
+}
+
+pub fn add_allow_rule(places: &PermissionPlaces, rule: &str) -> io::Result<PathBuf> {
+    let path = places
+        .write_target()
+        .ok_or_else(|| io::Error::other("NoTargetPath"))?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let old = match fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    let new = rewrite_with_allow(old.as_deref(), rule).map_err(io::Error::other)?;
+    fs::write(&path, new)?;
+    Ok(path)
+}
+
+pub fn merged(places: &PermissionPlaces, session: &Rules) -> Rules {
+    let mut rules = places.load();
+    for (from, into) in [
+        (&session.allow, &mut rules.allow),
+        (&session.ask, &mut rules.ask),
+        (&session.deny, &mut rules.deny),
+    ] {
+        for rule in from {
+            if !into.iter().any(|r| r == rule) {
+                into.push(rule.clone());
+            }
+        }
+    }
+    rules
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ReportPermissions {
+    #[serde(default)]
+    allow: Vec<serde_json::Value>,
+    #[serde(default)]
+    ask: Vec<serde_json::Value>,
+    #[serde(default)]
+    deny: Vec<serde_json::Value>,
+    #[serde(default, rename = "additionalDirectories")]
+    additional_directories: Vec<serde_json::Value>,
+    #[serde(default, rename = "disableBypassPermissionsMode")]
+    disable_bypass: Option<serde_json::Value>,
+    #[serde(default, rename = "disableAutoMode")]
+    disable_auto: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ReportLayer {
+    #[serde(default)]
+    permissions: Option<ReportPermissions>,
+}
+
+fn strings(values: &[serde_json::Value]) -> Vec<&str> {
+    values.iter().filter_map(|v| v.as_str()).collect()
+}
+
+impl PermissionPlaces {
+    pub fn layer_files(&self) -> Vec<(&'static str, PathBuf)> {
+        let mut out = Vec::new();
+        if let Some(path) = &self.cli.settings {
+            out.push(("cli", path.clone()));
+        }
+        if let Some(root) = &self.project_root {
+            out.push((
+                "local_project",
+                root.join(".claude").join("settings.local.json"),
+            ));
+            out.push(("shared_project", root.join(".claude").join("settings.json")));
+        }
+        if let Some(home) = &self.home {
+            out.push(("user", home.join(".claude").join("settings.json")));
+        }
+        out
+    }
+}
+
+pub fn legacy_rule_lines(state_root: &Path) -> Option<Vec<String>> {
+    let text = fs::read_to_string(state_root.join("config.json")).ok()?;
+    let root: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let rules = root.as_object()?.get("permission_rules")?.as_array()?;
+    let mut out = Vec::new();
+    for rule in rules {
+        let Some(rule) = rule.as_object() else {
+            continue;
+        };
+        let (Some(matcher), Some(decision)) = (
+            rule.get("match").and_then(|m| m.as_object()),
+            rule.get("decision").and_then(|d| d.as_str()),
+        ) else {
+            continue;
+        };
+        let Some(tool) = matcher.get("tool").and_then(|t| t.as_str()) else {
+            continue;
+        };
+        if !matches!(decision, "allow" | "deny" | "ask") {
+            continue;
+        }
+        let mut line = format!("  [{decision}] tool={tool}");
+        if let Some(prefix) = matcher.get("command_prefix").and_then(|v| v.as_str()) {
+            line.push_str(&format!(" command_prefix=\"{prefix}\""));
+        }
+        if let Some(glob) = matcher.get("path_glob").and_then(|v| v.as_str()) {
+            line.push_str(&format!(" path_glob=\"{glob}\""));
+        }
+        out.push(line);
+    }
+    Some(out)
+}
+
+pub fn permissions_report(
+    mode: &str,
+    places: &PermissionPlaces,
+    state_root: Option<&Path>,
+) -> String {
+    let mut out = format!("Permission mode: {mode} · Shift+Tab to cycle\n");
+    match state_root.and_then(legacy_rule_lines) {
+        None => {
+            out.push_str("Rules: none · add permissions.allow/ask/deny to .claude/settings.json")
+        }
+        Some(rules) if rules.is_empty() => out.push_str("Rules: none"),
+        Some(rules) => {
+            out.push_str(&format!("Rules ({}):", rules.len()));
+            for line in rules {
+                out.push('\n');
+                out.push_str(&line);
+            }
+        }
+    }
+    let mut layers = Vec::new();
+    for (source, path) in places.layer_files() {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(layer) = serde_json::from_str::<ReportLayer>(&text) else {
+            continue;
+        };
+        layers.push((source, layer.permissions.unwrap_or_default()));
+    }
+    if !layers.is_empty() {
+        out.push_str(&format!("\nSettings layers ({}):", layers.len()));
+    }
+    let mut disable_bypass = false;
+    let mut disable_auto = false;
+    for (source, p) in &layers {
+        let (allow, ask, deny) = (strings(&p.allow), strings(&p.ask), strings(&p.deny));
+        out.push_str(&format!(
+            "\n  [{source}] allow={} ask={} deny={}",
+            allow.len(),
+            ask.len(),
+            deny.len()
+        ));
+        for r in allow {
+            out.push_str(&format!("\n      allow: {r}"));
+        }
+        for r in ask {
+            out.push_str(&format!("\n      ask:   {r}"));
+        }
+        for r in deny {
+            out.push_str(&format!("\n      deny:  {r}"));
+        }
+        for d in strings(&p.additional_directories) {
+            out.push_str(&format!("\n      +dir:  {d}"));
+        }
+        disable_bypass |= p.disable_bypass.as_ref().and_then(|v| v.as_bool()) == Some(true);
+        disable_auto |= p.disable_auto.as_ref().and_then(|v| v.as_bool()) == Some(true);
+    }
+    if disable_bypass {
+        out.push_str("\n  disableBypassPermissionsMode: true");
+    }
+    if disable_auto {
+        out.push_str("\n  disableAutoMode: true");
+    }
+    out
+}

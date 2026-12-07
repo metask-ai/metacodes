@@ -1,6 +1,7 @@
 //! The update notice of an interactive session (doc/UPDATE_DESIGN.md §13).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const platform = @import("platform");
 const install = @import("install.zig");
 const release_fetch = @import("release_fetch.zig");
@@ -80,6 +81,20 @@ pub fn startCheck(found: ReleaseInstall, state_root: []const u8, cache: Cache) v
         return;
     };
     thread.detach();
+}
+
+pub fn startCheckOutliving(found: ReleaseInstall, state_root: []const u8, cache: Cache) void {
+    if (builtin.os.tag == .windows) return startCheck(found, state_root, cache);
+    const first = std.c.fork();
+    if (first < 0) return;
+    if (first == 0) {
+        if (std.c.fork() != 0) std.process.exit(0);
+        const check = Check.create(found, state_root, cache) catch std.process.exit(0);
+        check.run();
+        std.process.exit(0);
+    }
+    var status: c_int = 0;
+    _ = std.c.waitpid(first, &status, 0);
 }
 
 const Check = struct {

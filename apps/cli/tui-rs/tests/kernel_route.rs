@@ -1,0 +1,1557 @@
+#![cfg(feature = "kernel")]
+
+mod kernel_support;
+
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::Duration;
+use std::time::Instant;
+
+use kernel_support::Head;
+use kernel_support::Inbox;
+use kernel_support::MockProvider;
+use kernel_support::Sandbox;
+use kernel_support::Step;
+use metacodes_tui::app::model_picker::Commit;
+use metacodes_tui::app::model_picker::Scope;
+use metacodes_tui::kernel::Call;
+use metacodes_tui::kernel::Kernel;
+use metacodes_tui::kernel::KernelMsg;
+use metacodes_tui::kernel::Reply;
+use metacodes_tui::kernel::RequestOverrides;
+use metacodes_tui::kernel::Slot;
+use metacodes_tui::kernel::real::RealConfig;
+use metacodes_tui::kernel::real::RealKernel;
+use metacodes_tui::route::Secret;
+use metacodes_tui::route::credentials::Env;
+use metacodes_tui::route::credentials::Origin;
+use metacodes_tui::route::start::Flags;
+use metacodes_tui::route::start::StartInput;
+use serde_json::Value;
+use serde_json::json;
+
+static STATE: Mutex<()> = Mutex::new(());
+
+const SECRETS: [&str; 9] = [
+    "sk-flag-1111",
+    "sk-shell-metask-2222",
+    "sk-file-deepseek-3333",
+    "sk-workspace-4444",
+    "sk-shell-deepseek-5555",
+    "sk-stored-old-6666",
+    "sk-stored-new-7777",
+    "tok-session-8888",
+    "sk-kimi-9999",
+];
+
+struct Boot {
+    sandbox: Sandbox,
+    provider: MockProvider,
+    files: Vec<(String, String)>,
+    workspace_files: Vec<(String, String)>,
+    env: Vec<(String, String)>,
+    flags: Flags,
+    request: RequestOverrides,
+}
+
+impl Boot {
+    fn new() -> Self {
+        Boot {
+            sandbox: kernel_support::sandbox(),
+            provider: MockProvider::start(vec![Step::Text("ok".into()); 4]),
+            files: Vec::new(),
+            workspace_files: Vec::new(),
+            env: Vec::new(),
+            flags: Flags::default(),
+            request: RequestOverrides::default(),
+        }
+    }
+
+    fn file(mut self, name: &str, text: &str) -> Self {
+        self.files.push((name.into(), text.into()));
+        self
+    }
+
+    fn workspace_file(mut self, name: &str, text: &str) -> Self {
+        self.workspace_files.push((name.into(), text.into()));
+        self
+    }
+
+    fn env(mut self, name: &str, value: &str) -> Self {
+        self.env.push((name.into(), value.into()));
+        self
+    }
+
+    fn aimed_at_mock(self) -> Self {
+        let origin = self.provider.origin();
+        self.env("METACODES_BASE_URL", &origin)
+    }
+
+    fn start(self) -> Started {
+        let state = &self.sandbox.state;
+        for name in ["config.json", ".env", ".env.example", "auth.json"] {
+            let _ = std::fs::remove_file(state.join(name));
+        }
+        for dir in ["keys", "oauth"] {
+            let _ = std::fs::remove_dir_all(state.join(dir));
+        }
+        for (name, text) in &self.files {
+            write(&state.join(name), text);
+        }
+        for (name, text) in &self.workspace_files {
+            write(&self.sandbox.workspace.join(name), text);
+        }
+        let input = StartInput {
+            state_root: state.clone(),
+            cwd: self.sandbox.workspace.clone(),
+            flags: self.flags.clone(),
+            env: Env::from_pairs(self.env.clone()),
+            now: metacodes_tui::route::start::now_seconds(),
+        };
+        let mut config = RealConfig::startup(state.clone(), self.sandbox.workspace.clone(), input);
+        config.request_overrides = self.request;
+        let (sink, inbox) = kernel_support::channel_sink();
+        let kernel = RealKernel::start(config, sink);
+        Started {
+            boot: self,
+            kernel,
+            inbox,
+        }
+    }
+}
+
+struct Started {
+    boot: Boot,
+    kernel: Result<RealKernel, metacodes_tui::kernel::real::KernelError>,
+    inbox: Inbox,
+}
+
+impl Started {
+    fn kernel(&mut self) -> &mut RealKernel {
+        match &mut self.kernel {
+            Ok(kernel) => kernel,
+            Err(err) => panic!("kernel did not start: {err}"),
+        }
+    }
+
+    fn first_request(&mut self) -> (Head, Value) {
+        let before = self.boot.provider.seen().len();
+        self.kernel().run_input("hello").expect("run");
+        let deadline = Instant::now() + kernel_support::TIMEOUT;
+        while self.boot.provider.seen().len() <= before {
+            assert!(Instant::now() < deadline, "no request reached the provider");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        self.kernel().abort();
+        self.inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        let head = self.boot.provider.seen()[before].clone();
+        let body = self.boot.provider.bodies()[before].clone();
+        (head, body)
+    }
+
+    fn offers(&mut self, provider: &str) -> Vec<Value> {
+        let reply = self
+            .kernel()
+            .call(&Call::Json(
+                Slot::Offers,
+                json!({ "provider": provider }).to_string(),
+            ))
+            .expect("offers");
+        let Reply::Json(json) = reply else {
+            panic!("offers reply")
+        };
+        let v: Value = serde_json::from_str(&json).expect("offers json");
+        v["offers"].as_array().cloned().unwrap_or_default()
+    }
+}
+
+fn write(path: &Path, text: &str) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("mkdir");
+    }
+    std::fs::write(path, text).expect("write");
+}
+
+fn carries(head: &Head, secret: &str) -> bool {
+    head.headers.iter().any(|(_, v)| v.contains(secret))
+}
+
+fn leaks(head: &Head, body: &Value, wanted: &str) -> Vec<&'static str> {
+    let text = body.to_string();
+    SECRETS
+        .iter()
+        .copied()
+        .filter(|s| *s != wanted && (carries(head, s) || text.contains(s)))
+        .collect()
+}
+
+fn no_secret_in(text: &str) {
+    for secret in SECRETS {
+        assert!(!text.contains(secret), "a key leaked into: {text}");
+    }
+}
+
+fn shows_no_secret(kernel: &RealKernel) {
+    let info = kernel.session_info();
+    no_secret_in(&format!("{info:?}"));
+    no_secret_in(&format!("{:?}", kernel.route_summary()));
+}
+
+fn locked<F: FnOnce() + Send + 'static>(body: F) {
+    kernel_support::run_on_big_stack(move || {
+        let _guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        body();
+    });
+}
+
+#[test]
+fn a_flag_route_beats_every_key_and_sends_the_flag_key_and_model() {
+    locked(|| {
+        let mut boot = Boot::new()
+            .env("METASK_API_KEY", "sk-shell-metask-2222")
+            .file(".env", "DEEPSEEK_API_KEY=sk-file-deepseek-3333\n");
+        let origin = boot.provider.origin();
+        boot.flags = Flags {
+            provider: Some("metask".into()),
+            model: Some("flag-model".into()),
+            api_key: Some(Secret::new("sk-flag-1111")),
+            base_url: Some(origin),
+            ..Flags::default()
+        };
+        let mut s = boot.start();
+        assert_eq!(
+            s.kernel().session_info().model_line,
+            "flag-model · --api-key"
+        );
+        assert_eq!(s.kernel().session_info().unbound, None);
+        shows_no_secret(s.kernel());
+        let (head, body) = s.first_request();
+        assert!(carries(&head, "sk-flag-1111"), "{head:?}");
+        assert_eq!(body["model"], "flag-model");
+        assert_eq!(head.path, "/v1/messages");
+        assert!(leaks(&head, &body, "sk-flag-1111").is_empty());
+    });
+}
+
+fn pick(offer: &Value) -> Commit {
+    Commit {
+        offer_id: offer["offer_id"].as_str().unwrap().to_string(),
+        revision: offer["revision"].as_u64().unwrap_or(0),
+        display_name: offer["model"].as_str().unwrap_or_default().to_string(),
+        controls: Vec::new(),
+        scope: Scope::Session,
+        via: None,
+    }
+}
+
+#[test]
+fn the_api_key_flag_belongs_only_to_the_provider_the_session_started_on() {
+    locked(|| {
+        let mut boot = Boot::new().env("MOONSHOT_API_KEY", "sk-kimi-9999");
+        boot.flags = Flags {
+            provider: Some("deepseek".into()),
+            api_key: Some(Secret::new("sk-flag-1111")),
+            ..Flags::default()
+        };
+        let mut s = boot.start();
+        assert_eq!(s.kernel().session_info().unbound, None);
+        let origin = |s: &mut Started| s.kernel().route_summary().expect("bound").origin;
+        assert_eq!(origin(&mut s), Origin::Flag);
+        let ready = s.kernel().readiness().judged().expect("judged");
+        assert!(
+            ready.providers.contains(&"deepseek".to_string()),
+            "{ready:?}"
+        );
+        assert!(ready.providers.contains(&"kimi".to_string()), "{ready:?}");
+        assert!(
+            !ready.providers.contains(&"metask".to_string()),
+            "{ready:?}"
+        );
+        let current = s.kernel().current_offer().expect("an offer");
+        let other = s
+            .offers("deepseek")
+            .into_iter()
+            .find(|o| o["offer_id"].as_str() != Some(current.as_str()))
+            .expect("a second deepseek offer");
+        s.kernel()
+            .select_offer(&pick(&other))
+            .expect("another model of the same provider keeps the flag key");
+        assert_eq!(origin(&mut s), Origin::Flag);
+        let kimi = s.offers("kimi").into_iter().next().expect("a kimi offer");
+        s.kernel()
+            .select_offer(&pick(&kimi))
+            .expect("kimi has its own key");
+        assert_ne!(origin(&mut s), Origin::Flag);
+        shows_no_secret(s.kernel());
+        let metask = s
+            .offers("metask")
+            .into_iter()
+            .next()
+            .expect("a metask offer");
+        let refused = s.kernel().select_offer(&pick(&metask));
+        assert!(refused.is_err(), "the deepseek key never reaches metask");
+        assert_ne!(origin(&mut s), Origin::Flag);
+    });
+}
+
+fn started_on_the_work_preset() -> Started {
+    let mut boot = Boot::new()
+        .aimed_at_mock()
+        .env("METASK_API_KEY", "sk-shell-metask-2222")
+        .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+        .file(
+            "config.json",
+            &json!({"presets": {"work": {
+                "target": {"kind": "auto_route", "selector": "deepseek/deepseek-flash"},
+                "controls": {"reasoning_effort": {"text": "high"}}
+            }}})
+            .to_string(),
+        );
+    boot.flags.preset = Some("work".into());
+    boot.start()
+}
+
+#[test]
+fn choosing_a_model_in_the_picker_drops_the_start_preset() {
+    locked(|| {
+        let mut s = started_on_the_work_preset();
+        assert_eq!(
+            s.kernel().session_info().preset.as_deref(),
+            Some("work (from --preset)")
+        );
+        let offer = s
+            .offers("deepseek")
+            .into_iter()
+            .find(|o| o["model"] == "deepseek-flash")
+            .expect("deepseek flash offer");
+        let commit = Commit {
+            offer_id: offer["offer_id"].as_str().unwrap().to_string(),
+            revision: offer["revision"].as_u64().unwrap_or(0),
+            display_name: "deepseek-flash".into(),
+            controls: Vec::new(),
+            scope: Scope::Session,
+            via: None,
+        };
+        s.kernel().select_offer(&commit).expect("select");
+        assert_eq!(s.kernel().session_info().preset, None);
+    });
+}
+
+#[test]
+fn a_preset_named_at_start_beats_the_metask_key() {
+    locked(|| {
+        let mut boot = Boot::new()
+            .aimed_at_mock()
+            .env("METASK_API_KEY", "sk-shell-metask-2222")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .file(
+                "config.json",
+                &json!({"presets": {"work": {
+                    "target": {"kind": "auto_route", "selector": "deepseek/deepseek-flash"},
+                    "controls": {"reasoning_effort": {"text": "high"}}
+                }}})
+                .to_string(),
+            );
+        boot.flags.preset = Some("work".into());
+        let mut s = boot.start();
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.provider, "deepseek");
+        assert_eq!(route.model, "deepseek-flash");
+        assert_eq!(route.effort.as_deref(), Some("high"));
+        assert_eq!(
+            s.kernel().session_info().preset.as_deref(),
+            Some("work (from --preset)")
+        );
+        let (head, body) = s.first_request();
+        assert!(carries(&head, "sk-shell-deepseek-5555"), "{head:?}");
+        assert_eq!(body["model"], "deepseek-flash");
+        assert!(leaks(&head, &body, "sk-shell-deepseek-5555").is_empty());
+        s.kernel()
+            .rebind("deepseek", Some("deepseek-flash"), None)
+            .expect("rebind");
+        assert_eq!(s.kernel().session_info().preset, None);
+    });
+}
+
+#[test]
+fn an_unknown_preset_is_reported_and_the_start_goes_on_below_it() {
+    locked(|| {
+        let mut boot = Boot::new()
+            .aimed_at_mock()
+            .env("METASK_API_KEY", "sk-shell-metask-2222");
+        boot.flags.preset = Some("nope".into());
+        let mut s = boot.start();
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.provider, "metask");
+        assert_eq!(s.kernel().session_info().preset, None);
+        let notices = s.kernel().session_info().notices;
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.starts_with("--preset nope:") && n.ends_with("Started without it.")),
+            "{notices:?}"
+        );
+    });
+}
+
+#[test]
+fn the_preset_remembered_for_the_directory_comes_next() {
+    locked(|| {
+        let boot = Boot::new()
+            .aimed_at_mock()
+            .env("METASK_API_KEY", "sk-shell-metask-2222")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .workspace_file(".git/HEAD", "ref: refs/heads/main\n");
+        let directory = boot.sandbox.workspace.display().to_string();
+        let boot = boot.file(
+            "config.json",
+            &json!({
+                "presets": {"here": {"target": {"kind": "auto_route", "selector": "deepseek/deepseek-flash"}}},
+                "directory_presets": {directory.clone(): "here"}
+            })
+            .to_string(),
+        );
+        let mut s = boot.start();
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.provider, "deepseek");
+        assert_eq!(
+            s.kernel().session_info().preset,
+            Some(format!("here (from directory_presets for {directory})"))
+        );
+        let (head, _) = s.first_request();
+        assert!(carries(&head, "sk-shell-deepseek-5555"));
+    });
+}
+
+#[test]
+fn a_global_model_choice_switches_this_session_and_is_the_next_start() {
+    locked(|| {
+        let mut boot = Boot::new().env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555");
+        let env = boot.env.clone();
+        boot.flags.provider = Some("deepseek".into());
+        boot.flags.model = Some("deepseek-v4-pro".into());
+        boot.flags.channel = Some("anthropic".into());
+        boot.flags.base_url = Some(boot.provider.origin());
+        let mut s = boot.start();
+        let (head, body) = s.first_request();
+        assert!(carries(&head, "sk-shell-deepseek-5555"));
+        assert_eq!(body["model"], "deepseek-v4-pro");
+        let offer = s
+            .offers("deepseek")
+            .into_iter()
+            .find(|o| o["channel"] == "anthropic" && o["model"] == "deepseek-flash")
+            .expect("deepseek anthropic offer");
+        let commit = Commit {
+            offer_id: offer["offer_id"].as_str().unwrap().to_string(),
+            revision: offer["revision"].as_u64().unwrap_or(0),
+            display_name: "deepseek-flash".into(),
+            controls: vec![("reasoning_effort".into(), "high".into())],
+            scope: Scope::Global,
+            via: None,
+        };
+        s.kernel().select_offer(&commit).expect("select");
+        assert_eq!(
+            s.kernel().current_offer().as_deref(),
+            Some(commit.offer_id.as_str())
+        );
+        let (head, body) = s.first_request();
+        assert!(carries(&head, "sk-shell-deepseek-5555"), "{head:?}");
+        assert_eq!(body["model"], "deepseek-flash");
+        assert_eq!(head.path, "/v1/messages");
+        let stored = std::fs::read_to_string(s.boot.sandbox.state.join("config.json"))
+            .expect("config written");
+        drop(s);
+
+        let mut again = Boot::new();
+        again.env = env;
+        again
+            .env
+            .push(("METASK_API_KEY".into(), "sk-shell-metask-2222".into()));
+        let mut s = again.file("config.json", &stored).start();
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.provider, "deepseek");
+        assert_eq!(route.model, "deepseek-flash");
+        assert_eq!(route.effort.as_deref(), Some("high"));
+    });
+}
+
+#[test]
+fn a_model_chosen_for_one_turn_goes_back_once_that_turn_ends() {
+    locked(|| {
+        let mut boot = Boot::new().env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555");
+        boot.provider = MockProvider::start(vec![Step::Text("ok".into()); 8]);
+        boot.flags.provider = Some("deepseek".into());
+        boot.flags.model = Some("deepseek-v4-pro".into());
+        boot.flags.channel = Some("anthropic".into());
+        boot.flags.base_url = Some(boot.provider.origin());
+        let mut s = boot.start();
+        let original = s.kernel().current_offer();
+        let (_, body) = s.first_request();
+        assert_eq!(body["model"], "deepseek-v4-pro");
+        let offer = s
+            .offers("deepseek")
+            .into_iter()
+            .find(|o| o["channel"] == "anthropic" && o["model"] == "deepseek-flash")
+            .expect("deepseek anthropic offer");
+        let commit = Commit {
+            offer_id: offer["offer_id"].as_str().unwrap().to_string(),
+            revision: offer["revision"].as_u64().unwrap_or(0),
+            display_name: "deepseek-flash".into(),
+            controls: Vec::new(),
+            scope: Scope::Once,
+            via: None,
+        };
+        s.kernel().select_offer(&commit).expect("select");
+        assert!(!s.kernel().run_finished(), "nothing ran on it yet");
+        assert_eq!(
+            s.kernel().route_summary().expect("route").model,
+            "deepseek-flash"
+        );
+        let (_, body) = s.first_request();
+        assert_eq!(body["model"], "deepseek-flash");
+        let (_, body) = s.first_request();
+        assert_eq!(body["model"], "deepseek-v4-pro");
+        assert_eq!(s.kernel().current_offer(), original);
+
+        s.kernel().select_offer(&commit).expect("select again");
+        let (_, body) = s.first_request();
+        assert_eq!(body["model"], "deepseek-flash");
+        assert!(s.kernel().run_finished());
+        assert_eq!(
+            s.kernel().route_summary().expect("route").model,
+            "deepseek-v4-pro"
+        );
+        assert_eq!(s.kernel().current_offer(), original);
+        assert!(!s.kernel().run_finished());
+        assert!(!s.boot.sandbox.state.join("config.json").exists());
+
+        let session = Commit {
+            scope: Scope::Session,
+            ..commit.clone()
+        };
+        s.kernel().select_offer(&commit).expect("once");
+        s.kernel().select_offer(&session).expect("session");
+        let (_, body) = s.first_request();
+        assert_eq!(body["model"], "deepseek-flash");
+        assert!(!s.kernel().run_finished());
+        let (_, body) = s.first_request();
+        assert_eq!(body["model"], "deepseek-flash");
+    });
+}
+
+#[test]
+fn a_stored_default_without_a_key_is_passed_over_with_a_notice() {
+    locked(|| {
+        let boot = Boot::new()
+            .aimed_at_mock()
+            .env("METASK_API_KEY", "sk-shell-metask-2222");
+        let stored = {
+            let mut probe = Boot::new()
+                .aimed_at_mock()
+                .env("METASK_API_KEY", "sk-shell-metask-2222")
+                .env("MOONSHOT_API_KEY", "sk-kimi-9999")
+                .start();
+            let offer = probe.offers("kimi").into_iter().next().expect("kimi offer");
+            let commit = Commit {
+                offer_id: offer["offer_id"].as_str().unwrap().to_string(),
+                revision: 0,
+                display_name: "kimi".into(),
+                controls: Vec::new(),
+                scope: Scope::Global,
+                via: None,
+            };
+            probe.kernel().select_offer(&commit).expect("select");
+            std::fs::read_to_string(probe.boot.sandbox.state.join("config.json")).expect("config")
+        };
+        let mut s = boot.file("config.json", &stored).start();
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.provider, "metask");
+        let notices = s.kernel().session_info().notices;
+        assert!(
+            notices.iter().any(|n| n.starts_with("The default model, ")
+                && n.contains("has no key or sign-in; this session uses ")),
+            "{notices:?}"
+        );
+    });
+}
+
+#[test]
+fn the_metask_key_in_the_shell_is_used_when_nothing_above_it_is_set() {
+    locked(|| {
+        let mut s = Boot::new()
+            .aimed_at_mock()
+            .env("METASK_API_KEY", "sk-shell-metask-2222")
+            .start();
+        let info = s.kernel().session_info();
+        assert!(info.model_line.ends_with(" · Metask"), "{info:?}");
+        let (head, body) = s.first_request();
+        assert!(carries(&head, "sk-shell-metask-2222"));
+        assert!(leaks(&head, &body, "sk-shell-metask-2222").is_empty());
+    });
+}
+
+#[test]
+fn a_metask_sign_in_goes_to_its_gateway_with_its_token_and_model() {
+    locked(|| {
+        let boot = Boot::new();
+        let gateway = boot.provider.origin();
+        let expires = metacodes_tui::route::start::now_seconds() + 3600;
+        let mut s = boot
+            .file(
+                "oauth/metask.json",
+                &json!({
+                    "schema_version": 1,
+                    "access_token": "tok-session-8888",
+                    "refresh_token": "refresh",
+                    "expires_at": expires,
+                    "gateway_url": gateway,
+                })
+                .to_string(),
+            )
+            .file(
+                "auth.json",
+                &json!({"selected_model": "session-model", "reasoning_effort": "low"}).to_string(),
+            )
+            .start();
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.provider, "metask");
+        assert_eq!(route.model, "session-model");
+        assert_eq!(route.effort.as_deref(), Some("low"));
+        let (head, body) = s.first_request();
+        assert!(carries(&head, "tok-session-8888"), "{head:?}");
+        assert_eq!(body["model"], "session-model");
+    });
+}
+
+#[test]
+fn a_metask_sign_in_that_expired_while_open_is_renewed_before_the_next_turn() {
+    locked(|| {
+        let site = MockProvider::start(vec![Step::Json(
+            json!({
+                "access_token": "tok-renewed-1212",
+                "refresh_token": "refresh-renewed",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            })
+            .to_string(),
+        )]);
+        unsafe { std::env::set_var("METASK_SITE_URL", site.origin()) };
+        let boot = Boot::new();
+        let gateway = boot.provider.origin();
+        let stored = |expires_at: i64| {
+            json!({
+                "schema_version": 1,
+                "access_token": "tok-session-8888",
+                "refresh_token": "refresh",
+                "expires_at": expires_at,
+                "gateway_url": gateway,
+            })
+            .to_string()
+        };
+        let now = metacodes_tui::route::start::now_seconds();
+        let mut s = boot.file("oauth/metask.json", &stored(now + 3600)).start();
+        assert_eq!(
+            s.kernel().route_summary().expect("route").provider,
+            "metask"
+        );
+        write(
+            &s.boot.sandbox.state.join("oauth/metask.json"),
+            &stored(now - 60),
+        );
+        let (head, _) = s.first_request();
+        unsafe { std::env::remove_var("METASK_SITE_URL") };
+        assert!(carries(&head, "tok-renewed-1212"), "{head:?}");
+        assert!(
+            site.seen()
+                .iter()
+                .any(|h| h.path.ends_with("/api/oauth/token")),
+            "{:?}",
+            site.seen()
+        );
+        let saved = std::fs::read_to_string(s.boot.sandbox.state.join("oauth/metask.json"))
+            .expect("sign-in file");
+        assert!(saved.contains("tok-renewed-1212"));
+    });
+}
+
+#[test]
+fn the_state_root_env_file_is_read_and_one_in_the_working_directory_is_not() {
+    locked(|| {
+        let mut s = Boot::new()
+            .aimed_at_mock()
+            .file(
+                ".env",
+                "DEEPSEEK_API_KEY=sk-file-deepseek-3333\nMETACODES_MODEL=deepseek-flash\n",
+            )
+            .workspace_file(
+                ".env",
+                "METACODES_PROVIDER=metask\nMETASK_API_KEY=sk-workspace-4444\nDEEPSEEK_API_KEY=sk-workspace-4444\n",
+            )
+            .start();
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.provider, "deepseek");
+        assert_eq!(route.model, "deepseek-flash");
+        assert!(
+            s.kernel()
+                .session_info()
+                .model_line
+                .ends_with(" · from .env")
+        );
+        let (head, body) = s.first_request();
+        assert!(carries(&head, "sk-file-deepseek-3333"), "{head:?}");
+        assert!(leaks(&head, &body, "sk-file-deepseek-3333").is_empty());
+        shows_no_secret(s.kernel());
+    });
+}
+
+#[test]
+fn with_nothing_set_up_the_session_starts_unbound_with_the_first_start_notice() {
+    locked(|| {
+        let mut s = Boot::new().start();
+        let info = s.kernel().session_info();
+        assert_eq!(info.model_line, "not set — /login, or configure .env");
+        assert!(info.first_start);
+        let reminder = info.unbound.expect("unbound");
+        assert!(reminder.starts_with("No model is set up.\n"), "{reminder}");
+        assert!(reminder.contains("  Sign in to Metask:            /login\n"));
+        assert!(s.kernel().route_summary().is_none());
+    });
+}
+
+#[test]
+fn the_picker_lists_only_providers_with_a_credential_and_rereads_them() {
+    locked(|| {
+        let mut s = Boot::new()
+            .env("DEEPSEEK_API_KEY", "sk-deepseek-env-1111")
+            .file("keys/kimi.json", r#"{"key":"sk-kimi-9999"}"#)
+            .start();
+        let ready = s.kernel().readiness().judged().expect("judged");
+        assert!(
+            ready.providers.contains(&"deepseek".to_string()),
+            "{ready:?}"
+        );
+        assert!(ready.providers.contains(&"kimi".to_string()), "{ready:?}");
+        for absent in ["metask", "openai", "gemini", "qwen"] {
+            assert!(!ready.providers.contains(&absent.to_string()), "{ready:?}");
+        }
+        let local = ready.local_config.expect("path");
+        assert!(local.ends_with(".env"), "{local}");
+        std::fs::remove_file(s.boot.sandbox.state.join("keys/kimi.json")).unwrap();
+        let ready = s.kernel().readiness().judged().expect("judged");
+        assert!(!ready.providers.contains(&"kimi".to_string()), "{ready:?}");
+        assert!(
+            ready.providers.contains(&"deepseek".to_string()),
+            "{ready:?}"
+        );
+    });
+}
+
+#[test]
+fn with_nothing_set_up_no_provider_is_ready() {
+    locked(|| {
+        let mut s = Boot::new().start();
+        let ready = s.kernel().readiness().judged().expect("judged");
+        assert!(ready.providers.is_empty(), "{ready:?}");
+    });
+}
+
+#[test]
+fn a_named_provider_without_a_key_starts_unbound_with_its_reminder() {
+    locked(|| {
+        let mut boot = Boot::new();
+        boot.flags.provider = Some("deepseek".into());
+        let mut s = boot.start();
+        let info = s.kernel().session_info();
+        let reminder = info.unbound.expect("unbound");
+        assert!(
+            reminder.starts_with("No model is set up: DeepSeek has no key.\n"),
+            "{reminder}"
+        );
+        assert!(reminder.contains("  Put DEEPSEEK_API_KEY in your shell, or in "));
+        assert!(!info.first_start);
+    });
+}
+
+#[test]
+fn an_unknown_provider_named_at_start_is_refused_without_the_key() {
+    locked(|| {
+        let mut boot = Boot::new();
+        boot.flags.provider = Some("nobody".into());
+        boot.flags.api_key = Some(Secret::new("sk-flag-1111"));
+        let s = boot.start();
+        let Err(err) = s.kernel else {
+            panic!("an unknown provider started")
+        };
+        assert!(
+            err.detail.starts_with(
+                "unknown provider 'nobody'; run with a registered provider id or alias"
+            ),
+            "{}",
+            err.detail
+        );
+        no_secret_in(&err.detail);
+    });
+}
+
+#[test]
+fn a_metask_login_moves_the_unbound_session_onto_the_new_sign_in() {
+    locked(|| {
+        let mut s = Boot::new().start();
+        assert!(s.kernel().session_info().unbound.is_some());
+        let expires = metacodes_tui::route::start::now_seconds() + 3600;
+        let gateway = s.boot.provider.origin();
+        write(
+            &s.boot.sandbox.state.join("oauth/metask.json"),
+            &json!({
+                "schema_version": 1,
+                "access_token": "tok-session-8888",
+                "refresh_token": "refresh",
+                "expires_at": expires,
+                "gateway_url": gateway,
+            })
+            .to_string(),
+        );
+        s.kernel()
+            .rebind("metask", Some("picked-model"), Some("low"))
+            .expect("rebind");
+        let info = s.kernel().session_info();
+        assert_eq!(info.unbound, None);
+        assert!(!info.first_start);
+        assert_eq!(info.model_line, "picked-model · Metask");
+        let (head, body) = s.first_request();
+        assert!(carries(&head, "tok-session-8888"), "{head:?}");
+        assert_eq!(body["model"], "picked-model");
+        assert!(leaks(&head, &body, "tok-session-8888").is_empty());
+    });
+}
+
+#[test]
+fn a_login_on_the_session_provider_sends_the_new_key_and_keeps_the_model() {
+    locked(|| {
+        let mut boot = Boot::new()
+            .aimed_at_mock()
+            .file("keys/deepseek.json", r#"{"key":"sk-stored-old-6666"}"#);
+        boot.flags.provider = Some("deepseek".into());
+        boot.flags.model = Some("deepseek-flash".into());
+        boot.flags.channel = Some("anthropic".into());
+        boot.flags.base_url = Some(boot.provider.origin());
+        let mut s = boot.start();
+        let (head, _) = s.first_request();
+        assert!(carries(&head, "sk-stored-old-6666"));
+        write(
+            &s.boot.sandbox.state.join("keys/deepseek.json"),
+            r#"{"key":"sk-stored-new-7777"}"#,
+        );
+        assert!(!s.kernel().adopt_login("kimi").expect("other provider"));
+        assert!(s.kernel().adopt_login("deepseek").expect("adopt"));
+        let (head, body) = s.first_request();
+        assert!(carries(&head, "sk-stored-new-7777"), "{head:?}");
+        assert!(!carries(&head, "sk-stored-old-6666"));
+        assert_eq!(body["model"], "deepseek-flash");
+    });
+}
+
+#[test]
+fn a_rebind_without_a_credential_keeps_the_previous_route() {
+    locked(|| {
+        let mut s = Boot::new()
+            .aimed_at_mock()
+            .env("METASK_API_KEY", "sk-shell-metask-2222")
+            .start();
+        let err = s
+            .kernel()
+            .rebind("deepseek", Some("deepseek-flash"), None)
+            .expect_err("no deepseek key");
+        assert_eq!(err, "DeepSeek has no key");
+        assert_eq!(
+            s.kernel().route_summary().expect("route").provider,
+            "metask"
+        );
+        let (head, _) = s.first_request();
+        assert!(carries(&head, "sk-shell-metask-2222"));
+    });
+}
+
+#[test]
+fn directories_added_at_start_are_editable_without_asking_in_a_new_session_too() {
+    locked(|| {
+        let mut boot = Boot::new().env("METASK_API_KEY", "sk-shell-metask-2222");
+        let extra = boot
+            .sandbox
+            .dir
+            .path()
+            .canonicalize()
+            .expect("dir")
+            .join("extra");
+        std::fs::create_dir_all(&extra).expect("mkdir");
+        let first = extra.join("first.txt");
+        let second = extra.join("second.txt");
+        boot.provider = MockProvider::start(vec![
+            Step::Tool(
+                "Write".into(),
+                json!({"file_path": first.display().to_string(), "content": "one\n"}),
+            ),
+            Step::Text("done".into()),
+            Step::Tool(
+                "Write".into(),
+                json!({"file_path": second.display().to_string(), "content": "two\n"}),
+            ),
+            Step::Text("done".into()),
+        ]);
+        let boot = boot.aimed_at_mock();
+        let state = boot.sandbox.state.clone();
+        for name in ["config.json", ".env", "auth.json"] {
+            let _ = std::fs::remove_file(state.join(name));
+        }
+        let input = StartInput {
+            state_root: state.clone(),
+            cwd: boot.sandbox.workspace.clone(),
+            flags: Flags::default(),
+            env: Env::from_pairs(boot.env.clone()),
+            now: metacodes_tui::route::start::now_seconds(),
+        };
+        let mut config = RealConfig::startup(state, boot.sandbox.workspace.clone(), input);
+        config.additional_dirs = vec![extra.display().to_string()];
+        config.permission_mode = "acceptEdits".into();
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut kernel = RealKernel::start(config, sink).expect("start");
+        let quiet = |inbox: &Inbox| {
+            !inbox
+                .seen
+                .iter()
+                .any(|m| matches!(m, KernelMsg::UiRequest(_)))
+        };
+        kernel.run_input("write one").expect("run");
+        inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        assert!(quiet(&inbox), "{:#?}", inbox.seen);
+        assert_eq!(std::fs::read_to_string(&first).expect("first"), "one\n");
+        kernel.new_session().expect("new session");
+        kernel.run_input("write two").expect("run");
+        inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        assert!(quiet(&inbox), "{:#?}", inbox.seen);
+        assert_eq!(std::fs::read_to_string(&second).expect("second"), "two\n");
+        drop(boot);
+    });
+}
+
+fn flag_routed(provider: &str, request: RequestOverrides) -> Boot {
+    let mut boot = Boot::new();
+    let origin = boot.provider.origin();
+    boot.flags = Flags {
+        provider: Some(provider.into()),
+        model: Some("flag-model".into()),
+        api_key: Some(Secret::new("sk-flag-1111")),
+        base_url: Some(origin),
+        reasoning_effort: Some("none".into()),
+        ..Flags::default()
+    };
+    boot.request = request;
+    boot
+}
+
+const SAMPLING: RequestOverrides = RequestOverrides {
+    temperature: Some(0.25),
+    top_p: Some(0.5),
+    max_tokens: Some(777),
+};
+
+#[test]
+fn request_flags_reach_the_provider_and_survive_a_new_session() {
+    locked(|| {
+        let mut s = flag_routed("deepseek", SAMPLING).start();
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/chat/completions");
+        assert_eq!(body["temperature"], 0.25, "{body}");
+        assert_eq!(body["top_p"], 0.5, "{body}");
+        let saved = s.kernel().resume_id().expect("a saved session");
+        s.kernel().new_session().expect("new session");
+        let (_, body) = s.first_request();
+        assert_eq!(body["temperature"], 0.25, "{body}");
+        assert_eq!(body["top_p"], 0.5, "{body}");
+        s.kernel()
+            .call(&Call::Resume(saved))
+            .expect("resume the first session");
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/chat/completions");
+        assert_eq!(body["temperature"], 0.25, "{body}");
+
+        let mut s = flag_routed("metask", SAMPLING).start();
+        let (head, body) = s.first_request();
+        assert_eq!(head.path, "/v1/messages");
+        assert_eq!(body["max_tokens"], 777, "{body}");
+        s.kernel().new_session().expect("new session");
+        let (_, body) = s.first_request();
+        assert_eq!(body["max_tokens"], 777, "{body}");
+    });
+}
+
+#[test]
+fn without_request_flags_the_provider_gets_its_usual_request() {
+    locked(|| {
+        let mut s = flag_routed("deepseek", RequestOverrides::default()).start();
+        let (_, body) = s.first_request();
+        assert!(body.get("temperature").is_none(), "{body}");
+        assert!(body.get("top_p").is_none(), "{body}");
+        let mut s = flag_routed("metask", RequestOverrides::default()).start();
+        let (_, body) = s.first_request();
+        assert_ne!(body["max_tokens"], 777, "{body}");
+    });
+}
+
+#[test]
+fn an_out_of_range_temperature_stops_the_start() {
+    locked(|| {
+        let s = flag_routed(
+            "deepseek",
+            RequestOverrides {
+                temperature: Some(5.0),
+                ..RequestOverrides::default()
+            },
+        )
+        .start();
+        let Err(err) = s.kernel else {
+            panic!("a temperature of 5 started");
+        };
+        assert_eq!(err.detail, "the run policy is not valid");
+    });
+}
+
+#[test]
+fn the_cli_session_gives_subagents_the_model_tiers_from_config_json() {
+    locked(|| {
+        let tier = json!({"low": {"model": "deepseek-flash", "effort": "low"}});
+        let mut s = Boot::new()
+            .aimed_at_mock()
+            .env("METACODES_PROVIDER", "deepseek")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .file(
+                "config.json",
+                &json!({"model_tiers": {"openai": tier, "anthropic": tier}}).to_string(),
+            )
+            .start();
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.provider, "deepseek");
+        let policy: Value = serde_json::from_str(&s.kernel().policy().expect("policy")).unwrap();
+        assert_eq!(
+            policy["model_tiers"],
+            json!({"low": {"model": "deepseek-flash", "effort": "low"}}),
+            "{policy}"
+        );
+        no_secret_in(&policy.to_string());
+    });
+}
+
+#[test]
+fn without_a_tier_table_the_session_sends_no_model_tiers() {
+    locked(|| {
+        let mut s = Boot::new()
+            .aimed_at_mock()
+            .env("METACODES_PROVIDER", "deepseek")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .start();
+        assert!(s.kernel().route_summary().is_some());
+        let policy: Value = serde_json::from_str(&s.kernel().policy().expect("policy")).unwrap();
+        assert!(policy.get("model_tiers").is_none(), "{policy}");
+    });
+}
+
+const GATEWAY_MODELS: &str = r#"{"data":[{"id":"glm-5.3","max_tokens":8192,"max_input_tokens":200000,"capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}}}},{"id":"qwen4-max","max_tokens":8192,"max_input_tokens":128000,"capabilities":{"endpoints":{"messages":{"supported":false},"chat_completions":{"supported":true}}}},{"id":"seedance-2.0","capabilities":{"endpoints":{"messages":{"supported":false},"videos":{"supported":true}}}}]}"#;
+
+fn signed_in_to(gateway: &MockProvider) -> Value {
+    json!({
+        "schema_version": 1,
+        "access_token": "tok-session-8888",
+        "refresh_token": "refresh",
+        "expires_at": metacodes_tui::route::start::now_seconds() + 3600,
+        "gateway_url": gateway.origin(),
+    })
+}
+
+fn model_list_requests(gateway: &MockProvider) -> usize {
+    gateway
+        .seen()
+        .iter()
+        .filter(|h| h.path.ends_with("/v1/models"))
+        .count()
+}
+
+fn refresh(s: &mut Started) -> Value {
+    s.kernel().refresh_offers().expect("refresh");
+    let msg = s
+        .inbox
+        .wait_for(|m| matches!(m, KernelMsg::OffersRefreshed(_)));
+    let KernelMsg::OffersRefreshed(Ok(json)) = msg else {
+        panic!("refresh failed: {msg:?}")
+    };
+    serde_json::from_str(&json).expect("offers json")
+}
+
+#[test]
+fn a_session_started_on_another_provider_lists_metask_after_the_background_refresh() {
+    locked(|| {
+        let gateway = MockProvider::start(vec![
+            Step::Json(GATEWAY_MODELS.into()),
+            Step::Json(GATEWAY_MODELS.into()),
+        ]);
+        let mut s = Boot::new()
+            .aimed_at_mock()
+            .env("METACODES_PROVIDER", "deepseek")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .file("oauth/metask.json", &signed_in_to(&gateway).to_string())
+            .file(
+                "auth.json",
+                &json!({"selected_model": "glm-5.3"}).to_string(),
+            )
+            .start();
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.provider, "deepseek");
+        assert_eq!(model_list_requests(&gateway), 0);
+        let listed = refresh(&mut s);
+        assert_eq!(listed["refresh"]["outcome"], "listed", "{listed}");
+        assert_eq!(model_list_requests(&gateway), 1);
+        let metask: Vec<&Value> = listed["offers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| o["provider"] == "metask")
+            .collect();
+        let mut models: Vec<&str> = metask.iter().filter_map(|o| o["model"].as_str()).collect();
+        models.sort();
+        models.dedup();
+        assert_eq!(models, vec!["glm-5.3", "qwen4-max"], "{metask:#?}");
+        assert!(
+            listed["offers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["provider"] == "deepseek")
+        );
+        assert!(!s.offers("metask").is_empty());
+        refresh(&mut s);
+        assert_eq!(model_list_requests(&gateway), 2);
+        assert!(
+            s.boot
+                .provider
+                .seen()
+                .iter()
+                .all(|h| !h.path.ends_with("/v1/models"))
+        );
+    });
+}
+
+#[test]
+fn signing_out_of_metask_while_its_list_downloads_leaves_no_metask_models() {
+    locked(|| {
+        let gateway = MockProvider::start(vec![Step::LateJson(
+            std::time::Duration::from_secs(2),
+            GATEWAY_MODELS.into(),
+        )]);
+        let mut s = Boot::new()
+            .aimed_at_mock()
+            .env("METACODES_PROVIDER", "deepseek")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .file("oauth/metask.json", &signed_in_to(&gateway).to_string())
+            .start();
+        s.kernel().refresh_offers().expect("refresh");
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while model_list_requests(&gateway) == 0 {
+            assert!(Instant::now() < deadline, "the list download never started");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        s.kernel()
+            .call(&Call::Json(
+                Slot::AuthLogout,
+                json!({"provider": "metask"}).to_string(),
+            ))
+            .expect("logout");
+        s.inbox
+            .wait_for(|m| matches!(m, KernelMsg::OffersRefreshed(_)));
+        let downloaded: Vec<String> = s
+            .offers("metask")
+            .iter()
+            .filter_map(|o| o["model"].as_str())
+            .filter(|m| ["glm-5.3", "qwen4-max"].contains(m))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(downloaded, Vec::<String>::new());
+    });
+}
+
+#[test]
+fn signing_out_of_metask_moves_the_session_to_the_env_provider_or_leaves_it_unbound() {
+    use metacodes_tui::kernel::MetaskSignOut;
+    use metacodes_tui::kernel::SIGNED_OUT_UNBOUND;
+    locked(|| {
+        for with_env_key in [true, false] {
+            let gateway = MockProvider::start(vec![]);
+            let mut boot =
+                Boot::new().file("oauth/metask.json", &signed_in_to(&gateway).to_string());
+            if with_env_key {
+                boot = boot.file(".env", "DEEPSEEK_API_KEY=sk-file-deepseek-5555\n");
+            }
+            let mut s = boot.start();
+            assert_eq!(
+                s.kernel().route_summary().expect("route").provider,
+                "metask",
+                "with_env_key={with_env_key}"
+            );
+            s.kernel()
+                .call(&Call::Json(
+                    Slot::AuthLogout,
+                    json!({"provider": "metask"}).to_string(),
+                ))
+                .expect("logout");
+            let after = s.kernel().adopt_metask_sign_out();
+            if with_env_key {
+                let MetaskSignOut::Switched(label) = after else {
+                    panic!("{after:?}");
+                };
+                assert!(
+                    label.contains("deepseek") || label.contains("DeepSeek"),
+                    "{label}"
+                );
+                assert_eq!(
+                    s.kernel().route_summary().expect("route").provider,
+                    "deepseek"
+                );
+                assert_eq!(s.kernel().session_info().unbound, None);
+            } else {
+                assert_eq!(after, MetaskSignOut::Unbound(SIGNED_OUT_UNBOUND.into()));
+                assert_eq!(s.kernel().route_summary(), None);
+                assert_eq!(
+                    s.kernel().session_info().unbound.as_deref(),
+                    Some(SIGNED_OUT_UNBOUND)
+                );
+            }
+            assert_eq!(s.kernel().adopt_metask_sign_out(), MetaskSignOut::Kept);
+        }
+    });
+}
+
+#[test]
+fn a_session_left_unbound_by_a_logout_refuses_runs_and_sends_nothing() {
+    use metacodes_tui::kernel::real::UNBOUND_REFUSAL;
+    locked(|| {
+        let mut s = Boot::new()
+            .aimed_at_mock()
+            .env("METACODES_PROVIDER", "deepseek")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .start();
+        assert_eq!(
+            s.kernel().route_summary().expect("route").provider,
+            "deepseek"
+        );
+        let before = s.boot.provider.seen().len();
+        s.kernel().mark_unbound("signed out of deepseek");
+        assert_eq!(
+            s.kernel().session_info().unbound.as_deref(),
+            Some("signed out of deepseek")
+        );
+        assert_eq!(s.kernel().route_summary(), None);
+        let run = s.kernel().run_input("hello");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        assert_eq!(
+            s.boot.provider.seen().len(),
+            before,
+            "a request reached the signed-out provider"
+        );
+        assert_eq!(run, Err(UNBOUND_REFUSAL.to_string()));
+        for call in [Call::GoalContinue, Call::Compact, Call::Retry] {
+            let err = s.kernel().call(&call).expect_err("refused");
+            assert!(err.contains(UNBOUND_REFUSAL), "{call:?}: {err}");
+        }
+        assert_eq!(s.boot.provider.seen().len(), before);
+    });
+}
+
+fn deepseek_answering(steps: Vec<Step>) -> Started {
+    let mut boot = Boot::new().env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555");
+    boot.provider = MockProvider::start(steps);
+    boot.flags.provider = Some("deepseek".into());
+    boot.flags.model = Some("deepseek-v4-pro".into());
+    boot.flags.channel = Some("anthropic".into());
+    boot.flags.base_url = Some(boot.provider.origin());
+    boot.start()
+}
+
+fn started_state(s: &mut Started) -> metacodes_tui::app::UiState {
+    let info = s.kernel().session_info();
+    let mut state = metacodes_tui::app::UiState::new(info, 100, 30);
+    state.state_root = Some(s.boot.sandbox.state.clone());
+    state.failure_route = s.kernel().failure_route();
+    state
+}
+
+fn notice_after_a_turn(s: &mut Started, state: &mut metacodes_tui::app::UiState) -> String {
+    use metacodes_tui::app::Event;
+    let before = s.inbox.seen.len();
+    s.kernel().run_input("hello").expect("run");
+    s.inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+    for msg in s.inbox.seen[before..].iter().cloned() {
+        let now = state.clock;
+        metacodes_tui::app::dispatch(state, Event::Kernel(msg), now);
+    }
+    state.transcript.cells().last().unwrap().text.clone()
+}
+
+fn failed_turn_notice(s: &mut Started) -> String {
+    let mut state = started_state(s);
+    notice_after_a_turn(s, &mut state)
+}
+
+const GENERIC_NEXT: &str = "Retry with /retry, or switch models or compact the context first.";
+
+#[test]
+fn a_rejected_key_names_its_variable_and_the_env_file_to_check() {
+    locked(|| {
+        let mut s = deepseek_answering(vec![Step::Status(
+            401,
+            r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#.into(),
+        )]);
+        let env = s.boot.sandbox.state.join(".env");
+        let text = failed_turn_notice(&mut s);
+        assert!(text.starts_with("API request failed"), "{text}");
+        assert!(
+            text.ends_with(&format!(
+                "\nDeepSeek rejected the API key. Check DEEPSEEK_API_KEY in {} or your shell, then restart.",
+                env.display()
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("sk-shell-deepseek-5555"), "{text}");
+    });
+}
+
+#[test]
+fn a_rejected_key_after_a_model_switch_names_the_provider_switched_to() {
+    use metacodes_tui::app::Event;
+    locked(|| {
+        let mut boot = Boot::new()
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .env("RELAY_API_KEY", "sk-shell-relay-6666");
+        boot.provider = MockProvider::start(vec![Step::Status(
+            401,
+            r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#.into(),
+        )]);
+        let origin = boot.provider.origin();
+        boot.flags.provider = Some("deepseek".into());
+        boot.flags.model = Some("deepseek-v4-pro".into());
+        boot.flags.channel = Some("anthropic".into());
+        boot.flags.base_url = Some(origin.clone());
+        let config = json!({"custom_providers": {"relay": {
+            "display_name": "House relay",
+            "env_aliases": [{"name": "RELAY_API_KEY", "kind": "api_key", "canonical": true}],
+            "channels": [{"id": "primary", "base_url": origin, "protocol": {"wire": "anthropic_messages"}}],
+            "models": [{"request_model_id": "relay-pro"}]
+        }}});
+        let mut s = boot.file("config.json", &config.to_string()).start();
+        let mut state = started_state(&mut s);
+        assert_eq!(
+            state.failure_route.as_ref().map(|r| r.name.as_str()),
+            Some("DeepSeek")
+        );
+        let offer = s.offers("relay").into_iter().next().expect("relay offer");
+        let commit = Commit {
+            offer_id: offer["offer_id"].as_str().unwrap().to_string(),
+            revision: offer["revision"].as_u64().unwrap_or(0),
+            display_name: "relay-pro".into(),
+            controls: Vec::new(),
+            scope: Scope::Session,
+            via: None,
+        };
+        let result = s
+            .kernel()
+            .select_offer(&commit)
+            .map(|()| metacodes_tui::app::calls::bound_route(s.kernel()));
+        let now = state.clock;
+        metacodes_tui::app::dispatch(&mut state, Event::ModelSelected { commit, result }, now);
+        let env = s.boot.sandbox.state.join(".env");
+        let text = notice_after_a_turn(&mut s, &mut state);
+        assert!(
+            text.ends_with(&format!(
+                "\nHouse relay rejected the API key. Check RELAY_API_KEY in {} or your shell, then restart.",
+                env.display()
+            )),
+            "{text}"
+        );
+    });
+}
+
+#[test]
+fn a_quota_used_up_says_top_up_and_a_plain_rate_limit_keeps_retry() {
+    locked(|| {
+        let quota = r#"{"type":"error","error":{"type":"rate_limit_error","code":"insufficient_quota","message":"You exceeded your current quota"}}"#;
+        let mut s = deepseek_answering(vec![
+            Step::StatusWith(
+                429,
+                "retry-after: 0".into(),
+                quota.into()
+            );
+            16
+        ]);
+        let text = failed_turn_notice(&mut s);
+        assert!(
+            text.ends_with("\nDeepSeek reports no balance or quota left. Top up with DeepSeek, or switch provider: /model"),
+            "{text}"
+        );
+        drop(s);
+        let busy = r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#;
+        let mut s = deepseek_answering(vec![
+            Step::StatusWith(
+                429,
+                "retry-after: 0".into(),
+                busy.into()
+            );
+            16
+        ]);
+        let text = failed_turn_notice(&mut s);
+        assert!(text.ends_with(&format!("\n{GENERIC_NEXT}")), "{text}");
+    });
+}
+
+#[test]
+fn a_context_too_long_keeps_the_compact_advice() {
+    locked(|| {
+        let long = r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 250000 tokens > 200000 maximum"}}"#;
+        let mut s = deepseek_answering(vec![Step::Status(400, long.into()); 4]);
+        let text = failed_turn_notice(&mut s);
+        assert!(text.ends_with(&format!("\n{GENERIC_NEXT}")), "{text}");
+        assert!(text.contains("prompt is too long"), "{text}");
+    });
+}
+
+#[test]
+fn a_rejected_metask_key_says_sign_in_again() {
+    locked(|| {
+        let mut boot = Boot::new()
+            .aimed_at_mock()
+            .env("METASK_API_KEY", "sk-shell-metask-2222");
+        boot.provider = MockProvider::start(vec![Step::Status(
+            401,
+            r#"{"type":"error","error":{"type":"authentication_error","message":"expired"}}"#
+                .into(),
+        )]);
+        let origin = boot.provider.origin();
+        boot.env.retain(|(k, _)| k != "METACODES_BASE_URL");
+        let mut s = boot.env("METACODES_BASE_URL", &origin).start();
+        let text = failed_turn_notice(&mut s);
+        assert!(
+            text.ends_with("\nYour Metask sign-in is no longer valid. Sign in again: /login"),
+            "{text}"
+        );
+    });
+}
+
+#[test]
+fn a_background_agent_started_before_the_session_is_unbound_sends_nothing_after() {
+    locked(|| {
+        let mut boot = Boot::new()
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .workspace_file("note.txt", "hello\n");
+        let note = boot.sandbox.workspace.join("note.txt");
+        let read = Step::Tool(
+            "Read".into(),
+            json!({"file_path": note.display().to_string()}),
+        );
+        let held = Duration::from_secs(2);
+        boot.provider = MockProvider::start(vec![
+            Step::Tool(
+                "Agent".into(),
+                json!({"description": "look", "prompt": "read the note", "run_in_background": true}),
+            ),
+            Step::After(held, Box::new(read.clone())),
+            Step::After(held, Box::new(read)),
+        ]);
+        boot.flags.provider = Some("deepseek".into());
+        boot.flags.model = Some("deepseek-v4-pro".into());
+        boot.flags.channel = Some("anthropic".into());
+        boot.flags.base_url = Some(boot.provider.origin());
+        let mut s = boot.start();
+        s.kernel().run_input("start a helper").expect("run");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while s.boot.provider.bodies().len() < 3 {
+            assert!(Instant::now() < deadline, "{:#?}", s.boot.provider.bodies());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        s.kernel().mark_unbound("No model is set up now.");
+        std::thread::sleep(held + Duration::from_secs(2));
+        let sent: Vec<String> = s
+            .boot
+            .provider
+            .bodies()
+            .iter()
+            .map(|b| {
+                let last =
+                    &b["messages"].as_array().unwrap()[b["messages"].as_array().unwrap().len() - 1];
+                format!(
+                    "{} | {}",
+                    b["system"]
+                        .as_str()
+                        .unwrap_or("")
+                        .chars()
+                        .take(40)
+                        .collect::<String>(),
+                    last["content"]
+                        .to_string()
+                        .chars()
+                        .take(160)
+                        .collect::<String>()
+                )
+            })
+            .collect();
+        assert_eq!(sent.len(), 3, "{sent:#?}");
+    });
+}
+
+#[test]
+fn a_turn_already_running_when_the_session_is_unbound_sends_its_next_request_nowhere() {
+    use metacodes_tui::kernel::RunOutcome;
+    use metacodes_tui::kernel::UiRequest;
+    use metacodes_tui::kernel::UiResponse;
+    use metacodes_tui::kernel::event::PermissionChoice;
+    locked(|| {
+        let mut boot = Boot::new().env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555");
+        let target = boot.sandbox.workspace.join("note.txt");
+        boot.provider = MockProvider::start(vec![
+            Step::Tool(
+                "Write".into(),
+                json!({"file_path": target.display().to_string(), "content": "hello\n"}),
+            ),
+            Step::Text("written".into()),
+            Step::Text("written".into()),
+        ]);
+        boot.flags.provider = Some("deepseek".into());
+        boot.flags.model = Some("deepseek-v4-pro".into());
+        boot.flags.channel = Some("anthropic".into());
+        boot.flags.base_url = Some(boot.provider.origin());
+        let mut s = boot.start();
+        s.kernel().run_input("write a note").expect("run");
+        let asked = s
+            .inbox
+            .wait_for(|m| matches!(m, KernelMsg::UiRequest(_) | KernelMsg::RunEnded(_)));
+        let KernelMsg::UiRequest(UiRequest::Permission(request)) = asked else {
+            panic!("expected a permission request, saw {:#?}", s.inbox.seen);
+        };
+        assert_eq!(s.boot.provider.seen().len(), 1);
+        s.kernel().mark_unbound("signed out");
+        assert!(!s.kernel().is_running());
+        s.kernel().answer(UiResponse::Permission {
+            choice: PermissionChoice::AllowOnce,
+            request_id: request.request_id.clone(),
+            policy_generation: request.policy_generation,
+            rule_id: None,
+        });
+        let end = s.inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        let KernelMsg::RunEnded(end) = end else {
+            unreachable!()
+        };
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!target.exists(), "the write was never allowed");
+        assert_eq!(
+            s.boot.provider.seen().len(),
+            1,
+            "the turn after the tool reached the provider it was signed out of"
+        );
+        assert_ne!(end.outcome, RunOutcome::Completed, "{end:?}");
+    });
+}

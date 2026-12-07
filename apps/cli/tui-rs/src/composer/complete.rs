@@ -1,0 +1,201 @@
+use std::path::Path;
+
+pub use super::catalog::TABLE;
+
+pub const SLASH_MENU_MAX_ROWS: usize = 10;
+pub const AT_MENU_MAX_ROWS: usize = 10;
+pub const PATH_CANDIDATES_MAX: usize = 50;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlashCmd {
+    pub name: &'static str,
+    pub desc: &'static str,
+    pub hint: &'static str,
+    pub takes_args: bool,
+    pub hidden: bool,
+    pub arg_of: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Completion {
+    pub candidates: Vec<String>,
+    pub replace_start: usize,
+}
+
+fn is_ws(c: char) -> bool {
+    c == ' ' || c == '\t'
+}
+
+pub fn slash_query(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start_matches(is_ws);
+    if !trimmed.starts_with('/') || trimmed.contains(is_ws) {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn match_tier(cmd: &SlashCmd, query: &str) -> u8 {
+    if cmd.hidden {
+        return u8::from(cmd.name == query);
+    }
+    if !cmd.arg_of.is_empty() {
+        return u8::from(query.starts_with(cmd.arg_of) && cmd.name.starts_with(query));
+    }
+    if cmd.name.starts_with(query) {
+        return 1;
+    }
+    let needle = &query[1..];
+    if needle.len() >= 2
+        && cmd.name[1..]
+            .to_ascii_lowercase()
+            .contains(&needle.to_ascii_lowercase())
+    {
+        return 2;
+    }
+    0
+}
+
+pub fn slash_matches(line: &str) -> Vec<&'static SlashCmd> {
+    let Some(query) = slash_query(line) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for tier in [1, 2] {
+        out.extend(TABLE.iter().filter(|c| match_tier(c, query) == tier));
+    }
+    out
+}
+
+pub fn slash_matches_with(line: &str, extra: &[SlashCmd]) -> Vec<SlashCmd> {
+    let Some(query) = slash_query(line) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for tier in [1, 2] {
+        out.extend(
+            TABLE
+                .iter()
+                .chain(extra.iter())
+                .filter(|c| match_tier(c, query) == tier)
+                .copied(),
+        );
+    }
+    out
+}
+
+pub fn slash_menu_open(line: &str) -> bool {
+    !slash_matches(line).is_empty()
+}
+
+pub fn slash_line(cmd: &SlashCmd) -> String {
+    if cmd.takes_args {
+        format!("{} ", cmd.name)
+    } else {
+        cmd.name.to_string()
+    }
+}
+
+pub fn token_start(upto: &str) -> usize {
+    upto.rfind(is_ws).map(|i| i + 1).unwrap_or(0)
+}
+
+pub fn at_menu_active(line: &str, cursor: usize) -> bool {
+    let upto = &line[..cursor.min(line.len())];
+    upto[token_start(upto)..].starts_with('@')
+}
+
+pub fn compute(line: &str, cursor: usize, cwd: &Path) -> Completion {
+    let cursor = cursor.min(line.len());
+    let upto = &line[..cursor];
+    let trimmed = upto.trim_start_matches(is_ws);
+    if trimmed.starts_with('/') && !trimmed.contains(' ') {
+        let start = upto.len() - trimmed.len();
+        let candidates = TABLE
+            .iter()
+            .filter(|c| !(c.hidden && c.name != trimmed) && c.name.starts_with(trimmed))
+            .map(|c| c.name.to_string())
+            .collect();
+        return Completion {
+            candidates,
+            replace_start: start,
+        };
+    }
+    let tok_start = token_start(upto);
+    let token = &upto[tok_start..];
+    if token.is_empty() {
+        return Completion {
+            candidates: Vec::new(),
+            replace_start: cursor,
+        };
+    }
+    if let Some(path) = token.strip_prefix('@') {
+        return path_candidates(cwd, path, tok_start + 1);
+    }
+    path_candidates(cwd, token, tok_start)
+}
+
+pub fn at_candidates(line: &str, cursor: usize, cwd: &Path) -> Completion {
+    let cursor = cursor.min(line.len());
+    compute(&line[..cursor], cursor, cwd)
+}
+
+fn path_candidates(cwd: &Path, token: &str, tok_start: usize) -> Completion {
+    let (dir, base, replace_start) = match token.rfind('/') {
+        Some(s) => (&token[..=s], &token[s + 1..], tok_start + s + 1),
+        None => ("./", token, tok_start),
+    };
+    let dir_path = if Path::new(dir).is_absolute() {
+        Path::new(dir).to_path_buf()
+    } else {
+        cwd.join(dir)
+    };
+    let mut candidates = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir_path) {
+        let mut names: Vec<(String, bool)> = entries
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                let is_dir = e.file_type().ok()?.is_dir();
+                Some((name, is_dir))
+            })
+            .filter(|(name, _)| name.starts_with(base))
+            .collect();
+        names.sort();
+        for (name, is_dir) in names.into_iter().take(PATH_CANDIDATES_MAX) {
+            candidates.push(if is_dir { format!("{name}/") } else { name });
+        }
+    }
+    Completion {
+        candidates,
+        replace_start,
+    }
+}
+
+pub fn common_prefix(candidates: &[String]) -> &str {
+    let Some(first) = candidates.first() else {
+        return "";
+    };
+    let mut len = first.len();
+    for c in &candidates[1..] {
+        len = first
+            .bytes()
+            .zip(c.bytes())
+            .take(len)
+            .take_while(|(a, b)| a == b)
+            .count();
+    }
+    while !first.is_char_boundary(len) {
+        len -= 1;
+    }
+    &first[..len]
+}
+
+pub fn menu_window(len: usize, selected: usize, rows: usize) -> (usize, usize) {
+    if len == 0 {
+        return (0, 0);
+    }
+    let page = rows.max(1);
+    let current = selected.min(len - 1);
+    let top = (current + 1).saturating_sub(page);
+    (top, (top + page).min(len))
+}

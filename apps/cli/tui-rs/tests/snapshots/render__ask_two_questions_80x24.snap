@@ -1,0 +1,30 @@
+---
+source: tests/render.rs
+expression: screen(&d)
+---
+"╭─ metacodes v0.16.1-dev ─────────────────────────────────────────────────────╮ "
+"│  fake-model · scripted kernel                                               │ "
+"│  /work/project                                                              │ "
+"╰─────────────────────────────────────────────────────────────────────────────╯ "
+"                                                                                "
+"❯ 问两个                                                                        " Hidden by multi-width symbols: [(3, " "), (5, " "), (7, " ")]
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"←  ☐ Color  ☐ Size  ✔ Submit  →                                                 "
+"Which color?                                                                    "
+"                                                                                "
+"❯ 1. Red                                                                        "
+"  2. Type something                                                             "
+"  3. Chat about this                                                            "
+"────────────────────────────────────────────────────────────────────────────────"
+"Enter to select · ↑/↓ to navigate · Esc to cancel                               "
+
+cursor: Some(Position { x: 0, y: 0 })

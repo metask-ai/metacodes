@@ -171,6 +171,15 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         self.assertIn("missing: vendor/tinykg/tinykgd", findings)
         self.assertIn("missing: libexec/metacodes/metacodes-formal-kernel.build-receipt.json", findings)
 
+    def test_a_prefix_with_the_rust_interface_needs_its_notices(self):
+        root = self._make(RELEASE_FILES)
+        (root / "bin/metacodes-tui").write_bytes(b"tui")
+        self.assertIn("missing: share/licenses/metacodes-tui-NOTICES.md", check(root, release=True))
+        (root / "share/licenses/metacodes-tui-NOTICES.md").write_text("notices", encoding="utf-8")
+        self.assertEqual(check(root, release=True), [])
+        (root / "bin/metacodes-tui").unlink()
+        self.assertIn("unexpected: share/licenses/metacodes-tui-NOTICES.md", check(root, release=True))
+
     def test_windows_release_prefix_names_exe_kernels_and_their_sidecars(self):
         renames = {
             "bin/metacodes": "bin/metacodes.exe", "bin/rg": "bin/rg.exe", "vendor/tinykg/tinykg": "vendor/tinykg/tinykg.exe",

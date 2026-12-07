@@ -12,6 +12,21 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **A new terminal interface, written in Rust.** `apps/cli/tui-rs` is a
+  full-screen TUI on ratatui that drives the kernel through the AgentCore C
+  ABI, without changing the kernel. An interactive `metacodes` hands the
+  terminal to `metacodes-tui` when that executable sits beside it, passing
+  its arguments and the command name on; `-p`, `--web`, `serve` and the
+  subcommands stay where they were. `metacodes --zig-tui` or
+  `METACODES_TUI=zig` keeps the previous interface, and without
+  `metacodes-tui` beside it `metacodes` keeps it as well. The update notice
+  is still offered before the hand-over. Release units built by the release
+  workflow carry `bin/metacodes-tui` and its third-party notices on every
+  platform (Linux linked for glibc 2.31, macOS 13, Windows cross-built), so an
+  installed or updated `metacodes` starts the new interface. A new workflow,
+  `.github/workflows/tui-rs.yml`, checks the crate on Linux and macOS (fmt,
+  clippy and its tests with and without the kernel); `ci.yml` is unchanged.
+
 - **Bench names what went wrong in each trial and prints compact trace
   cards.** Every trial gets symptoms such as 首轮生成过长 (the first reply
   generated for minutes), 最后无动作结束, 改完未验证, 缺依赖 and 没有留下轨迹,

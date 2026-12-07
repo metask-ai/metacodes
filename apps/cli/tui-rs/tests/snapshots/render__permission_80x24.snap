@@ -1,0 +1,30 @@
+---
+source: tests/render.rs
+expression: screen(&d)
+---
+"│  fake-model · scripted kernel                                               │ "
+"│  /work/project                                                              │ "
+"╰─────────────────────────────────────────────────────────────────────────────╯ "
+"                                                                                "
+"❯ 删掉                                                                          " Hidden by multi-width symbols: [(3, " "), (5, " ")]
+"                                                                                "
+"╭─ Permission required ────────────────────────────────╮                        "
+"│ Bash                                                 │                        "
+"│ line 1                                               │                        "
+"│ line 2                                               │                        "
+"│ line 3                                               │                        "
+"│ line 4                                               │                        "
+"│ line 5                                               │                        "
+"│ line 6                                               │                        "
+"│ line 7                                               │                        "
+"│ line 8                                               │                        "
+"│ line 9                                               │                        "
+"│ line 10                                              │                        "
+"│ tab to show all 14 lines                             │                        "
+"│                                                      │                        "
+"│   [y] Yes, once                                      │                        "
+"│ → [n] No                                             │                        "
+"│   [d] No, and deny Bash for the rest of this session │                        "
+"╰──────────────────────────────────────────────────────╯                        "
+
+cursor: Some(Position { x: 0, y: 0 })

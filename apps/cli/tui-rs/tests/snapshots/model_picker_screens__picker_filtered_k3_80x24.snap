@@ -1,0 +1,28 @@
+---
+source: tests/model_picker_screens.rs
+expression: screen(&d)
+---
+"╭─ metacodes v0.16.1-dev ─────────────────────────────────────────────────────╮ "
+"│  fake-model · scripted kernel                                               │ "
+"│  /work/project                                                              │ "
+"╰─────────────────────────────────────────────────────────────────────────────╯ "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"  Model  /k3                                                                    "
+"  kimi-code                                                                     "
+"  >  Kimi K3.1 Pro              262K                                            "
+"       ├ cn                                                                     "
+"       └ global                                                                 "
+"     Kimi K3.1 Pro Highspeed      1M                                            "
+"     Kimi K3                    262K                                            "
+"     Kimi K3 256K               262K                                            "
+"  metask                                                                        "
+"     Claude Haiku 3.5           200K                                            "
+"  Reasoning effort  [default]  low   high   max   ←/→                           "
+"  enter apply to [this session] · tab scope · esc clear filter              1/7 "

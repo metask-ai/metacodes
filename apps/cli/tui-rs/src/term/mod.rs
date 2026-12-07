@@ -1,0 +1,294 @@
+pub mod backend;
+pub mod clipboard;
+#[cfg(windows)]
+pub mod console;
+pub mod env;
+pub mod input;
+pub mod probe;
+#[cfg(unix)]
+pub mod rescue;
+#[cfg(windows)]
+#[path = "rescue_windows.rs"]
+pub mod rescue;
+pub mod title;
+pub mod undo;
+
+use std::io;
+use std::io::Write;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+
+use crossterm::cursor::Show;
+use crossterm::event::DisableBracketedPaste;
+use crossterm::event::EnableBracketedPaste;
+use crossterm::event::KeyboardEnhancementFlags;
+use crossterm::event::PopKeyboardEnhancementFlags;
+use crossterm::event::PushKeyboardEnhancementFlags;
+use crossterm::execute;
+use crossterm::terminal::EndSynchronizedUpdate;
+use crossterm::terminal::EnterAlternateScreen;
+use crossterm::terminal::LeaveAlternateScreen;
+use crossterm::terminal::disable_raw_mode;
+use crossterm::terminal::enable_raw_mode;
+
+pub const MOUSE_ENABLE: &str = "\x1b[?1002h\x1b[?1006h";
+pub const MOUSE_DISABLE: &str = "\x1b[?1006l\x1b[?1002l";
+pub const AUTOWRAP_OFF: &str = "\x1b[?7l";
+pub const AUTOWRAP_ON: &str = "\x1b[?7h";
+pub const FAIL_RAW_ENV: &str = "METACODES_TUI_TEST_FAIL_RAW";
+pub const NO_VT: &str = "this console does not take VT sequences";
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static KITTY: AtomicBool = AtomicBool::new(false);
+static MOUSE: AtomicBool = AtomicBool::new(false);
+static CONTINUED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn on_continue(_: libc::c_int) {
+    CONTINUED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+pub fn install_continue_handler() {
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = on_continue as extern "C" fn(libc::c_int) as usize;
+        libc::sigemptyset(&mut action.sa_mask);
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigaction(libc::SIGCONT, &action, std::ptr::null_mut());
+    }
+}
+
+#[cfg(not(unix))]
+pub fn install_continue_handler() {}
+
+#[cfg(any(unix, windows))]
+pub fn ended_by() -> Option<i32> {
+    rescue::ended_by()
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn ended_by() -> Option<i32> {
+    None
+}
+
+#[cfg(any(unix, windows))]
+pub fn spawn_ending_watch(wake: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(move || {
+        rescue::wait_for_ending();
+        wake();
+    });
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn spawn_ending_watch(_: impl FnOnce() + Send + 'static) {}
+
+#[cfg(any(unix, windows))]
+pub fn end_like(sig: i32) {
+    rescue::end_like(sig);
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn end_like(_: i32) {}
+
+pub fn take_continued() -> bool {
+    CONTINUED.swap(false, Ordering::SeqCst)
+}
+
+pub struct TermOptions {
+    pub keyboard: env::KeyboardPolicy,
+    pub probe_background: bool,
+    pub mouse: bool,
+}
+
+pub struct TermGuard {
+    background: Option<(u8, u8, u8)>,
+    kitty: bool,
+    mouse: bool,
+    startup_text: String,
+}
+
+impl TermGuard {
+    pub fn enter(options: TermOptions) -> io::Result<Self> {
+        #[cfg(windows)]
+        if !console::vt() {
+            return Err(io::Error::other(NO_VT));
+        }
+        #[cfg(any(unix, windows))]
+        {
+            rescue::keep_mode();
+            rescue::arm_mode_only();
+        }
+        if let Err(err) = enable_raw_mode() {
+            #[cfg(any(unix, windows))]
+            rescue::disarm();
+            return Err(err);
+        }
+        let ask = probe::Ask {
+            background: options.probe_background,
+            kitty: options.keyboard == env::KeyboardPolicy::Probe,
+        };
+        let answer = probe::run(ask, probe::BUDGET, probe::LATE_TAIL);
+        let kitty = match options.keyboard {
+            env::KeyboardPolicy::Enable => true,
+            env::KeyboardPolicy::Disable => false,
+            env::KeyboardPolicy::Probe => answer.kitty_flags.is_some(),
+        };
+        let guard = Self {
+            background: answer.background,
+            kitty,
+            mouse: options.mouse,
+            startup_text: probe::startup_text(&answer.typed),
+        };
+        if std::env::var_os(FAIL_RAW_ENV).is_some() {
+            let _ = disable_raw_mode();
+            #[cfg(any(unix, windows))]
+            rescue::disarm();
+            return Err(io::Error::other("raw mode refused for the test"));
+        }
+        guard.engage()?;
+        install_panic_hook();
+        Ok(guard)
+    }
+
+    fn engage(&self) -> io::Result<()> {
+        enable_raw_mode()?;
+        let mut out = io::stdout();
+        ACTIVE.store(true, Ordering::SeqCst);
+        execute!(out, EnterAlternateScreen)?;
+        let _ = execute!(out, EnableBracketedPaste);
+        out.write_all(AUTOWRAP_OFF.as_bytes())?;
+        if self.kitty {
+            execute!(
+                out,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )?;
+        }
+        KITTY.store(self.kitty, Ordering::SeqCst);
+        if self.mouse {
+            out.write_all(MOUSE_ENABLE.as_bytes())?;
+            out.flush()?;
+        }
+        MOUSE.store(self.mouse, Ordering::SeqCst);
+        #[cfg(any(unix, windows))]
+        rescue::arm(self.mouse, self.kitty);
+        Ok(())
+    }
+
+    pub fn background(&self) -> Option<(u8, u8, u8)> {
+        self.background
+    }
+
+    pub fn kitty_enabled(&self) -> bool {
+        self.kitty
+    }
+
+    pub fn mouse_enabled(&self) -> bool {
+        self.mouse
+    }
+
+    pub fn take_startup_text(&mut self) -> String {
+        std::mem::take(&mut self.startup_text)
+    }
+
+    pub fn lend(&self) {
+        restore();
+    }
+
+    pub fn take_back(&self) -> io::Result<()> {
+        self.engage()
+    }
+
+    pub fn suspend(&self) -> io::Result<()> {
+        self.lend();
+        stop_self();
+        let back = self.take_back();
+        take_continued();
+        back
+    }
+
+    pub fn reconcile(&self) -> io::Result<()> {
+        restore();
+        self.engage()
+    }
+
+    pub fn leave(self) -> io::Result<()> {
+        restore();
+        Ok(())
+    }
+}
+
+impl Drop for TermGuard {
+    fn drop(&mut self) {
+        restore();
+    }
+}
+
+#[cfg(unix)]
+pub fn stop_self() {
+    unsafe {
+        libc::raise(libc::SIGTSTP);
+    }
+}
+
+#[cfg(not(unix))]
+pub fn stop_self() {}
+
+pub fn restore() {
+    #[cfg(any(unix, windows))]
+    rescue::disarm();
+    if !ACTIVE.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let mut out = io::stdout();
+    let _ = execute!(out, EndSynchronizedUpdate);
+    if MOUSE.swap(false, Ordering::SeqCst) {
+        let _ = out.write_all(MOUSE_DISABLE.as_bytes());
+    }
+    if KITTY.swap(false, Ordering::SeqCst) {
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
+    let _ = out.write_all(AUTOWRAP_ON.as_bytes());
+    let _ = execute!(out, DisableBracketedPaste, LeaveAlternateScreen, Show);
+    let _ = out.flush();
+    let _ = disable_raw_mode();
+}
+
+fn install_panic_hook() {
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore();
+        if DEFER_PANIC.with(std::cell::Cell::get) {
+            let name = std::thread::current()
+                .name()
+                .unwrap_or("<unnamed>")
+                .to_string();
+            if let Ok(mut slot) = DEFERRED_PANIC.lock() {
+                *slot = Some(format!("\nthread '{name}' {info}"));
+                return;
+            }
+        }
+        previous(info);
+    }));
+}
+
+thread_local! {
+    static DEFER_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+static DEFERRED_PANIC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn defer_panic_message(on: bool) {
+    DEFER_PANIC.with(|d| d.set(on));
+}
+
+pub fn print_deferred_panic() {
+    let message = DEFERRED_PANIC.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(message) = message {
+        eprintln!("{message}");
+    }
+}

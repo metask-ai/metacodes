@@ -1,0 +1,833 @@
+mod common;
+
+use std::path::Path;
+use std::time::Duration;
+
+use common::Driver;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyModifiers;
+use metacodes_tui::app::Event;
+use metacodes_tui::kernel::Call;
+use metacodes_tui::kernel::CompactOutcome;
+use metacodes_tui::kernel::CompactReport;
+use metacodes_tui::kernel::event::SavedBlock;
+use metacodes_tui::kernel::event::SavedMessage;
+use metacodes_tui::transcript::CellKind;
+
+fn key(code: KeyCode) -> Event {
+    Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn ctrl(c: char) -> Event {
+    Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+}
+
+fn driver(script: &str) -> Driver {
+    Driver::new(script, 80, 24, Path::new("/work/project"))
+}
+
+fn send(d: &mut Driver, text: &str) {
+    d.event(Event::Paste(text.into()));
+    d.event(key(KeyCode::Enter));
+}
+
+fn last(d: &Driver) -> (CellKind, String) {
+    let cell = d.state.transcript.cells().last().unwrap();
+    (cell.kind, cell.text.clone())
+}
+
+fn screen(d: &Driver) -> String {
+    d.rows().join("\n")
+}
+
+fn later(d: &mut Driver, ms: u64) {
+    let at = d.state.clock + Duration::from_millis(ms);
+    d.state.clock = at;
+    d.event(Event::Tick);
+}
+
+const CHAT: &str = "user hello there\nthink weighing it\nassistant hi **you**\ntool Read {\"file_path\":\"src/a.rs\"}\nresult line one\\nline two\nend\nawait-input\nassistant second answer\nend\n";
+
+#[test]
+fn help_opens_a_pane_with_three_tabs_and_scrolls_the_command_list() {
+    let mut d = driver("");
+    send(&mut d, "/help");
+    let s = screen(&d);
+    assert!(s.contains("▔▔▔▔"), "{s}");
+    assert!(
+        s.contains("  Help  General  Commands  Custom commands"),
+        "{s}"
+    );
+    assert!(
+        s.contains("  metacodes understands your codebase, makes edits with your"),
+        "{s}"
+    );
+    assert!(s.contains("  Shortcuts"), "{s}");
+    assert!(s.contains("! for shell mode"), "{s}");
+    assert!(
+        s.contains("  ←/→ or tab to switch · ↑/↓ to scroll · Esc to close"),
+        "{s}"
+    );
+
+    d.event(key(KeyCode::Tab));
+    let s = screen(&d);
+    assert!(s.contains("  Browse default commands"), "{s}");
+    assert!(s.contains("  /add-dir <path>"), "{s}");
+    assert!(s.contains("      Add a working directory"), "{s}");
+    assert!(s.contains("↓ /"), "{s}");
+    assert!(!s.contains("/alias"), "{s}");
+    d.event(key(KeyCode::Down));
+    let s = screen(&d);
+    assert!(s.contains("  ↑ /agents"), "{s}");
+    assert!(!s.contains("/add-dir"), "{s}");
+    d.event(key(KeyCode::Up));
+    assert!(screen(&d).contains("/add-dir <path>"));
+
+    d.event(key(KeyCode::Right));
+    assert!(
+        screen(&d).contains("  No custom commands. Add a Skill at .claude/skills/<name>/SKILL.md.")
+    );
+    d.event(key(KeyCode::Left));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::BackTab,
+        KeyModifiers::SHIFT,
+    )));
+    assert!(screen(&d).contains("Shortcuts"));
+
+    d.event(key(KeyCode::Esc));
+    assert!(d.state.help_dialog.is_none());
+    assert_eq!(
+        last(&d),
+        (CellKind::ResultDim, "Help dialog dismissed".into())
+    );
+    let s = screen(&d);
+    assert!(s.contains("❯ /help"), "{s}");
+    assert!(s.contains("⎿  Help dialog dismissed"), "{s}");
+}
+
+#[test]
+fn help_takes_no_arguments() {
+    let mut d = driver("");
+    send(&mut d, "/help me");
+    assert_eq!(last(&d).1, "/help takes no arguments");
+    assert!(d.state.help_dialog.is_none());
+}
+
+fn chat() -> Driver {
+    let mut d = driver(CHAT);
+    d.advance(7);
+    d
+}
+
+#[test]
+fn ctrl_x_ctrl_o_opens_the_transcript_viewer_with_details_expanded() {
+    let mut d = chat();
+    d.event(ctrl('x'));
+    d.event(ctrl('o'));
+    assert!(d.state.viewer.is_some());
+    assert!(d.state.picker.is_none());
+    let rows = d.rows();
+    let s = rows.join("\n");
+    assert!(s.contains("❯ hello there"), "{s}");
+    assert!(s.contains("  ✻ thinking"), "{s}");
+    assert!(s.contains("    weighing it"), "{s}");
+    assert!(s.contains("⏺ hi you"), "{s}");
+    assert!(s.contains("  ⏺ Read(a.rs)"), "{s}");
+    assert!(s.contains("  ⏺ Read(a.rs) ✓ 0.0s"), "{s}");
+    assert!(s.contains("✓"), "{s}");
+    assert!(s.contains("line two"), "{s}");
+    assert_eq!(rows[22], "─".repeat(80));
+    assert_eq!(
+        rows[23],
+        "  Showing detailed transcript · ctrl+x ctrl+o to toggle · ↑↓ scroll · q quit"
+    );
+    d.event(key(KeyCode::Char('q')));
+    assert!(d.state.viewer.is_none());
+    assert!(screen(&d).contains("Try \"fix typecheck errors\""));
+}
+
+#[test]
+fn ctrl_x_then_another_key_drops_the_prefix() {
+    let mut d = chat();
+    d.event(ctrl('x'));
+    assert!(d.state.ctrl_x);
+    d.event(key(KeyCode::Char('a')));
+    assert!(d.state.viewer.is_none());
+    assert!(!d.state.ctrl_x);
+    d.event(ctrl('o'));
+    assert!(d.state.picker.is_some());
+}
+
+#[test]
+fn transcript_command_opens_the_viewer_and_keys_scroll_it() {
+    let mut d = driver("");
+    for i in 0..30 {
+        let mut q = saved("user", &format!("q{i}"));
+        q.index = 2 * i;
+        let mut a = saved("assistant", &format!("a{i}"));
+        a.index = 2 * i + 1;
+        d.kernel.history.push(q);
+        d.kernel.history.push(a);
+    }
+    send(&mut d, "/transcript");
+    let viewer = d.state.viewer.as_ref().expect("viewer");
+    let max = viewer.max_top(80, 24);
+    assert_eq!(viewer.top(80, 24), max);
+    d.event(key(KeyCode::Char('g')));
+    assert!(screen(&d).starts_with("❯ q0"), "{}", screen(&d));
+    d.event(key(KeyCode::Char('j')));
+    d.event(key(KeyCode::Char('j')));
+    assert!(screen(&d).starts_with("⏺ a0"), "{}", screen(&d));
+    d.event(key(KeyCode::Up));
+    d.event(key(KeyCode::Char('k')));
+    d.event(key(KeyCode::Char('}')));
+    assert!(screen(&d).starts_with("❯ q1"), "{}", screen(&d));
+    d.event(key(KeyCode::Char('}')));
+    assert!(screen(&d).starts_with("❯ q2"));
+    d.event(key(KeyCode::Char('{')));
+    assert!(screen(&d).starts_with("❯ q1"));
+    d.event(key(KeyCode::PageDown));
+    d.event(key(KeyCode::Char('G')));
+    assert_eq!(d.state.viewer.as_ref().unwrap().top(80, 24), max);
+    d.event(key(KeyCode::Char('u')));
+    assert_eq!(d.state.viewer.as_ref().unwrap().top(80, 24), max - 11);
+    d.event(key(KeyCode::Char('d')));
+    assert_eq!(d.state.viewer.as_ref().unwrap().top(80, 24), max);
+    d.event(key(KeyCode::Esc));
+    assert!(d.state.viewer.is_none());
+}
+
+#[test]
+fn a_burst_of_ctrl_o_does_not_reopen_the_viewer_at_once() {
+    let mut d = chat();
+    d.event(ctrl('x'));
+    d.event(ctrl('o'));
+    assert!(d.state.viewer.is_some());
+    d.event(ctrl('o'));
+    assert!(d.state.viewer.is_none());
+    d.event(ctrl('x'));
+    d.event(ctrl('o'));
+    assert!(
+        d.state.viewer.is_none(),
+        "queued repeat reopened the viewer"
+    );
+    later(&mut d, 50);
+    d.event(ctrl('x'));
+    d.event(ctrl('o'));
+    assert!(d.state.viewer.is_none(), "within 120 ms of the last toggle");
+    later(&mut d, 200);
+    d.event(ctrl('x'));
+    d.event(ctrl('o'));
+    assert!(d.state.viewer.is_some());
+}
+
+#[test]
+fn the_viewer_names_images_by_type_and_size() {
+    let image = SavedMessage {
+        role: "user".into(),
+        origin: "participant".into(),
+        blocks: vec![SavedBlock {
+            kind: "image".into(),
+            media_type: "image/png".into(),
+            data: "QUJDREVGR0g=".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let hidden = SavedMessage {
+        role: "user".into(),
+        origin: "host".into(),
+        blocks: vec![SavedBlock {
+            kind: "text".into(),
+            text: "host note".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let viewer = metacodes_tui::app::viewer::Viewer::build(&[image, hidden], 80);
+    let text: Vec<String> = viewer
+        .doc
+        .plain_lines(80)
+        .into_iter()
+        .map(|l| l.trim_end().to_string())
+        .collect();
+    assert!(
+        text.contains(&"  ❯ [image image/png, 12 bytes base64]".to_string()),
+        "{text:#?}"
+    );
+    assert!(!text.iter().any(|l| l.contains("host note")), "{text:#?}");
+}
+
+#[test]
+fn retry_reruns_the_last_message() {
+    let mut d = driver("await-input\nassistant one\nend\nawait-input\nassistant two\nend\n");
+    send(&mut d, "/retry");
+    assert_eq!(
+        last(&d),
+        (CellKind::ResultWarn, "No user message to retry".into())
+    );
+    assert!(!d.state.is_generating());
+
+    send(&mut d, "first");
+    d.advance(2);
+    assert!(!d.state.is_generating());
+    send(&mut d, "/retry");
+    assert!(d.state.is_generating());
+    assert_eq!(
+        d.kernel.inputs,
+        vec!["first".to_string(), "first".to_string()]
+    );
+    d.advance(2);
+    assert!(!d.state.is_generating());
+    assert!(d.kernel.calls.contains(&Call::Retry));
+}
+
+#[test]
+fn edit_lists_messages_and_reruns_from_the_chosen_one() {
+    let mut d = driver(
+        "await-input\nassistant one\nend\nawait-input\nassistant two\nend\nawait-input\nassistant three\nend\n",
+    );
+    send(&mut d, "/edit ");
+    assert_eq!(last(&d).1, "No messages of yours to edit yet.");
+    send(&mut d, "first question\nwith a second line");
+    d.advance(2);
+    send(&mut d, "second question");
+    d.advance(2);
+    send(&mut d, "/edit ");
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::CommandResult,
+            "     1  first question …\n     3  second question\nusage: /edit <message number> <new text> (`/edit` alone lists the messages you can edit)".into()
+        )
+    );
+
+    send(&mut d, "/edit 2 nope");
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::ResultWarn,
+            "edit refused: that message is not one you wrote; only your own messages can be edited (NotUserMessage)".into()
+        )
+    );
+    send(&mut d, "/edit 9 nope");
+    assert_eq!(
+        last(&d).1,
+        "edit refused: there is no message at that position (PositionOutOfRange)"
+    );
+    send(&mut d, "/edit 0 nope");
+    assert_eq!(
+        last(&d).1,
+        "edit refused: the message number must be a positive whole number (InvalidPosition)"
+    );
+    send(&mut d, "/edit 3");
+    assert_eq!(
+        last(&d).1,
+        "usage: /edit <message number> <new text> (`/edit` alone lists the messages you can edit)"
+    );
+
+    send(&mut d, "/edit 3 better question");
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::ResultDim,
+            "Rewound to your message 3; rerunning with the edited text.".into()
+        )
+    );
+    assert!(d.state.is_generating());
+    assert_eq!(d.kernel.inputs.last().unwrap(), "better question");
+    assert!(d.kernel.calls.contains(&Call::Rewind(3)));
+    assert_eq!(d.kernel.history.len(), 3);
+    assert_eq!(d.kernel.history[2].blocks[0].text, "better question");
+}
+
+#[test]
+fn compact_reports_the_kernel_result_in_the_zig_words() {
+    let mut d = driver("");
+    d.kernel.compact_report = Some(CompactReport {
+        outcome: CompactOutcome::Compacted,
+        before_tokens: 120_000,
+        after_tokens: 8_200,
+        ..Default::default()
+    });
+    send(&mut d, "/compact");
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::CommandResult,
+            "Compacted the conversation: 120000 → 8200 context tokens.".into()
+        )
+    );
+    let no_change = |messages, used| CompactReport {
+        outcome: CompactOutcome::NoChange,
+        before_tokens: used,
+        after_tokens: used,
+        messages,
+        window_tokens: 200_000,
+        threshold: 100_000,
+    };
+    for (report, text) in [
+        (
+            no_change(12, 36_200),
+            "Nothing to compact: 12 messages use about 36.2K of 200.0K tokens, and /compact acts past 100.0K. Nearer the limit, metacodes compacts on its own and keeps a summary.",
+        ),
+        (
+            no_change(2, 150_000),
+            "Nothing to compact: 2 messages, too few to compact.",
+        ),
+        (no_change(0, 0), "Nothing to compact: 0 messages."),
+        (
+            no_change(5, 100_000),
+            "Nothing to compact: 5 messages use about 100.0K of 200.0K tokens, and /compact acts past 100.0K. Nearer the limit, metacodes compacts on its own and keeps a summary.",
+        ),
+    ] {
+        d.kernel.compact_report = Some(report);
+        send(&mut d, "/compact");
+        assert_eq!(last(&d), (CellKind::CommandResult, text.into()));
+    }
+    d.kernel.compact_report = Some(CompactReport {
+        outcome: CompactOutcome::Degraded,
+        ..Default::default()
+    });
+    send(&mut d, "/compact");
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::ResultWarn,
+            "Compaction fell back to dropping older messages; the summary could not be made."
+                .into()
+        )
+    );
+    d.kernel.compact_report = Some(CompactReport {
+        outcome: CompactOutcome::Aborted,
+        ..Default::default()
+    });
+    send(&mut d, "/compact");
+    assert_eq!(last(&d).1, "Compaction was interrupted; nothing changed.");
+    send(&mut d, "/compact now");
+    assert_eq!(last(&d).1, "/compact takes no arguments");
+}
+
+fn saved(role: &str, text: &str) -> SavedMessage {
+    SavedMessage {
+        role: role.into(),
+        origin: "participant".into(),
+        blocks: vec![SavedBlock {
+            kind: "text".into(),
+            text: text.into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn resume_lists_sessions_and_loads_one_by_number_or_prefix() {
+    let mut d = driver("");
+    d.kernel.sessions_json = Some(r#"{"project_dir":"/p","sessions":[]}"#.into());
+    send(&mut d, "/resume");
+    assert_eq!(last(&d).1, "No previous sessions in this project.");
+
+    d.kernel.sessions_json = Some(
+        r#"{"project_dir":"/p","sessions":[
+            {"session_id":"aaaa00000000000000000001","title":"fix the build","model":"m1","last_modified_ns":2,"message_count":4},
+            {"session_id":"bbbb00000000000000000002","title":"","model":"m2","last_modified_ns":1,"message_count":2}]}"#
+            .into(),
+    );
+    d.kernel.saved_sessions.insert(
+        "bbbb00000000000000000002".into(),
+        vec![
+            saved("user", "old question"),
+            saved("assistant", "old answer"),
+        ],
+    );
+    send(&mut d, "/resume");
+    let text: Vec<String> = d.state.transcript.plain_lines(80);
+    let joined = text.join("\n");
+    assert!(
+        joined.contains("  ⎿  Recent sessions (most recent first):"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains("       1) aaaa00000000000000000001  fix the build  (4 msgs, model=m1)"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains("       2) bbbb00000000000000000002  (no title)  (2 msgs, model=m2)"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains("     Use /resume <id> (or /resume <N>) to load a session."),
+        "{joined}"
+    );
+
+    send(&mut d, "/resume zzz");
+    assert_eq!(last(&d).1, "No session matching 'zzz'");
+
+    send(&mut d, "/resume bbbb");
+    assert!(
+        d.kernel
+            .calls
+            .contains(&Call::Resume("bbbb00000000000000000002".into()))
+    );
+    let cells = d.state.transcript.cells();
+    assert_eq!(cells[0].kind, CellKind::Banner);
+    assert_eq!(cells[1].text, "old question");
+    assert_eq!(cells[2].text, "old answer");
+    assert_eq!(cells[3].text, "/resume bbbb");
+    assert_eq!(
+        last(&d).1,
+        "Resumed session (2 messages). Continue by sending a message."
+    );
+    assert!(!screen(&d).contains("Recent sessions"));
+
+    send(&mut d, "/resume 9");
+    assert_eq!(last(&d).1, "No session matching '9'");
+    d.kernel.saved_sessions.clear();
+    send(&mut d, "/resume 1");
+    assert_eq!(
+        last(&d).1,
+        "load failed: InvalidArgument (session state unchanged)"
+    );
+}
+
+#[test]
+fn goal_set_view_budget_actions_and_clear() {
+    let mut d = driver("");
+    send(&mut d, "/goal");
+    assert_eq!(last(&d).1, "No goal set. Use /goal set <objective>.");
+    send(&mut d, "/goal pause");
+    assert_eq!(
+        last(&d),
+        (CellKind::ResultDanger, "/goal failed: no goal set".into())
+    );
+    send(&mut d, "/goal set ");
+    assert!(last(&d).1.starts_with("usage: /goal"));
+    send(&mut d, &format!("/goal set {}", "x".repeat(4001)));
+    assert_eq!(
+        last(&d).1,
+        "/goal failed: objective is longer than 4000 characters"
+    );
+    send(&mut d, "/goal set Ship the importer");
+    assert_eq!(
+        last(&d).1,
+        "Goal set.\nGoal [active]\n  id:      0123456789abcdef01234567\n  target:  Ship the importer\n  budget:  none (0 tokens used)"
+    );
+    send(&mut d, "/goal budget 2000");
+    assert_eq!(
+        last(&d).1,
+        "Goal [active]\n  id:      0123456789abcdef01234567\n  target:  Ship the importer\n  budget:  2000 tokens (0 used, 2000 left)"
+    );
+    send(&mut d, "/goal edit Ship it twice");
+    assert!(last(&d).1.starts_with("Goal updated.\nGoal [active]"));
+    assert!(last(&d).1.contains("  target:  Ship it twice"));
+    send(&mut d, "/goal pause");
+    assert!(last(&d).1.starts_with("Goal [paused]"));
+    send(&mut d, "/goal resume");
+    assert!(last(&d).1.starts_with("Goal [active]"));
+    send(&mut d, "/goal complete");
+    assert!(last(&d).1.starts_with("Goal [complete]"));
+    send(&mut d, "/goal blocked");
+    assert_eq!(
+        last(&d).1,
+        "/goal failed: the goal is complete; /goal resume reopens it"
+    );
+    send(&mut d, "/goal budget none");
+    assert!(last(&d).1.ends_with("  budget:  none (0 tokens used)"));
+    send(&mut d, "/goal budget lots");
+    assert_eq!(
+        last(&d).1,
+        "usage: /goal [view|set <objective>|edit <objective>|budget <tokens|none>|pause|resume|run [n]|stop|complete|blocked|clear]"
+    );
+    send(&mut d, "/goal help");
+    assert!(
+        last(&d)
+            .1
+            .starts_with("Goal commands:\n  /goal                         Show current goal")
+    );
+    send(&mut d, "/goal clear");
+    assert_eq!(last(&d).1, "Goal cleared.");
+    send(&mut d, "/goal status");
+    assert_eq!(last(&d).1, "No goal set. Use /goal set <objective>.");
+}
+
+#[test]
+fn goal_run_keeps_working_until_the_limit() {
+    let mut d = driver(
+        "assistant step\nend\nawait-input\nassistant step\nend\nawait-input\nassistant step\nend\n",
+    );
+    send(&mut d, "/goal run");
+    assert_eq!(last(&d).1, "Set a goal first: /goal set <objective>");
+    send(&mut d, "/goal set Ship");
+    send(&mut d, "/goal pause");
+    send(&mut d, "/goal run 2");
+    assert_eq!(
+        last(&d).1,
+        "Goal must be active before loop continuation can start."
+    );
+    send(&mut d, "/goal resume");
+    send(&mut d, "/goal run 0");
+    assert!(last(&d).1.starts_with("usage: /goal"));
+    send(&mut d, "/goal run 2");
+    assert!(d.state.is_generating());
+    let texts: Vec<String> = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .map(|c| c.text.clone())
+        .collect();
+    assert!(
+        texts.contains(&"Loop continuation: on (2 remaining)\nGoal status: active".to_string()),
+        "{texts:#?}"
+    );
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::ResultDim,
+            "[loop continuation: 1 remaining]".into()
+        )
+    );
+    d.advance(2);
+    assert!(d.state.is_generating());
+    assert_eq!(last(&d).1, "[loop continuation: 0 remaining]");
+    d.advance(3);
+    assert!(!d.state.is_generating());
+    assert_eq!(last(&d).1, "[loop continuation stopped: limit reached]");
+    assert_eq!(
+        d.kernel
+            .calls
+            .iter()
+            .filter(|c| **c == Call::GoalContinue)
+            .count(),
+        2
+    );
+    assert_eq!(d.state.loop_remaining, None);
+}
+
+#[test]
+fn goal_stop_ends_the_loop() {
+    let mut d = driver("");
+    d.state.loop_remaining = Some(4);
+    send(&mut d, "/goal stop");
+    assert_eq!(last(&d).1, "Loop continuation stopped.");
+    assert_eq!(d.state.loop_remaining, None);
+}
+
+#[test]
+fn permissions_lists_the_mode_and_settings_layers() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("p");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::create_dir_all(project.join(".claude")).unwrap();
+    std::fs::write(
+        project.join(".claude/settings.local.json"),
+        r#"{"permissions":{"allow":["Bash(git status)"],"deny":["Read(.env)"],"additionalDirectories":["../shared"],"disableAutoMode":true}}"#,
+    )
+    .unwrap();
+    let mut d = Driver::new("", 80, 24, &project);
+    d.state.permission_places = metacodes_tui::app::settings::PermissionPlaces::discover(
+        &project,
+        Some(dir.path().join("home")),
+    );
+    send(&mut d, "/permissions");
+    assert_eq!(
+        last(&d).1,
+        "Permission mode: default · Shift+Tab to cycle\nRules: none · add permissions.allow/ask/deny to .claude/settings.json\nSettings layers (1):\n  [local_project] allow=1 ask=0 deny=1\n      allow: Bash(git status)\n      deny:  Read(.env)\n      +dir:  ../shared\n  disableAutoMode: true"
+    );
+}
+
+#[test]
+fn config_path_names_the_state_root_config() {
+    let mut d = driver("");
+    send(&mut d, "/config path");
+    assert_eq!(last(&d).1, "No state root: HOME is not set.");
+    d.state.state_root = Some("/state".into());
+    send(&mut d, "/config path");
+    assert_eq!(last(&d).1, "/state/config.json");
+    send(&mut d, "/config other");
+    assert_eq!(last(&d).1, "Usage: /config [show|path]");
+}
+
+#[test]
+fn cost_uses_configured_prices_before_the_builtin_table() {
+    use metacodes_tui::app::pricing;
+    let prices = pricing::parse_configured(
+        r#"{"model_prices":{"fake-model":{"input":2,"output":10},"x/other":{"input":1,"output":1,"cached_input":0.5,"cache_write":0.25}}}"#,
+    )
+    .unwrap();
+    assert_eq!(prices.len(), 2);
+    assert_eq!(prices[0].rates.cache_read_per_mtok, 2.0);
+    assert!(pricing::parse_configured(r#"{"model_prices":{"m":{"input":1}}}"#).is_none());
+    assert!(
+        pricing::parse_configured(r#"{"model_prices":{"m":{"input":1,"output":1,"x":1}}}"#)
+            .is_none()
+    );
+    assert!(pricing::parse_configured(r#"{}"#).unwrap().is_empty());
+    assert_eq!(pricing::rate_for("claude-opus-4").input_per_mtok, 15.0);
+    assert_eq!(pricing::rate_for("claude-3-haiku").output_per_mtok, 5.0);
+    assert_eq!(
+        pricing::effective_rates(&prices, "anthropic/fake-model").input_per_mtok,
+        2.0
+    );
+
+    let mut d = driver("user q\nusage 1000000 100000\nend\n");
+    d.state.model_prices = prices;
+    d.advance(3);
+    send(&mut d, "/cost");
+    assert_eq!(
+        last(&d).1,
+        "Total cost:  $3.0000\nUsage:       1000000 input, 100000 output, 0 cache read, 0 cache write\nModel:       fake-model"
+    );
+}
+
+#[test]
+fn a_slash_inside_a_sentence_goes_to_the_model_and_blank_input_does_nothing() {
+    let mut d = driver("");
+    send(&mut d, "   ");
+    assert!(d.kernel.inputs.is_empty());
+    let mut d = driver("");
+    send(&mut d, "what is 1/2?");
+    assert_eq!(d.kernel.inputs, vec!["what is 1/2?".to_string()]);
+}
+
+#[test]
+fn pane_rows_draw_the_rule_options_search_and_footer() {
+    use metacodes_tui::view::pane::Pane;
+    let mut p = Pane::new(30);
+    p.rule();
+    p.option(Some(1), true, "Yes", "allow once");
+    p.option(Some(2), false, "No", "");
+    p.search("", "Search models…");
+    p.search("son", "Search models…");
+    p.footer("Esc to cancel");
+    let rows: Vec<String> = p
+        .lines
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+        .collect();
+    assert_eq!(rows[0], "▔".repeat(30));
+    assert_eq!(rows[1], "  ❯ 1. Yes · allow once");
+    assert_eq!(rows[2], "    2. No");
+    assert_eq!(rows[3], "  ⌕ Search models…");
+    assert_eq!(rows[4], "  ⌕ son");
+    assert_eq!(rows[5], "  Esc to cancel");
+}
+
+#[test]
+fn goal_title_is_bold() {
+    use ratatui::style::Modifier;
+    let mut d = driver("");
+    send(&mut d, "/goal set Ship");
+    let cell = d.state.transcript.cells().last().unwrap();
+    assert_eq!(cell.kind, CellKind::Lines);
+    let title = &cell.lines[1];
+    assert_eq!(title.spans[0].content, "Goal");
+    assert!(title.spans[0].style.add_modifier.contains(Modifier::BOLD));
+    assert_eq!(title.spans[1].content, " [active]");
+    assert!(screen(&d).contains("     Goal [active]"), "{}", screen(&d));
+}
+
+#[test]
+fn goal_budget_reached_ends_the_loop() {
+    let mut d = driver(
+        "assistant step\nevent {\"goal_updated\":{\"id\":\"0123456789abcdef01234567\",\"objective\":\"Ship\",\"status\":\"budget_limited\",\"token_budget\":100,\"tokens_used\":120}}\nend\nawait-input\nassistant never\nend\n",
+    );
+    send(&mut d, "/goal set Ship");
+    send(&mut d, "/goal run 3");
+    assert!(d.state.is_generating());
+    d.advance(3);
+    assert!(!d.state.is_generating());
+    assert_eq!(
+        last(&d),
+        (CellKind::ResultDim, "[goal budget reached]".into())
+    );
+    assert_eq!(d.state.loop_remaining, None);
+    assert_eq!(d.kernel.inputs.len(), 1, "{:?}", d.kernel.inputs);
+}
+
+#[test]
+fn permissions_lists_config_json_rules_and_the_user_layer() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("p");
+    let home = dir.path().join("home");
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        home.join(".claude/settings.json"),
+        r#"{"permissions":{"ask":["WebFetch"],"additionalDirectories":["~/notes"],"disableBypassPermissionsMode":true}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        state.join("config.json"),
+        r#"{"permission_rules":[{"match":{"tool":"Bash","command_prefix":"git "},"decision":"allow"},{"match":{"tool":"Edit","path_glob":"src/**"},"decision":"ask"},{"match":{"tool":"Read"},"decision":"maybe"},{"decision":"deny"}]}"#,
+    )
+    .unwrap();
+    let mut d = Driver::new("", 80, 24, &project);
+    d.state.state_root = Some(state.clone());
+    d.state.permission_places =
+        metacodes_tui::app::settings::PermissionPlaces::discover(&project, Some(home));
+    send(&mut d, "/permissions");
+    assert_eq!(
+        last(&d).1,
+        "Permission mode: default · Shift+Tab to cycle\nRules (2):\n  [allow] tool=Bash command_prefix=\"git \"\n  [ask] tool=Edit path_glob=\"src/**\"\nSettings layers (1):\n  [user] allow=0 ask=1 deny=0\n      ask:   WebFetch\n      +dir:  ~/notes\n  disableBypassPermissionsMode: true"
+    );
+    std::fs::write(state.join("config.json"), r#"{"permission_rules":[]}"#).unwrap();
+    send(&mut d, "/permissions");
+    assert!(
+        last(&d).1.contains("\nRules: none\nSettings layers (1):"),
+        "{}",
+        last(&d).1
+    );
+}
+
+#[test]
+fn the_wheel_scrolls_the_open_viewer_and_leaves_the_transcript_where_it_was() {
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind;
+    let wheel = |kind| {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    let mut d = driver("");
+    d.state.mouse = true;
+    for i in 0..60 {
+        d.state
+            .transcript
+            .push(CellKind::Notice, &format!("line {i}"));
+        let mut q = saved("user", &format!("q{i}"));
+        q.index = 2 * i;
+        let mut a = saved("assistant", &format!("a{i}"));
+        a.index = 2 * i + 1;
+        d.kernel.history.push(q);
+        d.kernel.history.push(a);
+    }
+    d.state.transcript.scroll_to_bottom();
+    let body = d.state.transcript_height();
+    d.event(wheel(MouseEventKind::ScrollUp));
+    d.event(wheel(MouseEventKind::ScrollUp));
+    let anchored = d.state.transcript.top_index(80, body);
+    d.event(ctrl('x'));
+    d.event(ctrl('o'));
+    assert_eq!(d.state.transcript.top_index(80, body), anchored);
+    let max = d.state.viewer.as_ref().expect("viewer").max_top(80, 24);
+    for _ in 0..3 {
+        d.event(wheel(MouseEventKind::ScrollUp));
+    }
+    assert_eq!(d.state.viewer.as_ref().unwrap().top(80, 24), max - 3);
+    d.event(wheel(MouseEventKind::ScrollDown));
+    assert_eq!(d.state.viewer.as_ref().unwrap().top(80, 24), max - 2);
+    assert_eq!(d.state.transcript.top_index(80, body), anchored);
+    d.event(key(KeyCode::Esc));
+    assert!(d.state.viewer.is_none());
+    assert_eq!(d.state.transcript.top_index(80, body), anchored);
+    d.event(wheel(MouseEventKind::ScrollUp));
+    assert_eq!(d.state.transcript.top_index(80, body), anchored - 1);
+}

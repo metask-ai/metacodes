@@ -1,0 +1,253 @@
+pub mod add_dir;
+mod agents_cmd;
+pub mod alias;
+mod clear;
+mod compact;
+mod config;
+pub mod cost;
+mod doctor;
+mod edit;
+mod effort;
+mod exit;
+mod goal;
+mod help;
+mod hooks;
+mod kg;
+mod login;
+pub mod logout;
+mod loop_cmd;
+pub mod macros;
+mod mcp;
+pub mod memory;
+mod mode;
+mod model;
+mod pending;
+mod permissions;
+pub mod providers;
+mod resume;
+mod retry;
+mod skills_cmd;
+mod status;
+pub mod teamwork;
+pub mod terminal_setup;
+mod theme;
+mod transcript;
+
+use crate::app::Effect;
+use crate::app::UiState;
+use crate::transcript::CellKind;
+
+pub struct Command {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub takes_args: bool,
+    pub run: fn(&mut UiState, &str) -> Vec<Effect>,
+}
+
+pub const REGISTRY: &[Command] = &[
+    add_dir::COMMAND,
+    alias::COMMAND,
+    agents_cmd::COMMAND,
+    pending::BUG,
+    clear::COMMAND,
+    macros::COMMIT,
+    compact::COMMAND,
+    config::COMMAND,
+    cost::COMMAND,
+    doctor::COMMAND,
+    edit::COMMAND,
+    effort::COMMAND,
+    exit::COMMAND,
+    pending::FEEDBACK,
+    goal::COMMAND,
+    help::COMMAND,
+    hooks::COMMAND,
+    macros::INIT,
+    kg::COMMAND,
+    loop_cmd::COMMAND,
+    login::COMMAND,
+    logout::COMMAND,
+    mcp::COMMAND,
+    memory::COMMAND,
+    mode::COMMAND,
+    model::COMMAND,
+    pending::MODELS,
+    permissions::COMMAND,
+    providers::COMMAND,
+    resume::COMMAND,
+    retry::COMMAND,
+    macros::REVIEW,
+    skills_cmd::COMMAND,
+    status::COMMAND,
+    teamwork::COMMAND,
+    terminal_setup::COMMAND,
+    theme::COMMAND,
+    transcript::COMMAND,
+];
+
+pub fn find(name: &str) -> Option<&'static Command> {
+    REGISTRY.iter().find(|c| c.name == name)
+}
+
+pub fn invocation_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 128 {
+        return false;
+    }
+    name.chars().enumerate().all(|(i, c)| {
+        if c.is_ascii() {
+            c.is_ascii_alphanumeric() || c == '_' || (i > 0 && (c == ':' || c == '-'))
+        } else {
+            u32::from(c) > 0x9f && !unicode_space_or_format(c)
+        }
+    })
+}
+
+fn unicode_space_or_format(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0xa0 | 0xad
+            | 0x1680
+            | 0x180e
+            | 0x2000..=0x200f
+            | 0x2028..=0x202f
+            | 0x205f..=0x206f
+            | 0x3000
+            | 0xfeff
+    )
+}
+
+pub struct Slash<'a> {
+    pub line: &'a str,
+    pub name: &'a str,
+    pub args: &'a str,
+}
+
+pub fn trim_line(line: &str) -> &str {
+    line.trim_matches([' ', '\t', '\r', '\n'])
+}
+
+pub fn slash(line: &str) -> Option<Slash<'_>> {
+    let line = trim_line(line);
+    let rest = line.strip_prefix('/')?;
+    let end = rest.find([' ', '\t']).unwrap_or(rest.len());
+    let name = &rest[..end];
+    if !invocation_name(name) {
+        return None;
+    }
+    Some(Slash {
+        line,
+        name,
+        args: trim_line(&rest[end..]),
+    })
+}
+
+pub fn is_command_line(line: &str) -> bool {
+    slash(line).is_some()
+}
+
+pub fn dispatch(state: &mut UiState, line: &str) -> Option<Vec<Effect>> {
+    let trimmed = trim_line(line);
+    if trimmed == "exit" {
+        return Some(run(state, trimmed, exit::COMMAND.run, ""));
+    }
+    if trimmed == "?" {
+        let report = crate::view::shortcut_lines(state.width).join("\n");
+        state.echo_user(trimmed);
+        state.push_result(&report);
+        return Some(vec![Effect::Redraw]);
+    }
+    let Slash {
+        name: verb, args, ..
+    } = slash(trimmed)?;
+    let Some(command) = find(verb) else {
+        let head = format!("/{verb}");
+        let text = match closest_command(&head) {
+            Some(suggestion) => format!("Unknown command: {head}. Did you mean {suggestion}?"),
+            None => format!("Unknown command: {head}"),
+        };
+        state.transcript.push(CellKind::WarnMark, &text);
+        state.transcript.scroll_to_bottom();
+        return Some(vec![Effect::Redraw]);
+    };
+    if !command.takes_args && !args.is_empty() {
+        state.echo_user(trimmed);
+        state.push_result(&format!("/{verb} takes no arguments"));
+        return Some(vec![Effect::Redraw]);
+    }
+    if reaches_model(verb, args)
+        && let Some(fx) = crate::app::refuse_unbound(state, trimmed)
+    {
+        return Some(fx);
+    }
+    Some(run(state, trimmed, command.run, args))
+}
+
+fn reaches_model(verb: &str, args: &str) -> bool {
+    match verb {
+        "retry" | "init" | "commit" | "review" | "compact" => true,
+        "edit" => !args.is_empty(),
+        "goal" => args.split_whitespace().next() == Some("run"),
+        "loop" => args.split_whitespace().next() == Some("on"),
+        _ => false,
+    }
+}
+
+pub fn closest_command(query: &str) -> Option<String> {
+    let needle = query.strip_prefix('/')?;
+    if needle.is_empty() {
+        return None;
+    }
+    let mut best = None;
+    let mut best_distance = 3;
+    for command in crate::composer::complete::TABLE {
+        if command.hidden {
+            continue;
+        }
+        let Some(distance) = edit_distance(needle, &command.name[1..]) else {
+            continue;
+        };
+        if distance == 0 || distance >= best_distance || distance >= needle.len() {
+            continue;
+        }
+        best = Some(command.name.to_string());
+        best_distance = distance;
+    }
+    best
+}
+
+pub fn edit_distance(a: &str, b: &str) -> Option<usize> {
+    const MAX: usize = 48;
+    let a: Vec<u8> = a.bytes().map(|c| c.to_ascii_lowercase()).collect();
+    let b: Vec<u8> = b.bytes().map(|c| c.to_ascii_lowercase()).collect();
+    if a.len() > MAX || b.len() > MAX {
+        return None;
+    }
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        d[i][0] = i;
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut v = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                v = v.min(d[i - 2][j - 2] + 1);
+            }
+            d[i][j] = v;
+        }
+    }
+    Some(d[a.len()][b.len()])
+}
+
+fn run(
+    state: &mut UiState,
+    line: &str,
+    handler: fn(&mut UiState, &str) -> Vec<Effect>,
+    args: &str,
+) -> Vec<Effect> {
+    state.echo_user(line);
+    handler(state, args)
+}

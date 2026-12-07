@@ -1,0 +1,676 @@
+pub mod event;
+pub mod fake;
+#[cfg(feature = "kernel")]
+pub mod real;
+
+use std::sync::Arc;
+
+pub use event::CoreEvent;
+pub use event::UiRequest;
+pub use event::UiResponse;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PermissionRules {
+    pub allow: Vec<String>,
+    pub ask: Vec<String>,
+    pub deny: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RequestOverrides {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub max_tokens: Option<u32>,
+}
+
+impl RequestOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.temperature.is_none() && self.top_p.is_none() && self.max_tokens.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOutcome {
+    Completed,
+    Aborted,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    EndTurn,
+    MaxTurns,
+    Aborted,
+    ToolError,
+    ApiError,
+    ToolLoop,
+    CheckpointBudgetExhausted,
+    CheckpointResourceLimit,
+    Budget,
+    Backgrounded,
+}
+
+impl StopReason {
+    pub fn name(self) -> &'static str {
+        match self {
+            StopReason::EndTurn => "EndTurn",
+            StopReason::MaxTurns => "MaxTurns",
+            StopReason::Aborted => "Aborted",
+            StopReason::ToolError => "ToolError",
+            StopReason::ApiError => "ApiError",
+            StopReason::ToolLoop => "ToolLoop",
+            StopReason::CheckpointBudgetExhausted => "CheckpointBudgetExhausted",
+            StopReason::CheckpointResourceLimit => "CheckpointResourceLimit",
+            StopReason::Budget => "Budget",
+            StopReason::Backgrounded => "Backgrounded",
+        }
+    }
+
+    pub fn outcome(self) -> RunOutcome {
+        match self {
+            StopReason::EndTurn | StopReason::Backgrounded | StopReason::MaxTurns => {
+                RunOutcome::Completed
+            }
+            StopReason::Aborted => RunOutcome::Aborted,
+            _ => RunOutcome::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunEnd {
+    pub outcome: RunOutcome,
+    pub error: Option<String>,
+    pub stop: Option<StopReason>,
+    pub turns: u32,
+    pub tool_calls: u32,
+}
+
+impl RunEnd {
+    pub fn new(outcome: RunOutcome, error: Option<String>) -> Self {
+        Self {
+            outcome,
+            error,
+            stop: None,
+            turns: 0,
+            tool_calls: 0,
+        }
+    }
+
+    pub fn stopped(stop: StopReason, turns: u32, tool_calls: u32) -> Self {
+        Self {
+            outcome: stop.outcome(),
+            error: None,
+            stop: Some(stop),
+            turns,
+            tool_calls,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScriptAction {
+    Submit(String),
+    Notice(String),
+    Stderr(String),
+    Panic,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KernelMsg {
+    Event(CoreEvent),
+    UiRequest(UiRequest),
+    RunEnded(RunEnd),
+    Script(ScriptAction),
+    TeamworkInterviewed(Result<String, String>),
+    OffersRefreshed(Result<String, String>),
+    OpenRouterListed(Result<usize, crate::route::openrouter_listing::Failure>),
+    Warning(String),
+    McpWait(bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionInfo {
+    pub version: String,
+    pub model: String,
+    pub model_line: String,
+    pub cwd: String,
+    pub permission_mode: String,
+    pub unbound: Option<String>,
+    pub first_start: bool,
+    pub notices: Vec<String>,
+    pub banner_alerts: Vec<String>,
+    pub config_problems: Option<String>,
+    pub preset: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConfigProblems {
+    pub hooks: usize,
+    pub skills: usize,
+    pub agents: usize,
+}
+
+pub const CONFIG_PROBLEMS_PREFIX: &str = "config issues: ";
+
+impl ConfigProblems {
+    pub fn summary(&self) -> Option<String> {
+        let parts = [
+            (self.hooks, "hook", "/hooks"),
+            (self.skills, "skill", "/skills"),
+            (self.agents, "agent", "/agents"),
+        ];
+        if parts.iter().all(|(count, _, _)| *count == 0) {
+            return None;
+        }
+        let counts: Vec<String> = parts
+            .iter()
+            .filter(|(count, _, _)| *count != 0)
+            .map(|(count, noun, _)| format!("{count} {noun}{}", if *count == 1 { "" } else { "s" }))
+            .collect();
+        let commands: Vec<&str> = parts
+            .iter()
+            .filter(|(count, _, _)| *count != 0)
+            .map(|(_, _, command)| *command)
+            .collect();
+        Some(format!(
+            "{} · see {}",
+            counts.join(", "),
+            commands.join(" ")
+        ))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetaskSignOut {
+    Kept,
+    Switched(String),
+    Unbound(String),
+}
+
+pub const SIGNED_OUT_UNBOUND: &str = "No model is set up now: /login, or configure .env";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoalCall {
+    Get,
+    Set(String),
+    Edit(String),
+    Budget(Option<u64>),
+    Action(GoalAction),
+    Clear,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoalAction {
+    Pause,
+    Activate,
+    Complete,
+    Block,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Call {
+    Conversation,
+    Compact,
+    Retry,
+    Rewind(u64),
+    ListSessions,
+    Resume(String),
+    Goal(GoalCall),
+    GoalContinue,
+    RunSkill(SkillRun),
+    TeamworkInterview(String),
+    Json(Slot, String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillRun {
+    pub skill_id: String,
+    pub catalog_revision: String,
+    pub values: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Slot {
+    Describe,
+    SetReasoningEffort,
+    SetAdditionalDirectories,
+    ReloadHooks,
+    Agents,
+    McpDescribe,
+    McpConfiguration,
+    McpConnect,
+    AuthStatus,
+    AuthLogout,
+    Providers,
+    KgStatus,
+    KgPlan,
+    KgSync,
+    SkillCatalog,
+    SkillOverrides,
+    SkillBind,
+    TeamworkSnapshot,
+    TeamworkPrepare,
+    TeamworkInterview,
+    TeamworkStart,
+    ProviderDescribe,
+    Offers,
+    ProviderRemove,
+    ProviderSetDefault,
+    LoginBegin,
+    LoginPoll,
+    LoginSubmit,
+    LoginComplete,
+    LoginCancel,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompactReport {
+    pub outcome: CompactOutcome,
+    pub before_tokens: u64,
+    pub after_tokens: u64,
+    pub messages: u64,
+    pub window_tokens: u64,
+    pub threshold: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CompactOutcome {
+    Compacted,
+    #[default]
+    NoChange,
+    Degraded,
+    Aborted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reply {
+    Done,
+    Json(String),
+    Messages(Vec<event::SavedMessage>),
+    Compact(CompactReport),
+}
+
+pub type KernelSink = Arc<dyn Fn(KernelMsg) + Send + Sync>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Readiness {
+    pub providers: Vec<String>,
+    pub local_config: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ReadinessCheck {
+    #[default]
+    Unsupported,
+    Judged(Readiness),
+    Failed(String),
+}
+
+impl ReadinessCheck {
+    pub fn judged(self) -> Option<Readiness> {
+        match self {
+            Self::Judged(readiness) => Some(readiness),
+            _ => None,
+        }
+    }
+}
+
+pub trait Kernel {
+    fn session_info(&self) -> SessionInfo;
+    fn run_input(&mut self, text: &str) -> Result<(), String>;
+    fn submit_input(&mut self, text: &str) -> Result<u64, String>;
+    fn abort(&mut self);
+    fn answer(&mut self, response: UiResponse);
+    fn new_session(&mut self) -> Result<(), String>;
+    fn cost_usd(&self) -> f64 {
+        0.0
+    }
+    fn debug_advance(&mut self) -> bool {
+        false
+    }
+    fn debug_steps(&self) -> usize {
+        0
+    }
+    fn resume_id(&self) -> Option<String> {
+        None
+    }
+    fn list_tasks(&mut self) -> Option<String> {
+        None
+    }
+    fn saved_messages(&mut self) -> Vec<event::SavedMessage> {
+        Vec::new()
+    }
+    fn run_shell(&mut self, _command: &str) -> Result<String, String> {
+        Err("Unsupported".to_string())
+    }
+    fn agent_output(&mut self, _id: &str) -> Result<String, String> {
+        Err("Unsupported".to_string())
+    }
+    fn cancel_agent(&mut self, _id: &str) -> Result<(), String> {
+        Err("Unsupported".to_string())
+    }
+    fn take_due(&mut self) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+    fn refresh_offers(&mut self) -> Result<(), String> {
+        Err("Unsupported".to_string())
+    }
+    fn refresh_openrouter(
+        &mut self,
+        _when: crate::route::openrouter_listing::When,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn mark_unbound(&mut self, _why: &str) {}
+    fn run_finished(&mut self) -> bool {
+        false
+    }
+    fn failure_route(&self) -> Option<crate::app::next_step::Route> {
+        None
+    }
+    fn kill_background_shells(&mut self) -> Result<usize, String> {
+        Err("Unsupported".to_string())
+    }
+    fn update_permission_rules(&mut self, _rules: &PermissionRules) -> Result<(), String> {
+        Ok(())
+    }
+    fn set_permission_mode(&mut self, _mode: &str) -> Result<(), String> {
+        Err("Unsupported".to_string())
+    }
+    fn model_offers(&mut self) -> Result<String, String> {
+        Err("Unsupported".to_string())
+    }
+    fn readiness(&mut self) -> ReadinessCheck {
+        ReadinessCheck::Unsupported
+    }
+    fn current_offer(&self) -> Option<String> {
+        None
+    }
+    fn select_offer(&mut self, _commit: &crate::app::model_picker::Commit) -> Result<(), String> {
+        Err("Unsupported".to_string())
+    }
+    fn route_summary(&self) -> Option<crate::route::RouteSummary> {
+        None
+    }
+    fn rebind(
+        &mut self,
+        _provider: &str,
+        _model: Option<&str>,
+        _effort: Option<&str>,
+    ) -> Result<(), String> {
+        Err("Unsupported".to_string())
+    }
+    fn adopt_login(&mut self, _provider: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn adopt_metask_sign_out(&mut self) -> MetaskSignOut {
+        MetaskSignOut::Kept
+    }
+    fn call(&mut self, _call: &Call) -> Result<Reply, String> {
+        Err("Unsupported".to_string())
+    }
+    fn state_root(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+    fn spawn(
+        &mut self,
+        command: &mut std::process::Command,
+    ) -> std::io::Result<std::process::Child> {
+        command.spawn()
+    }
+}
+
+pub const CLI_BIN_ENV: &str = "METACODES_TUI_CLI";
+
+pub const CLI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+pub const CLI_PROGRAM: &str = if cfg!(windows) {
+    "metacodes.exe"
+} else {
+    "metacodes"
+};
+
+pub const DEFAULT_STATE_DIR: &str = ".metacodes";
+
+pub fn without_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return std::path::PathBuf::from(format!(r"\\{rest}"));
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => std::path::PathBuf::from(rest),
+        _ => path,
+    }
+}
+
+pub fn real_path(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    path.canonicalize().map(without_verbatim)
+}
+
+pub fn install_dir_of(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let dir = real_path(exe).ok()?.parent()?.to_path_buf();
+    dir.join(CLI_PROGRAM).is_file().then_some(dir)
+}
+
+pub const STATE_ENV: &str = "METACODES_HOME";
+
+pub const INSTALL_MANIFEST: &str = "etc/metacodes/install.json";
+
+pub const INSTALL_SCHEMA: &str = "metacodes-install-v1";
+
+const MAX_MANIFEST_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateRootError {
+    NotAbsolute,
+    ManifestUnreadable,
+    ManifestInvalid,
+    NoStateRoot,
+}
+
+impl StateRootError {
+    pub fn message(self) -> String {
+        match self {
+            StateRootError::NotAbsolute => {
+                format!(
+                    "error: the state root must be an absolute path (--state-dir / {STATE_ENV})"
+                )
+            }
+            StateRootError::ManifestUnreadable => format!(
+                "error: this install's {INSTALL_MANIFEST} is unreadable; fix it, or override with --state-dir / {STATE_ENV}"
+            ),
+            StateRootError::ManifestInvalid => format!(
+                "error: this install's {INSTALL_MANIFEST} is invalid; fix it, or override with --state-dir / {STATE_ENV}"
+            ),
+            StateRootError::NoStateRoot => {
+                format!("metacodes-tui: --state-dir, {STATE_ENV} or HOME is required")
+            }
+        }
+    }
+}
+
+pub fn resolve_state_root(
+    flag: Option<&std::path::Path>,
+    env: Option<std::ffi::OsString>,
+    exe: Option<&std::path::Path>,
+    home: Option<std::ffi::OsString>,
+) -> Result<std::path::PathBuf, StateRootError> {
+    let given = |v: Option<std::ffi::OsString>| v.filter(|d| !d.is_empty());
+    let root = if let Some(dir) = flag.filter(|d| !d.as_os_str().is_empty()) {
+        if !dir.is_absolute() {
+            return Err(StateRootError::NotAbsolute);
+        }
+        dir.to_path_buf()
+    } else if let Some(dir) = given(env) {
+        let dir = std::path::PathBuf::from(dir);
+        if !dir.is_absolute() {
+            return Err(StateRootError::NotAbsolute);
+        }
+        dir
+    } else if let Some(root) = exe
+        .and_then(|e| e.parent())
+        .and_then(|bin| bin.parent())
+        .map(manifest_root)
+        .transpose()?
+        .flatten()
+    {
+        root
+    } else {
+        let home = given(home).ok_or(StateRootError::NoStateRoot)?;
+        std::path::Path::new(&home).join(DEFAULT_STATE_DIR)
+    };
+    Ok(trim_trailing_separators(root))
+}
+
+fn manifest_root(prefix: &std::path::Path) -> Result<Option<std::path::PathBuf>, StateRootError> {
+    use std::io::Read;
+    let path = prefix.join(INSTALL_MANIFEST);
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(_) if !path.exists() => return Ok(None),
+        Err(_) => return Err(StateRootError::ManifestUnreadable),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_MANIFEST_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| StateRootError::ManifestUnreadable)?;
+    if bytes.len() >= MAX_MANIFEST_BYTES {
+        return Err(StateRootError::ManifestInvalid);
+    }
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| StateRootError::ManifestInvalid)?;
+    let field = |name: &str| manifest.get(name).and_then(serde_json::Value::as_str);
+    if field("schema_version") != Some(INSTALL_SCHEMA) {
+        return Err(StateRootError::ManifestInvalid);
+    }
+    let root = field("state_root")
+        .filter(|r| !r.is_empty())
+        .ok_or(StateRootError::ManifestInvalid)?;
+    let root = std::path::Path::new(root);
+    Ok(Some(if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        prefix.join(root)
+    }))
+}
+
+fn trim_trailing_separators(path: std::path::PathBuf) -> std::path::PathBuf {
+    let text = path.to_string_lossy();
+    let mut end = text.len();
+    while end > 1 && matches!(text.as_bytes()[end - 1], b'/' | b'\\') {
+        if end == 3 && text.as_bytes()[1] == b':' {
+            break;
+        }
+        end -= 1;
+    }
+    if end == text.len() {
+        return path;
+    }
+    std::path::PathBuf::from(&text[..end])
+}
+
+pub fn home_from(
+    home: Option<std::ffi::OsString>,
+    profile: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    home.filter(|h| !h.is_empty())
+        .or_else(|| profile.filter(|p| !p.is_empty()))
+        .map(std::path::PathBuf::from)
+}
+
+pub fn home_dir() -> Option<std::path::PathBuf> {
+    let profile = if cfg!(windows) {
+        std::env::var_os("USERPROFILE")
+    } else {
+        None
+    };
+    home_from(std::env::var_os("HOME"), profile)
+}
+
+pub fn install_dir() -> Option<std::path::PathBuf> {
+    install_dir_of(&std::env::current_exe().ok()?)
+}
+
+pub fn cli_program_in(
+    named: Option<std::ffi::OsString>,
+    install: Option<&std::path::Path>,
+) -> std::ffi::OsString {
+    if let Some(named) = named {
+        return named;
+    }
+    match install {
+        Some(dir) => dir.join(CLI_PROGRAM).into_os_string(),
+        None => CLI_PROGRAM.into(),
+    }
+}
+
+pub fn run_cli<K: Kernel + ?Sized>(
+    kernel: &mut K,
+    args: &[String],
+    state_root: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let program = cli_program_in(std::env::var_os(CLI_BIN_ENV), install_dir().as_deref());
+    let mut command = std::process::Command::new(&program);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some(root) = state_root {
+        command.env("METACODES_HOME", root);
+    }
+    let child = kernel
+        .spawn(&mut command)
+        .map_err(|e| format!("{}: {e}", program.to_string_lossy()))?;
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let output = match rx.recv_timeout(CLI_TIMEOUT) {
+        Ok(output) => output.map_err(|e| e.to_string())?,
+        Err(_) => {
+            kill_pid(pid);
+            return Err(format!(
+                "{} {} did not finish in {} s",
+                program.to_string_lossy(),
+                args.join(" "),
+                CLI_TIMEOUT.as_secs()
+            ));
+        }
+    };
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    if output.status.success() {
+        Ok(text)
+    } else {
+        Err(text)
+    }
+}
+
+#[cfg(unix)]
+fn kill_pid(pid: u32) {
+    if let Ok(pid) = libc::pid_t::try_from(pid) {
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn kill_pid(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::OpenProcess;
+    use windows_sys::Win32::System::Threading::PROCESS_TERMINATE;
+    use windows_sys::Win32::System::Threading::TerminateProcess;
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !handle.is_null() {
+            TerminateProcess(handle, 1);
+            CloseHandle(handle);
+        }
+    }
+}
