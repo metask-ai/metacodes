@@ -118,7 +118,7 @@ fn transcript(p: &mut Pane, text: &str) {
             continue;
         }
         if line.starts_with("http://") || line.starts_with("https://") {
-            p.raw(line);
+            p.url(line);
         } else {
             p.paragraph(Style::default(), line);
         }
@@ -141,7 +141,7 @@ fn choices(p: &mut Pane, d: &MetaskDialog, rows: u16) {
     };
     let last = count.min(first + window);
     if first > 0 {
-        p.dim("  ↑ more");
+        p.dim(&format!("  ↑ {first} more"));
     }
     let vocabulary = d
         .chosen_model()
@@ -152,7 +152,7 @@ fn choices(p: &mut Pane, d: &MetaskDialog, rows: u16) {
             let model = &d.models[i];
             let detail = model
                 .max_input_tokens
-                .map(|w| format!("context {w}"))
+                .map(|w| format!("context {}", super::model_picker::compact_tokens(w)))
                 .unwrap_or_default();
             p.option(Some(i + 1), i == d.sel, &model.id, &detail);
         } else {
@@ -161,8 +161,12 @@ fn choices(p: &mut Pane, d: &MetaskDialog, rows: u16) {
         }
     }
     if last < count {
-        p.dim("  ↓ more");
+        p.dim(&format!("  ↓ {} more", count - last));
     }
     p.blank();
-    p.footer("↑/↓ to select · Enter to choose · Esc to cancel");
+    p.footer(if count > 9 {
+        "↑/↓ or type its number to select · Enter to choose · Esc to cancel"
+    } else {
+        "↑/↓ to select · Enter to choose · Esc to cancel"
+    });
 }

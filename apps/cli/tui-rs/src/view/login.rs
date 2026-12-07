@@ -73,7 +73,7 @@ pub fn lines(d: &LoginDialog, cols: u16) -> Vec<Line<'static>> {
             p.text(&format!("Sign in to {label} on another device"));
             p.blank();
             p.text("1. Open this URL on any device:");
-            p.raw(&d.verification_uri);
+            p.url(&d.verification_uri);
             p.text(&format!(
                 "2. Approve the new API key. {label} then shows a code."
             ));
@@ -108,7 +108,7 @@ pub fn lines(d: &LoginDialog, cols: u16) -> Vec<Line<'static>> {
                 Some(url) => {
                     p.text("Create a key on this page, then paste it here:");
                     p.blank();
-                    p.raw(&url);
+                    p.url(&url);
                 }
                 None => p.text(&format!(
                     "Paste the API key for {}:",
@@ -234,7 +234,7 @@ fn signing_in(p: &mut Pane, d: &LoginDialog) {
             }
             blank_pending = false;
             if line.starts_with("http://") || line.starts_with("https://") {
-                p.raw(line);
+                p.url(line);
             } else {
                 p.paragraph(Style::default(), line);
             }

@@ -84,6 +84,23 @@ impl Pane {
         self.lines.push(Line::from(out));
     }
 
+    pub fn url(&mut self, value: &str) {
+        let link = Style::default().underline_color(super::hyperlink::marker(value));
+        let mut piece = String::new();
+        let mut used = 0;
+        for c in value.chars() {
+            let w = c.width().unwrap_or(0);
+            if used + w > self.cols && !piece.is_empty() {
+                self.lines
+                    .push(Line::from(Span::styled(std::mem::take(&mut piece), link)));
+                used = 0;
+            }
+            piece.push(c);
+            used += w;
+        }
+        self.lines.push(Line::from(Span::styled(piece, link)));
+    }
+
     pub fn raw(&mut self, value: &str) {
         self.lines.push(Line::raw(value.to_string()));
     }

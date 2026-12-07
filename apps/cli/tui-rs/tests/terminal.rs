@@ -555,3 +555,59 @@ fn an_empty_visual_falls_back_to_editor() {
     assert_eq!(editor_from(s(""), s("")), None);
     assert_eq!(editor_from(None, None), None);
 }
+
+#[test]
+fn a_sign_in_address_wider_than_the_screen_is_shown_whole_and_copies_as_one_line() {
+    use metacodes_tui::kernel::Slot;
+    let url = format!(
+        "https://sign-in.example/oauth/authorize?response_type=code&client_id=metacodes&state={}",
+        "s".repeat(90)
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 60, 30, dir.path());
+    d.kernel.json.insert(
+        Slot::AuthStatus,
+        Ok(r#"{"metask":{"session":null},"providers":[]}"#.into()),
+    );
+    d.kernel.json.insert(Slot::LoginBegin, Ok("{}".into()));
+    d.event(Event::Paste("/login metask".into()));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    d.kernel.json.insert(
+        Slot::LoginPoll,
+        Ok(serde_json::json!({
+            "state": "running",
+            "transcript": format!("Open this URL to authenticate:\n{url}\n"),
+            "accepts_pasted_address": true,
+        })
+        .to_string()),
+    );
+    d.event(Event::Tick);
+    let buf = drawn(&d);
+    let start = find_cell(&buf, "https://sign-in");
+    assert_eq!(start.0, 0);
+    let pieces = url.len().div_ceil(60);
+    let shown: String = (0..pieces as u16)
+        .map(|r| {
+            (0..60)
+                .map(|x| {
+                    metacodes_tui::term::backend::visible_symbol(buf[(x, start.1 + r)].symbol())
+                })
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(shown, url, "the whole address is on screen");
+    let joints = metacodes_tui::view::soft_wraps(&d.state);
+    let sel = Selection {
+        anchor: start,
+        focus: (((url.len() - 1) % 60) as u16, start.1 + pieces as u16 - 1),
+    };
+    assert_eq!(
+        metacodes_tui::app::terminal::selected_text(&buf, &sel, &joints),
+        url
+    );
+}

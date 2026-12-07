@@ -138,7 +138,7 @@ fn browser_sign_in_lists_models_then_levels_and_completes_with_the_choice() {
     let rows = screen(&d);
     has(&rows, "Select a model:");
     has(&rows, "glm-5");
-    has(&rows, "context 200000");
+    has(&rows, "context 200K");
     has(&rows, "switch-1");
     has(&rows, "↑/↓ to select · Enter to choose · Esc to cancel");
     let polls = calls(&d, Slot::LoginPoll).len();
@@ -474,4 +474,52 @@ fn models_only_chat_serves_are_offered_and_a_chosen_one_becomes_the_session_and_
         CellKind::CommandResult,
         "Signed in to Metask · qwen4-max · reasoning high".into()
     )));
+}
+
+#[test]
+fn a_long_model_list_counts_what_is_hidden_and_takes_two_digit_numbers() {
+    let mut d = Driver::new("", 80, 24, Path::new("/work/project"));
+    d.kernel.json = driver(false).kernel.json.clone();
+    open_in_browser(&mut d);
+    let models: Vec<String> = (1..=18)
+        .map(|i| {
+            format!(
+                r#"{{"id":"model-{i}","max_input_tokens":1048576,"efforts":["low","high"],"effort_vocabulary":"neutral"}}"#
+            )
+        })
+        .collect();
+    poll(
+        &mut d,
+        &format!(
+            r#"{{"state":"awaiting_completion","transcript":"","models":[{}]}}"#,
+            models.join(",")
+        ),
+    );
+    assert_eq!(stage(&d), Some(Stage::ChooseModel));
+    let rows = screen(&d);
+    has(&rows, "1. model-1 · context 1M");
+    has(&rows, "↓ 4 more");
+    has(&rows, "type its number to select");
+    key(&mut d, KeyCode::Char('1'));
+    assert_eq!(stage(&d), Some(Stage::ChooseModel), "one digit only moves");
+    key(&mut d, KeyCode::Char('5'));
+    let dialog = d.state.metask_dialog.as_ref().unwrap();
+    assert_eq!(dialog.sel, 14);
+    let rows = screen(&d);
+    has(&rows, "❯ 15. model-15");
+    has(&rows, "↑ 1 more");
+    has(&rows, "↓ 3 more");
+    key(&mut d, KeyCode::Char('9'));
+    assert_eq!(d.state.metask_dialog.as_ref().unwrap().sel, 8);
+    key(&mut d, KeyCode::End);
+    assert_eq!(d.state.metask_dialog.as_ref().unwrap().sel, 17);
+    has(&screen(&d), "↑ 4 more");
+    key(&mut d, KeyCode::Home);
+    assert_eq!(d.state.metask_dialog.as_ref().unwrap().sel, 0);
+    key(&mut d, KeyCode::Char('1'));
+    key(&mut d, KeyCode::Char('8'));
+    key(&mut d, KeyCode::Enter);
+    let dialog = d.state.metask_dialog.as_ref().unwrap();
+    assert_eq!(dialog.stage, Stage::ChooseEffort);
+    assert_eq!(dialog.chosen_model().unwrap().id, "model-18");
 }

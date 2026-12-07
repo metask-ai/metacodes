@@ -124,6 +124,7 @@ pub struct MetaskDialog {
     pub model_index: usize,
     pub effort: Option<String>,
     pub chosen: bool,
+    pub typed: usize,
 }
 
 pub fn effort_active(effort: &str) -> bool {
@@ -237,6 +238,7 @@ impl MetaskDialog {
             model_index: 0,
             effort: None,
             chosen: false,
+            typed: 0,
         }
     }
 
@@ -323,6 +325,7 @@ impl MetaskDialog {
             return self.choose_effort(0);
         }
         self.stage = Stage::ChooseEffort;
+        self.typed = 0;
         self.sel = middle_level(self.efforts()).unwrap_or(0);
         Action::Redraw
     }
@@ -373,6 +376,7 @@ impl MetaskDialog {
                 if count == 0 {
                     return Action::None;
                 }
+                let typed = std::mem::take(&mut self.typed);
                 match code {
                     KeyCode::Up => {
                         self.sel = if self.sel == 0 {
@@ -386,8 +390,34 @@ impl MetaskDialog {
                         self.sel = (self.sel + 1) % count;
                         Action::Redraw
                     }
+                    KeyCode::Home => {
+                        self.sel = 0;
+                        Action::Redraw
+                    }
+                    KeyCode::End => {
+                        self.sel = count - 1;
+                        Action::Redraw
+                    }
                     KeyCode::Enter => self.pick(self.sel),
-                    KeyCode::Char(c @ '1'..='9') if !ctrl => self.pick(c as usize - '1' as usize),
+                    KeyCode::Char(c @ '1'..='9') if !ctrl && count <= 9 => {
+                        self.pick(c as usize - '1' as usize)
+                    }
+                    KeyCode::Char(c @ '0'..='9') if !ctrl => {
+                        let digit = c as usize - '0' as usize;
+                        let longer = typed * 10 + digit;
+                        let number = if typed > 0 && longer <= count {
+                            longer
+                        } else {
+                            digit
+                        };
+                        if number == 0 || number > count {
+                            self.typed = typed;
+                            return Action::None;
+                        }
+                        self.typed = number;
+                        self.sel = number - 1;
+                        Action::Redraw
+                    }
                     _ => Action::None,
                 }
             }

@@ -173,6 +173,43 @@ pub fn soft_wraps(state: &UiState) -> Vec<crate::app::terminal::Joint> {
     if state.viewer.is_some() {
         return Vec::new();
     }
+    let mut joints = transcript_wraps(state);
+    joints.extend(link_wraps(state));
+    joints
+}
+
+fn link_of(line: &Line<'_>) -> Option<Color> {
+    match line.spans.as_slice() {
+        [span] => span
+            .style
+            .underline_color
+            .filter(|&c| hyperlink::url_of(c).is_some()),
+        _ => None,
+    }
+}
+
+fn link_wraps(state: &UiState) -> Vec<crate::app::terminal::Joint> {
+    let Some(lines) = overlay_lines(state, state.width) else {
+        return Vec::new();
+    };
+    let area = layout(state).dialog;
+    let shown = lines.len().min(area.height as usize);
+    (1..shown)
+        .filter(|&i| {
+            let (prev, line) = (&lines[i - 1], &lines[i]);
+            link_of(prev).is_some()
+                && link_of(prev) == link_of(line)
+                && prev.width() >= area.width as usize
+        })
+        .map(|i| crate::app::terminal::Joint {
+            row: area.y + i as u16,
+            skip: 0,
+            gap: String::new(),
+        })
+        .collect()
+}
+
+fn transcript_wraps(state: &UiState) -> Vec<crate::app::terminal::Joint> {
     let area = layout(state)
         .transcript
         .intersection(Rect::new(0, 0, state.width, state.height));
