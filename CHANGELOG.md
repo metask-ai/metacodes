@@ -18,7 +18,11 @@ status, compatibility boundaries, and entry points are defined by
   Runtime or process holds it, removing nothing. It also moves the session
   directory aside before removing it, with the transcript lock and the lease
   held, so a writer waiting on the lock can no longer recreate a truncated
-  session ([doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md), #1232).
+  session. A delete that cannot move the session aside leaves it whole and
+  listed, with no lease or lock file behind; once it is moved, the session is
+  deleted however deeply it is nested, and anything a failed removal leaves is
+  removed by the next delete in that project
+  ([doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md), #1232).
 
 ## 0.17.0 — 2026-12-07
 

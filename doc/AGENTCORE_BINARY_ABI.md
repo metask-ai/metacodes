@@ -3589,11 +3589,20 @@ deletion runs, concurrent Session creation on the same id in this Runtime is
 also refused with `LOGICAL_SESSION_CONFLICT`. It takes the saved session's Run
 lease as a Run does, so while another Runtime or process is running a turn in
 that session it refuses the same way (`session_open`) and removes nothing. With
-the transcript lock and the lease held it first moves the session directory
-aside under a name `list_sessions` never shows, then removes it, so a writer
-waiting on the lock cannot recreate a partial session. The lease is held only
-for a Run: a Session another process keeps open between Runs is not seen, and
-its next write fails. When no saved session directory
+the transcript lock and the lease held it moves the session directory aside
+under a name `list_sessions` never shows, so a writer waiting on the lock
+cannot recreate a partial session. On Windows a directory cannot be moved
+while a file in it is open, so the lease is closed just before the move: a Run
+that takes the lease in that moment keeps the session, and the delete fails
+with `CORE_ERROR` (`transcript_delete_failed`), having removed nothing. If the
+move fails for any reason, the session stays whole and listed, and no lease or
+lock file the delete created is left behind. Once the directory is moved, the
+session is deleted: the call reports `"deleted":true` even if removing the
+moved directory fails part way (a file another process holds open, a
+permission change inside it), and the next `delete_session` in the same `cwd`
+removes whatever it left. The lease is held only for a Run: a Session another
+process keeps open between Runs is not seen, and its next write fails. When no
+saved session directory
 exists for that id in `cwd`, it returns `INVALID_ARGUMENT`
 (`session_not_found`); filesystem errors or a non-directory entry (including a
 symlink, which is never followed) return `CORE_ERROR`

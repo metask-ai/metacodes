@@ -2059,9 +2059,13 @@ metacodes-core.tool_observation_journal.LoadedRunDispatches.rule_filters: []cons
 metacodes-core.tool_observation_journal.LoadedRunDispatches.process_signals: ProcessSignals = .{}
 metacodes-core.tool_observation_journal.LoadedRunDispatches.deinit: fn deinit(self: *LoadedRunDispatches) void
 metacodes-core.tool_observation_journal.RemovalLease: struct
-metacodes-core.tool_observation_journal.RemovalLease.fd: pfs.Fd
-metacodes-core.tool_observation_journal.RemovalLease.release: fn release(self: *RemovalLease) void
-metacodes-core.tool_observation_journal.holdForRemoval: fn holdForRemoval(session_dir: []const u8) !RemovalLease
+metacodes-core.tool_observation_journal.RemovalLease.gpa: std.mem.Allocator
+metacodes-core.tool_observation_journal.RemovalLease.path: [:0]u8
+metacodes-core.tool_observation_journal.RemovalLease.lease: Lease
+metacodes-core.tool_observation_journal.RemovalLease.giveUp: fn giveUp(self: *RemovalLease) void
+metacodes-core.tool_observation_journal.RemovalLease.close: fn close(self: *RemovalLease) void
+metacodes-core.tool_observation_journal.RemovalLease.deinit: fn deinit(self: *RemovalLease) void
+metacodes-core.tool_observation_journal.holdForRemoval: fn holdForRemoval(gpa: std.mem.Allocator, session_dir: []const u8) !RemovalLease
 metacodes-core.tool_observation_journal.Journal: struct
 metacodes-core.tool_observation_journal.Journal.mutex: sync.Mutex = .{}
 metacodes-core.tool_observation_journal.Journal.fd: pfs.Fd
