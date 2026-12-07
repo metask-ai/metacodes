@@ -181,15 +181,14 @@ impl ConfigProblems {
     }
 }
 
-pub fn kg_banner_line(status: &serde_json::Value) -> Option<String> {
-    if status["ready"].as_bool() == Some(true) {
-        return None;
-    }
-    let kind = status["degraded"]["kind"]
-        .as_str()
-        .unwrap_or("unconfigured");
-    Some(format!("KG unavailable: {kind} · metacodes doctor"))
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetaskSignOut {
+    Kept,
+    Switched(String),
+    Unbound(String),
 }
+
+pub const SIGNED_OUT_UNBOUND: &str = "No model is set up now: /login, or configure .env";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GoalCall {
@@ -404,6 +403,9 @@ pub trait Kernel {
     }
     fn adopt_login(&mut self, _provider: &str) -> Result<bool, String> {
         Ok(false)
+    }
+    fn adopt_metask_sign_out(&mut self) -> MetaskSignOut {
+        MetaskSignOut::Kept
     }
     fn call(&mut self, _call: &Call) -> Result<Reply, String> {
         Err("Unsupported".to_string())

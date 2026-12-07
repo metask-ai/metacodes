@@ -101,7 +101,10 @@ impl SessionSwitches {
             configured_mcp: true,
             defer_mcp_tools: true,
             model_tiers: None,
-            host_command: Some(command_name_of(std::env::args_os().next().as_deref())),
+            host_command: Some(invoked_command(
+                std::env::var_os(INVOKED_COMMAND_ENV),
+                std::env::args_os().next().as_deref(),
+            )),
         }
     }
 }
@@ -170,6 +173,18 @@ pub fn is_command_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'+' | b'-'))
+}
+
+pub const INVOKED_COMMAND_ENV: &str = "METACODES_INVOKED_COMMAND";
+
+pub fn invoked_command(
+    handed_over: Option<std::ffi::OsString>,
+    argv0: Option<&std::ffi::OsStr>,
+) -> String {
+    handed_over
+        .and_then(|name| name.into_string().ok())
+        .filter(|name| is_command_name(name))
+        .unwrap_or_else(|| command_name_of(argv0))
 }
 
 pub fn command_name_of(argv0: Option<&std::ffi::OsStr>) -> String {
@@ -739,6 +754,7 @@ pub struct RealKernel {
     hooks: Option<Result<String, String>>,
     mcp_connected: bool,
     alerts: Vec<String>,
+    start_input: Option<crate::route::start::StartInput>,
     problems: super::ConfigProblems,
 }
 
@@ -790,8 +806,10 @@ impl RealKernel {
             mcp_connected: false,
             alerts: Vec::new(),
             problems: super::ConfigProblems::default(),
+            start_input: None,
         };
         if let Some(input) = kernel.config.startup.take() {
+            kernel.start_input = Some(input.clone());
             let chosen =
                 crate::route::start::choose(input, &mut kernel).map_err(|detail| KernelError {
                     status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
@@ -831,14 +849,6 @@ impl RealKernel {
             return;
         }
         let cwd = self.config.workspace_root.display().to_string();
-        if let Some(call) = self.api.kg().status()
-            && let Ok(text) =
-                self.runtime_json(call, &serde_json::json!({ "cwd": cwd }).to_string())
-            && let Some(line) =
-                super::kg_banner_line(&serde_json::from_str(&text).unwrap_or_default())
-        {
-            self.alerts.push(line);
-        }
         let mut problems = super::ConfigProblems::default();
         if let Some(Ok(report)) = &self.hooks {
             let value: serde_json::Value = serde_json::from_str(report).unwrap_or_default();
@@ -1779,6 +1789,45 @@ impl Kernel for RealKernel {
         }
         self.switch_route(route)?;
         Ok(true)
+    }
+
+    fn adopt_metask_sign_out(&mut self) -> super::MetaskSignOut {
+        use crate::route::start::METASK;
+        let on_metask = self
+            .config
+            .route
+            .as_ref()
+            .is_some_and(|r| r.provider == METASK);
+        if !on_metask {
+            return super::MetaskSignOut::Kept;
+        }
+        if self.is_running() {
+            let _ = self.abort_run();
+        }
+        self.join_worker();
+        let chosen = self.start_input.clone().and_then(|mut input| {
+            input.flags = crate::route::start::Flags::default();
+            input.env = input
+                .env
+                .without(crate::route::credentials::METASK_API_KEY_ENV);
+            input.now = crate::route::start::now_seconds();
+            crate::route::start::choose(input, self).ok()
+        });
+        if let Some(chosen) = chosen
+            && let Some(route) = chosen.route.filter(|r| r.provider != METASK)
+        {
+            let label = format!("{} · {}", route.provider_name, route.model);
+            let credentials = chosen.credentials;
+            if self.switch_route(route).is_ok() {
+                if let Some(binding) = &mut self.binding {
+                    binding.credentials = credentials;
+                    binding.preset = chosen.preset;
+                }
+                return super::MetaskSignOut::Switched(label);
+            }
+        }
+        self.mark_unbound(super::SIGNED_OUT_UNBOUND);
+        super::MetaskSignOut::Unbound(super::SIGNED_OUT_UNBOUND.to_string())
     }
 
     fn run_input(&mut self, text: &str) -> Result<(), String> {

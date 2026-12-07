@@ -102,6 +102,13 @@ impl Dialog {
             || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c'))
     }
 
+    pub fn takes_text(&self) -> bool {
+        match self {
+            Dialog::Ask(d) => d.takes_text(),
+            Dialog::Permission(_) => false,
+        }
+    }
+
     pub fn paste(&mut self, text: &str) -> bool {
         match self {
             Dialog::Ask(d) => d.paste(text),
@@ -510,6 +517,15 @@ impl AskDialog {
             return false;
         }
         !(c == 'n' && self.has_preview())
+    }
+
+    pub fn takes_text(&self) -> bool {
+        if self.on_submit() {
+            return false;
+        }
+        let real = self.question().options.len();
+        let st = &self.states[self.view];
+        (st.editing_note && st.selected < real) || st.selected == real
     }
 
     fn type_char(&mut self, c: char) -> bool {

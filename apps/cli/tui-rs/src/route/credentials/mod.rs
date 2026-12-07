@@ -185,6 +185,11 @@ impl Env {
         }
     }
 
+    pub fn without(mut self, name: &str) -> Self {
+        self.vars.remove(name);
+        self
+    }
+
     pub fn is_set(&self, name: &str) -> bool {
         self.vars.contains_key(name)
     }

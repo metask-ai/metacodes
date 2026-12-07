@@ -280,21 +280,6 @@ fn config_problems_read_like_zig() {
 }
 
 #[test]
-fn the_kg_line_names_why_the_graph_is_down() {
-    use metacodes_tui::kernel::kg_banner_line;
-    assert_eq!(kg_banner_line(&serde_json::json!({"ready": true})), None);
-    assert_eq!(
-        kg_banner_line(&serde_json::json!({"ready": false, "degraded": {"kind": "service_down"}}))
-            .as_deref(),
-        Some("KG unavailable: service_down · metacodes doctor")
-    );
-    assert_eq!(
-        kg_banner_line(&serde_json::json!({"ready": false, "degraded": null})).as_deref(),
-        Some("KG unavailable: unconfigured · metacodes doctor")
-    );
-}
-
-#[test]
 fn doctor_and_banner_show_the_counted_problems() {
     use metacodes_tui::app::UiState;
     use metacodes_tui::kernel::SessionInfo;

@@ -2128,6 +2128,16 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
             fx.extend(dialog_key(state, key, now));
             return fx;
         }
+        if let KeyCode::Char(c) = key.code
+            && !ctrl
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && let Some(dialog) = &mut state.dialog
+            && dialog.takes_text()
+        {
+            dialog.paste(&c.to_string());
+            fx.push(Effect::Redraw);
+            return fx;
+        }
         match state.gate.key(key, now) {
             gate::Admit::Refused | gate::Admit::Held | gate::Admit::Burst => {}
             gate::Admit::Key(key) => fx.extend(dialog_key(state, key, now)),

@@ -330,7 +330,8 @@ fn is_undo_key(key: &KeyEvent) -> bool {
 fn is_newline_key(key: &KeyEvent) -> bool {
     key.code == KeyCode::Enter
         && (key.modifiers.contains(KeyModifiers::SHIFT)
-            || key.modifiers.contains(KeyModifiers::ALT))
+            || key.modifiers.contains(KeyModifiers::ALT)
+            || key.modifiers.contains(KeyModifiers::CONTROL))
 }
 
 fn is_submit_key(key: &KeyEvent) -> bool {

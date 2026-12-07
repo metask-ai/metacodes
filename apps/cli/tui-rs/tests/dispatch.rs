@@ -71,7 +71,11 @@ fn submit_echoes_the_user_and_starts_a_run() {
 
 #[test]
 fn newline_keys_do_not_submit() {
-    for modifiers in [KeyModifiers::SHIFT, KeyModifiers::ALT] {
+    for modifiers in [
+        KeyModifiers::SHIFT,
+        KeyModifiers::ALT,
+        KeyModifiers::CONTROL,
+    ] {
         let mut d = driver("");
         d.event(Event::Paste("a".into()));
         d.event(Event::Key(KeyEvent::new(KeyCode::Enter, modifiers)));

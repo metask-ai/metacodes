@@ -56,6 +56,7 @@ pub enum Purpose {
     MetaskChatDefault(String),
     Rebound(String),
     LoggedOut(String),
+    MetaskSignedOut,
     LogoutVariables(String),
     KeyShadow(String),
     AliasList,
@@ -1120,6 +1121,14 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                 } else {
                     out.push(state)
                 };
+                if provider == "metask" {
+                    fx.push(Effect::Kernel(super::calls::Ask::Rebind {
+                        purpose: Purpose::MetaskSignedOut,
+                        provider: provider.clone(),
+                        model: None,
+                        effort: None,
+                    }));
+                }
                 if provider != "metask" && v["known"].as_bool() != Some(false) {
                     fx.push(Effect::Kernel(super::calls::Ask::Rebind {
                         purpose: Purpose::LoggedOut(provider.clone()),
@@ -1233,6 +1242,7 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
         Purpose::MetaskChatDefault(answer) => super::metask::chat_default(state, answer, json),
         Purpose::Rebound(provider) => super::login_flow::rebound(state, &provider, json),
         Purpose::LoggedOut(provider) => logged_out(state, &provider, json),
+        Purpose::MetaskSignedOut => metask_signed_out(state, json),
         Purpose::AliasList => crate::commands::alias::listed(state, json),
         Purpose::AliasUse(name) => crate::commands::alias::used(state, &name, json),
         Purpose::LogoutVariables(provider) => {
@@ -1400,6 +1410,25 @@ pub fn key_shadow(state: &UiState, names: &[String]) -> Option<String> {
     Some(format!(
         "{name} in {path} is used before the stored key: remove it from that file to use the key you just stored."
     ))
+}
+
+fn metask_signed_out(state: &mut UiState, outcome: Result<String, String>) -> Vec<Effect> {
+    let Ok(json) = outcome else {
+        return Vec::new();
+    };
+    let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
+    let mut out = Styled::default();
+    if let Some(label) = v["switched"].as_str() {
+        adopt_route(state, v["route"].as_str().unwrap_or_default());
+        state.info.unbound = None;
+        out.line(vec![s(format!("Switched to {label}"))]);
+    } else if let Some(text) = v["unbound"].as_str() {
+        state.info.unbound = Some(text.to_string());
+        out.line(vec![warn(text.to_string())]);
+    } else {
+        return Vec::new();
+    }
+    out.push(state)
 }
 
 fn logged_out(state: &mut UiState, provider: &str, outcome: Result<String, String>) -> Vec<Effect> {

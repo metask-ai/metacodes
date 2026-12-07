@@ -613,6 +613,43 @@ fn ask_paste_goes_into_the_free_text_answer_only() {
 }
 
 #[test]
+fn an_input_method_burst_types_into_other_and_answers_nothing_elsewhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new(
+        &format!("user q\n{}\nend\n", questions(1)),
+        80,
+        24,
+        dir.path(),
+    );
+    d.state.answer_timing = Timing::INTERACTIVE;
+    d.advance(2);
+    advance_clock(&mut d, ms(500));
+    for c in ['1', '2'] {
+        d.event(key(KeyCode::Char(c)));
+        advance_clock(&mut d, ms(1));
+    }
+    advance_clock(&mut d, ms(50));
+    d.event(Event::Tick);
+    let Some(Dialog::Ask(a)) = &mut d.state.dialog else {
+        panic!("a burst answered the question")
+    };
+    assert_eq!(a.state().selected, 0);
+    a.states[0].selected = 2;
+    advance_clock(&mut d, ms(1));
+    for c in ['你', '好', '世', '界'] {
+        d.event(key(KeyCode::Char(c)));
+        advance_clock(&mut d, ms(1));
+    }
+    advance_clock(&mut d, ms(50));
+    d.event(Event::Tick);
+    let Some(Dialog::Ask(a)) = &d.state.dialog else {
+        panic!()
+    };
+    assert_eq!(a.states[0].other, "你好世界");
+    assert!(d.kernel.answers.is_empty());
+}
+
+#[test]
 fn arguments_fold_only_past_ten_lines() {
     let dir = tempfile::tempdir().unwrap();
     for (n, folds) in [(10, false), (11, true)] {

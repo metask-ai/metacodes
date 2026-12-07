@@ -84,8 +84,10 @@ fn a_cli_session_offers_the_cli_tools_and_reads_claude_md() {
         ] {
             assert_eq!(policy[switch], Value::Bool(true), "{switch}: {policy}");
         }
-        let command =
-            metacodes_tui::kernel::real::command_name_of(std::env::args_os().next().as_deref());
+        let command = metacodes_tui::kernel::real::invoked_command(
+            std::env::var_os(metacodes_tui::kernel::real::INVOKED_COMMAND_ENV),
+            std::env::args_os().next().as_deref(),
+        );
         assert_eq!(policy["host_command"], Value::String(command.clone()));
         assert!(
             bodies[0].to_string().contains(&command),
@@ -174,7 +176,7 @@ fn a_background_command_ending_reaches_the_model_in_the_same_run() {
 }
 
 #[test]
-fn startup_counts_config_problems_and_says_the_graph_is_down() {
+fn startup_counts_config_problems_and_leaves_the_graph_to_the_first_request() {
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();
         let agents = sandbox.workspace.join(".claude/agents");
@@ -188,9 +190,7 @@ fn startup_counts_config_problems_and_says_the_graph_is_down() {
             Some("1 agent · see /agents")
         );
         assert!(
-            info.banner_alerts
-                .iter()
-                .any(|l| l.starts_with("KG unavailable: ") && l.ends_with(" · metacodes doctor")),
+            !info.banner_alerts.iter().any(|l| l.starts_with("KG ")),
             "{:?}",
             info.banner_alerts
         );
@@ -457,4 +457,23 @@ fn the_host_command_is_the_name_the_binary_was_run_by_when_that_is_one_shell_wor
         "a".repeat(64)
     );
     assert_eq!(command_name_of(None), "metacodes");
+}
+
+#[test]
+fn a_name_handed_over_by_metacodes_wins_over_the_tui_binary_name() {
+    use metacodes_tui::kernel::real::invoked_command;
+    use std::ffi::{OsStr, OsString};
+    let tui = Some(OsStr::new("/opt/mc/bin/metacodes-tui"));
+    assert_eq!(
+        invoked_command(Some(OsString::from("metacodes-dev")), tui),
+        "metacodes-dev"
+    );
+    assert_eq!(invoked_command(None, tui), "metacodes-tui");
+    for odd in ["", "my mc", "-x", "mc;rm"] {
+        assert_eq!(
+            invoked_command(Some(OsString::from(odd)), tui),
+            "metacodes-tui",
+            "{odd:?}"
+        );
+    }
 }

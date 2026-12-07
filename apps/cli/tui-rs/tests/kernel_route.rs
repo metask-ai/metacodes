@@ -1127,6 +1127,57 @@ fn signing_out_of_metask_while_its_list_downloads_leaves_no_metask_models() {
 }
 
 #[test]
+fn signing_out_of_metask_moves_the_session_to_the_env_provider_or_leaves_it_unbound() {
+    use metacodes_tui::kernel::MetaskSignOut;
+    use metacodes_tui::kernel::SIGNED_OUT_UNBOUND;
+    locked(|| {
+        for with_env_key in [true, false] {
+            let gateway = MockProvider::start(vec![]);
+            let mut boot =
+                Boot::new().file("oauth/metask.json", &signed_in_to(&gateway).to_string());
+            if with_env_key {
+                boot = boot.file(".env", "DEEPSEEK_API_KEY=sk-file-deepseek-5555\n");
+            }
+            let mut s = boot.start();
+            assert_eq!(
+                s.kernel().route_summary().expect("route").provider,
+                "metask",
+                "with_env_key={with_env_key}"
+            );
+            s.kernel()
+                .call(&Call::Json(
+                    Slot::AuthLogout,
+                    json!({"provider": "metask"}).to_string(),
+                ))
+                .expect("logout");
+            let after = s.kernel().adopt_metask_sign_out();
+            if with_env_key {
+                let MetaskSignOut::Switched(label) = after else {
+                    panic!("{after:?}");
+                };
+                assert!(
+                    label.contains("deepseek") || label.contains("DeepSeek"),
+                    "{label}"
+                );
+                assert_eq!(
+                    s.kernel().route_summary().expect("route").provider,
+                    "deepseek"
+                );
+                assert_eq!(s.kernel().session_info().unbound, None);
+            } else {
+                assert_eq!(after, MetaskSignOut::Unbound(SIGNED_OUT_UNBOUND.into()));
+                assert_eq!(s.kernel().route_summary(), None);
+                assert_eq!(
+                    s.kernel().session_info().unbound.as_deref(),
+                    Some(SIGNED_OUT_UNBOUND)
+                );
+            }
+            assert_eq!(s.kernel().adopt_metask_sign_out(), MetaskSignOut::Kept);
+        }
+    });
+}
+
+#[test]
 fn a_session_left_unbound_by_a_logout_refuses_runs_and_sends_nothing() {
     use metacodes_tui::kernel::real::UNBOUND_REFUSAL;
     locked(|| {

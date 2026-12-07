@@ -87,7 +87,17 @@ pub fn perform<K: Kernel + ?Sized>(kernel: &mut K, ask: Ask) -> Event {
     } = &ask
     {
         let result = match model {
-            None if provider != "metask" => kernel.adopt_login(provider).map(|moved| {
+            None if provider == "metask" => Ok(match kernel.adopt_metask_sign_out() {
+                crate::kernel::MetaskSignOut::Kept => Reply::Done,
+                crate::kernel::MetaskSignOut::Switched(label) => Reply::Json(
+                    serde_json::json!({ "switched": label, "route": bound_route(&*kernel) })
+                        .to_string(),
+                ),
+                crate::kernel::MetaskSignOut::Unbound(text) => {
+                    Reply::Json(serde_json::json!({ "unbound": text }).to_string())
+                }
+            }),
+            None => kernel.adopt_login(provider).map(|moved| {
                 if moved {
                     Reply::Json(bound_route(&*kernel))
                 } else {
