@@ -59,8 +59,10 @@ This brings the install up to date from where it came from. A release install
 moves to the latest published release, downloaded from the same place it came
 from: CloudBase (`https://metacode.metask-ai.com/metacodes`) by default,
 GitHub for an install `install.sh` downloaded from there, or a base named with
-`install.sh --release-base` (or `update --release-base`), which is recorded
-and used again. A development install is
+`update --release-base` or `install.sh --release-base`, which is recorded
+and used again. `update --release-base` takes CloudBase, GitHub or a mirror
+of either; `install.sh --release-base` takes only GitHub or a mirror of
+GitHub's releases page (`/latest` and `/download/<tag>/`). A development install is
 rebuilt from the checkout that built it; `--pull` fast-forwards that checkout
 first.
 

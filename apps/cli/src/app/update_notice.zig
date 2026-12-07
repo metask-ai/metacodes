@@ -153,8 +153,8 @@ fn fetchLatest(arena: std.mem.Allocator, base: []const u8) ?[]const u8 {
     var fetcher = release_fetch.Fetcher.init(arena, base, update.user_agent, null) catch return null;
     fetcher.echo_errors = false;
     var report: release_fetch.Report = .{};
-    const located = fetcher.locate(arena, base, null, &report) catch return null;
-    return located.tag;
+    const latest = fetcher.latest(arena, base, &report) catch return null;
+    return latest.tag;
 }
 
 const testing = std.testing;

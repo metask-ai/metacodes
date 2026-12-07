@@ -85,18 +85,29 @@ pub const Fetcher = struct {
         return fetcher;
     }
 
-    pub fn locate(self: *const Fetcher, arena: std.mem.Allocator, base: []const u8, version: ?[]const u8, report: *Report) !Located {
+    pub fn latest(self: *const Fetcher, arena: std.mem.Allocator, base: []const u8, report: *Report) !Located {
+        if (try self.manifestOf(arena, base, report)) |manifest|
+            return .{ .tag = manifest.version, .files = .{ .download_root = manifest.root } };
+        return .{ .tag = try self.latestTag(arena, base, report), .files = .{ .releases_page = base } };
+    }
+
+    pub fn releaseFiles(self: *const Fetcher, arena: std.mem.Allocator, base: []const u8, report: *Report) !Files {
+        if (try self.manifestOf(arena, base, report)) |manifest| return .{ .download_root = manifest.root };
+        return .{ .releases_page = base };
+    }
+
+    fn manifestOf(self: *const Fetcher, arena: std.mem.Allocator, base: []const u8, report: *Report) !?LatestManifest {
         const layout = Layout.of(base);
-        if (layout != .releases_page) {
-            if (self.latestManifest(arena, base, layout == null, report)) |manifest| {
-                if (try isLoopbackUrl(manifest.root) and !self.base_is_loopback) return error.MalformedLatestManifest;
-                return .{ .tag = version orelse manifest.version, .files = .{ .download_root = manifest.root } };
-            } else |err| switch (err) {
-                error.NoLatestManifest => report.* = .{},
-                else => |e| return e,
-            }
-        }
-        return .{ .tag = version orelse try self.latestTag(arena, base, report), .files = .{ .releases_page = base } };
+        if (layout == .releases_page) return null;
+        const manifest = self.latestManifest(arena, base, layout == null, report) catch |err| switch (err) {
+            error.NoLatestManifest => {
+                report.* = .{};
+                return null;
+            },
+            else => |e| return e,
+        };
+        if (try isLoopbackUrl(manifest.root) and !self.base_is_loopback) return error.MalformedLatestManifest;
+        return manifest;
     }
 
     fn latestManifest(self: *const Fetcher, arena: std.mem.Allocator, base: []const u8, probe: bool, report: *Report) !LatestManifest {

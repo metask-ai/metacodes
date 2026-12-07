@@ -30,6 +30,7 @@ const EXT = if (is_windows) ".zip" else ".tar.gz";
 const LOG_ENV = "METACODES_UPDATE_PROBE_LOG";
 const EXIT_ENV = "METACODES_UPDATE_PROBE_EXIT";
 const HELP_ENV = "METACODES_UPDATE_PROBE_HELP";
+const CURL_EXIT_ENV = "METACODES_UPDATE_PROBE_CURL_EXIT";
 
 // ── the mirror ───────────────────────────────────────────────────────────────
 
@@ -189,12 +190,14 @@ const Env = struct {
         platform.paths.setEnv(LOG_ENV, try a.dupeZ(u8, self.log_path));
         platform.paths.unsetEnv(EXIT_ENV);
         platform.paths.unsetEnv(HELP_ENV);
+        platform.paths.unsetEnv(CURL_EXIT_ENV);
     }
 
     fn deinit(self: *Env) void {
         platform.paths.unsetEnv(LOG_ENV);
         platform.paths.unsetEnv(EXIT_ENV);
         platform.paths.unsetEnv(HELP_ENV);
+        platform.paths.unsetEnv(CURL_EXIT_ENV);
         self.mirror.stop();
         self.tmp.cleanup();
         self.arena_state.deinit();
@@ -404,7 +407,6 @@ test "update: a release install moves to the latest release from its recorded mi
     try testing.expectEqualStrings("1.0.0", outcome.from);
     try testing.expectEqualStrings("1.1.0", outcome.to);
     try testing.expectEqualStrings(try env.base(), outcome.origin);
-    // It has no latest.txt, so it is read as a releases page.
     try testing.expect(env.mirror.requested("/latest.txt"));
     try testing.expect(env.mirror.requested("/latest"));
 
@@ -859,8 +861,6 @@ test "update: a development install whose checkout is gone, or on Windows, is re
     try testing.expect(std.mem.indexOf(u8, env.log.written(), gone) != null);
 }
 
-// ── CloudBase ────────────────────────────────────────────────────────────────
-
 test "update: a CloudBase install moves to the version latest.txt names and to a --version, never asking for /latest" {
     var env: Env = undefined;
     try env.init();
@@ -916,7 +916,6 @@ test "update: --release-base names CloudBase over a releases-page source, and th
     try testing.expect(!env.mirror.requested("/latest"));
     try testing.expect((try install.measure(env.arena(), testing.io, env.prefix)).record.update_source.eql(try env.cloudBaseSource()));
 
-    // A latest.txt that is not one stops before anything is downloaded.
     try env.mirror.route(.{ .path = "/cb/latest.txt", .body = "format=1\nversion=1.2.0\n" });
     env.mirror.clearRequests();
     env.clearProbeLog();
@@ -945,6 +944,32 @@ test "update: a record without update_source asks CloudBase's latest.txt, and a 
     try testing.expect(std.mem.indexOf(u8, env.probeLog(), release_source.github_release_base ++ "/latest\n") != null);
     try testing.expect(std.mem.indexOf(u8, env.probeLog(), "latest.txt") == null);
     try testing.expectEqual(@as(usize, 0), env.mirror.requestCount());
+}
+
+test "update: with --version, an install that is up to date, a refused downgrade and --check decide without a request" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.installDirect(.{ .version = "1.0.0" }, .default);
+    const curl = try env.curlStandIn();
+    platform.paths.setEnv(CURL_EXIT_ENV, "7");
+    env.clearProbeLog();
+
+    try testing.expectEqual(update.Action.up_to_date, (try env.run(.{ .version = "1.0.0", .curl = curl })).action);
+    try testing.expectEqual(update.Action.up_to_date, (try env.run(.{ .version = "1.0.0", .check = true, .curl = curl })).action);
+    try testing.expectError(error.DowngradeRefused, env.run(.{ .version = "0.9.0", .curl = curl }));
+    const checked = try env.run(.{ .version = "1.1.0", .check = true, .curl = curl });
+    try testing.expectEqual(update.Action.upgrade, checked.action);
+    try testing.expect(checked.checked_only);
+    try testing.expectEqualStrings("", env.probeLog());
+
+    try testing.expectError(error.ConnectFailed, env.run(.{ .version = "1.1.0", .curl = curl }));
+    try testing.expect(std.mem.indexOf(u8, env.probeLog(), release_source.default_release_base ++ "/latest.txt\n") != null);
+    env.clearProbeLog();
+    try testing.expectError(error.ConnectFailed, env.run(.{ .curl = curl }));
+    try testing.expect(std.mem.indexOf(u8, env.probeLog(), release_source.default_release_base ++ "/latest.txt\n") != null);
+    try testing.expectEqual(@as(usize, 0), env.mirror.requestCount());
+    try testing.expectEqualStrings("1.0.0", (try install.measure(env.arena(), testing.io, env.prefix)).record.version);
 }
 
 // ── the contract with future releases ────────────────────────────────────────

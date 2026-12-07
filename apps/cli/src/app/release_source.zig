@@ -7,9 +7,6 @@
 
 const std = @import("std");
 
-/// CloudBase: `<base>/latest.txt` names the latest release, and the files of
-/// each release are under `https://downloads.metask-ai.com/metacodes/v<tag>/`.
-/// A record without the member updates from here.
 pub const default_release_base = "https://metacode.metask-ai.com/metacodes";
 
 /// Releases are published here (`release.yml`); `install.sh` downloads from

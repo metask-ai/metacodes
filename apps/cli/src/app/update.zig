@@ -387,9 +387,11 @@ fn runRelease(
     var report: release_fetch.Report = .{};
     errdefer reportFetch(log, report);
 
-    if (options.version == null) log.note("checking {s} for the latest release", .{base});
-    const located = try fetcher.locate(arena, base, options.version, &report);
-    const target = located.tag;
+    const latest: ?release_fetch.Located = if (options.version == null) blk: {
+        log.note("checking {s} for the latest release", .{base});
+        break :blk try fetcher.latest(arena, base, &report);
+    } else null;
+    const target = options.version orelse latest.?.tag;
     const plan = planRelease(installed, measurement.intact(), target, options.version != null, options.allow_downgrade);
     outcome.action = plan.action;
     outcome.to = plan.tag;
@@ -415,8 +417,9 @@ fn runRelease(
     var running = try checkSessions(arena, io, prefix, self_pid, options.ignore_running, log);
 
     // Download, verify and unpack everything before anything changes.
-    const files = try fetcher.at(located.files.origin());
-    const sums_url = try located.files.url(arena, plan.tag, try std.fmt.allocPrint(arena, "metacodes-{s}-SHA256SUMS", .{plan.tag}));
+    const release_files = if (latest) |found| found.files else try fetcher.releaseFiles(arena, base, &report);
+    const files = try fetcher.at(release_files.origin());
+    const sums_url = try release_files.url(arena, plan.tag, try std.fmt.allocPrint(arena, "metacodes-{s}-SHA256SUMS", .{plan.tag}));
     const sums = try release_fetch.parseSums(arena, try files.getSmall(arena, sums_url, release_fetch.max_sums_bytes, &report));
     const target_id = if (measurement.manifest) |manifest| (if (manifest.target.id.len > 0) manifest.target.id else hostTargetId()) else hostTargetId();
     const want_sdk = measurement.sdk != null and !options.no_sdk;
@@ -425,10 +428,10 @@ fn runRelease(
 
     const staging = try stagingDir(arena, io, update_dir);
     defer std.Io.Dir.cwd().deleteTree(io, staging) catch {};
-    const unit_root = try stageArchive(arena, &files, io, located.files, plan.tag, assets.cli, staging, "cli", try std.fmt.allocPrint(arena, "metacodes-{s}-{s}", .{ plan.tag, target_id }), &report, log);
+    const unit_root = try stageArchive(arena, &files, io, release_files, plan.tag, assets.cli, staging, "cli", try std.fmt.allocPrint(arena, "metacodes-{s}-{s}", .{ plan.tag, target_id }), &report, log);
     const unit_manifest = try verifyStagedUnit(arena, io, unit_root, plan.tag, target_id, log);
     const sdk_root: ?[]const u8 = if (assets.sdk) |sdk| blk: {
-        const root = try stageArchive(arena, &files, io, located.files, plan.tag, sdk, staging, "sdk", null, &report, log);
+        const root = try stageArchive(arena, &files, io, release_files, plan.tag, sdk, staging, "sdk", null, &report, log);
         const sdk_manifest = install.readSdkManifest(arena, io, root) catch return error.StagedUnitMismatch;
         if (try install.firstMismatch(arena, io, root, sdk_manifest.files)) |path| {
             log.note("the SDK archive's {s} does not match its manifest", .{path});

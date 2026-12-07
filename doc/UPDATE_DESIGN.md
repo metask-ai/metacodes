@@ -58,7 +58,7 @@ metacodes [--state-dir DIR] update [--check] [--version X.Y.Z]
 | (none) | release install: the latest release its base names (§4.2 step 2). Development install: rebuild the checkout as it is |
 | `--check` | report what would happen and change nothing. When an update or repair is available it also lists the sessions that would refuse it and the TinyKG service a real run would stop (§4.1 step 4). Exit 0 when there is nothing to do, 3 when an update or repair is available, sessions or not |
 | `--version X.Y.Z` | release install only: that published release instead of the latest |
-| `--release-base URL` | release install only: CloudBase (`https://metacode.metask-ai.com/metacodes`, the default), GitHub (`https://github.com/metask-ai/metacodes/releases`), or a mirror of either layout (§4.2 step 2). It is recorded, so later updates use it too (§3) |
+| `--release-base URL` | release install only: CloudBase (`https://metacode.metask-ai.com/metacodes`, the default), GitHub (`https://github.com/metask-ai/metacodes/releases`), or a mirror of either layout (§4.2 step 2). It is recorded, so later updates use it too (§3). `scripts/install.sh --release-base` takes only the releases-page layout |
 | `--pull` | development install only: `git pull --ff-only` in the checkout first |
 | `--allow-downgrade` | let `--version` name an older release, or a checkout carry an older version, than the one installed |
 | `--no-sdk` | do not refresh the AgentCore SDK even though the install has one; the installed SDK stays |
@@ -224,7 +224,10 @@ or `{"kind": "checkout", "path": "/home/me/src/metacodes"}`.
      loopback). The release's files, `--version` included, are then
      `<root>/v<tag>/<file>`; for CloudBase that root is
      `https://downloads.metask-ai.com/metacodes`. No `/latest` redirect is
-     asked for.
+     asked for. With `--version`, `latest.txt` is read only for the download
+     root, after the plan (step 3) and after `--check` has stopped: an
+     install that is up to date, a refused downgrade and `--check` decide
+     without a request, as for a releases page.
    - **A releases page** (GitHub and its mirrors): GET `<base>/latest`
      without following the redirect and take the tag from
      `Location: …/tag/<tag>`. This is the same request `install.sh` makes:
@@ -729,7 +732,10 @@ its installs had no `update_source`, `update` went to GitHub, and
   updating from GitHub. An install from an earlier release that recorded
   nothing for GitHub moves to CloudBase, which publishes the same releases
   with the same SHA256SUMS.
-- **`--release-base` takes either layout** (§4.2 step 2).
+- **`metacodes update --release-base` takes either layout** (§4.2 step 2).
+  `scripts/install.sh --release-base` still takes only the releases-page
+  layout: it finds the latest release through `<base>/latest` and downloads
+  from `<base>/download/<tag>/`, so it cannot be pointed at CloudBase.
 - **Rollback.** A release up to 0.17 reads a recorded CloudBase base as a
   releases-page mirror, so after a downgrade to one of those, `update`
   needs `--release-base https://github.com/metask-ai/metacodes/releases`.
