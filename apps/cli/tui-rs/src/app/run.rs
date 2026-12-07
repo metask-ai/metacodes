@@ -29,6 +29,10 @@ use crate::term::TermOptions;
 use crate::term::title;
 use crate::view;
 
+#[cfg(unix)]
+const HANGUP: i32 = libc::SIGHUP;
+#[cfg(not(unix))]
+const HANGUP: i32 = 1;
 const FRAME_WINDOW: Duration = Duration::from_millis(16);
 const SPINNER_TICK: Duration = Duration::from_millis(100);
 pub const TEST_MARKS_ENV: &str = "METACODES_TUI_TEST_MARKS";
@@ -51,6 +55,7 @@ enum Incoming {
     Kernel(KernelMsg),
     Advance,
     InputClosed,
+    Ending,
 }
 
 type Backend = crate::term::backend::RowBackend<BufWriter<Stdout>>;
@@ -195,6 +200,10 @@ where
         apply_all(&mut state, fx, &mut kernel, &mut ignored);
     }
     crate::term::install_continue_handler();
+    let ending = tx.clone();
+    crate::term::spawn_ending_watch(move || {
+        let _ = ending.send(Incoming::Ending);
+    });
     spawn_input_thread(tx.clone(), held);
     if let Some(interval) = options.auto_interval {
         spawn_ticker(tx, interval);
@@ -218,7 +227,7 @@ where
 
     crate::term::defer_panic_message(true);
     let looped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
-        while !pending.quit {
+        while !pending.quit && crate::term::ended_by().is_none() {
             let now = Instant::now();
             let mut timeout = Duration::from_millis(500);
             if pending.dirty {
@@ -258,7 +267,7 @@ where
                             pending.dirty = true;
                             None
                         }
-                        Incoming::InputClosed => {
+                        Incoming::InputClosed | Incoming::Ending => {
                             closed = true;
                             None
                         }
@@ -334,9 +343,14 @@ where
         let _ = crate::composer::history::save(path, &state.history);
     }
     let width = state.width;
-    titles.write(&mut terminal, title::RESTORE)?;
+    let hung_up = crate::term::ended_by() == Some(HANGUP);
+    let restored = titles.write(&mut terminal, title::RESTORE);
     drop(terminal);
     guard.leave()?;
+    if hung_up {
+        return Ok(());
+    }
+    restored?;
     print_transcript(&state, width)?;
     if let Some(note) = super::teamwork::exit_note(&state) {
         print!("{note}");

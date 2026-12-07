@@ -55,6 +55,35 @@ pub fn install_continue_handler() {
 #[cfg(not(unix))]
 pub fn install_continue_handler() {}
 
+#[cfg(unix)]
+pub fn ended_by() -> Option<i32> {
+    rescue::ended_by()
+}
+
+#[cfg(not(unix))]
+pub fn ended_by() -> Option<i32> {
+    None
+}
+
+#[cfg(unix)]
+pub fn spawn_ending_watch(wake: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(move || {
+        rescue::wait_for_ending();
+        wake();
+    });
+}
+
+#[cfg(not(unix))]
+pub fn spawn_ending_watch(_: impl FnOnce() + Send + 'static) {}
+
+#[cfg(unix)]
+pub fn end_like(sig: i32) {
+    rescue::end_like(sig);
+}
+
+#[cfg(not(unix))]
+pub fn end_like(_: i32) {}
+
 pub fn take_continued() -> bool {
     CONTINUED.swap(false, Ordering::SeqCst)
 }
@@ -75,8 +104,15 @@ pub struct TermGuard {
 impl TermGuard {
     pub fn enter(options: TermOptions) -> io::Result<Self> {
         #[cfg(unix)]
-        rescue::keep_mode();
-        enable_raw_mode()?;
+        {
+            rescue::keep_mode();
+            rescue::arm_mode_only();
+        }
+        if let Err(err) = enable_raw_mode() {
+            #[cfg(unix)]
+            rescue::disarm();
+            return Err(err);
+        }
         let ask = probe::Ask {
             background: options.probe_background,
             kitty: options.keyboard == env::KeyboardPolicy::Probe,
@@ -95,6 +131,8 @@ impl TermGuard {
         };
         if std::env::var_os(FAIL_RAW_ENV).is_some() {
             let _ = disable_raw_mode();
+            #[cfg(unix)]
+            rescue::disarm();
             return Err(io::Error::other("raw mode refused for the test"));
         }
         guard.engage()?;

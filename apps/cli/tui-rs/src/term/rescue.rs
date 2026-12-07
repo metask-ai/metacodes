@@ -1,6 +1,7 @@
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicI32;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -14,6 +15,8 @@ pub const FATAL: [libc::c_int; 8] = [
     libc::SIGFPE,
     libc::SIGTRAP,
 ];
+
+pub const ENDING: [libc::c_int; 2] = [libc::SIGTERM, libc::SIGHUP];
 
 const CAPACITY: usize = 128;
 
@@ -31,6 +34,9 @@ static ARMED: AtomicBool = AtomicBool::new(false);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static SAVED: AtomicBool = AtomicBool::new(false);
 static LEN: AtomicUsize = AtomicUsize::new(0);
+static ENDED_BY: AtomicI32 = AtomicI32::new(0);
+static WAKE_READ: AtomicI32 = AtomicI32::new(-1);
+static WAKE_WRITE: AtomicI32 = AtomicI32::new(-1);
 static BYTES: Slot<[u8; CAPACITY]> = Slot(UnsafeCell::new([0; CAPACITY]));
 static MODE: Slot<MaybeUninit<libc::termios>> = Slot(UnsafeCell::new(MaybeUninit::uninit()));
 static PREVIOUS: Slot<[MaybeUninit<libc::sigaction>; 8]> =
@@ -78,6 +84,51 @@ pub fn arm(mouse: bool, kitty: bool) {
     install();
 }
 
+pub fn arm_mode_only() {
+    ARMED.store(false, Ordering::Release);
+    LEN.store(0, Ordering::Release);
+    ARMED.store(true, Ordering::Release);
+    install();
+}
+
+pub fn ended_by() -> Option<libc::c_int> {
+    match ENDED_BY.load(Ordering::Acquire) {
+        0 => None,
+        sig => Some(sig),
+    }
+}
+
+pub fn wait_for_ending() {
+    let fd = WAKE_READ.load(Ordering::Acquire);
+    if fd < 0 {
+        return;
+    }
+    let mut byte = 0u8;
+    loop {
+        let n = unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) };
+        if n > 0 || ended_by().is_some() {
+            return;
+        }
+        if n == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            std::thread::park();
+        }
+    }
+}
+
+pub fn end_like(sig: libc::c_int) {
+    unsafe {
+        let mut default: libc::sigaction = std::mem::zeroed();
+        default.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&mut default.sa_mask);
+        libc::sigaction(sig, &default, std::ptr::null_mut());
+        let mut unblock: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut unblock);
+        libc::sigaddset(&mut unblock, sig);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &unblock, std::ptr::null_mut());
+        libc::raise(sig);
+    }
+}
+
 pub fn disarm() {
     ARMED.store(false, Ordering::Release);
 }
@@ -114,6 +165,24 @@ extern "C" fn on_fatal(sig: libc::c_int) {
     }
     unsafe {
         libc::raise(sig);
+    }
+}
+
+extern "C" fn on_ending(sig: libc::c_int) {
+    if ENDED_BY
+        .compare_exchange(0, sig, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        rescue();
+        end_like(sig);
+        return;
+    }
+    let fd = WAKE_WRITE.load(Ordering::Acquire);
+    if fd >= 0 {
+        let byte = 1u8;
+        unsafe {
+            libc::write(fd, (&byte as *const u8).cast(), 1);
+        }
     }
 }
 
@@ -156,12 +225,42 @@ fn install() {
         }
         let mut stop: libc::sigaction = std::mem::zeroed();
         libc::sigaction(libc::SIGTSTP, std::ptr::null(), &mut stop);
-        if stop.sa_sigaction == libc::SIG_IGN {
-            return;
+        if stop.sa_sigaction != libc::SIG_IGN {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_stop as extern "C" fn(libc::c_int) as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(libc::SIGTSTP, &action, std::ptr::null_mut());
         }
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = on_stop as extern "C" fn(libc::c_int) as usize;
-        libc::sigemptyset(&mut action.sa_mask);
-        libc::sigaction(libc::SIGTSTP, &action, std::ptr::null_mut());
+    }
+    install_ending();
+}
+
+fn install_ending() {
+    let mut ends = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe(ends.as_mut_ptr()) } == 0 {
+        for fd in ends {
+            unsafe {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+        }
+        unsafe {
+            libc::fcntl(ends[1], libc::F_SETFL, libc::O_NONBLOCK);
+        }
+        WAKE_READ.store(ends[0], Ordering::Release);
+        WAKE_WRITE.store(ends[1], Ordering::Release);
+    }
+    for sig in ENDING {
+        unsafe {
+            let mut previous: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(sig, std::ptr::null(), &mut previous);
+            if previous.sa_sigaction == libc::SIG_IGN {
+                continue;
+            }
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_ending as extern "C" fn(libc::c_int) as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigaction(sig, &action, std::ptr::null_mut());
+        }
     }
 }

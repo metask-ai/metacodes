@@ -657,3 +657,81 @@ fn without_ssh_a_file_link_has_no_host() {
     assert!(find(&s.raw, b"file:///srv/app/main.rs").is_some());
     quit(&mut s);
 }
+
+fn ended_by_signal(signal: libc::c_int, name: &str) {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    type_draft(&mut s, "abc");
+    assert!(!cooked(&s), "raw while running");
+    let pid = s.pid().expect("pid") as libc::pid_t;
+    unsafe {
+        libc::kill(pid, signal);
+    }
+    let (_, died_of) = s.wait_end();
+    assert_eq!(s.count(ALT_OFF), s.count(ALT_ON), "left the screen");
+    assert_eq!(
+        s.count(b"\x1b[<1u"),
+        s.count(KITTY_PUSH),
+        "every push popped"
+    );
+    assert_eq!(s.count(MOUSE_OFF), s.count(MOUSE_ON), "mouse reporting off");
+    assert!(cooked(&s), "terminal mode restored");
+    let died_of = died_of.unwrap_or_default();
+    assert!(died_of.contains(name), "ends like the signal: {died_of:?}");
+}
+
+#[test]
+fn a_termination_signal_leaves_the_screen_the_normal_way() {
+    ended_by_signal(libc::SIGTERM, "Terminated");
+}
+
+#[test]
+fn a_hangup_leaves_the_screen_the_normal_way() {
+    ended_by_signal(libc::SIGHUP, "Hangup");
+}
+
+#[test]
+fn a_termination_signal_ignored_by_the_parent_stays_ignored() {
+    let (mut spec, dir) = Spawn::demo("await-input\nassistant hello\nend\n", 80, 24);
+    let mut args = vec![
+        "-c".to_string(),
+        "trap '' TERM HUP; exec \"$0\" \"$@\"".to_string(),
+        BIN.to_string(),
+    ];
+    args.append(&mut spec.args);
+    spec.program = "/bin/sh";
+    spec.args = args;
+    let mut s = Session::start(spec, dir);
+    ready(&mut s);
+    type_draft(&mut s, "abc");
+    let pid = s.pid().expect("pid") as libc::pid_t;
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+        libc::kill(pid, libc::SIGHUP);
+    }
+    s.settle(Duration::from_millis(200));
+    s.send(b"d");
+    s.wait_for("still running", |s| s.draft_lines() == ["abcd"]);
+    quit(&mut s);
+    assert!(cooked(&s));
+}
+
+#[test]
+fn a_fatal_signal_while_the_terminal_is_asked_restores_its_mode() {
+    let mut s = launch(Setup {
+        answers: Answers {
+            kitty: false,
+            da1: false,
+        },
+        ..Setup::default()
+    });
+    s.wait_for("query", |s| find(&s.raw, b"\x1b[c").is_some());
+    assert!(!cooked(&s), "raw while asking");
+    assert!(s.first_frame_at.is_none(), "still asking");
+    let pid = s.pid().expect("pid") as libc::pid_t;
+    unsafe {
+        libc::kill(pid, libc::SIGABRT);
+    }
+    s.wait_exit();
+    assert!(cooked(&s), "terminal mode restored");
+}

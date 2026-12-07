@@ -232,10 +232,15 @@ fn main() -> ExitCode {
         println!("metacodes {}", env!("METACODES_VERSION"));
         return ExitCode::SUCCESS;
     }
-    if !args.demo && args.script_path.is_none() {
-        return run_kernel(*args);
+    let code = if !args.demo && args.script_path.is_none() {
+        run_kernel(*args)
+    } else {
+        run_fake(*args)
+    };
+    if let Some(sig) = metacodes_tui::term::ended_by() {
+        metacodes_tui::term::end_like(sig);
     }
-    run_fake(*args)
+    code
 }
 
 fn run_fake(args: Args) -> ExitCode {
