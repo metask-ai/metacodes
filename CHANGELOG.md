@@ -16,7 +16,11 @@ status, compatibility boundaries, and entry points are defined by
   (#1028).** platform.kimi.ai answers its sign-in page with Cloudflare's
   "Sorry, you have been blocked" for some networks, and nothing told the user
   how to continue. The key setup note now does: create the key from another
-  network or browser and paste it, or set `MOONSHOT_API_KEY`.
+  network or browser, choose the Global plan and paste it or set
+  `MOONSHOT_API_KEY`, then start with
+  `metacodes --provider kimi --channel global-openai`; a plain
+  `--provider kimi` starts on the China channel and sends the key to
+  api.moonshot.cn.
 
 ## 0.17.0 — 2026-12-07
 
