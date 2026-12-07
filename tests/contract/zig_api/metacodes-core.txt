@@ -428,6 +428,7 @@ metacodes-core.agent_loop.ModelSwitchCompact.previous_model: []const u8
 metacodes-core.agent_loop.ModelSwitchCompact.previous_context_window: u32
 metacodes-core.agent_loop.ModelSwitchCompact.current_context_window: u32
 metacodes-core.agent_loop.ModelSwitchCompact.previous_provider: ?provider_mod.Provider = null
+metacodes-core.agent_loop.ModelSwitchCompact.settled: *bool
 metacodes-core.agent_loop.drainFileChangesForTest: fn drainFileChangesForTest( slots: []tool_exec_mod.Slot, base_ctx: *const @import("context.zig").ToolContext, backend: *const UiBackend, sess: @import("session_id.zig").SessionId, journal: ?*file_change_mod.Journal, allocator: std.mem.Allocator, ) void
 metacodes-core.agent_loop.JobWaitPoll: struct
 metacodes-core.agent_loop.JobWaitPoll.events: []@import("job_registry.zig").JobExitEvent
