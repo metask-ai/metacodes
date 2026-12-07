@@ -342,6 +342,26 @@ may differ from the module name (`mbpp-sanitized` is `mbpp_sanitized.py`);
 suite as not yet available. On an SSH executor only the task directories are
 shipped (dot entries such as `.cache/` stay on the workbench machine).
 
+The 新建评测 page exposes the same preparation and local-directory setup in
+each `harbor-local` suite box through `bench/harbor/bench/datasets.py`:
+
+- `GET /api/datasets` (optional `?suite=<id>`) returns each suite's latest
+  preparation status, error, and log tail.
+- `POST /api/datasets/prepare` (`{"suite": "<id>", "hf_token": "...", "hf_endpoint": "..."}`)
+  runs the suite adapter in a background subprocess (one active preparation per
+  suite), refreshes readiness on completion, and forwards any temporary
+  `hf_token` only through the child process's `HF_TOKEN` environment variable
+  without writing it to argv, logs, progress files, `workbench.json`, or API
+  responses.
+- `POST /api/datasets/config` (`{"suite": "<id>", "path": "<abs-dir-or-empty>"}`)
+  validates an existing local dataset directory (non-empty valid `task.toml`
+  tasks and matching suite marker) and persists it under `workbench.json`
+  `datasets.<id>`, or clears the override back to the default directory when
+  `path` is blank.
+
+All three endpoints enforce the workbench's read-only guard (`can_run`) and
+same-origin checks on `POST`.
+
 ### WorkBuddy
 
 The four WorkBuddy-Bench subsets are `harbor-local` suites like the others:

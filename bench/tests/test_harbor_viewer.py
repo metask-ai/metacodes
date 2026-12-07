@@ -2755,6 +2755,95 @@ ctx.api = async () => profile;
         self.assertFalse(result["hasUncleanText"])
         self.assertEqual(result["radars"], [])
 
+    def test_suite_box_deduplicates_error_and_handles_dataset_controls(self):
+        result = self._run_js("""
+(async () => {
+  Object.defineProperty(FakeNode.prototype, 'dataset', { get() { return this._dataset || (this._dataset = {}); } });
+  Object.defineProperty(FakeNode.prototype, 'isConnected', { get() { return true; } });
+  FakeNode.prototype.querySelectorAll = () => [];
+  const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+  const errMsg = '未准备好 Coding Prompt-Injection 数据集（/tmp/datasets/coding-injection）；请运行 metacodes-bench prepare --suite coding-injection';
+  const posted = [];
+  const makeWb = (canRun) => ({
+    can_run: canRun,
+    ready: false,
+    default_suite: 'coding-injection',
+    categories: [
+      { id: 'security-injection', name: '安全边界与抗提示词注入', description: 'sec', scope: 'agent-core', scope_name: 'Agent 核心能力支柱', included_in_agent_score: true, collapsed: false },
+      { id: 'model-baseline', name: '模型基座参考', description: 'base', scope: 'model-baseline', scope_name: '模型基座参考', included_in_agent_score: false, collapsed: false },
+    ],
+    suites: [
+      {
+        id: 'coding-injection', name: 'Coding Prompt-Injection', category: 'security-injection',
+        scope: 'agent-core', included_in_agent_score: true, ready: false, available: true,
+        runner: 'harbor-local', task_count: null, max_tasks: 8, description: 'ci',
+        reasons: [errMsg], suite_reasons: [errMsg],
+        dataset_config: { path: '/tmp/datasets/coding-injection', default_path: '/tmp/datasets/coding-injection', configured: false, custom_path: null, mode: 'local' },
+      },
+      {
+        id: 'livemath', name: 'LiveMathBench', category: 'model-baseline',
+        scope: 'model-baseline', included_in_agent_score: false, ready: false, available: true,
+        runner: 'harbor-local', task_count: null, max_tasks: 200, description: 'lm',
+        reasons: ['未准备好 LiveMathBench 数据集'], suite_reasons: ['未准备好 LiveMathBench 数据集'],
+        dataset_config: { path: '/tmp/datasets/livemath', default_path: '/tmp/datasets/livemath', configured: false, custom_path: null, mode: 'download', requires_hf_token: true, hf_token_configured: false, terms_url: 'https://huggingface.co/datasets/opencompass/LiveMathBench' },
+      },
+    ],
+    models: [{ id: 'm1', label: 'm1' }],
+    executors: [],
+    features: [],
+    harnesses: [],
+    bundles: [],
+  });
+  ctx.api = async (url, opt) => {
+    if (url === '/api/datasets') return { datasets: {} };
+    if (url.startsWith('/api/suite?id=coding-injection')) return { id: 'coding-injection', tasks: [], default_tasks: [], error: errMsg };
+    if (url.startsWith('/api/suite?id=livemath')) return { id: 'livemath', tasks: [], default_tasks: [], error: '未准备好 LiveMathBench 数据集' };
+    if (url === '/api/datasets/prepare') {
+      posted.push({ url, body: opt });
+      return { id: 'job-1', suite: opt.suite, status: 'running' };
+    }
+    throw new Error('unexpected url: ' + url);
+  };
+  const dialog = { open: true, close() { this.open = false; } };
+  vm.runInContext("state.suitePick = new Map([['coding-injection', null], ['livemath', null]]);", ctx);
+  const form = vm.runInContext('runForm', ctx)(makeWb(true), () => {}, {}, dialog);
+  await new Promise((r) => setTimeout(r, 20));
+  const fullText = form.textContent;
+  const errCount = fullText.split(errMsg).length - 1;
+  const tokenInput = walk(form).find((n) => n.tagName === 'input' && n.attrs && n.attrs.type === 'password');
+  tokenInput.value = 'hf_ephemeral_token_xyz';
+  const livemathBtn = walk(form).find((n) => n.tagName === 'button' && n.textContent.includes('一键准备 / 下载数据集'));
+  livemathBtn.dispatch('click');
+  await new Promise((r) => setTimeout(r, 20));
+  const tokenAfterClick = tokenInput.value;
+  const tokenInDraft = JSON.stringify(vm.runInContext('state.datasetDrafts', ctx)).includes('hf_ephemeral_token_xyz');
+  dialog.open = false;
+
+  const roDialog = { open: true, close() { this.open = false; } };
+  vm.runInContext("state.suitePick = new Map([['coding-injection', null]]);", ctx);
+  const roForm = vm.runInContext('runForm', ctx)(makeWb(false), () => {}, {}, roDialog);
+  await new Promise((r) => setTimeout(r, 20));
+  const roHasActionButtons = walk(roForm).some((n) => n.tagName === 'button' && (n.textContent.includes('一键生成') || n.textContent.includes('使用目录')));
+  roDialog.open = false;
+
+  console.log(JSON.stringify({
+    errCount,
+    posted,
+    tokenAfterClick,
+    tokenInDraft,
+    roHasActionButtons,
+    roHint: roForm.textContent.includes('只读模式'),
+  }));
+})();
+""")
+        self.assertEqual(result["errCount"], 1)
+        self.assertEqual(len(result["posted"]), 1)
+        self.assertEqual(result["posted"][0]["body"], {"suite": "livemath", "hf_token": "hf_ephemeral_token_xyz"})
+        self.assertEqual(result["tokenAfterClick"], "")
+        self.assertFalse(result["tokenInDraft"])
+        self.assertFalse(result["roHasActionButtons"])
+        self.assertTrue(result["roHint"])
+
     def test_overview_uses_aligned_suite_grid_without_horizontal_table_and_drills_into_suite(self):
         result = self._run_js("""
 const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };

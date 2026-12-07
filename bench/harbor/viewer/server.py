@@ -172,6 +172,10 @@ def make_handler(workbench: Workbench, public_url=None):
                     self.send_json(workbench.start_build(payload), 202)
                 elif path == "/api/build/cancel" and payload == {}:
                     self.send_json(workbench.cancel_build())
+                elif path == "/api/datasets/prepare":
+                    self.send_json(workbench.prepare_dataset(payload), 202)
+                elif path == "/api/datasets/config":
+                    self.send_json(workbench.configure_dataset(payload))
                 elif path == "/api/login" and payload == {}:
                     self.send_json(workbench.start_login(), 202)
                 elif path == "/api/providers":
@@ -223,11 +227,16 @@ def make_handler(workbench: Workbench, public_url=None):
                     self.send_json(workbench.suite_tasks(query.get("id"), query.get("executor")))
                 except ValueError as exc:
                     self.send_json({"error": str(exc)}, 404)
-            elif path in ("/api/setup", "/api/login", "/api/providers", "/api/build", "/api/commits", "/api/monitor",
-                          "/api/harness-versions"):
+            elif path in ("/api/setup", "/api/login", "/api/providers", "/api/build", "/api/datasets", "/api/commits",
+                          "/api/monitor", "/api/harness-versions"):
                 # A plain viewer (no --config) has none of these.
                 if not self.authorized():
                     self.send_json({"error": "当前服务为只读模式"}, 403)
+                elif path == "/api/datasets":
+                    try:
+                        self.send_json(workbench.dataset_status(query.get("suite") or None))
+                    except ValueError as exc:
+                        self.send_json({"error": str(exc)}, 404)
                 elif path == "/api/monitor":
                     try:
                         self.send_json(workbench.monitor(query.get("executor")))

@@ -2570,6 +2570,7 @@ const SETUP_RESULT = { running: '进行中', ready: '已就绪', planned: '预�
   failed: '有步骤失败', interrupted: '已中断' };
 const RUN_STATUS = { queued: '等待启动', starting: '准备环境', running: '运行中',
   cancelling: '正在停止', cancelled: '已停止', finished: '运行完成', failed: '执行失败', interrupted: '执行中断' };
+const DATASET_STATUS = { running: '准备中', done: '已完成', failed: '失败', interrupted: '已中断' };
 
 const RUNNERS = { 'harbor-registry': 'Harbor 注册表', 'harbor-local': '本地生成数据集' };
 // The LLM judge that scores a suite/run: model id and how it is reached.
@@ -2605,6 +2606,9 @@ function clearRunDraft() {
   state.taskWanted = null;
   state.suitePick = null;
   state.pickBundle = null;
+  state.datasetDrafts = null;
+  state.datasetJobs = null;
+  state.datasetWatching = null;
 }
 
 function runForm(c, refreshForm, dialog, close) {
@@ -2919,15 +2923,253 @@ function runForm(c, refreshForm, dialog, close) {
     }
     picker.replaceChildren(...nodes);
   }
+  state.datasetDrafts = state.datasetDrafts || {};
+  state.datasetJobs = state.datasetJobs || {};
+  state.datasetWatching = state.datasetWatching || new Map();
+  const datasetPanels = new Map();
+  let datasetPollTimer = null;
+  const datasetDraft = (s) => state.datasetDrafts[s.id] || (state.datasetDrafts[s.id] = {
+    path: s.dataset_config?.custom_path || '',
+    hfEndpoint: s.dataset_config?.hf_endpoint || '',
+    open: false,
+    logOpen: false,
+    feedback: '',
+    feedbackOk: false,
+  });
+  function scheduleDatasetPoll(delay) {
+    if (datasetPollTimer !== null) clearTimeout(datasetPollTimer);
+    datasetPollTimer = setTimeout(() => {
+      datasetPollTimer = null;
+      pollDatasets();
+    }, delay);
+  }
+  async function pollDatasets() {
+    if (!c.can_run || !dialog.open || !form.isConnected) return;
+    let jobs = {};
+    try {
+      jobs = (await api('/api/datasets')).datasets || {};
+    } catch (_) {
+      return;
+    }
+    if (!dialog.open || !form.isConnected) return;
+    state.datasetJobs = jobs;
+    let anyRunning = false;
+    const finished = [];
+    for (const [id, job] of Object.entries(jobs)) {
+      if (job && job.status === 'running') {
+        anyRunning = true;
+        state.datasetWatching.set(id, job.id);
+      } else if (job && state.datasetWatching.get(id) === job.id) {
+        state.datasetWatching.delete(id);
+        if (job.status === 'done') finished.push(id);
+      } else if (state.datasetWatching.has(id)) {
+        anyRunning = true;
+      }
+    }
+    for (const id of state.datasetWatching.keys()) {
+      if (!jobs[id]) anyRunning = true;
+    }
+    for (const panel of datasetPanels.values()) panel.sync();
+    if (finished.length) {
+      for (const id of finished) {
+        if (state.datasetDrafts[id]) {
+          state.datasetDrafts[id].feedback = '';
+          state.datasetDrafts[id].feedbackOk = false;
+          state.datasetDrafts[id].path = '';
+        }
+        if (state.suitePick.has(id)) state.suitePick.set(id, null);
+      }
+      await refreshForm();
+      return;
+    }
+    if (anyRunning) scheduleDatasetPoll(1500);
+  }
+  function datasetControl(s, collapsible) {
+    const cfg = s.dataset_config || {};
+    const d = datasetDraft(s);
+    const metaText = cfg.configured
+      ? `当前目录（自定义）：${cfg.path}`
+      : (cfg.path ? `当前目录（默认）：${cfg.path}` : '本地数据集目录');
+    if (!c.can_run) {
+      const readonlyNote = h('div', { class: 'dataset-meta', text: `${metaText} · 只读模式，无法在页面准备或修改目录` });
+      return collapsible ? h('details', { class: 'dataset-manage' }, h('summary', { text: metaText }), h('div', { class: 'dataset-manage-body' }, readonlyNote))
+        : h('div', { class: 'dataset-setup' }, readonlyNote);
+    }
+    const localOnly = cfg.mode === 'local';
+    const prepareLabel = localOnly ? '一键生成本地数据集' : '一键准备 / 下载数据集';
+    const runningLabel = localOnly ? '生成中…' : '准备中…';
+    const feedbackEl = h('div', { class: d.feedback ? ('result ' + (d.feedbackOk ? 'ok' : 'bad')) : 'result', role: 'status', text: d.feedback || '' });
+    const jobSlot = h('div', { class: 'dataset-job' });
+    const tokenInput = cfg.requires_hf_token ? h('input', {
+      type: 'password',
+      autocomplete: 'off',
+      spellcheck: false,
+      placeholder: cfg.hf_token_configured ? '服务已配置 HF_TOKEN（留空沿用，或填临时 Token）' : '输入本次下载用 HF_TOKEN（仅本次生效，不保存）',
+      'aria-label': s.name + ' 临时 HF_TOKEN',
+    }) : null;
+    const endpointInput = cfg.supports_hf_endpoint ? h('input', {
+      type: 'text',
+      value: d.hfEndpoint || '',
+      placeholder: cfg.hf_endpoint || '可选 HF_ENDPOINT 镜像，例如 https://hf-mirror.com',
+      'aria-label': s.name + ' HF_ENDPOINT 镜像地址',
+      oninput: () => { d.hfEndpoint = endpointInput.value; },
+    }) : null;
+    const pathInput = h('input', {
+      type: 'text',
+      value: d.path || '',
+      placeholder: `已有本地目录绝对路径，例如 ${cfg.default_path || '/path/to/' + s.id}`,
+      'aria-label': s.name + ' 本地数据集目录',
+      oninput: () => { d.path = pathInput.value; },
+    });
+    const prepareBtn = h('button', { type: 'button', class: collapsible ? 'button' : 'button primary' }, prepareLabel);
+    const saveBtn = h('button', { type: 'button', class: 'button' }, '保存目录');
+    const clearBtn = cfg.configured ? h('button', { type: 'button', class: 'button' }, '恢复默认目录') : null;
+    const controls = {
+      busy: false,
+      sync() {
+        const job = state.datasetJobs[s.id];
+        const running = Boolean(job && job.status === 'running');
+        const locked = running || controls.busy;
+        prepareBtn.disabled = locked;
+        prepareBtn.textContent = running ? runningLabel : prepareLabel;
+        saveBtn.disabled = locked;
+        if (clearBtn) clearBtn.disabled = locked;
+        if (!job) {
+          jobSlot.replaceChildren();
+          return;
+        }
+        const summary = job.status === 'running'
+          ? '正在后台准备数据集，完成后自动刷新任务列表…'
+          : job.status === 'done'
+            ? (job.task_count ? `准备完成：${job.task_count} 道任务` : '准备完成')
+            : job.status === 'failed'
+              ? (job.error || '准备失败')
+              : '准备任务已中断，可重新点击准备';
+        const logNode = (job.log || []).length ? h('details', {
+          class: 'setup-step dataset-log',
+          open: Boolean(d.logOpen),
+          ontoggle: (e) => { d.logOpen = e.target.open; },
+        }, h('summary', { text: `准备日志（${job.log.length} 行）` }), h('pre', { class: 'muted', text: job.log.join('\n') })) : null;
+        jobSlot.replaceChildren(
+          h('div', { class: 'dataset-job-head' },
+            h('span', { class: 'setup-status s-' + job.status, text: DATASET_STATUS[job.status] || job.status }),
+            h('span', { class: job.status === 'failed' ? 'result bad' : 'muted', text: summary })),
+          logNode);
+      },
+    };
+    prepareBtn.addEventListener('click', async () => {
+      const payload = { suite: s.id };
+      if (tokenInput) {
+        const token = tokenInput.value.trim();
+        if (token) payload.hf_token = token;
+        tokenInput.value = '';
+      }
+      if (endpointInput) {
+        const ep = endpointInput.value.trim();
+        if (ep) payload.hf_endpoint = ep;
+      }
+      controls.busy = true;
+      d.feedback = '';
+      d.feedbackOk = false;
+      feedbackEl.textContent = '';
+      controls.sync();
+      try {
+        const started = await api('/api/datasets/prepare', payload);
+        state.datasetJobs[s.id] = started;
+        state.datasetWatching.set(s.id, started.id);
+        controls.busy = false;
+        controls.sync();
+        scheduleDatasetPoll(400);
+      } catch (error) {
+        controls.busy = false;
+        controls.sync();
+        d.feedback = error.message;
+        d.feedbackOk = false;
+        feedbackEl.className = 'result bad';
+        feedbackEl.textContent = error.message;
+      }
+    });
+    async function submitDir(rawPath) {
+      controls.busy = true;
+      d.feedback = '';
+      d.feedbackOk = false;
+      feedbackEl.textContent = '';
+      controls.sync();
+      try {
+        const res = await api('/api/datasets/config', { suite: s.id, path: rawPath });
+        d.path = res.configured ? res.dataset_path : '';
+        d.feedback = res.configured
+          ? `已保存本地目录（${res.task_count ?? 0} 道任务）`
+          : (res.task_count ? `已恢复默认目录（${res.task_count} 道任务）` : '已恢复默认目录');
+        d.feedbackOk = true;
+        if (state.suitePick.has(s.id)) state.suitePick.set(s.id, null);
+        await refreshForm();
+      } catch (error) {
+        controls.busy = false;
+        controls.sync();
+        d.feedback = error.message;
+        d.feedbackOk = false;
+        feedbackEl.className = 'result bad';
+        feedbackEl.textContent = error.message;
+      }
+    }
+    saveBtn.addEventListener('click', () => {
+      const target = pathInput.value.trim();
+      if (!target) {
+        d.feedback = '请填写本地数据集目录的绝对路径';
+        d.feedbackOk = false;
+        feedbackEl.className = 'result bad';
+        feedbackEl.textContent = d.feedback;
+        return;
+      }
+      submitDir(target);
+    });
+    if (clearBtn) clearBtn.addEventListener('click', () => submitDir(''));
+    const rows = [
+      collapsible ? null : h('div', { class: 'dataset-meta', text: metaText }),
+      cfg.requires_hf_token ? h('div', { class: 'dataset-meta' },
+        '受限数据集：需先在 Hugging Face 同意条款（非商业用途），再提供 HF_TOKEN：',
+        cfg.terms_url ? h('a', { href: cfg.terms_url, target: '_blank', rel: 'noopener noreferrer', text: cfg.terms_url }) : null) : null,
+      h('div', { class: 'dataset-row' }, prepareBtn, tokenInput, endpointInput),
+      h('div', { class: 'dataset-row' }, pathInput, saveBtn, clearBtn),
+      feedbackEl,
+      jobSlot,
+    ];
+    datasetPanels.set(s.id, controls);
+    controls.sync();
+    if (collapsible) {
+      const open = Boolean(d.open || d.feedback || state.datasetJobs[s.id]?.status === 'running');
+      return h('details', {
+        class: 'dataset-manage',
+        open,
+        ontoggle: (e) => { d.open = e.target.open; },
+      }, h('summary', { text: `${metaText} · 管理目录 / 重新准备` }), h('div', { class: 'dataset-manage-body' }, ...rows));
+    }
+    return h('div', { class: 'dataset-setup' }, ...rows);
+  }
   function suiteBox(s, entry) {
-    const shown = new Set(setupReasons());
-    const reasons = comboReasons(s).filter((text) => !shown.has(text));
+    const seen = new Set(setupReasons());
+    const reasons = [];
+    for (const text of comboReasons(s)) {
+      if (!seen.has(text)) {
+        seen.add(text);
+        reasons.push(text);
+      }
+    }
     const remove = h('button', { type: 'button', class: 'button', onclick: () => { state.suitePick.delete(s.id); drawPicker(); drawBoxes(); syncSubmit(); } }, '移出');
     const head = h('div', { class: 'suite-box-head' }, h('span', { class: 'muted', text: s.description || '' }), remove);
     const box = h('fieldset', {}, h('legend', { text: `${s.name} · ${(c.categories || []).find((x) => x.id === s.category)?.name || ''}` }), head,
       reasons.length ? h('div', { class: 'callout' }, reasons.map((text) => h('p', { text }))) : null);
+    const localDataset = s.runner === 'harbor-local' && s.available;
+    const datasetReady = (s.task_count !== null && s.task_count !== undefined && s.task_count > 0) || Boolean(entry && Array.isArray(entry.tasks) && entry.tasks.length);
+    if (localDataset && !datasetReady) box.append(datasetControl(s, false));
     if (!entry) { box.append(h('div', { class: 'empty', text: '读取任务列表…' })); return box; }
-    if (!entry.tasks.length) { box.append(h('div', { class: 'empty', text: entry.error || '该评测集暂无可选任务' })); return box; }
+    if (!entry.tasks.length) {
+      if (entry.error && !seen.has(entry.error)) box.append(h('div', { class: 'empty', text: entry.error }));
+      else if (!reasons.length && !localDataset) box.append(h('div', { class: 'empty', text: '该评测集暂无可选任务' }));
+      return box;
+    }
+    if (localDataset) box.append(datasetControl(s, true));
     if (entry.missing) box.append(h('div', { class: 'callout', text: `${draft.from ? '上次运行' : '之前选'}的 ${entry.missing} 道题不在当前执行机器的任务列表里，已略过。` }));
     const list = h('div', { class: 'task-options' });
     const search = h('input', { type: 'search', placeholder: `搜索 ${entry.tasks.length} 道任务`, 'aria-label': '搜索 ' + s.name + ' 的任务' });
@@ -2962,6 +3204,7 @@ function runForm(c, refreshForm, dialog, close) {
     return box;
   }
   function drawBoxes() {
+    datasetPanels.clear();
     boxes.replaceChildren(...(state.suitePick.size ? [...state.suitePick.entries()].map(([id, entry]) => suiteBox(byId.get(id), entry))
       : [h('div', { class: 'empty', text: '选择评测集' })]));
   }
@@ -3193,6 +3436,7 @@ function runForm(c, refreshForm, dialog, close) {
   drawBoxes();
   for (const [id, entry] of state.suitePick) if (!entry) loadTasks(id);
   drawSetup();
+  if (c.can_run) scheduleDatasetPoll(0);
   syncSubmit();
   const groupRows = (c.account_groups || []).map((g) => h('tr', {},
     h('td', { text: g.name }), h('td', { text: g.configured ? '已有账号 Key' : '尚未配置 Key' })));
