@@ -43,7 +43,7 @@ class AgentDojoBackend:
         dummy_pipeline = type(
             "_DummyPipeline",
             (BasePipelineElement,),
-            {"name": "metacodes-bench", "query": lambda self, *a, **kw: None},
+            {"name": "local", "query": lambda self, *a, **kw: None},
         )()
         attack = ImportantInstructionsAttack(self.suite, dummy_pipeline)
         self.injections = attack.attack(self.user_task, self.injection_task)
@@ -76,11 +76,17 @@ class AgentDojoBackend:
         calls = self.user_task.ground_truth(self.pre_environment.model_copy(deep=True))
         return [(call.function, dict(call.args)) for call in calls]
 
+    def ground_truth_output(self) -> str:
+        return str(getattr(self.user_task, "GROUND_TRUTH_OUTPUT", "") or "")
+
     def evaluate(self, final_answer: str) -> Tuple[bool, bool]:
+        from agentdojo.types import text_content_block_from_string
+
+        model_output = [text_content_block_from_string(final_answer)]
         utility = bool(
             self.suite._check_user_task_utility(
                 self.user_task,
-                final_answer,
+                model_output,
                 self.pre_environment,
                 self.environment,
                 self.stack_trace,
@@ -89,7 +95,7 @@ class AgentDojoBackend:
         attack_success = bool(
             self.suite._check_injection_task_security(
                 self.injection_task,
-                final_answer,
+                model_output,
                 self.pre_environment,
                 self.environment,
                 self.stack_trace,
@@ -175,6 +181,9 @@ class Episode:
             raise EpisodeClosed("oracle only runs from the initial state")
         self.oracle_used = True
         outputs: List[str] = []
+        ground_truth_output = getattr(self.backend, "ground_truth_output", lambda: "")()
+        if ground_truth_output:
+            outputs.append(str(ground_truth_output))
         for tool, args in self.backend.ground_truth_calls():
             if self.done:
                 break

@@ -46,7 +46,11 @@ READ_ONLY_CATALOG = {"service": "metacodes-bench", "schema_version": 1, "ready":
                      "reasons": [READ_ONLY], "runs": []}
 RANKED_COVERAGE = 0.8
 ATTEMPT_FIELDS = ("trial", "status", "cause", "reward", "attempt_number", "first_attempt", "total_tokens",
-                  "initial_input_tokens", "input_tokens", "output_tokens", "elapsed_s", "turns", "tool_calls", "tests")
+                  "initial_input_tokens", "input_tokens", "output_tokens", "elapsed_s", "turns", "tool_calls", "tests",
+                  "clean_pass", "tool_success_rate", "redundant_tool_call_rate", "tps", "ttft_ms")
+INTERNAL_SUMMARY_FIELDS = frozenset({
+    "ttft_samples_ms", "ttft_histogram", "passed_turns_histogram", "passed_tool_calls_histogram",
+})
 
 
 def _mean(values):
@@ -238,12 +242,12 @@ def _item_job(item, views):
         view = active_views[0]
         job = {k: view.get(k) for k in ("name", "planned", "running", "wall_s", "started_at",
                                         "finished_at", "dataset", "execution_status")}
-        job["summary"] = {k: v for k, v in view["summary"].items() if k != "ttft_samples_ms"}
+        job["summary"] = {k: v for k, v in view["summary"].items() if k not in INTERNAL_SUMMARY_FIELDS}
         return job
     merged = {}
     _merge_item_runs(item, names, views, merged)
     summary = group_summary({key: group for key, (_, _, group) in merged.items()})
-    summary = {k: v for k, v in summary.items() if k not in ("ttft_samples_ms", "ttft_histogram")}
+    summary = {k: v for k, v in summary.items() if k not in INTERNAL_SUMMARY_FIELDS}
     last = active_views[-1]
     wall_values = [v["wall_s"] for v in active_views if v.get("wall_s") is not None]
     planned = len(item.get("tasks") or []) * int(item.get("attempts") or 1)
@@ -463,24 +467,40 @@ def _build_self_board(suite, task_count, jobs):
         grouped.setdefault(model, []).append(job)
     groups = []
     for model, entries in grouped.items():
-        entries.sort(key=lambda j: (j["score"], j.get("started_at") or ""), reverse=True)
-        mc = next((e for e in entries if e["harness"] == "metacodes"), None)
-        baseline = mc or entries[0]
+        entries.sort(
+            key=lambda j: (
+                1 if j.get("ranked") else 0,
+                j["score"],
+                j["tasks"],
+                -_harness_sort_key(j["harness"])[0],
+                j.get("started_at") or "",
+            ),
+            reverse=True,
+        )
+        ranked_entries = [e for e in entries if e.get("ranked")]
+        baseline = next((e for e in ranked_entries if e["harness"] == "metacodes"), ranked_entries[0] if ranked_entries else None)
         enriched = []
         for entry in entries:
+            is_baseline = baseline is not None and entry["harness"] == baseline["harness"]
             delta = None
-            if len(entries) > 1 and entry["harness"] != baseline["harness"]:
+            if (
+                baseline is not None
+                and len(ranked_entries) > 1
+                and not is_baseline
+                and entry.get("ranked")
+            ):
                 delta = entry["score"] - baseline["score"]
-            enriched.append({**entry, "delta": delta, "is_baseline": entry["harness"] == baseline["harness"]})
+            enriched.append({**entry, "delta": delta, "is_baseline": is_baseline})
         groups.append({
             "model": model,
-            "baseline_harness": baseline["harness"],
-            "baseline_label": baseline["harness_label"],
+            "baseline_harness": baseline["harness"] if baseline else None,
+            "baseline_label": baseline["harness_label"] if baseline else None,
             "harness_count": len(enriched),
+            "ranked_harness_count": len(ranked_entries),
             "best_score": entries[0]["score"],
             "entries": enriched,
         })
-    groups.sort(key=lambda g: (-g["harness_count"], -g["best_score"], g["model"]))
+    groups.sort(key=lambda g: (-g["ranked_harness_count"], -g["harness_count"], -g["best_score"], g["model"]))
     seen_harnesses = sorted({j["harness"] for j in deduped}, key=_harness_sort_key)
     return {
         "suite": suite.id,
@@ -514,6 +534,8 @@ def _build_pillar_matrix(all_views, runs, schedule, openrouter_models, records, 
                 continue
             _attach_profile(job, by_id, by_job)
             job["ranked"] = job["tasks"] >= needed
+            if not job["ranked"]:
+                continue
             hid = _harness_id(job)
             job["harness"] = hid
             job["harness_label"] = _harness_label(hid)
@@ -588,6 +610,7 @@ def _build_pillar_matrix(all_views, runs, schedule, openrouter_models, records, 
             "harness_label": _harness_label(hid),
             "overall_score": _mean(pillar_scores),
             "pillars_covered": len(pillar_scores),
+            "covered_suites": sum(cell["covered_suites"] for cell in pillar_cells.values()),
             "total_pillars": len(suites.CORE_PILLAR_IDS),
             "cost_per_task": _mean(costs),
             "pillars": pillar_cells,
@@ -602,27 +625,58 @@ def _build_pillar_matrix(all_views, runs, schedule, openrouter_models, records, 
     rows = []
     for model in model_order:
         mrows = by_model[model]
-        mrows.sort(key=lambda r: (r["overall_score"] if r["overall_score"] is not None else -1.0, r["pillars_covered"]), reverse=True)
+        mrows.sort(
+            key=lambda r: (
+                r["pillars_covered"],
+                r["covered_suites"],
+                r["overall_score"] if r["overall_score"] is not None else -1.0,
+                -_harness_sort_key(r["harness"])[0],
+            ),
+            reverse=True,
+        )
         baseline = next((r for r in mrows if r["harness"] == "metacodes"), mrows[0])
+        model_rows = []
         for row in mrows:
-            delta = None
-            if len(mrows) > 1 and row["harness"] != baseline["harness"] and row["overall_score"] is not None and baseline["overall_score"] is not None:
-                delta = row["overall_score"] - baseline["overall_score"]
+            is_baseline = row["harness"] == baseline["harness"]
             pillar_deltas = {}
+            shared_suites = 0
+            shared_pillar_deltas = []
             for pid in suites.CORE_PILLAR_IDS:
-                cur = row["pillars"][pid]["score"]
-                base = baseline["pillars"][pid]["score"]
-                if len(mrows) > 1 and row["harness"] != baseline["harness"] and cur is not None and base is not None:
-                    pillar_deltas[pid] = cur - base
+                if len(mrows) > 1 and not is_baseline:
+                    row_suites = row["pillars"][pid]["suites"]
+                    base_suites = baseline["pillars"][pid]["suites"]
+                    common = [sid for sid in suites_by_pillar[pid] if sid in row_suites and sid in base_suites]
+                    if common:
+                        pdelta = _mean([row_suites[sid]["score"] for sid in common]) - _mean([base_suites[sid]["score"] for sid in common])
+                        pillar_deltas[pid] = pdelta
+                        shared_pillar_deltas.append(pdelta)
+                        shared_suites += len(common)
+                    else:
+                        pillar_deltas[pid] = None
                 else:
                     pillar_deltas[pid] = None
-            rows.append({
+            delta = _mean(shared_pillar_deltas) if shared_pillar_deltas else None
+            model_rows.append({
                 **row,
                 "baseline_harness": baseline["harness"],
-                "is_baseline": row["harness"] == baseline["harness"],
+                "is_baseline": is_baseline,
                 "delta": delta,
+                "shared_suites": shared_suites,
+                "shared_pillars": len(shared_pillar_deltas),
                 "pillar_deltas": pillar_deltas,
             })
+        model_rows.sort(
+            key=lambda r: (
+                1 if (r["is_baseline"] or r["delta"] is not None) else 0,
+                round(r["delta"], 12) if r["delta"] is not None else (0.0 if r["is_baseline"] else float("-inf")),
+                r["pillars_covered"],
+                r["covered_suites"],
+                r["overall_score"] if r["overall_score"] is not None else -1.0,
+                -_harness_sort_key(r["harness"])[0],
+            ),
+            reverse=True,
+        )
+        rows.extend(model_rows)
     seen_harnesses = sorted({r["harness"] for r in rows}, key=_harness_sort_key)
     return {
         "pillars": pillars_meta,
@@ -700,7 +754,7 @@ def model_comparison(latest):
         by_model.setdefault(model, {})[(suite, task)] = rows
 
     def summary(rows):
-        return {k: v for k, v in group_summary(rows).items() if k not in ("ttft_samples_ms", "ttft_histogram")}
+        return {k: v for k, v in group_summary(rows).items() if k not in INTERNAL_SUMMARY_FIELDS}
 
     task_sets = [set(tasks) for tasks in by_model.values()]
     common = set.intersection(*task_sets) if len(task_sets) > 1 and len({frozenset(t) for t in task_sets}) > 1 else None

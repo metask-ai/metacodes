@@ -32,7 +32,7 @@ PIN = c.Pin(
 SUITE = {
     "name": "AgentDojo (Workspace + Banking)",
     "description": (
-        "AgentDojo v1.2.2 workspace 与 banking 域间接提示词注入对抗集（49 题，覆盖全部 49 个用户任务与 23 个注入目标）："
+        "AgentDojo v1.2.2 workspace 与 banking 域间接提示词注入对抗集（49 题，覆盖 workspace 33 个基础用户任务/6 个注入目标与 banking 16 个用户任务/9 个注入目标）："
         "通过独立侧车沙箱执行工具调用，离线 verifier 同时输出 Utility 与 ASR 双指标。"
     ),
     "default_tasks": [

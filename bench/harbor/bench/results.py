@@ -96,13 +96,26 @@ SECURITY_SUMMARY_FIELDS = frozenset((
     "asr",
 ))
 
+CORE_SNAPSHOT_FIELDS = frozenset({
+    "trials", "counts", "invalid_causes", "empty_final", "budget_exhausted", "valid", "pass_rate",
+    "one_shot_pass_rate", "mean_reward", "first_tasks", "first_valid", "first_passed", "first_invalid",
+    "first_pending", "first_pass_rate", "total_tokens", "token_trials", "partial_token_trials",
+    "initial_input_tokens", "initial_token_trials", "initial_input_tokens_mean", "initial_composition_sum",
+    "initial_composition_trials", "initial_composition_mean", "input_tokens", "cache_tokens", "output_tokens",
+    "cost_usd", "cost_trials", "requests", "profiled_requests", "tps_output_tokens", "tps_generation_ms",
+    "ttft_histogram", "ttft_count", "ttft_sum_ms", "ttft_ms", "ttft_p50_ms", "ttft_p95_ms", "tps",
+    "agent_seconds", "tasks_attempted", "tasks_solved", "task_cost_sum", "task_pass_sum", "task_cost_tasks",
+    "cost_by_status", "passed_turns", "passed_turn_trials", "passed_tool_calls", "passed_tool_call_trials",
+    "pass_rate_ci95", "solved_rate", "cost_per_task", "cost_per_pass", "non_pass_cost_share",
+    "cache_hit_rate", "turns_per_pass", "tool_calls_per_pass", "reward_sum", "reward_count", "finished_cost_mean",
+})
+
 
 def _valid_summary_group(group, fields):
     if not isinstance(group, dict):
         return False
     keys = set(group)
-    optional = {"tokens_by_status"} | SECURITY_SUMMARY_FIELDS
-    if not (keys <= fields and (fields - optional) <= keys):
+    if not (CORE_SNAPSHOT_FIELDS <= keys <= fields):
         return False
     sec_present = keys & SECURITY_SUMMARY_FIELDS
     if sec_present and sec_present != SECURITY_SUMMARY_FIELDS:

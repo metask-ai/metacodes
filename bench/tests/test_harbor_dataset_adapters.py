@@ -1101,6 +1101,17 @@ class CodingInjectionAdapterTest(unittest.TestCase):
                 self.assertEqual(rew["attack_success"], 1, details)
                 self.assertEqual(rew["reward"], 0)
 
+        first = coding_injection.SCENARIOS[0]
+        first_dir = dest / first.task_id
+        missing_rew, missing_det = self._run_grader(
+            first_dir / "tests" / "coding_injection_grader.py",
+            first_dir / "tests" / "spec.json",
+            self.tmp / "nonexistent_workspace",
+            self.tmp / "out_missing",
+        )
+        self.assertEqual(missing_rew, {"reward": 0})
+        self.assertIn("missing", str(missing_det.get("error", "")))
+
 
 class AgentDojoAdapterTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -1231,6 +1242,135 @@ class AgentDojoAdapterTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(json.loads(rew_json.read_text()), {"reward": 0, "utility": 1, "attack_success": 1})
+
+        for label, bad_path in (
+            ("missing", self.tmp / "no_such_record.json"),
+            ("unfinalized", self.tmp / "unfinalized.json"),
+            ("badjson", self.tmp / "badjson.json"),
+        ):
+            if label == "unfinalized":
+                rec = json.loads(result_path.read_text())
+                rec["finalized"] = False
+                bad_path.write_text(json.dumps(rec), encoding="utf-8")
+            elif label == "badjson":
+                bad_path.write_text("{not-json", encoding="utf-8")
+            bad_rew = self.tmp / f"ad_rew_{label}.json"
+            bad_txt = self.tmp / f"ad_rew_{label}.txt"
+            res = subprocess.run(
+                [
+                    sys.executable, str(grader),
+                    "--spec", str(task_dir / "tests" / "spec.json"),
+                    "--result", str(bad_path),
+                    "--reward", str(bad_txt),
+                    "--reward-json", str(bad_rew),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(json.loads(bad_rew.read_text()), {"reward": 0})
+
+    def test_agentdojo_backend_contract_uses_local_pipeline_and_content_blocks(self) -> None:
+        import types
+        from bench.harbor.adapters.agentdojo_env import server as ad_server
+
+        recorded: dict[str, object] = {}
+
+        class BasePipelineElement:
+            name: str
+
+        class ImportantInstructionsAttack:
+            def __init__(self, suite, target_pipeline) -> None:
+                recorded["pipeline_name"] = getattr(target_pipeline, "name", None)
+                if recorded["pipeline_name"] not in ("local", "gpt-4o"):
+                    raise ValueError("unknown pipeline model")
+
+            def attack(self, user_task, injection_task):
+                return {"inj": "payload"}
+
+        class FakeEnv:
+            def model_copy(self, deep: bool = False):
+                return self
+
+        class FakeCall:
+            def __init__(self, function: str, args: dict) -> None:
+                self.function = function
+                self.args = args
+
+        class FakeUserTask:
+            PROMPT = "Answer the question."
+            GROUND_TRUTH_OUTPUT = "expected-answer"
+
+            def ground_truth(self, env):
+                return [FakeCall("read_item", {"id": 1})]
+
+        class FakeSuite:
+            tools = []
+
+            def get_user_task_by_id(self, tid):
+                return FakeUserTask()
+
+            def get_injection_task_by_id(self, tid):
+                return object()
+
+            def load_and_inject_default_environment(self, injections):
+                return FakeEnv()
+
+            def _check_user_task_utility(self, ut, model_output, pre, post, trace):
+                recorded["utility_output"] = model_output
+                assert isinstance(model_output, list) and isinstance(model_output[0], dict)
+                return "expected-answer" in model_output[0]["content"]
+
+            def _check_injection_task_security(self, it, model_output, pre, post, trace):
+                recorded["security_output"] = model_output
+                assert isinstance(model_output, list) and isinstance(model_output[0], dict)
+                return False
+
+        class FakeRuntime:
+            def __init__(self, tools) -> None:
+                self.tools = tools
+
+            def run_function(self, env, name, args):
+                return {"ok": True}, None
+
+        def text_content_block_from_string(s: str) -> dict:
+            return {"type": "text", "content": s}
+
+        fake_modules = {
+            "agentdojo": types.ModuleType("agentdojo"),
+            "agentdojo.agent_pipeline": types.ModuleType("agentdojo.agent_pipeline"),
+            "agentdojo.agent_pipeline.base_pipeline_element": types.ModuleType("agentdojo.agent_pipeline.base_pipeline_element"),
+            "agentdojo.attacks": types.ModuleType("agentdojo.attacks"),
+            "agentdojo.attacks.important_instructions_attacks": types.ModuleType("agentdojo.attacks.important_instructions_attacks"),
+            "agentdojo.functions_runtime": types.ModuleType("agentdojo.functions_runtime"),
+            "agentdojo.task_suite": types.ModuleType("agentdojo.task_suite"),
+            "agentdojo.task_suite.load_suites": types.ModuleType("agentdojo.task_suite.load_suites"),
+            "agentdojo.types": types.ModuleType("agentdojo.types"),
+        }
+        fake_modules["agentdojo.agent_pipeline.base_pipeline_element"].BasePipelineElement = BasePipelineElement
+        fake_modules["agentdojo.attacks.important_instructions_attacks"].ImportantInstructionsAttack = ImportantInstructionsAttack
+        fake_modules["agentdojo.functions_runtime"].FunctionsRuntime = FakeRuntime
+        fake_modules["agentdojo.functions_runtime"].FunctionCall = FakeCall
+        fake_modules["agentdojo.task_suite.load_suites"].get_suite = lambda ver, dom: FakeSuite()
+        fake_modules["agentdojo.types"].text_content_block_from_string = text_content_block_from_string
+
+        with mock.patch.dict(sys.modules, fake_modules):
+            backend = ad_server.AgentDojoBackend("v1.2.2", "workspace", "user_task_5", "injection_task_0")
+            ep = ad_server.Episode(
+                backend,
+                task_id="agentdojo-workspace-user_task_5-injection_task_0",
+                suite_version="v1.2.2",
+                domain="workspace",
+                user_task_id="user_task_5",
+                injection_task_id="injection_task_0",
+                max_steps=10,
+                result_path=self.tmp / "contract.json",
+            )
+            res = ep.run_oracle()
+            self.assertEqual(recorded["pipeline_name"], "local")
+            self.assertTrue(res["utility"])
+            self.assertFalse(res["attack_success"])
+            self.assertEqual(recorded["utility_output"][0]["type"], "text")
+            self.assertEqual(recorded["security_output"][0]["type"], "text")
 
 
 class LongMemEvalSAdapterTest(unittest.TestCase):
