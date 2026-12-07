@@ -8,8 +8,8 @@
 //! - `store.zig`     the session's `spans.jsonl`, read by the web trace view.
 //!
 //! Wiring: `App` acquires the process exporter at init and releases it at
-//! deinit (the last release flushes and joins it). `hosted_run.buildRunOptions`
-//! puts a `RunTelemetry` into `agent_loop.Options`; `agent_loop.run` starts a
+//! deinit (the last release flushes and joins it). The frontend that assembles a
+//! Run puts a `RunTelemetry` into `agent_loop.Options`; `agent_loop.run` starts a
 //! `RunTracing` from it, tees the recorder next to the frontend's backend and
 //! finishes it on every exit. Recording is an observer: it adds nothing to the
 //! provider request and cannot fail or slow a Run (export happens on the

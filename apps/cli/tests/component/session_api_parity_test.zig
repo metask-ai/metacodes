@@ -12,7 +12,7 @@
 
 const std = @import("std");
 const cc = @import("cc");
-const hosted_run = @import("metacodes-runner").hosted_run;
+const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
 const harness = @import("harness");
 const ppaths = @import("platform").paths;

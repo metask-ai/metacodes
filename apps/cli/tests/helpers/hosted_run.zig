@@ -1,5 +1,5 @@
 const std = @import("std");
-const app_mod = @import("app.zig");
+const app_mod = @import("metacodes-runner").app_root;
 const agent_loop = @import("metacodes-internal").core.agent_loop;
 const hosted_session = @import("metacodes-internal").core.hosted_session;
 const telemetry = @import("metacodes-internal").telemetry.telemetry;
