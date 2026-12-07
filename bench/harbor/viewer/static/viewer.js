@@ -1194,18 +1194,12 @@ async function renderOverview() {
           }
         }
         const groupSuites = [...suiteMap.entries()];
-        const heads = [
-          h('th', { class: 'ov-check-col', 'aria-label': '选择对比' }),
-          h('th', { text: 'Profile / 配置' }),
-          ...(groupSuites.length
-            ? groupSuites.map(([, sName]) => h('th', { text: sName }))
-            : [h('th', { text: '有效通过率' })]),
-          h('th', { class: 'num', text: '无效样本' }),
-          h('th', { class: 'num', text: '通过成本 / 浪费' }),
-          h('th', { class: 'num', text: '轮数 / 上下文' }),
-          h('th', { class: 'num', text: 'Provider 基线' }),
-          h('th', { class: 'num', text: '最近 / 操作' }),
-        ];
+        const suiteColsAttr = groupSuites.length > 6 ? 'many' : String(Math.max(1, groupSuites.length));
+        const openProfileSlice = (p, suiteId) => {
+          state.profileSuite = suiteId || 'all';
+          state.profileModel = modelKey === '__none__' ? 'all' : modelKey;
+          location.hash = profileHref(p);
+        };
 
         const bodyRows = rows.map((p) => {
           const checked = state.selected.has(p.id);
@@ -1244,24 +1238,35 @@ async function renderOverview() {
             }, `+${featList.length} gates`));
           }
 
-          const suiteCells = groupSuites.length
-            ? groupSuites.map(([sid]) => {
+          const suiteTiles = groupSuites.length
+            ? groupSuites.map(([sid, sName]) => {
                 const ss = profileSuiteSlice(p, sid, modelKey);
-                if (!ss) return h('td', { class: 'ov-suite-cell' }, dash());
+                if (!ss) {
+                  return h('div', { class: 'ov-suite empty' },
+                    h('span', { class: 'ov-suite-name', title: sName, text: sName }),
+                    h('div', { class: 'ov-suite-val' }, dash()));
+                }
                 const hl = suiteRateHeadline(ss);
-                return h('td', { class: 'ov-suite-cell' },
-                  h('div', { class: 'ov-suite-val' },
-                    h('strong', { class: hl.cls, text: hl.main }),
-                    h('small', { text: hl.sub })),
-                  outcomeBar(ss.counts || {}, ss.trials || 0));
+                return h('button', {
+                  type: 'button',
+                  class: 'ov-suite interactive',
+                  title: `${sName} · 点击进入该评测集详情`,
+                  onclick: (e) => { e.stopPropagation(); openProfileSlice(p, sid); },
+                },
+                h('span', { class: 'ov-suite-name', title: sName, text: sName }),
+                h('div', { class: 'ov-suite-val' },
+                  h('strong', { class: hl.cls, text: hl.main }),
+                  h('small', { text: hl.sub })),
+                outcomeBar(ss.counts || {}, ss.trials || 0));
               })
             : [(() => {
                 const hl = suiteRateHeadline(s);
-                return h('td', { class: 'ov-suite-cell' },
+                return h('div', { class: 'ov-suite' + (s.trials == null ? ' empty' : '') },
+                  h('span', { class: 'ov-suite-name', text: '有效通过率' }),
                   h('div', { class: 'ov-suite-val' },
                     h('strong', { class: hl.cls, text: hl.main }),
-                    h('small', { text: hl.sub })),
-                  outcomeBar(s.counts || {}, s.trials || 0));
+                    h('small', { text: hl.sub || (s.trials == null ? '暂无结果' : '') })),
+                  s.trials != null ? outcomeBar(s.counts || {}, s.trials || 0) : null);
               })()];
 
           const hasSliceData = s.trials != null;
@@ -1276,44 +1281,64 @@ async function renderOverview() {
           const costTitle = hasSliceData && (p.models || []).length <= 1
             ? (costsTooltip(p.costs_by_schedule, 'cost_per_pass') || costsTooltip(p.costs_by_schedule, 'cost_per_task'))
             : null;
+          const turnsMain = s.turns_per_pass_p50 != null
+            ? `P50 ${fixed(s.turns_per_pass_p50)} · P95 ${fixed(s.turns_per_pass_p95)}`
+            : `初始 ${compact(s.initial_input_tokens_mean)}`;
+          const turnsSub = s.turns_per_pass_p50 != null
+            ? `缓存 ${pct(s.cache_hit_rate)} · 初始 ${compact(s.initial_input_tokens_mean)}`
+            : (s.cache_hit_rate != null ? `缓存 ${pct(s.cache_hit_rate)}` : `${groupedItems(p).length} 作业`);
 
-          return h('tr', {
-            class: 'link ov-row' + (checked ? ' selected' : ''),
+          return h('article', {
+            class: 'ov-row' + (checked ? ' selected' : ''),
             style: col ? `box-shadow:inset 3px 0 0 ${col}` : null,
-            onclick: () => { location.hash = profileHref(p); },
+            onclick: () => { openProfileSlice(p, 'all'); },
           },
-            h('td', { class: 'ov-check-col', onclick: (e) => e.stopPropagation() }, box),
-            h('td', { class: 'ov-profile-cell' },
-              h('div', { class: 'ov-profile-head' },
-                col ? h('span', { style: `color:${col}`, text: '★' }) : null,
-                h('a', { class: 'ov-profile-name', href: profileHref(p), text: profileName(p), onclick: (e) => e.stopPropagation() }),
-                active ? h('span', { class: 'tag acc' }, h('i', { class: 'live-dot' }), PROFILE_STATUS[p.status] || p.status) : null),
-              h('div', { class: 'ov-tags' }, ...tagChildren)),
-            ...suiteCells,
-            h('td', { class: 'num ov-metric-cell' },
-              h('span', { class: 'ov-metric-main' + (invCls ? ' ' + invCls : ''), text: !hasSliceData ? '—' : invCount > 0 ? `${pct(invRatio)} (${int(invCount)}/${int(s.trials || 0)})` : '0' }),
-              h('span', { class: 'ov-metric-sub', text: !hasSliceData ? '暂无结果' : s.provider_invalid_trials ? `Provider 侧 ${int(s.provider_invalid_trials)}` : `有效 ${int(s.valid ?? s.first_valid ?? 0)}` })),
-            h('td', { class: 'num ov-metric-cell', title: costTitle },
-              h('span', { class: 'ov-metric-main', text: costMain }),
-              h('span', { class: 'ov-metric-sub' + (wasteCls ? ' ' + wasteCls : ''), text: costSub })),
-            h('td', { class: 'num ov-metric-cell' },
-              s.turns_per_pass_p50 != null
-                ? [
-                    h('span', { class: 'ov-metric-main', text: `P50 ${fixed(s.turns_per_pass_p50)} · P95 ${fixed(s.turns_per_pass_p95)}` }),
-                    h('span', { class: 'ov-metric-sub', text: `缓存 ${pct(s.cache_hit_rate)} · 初始 ${compact(s.initial_input_tokens_mean)}` }),
-                  ]
-                : [
-                    h('span', { class: 'ov-metric-main', text: `初始 ${compact(s.initial_input_tokens_mean)}` }),
-                    h('span', { class: 'ov-metric-sub', text: s.cache_hit_rate != null ? `缓存 ${pct(s.cache_hit_rate)}` : `${groupedItems(p).length} 作业` }),
-                  ]),
-            h('td', { class: 'num ov-metric-cell' },
-              h('span', { class: 'ov-metric-main', text: s.tps != null ? tps(s.tps) : '—' }),
-              h('span', { class: 'ov-metric-sub' + (ttftCls ? ' ' + ttftCls : ''), text: s.ttft_p95_ms != null ? `TTFT P95 ${ttft(s.ttft_p95_ms)}` : 'TTFT 未采集' })),
-            h('td', { class: 'num ov-actions-cell', onclick: (e) => e.stopPropagation() },
-              h('span', { class: 'ov-metric-sub', style: 'margin-top:0;margin-bottom:3px', text: active ? progressText(p) : when(p.last_run_at) }),
+          h('div', { class: 'ov-head' },
+            h('div', { class: 'ov-id' },
+              h('div', { class: 'ov-check', onclick: (e) => e.stopPropagation() }, box),
+              h('div', { class: 'ov-profile-info' },
+                h('div', { class: 'ov-profile-head' },
+                  col ? h('span', { style: `color:${col}`, text: '★' }) : null,
+                  h('a', {
+                    class: 'ov-profile-name',
+                    href: profileHref(p),
+                    text: profileName(p),
+                    onclick: (e) => { e.stopPropagation(); state.profileSuite = 'all'; state.profileModel = modelKey === '__none__' ? 'all' : modelKey; },
+                  }),
+                  active ? h('span', { class: 'tag acc' }, h('i', { class: 'live-dot' }), PROFILE_STATUS[p.status] || p.status) : null),
+                h('div', { class: 'ov-tags' }, ...tagChildren))),
+            h('div', { class: 'ov-metrics' },
+              h('div', { class: 'ov-metric' },
+                h('span', { class: 'ov-metric-label', text: '无效样本' }),
+                h('span', { class: 'ov-metric-main' + (invCls ? ' ' + invCls : ''), text: !hasSliceData ? '—' : invCount > 0 ? `${pct(invRatio)} (${int(invCount)}/${int(s.trials || 0)})` : '0' }),
+                h('span', { class: 'ov-metric-sub', text: !hasSliceData ? '暂无结果' : s.provider_invalid_trials ? `Provider 侧 ${int(s.provider_invalid_trials)}` : `有效 ${int(s.valid ?? s.first_valid ?? 0)}` })),
+              h('div', { class: 'ov-metric', title: costTitle },
+                h('span', { class: 'ov-metric-label', text: '通过成本 / 浪费' }),
+                h('span', { class: 'ov-metric-main', text: costMain }),
+                h('span', { class: 'ov-metric-sub' + (wasteCls ? ' ' + wasteCls : ''), text: costSub })),
+              h('div', { class: 'ov-metric' },
+                h('span', { class: 'ov-metric-label', text: '轮数 / 上下文' }),
+                h('span', { class: 'ov-metric-main', text: turnsMain }),
+                h('span', { class: 'ov-metric-sub', text: turnsSub })),
+              h('div', { class: 'ov-metric' },
+                h('span', { class: 'ov-metric-label', text: 'Provider 基线' }),
+                h('span', { class: 'ov-metric-main', text: s.tps != null ? tps(s.tps) : '—' }),
+                h('span', { class: 'ov-metric-sub' + (ttftCls ? ' ' + ttftCls : ''), text: s.ttft_p95_ms != null ? `TTFT P95 ${ttft(s.ttft_p95_ms)}` : 'TTFT 未采集' }))),
+            h('div', { class: 'ov-actions', onclick: (e) => e.stopPropagation() },
+              h('span', { class: 'ov-metric-sub', style: 'margin-top:0;margin-bottom:4px', text: active ? progressText(p) : when(p.last_run_at) }),
               h('div', { class: 'ov-actions-wrap' },
-                h('a', { class: 'acc', href: profileHref(p), text: '详情 →' }),
-                canRun && !active ? deleteProfileButton(p) : null)));
+                h('a', {
+                  class: 'acc',
+                  href: profileHref(p),
+                  text: '详情 →',
+                  onclick: () => { state.profileSuite = 'all'; state.profileModel = modelKey === '__none__' ? 'all' : modelKey; },
+                }),
+                canRun && !active ? deleteProfileButton(p) : null))),
+          h('div', {
+            class: 'ov-suites',
+            'data-cols': suiteColsAttr,
+            style: `--ov-cols:${Math.max(1, Math.min(groupSuites.length, 6))}`,
+          }, ...suiteTiles));
         });
 
         return h('section', { class: 'ov-model-group', 'data-model': modelKey },
@@ -1323,10 +1348,7 @@ async function renderOverview() {
               h('strong', { text: modelKey === '__none__' ? '未指定模型' : modelKey }),
               h('span', { class: 'tag', text: `${rows.length} 个 Profile` })),
             h('span', { class: 'muted', style: 'font-size:11.5px', text: groupSuites.length ? `${groupSuites.length} 个评测集 · 成本口径 ${pricing?.label || PRICE_LABELS[state.priceSchedule]}` : `成本口径 ${pricing?.label || PRICE_LABELS[state.priceSchedule]}` })),
-          h('div', { class: 'table-scroll' },
-            h('table', { class: 'ov-matrix' },
-              h('thead', {}, h('tr', {}, ...heads)),
-              h('tbody', {}, ...bodyRows))));
+          h('div', { class: 'ov-list' }, ...bodyRows));
       }));
     }
     drawMatrix();

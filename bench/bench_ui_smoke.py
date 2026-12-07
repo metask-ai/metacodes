@@ -151,6 +151,10 @@ def main():
                             assert row.evaluate(
                                 "el => [...el.querySelectorAll('.ov-tags .tag, .ov-tags .gate-pill')].every("
                                 "tag => tag.getBoundingClientRect().right <= el.getBoundingClientRect().right + 0.5)"), 'profile row tag overflow'
+                            assert row.evaluate('el => el.scrollWidth <= el.clientWidth + 0.5'), 'profile row horizontal overflow'
+                        for group in page.locator('.ov-model-group').all():
+                            assert group.locator('.table-scroll').count() == 0, 'overview model group should not scroll horizontally'
+                            assert group.evaluate('el => el.scrollWidth <= el.clientWidth + 0.5'), 'overview model group horizontal overflow'
                         assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth'), 'desktop overview overflow'
                         assert page.get_by_role('link', name=imported.name, exact=True).get_attribute('href') == '#/job/imported'
                         page.get_by_role('link', name=loose, exact=True).click()

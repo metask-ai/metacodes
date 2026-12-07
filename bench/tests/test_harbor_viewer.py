@@ -2755,6 +2755,85 @@ ctx.api = async () => profile;
         self.assertFalse(result["hasUncleanText"])
         self.assertEqual(result["radars"], [])
 
+    def test_overview_uses_aligned_suite_grid_without_horizontal_table_and_drills_into_suite(self):
+        result = self._run_js("""
+const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+const mkSuite = (id, name, pass, valid) => ({
+  suite: id, suite_name: name,
+  summary: { counts: { pass, partial: 0, fail: valid - pass, timeout: 0, invalid: 0, running: 0 }, trials: valid, valid, one_shot_pass_rate: pass / valid, mean_reward: pass / valid },
+  by_model: [{ model: 'glm-5.1', summary: { counts: { pass, partial: 0, fail: valid - pass, timeout: 0, invalid: 0, running: 0 }, trials: valid, valid, one_shot_pass_rate: pass / valid, mean_reward: pass / valid } }],
+});
+const fullSummary = {
+  counts: { pass: 8, partial: 0, fail: 4, timeout: 0, invalid: 0, running: 0 },
+  trials: 12, valid: 12, one_shot_pass_rate: 8 / 12,
+  cost_per_pass: 0.42, cost_per_task: 0.28, non_pass_cost_share: 0.25,
+  turns_per_pass_p50: 6, turns_per_pass_p95: 14, cache_hit_rate: 0.9,
+  initial_input_tokens_mean: 12000, tps: 55, ttft_p95_ms: 1800,
+};
+const suites6 = [
+  ['tb', 'Terminal-Bench 2.0 (官方)', 2, 2],
+  ['mm', 'MiniMax SWE', 1, 2],
+  ['wb', 'WorkBuddy Office', 2, 2],
+  ['osw', 'OSWorld Verified', 1, 2],
+  ['web', 'WebArena Verified', 1, 2],
+  ['swe', 'SWE-bench Multilingual', 1, 2],
+];
+const payload = {
+  can_run: true, jobs: [], runs: [],
+  profiles: [
+    {
+      id: 'p-full', name: 'glm51-full', status: 'finished', last_run_at: '2026-12-07T09:00:00Z',
+      profile_version_label: 'v0.12.0', models: ['glm-5.1'], features: [], items: [],
+      summary: fullSummary,
+      by_model: [{ model: 'glm-5.1', summary: fullSummary }],
+      by_suite: suites6.map(([id, name, pass, valid]) => mkSuite(id, name, pass, valid)),
+    },
+    {
+      id: 'p-partial', name: 'glm51-partial', status: 'finished', last_run_at: '2026-12-07T08:00:00Z',
+      profile_version_label: 'v0.12.0', models: ['glm-5.1'], features: [], items: [],
+      summary: fullSummary,
+      by_model: [{ model: 'glm-5.1', summary: fullSummary }],
+      by_suite: suites6.slice(0, 2).map(([id, name, pass, valid]) => mkSuite(id, name, pass, valid)),
+    },
+  ],
+};
+ctx.api = async () => payload;
+(async () => {
+  const root = await vm.runInContext('renderOverview', ctx)();
+  const group = walk(root).find((n) => n.className === 'ov-model-group');
+  const hasTableScroll = walk(group).some((n) => (n.className || '').split(' ').includes('table-scroll'));
+  const hasTable = walk(group).some((n) => n.tagName === 'table');
+  const rows = walk(group).filter((n) => (n.className || '').split(' ').includes('ov-row'));
+  const rowSuites = rows.map((r) => {
+    const grid = walk(r).find((n) => n.className === 'ov-suites');
+    const tiles = walk(grid).filter((n) => (n.className || '').split(' ').includes('ov-suite'));
+    return {
+      cols: grid.attrs['data-cols'],
+      count: tiles.length,
+      emptyCount: tiles.filter((t) => (t.className || '').split(' ').includes('empty')).length,
+      names: tiles.map((t) => walk(t).find((n) => n.className === 'ov-suite-name').textContent),
+    };
+  });
+  const st = vm.runInContext('state', ctx);
+  const thirdTile = walk(rows[0]).filter((n) => (n.className || '').split(' ').includes('ov-suite'))[2];
+  thirdTile.dispatch('click');
+  const afterTile = { hash: ctx.location.hash, suite: st.profileSuite, model: st.profileModel };
+  rows[1].dispatch('click');
+  const afterRow = { hash: ctx.location.hash, suite: st.profileSuite, model: st.profileModel };
+  console.log(JSON.stringify({ hasTableScroll, hasTable, rowSuites, afterTile, afterRow }));
+})();
+""")
+        self.assertFalse(result["hasTableScroll"])
+        self.assertFalse(result["hasTable"])
+        self.assertEqual(result["rowSuites"][0]["cols"], "6")
+        self.assertEqual(result["rowSuites"][0]["count"], 6)
+        self.assertEqual(result["rowSuites"][0]["emptyCount"], 0)
+        self.assertEqual(result["rowSuites"][1]["count"], 6)
+        self.assertEqual(result["rowSuites"][1]["emptyCount"], 4)
+        self.assertEqual(result["rowSuites"][0]["names"], result["rowSuites"][1]["names"])
+        self.assertEqual(result["afterTile"], {"hash": "#/profile/p-full", "suite": "wb", "model": "glm-5.1"})
+        self.assertEqual(result["afterRow"], {"hash": "#/profile/p-partial", "suite": "all", "model": "glm-5.1"})
+
 
 class PillarMatrixAndSecurityMetricsTest(unittest.TestCase):
     def setUp(self):
