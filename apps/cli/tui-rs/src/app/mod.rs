@@ -1754,10 +1754,12 @@ fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
                     .and_then(|id| picker.offers.iter().find(|o| &o.offer_id == id))
                     .map(|o| o.display_name.clone())
                     .unwrap_or_else(|| state.info.model.clone());
-                state
-                    .transcript
-                    .push(CellKind::Notice, &format!("Kept model as {name}"));
-                state.transcript.scroll_to_bottom();
+                if !name.trim().is_empty() && state.info.unbound.is_none() {
+                    state
+                        .transcript
+                        .push(CellKind::Notice, &format!("Kept model as {name}"));
+                    state.transcript.scroll_to_bottom();
+                }
             }
             vec![Effect::Redraw]
         }

@@ -848,3 +848,29 @@ fn a_kernel_that_does_not_judge_readiness_lists_everything() {
     d.event(key(KeyCode::Enter));
     assert_eq!(d.state.picker.as_ref().expect("open").offers.len(), 5);
 }
+
+#[test]
+fn closing_the_picker_without_a_model_says_nothing_was_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 80, 30, dir.path());
+    d.kernel.offers = Some(catalog());
+    d.kernel.readiness = Some(metacodes_tui::kernel::Readiness {
+        providers: Vec::new(),
+        local_config: None,
+    });
+    d.state.info.model = String::new();
+    d.state.info.unbound = Some("No model is set up.".into());
+    d.event(Event::Paste("/model".into()));
+    d.event(key(KeyCode::Enter));
+    d.event(key(KeyCode::Esc));
+    assert!(d.state.picker.is_none());
+    assert!(
+        d.state
+            .transcript
+            .cells()
+            .iter()
+            .all(|c| !c.text.starts_with("Kept model")),
+        "{:?}",
+        d.state.transcript.cells()
+    );
+}
