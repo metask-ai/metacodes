@@ -35,6 +35,14 @@ status, compatibility boundaries, and entry points are defined by
   not be kept; its tools are gone.` On Linux and macOS a stdio write with a
   deadline no longer blocks past it when the message is larger than the
   free space in the pipe (#1233).
+- **A configured MCP server that changes its tools at every Run no longer
+  grows AgentCore's memory with each change.** Every re-list after
+  `notifications/tools/list_changed` kept the previous connection, with its
+  whole tool registry, alive for as long as the newest one, so a long-lived
+  Host held one registry per change. A re-listed connection now shares only
+  the server's client with the one it replaces, and each registry is freed
+  with the last generation that uses it. The old tools still answer until
+  the new list is published (#1236).
 
 ## 0.17.0 — 2026-12-07
 
