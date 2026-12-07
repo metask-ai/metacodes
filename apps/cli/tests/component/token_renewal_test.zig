@@ -416,6 +416,50 @@ test "L2 token renewal: a failed renewal sends the current token, and the gatewa
     try std.testing.expectEqualStrings(ACCESS_1, app.oauth_session.?.tokens.?.access_token);
 }
 
+test "L2 token renewal: after another process signs Metask in to another gateway, neither a failed pick, the turn-boundary refresh, the pre-send renewal nor the 401 refresh puts that sign-in's bearer on this route" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var server = try harness.MockServer.startHttpCassette(
+        &.{ GATEWAY_MODELS, TOKEN_EXPIRED_BODY, TOKEN_EXPIRED_BODY, TOKEN_EXPIRED_BODY },
+        &.{ "HTTP/1.1 200 OK", "HTTP/1.1 401 Unauthorized", "HTTP/1.1 401 Unauthorized", "HTTP/1.1 401 Unauthorized" },
+    );
+    defer server.stop();
+    var relogged = try harness.MockServer.start(MESSAGES_FINAL, 0);
+    defer relogged.stop();
+    const app = try case.metaskApp(server, .messages);
+    defer app.deinit();
+    const relogged_origin = try originOf(case.arena.allocator(), relogged);
+    try case.storeOAuthLogin("metask", .{
+        .access_token = ACCESS_2,
+        .refresh_token = REFRESH_2,
+        .expires_in_seconds = 3600,
+        .gateway_url = relogged_origin,
+    });
+
+    const host = try app.providerHost();
+    const codex = for (host.kernel.catalogSnapshot().items()) |*candidate| {
+        if (candidate.provider_id.eqlText("chatgpt-codex")) break candidate;
+    } else return error.NoOAuthProviderOffer;
+    try std.testing.expect(std.meta.isError(app.commitModelSelection(.{
+        .offer_id = codex.offer_id,
+        .offer_revision = codex.offer_revision,
+        .controls = .{},
+        .scope = .session,
+    })));
+    _ = app.refreshRouteCredential() catch false;
+    try std.testing.expectEqualStrings(ACCESS_1, app.api_key);
+
+    var wait = PermissionWait{ .app = app, .seconds_left_after = null };
+    _ = try runOneTurn(app, &wait);
+    try std.testing.expect(server.requestCount() >= 2);
+    try expectCatalogFetch(server, 0);
+    try expectRequest(server, 1, "/v1/messages", ACCESS_1);
+    try expectNoTokenSent(server, ACCESS_2);
+    try expectNoTokenSent(server, REFRESH_2);
+    try std.testing.expectEqual(@as(usize, 0), relogged.requestCount());
+}
+
 test "L2 token renewal: a failed renewal leaves a token the gateway still accepts in use" {
     var case: Case = undefined;
     try case.init();

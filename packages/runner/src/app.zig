@@ -1425,6 +1425,7 @@ pub const App = struct {
         const owner = app.oauth_session_provider orelse return error.NoTokens;
         if (!owner.eqlText("metask")) return error.NoTokens;
         const session = if (app.oauth_session) |*loaded| loaded else return error.NoTokens;
+        if (!metaskGatewayServes(session, app.config.base_url orelse return error.GatewayChanged)) return error.GatewayChanged;
         var site_buf: [1024]u8 = undefined;
         const token_url = try metask_oauth_mod.tokenUrl(metask_oauth_mod.siteUrl(), &site_buf);
         var exchange = oauth_exchange_mod.MetaskHttpExchange{
@@ -1454,6 +1455,7 @@ pub const App = struct {
         const io = app.api_client.http_client.io;
         const replacement = switch (route.exchange) {
             .metask => blk: {
+                if (!metaskGatewayServes(session, app.config.base_url orelse return null)) return null;
                 var site_buf: [1024]u8 = undefined;
                 var exchange = oauth_exchange_mod.MetaskHttpExchange{
                     .allocator = app.allocator,
@@ -3154,11 +3156,20 @@ pub const App = struct {
         const owner = app.oauth_session_provider orelse return false;
         if (!owner.eqlText("metask")) return false;
         const session = if (app.oauth_session) |*held| held else return false;
+        return metaskGatewayServes(session, endpoint);
+    }
+
+    fn metaskGatewayServes(session: *provider_oauth_mod.Session, endpoint: []const u8) bool {
         session.mutex.lock();
         defer session.mutex.unlock();
         const tokens = session.tokens orelse return false;
         const gateway = (metask_oauth_mod.modelGateway(tokens.gateway_url) catch null) orelse return false;
         return endpoint.len > gateway.len and std.mem.startsWith(u8, endpoint, gateway) and endpoint[gateway.len] == '/';
+    }
+
+    fn onMetaskRoute(app: *const App) bool {
+        const live = app.liveRoute() orelse return false;
+        return live.provider.eqlText("metask");
     }
 
     fn storedMetaskToken(app: *App, gateway: []const u8) ?[]u8 {
@@ -3883,6 +3894,10 @@ pub const App = struct {
         const id = owner orelse return;
         var session = provider_oauth_mod.Session.initHome(app.allocator, app.stateRoot(), id) catch return;
         if (!(session.load() catch false)) {
+            session.deinit();
+            return;
+        }
+        if (id.eqlText("metask") and app.onMetaskRoute() and !metaskGatewayServes(&session, app.config.base_url orelse "")) {
             session.deinit();
             return;
         }
@@ -4917,6 +4932,12 @@ pub const App = struct {
         const built = host.registry.findById(live.provider) orelse return false;
         const token = (try app.oauthAccessToken(built, @import("metacodes-internal").util.time.nowUnix())) orelse
             return false;
+        if (built.id.eqlText("metask") and !app.metaskSignInServes(app.config.base_url orelse "")) {
+            @import("metacodes-internal").util.log.warn("provider", "the stored Metask sign-in is for another gateway; this route keeps its credential until Metask is signed in again", .{});
+            std.crypto.secureZero(u8, token);
+            app.allocator.free(token);
+            return false;
+        }
         errdefer {
             std.crypto.secureZero(u8, token);
             app.allocator.free(token);

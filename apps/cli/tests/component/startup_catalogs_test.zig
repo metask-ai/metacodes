@@ -677,6 +677,102 @@ test "L2 #1230 a Metask model from the kept list is refused once another process
     try std.testing.expectEqual(@as(usize, 0), relogged.requestCount());
 }
 
+fn failPickOfAnotherOAuthProvider(app: *cc.app_module.App) !void {
+    const host = try app.providerHost();
+    const offer = for (host.kernel.catalogSnapshot().items()) |*candidate| {
+        if (candidate.provider_id.eqlText("chatgpt-codex")) break candidate;
+    } else return error.NoOAuthProviderOffer;
+    try std.testing.expect(std.meta.isError(app.commitModelSelection(.{
+        .offer_id = offer.offer_id,
+        .offer_revision = offer.offer_revision,
+        .controls = .{},
+        .scope = .session,
+    })));
+}
+
+fn expectRouteKeepsBearer(app: *cc.app_module.App, listed_gateway: []const u8, kept: []const u8, foreign: []const u8) !void {
+    try std.testing.expect(std.mem.startsWith(u8, app.config.base_url.?, listed_gateway));
+    _ = app.refreshRouteCredential() catch false;
+    try std.testing.expectEqualStrings(kept, app.api_key);
+    try std.testing.expect(!std.mem.eql(u8, app.api_key, foreign));
+    try std.testing.expect(std.mem.startsWith(u8, app.config.base_url.?, listed_gateway));
+}
+
+test "L2 #1230 after another process signs Metask in to another gateway, a failed pick of another OAuth provider does not hand the new sign-in's bearer to the listed gateway's route" {
+    var fx: Fixture = undefined;
+    try fx.setup();
+    defer fx.deinit();
+    try fx.clearSignInEnv();
+    ppaths.setEnv("METASK_SITE_URL", "http://127.0.0.1:1");
+    const a = std.testing.allocator;
+    var listed = try harness.MockServer.startCassette(&.{GATEWAY_LIST}, 0);
+    defer listed.stop();
+    const listed_gateway = try gatewayOrigin(listed);
+    defer a.free(listed_gateway);
+    var relogged = try harness.MockServer.startCassette(&.{GATEWAY_LIST}, 0);
+    defer relogged.stop();
+    const relogged_gateway = try gatewayOrigin(relogged);
+    defer a.free(relogged_gateway);
+    var deepseek = try harness.MockServer.start("{}", 0);
+    defer deepseek.stop();
+    const deepseek_origin = try gatewayOrigin(deepseek);
+    defer a.free(deepseek_origin);
+
+    try fx.storeMetaskSession(listed_gateway, SIGN_IN_ACCESS);
+    {
+        const list = cc.app_module.metask_session_list_mod;
+        const url = try list.modelsUrl(a, listed_gateway);
+        defer a.free(url);
+        list.keep(a, fx.state, url, GATEWAY_LIST);
+    }
+    const app = try startOnDeepSeek(&fx, deepseek_origin);
+    defer app.deinit();
+    const host = try app.providerHost();
+    const offer_id = (try metaskOfferOn(app, "glm-5.3-flash", "anthropic_messages")) orelse return error.NoMetaskRoute;
+    const picked = host.kernel.catalogSnapshot().find(offer_id) orelse return error.NoMetaskRoute;
+    try std.testing.expect((try app.commitModelSelection(.{
+        .offer_id = picked.offer_id,
+        .offer_revision = picked.offer_revision,
+        .controls = .{},
+        .scope = .session,
+    })) == .committed);
+    try std.testing.expectEqualStrings(SIGN_IN_ACCESS, app.api_key);
+
+    try fx.storeMetaskSession(relogged_gateway, ROTATED_ACCESS);
+    try failPickOfAnotherOAuthProvider(app);
+    try expectRouteKeepsBearer(app, listed_gateway, SIGN_IN_ACCESS, ROTATED_ACCESS);
+    try std.testing.expectEqual(@as(usize, 0), listed.requestCount());
+    try std.testing.expectEqual(@as(usize, 0), relogged.requestCount());
+}
+
+test "L2 #1230 on a Metask sign-in route, a failed pick of another OAuth provider after another process signs in to another gateway keeps the route's own bearer" {
+    var fx: Fixture = undefined;
+    try fx.setup();
+    defer fx.deinit();
+    try fx.clearSignInEnv();
+    ppaths.setEnv("METASK_SITE_URL", "http://127.0.0.1:1");
+    const a = std.testing.allocator;
+    var listed = try harness.MockServer.startCassette(&.{GATEWAY_LIST}, 0);
+    defer listed.stop();
+    const listed_gateway = try gatewayOrigin(listed);
+    defer a.free(listed_gateway);
+    var relogged = try harness.MockServer.startCassette(&.{GATEWAY_LIST}, 0);
+    defer relogged.stop();
+    const relogged_gateway = try gatewayOrigin(relogged);
+    defer a.free(relogged_gateway);
+
+    const app = try fx.startSignedIn(listed_gateway, SIGN_IN_ACCESS, .{});
+    defer app.deinit();
+    try std.testing.expectEqualStrings(SIGN_IN_ACCESS, app.api_key);
+    try std.testing.expectEqual(@as(usize, 1), listed.requestCount());
+
+    try fx.storeMetaskSession(relogged_gateway, ROTATED_ACCESS);
+    try failPickOfAnotherOAuthProvider(app);
+    try expectRouteKeepsBearer(app, listed_gateway, SIGN_IN_ACCESS, ROTATED_ACCESS);
+    try std.testing.expectEqual(@as(usize, 1), listed.requestCount());
+    try std.testing.expectEqual(@as(usize, 0), relogged.requestCount());
+}
+
 fn metaskOfferOn(app: *cc.app_module.App, model: []const u8, protocol: []const u8) !?core.provider_ids.OfferId {
     const host = try app.providerHost();
     for (host.kernel.catalogSnapshot().items()) |offer| {

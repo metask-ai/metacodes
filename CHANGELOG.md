@@ -20,8 +20,14 @@ status, compatibility boundaries, and entry points are defined by
   the gateway's list again at the first idle point, as a Metask start does.
   The route stays on the provider the session started on until a Metask model
   is picked. If another process signs Metask in to a different gateway in the
-  meantime, picking a model listed for the old one is refused (`GatewayChanged`):
-  the sign-in's token is only ever bound to its own gateway (#1230).
+  meantime, picking a model listed for the old one is refused (`GatewayChanged`).
+- **A Metask sign-in's token is only used at its own gateway.** When another
+  process signed Metask in to a different gateway, a failed pick of another
+  OAuth provider, the turn-boundary token refresh, the pre-send renewal or
+  the refresh after a 401 could put the new sign-in's token on a route still
+  pointed at the old gateway. Each of these now checks the gateway the token
+  was issued for, and a route whose gateway the stored sign-in no longer
+  names keeps its own token until Metask is signed in again (#1230).
 
 ## 0.17.0 — 2026-12-07
 
