@@ -2,7 +2,9 @@ use ratatui::style::Style;
 use ratatui::text::Line;
 
 use super::login::pasted;
+use super::pane::Columns;
 use super::pane::Pane;
+use super::pane::Row;
 use super::theme;
 use crate::app::metask::KEPT_LABELS;
 use crate::app::metask::KeptBox;
@@ -147,18 +149,29 @@ fn choices(p: &mut Pane, d: &MetaskDialog, rows: u16) {
         .chosen_model()
         .map(|m| m.vocabulary.as_str())
         .unwrap_or("neutral");
-    for i in first..last {
-        if d.stage == Stage::ChooseModel {
-            let model = &d.models[i];
-            let detail = model
-                .max_input_tokens
-                .map(|w| format!("context {}", super::model_picker::compact_tokens(w)))
-                .unwrap_or_default();
-            p.option(Some(i + 1), i == d.sel, &model.id, &detail);
-        } else {
-            let label = effort_label(vocabulary, &d.efforts()[i]);
-            p.option(Some(i + 1), i == d.sel, &label, "");
-        }
+    let rows: Vec<Row> = (0..count)
+        .map(|i| {
+            let (label, detail) = if d.stage == Stage::ChooseModel {
+                let model = &d.models[i];
+                let detail = model
+                    .max_input_tokens
+                    .map(super::model_picker::compact_tokens)
+                    .unwrap_or_default();
+                (model.id.clone(), detail)
+            } else {
+                (effort_label(vocabulary, &d.efforts()[i]), String::new())
+            };
+            Row {
+                number: i + 1,
+                selected: i == d.sel,
+                label,
+                detail,
+            }
+        })
+        .collect();
+    let columns = Columns::of(&rows);
+    for row in &rows[first..last] {
+        p.row(row, &columns);
     }
     if last < count {
         p.dim(&format!("  ↓ {} more", count - last));

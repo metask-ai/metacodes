@@ -11,6 +11,33 @@ pub const INDENT: &str = "  ";
 pub const POINTER: &str = "❯";
 pub const RULE: &str = "▔";
 
+pub struct Row {
+    pub number: usize,
+    pub selected: bool,
+    pub label: String,
+    pub detail: String,
+}
+
+pub struct Columns {
+    pub number: usize,
+    pub label: usize,
+    pub detail: usize,
+}
+
+impl Columns {
+    pub fn of(rows: &[Row]) -> Self {
+        Self {
+            number: rows
+                .iter()
+                .map(|r| r.number.to_string().len())
+                .max()
+                .unwrap_or(1),
+            label: rows.iter().map(|r| r.label.width()).max().unwrap_or(0),
+            detail: rows.iter().map(|r| r.detail.width()).max().unwrap_or(0),
+        }
+    }
+}
+
 pub struct Pane {
     pub cols: usize,
     pub lines: Vec<Line<'static>>,
@@ -138,6 +165,41 @@ impl Pane {
             used += 3;
             let (shown, _) = clipped(detail, self.cols.saturating_sub(used + 1));
             out.push(Span::styled(format!(" · {shown}"), theme::dim()));
+        }
+        self.lines.push(Line::from(out));
+    }
+
+    pub fn row(&mut self, row: &Row, columns: &Columns) {
+        let style = if row.selected {
+            theme::accent()
+        } else {
+            Style::default()
+        };
+        let pointer = if row.selected {
+            format!("{POINTER} ")
+        } else {
+            "  ".to_string()
+        };
+        let number = format!("{:>width$}. ", row.number, width = columns.number);
+        let fixed = INDENT.len() + 2 + number.len();
+        let room = self.cols.saturating_sub(fixed + 1);
+        let detail_room = if columns.detail > 0 {
+            columns.detail + 2
+        } else {
+            0
+        };
+        let label_room = room.saturating_sub(detail_room).min(columns.label).max(1);
+        let (label, used) = clipped(&row.label, label_room);
+        let mut out = vec![
+            Span::raw(INDENT),
+            Span::styled(pointer, style),
+            Span::styled(number, style),
+            Span::styled(label, style),
+        ];
+        if columns.detail > 0 && fixed + label_room + detail_room < self.cols {
+            let gap = label_room - used + 2 + columns.detail.saturating_sub(row.detail.width());
+            out.push(Span::raw(" ".repeat(gap)));
+            out.push(Span::styled(row.detail.clone(), theme::dim()));
         }
         self.lines.push(Line::from(out));
     }

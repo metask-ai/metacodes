@@ -138,7 +138,7 @@ fn browser_sign_in_lists_models_then_levels_and_completes_with_the_choice() {
     let rows = screen(&d);
     has(&rows, "Select a model:");
     has(&rows, "glm-5");
-    has(&rows, "context 200K");
+    has(&rows, "1. glm-5     200K");
     has(&rows, "switch-1");
     has(&rows, "↑/↓ to select · Enter to choose · Esc to cancel");
     let polls = calls(&d, Slot::LoginPoll).len();
@@ -497,7 +497,9 @@ fn a_long_model_list_counts_what_is_hidden_and_takes_two_digit_numbers() {
     );
     assert_eq!(stage(&d), Some(Stage::ChooseModel));
     let rows = screen(&d);
-    has(&rows, "1. model-1 · context 1M");
+    has(&rows, "❯  1. model-1   1M");
+    has(&rows, "    9. model-9   1M");
+    has(&rows, "   10. model-10  1M");
     has(&rows, "↓ 4 more");
     has(&rows, "type its number to select");
     key(&mut d, KeyCode::Char('1'));
@@ -506,7 +508,7 @@ fn a_long_model_list_counts_what_is_hidden_and_takes_two_digit_numbers() {
     let dialog = d.state.metask_dialog.as_ref().unwrap();
     assert_eq!(dialog.sel, 14);
     let rows = screen(&d);
-    has(&rows, "❯ 15. model-15");
+    has(&rows, "❯ 15. model-15  1M");
     has(&rows, "↑ 1 more");
     has(&rows, "↓ 3 more");
     key(&mut d, KeyCode::Char('9'));
