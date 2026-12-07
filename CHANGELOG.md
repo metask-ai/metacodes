@@ -22,7 +22,11 @@ status, compatibility boundaries, and entry points are defined by
   set under the client's request lock as tool calls set theirs. When it runs
   out, the server keeps its connection and the tools it had, the generation
   settles, and the next Run is told `'<name>' announced changed tools but
-  did not list them (McpRequestTimeout); its previous tools stay.` (#1233).
+  did not list them (McpRequestTimeout); its previous tools stay.` The
+  `notifications/cancelled` that stdio and HTTP+SSE servers are then sent
+  for any timed-out or interrupted request has one second of its own, so a
+  server that accepts that POST and never answers it, or a stdio server
+  whose input pipe is full, cannot hold the request past its deadline (#1233).
 
 ## 0.17.0 — 2026-12-07
 

@@ -1394,6 +1394,59 @@ test "L2 configured MCP auto: a server that announces a new tool list and never 
     try std.testing.expectEqual(@as(usize, 1), (try pids(arena, &ws, "g")).len);
 }
 
+test "L2 configured MCP auto: a legacy SSE server that never lists its announced tools and never answers the cancel POST settles at its startup timeout" {
+    var mock = @import("mcp_reconnect_test.zig").AuthMock.start() orelse return error.SkipZigTest;
+    var mock_running = true;
+    defer if (mock_running) mock.stop();
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    defer abi.runtime_settings.resetForTest();
+    const startup_timeout_ms = 2_000;
+    try writeServers(&ws, arena, &.{try std.fmt.allocPrint(arena, "\"s\":{{\"type\":\"sse\",\"url\":\"http://127.0.0.1:{d}/sse-stall\",\"startupTimeoutMs\":{d}}}", .{ mock.port, startup_timeout_ms })});
+    const grow_call = try toolReply(arena, &.{.{ .name = "mcp__s__grow", .input = "{}" }});
+    const whoami_call = try toolReply(arena, &.{.{ .name = "mcp__s__whoami", .input = "{}" }});
+    var server = try harness.MockServer.startCassette(&.{ grow_call, REPLY_SSE, whoami_call, REPLY_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+    const builtins = [_]wire.BytesViewV1{sdk.bytesView("Read")};
+    var rt: ConfiguredRuntime = undefined;
+    try rt.create(&ws, &builtins);
+    defer rt.destroy();
+    var fx: AutoFixture = undefined;
+    try fx.init(arena, &ws, &rt, url, &builtins);
+    defer fx.deinit();
+
+    _ = try fx.auto(&.{});
+    try fx.enable();
+    try fx.run();
+    try std.testing.expect(has(try fx.auto(&.{}), "\"state\":\"connecting\""));
+    const announced = @import("metacodes-base").util.time.nowMs();
+    const settled = while (@import("metacodes-base").util.time.nowMs() - announced < startup_timeout_ms + 8_000) {
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        const status = try fx.autoStatus(&.{}, &out);
+        rt.api.bufferRelease()(&out);
+        if (status == wire.STATUS_OK) break true;
+        try std.testing.expectEqual(wire.STATUS_BUSY, status);
+        @import("platform").sync.sleepMs(50);
+    } else false;
+    if (!settled) {
+        mock.stop();
+        mock_running = false;
+    }
+    try std.testing.expect(settled);
+    try fx.run();
+    const told = (server.requestAt(2) orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(has(told, "'s' announced changed tools but did not list them (McpRequestTimeout); its previous tools stay."));
+    const answered = (server.requestAt(3) orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(has(answered, "called:whoami"));
+    try std.testing.expect(!has(answered, "\"is_error\":true"));
+}
+
 test "L2 configured MCP auto: a server that needed a login connects at the next auto call once the login is stored" {
     var mock = @import("mcp_reconnect_test.zig").AuthMock.start() orelse return error.SkipZigTest;
     defer mock.stop();

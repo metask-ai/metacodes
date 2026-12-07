@@ -3441,7 +3441,9 @@ When nothing changed it starts nothing and returns the current description,
   (`startup_timeout_ms`, 30 seconds by default); a server that does not
   answer in time keeps its connection and the tools it had, and the
   generation settles without its new list, so later `connect_configured`
-  calls and Runs are not held up by it.
+  calls and Runs are not held up by it. The `notifications/cancelled` sent
+  to a stdio or HTTP+SSE server for the timed-out list has at most one
+  second more, whether or not the server takes it.
 
 The working directories are `workspace_root`, `cwd` and
 `additional_directories`, absolute paths; `connect_configured` belongs to the
