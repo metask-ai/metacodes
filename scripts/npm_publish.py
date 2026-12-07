@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -25,6 +26,8 @@ HOMEPAGE = "https://github.com/metask-ai/metacodes"
 AUTHOR = "Metask Lab"
 LICENSE = "MIT"
 PLACEHOLDER_VERSION = "0.0.0-placeholder"
+REGISTRY_POLL_SECONDS = 10
+REGISTRY_POLL_ATTEMPTS = 60
 MINIMUM_NPM = (11, 5, 1)
 STABLE_VERSION = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 NPM_PLATFORMS: Dict[str, Tuple[str, str]] = {
@@ -385,7 +388,22 @@ def publish(directory: Path, dry_run: bool, runner: Runner = run) -> List[str]:
     return done
 
 
-def bootstrap(runner: Runner = run, attached: Runner = run_attached) -> List[str]:
+def deprecated(name: str, version: str, runner: Runner = run) -> bool:
+    result = runner([npm(), "view", f"{name}@{version}", "deprecated", "--json"], None)
+    if result.returncode != 0:
+        raise NpmError(f"npm view {name}@{version} deprecated failed: {result.stderr.strip()}")
+    return bool(result.stdout.strip())
+
+
+def wait_until_published(name: str, version: str, runner: Runner = run, sleep: Callable[[float], None] = time.sleep) -> None:
+    for _ in range(REGISTRY_POLL_ATTEMPTS):
+        if published(name, version, runner):
+            return
+        sleep(REGISTRY_POLL_SECONDS)
+    raise NpmError(f"{name}@{version} is still not visible on the registry after {REGISTRY_POLL_ATTEMPTS * REGISTRY_POLL_SECONDS} seconds; run bootstrap again later")
+
+
+def bootstrap(runner: Runner = run, attached: Runner = run_attached, sleep: Callable[[float], None] = time.sleep) -> List[str]:
     done = []
     for name in all_package_names():
         if published(name, PLACEHOLDER_VERSION, runner):
@@ -397,9 +415,14 @@ def bootstrap(runner: Runner = run, attached: Runner = run_attached) -> List[str
             (directory / "README.md").write_text(f"`{name}` is published by https://github.com/metask-ai/metacodes. This placeholder holds no code.\n", encoding="utf-8")
             if attached([npm(), "publish", "--access", "public", "--tag", "placeholder"], directory).returncode != 0:
                 raise NpmError(f"npm publish {name} failed")
+        done.append(f"{name} reserved")
+    for name in all_package_names():
+        wait_until_published(name, PLACEHOLDER_VERSION, runner, sleep)
+        if deprecated(name, PLACEHOLDER_VERSION, runner):
+            continue
         if attached([npm(), "deprecate", f"{name}@{PLACEHOLDER_VERSION}", "Placeholder with no code; install a released version"], None).returncode != 0:
             raise NpmError(f"npm deprecate {name} failed")
-        done.append(f"{name} reserved")
+        done.append(f"{name}@{PLACEHOLDER_VERSION} deprecated")
     return done
 
 

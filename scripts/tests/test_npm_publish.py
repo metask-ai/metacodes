@@ -109,9 +109,12 @@ def manifest(directory: Path) -> dict:
 
 
 class Registry:
-    def __init__(self, published=(), npm_version="11.6.0"):
+    def __init__(self, published=(), npm_version="11.6.0", deprecated=(), visible_after=0):
         self.published = set(published)
+        self.deprecated = set(deprecated)
         self.npm_version = npm_version
+        self.visible_after = visible_after
+        self.hidden = {}
         self.calls = []
 
     def __call__(self, argv, cwd=None):
@@ -120,11 +123,23 @@ class Registry:
         if args[0] == "--version":
             return subprocess.CompletedProcess(argv, 0, f"{self.npm_version}\n", "")
         if args[0] == "view":
-            if args[1] in self.published:
-                return subprocess.CompletedProcess(argv, 0, json.dumps(args[1].rsplit("@", 1)[1]), "")
-            return subprocess.CompletedProcess(argv, 1, "", "npm error code E404\n")
+            spec = args[1]
+            if self.hidden.get(spec, 0) > 0:
+                self.hidden[spec] -= 1
+                return subprocess.CompletedProcess(argv, 1, "", "npm error code E404\n")
+            if spec not in self.published:
+                return subprocess.CompletedProcess(argv, 1, "", "npm error code E404\n")
+            if args[2] == "deprecated":
+                return subprocess.CompletedProcess(argv, 0, json.dumps("placeholder") if spec in self.deprecated else "", "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps(spec.rsplit("@", 1)[1]), "")
         if args[0] == "publish" and cwd is not None:
-            self.published.add(f"{manifest(Path(cwd))['name']}@{manifest(Path(cwd))['version']}")
+            spec = f"{manifest(Path(cwd))['name']}@{manifest(Path(cwd))['version']}"
+            self.published.add(spec)
+            self.hidden[spec] = self.visible_after
+        if args[0] == "deprecate":
+            if args[1] not in self.published or self.hidden.get(args[1], 0) > 0:
+                return subprocess.CompletedProcess(argv, 1, "", "npm error code E404\n")
+            self.deprecated.add(args[1])
         return subprocess.CompletedProcess(argv, 0, "", "")
 
 
@@ -281,14 +296,32 @@ class NpmPublishTest(unittest.TestCase):
             npm.publish(directory, dry_run=True, runner=Registry())
 
     def test_bootstrap_reserves_each_name_once_and_deprecates_the_placeholder(self):
-        registry = Registry(published=[f"@metask-labs/metacodes@{npm.PLACEHOLDER_VERSION}"])
-        lines = npm.bootstrap(runner=registry, attached=registry)
-        self.assertEqual(lines[-1], "@metask-labs/metacodes already reserved")
+        registry = Registry(published=[f"@metask-labs/metacodes@{npm.PLACEHOLDER_VERSION}"], deprecated=[f"@metask-labs/metacodes@{npm.PLACEHOLDER_VERSION}"])
+        lines = npm.bootstrap(runner=registry, attached=registry, sleep=lambda seconds: None)
+        self.assertIn("@metask-labs/metacodes already reserved", lines)
         publishes = [call for call in registry.calls if call[0] == "publish"]
         deprecations = [call for call in registry.calls if call[0] == "deprecate"]
         self.assertEqual((len(publishes), len(deprecations)), (10, 10))
         self.assertTrue(all(call[call.index("--tag") + 1] == "placeholder" for call in publishes))
         self.assertEqual(deprecations[0][1], f"@metask-labs/agentcore-darwin-arm64@{npm.PLACEHOLDER_VERSION}")
+
+    def test_bootstrap_waits_for_the_registry_before_deprecating(self):
+        registry = Registry(visible_after=3)
+        sleeps = []
+        npm.bootstrap(runner=registry, attached=registry, sleep=sleeps.append)
+        self.assertEqual(registry.deprecated, {f"{name}@{npm.PLACEHOLDER_VERSION}" for name in npm.all_package_names()})
+        self.assertEqual(len(sleeps), 3 * len(npm.all_package_names()))
+
+    def test_bootstrap_rerun_deprecates_a_reserved_name_left_undeprecated(self):
+        registry = Registry(published=[f"{name}@{npm.PLACEHOLDER_VERSION}" for name in npm.all_package_names()])
+        npm.bootstrap(runner=registry, attached=registry, sleep=lambda seconds: None)
+        self.assertEqual([call for call in registry.calls if call[0] == "publish"], [])
+        self.assertEqual(len(registry.deprecated), len(npm.all_package_names()))
+
+    def test_bootstrap_gives_up_when_the_registry_never_shows_the_placeholder(self):
+        registry = Registry(visible_after=npm.REGISTRY_POLL_ATTEMPTS + 1)
+        with self.assertRaisesRegex(npm.NpmError, "still not visible"):
+            npm.bootstrap(runner=registry, attached=registry, sleep=lambda seconds: None)
 
 
 if __name__ == "__main__":
