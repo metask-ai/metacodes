@@ -1119,6 +1119,56 @@ impl RealKernel {
         Ok(())
     }
 
+    fn renew_metask_sign_in(&mut self) -> bool {
+        let Some(current) = self
+            .config
+            .route
+            .as_ref()
+            .filter(|route| route.provider == crate::route::start::METASK)
+            .map(|route| route.key.clone())
+        else {
+            return false;
+        };
+        let Some(binding) = self.binding.take() else {
+            return false;
+        };
+        let renewed = (|| {
+            if binding.metask_key_requested {
+                return None;
+            }
+            let now = crate::route::start::now_seconds();
+            let stored = binding.credentials.metask_session()?;
+            if stored.fresh(now) && stored.access == current {
+                return None;
+            }
+            let providers = crate::route::catalog::Providers::default();
+            let binder = crate::route::start::Binder {
+                credentials: &binding.credentials,
+                providers: &providers,
+                now,
+                file_key_counts: binding.file_key_counts,
+                metask_key_requested: false,
+            };
+            let (found, _) = binder.metask_session_key(self)?;
+            (found.key != current).then_some(found.key)
+        })();
+        self.binding = Some(binding);
+        let Some(key) = renewed else {
+            return false;
+        };
+        let Some(route) = self.config.route.as_mut() else {
+            return false;
+        };
+        let previous = std::mem::replace(&mut route.key, key);
+        if self.apply_route().is_err() {
+            if let Some(route) = self.config.route.as_mut() {
+                route.key = previous;
+            }
+            return false;
+        }
+        true
+    }
+
     fn note_failure_route(&mut self) {
         use crate::route::catalog::Catalog;
         let Some(id) = self.config.route.as_ref().map(|r| r.provider.clone()) else {
@@ -1386,6 +1436,7 @@ impl RealKernel {
         if self.is_unbound() {
             return Err(UNBOUND_REFUSAL.to_string());
         }
+        self.renew_metask_sign_in();
         self.settle_once();
         self.join_worker();
         let mcp_describe = self

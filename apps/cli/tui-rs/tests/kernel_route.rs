@@ -624,6 +624,57 @@ fn a_metask_sign_in_goes_to_its_gateway_with_its_token_and_model() {
 }
 
 #[test]
+fn a_metask_sign_in_that_expired_while_open_is_renewed_before_the_next_turn() {
+    locked(|| {
+        let site = MockProvider::start(vec![Step::Json(
+            json!({
+                "access_token": "tok-renewed-1212",
+                "refresh_token": "refresh-renewed",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            })
+            .to_string(),
+        )]);
+        unsafe { std::env::set_var("METASK_SITE_URL", site.origin()) };
+        let boot = Boot::new();
+        let gateway = boot.provider.origin();
+        let stored = |expires_at: i64| {
+            json!({
+                "schema_version": 1,
+                "access_token": "tok-session-8888",
+                "refresh_token": "refresh",
+                "expires_at": expires_at,
+                "gateway_url": gateway,
+            })
+            .to_string()
+        };
+        let now = metacodes_tui::route::start::now_seconds();
+        let mut s = boot.file("oauth/metask.json", &stored(now + 3600)).start();
+        assert_eq!(
+            s.kernel().route_summary().expect("route").provider,
+            "metask"
+        );
+        write(
+            &s.boot.sandbox.state.join("oauth/metask.json"),
+            &stored(now - 60),
+        );
+        let (head, _) = s.first_request();
+        unsafe { std::env::remove_var("METASK_SITE_URL") };
+        assert!(carries(&head, "tok-renewed-1212"), "{head:?}");
+        assert!(
+            site.seen()
+                .iter()
+                .any(|h| h.path.ends_with("/api/oauth/token")),
+            "{:?}",
+            site.seen()
+        );
+        let saved = std::fs::read_to_string(s.boot.sandbox.state.join("oauth/metask.json"))
+            .expect("sign-in file");
+        assert!(saved.contains("tok-renewed-1212"));
+    });
+}
+
+#[test]
 fn the_state_root_env_file_is_read_and_one_in_the_working_directory_is_not() {
     locked(|| {
         let mut s = Boot::new()
