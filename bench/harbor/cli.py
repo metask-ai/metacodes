@@ -450,6 +450,26 @@ def node_command(argv):
     return node.main(rest[1:], (known.state_dir or default_state_dir()).expanduser().resolve(), VERSION)
 
 
+def trace_command(args, client, store, jobs_dir):
+    from bench.harbor.bench import trace_cards
+    if client:
+        def job_view(name):
+            return client.request("api/job?name=" + urllib.parse.quote(name))
+
+        def trial_view(job, trial):
+            return client.request("api/trial?job=" + urllib.parse.quote(job) + "&trial=" + urllib.parse.quote(trial))
+
+        value = trace_cards.collect(job_view, trial_view, args.job, args.task, args.trial)
+    else:
+        local = open_local(store, jobs_dir)
+        try:
+            value = trace_cards.collect(local.job, local.trial, args.job, args.task, args.trial)
+        finally:
+            local.close()
+    print(json.dumps(value, ensure_ascii=False) if args.json else trace_cards.render(value), end="" if not args.json else "\n")
+    return 0
+
+
 def entry():
     return main()
 
@@ -461,7 +481,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="metacodes-bench", description="查看评测、打开工作台，在页面选择任务和模型运行 Bench。")
     parser.add_argument("action", nargs="?", default="open",
                         choices=["open", "info", "list", "run", "stop", "prepare", "pull", "setup", "db", "sync", "provider",
-                                 "build", "monitor", "share"])
+                                 "build", "monitor", "share", "trace"])
     parser.add_argument("db_command", nargs="?", choices=["status", "import", "migrate"] + PROVIDER_COMMANDS,
                         help="bench db 的子命令（status、import、migrate）或 bench provider 的子命令（add、list、remove、probe）")
     parser.add_argument("--state-dir", type=Path, help="metacodes 状态目录（默认 $METACODES_HOME，否则 ~/.metacodes）；工作台数据在其下的 bench/")
@@ -482,7 +502,9 @@ def main(argv=None):
     parser.add_argument("--no-open", action="store_true", help="仅输出链接，不打开浏览器")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--suite", help="评测集 id（bench info 列出；默认 " + suites.DEFAULT_SUITE + "）")
-    parser.add_argument("--task", action="append", default=[], help="运行的任务名，可重复；省略时运行该评测集的推荐样例")
+    parser.add_argument("--task", action="append", default=[], help="运行的任务名，可重复；省略时运行该评测集的推荐样例；trace：只看这些任务")
+    parser.add_argument("--job", action="append", default=[], help="trace：作业名，可重复")
+    parser.add_argument("--trial", action="append", default=[], help="trace：只看这些 trial，可重复")
     parser.add_argument("--dataset", action="append", default=[], metavar="SUITE=DIR",
                         help="已生成的本地 Harbor 数据集目录（harbor-local 评测集）")
     parser.add_argument("--attempts", type=int, default=1)
@@ -631,6 +653,10 @@ def main(argv=None):
             progress = setup.run_setup(config, args.executor, dry_run=args.dry_run, on_change=report, options=options)
             print(json.dumps(progress, ensure_ascii=False) if args.json else setup.format_progress(progress))
             return 0 if progress["status"] in ("ready", "planned") else 1
+        if args.action == "trace":
+            if not args.job:
+                parser.error("bench trace 需要 --job，可重复")
+            return trace_command(args, client or running_service(root, config, jobs_dir, store), store, jobs_dir)
         if args.action in ("info", "list"):
             client = client or running_service(root, config, jobs_dir, store)
             if args.action == "info":

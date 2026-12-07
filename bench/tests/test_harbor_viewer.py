@@ -18,7 +18,7 @@ import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 
-from bench.harbor.bench import data, results
+from bench.harbor.bench import data, results, trace_cards
 from bench.harbor.bench.workbench import Workbench, model_comparison
 from bench.harbor.viewer import server
 
@@ -130,6 +130,136 @@ class ClassifyTest(unittest.TestCase):
             _write(root / trial / "config.json", {"task": task})
         self.assertEqual([data.trial_row(root / t)["task"] for t in configs],
                          ["django__django-11099", "tau3-bench__tau3-telecom-mms-issue-x"])
+
+
+class SymptomTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        self.job = _job(self.root, "job", "m", planned=4)
+
+    def requests(self, trial: Path, *generation_ms: float) -> None:
+        _write(self.job / ".bench-metrics" / (trial.name + ".jsonl"), "".join(
+            json.dumps({"request": index, "started_at": f"2026-11-16T08:00:{index:02d}Z", "complete": True,
+                        "generation_ms": value, "output_tokens": 100}) + "\n"
+            for index, value in enumerate(generation_ms, 1)))
+
+    def test_a_reply_spent_on_reasoning_until_the_output_cap(self):
+        trial = _trial(self.job, "t__pi", reward=0.0, steps=[
+            {"step_id": 1, "source": "user", "message": "task"},
+            {"step_id": 2, "source": "agent", "message": "", "reasoning_content": "long"},
+        ])
+        self.requests(trial, 200_000)
+        self.assertEqual(data.trial_row(trial)["symptoms"], ["ended_without_action", "slow_first_reply"])
+
+    def test_a_killed_run_without_its_trajectory(self):
+        trial = _trial(self.job, "t__killed", reward=0.0, exception="AgentTimeoutError", steps=[
+            {"step_id": 1, "source": "agent", "message": "metacodes was stopped before it reported a result."},
+        ])
+        _write(trial / "agent" / "metacodes-output.jsonl", json.dumps({"type": "text", "text": "x"}) + "\n")
+        self.requests(trial, 1000, 1000, 1000)
+        self.assertEqual(data.trial_row(trial)["symptoms"], ["trajectory_missing"])
+
+    def test_a_run_that_stopped_right_after_an_edit_with_a_missing_dependency(self):
+        trial = _trial(self.job, "t__codex", reward=0.0, steps=[
+            {"step_id": 1, "source": "agent", "message": "", "tool_calls": [
+                {"tool_call_id": "c1", "function_name": "exec_command", "arguments": {"cmd": "python3 -c 'import torch'"}}],
+             "observation": {"results": [{"source_call_id": "c1", "content": "ModuleNotFoundError: No module named 'torch'"}]}},
+            {"step_id": 2, "source": "agent", "message": "", "tool_calls": [
+                {"tool_call_id": "c2", "function_name": "exec_command", "arguments": {"cmd": "apply_patch <<'PATCH'\n..."}}]},
+        ])
+        self.requests(trial, 1000, 1000)
+        self.assertEqual(data.trial_row(trial)["symptoms"], ["ended_after_edit", "missing_dependency"])
+
+    def test_a_healthy_run_has_no_symptoms_and_lists_verifier_errors(self):
+        trial = _trial(self.job, "t__ok", reward=0.0, steps=[
+            {"step_id": 1, "source": "agent", "message": "", "tool_calls": [
+                {"tool_call_id": "c1", "function_name": "Write", "arguments": {"file_path": "/app/a.py"}}]},
+            {"step_id": 2, "source": "agent", "message": "", "tool_calls": [
+                {"tool_call_id": "c2", "function_name": "Bash", "arguments": {"command": "pytest"}}]},
+            {"step_id": 3, "source": "agent", "message": "done"},
+        ])
+        self.requests(trial, 30_000, 1000, 1000)
+        _write(trial / "verifier" / "test-stdout.txt",
+               "E       RuntimeError: The size of tensor a (64) must match\n"
+               "E       torch.multiprocessing.spawn.ProcessRaisedException: \n"
+               "E       RuntimeError: again\n")
+        row = data.trial_row(trial)
+        self.assertEqual(row["symptoms"], [])
+        self.assertEqual(row["verifier_errors"], ["RuntimeError", "torch.multiprocessing.spawn.ProcessRaisedException"])
+
+
+class TraceCardsTest(unittest.TestCase):
+    JOB = {"name": "j1", "rows": [
+        {"trial": "t1__a", "task": "t1", "symptoms": ["slow_first_reply", "ended_without_action"]},
+        {"trial": "t1__b", "task": "t1", "symptoms": ["slow_first_reply"]},
+        {"trial": "t2__a", "task": "t2", "symptoms": []},
+    ]}
+    DETAIL = {
+        "row": {"trial": "t1__b", "task": "t1", "status": "fail", "cause": None, "reward": 0.0, "turns": 2,
+                "tool_calls": 2, "requests": 3, "output_tokens": 25000, "elapsed_s": 900,
+                "symptoms": ["slow_first_reply"], "verifier_errors": ["RuntimeError"]},
+        "tests": {"passed": 1, "total": 2, "tests": [
+            {"name": "test_a", "status": "passed", "message": ""},
+            {"name": "test_b", "status": "failed", "message": "size mismatch\nmore"}]},
+        "steps": [
+            {"source": "user", "message": "task"},
+            {"source": "agent", "message": "", "tool_calls": [
+                {"id": "c1", "name": "exec_command", "arguments": '{"cmd": "python3 -c \'import torch\'\\nprint(1)", "workdir": "/app", "yield'}],
+             "observations": [{"call": "c1", "is_error": False,
+                               "content": "Chunk ID: 1\nWall time: 0.1 seconds\nProcess exited with code 127\nOutput:\nbash: python3: command not found"}]},
+            {"source": "agent", "message": "", "tool_calls": [{"id": "c2", "name": "Write", "arguments": {"file_path": "/app/a.py"}}],
+             "observations": [{"call": "c2", "is_error": True, "content": "denied"}]},
+            {"source": "agent", "message": "Done.\nDetails"},
+        ],
+        "requests": [{"seq": 1, "offset_s": 0, "output_tokens": 23000, "generation_ms": 440000},
+                     {"seq": 2, "offset_s": 440, "output_tokens": 100, "generation_ms": 2000}],
+        "exception_message": "Agent execution timed out after 900.0 seconds",
+    }
+
+    def collect(self, tasks=(), trials=()):
+        def trial_view(job, trial):
+            return dict(self.DETAIL, row=dict(self.DETAIL["row"], trial=trial)) if job == "j1" else None
+        return trace_cards.collect(lambda name: self.JOB if name == "j1" else None, trial_view, ["j1"], list(tasks), list(trials))
+
+    def test_without_a_task_it_counts_symptoms_per_job(self):
+        value = self.collect()
+        self.assertEqual(value["summaries"][0]["symptoms"], [
+            {"symptom": "slow_first_reply", "label": "首轮生成过长", "trials": 2, "tasks": ["t1"]},
+            {"symptom": "ended_without_action", "label": "最后无动作结束", "trials": 1, "tasks": ["t1"]},
+        ])
+        self.assertIn("| 首轮生成过长 | 2 | t1 |", trace_cards.render(value))
+
+    def test_a_card_condenses_one_attempt(self):
+        value = self.collect(trials=["t1__b"])
+        self.assertEqual(len(value["cards"]), 1)
+        card = value["cards"][0]
+        self.assertEqual(card["actions"], [
+            "exec_command `python3 -c 'import torch'` → 退出码 127：bash: python3: command not found",
+            "Write `/app/a.py` → 错误 denied",
+        ])
+        self.assertEqual(card["failed_tests"], ["test_b: size mismatch"])
+        self.assertEqual(card["long_generations"], [{"seq": 1, "offset_s": 0, "output_tokens": 23000, "generation_ms": 440000}])
+        self.assertEqual(card["final_message"], "Done.")
+        text = trace_cards.render(value)
+        self.assertIn("### j1 · t1__b：fail，reward 0.00，测试 1/2", text)
+        self.assertIn("- 症状：首轮生成过长", text)
+        self.assertIn("- 长生成：#1 +0s 输出 23.0k token 用时 440s", text)
+
+    def test_a_task_filter_takes_every_attempt_and_unknown_names_fail(self):
+        self.assertEqual([c["trial"] for c in self.collect(tasks=["t1"])["cards"]], ["t1__a", "t1__b"])
+        with self.assertRaises(ValueError):
+            self.collect(tasks=["nope"])
+        with self.assertRaises(ValueError):
+            trace_cards.collect(lambda name: None, lambda job, trial: None, ["missing"], [], [])
+
+    def test_the_cli_needs_a_job(self):
+        from bench.harbor import cli
+        state = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, state, True)
+        with self.assertRaises(SystemExit) as raised, patch("sys.stderr"):
+            cli.main(["trace", "--state-dir", state])
+        self.assertEqual(raised.exception.code, 2)
 
 
 class LibraryTest(unittest.TestCase):
@@ -1392,6 +1522,41 @@ const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) w
         self.assertEqual([s["values"][0] for s in result["modelScores"]], ["100%", "—"])
         self.assertFalse(result["closed"]["expanded"])
         self.assertEqual(result["closed"]["aria"], "false")
+
+    def test_job_page_flags_and_filters_trials_by_symptom(self):
+        result = self._run_js("""
+const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+const summary = {
+  counts: { pass: 1, partial: 0, fail: 2, timeout: 0, invalid: 0, running: 0 },
+  trials: 3, valid: 3, one_shot_pass_rate: 0.33, first_passed: 1, first_valid: 3, first_pass_rate: 0.33,
+  tasks_solved: 1, tasks_attempted: 3, solved_rate: 0.33, cost_per_task: null, cost_per_pass: null,
+  total_tokens: 3000, token_trials: 3, initial_input_tokens_mean: 500, cache_hit_rate: 0.5, mean_reward: 0.33,
+  invalid_causes: {}, empty_final: 0, input_tokens: 1500, output_tokens: 500, cache_tokens: 750,
+};
+ctx.api = async () => ({
+  name: 'j1', running: false, planned: 3, wall_s: 10, summary,
+  rows: [
+    { task: 't1', trial: 't1__a', first_attempt: true, attempt_number: 1, status: 'pass', reward: 1, phases: { agent: 4 }, elapsed_s: 4, symptoms: [] },
+    { task: 't2', trial: 't2__a', first_attempt: true, attempt_number: 1, status: 'fail', reward: 0, phases: { agent: 6 }, elapsed_s: 6,
+      symptoms: ['ended_without_action', 'slow_first_reply'] },
+    { task: 't3', trial: 't3__a', first_attempt: true, attempt_number: 1, status: 'fail', reward: 0, phases: { agent: 6 }, elapsed_s: 6,
+      symptoms: ['slow_first_reply'] },
+  ],
+});
+(async () => {
+  const root = await vm.runInContext('renderJob', ctx)('j1');
+  const symptomButtons = walk(root).filter((n) => n.tagName === 'button' && n.attrs.type === 'button').map((n) => n.textContent)
+    .filter((text) => text.startsWith('首轮') || text.startsWith('最后') || text === '不限');
+  const flags = walk(root).filter((n) => n.className === 'sub flag').map((n) => n.textContent);
+  walk(root).find((n) => n.tagName === 'button' && n.textContent.startsWith('最后无动作结束')).dispatch('click');
+  const filtered = walk(root).filter((n) => n.tagName === 'tbody')[0].children.map((tr) => tr.textContent);
+  console.log(JSON.stringify({ symptomButtons, flags, filtered }));
+})();
+""")
+        self.assertEqual(result["symptomButtons"], ["不限", "首轮生成过长 2", "最后无动作结束 1"])
+        self.assertEqual(sorted(result["flags"]), ["最后无动作结束", "首轮生成过长", "首轮生成过长"])
+        self.assertEqual(len(result["filtered"]), 1)
+        self.assertIn("t2", result["filtered"][0])
 
     def test_overview_job_compare_and_leaderboard_controls_redraw_locally(self):
         result = self._run_js("""

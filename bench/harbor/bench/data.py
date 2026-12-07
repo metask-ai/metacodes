@@ -465,6 +465,62 @@ def trajectory_counts(trial_dir: Path) -> Tuple[Optional[int], Optional[int]]:
     return len(agent_steps), sum(len(step.get("tool_calls") or []) for step in agent_steps)
 
 
+SLOW_FIRST_REPLY_MS = 120_000
+SLOW_FIRST_REPLY_SHARE = 0.25
+EDIT_TOOLS = frozenset({
+    "write", "edit", "multiedit", "notebookedit", "apply_patch", "write_file", "edit_file",
+    "str_replace_editor", "str_replace_based_edit_tool",
+})
+EDIT_COMMAND = re.compile(r"^\s*(apply_patch\b|cat\s+(<<-?\s*['\"]?\w+['\"]?\s+)?>)")
+MISSING_DEPENDENCY = re.compile(r"command not found|No module named|ModuleNotFoundError")
+VERIFIER_ERROR = re.compile(r"^E\s+([A-Za-z_][\w.]*(?:Error|Exception))\b", re.M)
+
+
+def tool_command(call: Dict[str, Any]) -> str:
+    arguments = call.get("arguments")
+    if isinstance(arguments, dict):
+        for key in ("cmd", "command", "input"):
+            if isinstance(arguments.get(key), str):
+                return arguments[key]
+    return arguments if isinstance(arguments, str) else ""
+
+
+def is_edit(call: Dict[str, Any]) -> bool:
+    name = str(call.get("function_name") or "").lower()
+    return name in EDIT_TOOLS or EDIT_COMMAND.match(tool_command(call)) is not None
+
+
+def symptoms(trial_dir: Path, turns: Optional[int], tool_calls: Optional[int], agent_s: Optional[float]) -> List[str]:
+    trajectory = read_json(trial_dir / "agent" / "trajectory.json")
+    steps = [step for step in (trajectory.get("steps") if isinstance(trajectory, dict) else None) or []
+             if isinstance(step, dict)]
+    agent_steps = [step for step in steps if step.get("source") == "agent"]
+    calls = [call for step in agent_steps for call in step.get("tool_calls") or [] if isinstance(call, dict)]
+    requests = request_rows(trial_dir)
+    found = []
+    if len(requests) > 1 and (turns or 0) <= 1 and not tool_calls and not calls:
+        found.append("trajectory_missing")
+    if agent_steps and not (agent_steps[-1].get("tool_calls") or (agent_steps[-1].get("message") or "").strip()):
+        found.append("ended_without_action")
+    first_generation = number(requests[0].get("generation_ms")) if requests else None
+    if first_generation is not None and first_generation >= SLOW_FIRST_REPLY_MS and (
+            not agent_s or first_generation >= SLOW_FIRST_REPLY_SHARE * agent_s * 1000):
+        found.append("slow_first_reply")
+    if calls and is_edit(calls[-1]):
+        found.append("ended_after_edit")
+    for step in steps:
+        observation = step.get("observation")
+        results = (observation.get("results") or []) if isinstance(observation, dict) else []
+        if any(isinstance(item, dict) and MISSING_DEPENDENCY.search(str(item.get("content") or "")) for item in results):
+            found.append("missing_dependency")
+            break
+    return found
+
+
+def verifier_errors(trial_dir: Path) -> List[str]:
+    return sorted(set(VERIFIER_ERROR.findall(tail(trial_dir / "verifier" / "test-stdout.txt"))))[:5]
+
+
 def trial_row(trial_dir: Path) -> Dict[str, Any]:
     """One trial's summary row (no trajectory)."""
 
@@ -556,6 +612,8 @@ def trial_row(trial_dir: Path) -> Dict[str, Any]:
             "verifier": seconds(result.get("verifier")),
         },
         "tests": {"passed": tests["passed"], "failed": tests["failed"], "total": tests["total"]} if tests else None,
+        "symptoms": symptoms(trial_dir, turns, tool_calls, seconds(result.get("agent_execution"))),
+        "verifier_errors": verifier_errors(trial_dir),
     }
 
 

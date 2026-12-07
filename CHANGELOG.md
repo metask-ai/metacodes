@@ -12,6 +12,15 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **Bench names what went wrong in each trial and prints compact trace
+  cards.** Every trial gets symptoms such as 首轮生成过长 (the first reply
+  generated for minutes), 最后无动作结束, 改完未验证, 缺依赖 and 没有留下轨迹,
+  and the exception types of its failing tests; the job page filters by them
+  and the task trace page shows them on each attempt. `metacodes-bench trace`
+  prints each job's symptom counts, or one short Markdown card per attempt of
+  a task across jobs (tests, long generations, one line per tool call, the
+  final reply) for a person or a model to read
+  ([bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md#analyzing-traces)).
 - **Bench sets Pi's output limit per profile.** A Pi profile's Agent 设置
   has 单次回复最多输出 token (`max_tokens`), written as the model's
   `maxTokens` in the `models.json` Pi reads. Without it, Pi stops every reply
@@ -19,7 +28,6 @@ status, compatibility boundaries, and entry points are defined by
   reasoning before its first tool call in all 4 trials of
   `torch-tensor-parallelism`
   ([bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md#other-harnesses)).
-
 - **AgentCore: a teammate in its own worktree has the lead's skills.** A
   Session opened in a git worktree of the lead's repository can bind the
   lead's Skill catalog. The lead's configured MCP
