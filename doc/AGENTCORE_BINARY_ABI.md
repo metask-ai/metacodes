@@ -3586,7 +3586,14 @@ id, is `session_not_found`, so an id can never construct a path). If a live
 Session in this Runtime currently holds `session_id`, `delete_session` refuses
 with `LOGICAL_SESSION_CONFLICT` (`session_open`) and removes nothing; while the
 deletion runs, concurrent Session creation on the same id in this Runtime is
-also refused with `LOGICAL_SESSION_CONFLICT`. When no saved session directory
+also refused with `LOGICAL_SESSION_CONFLICT`. It takes the saved session's Run
+lease as a Run does, so while another Runtime or process is running a turn in
+that session it refuses the same way (`session_open`) and removes nothing. With
+the transcript lock and the lease held it first moves the session directory
+aside under a name `list_sessions` never shows, then removes it, so a writer
+waiting on the lock cannot recreate a partial session. The lease is held only
+for a Run: a Session another process keeps open between Runs is not seen, and
+its next write fails. When no saved session directory
 exists for that id in `cwd`, it returns `INVALID_ARGUMENT`
 (`session_not_found`); filesystem errors or a non-directory entry (including a
 symlink, which is never followed) return `CORE_ERROR`

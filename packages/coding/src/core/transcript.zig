@@ -33,6 +33,7 @@ const utf8 = @import("metacodes-base").util.utf8;
 const util_fs = @import("metacodes-base").util.fs;
 const util_time = @import("metacodes-base").util.time;
 const file_lock = @import("metacodes-base").util.file_lock;
+const run_journal = @import("metacodes-guard").core.tool_observation_journal;
 const log = @import("metacodes-base").util.log;
 const sync = @import("platform").sync;
 
@@ -104,6 +105,7 @@ pub const DeleteError = error{
     NotFound,
     NotDirectory,
     LockBusy,
+    SessionOpen,
     AccessDenied,
     PathTooLong,
     DeleteFailed,
@@ -1094,26 +1096,27 @@ pub fn deleteSession(
         error.PathTooLong => error.PathTooLong,
         error.NoSpace => error.DeleteFailed,
     };
-    var lock_held = true;
-    defer if (lock_held) lock.release();
+    defer lock.release();
 
-    util_fs.removeTreeNoFollow(allocator, dir, .{
-        .skip_name = "transcript.jsonl.lock",
-        .max_depth = 8,
-    }) catch |err| return switch (err) {
+    var lease = run_journal.holdForRemoval(dir) catch |err| return switch (err) {
+        error.JournalBusy => error.SessionOpen,
+        error.NameTooLong => error.PathTooLong,
+        else => error.DeleteFailed,
+    };
+    defer lease.release();
+
+    const parent = std.fs.path.dirname(dir) orelse return error.DeleteFailed;
+    const tomb = try std.fmt.allocPrintSentinel(allocator, "{s}/.{s}.deleting-{s}", .{ parent, id.asSlice(), genSessionId().asSlice() }, 0);
+    defer allocator.free(tomb);
+    if (@import("builtin").os.tag == .windows) lease.release();
+    if (pfs.renameReplace(dir_z.ptr, tomb.ptr) != 0) return error.DeleteFailed;
+    lock.disown();
+
+    util_fs.removeTreeNoFollow(allocator, tomb, .{ .max_depth = 8 }) catch |err| return switch (err) {
         error.AccessDenied => error.AccessDenied,
         error.RemoveFailed => error.DeleteFailed,
         error.OutOfMemory => error.OutOfMemory,
     };
-
-    lock.release();
-    lock_held = false;
-
-    if (pfs.rmdir(dir_z.ptr) != 0) {
-        if (pfs.lastErrnoIs(.NOENT)) return;
-        if (isAccessErrno()) return error.AccessDenied;
-        return error.DeleteFailed;
-    }
 }
 
 // ============================================================================
@@ -1804,6 +1807,53 @@ test "flushWithOutcome reports written, permission_denied, path_not_found, and r
     try deleteSession(a, root, "/dummy/cwd", sid);
     try conv.appendText(.user, "after delete");
     try std.testing.expectEqual(FlushOutcome{ .failed = .path_not_found }, writer.flushWithOutcome(&conv));
+}
+
+test "deleteSession refuses a session whose Run lease another holder has, keeps it whole, and deletes it without a trace once the lease is released" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root: StateRoot = .{ .path = root_buf[0..root_len] };
+
+    const sid = genSessionId();
+    var writer = try Writer.init(a, "/dummy/cwd", root, "m", sid);
+    defer writer.deinit();
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "a turn in another process");
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+
+    var journal = try run_journal.Journal.init(writer.dir, sid);
+    var journal_open = true;
+    defer if (journal_open) journal.deinit();
+    try std.testing.expectError(error.SessionOpen, deleteSession(a, root, "/dummy/cwd", sid));
+    const transcript_path = try std.fmt.allocPrintSentinel(a, "{s}/transcript.jsonl", .{writer.dir}, 0);
+    defer a.free(transcript_path);
+    try std.testing.expect(pfs.exists(transcript_path.ptr));
+    try conv.appendText(.assistant, "the turn ends");
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+
+    try journal.finishRun("end_turn");
+    try journal.releaseFinishedRun();
+    journal.deinit();
+    journal_open = false;
+
+    try deleteSession(a, root, "/dummy/cwd", sid);
+    const project = std.fs.path.dirname(writer.dir).?;
+    const project_z = try a.dupeZ(u8, project);
+    defer a.free(project_z);
+    var it = pdir.open(project_z.ptr) orelse return error.TestUnexpectedResult;
+    defer pdir.close(&it);
+    while (pdir.next(&it)) |ent| {
+        if (std.mem.eql(u8, ent.name, ".") or std.mem.eql(u8, ent.name, "..")) continue;
+        std.debug.print("left behind: {s}\n", .{ent.name});
+        return error.TestUnexpectedResult;
+    }
+    try conv.appendText(.user, "after delete");
+    try std.testing.expectEqual(FlushOutcome{ .failed = .path_not_found }, writer.flushWithOutcome(&conv));
+    try std.testing.expect(!pfs.exists(transcript_path.ptr));
 }
 
 test "deleteSession removes saved session and refuses missing or symlink" {

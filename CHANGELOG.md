@@ -10,6 +10,16 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Fixed
+
+- **`transcript->delete_session` no longer deletes a saved session another
+  process is running.** It takes the session's Run lease, as a Run does, and
+  refuses with `LOGICAL_SESSION_CONFLICT` (`session_open`) while another
+  Runtime or process holds it, removing nothing. It also moves the session
+  directory aside before removing it, with the transcript lock and the lease
+  held, so a writer waiting on the lock can no longer recreate a truncated
+  session ([doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md), #1232).
+
 ## 0.17.0 — 2026-12-07
 
 ### Added

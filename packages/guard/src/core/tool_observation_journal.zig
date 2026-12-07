@@ -406,6 +406,23 @@ pub const LoadedRunDispatches = struct {
     }
 };
 
+pub const RemovalLease = struct {
+    fd: pfs.Fd,
+
+    pub fn release(self: *RemovalLease) void {
+        if (self.fd < 0) return;
+        _ = pfs.close(self.fd);
+        self.fd = -1;
+    }
+};
+
+pub fn holdForRemoval(session_dir: []const u8) !RemovalLease {
+    var lock_path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const lock_path = try std.fmt.bufPrintZ(&lock_path_buf, "{s}/{s}", .{ session_dir, LOCK_FILE_NAME });
+    const lease = try Lease.acquire(lock_path.ptr, null, session_id_mod.gen(), util_time.nowWallNs());
+    return .{ .fd = lease.fd };
+}
+
 pub const Journal = struct {
     mutex: sync.Mutex = .{},
     fd: pfs.Fd,
