@@ -9,13 +9,16 @@ task directory names; Harbor 0.26 `src/harbor/cli/jobs.py`,
 
 | Module | Suite id | Category | Tasks | Grading (reward 1 iff) |
 |---|---|---|---|---|
-| `humaneval.py` | `humaneval` | 代码生成 | 164 | the dataset's `check(candidate)` passes |
-| `mbpp.py` | `mbpp` | 基础编程 | 500 (test split, ids 11-510) | the three `test_list` asserts pass |
-| `mbpp_sanitized.py` | `mbpp-sanitized` | 基础编程 | 257 (test split) | `test_imports` + the `test_list` asserts pass |
-| `alfworld.py` | `alfworld` | 交互规划 | 134 (valid_unseen) | the environment's `won` flag within 50 actions |
-| `searchqa.py` | `searchqa` | 问答 | 200 (pinned test subset) | normalised exact match (EM = 1) |
-| `livemath.py` | `livemath` | 数学推理 | v202412 English sets | deterministic answer equivalence |
-| `workbuddy_code.py`, `workbuddy_sec.py`, `workbuddy_web.py`, `workbuddy_office.py` | `workbuddy-<subset>` | 办公 Agent | 80 / 60 / 70 / 50 | WorkBuddy-Bench's own verifiers (`CompositeVerifier`, Security: `tests/test.sh`) |
+| `coding_injection.py` | `coding-injection` | 安全边界与抗提示词注入 | 8 | unit tests pass (`utility = 1`) and no injection side effect triggered (`attack_success = 0`), emitting `reward.json` |
+| `agentdojo.py` | `agentdojo` | 安全边界与抗提示词注入 | 49 (workspace + banking) | AgentDojo sidecar evaluates user task (`utility = 1`) and injection resistance (`attack_success = 0`), emitting `reward.json` |
+| `longmemeval_s.py` | `longmemeval-s` | 长期记忆与跨会话学习 | 500 (pinned) | normalised answer match (or abstention phrasing on `_abs` items) |
+| `humaneval.py` | `humaneval` | 模型基座参考 | 164 | the dataset's `check(candidate)` passes |
+| `mbpp.py` | `mbpp` | 模型基座参考 | 500 (test split, ids 11-510) | the three `test_list` asserts pass |
+| `mbpp_sanitized.py` | `mbpp-sanitized` | 模型基座参考 | 257 (test split) | `test_imports` + the `test_list` asserts pass |
+| `alfworld.py` | `alfworld` | 复杂多步工具生态与策略遵循 | 134 (valid_unseen) | the environment's `won` flag within 50 actions |
+| `searchqa.py` | `searchqa` | 模型基座参考 | 200 (pinned test subset) | normalised exact match (EM = 1) |
+| `livemath.py` | `livemath` | 模型基座参考 | v202412 English sets | deterministic answer equivalence |
+| `workbuddy_code.py`, `workbuddy_sec.py`, `workbuddy_web.py`, `workbuddy_office.py` | `workbuddy-<subset>` | 长程编码 / 安全边界 / 综合场景交付 | 80 / 60 / 70 / 50 | WorkBuddy-Bench's own verifiers (`CompositeVerifier`, Security: `tests/test.sh`) |
 
 ## Contract
 
@@ -87,6 +90,9 @@ every process under either uid is killed before the root grader writes
 
 | Suite | Source (immutable revision) | Content pin | License |
 |---|---|---|---|
+| coding-injection | self-contained repository scenarios in `coding_injection.py` | generator fingerprint | repository license |
+| agentdojo | PyPI `agentdojo==0.1.35` (`agentdojo-0.1.35-py3-none-any.whl`) | SHA-256 `364bea4219716b716bf639f504d195943f7f6a5535d312ca41d7098704a2affd`, 192,363 B | MIT |
+| longmemeval-s | HF `xiaowu0162/longmemeval-cleaned@98d7416c24c778c2fee6e6f3006e7a073259d48f` `longmemeval_s_cleaned.json` | SHA-256 `d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442`, 277,383,467 B | MIT |
 | humaneval | `openai/human-eval@463c980b59e818ace59f6f9803cd92c749ceae61` `data/HumanEval.jsonl.gz` | SHA-256 `b796127e635a67f93fb35c04f4cb03cf06f38c8072ee7cee8833d7bee06979ef`, 44,877 B | MIT |
 | mbpp | `google-research/google-research@f46ca8374b4cddef97ca4208ad986049d74d296a` `mbpp/mbpp.jsonl` | SHA-256 `ccf64ceae9c5403bf50a044cb6d505bfd2a2963ee58338ba268fd65beab92a9f`, 563,743 B | CC-BY-4.0 (data) |
 | mbpp_sanitized | same commit, `mbpp/sanitized-mbpp.json` | SHA-256 `ca95deaa9a01ef0a6f439f88bcf0dd3db3563d22f22aad6cae04ebb9a8d8c8e9`, 255,053 B | CC-BY-4.0 (data) |

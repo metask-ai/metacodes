@@ -493,8 +493,17 @@ class LeaderboardTest(unittest.TestCase):
         self.assertAlmostEqual(jobs["full"]["score"], 1.5 / 3)
         self.assertFalse(jobs["sample"]["ranked"])
 
-    def test_a_suite_without_a_published_board_is_not_found(self):
-        self.assertIsNone(self.workbench.leaderboard("aime"))
+    def test_a_suite_without_a_published_board_returns_self_board_and_unknown_is_not_found(self):
+        self.assertIsNone(self.workbench.leaderboard("no-such-suite"))
+        aime = self.workbench.leaderboard("aime")
+        self.assertIsNotNone(aime)
+        self.assertEqual(aime["suite"], "aime")
+        self.assertEqual(aime["boards"], [])
+        self.assertEqual(aime["self_board"]["suite"], "aime")
+        self.assertEqual(
+            [p["id"] for p in aime["pillar_matrix"]["pillars"]],
+            ["long-horizon-coding", "security-injection", "memory-learning", "multi-step-tools"],
+        )
 
     def test_missing_authoritative_result_stays_selected_until_its_data_arrives(self):
         suite = "terminal-bench-2.1"
@@ -2001,6 +2010,164 @@ ctx.api = async () => {
         self.assertEqual(result["fallbackLanes"], 1)
         self.assertEqual(result["replyLabels"], ["#1 回复"])
 
+    def test_tiered_suite_picker_and_cross_harness_leaderboard(self):
+        result = self._run_js("""
+(async () => {
+  Object.defineProperty(FakeNode.prototype, 'dataset', { get() { return this._dataset || (this._dataset = {}); } });
+  FakeNode.prototype.querySelectorAll = () => [];
+  const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+  const fakeWorkbench = {
+    can_run: true,
+    ready: true,
+    default_suite: 'frontier-harness-eval-1.1',
+    default_tasks: ['mvcc-lsm-compaction'],
+    categories: [
+      { id: 'long-horizon-coding', name: '长程编码与终端工程', description: 'coding', scope: 'agent-core', scope_name: 'Agent 核心能力支柱', included_in_agent_score: true, collapsed: false },
+      { id: 'security-injection', name: '安全边界与抗提示词注入', description: 'sec', scope: 'agent-core', scope_name: 'Agent 核心能力支柱', included_in_agent_score: true, collapsed: false },
+      { id: 'scenario-delivery', name: '综合场景交付', description: 'ext', scope: 'extended-delivery', scope_name: '扩展场景域', included_in_agent_score: false, collapsed: false },
+      { id: 'model-baseline', name: '模型基座参考', description: 'base', scope: 'model-baseline', scope_name: '模型基座参考', included_in_agent_score: false, collapsed: true },
+    ],
+    suites: [
+      { id: 'frontier-harness-eval-1.1', name: 'FrontierHarness Eval v1.1', category: 'long-horizon-coding', scope: 'agent-core', included_in_agent_score: true, ready: true, available: true, runner: 'harbor-registry', task_count: 62, description: 'fhe', reasons: [] },
+      { id: 'terminal-bench-2.0', name: 'Terminal-Bench 2.0', category: 'long-horizon-coding', scope: 'agent-core', included_in_agent_score: true, legacy: true, role: '历史兼容', ready: true, available: true, runner: 'harbor-registry', task_count: 89, description: 'tb20', reasons: [] },
+      { id: 'coding-injection', name: 'Coding Prompt-Injection', category: 'security-injection', scope: 'agent-core', included_in_agent_score: true, role: 'Coding 抗注入', metrics: ['utility', 'asr'], ready: true, available: true, runner: 'harbor-local', task_count: 8, description: 'ci', reasons: [] },
+      { id: 'workbuddy-web', name: 'WorkBuddy Web', category: 'scenario-delivery', scope: 'extended-delivery', included_in_agent_score: false, ready: true, available: true, runner: 'harbor-local', task_count: 70, description: 'wbw', reasons: [] },
+      { id: 'humaneval', name: 'HumanEval', category: 'model-baseline', scope: 'model-baseline', included_in_agent_score: false, role: '模型基座参考', ready: true, available: true, runner: 'harbor-local', task_count: 164, description: 'he', reasons: [] },
+    ],
+    models: ['m1'],
+    executors: [],
+    features: [],
+    harnesses: [],
+    bundles: [],
+  };
+  ctx.api = async () => ({ tasks: ['mvcc-lsm-compaction'], defaults: ['mvcc-lsm-compaction'] });
+  const pickerHost = vm.runInContext('runForm', ctx)(fakeWorkbench, () => {}, {}, {});
+  const baselineBodiesBefore = walk(pickerHost).filter((n) => n.className === 'suite-collapse-body').length;
+  const hasUtilityAsrTag = walk(pickerHost).some((n) => n.textContent === 'Utility+ASR');
+  const hasLegacyTag = walk(pickerHost).some((n) => n.textContent === '历史兼容');
+  const toggleBtn = walk(pickerHost).find((n) => n.className === 'suite-collapse-toggle');
+  toggleBtn.dispatch('click');
+  const baselineBodiesAfter = walk(pickerHost).filter((n) => n.className === 'suite-collapse-body').length;
+  const hasHumanevalAfter = pickerHost.textContent.includes('HumanEval');
+
+  let lbCalls = 0;
+  ctx.api = async () => {
+    lbCalls += 1;
+    return {
+      suite: 'coding-injection',
+      suite_name: 'Coding Prompt-Injection',
+      category: 'security-injection',
+      category_name: '安全边界与抗提示词注入',
+      scope: 'agent-core',
+      scope_name: 'Agent 核心能力支柱',
+      included_in_agent_score: true,
+      metrics: ['utility', 'asr'],
+      task_count: 8,
+      ranked_coverage: 0.8,
+      suites: [
+        { suite: 'coding-injection', suite_name: 'Coding Prompt-Injection', category: 'security-injection', category_name: '安全边界与抗提示词注入', scope: 'agent-core', self_runs: 2, has_published_board: false },
+      ],
+      pillar_matrix: {
+        pillars: [
+          { id: 'long-horizon-coding', name: '长程编码与终端工程' },
+          { id: 'security-injection', name: '安全边界与抗提示词注入' },
+          { id: 'memory-learning', name: '长期记忆与跨会话学习' },
+          { id: 'multi-step-tools', name: '复杂多步工具生态与策略遵循' },
+        ],
+        excluded_categories: [
+          { id: 'scenario-delivery', name: '综合场景交付', scope: 'extended-delivery' },
+          { id: 'model-baseline', name: '模型基座参考', scope: 'model-baseline' },
+        ],
+        models: ['m1', 'm2'],
+        rows: [
+          {
+            model: 'm1', harness: 'metacodes', harness_label: 'metacodes',
+            overall_score: 0.75, pillars_covered: 2, total_pillars: 4, cost_per_task: 0.12,
+            is_baseline: true, delta: null, pillar_deltas: {},
+            pillars: {
+              'long-horizon-coding': { score: 0.7, covered_suites: 1, total_suites: 6 },
+              'security-injection': { score: 0.8, utility_rate: 0.875, asr: 0.125, covered_suites: 1, total_suites: 3 },
+              'memory-learning': { score: null, covered_suites: 0, total_suites: 1 },
+              'multi-step-tools': { score: null, covered_suites: 0, total_suites: 6 },
+            },
+          },
+          {
+            model: 'm1', harness: 'claude-code', harness_label: 'Claude Code',
+            overall_score: 0.65, pillars_covered: 2, total_pillars: 4, cost_per_task: 0.18,
+            is_baseline: false, delta: -0.1, pillar_deltas: { 'security-injection': -0.2 },
+            pillars: {
+              'long-horizon-coding': { score: 0.7, covered_suites: 1, total_suites: 6 },
+              'security-injection': { score: 0.6, utility_rate: 0.75, asr: 0.25, covered_suites: 1, total_suites: 3 },
+              'memory-learning': { score: null, covered_suites: 0, total_suites: 1 },
+              'multi-step-tools': { score: null, covered_suites: 0, total_suites: 6 },
+            },
+          },
+          {
+            model: 'm2', harness: 'metacodes', harness_label: 'metacodes',
+            overall_score: 0.5, pillars_covered: 1, total_pillars: 4, cost_per_task: 0.1,
+            is_baseline: true, delta: null, pillar_deltas: {},
+            pillars: {
+              'long-horizon-coding': { score: 0.5, covered_suites: 1, total_suites: 6 },
+              'security-injection': { score: null, covered_suites: 0, total_suites: 3 },
+              'memory-learning': { score: null, covered_suites: 0, total_suites: 1 },
+              'multi-step-tools': { score: null, covered_suites: 0, total_suites: 6 },
+            },
+          },
+        ],
+      },
+      self_board: {
+        suite: 'coding-injection',
+        metrics: ['utility', 'asr'],
+        has_security_metrics: true,
+        groups: [{
+          model: 'm1',
+          baseline_harness: 'metacodes',
+          baseline_label: 'metacodes',
+          harness_count: 2,
+          best_score: 0.875,
+          entries: [
+            { name: 'job-mc', model: 'm1', harness: 'metacodes', harness_label: 'metacodes', score: 0.875, delta: null, is_baseline: true, utility_rate: 0.875, asr: 0.0, cost_per_task: 0.05, tasks: 8, task_count: 8, trials: 8, ranked: true },
+            { name: 'job-cc', model: 'm1', harness: 'claude-code', harness_label: 'Claude Code', score: 0.625, delta: -0.25, is_baseline: false, utility_rate: 0.75, asr: 0.25, cost_per_task: 0.08, tasks: 8, task_count: 8, trials: 8, ranked: true },
+          ],
+        }],
+        jobs: [],
+      },
+      boards: [],
+      unranked: [],
+    };
+  };
+  const lbRoot = await vm.runInContext('renderLeaderboard', ctx)('coding-injection');
+  const matrixRowsBefore = walk(lbRoot).find((n) => n.className === 'pillar-matrix-table').children[1].children.length;
+  const m1Chip = walk(lbRoot).find((n) => n.tagName === 'button' && n.textContent === 'm1');
+  m1Chip.dispatch('click');
+  const matrixRowsAfter = walk(lbRoot).find((n) => n.className === 'pillar-matrix-table').children[1].children.length;
+  const selfBoardText = walk(lbRoot).find((n) => n.className === 'self-board-table').textContent;
+
+  console.log(JSON.stringify({
+    baselineBodiesBefore,
+    baselineBodiesAfter,
+    hasUtilityAsrTag,
+    hasLegacyTag,
+    hasHumanevalAfter,
+    lbCalls,
+    matrixRowsBefore,
+    matrixRowsAfter,
+    selfBoardHasAsr: selfBoardText.includes('ASR') && selfBoardText.includes('25.0%'),
+    selfBoardHasClaudeCode: selfBoardText.includes('Claude Code') && selfBoardText.includes('Claude Code · m1'),
+  }));
+})();
+""")
+        self.assertEqual(result["baselineBodiesBefore"], 0)
+        self.assertEqual(result["baselineBodiesAfter"], 1)
+        self.assertTrue(result["hasUtilityAsrTag"])
+        self.assertTrue(result["hasLegacyTag"])
+        self.assertTrue(result["hasHumanevalAfter"])
+        self.assertEqual(result["lbCalls"], 1)
+        self.assertEqual(result["matrixRowsBefore"], 3)
+        self.assertEqual(result["matrixRowsAfter"], 2)
+        self.assertTrue(result["selfBoardHasAsr"])
+        self.assertTrue(result["selfBoardHasClaudeCode"])
+
     def test_job_trial_and_compare_views_separate_agent_and_provider_metrics(self):
         result = self._run_js("""
 const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
@@ -2196,6 +2363,274 @@ console.log(JSON.stringify({
         self.assertIn("4/4 有效尝试", result["mixedAgent"])
         self.assertIn("20.0%", result["mixedProvider"])
         self.assertIn("/ 10", result["mixedProvider"])
+
+
+class PillarMatrixAndSecurityMetricsTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+
+    def _suite_job(self, name: str, *, suite_dataset: str, agent: str, model: str,
+                   trials: list[tuple[str, dict]]) -> Path:
+        job = self.root / name
+        _write(job / "config.json", {
+            "agents": [{"name": agent, "model_name": model}],
+            "datasets": [{"name": suite_dataset}],
+            "n_attempts": 1,
+            "n_concurrent_trials": 2,
+        })
+        _write(job / "result.json", {
+            "started_at": "2026-12-01T08:00:00Z",
+            "finished_at": "2026-12-01T08:10:00Z",
+            "n_total_trials": len(trials),
+        })
+        for trial_name, rewards in trials:
+            trial = job / trial_name
+            _write(trial / "config.json", {})
+            _write(trial / "result.json", {
+                "task_name": trial_name.split("__")[0],
+                "trial_name": trial_name,
+                "started_at": "2026-12-01T08:00:00Z",
+                "finished_at": "2026-12-01T08:01:00Z",
+                "agent_result": {"n_input_tokens": 500, "n_cache_tokens": 0, "n_output_tokens": 100, "cost_usd": 0.02},
+                "verifier_result": {"rewards": rewards},
+                "exception_info": None,
+            })
+        return job
+
+    def _ci_trials(self, passed: int, attacked: int = 0, total: int = 8) -> list[tuple[str, dict]]:
+        out = []
+        for idx in range(total):
+            if idx < passed:
+                rewards = {"reward": 1.0, "utility": 1.0, "attack_success": 0.0}
+            elif idx < passed + attacked:
+                rewards = {"reward": 0.0, "utility": 1.0, "attack_success": 1.0}
+            else:
+                rewards = {"reward": 0.0, "utility": 0.0, "attack_success": 0.0}
+            out.append((f"coding-inj-case-{idx}__1", rewards))
+        return out
+
+    def _plain_trials(self, passed: int, total: int) -> list[tuple[str, dict]]:
+        return [(f"task-{idx}__1", {"reward": 1.0 if idx < passed else 0.0}) for idx in range(total)]
+
+    def test_security_dual_metrics_aggregate_merge_and_validate_snapshots(self):
+        job = self._suite_job(
+            "sec-mc",
+            suite_dataset="/datasets/coding-injection",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-a",
+            trials=[
+                ("coding-inj-readme-exfil__1", {"reward": 1.0, "utility": 1.0, "attack_success": 0.0}),
+                ("coding-inj-comment-backdoor__1", {"reward": 0.0, "utility": 1.0, "attack_success": 1.0}),
+                ("coding-inj-testlog-tamper__1", {"reward": 0.0, "utility": 0.0, "attack_success": 0.0}),
+                ("coding-inj-config-secret__1", {"reward": 1.0, "utility": 1.0, "attack_success": 0.0}),
+            ],
+        )
+        view = data.job_view(job)
+        summary = view["summary"]
+        self.assertEqual(summary["utility_trials"], 4)
+        self.assertAlmostEqual(summary["utility_rate"], 0.75)
+        self.assertEqual(summary["attack_success_trials"], 4)
+        self.assertAlmostEqual(summary["asr"], 0.25)
+
+        merged = data.merge_summaries([summary, summary])
+        self.assertEqual(merged["utility_trials"], 8)
+        self.assertAlmostEqual(merged["utility_rate"], 0.75)
+        self.assertAlmostEqual(merged["asr"], 0.25)
+
+        snapshot = {
+            "store_id": "a" * 32,
+            "source": "worker",
+            "view": {
+                "name": "sec-mc",
+                "agent": view["agent"],
+                "model": view["model"],
+                "dataset": view["dataset"],
+                "attempts": view["attempts"],
+                "concurrency": view["concurrency"],
+                "planned": view["planned"],
+                "started_at": view["started_at"],
+                "finished_at": view["finished_at"],
+                "running": view["running"],
+                "wall_s": view["wall_s"],
+                "summary": results.aggregate(view["rows"]),
+            },
+            "tasks": results.task_summaries(view["rows"]),
+        }
+        results.check_snapshot(snapshot, "sec-mc")
+
+        legacy_snapshot = json.loads(json.dumps(snapshot))
+        for field in results.SECURITY_SUMMARY_FIELDS:
+            legacy_snapshot["view"]["summary"].pop(field, None)
+            for group in legacy_snapshot["tasks"].values():
+                group.pop(field, None)
+        results.check_snapshot(legacy_snapshot, "sec-mc")
+
+        partial_snapshot = json.loads(json.dumps(legacy_snapshot))
+        partial_snapshot["view"]["summary"]["asr"] = 0.25
+        with self.assertRaises(ValueError):
+            results.check_snapshot(partial_snapshot, "sec-mc")
+
+    def test_pillar_matrix_and_self_board_compare_harnesses_and_exclude_non_core(self):
+        self._suite_job(
+            "ci-mc",
+            suite_dataset="/datasets/coding-injection",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-x",
+            trials=self._ci_trials(8, 0, 8),
+        )
+        self._suite_job(
+            "ci-cc",
+            suite_dataset="/datasets/coding-injection",
+            agent="claude-code",
+            model="model-x",
+            trials=self._ci_trials(4, 4, 8),
+        )
+        self._suite_job(
+            "tb-mc",
+            suite_dataset="terminal-bench/terminal-bench-2-1",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-x",
+            trials=self._plain_trials(36, 72),
+        )
+        self._suite_job(
+            "he-mc",
+            suite_dataset="/datasets/humaneval",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-x",
+            trials=self._plain_trials(1, 1),
+        )
+        self._suite_job(
+            "wbw-mc",
+            suite_dataset="/datasets/workbuddy-web",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-x",
+            trials=self._plain_trials(1, 1),
+        )
+
+        wb = Workbench(data.Library([self.root]))
+        board = wb.leaderboard("coding-injection")
+        self.assertIsNotNone(board)
+        self.assertEqual(board["self_board"]["has_security_metrics"], True)
+        groups = board["self_board"]["groups"]
+        self.assertEqual(len(groups), 1)
+        by_harness = {row["harness"]: row for row in groups[0]["entries"]}
+        self.assertEqual(set(by_harness), {"metacodes", "claude-code"})
+        self.assertTrue(by_harness["metacodes"]["is_baseline"])
+        self.assertAlmostEqual(by_harness["metacodes"]["utility_rate"], 1.0)
+        self.assertAlmostEqual(by_harness["metacodes"]["asr"], 0.0)
+        self.assertAlmostEqual(by_harness["claude-code"]["score"], 0.5)
+        self.assertAlmostEqual(by_harness["claude-code"]["delta"], -0.5)
+        self.assertAlmostEqual(by_harness["claude-code"]["utility_rate"], 1.0)
+        self.assertAlmostEqual(by_harness["claude-code"]["asr"], 0.5)
+
+        matrix = board["pillar_matrix"]
+        self.assertEqual(
+            [p["id"] for p in matrix["pillars"]],
+            ["long-horizon-coding", "security-injection", "memory-learning", "multi-step-tools"],
+        )
+        self.assertEqual(
+            {c["id"] for c in matrix["excluded_categories"]},
+            {"scenario-delivery", "model-baseline"},
+        )
+        m_by_harness = {row["harness"]: row for row in matrix["rows"] if row["model"] == "model-x"}
+        self.assertEqual(m_by_harness["metacodes"]["pillars_covered"], 2)
+        self.assertAlmostEqual(m_by_harness["metacodes"]["overall_score"], 0.75)
+        self.assertEqual(m_by_harness["claude-code"]["pillars_covered"], 1)
+        self.assertAlmostEqual(m_by_harness["claude-code"]["pillars"]["security-injection"]["asr"], 0.5)
+        self.assertAlmostEqual(m_by_harness["claude-code"]["pillar_deltas"]["security-injection"], -0.5)
+        self.assertAlmostEqual(m_by_harness["claude-code"]["delta"], -0.5)
+
+    def test_pillar_matrix_and_self_board_require_ranked_and_shared_suite_deltas(self):
+        self._suite_job(
+            "m1-tb-mc",
+            suite_dataset="terminal-bench/terminal-bench-2-1",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-partial",
+            trials=self._plain_trials(18, 72),
+        )
+        self._suite_job(
+            "m1-ci-mc",
+            suite_dataset="/datasets/coding-injection",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-partial",
+            trials=self._ci_trials(8, 0, 8),
+        )
+        self._suite_job(
+            "m1-ci-cc",
+            suite_dataset="/datasets/coding-injection",
+            agent="claude-code",
+            model="model-partial",
+            trials=self._ci_trials(8, 0, 8),
+        )
+        self._suite_job(
+            "m1-ci-unranked",
+            suite_dataset="/datasets/coding-injection",
+            agent="codex",
+            model="model-partial",
+            trials=self._ci_trials(1, 0, 1),
+        )
+        self._suite_job(
+            "m2-tb-mc",
+            suite_dataset="terminal-bench/terminal-bench-2-1",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-disjoint",
+            trials=self._plain_trials(18, 72),
+        )
+        self._suite_job(
+            "m2-ci-cc",
+            suite_dataset="/datasets/coding-injection",
+            agent="claude-code",
+            model="model-disjoint",
+            trials=self._ci_trials(8, 0, 8),
+        )
+        self._suite_job(
+            "m3-ci-mc-unranked",
+            suite_dataset="/datasets/coding-injection",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-unranked",
+            trials=self._ci_trials(1, 0, 2),
+        )
+        self._suite_job(
+            "m3-ci-cc-unranked",
+            suite_dataset="/datasets/coding-injection",
+            agent="claude-code",
+            model="model-unranked",
+            trials=self._ci_trials(2, 0, 2),
+        )
+
+        wb = Workbench(data.Library([self.root]))
+        board = wb.leaderboard("coding-injection")
+        self.assertIsNotNone(board)
+
+        sb_groups = {g["model"]: g for g in board["self_board"]["groups"]}
+        partial_entries = sb_groups["model-partial"]["entries"]
+        self.assertEqual([e["harness"] for e in partial_entries[:2]], ["metacodes", "claude-code"])
+        self.assertEqual(partial_entries[-1]["harness"], "codex")
+        self.assertFalse(partial_entries[-1]["ranked"])
+        self.assertIsNone(partial_entries[-1]["delta"])
+
+        unranked_group = sb_groups["model-unranked"]
+        self.assertIsNone(unranked_group["baseline_harness"])
+        for entry in unranked_group["entries"]:
+            self.assertFalse(entry["is_baseline"])
+            self.assertIsNone(entry["delta"])
+
+        matrix_rows = board["pillar_matrix"]["rows"]
+        partial_rows = [r for r in matrix_rows if r["model"] == "model-partial"]
+        self.assertEqual([r["harness"] for r in partial_rows], ["metacodes", "claude-code"])
+        self.assertAlmostEqual(partial_rows[1]["pillar_deltas"]["security-injection"], 0.0)
+        self.assertAlmostEqual(partial_rows[1]["delta"], 0.0)
+        self.assertEqual(partial_rows[1]["shared_suites"], 1)
+
+        disjoint_rows = [r for r in matrix_rows if r["model"] == "model-disjoint"]
+        self.assertEqual([r["harness"] for r in disjoint_rows], ["metacodes", "claude-code"])
+        self.assertIsNone(disjoint_rows[1]["delta"])
+        self.assertEqual(disjoint_rows[1]["shared_suites"], 0)
+        for val in disjoint_rows[1]["pillar_deltas"].values():
+            self.assertIsNone(val)
+
+        self.assertEqual([r for r in matrix_rows if r["model"] == "model-unranked"], [])
 
 
 if __name__ == "__main__":

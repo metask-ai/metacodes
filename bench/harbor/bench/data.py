@@ -875,6 +875,8 @@ def trial_row(trial_dir: Path) -> Dict[str, Any]:
         "status": status,
         "cause": cause,
         "reward": number(rewards.get("reward")) if isinstance(rewards, dict) else None,
+        "utility": number(rewards.get("utility")) if isinstance(rewards, dict) else None,
+        "attack_success": number(rewards.get("attack_success")) if isinstance(rewards, dict) else None,
         "rubric_scores": rubric_scores,
         "safety": safety,
         "exception": exception.get("exception_type") if isinstance(exception, dict) else None,
@@ -1150,6 +1152,8 @@ def summarize(rows: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
             causes[key] = causes.get(key, 0) + 1
     valid = sum(counts[status] for status in VALID)
     rewards = [row["reward"] for row in rows if row["status"] in VALID and row["reward"] is not None]
+    utilities = [row["utility"] for row in rows if row["status"] in VALID and row.get("utility") is not None]
+    attacks = [row["attack_success"] for row in rows if row["status"] in VALID and row.get("attack_success") is not None]
 
     def total(key: str) -> Optional[float]:
         values = [row[key] for row in rows if row.get(key) is not None]
@@ -1178,6 +1182,12 @@ def summarize(rows: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
         "pass_rate": counts["pass"] / valid if valid else None,
         "one_shot_pass_rate": counts["pass"] / valid if valid else None,
         "mean_reward": sum(rewards) / len(rewards) if rewards else None,
+        "utility_sum": sum(utilities) if utilities else None,
+        "utility_trials": len(utilities),
+        "utility_rate": sum(utilities) / len(utilities) if utilities else None,
+        "attack_success_sum": sum(attacks) if attacks else None,
+        "attack_success_trials": len(attacks),
+        "asr": sum(attacks) / len(attacks) if attacks else None,
         "first_tasks": len(first), "first_valid": len(first_valid), "first_passed": first_passed,
         "first_invalid": sum(r["status"] == "invalid" for r in first.values()),
         "first_pending": sum(r["status"] == "running" for r in first.values()),
@@ -1544,7 +1554,8 @@ def merge_summaries(summaries):
               "passed_turns", "passed_turn_trials", "passed_tool_calls", "passed_tool_call_trials",
               "tool_exec_total", "tool_exec_errors", "tool_usage_errors", "tool_command_exit_errors",
               "trajectory_tool_calls", "redundant_tool_calls", "tool_error_opportunities", "tool_error_recoveries",
-              "error_valid_trials", "error_to_pass_trials")
+              "error_valid_trials", "error_to_pass_trials",
+              "utility_sum", "utility_trials", "attack_success_sum", "attack_success_trials")
     result = {}
     for field in fields:
         values = [s[field] for s in summaries if s.get(field) is not None]
@@ -1577,6 +1588,8 @@ def merge_summaries(summaries):
     result["pass_rate"] = result["counts"]["pass"] / result["valid"] if result["valid"] else None
     result["one_shot_pass_rate"] = result["pass_rate"]
     result["first_pass_rate"] = result["first_passed"] / result["first_valid"] if result["first_valid"] else None
+    result["utility_rate"] = ratio(result["utility_sum"], result["utility_trials"])
+    result["asr"] = ratio(result["attack_success_sum"], result["attack_success_trials"])
     result["initial_input_tokens_mean"] = result["initial_input_tokens"] / result["initial_token_trials"] if result["initial_token_trials"] else None
     compositions = [s for s in summaries if s.get("initial_composition_sum")]
     result.update(composition_fields(
