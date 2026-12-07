@@ -227,10 +227,12 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("{s}: warning: {s} is missing (pre channel)\n", .{ TOOL_NAME, license_rel });
     }
 
+    const has_tui = fileExists(init.io, try std.fs.path.join(allocator, &.{ prefix, contract.tuiBinaryPath(os) }));
+
     // Exactly the reader's whitelist (release/manifest_contract.zig).
     var expected_buffer: [contract.MAX_EXPECTED_FILES][]const u8 = undefined;
     var expected_storage: [5][contract.MAX_COMPONENT_PATH]u8 = undefined;
-    const expected_paths = contract.expectedFiles(os, changelog_rel, has_license, &expected_buffer, &expected_storage);
+    const expected_paths = contract.expectedFiles(os, changelog_rel, has_license, has_tui, &expected_buffer, &expected_storage);
     var relative_paths: std.ArrayList([]const u8) = .empty;
     for (expected_paths) |path| try relative_paths.append(allocator, try allocator.dupe(u8, path));
 

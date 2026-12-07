@@ -20,7 +20,10 @@ status, compatibility boundaries, and entry points are defined by
   subcommands stay where they were. `metacodes --zig-tui` or
   `METACODES_TUI=zig` keeps the previous interface, and without
   `metacodes-tui` beside it `metacodes` keeps it as well. The update notice
-  is still offered before the hand-over. A new workflow,
+  is still offered before the hand-over. Release units built by the release
+  workflow carry `bin/metacodes-tui` and its third-party notices on every
+  platform (Linux linked for glibc 2.31, macOS 13, Windows cross-built), so an
+  installed or updated `metacodes` starts the new interface. A new workflow,
   `.github/workflows/tui-rs.yml`, checks the crate on Linux and macOS (fmt,
   clippy and its tests with and without the kernel); `ci.yml` is unchanged.
 

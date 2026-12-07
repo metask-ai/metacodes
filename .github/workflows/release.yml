@@ -40,6 +40,7 @@ concurrency:
 # but not bindgen. Pinned to the version doc/RELEASE_RUNNER.md names.
 env:
   BINDGEN_VERSION: 0.72.1
+  TUI_RUST_TOOLCHAIN: 1.98.0
   # One event-aware value replaces every direct `inputs.tag` use: on a tag
   # push `inputs.*` is empty. The publish job additionally requires the ref to
   # be a bare X.Y.Z tag, so a branch or SHA ref (pre channel) always stops at
@@ -173,21 +174,25 @@ jobs:
             arch: X64
             runner: ubuntu-latest
             zig_target: x86_64-linux-gnu
+            rust_target: x86_64-unknown-linux-gnu
             cli_target: x86_64-linux-gnu.2.31
           - os: Linux
             arch: ARM64
             runner: ubuntu-24.04-arm
             zig_target: aarch64-linux-gnu
+            rust_target: aarch64-unknown-linux-gnu
             cli_target: aarch64-linux-gnu.2.31
           - os: macOS
             arch: ARM64
             runner: macos-latest
             zig_target: aarch64-macos
+            rust_target: aarch64-apple-darwin
             cli_target: aarch64-macos.13.0
           - os: macOS
             arch: X64
             runner: macos-15-intel
             zig_target: x86_64-macos
+            rust_target: x86_64-apple-darwin
             cli_target: x86_64-macos.13.0
     runs-on: ${{ matrix.runner }}
     env:
@@ -294,6 +299,21 @@ jobs:
       - name: Full suite in release configuration
         if: matrix.runner != 'macos-15-intel'
         run: zig build test -Doptimize=ReleaseSafe --test-timeout 5m -Dlean-kernels=on
+      - name: Build the Rust terminal interface
+        if: env.RELEASE_PRODUCT != 'agentcore'
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+          CLI_TARGET: ${{ matrix.cli_target }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$TUI_RUST_TOOLCHAIN" --profile minimal --target "$RUST_TARGET"
+          export RUSTUP_TOOLCHAIN="$TUI_RUST_TOOLCHAIN"
+          zig build agentcore:archive -Dtarget="$ZIG_TARGET" -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/tui-sdk" -Dagentcore-archive-dir="$RUNNER_TEMP/tui-sdk-dist"
+          bundle=$(find "$RUNNER_TEMP/tui-sdk/agentcore" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          test -n "$bundle"
+          METACODES_TUI_WORK="$RUNNER_TEMP/tui-work" apps/cli/tui-rs/scripts/release-build.sh "$RUST_TARGET" "$CLI_TARGET" "$bundle" "$RUNNER_TEMP/tui"
+          echo "TUI_OPTIONS=-Dtui-bin=$RUNNER_TEMP/tui/metacodes-tui -Dtui-notices=$RUNNER_TEMP/tui/metacodes-tui-NOTICES.md" >> "$GITHUB_ENV"
       - &check-release-tree
         name: The working tree is still clean before staging
         shell: bash
@@ -307,7 +327,7 @@ jobs:
           fi
       - name: Stage, manifest and verify the release unit
         if: env.RELEASE_PRODUCT != 'agentcore'
-        run: zig build release:verify -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/release" $KERNEL_PINS -Dtarget=${{ matrix.cli_target }} $RELEASE_SYMBOLS
+        run: zig build release:verify -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/release" $KERNEL_PINS $TUI_OPTIONS -Dtarget=${{ matrix.cli_target }} $RELEASE_SYMBOLS
       # The executable needs no CPU feature, glibc or macOS newer than its
       # cli_target names (see the matrix); it fails here, before it is archived.
       - name: The executable needs no more than its target
@@ -332,7 +352,7 @@ jobs:
       - *check-release-tree
       - name: Archive (CLI unit)
         if: env.RELEASE_PRODUCT != 'agentcore'
-        run: zig build release:archive -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/release" $KERNEL_PINS -Dtarget=${{ matrix.cli_target }} $RELEASE_SYMBOLS -Drelease-archive-dir="$RUNNER_TEMP/dist"
+        run: zig build release:archive -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/release" $KERNEL_PINS $TUI_OPTIONS -Dtarget=${{ matrix.cli_target }} $RELEASE_SYMBOLS -Drelease-archive-dir="$RUNNER_TEMP/dist"
       # What a user does with the archive: scripts/install.sh, then doctor.
       - name: The archive installs
         if: env.RELEASE_PRODUCT != 'agentcore'
@@ -355,7 +375,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          zig build release:archive -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/release" $KERNEL_PINS -Dtarget=${{ matrix.cli_target }} $RELEASE_SYMBOLS -Drelease-archive-dir="$RUNNER_TEMP/dist-again"
+          zig build release:archive -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/release" $KERNEL_PINS $TUI_OPTIONS -Dtarget=${{ matrix.cli_target }} $RELEASE_SYMBOLS -Drelease-archive-dir="$RUNNER_TEMP/dist-again"
           for archive in "$RUNNER_TEMP"/dist/metacodes-*.tar.gz; do cmp "$archive" "$RUNNER_TEMP/dist-again/$(basename "$archive")"; echo "reproducible: $(basename "$archive")"; done
           if [ -n "$RELEASE_SYMBOLS" ]; then ls "$RUNNER_TEMP"/dist/metacodes-*-${{ matrix.zig_target }}-debug.tar.gz; fi
       # What `curl … install.sh | sh` does on this machine: no archive named,
@@ -408,9 +428,39 @@ jobs:
         run: zig build test -Doptimize=ReleaseSafe --test-timeout 5m -Dlean-kernels=on --summary all
       - *check-release-tree
 
+  tui-windows:
+    name: Release (Windows terminal interface)
+    needs: release-source
+    if: needs.release-source.outputs.product != 'agentcore'
+    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout-release
+      - *check-release-source
+      - *setup-release-zig
+      - name: Build the Rust terminal interface for x86_64-windows-gnu
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$TUI_RUST_TOOLCHAIN" --profile minimal --target x86_64-pc-windows-gnu
+          export RUSTUP_TOOLCHAIN="$TUI_RUST_TOOLCHAIN"
+          zig build agentcore:archive -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/tui-sdk" -Dagentcore-archive-dir="$RUNNER_TEMP/tui-sdk-dist"
+          bundle=$(find "$RUNNER_TEMP/tui-sdk/agentcore" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          test -n "$bundle"
+          METACODES_TUI_WORK="$RUNNER_TEMP/tui-work" apps/cli/tui-rs/scripts/release-build.sh x86_64-pc-windows-gnu x86_64-windows-gnu "$bundle" "$RUNNER_TEMP/tui"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tui-windows
+          path: |
+            ${{ runner.temp }}/tui/metacodes-tui.exe
+            ${{ runner.temp }}/tui/metacodes-tui-NOTICES.md
+          if-no-files-found: error
+          retention-days: 7
+
   build-windows:
     name: Release (Windows)
-    needs: release-source
+    needs: [release-source, tui-windows]
+    if: ${{ !cancelled() && needs.release-source.result == 'success' && needs.tui-windows.result != 'failure' && needs.tui-windows.result != 'cancelled' }}
     timeout-minutes: 150
     runs-on: windows-latest
     env:
@@ -450,6 +500,16 @@ jobs:
           zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\release" || exit /b 1
           for /f "delims=" %%P in ('python scripts\kernel_pins.py "%RUNNER_TEMP%\release"') do echo KERNEL_PINS=%%P>> "%GITHUB_ENV%"
           findstr /B KERNEL_PINS= "%GITHUB_ENV%" || exit /b 1
+      - name: Fetch the Rust terminal interface
+        if: env.RELEASE_PRODUCT != 'agentcore'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tui-windows
+          path: ${{ runner.temp }}\tui
+      - name: Pass the interface to the release build
+        if: env.RELEASE_PRODUCT != 'agentcore'
+        shell: cmd
+        run: echo TUI_OPTIONS=-Dtui-bin="%RUNNER_TEMP%\tui\metacodes-tui.exe" -Dtui-notices="%RUNNER_TEMP%\tui\metacodes-tui-NOTICES.md">> "%GITHUB_ENV%"
       - name: The working tree is still clean before staging
         shell: bash
         run: |
@@ -463,7 +523,7 @@ jobs:
       - name: Stage, manifest and verify the release unit
         if: env.RELEASE_PRODUCT != 'agentcore'
         shell: cmd
-        run: zig build release:verify -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\release" %KERNEL_PINS% -Dtarget=x86_64-windows-gnu
+        run: zig build release:verify -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\release" %KERNEL_PINS% %TUI_OPTIONS% -Dtarget=x86_64-windows-gnu
       # See build-posix: the Windows executable is built for the baseline CPU
       # (0.8.0's carried AVX-512) and held to it here.
       - name: The executable needs no more than its target
@@ -481,7 +541,7 @@ jobs:
       - name: Archive (CLI unit)
         if: env.RELEASE_PRODUCT != 'agentcore'
         shell: cmd
-        run: zig build release:archive -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\release" %KERNEL_PINS% -Dtarget=x86_64-windows-gnu -Drelease-archive-dir="%RUNNER_TEMP%\dist"
+        run: zig build release:archive -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\release" %KERNEL_PINS% %TUI_OPTIONS% -Dtarget=x86_64-windows-gnu -Drelease-archive-dir="%RUNNER_TEMP%\dist"
       - name: The archive installs
         if: env.RELEASE_PRODUCT != 'agentcore'
         shell: cmd
@@ -498,7 +558,7 @@ jobs:
       - name: Archives are reproducible
         if: env.RELEASE_PRODUCT != 'agentcore'
         shell: cmd
-        run: zig build release:archive -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\release" %KERNEL_PINS% -Dtarget=x86_64-windows-gnu -Drelease-archive-dir="%RUNNER_TEMP%\dist-again" && for %%F in ("%RUNNER_TEMP%\dist\metacodes-*.zip") do fc /b "%%F" "%RUNNER_TEMP%\dist-again\%%~nxF" > nul
+        run: zig build release:archive -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\release" %KERNEL_PINS% %TUI_OPTIONS% -Dtarget=x86_64-windows-gnu -Drelease-archive-dir="%RUNNER_TEMP%\dist-again" && for %%F in ("%RUNNER_TEMP%\dist\metacodes-*.zip") do fc /b "%%F" "%RUNNER_TEMP%\dist-again\%%~nxF" > nul
       - name: Full suite in release configuration
         shell: cmd
         run: zig build test -Doptimize=ReleaseSafe --test-timeout 5m -Dlean-kernels=on

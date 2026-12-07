@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+filtered=""
+for arg in "$@"; do
+  case "$arg" in
+    -lgcc_s)
+      case "$METACODES_TUI_ZIG_TARGET" in
+        *windows*) continue ;;
+        *) arg=-lunwind ;;
+      esac
+      ;;
+    -lgcc_eh) arg=-lunwind ;;
+    --target=* | -Wl,--fix-cortex-a53-843419 | -lgcc | -Wl,--disable-auto-image-base | -lmsvcrt | -l:libpthread.a) continue ;;
+    -Wl,-Bdynamic | -Wl,-Bstatic)
+      case "$METACODES_TUI_ZIG_TARGET" in
+        *windows*) continue ;;
+      esac
+      ;;
+  esac
+  filtered="$filtered '$(printf '%s' "$arg" | sed "s/'/'\\\\''/g")'"
+done
+eval "set -- $filtered"
+exec zig cc -target "$METACODES_TUI_ZIG_TARGET" "$@"
