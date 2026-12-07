@@ -203,21 +203,27 @@ def ensure_service(args, root, config, jobs_dir, store):
 
 
 def print_suites(value):
-    """Suites grouped by category, with what keeps each from running."""
     by_category = {}
     for suite in value.get("suites", []):
         by_category.setdefault(suite["category"], []).append(suite)
+    last_scope = None
     for category in value.get("categories", []):
         rows = by_category.get(category["id"], [])
         if not rows:
             continue
+        scope_name = category.get("scope_name")
+        if scope_name and scope_name != last_scope:
+            if last_scope is not None:
+                print()
+            print(f"[{scope_name}]")
+            last_scope = scope_name
         print(category["name"] + "：")
         for suite in rows:
             count = "?" if suite.get("task_count") is None else str(suite["task_count"])
             state = "可运行" if suite["ready"] else "待配置"
-            print(f"  {suite['id']:<20} {suite['name']}（{count} 题，{state}）")
-            # Service-wide and executor reasons are printed once above; here
-            # only the suite's own and its per-executor combinations.
+            tags = [t for t in (suite.get("role"), "Utility+ASR" if "asr" in (suite.get("metrics") or ()) else None) if t]
+            suffix = f" [{' · '.join(tags)}]" if tags else ""
+            print(f"  {suite['id']:<26} {suite['name']}（{count} 题，{state}）{suffix}")
             shown = set(value.get("global_reasons", value.get("reasons", [])) + value.get("harbor_reasons", []))
             for executor in value.get("executors", []):
                 shown.update(executor["reasons"])
