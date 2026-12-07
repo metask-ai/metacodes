@@ -182,7 +182,7 @@ const KEY_PAGES = [_]profile.KeyPage{
 const KEY_SETUP = profile.ApiKeySetup{
     .kind = .api_key,
     .pages = &KEY_PAGES,
-    .note = "Create the key on the Kimi API Platform. A Kimi Code membership key does not work here: it signs in with /login kimi-code.",
+    .note = "Create the key on the Kimi API Platform. A Kimi Code membership key does not work here: it signs in with /login kimi-code. If the Global page says \"Sorry, you have been blocked\", Kimi's site is refusing that network or browser: create the key from another one and paste it here, or set MOONSHOT_API_KEY.",
 };
 
 pub const PROFILE = profile.ProviderProfile{
@@ -211,6 +211,13 @@ test "kimi profile: each platform's key page checks against that platform's mode
     for (CHANNELS) |channel| {
         try std.testing.expectEqualStrings(channel.region.?, PROFILE.defaultKeyPage(channel.id).?.region.?);
     }
+}
+
+test "kimi profile: the key note says what to do when the Global page blocks the user" {
+    const note = PROFILE.api_key_setup.?.note.?;
+    try std.testing.expect(std.mem.indexOf(u8, note, "Sorry, you have been blocked") != null);
+    try std.testing.expect(std.mem.indexOf(u8, note, "paste it here") != null);
+    try std.testing.expect(std.mem.indexOf(u8, note, PROFILE.canonicalEnvAlias(.api_key).?) != null);
 }
 
 test "kimi profile: four channels, every route declares the Kimi dialect" {
