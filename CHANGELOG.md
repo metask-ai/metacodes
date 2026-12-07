@@ -34,7 +34,9 @@ status, compatibility boundaries, and entry points are defined by
   and the task trace page shows them on each attempt. `metacodes-bench trace`
   prints each job's symptom counts, or one short Markdown card per attempt of
   a task across jobs (tests, long generations, one line per tool call, the
-  final reply) for a person or a model to read
+  final reply) for a person or a model to read; with `--explain` this
+  machine's metacodes reads the cards against a fixed rubric and answers why
+  each attempt ended as it did
   ([bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md#analyzing-traces)).
 - **Bench sets Pi's output limit per profile.** A Pi profile's Agent 设置
   has 单次回复最多输出 token (`max_tokens`), written as the model's

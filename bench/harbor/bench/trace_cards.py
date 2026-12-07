@@ -213,6 +213,19 @@ def collect(job_view: Callable[[str], Optional[Dict[str, Any]]], trial_view: Cal
     return {"cards": cards}
 
 
+EXPLAIN_RUBRIC = """下面是一个 coding agent 在评测任务上若干次尝试的摘要卡片（结果、测试、长生成、每次工具调用一行、最终回复）。
+请只依据卡片内容分析，卡片里没有的信息就说没有，不要猜测或编造：
+
+1. 每次尝试：结果的直接原因（引用卡片里的失败测试、报错或具体动作）；浪费时间或步骤的地方；漏掉的检查；离通过还差什么。
+2. 跨尝试比较：通过的尝试做对了什么；失败尝试的共同原因；哪些问题出在 agent（harness）本身、可以由 agent 改进，哪些取决于模型或任务。
+
+用中文回答，简洁，先给结论再给依据。"""
+
+
+def explain_prompt(cards: List[Dict[str, Any]]) -> str:
+    return EXPLAIN_RUBRIC + "\n\n" + render_cards(cards)
+
+
 def render(value: Dict[str, Any]) -> str:
     if "summaries" in value:
         return "\n".join(render_summary(summary) for summary in value["summaries"])
