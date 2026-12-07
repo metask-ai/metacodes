@@ -25,6 +25,7 @@ metacodes-<version>-<target-id>/
 │   ├── metacodes-fs-helper[.exe]       trusted native filesystem executor
 │   ├── busybox[.exe]                   role=runtime_asset (fallback shell; Linux and Windows units only)
 │   ├── metacodes-runner[.exe]          headless runner (doc/HEADLESS_RUNNER.md)
+│   ├── metacodes-tui[.exe]             terminal interface in Rust (release workflow units)
 │   └── rg[.exe]                        role=runtime_asset (ripgrep, Glob/Grep)
 ├── libexec/metacodes/
 │   ├── metacodes-formal-kernel[.exe]   role=runtime_asset (formal_kernel)
@@ -41,6 +42,7 @@ metacodes-<version>-<target-id>/
 │   ├── ripgrep-LICENSE-MIT             vendor/ripgrep/LICENSE-MIT
 │   ├── busybox-LICENSE                 vendor/busybox/LICENSE (GPL-2.0-only; Linux and Windows units only)
 │   ├── tinykg-LICENSE                  vendor/tinykg/LICENSE (Apache-2.0)
+│   ├── metacodes-tui-NOTICES.md        apps/cli/tui-rs/scripts/notices.py (with bin/metacodes-tui)
 │   ├── lean4-LICENSE, gmp-COPYING.LESSERv3, gmp-COPYINGv3, gmp-COPYINGv2,
 │   │   libuv-LICENSE, libuv-LICENSE-extra   vendor/lean-runtime/ (runtime linked into the kernels)
 │   └── THIRD_PARTY_NOTICES.md          rendered by scripts/gen_third_party_notices.py
@@ -55,6 +57,7 @@ metacodes-<version>-<target-id>/
 | `bin/metacodes[.exe]` | the product | `zig build` (the executable is always `ReleaseSmall`, see `build.zig`; `-Doptimize` only affects the test binaries) | `--version --json` must be a strict subset of the manifest (`release:verify`) |
 | `bin/metacodes-fs-helper[.exe]` | native sandbox executor | built from the same source revision with `zig build sandbox:helper` | required by the file whitelist and digest in `files[]`; native tool L2 tests exercise the real helper |
 | `bin/metacodes-runner[.exe]` | headless runner: print mode without the terminal UI ([HEADLESS_RUNNER.md](../doc/HEADLESS_RUNNER.md)) | `zig build`, from the same source revision and with the same build options as `bin/metacodes` | digest in `files[]`; `--version --json` prints the same bytes as `bin/metacodes` (`release:verify`) |
+| `bin/metacodes-tui[.exe]` + `share/licenses/metacodes-tui-NOTICES.md` | the terminal interface: `bin/metacodes` hands an interactive session to it, and `--zig-tui` or `METACODES_TUI=zig` keeps the built-in one | the release workflow builds `apps/cli/tui-rs` with `cargo build --release --locked --features kernel` against the AgentCore bundle of the same revision and passes it to `release:stage` with `-Dtui-bin` and `-Dtui-notices`; units built without them carry neither file | listed in `files[]` with its notices when present (`release/manifest_contract.zig`); `bin/metacodes` falls back to its built-in interface when the file is absent |
 | `bin/rg[.exe]` | runtime asset | `scripts/stage_ripgrep_binary.py` from `vendor/ripgrep/manifest.json` | digest in `files[]` and `components[]`; `doctor --strict` resolves it here under the release layout |
 | `bin/busybox[.exe]` | runtime asset (Linux and Windows units) | `scripts/stage_busybox_binary.py` from `vendor/busybox/manifest.json` | digest in `files[]` and `components[]` (`release/manifest_contract.zig` requires it exactly on Linux and Windows); the Bash tool's shell after Git Bash on Windows and when `/bin/sh` is missing on Linux, found only beside the physical executable |
 | `vendor/tinykg/tinykg[.exe]` | runtime asset | `scripts/stage_tinykg_binary.py` from `vendor/tinykg/manifest.json` | digest; `doctor --strict`; `tinykg version` equals `components[tinykg].version` (`release:verify`) |

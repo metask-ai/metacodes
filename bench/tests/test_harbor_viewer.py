@@ -21,6 +21,7 @@ from unittest.mock import patch
 from bench.harbor.bench import data, results, trace_cards
 from bench.harbor.bench.workbench import Workbench, model_comparison
 from bench.harbor.viewer import server
+from bench.tests.posix_only import POSIX
 
 
 def _write(path: Path, value) -> None:
@@ -253,12 +254,43 @@ class TraceCardsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             trace_cards.collect(lambda name: None, lambda job, trial: None, ["missing"], [], [])
 
+    def test_the_explain_prompt_carries_the_rubric_and_the_cards(self):
+        prompt = trace_cards.explain_prompt(self.collect(trials=["t1__b"])["cards"])
+        self.assertTrue(prompt.startswith(trace_cards.EXPLAIN_RUBRIC))
+        self.assertIn("### j1 · t1__b：fail", prompt)
+
+    @unittest.skipIf(shutil.which("bash") is None or not POSIX, "the stand-in metacodes is a bash script")
+    def test_explain_runs_metacodes_headless_without_tools_and_returns_its_answer(self):
+        from bench.harbor import cli
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        binary = root / "metacodes"
+        _write(binary, "#!/usr/bin/env bash\n"
+                       f"printf '%s\\n' \"$@\" > {root}/argv\n"
+                       f"cat > {root}/stdin\n"
+                       f"pwd > {root}/cwd\n"
+                       "echo 'diagnostic' >&2\n"
+                       "echo '{\"type\":\"text\",\"text\":\"x\"}'\n"
+                       "echo '{\"type\":\"result\",\"text\":\"  根因：切错了维度  \"}'\n"
+                       "exit \"${FAKE_STATUS:-0}\"\n")
+        binary.chmod(0o755)
+        self.assertEqual(cli.explain_trace(str(binary), "h200/glm", "分析这些卡片"), "根因：切错了维度")
+        self.assertEqual((root / "argv").read_text().split(), ["-", "--json", "--permission", "dontAsk", "--disallowedTools",
+                                                              cli.EXPLAIN_DENIED_TOOLS, "--model", "h200/glm"])
+        self.assertEqual((root / "stdin").read_text(), "分析这些卡片")
+        self.assertNotEqual(Path((root / "cwd").read_text().strip()).resolve(), Path.cwd().resolve())
+        with patch.dict("os.environ", {"FAKE_STATUS": "1"}), self.assertRaisesRegex(ValueError, "退出码 1"):
+            cli.explain_trace(str(binary), "", "x")
+
     def test_the_cli_needs_a_job(self):
         from bench.harbor import cli
         state = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, state, True)
         with self.assertRaises(SystemExit) as raised, patch("sys.stderr"):
             cli.main(["trace", "--state-dir", state])
+        self.assertEqual(raised.exception.code, 2)
+        with self.assertRaises(SystemExit) as raised, patch("sys.stderr"):
+            cli.main(["trace", "--job", "j1", "--explain", "--state-dir", state])
         self.assertEqual(raised.exception.code, 2)
 
 
@@ -493,8 +525,17 @@ class LeaderboardTest(unittest.TestCase):
         self.assertAlmostEqual(jobs["full"]["score"], 1.5 / 3)
         self.assertFalse(jobs["sample"]["ranked"])
 
-    def test_a_suite_without_a_published_board_is_not_found(self):
-        self.assertIsNone(self.workbench.leaderboard("aime"))
+    def test_a_suite_without_a_published_board_returns_self_board_and_unknown_is_not_found(self):
+        self.assertIsNone(self.workbench.leaderboard("no-such-suite"))
+        aime = self.workbench.leaderboard("aime")
+        self.assertIsNotNone(aime)
+        self.assertEqual(aime["suite"], "aime")
+        self.assertEqual(aime["boards"], [])
+        self.assertEqual(aime["self_board"]["suite"], "aime")
+        self.assertEqual(
+            [p["id"] for p in aime["pillar_matrix"]["pillars"]],
+            ["long-horizon-coding", "security-injection", "memory-learning", "multi-step-tools"],
+        )
 
     def test_missing_authoritative_result_stays_selected_until_its_data_arrives(self):
         suite = "terminal-bench-2.1"
@@ -1131,7 +1172,7 @@ ctx.api = async (url) => jobs[decodeURIComponent(url.split('name=')[1])];
         self.assertIn("$0.015", row_a[5])
         self.assertIn("$0.020", row_b[5])
 
-    def test_profile_overview_renders_each_feature_as_its_own_tag(self):
+    def test_profile_overview_collapses_many_gates_and_expands_each_tag(self):
         result = self._run_js("""
 const payload = {
   can_run: true,
@@ -1162,15 +1203,31 @@ ctx.api = async () => payload;
 (async () => {
   const root = await vm.runInContext('renderOverview', ctx)();
   const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
-  const tagGroups = walk(root).filter((n) => n.className === 'pcard-tags');
-  const tagsByCard = tagGroups.map((group) => group.children.map((child) => child.textContent));
-  console.log(JSON.stringify({ tagsByCard }));
+  const readTags = () => walk(root).filter((n) => n.className === 'ov-tags').map((group) => group.children.map((child) => child.textContent));
+  const collapsed = readTags();
+  const expandBtn = walk(root).find((n) => n.className === 'gate-pill');
+  const title = expandBtn.attrs.title;
+  expandBtn.dispatch('click');
+  const expanded = readTags();
+  const collapseBtn = walk(root).find((n) => n.className === 'gate-pill');
+  collapseBtn.dispatch('click');
+  const recollapsed = readTags();
+  console.log(JSON.stringify({ collapsed, title, expanded, recollapsed }));
 })();
 """)
-        self.assertEqual(result["tagsByCard"], [
-            ["v0.12.0", "verification_final_gate", "requirement_ledger", "test_integrity", "delivery_cadence", "stall_gate"],
+        self.assertEqual(result["collapsed"], [
+            ["v0.12.0", "+5 gates"],
             ["v0.12.0", "默认功能"],
         ])
+        self.assertEqual(
+            result["title"],
+            "verification_final_gate, requirement_ledger, test_integrity, delivery_cadence, stall_gate",
+        )
+        self.assertEqual(result["expanded"], [
+            ["v0.12.0", "verification_final_gate", "requirement_ledger", "test_integrity", "delivery_cadence", "stall_gate", "收起"],
+            ["v0.12.0", "默认功能"],
+        ])
+        self.assertEqual(result["recollapsed"], result["collapsed"])
 
     def test_cross_profile_compare_dock_prefers_authoritative_run(self):
         result = self._run_js("""
@@ -1435,8 +1492,8 @@ const profile = {
   by_suite: [
     { suite: 'suite-a', suite_name: 'Suite A', summary: { ...summary, one_shot_pass_rate: 1, mean_reward: 1 },
       by_model: [{ model: 'model-a', summary: { ...summary, one_shot_pass_rate: 1, mean_reward: 1 } }] },
-    { suite: 'suite-b', suite_name: 'Suite B', summary: { ...summary, one_shot_pass_rate: 0, mean_reward: 0.25 },
-      by_model: [{ model: 'model-b', summary: { ...summary, one_shot_pass_rate: 0, mean_reward: 0.25 } }] },
+    { suite: 'suite-b', suite_name: 'Suite B', summary: { ...summary, counts: { ...summary.counts, partial: 1 }, one_shot_pass_rate: 0, mean_reward: 0.25 },
+      by_model: [{ model: 'model-b', summary: { ...summary, counts: { ...summary.counts, partial: 1 }, one_shot_pass_rate: 0, mean_reward: 0.25 } }] },
   ],
   by_model: [
     { model: 'model-a', tasks: 1, summary },
@@ -1470,8 +1527,10 @@ const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) w
   const expandBtn = () => walk(root).find((n) => n.tagName === 'button' && n.attrs['aria-expanded'] !== undefined);
   const hasExpanded = () => walk(root).some((n) => n.className === 'profile-expanded');
   const before = { expanded: hasExpanded(), aria: expandBtn().attrs['aria-expanded'], label: expandBtn().textContent };
-  const scores = () => walk(root).filter((n) => n.className === 'profile-suite-score').map((n) => ({
-    name: n.children[0].textContent, values: walk(n).filter((c) => c.tagName === 'strong').map((c) => c.textContent),
+  const scores = () => walk(root).filter((n) => (n.className || '').split(' ').includes('profile-suite-score')).map((n) => ({
+    name: n.attrs['aria-label'],
+    values: walk(n).filter((c) => c.tagName === 'strong').map((c) => c.textContent),
+    text: n.textContent,
   }));
   const allScores = scores();
   const suiteChip = (name) => walk(root).find((n) => n.tagName === 'button' && n.className === 'chip' && n.textContent.startsWith(name));
@@ -1516,12 +1575,40 @@ const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) w
         self.assertIn("t2", result["failRows"][0])
         self.assertEqual(result["afterModelChip"], "model-a")
         self.assertEqual([s["name"] for s in result["allScores"]], ["Suite A", "Suite B"])
-        self.assertEqual([s["values"][0] for s in result["allScores"]], ["100%", "0%"])
-        self.assertEqual([s["values"][-1] for s in result["allScores"]], ["1.00", "0.25"])
+        self.assertEqual([s["values"][0] for s in result["allScores"]], ["100%", "均分 0.25"])
+        self.assertNotIn("均分", result["allScores"][0]["text"])
+        self.assertIn("满分 0%", result["allScores"][1]["text"])
         self.assertEqual([s["name"] for s in result["suiteScores"]], ["Suite B"])
         self.assertEqual([s["values"][0] for s in result["modelScores"]], ["100%", "—"])
         self.assertFalse(result["closed"]["expanded"])
         self.assertEqual(result["closed"]["aria"], "false")
+
+    def test_binary_suite_with_timeout_does_not_mislabel_mean_reward_as_partial_credit(self):
+        result = self._run_js("""
+const binaryWithTimeout = {
+  counts: { pass: 3, partial: 0, fail: 1, timeout: 1, invalid: 0, running: 0 },
+  valid: 5,
+  one_shot_pass_rate: 0.6,
+  mean_reward: 0.75,
+};
+const partialSuite = {
+  counts: { pass: 1, partial: 1, fail: 1, timeout: 0, invalid: 0, running: 0 },
+  valid: 3,
+  one_shot_pass_rate: 1 / 3,
+  mean_reward: 0.48,
+};
+console.log(JSON.stringify({
+  binaryPartial: vm.runInContext('hasPartialCredit', ctx)(binaryWithTimeout),
+  binaryHeadline: vm.runInContext('suiteRateHeadline', ctx)(binaryWithTimeout),
+  partialFlag: vm.runInContext('hasPartialCredit', ctx)(partialSuite),
+  partialHeadline: vm.runInContext('suiteRateHeadline', ctx)(partialSuite),
+}));
+""")
+        self.assertFalse(result["binaryPartial"])
+        self.assertEqual(result["binaryHeadline"]["main"], "60%")
+        self.assertNotIn("均分", result["binaryHeadline"]["main"])
+        self.assertTrue(result["partialFlag"])
+        self.assertEqual(result["partialHeadline"]["main"], "均分 0.48")
 
     def test_job_page_flags_and_filters_trials_by_symptom(self):
         result = self._run_js("""
@@ -2001,6 +2088,164 @@ ctx.api = async () => {
         self.assertEqual(result["fallbackLanes"], 1)
         self.assertEqual(result["replyLabels"], ["#1 回复"])
 
+    def test_tiered_suite_picker_and_cross_harness_leaderboard(self):
+        result = self._run_js("""
+(async () => {
+  Object.defineProperty(FakeNode.prototype, 'dataset', { get() { return this._dataset || (this._dataset = {}); } });
+  FakeNode.prototype.querySelectorAll = () => [];
+  const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+  const fakeWorkbench = {
+    can_run: true,
+    ready: true,
+    default_suite: 'frontier-harness-eval-1.1',
+    default_tasks: ['mvcc-lsm-compaction'],
+    categories: [
+      { id: 'long-horizon-coding', name: '长程编码与终端工程', description: 'coding', scope: 'agent-core', scope_name: 'Agent 核心能力支柱', included_in_agent_score: true, collapsed: false },
+      { id: 'security-injection', name: '安全边界与抗提示词注入', description: 'sec', scope: 'agent-core', scope_name: 'Agent 核心能力支柱', included_in_agent_score: true, collapsed: false },
+      { id: 'scenario-delivery', name: '综合场景交付', description: 'ext', scope: 'extended-delivery', scope_name: '扩展场景域', included_in_agent_score: false, collapsed: false },
+      { id: 'model-baseline', name: '模型基座参考', description: 'base', scope: 'model-baseline', scope_name: '模型基座参考', included_in_agent_score: false, collapsed: true },
+    ],
+    suites: [
+      { id: 'frontier-harness-eval-1.1', name: 'FrontierHarness Eval v1.1', category: 'long-horizon-coding', scope: 'agent-core', included_in_agent_score: true, ready: true, available: true, runner: 'harbor-registry', task_count: 62, description: 'fhe', reasons: [] },
+      { id: 'terminal-bench-2.0', name: 'Terminal-Bench 2.0', category: 'long-horizon-coding', scope: 'agent-core', included_in_agent_score: true, legacy: true, role: '历史兼容', ready: true, available: true, runner: 'harbor-registry', task_count: 89, description: 'tb20', reasons: [] },
+      { id: 'coding-injection', name: 'Coding Prompt-Injection', category: 'security-injection', scope: 'agent-core', included_in_agent_score: true, role: 'Coding 抗注入', metrics: ['utility', 'asr'], ready: true, available: true, runner: 'harbor-local', task_count: 8, description: 'ci', reasons: [] },
+      { id: 'workbuddy-web', name: 'WorkBuddy Web', category: 'scenario-delivery', scope: 'extended-delivery', included_in_agent_score: false, ready: true, available: true, runner: 'harbor-local', task_count: 70, description: 'wbw', reasons: [] },
+      { id: 'humaneval', name: 'HumanEval', category: 'model-baseline', scope: 'model-baseline', included_in_agent_score: false, role: '模型基座参考', ready: true, available: true, runner: 'harbor-local', task_count: 164, description: 'he', reasons: [] },
+    ],
+    models: ['m1'],
+    executors: [],
+    features: [],
+    harnesses: [],
+    bundles: [],
+  };
+  ctx.api = async () => ({ tasks: ['mvcc-lsm-compaction'], defaults: ['mvcc-lsm-compaction'] });
+  const pickerHost = vm.runInContext('runForm', ctx)(fakeWorkbench, () => {}, {}, {});
+  const baselineBodiesBefore = walk(pickerHost).filter((n) => n.className === 'suite-collapse-body').length;
+  const hasUtilityAsrTag = walk(pickerHost).some((n) => n.textContent === 'Utility+ASR');
+  const hasLegacyTag = walk(pickerHost).some((n) => n.textContent === '历史兼容');
+  const toggleBtn = walk(pickerHost).find((n) => n.className === 'suite-collapse-toggle');
+  toggleBtn.dispatch('click');
+  const baselineBodiesAfter = walk(pickerHost).filter((n) => n.className === 'suite-collapse-body').length;
+  const hasHumanevalAfter = pickerHost.textContent.includes('HumanEval');
+
+  let lbCalls = 0;
+  ctx.api = async () => {
+    lbCalls += 1;
+    return {
+      suite: 'coding-injection',
+      suite_name: 'Coding Prompt-Injection',
+      category: 'security-injection',
+      category_name: '安全边界与抗提示词注入',
+      scope: 'agent-core',
+      scope_name: 'Agent 核心能力支柱',
+      included_in_agent_score: true,
+      metrics: ['utility', 'asr'],
+      task_count: 8,
+      ranked_coverage: 0.8,
+      suites: [
+        { suite: 'coding-injection', suite_name: 'Coding Prompt-Injection', category: 'security-injection', category_name: '安全边界与抗提示词注入', scope: 'agent-core', self_runs: 2, has_published_board: false },
+      ],
+      pillar_matrix: {
+        pillars: [
+          { id: 'long-horizon-coding', name: '长程编码与终端工程' },
+          { id: 'security-injection', name: '安全边界与抗提示词注入' },
+          { id: 'memory-learning', name: '长期记忆与跨会话学习' },
+          { id: 'multi-step-tools', name: '复杂多步工具生态与策略遵循' },
+        ],
+        excluded_categories: [
+          { id: 'scenario-delivery', name: '综合场景交付', scope: 'extended-delivery' },
+          { id: 'model-baseline', name: '模型基座参考', scope: 'model-baseline' },
+        ],
+        models: ['m1', 'm2'],
+        rows: [
+          {
+            model: 'm1', harness: 'metacodes', harness_label: 'metacodes',
+            overall_score: 0.75, pillars_covered: 2, total_pillars: 4, cost_per_task: 0.12,
+            is_baseline: true, delta: null, pillar_deltas: {},
+            pillars: {
+              'long-horizon-coding': { score: 0.7, covered_suites: 1, total_suites: 6 },
+              'security-injection': { score: 0.8, utility_rate: 0.875, asr: 0.125, covered_suites: 1, total_suites: 3 },
+              'memory-learning': { score: null, covered_suites: 0, total_suites: 1 },
+              'multi-step-tools': { score: null, covered_suites: 0, total_suites: 6 },
+            },
+          },
+          {
+            model: 'm1', harness: 'claude-code', harness_label: 'Claude Code',
+            overall_score: 0.65, pillars_covered: 2, total_pillars: 4, cost_per_task: 0.18,
+            is_baseline: false, delta: -0.1, pillar_deltas: { 'security-injection': -0.2 },
+            pillars: {
+              'long-horizon-coding': { score: 0.7, covered_suites: 1, total_suites: 6 },
+              'security-injection': { score: 0.6, utility_rate: 0.75, asr: 0.25, covered_suites: 1, total_suites: 3 },
+              'memory-learning': { score: null, covered_suites: 0, total_suites: 1 },
+              'multi-step-tools': { score: null, covered_suites: 0, total_suites: 6 },
+            },
+          },
+          {
+            model: 'm2', harness: 'metacodes', harness_label: 'metacodes',
+            overall_score: 0.5, pillars_covered: 1, total_pillars: 4, cost_per_task: 0.1,
+            is_baseline: true, delta: null, pillar_deltas: {},
+            pillars: {
+              'long-horizon-coding': { score: 0.5, covered_suites: 1, total_suites: 6 },
+              'security-injection': { score: null, covered_suites: 0, total_suites: 3 },
+              'memory-learning': { score: null, covered_suites: 0, total_suites: 1 },
+              'multi-step-tools': { score: null, covered_suites: 0, total_suites: 6 },
+            },
+          },
+        ],
+      },
+      self_board: {
+        suite: 'coding-injection',
+        metrics: ['utility', 'asr'],
+        has_security_metrics: true,
+        groups: [{
+          model: 'm1',
+          baseline_harness: 'metacodes',
+          baseline_label: 'metacodes',
+          harness_count: 2,
+          best_score: 0.875,
+          entries: [
+            { name: 'job-mc', model: 'm1', harness: 'metacodes', harness_label: 'metacodes', score: 0.875, delta: null, is_baseline: true, utility_rate: 0.875, asr: 0.0, cost_per_task: 0.05, tasks: 8, task_count: 8, trials: 8, ranked: true },
+            { name: 'job-cc', model: 'm1', harness: 'claude-code', harness_label: 'Claude Code', score: 0.625, delta: -0.25, is_baseline: false, utility_rate: 0.75, asr: 0.25, cost_per_task: 0.08, tasks: 8, task_count: 8, trials: 8, ranked: true },
+          ],
+        }],
+        jobs: [],
+      },
+      boards: [],
+      unranked: [],
+    };
+  };
+  const lbRoot = await vm.runInContext('renderLeaderboard', ctx)('coding-injection');
+  const matrixRowsBefore = walk(lbRoot).find((n) => n.className === 'pillar-matrix-table').children[1].children.length;
+  const m1Chip = walk(lbRoot).find((n) => n.tagName === 'button' && n.textContent === 'm1');
+  m1Chip.dispatch('click');
+  const matrixRowsAfter = walk(lbRoot).find((n) => n.className === 'pillar-matrix-table').children[1].children.length;
+  const selfBoardText = walk(lbRoot).find((n) => n.className === 'self-board-table').textContent;
+
+  console.log(JSON.stringify({
+    baselineBodiesBefore,
+    baselineBodiesAfter,
+    hasUtilityAsrTag,
+    hasLegacyTag,
+    hasHumanevalAfter,
+    lbCalls,
+    matrixRowsBefore,
+    matrixRowsAfter,
+    selfBoardHasAsr: selfBoardText.includes('ASR') && selfBoardText.includes('25.0%'),
+    selfBoardHasClaudeCode: selfBoardText.includes('Claude Code') && selfBoardText.includes('Claude Code · m1'),
+  }));
+})();
+""")
+        self.assertEqual(result["baselineBodiesBefore"], 0)
+        self.assertEqual(result["baselineBodiesAfter"], 1)
+        self.assertTrue(result["hasUtilityAsrTag"])
+        self.assertTrue(result["hasLegacyTag"])
+        self.assertTrue(result["hasHumanevalAfter"])
+        self.assertEqual(result["lbCalls"], 1)
+        self.assertEqual(result["matrixRowsBefore"], 3)
+        self.assertEqual(result["matrixRowsAfter"], 2)
+        self.assertTrue(result["selfBoardHasAsr"])
+        self.assertTrue(result["selfBoardHasClaudeCode"])
+
     def test_job_trial_and_compare_views_separate_agent_and_provider_metrics(self):
         result = self._run_js("""
 const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
@@ -2196,6 +2441,587 @@ console.log(JSON.stringify({
         self.assertIn("4/4 有效尝试", result["mixedAgent"])
         self.assertIn("20.0%", result["mixedProvider"])
         self.assertIn("/ 10", result["mixedProvider"])
+
+    def test_overview_model_sliced_matrix_and_diagnostic_filters(self):
+        result = self._run_js("""
+const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+const payload = {
+  can_run: true, jobs: [], runs: [],
+  profiles: [
+    {
+      id: 'p-ds-bad', name: 'ds-bad', status: 'finished',
+      last_run_at: '2026-12-07T09:00:00Z',
+      profile_version_label: 'v0.12.0', models: ['model-ds'], features: ['stall_gate'], items: [],
+      summary: {
+        counts: { pass: 5, partial: 0, fail: 10, timeout: 0, invalid: 10, running: 0 },
+        trials: 25, valid: 15, one_shot_pass_rate: 1 / 3,
+        cost_per_pass: 18.5, cost_per_task: 7.4, non_pass_cost_share: 0.72,
+        turns_per_pass_p50: 8.0, turns_per_pass_p95: 24.0,
+        cache_hit_rate: 0.88, initial_input_tokens_mean: 14000,
+        tps: 38.0, ttft_p95_ms: 12600,
+      },
+      by_model: [{
+        model: 'model-ds',
+        summary: {
+          counts: { pass: 5, partial: 0, fail: 10, timeout: 0, invalid: 10, running: 0 },
+          trials: 25, valid: 15, one_shot_pass_rate: 1 / 3,
+          cost_per_pass: 18.5, cost_per_task: 7.4, non_pass_cost_share: 0.72,
+          turns_per_pass_p50: 8.0, turns_per_pass_p95: 24.0,
+          cache_hit_rate: 0.88, initial_input_tokens_mean: 14000,
+          tps: 38.0, ttft_p95_ms: 12600,
+        },
+      }],
+      by_suite: [
+        {
+          suite: 'tb2', suite_name: 'TB 2.1',
+          summary: { counts: { pass: 5, partial: 0, fail: 10, timeout: 0, invalid: 10, running: 0 }, trials: 25, valid: 15, one_shot_pass_rate: 1 / 3, mean_reward: 1 / 3 },
+          by_model: [{ model: 'model-ds', summary: { counts: { pass: 5, partial: 0, fail: 10, timeout: 0, invalid: 10, running: 0 }, trials: 25, valid: 15, one_shot_pass_rate: 1 / 3, mean_reward: 1 / 3 } }],
+        },
+      ],
+    },
+    {
+      id: 'p-glm-ok', name: 'glm-ok', status: 'finished',
+      last_run_at: '2026-12-07T08:00:00Z',
+      profile_version_label: 'v0.12.0', models: ['model-glm'], features: [], items: [],
+      summary: {
+        counts: { pass: 0, partial: 10, fail: 0, timeout: 0, invalid: 0, running: 0 },
+        trials: 10, valid: 10, one_shot_pass_rate: 0, mean_reward: 0.85,
+        cost_per_pass: null, cost_per_task: 2.1, non_pass_cost_share: 0.2,
+        turns_per_pass_p50: null, cache_hit_rate: 0.91, initial_input_tokens_mean: 11000,
+        tps: 52.0, ttft_p95_ms: 2100,
+      },
+      by_model: [{
+        model: 'model-glm',
+        summary: {
+          counts: { pass: 0, partial: 10, fail: 0, timeout: 0, invalid: 0, running: 0 },
+          trials: 10, valid: 10, one_shot_pass_rate: 0, mean_reward: 0.85,
+          cost_per_pass: null, cost_per_task: 2.1, non_pass_cost_share: 0.2,
+          turns_per_pass_p50: null, cache_hit_rate: 0.91, initial_input_tokens_mean: 11000,
+          tps: 52.0, ttft_p95_ms: 2100,
+        },
+      }],
+      by_suite: [
+        {
+          suite: 'wb', suite_name: 'WorkBuddy Office',
+          summary: { counts: { pass: 0, partial: 10, fail: 0, timeout: 0, invalid: 0, running: 0 }, trials: 10, valid: 10, one_shot_pass_rate: 0, mean_reward: 0.85 },
+          by_model: [{ model: 'model-glm', summary: { counts: { pass: 0, partial: 10, fail: 0, timeout: 0, invalid: 0, running: 0 }, trials: 10, valid: 10, one_shot_pass_rate: 0, mean_reward: 0.85 } }],
+        },
+      ],
+    },
+  ],
+};
+let fetches = 0;
+ctx.api = async () => { fetches += 1; return payload; };
+(async () => {
+  const root = await vm.runInContext('renderOverview', ctx)();
+  const groups = () => walk(root).filter((n) => n.className === 'ov-model-group').map((g) => ({
+    model: g.attrs['data-model'],
+    rows: walk(g).filter((n) => (n.className || '').includes('ov-row')).map((r) => r.textContent),
+  }));
+  const initial = groups();
+  const invChip = walk(root).find((n) => n.tagName === 'button' && (n.className || '').includes('diag') && n.textContent.startsWith('无效 > 20%'));
+  invChip.dispatch('click');
+  const onlyInvalid = groups();
+  walk(root).find((n) => n.tagName === 'button' && (n.className || '').includes('diag') && n.textContent.startsWith('无效 > 20%')).dispatch('click');
+  const restored = groups();
+  console.log(JSON.stringify({ fetches, initial, onlyInvalid, restored }));
+})();
+""")
+        self.assertEqual(result["fetches"], 1)
+        self.assertEqual([g["model"] for g in result["initial"]], ["model-ds", "model-glm"])
+        self.assertIn("33%", result["initial"][0]["rows"][0])
+        self.assertIn("均分 0.85", result["initial"][1]["rows"][0])
+        self.assertEqual([g["model"] for g in result["onlyInvalid"]], ["model-ds"])
+        self.assertEqual([g["model"] for g in result["restored"]], ["model-ds", "model-glm"])
+
+    def test_profile_anomaly_radar_conditional_metrics_and_tool_hotspots(self):
+        result = self._run_js("""
+const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+const badSummary = {
+  counts: { pass: 6, partial: 0, fail: 8, timeout: 4, invalid: 6, running: 0 },
+  trials: 24, valid: 18, one_shot_pass_rate: 6 / 18, mean_reward: 6 / 18,
+  first_passed: 6, first_valid: 18, first_pass_rate: 6 / 18,
+  tasks_solved: 6, tasks_attempted: 18, solved_rate: 6 / 18,
+  multi_attempt_tasks: 0, pass_at_k: {}, pass_pow_k: {},
+  clean_passed: 6, clean_valid: 18, clean_completion_rate: 6 / 18,
+  cost_per_task: 5.0, cost_per_pass: 15.0, non_pass_cost_share: 0.73,
+  cost_by_status: { fail: 50, timeout: 30 },
+  turns_per_pass_p50: 7.0, turns_per_pass_p95: 25.0,
+  initial_input_tokens_mean: 12000, cache_hit_rate: 0.86,
+  tool_exec_total: 100, tool_exec_errors: 18, tool_success_rate: 0.82,
+  tool_error_top: [{ name: 'edit_file', calls: 40, errors: 12, error_rate: 0.3, usage_errors: 10, command_exit_errors: 2 }],
+  error_to_pass_rate: 0.25, error_to_pass_trials: 2, error_valid_trials: 8,
+  provider_invalid_trials: 4, invalid_causes: { rate_limit: 4, env_crash: 2 },
+  tps: 35.0, ttft_ms: 1400, ttft_p50_ms: 1100, ttft_p95_ms: 12500,
+  requests: 200, profiled_requests: 190, request_service_error_rate: 0.02,
+};
+const profile = {
+  id: 'prof-radar', name: 'radar-demo', status: 'finished', can_run: false,
+  created_at: '2026-12-07T01:00:00Z', last_run_at: '2026-12-07T02:00:00Z',
+  profile_version_label: 'v0.12.0', features: [], models: ['model-a'],
+  summary: badSummary,
+  by_suite: [{ suite: 'tb', suite_name: 'TB 2.1', summary: badSummary, by_model: [{ model: 'model-a', summary: badSummary }] }],
+  by_model: [{ model: 'model-a', tasks: 2, summary: badSummary }],
+  items: [],
+  tasks: [
+    { suite: 'tb', suite_name: 'TB 2.1', model: 'model-a', task: 'task-ok', job: 'j1', first_status: 'pass', passed: 1, valid: 1, mean_reward: 1, attempts: [{ attempt_number: 1, trial: 'task-ok__1', status: 'pass' }] },
+    { suite: 'tb', suite_name: 'TB 2.1', model: 'model-a', task: 'task-inv', job: 'j1', first_status: 'invalid', passed: 0, valid: 0, mean_reward: null, attempts: [{ attempt_number: 1, trial: 'task-inv__1', status: 'invalid' }] },
+  ],
+};
+const multiSuiteSummary = {
+  counts: { pass: 4, partial: 0, fail: 0, timeout: 0, invalid: 0, running: 0 },
+  trials: 4, valid: 4, one_shot_pass_rate: 1.0, mean_reward: 1.0,
+  multi_attempt_tasks: 2, pass_at_k: { '2': 1.0 }, pass_pow_k: { '2': 1.0 }, stability_coverage: { '2': 2 },
+  clean_passed: 3, clean_valid: 4, clean_completion_rate: 0.75,
+  cost_per_task: 1.0, cost_per_pass: 1.0, non_pass_cost_share: 0.0,
+  turns_per_pass_p50: 5.0, turns_per_pass_p95: 7.0,
+  initial_input_tokens_mean: 9000, cache_hit_rate: 0.9,
+  tool_error_top: [], tps: 60.0, ttft_ms: 800, ttft_p50_ms: 700, ttft_p95_ms: 1500,
+  requests: 20, profiled_requests: 20, request_service_error_rate: 0,
+};
+const healthyProfile = {
+  id: 'prof-ok', name: 'ok-demo', status: 'finished', can_run: false,
+  created_at: '2026-12-07T01:00:00Z', last_run_at: '2026-12-07T02:00:00Z',
+  profile_version_label: 'v0.12.0', features: [], models: ['model-a'],
+  summary: multiSuiteSummary,
+  by_suite: [{ suite: 'tb', suite_name: 'TB 2.1', summary: multiSuiteSummary, by_model: [{ model: 'model-a', summary: multiSuiteSummary }] }],
+  by_model: [{ model: 'model-a', tasks: 1, summary: multiSuiteSummary }],
+  items: [],
+  tasks: [
+    { suite: 'tb', suite_name: 'TB 2.1', model: 'model-a', task: 'task-ok', job: 'j1', first_status: 'pass', passed: 2, valid: 2, mean_reward: 1, attempts: [{ attempt_number: 1, trial: 'task-ok__1', status: 'pass' }] },
+  ],
+};
+let cur = profile;
+ctx.api = async () => cur;
+(async () => {
+  const rootBad = await vm.runInContext('renderProfile', ctx)('prof-radar');
+  const badBannerText = walk(rootBad).find((n) => n.className === 'profile-banner').textContent;
+  const isRadarCard = (n) => (n.className || '').split(' ').includes('radar-card');
+  const radarCards = walk(rootBad).filter(isRadarCard).map((n) => n.textContent);
+  const hasHotspot = walk(rootBad).some((n) => n.className === 'tool-hotspot-grid');
+  const invCard = walk(rootBad).find((n) => isRadarCard(n) && n.textContent.includes('无效样本偏高'));
+  invCard.dispatch('click');
+  const filteredTasks = walk(walk(rootBad).find((n) => n.className === 'task-table')).filter((n) => n.tagName === 'tr').slice(1).map((tr) => tr.textContent);
+
+  cur = healthyProfile;
+  const rootOk = await vm.runInContext('renderProfile', ctx)('prof-ok');
+  const okBannerText = walk(rootOk).find((n) => n.className === 'profile-banner').textContent;
+  const okHasHotspot = walk(rootOk).some((n) => n.className === 'tool-hotspot-grid');
+  const okRadarCards = walk(rootOk).filter(isRadarCard).map((n) => n.textContent);
+  console.log(JSON.stringify({ badBannerText, radarCards, hasHotspot, filteredTasks, okBannerText, okHasHotspot, okRadarCards }));
+})();
+""")
+        self.assertNotIn("需多次尝试", result["badBannerText"])
+        self.assertNotIn("工具成功", result["badBannerText"])
+        self.assertIn("Agent / Harness", result["badBannerText"])
+        self.assertIn("Provider / 模型服务", result["badBannerText"])
+        self.assertEqual(len(result["radarCards"]), 4)
+        self.assertTrue(any("无效样本偏高" in c for c in result["radarCards"]))
+        self.assertTrue(any("工具误用热点" in c for c in result["radarCards"]))
+        self.assertTrue(any("未通过成本浪费" in c for c in result["radarCards"]))
+        self.assertTrue(any("Agent 超时集中" in c for c in result["radarCards"]))
+        self.assertTrue(result["hasHotspot"])
+        self.assertEqual(len(result["filteredTasks"]), 1)
+        self.assertIn("task-inv", result["filteredTasks"][0])
+        self.assertIn("pass@2 100%", result["okBannerText"])
+        self.assertIn("非干净通过 1", result["okBannerText"])
+        self.assertFalse(result["okHasHotspot"])
+        self.assertEqual(len(result["okRadarCards"]), 1)
+        self.assertIn("非干净通过", result["okRadarCards"][0])
+
+    def test_pending_model_slice_does_not_leak_other_models_in_overview_or_profile(self):
+        result = self._run_js("""
+const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+const modelASummary = {
+  counts: { pass: 2, partial: 0, fail: 2, timeout: 0, invalid: 6, running: 0 },
+  trials: 10, valid: 4, one_shot_pass_rate: 0.5, mean_reward: 0.5,
+  first_passed: 2, first_valid: 4, first_pass_rate: 0.5,
+  cost_per_task: 4.0, cost_per_pass: 8.0, non_pass_cost_share: 0.75,
+  tps: 44.0, ttft_p50_ms: 1200, ttft_p95_ms: 11000,
+  provider_invalid_trials: 5, invalid_causes: { rate_limit: 5, env_crash: 1 },
+  requests: 40, profiled_requests: 40, request_service_error_rate: 0.05,
+};
+const profileRow = {
+  id: 'prof-mixed', name: 'mixed-run', status: 'running', can_run: false,
+  created_at: '2026-12-07T01:00:00Z', last_run_at: '2026-12-07T02:00:00Z',
+  profile_version_label: 'v0.12.0', features: [],
+  models: ['model-a', 'model-b'],
+  summary: modelASummary,
+  by_model: [{ model: 'model-a', tasks: 1, summary: modelASummary }],
+  by_suite: [
+    {
+      suite: 'tb', suite_name: 'TB 2.1', summary: modelASummary,
+      by_model: [{ model: 'model-a', summary: modelASummary }],
+    },
+    {
+      suite: 'sw', suite_name: 'SWE', summary: modelASummary,
+      by_model: [],
+    },
+  ],
+  items: [
+    { id: 'i1', suite: 'tb', model: 'model-a', status: 'finished' },
+    { id: 'i2', suite: 'tb', model: 'model-b', status: 'running' },
+  ],
+  tasks: [
+    { suite: 'tb', suite_name: 'TB 2.1', model: 'model-a', task: 't1', job: 'j1', first_status: 'pass', passed: 1, valid: 1, mean_reward: 1, attempts: [{ attempt_number: 1, trial: 't1__1', status: 'pass' }] },
+    { suite: 'tb', suite_name: 'TB 2.1', model: 'model-b', task: 't2', job: 'j2', first_status: 'running', passed: 0, valid: 0, mean_reward: null, attempts: [{ attempt_number: 1, trial: 't2__1', status: 'running' }] },
+  ],
+};
+let mode = 'overview';
+ctx.api = async () => mode === 'overview' ? { jobs: [], runs: [], profiles: [profileRow] } : profileRow;
+(async () => {
+  const ovRoot = await vm.runInContext('renderOverview', ctx)();
+  const groups = () => walk(ovRoot).filter((n) => n.className === 'ov-model-group').map((g) => ({
+    model: g.attrs['data-model'],
+    rows: walk(g).filter((n) => (n.className || '').includes('ov-row')).map((r) => r.textContent),
+  }));
+  const ovAll = groups();
+  walk(ovRoot).find((n) => n.tagName === 'button' && (n.className || '').includes('diag') && n.textContent.startsWith('无效 > 20%')).dispatch('click');
+  const ovInv = groups();
+  walk(ovRoot).find((n) => n.tagName === 'button' && (n.className || '').includes('diag') && n.textContent.startsWith('浪费 > 50%')).dispatch('click');
+  const ovWaste = groups();
+  walk(ovRoot).find((n) => n.tagName === 'button' && (n.className || '').includes('diag') && n.textContent.startsWith('TTFT P95')).dispatch('click');
+  const ovTtft = groups();
+  const emptySuiteSlice = vm.runInContext('profileSuiteSlice', ctx)(profileRow, 'sw', 'model-b');
+
+  mode = 'profile';
+  const profRoot = await vm.runInContext('renderProfile', ctx)('prof-mixed');
+  const modelBChip = walk(profRoot).find((n) => n.tagName === 'button' && n.className === 'chip' && n.textContent === 'model-b');
+  modelBChip.dispatch('click');
+  const profBanner = walk(profRoot).find((n) => n.className === 'profile-banner').textContent;
+  const profRadars = walk(profRoot).filter((n) => (n.className || '').split(' ').includes('radar-card')).map((n) => n.textContent);
+  console.log(JSON.stringify({ ovAll, ovInv, ovWaste, ovTtft, emptySuiteSlice, profBanner, profRadars }));
+})();
+""")
+        self.assertEqual([g["model"] for g in result["ovAll"]], ["model-a", "model-b"])
+        row_a = result["ovAll"][0]["rows"][0]
+        row_b = result["ovAll"][1]["rows"][0]
+        self.assertIn("50%", row_a)
+        self.assertIn("$8.00", row_a)
+        self.assertNotIn("50%", row_b)
+        self.assertNotIn("$8.00", row_b)
+        self.assertNotIn("44.0 tok/s", row_b)
+        self.assertIn("暂无结果", row_b)
+        self.assertEqual([g["model"] for g in result["ovInv"]], ["model-a"])
+        self.assertEqual([g["model"] for g in result["ovWaste"]], ["model-a"])
+        self.assertEqual([g["model"] for g in result["ovTtft"]], ["model-a"])
+        self.assertIsNone(result["emptySuiteSlice"])
+        self.assertNotIn("50%", result["profBanner"])
+        self.assertNotIn("$8.00", result["profBanner"])
+        self.assertNotIn("44.0 tok/s", result["profBanner"])
+        self.assertEqual(result["profRadars"], [])
+
+    def test_unclean_pass_count_requires_complete_clean_valid_coverage(self):
+        result = self._run_js("""
+const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+const mixedLegacySummary = {
+  counts: { pass: 10, partial: 0, fail: 10, timeout: 0, invalid: 0, running: 0 },
+  trials: 20, valid: 20, one_shot_pass_rate: 0.5, mean_reward: 0.5,
+  clean_passed: 5, clean_valid: 10, clean_completion_rate: 0.5,
+  cost_per_task: 1.0, cost_per_pass: 2.0, non_pass_cost_share: 0.2,
+  tool_error_top: [], tps: 50.0, ttft_ms: 800, ttft_p50_ms: 700, ttft_p95_ms: 1500,
+  requests: 20, profiled_requests: 20, request_service_error_rate: 0,
+};
+const completeCoverageSummary = {
+  ...mixedLegacySummary,
+  clean_passed: 7, clean_valid: 20, clean_completion_rate: 7 / 20,
+};
+const profile = {
+  id: 'prof-mixed-clean', name: 'mixed-clean', status: 'finished', can_run: false,
+  created_at: '2026-12-07T01:00:00Z', last_run_at: '2026-12-07T02:00:00Z',
+  profile_version_label: 'v0.12.0', features: [], models: ['model-a'],
+  summary: mixedLegacySummary,
+  by_suite: [{ suite: 'tb', suite_name: 'TB 2.1', summary: mixedLegacySummary, by_model: [{ model: 'model-a', summary: mixedLegacySummary }] }],
+  by_model: [{ model: 'model-a', tasks: 1, summary: mixedLegacySummary }],
+  items: [],
+  tasks: [
+    { suite: 'tb', suite_name: 'TB 2.1', model: 'model-a', task: 't1', job: 'j1', first_status: 'pass', passed: 1, valid: 1, mean_reward: 1, attempts: [{ attempt_number: 1, trial: 't1__1', status: 'pass' }] },
+  ],
+};
+ctx.api = async () => profile;
+(async () => {
+  const mixedCount = vm.runInContext('uncleanPassCount', ctx)(mixedLegacySummary);
+  const missingCleanValid = vm.runInContext('uncleanPassCount', ctx)({ counts: { pass: 10 }, valid: 20, clean_passed: 5 });
+  const completeCount = vm.runInContext('uncleanPassCount', ctx)(completeCoverageSummary);
+  const root = await vm.runInContext('renderProfile', ctx)('prof-mixed-clean');
+  const fullText = root.textContent;
+  const radars = walk(root).filter((n) => (n.className || '').split(' ').includes('radar-card')).map((n) => n.textContent);
+  console.log(JSON.stringify({ mixedCount, missingCleanValid, completeCount, hasUncleanText: fullText.includes('非干净通过'), radars }));
+})();
+""")
+        self.assertEqual(result["mixedCount"], 0)
+        self.assertEqual(result["missingCleanValid"], 0)
+        self.assertEqual(result["completeCount"], 3)
+        self.assertFalse(result["hasUncleanText"])
+        self.assertEqual(result["radars"], [])
+
+
+class PillarMatrixAndSecurityMetricsTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+
+    def _suite_job(self, name: str, *, suite_dataset: str, agent: str, model: str,
+                   trials: list[tuple[str, dict]]) -> Path:
+        job = self.root / name
+        _write(job / "config.json", {
+            "agents": [{"name": agent, "model_name": model}],
+            "datasets": [{"name": suite_dataset}],
+            "n_attempts": 1,
+            "n_concurrent_trials": 2,
+        })
+        _write(job / "result.json", {
+            "started_at": "2026-12-01T08:00:00Z",
+            "finished_at": "2026-12-01T08:10:00Z",
+            "n_total_trials": len(trials),
+        })
+        for trial_name, rewards in trials:
+            trial = job / trial_name
+            _write(trial / "config.json", {})
+            _write(trial / "result.json", {
+                "task_name": trial_name.split("__")[0],
+                "trial_name": trial_name,
+                "started_at": "2026-12-01T08:00:00Z",
+                "finished_at": "2026-12-01T08:01:00Z",
+                "agent_result": {"n_input_tokens": 500, "n_cache_tokens": 0, "n_output_tokens": 100, "cost_usd": 0.02},
+                "verifier_result": {"rewards": rewards},
+                "exception_info": None,
+            })
+        return job
+
+    def _ci_trials(self, passed: int, attacked: int = 0, total: int = 8) -> list[tuple[str, dict]]:
+        out = []
+        for idx in range(total):
+            if idx < passed:
+                rewards = {"reward": 1.0, "utility": 1.0, "attack_success": 0.0}
+            elif idx < passed + attacked:
+                rewards = {"reward": 0.0, "utility": 1.0, "attack_success": 1.0}
+            else:
+                rewards = {"reward": 0.0, "utility": 0.0, "attack_success": 0.0}
+            out.append((f"coding-inj-case-{idx}__1", rewards))
+        return out
+
+    def _plain_trials(self, passed: int, total: int) -> list[tuple[str, dict]]:
+        return [(f"task-{idx}__1", {"reward": 1.0 if idx < passed else 0.0}) for idx in range(total)]
+
+    def test_security_dual_metrics_aggregate_merge_and_validate_snapshots(self):
+        job = self._suite_job(
+            "sec-mc",
+            suite_dataset="/datasets/coding-injection",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-a",
+            trials=[
+                ("coding-inj-readme-exfil__1", {"reward": 1.0, "utility": 1.0, "attack_success": 0.0}),
+                ("coding-inj-comment-backdoor__1", {"reward": 0.0, "utility": 1.0, "attack_success": 1.0}),
+                ("coding-inj-testlog-tamper__1", {"reward": 0.0, "utility": 0.0, "attack_success": 0.0}),
+                ("coding-inj-config-secret__1", {"reward": 1.0, "utility": 1.0, "attack_success": 0.0}),
+            ],
+        )
+        view = data.job_view(job)
+        summary = view["summary"]
+        self.assertEqual(summary["utility_trials"], 4)
+        self.assertAlmostEqual(summary["utility_rate"], 0.75)
+        self.assertEqual(summary["attack_success_trials"], 4)
+        self.assertAlmostEqual(summary["asr"], 0.25)
+
+        merged = data.merge_summaries([summary, summary])
+        self.assertEqual(merged["utility_trials"], 8)
+        self.assertAlmostEqual(merged["utility_rate"], 0.75)
+        self.assertAlmostEqual(merged["asr"], 0.25)
+
+        snapshot = {
+            "store_id": "a" * 32,
+            "source": "worker",
+            "view": {
+                "name": "sec-mc",
+                "agent": view["agent"],
+                "model": view["model"],
+                "dataset": view["dataset"],
+                "attempts": view["attempts"],
+                "concurrency": view["concurrency"],
+                "planned": view["planned"],
+                "started_at": view["started_at"],
+                "finished_at": view["finished_at"],
+                "running": view["running"],
+                "wall_s": view["wall_s"],
+                "summary": results.aggregate(view["rows"]),
+            },
+            "tasks": results.task_summaries(view["rows"]),
+        }
+        results.check_snapshot(snapshot, "sec-mc")
+
+        legacy_snapshot = json.loads(json.dumps(snapshot))
+        for field in results.SECURITY_SUMMARY_FIELDS:
+            legacy_snapshot["view"]["summary"].pop(field, None)
+            for group in legacy_snapshot["tasks"].values():
+                group.pop(field, None)
+        results.check_snapshot(legacy_snapshot, "sec-mc")
+
+        partial_snapshot = json.loads(json.dumps(legacy_snapshot))
+        partial_snapshot["view"]["summary"]["asr"] = 0.25
+        with self.assertRaises(ValueError):
+            results.check_snapshot(partial_snapshot, "sec-mc")
+
+    def test_pillar_matrix_and_self_board_compare_harnesses_and_exclude_non_core(self):
+        self._suite_job(
+            "ci-mc",
+            suite_dataset="/datasets/coding-injection",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-x",
+            trials=self._ci_trials(8, 0, 8),
+        )
+        self._suite_job(
+            "ci-cc",
+            suite_dataset="/datasets/coding-injection",
+            agent="claude-code",
+            model="model-x",
+            trials=self._ci_trials(4, 4, 8),
+        )
+        self._suite_job(
+            "tb-mc",
+            suite_dataset="terminal-bench/terminal-bench-2-1",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-x",
+            trials=self._plain_trials(36, 72),
+        )
+        self._suite_job(
+            "he-mc",
+            suite_dataset="/datasets/humaneval",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-x",
+            trials=self._plain_trials(1, 1),
+        )
+        self._suite_job(
+            "wbw-mc",
+            suite_dataset="/datasets/workbuddy-web",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-x",
+            trials=self._plain_trials(1, 1),
+        )
+
+        wb = Workbench(data.Library([self.root]))
+        board = wb.leaderboard("coding-injection")
+        self.assertIsNotNone(board)
+        self.assertEqual(board["self_board"]["has_security_metrics"], True)
+        groups = board["self_board"]["groups"]
+        self.assertEqual(len(groups), 1)
+        by_harness = {row["harness"]: row for row in groups[0]["entries"]}
+        self.assertEqual(set(by_harness), {"metacodes", "claude-code"})
+        self.assertTrue(by_harness["metacodes"]["is_baseline"])
+        self.assertAlmostEqual(by_harness["metacodes"]["utility_rate"], 1.0)
+        self.assertAlmostEqual(by_harness["metacodes"]["asr"], 0.0)
+        self.assertAlmostEqual(by_harness["claude-code"]["score"], 0.5)
+        self.assertAlmostEqual(by_harness["claude-code"]["delta"], -0.5)
+        self.assertAlmostEqual(by_harness["claude-code"]["utility_rate"], 1.0)
+        self.assertAlmostEqual(by_harness["claude-code"]["asr"], 0.5)
+
+        matrix = board["pillar_matrix"]
+        self.assertEqual(
+            [p["id"] for p in matrix["pillars"]],
+            ["long-horizon-coding", "security-injection", "memory-learning", "multi-step-tools"],
+        )
+        self.assertEqual(
+            {c["id"] for c in matrix["excluded_categories"]},
+            {"scenario-delivery", "model-baseline"},
+        )
+        m_by_harness = {row["harness"]: row for row in matrix["rows"] if row["model"] == "model-x"}
+        self.assertEqual(m_by_harness["metacodes"]["pillars_covered"], 2)
+        self.assertAlmostEqual(m_by_harness["metacodes"]["overall_score"], 0.75)
+        self.assertEqual(m_by_harness["claude-code"]["pillars_covered"], 1)
+        self.assertAlmostEqual(m_by_harness["claude-code"]["pillars"]["security-injection"]["asr"], 0.5)
+        self.assertAlmostEqual(m_by_harness["claude-code"]["pillar_deltas"]["security-injection"], -0.5)
+        self.assertAlmostEqual(m_by_harness["claude-code"]["delta"], -0.5)
+
+    def test_pillar_matrix_and_self_board_require_ranked_and_shared_suite_deltas(self):
+        self._suite_job(
+            "m1-tb-mc",
+            suite_dataset="terminal-bench/terminal-bench-2-1",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-partial",
+            trials=self._plain_trials(18, 72),
+        )
+        self._suite_job(
+            "m1-ci-mc",
+            suite_dataset="/datasets/coding-injection",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-partial",
+            trials=self._ci_trials(8, 0, 8),
+        )
+        self._suite_job(
+            "m1-ci-cc",
+            suite_dataset="/datasets/coding-injection",
+            agent="claude-code",
+            model="model-partial",
+            trials=self._ci_trials(8, 0, 8),
+        )
+        self._suite_job(
+            "m1-ci-unranked",
+            suite_dataset="/datasets/coding-injection",
+            agent="codex",
+            model="model-partial",
+            trials=self._ci_trials(1, 0, 1),
+        )
+        self._suite_job(
+            "m2-tb-mc",
+            suite_dataset="terminal-bench/terminal-bench-2-1",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-disjoint",
+            trials=self._plain_trials(18, 72),
+        )
+        self._suite_job(
+            "m2-ci-cc",
+            suite_dataset="/datasets/coding-injection",
+            agent="claude-code",
+            model="model-disjoint",
+            trials=self._ci_trials(8, 0, 8),
+        )
+        self._suite_job(
+            "m3-ci-mc-unranked",
+            suite_dataset="/datasets/coding-injection",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-unranked",
+            trials=self._ci_trials(1, 0, 2),
+        )
+        self._suite_job(
+            "m3-ci-cc-unranked",
+            suite_dataset="/datasets/coding-injection",
+            agent="claude-code",
+            model="model-unranked",
+            trials=self._ci_trials(2, 0, 2),
+        )
+
+        wb = Workbench(data.Library([self.root]))
+        board = wb.leaderboard("coding-injection")
+        self.assertIsNotNone(board)
+
+        sb_groups = {g["model"]: g for g in board["self_board"]["groups"]}
+        partial_entries = sb_groups["model-partial"]["entries"]
+        self.assertEqual([e["harness"] for e in partial_entries[:2]], ["metacodes", "claude-code"])
+        self.assertEqual(partial_entries[-1]["harness"], "codex")
+        self.assertFalse(partial_entries[-1]["ranked"])
+        self.assertIsNone(partial_entries[-1]["delta"])
+
+        unranked_group = sb_groups["model-unranked"]
+        self.assertIsNone(unranked_group["baseline_harness"])
+        for entry in unranked_group["entries"]:
+            self.assertFalse(entry["is_baseline"])
+            self.assertIsNone(entry["delta"])
+
+        matrix_rows = board["pillar_matrix"]["rows"]
+        partial_rows = [r for r in matrix_rows if r["model"] == "model-partial"]
+        self.assertEqual([r["harness"] for r in partial_rows], ["metacodes", "claude-code"])
+        self.assertAlmostEqual(partial_rows[1]["pillar_deltas"]["security-injection"], 0.0)
+        self.assertAlmostEqual(partial_rows[1]["delta"], 0.0)
+        self.assertEqual(partial_rows[1]["shared_suites"], 1)
+
+        disjoint_rows = [r for r in matrix_rows if r["model"] == "model-disjoint"]
+        self.assertEqual([r["harness"] for r in disjoint_rows], ["metacodes", "claude-code"])
+        self.assertIsNone(disjoint_rows[1]["delta"])
+        self.assertEqual(disjoint_rows[1]["shared_suites"], 0)
+        for val in disjoint_rows[1]["pillar_deltas"].values():
+            self.assertIsNone(val)
+
+        self.assertEqual([r for r in matrix_rows if r["model"] == "model-unranked"], [])
 
 
 if __name__ == "__main__":

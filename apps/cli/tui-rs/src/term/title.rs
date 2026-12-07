@@ -1,0 +1,103 @@
+pub const MAX_TITLE_CHARS: usize = 240;
+pub const SAVE: &str = "\x1b[22;0t";
+pub const RESTORE: &str = "\x1b]0;\x07\x1b[23;0t";
+pub const DISABLE_ENV: &str = "METACODES_NO_TERMINAL_TITLE";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Idle,
+    Working,
+    ActionRequired,
+}
+
+pub fn enabled(tty: bool, disabled_by_env: bool) -> bool {
+    tty && !disabled_by_env
+}
+
+pub fn compose(dir: &str, phase: Phase) -> String {
+    match phase {
+        Phase::Idle => format!("{dir} — metacodes"),
+        Phase::Working => format!("✳ {dir} — working"),
+        Phase::ActionRequired => format!("● {dir} — needs input"),
+    }
+}
+
+pub fn dir_label(cwd: &str) -> &str {
+    if cwd.is_empty() {
+        return "metacodes";
+    }
+    let trimmed = cwd.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "/";
+    }
+    match trimmed.rfind('/') {
+        Some(i) => &trimmed[i + 1..],
+        None => trimmed,
+    }
+}
+
+fn is_title_whitespace(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x20 | 0x09 | 0x0A | 0x0D | 0x0B | 0x0C | 0x85 | 0xA0 | 0x1680 | 0x2000
+            ..=0x200A | 0x2028 | 0x2029 | 0x202F | 0x205F | 0x3000
+    )
+}
+
+fn is_disallowed(c: char) -> bool {
+    let cp = c as u32;
+    if cp < 0x20 || (0x7F..=0x9F).contains(&cp) {
+        return true;
+    }
+    matches!(
+        cp,
+        0x00AD
+            | 0x034F
+            | 0x061C
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0xFE00..=0xFE0F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x1BCA0..=0x1BCA3
+            | 0xE0100..=0xE01EF
+    )
+}
+
+pub fn sanitize(title: &str) -> String {
+    let mut out = String::new();
+    let mut chars = 0usize;
+    let mut pending_space = false;
+    for c in title.chars() {
+        if is_title_whitespace(c) {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if is_disallowed(c) {
+            continue;
+        }
+        if pending_space {
+            if MAX_TITLE_CHARS - chars > 1 {
+                out.push(' ');
+                chars += 1;
+            }
+            pending_space = false;
+        }
+        if chars >= MAX_TITLE_CHARS {
+            break;
+        }
+        out.push(c);
+        chars += 1;
+    }
+    out
+}
+
+pub fn sequence(title: &str) -> Option<String> {
+    let clean = sanitize(title);
+    if clean.is_empty() {
+        return None;
+    }
+    Some(format!("\x1b]0;{clean}\x07"))
+}

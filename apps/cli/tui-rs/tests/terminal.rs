@@ -1,0 +1,613 @@
+mod common;
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Duration;
+
+use common::Driver;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyModifiers;
+use crossterm::event::MouseButton;
+use crossterm::event::MouseEvent;
+use crossterm::event::MouseEventKind;
+use metacodes_tui::app::Effect;
+use metacodes_tui::app::Event;
+use metacodes_tui::app::terminal::EditOutcome;
+use metacodes_tui::app::terminal::EditTarget;
+use metacodes_tui::app::terminal::Selection;
+use metacodes_tui::term::clipboard;
+use metacodes_tui::term::clipboard::CopyNotice;
+use metacodes_tui::term::clipboard::TmuxClipboard;
+use metacodes_tui::term::env::KeyboardPolicy;
+use metacodes_tui::term::env::Multiplexer;
+use metacodes_tui::term::env::TerminalEnv;
+use metacodes_tui::term::probe;
+
+fn env_of(pairs: &[(&str, &str)]) -> TerminalEnv {
+    let map: HashMap<String, String> = pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let mut env = TerminalEnv::from_lookup(|name| map.get(name).cloned());
+    env.windows = false;
+    env
+}
+
+fn key(code: KeyCode) -> Event {
+    Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn ctrl(c: char) -> Event {
+    Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+}
+
+fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
+    Event::Mouse(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    })
+}
+
+#[test]
+fn keyboard_policy_follows_the_terminal_and_the_multiplexer() {
+    let p = |pairs: &[(&str, &str)]| env_of(pairs).keyboard_policy();
+    assert_eq!(p(&[("TERM", "xterm-256color")]), KeyboardPolicy::Probe);
+    assert_eq!(p(&[]), KeyboardPolicy::Disable);
+    assert_eq!(p(&[("TERM", "dumb")]), KeyboardPolicy::Disable);
+    assert_eq!(
+        p(&[("TERM", "tmux-256color"), ("TMUX", "/tmp/x,1,0")]),
+        KeyboardPolicy::Enable
+    );
+    assert_eq!(p(&[("TERM", "xterm-kitty")]), KeyboardPolicy::Enable);
+    assert_eq!(
+        p(&[("TERM", "xterm-kitty"), ("TERM_PROGRAM", "Apple_Terminal")]),
+        KeyboardPolicy::Enable
+    );
+    assert_eq!(p(&[("TERM", "xterm-ghostty")]), KeyboardPolicy::Enable);
+    for deny in ["Apple_Terminal", "vscode", "Hyper"] {
+        assert_eq!(
+            p(&[("TERM", "xterm-256color"), ("TERM_PROGRAM", deny)]),
+            KeyboardPolicy::Disable,
+            "{deny}"
+        );
+    }
+    for known in ["iTerm.app", "WezTerm", "ghostty", "WarpTerminal"] {
+        assert_eq!(
+            p(&[("TERM", "xterm-256color"), ("TERM_PROGRAM", known)]),
+            KeyboardPolicy::Enable,
+            "{known}"
+        );
+    }
+    assert_eq!(
+        p(&[("TERM", "xterm-256color"), ("LC_TERMINAL", "iTerm2")]),
+        KeyboardPolicy::Enable
+    );
+    assert_eq!(
+        p(&[("TERM", "screen-256color"), ("TERM_PROGRAM", "iTerm.app")]),
+        KeyboardPolicy::Disable
+    );
+    assert_eq!(
+        p(&[("TERM", "xterm-256color"), ("ZELLIJ", "0")]),
+        KeyboardPolicy::Disable
+    );
+    assert_eq!(
+        p(&[("TERM", "xterm-kitty"), ("STY", "1.pts")]),
+        KeyboardPolicy::Enable
+    );
+    assert_eq!(
+        p(&[
+            ("TERM", "xterm-kitty"),
+            ("METACODES_NO_KEYBOARD_ENHANCEMENT", "")
+        ]),
+        KeyboardPolicy::Disable
+    );
+    let mut windows = env_of(&[("TERM", "xterm-kitty")]);
+    windows.windows = true;
+    assert_eq!(windows.keyboard_policy(), KeyboardPolicy::Disable);
+}
+
+#[test]
+fn inside_tmux_shift_enter_is_not_promised_as_a_newline() {
+    let plain = env_of(&[("TERM", "xterm-kitty")]);
+    assert!(plain.shift_enter_newline(true));
+    assert!(!plain.shift_enter_newline(false));
+    let tmux = env_of(&[("TERM", "tmux-256color"), ("TMUX", "/tmp/t,1,0")]);
+    assert!(!tmux.shift_enter_newline(true));
+}
+
+#[test]
+fn multiplexer_layers_are_told_apart() {
+    let m = |pairs: &[(&str, &str)]| env_of(pairs).inner_multiplexer();
+    assert_eq!(m(&[("TERM", "xterm")]), Multiplexer::None);
+    assert_eq!(m(&[("TERM", "screen-256color")]), Multiplexer::GnuScreen);
+    assert_eq!(
+        m(&[("STY", "1.pts"), ("TERM", "xterm")]),
+        Multiplexer::GnuScreen
+    );
+    assert_eq!(
+        m(&[("TMUX", "x"), ("STY", "1"), ("TERM", "tmux-256color")]),
+        Multiplexer::Tmux
+    );
+    assert_eq!(
+        m(&[("ZELLIJ", "0"), ("TERM", "xterm")]),
+        Multiplexer::Zellij
+    );
+    assert_eq!(m(&[("TERM", "tmux-256color")]), Multiplexer::RemoteTmux);
+    assert_eq!(m(&[("TMUX", ""), ("TERM", "xterm")]), Multiplexer::None);
+}
+
+#[test]
+fn mouse_selection_is_off_under_gnu_screen_windows_and_the_env_switch() {
+    assert!(env_of(&[("TERM", "xterm")]).mouse_allowed());
+    assert!(!env_of(&[("TERM", "screen")]).mouse_allowed());
+    assert!(!env_of(&[("TERM", "xterm"), ("STY", "1.pts")]).mouse_allowed());
+    assert!(!env_of(&[("TERM", "xterm"), ("METACODES_NO_MOUSE", "")]).mouse_allowed());
+    let mut windows = env_of(&[("TERM", "xterm")]);
+    windows.windows = true;
+    assert!(!windows.mouse_allowed());
+}
+
+#[test]
+fn ssh_sessions_name_the_host_in_file_links_and_skip_the_native_clipboard() {
+    for var in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"] {
+        let env = env_of(&[(var, "1")]);
+        assert!(env.ssh, "{var}");
+        assert!(!env.copies_natively());
+        assert!(env.link_host().is_some_and(|h| !h.is_empty()));
+    }
+    let local = env_of(&[("SSH_TTY", "")]);
+    assert!(!local.ssh);
+    assert_eq!(local.link_host(), None);
+    assert_eq!(local.copies_natively(), cfg!(target_os = "macos"));
+    assert_eq!(
+        metacodes_tui::text::markdown::file_url_on(Some("box"), "/srv/a b.rs").as_deref(),
+        Some("file://box/srv/a%20b.rs")
+    );
+    assert_eq!(
+        metacodes_tui::text::markdown::file_url_on(None, "/srv/a.rs").as_deref(),
+        Some("file:///srv/a.rs")
+    );
+}
+
+#[test]
+fn probe_asks_everything_in_one_write_and_only_what_it_needs() {
+    let both = probe::Ask {
+        background: true,
+        kitty: true,
+    };
+    assert_eq!(both.query().as_deref(), Some("\x1b]11;?\x07\x1b[?u\x1b[c"));
+    let kitty = probe::Ask {
+        background: false,
+        kitty: true,
+    };
+    assert_eq!(kitty.query().as_deref(), Some("\x1b[?u\x1b[c"));
+    assert_eq!(probe::Ask::default().query(), None);
+}
+
+#[test]
+fn probe_answers_are_taken_out_and_typed_keys_kept() {
+    let a = probe::scan(b"h\x1b]11;rgb:ffff/ffff/ffff\x07i\x1b[?5u\x1b[?62;22c!");
+    assert_eq!(a.background, Some((255, 255, 255)));
+    assert_eq!(a.kitty_flags, Some(5));
+    assert!(a.done);
+    assert_eq!(a.typed, b"hi!");
+    let xtversion = probe::scan(b"a\x1bP>|kitty(0.51.1)\x1b\\b\x1bPq");
+    assert_eq!(xtversion.typed, b"ab\x1bPq");
+    let half = probe::scan(b"x\x1b]11;rgb:00");
+    assert!(!half.done);
+    assert_eq!(half.typed, b"x");
+    let arrow = probe::scan(b"\x1b[A\x1b[?1u");
+    assert_eq!(arrow.typed, b"\x1b[A");
+    assert_eq!(arrow.kitty_flags, Some(1));
+}
+
+#[test]
+fn startup_typing_becomes_text_and_the_settle_wait_follows_the_round_trip() {
+    assert_eq!(probe::startup_text(b"ab\rcd\x7fe\x1b[A\tz"), "ab\nce\tz");
+    assert_eq!(probe::startup_text("中文\r\n".as_bytes()), "中文\n");
+    assert_eq!(probe::settle_for(None), Duration::from_millis(50));
+    assert_eq!(
+        probe::settle_for(Some(Duration::from_millis(10))),
+        Duration::from_millis(50)
+    );
+    assert_eq!(
+        probe::settle_for(Some(Duration::from_millis(80))),
+        Duration::from_millis(160)
+    );
+    assert_eq!(
+        probe::settle_for(Some(Duration::from_secs(2))),
+        Duration::from_millis(500)
+    );
+}
+
+#[test]
+fn copy_sends_osc52_and_the_notice_says_where_it_went() {
+    assert_eq!(clipboard::base64(b""), "");
+    assert_eq!(clipboard::base64(b"f"), "Zg==");
+    assert_eq!(clipboard::base64(b"fo"), "Zm8=");
+    assert_eq!(clipboard::base64(b"foo"), "Zm9v");
+    assert_eq!(clipboard::base64("中".as_bytes()), "5Lit");
+    assert_eq!(clipboard::osc52("hi"), "\x1b]52;c;aGk=\x07");
+    assert_eq!(clipboard::tmux_clipboard("on\n"), TmuxClipboard::PassesOn);
+    assert_eq!(
+        clipboard::tmux_clipboard("external\n"),
+        TmuxClipboard::Drops
+    );
+    assert_eq!(clipboard::tmux_clipboard("off"), TmuxClipboard::Drops);
+    assert_eq!(clipboard::tmux_clipboard(""), TmuxClipboard::Unknown);
+    assert_eq!(
+        clipboard::tmux_clipboard("invalid option: set-clipboard"),
+        TmuxClipboard::Unknown
+    );
+    assert_eq!(
+        clipboard::notice_for(true, TmuxClipboard::Drops),
+        CopyNotice::SystemClipboard
+    );
+    assert_eq!(
+        clipboard::notice_for(false, TmuxClipboard::Unknown),
+        CopyNotice::TerminalClipboard
+    );
+    assert_eq!(
+        clipboard::notice_for(false, TmuxClipboard::Drops),
+        CopyNotice::TmuxDropped
+    );
+    assert_eq!(CopyNotice::SystemClipboard.text(), "Copied to clipboard");
+    assert_eq!(
+        CopyNotice::TerminalClipboard.text(),
+        "Sent to the terminal's clipboard"
+    );
+    assert_eq!(
+        CopyNotice::TmuxDropped.text(),
+        "tmux did not pass it on: set-clipboard on"
+    );
+    assert!(clipboard::pipe_to(Path::new("/usr/bin/true"), "x"));
+    assert!(!clipboard::pipe_to(Path::new("/usr/bin/false"), "x"));
+    assert!(!clipboard::pipe_to(Path::new("/no/such/pbcopy"), "x"));
+    let mut out = Vec::new();
+    let notice = clipboard::copy("hi", &env_of(&[("SSH_TTY", "/dev/x")]), &mut out);
+    assert_eq!(out, b"\x1b]52;c;aGk=\x07");
+    assert_eq!(notice, CopyNotice::TerminalClipboard);
+}
+
+#[test]
+fn selection_reads_the_drawn_cells_across_rows_and_wide_characters() {
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    let mut buf = Buffer::empty(Rect::new(0, 0, 12, 3));
+    buf.set_string(0, 0, "hello world", ratatui::style::Style::default());
+    buf.set_string(0, 1, "中文 text", ratatui::style::Style::default());
+    buf.set_string(0, 2, "last", ratatui::style::Style::default());
+    let sel = Selection {
+        anchor: (6, 0),
+        focus: (5, 1),
+    };
+    assert_eq!(
+        metacodes_tui::app::terminal::selected_text(&buf, &sel, &[]),
+        "world\n中文 t"
+    );
+    let back = Selection {
+        anchor: (3, 2),
+        focus: (0, 1),
+    };
+    assert_eq!(back.ordered(), ((0, 1), (3, 2)));
+    assert!(back.contains(11, 1) && back.contains(0, 2) && !back.contains(4, 2));
+    assert_eq!(
+        metacodes_tui::app::terminal::selected_text(&buf, &back, &[]),
+        "中文 text\nlast"
+    );
+}
+
+fn drawn(d: &Driver) -> ratatui::buffer::Buffer {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut term = Terminal::new(TestBackend::new(d.state.width, d.state.height)).unwrap();
+    term.draw(|f| metacodes_tui::view::render(&d.state, f))
+        .unwrap();
+    term.backend().buffer().clone()
+}
+
+fn find_cell(buf: &ratatui::buffer::Buffer, word: &str) -> (u16, u16) {
+    let area = buf.area;
+    for y in area.top()..area.bottom() {
+        let row: String = (0..area.width).map(|x| buf[(x, y)].symbol()).collect();
+        if let Some(at) = row.find(word) {
+            return (row[..at].chars().count() as u16, y);
+        }
+    }
+    panic!("{word} not drawn")
+}
+
+#[test]
+fn a_selection_over_a_soft_wrap_copies_the_line_without_the_break() {
+    let text = "alpha beta gamma delta epsilon zeta eta theta";
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new(
+        &format!("await-input\nassistant {text}\nend\n"),
+        22,
+        24,
+        dir.path(),
+    );
+    d.event(Event::Paste("go".into()));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    d.advance(4);
+    let buf = drawn(&d);
+    let joints = metacodes_tui::view::soft_wraps(&d.state);
+    let start = find_cell(&buf, "alpha");
+    let end = find_cell(&buf, "theta");
+    assert!(
+        end.1 >= start.1 + 2,
+        "wrapped over three rows: {:?}",
+        d.rows()
+    );
+    let sel = Selection {
+        anchor: start,
+        focus: (end.0 + 4, end.1),
+    };
+    assert_eq!(
+        metacodes_tui::app::terminal::selected_text(&buf, &sel, &joints),
+        text
+    );
+    assert_eq!(
+        metacodes_tui::app::terminal::selected_text(&buf, &sel, &[])
+            .matches('\n')
+            .count(),
+        (end.1 - start.1) as usize,
+        "without the joints every row break is a newline"
+    );
+}
+
+#[test]
+fn ctrl_z_suspends_in_both_phases() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("await-input\nassistant hi\nend\n", 80, 24, dir.path());
+    d.event(ctrl('z'));
+    assert_eq!(d.terminal, vec![Effect::Suspend]);
+    d.event(Event::Paste("go".into()));
+    d.event(key(KeyCode::Enter));
+    assert!(d.state.is_generating());
+    d.event(ctrl('z'));
+    assert_eq!(d.terminal, vec![Effect::Suspend, Effect::Suspend]);
+}
+
+#[test]
+fn ctrl_g_hands_the_draft_to_the_editor_and_takes_the_text_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("await-input\nassistant hi\nend\n", 80, 24, dir.path());
+    d.event(Event::Paste("draft".into()));
+    d.event(ctrl('g'));
+    assert_eq!(
+        d.terminal,
+        vec![Effect::ExternalEdit {
+            target: EditTarget::Draft,
+            text: "draft".into()
+        }]
+    );
+    d.event(Event::Edited {
+        target: EditTarget::Draft,
+        outcome: EditOutcome::Text("line one\nline two".into()),
+    });
+    assert_eq!(d.state.composer.text(), "line one\nline two");
+    d.event(Event::Edited {
+        target: EditTarget::Draft,
+        outcome: EditOutcome::NoEditor,
+    });
+    assert_eq!(d.state.composer.text(), "line one\nline two");
+    d.event(key(KeyCode::Enter));
+    assert!(d.state.is_generating());
+    d.terminal.clear();
+    d.event(ctrl('g'));
+    assert!(
+        d.terminal.is_empty(),
+        "Ctrl+G does nothing while generating"
+    );
+}
+
+const PREVIEW: &str = r#"ask [{"question":"Pick a layout","header":"Layout","multi":false,"options":[{"label":"Grid","description":"","preview":"a\nb"},{"label":"List","description":"","preview":""}]}]"#;
+
+#[test]
+fn ctrl_g_in_a_note_edits_it_in_the_editor_and_keeps_the_first_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new(&format!("user q\n{PREVIEW}\nend\n"), 80, 24, dir.path());
+    d.advance(2);
+    d.event(ctrl('g'));
+    assert!(
+        d.terminal.is_empty(),
+        "outside a note Ctrl+G is not the editor"
+    );
+    d.event(key(KeyCode::Char('n')));
+    d.event(key(KeyCode::Char('x')));
+    d.event(ctrl('g'));
+    assert_eq!(
+        d.terminal,
+        vec![Effect::ExternalEdit {
+            target: EditTarget::Note,
+            text: "x".into()
+        }]
+    );
+    d.event(Event::Edited {
+        target: EditTarget::Note,
+        outcome: EditOutcome::Text("roomy grid\nignored".into()),
+    });
+    let lines: Vec<String> = metacodes_tui::view::dialog::lines(&d.state, 80)
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+        .collect();
+    assert!(lines.iter().any(|l| l.contains("roomy grid")), "{lines:#?}");
+    assert!(!lines.iter().any(|l| l.contains("ignored")));
+}
+
+#[test]
+fn memory_edit_reports_what_the_editor_did() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("await-input\nend\n", 80, 24, dir.path());
+    let path = dir.path().join("CLAUDE.md");
+    d.event(Event::Edited {
+        target: EditTarget::Memory(path.clone()),
+        outcome: EditOutcome::Status(0),
+    });
+    d.event(Event::Edited {
+        target: EditTarget::Memory(path.clone()),
+        outcome: EditOutcome::Status(256),
+    });
+    let text: String = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .map(|c| format!("{}\n", c.text))
+        .collect();
+    assert!(
+        text.contains(&format!(
+            "edited {} (restart or /model to reload into context)",
+            path.display()
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "editor exited non-zero (rc=256); file is at:\n  {}",
+            path.display()
+        )),
+        "{text}"
+    );
+}
+
+#[test]
+fn mouse_events_do_nothing_unless_the_mouse_is_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new(&common::stream_script(80), 80, 24, dir.path());
+    d.advance(200);
+    d.event(mouse(MouseEventKind::ScrollUp, 5, 5));
+    assert!(d.state.transcript.is_following());
+    d.event(mouse(MouseEventKind::Down(MouseButton::Left), 1, 1));
+    assert!(d.state.selection.is_none());
+    assert!(d.terminal.is_empty());
+}
+
+#[test]
+fn wheel_scrolls_one_line_per_notch_and_a_drag_copies_on_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new(
+        &format!("{}end\n", common::stream_script(80)),
+        80,
+        24,
+        dir.path(),
+    );
+    d.state.mouse = true;
+    d.advance(200);
+    let body = metacodes_tui::view::layout(&d.state).transcript.height as usize;
+    let before = d.rows();
+    d.event(mouse(MouseEventKind::ScrollUp, 5, 5));
+    assert!(!d.state.transcript.is_following());
+    let after = d.rows();
+    assert_eq!(
+        after[1..body],
+        before[..body - 1],
+        "one notch moves the text down exactly one row"
+    );
+    assert_ne!(after[0], before[0]);
+    d.event(mouse(MouseEventKind::ScrollUp, 5, 5));
+    let twice = d.rows();
+    assert_eq!(twice[2..body], before[..body - 2]);
+    d.event(mouse(MouseEventKind::ScrollDown, 5, 5));
+    assert_eq!(d.rows()[..body], after[..body]);
+    d.event(mouse(MouseEventKind::ScrollDown, 5, 5));
+    assert!(d.state.transcript.is_following());
+    d.event(mouse(MouseEventKind::Down(MouseButton::Left), 2, 1));
+    d.event(mouse(MouseEventKind::Drag(MouseButton::Left), 9, 2));
+    assert_eq!(
+        d.state.selection,
+        Some(Selection {
+            anchor: (2, 1),
+            focus: (9, 2)
+        })
+    );
+    d.event(mouse(MouseEventKind::Up(MouseButton::Left), 10, 2));
+    assert_eq!(
+        d.terminal,
+        vec![Effect::CopySelection(Selection {
+            anchor: (2, 1),
+            focus: (10, 2)
+        })]
+    );
+    assert!(d.state.selection.is_none());
+    d.event(mouse(MouseEventKind::Down(MouseButton::Left), 4, 4));
+    d.event(mouse(MouseEventKind::Up(MouseButton::Left), 4, 4));
+    assert_eq!(d.terminal.len(), 1, "a click without a drag copies nothing");
+    d.event(Event::Copied(Some(CopyNotice::SystemClipboard)));
+    assert_eq!(d.state.above_box_notice(), Some("Copied to clipboard"));
+    d.event(key(KeyCode::Char('a')));
+    assert_eq!(d.state.above_box_notice(), None);
+}
+
+#[test]
+fn an_empty_visual_falls_back_to_editor() {
+    use metacodes_tui::app::terminal::editor_from;
+    let s = |v: &str| Some(v.to_string());
+    assert_eq!(editor_from(s("code -w"), s("vi")), s("code -w"));
+    assert_eq!(editor_from(s(""), s("vi")), s("vi"));
+    assert_eq!(editor_from(None, s("vi")), s("vi"));
+    assert_eq!(editor_from(s(""), s("")), None);
+    assert_eq!(editor_from(None, None), None);
+}
+
+#[test]
+fn a_sign_in_address_wider_than_the_screen_is_shown_whole_and_copies_as_one_line() {
+    use metacodes_tui::kernel::Slot;
+    let url = format!(
+        "https://sign-in.example/oauth/authorize?response_type=code&client_id=metacodes&state={}",
+        "s".repeat(90)
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 60, 30, dir.path());
+    d.kernel.json.insert(
+        Slot::AuthStatus,
+        Ok(r#"{"metask":{"session":null},"providers":[]}"#.into()),
+    );
+    d.kernel.json.insert(Slot::LoginBegin, Ok("{}".into()));
+    d.event(Event::Paste("/login metask".into()));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    d.kernel.json.insert(
+        Slot::LoginPoll,
+        Ok(serde_json::json!({
+            "state": "running",
+            "transcript": format!("Open this URL to authenticate:\n{url}\n"),
+            "accepts_pasted_address": true,
+        })
+        .to_string()),
+    );
+    d.event(Event::Tick);
+    let buf = drawn(&d);
+    let start = find_cell(&buf, "https://sign-in");
+    assert_eq!(start.0, 0);
+    let pieces = url.len().div_ceil(60);
+    let shown: String = (0..pieces as u16)
+        .map(|r| {
+            (0..60)
+                .map(|x| {
+                    metacodes_tui::term::backend::visible_symbol(buf[(x, start.1 + r)].symbol())
+                })
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(shown, url, "the whole address is on screen");
+    let joints = metacodes_tui::view::soft_wraps(&d.state);
+    let sel = Selection {
+        anchor: start,
+        focus: (((url.len() - 1) % 60) as u16, start.1 + pieces as u16 - 1),
+    };
+    assert_eq!(
+        metacodes_tui::app::terminal::selected_text(&buf, &sel, &joints),
+        url
+    );
+}

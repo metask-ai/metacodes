@@ -1631,6 +1631,17 @@ pub fn build(b: *std.Build) void {
         )).step);
     }
 
+    const tui_bin = b.option([]const u8, "tui-bin", "A built bin/metacodes-tui to install beside bin/metacodes (cargo build --release --features kernel in apps/cli/tui-rs)");
+    const tui_notices = b.option([]const u8, "tui-notices", "Its third-party notices (apps/cli/tui-rs/scripts/notices.py), installed as share/licenses/metacodes-tui-NOTICES.md");
+    if (tui_bin != null and tui_notices != null) {
+        const install_tui = b.addInstallFileWithDir(.{ .cwd_relative = tui_bin.? }, .bin, if (target.result.os.tag == .windows) "metacodes-tui.exe" else "metacodes-tui");
+        const install_tui_notices = b.addInstallFileWithDir(.{ .cwd_relative = tui_notices.? }, .{ .custom = "share/licenses" }, "metacodes-tui-NOTICES.md");
+        b.getInstallStep().dependOn(&install_tui.step);
+        b.getInstallStep().dependOn(&install_tui_notices.step);
+    } else if (tui_bin != null or tui_notices != null) {
+        b.getInstallStep().dependOn(&b.addFail("-Dtui-bin and -Dtui-notices go together: the interface ships with its notices").step);
+    }
+
     const busybox_bundle = busyboxBundleInfo(b, target.result);
     if (busybox_bundle.sha256 != null) {
         const stage_busybox = b.addSystemCommand(&.{

@@ -1,0 +1,1094 @@
+use std::time::Duration;
+
+use super::CoreEvent;
+use super::Kernel;
+use super::KernelMsg;
+use super::KernelSink;
+use super::RunEnd;
+use super::RunOutcome;
+use super::ScriptAction;
+use super::SessionInfo;
+use super::StopReason;
+use super::UiRequest;
+use super::UiResponse;
+use super::event::AskQuestion;
+use super::event::Disposition;
+use super::event::InputAdopted;
+use super::event::PermissionChoice;
+use super::event::PermissionRequest;
+use super::event::PermissionTool;
+use super::event::Segment;
+use super::event::SegmentEnd;
+use super::event::ToolResult;
+use super::event::ToolStart;
+use super::event::Usage;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pace {
+    Manual,
+    Instant,
+    Auto(Duration),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    User(String),
+    Segment(String),
+    Stream(String),
+    Think(String),
+    Tool {
+        name: String,
+        input: String,
+    },
+    Result {
+        content: String,
+        is_error: bool,
+    },
+    Usage {
+        input: u64,
+        output: u64,
+    },
+    Permission {
+        tool: String,
+        args: String,
+        hard: bool,
+    },
+    Ask(Vec<AskQuestion>),
+    AwaitInput,
+    Adopt,
+    End {
+        outcome: RunOutcome,
+        error: Option<String>,
+        stop: Option<StopReason>,
+        turns: u32,
+        tool_calls: u32,
+    },
+    Notice(String),
+    Tasks(String),
+    Event(CoreEvent),
+    Stderr(String),
+    Panic,
+}
+
+#[derive(Debug, Clone)]
+pub struct Script {
+    pub steps: Vec<Step>,
+    pub pace: Option<Pace>,
+    pub cycle: bool,
+    pub startup: Option<Duration>,
+}
+
+impl Script {
+    pub fn parse(source: &str) -> Result<Self, String> {
+        let mut steps = Vec::new();
+        let mut pace = None;
+        let mut startup = None;
+        for (no, raw) in source.lines().enumerate() {
+            let line = raw.trim_end_matches('\r');
+            if line.trim().is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+            let err = |msg: &str| format!("line {}: {msg}", no + 1);
+            let step = match word {
+                "pace" => {
+                    pace = Some(parse_pace(rest).ok_or_else(|| err("bad pace"))?);
+                    continue;
+                }
+                "startup" => {
+                    let ms = rest.trim().parse().map_err(|_| err("bad startup"))?;
+                    startup = Some(Duration::from_millis(ms));
+                    continue;
+                }
+                "user" => Step::User(unescape(rest)),
+                "assistant" | "code" | "table" => Step::Segment(unescape(rest)),
+                "stream" => Step::Stream(unescape(rest)),
+                "think" => Step::Think(unescape(rest)),
+                "tool" => {
+                    let (name, input) = rest.split_once(' ').unwrap_or((rest, ""));
+                    Step::Tool {
+                        name: name.to_string(),
+                        input: unescape(input),
+                    }
+                }
+                "result" => Step::Result {
+                    content: unescape(rest),
+                    is_error: false,
+                },
+                "error" => Step::Result {
+                    content: unescape(rest),
+                    is_error: true,
+                },
+                "usage" => {
+                    let mut it = rest.split_whitespace().map(str::parse::<u64>);
+                    match (it.next(), it.next()) {
+                        (Some(Ok(input)), Some(Ok(output))) => Step::Usage { input, output },
+                        _ => return Err(err("usage needs two numbers")),
+                    }
+                }
+                "permission" | "permission-hard" => {
+                    let (tool, args) = rest.split_once(' ').unwrap_or((rest, ""));
+                    Step::Permission {
+                        tool: tool.to_string(),
+                        args: unescape(args),
+                        hard: word == "permission-hard",
+                    }
+                }
+                "ask" => Step::Ask(
+                    serde_json::from_str(rest).map_err(|e| err(&format!("bad ask json: {e}")))?,
+                ),
+                "await-input" => Step::AwaitInput,
+                "end" => {
+                    let (kind, msg) = rest.split_once(' ').unwrap_or((rest, ""));
+                    let mut nums = msg.split_whitespace().map(str::parse::<u32>);
+                    let turns = nums.next().and_then(Result::ok).unwrap_or(0);
+                    let tool_calls = nums.next().and_then(Result::ok).unwrap_or(0);
+                    let stop = match kind {
+                        "max_turns" => Some(StopReason::MaxTurns),
+                        "tool_error" => Some(StopReason::ToolError),
+                        "api_error" => Some(StopReason::ApiError),
+                        "tool_loop" => Some(StopReason::ToolLoop),
+                        "budget" => Some(StopReason::Budget),
+                        "stopped_aborted" => Some(StopReason::Aborted),
+                        _ => None,
+                    };
+                    let outcome = match kind {
+                        "" | "completed" => RunOutcome::Completed,
+                        "aborted" => RunOutcome::Aborted,
+                        "failed" => RunOutcome::Failed,
+                        _ if stop.is_some() => RunOutcome::Completed,
+                        _ => return Err(err("bad end")),
+                    };
+                    Step::End {
+                        outcome,
+                        error: (stop.is_none() && !msg.is_empty()).then(|| unescape(msg)),
+                        stop,
+                        turns,
+                        tool_calls,
+                    }
+                }
+                "notice" => Step::Notice(unescape(rest)),
+                "adopt" => Step::Adopt,
+                "tasks" => Step::Tasks(rest.to_string()),
+                "event" => Step::Event(CoreEvent::decode(rest).map_err(|e| err(&e))?),
+                "stderr" => Step::Stderr(unescape(rest)),
+                "panic" => Step::Panic,
+                other => return Err(err(&format!("unknown step `{other}`"))),
+            };
+            steps.push(step);
+        }
+        Ok(Self {
+            steps,
+            pace,
+            cycle: false,
+            startup,
+        })
+    }
+
+    pub fn builtin() -> Self {
+        let mut script = Self::parse(BUILTIN).unwrap_or(Self {
+            steps: Vec::new(),
+            pace: None,
+            cycle: false,
+            startup: None,
+        });
+        script.cycle = true;
+        script
+    }
+}
+
+fn parse_pace(text: &str) -> Option<Pace> {
+    let mut it = text.split_whitespace();
+    match it.next()? {
+        "manual" => Some(Pace::Manual),
+        "instant" => Some(Pace::Instant),
+        "auto" => Some(Pace::Auto(Duration::from_millis(it.next()?.parse().ok()?))),
+        _ => None,
+    }
+}
+
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('s') => out.push(' '),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Blocked {
+    No,
+    Input,
+    Answer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FakeListing {
+    NoKey,
+    Refused(String),
+    Held,
+    Answer(Result<usize, crate::route::openrouter_listing::Failure>),
+}
+
+pub struct FakeKernel {
+    script: Script,
+    next: usize,
+    sink: KernelSink,
+    pace: Pace,
+    run_active: bool,
+    blocked: Blocked,
+    segment: Option<Segment>,
+    segment_bytes: u64,
+    next_segment: u32,
+    tool_ids: u32,
+    last_tool: Option<ToolStart>,
+    steps_run: usize,
+    pending_request: Option<PermissionRequest>,
+    pub inputs: Vec<String>,
+    tasks_json: Option<String>,
+    pub answers: Vec<UiResponse>,
+    pub submitted: Vec<(u64, String)>,
+    pub shell: Vec<String>,
+    pub modes: Vec<String>,
+    pub rule_updates: Vec<super::PermissionRules>,
+    pub agent_outputs: std::collections::HashMap<String, String>,
+    pub cancelled: Vec<String>,
+    pub background_shells: usize,
+    pub due: Vec<String>,
+    pub refreshes: usize,
+    pub unbound_marks: Vec<String>,
+    pub refreshed_offers: Option<String>,
+    pub listing: FakeListing,
+    pub listing_fresh: bool,
+    pub listing_asks: Vec<crate::route::openrouter_listing::When>,
+    pub listed_offers: Option<String>,
+    pub offers: Option<String>,
+    pub readiness: super::ReadinessCheck,
+    pub offers_error: String,
+    pub refuse_run: Option<String>,
+    pub refuse_new_session: Option<String>,
+    pub refuse_cancel: Option<String>,
+    pub refuse_agent_output: Option<String>,
+    pub banner_alerts: Vec<String>,
+    pub preset: Option<String>,
+    pub config_problems: super::ConfigProblems,
+    pub offer_in_use: Option<String>,
+    pub selections: Vec<crate::app::model_picker::Commit>,
+    pub restore_offer: Option<String>,
+    pub runs_finished: usize,
+    pub refuse_selection: Option<String>,
+    pub unbound: Option<String>,
+    pub rebinds: Vec<(String, Option<String>, Option<String>)>,
+    pub refuse_rebind: Option<String>,
+    pub refuse_adopt: Option<String>,
+    next_input_id: u64,
+    adopted: u64,
+    pub history: Vec<super::event::SavedMessage>,
+    pub calls: Vec<super::Call>,
+    pub sessions_json: Option<String>,
+    pub saved_sessions: std::collections::HashMap<String, Vec<super::event::SavedMessage>>,
+    pub compact_report: Option<super::CompactReport>,
+    pub goal: Option<serde_json::Value>,
+    pub state_root: Option<std::path::PathBuf>,
+    pub json: std::collections::HashMap<super::Slot, Result<String, String>>,
+    pub json_queue:
+        std::collections::HashMap<super::Slot, std::collections::VecDeque<Result<String, String>>>,
+}
+
+impl FakeKernel {
+    pub fn new(script: Script, pace: Pace, sink: KernelSink) -> Self {
+        let mut kernel = Self {
+            script,
+            next: 0,
+            sink,
+            pace,
+            run_active: false,
+            blocked: Blocked::No,
+            segment: None,
+            segment_bytes: 0,
+            next_segment: 0,
+            tool_ids: 0,
+            last_tool: None,
+            steps_run: 0,
+            pending_request: None,
+            inputs: Vec::new(),
+            tasks_json: None,
+            answers: Vec::new(),
+            submitted: Vec::new(),
+            shell: Vec::new(),
+            modes: Vec::new(),
+            rule_updates: Vec::new(),
+            agent_outputs: std::collections::HashMap::new(),
+            cancelled: Vec::new(),
+            background_shells: 0,
+            due: Vec::new(),
+            refreshes: 0,
+            unbound_marks: Vec::new(),
+            refreshed_offers: None,
+            listing: FakeListing::NoKey,
+            listing_fresh: false,
+            listing_asks: Vec::new(),
+            listed_offers: None,
+            offers: None,
+            readiness: super::ReadinessCheck::Unsupported,
+            offers_error: "Unsupported".to_string(),
+            refuse_run: None,
+            refuse_new_session: None,
+            refuse_cancel: None,
+            refuse_agent_output: None,
+            banner_alerts: Vec::new(),
+            preset: None,
+            config_problems: super::ConfigProblems::default(),
+            offer_in_use: None,
+            selections: Vec::new(),
+            restore_offer: None,
+            runs_finished: 0,
+            refuse_selection: None,
+            unbound: None,
+            rebinds: Vec::new(),
+            refuse_rebind: None,
+            refuse_adopt: None,
+            next_input_id: 1,
+            adopted: 0,
+            history: Vec::new(),
+            calls: Vec::new(),
+            sessions_json: None,
+            saved_sessions: std::collections::HashMap::new(),
+            compact_report: None,
+            goal: None,
+            state_root: None,
+            json: std::collections::HashMap::new(),
+            json_queue: std::collections::HashMap::new(),
+        };
+        if kernel.pace == Pace::Instant {
+            kernel.run_until_blocked();
+        }
+        kernel
+    }
+
+    pub fn pace(&self) -> Pace {
+        self.pace
+    }
+
+    fn send(&self, msg: KernelMsg) {
+        (self.sink)(msg);
+    }
+
+    fn remaining(&self) -> bool {
+        self.next < self.script.steps.len() || (self.script.cycle && !self.script.steps.is_empty())
+    }
+
+    fn run_until_blocked(&mut self) {
+        let mut budget = 10_000;
+        while budget > 0 && self.step() {
+            budget -= 1;
+        }
+    }
+
+    fn close_segment(&mut self, disposition: Disposition) {
+        if let Some(seg) = self.segment.take() {
+            self.send(KernelMsg::Event(CoreEvent::OutputSegmentEnd(SegmentEnd {
+                index: seg.index,
+                turn: seg.turn,
+                group: seg.group,
+                disposition,
+                bytes: self.segment_bytes,
+            })));
+        }
+    }
+
+    fn open_segment(&mut self) {
+        let seg = Segment {
+            index: self.next_segment,
+            turn: 1,
+            group: self.next_segment,
+        };
+        self.next_segment += 1;
+        self.segment = Some(seg);
+        self.segment_bytes = 0;
+        self.send(KernelMsg::Event(CoreEvent::OutputSegmentBegin(seg)));
+    }
+
+    fn record(&mut self, role: &str, block: super::event::SavedBlock) {
+        let joins = self.history.last().is_some_and(|m| {
+            m.role == role
+                && (role == "assistant"
+                    || (block.kind == "tool_result"
+                        && m.blocks.iter().all(|b| b.kind == "tool_result")))
+        });
+        if joins {
+            let last = self.history.last_mut().expect("last");
+            if block.kind == "text"
+                && let Some(prev) = last.blocks.last_mut()
+                && prev.kind == "text"
+            {
+                prev.text.push_str(&block.text);
+                return;
+            }
+            last.blocks.push(block);
+            return;
+        }
+        self.history.push(super::event::SavedMessage {
+            index: self.history.len(),
+            role: role.to_string(),
+            origin: "participant".to_string(),
+            blocks: vec![block],
+        });
+    }
+
+    fn record_text(&mut self, role: &str, text: &str) {
+        self.record(
+            role,
+            super::event::SavedBlock {
+                kind: "text".into(),
+                text: text.to_string(),
+                ..Default::default()
+            },
+        );
+    }
+
+    fn goal_json(&self) -> String {
+        serde_json::json!({ "goal": self.goal.clone() }).to_string()
+    }
+
+    fn goal_call(&mut self, call: &super::GoalCall) -> Result<super::Reply, String> {
+        use super::GoalAction;
+        use super::GoalCall;
+        match call {
+            GoalCall::Get => {}
+            GoalCall::Set(objective) => {
+                let objective = objective.trim();
+                if objective.is_empty() {
+                    return Err("InvalidArgument: EmptyObjective".into());
+                }
+                self.goal = Some(serde_json::json!({
+                    "id": "0123456789abcdef01234567",
+                    "objective": objective,
+                    "status": "active",
+                    "token_budget": null,
+                    "tokens_used": 0,
+                    "time_used_ms": 0,
+                }));
+            }
+            GoalCall::Clear => self.goal = None,
+            GoalCall::Edit(_) | GoalCall::Budget(_) | GoalCall::Action(_) => {
+                let Some(goal) = self.goal.as_mut() else {
+                    return Err("GoalConflict: NoGoal".into());
+                };
+                match call {
+                    GoalCall::Edit(text) => goal["objective"] = text.trim().into(),
+                    GoalCall::Budget(budget) => {
+                        goal["token_budget"] = match budget {
+                            Some(b) if *b > 0 => (*b).into(),
+                            _ => serde_json::Value::Null,
+                        }
+                    }
+                    GoalCall::Action(action) => {
+                        let status = goal["status"].as_str().unwrap_or("").to_string();
+                        goal["status"] = match action {
+                            GoalAction::Pause if status == "active" || status == "paused" => {
+                                "paused".into()
+                            }
+                            GoalAction::Pause => return Err("GoalConflict: GoalNotActive".into()),
+                            GoalAction::Activate => "active".into(),
+                            GoalAction::Complete => "complete".into(),
+                            GoalAction::Block if status == "complete" => {
+                                return Err("GoalConflict: GoalComplete".into());
+                            }
+                            GoalAction::Block => "blocked".into(),
+                        };
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(super::Reply::Json(self.goal_json()))
+    }
+
+    fn text(&mut self, text: String) {
+        self.record_text("assistant", &text);
+        self.segment_bytes += text.len() as u64;
+        self.send(KernelMsg::Event(CoreEvent::TextChunk(text)));
+    }
+
+    fn step(&mut self) -> bool {
+        if self.blocked != Blocked::No {
+            return false;
+        }
+        if self.next >= self.script.steps.len() {
+            if !self.script.cycle || self.script.steps.is_empty() {
+                return false;
+            }
+            self.next = 0;
+        }
+        let step = self.script.steps[self.next].clone();
+        self.next += 1;
+        self.steps_run += 1;
+        match step {
+            Step::User(text) => self.send(KernelMsg::Script(ScriptAction::Submit(text))),
+            Step::Segment(text) => {
+                self.close_segment(Disposition::Commentary);
+                self.open_segment();
+                self.text(text);
+            }
+            Step::Stream(text) => {
+                if self.segment.is_none() {
+                    self.open_segment();
+                }
+                self.text(text);
+            }
+            Step::Think(text) => {
+                self.record(
+                    "assistant",
+                    super::event::SavedBlock {
+                        kind: "thinking".into(),
+                        thinking: text.clone(),
+                        ..Default::default()
+                    },
+                );
+                self.send(KernelMsg::Event(CoreEvent::ThinkingChunk(text)))
+            }
+            Step::Tool { name, input } => {
+                self.close_segment(Disposition::Commentary);
+                self.tool_ids += 1;
+                let start = ToolStart {
+                    id: format!("toolu_{}", self.tool_ids),
+                    name,
+                    input,
+                };
+                self.last_tool = Some(start.clone());
+                self.record(
+                    "assistant",
+                    super::event::SavedBlock {
+                        kind: "tool_use".into(),
+                        id: start.id.clone(),
+                        name: start.name.clone(),
+                        input: start.input.clone(),
+                        ..Default::default()
+                    },
+                );
+                self.send(KernelMsg::Event(CoreEvent::ToolStart(start)));
+            }
+            Step::Result { content, is_error } => {
+                let tool = self.last_tool.clone().unwrap_or(ToolStart {
+                    id: "toolu_0".into(),
+                    name: "Tool".into(),
+                    input: String::new(),
+                });
+                self.record(
+                    "user",
+                    super::event::SavedBlock {
+                        kind: "tool_result".into(),
+                        tool_use_id: tool.id.clone(),
+                        content: content.clone(),
+                        is_error,
+                        ..Default::default()
+                    },
+                );
+                self.send(KernelMsg::Event(CoreEvent::ToolResult(ToolResult {
+                    id: tool.id,
+                    name: tool.name,
+                    input: tool.input,
+                    content,
+                    is_error,
+                    elapsed_ms: 10,
+                })));
+            }
+            Step::Usage { input, output } => self.send(KernelMsg::Event(CoreEvent::Usage(Usage {
+                input_tokens: input,
+                output_tokens: output,
+                ..Usage::default()
+            }))),
+            Step::Permission { tool, args, hard } => {
+                self.close_segment(Disposition::Commentary);
+                let request = PermissionRequest {
+                    request_id: format!("perm_{}", self.steps_run),
+                    tool_call_id: format!("toolu_{}", self.tool_ids),
+                    hard_to_undo: hard,
+                    tool: PermissionTool {
+                        namespace: "builtin".into(),
+                        name: tool,
+                        binding: String::new(),
+                    },
+                    policy_generation: 1,
+                    arguments_json: args,
+                    responses: vec![
+                        PermissionChoice::AllowOnce,
+                        PermissionChoice::AllowSession,
+                        PermissionChoice::DenyOnce,
+                        PermissionChoice::DenySession,
+                    ],
+                    candidate: None,
+                };
+                self.pending_request = Some(request.clone());
+                self.blocked = Blocked::Answer;
+                self.send(KernelMsg::UiRequest(UiRequest::Permission(Box::new(
+                    request,
+                ))));
+            }
+            Step::Ask(questions) => {
+                self.close_segment(Disposition::Commentary);
+                self.blocked = Blocked::Answer;
+                self.send(KernelMsg::UiRequest(UiRequest::AskQuestion(questions)));
+            }
+            Step::AwaitInput => {
+                self.blocked = Blocked::Input;
+                self.next -= 1;
+                self.steps_run -= 1;
+                return false;
+            }
+            Step::End {
+                outcome,
+                error,
+                stop,
+                turns,
+                tool_calls,
+            } => {
+                self.close_segment(Disposition::Final);
+                self.run_active = false;
+                self.submitted.clear();
+                self.send(KernelMsg::RunEnded(match stop {
+                    Some(stop) => RunEnd::stopped(stop, turns, tool_calls),
+                    None => RunEnd::new(outcome, error),
+                }));
+            }
+            Step::Notice(text) => self.send(KernelMsg::Script(ScriptAction::Notice(text))),
+            Step::Adopt => {
+                for (input_id, _) in std::mem::take(&mut self.submitted) {
+                    self.adopted += 1;
+                    self.send(KernelMsg::Event(CoreEvent::InputAdopted(InputAdopted {
+                        input_id,
+                        sequence: self.adopted,
+                        turn: 2,
+                    })));
+                }
+            }
+            Step::Event(event) => self.send(KernelMsg::Event(event)),
+            Step::Tasks(json) => {
+                self.tasks_json = Some(json);
+                self.send(KernelMsg::Event(CoreEvent::TasksChanged(
+                    super::event::TasksChanged::Invalidated,
+                )))
+            }
+            Step::Stderr(text) => self.send(KernelMsg::Script(ScriptAction::Stderr(text))),
+            Step::Panic => self.send(KernelMsg::Script(ScriptAction::Panic)),
+        }
+        true
+    }
+
+    fn resume(&mut self) {
+        if self.pace == Pace::Instant {
+            self.run_until_blocked();
+        }
+    }
+}
+
+impl Kernel for FakeKernel {
+    fn list_tasks(&mut self) -> Option<String> {
+        self.tasks_json.clone()
+    }
+
+    fn session_info(&self) -> SessionInfo {
+        SessionInfo {
+            version: env!("METACODES_VERSION").to_string(),
+            model: "fake-model".into(),
+            model_line: "fake-model · scripted kernel".into(),
+            cwd: std::env::current_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            permission_mode: "default".into(),
+            unbound: self.unbound.clone(),
+            first_start: false,
+            notices: Vec::new(),
+            banner_alerts: self.banner_alerts.clone(),
+            config_problems: self.config_problems.summary(),
+            preset: self.preset.clone(),
+        }
+    }
+
+    fn run_input(&mut self, text: &str) -> Result<(), String> {
+        if let Some(why) = &self.refuse_run {
+            return Err(why.clone());
+        }
+        self.inputs.push(text.to_string());
+        self.history.push(super::event::SavedMessage {
+            index: self.history.len(),
+            role: "user".into(),
+            origin: "participant".into(),
+            blocks: vec![super::event::SavedBlock {
+                kind: "text".into(),
+                text: text.to_string(),
+                ..Default::default()
+            }],
+        });
+        self.run_active = true;
+        let awaiting = self.blocked == Blocked::Input
+            || (self.blocked == Blocked::No
+                && matches!(self.script.steps.get(self.next), Some(Step::AwaitInput)));
+        if awaiting {
+            self.blocked = Blocked::No;
+            self.next += 1;
+            self.steps_run += 1;
+            self.resume();
+        } else if !self.remaining() {
+            self.run_active = false;
+            self.submitted.clear();
+            self.send(KernelMsg::RunEnded(RunEnd::new(
+                RunOutcome::Completed,
+                None,
+            )));
+        }
+        Ok(())
+    }
+
+    fn submit_input(&mut self, text: &str) -> Result<u64, String> {
+        if !self.run_active {
+            return Err("InvalidState".to_string());
+        }
+        let id = self.next_input_id;
+        self.next_input_id += 1;
+        self.submitted.push((id, text.to_string()));
+        Ok(id)
+    }
+
+    fn abort(&mut self) {
+        if !self.run_active && self.blocked != Blocked::Answer {
+            return;
+        }
+        self.close_segment(Disposition::Partial);
+        self.blocked = Blocked::No;
+        self.pending_request = None;
+        self.run_active = false;
+        self.submitted.clear();
+        while self.next < self.script.steps.len()
+            && !matches!(
+                self.script.steps[self.next],
+                Step::AwaitInput | Step::User(_)
+            )
+        {
+            self.next += 1;
+        }
+        self.send(KernelMsg::RunEnded(RunEnd::new(RunOutcome::Aborted, None)));
+        self.resume();
+    }
+
+    fn answer(&mut self, response: UiResponse) {
+        self.answers.push(response);
+        self.pending_request = None;
+        if self.blocked == Blocked::Answer {
+            self.blocked = Blocked::No;
+            self.resume();
+        }
+    }
+
+    fn new_session(&mut self) -> Result<(), String> {
+        if let Some(why) = &self.refuse_new_session {
+            return Err(why.clone());
+        }
+        self.history.clear();
+        self.goal = None;
+        Ok(())
+    }
+
+    fn state_root(&self) -> Option<std::path::PathBuf> {
+        self.state_root.clone()
+    }
+
+    fn call(&mut self, call: &super::Call) -> Result<super::Reply, String> {
+        use super::Call;
+        use super::Reply;
+        self.calls.push(call.clone());
+        if self.run_active && *call != Call::Conversation {
+            return Err("Busy".into());
+        }
+        match call {
+            Call::Conversation => Ok(Reply::Messages(self.history.clone())),
+            Call::Compact => self
+                .compact_report
+                .map(Reply::Compact)
+                .ok_or_else(|| "Unsupported".to_string()),
+            Call::Retry => {
+                let Some(last) = self
+                    .history
+                    .iter()
+                    .rposition(|m| m.role == "user" && m.blocks.iter().all(|b| b.kind == "text"))
+                else {
+                    return Err("InvalidState: no_user_message".into());
+                };
+                self.history.truncate(last + 1);
+                let text = self.history[last].blocks[0].text.clone();
+                self.inputs.push(text);
+                self.run_active = true;
+                if !self.remaining() {
+                    self.run_active = false;
+                    self.send(KernelMsg::RunEnded(RunEnd::new(
+                        RunOutcome::Completed,
+                        None,
+                    )));
+                } else if self.blocked == Blocked::Input
+                    || matches!(self.script.steps.get(self.next), Some(Step::AwaitInput))
+                {
+                    self.blocked = Blocked::No;
+                    if matches!(self.script.steps.get(self.next), Some(Step::AwaitInput)) {
+                        self.next += 1;
+                        self.steps_run += 1;
+                    }
+                    self.resume();
+                }
+                Ok(Reply::Done)
+            }
+            Call::Rewind(position) => {
+                let index = (*position as usize).wrapping_sub(1);
+                let Some(m) = self.history.get(index) else {
+                    return Err("PositionOutOfRange".into());
+                };
+                if m.role != "user" || m.blocks.iter().any(|b| b.kind == "tool_result") {
+                    return Err("NotUserMessage".into());
+                }
+                self.history.truncate(index);
+                Ok(Reply::Done)
+            }
+            Call::ListSessions => self
+                .sessions_json
+                .clone()
+                .map(Reply::Json)
+                .ok_or_else(|| "Unsupported".to_string()),
+            Call::Resume(id) => match self.saved_sessions.get(id) {
+                Some(messages) => {
+                    self.history = messages.clone();
+                    Ok(Reply::Messages(messages.clone()))
+                }
+                None => Err("InvalidArgument: session_not_found".into()),
+            },
+            Call::Goal(goal) => self.goal_call(goal),
+            Call::Json(slot, _) if self.json_queue.get(slot).is_some_and(|q| !q.is_empty()) => self
+                .json_queue
+                .get_mut(slot)
+                .and_then(|q| q.pop_front())
+                .expect("queued reply")
+                .map(Reply::Json),
+            Call::Json(slot, _) => match self.json.get(slot) {
+                Some(Ok(json)) => Ok(Reply::Json(json.clone())),
+                Some(Err(err)) => Err(err.clone()),
+                None => Err("Unsupported".into()),
+            },
+            Call::RunSkill(run) => self
+                .run_input(&format!("<skill {}>", run.skill_id))
+                .map(|()| Reply::Done),
+            Call::TeamworkInterview(_) => {
+                if let Some(result) = self.json.get(&super::Slot::TeamworkInterview) {
+                    self.send(KernelMsg::TeamworkInterviewed(result.clone()));
+                }
+                Ok(Reply::Done)
+            }
+            Call::GoalContinue => {
+                if self.goal.as_ref().and_then(|g| g["status"].as_str()) != Some("active") {
+                    return Err("GoalConflict: GoalNotActive".into());
+                }
+                self.run_input("<goal continuation>").map(|()| Reply::Done)
+            }
+        }
+    }
+
+    fn agent_output(&mut self, id: &str) -> Result<String, String> {
+        if let Some(why) = &self.refuse_agent_output {
+            return Err(why.clone());
+        }
+        Ok(self.agent_outputs.get(id).cloned().unwrap_or_default())
+    }
+
+    fn mark_unbound(&mut self, why: &str) {
+        self.unbound_marks.push(why.to_string());
+    }
+
+    fn take_due(&mut self) -> Result<Vec<String>, String> {
+        if self.due.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(vec![self.due.remove(0)])
+    }
+
+    fn kill_background_shells(&mut self) -> Result<usize, String> {
+        Ok(std::mem::take(&mut self.background_shells))
+    }
+
+    fn refresh_openrouter(
+        &mut self,
+        when: crate::route::openrouter_listing::When,
+    ) -> Result<bool, String> {
+        self.listing_asks.push(when);
+        if when == crate::route::openrouter_listing::When::MissingOrStale && self.listing_fresh {
+            return Ok(false);
+        }
+        match self.listing.clone() {
+            FakeListing::NoKey => Ok(false),
+            FakeListing::Refused(why) => Err(why),
+            FakeListing::Held => Ok(true),
+            FakeListing::Answer(result) => {
+                if result.is_ok()
+                    && let Some(json) = &self.listed_offers
+                {
+                    self.offers = Some(json.clone());
+                }
+                self.send(KernelMsg::OpenRouterListed(result));
+                Ok(true)
+            }
+        }
+    }
+
+    fn refresh_offers(&mut self) -> Result<(), String> {
+        self.refreshes += 1;
+        let listed = match (
+            &self.refreshed_offers,
+            self.json.get(&super::Slot::Offers),
+            &self.offers,
+        ) {
+            (Some(json), _, _) => Ok(json.clone()),
+            (None, Some(result), _) => result.clone(),
+            (None, None, Some(json)) => Ok(json.clone()),
+            (None, None, None) => Err(self.offers_error.clone()),
+        };
+        if let (Some(json), Ok(_)) = (&self.refreshed_offers, &listed) {
+            self.offers = Some(json.clone());
+        }
+        self.send(KernelMsg::OffersRefreshed(listed));
+        Ok(())
+    }
+
+    fn cancel_agent(&mut self, id: &str) -> Result<(), String> {
+        if let Some(why) = &self.refuse_cancel {
+            return Err(why.clone());
+        }
+        self.cancelled.push(id.to_string());
+        Ok(())
+    }
+
+    fn model_offers(&mut self) -> Result<String, String> {
+        self.offers.clone().ok_or_else(|| self.offers_error.clone())
+    }
+
+    fn readiness(&mut self) -> super::ReadinessCheck {
+        self.readiness.clone()
+    }
+
+    fn current_offer(&self) -> Option<String> {
+        self.offer_in_use.clone()
+    }
+
+    fn select_offer(&mut self, commit: &crate::app::model_picker::Commit) -> Result<(), String> {
+        if let Some(why) = &self.refuse_selection {
+            return Err(why.clone());
+        }
+        self.selections.push(commit.clone());
+        self.offer_in_use = Some(commit.offer_id.clone());
+        self.unbound = None;
+        self.preset = None;
+        Ok(())
+    }
+
+    fn run_finished(&mut self) -> bool {
+        self.runs_finished += 1;
+        match self.restore_offer.take() {
+            Some(offer) => {
+                self.offer_in_use = Some(offer);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn adopt_login(&mut self, _provider: &str) -> Result<bool, String> {
+        match &self.refuse_adopt {
+            Some(why) => Err(why.clone()),
+            None => Ok(false),
+        }
+    }
+
+    fn rebind(
+        &mut self,
+        provider: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(why) = &self.refuse_rebind {
+            return Err(why.clone());
+        }
+        self.rebinds.push((
+            provider.to_string(),
+            model.map(str::to_string),
+            effort.map(str::to_string),
+        ));
+        self.unbound = None;
+        self.preset = None;
+        Ok(())
+    }
+
+    fn update_permission_rules(&mut self, rules: &super::PermissionRules) -> Result<(), String> {
+        if self.run_active {
+            return Err("Busy".to_string());
+        }
+        self.rule_updates.push(rules.clone());
+        Ok(())
+    }
+
+    fn set_permission_mode(&mut self, mode: &str) -> Result<(), String> {
+        self.modes.push(mode.to_string());
+        Ok(())
+    }
+
+    fn run_shell(&mut self, command: &str) -> Result<String, String> {
+        self.shell.push(command.to_string());
+        if command == "false" {
+            return Err("ShellFailed".to_string());
+        }
+        let stdout = if command == "true" {
+            String::new()
+        } else {
+            format!("ran {command}\n")
+        };
+        let inner = serde_json::json!({"stdout": stdout, "stderr": "", "exit_code": 0}).to_string();
+        Ok(serde_json::json!({"result": inner, "message_position": 1}).to_string())
+    }
+
+    fn debug_advance(&mut self) -> bool {
+        self.step()
+    }
+
+    fn debug_steps(&self) -> usize {
+        self.steps_run
+    }
+}
+
+const BUILTIN: &str = r"# built-in demo, one step per tick
+user 给我讲讲这个仓库的终端界面是怎么画的
+think 先看看界面分几块。
+assistant 终端界面分成三块：
+stream 上面是对话区，下面是多行输入框，
+stream 最下面一行是提示行。\n对话区会跟着新内容往下走；
+stream 你按 PgUp 翻上去以后，它就停在你看的那一行，
+stream 新内容继续在后面追加，不会把你带跑。
+tool Read {\x22file_path\x22:\x22src/view/mod.rs\x22}
+result fn render()\nfn layout()\nfn render_footer()
+assistant Mixed 中英混排 line: the renderer wraps 中文 by display width, keeps URLs like https://example.com/a/very/long/path/that/should/not/break intact, and treats 全角标点，句号。as wide glyphs while English words stay whole.
+code fn main() {\n    println!(\x22你好, world\x22);\n    let v: Vec<u32> = (0..10).collect();\n}
+table ┌────────┬──────────┬────────┐\n│ 名字   │ 状态     │ 用时   │\n├────────┼──────────┼────────┤\n│ build  │ 通过 ✅  │ 12.3s  │\n│ test   │ 失败 ❌  │ 4.0s   │\n└────────┴──────────┴────────┘
+assistant 表情行：👨‍👩‍👧‍👦 家庭 · 🏳️‍🌈 彩虹旗 · 🇨🇳 🇺🇸 🇯🇵 国旗 · 👍🏽 肤色 · 🧑‍💻 程序员
+usage 1200 340
+end
+notice (demo) streaming continues…
+";

@@ -1,0 +1,28 @@
+---
+source: tests/model_picker_screens.rs
+expression: screen(&d)
+---
+"╭─ metacodes v0.16.1-dev ─────────────────────────────────────────────────────╮ "
+"│  fake-model · scripted kernel                                               │ "
+"│  /work/project                                                              │ "
+"╰─────────────────────────────────────────────────────────────────────────────╯ "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"  Model  / type to filter                                                       "
+"  metask                                                                        "
+"     Claude Opus 4.6        200K                                                "
+"     Claude Opus 4.5        200K                                                "
+"     Claude Sonnet 4.6      200K                                                "
+"  >* Claude Sonnet 4        200K                                                "
+"     Claude Haiku 4.5       200K                                                "
+"     Claude Haiku 3.5       200K                                                "
+"  deepseek                                                                      "
+"     DeepSeek V4 Pro          1M                                                "
+"     DeepSeek V4.1 Flash      1M                                                "
+"  kimi-code                                                                     "
+"     Kimi K3.1 Pro          262K                                                "
+"  Reasoning effort   —                                                          "
+"  enter apply to [this session] · tab scope · esc cancel                   4/12 "

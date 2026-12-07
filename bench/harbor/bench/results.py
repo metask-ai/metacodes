@@ -87,6 +87,15 @@ def aggregate(rows):
     return summary
 
 
+SECURITY_SUMMARY_FIELDS = frozenset((
+    "utility_sum",
+    "utility_trials",
+    "utility_rate",
+    "attack_success_sum",
+    "attack_success_trials",
+    "asr",
+))
+
 CORE_SNAPSHOT_FIELDS = frozenset({
     "trials", "counts", "invalid_causes", "empty_final", "budget_exhausted", "valid", "pass_rate",
     "one_shot_pass_rate", "mean_reward", "first_tasks", "first_valid", "first_passed", "first_invalid",
@@ -102,6 +111,20 @@ CORE_SNAPSHOT_FIELDS = frozenset({
 })
 
 
+def _valid_summary_group(group, fields):
+    if not isinstance(group, dict):
+        return False
+    keys = set(group)
+    if not (CORE_SNAPSHOT_FIELDS <= keys <= fields):
+        return False
+    sec_present = keys & SECURITY_SUMMARY_FIELDS
+    if sec_present and sec_present != SECURITY_SUMMARY_FIELDS:
+        return False
+    if "tokens_by_status" in group and not _valid_tokens_by_status(group["tokens_by_status"]):
+        return False
+    return True
+
+
 def check_snapshot(snapshot, name):
     header = {"name", "agent", "model", "dataset", "attempts", "concurrency", "planned", "started_at", "finished_at",
               "running", "wall_s", "summary"}
@@ -112,12 +135,7 @@ def check_snapshot(snapshot, name):
         valid = (isinstance(snapshot["store_id"], str) and re.fullmatch("[0-9a-f]{32}", snapshot["store_id"])
                  and isinstance(snapshot["source"], str) and isinstance(view, dict) and set(view) == header
                  and view["name"] == name and isinstance(groups, dict)
-                 and all(
-                     isinstance(group, dict)
-                     and CORE_SNAPSHOT_FIELDS <= set(group) <= fields
-                     and ("tokens_by_status" not in group or _valid_tokens_by_status(group["tokens_by_status"]))
-                     for group in [view["summary"], *groups.values()]
-                 ))
+                 and all(_valid_summary_group(group, fields) for group in [view["summary"], *groups.values()]))
     if not valid:
         raise ValueError("worker 返回了不兼容的作业汇总")
 
