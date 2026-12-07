@@ -755,6 +755,7 @@ impl Driver {
                 Effect::Suspend
                 | Effect::ExternalEdit { .. }
                 | Effect::CopySelection(_)
+                | Effect::CopyText(_)
                 | Effect::OpenUrl(_) => self.terminal.push(effect),
                 Effect::Redraw
                 | Effect::RedrawNow

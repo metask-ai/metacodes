@@ -93,7 +93,7 @@ fn api_key_login_picks_the_plan_masks_the_key_and_stores_it() {
         "{rows}"
     );
     assert!(
-        rows.contains("  Enter to check and store · Esc to go back"),
+        rows.contains("  Ctrl+Y copies the address · Enter to check and store · Esc to go back"),
         "{rows}"
     );
     d.event(Event::Paste(" sk-abc\n".into()));
@@ -249,7 +249,7 @@ fn key_grant_on_another_device_takes_the_code_back() {
         "  2. Approve the new API key. OpenRouter then shows a code.\n",
         "  3. Paste the code here (it works once, for 10 minutes):\n",
         "  Code: (paste it; it is not shown)",
-        "  Enter to finish · Esc to go back",
+        "  Ctrl+Y copies the address · Enter to finish · Esc to go back",
     ] {
         assert!(rows.contains(want), "{want}\n{rows}");
     }
@@ -713,4 +713,45 @@ fn scrub_zeroes_the_text_in_place_before_emptying_it() {
     assert_eq!(text.as_ptr(), at);
     let left = unsafe { std::slice::from_raw_parts(at, len) };
     assert!(left.iter().all(|b| *b == 0), "{left:?}");
+}
+
+#[test]
+fn a_pasted_address_never_shows_its_query_or_fragment() {
+    for (pasted, head, n, secret) in [
+        (
+            "https://local.invalid/cb?code=DEMOSECRET",
+            "https://local.invalid/cb",
+            40,
+            "DEMOSECRET",
+        ),
+        (
+            "https://local.invalid/路径路径路径/cb?code=DEMOSECRET",
+            "https://local.invalid/路径路径路径/cb",
+            47,
+            "DEMOSECRET",
+        ),
+        (
+            "https://local.invalid/cb#state=DEMOFRAGMENT",
+            "https://local.invalid/cb",
+            43,
+            "DEMOFRAGMENT",
+        ),
+    ] {
+        let mut d = driver();
+        send(&mut d, "/login chatgpt-codex --no-browser");
+        poll(
+            &mut d,
+            "{\"state\":\"running\",\"transcript\":\"Open this page to sign in:\\nhttps://auth.example/start\\n\",\"accepts_pasted_address\":true}",
+        );
+        d.event(Event::Paste(pasted.into()));
+        let rows = screen(&d);
+        assert!(
+            rows.contains(&format!(
+                "  Address: {head}… ({n} characters) · Enter to use it"
+            )),
+            "{rows}"
+        );
+        assert!(!rows.contains(secret), "{rows}");
+        assert!(!rows.contains("code="), "{rows}");
+    }
 }

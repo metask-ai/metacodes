@@ -152,6 +152,7 @@ pub fn layout(state: &UiState) -> Areas {
 }
 
 pub fn render(state: &UiState, frame: &mut Frame) {
+    hyperlink::reset_scoped();
     render_body(state, frame);
     let area = frame.area();
     theme::apply(frame.buffer_mut(), area, state.theme.look);
@@ -178,6 +179,12 @@ pub fn soft_wraps(state: &UiState) -> Vec<crate::app::terminal::Joint> {
     joints
 }
 
+pub fn overlay_link(state: &UiState) -> Option<String> {
+    overlay_lines(state, state.width)?
+        .iter()
+        .find_map(|line| link_of(line).and_then(hyperlink::url_of))
+}
+
 fn link_of(line: &Line<'_>) -> Option<Color> {
     match line.spans.as_slice() {
         [span] => span
@@ -197,9 +204,7 @@ fn link_wraps(state: &UiState) -> Vec<crate::app::terminal::Joint> {
     (1..shown)
         .filter(|&i| {
             let (prev, line) = (&lines[i - 1], &lines[i]);
-            link_of(prev).is_some()
-                && link_of(prev) == link_of(line)
-                && prev.width() >= area.width as usize
+            link_of(prev).is_some() && link_of(prev) == link_of(line)
         })
         .map(|i| crate::app::terminal::Joint {
             row: area.y + i as u16,

@@ -233,11 +233,7 @@ fn signing_in(p: &mut Pane, d: &LoginDialog) {
                 p.blank();
             }
             blank_pending = false;
-            if line.starts_with("http://") || line.starts_with("https://") {
-                p.url(line);
-            } else {
-                p.paragraph(Style::default(), line);
-            }
+            p.linked_text(Style::default(), line);
         }
     }
     p.blank();
@@ -252,9 +248,9 @@ pub fn pasted(p: &mut Pane, address: &str, refusal: &str) {
     if address.is_empty() {
         p.text("Address: (paste it here)");
     } else {
-        let head_end = address.find('?').unwrap_or(address.len()).min(80);
-        let head: String = address.chars().take(head_end).collect();
-        let n = address.len();
+        let cut = address.find(['?', '#']).unwrap_or(address.len());
+        let head = crate::text::truncate_to_width(&address[..cut], 60);
+        let n = address.chars().count();
         p.text(&format!(
             "Address: {head}… ({n} {}) · Enter to use it",
             if n == 1 { "character" } else { "characters" }

@@ -119,11 +119,7 @@ fn transcript(p: &mut Pane, text: &str) {
         if line.is_empty() {
             continue;
         }
-        if line.starts_with("http://") || line.starts_with("https://") {
-            p.url(line);
-        } else {
-            p.paragraph(Style::default(), line);
-        }
+        p.linked_text(Style::default(), line);
     }
 }
 

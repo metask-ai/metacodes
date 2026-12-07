@@ -325,6 +325,7 @@ pub enum Effect {
         text: String,
     },
     CopySelection(terminal::Selection),
+    CopyText(String),
 }
 
 pub struct UiState {
@@ -2127,6 +2128,14 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
                 vec![Effect::Redraw]
             }
         };
+    }
+    if (state.login_dialog.is_some() || state.metask_dialog.is_some())
+        && key.code == KeyCode::Char('y')
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+    {
+        return crate::view::overlay_link(state)
+            .map(|url| vec![Effect::CopyText(url)])
+            .unwrap_or_default();
     }
     if let Some(dialog) = &mut state.login_dialog {
         let action = dialog.key(key);

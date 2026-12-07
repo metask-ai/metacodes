@@ -40,14 +40,21 @@ impl Columns {
 
 pub struct Pane {
     pub cols: usize,
+    pub width: usize,
     pub lines: Vec<Line<'static>>,
+    pub linked: bool,
 }
+
+pub const COPY_HINT: &str = "Ctrl+Y copies the address";
+pub const UNSHOWN_ADDRESS: &str = "(the address has characters that cannot be shown)";
 
 impl Pane {
     pub fn new(cols: usize) -> Self {
         Self {
             cols: cols.max(20),
+            width: cols.max(1),
             lines: Vec::new(),
+            linked: false,
         }
     }
 
@@ -112,12 +119,17 @@ impl Pane {
     }
 
     pub fn url(&mut self, value: &str) {
-        let link = Style::default().underline_color(super::hyperlink::marker(value));
+        if !super::hyperlink::web_address(value) {
+            self.paragraph(theme::warn(), UNSHOWN_ADDRESS);
+            return;
+        }
+        self.linked = true;
+        let link = Style::default().underline_color(super::hyperlink::scoped_marker(value));
         let mut piece = String::new();
         let mut used = 0;
         for c in value.chars() {
             let w = c.width().unwrap_or(0);
-            if used + w > self.cols && !piece.is_empty() {
+            if used + w > self.width && !piece.is_empty() {
                 self.lines
                     .push(Line::from(Span::styled(std::mem::take(&mut piece), link)));
                 used = 0;
@@ -133,7 +145,35 @@ impl Pane {
     }
 
     pub fn footer(&mut self, hint: &str) {
-        self.line(theme::dim().add_modifier(Modifier::ITALIC), hint);
+        let hint = if self.linked {
+            format!("{COPY_HINT} · {hint}")
+        } else {
+            hint.to_string()
+        };
+        self.line(theme::dim().add_modifier(Modifier::ITALIC), &hint);
+    }
+
+    pub fn linked_text(&mut self, style: Style, line: &str) {
+        let Some(at) = line.find("https://").or_else(|| line.find("http://")) else {
+            self.paragraph(style, line);
+            return;
+        };
+        let end = line[at..]
+            .find(char::is_whitespace)
+            .map_or(line.len(), |n| at + n);
+        let address = line[at..end].trim_end_matches(['.', ',', ';', ':', ')', ']']);
+        let after = &line[at + address.len()..];
+        let before = line[..at].trim_end();
+        if !before.is_empty() {
+            self.paragraph(style, before);
+        }
+        self.url(address);
+        let after = after
+            .trim_start_matches(['.', ',', ';', ':', ')', ']'])
+            .trim();
+        if !after.is_empty() {
+            self.linked_text(style, after);
+        }
     }
 
     pub fn option(&mut self, number: Option<usize>, selected: bool, label: &str, detail: &str) {

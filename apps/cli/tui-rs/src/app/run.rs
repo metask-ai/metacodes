@@ -829,9 +829,10 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
             return Some(Event::ThemeSaved(result));
         }
         Effect::Panic => panic!("demo script requested a panic"),
-        Effect::Suspend | Effect::ExternalEdit { .. } | Effect::CopySelection(_) => {
-            jobs.push(effect)
-        }
+        Effect::Suspend
+        | Effect::ExternalEdit { .. }
+        | Effect::CopySelection(_)
+        | Effect::CopyText(_) => jobs.push(effect),
     }
     None
 }
@@ -950,6 +951,10 @@ fn run_terminal_job(
             crate::term::input::resume();
             back?;
             Ok(Some(Event::Edited { target, outcome }))
+        }
+        Effect::CopyText(text) => {
+            let notice = crate::term::clipboard::copy(&text, env, terminal.backend_mut());
+            Ok(Some(Event::Copied(Some(notice))))
         }
         Effect::CopySelection(sel) => {
             let Some(buffer) = &marks.snapshot else {
