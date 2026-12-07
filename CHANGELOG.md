@@ -10,6 +10,8 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+## 0.17.0 — 2026-12-07
+
 ### Added
 
 - **A new terminal interface, written in Rust.** `apps/cli/tui-rs` is a
