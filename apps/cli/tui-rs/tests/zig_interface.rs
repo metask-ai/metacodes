@@ -59,13 +59,19 @@ fn a_handed_over_name_that_is_no_command_is_not_used_as_argv0() {
     }
 }
 
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Install {
+    _serial: std::sync::MutexGuard<'static, ()>,
     _dir: tempfile::TempDir,
     bin: PathBuf,
     tui: PathBuf,
 }
 
 fn install(with_zig: bool) -> Install {
+    let serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::tempdir().expect("prefix");
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -79,6 +85,7 @@ fn install(with_zig: bool) -> Install {
         write_zig_stub(&bin.join(ZIG_PROGRAM), &bin.join("seen"));
     }
     Install {
+        _serial: serial,
         _dir: dir,
         bin,
         tui,
