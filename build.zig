@@ -1817,6 +1817,19 @@ pub fn build(b: *std.Build) void {
     });
     const install_update_unit_probe = b.addInstallArtifact(update_unit_probe_exe, .{});
 
+    const tui_stub_mod = b.createModule(.{
+        .root_source_file = b.path("apps/cli/tests/_harness/tui_stub.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addPlatform(b, tui_stub_mod);
+    const tui_stub_exe = b.addExecutable(.{
+        .name = "tui_stub",
+        .root_module = tui_stub_mod,
+    });
+    const install_tui_stub = b.addInstallArtifact(tui_stub_exe, .{});
+
     // replay_server 二进制(Stage 7):从 cassette 起 mock,供 e2e replay。测试专用。
     // 三端可编:曾经的三个 Windows blocker 已清(socket server→platform/net、
     // args→iterateAllocator、cassette 文件 IO→pfs)。TTY ui_tools 用例依赖它。
@@ -1841,12 +1854,13 @@ pub fn build(b: *std.Build) void {
         .root_module = replay_mod,
     });
     const install_replay = b.addInstallArtifact(replay_exe, .{});
-    const test_harness_step = b.step("test:harness", "Install the test harness binaries: mock_mcp_server, replay_server, selfexe_probe and update_unit_probe");
+    const test_harness_step = b.step("test:harness", "Install the test harness binaries: mock_mcp_server, replay_server, selfexe_probe, update_unit_probe and tui_stub");
     test_harness_step.dependOn(&install_mock_mcp.step);
     test_harness_step.dependOn(&install_mock_mcp_abi.step);
     test_harness_step.dependOn(&install_replay.step);
     test_harness_step.dependOn(&install_selfexe_probe.step);
     test_harness_step.dependOn(&install_update_unit_probe.step);
+    test_harness_step.dependOn(&install_tui_stub.step);
 
     // ── metacodes-core 可复用库 module(root=src/lib.zig,UI 图不可达)──────────
     // 供其他 Zig 项目经 build.zig.zon 依赖 `@import("metacodes-core")`。
@@ -2835,7 +2849,7 @@ pub fn build(b: *std.Build) void {
     const aggregate_suite_inputs: AggregateSuiteInputs = .{
         .cli_bin = b.getInstallPath(.bin, exe.out_filename),
         .runner_bin = b.getInstallPath(.bin, runner_exe.out_filename),
-        .installs = &.{ install_cli, install_runner, &install_mock_mcp.step, &install_mock_mcp_abi.step, &install_selfexe_probe.step, &install_update_unit_probe.step },
+        .installs = &.{ install_cli, install_runner, &install_mock_mcp.step, &install_mock_mcp_abi.step, &install_selfexe_probe.step, &install_update_unit_probe.step, &install_tui_stub.step },
         .tinykg = staged_tinykg,
         .tinykgd = staged_tinykgd,
         .lean_kernels = staged_lean_kernels,

@@ -73,3 +73,8 @@ test "subcommand help writes to stdout" {
         try expectHelp(&.{ case.command, "-h" }, case.marker);
     }
 }
+
+test "top-level help names the way to keep the built-in terminal interface" {
+    try expectHelp(&.{"--help"}, "  --zig-tui ");
+    try expectHelp(&.{"--help"}, "(env METACODES_TUI=zig)");
+}
