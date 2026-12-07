@@ -7,6 +7,16 @@ const STATUS = {
   invalid: '无效', running: '运行中',
 };
 const ORDER = ['pass', 'partial', 'fail', 'timeout', 'invalid', 'running'];
+const SYMPTOMS = {
+  trajectory_missing: ['没有留下轨迹', '有多次模型请求，但轨迹里没有工具调用：运行被提前终止，过程没有记录下来'],
+  ended_without_action: ['最后无动作结束', '最后一轮既没有回复正文也没有工具调用，常见于输出达到上限时全部用在了思考上'],
+  slow_first_reply: ['首轮生成过长', '第一个模型请求生成了 2 分钟以上，且占 agent 用时的 25% 以上'],
+  ended_after_edit: ['改完未验证', '最后一次工具调用是修改文件，之后没有再运行任何命令'],
+  missing_dependency: ['缺依赖', '工具输出里出现 command not found 或 No module named'],
+};
+function symptomFlags(r, cls = 'sub flag') {
+  return (r.symptoms || []).map((key) => h('span', { class: cls, text: (SYMPTOMS[key] || [key])[0], title: (SYMPTOMS[key] || [key, key])[1] }));
+}
 const PHASES = [['environment', '环境'], ['setup', '安装'], ['agent', 'agent'], ['verifier', '判分']];
 const PREPARE_PARTS = [['prepare_s', '预准备', 'l-prepare'], ['ready_wait_s', '就绪等待', 'l-ready'], ['unprepared_wait_s', '准备失败后等待', 'l-unprepared'], ['prepare_running_s', '开始后准备', 'l-running']];
 const PREPARE_RESULTS = { present: '命中', pulled: '拉取', built: '构建', failed: '失败' };
@@ -37,7 +47,7 @@ const COST_VIEWS = new Set(['overview', 'profile', 'task', 'job', 'trial', 'lead
 const state = { auto: true, countdown: POLL_S, timer: null, busy: false, overviewDirty: false, live: false, poll: false,
   changes: null, stale: false,
 
-  jobFilter: 'all', jobSearch: '', suite: null, comparisons: new Map(), sort: { key: 'task', dir: 1 }, selected: new Set(),
+  jobFilter: 'all', jobSymptom: 'all', jobSearch: '', suite: null, comparisons: new Map(), sort: { key: 'task', dir: 1 }, selected: new Set(),
   suitePick: null, profileSuite: 'all', profileModel: 'all', taskFilter: 'all', taskSearch: '', taskSort: 'default',
   profileId: null, profileExpanded: false, selectedTaskKey: null, drawerClosed: false,
   overviewFilter: 'all', overviewSearch: '', overviewSort: 'recent',
@@ -2128,6 +2138,16 @@ async function renderJob(name) {
       type: 'button', class: state.jobFilter === key ? 'on' : null,
       onclick: () => { state.jobFilter = key; redraw(); },
     }, key === 'all' ? `全部 ${s.trials}` : `${STATUS[key]} ${s.counts[key]}`)));
+    const symptomCounts = {};
+    job.rows.forEach((r) => (r.symptoms || []).forEach((key) => { symptomCounts[key] = (symptomCounts[key] || 0) + 1; }));
+    const symptomKeys = Object.keys(symptomCounts).sort((a, b) => symptomCounts[b] - symptomCounts[a]);
+    if (state.jobSymptom !== 'all' && !symptomCounts[state.jobSymptom]) state.jobSymptom = 'all';
+    const symptomFilters = symptomKeys.length ? h('div', { class: 'filters', 'aria-label': '按症状筛选' },
+      h('span', { class: 'muted', text: '症状' }),
+      ['all', ...symptomKeys].map((key) => h('button', {
+        type: 'button', class: state.jobSymptom === key ? 'on' : null, title: key === 'all' ? null : (SYMPTOMS[key] || [key, key])[1],
+        onclick: () => { state.jobSymptom = key; redraw(); },
+      }, key === 'all' ? '不限' : `${(SYMPTOMS[key] || [key])[0]} ${symptomCounts[key]}`))) : null;
     const search = h('input', { type: 'search', placeholder: '搜索任务', value: state.jobSearch, 'aria-label': '搜索任务',
       oninput: (e) => { state.jobSearch = e.target.value; drawRows(); } });
     const tbody = h('tbody', {});
@@ -2143,6 +2163,7 @@ async function renderJob(name) {
       const q = state.jobSearch.trim().toLowerCase();
       const rows = job.rows
         .filter((r) => state.jobFilter === 'all' || r.status === state.jobFilter)
+        .filter((r) => state.jobSymptom === 'all' || (r.symptoms || []).includes(state.jobSymptom))
         .filter((r) => !q || r.task.toLowerCase().includes(q))
         .sort((a, b) => { const x = getter(a), y = getter(b); return (x < y ? -1 : x > y ? 1 : 0) * state.sort.dir; });
       const maxTime = Math.max(1, ...job.rows.map(timeTotal));
@@ -2154,7 +2175,7 @@ async function renderJob(name) {
           h('td', {}, badge(r.status, r.cause), r.cause ? h('span', { class: 'sub', text: r.cause }) : null),
           h('td', { class: 'num' }, r.reward === null ? dash() : r.reward.toFixed(2)),
           h('td', { class: 'num' }, r.tests ? `${r.tests.passed}/${r.tests.total}` : dash()),
-          h('td', {}, h('span', { text: r.stop_reason || '—' }), r.empty_final ? h('span', { class: 'sub flag', text: '空回复结束', title: '最后一条回复没有正文也没有工具调用，metacodes 把它当成了最终答案' }) : null),
+          h('td', {}, h('span', { text: r.stop_reason || '—' }), r.empty_final ? h('span', { class: 'sub flag', text: '空回复结束', title: '最后一条回复没有正文也没有工具调用，metacodes 把它当成了最终答案' }) : null, symptomFlags(r)),
           h('td', { class: 'num', text: int(r.turns) }),
           h('td', { class: 'num', text: int(r.tool_calls) }),
           h('td', { class: 'num', text: int(r.total_tokens) }, r.tokens_partial ? h('span', { class: 'sub flag', text: '部分记录' }) : null),
@@ -2169,7 +2190,7 @@ async function renderJob(name) {
       }) : [h('tr', {}, h('td', { colspan: COLUMNS.length, class: 'empty', text: '没有符合条件的 trial' }))]));
     }
     drawRows();
-    return [h('div', { class: 'panel-body toolbar' }, filters, search),
+    return [h('div', { class: 'panel-body toolbar' }, filters, search), symptomFilters ? h('div', { class: 'panel-body toolbar' }, symptomFilters) : null,
       h('div', { class: 'table-scroll' }, h('table', {}, h('thead', {}, head), tbody)), keys];
   });
   const csv = h('a', { class: 'button', href: withPrice('/api/job.csv?name=' + encodeURIComponent(job.name)), text: '下载 CSV' });
@@ -2988,6 +3009,7 @@ async function renderTraceCompare(routeReq) {
                 idx === 0 ? h('span', { class: 'tag warn', text: '基准' }) : null),
               h('div', { style: 'display:flex;gap:6px;align-items:center;flex-wrap:wrap' },
                 h('span', { class: 'tag ' + (r.status === 'pass' ? 'pos' : r.status === 'invalid' ? 'warn' : 'neg'), text: traceVerifierTag(r) }),
+                symptomFlags(r, 'tag warn'),
                 idx > 0 ? h('button', { type: 'button', class: 'button sm', onclick: () => makeBaseline(entry.job, entry.trial) }, '设基准') : null,
                 selectedEntries.length > 1 ? h('button', { type: 'button', class: 'button sm', 'aria-label': '移出此列', onclick: () => setPickToggle(entry.job, entry.trial) }, '×') : null)),
             h('div', { class: 'tc-col-sub' },

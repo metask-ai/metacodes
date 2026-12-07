@@ -41,6 +41,8 @@ metacodes-bench prepare --suite gaia2-cli             # generate a harbor-local 
 metacodes-bench pull --suite terminal-bench-2.1 --executor relay-4090   # pre-pull/pre-build task images
 metacodes-bench sync --run NAME         # retry an SSH run's final summary
 metacodes-bench monitor [--executor NAME] [--json]   # load, network, mirrors, Docker and caches of an execution machine
+metacodes-bench trace --job JOB [--job JOB]           # symptom counts of each job (see Analyzing traces)
+metacodes-bench trace --job JOB --job JOB --task TASK # one card per attempt of the task, side by side
 metacodes-bench node info [--json]      # this machine as a Bench node (see Bench nodes)
 metacodes-bench node peers [--json]     # nodes it drives and workbenches that drove it
 metacodes-bench node build              # build one git revision here ({"ref", "repo"} on stdin)
@@ -2281,6 +2283,41 @@ snapshot) or a setup is already running (`setup_running`). Setup's 网络与镜�
 step does not propose `"egress": "workbench"` for an executor whose
 `download_cache` is on or whose `container_mirrors` has `apt`: both caches
 fetch from the executor's own network and are only valid with `direct`.
+
+### Analyzing traces
+
+Each trial row carries `symptoms`, computed from its files when the trial is
+stored (stored trials are recomputed automatically when the rules change):
+
+| Symptom | Page label | Rule |
+|---|---|---|
+| `trajectory_missing` | 没有留下轨迹 | more than one model request, but at most one turn and no tool call in the trajectory: the run was stopped and its steps were not kept |
+| `ended_without_action` | 最后无动作结束 | the last agent step has neither text nor a tool call, as when a reply spent its whole output limit on reasoning |
+| `slow_first_reply` | 首轮生成过长 | the first model request generated for at least 2 minutes and for at least 25% of the agent phase |
+| `ended_after_edit` | 改完未验证 | the last tool call edits a file (`Write`, `Edit`, `apply_patch`, `cat >` and the like): nothing ran after the last change |
+| `missing_dependency` | 缺依赖 | a tool result contains `command not found`, `No module named` or `ModuleNotFoundError` |
+
+The row's `verifier_errors` lists the exception types in the verifier's
+`E ...` lines (at most 5). The job page shows each trial's symptoms and
+filters by them; the task trace page shows them on each attempt.
+
+`metacodes-bench trace` reads the same views from the running workbench
+(`--url`, or this machine's service) or, without one, from the local store.
+With `--job` alone it prints each job's symptom counts and the tasks that have
+them. With `--task` or `--trial` it prints one Markdown card per matching
+attempt, grouped by task across the jobs given: outcome, tests, turns, tool
+calls, requests, output tokens, time, symptoms, verifier error types and
+failed tests, each model request that generated for a minute or more, one line
+per tool call (its command and the first line of its output, with a non-zero
+exit code), and the final reply. Long trajectories keep the first and last 20
+calls. `--json` prints the same data as JSON. The cards are short enough to
+read in a terminal or to hand to a model for analysis:
+
+```sh
+metacodes-bench trace --url http://10.126.126.2:18766/ \
+  --job bench-20261204-001654-f4ef20 --job bench-20261204-001654-942b34 \
+  --task torch-tensor-parallelism
+```
 
 ### Metric definitions
 
