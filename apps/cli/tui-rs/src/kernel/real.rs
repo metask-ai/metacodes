@@ -763,6 +763,7 @@ struct Binding {
     file_key_counts: bool,
     metask_key_requested: bool,
     unbound: Option<String>,
+    metask_refused: bool,
     first_start: bool,
     notices: Vec<String>,
     endpoint_override: Option<(String, String)>,
@@ -818,12 +819,17 @@ impl RealKernel {
             let unbound = chosen.reminder_text();
             let first_start = chosen.unbound == Some(crate::route::Unbound::NothingConfigured)
                 && chosen.reminder.unchosen_local.is_empty();
+            let metask_refused = matches!(
+                chosen.unbound,
+                Some(crate::route::Unbound::MissingCredential { metask: true, .. })
+            );
             kernel.config.route = chosen.route;
             kernel.binding = Some(Binding {
                 credentials: chosen.credentials,
                 file_key_counts: chosen.file_key_counts,
                 metask_key_requested: chosen.metask_key_requested,
                 unbound,
+                metask_refused,
                 first_start,
                 notices: chosen.notices,
                 endpoint_override: chosen.endpoint_override,
@@ -1741,6 +1747,7 @@ impl Kernel for RealKernel {
             cwd: self.config.workspace_root.display().to_string(),
             permission_mode: self.config.permission_mode.clone(),
             unbound,
+            metask_refused: self.binding.as_ref().is_some_and(|b| b.metask_refused),
             first_start: self.binding.as_ref().is_some_and(|b| b.first_start),
             notices: self
                 .binding

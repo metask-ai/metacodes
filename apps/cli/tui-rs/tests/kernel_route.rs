@@ -675,6 +675,45 @@ fn a_metask_sign_in_that_expired_while_open_is_renewed_before_the_next_turn() {
 }
 
 #[test]
+fn a_metask_sign_in_that_cannot_be_renewed_at_start_is_reported_as_refused() {
+    locked(|| {
+        let site = MockProvider::start(vec![Step::Status(
+            400,
+            json!({"error": "invalid_grant"}).to_string(),
+        )]);
+        unsafe { std::env::set_var("METASK_SITE_URL", site.origin()) };
+        let boot = Boot::new();
+        let gateway = boot.provider.origin();
+        let expired = metacodes_tui::route::start::now_seconds() - 60;
+        let mut s = boot
+            .file(
+                "oauth/metask.json",
+                &json!({
+                    "schema_version": 1,
+                    "access_token": "tok-session-8888",
+                    "refresh_token": "refresh",
+                    "expires_at": expired,
+                    "gateway_url": gateway,
+                })
+                .to_string(),
+            )
+            .file(
+                "auth.json",
+                &json!({"selected_model": "session-model", "reasoning_effort": "low"}).to_string(),
+            )
+            .start();
+        unsafe { std::env::remove_var("METASK_SITE_URL") };
+        let info = s.kernel().session_info();
+        let reminder = info.unbound.expect("unbound");
+        assert!(
+            reminder.starts_with("No model is set up: Metask has no sign-in.\n"),
+            "{reminder}"
+        );
+        assert!(info.metask_refused);
+    });
+}
+
+#[test]
 fn the_state_root_env_file_is_read_and_one_in_the_working_directory_is_not() {
     locked(|| {
         let mut s = Boot::new()
@@ -711,6 +750,7 @@ fn with_nothing_set_up_the_session_starts_unbound_with_the_first_start_notice() 
         let info = s.kernel().session_info();
         assert_eq!(info.model_line, "not set — /login, or configure .env");
         assert!(info.first_start);
+        assert!(!info.metask_refused);
         let reminder = info.unbound.expect("unbound");
         assert!(reminder.starts_with("No model is set up.\n"), "{reminder}");
         assert!(reminder.contains("  Sign in to Metask:            /login\n"));
@@ -769,6 +809,7 @@ fn a_named_provider_without_a_key_starts_unbound_with_its_reminder() {
         );
         assert!(reminder.contains("  Put DEEPSEEK_API_KEY in your shell, or in "));
         assert!(!info.first_start);
+        assert!(!info.metask_refused);
     });
 }
 

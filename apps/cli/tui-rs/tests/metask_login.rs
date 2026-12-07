@@ -8,8 +8,13 @@ use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
 use metacodes_tui::app::Event;
 use metacodes_tui::app::metask::Stage;
+use metacodes_tui::app::next_step::Route;
 use metacodes_tui::kernel::Call;
+use metacodes_tui::kernel::CoreEvent;
+use metacodes_tui::kernel::KernelMsg;
+use metacodes_tui::kernel::RunEnd;
 use metacodes_tui::kernel::Slot;
+use metacodes_tui::kernel::StopReason;
 use metacodes_tui::transcript::CellKind;
 
 const PROVIDERS: &str = r#""providers":[
@@ -524,4 +529,152 @@ fn a_long_model_list_counts_what_is_hidden_and_takes_two_digit_numbers() {
     let dialog = d.state.metask_dialog.as_ref().unwrap();
     assert_eq!(dialog.stage, Stage::ChooseEffort);
     assert_eq!(dialog.chosen_model().unwrap().id, "model-18");
+}
+
+fn on_metask(d: &mut Driver, model: &str, effort: Option<&str>) {
+    d.state.failure_route = Some(Route {
+        metask: true,
+        ..Route::default()
+    });
+    d.state.info.model = model.into();
+    d.state.effort = effort.map(str::to_string);
+}
+
+fn run_ends(d: &mut Driver, stop: StopReason, model_error: Option<&str>) {
+    if let Some(json) = model_error {
+        d.event(Event::Kernel(KernelMsg::Event(
+            CoreEvent::decode(json).unwrap(),
+        )));
+    }
+    d.event(Event::Kernel(KernelMsg::RunEnded(RunEnd::stopped(
+        stop, 1, 0,
+    ))));
+}
+
+const REJECTED: &str = r#"{"model_error":{"category":"authentication","message":"invalid token"}}"#;
+
+fn kept_sel(d: &Driver) -> usize {
+    d.state.metask_kept.as_ref().expect("kept step").sel
+}
+
+#[test]
+fn the_kept_step_shows_the_metask_model_and_its_active_level() {
+    let mut d = driver(true);
+    on_metask(&mut d, "glm-5", Some("high"));
+    send(&mut d, "/login");
+    has(&screen(&d), "Signed in to Metask · glm-5 · reasoning high");
+    assert_eq!(kept_sel(&d), 0);
+    key(&mut d, KeyCode::Esc);
+    assert_eq!(
+        texts(&d).last().unwrap().1,
+        "Still signed in to Metask · /model to change the model"
+    );
+
+    on_metask(&mut d, "glm-5", Some("none"));
+    send(&mut d, "/login");
+    let rows = screen(&d);
+    has(&rows, "Signed in to Metask · glm-5\n");
+    assert!(!rows.contains("reasoning"), "{rows}");
+    key(&mut d, KeyCode::Esc);
+
+    on_metask(&mut d, "glm-5", Some("high"));
+    d.state.failure_route = Some(Route {
+        name: "DeepSeek".into(),
+        ..Route::default()
+    });
+    send(&mut d, "/login");
+    let rows = screen(&d);
+    has(&rows, "Signed in to Metask\n");
+    assert!(!rows.contains("glm-5"), "{rows}");
+}
+
+#[test]
+fn after_metask_refuses_the_sign_in_the_kept_step_picks_sign_in_again() {
+    let mut d = driver(true);
+    on_metask(&mut d, "glm-5", Some("high"));
+    run_ends(&mut d, StopReason::ApiError, Some(REJECTED));
+    send(&mut d, "/login");
+    let rows = screen(&d);
+    has(&rows, "Metask no longer accepts the stored sign-in.");
+    has(
+        &rows,
+        "❯ 2. Sign in again (another account, or a fresh sign-in)",
+    );
+    assert!(!rows.contains("glm-5"), "{rows}");
+    assert_eq!(kept_sel(&d), 1);
+    key(&mut d, KeyCode::Esc);
+    assert_eq!(
+        texts(&d).last().unwrap().1,
+        "Kept the stored Metask sign-in · /login --reauth signs in again"
+    );
+
+    send(&mut d, "/login");
+    key(&mut d, KeyCode::Enter);
+    assert!(d.state.metask_kept.is_none());
+    assert!(d.state.metask_dialog.is_some());
+    key(&mut d, KeyCode::Esc);
+
+    run_ends(&mut d, StopReason::EndTurn, None);
+    send(&mut d, "/login");
+    has(&screen(&d), "Signed in to Metask · glm-5 · reasoning high");
+    assert_eq!(kept_sel(&d), 0);
+}
+
+#[test]
+fn only_a_rejected_credential_on_metask_counts_as_a_refusal() {
+    let mut d = driver(true);
+    on_metask(&mut d, "glm-5", None);
+    run_ends(
+        &mut d,
+        StopReason::ApiError,
+        Some(r#"{"model_error":{"category":"rate_limit","message":"Too many requests"}}"#),
+    );
+    send(&mut d, "/login");
+    has(&screen(&d), "Signed in to Metask · glm-5\n");
+    assert_eq!(kept_sel(&d), 0);
+    key(&mut d, KeyCode::Esc);
+
+    d.state.failure_route = Some(Route {
+        name: "DeepSeek".into(),
+        ..Route::default()
+    });
+    run_ends(&mut d, StopReason::ApiError, Some(REJECTED));
+    send(&mut d, "/login");
+    assert_eq!(kept_sel(&d), 0);
+    assert!(!screen(&d).contains("no longer accepts"));
+    key(&mut d, KeyCode::Esc);
+
+    on_metask(&mut d, "glm-5", None);
+    run_ends(&mut d, StopReason::ApiError, Some(REJECTED));
+    d.state.failure_route = None;
+    run_ends(&mut d, StopReason::EndTurn, None);
+    send(&mut d, "/login");
+    assert_eq!(kept_sel(&d), 1);
+}
+
+#[test]
+fn a_session_that_started_refused_picks_sign_in_again_until_a_sign_in_completes() {
+    let mut d = driver(true);
+    d.state.info.metask_refused = true;
+    send(&mut d, "/login");
+    has(&screen(&d), "Metask no longer accepts the stored sign-in.");
+    assert_eq!(kept_sel(&d), 1);
+    key(&mut d, KeyCode::Enter);
+    if stage(&d) == Some(Stage::ChooseWay) {
+        key(&mut d, KeyCode::Char('1'));
+    }
+    poll(
+        &mut d,
+        &format!(r#"{{"state":"awaiting_completion","transcript":"",{MODELS}}}"#),
+    );
+    d.kernel.json.insert(
+        Slot::LoginComplete,
+        Ok(r#"{"replaced":"revoked","default_forgotten":false}"#.into()),
+    );
+    key(&mut d, KeyCode::Char('2'));
+    assert!(d.state.metask_dialog.is_none());
+    assert!(!d.state.info.metask_refused);
+    send(&mut d, "/login");
+    assert_eq!(kept_sel(&d), 0);
+    assert!(!screen(&d).contains("no longer accepts"));
 }

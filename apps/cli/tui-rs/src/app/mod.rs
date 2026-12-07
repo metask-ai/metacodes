@@ -1432,6 +1432,7 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     if let Some((kind, text)) = stop_notice(state, &end) {
         state.transcript.push(kind, &text);
     }
+    metask::note_run_end(state, end.stop);
     state.model_error = None;
     state.phase = Phase::Input;
     let mut fx = vec![Effect::RunFinished, Effect::RedrawNow];

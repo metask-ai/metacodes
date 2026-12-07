@@ -8,9 +8,12 @@ use super::Effect;
 use super::UiState;
 use super::login::MAX_ADDRESS_LEN;
 use super::login::parse_providers;
+use super::next_step::Situation;
+use super::next_step::situation;
 use super::reports::Purpose;
 use super::reports::ask;
 use crate::kernel::Slot;
+use crate::kernel::StopReason;
 use crate::transcript::CellKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,9 +61,15 @@ pub const KEPT_LABELS: [&str; 3] = [
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Standing {
+    Refused,
+    SignedIn,
+    OnModel(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeptBox {
-    pub model_and_level: String,
-    pub refused: bool,
+    pub standing: Standing,
     pub sel: usize,
     pub args: MetaskArgs,
     pub others: String,
@@ -556,16 +565,51 @@ pub fn open(state: &mut UiState, args: MetaskArgs, json: Result<String, String>)
         .unwrap_or(Value::Null);
     let others = others_of(&status);
     if !args.reauth && metask_session_stored(&status) {
+        let standing = standing(state);
         state.metask_kept = Some(KeptBox {
-            model_and_level: String::new(),
-            refused: false,
-            sel: 0,
+            sel: if standing == Standing::Refused { 1 } else { 0 },
+            standing,
             args,
             others,
         });
         return vec![Effect::Redraw];
     }
     open_dialog(state, args, others)
+}
+
+fn on_metask(state: &UiState) -> bool {
+    state.failure_route.as_ref().is_some_and(|r| r.metask)
+}
+
+fn standing(state: &UiState) -> Standing {
+    if state.info.metask_refused {
+        return Standing::Refused;
+    }
+    if !on_metask(state) || state.info.model.is_empty() {
+        return Standing::SignedIn;
+    }
+    let model = &state.info.model;
+    Standing::OnModel(match state.effort.as_deref().filter(|e| effort_active(e)) {
+        Some(effort) => format!("{model} · reasoning {effort}"),
+        None => model.clone(),
+    })
+}
+
+pub fn note_run_end(state: &mut UiState, stop: Option<StopReason>) {
+    if !on_metask(state) {
+        return;
+    }
+    match stop {
+        Some(StopReason::EndTurn) => state.info.metask_refused = false,
+        Some(StopReason::ApiError)
+            if state.model_error.as_ref().is_some_and(|e| {
+                situation(&e.category, e.code.as_deref()) == Some(Situation::CredentialRejected)
+            }) =>
+        {
+            state.info.metask_refused = true;
+        }
+        _ => {}
+    }
 }
 
 fn open_dialog(state: &mut UiState, args: MetaskArgs, others: String) -> Vec<Effect> {
@@ -597,7 +641,7 @@ pub fn kept_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
                 Kept::Keep => say(
                     state,
                     CellKind::CommandResult,
-                    if kept.refused {
+                    if kept.standing == Standing::Refused {
                         "Kept the stored Metask sign-in · /login --reauth signs in again"
                     } else {
                         "Still signed in to Metask · /model to change the model"
@@ -919,6 +963,7 @@ pub fn completed(state: &mut UiState, outcome: Result<String, String>) -> Vec<Ef
         ));
         return fx;
     }
+    state.info.metask_refused = false;
     let answer: Value = outcome
         .ok()
         .and_then(|json| serde_json::from_str(&json).ok())

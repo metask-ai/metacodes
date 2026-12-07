@@ -713,6 +713,7 @@ impl Kernel for FakeKernel {
                 .unwrap_or_default(),
             permission_mode: "default".into(),
             unbound: self.unbound.clone(),
+            metask_refused: false,
             first_start: false,
             notices: Vec::new(),
             banner_alerts: self.banner_alerts.clone(),
