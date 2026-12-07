@@ -297,6 +297,31 @@ def read_json_lines(path: Path, *, limit: int = MAX_TRACE_BYTES) -> List[Dict[st
     )
 
 
+def read_completed_json_lines(path: Path, *, limit: int = MAX_TRACE_BYTES) -> List[Dict[str, Any]]:
+    try:
+        descriptor = open_nofollow(path, os.O_RDONLY)
+    except OSError as exc:
+        raise TraceError(f"cannot open trace file {path}: {exc}") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise TraceError(f"trace path is not a regular file: {path}")
+        chunks: List[bytes] = []
+        observed = 0
+        while observed < limit:
+            chunk = os.read(descriptor, min(65536, limit - observed))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            observed += len(chunk)
+    except OSError as exc:
+        raise TraceError(f"cannot read trace file {path}: {exc}") from exc
+    finally:
+        os.close(descriptor)
+    content = b"".join(chunks)
+    complete = content[: content.rfind(b"\n") + 1]
+    return _json_lines_from_text(complete.decode("utf-8", errors="replace"), path, allow_prose=True)
+
+
 def final_result(events: Iterable[Mapping[str, Any]]) -> Dict[str, Any]:
     results = [dict(row) for row in events if row.get("type") == "result"]
     if len(results) != 1:

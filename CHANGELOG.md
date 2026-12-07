@@ -21,6 +21,13 @@ status, compatibility boundaries, and entry points are defined by
   a task across jobs (tests, long generations, one line per tool call, the
   final reply) for a person or a model to read
   ([bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md#analyzing-traces)).
+- **Bench sets Pi's output limit per profile.** A Pi profile's Agent 设置
+  has 单次回复最多输出 token (`max_tokens`), written as the model's
+  `maxTokens` in the `models.json` Pi reads. Without it, Pi stops every reply
+  from a custom endpoint at 16384 tokens, which GLM-5.3-Flash spent on
+  reasoning before its first tool call in all 4 trials of
+  `torch-tensor-parallelism`
+  ([bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md#other-harnesses)).
 
 - **AgentCore: a teammate in its own worktree has the lead's skills.** A
   Session opened in a git worktree of the lead's repository can bind the
@@ -128,6 +135,16 @@ status, compatibility boundaries, and entry points are defined by
   `MCP tools changed during this session.` reminder's `MCP servers:` lines
   that a session with `ToolSearch` already got; before, such a session was
   told nothing. Bytes already sent are unchanged.
+
+### Fixed
+
+- **Bench keeps the trajectory of a metacodes trial killed on timeout.** The
+  session transcript is copied to the log mount every 5 seconds while
+  metacodes runs, so a trial Harbor stops at its time limit shows the steps,
+  tool calls and reasoning up to then, and its turns, tool calls and tokens
+  come from the events already streamed. Before, such a trial showed a single
+  marker step with one turn and no tool calls
+  ([bench/harbor/README.md](bench/harbor/README.md)).
 
 ## 0.16.0 — 2026-12-05
 

@@ -2072,7 +2072,7 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(config['permissions']['deny'], [])
         listed = {x['id']: x for x in self.client.request('api/workbench')['harnesses']}
         self.assertEqual({f['key']: f.get('default') for f in listed['claude-code']['settings']}, CLAUDE_DEFAULTS)
-        self.assertEqual([f['key'] for f in listed['pi']['settings']], ['reasoning_effort', 'max_turns'])
+        self.assertEqual([f['key'] for f in listed['pi']['settings']], ['reasoning_effort', 'max_turns', 'max_tokens'])
 
     def test_harness_with_no_settings_needs_only_one_registry_entry(self):
         harness = {'name': 'opencode', 'version': '1.0.0'}
@@ -2202,6 +2202,43 @@ asyncio.run(agent.run("fix it", container, AgentContext()))
 print(json.dumps({"seen": container.seen, "extra_env": agent.extra_env}))
 '''
 
+PI_SETTINGS_PROBE = r'''
+import asyncio, json, os, sys, tempfile
+from pathlib import Path
+from bench.harbor import command as cmd
+from bench.harbor.harnesses import PiHarness
+from harbor.models.agent.context import AgentContext
+os.environ.clear()
+os.environ["RELAY_KEY"] = "relay-placeholder"
+
+class Done:
+    return_code, stderr, stdout = 0, "", ""
+
+class Container:
+    default_user = None
+    def __init__(self):
+        self.seen = []
+    async def exec(self, command, user=None, env=None, cwd=None, timeout_sec=None):
+        return Done()
+    async def upload_file(self, source, target):
+        self.seen.append({"upload": target, "text": Path(source).read_text(errors="ignore")})
+    async def upload_dir(self, source, target):
+        pass
+
+harness = cmd.checked_harness(json.loads(sys.argv[1]), with_defaults=True)
+kwargs = cmd.harness_agent_kwargs(harness)
+logs = Path(tempfile.mkdtemp()) / "fix-git__abc" / "agent"
+logs.mkdir(parents=True)
+(logs.parent / "ca.pem").write_text("ca")
+relay = {"metrics_proxy": "https://172.17.0.1:9", "metrics_ca": str(logs.parent / "ca.pem")}
+PiHarness.preflight(kwargs={"version": "1.0.0", **relay, **kwargs}, env={})
+agent = PiHarness(logs_dir=logs, model_name="h200/glm", model_api_key_name="RELAY_KEY",
+                  extra_env={"RELAY_KEY": "relay-placeholder"}, version="1.0.0", **relay, **kwargs)
+container = Container()
+asyncio.run(agent.run("fix it", container, AgentContext()))
+print(json.dumps([json.loads(x["text"]) for x in container.seen if x["upload"].endswith("models.json")]))
+'''
+
 
 def harbor_python():
     harbor = shutil.which('harbor')
@@ -2253,6 +2290,23 @@ class HarborHarnessTest(unittest.TestCase):
         settings = json.loads(next(x['text'] for x in probe['seen'] if x.get('upload', '').endswith('settings.json')))
         self.assertEqual(settings['permissions']['deny'], ['WebSearch', 'AskUserQuestion'])
         self.assertEqual(settings['env']['DISABLE_TELEMETRY'], '1')
+
+    def test_pi_takes_the_profiles_output_limit(self):
+        python = harbor_python()
+        if not python or subprocess.run([python, '-c', 'import harbor.agents.installed.pi'], capture_output=True).returncode:
+            self.skipTest('Harbor is not installed')
+        root = str(Path(__file__).resolve().parents[2])
+
+        def models(settings):
+            done = subprocess.run([python, '-c', PI_SETTINGS_PROBE, json.dumps({'name': 'pi', 'version': '1.0.0', 'settings': settings})],
+                                  capture_output=True, text=True, cwd=root, env={**os.environ, 'PYTHONPATH': root})
+            self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+            uploaded = json.loads(done.stdout.splitlines()[-1])
+            self.assertEqual(len(uploaded), 1)
+            return [model for provider in uploaded[0]['providers'].values() for model in provider['models']]
+
+        self.assertEqual([m.get('maxTokens') for m in models({'max_tokens': 32000})], [32000])
+        self.assertEqual([m.get('maxTokens') for m in models({})], [None])
 
 
 class TeamworkRunTest(unittest.TestCase):
