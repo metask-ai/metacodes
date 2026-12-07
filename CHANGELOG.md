@@ -20,8 +20,9 @@ status, compatibility boundaries, and entry points are defined by
   default channel's wire is used (`global-openai`, `api.moonshot.ai`). The
   same holds for every provider whose key pages carry a region: `kimi-code`,
   `minimax`, `qwen` and `zai-coding-plan`. `--channel`, a preset's channel,
-  `--offer`, `--base-url` and a key variable still decide
-  ([doc/PROVIDERS.md](doc/PROVIDERS.md), #1250).
+  `--offer`, `--base-url`, `--api-key`, a key on `METACODES_API_KEY_FD` and a
+  key variable still decide, so a key handed on the descriptor is never sent
+  to the stored key's region ([doc/PROVIDERS.md](doc/PROVIDERS.md), #1250).
 
 ## 0.17.0 — 2026-12-07
 

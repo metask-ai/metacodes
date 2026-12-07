@@ -16,6 +16,7 @@ const harness = @import("harness");
 const cc = @import("cc");
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
+const pfs = @import("platform").fs;
 
 const SUBSCRIPTION_KEY = "sk-kimi-test-subscription";
 const RESPONSES_SSE =
@@ -69,6 +70,7 @@ const cleared_variables = [_][*:0]const u8{
     "METACODES_KEY_CHECK_URL",
     "METACODES_CONFIG_FILE",
     "METACODES_OPENAI_PROTOCOL",
+    "METACODES_API_KEY_FD",
 };
 
 /// A scratch state root as HOME, every key variable cleared, no probe, no KG.
@@ -283,6 +285,68 @@ test "L2 #1250 a Kimi key stored from the Global page starts --provider kimi on 
     const china = try startRoute(&case, &plain, "kimi");
     try std.testing.expectEqualStrings("https://api.moonshot.cn/v1/chat/completions", china.base_url.?);
     try std.testing.expect(china.resolved_channel_id.?.eqlText("cn-openai"));
+}
+
+fn handOnDescriptor(case: *Case, secret: []const u8) !void {
+    const path = try std.fs.path.joinZ(case.arena.allocator(), &.{ case.root, "descriptor-key" });
+    const fd = pfs.open(path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, 0o600);
+    if (fd < 0) return error.DescriptorKeyNotWritten;
+    errdefer pfs.close(fd);
+    if (!pfs.writeAll(fd, secret)) return error.DescriptorKeyNotWritten;
+    if (pfs.lseek(fd, 0, .set) != 0) return error.DescriptorKeyNotWritten;
+    const text = try std.fmt.allocPrintSentinel(case.arena.allocator(), "{d}", .{fd}, 0);
+    try case.setEnv(core.core_auth.RUNTIME_API_KEY_FD_ENV, text.ptr);
+}
+
+const NamedStart = struct { base_url: []const u8, secret: []u8 };
+
+fn namedStartOnDescriptor(case: *Case, argv: []const [*:0]const u8, provider: [:0]const u8) !NamedStart {
+    const arena = case.arena.allocator();
+    var config = try case.config(argv);
+    cc.applyStartRoute(&config, arena, provider, cc.StartKey.at(.named));
+    var runtime = try core.core_auth.resolveRuntimeCredential(arena, config.state_root, config.api_key, config.auth_precedence);
+    defer runtime.deinit(arena);
+    try std.testing.expectEqual(core.core_auth.CredentialSource.fd_api_key, runtime.source);
+    config.api_key = runtime.bearer_token;
+    const secret = try cc.resolveProviderScopedSecret(std.testing.allocator, config, provider);
+    return .{ .base_url = try arena.dupe(u8, config.base_url.?), .secret = secret };
+}
+
+test "L2 #1250 a key on METACODES_API_KEY_FD is the credential, so the stored key's region does not move the start" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const plain = [_][*:0]const u8{ "metacodes", "--provider", "kimi" };
+
+    try storeKey(&case, "kimi", "sk-moonshot-global", "global");
+    try handOnDescriptor(&case, "sk-moonshot-china");
+    const china = try namedStartOnDescriptor(&case, &plain, "kimi");
+    defer std.testing.allocator.free(china.secret);
+    try std.testing.expectEqualStrings("sk-moonshot-china", china.secret);
+    try std.testing.expectEqualStrings("https://api.moonshot.cn/v1/chat/completions", china.base_url);
+
+    try std.testing.expectEqual(cc.StartKey.from_config, cc.StartKey.at(.local_provider));
+    try std.testing.expectEqual(cc.StartKey.from_config, cc.StartKey.at(.preset));
+
+    try storeKey(&case, "kimi", "sk-moonshot-china-stored", "cn");
+    try handOnDescriptor(&case, "sk-moonshot-global-handed");
+    const global_argv = [_][*:0]const u8{ "metacodes", "--provider", "kimi", "--channel", "global-openai" };
+    const global = try namedStartOnDescriptor(&case, &global_argv, "kimi");
+    defer std.testing.allocator.free(global.secret);
+    try std.testing.expectEqualStrings("sk-moonshot-global-handed", global.secret);
+    try std.testing.expectEqualStrings("https://api.moonshot.ai/v1/chat/completions", global.base_url);
+
+    try handOnDescriptor(&case, "sk-moonshot-global-handed");
+    const unnamed = try namedStartOnDescriptor(&case, &plain, "kimi");
+    defer std.testing.allocator.free(unnamed.secret);
+    try std.testing.expectEqualStrings("sk-moonshot-global-handed", unnamed.secret);
+    try std.testing.expectEqualStrings("https://api.moonshot.cn/v1/chat/completions", unnamed.base_url);
+
+    try storeKey(&case, "kimi", "sk-moonshot-global", "global");
+    try case.setEnv(core.core_auth.RUNTIME_API_KEY_FD_ENV, null);
+    var stored_start = try case.config(&plain);
+    cc.applyStartRoute(&stored_start, case.arena.allocator(), "kimi", cc.StartKey.at(.named));
+    try std.testing.expectEqualStrings("https://api.moonshot.ai/v1/chat/completions", stored_start.base_url.?);
 }
 
 test "L2 #1250 a stored key's region picks the regional channel on the default wire for every provider whose key pages carry one" {

@@ -175,8 +175,9 @@ A key stored from another region's page starts that region's channel: a Kimi
 key from the Global page makes `metacodes --provider kimi` use
 `global-openai` (`api.moonshot.ai`), on the same wire as the default channel.
 This applies only when the stored key is the one the start uses and nothing
-names the channel: `--channel`, a preset's channel, `--offer`, `--base-url`
-or a key variable in the shell or `.env` decide instead.
+names the channel: `--channel`, a preset's channel, `--offer`, `--base-url`,
+`--api-key`, a key on `METACODES_API_KEY_FD` or a key variable in the shell or
+`.env` decide instead.
 
 **Or put it in `.env`.** One `NAME=value` per line in `<state root>/.env`; see
 [LOCAL_CONFIG.md](LOCAL_CONFIG.md) for the format, the names it accepts and

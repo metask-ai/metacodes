@@ -72,6 +72,24 @@ pub fn applyProviderRoute(
     allocator: std.mem.Allocator,
     profile_name: ?[]const u8,
 ) void {
+    applyStartRoute(config, allocator, profile_name, .from_config);
+}
+
+pub const StartKey = enum {
+    from_config,
+    runtime_descriptor,
+
+    pub fn at(decision: startup_order.Decision) StartKey {
+        return if (decision == .named and std.c.getenv(auth.RUNTIME_API_KEY_FD_ENV) != null) .runtime_descriptor else .from_config;
+    }
+};
+
+pub fn applyStartRoute(
+    config: *types.Config,
+    allocator: std.mem.Allocator,
+    profile_name: ?[]const u8,
+    start_key: StartKey,
+) void {
     const startup = @import("metacodes-internal").provider.startup;
     const host = buildProviderHost(allocator) orelse {
         std.debug.print("error: provider registry initialization failed\n", .{});
@@ -80,10 +98,13 @@ pub fn applyProviderRoute(
     defer host.destroy();
     const registry = &host.registry;
 
-    const key_region = if (profile_name) |name|
-        (if (registry.find(name)) |profile| configuration.storedKeyRegion(allocator, config.*, profile) else null)
-    else
-        null;
+    const key_region = switch (start_key) {
+        .runtime_descriptor => null,
+        .from_config => if (profile_name) |name|
+            (if (registry.find(name)) |profile| configuration.storedKeyRegion(allocator, config.*, profile) else null)
+        else
+            null,
+    };
     const outcome = startup.resolve(allocator, registry, .{
         .provider = profile_name,
         .channel = config.provider_channel,
