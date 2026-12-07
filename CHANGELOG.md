@@ -10,6 +10,15 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Fixed
+
+- **Anthropic streams whose `data:` lines have no space after the colon are
+  read.** The SSE parser took the payload only after the literal `data: `, so
+  a gateway that writes `data:{...}` (as some `kimi-k3.1-pro` endpoints do)
+  had every frame skipped and the run ended as `StreamIncomplete`. The field
+  value now starts after the colon, with one leading space removed when
+  present, as the SSE specification says (#1218).
+
 ## 0.17.0 — 2026-12-07
 
 ### Added
