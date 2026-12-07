@@ -22,6 +22,15 @@ status, compatibility boundaries, and entry points are defined by
   over again; on Windows it waits for it and exits with its exit code. A bad
   value for a flag it takes is still refused. `metacodes --help` and
   doc/API.md now list `--zig-tui` and `METACODES_TUI=zig`.
+- **The hand-over to `metacodes-tui` keeps `--resume` prefixes, keys on
+  `METACODES_API_KEY_FD` and the Windows code page (#1242).** `metacodes-tui
+  --resume <prefix>` now resolves the prefix to the stored session the way
+  `metacodes --resume` does, instead of failing the start with exit 2. A key
+  passed on `METACODES_API_KEY_FD` keeps the built-in interface, which reads
+  it, where the descriptor was closed by the hand-over and the key ignored.
+  On Windows `metacodes` gives the console its code page back before it
+  hands over, so the code page the user had (936, say) is the one left after
+  the session instead of UTF-8.
 
 ## 0.17.0 — 2026-12-07
 

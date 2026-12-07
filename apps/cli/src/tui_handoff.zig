@@ -3,24 +3,31 @@ const builtin = @import("builtin");
 const paths = @import("platform").paths;
 const process = @import("platform").process;
 const pfs = @import("platform").fs;
+const terminal = @import("platform").terminal;
 
 pub const tui_file = if (builtin.os.tag == .windows) "metacodes-tui.exe" else "metacodes-tui";
 pub const choice_env_name = "METACODES_TUI";
+pub const key_fd_env_name = "METACODES_API_KEY_FD";
 pub const zig_flag = "--zig-tui";
 
 pub const Choice = enum { rust, zig };
 
 var saved_argv: []const [:0]const u8 = &.{};
 
-pub fn choiceFrom(environment: []const [:0]const u8) Choice {
+fn valueOf(environment: []const [:0]const u8, wanted: []const u8) ?[]const u8 {
     for (environment) |entry| {
         const eq = std.mem.indexOfScalar(u8, entry, '=') orelse continue;
         const name = entry[0..eq];
-        const named = if (builtin.os.tag == .windows) std.ascii.eqlIgnoreCase(name, choice_env_name) else std.mem.eql(u8, name, choice_env_name);
-        if (!named) continue;
-        return if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, entry[eq + 1 ..], " \t"), "zig")) .zig else .rust;
+        const named = if (builtin.os.tag == .windows) std.ascii.eqlIgnoreCase(name, wanted) else std.mem.eql(u8, name, wanted);
+        if (named) return entry[eq + 1 ..];
     }
-    return .rust;
+    return null;
+}
+
+pub fn choiceFrom(environment: []const [:0]const u8) Choice {
+    if (valueOf(environment, key_fd_env_name)) |fd| if (fd.len > 0) return .zig;
+    const chosen = valueOf(environment, choice_env_name) orelse return .rust;
+    return if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, chosen, " \t"), "zig")) .zig else .rust;
 }
 
 pub fn withoutZigFlag(arena: std.mem.Allocator, argv: []const [:0]const u8) error{OutOfMemory}!?[]const [:0]const u8 {
@@ -71,7 +78,10 @@ pub fn handOver(arena: std.mem.Allocator, tui: [:0]const u8, command_name: []con
     const name_z = arena.dupeZ(u8, command_name) catch return;
     paths.setEnv(paths.invoked_command_env_name, name_z.ptr);
     const args = if (saved_argv.len > 0) saved_argv[1..] else saved_argv;
-    const err = process.execReplacing(childArgv(arena, tui, args) catch return);
+    const argv = childArgv(arena, tui, args) catch return;
+    terminal.restoreConsoleCp();
+    const err = process.execReplacing(argv);
+    terminal.initConsoleUtf8();
     var code_buf: [32]u8 = undefined;
     const why = if (process.takeLastSpawnFailure()) |failure| failure.describeCode(&code_buf) else @errorName(err);
     std.debug.print("warning: cannot start {s} ({s}); using the built-in interface\n", .{ tui, why });
@@ -85,7 +95,7 @@ fn replaceWith(argv: []const ?[*:0]const u8) noreturn {
     std.process.exit(2);
 }
 
-test "the zig interface is chosen only by METACODES_TUI=zig" {
+test "METACODES_TUI=zig chooses the zig interface, and nothing else in it does" {
     try std.testing.expectEqual(Choice.rust, choiceFrom(&.{ "HOME=/h", "PATH=/bin" }));
     try std.testing.expectEqual(Choice.zig, choiceFrom(&.{ "HOME=/h", "METACODES_TUI=zig" }));
     try std.testing.expectEqual(Choice.zig, choiceFrom(&.{"METACODES_TUI= ZIG "}));
@@ -93,6 +103,12 @@ test "the zig interface is chosen only by METACODES_TUI=zig" {
     try std.testing.expectEqual(Choice.rust, choiceFrom(&.{"METACODES_TUI="}));
     try std.testing.expectEqual(Choice.rust, choiceFrom(&.{"METACODES_TUIX=zig"}));
     try std.testing.expectEqual(builtin.os.tag == .windows, choiceFrom(&.{"metacodes_tui=zig"}) == .zig);
+}
+
+test "a key passed on METACODES_API_KEY_FD keeps the zig interface, which reads it" {
+    try std.testing.expectEqual(Choice.zig, choiceFrom(&.{ "METACODES_API_KEY_FD=3", "METACODES_TUI=rust" }));
+    try std.testing.expectEqual(Choice.rust, choiceFrom(&.{"METACODES_API_KEY_FD="}));
+    try std.testing.expectEqual(Choice.rust, choiceFrom(&.{"METACODES_API_KEY_FDX=3"}));
 }
 
 test "--zig-tui is taken out wherever it stands, and argv[0] is kept" {

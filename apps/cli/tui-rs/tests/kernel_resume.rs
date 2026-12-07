@@ -67,3 +67,53 @@ fn a_saved_session_resumes_with_its_history() {
         assert_ne!(second.session_id().as_deref(), Some(SESSION_ID));
     });
 }
+
+#[test]
+fn a_session_id_prefix_resumes_the_stored_session_and_an_unknown_one_stops_the_start() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![
+            Step::Text("first answer".into()),
+            Step::Text("second answer".into()),
+        ]);
+
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.new_session_id = Some(SESSION_ID.into());
+        let mut first = RealKernel::start(cfg, sink).expect("start first");
+        first.run_input("first question").expect("run");
+        inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        drop(first);
+
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.resume_session_id = Some(SESSION_ID[..8].into());
+        let mut second = RealKernel::start(cfg, sink).expect("resume by prefix");
+        assert_eq!(second.session_id().as_deref(), Some(SESSION_ID));
+        second.run_input("second question").expect("run");
+        let KernelMsg::RunEnded(end) = inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)))
+        else {
+            unreachable!()
+        };
+        assert_eq!(end.outcome, RunOutcome::Completed, "{:#?}", inbox.seen);
+        let texts = kernel_support::user_texts(&provider.bodies()[1]);
+        assert!(
+            texts.iter().any(|t| t.contains("first question")),
+            "{texts:#?}"
+        );
+        drop(second);
+
+        let (sink, _inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.resume_session_id = Some("ffff".into());
+        let workspace = cfg.workspace_root.display().to_string();
+        let err = match RealKernel::start(cfg, sink) {
+            Ok(_) => panic!("an unknown prefix started a session"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.detail,
+            format!("no session matching 'ffff' in {workspace} (/resume lists them)")
+        );
+    });
+}
