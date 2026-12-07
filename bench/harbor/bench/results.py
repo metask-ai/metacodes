@@ -87,11 +87,25 @@ def aggregate(rows):
     return summary
 
 
+CORE_SNAPSHOT_FIELDS = frozenset({
+    "trials", "counts", "invalid_causes", "empty_final", "budget_exhausted", "valid", "pass_rate",
+    "one_shot_pass_rate", "mean_reward", "first_tasks", "first_valid", "first_passed", "first_invalid",
+    "first_pending", "first_pass_rate", "total_tokens", "token_trials", "partial_token_trials",
+    "initial_input_tokens", "initial_token_trials", "initial_input_tokens_mean", "initial_composition_sum",
+    "initial_composition_trials", "initial_composition_mean", "input_tokens", "cache_tokens", "output_tokens",
+    "cost_usd", "cost_trials", "requests", "profiled_requests", "tps_output_tokens", "tps_generation_ms",
+    "ttft_histogram", "ttft_count", "ttft_sum_ms", "ttft_ms", "ttft_p50_ms", "ttft_p95_ms", "tps",
+    "agent_seconds", "tasks_attempted", "tasks_solved", "task_cost_sum", "task_pass_sum", "task_cost_tasks",
+    "cost_by_status", "passed_turns", "passed_turn_trials", "passed_tool_calls", "passed_tool_call_trials",
+    "pass_rate_ci95", "solved_rate", "cost_per_task", "cost_per_pass", "non_pass_cost_share",
+    "cache_hit_rate", "turns_per_pass", "tool_calls_per_pass", "reward_sum", "reward_count", "finished_cost_mean",
+})
+
+
 def check_snapshot(snapshot, name):
     header = {"name", "agent", "model", "dataset", "attempts", "concurrency", "planned", "started_at", "finished_at",
               "running", "wall_s", "summary"}
     fields = set(aggregate([]))
-    legacy_fields = fields - {"tokens_by_status"}
     valid = isinstance(snapshot, dict) and set(snapshot) == {"store_id", "source", "view", "tasks"}
     if valid:
         view, groups = snapshot["view"], snapshot["tasks"]
@@ -100,10 +114,8 @@ def check_snapshot(snapshot, name):
                  and view["name"] == name and isinstance(groups, dict)
                  and all(
                      isinstance(group, dict)
-                     and (
-                         (set(group) == fields and _valid_tokens_by_status(group["tokens_by_status"]))
-                         or set(group) == legacy_fields
-                     )
+                     and CORE_SNAPSHOT_FIELDS <= set(group) <= fields
+                     and ("tokens_by_status" not in group or _valid_tokens_by_status(group["tokens_by_status"]))
                      for group in [view["summary"], *groups.values()]
                  ))
     if not valid:

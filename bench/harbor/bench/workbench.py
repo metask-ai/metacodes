@@ -46,7 +46,11 @@ READ_ONLY_CATALOG = {"service": "metacodes-bench", "schema_version": 1, "ready":
                      "reasons": [READ_ONLY], "runs": []}
 RANKED_COVERAGE = 0.8
 ATTEMPT_FIELDS = ("trial", "status", "cause", "reward", "attempt_number", "first_attempt", "total_tokens",
-                  "initial_input_tokens", "input_tokens", "output_tokens", "elapsed_s", "turns", "tool_calls", "tests")
+                  "initial_input_tokens", "input_tokens", "output_tokens", "elapsed_s", "turns", "tool_calls", "tests",
+                  "clean_pass", "tool_success_rate", "redundant_tool_call_rate", "tps", "ttft_ms")
+INTERNAL_SUMMARY_FIELDS = frozenset({
+    "ttft_samples_ms", "ttft_histogram", "passed_turns_histogram", "passed_tool_calls_histogram",
+})
 
 
 def _mean(values):
@@ -238,12 +242,12 @@ def _item_job(item, views):
         view = active_views[0]
         job = {k: view.get(k) for k in ("name", "planned", "running", "wall_s", "started_at",
                                         "finished_at", "dataset", "execution_status")}
-        job["summary"] = {k: v for k, v in view["summary"].items() if k != "ttft_samples_ms"}
+        job["summary"] = {k: v for k, v in view["summary"].items() if k not in INTERNAL_SUMMARY_FIELDS}
         return job
     merged = {}
     _merge_item_runs(item, names, views, merged)
     summary = group_summary({key: group for key, (_, _, group) in merged.items()})
-    summary = {k: v for k, v in summary.items() if k not in ("ttft_samples_ms", "ttft_histogram")}
+    summary = {k: v for k, v in summary.items() if k not in INTERNAL_SUMMARY_FIELDS}
     last = active_views[-1]
     wall_values = [v["wall_s"] for v in active_views if v.get("wall_s") is not None]
     planned = len(item.get("tasks") or []) * int(item.get("attempts") or 1)
@@ -429,7 +433,7 @@ def model_comparison(latest):
         by_model.setdefault(model, {})[(suite, task)] = rows
 
     def summary(rows):
-        return {k: v for k, v in group_summary(rows).items() if k not in ("ttft_samples_ms", "ttft_histogram")}
+        return {k: v for k, v in group_summary(rows).items() if k not in INTERNAL_SUMMARY_FIELDS}
 
     task_sets = [set(tasks) for tasks in by_model.values()]
     common = set.intersection(*task_sets) if len(task_sets) > 1 and len({frozenset(t) for t in task_sets}) > 1 else None

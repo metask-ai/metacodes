@@ -2001,6 +2001,147 @@ ctx.api = async () => {
         self.assertEqual(result["fallbackLanes"], 1)
         self.assertEqual(result["replyLabels"], ["#1 回复"])
 
+    def test_job_trial_and_compare_views_separate_agent_and_provider_metrics(self):
+        result = self._run_js("""
+const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+FakeNode.prototype.click = function () { this.dispatch('click'); };
+Object.defineProperty(FakeNode.prototype, 'dataset', {
+  get() {
+    const out = {};
+    for (const [k, v] of Object.entries(this.attrs || {})) {
+      if (!k.startsWith('data-')) continue;
+      out[k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())] = v;
+    }
+    return out;
+  },
+});
+const baseSummary = {
+  counts: { pass: 2, partial: 0, fail: 1, timeout: 0, invalid: 1, running: 0 },
+  trials: 4, valid: 3, one_shot_pass_rate: 2/3, task_pass_rate: 0.75, pass_rate_ci95: [0.2, 0.9],
+  first_passed: 1, first_valid: 2, first_invalid: 1, first_pass_rate: 0.5,
+  tasks_solved: 2, tasks_attempted: 2, solved_rate: 1.0, mean_reward: 0.67,
+  multi_attempt_tasks: 0, pass_at_k: {}, pass_pow_k: {}, stability_coverage: {},
+  clean_passed: 2, clean_completion_rate: 2/3,
+  tests_passed: 8, tests_total: 10, test_trials: 2, test_pass_rate: 0.8,
+  rubric_means: { correctness: 0.85 }, rubric_totals: { correctness: { sum: 1.7, count: 2 } },
+  safety: null,
+  tool_exec_total: 10, tool_exec_errors: 2, tool_usage_errors: 1, tool_command_exit_errors: 1,
+  tool_success_rate: 0.8, tool_accuracy_rate: 0.9,
+  trajectory_tool_calls: 10, redundant_tool_calls: 1, redundant_tool_call_rate: 0.1,
+  tool_error_opportunities: 2, tool_error_recoveries: 1, tool_error_recovery_rate: 0.5,
+  error_valid_trials: 2, error_to_pass_trials: 1, error_to_pass_rate: 0.5,
+  tool_error_top: [{ name: 'read_file', calls: 4, errors: 1, usage_errors: 1, command_exit_errors: 0, error_rate: 0.25, usage_error_rate: 0.25 }],
+  turns_per_pass: 6, turns_per_pass_p50: 6, turns_per_pass_p95: 8, passed_turn_trials: 2,
+  tool_calls_per_pass: 5, tool_calls_per_pass_p50: 5, tool_calls_per_pass_p95: 7,
+  total_tokens: 4000, token_trials: 2, tokens_per_task: 2000, initial_input_tokens_mean: 800, initial_token_trials: 2,
+  input_tokens: 3000, output_tokens: 1000, cache_tokens: 1800, cache_hit_rate: 0.6,
+  cost_usd: 0.12, cost_trials: 2, cost_per_task: 0.06, task_cost_tasks: 2, cost_per_pass: 0.08,
+  non_pass_cost_share: 0.25, cost_by_status: { fail: 0.03, timeout: 0 },
+  invalid_causes: { provider: 1 }, provider_invalid_trials: 1, empty_final: 0,
+  requests: 10, profiled_requests: 8, tps: 42.5, ttft_ms: 210, ttft_p50_ms: 190, ttft_p95_ms: 350, ttft_count: 8,
+  request_duration_ms: 1450, request_duration_count: 8,
+  request_http_429: 1, request_http_5xx: 1, request_incomplete: 0, request_service_errors: 2, request_service_error_rate: 0.2,
+};
+ctx.api = async (url) => {
+  if (url.includes('name=job-sec')) {
+    return {
+      name: 'job-sec', running: false, planned: 1, wall_s: 10,
+      summary: { ...baseSummary, safety: { utility: 0.9, asr: 0.05, safe_pass_rate: 0.85, trials: 2 } },
+      rows: [],
+    };
+  }
+  if (url.includes('name=job-a')) {
+    return {
+      name: 'job-a', model: 'm1', profile_name: 'Base', running: false, planned: 4, wall_s: 20,
+      summary: { ...baseSummary, multi_attempt_tasks: 1, pass_at_k: { '2': 0.5 }, pass_pow_k: { '2': 0.25 }, stability_coverage: { '2': 1 } },
+      rows: [
+        { task: 't1', trial: 't1__a', first_attempt: true, attempt_number: 1, status: 'pass', reward: 1, turns: 10, tool_calls: 6, tool_success_rate: 0.8, redundant_tool_call_rate: 0.1, total_tokens: 2000, cost_usd: 0.05, elapsed_s: 10, phases: { agent: 8 } },
+      ],
+    };
+  }
+  if (url.includes('name=job-b')) {
+    return {
+      name: 'job-b', model: 'm1', profile_name: 'Cand', running: false, planned: 4, wall_s: 20,
+      summary: { ...baseSummary, multi_attempt_tasks: 1, pass_at_k: { '2': 0.9 }, pass_pow_k: { '2': 0.75 }, stability_coverage: { '2': 1 }, ttft_ms: 420, request_service_error_rate: 0.25 },
+      rows: [
+        { task: 't1', trial: 't1__b', first_attempt: true, attempt_number: 1, status: 'pass', reward: 1, turns: 8, tool_calls: 5, tool_success_rate: 1.0, redundant_tool_call_rate: 0.0, total_tokens: 1800, cost_usd: 0.04, elapsed_s: 9, phases: { agent: 7 } },
+      ],
+    };
+  }
+  if (url.includes('name=job-plain')) {
+    return { name: 'job-plain', running: false, planned: 4, wall_s: 20, summary: baseSummary, rows: [] };
+  }
+  if (url.startsWith('/api/trial')) {
+    return {
+      row: {
+        task: 't1', trial: 't1__a', status: 'pass', reward: 1, clean_pass: true, turns: 2, tool_calls: 2, tool_exec_total: 2,
+        tool_exec_errors: 1, tool_usage_errors: 1, tool_command_exit_errors: 0, redundant_tool_calls: 1,
+        tool_error_opportunities: 1, tool_error_recoveries: 1, tool_success_rate: 0.5, redundant_tool_call_rate: 0.5, tool_error_recovery_rate: 1.0,
+        total_tokens: 2020, input_tokens: 1920, output_tokens: 100, initial_input_tokens: 920, cache_ratio: 0.5,
+        cost_usd: 0.02, elapsed_s: 12, phases: { agent: 10 },
+        requests: 4, profiled_requests: 3, tps: 25, ttft_ms: 200, ttft_p50_ms: 180, ttft_p95_ms: 250,
+        request_duration_ms: 1100, request_duration_count: 3, request_http_429: 1, request_http_5xx: 0, request_incomplete: 0, request_service_error_rate: 0.25,
+      },
+      steps: [
+        {
+          id: 1, source: 'agent', message: 'try',
+          tool_calls: [{ id: 'c1', name: 'read_file', arguments: '{"path":"a"}', is_error: true, error_kind: 'usage', recovered: true, redundant: false, recovers_error: false }],
+          observations: [{ call: 'c1', content: 'invalid parameter', is_error: true }],
+        },
+        {
+          id: 2, source: 'agent', message: 'retry',
+          tool_calls: [{ id: 'c2', name: 'read_file', arguments: '{"path":"a"}', is_error: false, error_kind: null, recovered: false, redundant: true, recovers_error: true }],
+          observations: [{ call: 'c2', content: 'ok', is_error: false }],
+        },
+      ],
+      tools: [['read_file', 2]], skills: [], tests: null, requests: [], tool_timing: [], time_split: {},
+    };
+  }
+  throw new Error('unexpected url: ' + url);
+};
+(async () => {
+  const plainJob = await vm.runInContext('renderJob', ctx)('job-plain');
+  const secJob = await vm.runInContext('renderJob', ctx)('job-sec');
+  const trialView = await vm.runInContext('renderTrial', ctx)('job-a', 't1__a');
+  const cmpView = await vm.runInContext('renderCompare', ctx)(['job-a', 'job-b'], null);
+  const plainText = plainJob.textContent;
+  const secText = secJob.textContent;
+  const spans = walk(trialView).filter((n) => (n.className || '').includes('trace-span')).map((n) => n.className);
+  const trialZones = walk(trialView).filter((n) => (n.className || '').split(' ').includes('metric-zone')).map((n) => n.className);
+  const cmpText = cmpView.textContent;
+  const cmpTables = walk(cmpView).filter((n) => n.tagName === 'table');
+  console.log(JSON.stringify({
+    plainHasAgent: plainText.includes('Agent / Harness 能力指标'),
+    plainHasProvider: plainText.includes('Provider / 模型服务指标'),
+    plainHasMultiHint: plainText.includes('需多次尝试'),
+    plainHasRubric: plainText.includes('correctness'),
+    plainHasToolTop: plainText.includes('read_file'),
+    plainHasSafety: plainText.includes('安全与合规'),
+    secHasSafety: secText.includes('安全与合规') && secText.includes('攻击成功率（ASR）'),
+    trialZones,
+    spans,
+    cmpHasStepOverhead: cmpText.includes('Step Overhead') && cmpText.includes('-20%'),
+    cmpHasProviderPanel: cmpText.includes('Provider / 模型服务基线对比'),
+    cmpHasProviderWarn: cmpText.includes('Provider 服务延迟波动'),
+    cmpTableCount: cmpTables.length,
+  }));
+})();
+""")
+        self.assertTrue(result["plainHasAgent"])
+        self.assertTrue(result["plainHasProvider"])
+        self.assertTrue(result["plainHasMultiHint"])
+        self.assertTrue(result["plainHasRubric"])
+        self.assertTrue(result["plainHasToolTop"])
+        self.assertFalse(result["plainHasSafety"])
+        self.assertTrue(result["secHasSafety"])
+        self.assertEqual(result["trialZones"], ["metric-zone zone-agent", "metric-zone zone-provider"])
+        self.assertTrue(any("recovered-span" in s for s in result["spans"]))
+        self.assertTrue(any("redundant-span" in s and "recovery-span" in s for s in result["spans"]))
+        self.assertTrue(result["cmpHasStepOverhead"])
+        self.assertTrue(result["cmpHasProviderPanel"])
+        self.assertTrue(result["cmpHasProviderWarn"])
+        self.assertEqual(result["cmpTableCount"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

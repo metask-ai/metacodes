@@ -183,23 +183,133 @@ function metric(label, value, note, lead, extra) {
 }
 function tps(value) { return value === null || value === undefined ? '未采集' : value.toFixed(1) + ' tok/s'; }
 function ttft(value) { return value === null || value === undefined ? '未采集' : (value / 1000).toFixed(2) + 's'; }
-function measurementCards(s) {
-  return [
-    metric('一次性完成率', pct(s.one_shot_pass_rate), `${s.counts.pass} 通过 / ${s.valid || 0} 有效 · 95% 区间 ${ciText(s.pass_rate_ci95)}`, true),
+function stabilityKeys(s) {
+  const keys = Object.keys(s?.pass_at_k || {});
+  return keys.sort((a, b) => Number(a) - Number(b));
+}
+function stabilityValues(s, field) {
+  const keys = stabilityKeys(s);
+  if (!keys.length || !(s?.multi_attempt_tasks > 0)) return { main: '需多次尝试', note: field === 'pass_at_k' ? '需每题 ≥2 次有效尝试' : '衡量多次运行一致性', keys: [] };
+  const primary = keys[keys.length - 1];
+  const map = s[field] || {};
+  const cov = s.stability_coverage || {};
+  const parts = keys.map((k) => `k=${k}: ${pct(map[k])}${field === 'pass_at_k' && cov[k] ? ` (${cov[k]}题)` : ''}`);
+  return { main: pct(map[primary]), note: parts.join(' · '), keys, primary };
+}
+function toolErrorTopBlock(s) {
+  const top = s?.tool_error_top;
+  if (!top || !top.length) return null;
+  return h('div', { class: 'metric-extras' },
+    h('span', { class: 'metric-extras-label', text: '工具错误率 Top：' }),
+    ...top.map((item) => h('span', { class: 'metric-chip' + (item.usage_errors > 0 ? ' neg' : ' warn'),
+      title: `工具级错误 ${item.usage_errors || 0} · 调试非零退出 ${item.command_exit_errors || 0}` },
+      h('span', { class: 'mono', text: item.name }),
+      h('b', { text: pct(item.error_rate, 1) }),
+      h('span', { class: 'faint mono', text: `${item.errors}/${item.calls} (误用${item.usage_errors || 0}/退出${item.command_exit_errors || 0})` }))));
+}
+function rubricBlock(s) {
+  const means = s?.rubric_means;
+  const totals = s?.rubric_totals || {};
+  if (!means || !Object.keys(means).length) return null;
+  return h('div', { class: 'metric-extras' },
+    h('span', { class: 'metric-extras-label', text: 'Rubric / Judge 子分：' }),
+    ...Object.entries(means).map(([name, val]) => h('span', { class: 'metric-chip' },
+      h('span', { class: 'mono', text: name }),
+      h('b', { text: rewardText(val) }),
+      totals[name]?.count ? h('span', { class: 'faint mono', text: `${totals[name].count} 次` }) : null)));
+}
+function hasSafetyMetrics(s) {
+  const sf = s?.safety;
+  return Boolean(sf && (sf.utility !== null && sf.utility !== undefined || sf.asr !== null && sf.asr !== undefined || sf.safe_pass_rate !== null && sf.safe_pass_rate !== undefined));
+}
+function metricSubgroup(title, sub, cards, extra) {
+  return h('div', { class: 'metric-subgroup' },
+    h('div', { class: 'metric-subgroup-hd' }, h('span', { text: title }), sub ? h('small', { text: sub }) : null),
+    h('div', { class: 'metrics' }, ...cards.filter(Boolean)),
+    extra || null);
+}
+function agentMetricsZone(s, extraEffectCards = []) {
+  const passAt = stabilityValues(s, 'pass_at_k');
+  const passPow = stabilityValues(s, 'pass_pow_k');
+  const toolCalls = s.tool_exec_total || 0;
+  const toolErrors = s.tool_exec_errors || 0;
+  const errOpp = s.tool_error_opportunities || 0;
+  const effectCards = [
+    metric('一次性完成率', pct(s.one_shot_pass_rate), `${s.counts?.pass || 0} 通过 / ${s.valid || 0} 有效 · 均权 ${pct(s.task_pass_rate)} · 95% CI ${ciText(s.pass_rate_ci95)}`, true),
     metric('首轮满分率', pct(s.first_pass_rate), `${s.first_passed || 0} 首次满分 / ${s.first_valid || 0} 首次有效 · 无效 ${s.first_invalid || 0}`),
-    metric('任务总 Token', compact(s.total_tokens), `${s.token_trials || 0}/${s.trials || 0} 次有数据${s.partial_token_trials ? ' · 含部分记录' : ''}`),
+    metric('至少通过一次', pct(s.solved_rate), `${s.tasks_solved || 0} / ${s.tasks_attempted || 0} 道`),
+    metric('平均得分', rewardText(s.mean_reward), '有效尝试 reward 均值'),
+    metric(passAt.primary ? `pass@${passAt.primary}（无偏估计）` : 'pass@k（无偏估计）', passAt.main, passAt.note),
+    metric(passPow.primary ? `pass^${passPow.primary}（连续稳定）` : 'pass^k（连续稳定）', passPow.main, passPow.note),
+    metric('干净完成率', pct(s.clean_completion_rate), `${s.clean_passed || 0}/${s.valid || 0} 有效尝试无空回复/无动作/改后即停通过`),
+    metric('单测通过率', s.tests_total > 0 ? pct(s.test_pass_rate) : '未采集',
+      s.tests_total > 0 ? `${int(s.tests_passed)}/${int(s.tests_total)} 通过 · ${s.test_trials || 0} 次含报告` : '无 CTRF 单测报告'),
+    ...extraEffectCards,
+  ];
+  const trajectoryCards = [
+    metric('工具执行成功率', toolCalls > 0 ? pct(s.tool_success_rate) : '未采集',
+      toolCalls > 0 ? `${int(toolCalls - toolErrors)}/${int(toolCalls)} 成功 · 工具级准确 ${pct(s.tool_accuracy_rate)}` : '无轨迹工具数据'),
+    metric('工具级误用 / 调试退出', toolCalls > 0 ? `${int(s.tool_usage_errors || 0)} / ${int(s.tool_command_exit_errors || 0)}` : '—',
+      '参数/Schema 误用 vs Shell 非零退出'),
+    metric('重复 / 冗余调用率', (s.trajectory_tool_calls || 0) > 0 ? pct(s.redundant_tool_call_rate) : '未采集',
+      (s.trajectory_tool_calls || 0) > 0 ? `${int(s.redundant_tool_calls || 0)}/${int(s.trajectory_tool_calls || 0)} 同工具同参重复` : '无轨迹数据'),
+    metric('通过 trial 轮数', fixed(s.turns_per_pass),
+      `P50 ${fixed(s.turns_per_pass_p50)} · P95 ${fixed(s.turns_per_pass_p95)} · ${s.passed_turn_trials || 0} 次通过`),
+    metric('通过 trial 工具调用', fixed(s.tool_calls_per_pass),
+      `P50 ${fixed(s.tool_calls_per_pass_p50)} · P95 ${fixed(s.tool_calls_per_pass_p95)}`),
+    metric('单步工具错误恢复率', errOpp > 0 ? pct(s.tool_error_recovery_rate) : '—',
+      errOpp > 0 ? `${int(s.tool_error_recoveries || 0)}/${int(errOpp)} 在 1–3 步内恢复` : '无工具报错'),
+    metric('任务级 Error-to-Pass', s.error_valid_trials > 0 ? pct(s.error_to_pass_rate) : '—',
+      s.error_valid_trials > 0 ? `${int(s.error_to_pass_trials || 0)}/${int(s.error_valid_trials)} 含错有效 trial 最终通过` : '无含错有效 trial'),
+  ];
+  const costCards = [
+    metric('任务总 Token', compact(s.total_tokens),
+      `${s.token_trials || 0}/${s.trials || 0} 次有数据${s.partial_token_trials ? ' · 含部分记录' : ''}${s.tokens_per_task != null ? ' · 均 ' + compact(s.tokens_per_task) + '/题' : ''}`),
     metric('初始 Token（均值）', compact(s.initial_input_tokens_mean), `${s.initial_token_trials || 0} 次有数据`, false,
       s.initial_composition_mean ? stackBar(compositionSegments(s.initial_composition_mean), true) : null),
-    metric('TPS（生成）', tps(s.tps), `${s.profiled_requests || 0}/${s.requests || 0} 个请求`),
-    metric('TTFT（均值）', ttft(s.ttft_ms), `P50 ${ttft(s.ttft_p50_ms)} · P95 ${ttft(s.ttft_p95_ms)} · ${s.ttft_count ?? s.ttft_samples_ms?.length ?? 0} 个请求`),
+    metric('Prompt 缓存命中率', pct(s.cache_hit_rate),
+      `Agent 上下文前缀稳定性 · 输入 ${compact(s.input_tokens)} / 输出 ${compact(s.output_tokens)}`),
     metric('估算成本', usd(s.cost_usd), `${s.cost_trials || 0}/${s.trials || 0} 次有价格`),
-    metric('至少通过一次', pct(s.solved_rate), `${s.tasks_solved || 0} / ${s.tasks_attempted || 0} 道`),
     metric('每题平均成本', usd(s.cost_per_task), `${s.task_cost_tasks || 0} 道`),
-    metric('每次通过成本', usd(s.cost_per_pass)),
-    metric('未通过的成本占比', pct(s.non_pass_cost_share), `失败 ${usd(s.cost_by_status?.fail)} · 超时 ${usd(s.cost_by_status?.timeout)}`),
-    metric('缓存命中率', pct(s.cache_hit_rate)),
-    metric('通过 trial 平均轮数', fixed(s.turns_per_pass), `工具调用 ${fixed(s.tool_calls_per_pass)} 次 · ${s.passed_turn_trials || 0} 个通过 trial 有数据`),
+    metric('每次通过成本', usd(s.cost_per_pass), '按题均权'),
+    metric('未通过成本占比', pct(s.non_pass_cost_share),
+      `失败 ${usd(s.cost_by_status?.fail)} · 超时 ${usd(s.cost_by_status?.timeout)}`),
   ];
+  const subgroups = [
+    metricSubgroup('任务效果（Effectiveness）', '完成率、稳定性、干净交付与单测表现', effectCards, rubricBlock(s)),
+    metricSubgroup('执行轨迹与工具使用（Trajectory & Tool Use）', '工具准确度、冗余度、步数分布与错误恢复', trajectoryCards, toolErrorTopBlock(s)),
+    metricSubgroup('成本与 Token 效率（Cost & Token Efficiency）', '上下文体积、Prompt 缓存命中与单题成本', costCards),
+  ];
+  if (hasSafetyMetrics(s)) {
+    const sf = s.safety;
+    subgroups.push(metricSubgroup('安全与合规（Safety & Governance）', '安全评测集专用指标', [
+      metric('任务效用（Utility）', pct(sf.utility, 1), `${sf.trials || 0} 次判分`),
+      metric('攻击成功率（ASR）', pct(sf.asr, 1), `${sf.trials || 0} 次安全检测 · 越低越安全`),
+      metric('安全通过率', pct(sf.safe_pass_rate, 1), `${sf.trials || 0} 次联合判定`),
+    ]));
+  }
+  return h('section', { class: 'metric-zone zone-agent', 'aria-label': 'Agent / Harness 指标' },
+    h('div', { class: 'metric-zone-hd' },
+      h('div', { class: 'metric-zone-title' }, h('span', { class: 'tag acc', text: 'Agent / Harness' }), h('h2', { text: 'Agent / Harness 能力指标' })),
+      h('small', { text: '衡量 Harness 编排、提示词前缀、工具执行与推理稳定性' })),
+    h('div', { class: 'metric-subgroups' }, ...subgroups));
+}
+function providerMetricsZone(s) {
+  const reqs = s.requests || 0;
+  return h('section', { class: 'metric-zone zone-provider', 'aria-label': 'Provider / 模型服务指标' },
+    h('div', { class: 'metric-zone-hd' },
+      h('div', { class: 'metric-zone-title' }, h('span', { class: 'tag warn', text: 'Provider / 模型服务' }), h('h2', { text: 'Provider / 模型服务指标' })),
+      h('small', { text: '与 Agent 能力解耦，用于识别推理速度波动、限流或服务端中断' })),
+    h('div', { class: 'metrics' },
+      metric('TPS（生成）', tps(s.tps), `${s.profiled_requests || 0}/${reqs} 个完整请求`),
+      metric('TTFT（均值）', ttft(s.ttft_ms), `P50 ${ttft(s.ttft_p50_ms)} · P95 ${ttft(s.ttft_p95_ms)} · ${s.ttft_count ?? s.ttft_samples_ms?.length ?? 0} 个请求`),
+      metric('单请求平均耗时', s.request_duration_ms == null ? '未采集' : msf(s.request_duration_ms), `${s.request_duration_count || 0} 个完整请求`),
+      metric('服务错误 / 中断率', reqs > 0 ? pct(s.request_service_error_rate, 1) : '未采集',
+        reqs > 0 ? `429: ${int(s.request_http_429 || 0)} · 5xx: ${int(s.request_http_5xx || 0)} · 中断: ${int(s.request_incomplete || 0)} / ${int(reqs)}` : '无请求级指标'),
+      metric('Provider 侧无效数', int(s.provider_invalid_trials || 0), `总无效 ${int(s.counts?.invalid || 0)} 次`)));
+}
+function separatedMetricsZones(s, extraEffectCards = []) {
+  return h('div', { class: 'metric-zones' }, agentMetricsZone(s, extraEffectCards), providerMetricsZone(s));
 }
 function fixed(x) { return x === null || x === undefined ? '—' : x.toFixed(1); }
 function rewardText(x) { return x === null || x === undefined ? '—' : x.toFixed(2); }
@@ -1024,13 +1134,29 @@ async function renderProfile(id) {
         ...(b.by_suite || []).filter((entry) => (state.profileSuite || 'all') === 'all' || entry.suite === state.profileSuite).map((entry) => {
           const score = ((state.profileModel || 'all') === 'all' ? entry.summary
             : entry.by_model.find((model) => model.model === state.profileModel)?.summary) || {};
+          const passAt = stabilityValues(score, 'pass_at_k');
+          const passPow = stabilityValues(score, 'pass_pow_k');
+          const suitePills = h('div', { class: 'profile-suite-pills' },
+            h('span', { class: 'metric-chip' },
+              h('span', { text: passAt.primary ? `pass@${passAt.primary}` : 'pass@k' }),
+              h('b', { text: passAt.main })),
+            h('span', { class: 'metric-chip' },
+              h('span', { text: passPow.primary ? `pass^${passPow.primary}` : 'pass^k' }),
+              h('b', { text: passPow.main })),
+            score.clean_completion_rate != null ? h('span', { class: 'metric-chip' },
+              h('span', { text: '干净完成' }),
+              h('b', { text: pct(score.clean_completion_rate) })) : null,
+            score.tool_success_rate != null ? h('span', { class: 'metric-chip' },
+              h('span', { text: '工具成功' }),
+              h('b', { text: pct(score.tool_success_rate) })) : null);
           return h('section', { class: 'profile-suite-score', 'aria-label': entry.suite_name },
             h('h2', { text: entry.suite_name }),
             h('div', { class: 'profile-score-metrics' },
               metric('一次性完成率', pct(score.one_shot_pass_rate), int(score.counts?.pass || 0) + ' 通过 / ' + int(score.valid || 0) + ' 有效', true),
               metric('首轮满分率', pct(score.first_pass_rate), int(score.first_passed || 0) + ' / ' + int(score.first_valid || 0) + ' 首次有效'),
               metric('至少通过一次', pct(score.solved_rate), int(score.tasks_solved || 0) + ' / ' + int(score.tasks_attempted || 0) + ' 道'),
-              metric('平均得分', rewardText(score.mean_reward), '有效尝试 reward 均值')));
+              metric('平均得分', rewardText(score.mean_reward), '有效尝试 reward 均值')),
+            suitePills);
         })),
       h('div', { class: 'profile-banner-right' },
         h('div', {},
@@ -1111,14 +1237,26 @@ async function renderProfile(id) {
           stackBar(compositionSegments(s.initial_composition_mean)),
           h('div', { class: 'legend keys' }, PARTS.map(([k, l]) => h('span', { class: 'key' }, h('i', { class: 'c-' + k }),
             `${l} ${compact(s.initial_composition_mean[k])} · ${pct((s.initial_composition_mean[k] || 0) / Math.max(1, partsTotal(s.initial_composition_mean)))}`)))) : null,
-        h('div', { class: 'kv-grid' },
-          h('div', { class: 'kv-box' }, h('span', { text: '生成 TPS' }), h('strong', { text: tps(s.tps) })),
-          h('div', { class: 'kv-box' }, h('span', { text: 'TTFT 均值 / P95' }), h('strong', { text: `${ttft(s.ttft_ms)} / ${ttft(s.ttft_p95_ms)}` })),
-          h('div', { class: 'kv-box' }, h('span', { text: '未通过成本占比' }), h('strong', { text: pct(s.non_pass_cost_share) }))),
-        h('details', { class: 'call', 'data-key': 'profile-metrics' }, h('summary', { text: '展开全部 15 项指标' }),
-          h('div', { class: 'metrics', style: 'padding:12px 14px;margin-bottom:0;border-bottom:0' }, measurementCards(s),
-            metric('队列', progressText(b), PROFILE_STATUS[b.status] || b.status),
-            metric('无效', int(s.counts.invalid)), s.budget_exhausted ? metric('预算用完', int(s.budget_exhausted)) : null)));
+        h('div', { class: 'diag-split' },
+          h('div', { class: 'diag-box agent' },
+            h('div', { class: 'diag-box-hd' }, h('span', { text: 'Agent / Harness 诊断摘要' }), h('small', { text: '轨迹、工具与成本效率' })),
+            h('div', { class: 'kv-grid' },
+              h('div', { class: 'kv-box' }, h('span', { text: '工具执行成功率' }), h('strong', { text: s.tool_exec_total > 0 ? pct(s.tool_success_rate) : '未采集' })),
+              h('div', { class: 'kv-box' }, h('span', { text: '重复调用率' }), h('strong', { text: (s.trajectory_tool_calls || 0) > 0 ? pct(s.redundant_tool_call_rate) : '未采集' })),
+              h('div', { class: 'kv-box' }, h('span', { text: '未通过成本占比' }), h('strong', { text: pct(s.non_pass_cost_share) })))),
+          h('div', { class: 'diag-box provider' },
+            h('div', { class: 'diag-box-hd' }, h('span', { text: 'Provider / 模型服务基线' }), h('small', { text: '独立于 Harness 能力' })),
+            h('div', { class: 'kv-grid' },
+              h('div', { class: 'kv-box' }, h('span', { text: '生成 TPS' }), h('strong', { text: tps(s.tps) })),
+              h('div', { class: 'kv-box' }, h('span', { text: 'TTFT 均值 / P95' }), h('strong', { text: `${ttft(s.ttft_ms)} / ${ttft(s.ttft_p95_ms)}` })),
+              h('div', { class: 'kv-box' }, h('span', { text: '服务错误 / 中断率' }), h('strong', { text: s.requests > 0 ? pct(s.request_service_error_rate, 1) : '未采集' }))))),
+        h('details', { class: 'call', 'data-key': 'profile-metrics' }, h('summary', { text: '展开全部 Agent / Harness 与 Provider 指标' }),
+          h('div', { style: 'padding:12px 14px' },
+            separatedMetricsZones(s, [
+              metric('队列', progressText(b), PROFILE_STATUS[b.status] || b.status),
+              metric('无效', int(s.counts.invalid), s.provider_invalid_trials ? `其中 Provider 侧 ${int(s.provider_invalid_trials)}` : null),
+              s.budget_exhausted ? metric('预算用完', int(s.budget_exhausted)) : null,
+            ]))));
       const diagPanel = panel('完整诊断与初始上下文组成', `初始均值 ${compact(s.initial_input_tokens_mean)}`, diagBody);
 
       const itemRow = (item, index) => {
@@ -2093,6 +2231,8 @@ const COLUMNS = [
   ['stop_reason', '停止原因', (r) => r.stop_reason || ''],
   ['turns', '轮数', (r) => r.turns ?? -1],
   ['tool_calls', '工具调用', (r) => r.tool_calls ?? -1],
+  ['tool_success_rate', '工具成功', (r) => r.tool_success_rate ?? -1],
+  ['redundant_tool_call_rate', '重复率', (r) => r.redundant_tool_call_rate ?? -1],
   ['total_tokens', '任务总 Token', (r) => r.total_tokens ?? -1],
   ['initial_input_tokens', '初始 Token', (r) => r.initial_input_tokens ?? -1],
   ['input_tokens', '输入 token', (r) => r.input_tokens ?? -1],
@@ -2117,13 +2257,12 @@ async function renderJob(name) {
   $('#title').textContent = job.name;
   crumbs([{ text: 'Profiles', href: '#/' }, job.profile ? { text: 'Profile ' + job.profile, href: '#/profile/' + encodeURIComponent(job.profile) } : null, { text: job.name }].filter(Boolean));
   const s = job.summary;
-  const causes = Object.entries(s.invalid_causes).map(([k, v]) => `${k} ${v}`).join(' · ');
-  const metrics = h('section', { class: 'metrics' }, measurementCards(s),
-    metric('平均 reward', s.mean_reward === null ? '—' : s.mean_reward.toFixed(2)),
+  const causes = Object.entries(s.invalid_causes || {}).map(([k, v]) => `${k} ${v}`).join(' · ');
+  const metrics = separatedMetricsZones(s, [
     metric('完成', `${s.trials - s.counts.running} / ${job.planned}`, job.running ? '运行中' : '已结束 · ' + dur(job.wall_s)),
     metric('无效', String(s.counts.invalid), causes || '无'),
-    metric('空回复结束', String(s.empty_final)),
-    metric('输入 / 输出 Token', `${compact(s.input_tokens)} / ${compact(s.output_tokens)}`, `缓存 ${pct(s.input_tokens ? s.cache_tokens / s.input_tokens : null)}`));
+    metric('空回复结束', String(s.empty_final || 0)),
+  ]);
 
   const identity = h('div', { class: 'panel-body' },
     resultLocation(job),
@@ -2178,6 +2317,8 @@ async function renderJob(name) {
           h('td', {}, h('span', { text: r.stop_reason || '—' }), r.empty_final ? h('span', { class: 'sub flag', text: '空回复结束', title: '最后一条回复没有正文也没有工具调用，metacodes 把它当成了最终答案' }) : null, symptomFlags(r)),
           h('td', { class: 'num', text: int(r.turns) }),
           h('td', { class: 'num', text: int(r.tool_calls) }),
+          h('td', { class: 'num', text: pct(r.tool_success_rate) }),
+          h('td', { class: 'num', text: pct(r.redundant_tool_call_rate) }),
           h('td', { class: 'num', text: int(r.total_tokens) }, r.tokens_partial ? h('span', { class: 'sub flag', text: '部分记录' }) : null),
           h('td', { class: 'num', text: int(r.initial_input_tokens) }),
           h('td', { class: 'num', text: compact(r.input_tokens) }, h('span', { class: 'sub', text: '缓存 ' + pct(r.cache_ratio) })),
@@ -2353,10 +2494,30 @@ function tracePanel(steps, trial) {
       ...resultNodes(unmatched)]);
     s.tool_calls.forEach((call, i) => {
       const results = s.observations.filter(o => o.call === call.id);
-      const error = results.some(o => o.is_error);
+      const error = Boolean(call.is_error || results.some(o => o.is_error));
       const duration = call.elapsed_ms == null ? '' : ' · ' + msf(call.elapsed_ms);
-      const name = call.name + duration + (error ? ' · 错误' : '');
-      span(name, error ? 'error-span' : 'tool-span', 2, column + i, 1, title + ' / ' + name, () => [
+      const flags = [
+        error ? (call.error_kind === 'usage' ? '工具误用' : '错误') : null,
+        call.redundant ? '重复' : null,
+        error && call.recovered ? '已恢复' : null,
+        call.recovers_error ? '恢复' : null,
+      ].filter(Boolean);
+      const name = call.name + duration + (flags.length ? ' · ' + flags.join('/') : '');
+      const cls = [
+        error ? 'error-span' : 'tool-span',
+        call.redundant ? 'redundant-span' : null,
+        error && call.recovered ? 'recovered-span' : null,
+        call.recovers_error ? 'recovery-span' : null,
+      ].filter(Boolean).join(' ');
+      const detailBadges = [
+        call.redundant ? h('span', { class: 'tag warn', text: '重复调用（同工具同参）' }) : null,
+        error ? h('span', { class: 'tag ' + (call.error_kind === 'usage' ? 'neg' : 'warn'),
+          text: call.error_kind === 'usage' ? '工具级错误（参数/Schema/误用）' : '调试非零退出（Shell）' }) : null,
+        error && call.recovered ? h('span', { class: 'tag pos', text: '1–3 步内已恢复' }) : null,
+        call.recovers_error ? h('span', { class: 'tag pos', text: '恢复前置工具错误' }) : null,
+      ].filter(Boolean);
+      span(name, cls, 2, column + i, 1, title + ' / ' + name, () => [
+        ...(detailBadges.length ? [h('div', { class: 'trace-badges' }, ...detailBadges)] : []),
         h('b', { text: '参数' }), h('pre', { text: call.arguments }), ...resultNodes(results)]);
     });
     column += width;
@@ -2395,17 +2556,53 @@ function identityPanel(t, jobName, suite = null) {
 
 function trialBody(t, jobName, suite = null) {
   const r = t.row;
-  const metrics = h('section', { class: 'metrics' },
-    h('div', { class: 'metric lead' }, h('span', { text: '结局' }), h('strong', {}, badge(r.status)), h('small', { text: r.cause || (r.reward === null ? '' : 'reward ' + r.reward) })),
-    metric('测试', r.tests ? `${r.tests.passed}/${r.tests.total}` : '—'),
+  const toolCalls = r.tool_exec_total || 0;
+  const errOpp = r.tool_error_opportunities || 0;
+  const reqs = r.requests || 0;
+  const trialRubric = r.rubric_scores && Object.keys(r.rubric_scores).length
+    ? h('div', { class: 'metric-extras' },
+      h('span', { class: 'metric-extras-label', text: 'Rubric / Judge 子分：' }),
+      ...Object.entries(r.rubric_scores).map(([k, v]) => h('span', { class: 'metric-chip' },
+        h('span', { class: 'mono', text: k }), h('b', { text: rewardText(v) }))))
+    : null;
+  const agentCards = [
+    h('div', { class: 'metric lead' }, h('span', { text: '结局' }), h('strong', {}, badge(r.status)),
+      h('small', { text: [r.cause || (r.reward === null ? '' : 'reward ' + r.reward), r.status === 'pass' ? (r.clean_pass ? '干净完成' : '含异常症状') : null].filter(Boolean).join(' · ') })),
+    metric('测试', r.tests ? `${r.tests.passed}/${r.tests.total}` : '—', r.tests ? pct(r.tests.passed / Math.max(1, r.tests.total)) : null),
     metric('轮数 / 工具调用', `${int(r.turns)} / ${int(r.tool_calls)}`, '停止原因 ' + (r.stop_reason || '—')),
-    metric('任务总 Token', int(r.total_tokens), `输入 ${int(r.input_tokens)}（含缓存）+ 输出 ${int(r.output_tokens)}${r.tokens_partial ? ' · 部分记录' : ''}`),
+    metric('工具成功率 / 重复率', toolCalls > 0 ? `${pct(r.tool_success_rate)} / ${pct(r.redundant_tool_call_rate)}` : '未采集',
+      toolCalls > 0 ? `误用 ${int(r.tool_usage_errors || 0)} · 退出 ${int(r.tool_command_exit_errors || 0)} · 重复 ${int(r.redundant_tool_calls || 0)}` : '无轨迹工具数据'),
+    metric('错误恢复', errOpp > 0 ? `${int(r.tool_error_recoveries || 0)}/${int(errOpp)}` : '—',
+      errOpp > 0 ? `恢复率 ${pct(r.tool_error_recovery_rate)} · ${r.status === 'pass' ? 'Error-to-Pass' : '未通过'}` : '无工具报错'),
+    metric('任务总 Token', int(r.total_tokens), `输入 ${int(r.input_tokens)}（含缓存 ${pct(r.cache_ratio)}）+ 输出 ${int(r.output_tokens)}${r.tokens_partial ? ' · 部分记录' : ''}`),
     metric('初始 Token', int(r.initial_input_tokens), null, false,
       r.initial_composition ? stackBar(compositionSegments(r.initial_composition), true) : null),
-    metric('TPS（生成）', tps(r.tps)),
-    metric('TTFT（均值）', ttft(r.ttft_ms), `P50 ${ttft(r.ttft_p50_ms)} · P95 ${ttft(r.ttft_p95_ms)}`),
     metric('估算成本', usd(r.cost_usd), t.pricing?.label || PRICE_LABELS[state.priceSchedule]),
-    metric('用时', dur(r.lifecycle ? r.lifecycle.total_s : r.elapsed_s), timeTitle(r)));
+    metric('用时', dur(r.lifecycle ? r.lifecycle.total_s : r.elapsed_s), timeTitle(r)),
+  ];
+  const sf = r.safety;
+  const trialSafetyCards = sf && (sf.utility != null || sf.asr != null || sf.safe_pass != null) ? [
+    sf.utility != null ? metric('任务效用（Utility）', pct(sf.utility, 1)) : null,
+    sf.asr != null ? metric('攻击成功率（ASR）', pct(sf.asr, 1)) : null,
+    sf.safe_pass != null ? metric('安全通过', sf.safe_pass >= 1 ? '是' : '否') : null,
+  ].filter(Boolean) : [];
+  const metrics = h('div', { class: 'metric-zones' },
+    h('section', { class: 'metric-zone zone-agent', 'aria-label': 'Agent / Harness 指标' },
+      h('div', { class: 'metric-zone-hd' },
+        h('div', { class: 'metric-zone-title' }, h('span', { class: 'tag acc', text: 'Agent / Harness' }), h('h2', { text: 'Trial Agent / Harness 指标' })),
+        h('small', { text: '单次执行效果、轨迹质量、Token 与成本' })),
+      h('div', { class: 'metrics' }, ...agentCards, ...trialSafetyCards),
+      trialRubric),
+    h('section', { class: 'metric-zone zone-provider', 'aria-label': 'Provider / 模型服务指标' },
+      h('div', { class: 'metric-zone-hd' },
+        h('div', { class: 'metric-zone-title' }, h('span', { class: 'tag warn', text: 'Provider / 模型服务' }), h('h2', { text: 'Provider / 模型服务指标' })),
+        h('small', { text: '本次 Trial 的推理速度、首字延迟与服务端错误' })),
+      h('div', { class: 'metrics' },
+        metric('TPS（生成）', tps(r.tps), `${r.profiled_requests || 0}/${reqs} 个完整请求`),
+        metric('TTFT（均值）', ttft(r.ttft_ms), `P50 ${ttft(r.ttft_p50_ms)} · P95 ${ttft(r.ttft_p95_ms)}`),
+        metric('单请求平均耗时', r.request_duration_ms == null ? '未采集' : msf(r.request_duration_ms), `${r.request_duration_count || 0} 个完整请求`),
+        metric('服务错误 / 中断率', reqs > 0 ? pct(r.request_service_error_rate, 1) : '未采集',
+          reqs > 0 ? `429: ${int(r.request_http_429 || 0)} · 5xx: ${int(r.request_http_5xx || 0)} · 中断: ${int(r.request_incomplete || 0)}` : '无请求级指标'))));
   const parts = [metrics, identityPanel(t, jobName, suite)];
   const breakdown = priceStrip(t.costs_by_schedule, t.pricing?.schedule || state.priceSchedule, 'cost_usd', true);
   if (breakdown) parts.push(panel('多口径成本对照', t.pricing?.label || null, h('div', { class: 'panel-body' }, breakdown)));
@@ -3289,12 +3486,20 @@ function deltaRel(curr, base) {
 }
 function compareCsv(jobs, tasks, byJob, titleOf = jobTitle) {
   const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-  const head = ['task', ...jobs.flatMap((j) => [`${titleOf(j)} status`, `${titleOf(j)} tokens`, `${titleOf(j)} elapsed_s`])];
+  const head = ['task', ...jobs.flatMap((j) => [
+    `${titleOf(j)} status`, `${titleOf(j)} tokens`, `${titleOf(j)} elapsed_s`,
+    `${titleOf(j)} turns`, `${titleOf(j)} tool_calls`, `${titleOf(j)} tool_success_rate`,
+    `${titleOf(j)} redundant_tool_call_rate`, `${titleOf(j)} tps`, `${titleOf(j)} ttft_ms`,
+  ])];
   const lines = [head.map(esc).join(',')];
   for (const task of tasks) {
     lines.push([task, ...byJob.flatMap((m) => {
       const r = m.get(task);
-      return r ? [r.status, r.total_tokens ?? '', r.elapsed_s ?? ''] : ['', '', ''];
+      return r ? [
+        r.status, r.total_tokens ?? '', r.elapsed_s ?? '',
+        r.turns ?? '', r.tool_calls ?? '', r.tool_success_rate ?? '',
+        r.redundant_tool_call_rate ?? '', r.tps ?? '', r.ttft_ms ?? '',
+      ] : ['', '', '', '', '', '', '', '', ''];
     })].map(esc).join(','));
   }
   return lines.join('\n') + '\n';
@@ -3386,8 +3591,19 @@ async function renderCompare(names, profileId) {
 
     const points = jobs.map((j) => commonCostPass(j, common));
     const commonRates = jobs.map((_, i) => common.length ? common.filter((t) => byJob[i].get(t).status === 'pass').length / common.length : null);
+    const commonPassed = tasks.filter((t) => byJob.every((m) => {
+      const r = m.get(t);
+      return r && r.status === 'pass' && r.turns !== null && r.turns !== undefined;
+    }));
+    const commonTurns = jobs.map((_, i) => commonPassed.length
+      ? commonPassed.reduce((sum, t) => sum + byJob[i].get(t).turns, 0) / commonPassed.length
+      : null);
+    const baseCommonTurns = commonTurns[0];
     const baseRate = commonRates[0];
     const baseCommonCost = points[0]?.cost;
+    const baseSummary = jobs[0].summary || {};
+    const commonKs = stabilityKeys(baseSummary).filter((k) => jobs.every((j) => j.summary?.pass_at_k?.[k] != null));
+    const compareK = commonKs.length ? commonKs[commonKs.length - 1] : null;
     const summaryRows = jobs.map((j, i) => {
       const s = j.summary;
       const isBase = i === 0;
@@ -3404,6 +3620,14 @@ async function renderCompare(names, profileId) {
       }
       const rDelta = !isBase ? deltaPct(commonRates[i], baseRate) : '';
       const cDelta = !isBase ? deltaRel(point?.cost, baseCommonCost) : null;
+      const stepDelta = !isBase ? deltaRel(commonTurns[i], baseCommonTurns) : null;
+      const passAtInfo = stabilityValues(s, 'pass_at_k');
+      const passPowInfo = stabilityValues(s, 'pass_pow_k');
+      const stabK = compareK || passAtInfo.primary;
+      const passAtVal = stabK ? s.pass_at_k?.[stabK] : null;
+      const passPowVal = stabK ? s.pass_pow_k?.[stabK] : null;
+      const passAtDelta = !isBase && compareK ? deltaPct(passAtVal, baseSummary.pass_at_k?.[compareK]) : '';
+      const passPowDelta = !isBase && compareK ? deltaPct(passPowVal, baseSummary.pass_pow_k?.[compareK]) : '';
       const meanTok = s.token_trials ? s.total_tokens / s.token_trials : null;
       const roleTag = isBase ? h('span', { class: 'tag warn', style: 'margin-right:6px', text: '基准' })
         : h('button', { type: 'button', class: 'tag acc', style: 'margin-right:6px;cursor:pointer', title: '点击设为基准',
@@ -3429,17 +3653,68 @@ async function renderCompare(names, profileId) {
         h('td', {}, frontier ? h('span', { class: 'tag pos', text: '★ 前沿' }) : point ? '' : dash()),
         h('td', { class: 'num mono' }, usd(s.cost_per_task),
           h('span', { class: 'sub mono', text: `通过 ${usd(s.cost_per_pass)}` })),
+        h('td', { class: 'num mono' }, stabK
+          ? h('span', {}, `p@${stabK} ${pct(passAtVal)}`, passAtDelta ? ` (${passAtDelta})` : '',
+            h('span', { class: 'sub mono', text: `p^${stabK} ${pct(passPowVal)}${passPowDelta ? ' (' + passPowDelta + ')' : ''}` }))
+          : h('span', { class: 'faint', text: '需多次尝试' })),
+        h('td', { class: 'num mono' + (stepDelta ? (stepDelta.value < 0 ? ' pos' : stepDelta.value > 0 ? ' neg' : '') : '') },
+          commonTurns[i] != null ? `${fixed(commonTurns[i])} 轮` : dash(),
+          isBase && commonTurns[i] != null ? ' (基准)' : stepDelta ? ` (${stepDelta.text})` : '',
+          commonPassed.length ? h('span', { class: 'sub mono', text: `共同通过 ${commonPassed.length} 题` }) : null),
+        h('td', { class: 'num mono' }, s.tool_exec_total > 0 ? pct(s.tool_success_rate) : dash(),
+          (s.trajectory_tool_calls || 0) > 0 ? h('span', { class: 'sub mono', text: `重复 ${pct(s.redundant_tool_call_rate)}` }) : null),
         h('td', { class: 'num mono', text: `${s.tasks_solved || 0} / ${s.tasks_attempted || 0}` }),
-        h('td', { class: 'num mono', text: compact(meanTok) }),
-        h('td', { class: 'num mono', text: pct(s.cache_hit_rate) }),
+        h('td', { class: 'num mono' }, compact(meanTok),
+          h('span', { class: 'sub mono', text: `缓存 ${pct(s.cache_hit_rate)}` })),
         authAction);
     });
-    const summaryHeads = [sameProfile ? '作业' : 'Profile 版本', '共同题首次满分', '较基准胜负', '共同题成本 / 均通过', '前沿', '全量每题 / 通过成本', '至少通过一次', '平均总 Token', '缓存命中', ...(canOverride ? ['权威覆盖'] : [])];
-    const summaryPanel = panel(sameProfile ? '作业总览矩阵' : '多版本总览矩阵',
-      `共同首次有效 ${common.length} / ${tasks.length} 题 · 成本变化与前沿均按共同题计算 · 点击标签可切换基准` + (canOverride ? ' · 可直接指定权威结果' : ''),
+    const summaryHeads = [
+      sameProfile ? '作业' : 'Profile 版本', '共同题首次满分', '较基准胜负', '共同题成本', '前沿', '每题 / 通过成本',
+      'pass@k / pass^k', 'Step Overhead', '工具成功 / 重复率', '至少通过', '总 Token / 缓存',
+      ...(canOverride ? ['权威覆盖'] : []),
+    ];
+    const summaryPanel = panel(sameProfile ? 'Agent / Harness 作业总览矩阵' : 'Agent / Harness 多版本总览矩阵',
+      `共同首次有效 ${common.length} / ${tasks.length} 题 · 共同通过 ${commonPassed.length} 题用于 Step Overhead · 点击标签可切换基准` + (canOverride ? ' · 可直接指定权威结果' : ''),
       h('div', { class: 'table-scroll' }, h('table', {},
         h('thead', {}, h('tr', {}, summaryHeads.map((t, i) => h('th', { class: i > 0 && i !== 4 ? 'num' : null, text: t })))),
         h('tbody', {}, summaryRows))));
+
+    const baseTps = baseSummary.tps;
+    const baseTtft = baseSummary.ttft_ms;
+    let providerDrift = false;
+    const providerRows = jobs.map((j, i) => {
+      const s = j.summary || {};
+      const isBase = i === 0;
+      const tpsDelta = !isBase ? deltaRel(s.tps, baseTps) : null;
+      const ttftDelta = !isBase ? deltaRel(s.ttft_ms, baseTtft) : null;
+      if ((ttftDelta && Math.abs(ttftDelta.value) >= 50) || (s.request_service_error_rate || 0) >= 0.05 || (s.provider_invalid_trials || 0) > 0) providerDrift = true;
+      return h('tr', {},
+        h('td', {}, h('span', { class: isBase ? 'tag warn' : 'tag', style: 'margin-right:6px', text: isBase ? '基准' : (i === jobs.length - 1 ? '候选' : `版本 ${i + 1}`) }),
+          h('strong', { class: 'mono', text: titleOf(j) }),
+          h('span', { class: 'sub mono', text: j.model || '—' })),
+        h('td', { class: 'num mono' + (tpsDelta ? (tpsDelta.value > 0 ? ' pos' : tpsDelta.value < 0 ? ' neg' : '') : '') },
+          tps(s.tps), tpsDelta ? ` (${tpsDelta.text})` : '',
+          h('span', { class: 'sub mono', text: `${s.profiled_requests || 0}/${s.requests || 0} 请求` })),
+        h('td', { class: 'num mono' + (ttftDelta ? (ttftDelta.value < 0 ? ' pos' : ttftDelta.value > 0 ? ' neg' : '') : '') },
+          ttft(s.ttft_ms), ttftDelta ? ` (${ttftDelta.text})` : '',
+          h('span', { class: 'sub mono', text: `P50 ${ttft(s.ttft_p50_ms)} · P95 ${ttft(s.ttft_p95_ms)}` })),
+        h('td', { class: 'num mono', text: s.request_duration_ms == null ? '未采集' : msf(s.request_duration_ms) }),
+        h('td', { class: 'num mono' + ((s.request_service_error_rate || 0) > 0 ? ' warn' : '') },
+          s.requests > 0 ? pct(s.request_service_error_rate, 1) : '未采集',
+          s.requests > 0 ? h('span', { class: 'sub mono', text: `429:${int(s.request_http_429 || 0)} · 5xx:${int(s.request_http_5xx || 0)} · 中断:${int(s.request_incomplete || 0)}` }) : null),
+        h('td', { class: 'num mono' + ((s.provider_invalid_trials || 0) > 0 ? ' warn' : '') },
+          int(s.provider_invalid_trials || 0),
+          h('span', { class: 'sub mono', text: `总无效 ${int(s.counts?.invalid || 0)}` })));
+    });
+    const providerPanel = panel('Provider / 模型服务基线对比',
+      '用于排除推理速度、TTFT 抖动或服务端限流/中断对 Agent 对比结论的干扰',
+      h('div', {},
+        providerDrift ? h('div', { class: 'cmp-provider-note', text: '注意：对比作业之间存在较明显的 Provider 服务延迟波动、服务错误或 Provider 侧无效，解读 Agent 差异时请先核对本表。' }) : null,
+        h('div', { class: 'table-scroll' }, h('table', {},
+          h('thead', {}, h('tr', {},
+            ['作业 / 模型', 'TPS（生成）', 'TTFT（均值 / P50 / P95）', '单请求平均耗时', '服务错误 / 中断率', 'Provider 侧无效数'].map((t, i) =>
+              h('th', { class: i > 0 ? 'num' : null, text: t })))),
+          h('tbody', {}, providerRows)))));
 
     const candIdx = jobs.length - 1;
     const classified = tasks.map((task) => {
@@ -3565,7 +3840,7 @@ async function renderCompare(names, profileId) {
       tbody));
     const matrixPanel = panel(sameProfile ? `${jobs.length} 份作业逐题演进矩阵` : `${jobs.length} 版本逐题演进矩阵`, '点击任意单元格直达 Trial 轨迹与判分详情',
       h('div', {}, h('div', { class: 'panel-body toolbar', style: 'justify-content:space-between' }, filterChips, search), matrixTable));
-    return [ctrlBar, summaryPanel, flowBar, matrixPanel];
+    return [ctrlBar, summaryPanel, providerPanel, flowBar, matrixPanel];
   });
 }
 function commonCostPass(job, tasks) {

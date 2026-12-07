@@ -2325,23 +2325,46 @@ metacodes-bench trace --url http://10.126.126.2:18766/ \
 
 ### Metric definitions
 
+Metrics are split into two decoupled layers across the workbench (Profile, Job, Trial, Compare, and CSV export): **Agent / Harness capability metrics** (four subsections: Effectiveness, Trajectory & Tool Use, Cost & Token Efficiency, and conditional Safety & Governance) and **Provider / Model Service metrics** (throughput, latency, and upstream service errors). All pooled aggregates combine atomic numerator and denominator counts across trials and jobs rather than averaging pre-computed rates.
+
+#### Agent / Harness metrics
+
+| Group | Metric | Calculation |
+|---|---|---|
+| Effectiveness | Single-run full-score rate (`one_shot_pass_rate`) | Independent valid runs with reward >= 1 / all valid runs. Every failed attempt remains in the denominator when a later independent run succeeds |
+| Effectiveness | Per-task equal-weight pass rate (`task_pass_rate`) | Mean of each task's pass fraction across tasks with at least one valid run, so tasks with different attempt counts carry equal weight |
+| Effectiveness | Pass rate 95% interval (`pass_rate_ci95`) | Wilson score interval of the single-run full-score rate over valid runs. It treats every run as independent, so repeated attempts of a task and pooled jobs make it narrower than a task-level interval |
+| Effectiveness | First-attempt full-score rate (`first_pass_rate`) | Tasks with reward >= 1 on their earliest trial / tasks whose earliest trial has a valid outcome. Later attempts never replace the first score. Infrastructure-invalid and running first trials are shown separately |
+| Effectiveness | Solved at least once (`solved_rate`) | Tasks with at least one passing run / tasks with at least one valid run |
+| Effectiveness | Unbiased `pass@k` & `pass^k` | Per task with $n_t \ge k$ valid runs and $c_t$ passes: $\mathrm{pass}@k = 1 - \binom{n_t - c_t}{k}/\binom{n_t}{k}$ and $\mathrm{pass}^k = \binom{c_t}{k}/\binom{n_t}{k}$, averaged across all tasks with $n_t \ge k$ (with coverage reported per $k$). Single-attempt runs display `需多次尝试` |
+| Effectiveness | Clean completion rate (`clean_completion_rate`) | Passing trials without abnormal completion symptoms (`empty_final`, `ended_without_action`, `ended_after_edit`) / valid runs |
+| Effectiveness | Unit test pass rate (`test_pass_rate`) | Sum of passed tests / sum of total tests across trials emitting a `ctrf.json` report |
+| Effectiveness | Rubric / Judge sub-scores (`rubric_means`) | Extensible pass-through of extra numeric keys from `verifier_result.rewards` (beyond `reward`) or `verifier/rubric.json`, pooled as per-dimension means |
+| Trajectory & Tool Use | Tool execution success & accuracy (`tool_success_rate`, `tool_accuracy_rate`) | Successful tool calls / total tool calls from `trajectory.json`. Errors are split into tool-level usage/schema errors (`tool_usage_errors`, subtracted in `tool_accuracy_rate`) vs normal debugging non-zero shell exits (`tool_command_exit_errors`); per-tool error rates are surfaced in `tool_error_top` |
+| Trajectory & Tool Use | Redundant tool call rate (`redundant_tool_call_rate`) | Repeated calls with identical `function_name` and canonicalized arguments within the same trial / total tool calls |
+| Trajectory & Tool Use | Passing-trial turns & tool calls | Mean, P50, and P95 of `turns` and `tool_calls` over passing runs (pooled via exact sparse integer histograms) |
+| Trajectory & Tool Use | Relative `Step Overhead` (Compare view) | Relative change in mean turns vs baseline over tasks passed by every compared job |
+| Trajectory & Tool Use | Single-step tool error recovery (`tool_error_recovery_rate`) | Errored tool calls followed by a succeeding tool call within 1–3 agent steps / total errored tool calls |
+| Trajectory & Tool Use | Task-level `Error-to-Pass` (`error_to_pass_rate`) | Valid trials that encountered at least one tool error and still passed / valid trials with at least one tool error |
+| Cost & Token Efficiency | Task total tokens (`total_tokens`, `tokens_per_task`) | All model-request input tokens (including cache read/write) plus output tokens; repeated context is counted on each request. `tokens_per_task` is the mean over trials with token data |
+| Cost & Token Efficiency | Initial tokens (`initial_input_tokens_mean`) | The first model request's full input usage (`system`, `tools`, `user`, `assistant`, `tool_results`); historical runs use the first native `usage` event |
+| Cost & Token Efficiency | Prompt cache hit rate (`cache_hit_rate`) | Cache-read input tokens / all input tokens — an Agent / Harness context prefix stability metric |
+| Cost & Token Efficiency | Estimated cost (`cost_usd`) | The metacodes binary's catalog estimate, including cache pricing. It is not the provider's settlement. Missing/zero unknown prices are shown as unknown with coverage counts |
+| Cost & Token Efficiency | Cost per task (`cost_per_task`) | Mean estimated cost of each task's priced valid runs, then the mean over those tasks, as in FrontierHarness Eval v1.1 |
+| Cost & Token Efficiency | Cost per pass (`cost_per_pass`) | Over the same priced tasks: the sum of per-task mean costs / the sum of per-task pass fractions, so each task weighs the same in both |
+| Cost & Token Efficiency | Non-passing cost share (`non_pass_cost_share`) | Estimated cost of valid runs that did not pass / estimated cost of all valid runs; failures and timeouts are also shown separately |
+| Cost & Token Efficiency | Cost-pass frontier | On the compare page, judged only on the tasks whose first attempt is valid in every compared job: the jobs that no other job beats in both per-task mean cost and mean pass fraction on those tasks. A job without a priced valid run on one of them is left out |
+| Safety & Governance (conditional) | `Utility`, `ASR`, `safe_pass_rate` | Suite-capability activated slot populated from security verifier outputs (`verifier/safety.json` or safety keys in `verifier_result.rewards`); hidden with no empty cards on non-security suites |
+
+#### Provider / Model Service metrics
+
 | Metric | Calculation |
 |---|---|
-| Task total tokens | All model-request input tokens (including cache read/write) plus output tokens; repeated context is counted on each request |
-| Initial tokens | The first model request's full input usage, including system prompt, tools, task and cached context; historical runs use the first native `usage` event |
-| Single-run full-score rate | Independent valid runs with reward >= 1 / all valid runs. Every failed attempt remains in the denominator when a later independent run succeeds |
-| First-attempt full-score rate | Tasks with reward >= 1 on their earliest trial / tasks whose earliest trial has a valid outcome. Later attempts never replace the first score. Infrastructure-invalid and running first trials are shown separately |
-| Generation TPS | Sum of reported output tokens / sum of generation seconds, from first semantic output until response completion. Tool execution and first-token waiting are excluded |
-| TTFT | From relay dispatch to the first non-empty text, reasoning, or tool-call output. Heartbeats and response metadata do not count. The pooled mean uses total duration and request count. Remote P50/P95 use fixed histogram buckets, eight per doubling from 1 ms through about 37 hours, with longer durations in the last bucket |
-| Estimated cost | The metacodes binary's catalog estimate, including cache pricing. It is not the provider's settlement. Missing/zero unknown prices are shown as unknown with coverage counts |
-| Pass rate 95% interval | Wilson score interval of the single-run full-score rate over valid runs. It treats every run as independent, so repeated attempts of a task and pooled jobs make it narrower than a task-level interval |
-| Solved at least once | Tasks with at least one passing run / tasks with at least one valid run |
-| Cost per task | Mean estimated cost of each task's priced valid runs, then the mean over those tasks, as in FrontierHarness Eval v1.1 |
-| Cost per pass | Over the same priced tasks: the sum of per-task mean costs / the sum of per-task pass fractions, so each task weighs the same in both |
-| Non-passing cost share | Estimated cost of valid runs that did not pass / estimated cost of all valid runs; failures and timeouts are also shown separately |
-| Cache hit rate | Cache-read input tokens / all input tokens |
-| Turns per pass | Mean turns (and tool calls) over passing runs |
-| Cost-pass frontier | On the compare page, judged only on the tasks whose first attempt is valid in every compared job: the jobs that no other job beats in both per-task mean cost and mean pass fraction on those tasks. A job without a priced valid run on one of them is left out |
+| Generation TPS (`tps`) | Sum of reported output tokens / sum of generation seconds, from first semantic output until response completion. Tool execution and first-token waiting are excluded; sample coverage (`profiled_requests / requests`) is shown alongside |
+| TTFT (`ttft_ms`, `ttft_p50_ms`, `ttft_p95_ms`) | From relay dispatch to the first non-empty text, reasoning, or tool-call output. Heartbeats and response metadata do not count. The pooled mean uses total duration and request count. Remote P50/P95 use fixed histogram buckets, eight per doubling from 1 ms through about 37 hours, with longer durations in the last bucket |
+| Mean request latency (`request_duration_ms`) | Total duration across complete successful requests / complete request count from `.bench-metrics/<trial>.jsonl` |
+| Service error & interruption rate (`request_service_error_rate`) | Requests ending in `HTTP 429`, `HTTP 5xx`, or incomplete interruption / total relay requests, with per-category counts (`request_http_429`, `request_http_5xx`, `request_incomplete`) |
+| Provider-caused invalid trials (`provider_invalid_trials`) | Count of `invalid` trials whose classified cause is `provider` (rate limit, auth, upstream 5xx/overload), separated from local/environment invalid trials |
 
 The credential relay runs on the execution host and forwards streaming
 payloads unchanged; with metrics enabled it also times them. It stores numeric timing/usage records and per-request context part sizes only, under
