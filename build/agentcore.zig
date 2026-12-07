@@ -3,6 +3,7 @@ const root = @import("../build.zig");
 const link_probes = @import("../tests/agentcore_artifact_consumer/link_probes.zig");
 const manifest_contract = @import("../tests/agentcore_artifact_consumer/manifest_contract.zig");
 const bundle_sources = @import("agentcore_bundle_sources.zig");
+const toolchain_homes = @import("agentcore_toolchain_homes.zig");
 
 const addNestedBuildCacheArgs = root.addNestedBuildCacheArgs;
 const addPlatform = root.addPlatform;
@@ -178,6 +179,16 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
     agentcore_package_test_step.dependOn(&addIsolatedTestRun(b, agentcore_symbol_gate_test).step);
+    const agentcore_toolchain_homes_test = addRecordedTest(b, .{
+        .name = "agentcore-toolchain-homes-unit",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("build/agentcore_toolchain_homes.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+        .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
+    });
+    agentcore_package_test_step.dependOn(&addIsolatedTestRun(b, agentcore_toolchain_homes_test).step);
     // header 可编译性检查:走 zig 构建系统原生 C 对象(不 install,只编译)。
     // 不用系统 cc(Windows 没有),也不用 `zig cc -fsyntax-only`(zig 0.16 Windows 实测
     // 对任何输入报 FileNotFound;`-c` 正常)。对象编译 = 语法+类型检查,跨平台等价。
@@ -658,6 +669,7 @@ pub fn requireIsolatedHomes(b: *std.Build, top: *std.Build.Step) void {
     while (pending.pop()) |step| {
         if ((seen.getOrPut(b.allocator, step) catch @panic("OOM")).found_existing) continue;
         pending.appendSlice(b.allocator, step.dependencies.items) catch @panic("OOM");
+        if (step.cast(std.Build.Step.Compile)) |compile| appendModuleImpliedSteps(b, compile, &pending);
         const run = step.cast(std.Build.Step.Run) orelse continue;
         const problem = isolationProblem(b, run, &homes) orelse continue;
         problems.print(b.allocator, "\n  {s}: {s}", .{ step.name, problem }) catch @panic("OOM");
@@ -679,8 +691,59 @@ fn isolationProblem(b: *std.Build, run: *std.Build.Step.Run, homes: *std.StringH
         if (!std.mem.eql(u8, actual, expected)) return b.fmt("{s} is {s}, not {s}", .{ entry[0], actual, expected });
     }
     for (removed_home_variables) |name| if (env.get(name) != null) return b.fmt("{s} is set", .{name});
+    if (runsCargo(run) and b.graph.host.result.os.tag != .windows) for (rust_toolchain_variables) |name| {
+        const toolchain = env.get(name) orelse return b.fmt("{s} is not passed to Cargo", .{name});
+        if (!std.fs.path.isAbsolute(toolchain) or std.mem.startsWith(u8, toolchain, home.path)) return b.fmt("{s} is {s}, not the developer's toolchain", .{ name, toolchain });
+    };
     if ((homes.getOrPut(b.allocator, home.path) catch @panic("OOM")).found_existing) return b.fmt("another process shares HOME {s}", .{home.path});
     return null;
+}
+
+fn runsCargo(run: *std.Build.Step.Run) bool {
+    if (run.argv.items.len == 0) return false;
+    return switch (run.argv.items[0]) {
+        .bytes => |program| std.mem.eql(u8, std.fs.path.stem(program), "cargo"),
+        else => false,
+    };
+}
+
+fn appendModuleImpliedSteps(b: *std.Build, compile: *std.Build.Step.Compile, pending: *std.ArrayList(*std.Build.Step)) void {
+    var modules: std.AutoArrayHashMapUnmanaged(*std.Build.Module, void) = .empty;
+    modules.put(b.allocator, compile.root_module, {}) catch @panic("OOM");
+    var index: usize = 0;
+    while (index < modules.count()) : (index += 1) {
+        const module = modules.keys()[index];
+        for (module.import_table.values()) |imported| modules.put(b.allocator, imported, {}) catch @panic("OOM");
+        if (module.root_source_file) |path| appendGeneratingStep(b, path, pending);
+        for (module.include_dirs.items) |include_dir| switch (include_dir) {
+            .path, .path_system, .path_after, .framework_path, .framework_path_system, .embed_path => |path| appendGeneratingStep(b, path, pending),
+            .other_step => |other| pending.append(b.allocator, &other.step) catch @panic("OOM"),
+            .config_header_step => |other| pending.append(b.allocator, &other.step) catch @panic("OOM"),
+        };
+        for (module.lib_paths.items) |path| appendGeneratingStep(b, path, pending);
+        for (module.rpaths.items) |rpath| switch (rpath) {
+            .lazy_path => |path| appendGeneratingStep(b, path, pending),
+            .special => {},
+        };
+        for (module.link_objects.items) |link_object| switch (link_object) {
+            .static_path, .assembly_file => |path| appendGeneratingStep(b, path, pending),
+            .other_step => |other| pending.append(b.allocator, &other.step) catch @panic("OOM"),
+            .system_lib => {},
+            .c_source_file => |source| appendGeneratingStep(b, source.file, pending),
+            .c_source_files => |sources| appendGeneratingStep(b, sources.root, pending),
+            .win32_resource_file => |resource| {
+                appendGeneratingStep(b, resource.file, pending);
+                for (resource.include_paths) |path| appendGeneratingStep(b, path, pending);
+            },
+        };
+    }
+}
+
+fn appendGeneratingStep(b: *std.Build, path: std.Build.LazyPath, pending: *std.ArrayList(*std.Build.Step)) void {
+    switch (path) {
+        .src_path, .cwd_relative, .dependency => {},
+        .generated => |generated| pending.append(b.allocator, generated.file.step) catch @panic("OOM"),
+    }
 }
 
 fn isolatedHomeOf(run: *std.Build.Step.Run) ?*IsolatedHome {
@@ -690,19 +753,26 @@ fn isolatedHomeOf(run: *std.Build.Step.Run) ?*IsolatedHome {
     return null;
 }
 
-const rust_toolchain_homes = [_]struct { []const u8, []const u8 }{
-    .{ "CARGO_HOME", ".cargo" },
-    .{ "RUSTUP_HOME", ".rustup" },
-};
+const rust_toolchain_variables = [_][]const u8{ "CARGO_HOME", "RUSTUP_HOME" };
 
 fn isolateRustHome(run: *std.Build.Step.Run, name: []const u8) void {
     const b = run.step.owner;
-    const user_home = b.graph.environ_map.get("HOME") orelse "";
-    if (b.graph.host.result.os.tag != .windows and user_home.len != 0) {
-        for (rust_toolchain_homes) |entry| {
-            const kept = b.graph.environ_map.get(entry[0]) orelse "";
-            run.setEnvironmentVariable(entry[0], if (kept.len != 0) kept else b.pathJoin(&.{ user_home, entry[1] }));
-        }
+    if (b.graph.host.result.os.tag != .windows) {
+        const environ = &b.graph.environ_map;
+        const environment: toolchain_homes.Environment = .{
+            .home = environ.get("HOME"),
+            .cargo_home = environ.get("CARGO_HOME"),
+            .rustup_home = environ.get("RUSTUP_HOME"),
+        };
+        const home_is_set = if (environment.home) |home| home.len != 0 else false;
+        const account_home = if (home_is_set) null else toolchain_homes.accountHome(b.graph.io, b.allocator);
+        if (toolchain_homes.resolve(b.allocator, environment, account_home) catch @panic("OOM")) |homes| {
+            run.setEnvironmentVariable("CARGO_HOME", homes.cargo);
+            run.setEnvironmentVariable("RUSTUP_HOME", homes.rustup);
+        } else run.step.dependOn(&b.addFail(b.fmt(
+            "{s} cannot find the Rust toolchain: HOME is unset and the account has no home directory; set CARGO_HOME and RUSTUP_HOME",
+            .{name},
+        )).step);
     }
     isolateHome(run, name);
 }

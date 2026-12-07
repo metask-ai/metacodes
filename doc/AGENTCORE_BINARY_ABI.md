@@ -465,11 +465,16 @@ prefix, so a release layout stays exact), with `XDG_CONFIG_HOME`,
 `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` inside it and
 `CODEX_HOME` and `METACODES_HOME` unset, so a developer's
 `~/.codex/config.toml`, `~/.claude.json` or state root cannot change what the
-gate observes (#1229); the Cargo steps keep the developer's `CARGO_HOME` and
-`RUSTUP_HOME`. The Zig compiler that the build runner itself invokes is not
-one of these processes. When the build is configured, every run step in the
-gate's dependency graph is checked, and one without such a `HOME` fails
-`agentcore:gate` with its name. macOS bundles are
+gate observes (#1229). The Cargo steps get the developer's toolchain as an
+explicit `CARGO_HOME` and `RUSTUP_HOME`: the value set in the environment, or
+`.cargo` and `.rustup` under the real `HOME`, or under the account's home
+directory when `HOME` is unset too; with none of them the Cargo steps fail and
+say so. The Zig compiler that the build runner itself invokes is not one of
+these processes. When the build is configured, every run step the gate depends
+on is checked, including the steps a compilation only reaches through its
+module graph (generated C sources and include directories, such as the staged
+QuickJS tree), and a step without such a `HOME`, or a Cargo step without an
+explicit toolchain, fails `agentcore:gate` with its name. macOS bundles are
 repacked from their object members with Apple `ar`/`libtool` before manifest
 hashing; this preserves bundled `compiler_rt` while satisfying Apple `ld`'s
 8-byte Mach-O archive-member alignment. A non-macOS build host therefore fails

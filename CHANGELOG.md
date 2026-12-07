@@ -16,10 +16,12 @@ status, compatibility boundaries, and entry points are defined by
   `~/.codex/config.toml`.** The gate's test processes inherited the
   developer's `HOME`, so a Codex config that trusts a parent of the checkout
   made the MCP management contract test see its untrusted-project fixture as
-  trusted. Every process the gate runs, its tests, tools, staging scripts,
-  nested builds and Cargo included, now runs in a fresh `HOME` of its own
-  with the XDG directories inside it and `CODEX_HOME` and `METACODES_HOME`
-  unset, and a run step in the gate without one fails the gate
+  trusted. Every process the gate runs, its tests, tools, staging scripts
+  (QuickJS included), nested builds and Cargo, now runs in a fresh `HOME` of
+  its own with the XDG directories inside it and `CODEX_HOME` and
+  `METACODES_HOME` unset, Cargo keeps the developer's toolchain even when
+  `HOME`, `CARGO_HOME` and `RUSTUP_HOME` are unset, and a run step in the gate
+  without its own `HOME` fails the gate
   ([doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md), #1229).
 
 ## 0.17.0 — 2026-12-07

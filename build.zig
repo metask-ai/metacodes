@@ -608,6 +608,7 @@ fn stageQuickJsSources(b: *std.Build) std.Build.LazyPath {
     const stage = b.addSystemCommand(&.{ if (@import("builtin").os.tag == .windows) "python" else "python3", "scripts/stage_quickjs_sources.py", "--out" });
     stage.setCwd(b.path("."));
     const out = stage.addOutputDirectoryArg("quickjs");
+    agentcore.isolateHome(stage, "quickjs-stage");
     stage.addFileInput(b.path("scripts/stage_quickjs_sources.py"));
     stage.addFileInput(b.path("vendor/quickjs/manifest.json"));
     for (pinned.files) |item| stage.addFileInput(b.path(b.fmt("vendor/quickjs/{s}", .{item.path})));

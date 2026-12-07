@@ -124,6 +124,7 @@ GATE_LEGS = ("checks", "units", "integration", "product", "release")
 BUILD_DOMAINS = {
     "build/agentcore.zig": ("checks", "units", "release", "sdk", "tty"),
     "build/agentcore_bundle_sources.zig": ("checks", "units", "release", "sdk", "tty"),
+    "build/agentcore_toolchain_homes.zig": ("checks", "units", "release", "sdk", "tty"),
     "build/checks.zig": ("checks", "units"),
     "build/docs.zig": ("checks", "units"),
     "build/eval.zig": ("checks", "product"),
