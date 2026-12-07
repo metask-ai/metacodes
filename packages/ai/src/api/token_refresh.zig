@@ -2,6 +2,7 @@ const std = @import("std");
 const sync = @import("platform").sync;
 const log = @import("metacodes-base").util.log;
 const Credential = @import("credential_cell.zig").Credential;
+const Cell = @import("credential_cell.zig").Cell;
 
 pub const RefreshFn = *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, stale_access_token: []const u8) anyerror![]u8;
 pub const PreSendRenewFn = *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, current_access_token: []const u8) anyerror!?[]u8;
@@ -40,6 +41,7 @@ pub const TokenRefresh = struct {
 
     pub fn renewBeforeSend(self: *TokenRefresh, allocator: std.mem.Allocator, credential: *Credential, base_url: anytype, comptime module: []const u8) void {
         const renewal = self.pre_send_renewal orelse return;
+        if (credential.* == .replaceable) return renewCellBeforeSend(renewal, allocator, credential.replaceable, base_url, module);
         const current = credential.lendable() orelse return;
         const sent_to = route(base_url);
         const token = (renewal.run(renewal.ctx, allocator, current) catch |err| {
@@ -59,6 +61,7 @@ pub const TokenRefresh = struct {
     pub fn refreshExpired(self: *TokenRefresh, allocator: std.mem.Allocator, credential: *Credential, base_url: anytype) error{Unauthorized}!void {
         const callback = self.refresh_fn orelse return error.Unauthorized;
         const ctx = self.refresh_ctx orelse return error.Unauthorized;
+        if (credential.* == .replaceable) return self.refreshExpiredCell(allocator, credential.replaceable, base_url, callback, ctx);
         const stale = credential.lendable() orelse return error.Unauthorized;
         const sent_to = route(base_url);
         const token = callback(ctx, allocator, stale) catch return error.Unauthorized;
@@ -72,6 +75,31 @@ pub const TokenRefresh = struct {
             secureFree(allocator, token);
             return error.Unauthorized;
         };
+    }
+
+    fn renewCellBeforeSend(renewal: PreSendRenewal, allocator: std.mem.Allocator, cell: *Cell, base_url: anytype, comptime module: []const u8) void {
+        var current = cell.snapshot(allocator) catch return;
+        defer current.erase();
+        const sent_to = route(base_url);
+        const token = (renewal.run(renewal.ctx, allocator, current.bytes) catch |err| {
+            log.warn(module, "access token not renewed before sending ({s}); sending the current one", .{@errorName(err)});
+            return;
+        }) orelse return;
+        defer secureFree(allocator, token);
+        if (!std.mem.eql(u8, sent_to, route(base_url))) return;
+        _ = cell.replaceIfCurrent(current.generation, token) catch |err| {
+            log.warn(module, "renewed access token not installed ({s}); sending the current one", .{@errorName(err)});
+        };
+    }
+
+    fn refreshExpiredCell(self: *TokenRefresh, allocator: std.mem.Allocator, cell: *Cell, base_url: anytype, callback: RefreshFn, ctx: *anyopaque) error{Unauthorized}!void {
+        var stale = cell.snapshot(allocator) catch return error.Unauthorized;
+        defer stale.erase();
+        const sent_to = route(base_url);
+        const token = callback(ctx, allocator, stale.bytes) catch return error.Unauthorized;
+        defer secureFree(allocator, token);
+        if (self.refresh_fn == null or !std.mem.eql(u8, sent_to, route(base_url))) return error.Unauthorized;
+        _ = cell.replaceIfCurrent(stale.generation, token) catch return error.Unauthorized;
     }
 
     fn installLocked(self: *TokenRefresh, allocator: std.mem.Allocator, credential: *Credential, token: []u8) !void {
@@ -208,4 +236,88 @@ test "TokenRefresh expired-token refresh retains old tokens and maps callback fa
     try std.testing.expectEqual(@as(usize, 1), state.token_history.items.len);
     hook.fail = true;
     try std.testing.expectError(error.Unauthorized, state.refreshExpired(std.testing.allocator, &credential, &url));
+}
+
+const CellRenewal = struct {
+    login: []const u8 = "login-token",
+    cell: ?*Cell = null,
+    seen: usize = 0,
+
+    fn renew(ctx: *anyopaque, allocator: std.mem.Allocator, current: []const u8) anyerror!?[]u8 {
+        const self: *CellRenewal = @ptrCast(@alignCast(ctx));
+        self.seen += 1;
+        if (!std.mem.eql(u8, current, self.login)) return null;
+        if (self.cell) |cell| {
+            var moved = try cell.prepare("host-key");
+            _ = moved.publish();
+        }
+        return try allocator.dupe(u8, "renewed-token");
+    }
+
+    fn refresh(ctx: *anyopaque, allocator: std.mem.Allocator, stale: []const u8) anyerror![]u8 {
+        return (try renew(ctx, allocator, stale)) orelse error.UnexpectedToken;
+    }
+};
+
+test "TokenRefresh renews a replaceable credential in its cell, so every client reading the cell sends the renewed token" {
+    const cell = try Cell.create(std.testing.allocator, "login-token");
+    defer cell.destroy();
+    var state: TokenRefresh = .{};
+    defer state.deinit(std.testing.allocator);
+    var hook: CellRenewal = .{};
+    var credential: Credential = .{ .replaceable = cell };
+    var url: ?[]const u8 = "https://gateway.example";
+    state.setRenewal(.{ .ctx = &hook, .run = CellRenewal.renew });
+    state.renewBeforeSend(std.testing.allocator, &credential, &url, "client");
+    try std.testing.expect(cell.matches("renewed-token"));
+    try std.testing.expect(credential == .replaceable);
+    try std.testing.expect(state.token_owned == null);
+    state.renewBeforeSend(std.testing.allocator, &credential, &url, "client");
+    try std.testing.expect(cell.matches("renewed-token"));
+    try std.testing.expectEqual(@as(usize, 2), hook.seen);
+}
+
+test "TokenRefresh leaves a cell holding another credential alone, and a replacement published during the renewal wins" {
+    const cell = try Cell.create(std.testing.allocator, "host-key");
+    defer cell.destroy();
+    var state: TokenRefresh = .{};
+    defer state.deinit(std.testing.allocator);
+    var hook: CellRenewal = .{};
+    var credential: Credential = .{ .replaceable = cell };
+    var url: ?[]const u8 = null;
+    state.setRenewal(.{ .ctx = &hook, .run = CellRenewal.renew });
+    state.renewBeforeSend(std.testing.allocator, &credential, &url, "openai");
+    try std.testing.expect(cell.matches("host-key"));
+
+    var back = try cell.prepare("login-token");
+    _ = back.publish();
+    hook.cell = cell;
+    state.renewBeforeSend(std.testing.allocator, &credential, &url, "openai");
+    try std.testing.expect(cell.matches("host-key"));
+}
+
+test "TokenRefresh refreshes an expired replaceable credential in its cell; a newer replacement wins and a disarmed refresh installs nothing" {
+    const cell = try Cell.create(std.testing.allocator, "login-token");
+    defer cell.destroy();
+    var state: TokenRefresh = .{};
+    defer state.deinit(std.testing.allocator);
+    var hook: CellRenewal = .{};
+    var credential: Credential = .{ .replaceable = cell };
+    var url: ?[]const u8 = "https://gateway.example";
+    state.setRefreshCallback(&hook, CellRenewal.refresh);
+    try state.refreshExpired(std.testing.allocator, &credential, &url);
+    try std.testing.expect(cell.matches("renewed-token"));
+    try std.testing.expectError(error.Unauthorized, state.refreshExpired(std.testing.allocator, &credential, &url));
+
+    var back = try cell.prepare("login-token");
+    _ = back.publish();
+    hook.cell = cell;
+    try state.refreshExpired(std.testing.allocator, &credential, &url);
+    try std.testing.expect(cell.matches("host-key"));
+
+    state.disarm();
+    var again = try cell.prepare("login-token");
+    _ = again.publish();
+    try std.testing.expectError(error.Unauthorized, state.refreshExpired(std.testing.allocator, &credential, &url));
+    try std.testing.expect(cell.matches("login-token"));
 }

@@ -659,6 +659,14 @@ pub const AgentJobRegistry = struct {
     /// intact. Jobs already running keep the provider they were constructed
     /// with; this affects the ones spawned next.
     pub fn setRoute(self: *AgentJobRegistry, endpoint: Endpoint) error{ OutOfMemory, RegistryClosed }!void {
+        return self.reroute(endpoint, null);
+    }
+
+    pub fn setRenewingRoute(self: *AgentJobRegistry, endpoint: Endpoint, token_renewal: client_mod.TokenRenewal) error{ OutOfMemory, RegistryClosed }!void {
+        return self.reroute(endpoint, token_renewal);
+    }
+
+    fn reroute(self: *AgentJobRegistry, endpoint: Endpoint, token_renewal: ?client_mod.TokenRenewal) error{ OutOfMemory, RegistryClosed }!void {
         const key_owned = try self.allocator.dupe(u8, fixedKey(endpoint.credential));
         errdefer {
             @memset(key_owned, 0);
@@ -694,6 +702,7 @@ pub const AgentJobRegistry = struct {
         self.openai_protocol = endpoint.openai_protocol;
         self.auth_scheme = endpoint.auth_scheme;
         self.dialect = endpoint.dialect;
+        if (token_renewal) |renewal| self.token_renewal = renewal;
         @memset(old_key, 0);
         self.allocator.free(old_key);
         if (old_url) |url| self.allocator.free(url);

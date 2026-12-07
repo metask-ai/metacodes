@@ -17,8 +17,9 @@
 //! - The lock is a leaf: while it is held, nothing is acquired except the
 //!   allocator that copies the header.
 //!
-//! The bytes never leave this file except as a header value; the caller
-//! erases that copy once the request is set up (`auth_header.Header`).
+//! The bytes never leave this file except as a header value or a `Snapshot`
+//! for a token renewal; the caller erases either copy once it is done with it
+//! (`auth_header.Header`, `Snapshot.erase`).
 //!
 //! `validate` is the one rule for credential bytes. A cell refuses anything
 //! else at creation (a Session's create and restore) and at replacement, and
@@ -158,6 +159,28 @@ pub const Cell = struct {
         return auth_header.build(allocator, scheme, self.bytes);
     }
 
+    pub fn snapshot(self: *Cell, allocator: std.mem.Allocator) error{OutOfMemory}!Snapshot {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return .{ .allocator = allocator, .bytes = try allocator.dupe(u8, self.bytes), .generation = self.generation };
+    }
+
+    pub fn replaceIfCurrent(self: *Cell, generation: u64, candidate: []const u8) ReplacementError!bool {
+        var replacement = try self.prepare(candidate);
+        self.mutex.lock();
+        if (self.generation != generation) {
+            self.mutex.unlock();
+            replacement.discard();
+            return false;
+        }
+        const previous = self.bytes;
+        self.bytes = replacement.bytes;
+        self.generation += 1;
+        self.mutex.unlock();
+        secure.free(self.allocator, previous);
+        return true;
+    }
+
     pub fn currentGeneration(self: *Cell) u64 {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -174,6 +197,17 @@ pub const Cell = struct {
         var diff: u8 = 0;
         for (candidate, self.bytes) |a, b| diff |= a ^ b;
         return diff == 0;
+    }
+};
+
+pub const Snapshot = struct {
+    allocator: std.mem.Allocator,
+    bytes: []u8,
+    generation: u64,
+
+    pub fn erase(self: *Snapshot) void {
+        secure.free(self.allocator, self.bytes);
+        self.* = undefined;
     }
 };
 
@@ -393,4 +427,26 @@ test "creation and fixed credentials apply the same rule as a replacement" {
     const accepted = try (Credential{ .fixed = "sk-fine" }).header(a, null);
     defer a.free(accepted.value);
     try std.testing.expectEqualStrings("Bearer sk-fine", accepted.value);
+}
+
+test "a snapshot replaces the cell only while no other replacement has been published, and every copy is erased" {
+    var probe = EraseProbe{ .backing = std.testing.allocator, .secret = "sk-first-credential" };
+    const a = probe.allocator();
+    const cell = try Cell.create(a, "sk-first-credential");
+    defer cell.destroy();
+
+    var stale = try cell.snapshot(a);
+    var current = try cell.snapshot(a);
+    try std.testing.expectEqualStrings("sk-first-credential", stale.bytes);
+    try std.testing.expectEqual(@as(u64, 1), stale.generation);
+    try std.testing.expect(try cell.replaceIfCurrent(current.generation, "sk-second-credential"));
+    current.erase();
+    try std.testing.expect(!try cell.replaceIfCurrent(stale.generation, "sk-third"));
+    stale.erase();
+    try std.testing.expect(cell.matches("sk-second-credential"));
+    try std.testing.expectEqual(@as(u64, 2), cell.currentGeneration());
+    try std.testing.expectError(error.InvalidCredentialByte, cell.replaceIfCurrent(2, "sk bad"));
+    try std.testing.expectEqual(@as(u64, 2), cell.currentGeneration());
+    try std.testing.expectEqual(@as(usize, 0), probe.leaked);
+    try std.testing.expectEqual(@as(usize, 3), probe.erased);
 }

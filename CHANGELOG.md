@@ -10,6 +10,18 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Fixed
+
+- **AgentCore: a Session on the Metask sign-in renews its token during a
+  Run.** A Session whose endpoint is the gateway of the stored Metask sign-in
+  and whose credential is that sign-in's access token now does what the CLI
+  does: before each request a token within two minutes of expiry is renewed,
+  and a pre-stream `401` `token_expired` refreshes the sign-in once and
+  replays the request with the new token. Before, a long Run kept sending the
+  token it started with and failed once it expired, and the Host could not
+  replace it, since `set_route` waits for the Run to end. A key the Host
+  passed is never replaced ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+
 ## 0.17.0 — 2026-12-07
 
 ### Added
