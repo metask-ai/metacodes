@@ -875,6 +875,7 @@ const WindowsProc = struct {
 pub const TreeStop = enum { required, best_effort };
 
 pub var test_refuse_job_assignment: bool = false;
+var test_after_service_created: ?*const fn (win.HANDLE) void = null;
 
 extern "c" fn _get_osfhandle(fd: c_int) callconv(.c) usize; // MSVCRT fd → HANDLE（intptr）
 extern "c" fn _wopen(path: [*:0]const u16, oflag: c_int, ...) callconv(.c) c_int;
@@ -1020,6 +1021,7 @@ fn spawnToFilesIn(
         _ = SetHandleInformation(err_h, HANDLE_FLAG_INHERIT, 0);
         serialUnlock();
         if (created == .FALSE) return windowsSpawnFailure(create_error, cwd);
+        if (builtin.is_test and membership == .break_away) if (test_after_service_created) |hook| hook(pi.hProcess);
         const job = jobContaining(pi.hProcess);
         if (job == null and tree_stop == .required) {
             _ = TerminateProcess(pi.hProcess, 1);
@@ -3365,6 +3367,41 @@ test "spawnService Windows allow-list does not retain caller pipe handles" {
     win.CloseHandle(probe_wr);
     var available: win.DWORD = 0;
     try std.testing.expect(PeekNamedPipe(probe_rd, null, 0, null, &available, null) == 0);
+}
+
+var service_log_path: [:0]const u8 = "";
+var service_ran_before_creator_returned = false;
+
+fn awaitServiceOutput(_: win.HANDLE) void {
+    var polls: usize = 0;
+    while (polls < 500) : (polls += 1) {
+        const bytes = std.Io.Dir.cwd().readFileAlloc(std.testing.io, service_log_path, std.testing.allocator, .limited(64)) catch &.{};
+        defer std.testing.allocator.free(bytes);
+        if (std.mem.indexOf(u8, bytes, "running") != null) {
+            service_ran_before_creator_returned = true;
+            return;
+        }
+        Sleep(20);
+    }
+}
+
+test "spawnService Windows: the service runs from the moment it is created, so a creator that dies right then cannot leave it suspended" {
+    if (!is_windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
+    service_log_path = try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/service.log", .{dir}, 0);
+    defer std.testing.allocator.free(service_log_path);
+    const log_fd = pfs.open(service_log_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+    try std.testing.expect(log_fd >= 0);
+    defer pfs.close(log_fd);
+    service_ran_before_creator_returned = false;
+    test_after_service_created = awaitServiceOutput;
+    defer test_after_service_created = null;
+    const argv: []const ?[*:0]const u8 = &.{ "cmd.exe", "/c", "echo running", null };
+    try spawnService(argv, log_fd);
+    try std.testing.expect(service_ran_before_creator_returned);
 }
 
 test "spawnService POSIX: the service keeps none of the caller's inherited descriptors" {

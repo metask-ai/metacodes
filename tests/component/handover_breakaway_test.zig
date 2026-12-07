@@ -25,21 +25,23 @@ const Records = struct {
     service: win.DWORD,
 };
 
+const Entry = enum { handover, spawner };
+
 const Run = struct {
-    handover: process.ProcHandle,
+    launched: process.ProcHandle,
     records: Records,
 
-    fn start(arena: std.mem.Allocator, dir: []const u8, ending: []const u8) !Run {
+    fn start(arena: std.mem.Allocator, dir: []const u8, entry: Entry, ending: []const u8) !Run {
         const nul = pfs.open(platform.paths.null_device, .{ .ACCMODE = .WRONLY }, 0);
         if (nul < 0) return error.OpenNulFailed;
         defer pfs.close(nul);
-        const argv = [_:null]?[*:0]const u8{ PROBE, "handover", try arena.dupeZ(u8, dir), try arena.dupeZ(u8, ending), null };
-        const handover = try process.spawnToFiles(&argv, nul, nul, null);
+        const argv = [_:null]?[*:0]const u8{ PROBE, @tagName(entry), try arena.dupeZ(u8, dir), try arena.dupeZ(u8, ending), null };
+        const launched = try process.spawnToFiles(&argv, nul, nul, null);
         errdefer {
-            process.killJob(handover);
-            process.reapBlocking(handover);
+            process.killJob(launched);
+            process.reapBlocking(launched);
         }
-        return .{ .handover = handover, .records = .{
+        return .{ .launched = launched, .records = .{
             .spawner = try awaitPid(arena, dir, "spawner"),
             .child = try awaitPid(arena, dir, "child"),
             .service = try awaitPid(arena, dir, "service"),
@@ -50,8 +52,8 @@ const Run = struct {
         stop(self.records.service);
         stop(self.records.child);
         stop(self.records.spawner);
-        process.killJob(self.handover);
-        process.reapBlocking(self.handover);
+        process.killJob(self.launched);
+        process.reapBlocking(self.launched);
     }
 };
 
@@ -100,11 +102,11 @@ test "Windows hand-over: a service the TUI started outlives the hand-over job wh
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const run = try Run.start(arena, try scratch(arena, &tmp), "exit");
+    const run = try Run.start(arena, try scratch(arena, &tmp), .handover, "exit");
     defer run.finish();
     var polls: usize = 0;
-    while (process.reapNonblock(run.handover) == .running and polls < READY_POLLS) : (polls += 1) platform.sync.sleepMs(POLL_MS);
-    try std.testing.expect(process.reapNonblock(run.handover) != .running);
+    while (process.reapNonblock(run.launched) == .running and polls < READY_POLLS) : (polls += 1) platform.sync.sleepMs(POLL_MS);
+    try std.testing.expect(process.reapNonblock(run.launched) != .running);
     try std.testing.expect(gone(run.records.spawner));
     try std.testing.expect(gone(run.records.child));
     try std.testing.expect(alive(run.records.service));
@@ -118,11 +120,28 @@ test "Windows hand-over: killing the hand-over parent still stops the TUI and it
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const run = try Run.start(arena, try scratch(arena, &tmp), "linger");
+    const run = try Run.start(arena, try scratch(arena, &tmp), .handover, "linger");
     defer run.finish();
     try std.testing.expect(alive(run.records.spawner));
-    try std.testing.expect(TerminateProcess(run.handover.process, 1) != .FALSE);
+    try std.testing.expect(TerminateProcess(run.launched.process, 1) != .FALSE);
     try std.testing.expect(gone(run.records.spawner));
     try std.testing.expect(gone(run.records.child));
     try std.testing.expect(alive(run.records.service));
+}
+
+test "Windows service start: a spawner whose job forbids breakaway still starts the service, inside that job" {
+    if (!is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const run = try Run.start(arena, try scratch(arena, &tmp), .spawner, "linger");
+    defer run.finish();
+    if (run.launched.job == null) return error.SkipZigTest;
+    try std.testing.expect(alive(run.records.service));
+    process.killJob(run.launched);
+    try std.testing.expect(gone(run.records.spawner));
+    try std.testing.expect(gone(run.records.service));
 }
