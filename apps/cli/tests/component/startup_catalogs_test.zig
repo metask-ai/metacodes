@@ -619,6 +619,64 @@ test "L2 #1230 a start on another provider lists the stored Metask sign-in: the 
     try std.testing.expectEqualStrings("metask", try currentProvider(app));
 }
 
+test "L2 #1230 a Metask model from the kept list is refused once another process signs Metask in to another gateway, and that sign-in's bearer is bound to neither gateway" {
+    var fx: Fixture = undefined;
+    try fx.setup();
+    defer fx.deinit();
+    try fx.clearSignInEnv();
+    const a = std.testing.allocator;
+    var listed = try harness.MockServer.startCassette(&.{GATEWAY_LIST}, 0);
+    defer listed.stop();
+    const listed_gateway = try gatewayOrigin(listed);
+    defer a.free(listed_gateway);
+    var relogged = try harness.MockServer.startCassette(&.{GATEWAY_LIST}, 0);
+    defer relogged.stop();
+    const relogged_gateway = try gatewayOrigin(relogged);
+    defer a.free(relogged_gateway);
+    var deepseek = try harness.MockServer.start("{}", 0);
+    defer deepseek.stop();
+    const deepseek_origin = try gatewayOrigin(deepseek);
+    defer a.free(deepseek_origin);
+
+    try fx.storeMetaskSession(listed_gateway, SIGN_IN_ACCESS);
+    {
+        const list = cc.app_module.metask_session_list_mod;
+        const url = try list.modelsUrl(a, listed_gateway);
+        defer a.free(url);
+        list.keep(a, fx.state, url, GATEWAY_LIST);
+    }
+    const app = try startOnDeepSeek(&fx, deepseek_origin);
+    defer app.deinit();
+    const started_offer = (try app.providerHost()).kernel.currentOfferId();
+    const started_endpoint = try a.dupe(u8, app.config.base_url.?);
+    defer a.free(started_endpoint);
+    try std.testing.expect(try offersMetaskModel(app, "glm-5.3-flash"));
+
+    try fx.storeMetaskSession(relogged_gateway, ROTATED_ACCESS);
+    const host = try app.providerHost();
+    const offer_id = (try metaskOfferOn(app, "glm-5.3-flash", "anthropic_messages")) orelse return error.NoMetaskRoute;
+    const picked = host.kernel.catalogSnapshot().find(offer_id) orelse return error.NoMetaskRoute;
+    try std.testing.expectError(error.GatewayChanged, app.commitModelSelection(.{
+        .offer_id = picked.offer_id,
+        .offer_revision = picked.offer_revision,
+        .controls = .{},
+        .scope = .session,
+    }));
+    try std.testing.expectEqual(started_offer, host.kernel.currentOfferId());
+    try std.testing.expectEqualStrings(started_endpoint, app.config.base_url.?);
+    try std.testing.expect(!std.mem.startsWith(u8, app.config.base_url.?, listed_gateway));
+    try std.testing.expectEqual(@as(usize, 0), listed.requestCount());
+    try std.testing.expectEqual(@as(usize, 0), relogged.requestCount());
+    for (0..deepseek.requestCount()) |index| {
+        try std.testing.expect(!hasHeader(deepseek, index, ROTATED_ACCESS));
+    }
+
+    app.adoptModelCatalogRefresh();
+    try std.testing.expect(app.metask_session_list.refresh == null);
+    try std.testing.expectEqual(@as(usize, 0), listed.requestCount());
+    try std.testing.expectEqual(@as(usize, 0), relogged.requestCount());
+}
+
 fn metaskOfferOn(app: *cc.app_module.App, model: []const u8, protocol: []const u8) !?core.provider_ids.OfferId {
     const host = try app.providerHost();
     for (host.kernel.catalogSnapshot().items()) |offer| {

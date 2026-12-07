@@ -3150,6 +3150,17 @@ pub const App = struct {
         return app.allocator.dupe(u8, tokens.access_token) catch null;
     }
 
+    fn metaskSignInServes(app: *App, endpoint: []const u8) bool {
+        const owner = app.oauth_session_provider orelse return false;
+        if (!owner.eqlText("metask")) return false;
+        const session = if (app.oauth_session) |*held| held else return false;
+        session.mutex.lock();
+        defer session.mutex.unlock();
+        const tokens = session.tokens orelse return false;
+        const gateway = (metask_oauth_mod.modelGateway(tokens.gateway_url) catch null) orelse return false;
+        return endpoint.len > gateway.len and std.mem.startsWith(u8, endpoint, gateway) and endpoint[gateway.len] == '/';
+    }
+
     fn storedMetaskToken(app: *App, gateway: []const u8) ?[]u8 {
         if (!app.metask_listed_beside) return null;
         var session = provider_oauth_mod.Session.initHome(app.allocator, app.stateRoot(), provider_ids_mod.Slug.lit("metask")) catch return null;
@@ -4048,6 +4059,10 @@ pub const App = struct {
             } else null, now),
             &reference_buffer,
         );
+
+        if (oauth_token) |token| if (app.metask_listed_beside and binding.provider_id.eqlText("metask") and
+            std.mem.eql(u8, binding.secret, token) and !app.metaskSignInServes(binding.endpoint_url))
+            return error.GatewayChanged;
 
         // Read while the material the binding borrows is still live.
         const origin = bindingOrigin(host, binding, oauth_token, if (stored_key.entry()) |entry| entry.secret else null);

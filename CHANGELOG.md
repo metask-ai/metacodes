@@ -19,7 +19,9 @@ status, compatibility boundaries, and entry points are defined by
   lists the sign-in's models from the copy an earlier start kept and fetches
   the gateway's list again at the first idle point, as a Metask start does.
   The route stays on the provider the session started on until a Metask model
-  is picked (#1230).
+  is picked. If another process signs Metask in to a different gateway in the
+  meantime, picking a model listed for the old one is refused (`GatewayChanged`):
+  the sign-in's token is only ever bound to its own gateway (#1230).
 
 ## 0.17.0 — 2026-12-07
 
