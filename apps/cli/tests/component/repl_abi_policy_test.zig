@@ -240,7 +240,7 @@ test "L2 REPL loop driver: real goal turns use macro policy and restore the next
     defer after.deinit();
     try std.testing.expectEqualStrings(before.goal.?.id, after.goal.?.id);
     try std.testing.expectEqual(@as(u64, 10), after.goal.?.tokens_used);
-    var transcript = try cc.repl_transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, frontend.session().session_id, 1);
+    var transcript = try cc.transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, frontend.session().session_id, 1);
     defer transcript.deinit();
     try std.testing.expectEqual(@as(usize, 6), transcript.messages.len);
     var primary = try policy.Prepared.init(a, .prompt, config, bindings);
@@ -326,9 +326,9 @@ test "L2 REPL loop driver: Ctrl+B keeps history continuation and the next step r
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
     try std.testing.expectEqual(@as(u32, 0), owner.runtime.invocation);
     try std.testing.expectEqual(@as(u64, 0), owner.runtime.budget.used_metered_tokens);
-    var old = try cc.repl_transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, "00112233445566778899ab02", 1);
+    var old = try cc.transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, "00112233445566778899ab02", 1);
     defer old.deinit();
-    var fresh = try cc.repl_transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, "00112233445566778899ab03", 1);
+    var fresh = try cc.transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, "00112233445566778899ab03", 1);
     defer fresh.deinit();
     try std.testing.expectEqual(@as(usize, 2), old.messages.len);
     try std.testing.expectEqual(@as(usize, 2), fresh.messages.len);
@@ -442,7 +442,7 @@ test "L2 REPL C3 source: prompt real Skill due macro prompt restore gates, tools
     try std.testing.expectEqual(@as(u64, 12), owner.runtime.budget.used_metered_tokens);
     try std.testing.expectEqual(@as(usize, 8), server.requestCount());
     try fx.tmp.dir.access(std.testing.io, "macro.txt", .{});
-    var history = try cc.repl_transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, frontend.session().session_id, 1);
+    var history = try cc.transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, frontend.session().session_id, 1);
     defer history.deinit();
     try std.testing.expectEqual(@as(usize, 17), history.messages.len);
     try std.testing.expectEqualStrings("first prompt", history.messages[0].blocks[0].text.text);
@@ -593,9 +593,9 @@ test "L2 REPL C3 source: Ctrl+B keeps the leased evaluation after caller policy 
     try std.testing.expectEqual(@as(u32, 1), owner.runtime.invocation);
     try expectTools(server, 1, false);
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
-    var old = try cc.repl_transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, "00112233445566778899aac4", 1);
+    var old = try cc.transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, "00112233445566778899aac4", 1);
     defer old.deinit();
-    var fresh = try cc.repl_transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, "00112233445566778899aac5", 1);
+    var fresh = try cc.transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, "00112233445566778899aac5", 1);
     defer fresh.deinit();
     try std.testing.expectEqual(@as(usize, 2), old.messages.len);
     try std.testing.expectEqual(@as(usize, 2), fresh.messages.len);

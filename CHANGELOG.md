@@ -10,6 +10,21 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Fixed
+
+- **`--web` and `serve` with `--agent-teams` start the teammates their lead
+  asks for (#1244).** Their sessions opened as team leads with the team
+  tools, but nothing took the lead's spawn requests, so `Task` with a `name`
+  (or `SpawnTeammate`) answered "requested" and the work never ran. The web
+  and daemon drivers now run the step the REPL runs after each lead Run: they
+  open each requested teammate as a Session beside the lead (in its own git
+  worktree under `--teammate-mode process`). A teammate's answer becomes the
+  lead's next turn, and so does a teammate that could not be started.
+  Destroying a session or stopping the server stops its teammates. The
+  teammate launcher (`teammates.zig`) and the transcript reader it uses
+  moved out of `apps/cli/src/repl/` into `apps/cli/src/`, so the web and
+  daemon hosts do not import the REPL.
+
 ## 0.17.0 — 2026-12-07
 
 ### Added

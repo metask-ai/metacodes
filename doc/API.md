@@ -1363,6 +1363,16 @@ live) serve one HTTP/1.1 surface (`apps/cli/src/web/server.zig`). Port 0 lets th
 kernel pick; the startup line prints the address actually bound,
 `<label>: http://<address>:<port>  (Ctrl+C to quit)`.
 
+With `--agent-teams` each session is a team lead, as in the REPL: after each
+of its Runs the session starts the teammates its model asked for
+(`SpawnTeammate`, or `Task` with a `name`), each a Session of its own beside
+the lead (`--teammate-mode process` puts each in its own git worktree), and a
+teammate's answer is the lead's next turn, without a new message. A teammate
+that cannot be started becomes the lead's next turn too, as
+`<teammate-status from="<name>" state="failed">teammate was not started:
+<reason></teammate-status>`. Destroying a session, or stopping the server,
+stops its teammates.
+
 **Endpoints.** With one session the routes below sit at the root; with
 `--sessions N` (any N, 1 included) or `--uds` every session route is under
 `/s/<id>/`, and an unknown id, or one being destroyed, is 404. Bodies are JSON

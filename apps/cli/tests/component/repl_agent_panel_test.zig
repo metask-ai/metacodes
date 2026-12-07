@@ -275,9 +275,9 @@ test "L2 REPL agent panel: concurrent foreground and background tools retain sco
     try std.testing.expectEqual(wire.STOP_MAX_TURNS, (try worker.result).stop_reason_code);
     try std.testing.expectEqual(@as(usize, 2), first.requestCount());
     try std.testing.expectEqual(@as(usize, 3), second.requestCount());
-    var history_a = try cc.repl_transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, owner.session().session_id, 1);
+    var history_a = try cc.transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, owner.session().session_id, 1);
     defer history_a.deinit();
-    var history_b = try cc.repl_transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, other.session().session_id, 1);
+    var history_b = try cc.transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, other.session().session_id, 1);
     defer history_b.deinit();
     try std.testing.expectEqual(@as(usize, 3), history_a.messages.len);
     try std.testing.expectEqual(@as(usize, 3), history_b.messages.len);
@@ -310,7 +310,7 @@ test "L2 REPL agent panel: notification reads own their payload through close wi
     try std.testing.expectEqual(@as(usize, 1), fx.during.?.jobs.len);
     try std.testing.expectEqualStrings(done.jobs[0].id, fx.during.?.jobs[0].id);
     try std.testing.expectEqual(@as(usize, 4), server.requestCount());
-    var history = try cc.repl_transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, frontend.session().session_id, 1);
+    var history = try cc.transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, frontend.session().session_id, 1);
     defer history.deinit();
     try std.testing.expectEqual(@as(usize, 7), history.messages.len);
     try frontend.close();

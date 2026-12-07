@@ -1,7 +1,7 @@
 const std = @import("std");
 const sdk = @import("agentcore-sdk");
 const abi_session = @import("../abi_session.zig");
-const transcript = @import("transcript.zig");
+const transcript = @import("../transcript.zig");
 
 pub const Query = union(enum) {
     side_question: []const u8,
