@@ -798,6 +798,11 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             if let Some(picker) = &mut state.picker {
                 picker.set_readiness(readiness);
                 picker.adopt(json.map(|j| model_picker::parse_offers(&j)));
+                if picker.none_configured() {
+                    let local = picker.local_config.clone();
+                    state.picker = None;
+                    nothing_to_pick(state, local.as_deref());
+                }
             }
             vec![Effect::Redraw]
         }
@@ -1606,6 +1611,25 @@ pub const CRON_POLL: Duration = Duration::from_secs(1);
 
 pub fn verb_at(now_ms: u64) -> &'static str {
     VERBS[((now_ms & 0xffff) % VERBS.len() as u64) as usize]
+}
+
+fn nothing_to_pick(state: &mut UiState, local: Option<&str>) {
+    let hint = match state
+        .info
+        .unbound
+        .as_deref()
+        .filter(|r| !r.trim().is_empty())
+    {
+        Some(reminder) => reminder.trim_end_matches('\n').to_string(),
+        None => format!(
+            "No provider has a key or sign-in: /login, or configure {}",
+            local.unwrap_or(".env")
+        ),
+    };
+    for line in hint.split('\n') {
+        state.transcript.push(CellKind::Warning, line);
+    }
+    state.transcript.scroll_to_bottom();
 }
 
 pub fn refuse_unbound(state: &mut UiState, echo: &str) -> Option<Vec<Effect>> {

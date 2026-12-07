@@ -820,7 +820,7 @@ fn only_providers_with_a_credential_are_listed() {
 }
 
 #[test]
-fn with_no_credential_anywhere_the_list_says_where_one_goes() {
+fn with_no_credential_anywhere_model_only_says_where_one_goes_and_keeps_the_input() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = Driver::new("", 80, 30, dir.path());
     d.kernel.offers = Some(catalog());
@@ -830,12 +830,51 @@ fn with_no_credential_anywhere_the_list_says_where_one_goes() {
     });
     d.event(Event::Paste("/model".into()));
     d.event(key(KeyCode::Enter));
-    let p = d.state.picker.as_ref().expect("open");
-    assert!(p.offers.is_empty());
-    let overlay = text(&view::overlay_lines(&d.state, 80).unwrap()).join("\n");
-    assert!(
-        overlay.contains("no providers configured — /login, or configure /state/.env"),
-        "{overlay}"
+    assert!(d.state.picker.is_none(), "no picker to get stuck in");
+    let said: Vec<String> = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .filter(|c| c.kind == CellKind::Warning)
+        .map(|c| c.text.clone())
+        .collect();
+    assert_eq!(
+        said,
+        vec!["No provider has a key or sign-in: /login, or configure /state/.env".to_string()]
+    );
+    d.event(Event::Paste("/login".into()));
+    assert_eq!(d.state.composer.text(), "/login");
+}
+
+#[test]
+fn an_unbound_session_gets_its_own_reminder_from_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 80, 30, dir.path());
+    d.kernel.offers = Some(catalog());
+    d.kernel.readiness = Some(metacodes_tui::kernel::Readiness {
+        providers: Vec::new(),
+        local_config: Some("/state/.env".into()),
+    });
+    d.state.info.unbound =
+        Some("No model is set up.\n  Sign in to Metask:            /login\n".into());
+    d.event(Event::Paste("/model".into()));
+    d.event(key(KeyCode::Enter));
+    assert!(d.state.picker.is_none());
+    let said: Vec<String> = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .filter(|c| c.kind == CellKind::Warning)
+        .map(|c| c.text.clone())
+        .collect();
+    assert_eq!(
+        said,
+        vec![
+            "No model is set up.".to_string(),
+            "  Sign in to Metask:            /login".to_string()
+        ]
     );
 }
 
