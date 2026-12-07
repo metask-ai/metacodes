@@ -1,5 +1,6 @@
 const std = @import("std");
 const startup = @import("startup.zig");
+const configuration = @import("configuration.zig");
 const kernel_commands = @import("kernel_commands.zig");
 const state_env_mod = @import("app/state_env.zig");
 const startup_order = @import("app/startup_order.zig");
@@ -13,14 +14,14 @@ const provider_ids_mod = @import("metacodes-internal").provider.ids;
 const provider_credential = @import("metacodes-internal").provider.credential;
 const provider_api_key_store = @import("metacodes-internal").provider.api_key_store;
 
-const loadLocalConfig = startup.loadLocalConfig;
+const loadLocalConfig = configuration.loadLocalConfig;
 const applyAuthPrecedenceEnv = startup.applyAuthPrecedenceEnv;
-const presetFacts = startup.presetFacts;
-const localSignInKey = startup.localSignInKey;
+const presetFacts = @import("routing.zig").presetFacts;
+const localSignInKey = @import("routing.zig").localSignInKey;
 const startupFacts = startup.startupFacts;
-const providerDisplayName = startup.providerDisplayName;
+const providerDisplayName = @import("routing.zig").providerDisplayName;
 const invokedCommand = startup.invokedCommand;
-const buildProviderHost = startup.buildProviderHost;
+const buildProviderHost = configuration.buildProviderHost;
 const nonEmptyEnv = startup.nonEmptyEnv;
 
 fn metaskSessionPathForDisplay(allocator: std.mem.Allocator, state_dir: []const u8) []const u8 {

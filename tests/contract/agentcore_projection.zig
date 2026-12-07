@@ -90,7 +90,7 @@ fn checkLayout(comptime name: []const u8, comptime C: type, comptime Z: type) vo
 
 test "AgentCore C projection matches sdk.types constants and layouts in both directions" {
     comptime {
-        @setEvalBranchQuota(1_000_000);
+        @setEvalBranchQuota(2_000_000);
         for (constant_aliases) |alias| {
             if (alias.reason.len == 0) @compileError(alias.sdk_name ++ ": alias needs a reason");
             if (!@hasDecl(sdk, alias.sdk_name) or !@hasDecl(c, alias.c_name)) @compileError(alias.c_name ++ ": stale constant alias");

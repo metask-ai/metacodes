@@ -1193,7 +1193,7 @@ jobs:
         env:
           TTY_SKIP_MODEL: "1"
         run: |
-          zig build dev test:harness
+          zig build dev runner test:harness
           python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-debug
       # pywinpty provides the ConPTY backend of tests/tty/tty_driver.py; the
       # version the Windows failures of #218-#220 were measured with.
@@ -1865,7 +1865,7 @@ jobs:
           use-cache: false
       - name: Record the source files each TTY case file runs
         run: |
-          zig build dev test:harness -Dtty-coverage
+          zig build dev runner test:harness -Dtty-coverage
           python3 tests/tty/coverage.py collect --bin zig-out/bin/metacodes-debug --jobs 4 --output "$RUNNER_TEMP/coverage.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

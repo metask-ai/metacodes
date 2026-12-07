@@ -551,7 +551,7 @@ def run(bin_path, key_events, term_size=(24, 80), env=None,
 
     base_url: 默认指死端口(连接立即 refused,probeModels/请求不 hang)——离线渲染测试用。
               打真实模型的 case(test_generating 等)传 base_url=None 用硬编码真端点。
-    permission: --permission 模式(默认 bypassPermissions 免弹窗;测权限弹窗传 "default")。
+    permission: --permission 模式(默认 bypassPermissions;"default" 测权限弹窗;None 不添加此参数)。
     cwd: 子进程工作目录(默认继承)。测权限弹窗时传隔离临时目录,避免项目 .claude/settings 污染。
     extra_args: 追加到命令行的参数(如 ["--provider", "metask", "--model", "GLM-5.3-Flash"])。
     timeline: 传一个 list,收到的每片字节记 (time.monotonic(), 累计字节数);配 arrival_time()
@@ -642,7 +642,7 @@ def _run_posix(bin_path, key_events, term_size, full_env,
             os.environ.update(full_env)
             if cwd:
                 os.chdir(cwd)
-            argv = [bin_path, "--permission", permission] + list(extra_args or [])
+            argv = [bin_path] + (["--permission", permission] if permission else []) + list(extra_args or [])
             if base_url:
                 # 死端口兜底:即便 NO_PROBE 失效,网络调用也立即 refused 不 hang。
                 argv += ["--base-url", base_url]
@@ -792,7 +792,7 @@ def _run_windows(bin_path, key_events, term_size, full_env,
     from winpty.ptyprocess import PtyProcess  # 延迟 import:POSIX 环境无此依赖
 
     rows, cols = term_size
-    argv = [bin_path, "--permission", permission] + list(extra_args or [])
+    argv = [bin_path] + (["--permission", permission] if permission else []) + list(extra_args or [])
     if base_url:
         argv += ["--base-url", base_url]
 

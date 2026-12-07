@@ -1072,6 +1072,7 @@ metacodes-core.tool_catalog.Catalog.deinit: fn deinit(self: *Catalog) void
 metacodes-core.tool_catalog.Catalog.find: fn find(self: *const Catalog, name: []const u8) ?*const Entry
 metacodes-core.tool_catalog.cloneHostTool: fn cloneHostTool(allocator: std.mem.Allocator, source: HostSyncTool) std.mem.Allocator.Error!HostSyncTool
 metacodes-core.tool_catalog.cloneHostStreamTool: fn cloneHostStreamTool(allocator: std.mem.Allocator, source: HostStreamTool) std.mem.Allocator.Error!HostStreamTool
+metacodes-core.tool_catalog.cloneInputSchema: fn cloneInputSchema(allocator: std.mem.Allocator, source: json.InputSchema) std.mem.Allocator.Error!json.InputSchema
 metacodes-core.tool_catalog.Selection: struct
 metacodes-core.tool_catalog.Selection.allocator: std.mem.Allocator
 metacodes-core.tool_catalog.Selection.arena: *std.heap.ArenaAllocator
@@ -13476,7 +13477,7 @@ metacodes-core.telemetry.recorder.Recorder.noteRequestAttempts: fn noteRequestAt
 metacodes-core.telemetry.recorder.Recorder.deinit: fn deinit(self: *Recorder) void
 metacodes-core.telemetry.store: file
 metacodes-core.telemetry.store.FILE_NAME: const = "spans.jsonl"
-metacodes-core.telemetry.store.MAX_READ_BYTES: const usize = 32 * 1024 * 1024
+metacodes-core.telemetry.store.MAX_READ_BYTES: const usize = span_store.MAX_READ_BYTES
 metacodes-core.telemetry.store.local_policy: const otlp.ContentPolicy = .{ .include = true, .max_content_bytes = recorder.MAX_RECORDED_CONTENT_BYTES }
 metacodes-core.telemetry.store.DirCell: struct
 metacodes-core.telemetry.store.DirCell.mutex: @import("platform").sync.Mutex = .{}

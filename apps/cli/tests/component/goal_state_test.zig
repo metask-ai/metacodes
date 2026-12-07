@@ -31,4 +31,8 @@ test "L2 loop: continuation gate rejects non-idle and non-active goal states" {
     var exhausted = base;
     exhausted.loop_remaining = 0;
     try std.testing.expect(!cc.repl_loop.shouldRunLoopContinuationInput(exhausted));
+
+    var wakeup = base;
+    wakeup.wakeup_pending = true;
+    try std.testing.expect(!cc.repl_loop.shouldRunLoopContinuationInput(wakeup));
 }

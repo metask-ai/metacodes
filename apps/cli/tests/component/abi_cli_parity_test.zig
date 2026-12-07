@@ -8,6 +8,7 @@ const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
 const state_root = @import("metacodes-base").util.state_root;
 const wire = sdk.types;
+const cc = @import("cc");
 
 const REPLY_SSE =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
@@ -172,8 +173,10 @@ fn abiRequestAt(a: std.mem.Allocator, ws: *Workspace, builtins: []const []const 
     settings.telemetry_code = wire.TELEMETRY_ON;
     var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
     runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
-    runtime_config.builtin_tools = views.ptr;
-    runtime_config.builtin_tool_count = views.len;
+    var runtime_views: [cc.host_tools.builtin.len]wire.BytesViewV1 = undefined;
+    for (cc.host_tools.builtin, &runtime_views) |name, *slot| slot.* = sdk.bytesView(name);
+    runtime_config.builtin_tools = &runtime_views;
+    runtime_config.builtin_tool_count = runtime_views.len;
     runtime_config.progress_updates = 1;
     runtime_config.settings = &settings;
     var runtime: ?*wire.RuntimeHandle = null;
@@ -1379,4 +1382,18 @@ test "L2 configured MCP auto: a server that needed a login connects at the next 
     try std.testing.expect(has(try requestPart(server, 1, "tools"), "mcp__authd__whoami"));
     try std.testing.expect(has(body, "'authd' connected ("));
     try std.testing.expectEqualStrings("connected", try fx.serverState("authd"));
+}
+
+test "L2 parity: the TUI's built-in tool list names the built-in tools the CLI App offers, in the order it offers them" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    const offered = try toolNames(arena, try cliRequest(arena));
+    try std.testing.expectEqual(offered.len, cc.host_tools.builtin.len);
+    for (offered, cc.host_tools.builtin) |name, entry| try std.testing.expectEqualStrings(name, entry);
 }

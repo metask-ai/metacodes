@@ -55,7 +55,7 @@ const submission_mod = @import("submission.zig");
 const abort_mod = @import("metacodes-base").util.abort;
 const log = @import("metacodes-base").util.log;
 const net = @import("platform").net;
-const web_surface = @import("metacodes-runner").web_surface;
+const web_surface = @import("metacodes-base").util.http_surface;
 const http = @import("metacodes-base").util.http;
 const util_json = @import("metacodes-base").util.json;
 const SessionId = @import("metacodes-internal").core.session_id.SessionId;
@@ -214,6 +214,7 @@ pub const CreateError = error{
 pub const DestroyError = error{
     /// Not a live session: unknown, or already being destroyed (404).
     UnknownSession,
+    StopFailed,
 };
 
 /// Dynamic session lifecycle (#254), present only for the multi-session
@@ -944,6 +945,7 @@ fn serveLifecycle(fd: net.Socket, allocator: std.mem.Allocator, method: []const 
             const id = SessionId.fromSlice(text) orelse return writeError(fd, "404 Not Found", "unknown session");
             lifecycle.destroy(lifecycle.ctx, id) catch |err| switch (err) {
                 error.UnknownSession => return writeError(fd, "404 Not Found", "unknown session"),
+                error.StopFailed => return writeError(fd, "500 Internal Server Error", "session background work did not stop"),
             };
             var buffer: [64]u8 = undefined;
             const json = std.fmt.bufPrint(&buffer, "{{\"ok\":true,\"session_id\":\"{s}\"}}", .{id.asSlice()}) catch unreachable;
@@ -1381,23 +1383,12 @@ test "loopback: /message 入队(不回显), /state 快照, 404" {
 }
 
 test "loopback: /spans serves the session span store as OTLP/JSON, /trace serves the viewer" {
-    const telemetry = @import("metacodes-internal").telemetry.telemetry;
+    const span_store = @import("metacodes-base").util.span_store;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
-    {
-        var store = try telemetry.store.SessionStore.init(testing.allocator, dir);
-        defer store.deinit();
-        const s: telemetry.span.Span = .{
-            .trace_id = telemetry.span.TraceId.random(),
-            .span_id = telemetry.span.SpanId.random(),
-            .name = "invoke_agent metacodes",
-            .start_unix_nano = 1,
-            .end_unix_nano = 2,
-        };
-        try store.append(&s);
-    }
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = span_store.FILE_NAME, .data = "{\"traceId\":\"11111111111111111111111111111111\",\"spanId\":\"2222222222222222\",\"name\":\"invoke_agent metacodes\",\"kind\":0,\"startTimeUnixNano\":\"1\",\"endTimeUnixNano\":\"2\",\"attributes\":[],\"status\":{\"code\":0}}\n" });
 
     var j = EventJournal.init(testing.allocator);
     defer j.deinit();
@@ -1412,7 +1403,7 @@ test "loopback: /spans serves the session span store as OTLP/JSON, /trace serves
         }
         fn spans(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
             const d: *[]const u8 = @ptrCast(@alignCast(ctx));
-            return telemetry.store.readAsRequest(allocator, d.*, "test");
+            return span_store.readAsRequest(allocator, d.*, "test");
         }
     };
     var dir_ref: []const u8 = dir;

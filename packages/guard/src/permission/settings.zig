@@ -213,7 +213,7 @@ pub fn resolveAdditionalDirs(
     for (raw) |d| {
         if (d.len == 0) continue;
         const abs: []const u8 = blk: {
-            if (d[0] == '/') break :blk try alloc.dupe(u8, d);
+            if (std.fs.path.isAbsolute(d)) break :blk try alloc.dupe(u8, d);
             if (std.mem.eql(u8, d, "~") and home.len > 0) break :blk try alloc.dupe(u8, home);
             if (std.mem.startsWith(u8, d, "~/") and home.len > 0)
                 break :blk try std.fmt.allocPrint(alloc, "{s}/{s}", .{ home, d[2..] });

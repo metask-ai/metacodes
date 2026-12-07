@@ -5,39 +5,45 @@ const platform_term = @import("platform").terminal;
 const terminal_prompt = @import("app/terminal_prompt.zig");
 const pfs = @import("platform").fs;
 const platform_net = @import("platform").net;
-const types = @import("metacodes-internal").types;
 const app_mod = @import("metacodes-runner").app_root;
 const startup = @import("metacodes-runner").startup;
+const startup_args = startup.arguments;
+const configuration = startup.configuration;
+const routing = startup.routing;
+const Config = startup_args.Config;
 const startupFacts = startup.startupFacts;
-const localSignInKey = startup.localSignInKey;
-const presetFacts = startup.presetFacts;
-const providerIsMetask = startup.providerIsMetask;
-const applyAuthPrecedenceEnv = startup.applyAuthPrecedenceEnv;
-const argsIter = startup.argsIter;
+const localSignInKey = routing.localSignInKey;
+const presetFacts = routing.presetFacts;
+const providerIsMetask = routing.providerIsMetask;
+const applyAuthPrecedenceEnv = routing.applyAuthPrecedenceEnv;
+const argsIter = startup_args.argsIter;
 const applyStoredDefault = startup.applyStoredDefault;
 pub const fetchMissingOpenRouterListing = startup.fetchMissingOpenRouterListing;
-const localConfigAllowlist = startup.localConfigAllowlist;
+const localConfigAllowlist = configuration.localConfigAllowlist;
 pub const storedDefaultOn = startup.storedDefaultOn;
-const providerDisplayName = startup.providerDisplayName;
-const nonEmptyEnv = startup.nonEmptyEnv;
-pub const applyStartupOutcome = startup.applyStartupOutcome;
-pub const inferProviderKind = startup.inferProviderKind;
+const providerDisplayName = routing.providerDisplayName;
+const nonEmptyEnv = routing.nonEmptyEnv;
+pub const applyStartupOutcome = routing.applyStartupOutcome;
+pub const inferProviderKind = routing.inferProviderKind;
 const invokedCommand = startup.invokedCommand;
 pub const TeammateHost = startup.TeammateHost;
 pub const interactiveRepl = startup.interactiveRepl;
 const dumpWrite = startup.dumpWrite;
-const leadingStateDir = startup.leadingStateDir;
+const leadingStateDir = startup_args.leadingStateDir;
 const hostStateRoot = startup.hostStateRoot;
-const loadLocalConfig = startup.loadLocalConfig;
-const hostRoot = startup.hostRoot;
-pub const selectedProfileIsMetask = startup.selectedProfileIsMetask;
-const buildProviderHost = startup.buildProviderHost;
-pub const resolveProviderScopedCredential = startup.resolveProviderScopedCredential;
-pub const providerSignInToken = startup.providerSignInToken;
+const loadLocalConfig = configuration.loadLocalConfig;
+const hostRoot = configuration.hostRoot;
+pub const selectedProfileIsMetask = configuration.selectedProfileIsMetask;
+const buildProviderHost = configuration.buildProviderHost;
+pub fn resolveProviderScopedCredential(allocator: std.mem.Allocator, config: Config, profile_name: []const u8) !configuration.ScopedCredential {
+    return configuration.resolveProviderScopedCredential(allocator, config, profile_name, invokedCommand);
+}
+pub const providerSignInToken = configuration.providerSignInToken;
 pub const resolveLearningTurn = startup.resolveLearningTurn;
 pub const resolveVerifier = startup.resolveVerifier;
-pub const WebEnv = startup.WebEnv;
-pub const resolveWebSurface = startup.resolveWebSurface;
+const http_surface = @import("metacodes-base").util.http_surface;
+pub const WebEnv = http_surface.Env;
+pub const resolveWebSurface = http_surface.resolve;
 const repl = @import("repl/loop.zig");
 const auth_sdk = @import("agentcore-sdk");
 const sign_in = @import("repl/sign_in.zig");
@@ -62,6 +68,20 @@ pub const app_providers_cli = @import("app/providers_cli.zig");
 const presets_mod = app_presets;
 const build_options = @import("build_info");
 pub const kernel_runtime = @import("kernel_runtime.zig");
+pub const abi_session = @import("abi_session.zig");
+pub const session_checkpoint = @import("session_checkpoint.zig");
+pub const wire_line = @import("wire_line.zig");
+pub const host_tools = @import("host_tools.zig");
+pub const web_abi_host = @import("web/abi_host.zig");
+pub const repl_abi_host = @import("repl/abi_host.zig");
+pub const permission_rules = @import("permission_rules.zig");
+pub const session_open = @import("session_open.zig");
+pub const repl_run_inputs = @import("repl/run_inputs.zig");
+pub const repl_transcript = @import("repl/transcript.zig");
+pub const repl_foreground = @import("repl/foreground.zig");
+pub const repl_skill_catalog = @import("skill_catalog.zig");
+pub const repl_teammates = @import("repl/teammates.zig");
+pub const tui_agent_tree = @import("repl/tui/widget/agent_tree.zig");
 const runner_forward = @import("runner_forward.zig");
 const host_shutdown = @import("host_shutdown.zig");
 pub const permission_names = @import("permission_names.zig");
@@ -70,7 +90,7 @@ const key_sign_in = @import("metacodes-runner").key_sign_in;
 
 const VERSION = @import("metacodes-base").version.semver;
 
-pub const std_options = startup.std_options;
+pub const std_options = startup_args.std_options;
 
 /// Panics go through the default handler (message, stack trace, abort), after
 /// the TUI writes the reply text its merge window still holds (#328) and turns
@@ -133,7 +153,7 @@ pub const repl_model_picker = @import("metacodes-runner").model_picker;
 pub const repl_model_picker_view = @import("repl/model_picker_view.zig");
 pub const repl_picker_host = @import("repl/picker_host.zig");
 
-pub fn parseArgsForTest(argv: []const [*:0]const u8, allocator: std.mem.Allocator) types.Config {
+pub fn parseArgsForTest(argv: []const [*:0]const u8, allocator: std.mem.Allocator) Config {
     return startup.parseArgsForTest(argv, allocator, printHelp);
 }
 
@@ -146,7 +166,7 @@ pub fn parseArgsForTest(argv: []const [*:0]const u8, allocator: std.mem.Allocato
 /// falling back to model-name inference — would silently run a different vendor
 /// than the one the user chose, which is the exact substitution the offer model
 /// exists to prevent.
-pub fn applyPersistedGlobalSelection(config: *types.Config, allocator: std.mem.Allocator) bool {
+pub fn applyPersistedGlobalSelection(config: *Config, allocator: std.mem.Allocator) bool {
     return applyStoredDefault(config, allocator, null);
 }
 
@@ -177,12 +197,15 @@ pub fn main(init: std.process.Init) !void {
 
 fn forwardKernelCommand(init: std.process.Init, allocator: std.mem.Allocator) void {
     var argv: std.ArrayList([:0]const u8) = .empty;
-    var args = startup.argsIter(init);
+    var args = argsIter(init);
     defer args.deinit();
     while (args.next()) |arg| argv.append(allocator, allocator.dupeZ(u8, arg) catch return) catch return;
-    const subcommand = runner_forward.forwardedCommand(argv.items, startup.leadingStateDir(init, allocator).consumed) orelse return;
+    const leading = leadingStateDir(init, allocator).consumed;
+    const subcommand = runner_forward.forwardedCommand(argv.items, leading) orelse return;
     startup.recordInvocation(init, allocator);
-    runner_forward.run(allocator, argv.items, subcommand, startup.invokedCommand(allocator));
+    const command_name = startup.invokedCommand(allocator);
+    if (runner_forward.opensRestoredSession(argv.items, leading)) runner_forward.reproduceThenOpen(allocator, argv.items, command_name);
+    runner_forward.run(allocator, argv.items, subcommand, command_name);
 }
 
 const Terminal = struct {
@@ -209,18 +232,25 @@ const Terminal = struct {
         return @ptrCast(@alignCast(ctx));
     }
 
-    fn refuse(_: *const types.Config) ?[]const u8 {
+    fn refuse(_: *const Config) ?[]const u8 {
         return null;
     }
 
-    fn startKernel(allocator: std.mem.Allocator, config: *const types.Config, quiet_stderr: bool) void {
-        const preview_setting = @import("metacodes-internal").core.file_config.resolvePreview(allocator, config.state_root, config.preview) catch config.preview;
+    fn startKernel(allocator: std.mem.Allocator, config: *const Config, quiet_stderr: bool) void {
+        const preview_setting = configuration.resolvePreview(allocator, config.state_root, config.preview) catch config.preview;
+        const web = config.web_port != null or config.serve_port != null or startup.interactiveRepl(config.*);
+        var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
         kernel_runtime.start(.{
             .state_dir = config.state_root,
             .release_layout = build_options.release_layout,
             .verbose = config.verbose,
             .quiet_stderr = quiet_stderr,
             .preview_bits = kernel_runtime.previewBits(preview_setting.features()),
+            .builtin_tools = if (web) &host_tools.live else &.{},
+            .enable_teams = web and config.agent_teams,
+            .progress_updates = web and config.progress_updates,
+            .telemetry_on = web,
+            .kg_service_executable = if (web) (@import("platform").paths.selfExeRealPath(&exe_buf) orelse "") else "",
         }) catch std.process.exit(2);
     }
 
@@ -231,7 +261,7 @@ const Terminal = struct {
     // first, theme and keyboard protocol in one round trip (#327): its query
     // reads stdin, which is the splash's until it ends, and the protocol must
     // be known before the REPL first enters raw mode.
-    fn beforeApp(ctx: *anyopaque, gpa: std.mem.Allocator, allocator: std.mem.Allocator, config: *const types.Config, quiet_stderr: bool) void {
+    fn beforeApp(ctx: *anyopaque, gpa: std.mem.Allocator, allocator: std.mem.Allocator, config: *const Config, quiet_stderr: bool) void {
         if (!startup.interactiveRepl(config.*)) return;
         const self = of(ctx);
         const variant = session_theme.resolveInteractiveTerminal(allocator, config.no_theme, config.state_root);
@@ -242,7 +272,7 @@ const Terminal = struct {
         @import("repl/input.zig").recordNewlineBinding(@import("app/terminal_setup/setup.zig").bindingLiveHere(gpa, config.state_root));
     }
 
-    fn afterApp(ctx: *anyopaque, gpa: std.mem.Allocator, app: *app_mod.App, config: *const types.Config) void {
+    fn afterApp(ctx: *anyopaque, gpa: std.mem.Allocator, app: *app_mod.App, config: *const Config) void {
         if (of(ctx).theme_variant) |variant| session_theme.use(variant);
         if (startup.interactiveRepl(config.*)) @import("repl/tui/copy_select.zig").enable(gpa, app.stateRoot(), 2);
     }
@@ -251,16 +281,16 @@ const Terminal = struct {
         repl.stopSplash(of(ctx).splash);
     }
 
-    fn host(_: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, config: *const types.Config, api_key: []const u8, running_version: []const u8) void {
+    fn host(_: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, config: *const Config, api_key: []const u8, running_version: []const u8) void {
         const log = @import("metacodes-base").util.log;
         // U10-D:`serve [port]` daemon 模式 → 经 registry/host/app_driver 跑 session,SIGINT 优雅关停。
         // --sessions N(N ≥ 0)或 --uds → serveMulti(sessions under /s/<id>/*, created and
         // destroyed over HTTP, U10-C/#254)。
         if (config.serve_port) |port| {
-            const surface = startup.webSurface(config, port, running_version);
+            const surface = http_surface.fromConfig(config, port, running_version);
             if (config.serve_sessions != null or config.uds_path != null) {
                 // serveMulti owns `app` from here: a session adopts it, or (N = 0) it is released at once.
-                const code = daemon_serve_multi.serveMulti(app, config.*, api_key, surface, config.serve_sessions orelse 1, startup.multiSessionCap(config.*), config.uds_path) catch |err| blk: {
+                const code = daemon_serve_multi.serveMulti(app, config.*, api_key, surface, config.serve_sessions orelse 1, http_surface.sessionCap(config.*), config.uds_path) catch |err| blk: {
                     log.err("daemon", "serve-multi failed: {s}", .{@errorName(err)});
                     break :blk @as(u8, 1);
                 };
@@ -278,7 +308,7 @@ const Terminal = struct {
 
         // Web 模式:`--web [port]` → 起 HTTP+SSE 服务器驱动 agent loop,不进 TUI REPL。
         if (config.web_port) |port| {
-            const code = @import("web/session.zig").run(app, gpa, startup.webSurface(config, port, running_version)) catch |err| blk: {
+            const code = @import("web/session.zig").run(app, gpa, http_surface.fromConfig(config, port, running_version)) catch |err| blk: {
                 log.err("web", "web session failed: {s}", .{@errorName(err)});
                 break :blk 1;
             };
@@ -288,7 +318,7 @@ const Terminal = struct {
         }
     }
 
-    fn interact(ctx: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, config: *const types.Config) !void {
+    fn interact(ctx: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, config: *const Config) !void {
         const self = of(ctx);
         // `--resume <id>`: the App was built as that session (above); load its
         // conversation before the first prompt, or stop before the TUI starts.
@@ -649,7 +679,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     _ = args.next(); // 跳过 argv[0](程序名)
     for (0..leading) |_| _ = args.next(); // a leading --state-dir, already applied
     const cmd = args.next() orelse return null;
-    const subcommands = [_][]const u8{ "bench", "feedback", "install", "logout", "login", "mcp", "providers", "terminal-setup", "update" };
+    const subcommands = [_][]const u8{ "bench", "install", "logout", "login", "mcp", "providers", "terminal-setup", "update" };
     for (subcommands) |name| {
         if (std.mem.eql(u8, cmd, name)) break;
     } else return null;
@@ -666,7 +696,6 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     }
     const state_dir = hostStateRoot() catch return 2;
     kernel_runtime.start(.{ .state_dir = state_dir, .release_layout = build_options.release_layout }) catch return 2;
-    if (std.mem.eql(u8, cmd, "feedback")) return @import("metacodes-runner").feedback_reproduce.run(&args, allocator, init.io, state_dir);
     if (std.mem.eql(u8, cmd, "mcp")) return @import("app/mcp_cli.zig").run(&args, allocator, init.io, state_dir, invokedCommand(allocator));
     if (std.mem.eql(u8, cmd, "providers")) return @import("app/providers_cli.zig").run(&args, allocator, init.io, state_dir, invokedCommand(allocator));
     if (std.mem.eql(u8, cmd, "terminal-setup")) return @import("app/terminal_setup/cli.zig").run(&args, allocator, init.io, state_dir);
@@ -1709,16 +1738,16 @@ fn logoutThroughKernel(allocator: std.mem.Allocator, io: std.Io, state_dir: []co
 }
 
 fn printHostNotices(notices: auth_sdk.AuthHostNotices) void {
-    if (notices.config_warning) |why| if (!startup.startup_warning_reported) {
-        startup.startup_warning_reported = true;
+    if (notices.config_warning) |why| if (!configuration.startup_warning_reported) {
+        configuration.startup_warning_reported = true;
         std.debug.print(
             "warning: part of <state root>/config.json did not apply ({s}); " ++
                 "run `metacodes --check-providers` for details\n",
             .{why},
         );
     };
-    if (notices.shadowed_notice) |notice| if (!startup.shadowed_notice_reported) {
-        startup.shadowed_notice_reported = true;
+    if (notices.shadowed_notice) |notice| if (!configuration.shadowed_notice_reported) {
+        configuration.shadowed_notice_reported = true;
         std.debug.print("warning: {s}\n", .{notice});
     };
 }
@@ -2033,7 +2062,7 @@ fn reportOAuthFailure(provider: []const u8, method: LoginMethod, failure: []cons
 
 pub fn resolveProviderScopedSecret(
     allocator: std.mem.Allocator,
-    config: types.Config,
+    config: Config,
     profile_name: []const u8,
 ) ![]u8 {
     return (try resolveProviderScopedCredential(allocator, config, profile_name)).secret;
@@ -2171,7 +2200,8 @@ fn printHelp() void {
         \\                        FindSymbol, Read outline). Servers are only started for a language
         \\                        whose server is installed, inside a git project with a build marker.
         \\  --agent-teams         Enable teams/teammates (TeamCreate/SendMessage; delegate to parallel teammate agents)
-        \\  --teammate-mode <m>   Teammate spawn backend: "process" (out-of-process, worktree-isolated) or "thread" (default, in-process)
+        \\  --teammate-mode <m>   Teammate isolation: "process" gives each teammate its own git worktree (in the REPL a
+        \\                        member session; headless -p starts a separate process) or "thread" (default, shared directory)
         \\  -h, --help            This help
         \\
     );
@@ -2277,6 +2307,9 @@ test {
     _ = &@import("app/terminal_setup/cli.zig");
     _ = &@import("session_service.zig");
     _ = &@import("kernel_runtime.zig");
+    _ = &@import("abi_session.zig");
+    _ = &@import("wire_line.zig");
+    _ = &@import("web/abi_host.zig");
     _ = &@import("kernel_auth.zig");
     _ = &@import("runner_forward.zig");
     _ = &@import("host_shutdown.zig");

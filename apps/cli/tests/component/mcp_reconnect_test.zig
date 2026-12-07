@@ -83,7 +83,7 @@ const Workspace = struct {
         const cwd = pfs.getCwd(&cwd_buffer) orelse return error.NoCwd;
         return std.fmt.allocPrint(
             a,
-            "\"{s}\":{{\"command\":\"/bin/sh\",\"args\":[\"-c\",\"echo $$ > '{s}/server.pid'; while [ ! -e '{s}/gate' ]; do sleep 0.01; done; exec '{s}/{s}'\"]}}",
+            "\"{s}\":{{\"command\":\"/bin/sh\",\"args\":[\"-c\",\"echo $$ >> '{s}/server.pid'; while [ ! -e '{s}/gate' ]; do sleep 0.01; done; exec '{s}/{s}'\"]}}",
             .{ name, self.root, self.root, cwd, MOCK_MCP },
         );
     }
@@ -102,9 +102,22 @@ const Workspace = struct {
     }
 
     fn readPid(self: *Workspace) ?i32 {
-        var buffer: [32]u8 = undefined;
-        const bytes = self.tmp.dir.readFile(std.testing.io, "server.pid", &buffer) catch return null;
-        return std.fmt.parseInt(i32, std.mem.trim(u8, bytes, " \n"), 10) catch null;
+        var pids: [8]i32 = undefined;
+        const found = self.readPids(&pids);
+        return if (found.len > 0) found[found.len - 1] else null;
+    }
+
+    fn readPids(self: *Workspace, out: []i32) []i32 {
+        var buffer: [256]u8 = undefined;
+        const bytes = self.tmp.dir.readFile(std.testing.io, "server.pid", &buffer) catch return out[0..0];
+        var count: usize = 0;
+        var lines = std.mem.tokenizeAny(u8, bytes, " \n");
+        while (lines.next()) |line| {
+            if (count == out.len) break;
+            out[count] = std.fmt.parseInt(i32, line, 10) catch continue;
+            count += 1;
+        }
+        return out[0..count];
     }
 
     fn clearPid(self: *Workspace) void {
@@ -178,168 +191,6 @@ fn waitForPid(ws: *Workspace) !i32 {
     return error.ServerNeverStarted;
 }
 
-test "L2 a server added mid-session inside the working directories waits for /mcp reconnect: the request before it has no such tool, the one after has it" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    if (!pfs.exists(MOCK_MCP)) return error.SkipZigTest;
-    var ws: Workspace = undefined;
-    try ws.init();
-    defer ws.deinit();
-    try ws.writeConfig("{}");
-    try ws.openGate();
-
-    var srv = try harness.MockServer.startCassette(&.{ REPLY_SSE, REPLY_SSE }, 0);
-    defer srv.stop();
-    const url = try srv.urlOwned(std.testing.allocator);
-    defer std.testing.allocator.free(url);
-    var session: Session = undefined;
-    try session.init(url);
-    defer session.deinit();
-    const app = session.app;
-    try std.testing.expectEqual(@as(usize, 0), app.mcp_report.servers.len);
-
-    try ws.writeGateServer("gate");
-    try session.repl(&ws, "hello\n/mcp reconnect\nhello again\n");
-
-    try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
-    try std.testing.expect(std.mem.indexOf(u8, srv.requestAt(0).?.body(), GATE_TOOL) == null);
-    try std.testing.expect(std.mem.indexOf(u8, srv.requestAt(1).?.body(), GATE_TOOL) != null);
-    try std.testing.expect(app.toolSurfaceReady());
-    try std.testing.expectEqual(@as(usize, 1), app.mcp_report.servers.len);
-    try std.testing.expectEqual(.connected, app.mcp_report.servers[0].state);
-    try std.testing.expectEqual(@as(usize, 1), app.mcp_sessions.items.len);
-}
-
-test "L2 /mcp reconnect with every server connected changes nothing a provider sees" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    if (!pfs.exists(MOCK_MCP)) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var ws: Workspace = undefined;
-    try ws.init();
-    defer ws.deinit();
-    try ws.writeGateServer("gate");
-    try ws.openGate();
-
-    var srv = try harness.MockServer.startCassette(&.{ REPLY_SSE, REPLY_SSE }, 0);
-    defer srv.stop();
-    const url = try srv.urlOwned(a);
-    defer a.free(url);
-    var session: Session = undefined;
-    try session.init(url);
-    defer session.deinit();
-    const app = session.app;
-    try session.waitSettled();
-    try app.publishMcpServers();
-
-    const defs = app.tool_defs.ptr;
-    const prompt = app.system_prompt.?.ptr;
-    try std.testing.expectEqual(cc.app_module.McpReconnectStart.all_connected, try app.beginMcpReconnect(.unconnected));
-    try std.testing.expect(app.toolSurfaceReady());
-    try std.testing.expectEqual(defs, app.tool_defs.ptr);
-    try std.testing.expectEqual(prompt, app.system_prompt.?.ptr);
-    try std.testing.expectEqual(.connected, app.mcp_report.servers[0].state);
-    try std.testing.expect(app.mcp_report.servers[0].tool_count != 0);
-    try std.testing.expectEqual(@as(usize, 0), app.mcp_unavailable.len);
-
-    try session.repl(&ws, "hello\n/mcp reconnect\nhello again\n");
-    try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
-    const before = try surface(a, srv.requestAt(0).?.body());
-    defer for (before) |part| a.free(part);
-    const after = try surface(a, srv.requestAt(1).?.body());
-    defer for (after) |part| a.free(part);
-    for (before, after) |expected, actual| try std.testing.expectEqualStrings(expected, actual);
-    try std.testing.expect(std.mem.indexOf(u8, srv.requestAt(1).?.body(), GATE_TOOL) != null);
-}
-
-test "L2 /mcp reconnect <name> restarts a connected server: a new process, the old one reaped, its tools kept; the other server is untouched" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    if (!pfs.exists(MOCK_MCP)) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var ws: Workspace = undefined;
-    try ws.init();
-    defer ws.deinit();
-    {
-        const gate = try ws.gateEntry(a, "gate");
-        defer a.free(gate);
-        var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const cwd = pfs.getCwd(&cwd_buffer) orelse return error.NoCwd;
-        const servers = try std.fmt.allocPrint(a, "{{\"other\":{{\"command\":\"{s}/{s}\"}},{s}}}", .{ cwd, MOCK_MCP, gate });
-        defer a.free(servers);
-        try ws.writeConfig(servers);
-    }
-    try ws.openGate();
-
-    var srv = try harness.MockServer.startCassette(&.{REPLY_SSE}, 0);
-    defer srv.stop();
-    const url = try srv.urlOwned(std.testing.allocator);
-    defer std.testing.allocator.free(url);
-    var session: Session = undefined;
-    try session.init(url);
-    defer session.deinit();
-    const app = session.app;
-    try session.waitSettled();
-    try app.publishMcpServers();
-    const first_pid = try waitForPid(&ws);
-    ws.clearPid();
-    try std.testing.expectEqualStrings("other", app.mcp_sessions.items[0].name);
-    const other_client = app.mcp_sessions.items[0].client;
-    const other_status = app.mcp_report.servers[0];
-
-    try session.repl(&ws, "/mcp reconnect gate\nhello\n");
-
-    const second_pid = try waitForPid(&ws);
-    try std.testing.expect(second_pid != first_pid);
-    try std.testing.expect(std.c.kill(first_pid, @enumFromInt(0)) != 0);
-    try std.testing.expectEqual(@as(usize, 2), app.mcp_sessions.items.len);
-    try std.testing.expect(app.mcp_sessions.items[0].client == other_client);
-    try std.testing.expectEqualStrings("other", app.mcp_report.servers[0].name);
-    try std.testing.expectEqual(.connected, app.mcp_report.servers[0].state);
-    try std.testing.expectEqual(other_status.tool_count, app.mcp_report.servers[0].tool_count);
-    try std.testing.expectEqualStrings("gate", app.mcp_report.servers[1].name);
-    try std.testing.expectEqual(.connected, app.mcp_report.servers[1].state);
-    try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
-    const body = srv.lastRequest().?.body();
-    try std.testing.expect(std.mem.indexOf(u8, body, GATE_TOOL) != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "mcp__other__echo") != null);
-    var registered: usize = 0;
-    var index: usize = 0;
-    while (app.dyn_registry.entryAt(index)) |entry| : (index += 1) {
-        if (entry.isLive() and std.mem.startsWith(u8, entry.name, "mcp__gate__")) registered += 1;
-    }
-    try std.testing.expectEqual(app.mcp_report.servers[1].tool_count, registered);
-}
-
-test "L2 a server that failed at startup connects on /mcp reconnect once fixed; /mcp and the unavailable list follow" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    if (!pfs.exists(MOCK_MCP)) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var ws: Workspace = undefined;
-    try ws.init();
-    defer ws.deinit();
-    try ws.writeConfig("{\"gate\":{\"command\":\"/nonexistent/metacodes-test-mcp-server\"}}");
-    try ws.openGate();
-
-    var srv = try harness.MockServer.startCassette(&.{REPLY_SSE}, 0);
-    defer srv.stop();
-    const url = try srv.urlOwned(a);
-    defer a.free(url);
-    var session: Session = undefined;
-    try session.init(url);
-    defer session.deinit();
-    const app = session.app;
-    try session.waitSettled();
-    try app.publishMcpServers();
-    try std.testing.expectEqual(.failed, app.mcp_report.servers[0].state);
-    try std.testing.expectEqual(@as(usize, 1), app.mcp_unavailable.len);
-
-    try ws.writeGateServer("gate");
-    try session.repl(&ws, "/mcp reconnect\nhello\n");
-
-    try std.testing.expectEqual(@as(usize, 1), app.mcp_report.servers.len);
-    try std.testing.expectEqual(.connected, app.mcp_report.servers[0].state);
-    try std.testing.expectEqual(@as(usize, 0), app.mcp_unavailable.len);
-    try std.testing.expect(std.mem.indexOf(u8, srv.lastRequest().?.body(), GATE_TOOL) != null);
-}
-
 test "L2 a stopped reconnect is canceled: the server is reaped and reported, and the tool surface stays as it was" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     if (!pfs.exists(MOCK_MCP)) return error.SkipZigTest;
@@ -397,51 +248,6 @@ fn plainEntry(a: std.mem.Allocator, name: []const u8) ![]u8 {
     var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const cwd = pfs.getCwd(&cwd_buffer) orelse return error.NoCwd;
     return std.fmt.allocPrint(a, "\"{s}\":{{\"command\":\"{s}/{s}\"}}", .{ name, cwd, MOCK_MCP });
-}
-
-test "L2 /mcp reconnect disconnects a server whose entry was removed and connects the one added in its place" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    if (!pfs.exists(MOCK_MCP)) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var ws: Workspace = undefined;
-    try ws.init();
-    defer ws.deinit();
-    {
-        const old = try plainEntry(a, "old");
-        defer a.free(old);
-        const servers = try std.fmt.allocPrint(a, "{{{s}}}", .{old});
-        defer a.free(servers);
-        try ws.writeConfig(servers);
-    }
-    var srv = try harness.MockServer.startCassette(&.{REPLY_SSE}, 0);
-    defer srv.stop();
-    const url = try srv.urlOwned(a);
-    defer a.free(url);
-    var session: Session = undefined;
-    try session.init(url);
-    defer session.deinit();
-    const app = session.app;
-    try session.waitSettled();
-    try app.publishMcpServers();
-    try std.testing.expectEqual(.connected, app.mcp_report.servers[0].state);
-
-    {
-        const new = try plainEntry(a, "new");
-        defer a.free(new);
-        const servers = try std.fmt.allocPrint(a, "{{{s}}}", .{new});
-        defer a.free(servers);
-        try ws.writeConfig(servers);
-    }
-    try session.repl(&ws, "/mcp reconnect\nhello\n");
-
-    try std.testing.expectEqual(@as(usize, 1), app.mcp_report.servers.len);
-    try std.testing.expectEqualStrings("new", app.mcp_report.servers[0].name);
-    try std.testing.expectEqual(.connected, app.mcp_report.servers[0].state);
-    try std.testing.expectEqual(@as(usize, 1), app.mcp_sessions.items.len);
-    try std.testing.expectEqual(@as(usize, 1), app.mcp_retired.items.len);
-    const body = srv.lastRequest().?.body();
-    try std.testing.expect(std.mem.indexOf(u8, body, "- mcp__new__echo — echo back input") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "'old' was removed from the configuration; its tools are gone.") != null);
 }
 
 const AUTH_MOCK = "tests/_harness/mock_mcp_auth_server.py";
@@ -526,6 +332,311 @@ pub const Browser = struct {
     }
 };
 
+fn resetKernelProcess() void {
+    @import("agentcore-abi").runtime_settings.resetForTest();
+    @import("metacodes-base").util.state_root.resetForTest();
+    @import("metacodes-base").util.toolchain.resetLayoutForTest();
+    @import("metacodes-internal").core.context_caps.configureStateRoot("");
+}
+
+fn stopKernel() void {
+    cc.kernel_runtime.stop();
+    @import("platform").process.stopSharingSpawnLockForTest();
+    resetKernelProcess();
+}
+
+const mcp = cc.repl_loop.mcp_status;
+
+/// The REPL as it runs: the kernel connects the configured MCP servers (the
+/// App connects none, as `startup.zig` sets it), and the test feeds its
+/// input line by line through a pipe, so it can change the configuration or
+/// store a login between two requests of one session.
+const KernelRepl = struct {
+    arena: std.heap.ArenaAllocator,
+    io_rt: std.Io.Threaded,
+    app: *cc.app_module.App,
+    input: [2]c_int,
+    thread: std.Thread,
+    outcome: anyerror!void = {},
+    running: bool = false,
+
+    fn start(self: *KernelRepl, ws: *Workspace, base_url: []const u8) !void {
+        if (builtin.os.tag == .windows) return error.SkipZigTest;
+        self.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        errdefer self.arena.deinit();
+        const a = self.arena.allocator();
+        resetKernelProcess();
+        try cc.kernel_runtime.start(.{ .state_dir = try std.fs.path.join(a, &.{ ws.root, ".metacodes" }), .release_layout = false, .quiet_stderr = true, .builtin_tools = &cc.host_tools.live });
+        errdefer stopKernel();
+        const url = try a.dupeZ(u8, base_url);
+        var config = cc.parseArgsForTest(&.{ "metacodes", "--permission", "bypassPermissions", "--base-url", url.ptr }, a);
+        try std.testing.expect(config.parse_error == null);
+        config.mcp_connect = .disabled;
+        self.io_rt = @import("platform").signal.threadedIo(a, .{});
+        errdefer self.io_rt.deinit();
+        self.app = try cc.app_module.App.init(a, self.io_rt.io(), config, "test-key");
+        errdefer self.app.deinit();
+        if (std.c.pipe(&self.input) != 0) return error.Pipe;
+        for (self.input) |fd| if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) return error.Pipe;
+        self.outcome = {};
+        self.thread = try std.Thread.spawn(.{}, runRepl, .{self});
+        self.running = true;
+    }
+
+    fn runRepl(self: *KernelRepl) void {
+        self.outcome = cc.repl_loop.run(self.app, self.arena.allocator(), .{ .input_fd = self.input[0] });
+    }
+
+    fn send(self: *KernelRepl, text: []const u8) !void {
+        if (pfs.write(self.input[1], text) != @as(isize, @intCast(text.len))) return error.InputFile;
+    }
+
+    fn finish(self: *KernelRepl) !void {
+        if (!self.running) return;
+        self.running = false;
+        _ = pfs.close(self.input[1]);
+        self.thread.join();
+        _ = pfs.close(self.input[0]);
+        try self.outcome;
+    }
+
+    fn deinit(self: *KernelRepl) void {
+        self.finish() catch {};
+        self.app.deinit();
+        stopKernel();
+        self.io_rt.deinit();
+        self.arena.deinit();
+    }
+
+    fn status(self: *KernelRepl) !mcp.Status {
+        const kernel = cc.kernel_runtime.started() orelse return error.RuntimeNotStarted;
+        const project = self.app.project_dir_or_empty();
+        var client: mcp.Client = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = if (project.len > 0) project else self.app.cwdAbs() };
+        return client.read(std.testing.allocator);
+    }
+
+    fn server(self: *KernelRepl, name: []const u8) !mcp.Server {
+        var current = try self.status();
+        defer current.deinit();
+        for (current.configured.servers) |entry| if (std.mem.eql(u8, entry.name, name)) return .{ .name = name, .state = entry.state, .tool_count = entry.tool_count };
+        return error.ServerNotReported;
+    }
+};
+
+fn waitForRequests(srv: *harness.MockServer, count: usize) !void {
+    var waited: usize = 0;
+    while (srv.requestCount() < count) : (waited += 1) {
+        if (waited >= 1500) return error.RequestNeverSent;
+        psync.sleepMs(10);
+    }
+}
+
+fn configServers(a: std.mem.Allocator, entries: []const []const u8) ![]u8 {
+    const joined = try std.mem.join(a, ",", entries);
+    defer a.free(joined);
+    return std.fmt.allocPrint(a, "{{{s}}}", .{joined});
+}
+
+fn storeLogin(a: std.mem.Allocator, app: *cc.app_module.App, server_url: []const u8) !void {
+    var browser: Browser = .{};
+    var result = core.mcp_oauth.login(a, std.testing.io, app.stateRoot(), .{
+        .name = "authd",
+        .target = .{ .url = server_url, .wire = .streamable },
+    }, .{ .open_browser = false, .open_url = browser.opener() }) catch |err| {
+        browser.finish();
+        return err;
+    };
+    browser.finish();
+    result.deinit(a);
+}
+
+test "L2 a server added mid-session inside the working directories waits for /mcp reconnect: the requests before it have no such tool, the one after has it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (!pfs.exists(MOCK_MCP)) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    try ws.writeConfig("{}");
+    try ws.openGate();
+    var srv = try harness.MockServer.startCassette(&.{ REPLY_SSE, REPLY_SSE, REPLY_SSE }, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var repl: KernelRepl = undefined;
+    try repl.start(&ws, url);
+    defer repl.deinit();
+
+    try repl.send("hello\n");
+    try waitForRequests(srv, 1);
+    try ws.writeGateServer("gate");
+    try repl.send("hello again\n/mcp reconnect\nand once more\n");
+    try repl.finish();
+
+    try std.testing.expectEqual(@as(usize, 3), srv.requestCount());
+    try std.testing.expect(std.mem.indexOf(u8, srv.requestAt(0).?.body(), GATE_TOOL) == null);
+    try std.testing.expect(std.mem.indexOf(u8, srv.requestAt(1).?.body(), GATE_TOOL) == null);
+    try std.testing.expect(std.mem.indexOf(u8, srv.requestAt(2).?.body(), GATE_TOOL) != null);
+    try std.testing.expectEqual(.connected, (try repl.server("gate")).state);
+}
+
+test "L2 /mcp reconnect with every server connected changes nothing a provider sees" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (!pfs.exists(MOCK_MCP)) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    try ws.writeGateServer("gate");
+    try ws.openGate();
+    var srv = try harness.MockServer.startCassette(&.{ REPLY_SSE, REPLY_SSE }, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var repl: KernelRepl = undefined;
+    try repl.start(&ws, url);
+    defer repl.deinit();
+
+    try repl.send("hello\n/mcp reconnect\nhello again\n");
+    try repl.finish();
+
+    try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
+    const before = try surface(a, srv.requestAt(0).?.body());
+    defer for (before) |part| a.free(part);
+    const after = try surface(a, srv.requestAt(1).?.body());
+    defer for (after) |part| a.free(part);
+    for (before, after) |expected, actual| try std.testing.expectEqualStrings(expected, actual);
+    try std.testing.expect(std.mem.indexOf(u8, srv.requestAt(1).?.body(), GATE_TOOL) != null);
+    try std.testing.expectEqual(.connected, (try repl.server("gate")).state);
+}
+
+test "L2 /mcp reconnect <name> restarts a connected server: a new process, the old one reaped, its tools kept; the other server is untouched" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (!pfs.exists(MOCK_MCP)) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    {
+        const gate = try ws.gateEntry(a, "gate");
+        defer a.free(gate);
+        const other = try plainEntry(a, "other");
+        defer a.free(other);
+        const config = try configServers(a, &.{ other, gate });
+        defer a.free(config);
+        try ws.writeConfig(config);
+    }
+    try ws.openGate();
+    var srv = try harness.MockServer.startCassette(&.{ REPLY_SSE, REPLY_SSE }, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var repl: KernelRepl = undefined;
+    try repl.start(&ws, url);
+    defer repl.deinit();
+
+    try repl.send("hello\n");
+    try waitForRequests(srv, 1);
+    const other_before = try repl.server("other");
+    try repl.send("/mcp reconnect gate\nhello again\n");
+    try repl.finish();
+
+    var pid_buffer: [8]i32 = undefined;
+    const pids = ws.readPids(&pid_buffer);
+    try std.testing.expectEqual(@as(usize, 2), pids.len);
+    try std.testing.expect(pids[0] != pids[1]);
+    try std.testing.expect(std.c.kill(pids[0], @enumFromInt(0)) != 0);
+    const other_after = try repl.server("other");
+    try std.testing.expectEqual(.connected, other_after.state);
+    try std.testing.expectEqual(other_before.tool_count, other_after.tool_count);
+    const gate = try repl.server("gate");
+    try std.testing.expectEqual(.connected, gate.state);
+    try std.testing.expect(gate.tool_count > 0);
+    try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
+    const body = srv.lastRequest().?.body();
+    try std.testing.expect(std.mem.indexOf(u8, body, GATE_TOOL) != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "mcp__other__echo") != null);
+}
+
+test "L2 a server that failed at startup connects on /mcp reconnect once fixed; /mcp and the next request follow" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (!pfs.exists(MOCK_MCP)) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    try ws.writeConfig("{\"gate\":{\"command\":\"/nonexistent/metacodes-test-mcp-server\"}}");
+    try ws.openGate();
+    var srv = try harness.MockServer.startCassette(&.{ REPLY_SSE, REPLY_SSE }, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var repl: KernelRepl = undefined;
+    try repl.start(&ws, url);
+    defer repl.deinit();
+
+    try repl.send("hello\n");
+    try waitForRequests(srv, 1);
+    try std.testing.expectEqual(.failed, (try repl.server("gate")).state);
+    try ws.writeGateServer("gate");
+    try repl.send("/mcp reconnect\nhello again\n");
+    try repl.finish();
+
+    try std.testing.expect(std.mem.indexOf(u8, srv.requestAt(0).?.body(), GATE_TOOL) == null);
+    try std.testing.expect(std.mem.indexOf(u8, srv.lastRequest().?.body(), GATE_TOOL) != null);
+    var current = try repl.status();
+    defer current.deinit();
+    try std.testing.expectEqual(@as(u64, 0), current.configured.failed);
+    try std.testing.expectEqual(@as(usize, 1), current.configured.servers.len);
+    try std.testing.expectEqual(.connected, current.configured.servers[0].state);
+}
+
+test "L2 /mcp reconnect disconnects a server whose entry was removed and connects the one added in its place" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (!pfs.exists(MOCK_MCP)) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    {
+        const old = try plainEntry(a, "old");
+        defer a.free(old);
+        const config = try configServers(a, &.{old});
+        defer a.free(config);
+        try ws.writeConfig(config);
+    }
+    var srv = try harness.MockServer.startCassette(&.{ REPLY_SSE, REPLY_SSE }, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var repl: KernelRepl = undefined;
+    try repl.start(&ws, url);
+    defer repl.deinit();
+
+    try repl.send("hello\n");
+    try waitForRequests(srv, 1);
+    {
+        const new = try plainEntry(a, "new");
+        defer a.free(new);
+        const config = try configServers(a, &.{new});
+        defer a.free(config);
+        try ws.writeConfig(config);
+    }
+    try repl.send("/mcp reconnect\nhello again\n");
+    try repl.finish();
+
+    var current = try repl.status();
+    defer current.deinit();
+    try std.testing.expectEqual(@as(usize, 1), current.configured.servers.len);
+    try std.testing.expectEqualStrings("new", current.configured.servers[0].name);
+    try std.testing.expectEqual(.connected, current.configured.servers[0].state);
+    const body = srv.lastRequest().?.body();
+    try std.testing.expect(std.mem.indexOf(u8, body, "mcp__new__echo") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "mcp__old__echo") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "- mcp__new__echo — echo back input") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "'old' was removed from the configuration; its tools are gone.") != null);
+}
+
 test "L2 a server that needed a login connects on /mcp reconnect once `mcp login` has stored one" {
     var mock = AuthMock.start() orelse return error.SkipZigTest;
     defer mock.stop();
@@ -536,40 +647,27 @@ test "L2 a server that needed a login connects on /mcp reconnect once `mcp login
     var url_buffer: [96]u8 = undefined;
     const server_url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/oauth-mcp", .{mock.port});
     {
-        const servers = try std.fmt.allocPrint(a, "{{\"authd\":{{\"type\":\"http\",\"url\":\"{s}\"}}}}", .{server_url});
-        defer a.free(servers);
-        try ws.writeConfig(servers);
+        const config = try std.fmt.allocPrint(a, "{{\"authd\":{{\"type\":\"http\",\"url\":\"{s}\"}}}}", .{server_url});
+        defer a.free(config);
+        try ws.writeConfig(config);
     }
-    var srv = try harness.MockServer.startCassette(&.{REPLY_SSE}, 0);
+    var srv = try harness.MockServer.startCassette(&.{ REPLY_SSE, REPLY_SSE }, 0);
     defer srv.stop();
     const provider_url = try srv.urlOwned(a);
     defer a.free(provider_url);
-    var session: Session = undefined;
-    try session.init(provider_url);
-    defer session.deinit();
-    const app = session.app;
-    try session.waitSettled();
-    try app.publishMcpServers();
-    try std.testing.expectEqual(.needs_auth, app.mcp_report.servers[0].state);
-    try std.testing.expect(std.mem.indexOf(u8, app.mcp_report.servers[0].detail, "connects automatically once the login is stored") != null);
-    try std.testing.expectEqual(@as(usize, 1), app.mcp_unavailable.len);
+    var repl: KernelRepl = undefined;
+    try repl.start(&ws, provider_url);
+    defer repl.deinit();
 
-    {
-        var browser: Browser = .{};
-        var result = core.mcp_oauth.login(a, std.testing.io, app.stateRoot(), .{
-            .name = "authd",
-            .target = .{ .url = server_url, .wire = .streamable },
-        }, .{ .open_browser = false, .open_url = browser.opener() }) catch |err| {
-            browser.finish();
-            return err;
-        };
-        browser.finish();
-        result.deinit(a);
-    }
-    try session.repl(&ws, "/mcp reconnect authd\nhello\n");
+    try repl.send("hello\n");
+    try waitForRequests(srv, 1);
+    try std.testing.expectEqual(.needs_auth, (try repl.server("authd")).state);
+    try storeLogin(a, repl.app, server_url);
+    try repl.send("/mcp reconnect authd\nhello again\n");
+    try repl.finish();
 
-    try std.testing.expectEqual(.connected, app.mcp_report.servers[0].state);
-    try std.testing.expectEqual(@as(usize, 0), app.mcp_unavailable.len);
+    try std.testing.expectEqual(.connected, (try repl.server("authd")).state);
+    try std.testing.expect(std.mem.indexOf(u8, srv.requestAt(0).?.body(), "mcp__authd__whoami") == null);
     try std.testing.expect(std.mem.indexOf(u8, srv.lastRequest().?.body(), "mcp__authd__whoami") != null);
 }
 
@@ -583,40 +681,26 @@ test "L2 a server that needed a login connects before the next request once `mcp
     var url_buffer: [96]u8 = undefined;
     const server_url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/oauth-mcp", .{mock.port});
     {
-        const servers = try std.fmt.allocPrint(a, "{{\"authd\":{{\"type\":\"http\",\"url\":\"{s}\"}}}}", .{server_url});
-        defer a.free(servers);
-        try ws.writeConfig(servers);
+        const config = try std.fmt.allocPrint(a, "{{\"authd\":{{\"type\":\"http\",\"url\":\"{s}\"}}}}", .{server_url});
+        defer a.free(config);
+        try ws.writeConfig(config);
     }
-    var srv = try harness.MockServer.startCassette(&.{REPLY_SSE}, 0);
+    var srv = try harness.MockServer.startCassette(&.{ REPLY_SSE, REPLY_SSE }, 0);
     defer srv.stop();
     const provider_url = try srv.urlOwned(a);
     defer a.free(provider_url);
-    var session: Session = undefined;
-    try session.init(provider_url);
-    defer session.deinit();
-    const app = session.app;
-    try session.waitSettled();
-    try app.publishMcpServers();
-    try std.testing.expectEqual(.needs_auth, app.mcp_report.servers[0].state);
-    try std.testing.expect(std.mem.indexOf(u8, app.mcp_report.servers[0].detail, "connects automatically once the login is stored") != null);
-    try std.testing.expectEqual(@as(usize, 1), app.mcp_unavailable.len);
+    var repl: KernelRepl = undefined;
+    try repl.start(&ws, provider_url);
+    defer repl.deinit();
 
-    {
-        var browser: Browser = .{};
-        var result = core.mcp_oauth.login(a, std.testing.io, app.stateRoot(), .{
-            .name = "authd",
-            .target = .{ .url = server_url, .wire = .streamable },
-        }, .{ .open_browser = false, .open_url = browser.opener() }) catch |err| {
-            browser.finish();
-            return err;
-        };
-        browser.finish();
-        result.deinit(a);
-    }
-    try session.repl(&ws, "hello\n");
+    try repl.send("hello\n");
+    try waitForRequests(srv, 1);
+    try std.testing.expectEqual(.needs_auth, (try repl.server("authd")).state);
+    try storeLogin(a, repl.app, server_url);
+    try repl.send("hello again\n");
+    try repl.finish();
 
-    try std.testing.expectEqual(.connected, app.mcp_report.servers[0].state);
-    try std.testing.expectEqual(@as(usize, 0), app.mcp_unavailable.len);
+    try std.testing.expectEqual(.connected, (try repl.server("authd")).state);
     const body = srv.lastRequest().?.body();
     try std.testing.expect(std.mem.indexOf(u8, body, "- mcp__authd__whoami") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "'authd' connected (") != null);
@@ -629,38 +713,32 @@ test "L2 a connected server whose entry changes inside the working directories k
     var ws: Workspace = undefined;
     try ws.init();
     defer ws.deinit();
-    {
-        const entry = try plainEntry(a, "kept");
-        defer a.free(entry);
-        const servers = try std.fmt.allocPrint(a, "{{{s}}}", .{entry});
-        defer a.free(servers);
-        try ws.writeConfig(servers);
-    }
-    var srv = try harness.MockServer.startCassette(&.{REPLY_SSE}, 0);
+    try ws.writeGateServer("kept");
+    try ws.openGate();
+    var srv = try harness.MockServer.startCassette(&.{ REPLY_SSE, REPLY_SSE }, 0);
     defer srv.stop();
     const url = try srv.urlOwned(a);
     defer a.free(url);
-    var session: Session = undefined;
-    try session.init(url);
-    defer session.deinit();
-    const app = session.app;
-    try session.waitSettled();
-    try app.publishMcpServers();
-    const client = app.mcp_sessions.items[0].client;
+    var repl: KernelRepl = undefined;
+    try repl.start(&ws, url);
+    defer repl.deinit();
+
+    try repl.send("hello\n");
+    try waitForRequests(srv, 1);
     {
         var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const cwd = pfs.getCwd(&cwd_buffer) orelse return error.NoCwd;
-        const servers = try std.fmt.allocPrint(a, "{{\"kept\":{{\"command\":\"{s}/{s}\",\"args\":[\"--paginate\"]}}}}", .{ cwd, MOCK_MCP });
-        defer a.free(servers);
-        try ws.writeConfig(servers);
+        const config = try std.fmt.allocPrint(a, "{{\"kept\":{{\"command\":\"{s}/{s}\",\"args\":[\"--paginate\"]}}}}", .{ cwd, MOCK_MCP });
+        defer a.free(config);
+        try ws.writeConfig(config);
     }
+    try repl.send("hello again\n");
+    try repl.finish();
 
-    try session.repl(&ws, "hello\n");
-
+    var pid_buffer: [8]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), ws.readPids(&pid_buffer).len);
+    try std.testing.expectEqual(.connected, (try repl.server("kept")).state);
     const body = srv.lastRequest().?.body();
     try std.testing.expect(std.mem.indexOf(u8, body, "'kept' was changed in ") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "the user loads it with `/mcp reconnect kept`") != null);
-    try std.testing.expectEqual(@as(usize, 1), app.mcp_sessions.items.len);
-    try std.testing.expect(app.mcp_sessions.items[0].client == client);
-    try std.testing.expectEqual(.connected, app.mcp_report.servers[0].state);
 }

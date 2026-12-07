@@ -16,13 +16,10 @@ const app_mod = @import("metacodes-runner").app_root;
 const Conversation = @import("metacodes-internal").core.conversation.Conversation;
 const tools = @import("metacodes-internal").tools_root;
 const agent_loop = @import("metacodes-internal").core.agent_loop;
-const delivery_cadence_mod = @import("metacodes-internal").core.delivery_cadence;
-const check_gate_mod = @import("metacodes-internal").core.check_gate;
-const isolated_verifier_mod = @import("metacodes-internal").core.isolated_verifier;
-const learning_turn_mod = @import("metacodes-internal").core.learning_turn;
-const test_integrity_mod = @import("metacodes-internal").core.test_integrity;
-const stall_gate_mod = @import("metacodes-internal").core.stall_gate;
-const ephemeral_query = @import("metacodes-internal").core.ephemeral_query;
+const side_query = @import("side_query.zig");
+const permission_rules = @import("../permission_rules.zig");
+const skill_catalog = @import("../skill_catalog.zig");
+const session_open = @import("../session_open.zig");
 const input = @import("input.zig");
 const copy_select = @import("tui/copy_select.zig");
 const complete = @import("complete.zig");
@@ -46,6 +43,7 @@ const terminal_prompt = @import("../app/terminal_prompt.zig");
 const sdk = @import("agentcore-sdk");
 const progress = @import("progress.zig");
 const render_region_mod = @import("tui/render_region.zig");
+const abi_panels = @import("abi_panels.zig");
 const resize_wake = @import("tui/resize_wake.zig");
 const agent_job_registry_mod = @import("metacodes-internal").core.agent_job_registry;
 const msg_queue_mod = @import("msg_queue.zig");
@@ -60,9 +58,16 @@ const ui_backend_mod = @import("metacodes-internal").core.protocol.ui_backend;
 const writer_backend_mod = @import("metacodes-internal").core.writer_backend;
 const tee_backend_mod = @import("metacodes-internal").core.tee_backend;
 const diagnostics_backend_mod = @import("metacodes-internal").core.diagnostics_backend;
-const evaluation_backend_mod = @import("metacodes-internal").core.evaluation_backend;
-const project_activation = @import("metacodes-internal").core.project_rule_activation;
-const run_journal = @import("metacodes-internal").core.tool_observation_journal;
+pub const run_policy = @import("../app/run_policy.zig");
+pub const goal_commands = @import("goal_commands.zig");
+pub const model_switch = @import("../model_switch.zig");
+pub const history_commands = @import("history_commands.zig");
+pub const mcp_status = @import("../mcp_status.zig");
+pub const loop_control = @import("loop_control.zig");
+pub const loop_driver = @import("loop_driver.zig");
+pub const scheduled = @import("scheduled.zig");
+pub const task_panel = @import("task_panel.zig");
+const run_journal = run_policy.journal;
 const tui_backend_mod = @import("tui/tui_backend.zig");
 const terminal_title = @import("tui/terminal_title.zig");
 const goal_mod = @import("metacodes-internal").core.goal;
@@ -72,25 +77,15 @@ const util_time = @import("metacodes-base").util.time;
 const model_command = @import("model_command.zig");
 const session_service = @import("../session_service.zig");
 const replay = @import("replay.zig");
+const saved_transcript = @import("transcript.zig");
+const kernel_runtime = @import("../kernel_runtime.zig");
+const abi_session = @import("../abi_session.zig");
+const foreground = @import("foreground.zig");
+const abi_run_policy = @import("../app/abi_run_policy.zig");
 const skill_cli_adapter = @import("metacodes-internal").skills.cli_adapter;
 const teamwork = @import("teamwork.zig");
 const feedback_flow_mod = @import("feedback_flow.zig");
-
-fn hasPendingRunInput(ctx: *anyopaque) bool {
-    const queue: *msg_queue_mod.MsgQueue = @ptrCast(@alignCast(ctx));
-    return queue.len() > 0;
-}
-
-/// 把 CoreEvent 的字节写到 stderr——非 TTY 的生成期 backend。
-/// 对齐旧 DebugWriter.print 行为。
-fn debugSink(_: *anyopaque, bytes: []const u8) void {
-    cmd_output.print("{s}", .{bytes});
-}
-
-/// 建一个走 std.debug.print 的 WriterBackend(着色复刻旧 DebugWriter 继承的默认,TERM=dumb 时不着色)。
-fn debugBackend(verbose: bool, show_retry: bool, usage_acc: ?*@import("metacodes-internal").core.usage.UsageTotals) writer_backend_mod.WriterBackend {
-    return .{ .sink_ctx = undefined, .sink = debugSink, .colorize = !dumbTerm(termName()), .verbose = verbose, .show_retry = show_retry, .usage_acc = usage_acc };
-}
+const teammates = @import("teammates.zig");
 
 fn termName() ?[]const u8 {
     return if (std.c.getenv("TERM")) |name| std.mem.span(name) else null;
@@ -169,12 +164,11 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     // Evaluation is opt-in and fail-closed: without METACODES_EVAL_METADATA no
     // object is created; when set, malformed/incomplete grounding aborts before
     // any rollout can be mistaken for comparable evidence.
-    var eval_runtime = try evaluation_backend_mod.RuntimeConfig.fromEnvironment(allocator);
+    var eval_runtime = try run_policy.EvaluationRuntime.fromEnvironment(allocator);
     defer if (eval_runtime) |*runtime| runtime.deinit();
-    const eval_execution_policy = if (eval_runtime) |*runtime|
-        runtime.toolExecutionPolicy()
-    else
-        null;
+    const evaluation: ?*abi_run_policy.Evaluation = if (eval_runtime) |runtime| try abi_run_policy.Evaluation.create(allocator, runtime) else null;
+    if (evaluation != null) eval_runtime = null;
+    defer if (evaluation) |owner| owner.release();
 
     // 启动 prompt 建议:基于 git 最近改动的文件给一条灰色提示(对齐 Claude Code)。它的 git log
     // 先在后台跑起来,与 banner 并行;首个输入框至多等它 STARTUP_SUGGESTION_WAIT_MS。
@@ -224,7 +218,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     // `--resume <id>`: the conversation under the banner, as Claude Code shows
     // a resumed session, then what was restored.
     if (startup.resumed) |resumed| {
-        if (tui_region) |*r| replayConversation(app, allocator, r);
+        if (tui_region) |*r| replayConversation(app, allocator, r, app.session_id.asSlice());
         printResumed(app, resumed);
     }
 
@@ -252,8 +246,49 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     var feedback_flow: feedback_flow_mod.Flow = .{ .gpa = allocator };
     defer feedback_flow.deinit();
 
+    const kernel = kernel_runtime.started() orelse return error.RuntimeNotStarted;
+    var abi_start = try startAbi(app, allocator);
+    defer abi_start.deinit(allocator);
+    const first_id: AbiSessionId = if (startup.resumed != null) .{ .saved = app.session_id.asSlice() } else .{ .new = app.session_id.asSlice() };
+    const first_config = abi_start.config(app, first_id) catch {
+        cmd_output.print("{s}This route's authentication setting is too long to pass to the session; choose another provider.{s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
+        return;
+    };
+    var mcp_client: mcp_status.Client = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = first_config.workspace_root };
+    abi_start.skill_workspace_root = first_config.workspace_root;
+    abi_start.skill_workspace_home = first_config.workspace_home;
+    abi_start.skills = try resolveSkills(app, allocator, kernel, first_config.workspace_root, first_config.workspace_home);
+    abi_start.skills_stale = abi_start.skills.?.handle == null;
+    mcp_client.connect(allocator, null) catch {
+        allocator.free(abi_start.policy_json);
+        abi_start.policy_json = try session_open.runPolicyJson(app, allocator, .{ .configured_mcp = false });
+    };
+    var frontend = try foreground.Frontend.open(allocator, kernel.api, kernel.runtime, try abi_start.config(app, first_id), .{ .ctx = &abi_start, .send = printAbiNotice });
+    defer frontend.close() catch {};
+    var team: teammates.Team = .{ .gpa = allocator, .api = kernel.api, .runtime = kernel.runtime };
+    defer team.close();
+    if (app.unbound() != null and first_id == .new) frontend.standIn(.{ .session_id = first_id.new[0..24].* });
+    followForeground(app, &frontend);
+
+    var route_notice: RouteNotice = .{};
+    var abi_mode: AbiMode = .{ .frontend = &frontend };
+    abi_start.mode = &abi_mode;
+    var panels = abi_panels.Panels.init(allocator, &frontend);
+    defer panels.deinit();
+    panels.mcp = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = first_config.workspace_root };
+    if (tui_region) |*r| r.panel_source = panels.source();
+    if (tui_region) |*r| r.mode_source = abi_mode.source();
+
+    var loop_remaining: u32 = 0;
     const turn_host: TurnHost = .{
         .app = app,
+        .frontend = &frontend,
+        .mcp = &mcp_client,
+        .route_notice = &route_notice,
+        .mode = &abi_mode,
+        .evaluation = evaluation,
+        .start = &abi_start,
+        .loop_remaining = &loop_remaining,
         .allocator = allocator,
         .tty = tty,
         .stdin_fd = stdin_fd,
@@ -261,10 +296,9 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         .msg_queue = &msg_queue,
         .unsent_draft = &unsent_draft,
         .history = &history,
-        .eval_runtime = &eval_runtime,
-        .eval_execution_policy = eval_execution_policy,
         .spawn_tick = spawn_tick,
         .feedback = &feedback_flow,
+        .team = &team,
     };
 
     var teamwork_session: teamwork.Session = .{};
@@ -282,9 +316,13 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
 
         // Idle point: nothing reads the model catalog between turns.
         app.adoptModelCatalogRefresh();
+        _ = syncAbiRoute(&turn_host);
+        var idle_skill_reason: skill_catalog.Reason = .{};
+        _ = syncAbiSkills(&turn_host, &idle_skill_reason);
+        refreshPermissionRules(&turn_host);
 
         // 检查到期的 cron 任务 —— 把它们的 prompt 作为 user message 注入并跑一轮
-        try fireDueCrons(&turn_host);
+        try fireDueCronsAbi(&turn_host);
 
         // Swarm lead 邮箱轮询(turn 边界):teammate 的回复/idle 通知在两轮之间拉进来,
         // 入队当作下一轮 user input(idle→立即;有 draft→排在队尾)。
@@ -293,18 +331,14 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             defer allocator.free(report);
             appendLeadReport(allocator, &lead_reports, report) catch {};
         }
-        if (app.swarm.hasTeam()) {
-            if (@import("metacodes-internal").swarm.tools.pollLeadInbox(allocator, &app.swarm) catch null) |pulled| {
-                defer allocator.free(pulled);
-                appendLeadReport(allocator, &lead_reports, pulled) catch {};
-            }
+        keepTeammates(&turn_host, &lead_reports);
+        if (frontend.session().pollTeamInput(allocator) catch null) |pulled| {
+            defer allocator.free(pulled);
+            appendLeadReport(allocator, &lead_reports, pulled) catch {};
         }
         const queued_count = msg_queue.len() + @intFromBool(lead_reports.items.len > 0);
 
-        if (app.unbound() == null and shouldRunLoopContinuation(app, queued_count)) {
-            try runLoopContinuation(&turn_host);
-            continue;
-        }
+        if (app.unbound() == null and try runLoopContinuationAbi(&turn_host, queued_count)) continue;
 
         // tty:输入框(含状态/footer)由 readLineRaw 内的 RenderRegion 自画(钉底)。
         // 非 tty:保留裸 "> " prompt 供 pipe 模式可读。
@@ -323,7 +357,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         } else if (lead_reports.items.len > 0)
             lead_reports.toOwnedSlice(allocator) catch continue
         else if (tty)
-            readLineRaw(stdin_fd, allocator, &history, app, &tui_region.?, &unsent_draft, true) catch |err| switch (err) {
+            readLineRaw(stdin_fd, allocator, &history, app, &tui_region.?, &unsent_draft, frontend.session()) catch |err| switch (err) {
                 // The double-press exits leave quietly, as Claude Code does;
                 // only `/exit` says goodbye.
                 error.Eof, error.ExitRequested, error.TerminateRequested => break,
@@ -382,7 +416,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             // Code shows bash mode.
             if (tty) beginCommandBlock("");
             defer if (tty) cmd_output.end();
-            try handleShellMode(app, allocator, intent.shell);
+            try handleShellMode(frontend.session(), allocator, intent.shell);
             continue;
         }
         command: {
@@ -391,7 +425,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             const spec = session_intent.verbSpec(command.id());
             if (!spec.terminal) break :command;
             if (spec.test_only) {
-                if (test_hooks.handle(app, allocator, &msg_queue, tty, trimmed)) continue;
+                if (test_hooks.handle(app, allocator, &msg_queue, tty, trimmed, .{ .panels = &panels, .session = frontend.session() })) continue;
                 break :command;
             }
             if (!spec.takes_args and command.args.len > 0) {
@@ -419,7 +453,16 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 .clear => {
                     // Claude Code: a new session with empty context. The old one stays
                     // on disk under its id (/resume); background work keeps running.
-                    app.clearConversation();
+                    const cleared = abi_start.config(app, .{ .new = "" }) catch {
+                        cmd_output.print("\x1b[33mThis route's authentication setting is too long to pass to the session.\x1b[0m\n", .{});
+                        continue;
+                    };
+                    frontend.replace(cleared) catch {
+                        cmd_output.print("\x1b[31m/clear failed: {s}\x1b[0m\n", .{frontend.lastFailure()});
+                        continue;
+                    };
+                    if (app.unbound() != null) frontend.standIn(.kernel_id);
+                    followForeground(app, &frontend);
                     if (shaped) {
                         // The screen restarts at the banner with the command under it.
                         cmd_output.dropEcho();
@@ -457,6 +500,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 .skills => {
                     if (shaped) {
                         runSkillsDialog(app);
+                        regrantSkills(app, abi_start.skills);
                     } else {
                         printReport(app, writeSkillsReport);
                     }
@@ -467,49 +511,70 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .compact => {
-                    // U11:经 SessionService.compact(canonical 命令面),渲染留此。
-                    // 投影:len() 不变(原始不删),真正收缩的是活跃窗口 → 显示活跃计数,否则 N→N 误导用户。
-                    printCompactReport(app, svc.compact().data.compact);
+                    const messages = frontend.session().message_count;
+                    if (messages > 0 and refusedUnbound(app)) continue;
+                    frontend.session().forgetRefusal();
+                    const outcome = compactAbi(&turn_host) catch |err| {
+                        const why = frontend.session().lastRefusal();
+                        cmd_output.print("\x1b[31m/compact failed: {s}\x1b[0m\n", .{if (why.len > 0) why else foreground.failureText(err)});
+                        continue;
+                    };
+                    switch (outcome) {
+                        .no_change => |reading| {
+                            var report_buf: [512]u8 = undefined;
+                            var report: std.Io.Writer = .fixed(&report_buf);
+                            history_commands.writeNoChange(&report, messages, reading) catch {};
+                            cmd_output.print("{s}", .{report.buffered()});
+                        },
+                        .compacted => |tokens| cmd_output.print("Compacted the conversation: {d} → {d} context tokens.\n", .{ tokens.before_tokens, tokens.after_tokens }),
+                        .degraded => cmd_output.print("\x1b[33mCompaction fell back to dropping older messages; the summary could not be made.\x1b[0m\n", .{}),
+                        .aborted => cmd_output.print("Compaction was interrupted; nothing changed.\n", .{}),
+                    }
                     continue;
                 },
                 .goal => {
-                    try handleGoal(app, command.args);
+                    const rest = std.mem.trim(u8, trimmed[5..], " \t");
+                    handleGoalAbi(&turn_host, rest);
                     continue;
                 },
                 .loop => {
-                    handleLoop(app, command.args);
+                    const rest = std.mem.trim(u8, trimmed[5..], " \t");
+                    handleLoopAbi(&turn_host, rest);
                     continue;
                 },
                 .retry => {
                     if (refusedUnbound(app)) continue;
-                    // U11:回卷(丢弃最后 user 之后的回合)经 service;run 提交留宿主。
-                    if (svc.prepareRetry().run != null) {
-                        try runTurn(&turn_host, .macro, null);
-                    } else {
+                    if (frontend.session().message_count == 0) {
                         cmd_output.print("\x1b[33mNo user message to retry\x1b[0m\n", .{});
+                        continue;
                     }
+                    frontend.session().forgetRefusal();
+                    frontend.session().rollbackForRetry() catch |err| {
+                        const why = frontend.session().lastRefusal();
+                        cmd_output.print("\x1b[31m/retry failed: {s}\x1b[0m\n", .{if (why.len > 0) why else foreground.failureText(err)});
+                        continue;
+                    };
+                    try runTurnAbi(&turn_host, .macro, .current_history);
                     continue;
                 },
                 .edit => {
                     // Issue #432: edit one of the user's messages and rerun from it.
-                    // Rewinding the conversation is the service's; the run is ours.
-                    const rest = command.args;
+                    const rest = std.mem.trim(u8, trimmed["/edit".len..], " \t");
                     if (rest.len == 0) {
-                        var listing: std.Io.Writer.Allocating = .init(allocator);
-                        defer listing.deinit();
-                        session_service.writeEditableMessages(&listing.writer, &app.conversation) catch {};
-                        cmd_output.print("{s}", .{listing.written()});
+                        printEditableAbi(&turn_host);
                         continue;
                     }
                     if (refusedUnbound(app)) continue;
-                    const d = svc.prepareEdit(rest);
-                    if (d.run != null) {
-                        cmd_output.print("\x1b[2mRewound to your message {s}; rerunning with the edited text.\x1b[0m\n", .{rest[0 .. std.mem.indexOfAny(u8, rest, " \t") orelse rest.len]});
-                        try runTurn(&turn_host, .prompt, null);
-                    } else {
-                        var buf: [256]u8 = undefined;
-                        cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{d.outcome.render(&buf)});
-                    }
+                    const edit = history_commands.Edit.parse(rest) catch |err| {
+                        cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{history_commands.editRefusal(err)});
+                        continue;
+                    };
+                    history_commands.rewind(frontend.session(), edit.position) catch |err| {
+                        cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{history_commands.editRefusal(err)});
+                        continue;
+                    };
+                    cmd_output.print("\x1b[2mRewound to your message {d}; rerunning with the edited text.\x1b[0m\n", .{edit.position});
+                    try runTurnAbi(&turn_host, .prompt, .{ .text = &.{edit.text} });
                     continue;
                 },
                 .kg => {
@@ -517,7 +582,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .status => {
-                    printStatus(app);
+                    printStatus(app, .{ .session = frontend.session(), .mode = AbiMode.read(&abi_mode), .mcp = &mcp_client });
                     continue;
                 },
                 .feedback => {
@@ -529,13 +594,20 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .cost => {
-                    const u = app.usage;
+                    const session = frontend.session();
+                    const used = session.usageTotals();
+                    const u: @import("metacodes-internal").core.usage.UsageTotals = .{
+                        .input_tokens = used.input_tokens,
+                        .output_tokens = used.output_tokens,
+                        .cache_read_input_tokens = used.cache_read_input_tokens,
+                        .cache_creation_input_tokens = used.cache_creation_input_tokens,
+                    };
                     cmd_output.print(
                         \\Total cost:  ${d:.4}
                         \\Usage:       {d} input, {d} output, {d} cache read, {d} cache write
                         \\Model:       {s}
                         \\
-                    , .{ u.costUsd(app.activeModel()), u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens, app.displayModel() });
+                    , .{ u.costUsd(session.model), u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens, app.displayModel() });
                     continue;
                 },
                 // issue #16:`/models` 选的是**凭证**(账号 API key),不是路由。路由选择归
@@ -598,13 +670,13 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .mode => {
-                    handleModeCmd(&svc, command.args);
+                    handleModeCmd(&svc, &abi_mode, command.args);
                     continue;
                 },
                 // /resume [id] —— 无参列最近 10 个 session；有参加载
                 .@"resume" => {
-                    const rest = command.args;
-                    if (try handleResume(app, allocator, rest)) |resumed| {
+                    const rest = std.mem.trim(u8, trimmed[7..], " \t");
+                    if (try handleResume(app, allocator, rest, &frontend, &abi_start)) |resumed| {
                         if (shaped) {
                             // Claude Code redraws the screen as the resumed session:
                             // the banner and its conversation, then this command and
@@ -613,7 +685,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                             cmd_output.end();
                             turn_host.region.?.resetScreen();
                             printBanner(app);
-                            replayConversation(app, allocator, turn_host.region.?);
+                            replayConversation(app, allocator, turn_host.region.?, frontend.session().session_id);
                             beginCommandBlock(trimmed);
                         }
                         printResumed(app, resumed);
@@ -625,25 +697,20 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .config => {
-                    try handleConfigCmd(app, allocator, command.args);
+                    const rest = std.mem.trim(u8, trimmed[7..], " \t");
+                    try handleConfigCmd(app, allocator, rest, .{ .session = frontend.session(), .mode = AbiMode.read(&abi_mode), .mcp = &mcp_client });
                     continue;
                 },
                 .init => {
                     if (refusedUnbound(app)) continue;
                     // 对齐 cc:prompt 型命令——注入指令让模型扫码库写 CLAUDE.md(走正常 agent_loop)。
-                    const d = svc.submitMacro(session_service.INIT_PROMPT);
-                    if (d.run != null) {
-                        try runTurn(&turn_host, .macro, null);
-                    } else {
-                        var obuf: [96]u8 = undefined;
-                        cmd_output.print("\x1b[31m/init failed: {s}\x1b[0m\n", .{d.outcome.render(&obuf)});
-                    }
+                    try runTurnAbi(&turn_host, .macro, .{ .text = &.{session_service.INIT_PROMPT} });
                     continue;
                 },
                 .mcp => {
-                    const rest = command.args;
+                    const rest = std.mem.trim(u8, trimmed["/mcp".len..], " \t");
                     if (rest.len == 0) {
-                        try handleMcp(app);
+                        handleMcp(&turn_host);
                     } else if (parseMcpReconnect(rest)) |target| {
                         try handleMcpReconnect(&turn_host, target);
                     } else {
@@ -660,14 +727,14 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     const question = command.args;
                     if (refusedUnbound(app)) continue;
                     if (question.len > 0 and !try awaitMcpServers(&turn_host)) continue;
-                    try handleBtw(app, allocator, question);
+                    askSideQuery(&turn_host, .{ .side_question = question });
                     continue;
                 },
                 // /recap:生成会话一行总结(不进历史)
                 .recap => {
                     if (refusedUnbound(app)) continue;
-                    if (app.conversation.len() >= 2 and !try awaitMcpServers(&turn_host)) continue;
-                    try handleRecap(app, allocator);
+                    if (frontend.session().message_count >= 2 and !try awaitMcpServers(&turn_host)) continue;
+                    askSideQuery(&turn_host, .recap);
                     continue;
                 },
                 .agents => {
@@ -708,24 +775,12 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 // (U11:注入经 service.submitMacro,prompt 常量归 session_service——web/daemon 同源)
                 .commit => {
                     if (refusedUnbound(app)) continue;
-                    const d = svc.submitMacro(session_service.COMMIT_PROMPT);
-                    if (d.run != null) {
-                        try runTurn(&turn_host, .macro, null);
-                    } else {
-                        var obuf: [96]u8 = undefined;
-                        cmd_output.print("\x1b[31m/commit failed: {s}\x1b[0m\n", .{d.outcome.render(&obuf)});
-                    }
+                    try runTurnAbi(&turn_host, .macro, .{ .text = &.{session_service.COMMIT_PROMPT} });
                     continue;
                 },
                 .review => {
                     if (refusedUnbound(app)) continue;
-                    const d = svc.submitMacro(session_service.REVIEW_PROMPT);
-                    if (d.run != null) {
-                        try runTurn(&turn_host, .macro, null);
-                    } else {
-                        var obuf: [96]u8 = undefined;
-                        cmd_output.print("\x1b[31m/review failed: {s}\x1b[0m\n", .{d.outcome.render(&obuf)});
-                    }
+                    try runTurnAbi(&turn_host, .macro, .{ .text = &.{session_service.REVIEW_PROMPT} });
                     continue;
                 },
                 .vim, .@"task-test", .@"task-test-done", .@"agent-test", .@"agent-test-multi", .@"agent-churn-test", .@"md-test", .@"compact-stress-test" => unreachable,
@@ -766,6 +821,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 },
                 .not_a_command => {},
             }
+            if (try runCatalogSkill(&turn_host, abi_start.skills, trimmed[1..])) continue;
             switch (try skill_cli_adapter.handleSlash(app, allocator, trimmed[1..])) {
                 .handled => continue,
                 .disabled => {
@@ -773,7 +829,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .run => {
-                    try runTurn(&turn_host, .skill, null);
+                    cmd_output.print("\x1b[31m{s}: this Skill is not in the session's Skill catalog\x1b[0m\n", .{trimmed});
                     continue;
                 },
                 .unknown_command => {
@@ -825,17 +881,251 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             break :blk paste_mod.expandPlaceholders(allocator, app.stateRoot(), final_input) catch null;
         };
         defer if (expanded) |e| allocator.free(e);
-        try app.conversation.appendText(.user, expanded orelse final_input);
-
-        try runTurn(&turn_host, .prompt, null);
+        try runTurnAbi(&turn_host, .prompt, .{ .text = &.{expanded orelse final_input} });
     }
     // Every way out of the prompt (/exit, Ctrl+C or Ctrl+D twice, EOF) ends here.
-    if (tty) printResumeHint(app);
+    if (tty) printResumeHint(app, &frontend);
 }
 
-/// What the generation path needs from the REPL loop that owns it.
+const abiPermissionCode = session_open.permissionCode;
+
+const AbiStart = struct {
+    policy_json: []u8,
+    team: sdk.types.TeamConfigV1,
+    mode: ?*AbiMode = null,
+    rules: *permission_rules.Rules,
+    skills: ?*skill_catalog.Catalog = null,
+    skill_workspace_root: []const u8 = "",
+    skill_workspace_home: []const u8 = "",
+    skills_stale: bool = false,
+
+    fn deinit(self: *AbiStart, gpa: std.mem.Allocator) void {
+        if (self.skills) |skills| skills.destroy(gpa);
+        self.rules.destroy(gpa);
+        gpa.free(self.policy_json);
+    }
+
+    fn config(self: *const AbiStart, app: *app_mod.App, session_id: AbiSessionId) error{ProviderNotOnAbi}!abi_session.Config {
+        var built = self.boundConfig(app, session_id, try abiRoute(app));
+        if (app.unbound() != null and session_id == .new) {
+            built.saved_session_id = "";
+            built.new_session_id = "";
+            built.persist_transcript = false;
+            built.run_journal_mode_code = sdk.types.RUN_JOURNAL_EPHEMERAL;
+            built.run_control_flags = 0;
+        }
+        return built;
+    }
+
+    fn boundConfig(self: *const AbiStart, app: *app_mod.App, session_id: AbiSessionId, route: abi_session.Route) abi_session.Config {
+        return session_open.config(app, .{
+            .route = route,
+            .session_id = session_id,
+            .permission_mode_code = abiPermissionCode(if (self.mode) |mode| AbiMode.read(mode) else app.permMode()),
+            .rules = &self.rules.set,
+            .skills = self.skills,
+            .team = &self.team,
+            .policy_json = self.policy_json,
+        });
+    }
+};
+
+const AbiSessionId = session_open.SessionId;
+
+const abiRoute = session_open.route;
+
+fn abiRouteTarget(app: *app_mod.App) error{ProviderNotOnAbi}!model_switch.Target {
+    return .{
+        .route = try abiRoute(app),
+        .effort = if (app.config.reasoning_effort) |effort| effort.name() else null,
+    };
+}
+
+const RouteNotice = struct {
+    text: [1024]u8 = undefined,
+    len: usize = 0,
+
+    fn say(self: *RouteNotice, comptime fmt: []const u8, args: anytype) void {
+        var buf: [1024]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buf);
+        writer.print(fmt, args) catch {};
+        const written = writer.buffered();
+        var end = written.len;
+        while (end > 0 and !std.unicode.utf8ValidateSlice(written[0..end])) end -= 1;
+        const line = written[0..end];
+        if (std.mem.eql(u8, line, self.text[0..self.len])) return;
+        self.len = line.len;
+        @memcpy(self.text[0..line.len], line);
+        cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{line});
+    }
+
+    fn clear(self: *RouteNotice) void {
+        self.len = 0;
+    }
+};
+
+fn followForeground(app: *app_mod.App, frontend: *foreground.Frontend) void {
+    const session = frontend.session();
+    if (frontend.standsIn() != .none) return;
+    const dir = session.sessionDirectory() catch return;
+    defer session.gpa.free(dir);
+    app.setSessionSelectionDir(dir) catch {};
+}
+
+fn syncAbiRoute(host: *const TurnHost) bool {
+    const stand_in = host.frontend.standsIn();
+    if (stand_in != .none and host.app.unbound() == null) {
+        const intended: []const u8 = switch (stand_in) {
+            .session_id => |*id| id,
+            .kernel_id, .none => "",
+        };
+        const config = host.start.config(host.app, .{ .new = intended }) catch {
+            host.route_notice.say("This route's authentication setting is too long to pass to the session; it stays on its previous model.", .{});
+            return false;
+        };
+        host.frontend.replace(config) catch {
+            host.route_notice.say("The session for the selected model could not be opened ({s}); it is retried before the next turn.", .{host.frontend.lastFailure()});
+            return false;
+        };
+        followForeground(host.app, host.frontend);
+    }
+    const target = abiRouteTarget(host.app) catch {
+        host.route_notice.say("This route's authentication setting is too long to pass to the session; it stays on its previous model.", .{});
+        return false;
+    };
+    host.frontend.syncForeground(target) catch {
+        host.route_notice.say("The model change has not reached the session yet ({s}); it is retried before the next turn.", .{host.frontend.lastFailure()});
+        return false;
+    };
+    host.route_notice.clear();
+    return true;
+}
+
+const resolveSkills = session_open.resolveSkills;
+
+fn startAbi(app: *app_mod.App, gpa: std.mem.Allocator) error{ OutOfMemory, InvalidPermissionRules }!AbiStart {
+    var team = std.mem.zeroes(sdk.types.TeamConfigV1);
+    team.struct_size = @sizeOf(sdk.types.TeamConfigV1);
+    team.role_code = sdk.types.TEAM_ROLE_LEAD;
+    const rules = permission_rules.Rules.fromApp(gpa, app) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidRule => {
+            cmd_output.print("{s}A permission rule in your settings or --allowedTools/--disallowedTools cannot be parsed; fix it and start again.{s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
+            return error.InvalidPermissionRules;
+        },
+        error.ResourceLimit => {
+            cmd_output.print("{s}Your permission rules exceed the limit (at most 1024 rules, 64 KiB each, 1 MiB in total); trim them and start again.{s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
+            return error.InvalidPermissionRules;
+        },
+    };
+    errdefer rules.destroy(gpa);
+    return .{ .policy_json = try session_open.runPolicyJson(app, gpa, .{ .configured_mcp = true }), .team = team, .rules = rules };
+}
+
+fn printAbiNotice(_: *anyopaque, message: []const u8) void {
+    cmd_output.print("{s}{s}{s}\n", .{ session_theme.theme.warn, message, session_theme.theme.reset });
+}
+
+fn abiPolicySource(kind: TurnKind) run_policy.Source {
+    return switch (kind) {
+        .prompt => .prompt,
+        .skill => .skill,
+        .macro => .macro,
+    };
+}
+
+fn abiModelContext(app: *app_mod.App, mode: types_mod.PermissionMode) run_policy.ModelContext {
+    const provider = app.provider();
+    return .{
+        .provider = @tagName(app.config.provider_kind),
+        .model = app.activeModel(),
+        .permission_mode = @tagName(mode),
+        .max_input_tokens = provider.maxInputTokens(),
+        .max_output_tokens = provider.maxTokens(),
+    };
+}
+
+const AbiMode = struct {
+    frontend: *foreground.Frontend,
+    pending: std.atomic.Value(u8) = .init(none),
+    refusal: abi_session.Refusal = .{},
+
+    const none: u8 = 0xff;
+
+    fn source(self: *AbiMode) render_region_mod.ModeSource {
+        return .{ .ctx = self, .read = effective, .pending = pendingMode, .cycle = cycle };
+    }
+
+    fn read(self: *AbiMode) types_mod.PermissionMode {
+        return pendingMode(self) orelse effective(self);
+    }
+
+    fn effective(ctx: *anyopaque) types_mod.PermissionMode {
+        const self: *AbiMode = @ptrCast(@alignCast(ctx));
+        return internalMode(self.frontend.session().permission_mode);
+    }
+
+    fn pendingMode(ctx: *anyopaque) ?types_mod.PermissionMode {
+        const self: *AbiMode = @ptrCast(@alignCast(ctx));
+        const pending = self.pending.load(.acquire);
+        if (pending == none) return null;
+        return internalMode(@enumFromInt(pending));
+    }
+
+    fn cycle(ctx: *anyopaque) void {
+        const self: *AbiMode = @ptrCast(@alignCast(ctx));
+        self.set(app_mod.App.nextPermMode(self.read()));
+    }
+
+    fn set(self: *AbiMode, mode: types_mod.PermissionMode) void {
+        if (self.frontend.session().setPermissionModeReporting(abiPermissionCode(mode), &self.refusal)) |_| {
+            self.pending.store(none, .release);
+        } else |_| self.pending.store(@intFromEnum(sdkMode(mode)), .release);
+    }
+
+    fn applyPending(self: *AbiMode) void {
+        self.commitPending() catch {};
+    }
+
+    fn commitPending(self: *AbiMode) abi_session.Error!void {
+        const pending = self.pending.load(.acquire);
+        if (pending == none) return;
+        const mode: sdk.protocol.PermissionMode = @enumFromInt(pending);
+        self.refusal = .{};
+        try self.frontend.session().setPermissionModeReporting(abiPermissionCode(internalMode(mode)), &self.refusal);
+        self.pending.store(none, .release);
+    }
+
+    fn sdkMode(mode: types_mod.PermissionMode) sdk.protocol.PermissionMode {
+        return switch (mode) {
+            .default, .prompt => .default,
+            .accept_edits => .accept_edits,
+            .auto => .auto,
+            .dont_ask => .dont_ask,
+            .bypass_permissions, .bypass => .full_access,
+        };
+    }
+
+    fn internalMode(mode: sdk.protocol.PermissionMode) types_mod.PermissionMode {
+        return switch (mode) {
+            .default => .default,
+            .accept_edits => .accept_edits,
+            .auto => .auto,
+            .dont_ask => .dont_ask,
+            .full_access => .bypass_permissions,
+        };
+    }
+};
+
 const TurnHost = struct {
     app: *app_mod.App,
+    frontend: *foreground.Frontend,
+    mcp: *mcp_status.Client,
+    route_notice: *RouteNotice,
+    mode: *AbiMode,
+    evaluation: ?*abi_run_policy.Evaluation,
+    start: *AbiStart,
+    loop_remaining: *u32,
     allocator: std.mem.Allocator,
     tty: bool,
     stdin_fd: c_int,
@@ -843,10 +1133,9 @@ const TurnHost = struct {
     msg_queue: *msg_queue_mod.MsgQueue,
     unsent_draft: *?input.LineEditor,
     history: *history_mod.History,
-    eval_runtime: *?evaluation_backend_mod.RuntimeConfig,
-    eval_execution_policy: ?@import("metacodes-internal").tools_root.ToolExecutionPolicy,
     spawn_tick: ?*const fn (u64, []const u8) void,
     feedback: *feedback_flow_mod.Flow,
+    team: *teammates.Team,
 };
 
 /// Who handed this turn to the model. Every kind renders the same way —
@@ -861,28 +1150,20 @@ const TurnHost = struct {
 ///     always did for Skill runs;
 ///   - `macro`: a prompt the host injected (`/init`, `/commit`, `/review`,
 ///     `/retry`, cron, loop continuation); none of the above, as before.
-const TurnKind = enum { prompt, skill, macro };
+const TurnKind = run_policy.Source;
 
 /// The TUI backend of a generating phase: renders into `region`, owns the
 /// keyboard while it runs (Esc / Ctrl+C interrupt, Enter queues). Lives on
 /// the caller's stack at a fixed address while its watcher runs.
 fn turnBackend(host: *const TurnHost, region: *render_region_mod.RenderRegion) tui_backend_mod.TuiBackend {
     const app = host.app;
-    return .{ .region = region, .theme = &session_theme.theme, .alloc = host.allocator, .colorize = true, .verbose = app.config.verbose, .show_retry = true, .usage_acc = &app.usage, .queue = host.msg_queue, .history = host.history, .abort_signal = &app.abort, .state_root = app.stateRoot(), .unsent_draft = host.unsent_draft, .input_abort = &app.abort };
+    return .{ .region = region, .theme = &session_theme.theme, .alloc = host.allocator, .colorize = true, .verbose = app.config.verbose, .show_retry = true, .queue = host.msg_queue, .history = host.history, .abort_signal = &app.abort, .state_root = app.stateRoot(), .unsent_draft = host.unsent_draft, .input_abort = &app.abort };
 }
 
 /// What the spinner says while a request waits on MCP servers.
 const MCP_WAIT_VERB = "Connecting to MCP servers";
 const MCP_RECONNECT_VERB = "Reconnecting MCP servers";
-const KG_WAIT_VERB = "Starting TinyKG";
-
-/// Wait, inside a generating phase, until every MCP server and TinyKG have
-/// reported. On a tty the spinner names the wait and the input watcher keeps
-/// Esc, Ctrl+C and queued typing working; elsewhere SIGINT interrupts it.
-/// False when the user interrupted (the startups go on).
-fn waitForMcpServers(host: *const TurnHost, tb: ?*tui_backend_mod.TuiBackend) bool {
-    return waitForMcpConnects(host, tb, MCP_WAIT_VERB);
-}
+const KG_WAIT_VERB = tui_backend_mod.KG_WAIT_VERB;
 
 fn waitForMcpConnects(host: *const TurnHost, tb: ?*tui_backend_mod.TuiBackend, verb: []const u8) bool {
     const app = host.app;
@@ -950,522 +1231,481 @@ fn awaitMcpConnects(host: *const TurnHost, wait: McpWait) !bool {
 
 /// Run one model turn on the conversation as it stands (the caller appended
 /// the user side) through the interactive generation path.
-fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const u8) !void {
+fn abiMcpSettled(host: *const TurnHost) bool {
+    var status = host.mcp.read(host.allocator) catch return true;
+    defer status.deinit();
+    return status.ready();
+}
+
+fn followMcpConfiguration(host: *const TurnHost) void {
+    host.mcp.follow(host.allocator, host.app.additionalDirs()) catch |err| switch (err) {
+        error.Busy => {},
+        else => {
+            const why = host.mcp.lastRefusal();
+            cmd_output.print("{s}MCP servers were not checked for changes: {s}{s}\n", .{ session_theme.theme.warn, if (why.len > 0) why else @errorName(err), session_theme.theme.reset });
+        },
+    };
+}
+
+fn waitForAbiMcp(host: *const TurnHost, tb: ?*tui_backend_mod.TuiBackend) bool {
+    const app = host.app;
+    if (abiMcpSettled(host)) return !app.abort.isAborted();
+    cmd_output.flushEcho();
+    const previous_verb: ?[]const u8 = if (host.region) |r| r.setSpinnerVerb(MCP_WAIT_VERB) else null;
+    defer if (host.region) |r| {
+        _ = r.setSpinnerVerb(previous_verb.?);
+    };
+    if (host.tty) if (tb) |b| b.startInput(host.stdin_fd, app, host.allocator) catch {};
+    defer if (tb) |b| b.stopInput();
+    while (!abiMcpSettled(host) and !app.abort.isAborted()) util_time.sleepMs(MCP_WAIT_POLL_MS);
+    return !app.abort.isAborted();
+}
+
+fn refreshAbiCredential(host: *const TurnHost) void {
+    const app = host.app;
+    const refreshed = app.refreshRouteCredential() catch |err| {
+        if (err == error.RefreshRejected and std.ascii.eqlIgnoreCase(app.config.provider_profile orelse "", "metask")) {
+            cmd_output.print("\x1b[33mwarning: the provider OAuth refresh was rejected; run `metacodes login --provider metask --reauth` to log in again\x1b[0m\n", .{});
+        } else {
+            cmd_output.print("\x1b[33mwarning: could not refresh the provider credential ({s}); continuing with the current one\x1b[0m\n", .{@errorName(err)});
+        }
+        return;
+    };
+    if (!refreshed) return;
+    const route = abiRoute(app) catch return;
+    host.team.updateCredential(route, app.api_key) catch |err| {
+        cmd_output.print("\x1b[33mwarning: the refreshed credential could not be handed to every teammate on this route ({s})\x1b[0m\n", .{@errorName(err)});
+    };
+    host.frontend.updateCredential(route, app.api_key) catch |err| {
+        cmd_output.print("\x1b[33mwarning: the refreshed credential could not be handed to every session on this route ({s})\x1b[0m\n", .{@errorName(err)});
+    };
+}
+
+fn credentialRejected(failure: ?sdk.protocol.ModelError) bool {
+    const next_step = @import("metacodes-runner").next_step;
+    const known = failure orelse return false;
+    const category = std.meta.stringToEnum(@FieldType(next_step.Input, "category"), @tagName(known.category)) orelse return false;
+    return next_step.situation(category, known.code) == .credential_rejected;
+}
+
+fn nextStepFor(app: *app_mod.App, arena: std.mem.Allocator, failure: ?sdk.protocol.ModelError) error{OutOfMemory}!?[]u8 {
+    const runner = @import("metacodes-runner");
+    const next_step = runner.next_step;
+    const known = failure orelse return null;
+    const category = std.meta.stringToEnum(@FieldType(next_step.Input, "category"), @tagName(known.category)) orelse return null;
+    const route = next_step.routeOf(app) orelse return null;
+    const state_root = app.stateRoot();
+    return next_step.render(arena, .{
+        .category = category,
+        .code = known.code,
+        .route = route,
+        .env_path = if (state_root.len == 0) "" else try std.fs.path.join(arena, &.{ state_root, runner.app.state_env.file_name }),
+        .surface = .interactive,
+        .retry_after_ms = known.retry_after_ms,
+    });
+}
+
+fn compactAbi(host: *const TurnHost) history_commands.CompactError!history_commands.Compacted {
+    const app = host.app;
+    var job = history_commands.Compaction.begin(host.frontend.session());
+    defer host.mode.applyPending();
+    const worker = @import("platform").thread.spawn(.full, history_commands.Compaction.run, .{&job}) catch {
+        job.run();
+        return job.outcome;
+    };
+    cmd_output.flushEcho();
+    const region = host.region;
+    if (region) |r| r.enterGenerating(app, host.msg_queue);
+    defer if (region) |r| leaveGenerationRegion(app, r);
+    const previous_verb: ?[]const u8 = if (region) |r| r.setSpinnerVerb(COMPACT_VERB) else null;
+    defer if (region) |r| {
+        _ = r.setSpinnerVerb(previous_verb.?);
+    };
+    const raw = if (host.tty) input.enterRawMode(host.stdin_fd) else null;
+    defer if (raw) |o| input.restoreMode(host.stdin_fd, o);
+    var tui_be: ?tui_backend_mod.TuiBackend = if (region) |r| turnBackend(host, r) else null;
+    defer if (tui_be) |*tb| tb.deinit();
+    if (host.tty) if (tui_be) |*tb| tb.startInput(host.stdin_fd, app, host.allocator) catch {};
+    var abort_sent = false;
+    while (!job.finished()) {
+        if (!abort_sent and app.abort.isAborted()) {
+            job.abort();
+            abort_sent = true;
+        }
+        util_time.sleepMs(MCP_WAIT_POLL_MS);
+    }
+    worker.join();
+    if (tui_be) |*tb| tb.stopInput();
+    app.abort.reset();
+    return job.outcome;
+}
+
+const COMPACT_VERB = "Compacting";
+
+fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request) !void {
     const app = host.app;
     const allocator = host.allocator;
-    // Every way into a turn checks first; this is the last line (#484).
     if (refusedUnbound(app)) return;
-    // A `/v1/models` refresh that finished while the prompt was typed sets
-    // this turn's limits.
-    app.adoptModelCatalogRefresh();
-    // The model streams to the terminal unshaped; a command that started the
-    // turn has its echo written first.
     cmd_output.end();
-    // 生成期间底部状态栏(spinner + 实时 token/cost)。仅 tty。
-    // RenderRegion 在生成期维护一个底部 spinner 行;agent_loop 的文本输出经
-    // RegionWriter 与 spinner 协调(文本来时擦 spinner,tick 在文本下方重画)。
     const gen_region = host.region;
-    if (gen_region) |r| {
-        r.enterGenerating(app, host.msg_queue);
-        // A queued message starts this reply without an input phase in
-        // between, so the picker the last reply left open comes here.
-        if (app.pending_overlay == .model_picker_kept) {
-            app.pending_overlay = .none;
-            picker_host.keep(app, &r.ui, .of(r));
-        }
-    }
-    // The region is shared by the whole session: an exit from this
-    // iteration that skips leaveGenerating (a refused run's `continue`,
-    // an error before the run) would leave it generating and the input
-    // box would never draw again. The explicit calls after stopInput
-    // below keep their ordering; this fallback is a no-op after them.
+    if (gen_region) |r| r.enterGenerating(app, host.msg_queue);
     defer if (gen_region) |r| leaveGenerationRegion(app, r);
-    if (host.tty) terminal_title.setFromApp(app, .working); // tab:生成中
-
-    var region_writer: ?render_region_mod.RegionWriter =
-        if (gen_region) |r| .{ .region = r } else null;
-
-    // 生成期间也要 raw mode:readLineRaw 返回时已 restoreMode(回 cooked),
-    // cooked 下内核按行缓冲,未按 Enter 的键不会被 watcher 的 read 读到 → 边等边打字被吞。
-    // 重进 raw 让 watcher 能逐字节读到输入(编辑 / 回车入队 / Esc 中断)。
-    const gen_raw_orig = if (host.tty) input.enterRawMode(host.stdin_fd) else null; // ?platform.terminal.SavedMode
+    if (host.tty) terminal_title.setFromApp(app, .working);
+    const gen_raw_orig = if (host.tty) input.enterRawMode(host.stdin_fd) else null;
     defer if (gen_raw_orig) |o| input.restoreMode(host.stdin_fd, o);
-
-    // UI backend:TUI 路径用 TuiBackend(包 region,渲染工具卡 + 颜色 + owns 生成期键盘输入);
-    // 非 TTY 用 WriterBackend(走 std.debug.print)。两者实现同一 UiBackend vtable。
-    // 阶段 C:生成期 stdin watcher 线程归 TuiBackend(startInput/stopInput),loop 不再硬编码。
-    //
-    // 生命周期约束(隐式但必须守):`tui_be` 必须在整个生成期(直到 stopInput 返回)保持
-    // 栈存活且**地址不被移动**。`ui_be.ctx` = `@ptrCast(&tui_be.?)`(经 `if(tui_be)|*tb|`
-    // capture,指向 optional payload 在 tui_be 内部的稳定地址),watcher 线程的 `self` 也是
-    // 同一地址——agent_loop(emit)与 watcher(键盘)共享这一个 TuiBackend 实例。
-    // 不要把 tui_be 重新赋值 / 搬移 / 放进会 realloc 的容器,否则两个指针指向坟墓。
-    var tui_be: ?tui_backend_mod.TuiBackend = if (region_writer) |*rw| turnBackend(host, rw.region) else null;
-    // The reply's draft lives in the backend across dialog restarts of the watcher;
-    // any exit from here stops the watcher before the draft is freed.
+    var tui_be: ?tui_backend_mod.TuiBackend = if (gen_region) |r| turnBackend(host, r) else null;
     defer if (tui_be) |*tb| tb.deinit();
-    var fallback_be = debugBackend(app.config.verbose, true, &app.usage);
-    const ui_be: ui_backend_mod.UiBackend = if (tui_be) |*tb| tb.backend() else fallback_be.backend();
-
-    // MCP servers connect in the background while the prompt is up. Nothing
-    // provider-visible exists until every one has reported: wait here (the
-    // spinner says so; Esc or Ctrl+C stops waiting and the turn does not
-    // start), then register them and build the tool list and system prompt
-    // once, so the bytes a provider sees never depend on the timing.
-    if (!app.toolSurfaceReady()) {
-        const settled = waitForMcpServers(host, if (tui_be) |*tb| tb else null);
-        const published = if (settled) app.publishMcpServers() else error.Interrupted;
-        published catch |err| {
-            if (gen_region) |r| leaveGenerationRegion(app, r);
-            if (host.tty) terminal_title.setFromApp(app, .idle);
-            if (err == error.Interrupted) {
-                app.abort.reset();
-                printInterrupted();
-            } else {
-                cmd_output.print("\x1b[31mError: {s}\x1b[0m\n", .{@errorName(err)});
-            }
-            return;
-        };
+    followMcpConfiguration(host);
+    if (!waitForAbiMcp(host, if (tui_be) |*tb| tb else null)) {
+        if (gen_region) |r| leaveGenerationRegion(app, r);
+        app.abort.reset();
+        printInterrupted();
+        return;
     }
-    // A turn is where the user looks next: the footer's MCP failure notice has done its job.
-    app.mcp_status.acknowledged.store(true, .release);
 
-    // L4:METACODES_TRACE 开启时,旁挂 DiagnosticsBackend(经 TeeBackend 转发)收集结构化
-    // trace,run 结束后 dump 成 NDJSON 到 stderr。关闭时直接用 ui_be,零开销。
-    const trace_on = std.c.getenv("METACODES_TRACE") != null;
-    var diag_be = diagnostics_backend_mod.DiagnosticsBackend.init(allocator);
-    defer diag_be.deinit();
-    var diag_ui = diag_be.backend();
-    var tee = tee_backend_mod.TeeBackend{ .primary = &ui_be, .secondary = &diag_ui };
-    const tee_ui = tee.backend();
-    const traced_be: *const ui_backend_mod.UiBackend = if (trace_on) &tee_ui else &ui_be;
-    defer if (trace_on) {
-        const jsonl = diag_be.toJsonl(allocator) catch null;
-        if (jsonl) |j| {
-            defer allocator.free(j);
-            cmd_output.print("{s}", .{j});
-        }
-    };
-
-    // Actual dispatch evidence is a product-level session artifact, not a
-    // UI projection and not an evaluation-only stream. Open and validate it
-    // before the provider can run; corruption or durability failure ends
-    // the run fail-closed.
-    // A session another process is running, or whose last Run left evidence
-    // unpublished, refuses this turn and says why; the REPL stays up. A Run
-    // whose process died is closed as abandoned first, and said so.
-    var lease_report: run_journal.OpenReport = .{};
-    const run_control: ?*project_activation.RunControl = if (kind == .macro)
-        null
-    else if (app.sessionDir()) |dir|
-        project_activation.RunControl.init(
-            allocator,
-            dir,
-            app.session_id,
-            if (app.project_dir_or_empty().len > 0) app.project_dir_or_empty() else app.cwdAbs(),
-            &app.abort,
-            &lease_report,
-        ) catch |err| {
-            var text_buf: [512]u8 = undefined;
-            const text = run_journal.describeRefusal(&text_buf, err, &lease_report) orelse
-                std.fmt.bufPrint(&text_buf, "This turn could not start: the session's run journal failed to open ({s}).", .{@errorName(err)}) catch @errorName(err);
-            if (gen_region) |r| leaveGenerationRegion(app, r);
-            if (host.tty) terminal_title.setFromApp(app, .idle);
-            printNotice(session_theme.theme.danger, text);
-            return;
-        }
-    else
-        null;
-    defer if (run_control) |control| control.deinit();
-    if (run_control != null) if (lease_report.unfinished) |abandoned| {
-        var text_buf: [512]u8 = undefined;
-        printNotice(session_theme.theme.warn, run_journal.describeAbandoned(&text_buf, &abandoned));
-    };
-    if (run_control) |control| control.requireDetachedIdle(
-        (if (app.jobs) |*jobs| jobs.runningCountForOwner(app.session_id) else 0) +|
-            (if (app.agent_jobs) |*jobs| jobs.runningCountForSession(app.session_id) else 0),
-        app.swarm.hasTeam(),
-    ) catch |err| {
-        try control.finishRun(@errorName(err));
-        cmd_output.print("\x1b[31mThe project rules refused to start this turn: {s}\x1b[0m\n", .{@errorName(err)});
+    refreshAbiCredential(host);
+    if (!syncAbiRoute(host)) {
+        if (gen_region) |r| leaveGenerationRegion(app, r);
+        cmd_output.print("\x1b[31mThis turn did not start: the session is not on the selected model yet.\x1b[0m\n", .{});
+        return;
+    }
+    host.frontend.session().forgetRefusal();
+    session_open.followModelTiers(app, allocator, host.frontend.session()) catch |err| {
+        if (gen_region) |r| leaveGenerationRegion(app, r);
+        const why = host.frontend.session().lastRefusal();
+        cmd_output.print("\x1b[31mThis turn did not start: the session's sub-agent model tiers could not be updated ({s}).\x1b[0m\n", .{if (why.len > 0) why else foreground.failureText(err)});
         return;
     };
+    var skill_reason: skill_catalog.Reason = .{};
+    if (!syncAbiSkills(host, &skill_reason)) {
+        if (gen_region) |r| leaveGenerationRegion(app, r);
+        const why = skill_reason.text();
+        cmd_output.print("\x1b[31mThis turn did not start: the session's Skill settings could not be updated ({s}).\x1b[0m\n", .{if (why.len > 0) why else "refused"});
+        return;
+    }
 
-    // Native evaluation events are a second decorator over the normal UI
-    // (and optional diagnostics decorator). Each user submission is one
-    // invocation inside the execution-grounded scenario rollout.
-    var eval_be: ?evaluation_backend_mod.EvaluationBackend = if (kind != .prompt) null else if (host.eval_runtime.*) |*runtime| blk: {
-        const active_provider = app.provider();
-        runtime.configureBudgetReserve(
-            active_provider.maxInputTokens(),
-            active_provider.maxTokens(),
-            app.activeModel(),
-        );
-        const evaluation = try runtime.initEvaluation(allocator, runtime.nextMetadata(
-            @tagName(app.config.provider_kind),
-            app.activeModel(),
-            @tagName(app.permission_ctx.modeValue()),
-        ));
-        break :blk evaluation;
-    } else null;
-    const eval_request_gate = if (kind != .prompt) null else if (host.eval_runtime.*) |*runtime|
-        runtime.requestGate(&app.abort)
-    else
-        null;
-    defer if (eval_be) |*evaluation| {
-        if (host.eval_runtime.*) |*runtime| {
-            runtime.appendEvaluation(evaluation) catch |err| {
-                cmd_output.print("evaluation artifact write failed: {s}\n", .{@errorName(err)});
-            };
-        }
-        evaluation.deinit();
-    };
-    var eval_ui: ui_backend_mod.UiBackend = if (eval_be) |*evaluation| evaluation.backend() else ui_be;
-    var eval_tee = tee_backend_mod.TeeBackend{ .primary = traced_be, .secondary = &eval_ui };
-    const eval_tee_ui = eval_tee.backend();
-    const effective_be: *const ui_backend_mod.UiBackend = if (eval_be != null) &eval_tee_ui else traced_be;
-
-    // 生成期键盘监听:仅 tty + 有 TuiBackend 时启动(回车入队 / Esc 中断 / 超时 tickSpinner)。
-    if (host.tty) {
-        if (tui_be) |*tb| try tb.startInput(host.stdin_fd, app, allocator);
-    }
-    // 权限弹窗 UI runner:有 TuiBackend 时注入到 per-session permission_ctx(终端接管路径:
-    // 停 watcher+持锁,不抢 fd0)。生成期结束统一清(defer),避免悬垂指向 tui_be 栈实例。
-    if (tui_be) |*tb| {
-        app.permission_ctx.ui_requester = .{ .ctx = @ptrCast(tb), .requestFn = &tui_backend_mod.TuiBackend.uiRequestTrampoline };
-    }
-    defer if (tui_be != null) {
-        app.permission_ctx.ui_requester = null;
-    };
-    // scoped 自动召回(一等公民 P1):按用户请求自动装配相关记忆到尾部(cache-safe,有命中才注入)。
-    const scoped_recall = if (kind != .prompt) null else if (app.kg) |*k| (scoped_recall_mod.build(allocator, k, &app.conversation, &app.abort, .{ .advisor = app.jevAdvisor() }) catch null) else null;
-    defer if (scoped_recall) |s| allocator.free(s);
-    // 会话根目录跟着改名走:这里是唯一向用户说一句的地方(buildRunOptions 里的再次调用是 no-op)。
-    switch (app.refreshWorkspaceRoot()) {
-        .unchanged => {},
-        .renamed => |now| cmd_output.print("working directory was renamed; now {s}\n", .{now}),
-        .missing => if (!app.root_missing_warned) {
-            app.root_missing_warned = true;
-            cmd_output.print("working directory {s} no longer exists; shell commands will fail until it is restored\n", .{app.cwdAbs()});
-        },
-    }
-    // U11:App 可导出字段统一走 canonical buildRunOptions(五处前端装配漂移的收敛点);
-    // 宿主专属字段(eval gate/policy、run_control 三件套、预算、UI requester、心跳)在此补。
-    var run_opts = session_service.buildHostedOptions(app, if (kind == .prompt) scoped_recall else synthetic_user_input);
-    run_opts.signals.pending_input = .{ .ctx = @ptrCast(host.msg_queue), .hasPendingFn = &hasPendingRunInput };
-    // 宿主契约:主 REPL 是唯一消化 .backgrounded(下方尾声)并复位 flag 的宿主,
-    // 故 background_request 在此接——canonical 不带(见 buildRunOptions 注)。
-    run_opts.signals.background_request = &app.background_request;
-    run_opts.control.request_gate = eval_request_gate;
-    run_opts.control.execution_boundary = if (run_control) |control| control.executionBoundary() else null;
-    run_opts.control.max_turns = maxTurnsFromEnv();
-    run_opts.control.cost_budget_usd = costBudgetFromEnv();
-    run_opts.control.execution_policy = if (kind == .prompt) host.eval_execution_policy else null;
-    run_opts.control.tool_observer = if (run_control) |control| control.observer() else null;
-    run_opts.control.project_rule_gate = if (run_control) |control| control.formalGate() else null;
-    var integrity_report = test_integrity_mod.Report.init(allocator);
+    var integrity_report = run_policy.IntegrityReport.init(allocator);
     defer integrity_report.deinit();
-    if (kind == .prompt) {
-        // Delivery-cadence obligation: the REPL honours the same flags as
-        // headless so a scripted (non-tty) session measures what a print-mode
-        // run measures. Primary run only: canonical buildRunOptions excludes
-        // the process-obligation fields by contract (see its comment), so
-        // injected macro runs (cron / retry / `/commit`) stay ungated.
-        run_opts.gates.delivery_cadence = app.config.delivery_cadence;
-        run_opts.gates.delivery_cadence_observe = app.config.delivery_cadence_observe;
-        run_opts.gates.delivery_cadence_thresholds = .{
-            .first = app.config.delivery_cadence_first orelse delivery_cadence_mod.DEFAULT_FIRST_THRESHOLD,
-            .second = app.config.delivery_cadence_second orelse delivery_cadence_mod.DEFAULT_SECOND_THRESHOLD,
-        };
-        // Progress-update obligation (#114): a person is reading this run, so the
-        // model is asked for a progress note after a long silent stretch. Same
-        // host-contract shape as the cadence gate: primary run only.
-        run_opts.gates.progress_updates = app.config.progress_updates;
-        run_opts.gates.progress_updates_observe = app.config.progress_updates_observe;
-        // Stall gate: a person is here to resume, so a run that keeps getting
-        // nothing new back is stopped and handed over. Primary run only, same
-        // host-contract shape as the gates above.
-        run_opts.gates.stall_gate = stall_gate_mod.modeFor(app.config.stall_gate, .interactive);
-        // Host check gate: primary run only, same host-contract shape (a macro
-        // run must not trigger a check or emit a second terminal record).
-        run_opts.gates.check_gate = check_gate_mod.optionsFromFlags(app.config.host_check_command, app.config.check_gate, app.config.check_gate_observe, app.config.check_gate_max);
-        // Isolated verifier: follows the check gate's green verdicts.
-        run_opts.gates.isolated_verifier = if (run_opts.gates.check_gate != null)
-            isolated_verifier_mod.optionsFromFlags(app.config.verifier, app.config.verifier_observe, app.config.verifier_model)
-        else
-            null;
-        // Learning turn: primary run only, armed where the check gate gives it
-        // a verdict; lesson headers name the run by its journal id.
-        run_opts.gates.learning_turn = learning_turn_mod.labelled(learning_turn_mod.inRunOptions(
-            learning_turn_mod.modeFromFlags(app.config.learning_turn, app.config.learning_turn_observe),
-            run_opts.gates.check_gate != null,
-            learning_turn_mod.taskHintFromEnv(),
-        ), run_control);
-        // Test integrity: primary run only, same host-contract shape. The end
-        // state is printed after the run whatever the model did.
-        run_opts.gates.test_integrity = test_integrity_mod.optionsFromFlags(app.config.test_integrity, app.config.test_integrity_observe);
-        if (run_opts.gates.test_integrity) |*integrity| integrity.report = &integrity_report;
-    }
-    run_opts.ui_requester = if (tui_be) |*tb| .{ .ctx = @as(*anyopaque, @ptrCast(tb)), .requestFn = &tui_backend_mod.TuiBackend.uiRequestTrampoline } else null;
-    run_opts.signals.spawn_tick_fn = host.spawn_tick;
-    // issue #16:turn 边界刷新 OAuth access token。commit 时拷的是当时有效的
-    // 那个;会话跑过期后继续用它就会开始 401——看起来像密钥坏了。单飞在
-    // provider/oauth.zig 里,并发 turn 仍只换一次。
-    _ = app.refreshRouteCredential() catch |err| blk: {
-        if (err == error.RefreshRejected and
-            std.ascii.eqlIgnoreCase(app.config.provider_profile orelse "", "metask"))
-        {
-            cmd_output.print(
-                "\x1b[33mwarning: the provider OAuth refresh was rejected; " ++
-                    "run `metacodes login --provider metask --reauth` to log in again\x1b[0m\n",
-                .{},
-            );
-        } else {
-            cmd_output.print(
-                "\x1b[33mwarning: could not refresh the provider credential ({s}); " ++
-                    "continuing with the current one\x1b[0m\n",
-                .{@errorName(err)},
-            );
-        }
-        break :blk false;
-    };
+    var prepared = try abi_run_policy.Prepared.init(allocator, abiPolicySource(kind), app.config, .{
+        .journal_available = true,
+        .evaluation = host.evaluation,
+        .model = abiModelContext(app, AbiMode.read(host.mode)),
+        .abort = &app.abort,
+        .integrity_report = &integrity_report,
+        .limits = .{ .max_turns = maxTurnsFromEnv(), .cost_budget_usd = costBudgetFromEnv() },
+    });
+    defer prepared.deinit();
+    var options = std.mem.zeroes(sdk.types.RunOptionsV1);
+    options.struct_size = @sizeOf(sdk.types.RunOptionsV1);
+    options.max_turns = prepared.max_turns;
 
-    // Why the model failed, for the next step the `.api_error` notice below gives.
-    var model_failure: ?@import("metacodes-internal").api.model_error.Detail = null;
-    run_opts.model_error_out = &model_failure;
-    var bridge = session_service.BackendBridge{ .backend = effective_be };
-    const result = session_service.runHosted(
-        app,
-        run_opts,
-        bridge.sink(),
-        bridge.input(),
-        allocator,
-    ) catch |err| {
-        if (run_control) |control| try control.finishRun(@errorName(err));
-        // 停 watcher + 清 stdin 缓冲
+    if (host.tty) if (tui_be) |*tb| try tb.startInput(host.stdin_fd, app, allocator);
+    defer host.mode.applyPending();
+    const messages_before = host.frontend.session().message_count;
+    host.frontend.session().forgetRefusal();
+    const result = host.frontend.run(request, options, host.msg_queue, .{
+        .backend = if (tui_be) |*tb| tb else null,
+        .policy = &prepared,
+    }) catch |err| {
         if (tui_be) |*tb| tb.stopInput();
         if (gen_region) |r| leaveGenerationRegion(app, r);
-        if (host.tty) terminal_title.setFromApp(app, .idle); // tab:回空闲
+        if (host.tty) terminal_title.setFromApp(app, .idle);
         if (host.tty) drainStdin(host.stdin_fd);
-        app.clearPendingModelSwitchCompact();
+        printAbandonedNotice(host);
         cmd_output.print("\x1b[31mError: {s}\x1b[0m\n", .{@errorName(err)});
+        if (err == error.Refused) {
+            const why = host.frontend.session().lastRefusal();
+            if (why.len > 0) cmd_output.print("\x1b[31m  {s}\x1b[0m\n", .{why});
+        }
         return;
     };
-    if (run_control) |control| try control.finishRun(@tagName(result.stop_reason));
-    app.clearPendingModelSwitchCompact();
-    stopLoopIfGoalLimited(app);
-    // 停 watcher + 清 stdin 缓冲（生成期间用户可能误按的键，别污染下一轮）
     if (tui_be) |*tb| tb.stopInput();
     if (gen_region) |r| leaveGenerationRegion(app, r);
-    if (host.tty) terminal_title.setFromApp(app, .idle); // tab:回空闲
+    if (host.tty) terminal_title.setFromApp(app, .idle);
     if (host.tty) drainStdin(host.stdin_fd);
+    app.abort.reset();
 
-    // 每轮结束 flush transcript（含错误 / abort 路径；只要有变动都想落盘）
-    app.persistTranscript();
-
-    // Test integrity: tests that existed before the run were rewritten,
-    // deleted or disabled — the user hears it from the host, not only
-    // from the model's own account.
+    printAbandonedNotice(host);
+    if (gen_region == null) printReply(host, messages_before);
+    startTeammates(host);
     if (integrity_report.renderNotice(allocator) catch null) |notice| {
         defer allocator.free(notice);
         cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{notice});
     }
-
-    // issue #16:把本轮新增的控制面**决策**投影进 TinyKG 审计面。turn 边界,
-    // 不在请求路径上;审计面不可用只记账,不影响路由。
-    _ = app.auditProviderDecisions();
-
-    // L3:挂起 → 落 suspend.json + 提示恢复方式。释放 suspend_info(owned)。
-    if (result.suspend_info) |si| {
-        defer si.deinit();
-        if (app.sessionDir()) |dir| {
-            const suspend_state = @import("metacodes-internal").core.suspend_state;
-            suspend_state.writeFromSuspendInfo(dir, si, allocator) catch {};
-            cmd_output.print("\x1b[36m⏸ Suspended (kind={s}) — resume from: {s}\x1b[0m\n", .{ si.kind, dir });
-        }
-    }
-
-    // U2 S2:删掉 config←ctx sync-back hack。permission_mode 单一源=permission_ctx.mode,
-    // footer/border/statusline 都读 app.permMode()(=ctx),工具改 ctx 即时反映,无需回同步。
-    // (旧版双存储靠此 hack 补,web 侧漏了它→/state 陈旧 bug task#14;单一源后根治。)
-
-    if (app.abort.reason() == .evaluation_budget)
-        return error.EvaluationBudgetExhausted;
-
-    if (result.stop_reason == .aborted) printInterrupted();
-    // 无条件复位,不看 stop_reason:标志由 SIGINT/Esc 在生成期置位,run 一结束就该清。
-    // 只在 .aborted 时复位的旧逻辑在"^C 被归为 api_error"时留下残留标志,下一次 run
-    // (排队消息)开跑即被吞掉。evaluation_budget 在上面已经 return,不会走到这里。
-    app.abort.reset();
-
-    // 撞 backstop(防呆兜底,非防跑飞主闸):非静默 + 续接出口,不自动续(把"是否失控"
-    // 交给唯一持全局意图的人——对齐 codex 只在有 pending 输入才续)。
-    if (result.stop_reason == .max_turns) {
-        const bd = toolCallBreakdown(app, allocator);
-        defer if (bd) |b| allocator.free(b);
-        cmd_output.print("\x1b[33mStopped after {d} turns ({d} tool calls); the task may be unfinished.\x1b[0m\n", .{ result.turns, result.tool_calls });
-        if (bd) |b| cmd_output.print("\x1b[33m  Tool calls: {s}\x1b[0m\n", .{b});
-        cmd_output.print("\x1b[33mType your next step to continue, or change direction.\x1b[0m\n", .{});
-    }
-    // 熔断停止(环境故障累计达 MAX_ENVIRONMENT_FAULTS,或插件契约 fail-closed):原因已在
-    // 上方逐条打印,这里只说明"为什么停、怎么续",不再复述。
-    if (result.stop_reason == .tool_loop) {
-        cmd_output.print("\x1b[33mStopped: repeated tool failures (see above). Fix the cause, then type your next step.\x1b[0m\n", .{});
-    }
-    // 无进展停止(stall gate):连续几轮工具调用没带回任何新结果。说清证据和续接方式;
-    // 对话完整保留,下一句输入即续接。
-    if (result.stall) |report| {
-        if (stall_gate_mod.renderStopNotice(allocator, report)) |notice| {
-            defer allocator.free(notice);
-            cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{notice});
-        } else |_| cmd_output.print("\x1b[33mStopped: several turns of tool calls brought back nothing new. Type your next step to continue.\x1b[0m\n", .{});
-    }
-    if (result.stop_reason == .end_turn and onMetaskSignIn(app)) g_metask_sign_in_refused = false;
-    // 模型 API 撞墙:带真实错误现场告知(HTTP 状态 + body 摘要),不许塌缩成猜谜文案——
-    // 2026-07-12 NUL 字节 bug 排障靠抓包才看到 "Failed to parse request body" 的教训。
-    // The last line is the next step. A rejected sign-in or key, or a balance
-    // that ran out, says what helps instead of /retry (next_step.zig).
-    if (result.stop_reason == .api_error) {
-        const last_error = @import("metacodes-internal").api.last_error;
-        const next_step = @import("metacodes-runner").next_step;
-        if (model_failure) |*failure| {
-            const view = failure.view();
-            if (next_step.situation(view.category, view.code) == .credential_rejected and onMetaskSignIn(app)) g_metask_sign_in_refused = true;
-        }
-        const next_owned: ?[]u8 = if (model_failure) |*failure|
-            next_step.forFailure(allocator, app, failure, .interactive) catch null
-        else
-            null;
-        defer if (next_owned) |line| allocator.free(line);
-        const next = next_owned orelse "Retry with /retry, or switch models or compact the context first.";
-        var detail_buf: [last_error.SUMMARY_BUF_LEN]u8 = undefined;
-        if (last_error.take(&detail_buf)) |detail| {
-            cmd_output.print("\x1b[31mAPI request failed; the turn stopped.\n  {s}\n{s}\x1b[0m\n", .{ detail, next });
-        } else {
-            cmd_output.print("\x1b[31mAPI request failed (retries exhausted, server error, or context too long); the turn stopped.\n{s}\x1b[0m\n", .{next});
-        }
-        host.feedback.reportError(app, @tagName(result.stop_reason), if (model_failure) |*failure| failure else null);
-    }
-    // 工具不可恢复错误撞墙:明确告知,非静默。
-    if (result.stop_reason == .tool_error) {
-        cmd_output.print("\x1b[31mA tool failed in a way that cannot be retried; the turn stopped. See the error above.\x1b[0m\n", .{});
-    }
-    // 续写预算耗尽后仍被 token 上限截断(#394):上方可见正文只是没写完的前缀,明确告知,
-    // 不让它读起来像完整回答。对话完整保留,下一句输入即续接。
-    if (result.stop_reason == .max_tokens_exhausted) {
-        cmd_output.print("\x1b[33mStopped: the reply was still cut off at the output token limit after {d} continuations, so it is incomplete.\nType your next step to continue.\x1b[0m\n", .{result.continuations});
-    }
-    // 成本预算撞墙(次闸):明确告知累计成本,非静默,不自动续——由用户决定是否继续烧钱。
-    if (result.stop_reason == .budget) {
-        cmd_output.print("\x1b[33mCost budget reached (${d:.4} this session); the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET.\x1b[0m\n", .{app.usage.costUsd(app.activeModel())});
-    }
-
-    // Ctrl+B 转后台:turn 边界返回 .backgrounded。深拷贝当前对话 → spawnBackground 续跑 →
-    // 成功才 reset 前台开新会话。顺序铁律:先 clone 再 spawn 再 reset(失败不 reset,保留对话重试)。
-    if (result.stop_reason == .backgrounded) {
-        app.background_request.store(false, .monotonic); // 复位信号(否则下一轮 run 立即又转后台)
-        if (run_control != null and run_control.?.project_gate != null) {
-            cmd_output.print("\x1b[33mProject rules are active; a governed turn cannot move to the background.\x1b[0m\n", .{});
-        } else {
-            backgroundCurrentSession(app) catch |err| {
-                cmd_output.print("\x1b[31mCould not move to the background: {s}. The conversation stays here.\x1b[0m\n", .{@errorName(err)});
-            };
-        }
-    }
-}
-
-/// Ctrl+B:把当前主对话深拷贝转后台续跑,成功后 reset 前台开新会话。
-/// 顺序铁律:① clone(registry allocator)② spawnBackground(成功后 copy 所有权转移)③ reset 前台。
-/// 任一步失败 → 不 reset 前台(保留对话让用户重试),copy 在失败路径释放。
-///
-/// **隐性契约(D)**:后台 job 借用 app.agents/skills/dyn_registry(只读,App 生命周期)。agents
-/// 在后台 job 存活期间(可数分钟)**必须保持不可变**——前台若有运行时写入路径(注册 agent),
-/// 与后台读并发就是竞争;新增前需重新评估。skills 按代际发布(`App.currentSkills`):热加载另建
-/// 新一代,job 借用的那一代不再改、会话结束才释放。dyn_registry 有运行时写入(MCP 热插拔):
-/// 它自己加锁,条目只退役不释放。
-/// conversation 是深拷贝(零共享);Client/io_runtime/abort 后台专属;故唯一隐患就是上述借用集。
-///
-/// **MVP 简化(E)**:单击即转后台,不可逆(无 foreground-back),无双击防抖。误触代价=对话被搬走、
-/// 前台清空;靠转后台后的明确提示("⤳ 已转后台续跑")让用户知道发生了什么 + 去 agent switcher 找回。
-/// 双击防抖 / foreground-back 列后续增强。
-fn backgroundCurrentSession(app: *app_mod.App) !void {
-    const reg = if (app.agent_jobs) |*aj| aj else return error.NoBackgroundRegistry;
-    if (app.conversation.len() == 0) return; // 空对话无意义,静默忽略
-
-    // Before the job exists: once it is spawned, failing to record the
-    // hand-off would leave a running conversation the new foreground cannot
-    // see or stop (#219).
-    try app.prepareHandOff();
-
-    // ① 深拷贝到 registry allocator(后台线程独立持有,与前台 0 共享)。
-    const copy = try app.conversation.cloneInto(reg.allocator);
-    // 注:spawnBackground 是 consume-on-call —— 成败都接管 copy 所有权,故此处**不**加 errdefer,
-    // 也不在成功后置空(传值进去后本地 copy 只是个失效别名,不再 deinit)。
-
-    // desc = 对话首个 text block 首句(agent tree 标题);空兜底 "main session"。
-    const desc = firstUserLine(&app.conversation);
-
-    // ② spawnBackground(prebuilt=copy)。consume 语义:成功转移给 job,失败它自己释放 copy。
-    _ = try reg.spawnBackground(.{
-        .preview = app.config.preview.features(),
-        .harnessmm = app.config.harnessmm,
-        .rsi = app.config.rsi,
-        .rsi_policy = if (app.rsi_policy) |*policy| &policy.parsed.value else null,
-        .prompt = "", // 忽略(prebuilt 非 null)
-        .system_prompt = app.system_prompt orelse "",
-        .session = app.session_id,
-        .tool_defs = app.tool_defs,
-        .permission_ctx = app.permission_ctx,
-        .agents = &app.agents,
-        .dyn_registry = &app.dyn_registry,
-        .skills = app.currentSkills(),
-        .agent_depth = 0,
-        .parent_model = app.activeModel(),
-        .desc = desc,
-        .agent_type = "main",
-        // It shares the App with the foreground, and EnterWorktree would chdir the
-        // whole process under it: it keeps the root it was handed.
-        .host_services = app.backgroundSessionServices(),
-        // task#12(Linus review 第四处):Ctrl+B 转后台的是**主会话**(全权限+Bash),更不能丢 sandbox。
-        // 前台 agent_loop 有 sandbox,转后台若不透传则主会话 Bash 突然脱离 sandbox。
-        .env = .{
-            .sandbox = app.sandboxPtr(),
-            .cwd_abs = app.cwdAbs(),
-            .home_dir = app.homeDir(),
-            .state_root = app.stateRoot(),
-            .artifact_root = app.sessionDir() orelse "",
-            .tool_result_metrics = &app.tool_result_metrics,
-            .file_change_journal = &app.file_change_journal,
-            .additional_dirs = app.additionalDirs(),
+    if (host.evaluation) |evaluation| if (evaluation.budgetExhausted()) return error.EvaluationBudgetExhausted;
+    switch (result.stop_reason_code) {
+        sdk.types.STOP_END_TURN => if (onMetaskSignIn(app)) {
+            g_metask_sign_in_refused = false;
         },
-        .prebuilt_conversation = copy,
-    });
-
-    // ③ reset 前台开新空会话(对齐 cc:转后台后前台清空)。后台拿的是副本,前台 deinit 不影响它。
-    app.conversation.deinit();
-    app.conversation = Conversation.init(app.allocator);
-    // R3-1:前台同步换会话身份 + transcript writer——旧 writer 复用会让下一次 flush
-    // 把旧历史的 transcript 毁掉重写成新会话(见 App.rotateSessionIdentity doc)。
-    // The job stays in the old session; the new foreground keeps it in its
-    // agent scope (App.completeHandOff, #219).
-    app.completeHandOff();
-    cmd_output.print("\x1b[36m⤳ Running in the background (see the agent list); this is a new session.\x1b[0m\n", .{});
+        sdk.types.STOP_ABORTED => printInterrupted(),
+        sdk.types.STOP_MAX_TURNS => {
+            cmd_output.print("\x1b[33mStopped after {d} turns; the task may be unfinished.\x1b[0m\n", .{result.turns});
+            cmd_output.print("\x1b[33mType your next step to continue, or change direction.\x1b[0m\n", .{});
+        },
+        sdk.types.STOP_API_ERROR => {
+            var scratch = std.heap.ArenaAllocator.init(allocator);
+            defer scratch.deinit();
+            const failure = host.frontend.session().lastModelError(scratch.allocator());
+            defer host.feedback.reportModelError(app, host.frontend.session().session_id, failure);
+            if (credentialRejected(failure) and onMetaskSignIn(app)) g_metask_sign_in_refused = true;
+            const advice = nextStepFor(app, scratch.allocator(), failure) catch null;
+            const next = advice orelse "Retry with /retry, or switch models or compact the context first.";
+            if (failure) |known| {
+                cmd_output.print("\x1b[31mAPI request failed; the turn stopped.\n  {s}\n{s}\x1b[0m\n", .{ known.message, next });
+            } else cmd_output.print("\x1b[31mAPI request failed (retries exhausted, server error, or context too long); the turn stopped.\n{s}\x1b[0m\n", .{next});
+        },
+        sdk.types.STOP_BUDGET => cmd_output.print("\x1b[33mCost budget reached; the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET.\x1b[0m\n", .{}),
+        sdk.types.STOP_BACKGROUNDED => handOffToBackground(host, options, request),
+        else => {},
+    }
 }
 
-/// 取对话首个 user text block 首句(截断 80),供 agent tree 标题。空对话返 "main session"。
-fn firstUserLine(conv: *const Conversation) []const u8 {
-    for (conv.messages.items) |m| {
-        for (m.blocks) |b| switch (b) {
-            .text => |t| {
-                const trimmed = std.mem.trim(u8, t, " \t\r\n");
-                if (trimmed.len == 0) continue;
-                const end = std.mem.indexOfScalar(u8, trimmed, '\n') orelse trimmed.len;
-                return trimmed[0..@min(end, 80)];
-            },
+fn printReply(host: *const TurnHost, messages_before: u64) void {
+    const session = host.frontend.session();
+    var stored = saved_transcript.Snapshot.read(host.allocator, session.api, session.runtime, session.workspace_root, session.session_id, 1000) catch return;
+    defer stored.deinit();
+    for (stored.messages) |message| {
+        if (message.index < messages_before or message.role != .assistant) continue;
+        for (message.blocks) |block| switch (block) {
+            .text => |text| cmd_output.print("{s}\n", .{text.text}),
             else => {},
         };
     }
-    return "main session";
+}
+
+fn handOffToBackground(host: *const TurnHost, options: sdk.types.RunOptionsV1, request: foreground.Request) void {
+    const app = host.app;
+    host.mode.commitPending() catch |err| {
+        const why = host.mode.refusal.text();
+        cmd_output.print("\x1b[31mThe turn stopped but did not move to the background: the permission mode you chose could not be applied ({s}).\x1b[0m\n", .{if (why.len > 0) why else foreground.failureText(err)});
+        return;
+    };
+    const config = host.start.config(app, .{ .new = "" }) catch {
+        cmd_output.print("\x1b[31mThe turn stopped but could not move to the background: no session can be opened for this provider.\x1b[0m\n", .{});
+        return;
+    };
+    host.frontend.handoff(config, options, backgroundLabel(request)) catch {
+        cmd_output.print("\x1b[31mThe turn stopped but could not move to the background: {s}\x1b[0m\n", .{host.frontend.lastFailure()});
+        return;
+    };
+    followForeground(app, host.frontend);
+    cmd_output.print("\x1b[36m⤳ Running in the background (see the agent list); this is a new session.\x1b[0m\n", .{});
+}
+
+fn backgroundLabel(request: foreground.Request) []const u8 {
+    const text = switch (request) {
+        .text => |parts| if (parts.len > 0) parts[0] else "",
+        else => "",
+    };
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    const line = trimmed[0 .. std.mem.indexOfScalar(u8, trimmed, '\n') orelse trimmed.len];
+    var end = @min(line.len, 80);
+    while (end > 0 and end < line.len and (line[end] & 0xC0) == 0x80) end -= 1;
+    return line[0..end];
+}
+
+fn regrantSkills(app: *app_mod.App, skills: ?*skill_catalog.Catalog) void {
+    const catalog = skills orelse return;
+    catalog.regrant(&app.skill_runtime);
+}
+
+fn refreshSkillCatalog(host: *const TurnHost) void {
+    const app = host.app;
+    const before = app.currentSkills();
+    app.pollSkillChanges();
+    if (app.currentSkills() != before) host.start.skills_stale = true;
+    if (!host.start.skills_stale) return;
+    const current = if (host.start.skills) |*catalog| catalog else return;
+    const kernel = kernel_runtime.started() orelse return;
+    const next = resolveSkills(app, host.allocator, kernel, host.start.skill_workspace_root, host.start.skill_workspace_home) catch return;
+    host.start.skills_stale = !skill_catalog.Catalog.replace(host.allocator, current, next);
+}
+
+fn refreshPermissionRules(host: *const TurnHost) void {
+    const previous = host.start.rules;
+    if (permission_rules.Rules.rememberedCount(host.app) == previous.remembered) return;
+    const next = permission_rules.Rules.fromApp(host.allocator, host.app) catch return;
+    previous.destroy(host.allocator);
+    host.start.rules = next;
+}
+
+fn syncAbiSkills(host: *const TurnHost, reason: *skill_catalog.Reason) bool {
+    refreshSkillCatalog(host);
+    const catalog = host.start.skills orelse return true;
+    return host.frontend.syncSkills(catalog, reason);
+}
+
+fn runCatalogSkill(host: *const TurnHost, skills: ?*skill_catalog.Catalog, rest: []const u8) !bool {
+    const catalog = skills orelse return false;
+    const head = switch (skill_cli_adapter.parseSlashSyntax(rest)) {
+        .command => |value| value,
+        .not_a_command => return false,
+    };
+    const skill = catalog.find(head) orelse return false;
+    if (!skill.user_invocable or !host.app.skill_runtime.overrideState(head).userInvocable()) return false;
+    const values = skill_cli_adapter.parseSlashValues(host.allocator, std.mem.trim(u8, rest[head.len..], " \t")) catch |err| {
+        cmd_output.print("\x1b[31m/{s}: invalid Skill arguments: {s}\x1b[0m\n", .{ head, @errorName(err) });
+        return true;
+    };
+    defer {
+        for (values) |value| host.allocator.free(value);
+        host.allocator.free(values);
+    }
+    const arguments = if (values.len == 0) null else try std.json.Stringify.valueAlloc(host.allocator, .{ .values = values }, .{});
+    defer if (arguments) |owned| host.allocator.free(owned);
+    var invocation = std.mem.zeroes(sdk.types.RunInputV1);
+    invocation.struct_size = @sizeOf(sdk.types.RunInputV1);
+    invocation.kind_code = sdk.types.RUN_INPUT_SKILL;
+    invocation.skill_id = sdk.bytesView(skill.skill_id);
+    invocation.catalog_revision = sdk.bytesView(catalog.revision);
+    if (arguments) |encoded| invocation.arguments_json = sdk.bytesView(encoded);
+    try runTurnAbi(host, .skill, .{ .typed = invocation });
+    return true;
+}
+
+fn printEditableAbi(host: *const TurnHost) void {
+    const kernel = kernel_runtime.started() orelse return;
+    const session = host.frontend.session();
+    var snapshot = saved_transcript.Snapshot.read(host.allocator, kernel.api, kernel.runtime, session.workspace_root, session.session_id, 200) catch |err| {
+        cmd_output.print("\x1b[31m/edit failed: {s}\x1b[0m\n", .{@errorName(err)});
+        return;
+    };
+    defer snapshot.deinit();
+    var listed: usize = 0;
+    for (snapshot.messages) |message| {
+        if (message.role != .user or message.origin != .participant) continue;
+        const text = for (message.blocks) |block| switch (block) {
+            .text => |t| if (!t.host_injected) break t.text,
+            else => {},
+        } else continue;
+        listed += 1;
+        const body = std.mem.trim(u8, text, " \t\r\n");
+        const first_line = body[0 .. std.mem.indexOfScalar(u8, body, '\n') orelse body.len];
+        const end = @import("metacodes-base").util.utf8.prefixEnd(first_line, 72);
+        cmd_output.print("  {d: >4}  {s}{s}", .{ message.index + 1, first_line[0..end], if (end < first_line.len or first_line.len < body.len) " …" else "" });
+        if (message.index < snapshot.compact_boundary) cmd_output.print("  (compacted; cannot be edited)", .{});
+        cmd_output.print("\n", .{});
+    }
+    if (listed == 0) {
+        cmd_output.print("No messages of yours to edit yet.\n", .{});
+    } else cmd_output.print("{s}\n", .{history_commands.edit_usage});
+}
+
+fn fireDueCronsAbi(host: *const TurnHost) !void {
+    if (host.app.unbound() != null) return;
+    var client: scheduled.Client = .{ .session = host.frontend.session() };
+    var due = client.takeDue(host.allocator, 16) catch return;
+    defer due.deinit();
+    for (due.value.prompts) |prompt| {
+        cmd_output.print("\x1b[2m[cron fired]\x1b[0m {s}\n", .{prompt});
+        try runTurnAbi(host, .macro, .{ .text = &.{prompt} });
+    }
+}
+
+fn runLoopContinuationAbi(host: *const TurnHost, queued_count: usize) !bool {
+    const remaining = host.loop_remaining;
+    const aborted = host.app.abort.isAborted();
+    if (!loop_control.inputReady(remaining.*, queued_count, aborted)) return false;
+    const client: loop_control.Client = .{ .session = host.frontend.session(), .remaining = remaining };
+    const gate = client.gate(host.allocator, queued_count, aborted) catch return false;
+    if (gate.goal_state == .budget_limited) {
+        remaining.* = 0;
+        cmd_output.print("\x1b[2m[goal budget reached]\x1b[0m\n", .{});
+        return false;
+    }
+    remaining.* = gate.nextRemaining() orelse return false;
+    cmd_output.print("\x1b[2m[loop continuation: {d} remaining]\x1b[0m\n", .{remaining.*});
+    try runTurnAbi(host, .macro, .goal_continuation);
+    if (host.frontend.lastGoalStatus() == .budget_limited) {
+        remaining.* = 0;
+        cmd_output.print("\x1b[2m[goal budget reached]\x1b[0m\n", .{});
+    } else if (remaining.* == 0) cmd_output.print("\x1b[2m[loop continuation stopped: limit reached]\x1b[0m\n", .{});
+    return true;
+}
+
+fn handleGoalAbi(host: *const TurnHost, rest: []const u8) void {
+    const command = goal_commands.parse(rest);
+    var client: goal_commands.Client = .{ .session = host.frontend.session() };
+    switch (command) {
+        .help => return printGoalHelp(),
+        .run => |n| return applyLoopAbi(host, .{ .on = n }),
+        .stop => return applyLoopAbi(host, .off),
+        .invalid => {
+            cmd_output.print("usage: /goal [view|set <objective>|edit <objective>|budget <tokens|none>|pause|resume|run [n]|stop|complete|blocked|clear]\n", .{});
+            return;
+        },
+        .view => {},
+        else => client.apply(command) catch |err| {
+            const why = client.lastRefusal();
+            cmd_output.print("\x1b[31m/goal failed: {s}\x1b[0m\n", .{if (why.len > 0) why else @errorName(err)});
+            return;
+        },
+    }
+    switch (command) {
+        .clear => return cmd_output.print("Goal cleared.\n", .{}),
+        .set => cmd_output.print("Goal set.\n", .{}),
+        .edit => cmd_output.print("Goal updated.\n", .{}),
+        else => {},
+    }
+    printGoalAbi(host);
+}
+
+fn printGoalAbi(host: *const TurnHost) void {
+    var client: goal_commands.Client = .{ .session = host.frontend.session() };
+    var snapshot = client.read(host.allocator) catch |err| {
+        cmd_output.print("\x1b[31m/goal failed: {s}\x1b[0m\n", .{@errorName(err)});
+        return;
+    };
+    defer snapshot.deinit();
+    const g = snapshot.goal orelse {
+        cmd_output.print("No goal set. Use /goal set <objective>.\n", .{});
+        return;
+    };
+    cmd_output.print("\x1b[1mGoal\x1b[0m [{s}]\n", .{@tagName(g.status)});
+    cmd_output.print("  id:      {s}\n", .{g.id});
+    cmd_output.print("  target:  {s}\n", .{g.objective});
+    if (g.token_budget) |budget| {
+        const left: u64 = if (g.tokens_used >= budget) 0 else budget - g.tokens_used;
+        cmd_output.print("  budget:  {d} tokens ({d} used, {d} left)\n", .{ budget, g.tokens_used, left });
+    } else cmd_output.print("  budget:  none ({d} tokens used)\n", .{g.tokens_used});
+}
+
+fn handleLoopAbi(host: *const TurnHost, rest: []const u8) void {
+    const command = loop_control.parse(rest);
+    if (command == .invalid) {
+        cmd_output.print("usage: /loop [status|on [max-continuations]|off]\n", .{});
+        return;
+    }
+    applyLoopAbi(host, command);
+}
+
+fn applyLoopAbi(host: *const TurnHost, command: loop_control.Command) void {
+    const client: loop_control.Client = .{ .session = host.frontend.session(), .remaining = host.loop_remaining };
+    client.apply(host.allocator, command) catch |err| {
+        switch (err) {
+            error.MissingGoal => cmd_output.print("Set a goal first: /goal set <objective>\n", .{}),
+            error.GoalNotActive => cmd_output.print("Goal must be active before loop continuation can start.\n", .{}),
+            else => cmd_output.print("\x1b[31m/loop failed: {s}\x1b[0m\n", .{@errorName(err)}),
+        }
+        return;
+    };
+    if (command == .off) return cmd_output.print("Loop continuation stopped.\n", .{});
+    const remaining = host.loop_remaining.*;
+    cmd_output.print("Loop continuation: {s}", .{if (remaining > 0) "on" else "off"});
+    if (remaining > 0) cmd_output.print(" ({d} remaining)", .{remaining});
+    var jobs_client: scheduled.Client = .{ .session = host.frontend.session() };
+    if (jobs_client.list(host.allocator)) |listing| {
+        var owned = listing;
+        defer owned.deinit();
+        if (owned.value.dynamicWakeup() catch null) |job| cmd_output.print(" (next wakeup at unix {d})", .{job.next_fire_unix});
+    } else |_| {}
+    cmd_output.print("\n", .{});
+    var goal_client: goal_commands.Client = .{ .session = host.frontend.session() };
+    if (goal_client.read(host.allocator)) |snapshot| {
+        var owned = snapshot;
+        defer owned.deinit();
+        if (owned.goal) |g| cmd_output.print("Goal status: {s}\n", .{@tagName(g.status)}) else cmd_output.print("No goal set.\n", .{});
+    } else |_| {}
 }
 
 /// Drain stdin buffer: 非阻塞丢弃剩余输入。生成结束后调用，避免用户在 LLM 输出时
@@ -1596,8 +1836,8 @@ fn metaskListTick(app: *app_mod.App, region: *render_region_mod.RenderRegion) bo
 }
 
 /// What the footer's MCP notice depends on, packed: a change means redraw.
-fn mcpFooterKey(app: *const app_mod.App) u64 {
-    const status = app.mcp_status.snapshot();
+fn mcpFooterKey(app: *const app_mod.App, region: *render_region_mod.RenderRegion) u64 {
+    const status = region.mcpSnapshot(app);
     return @as(u64, status.settled) | (@as(u64, status.failed) << 24) |
         (@as(u64, @intFromBool(status.acknowledged)) << 48) | (@as(u64, @intFromBool(status.published)) << 49);
 }
@@ -1607,9 +1847,13 @@ var g_last_ws: ?platform_term.TermSize = null;
 
 var g_idle_lead_report: ?[]u8 = null;
 
-fn idleLeadReport(allocator: std.mem.Allocator, swarm: *@import("metacodes-internal").swarm.context.SwarmContext, prompt_idle: bool) ?[]u8 {
-    if (!prompt_idle or !swarm.hasTeam()) return null;
-    return @import("metacodes-internal").swarm.tools.pollLeadInbox(allocator, swarm) catch null;
+fn idleLeadReport(allocator: std.mem.Allocator, session: *abi_session.Session) ?[]u8 {
+    return session.pollTeamInput(allocator) catch null;
+}
+
+fn scheduledPromptDue(allocator: std.mem.Allocator, session: *abi_session.Session) bool {
+    var client: scheduled.Client = .{ .session = session };
+    return client.hasDue(allocator, util_time.nowUnix()) catch false;
 }
 
 pub fn watchCommandOutput(region: *render_region_mod.RenderRegion) void {
@@ -1625,6 +1869,49 @@ fn noteRegionText(ctx: *anyopaque, bytes: []const u8) void {
 /// picker opened during the reply stays open after it, so the hand-off to the
 /// next input read is recorded before the region leaves generation. Called
 /// after the watcher has stopped, and once more by the iteration's defer.
+fn startTeammates(host: *const TurnHost) void {
+    const app = host.app;
+    if (!app.config.agent_teams) return;
+    const config = host.start.config(app, .{ .new = "" }) catch return;
+    const project = app.project_dir_or_empty();
+    const worktrees = app.config.teammate_out_of_process and project.len > 0;
+    const worktree_policy = if (worktrees) session_open.runPolicyJson(app, host.allocator, .{ .configured_mcp = false }) catch return else "";
+    defer if (worktrees) host.allocator.free(worktree_policy);
+    host.team.fulfil(.{
+        .lead = host.frontend.session(),
+        .config = config,
+        .placement = if (worktrees)
+            .{ .worktree = .{ .state_root = app.stateRoot(), .repo_root = project, .run_policy_json = worktree_policy } }
+        else
+            .shared,
+        .max_turns = maxTurnsFromEnv(),
+    }) catch {
+        cmd_output.print("{s}Teammates could not be started: out of memory{s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
+    };
+}
+
+fn keepTeammates(host: *const TurnHost, lead_reports: *std.ArrayList(u8)) void {
+    const described = host.frontend.session().teamName(host.allocator);
+    const foreground_team: teammates.ForegroundTeam = if (described) |maybe|
+        (if (maybe) |name| .{ .named = name } else .none)
+    else |_|
+        .unknown;
+    defer if (described) |maybe| if (maybe) |name| host.allocator.free(name) else {} else |_| {};
+    host.team.retain(host.frontend, foreground_team);
+    const failures = host.team.takeFailures() catch return;
+    defer host.team.freeFailures(failures);
+    for (failures) |failure| {
+        cmd_output.print("{s}Teammate {s} was not started: {s}{s}\n", .{ session_theme.theme.danger, failure.name, failure.reason, session_theme.theme.reset });
+        const report = std.fmt.allocPrint(host.allocator, "<teammate-status from=\"{s}\" state=\"failed\">teammate was not started: {s}</teammate-status>", .{ failure.name, failure.reason }) catch continue;
+        defer host.allocator.free(report);
+        appendLeadReport(host.allocator, lead_reports, report) catch {};
+    }
+}
+
+fn printAbandonedNotice(host: *const TurnHost) void {
+    printNotice(session_theme.theme.warn, host.frontend.session().takeAbandonedNotice() orelse return);
+}
+
 fn leaveGenerationRegion(app: *app_mod.App, region: *render_region_mod.RenderRegion) void {
     if (!region.isGenerating()) return;
     if (region.pickerOpen()) app.pending_overlay = .model_picker_kept;
@@ -1778,81 +2065,46 @@ fn refusedUnbound(app: *app_mod.App) bool {
     return true;
 }
 
-fn printStatus(app: *app_mod.App) void {
+const StatusView = struct {
+    session: *abi_session.Session,
+    mode: types_mod.PermissionMode,
+    mcp: *mcp_status.Client,
+};
+
+fn printStatus(app: *app_mod.App, view: StatusView) void {
     var out: std.Io.Writer.Allocating = .init(app.allocator);
     defer out.deinit();
-    writeSessionStatus(app, &out.writer) catch {
+    writeSessionStatus(app, &out.writer, view) catch {
         cmd_output.print("{s}(out of memory rendering the status){s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
         return;
     };
     cmd_output.print("{s}", .{out.written()});
 }
 
-fn printCompactReport(app: *app_mod.App, result: app_mod.App.CompactResult) void {
-    var buf: [512]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    writeCompactReport(&w, result, app.api_client.resolveMaxInputTokens()) catch {};
-    cmd_output.print("{s}", .{w.buffered()});
-}
-
-fn writeCompactReport(w: *std.Io.Writer, r: app_mod.App.CompactResult, window: usize) std.Io.Writer.Error!void {
-    if (r.dropped != 0) return w.print("Dropped the older half of the conversation, {d} messages, without a summary; {d} remain in context.\n", .{ r.dropped, r.after });
-    if (r.before == 0) return w.writeAll("Nothing to compact: 0 messages.\n");
-    if (r.context_tokens > r.threshold) return w.print("Nothing to compact: {d} messages, too few to drop the older half.\n", .{r.before});
-    var used_buf: [16]u8 = undefined;
-    var window_buf: [16]u8 = undefined;
-    var threshold_buf: [16]u8 = undefined;
-    try w.print("Nothing to compact: {d} messages use about {s} of {s} tokens, and /compact acts past {s}. Nearer the limit, metacodes compacts on its own and keeps a summary.\n", .{
-        r.before,
-        approxTokens(&used_buf, r.context_tokens),
-        approxTokens(&window_buf, window),
-        approxTokens(&threshold_buf, r.threshold),
-    });
-}
-
-fn approxTokens(buf: []u8, tokens: usize) []const u8 {
-    if (tokens >= 1_000_000) return std.fmt.bufPrint(buf, "{d:.1}M", .{@as(f64, @floatFromInt(tokens)) / 1_000_000.0}) catch "?";
-    if (tokens >= 1_000) return std.fmt.bufPrint(buf, "{d:.1}K", .{@as(f64, @floatFromInt(tokens)) / 1_000.0}) catch "?";
-    return std.fmt.bufPrint(buf, "{d}", .{tokens}) catch "?";
-}
-
-test "/compact says how full the context is, and that dropping skips the summary" {
-    var buf: [512]u8 = undefined;
-    const Case = struct { result: app_mod.App.CompactResult, text: []const u8 };
-    const cases = [_]Case{
-        .{
-            .result = .{ .dropped = 6, .before = 12, .after = 6, .context_tokens = 120_000, .threshold = 100_000 },
-            .text = "Dropped the older half of the conversation, 6 messages, without a summary; 6 remain in context.\n",
-        },
-        .{
-            .result = .{ .dropped = 0, .before = 12, .after = 12, .context_tokens = 36_200, .threshold = 100_000 },
-            .text = "Nothing to compact: 12 messages use about 36.2K of 200.0K tokens, and /compact acts past 100.0K. Nearer the limit, metacodes compacts on its own and keeps a summary.\n",
-        },
-        .{
-            .result = .{ .dropped = 0, .before = 2, .after = 2, .context_tokens = 150_000, .threshold = 100_000 },
-            .text = "Nothing to compact: 2 messages, too few to drop the older half.\n",
-        },
-        .{
-            .result = .{ .dropped = 0, .before = 0, .after = 0, .context_tokens = 0, .threshold = 100_000 },
-            .text = "Nothing to compact: 0 messages.\n",
-        },
-    };
-    for (cases) |case| {
-        var w: std.Io.Writer = .fixed(&buf);
-        try writeCompactReport(&w, case.result, 200_000);
-        try std.testing.expectEqualStrings(case.text, w.buffered());
+fn writeSessionStatus(app: *app_mod.App, w: *std.Io.Writer, view: StatusView) !void {
+    var route: std.Io.Writer.Allocating = .init(app.allocator);
+    defer route.deinit();
+    try app.writeStatus(&route.writer);
+    var lines = std.mem.splitScalar(u8, route.written(), '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "  Context:")) {
+            view.session.refresh() catch {};
+            try history_commands.writeContextLine(w, view.session.context);
+            continue;
+        }
+        try w.print("{s}\n", .{line});
     }
-}
-
-fn writeSessionStatus(app: *app_mod.App, w: *std.Io.Writer) !void {
-    try app.writeStatus(w);
-    try w.print("  Permissions: {s}\n", .{modeName(app.permMode())});
+    try w.print("  Permissions: {s}\n", .{modeName(view.mode)});
     try w.print("  Skills:      {d}\n", .{app.currentSkills().len()});
-    if (app.mcpStartupInFlight()) |startup| {
-        try w.print("  MCP servers: {d} connecting (see /mcp)\n", .{startup.connecting});
-    } else {
-        try w.print("  MCP servers: {d}\n", .{app.mcp_sessions.items.len});
-    }
+    if (view.mcp.read(app.allocator)) |status| {
+        var owned = status;
+        defer owned.deinit();
+        const configured = owned.configured;
+        if (owned.ready()) {
+            try w.print("  MCP servers: {d}\n", .{configured.servers.len});
+        } else try w.print("  MCP servers: {d} connecting (see /mcp)\n", .{configured.total -| configured.settled});
+    } else |_| try w.writeAll("  MCP servers: unavailable (see /mcp)\n");
     const root = app.stateRoot();
     if (root.len == 0) return w.writeAll("  Config file: none, HOME is not set\n");
     const path = try std.fs.path.joinZ(app.allocator, &.{ root, "config.json" });
@@ -1938,7 +2190,7 @@ const TeamworkReader = struct {
     fn read(ctx: *anyopaque) ?[]u8 {
         const self: *TeamworkReader = @ptrCast(@alignCast(ctx));
         const host = self.host;
-        if (host.region) |region| return readLineRaw(host.stdin_fd, host.allocator, host.history, host.app, region, host.unsent_draft, false) catch null;
+        if (host.region) |region| return readLineRaw(host.stdin_fd, host.allocator, host.history, host.app, region, host.unsent_draft, null) catch null;
         return readLineBuffered(host.allocator, host.stdin_fd) catch null;
     }
 };
@@ -1956,7 +2208,7 @@ fn readLineRaw(
     app: *app_mod.App,
     region: *render_region_mod.RenderRegion,
     unsent_draft: *?input.LineEditor,
-    wake_for_timers: bool,
+    idle_session: ?*abi_session.Session,
 ) ![]u8 {
     const orig = input.enterRawMode(fd) orelse {
         // 无法进 raw mode：退化
@@ -2014,7 +2266,7 @@ fn readLineRaw(
             const sz0 = tui_term_root.getSize(fd);
             const rows0: usize = if (sz0) |sz| sz.rows else 24;
             region.clear();
-            transcript_viewer.runWithTheme(fd, allocator, &app.conversation, rows0, region.theme) catch {};
+            if (region.transcriptLines(allocator, region.theme)) |lines| transcript_viewer.runLines(fd, allocator, lines, rows0, region.theme) catch {};
             // 用 Ctrl+X Ctrl+O 关掉时,同一串连发的后续键会落到下面的读循环:记为一次 Ctrl+O 活动,
             // 否则 region 的 Ctrl+O 时戳还停在上一次活动(或 0),第一个连发就会重开。
             region.noteOverlayClosed();
@@ -2048,7 +2300,7 @@ fn readLineRaw(
 
     // MCP servers settle in the background while this read waits: the idle
     // tick redraws the footer whenever its MCP notice would change.
-    var mcp_footer_seen = mcpFooterKey(app);
+    var mcp_footer_seen = mcpFooterKey(app, region);
 
     while (true) {
         var b: [1]u8 = undefined;
@@ -2073,18 +2325,20 @@ fn readLineRaw(
             // 一个周期没有输入 = 输入静默过:此后的 Ctrl+O 不再算上一串的连发(Ctrl+O 去抖)。
             if (rc == 0) {
                 region.noteInputIdle();
-                const prompt_idle = wake_for_timers and app.unbound() == null and
+                const prompt_idle = idle_session != null and app.unbound() == null and
                     !parser.pendingEsc() and editor.view().len == 0 and !region.escapeClosesOverlay();
-                if (prompt_idle and app.cron_registry.count() != 0 and app.cron_registry.dueCount() != 0) return error.ScheduledPromptDue;
-                if (idleLeadReport(allocator, &app.swarm, prompt_idle)) |report| {
-                    g_idle_lead_report = report;
-                    return error.LeadReportArrived;
+                if (prompt_idle) {
+                    if (scheduledPromptDue(allocator, idle_session.?)) return error.ScheduledPromptDue;
+                    if (idleLeadReport(allocator, idle_session.?)) |report| {
+                        g_idle_lead_report = report;
+                        return error.LeadReportArrived;
+                    }
                 }
             }
             // A double-press window that ran out takes its hint with it.
             if (rc <= 0 and region.expirePress(util_time.nowMs())) redraw(region, &editor, app);
             if (rc <= 0) {
-                const key = mcpFooterKey(app);
+                const key = mcpFooterKey(app, region);
                 if (key != mcp_footer_seen) {
                     mcp_footer_seen = key;
                     redraw(region, &editor, app);
@@ -2187,7 +2441,7 @@ fn readLineRaw(
         // dispatch 判断"空 buffer + ?"依赖 editor 投影,调前同步。
         {
             region.setInput(editor.view(), editor.cursor);
-            const eff = region.applyEvent(app, &app.conversation, .{ .key = .{ .key = key, .now_ms = util_time.nowMs(), .pasted = parser.pasting() } });
+            const eff = region.applyEvent(app, .{ .key = .{ .key = key, .now_ms = util_time.nowMs(), .pasted = parser.pasting() } });
             switch (eff.action) {
                 .pass_to_editor => if (vim_keys and vim_state.mode != .insert) continue,
                 .none, .commit, .cancel, .exit => continue, // overlay 消费了(已重画),不喂 editor
@@ -2397,7 +2651,7 @@ fn readLineRaw(
                     const sz = tui_term_root.getSize(fd);
                     const rows: usize = if (sz) |s| s.rows else 24;
                     region.clear();
-                    transcript_viewer.runWithTheme(fd, allocator, &app.conversation, rows, region.theme) catch {};
+                    if (region.transcriptLines(allocator, region.theme)) |lines| transcript_viewer.runLines(fd, allocator, lines, rows, region.theme) catch {};
                     region.noteOverlayClosed();
                     redraw(region, &editor, app);
                     continue;
@@ -2422,7 +2676,7 @@ fn readLineRaw(
                     continue;
                 },
                 .cycle_perm_mode => {
-                    app.cyclePermMode();
+                    region.cyclePermissionMode(app);
                     redraw(region, &editor, app);
                     continue;
                 },
@@ -2453,7 +2707,7 @@ fn readLineRaw(
                 },
                 .kill_background => {
                     region.clear();
-                    const killed = app.killAllBackground();
+                    const killed = region.killBackground();
                     region.emitTerminalFmt("\x1b[33m[killed {d} background task(s)]\x1b[0m\n", .{killed});
                     redraw(region, &editor, app);
                     continue;
@@ -4183,9 +4437,9 @@ fn handleDoctor(app: *app_mod.App, allocator: std.mem.Allocator) !void {
     cmd_output.print("{s}Run `metacodes doctor` in a shell for the full installation check.{s}\n", .{ th.dim, th.reset });
 }
 
-fn handleConfigCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
+fn handleConfigCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8, view: StatusView) !void {
     if (rest.len == 0 or std.mem.eql(u8, rest, "show")) {
-        printStatus(app);
+        printStatus(app, view);
         return;
     }
     if (!std.mem.eql(u8, rest, "path")) {
@@ -4201,46 +4455,8 @@ fn handleConfigCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []cons
     cmd_output.print("{s}\n", .{cfg_path});
 }
 
-pub const GoalCommand = union(enum) {
-    view: void,
-    help: void,
-    clear: void,
-    set: []const u8,
-    edit: []const u8,
-    budget: ?u64,
-    pause: void,
-    resume_goal: void,
-    complete: void,
-    blocked: void,
-    run: u32,
-    stop: void,
-    invalid: void,
-};
-
-pub fn parseGoalCommand(rest_raw: []const u8) GoalCommand {
-    const rest = std.mem.trim(u8, rest_raw, " \t");
-    if (rest.len == 0 or std.mem.eql(u8, rest, "view") or std.mem.eql(u8, rest, "status")) return .{ .view = {} };
-    if (std.mem.eql(u8, rest, "help")) return .{ .help = {} };
-    if (std.mem.eql(u8, rest, "clear")) return .{ .clear = {} };
-    if (std.mem.startsWith(u8, rest, "set ")) return .{ .set = std.mem.trim(u8, rest[4..], " \t") };
-    if (std.mem.startsWith(u8, rest, "edit ")) return .{ .edit = std.mem.trim(u8, rest[5..], " \t") };
-    if (std.mem.startsWith(u8, rest, "budget ")) {
-        const arg = std.mem.trim(u8, rest[7..], " \t");
-        if (std.mem.eql(u8, arg, "none") or std.mem.eql(u8, arg, "clear")) return .{ .budget = null };
-        const budget = std.fmt.parseInt(u64, arg, 10) catch return .{ .invalid = {} };
-        return .{ .budget = budget };
-    }
-    if (std.mem.eql(u8, rest, "pause")) return .{ .pause = {} };
-    if (std.mem.eql(u8, rest, "resume")) return .{ .resume_goal = {} };
-    if (std.mem.eql(u8, rest, "complete")) return .{ .complete = {} };
-    if (std.mem.eql(u8, rest, "blocked") or std.mem.eql(u8, rest, "block")) return .{ .blocked = {} };
-    if (std.mem.eql(u8, rest, "run") or std.mem.startsWith(u8, rest, "run ")) {
-        const n = parseContinuations(rest["run".len..]) orelse return .{ .invalid = {} };
-        return .{ .run = n };
-    }
-    if (std.mem.eql(u8, rest, "stop")) return .{ .stop = {} };
-    return .{ .invalid = {} };
-}
+pub const GoalCommand = goal_commands.Command;
+pub const parseGoalCommand = goal_commands.parse;
 
 fn parseContinuations(raw: []const u8) ?u32 {
     const text = std.mem.trim(u8, raw, " \t");
@@ -4619,45 +4835,6 @@ fn costBudgetFromEnv() ?f64 {
     return if (b > 0) b else null;
 }
 
-/// 统计对话里工具调用分类("31×Read · 13×Bash · 5×Grep"),撞 backstop 时展示,
-/// 让用户一眼判"合法长任务"(动作多样)vs"原地打转"(某工具霸榜)。owned;空→null。
-fn toolCallBreakdown(app: *app_mod.App, allocator: std.mem.Allocator) ?[]u8 {
-    const Pair = struct { name: []const u8, n: u32 };
-    var counts = std.StringHashMap(u32).init(allocator);
-    defer counts.deinit();
-    for (app.conversation.messages.items) |m| {
-        for (m.blocks) |b| {
-            switch (b) {
-                .tool_use => |tu| {
-                    const gop = counts.getOrPut(tu.name) catch continue;
-                    if (!gop.found_existing) gop.value_ptr.* = 0;
-                    gop.value_ptr.* += 1;
-                },
-                else => {},
-            }
-        }
-    }
-    if (counts.count() == 0) return null;
-    var list: std.ArrayList(Pair) = .empty;
-    defer list.deinit(allocator);
-    var it = counts.iterator();
-    while (it.next()) |e| list.append(allocator, .{ .name = e.key_ptr.*, .n = e.value_ptr.* }) catch return null;
-    std.mem.sort(Pair, list.items, {}, struct {
-        fn lt(_: void, a: Pair, c: Pair) bool {
-            return a.n > c.n;
-        }
-    }.lt);
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    for (list.items, 0..) |e, i| {
-        if (i > 0) out.appendSlice(allocator, " · ") catch return null;
-        const seg = std.fmt.allocPrint(allocator, "{d}×{s}", .{ e.n, e.name }) catch return null;
-        defer allocator.free(seg);
-        out.appendSlice(allocator, seg) catch return null;
-    }
-    return out.toOwnedSlice(allocator) catch null;
-}
-
 const scoped_recall_mod = @import("metacodes-internal").kg.scoped_recall;
 
 /// 打印某个 root(kg_root/kg_inbox)的 frontier。返回是否显示了内容(供"全空"提示)。
@@ -4698,105 +4875,6 @@ fn printKgRootFrontier(allocator: std.mem.Allocator, kg: anytype, projects_dir: 
     return true;
 }
 
-fn handleGoal(app: *app_mod.App, rest: []const u8) !void {
-    switch (parseGoalCommand(rest)) {
-        .view => {
-            printGoal(app);
-            return;
-        },
-        .help => {
-            printGoalHelp();
-            return;
-        },
-        .clear => {
-            app.goal_state.clearInMemory();
-            app.persistGoal();
-            cmd_output.print("Goal cleared.\n", .{});
-            return;
-        },
-        .set => |objective| {
-            app.goal_state.setNew(objective, null) catch |err| {
-                printGoalError(err);
-                return;
-            };
-            app.persistGoal();
-            cmd_output.print("Goal set.\n", .{});
-            printGoal(app);
-            return;
-        },
-        .edit => |objective| {
-            app.goal_state.editObjective(objective) catch |err| {
-                printGoalError(err);
-                return;
-            };
-            app.persistGoal();
-            cmd_output.print("Goal updated.\n", .{});
-            printGoal(app);
-            return;
-        },
-        .budget => |budget| {
-            app.goal_state.setBudget(budget) catch |err| {
-                printGoalError(err);
-                return;
-            };
-            app.persistGoal();
-            printGoal(app);
-            return;
-        },
-        .pause => {
-            applyGoalAction(app, .pause);
-            return;
-        },
-        .resume_goal => {
-            applyGoalAction(app, .activate);
-            return;
-        },
-        .complete => {
-            applyGoalAction(app, .complete);
-            return;
-        },
-        .blocked => {
-            applyGoalAction(app, .block);
-            return;
-        },
-        .run => |n| {
-            startContinuation(app, n);
-            return;
-        },
-        .stop => {
-            stopContinuation(app);
-            return;
-        },
-        .invalid => {},
-    }
-    cmd_output.print("usage: /goal [view|set <objective>|edit <objective>|budget <tokens|none>|pause|resume|run [n]|stop|complete|blocked|clear]\n", .{});
-}
-
-fn applyGoalAction(app: *app_mod.App, action: goal_mod.Action) void {
-    app.goal_state.apply(action) catch |err| {
-        printGoalError(err);
-        return;
-    };
-    app.persistGoal();
-    printGoal(app);
-}
-
-fn printGoal(app: *const app_mod.App) void {
-    const g = app.goal_state.current orelse {
-        cmd_output.print("No goal set. Use /goal set <objective>.\n", .{});
-        return;
-    };
-    cmd_output.print("\x1b[1mGoal\x1b[0m [{s}]\n", .{@tagName(g.status)});
-    cmd_output.print("  id:      {s}\n", .{g.id[0..]});
-    cmd_output.print("  target:  {s}\n", .{g.objective});
-    if (g.token_budget) |budget| {
-        const remaining: u64 = if (g.tokens_used >= budget) 0 else budget - g.tokens_used;
-        cmd_output.print("  budget:  {d} tokens ({d} used, {d} left)\n", .{ budget, g.tokens_used, remaining });
-    } else {
-        cmd_output.print("  budget:  none ({d} tokens used)\n", .{g.tokens_used});
-    }
-}
-
 fn printGoalHelp() void {
     cmd_output.print(
         \\Goal commands:
@@ -4813,117 +4891,8 @@ fn printGoalHelp() void {
     , .{});
 }
 
-fn printGoalError(err: anyerror) void {
-    const msg = switch (err) {
-        error.EmptyObjective => "empty objective",
-        error.ObjectiveTooLong => "objective is longer than 4000 characters",
-        error.InvalidObjective => "objective is not valid UTF-8",
-        error.NoGoal => "no goal set",
-        error.InvalidBudget => "invalid budget",
-        error.GoalNotActive => "only an active goal can be paused",
-        error.BudgetExhausted => "the token budget is used up; raise it with /goal budget <tokens> or clear it with /goal budget none",
-        error.GoalComplete => "the goal is complete; /goal resume reopens it",
-        else => @errorName(err),
-    };
-    cmd_output.print("\x1b[31m/goal failed: {s}\x1b[0m\n", .{msg});
-}
-
-pub const LoopCommand = union(enum) {
-    status: void,
-    off: void,
-    on: u32,
-    invalid: void,
-};
-
-pub fn parseLoopCommand(rest_raw: []const u8) LoopCommand {
-    const rest = std.mem.trim(u8, rest_raw, " \t");
-    if (rest.len == 0 or std.mem.eql(u8, rest, "status")) return .{ .status = {} };
-    if (std.mem.eql(u8, rest, "off") or std.mem.eql(u8, rest, "stop")) return .{ .off = {} };
-    if (std.mem.eql(u8, rest, "on") or std.mem.startsWith(u8, rest, "on ")) {
-        const n = parseContinuations(rest["on".len..]) orelse return .{ .invalid = {} };
-        return .{ .on = n };
-    }
-    return .{ .invalid = {} };
-}
-
-fn handleLoop(app: *app_mod.App, rest: []const u8) void {
-    switch (parseLoopCommand(rest)) {
-        .status => {
-            printLoopStatus(app);
-            return;
-        },
-        .off => {
-            stopContinuation(app);
-            return;
-        },
-        .on => |n| {
-            startContinuation(app, n);
-            return;
-        },
-        .invalid => {},
-    }
-    cmd_output.print("usage: /loop [status|on [max-continuations]|off]\n", .{});
-}
-
-fn startContinuation(app: *app_mod.App, n: u32) void {
-    if (app.goal_state.current == null) {
-        cmd_output.print("Set a goal first: /goal set <objective>\n", .{});
-        return;
-    }
-    if (app.goal_state.current.?.status != .active) {
-        cmd_output.print("Goal must be active before loop continuation can start.\n", .{});
-        return;
-    }
-    app.loop_enabled = true;
-    app.loop_remaining = n;
-    printLoopStatus(app);
-}
-
-fn stopContinuation(app: *app_mod.App) void {
-    app.loop_enabled = false;
-    app.loop_remaining = 0;
-    _ = app.cron_registry.stopWakeup();
-    cmd_output.print("Loop continuation stopped.\n", .{});
-}
-
-fn printLoopStatus(app: *const app_mod.App) void {
-    cmd_output.print("Loop continuation: {s}", .{if (app.loop_enabled) "on" else "off"});
-    if (app.loop_enabled) cmd_output.print(" ({d} remaining)", .{app.loop_remaining});
-    if (app.cron_registry.pendingWakeup()) |job| cmd_output.print(" (next wakeup at unix {d})", .{job.next_fire_unix});
-    cmd_output.print("\n", .{});
-    if (app.goal_state.current) |g| {
-        cmd_output.print("Goal status: {s}\n", .{@tagName(g.status)});
-    } else {
-        cmd_output.print("No goal set.\n", .{});
-    }
-}
-
-fn shouldRunLoopContinuation(app: *const app_mod.App, queued_count: usize) bool {
-    if (app.cron_registry.pendingWakeup() != null) return false;
-    const goal_status = if (app.goal_state.current) |g| g.status else null;
-    return shouldRunLoopContinuationInput(.{
-        .loop_enabled = app.loop_enabled,
-        .loop_remaining = app.loop_remaining,
-        .queued_count = queued_count,
-        .goal_status = goal_status,
-        .aborted = app.abort.isAborted(),
-    });
-}
-
-fn runLoopContinuation(host: *const TurnHost) !void {
-    const app = host.app;
-    const allocator = host.allocator;
-    const g = if (app.goal_state.current) |*g| g else return;
-    if (app.loop_remaining > 0) app.loop_remaining -= 1;
-    const prompt = try goal_mod.continuationPrompt(allocator, g);
-    defer allocator.free(prompt);
-    cmd_output.print("\x1b[2m[loop continuation: {d} remaining]\x1b[0m\n", .{app.loop_remaining});
-    try runTurn(host, .macro, prompt);
-    if (app.loop_remaining == 0) {
-        app.loop_enabled = false;
-        cmd_output.print("\x1b[2m[loop continuation stopped: limit reached]\x1b[0m\n", .{});
-    }
-}
+pub const LoopCommand = loop_control.Command;
+pub const parseLoopCommand = loop_control.parse;
 
 pub const LoopGateInput = struct {
     loop_enabled: bool,
@@ -4931,25 +4900,25 @@ pub const LoopGateInput = struct {
     queued_count: usize,
     goal_status: ?goal_mod.Status,
     aborted: bool,
+    wakeup_pending: bool = false,
 };
 
 pub fn shouldRunLoopContinuationInput(input_state: LoopGateInput) bool {
-    if (!input_state.loop_enabled or input_state.loop_remaining == 0) return false;
-    if (input_state.queued_count > 0) return false;
-    const status = input_state.goal_status orelse return false;
-    if (status != .active) return false;
-    if (input_state.aborted) return false;
-    return true;
+    return nextLoopRemainingInput(input_state) != null;
 }
 
-/// The agent loop charged the goal (`App.goal_meter`); a budget it used up
-/// ends `/loop` continuation.
-fn stopLoopIfGoalLimited(app: *app_mod.App) void {
-    const g = app.goal_state.current orelse return;
-    if (g.status != .budget_limited or !app.loop_enabled) return;
-    app.loop_enabled = false;
-    app.loop_remaining = 0;
-    cmd_output.print("\x1b[2m[goal budget reached]\x1b[0m\n", .{});
+fn nextLoopRemainingInput(input_state: LoopGateInput) ?u32 {
+    return (loop_control.Gate{
+        .remaining = if (input_state.loop_enabled) input_state.loop_remaining else 0,
+        .queued_count = input_state.queued_count,
+        .goal_state = if (input_state.goal_status) |status| switch (status) {
+            .active => .active,
+            .budget_limited => .budget_limited,
+            else => .inactive,
+        } else .inactive,
+        .aborted = input_state.aborted,
+        .wakeup_pending = input_state.wakeup_pending,
+    }).nextRemaining();
 }
 
 const EPHEMERAL_SYSTEM = "You answer one request about a conversation that the user quotes. " ++
@@ -5006,38 +4975,36 @@ fn reportEphemeralFailure(app: *app_mod.App, command: []const u8, err: anyerror)
     cmd_output.print("\x1b[31m{s} failed: {s}\x1b[0m\n", .{ command, @errorName(err) });
 }
 
-/// /btw <question>:侧问。看当前对话上下文,但不进主历史。
-fn handleBtw(app: *app_mod.App, allocator: std.mem.Allocator, question: []const u8) !void {
-    if (question.len == 0) {
+fn askSideQuery(host: *const TurnHost, query: side_query.Query) void {
+    const name = switch (query) {
+        .side_question => "/btw",
+        .recap => "/recap",
+    };
+    if (query == .side_question and query.side_question.len == 0) {
         cmd_output.print("usage: /btw <question>\n", .{});
         return;
     }
-    const prompt = try ephemeral_query.buildPrompt(allocator, &app.conversation, .{ .side_question = question });
-    defer allocator.free(prompt);
-
-    const answer = runEphemeral(app, allocator, prompt) catch |err| {
-        reportEphemeralFailure(app, "/btw", err);
+    const gpa = host.allocator;
+    const session = host.frontend.session();
+    var stored = saved_transcript.Snapshot.read(gpa, session.api, session.runtime, session.workspace_root, session.session_id, 1000) catch null;
+    defer if (stored) |*snapshot| snapshot.deinit();
+    const messages: []const saved_transcript.Message = if (stored) |snapshot| snapshot.messages else &.{};
+    const prompt = side_query.buildPrompt(gpa, messages, query) catch |err| {
+        if (err == error.NotEnoughConversation) {
+            cmd_output.print("(not enough conversation to recap)\n", .{});
+        } else cmd_output.print("\x1b[31m{s} failed: {s}\x1b[0m\n", .{ name, @errorName(err) });
         return;
     };
-    defer allocator.free(answer);
-    cmd_output.print("\x1b[2m─── btw ───\x1b[0m\n{s}\n\x1b[2m───────────\x1b[0m\n", .{answer});
-}
-
-/// /recap:一行会话总结(不进历史)。
-fn handleRecap(app: *app_mod.App, allocator: std.mem.Allocator) !void {
-    if (app.conversation.len() < 2) {
-        cmd_output.print("(not enough conversation to recap)\n", .{});
+    defer gpa.free(prompt);
+    const answer = runEphemeral(host.app, gpa, prompt) catch |err| {
+        reportEphemeralFailure(host.app, name, err);
         return;
+    };
+    defer gpa.free(answer);
+    switch (query) {
+        .side_question => cmd_output.print("\x1b[2m─── btw ───\x1b[0m\n{s}\n\x1b[2m───────────\x1b[0m\n", .{answer}),
+        .recap => cmd_output.print("\x1b[36m↻ {s}\x1b[0m\n", .{answer}),
     }
-    const prompt = try ephemeral_query.buildPrompt(allocator, &app.conversation, .recap);
-    defer allocator.free(prompt);
-
-    const recap = runEphemeral(app, allocator, prompt) catch |err| {
-        reportEphemeralFailure(app, "/recap", err);
-        return;
-    };
-    defer allocator.free(recap);
-    cmd_output.print("\x1b[36m↻ {s}\x1b[0m\n", .{std.mem.trim(u8, recap, " \n")});
 }
 
 /// Render a `/command` report to the terminal. The report itself is written
@@ -5058,25 +5025,21 @@ fn modeName(m: types_mod.PermissionMode) []const u8 {
     return @import("../permission_names.zig").canonicalName(m);
 }
 
-fn handleModeCmd(svc: *session_service.SessionService, name: []const u8) void {
-    const outcome = if (name.len == 0)
-        svc.showPermMode()
-    else if (@import("../permission_names.zig").parseName(name)) |mode|
-        svc.setPermMode(mode)
-    else {
+fn handleModeCmd(svc: *session_service.SessionService, mode: *AbiMode, name: []const u8) void {
+    const current = AbiMode.read(mode);
+    if (name.len == 0) return cmd_output.print("permission mode: {s}\n", .{modeName(current)});
+    const target = @import("../permission_names.zig").parseName(name) orelse {
         cmd_output.print("unknown mode (try: default, acceptEdits, auto, dontAsk, bypassPermissions)\n", .{});
         return;
     };
-    switch (outcome.data) {
-        .mode => |mode| if (outcome.kind == .noop)
-            cmd_output.print("permission mode: {s}\n", .{modeName(mode)})
-        else
-            cmd_output.print("permission mode → {s}\n", .{modeName(mode)}),
-        else => {
-            var buf: [128]u8 = undefined;
-            cmd_output.print("{s}\n", .{outcome.render(&buf)});
-        },
+    if (svc.checkPermMode(target)) |refusal| {
+        var buf: [128]u8 = undefined;
+        cmd_output.print("{s}\n", .{refusal.render(&buf)});
+        return;
     }
+    if (target == current) return cmd_output.print("permission mode: {s}\n", .{modeName(current)});
+    mode.set(target);
+    cmd_output.print("permission mode → {s}\n", .{modeName(AbiMode.read(mode))});
 }
 
 /// `/help` as text (non-interactive sessions, and the source the dialog's
@@ -5370,16 +5333,16 @@ fn oneLine(buf: []u8, text: []const u8) []const u8 {
 /// /mcp:每个配置来源里的 MCP server 及其启动结果(已连接/失败原因/协议版本/工具数/日志),
 /// 待批准的项目级 server、被禁用的名字与配置问题。失败必须可见——启动期只打 warn 日志
 /// 而默认日志级别看不到,这里是用户唯一的排查入口。
-fn handleMcp(app: *app_mod.App) !void {
+fn handleMcp(host: *const TurnHost) void {
+    const app = host.app;
     app.mcp_status.acknowledged.store(true, .release);
-    // Every server has reported: register them now (this thread, no Run in
-    // flight), so the report below has their tool counts.
-    if (app.startupSettled()) app.publishMcpServers() catch |err| {
-        cmd_output.print("{s}MCP tools could not be registered: {s}{s}\n", .{ session_theme.theme.danger, @errorName(err), session_theme.theme.reset });
+    var status = host.mcp.read(host.allocator) catch |err| {
+        cmd_output.print("{s}MCP status is unavailable: {s}{s}\n", .{ session_theme.theme.danger, @errorName(err), session_theme.theme.reset });
+        return;
     };
-    if (app.mcpStartupInFlight()) |startup| return printMcpConnecting(app, startup);
-    const report = app.mcp_report;
-    if (report.servers.len == 0 and report.pending.len == 0 and report.problems.len == 0) {
+    defer status.deinit();
+    const configured = status.configured;
+    if (configured.servers.len == 0 and configured.pending.len == 0 and configured.problems.len == 0) {
         cmd_output.print(
             \\MCP servers: (none configured)
             \\
@@ -5391,53 +5354,27 @@ fn handleMcp(app: *app_mod.App) !void {
         , .{app.stateRoot()});
         return;
     }
-    cmd_output.print("MCP servers ({d}):\n", .{report.servers.len});
-    for (report.servers) |server| printMcpServer(app, server);
-    for (report.pending) |pending| {
-        switch (pending.reason) {
-            .needs_approval => cmd_output.print("  \x1b[33m○\x1b[0m \x1b[36m{s}\x1b[0m  awaiting approval (project {s}); add \"{s}\" to \"enabledMcpjsonServers\" in {s}/config.json\n", .{
-                pending.name, pending.origin_path, pending.name, app.stateRoot(),
-            }),
-            .rejected => cmd_output.print("  \x1b[2m○ {s}  rejected (disabledMcpjsonServers)\x1b[0m\n", .{pending.name}),
-        }
-    }
-    for (report.disabled) |name| cmd_output.print("  \x1b[2m○ {s}  disabled\x1b[0m\n", .{name});
-    for (report.problems) |problem| {
-        cmd_output.print("  \x1b[33m!\x1b[0m {s}{s}{s}: {s}\n", .{
-            problem.origin_path,
-            if (problem.server.len != 0) " / " else "",
-            problem.server,
+    const connecting = if (configured.state == .connecting) ", connecting" else "";
+    cmd_output.print("MCP servers ({d}){s}:\n", .{ configured.servers.len, connecting });
+    for (configured.servers) |server| printMcpServer(server);
+    for (configured.pending) |pending| cmd_output.print("  \x1b[33m○\x1b[0m \x1b[36m{s}\x1b[0m  {s}\n", .{ pending.name, pending.reason });
+    for (configured.problems) |problem| {
+        cmd_output.print("  \x1b[33m!\x1b[0m {s}{s}{s}\n", .{
+            if (problem.server) |name| name else "",
+            if (problem.server != null) ": " else "",
             problem.message,
         });
     }
 }
 
-fn printMcpServer(app: *const app_mod.App, server: app_mod.McpServerStatus) void {
+fn printMcpServer(server: mcp_status.Server) void {
+    const detail = server.detail orelse "";
     switch (server.state) {
-        .connected => cmd_output.print("  \x1b[32m●\x1b[0m \x1b[36m{s}\x1b[0m  {d} tools as mcp__{s}__*  \x1b[2m(MCP {s}; {s})\x1b[0m\n", .{
-            server.name, server.tool_count, server.name, server.protocol, server.origin.label(),
-        }),
-        .failed => cmd_output.print("  \x1b[31m✗\x1b[0m \x1b[36m{s}\x1b[0m  {s}  \x1b[2m({s})\x1b[0m\n", .{
-            server.name, server.detail, server.origin.label(),
-        }),
-        .needs_auth => cmd_output.print("  \x1b[33m!\x1b[0m \x1b[36m{s}\x1b[0m  needs authentication: {s}  \x1b[2m({s})\x1b[0m\n", .{
-            server.name, server.detail, server.origin.label(),
-        }),
-        .connecting => cmd_output.print("  \x1b[2m◌\x1b[0m \x1b[36m{s}\x1b[0m  connecting…  \x1b[2m({s})\x1b[0m\n", .{
-            server.name, server.origin.label(),
-        }),
-        .not_loaded => cmd_output.print("  \x1b[33m○\x1b[0m \x1b[36m{s}\x1b[0m  {s}  \x1b[2m({s})\x1b[0m\n", .{
-            server.name, server.detail, server.origin.label(),
-        }),
-    }
-    cmd_output.print("      \x1b[2m{s}{s}{s}\x1b[0m\n", .{
-        server.origin_path,
-        if (server.log_path.len != 0) "  log: " else "",
-        server.log_path,
-    });
-    for (app.mcp_sessions.items) |entry| {
-        if (std.mem.eql(u8, entry.name, server.name) and entry.client.tools_changed.load(.acquire))
-            cmd_output.print("      \x1b[33mthe server changed its tools; the new list is loaded before the next request\x1b[0m\n", .{});
+        .connected => cmd_output.print("  \x1b[32m●\x1b[0m \x1b[36m{s}\x1b[0m  {d} tools as mcp__{s}__*  \x1b[2m({s})\x1b[0m\n", .{ server.name, server.tool_count, server.name, server.origin }),
+        .failed => cmd_output.print("  \x1b[31m✗\x1b[0m \x1b[36m{s}\x1b[0m  {s}  \x1b[2m({s})\x1b[0m\n", .{ server.name, detail, server.origin }),
+        .needs_auth => cmd_output.print("  \x1b[33m!\x1b[0m \x1b[36m{s}\x1b[0m  needs authentication: {s}  \x1b[2m({s})\x1b[0m\n", .{ server.name, detail, server.origin }),
+        .connecting => cmd_output.print("  \x1b[2m◌\x1b[0m \x1b[36m{s}\x1b[0m  connecting…  \x1b[2m({s})\x1b[0m\n", .{ server.name, server.origin }),
+        .not_loaded => cmd_output.print("  \x1b[33m○\x1b[0m \x1b[36m{s}\x1b[0m  {s}  \x1b[2m({s})\x1b[0m\n", .{ server.name, detail, server.origin }),
     }
 }
 
@@ -5451,78 +5388,16 @@ fn parseMcpReconnect(rest: []const u8) ?app_mod.McpReconnectTarget {
 }
 
 fn handleMcpReconnect(host: *const TurnHost, target: app_mod.McpReconnectTarget) !void {
-    const app = host.app;
-    if (!try awaitMcpServers(host)) return;
-    const begun = app.beginMcpReconnect(target) catch |err| {
-        switch (err) {
-            error.McpDisabled => cmd_output.print("MCP servers are off in this session.\n", .{}),
-            error.McpStartupInProgress => cmd_output.print("MCP servers are still connecting (see /mcp).\n", .{}),
-            error.OutOfMemory => return error.OutOfMemory,
-        }
+    const server: ?[]const u8 = switch (target) {
+        .unconnected => null,
+        .server => |name| name,
+    };
+    host.mcp.connect(host.allocator, server) catch |err| {
+        const why = host.mcp.lastRefusal();
+        cmd_output.print("{s}MCP reconnect failed: {s}{s}\n", .{ session_theme.theme.danger, if (why.len > 0) why else @errorName(err), session_theme.theme.reset });
         return;
     };
-    switch (begun) {
-        .all_connected => {
-            app.mcp_status.acknowledged.store(true, .release);
-            if (app.mcp_report.servers.len == 0)
-                cmd_output.print("No MCP servers configured (see /mcp; `{s} mcp add` adds one).\n", .{app.commandName()})
-            else
-                cmd_output.print("Every configured MCP server is connected; `/mcp reconnect <server>` restarts one.\n", .{});
-        },
-        .not_configured => |reason| {
-            const name = target.server;
-            switch (reason) {
-                .unknown => cmd_output.print("No MCP server named '{s}' is configured (see /mcp; `{s} mcp add` adds one).\n", .{ name, app.commandName() }),
-                .awaiting_approval => cmd_output.print("'{s}' is a project server awaiting approval; add \"{s}\" to \"enabledMcpjsonServers\" in {s}/config.json, then reconnect.\n", .{ name, name, app.stateRoot() }),
-                .rejected => cmd_output.print("'{s}' is rejected by disabledMcpjsonServers.\n", .{name}),
-                .disabled => cmd_output.print("'{s}' is disabled in the MCP configuration.\n", .{name}),
-            }
-        },
-        .connecting => |names| {
-            if (!try awaitMcpConnects(host, .reconnect)) return;
-            app.mcp_status.acknowledged.store(true, .release);
-            cmd_output.print("Reconnected {d} MCP {s}:\n", .{ names.len, if (names.len == 1) "server" else "servers" });
-            for (names) |name| {
-                for (app.mcp_report.servers) |server| {
-                    if (std.mem.eql(u8, server.name, name)) printMcpServer(app, server);
-                }
-            }
-        },
-    }
-}
-
-/// `/mcp` while the servers are still connecting: each one's state so far.
-/// A connected server's tools are registered when the first message is
-/// sent (or `/mcp` runs again after every server has reported).
-fn printMcpConnecting(app: *const app_mod.App, startup: *const @import("metacodes-runner").app.mcp_startup.Startup) void {
-    const failure_detail = @import("metacodes-runner").app.mcp_startup.failureDetail;
-    const now = util_time.nowMs();
-    cmd_output.print("MCP servers ({d}), connecting:\n", .{startup.jobs.len});
-    for (startup.jobs) |*job| {
-        const name = job.server.name;
-        const origin = job.server.origin.label();
-        if (!job.isSettled()) {
-            cmd_output.print("  \x1b[2m◌\x1b[0m \x1b[36m{s}\x1b[0m  connecting… {d}s  \x1b[2m({s})\x1b[0m\n", .{
-                name, @divTrunc(@max(now - job.started_ms, 0), 1000), origin,
-            });
-            continue;
-        }
-        switch (job.result) {
-            .pending => {},
-            .kept => for (app.mcp_report.servers) |server| {
-                if (std.mem.eql(u8, server.name, name)) printMcpServer(app, server);
-            },
-            .connected => cmd_output.print("  \x1b[32m●\x1b[0m \x1b[36m{s}\x1b[0m  connected; its tools load with your first message  \x1b[2m({s})\x1b[0m\n", .{ name, origin }),
-            .failed => |err| if (err == error.McpAuthRequired)
-                cmd_output.print("  \x1b[33m!\x1b[0m \x1b[36m{s}\x1b[0m  needs authentication: {s}  \x1b[2m({s})\x1b[0m\n", .{ name, failure_detail(err, job), origin })
-            else
-                cmd_output.print("  \x1b[31m✗\x1b[0m \x1b[36m{s}\x1b[0m  {s}  \x1b[2m({s})\x1b[0m\n", .{ name, failure_detail(err, job), origin }),
-        }
-    }
-    for (startup.pending) |pending| if (pending.reason == .needs_approval)
-        cmd_output.print("  \x1b[33m○\x1b[0m \x1b[36m{s}\x1b[0m  awaiting approval (project {s}); add \"{s}\" to \"enabledMcpjsonServers\" in {s}/config.json\n", .{
-            pending.name, pending.origin_path, pending.name, app.stateRoot(),
-        });
+    handleMcp(host);
 }
 
 /// /agents:列出已加载的 subagent 定义(builtin / personal / project / plugin),缺 `description`
@@ -6066,123 +5941,57 @@ const StartupSuggestionGit = struct {
     }
 };
 
-/// 取终端行数(失败回退 24)。
-fn termRows() usize {
-    if (platform_term.windowSize(1)) |sz| {
-        if (sz.rows > 0) return sz.rows;
-    }
-    return 24;
-}
-
 /// Ctrl+G:把当前 buffer 写临时文件,开 $VISUAL/$EDITOR 编辑,读回。
 /// 实现移到 input.externalEdit(与 AskUserQuestion preview note 共用),此处转发。
 fn externalEdit(allocator: std.mem.Allocator, current: []const u8) ![]u8 {
     return input.externalEdit(allocator, current);
 }
 
-/// 杀所有 running 后台任务,返回杀掉的数量。
-/// 停止选中 agent(registry.kill)。region.ui.phase.input.interaction.agents.sel 是 1-based agent index。
-fn stopSelectedAgent(app: *app_mod.App, region: *render_region_mod.RenderRegion) !void {
-    const reg = app.agentJobsPtr() orelse return;
-    const sel = region.ui.phase.input.interaction.agents.sel;
-    if (sel == 0) return;
-    const allocator = app.allocator;
-    // The switcher lists `agentJobScope()`, so stopping by its index must use
-    // the same scope: a main session handed off with Ctrl+B is stoppable here.
-    const scope = app.agentJobScope();
-    const snaps = reg.snapshotJobsInScope(allocator, scope) catch return;
-    defer agent_job_registry_mod.AgentJobRegistry.freeSnapshots(allocator, snaps);
-    if (sel - 1 >= snaps.len) return;
-    if (snaps[sel - 1].foreground) {
-        reg.abortInScope(snaps[sel - 1].id, scope) catch {};
-    } else {
-        reg.killInScope(snaps[sel - 1].id, scope) catch {};
-    }
-    cmd_output.print("\r\x1b[2K\x1b[33m[stopped agent {s}]\x1b[0m\n", .{snaps[sel - 1].desc});
+fn fixtureJob(description: []const u8, tool_calls: u32, tokens: u64, tool: []const u8, tool_input: []const u8, status: @FieldType(abi_panels.Job, "status")) abi_panels.Job {
+    return .{
+        .kind = "agent",
+        .id = "",
+        .status = status,
+        .description = description,
+        .agent_type = "Explore",
+        .foreground = true,
+        .turns = 0,
+        .tool_calls = tool_calls,
+        .tokens = tokens,
+        .started_ms = util_time.nowMs(),
+        .current_tool = tool,
+        .current_tool_input = tool_input,
+    };
 }
 
-fn printTaskList(app: *app_mod.App) void {
-    const tasks = app.tasks.tasks.items;
-    cmd_output.print("\r\x1b[2K", .{}); // 清当前行
-    if (tasks.len == 0) {
-        cmd_output.print("\x1b[2m(no tasks)\x1b[0m\n", .{});
-    } else {
-        cmd_output.print("\x1b[1mTasks ({d}):\x1b[0m\n", .{tasks.len});
-        var shown: usize = 0;
-        for (tasks) |t| {
-            if (t.status == .deleted) continue;
-            if (shown >= 5) {
-                cmd_output.print("  \x1b[2m... more\x1b[0m\n", .{});
-                break;
-            }
-            const icon = switch (t.status) {
-                .pending => "\x1b[90m○\x1b[0m", // 灰圈
-                .in_progress => "\x1b[33m◐\x1b[0m", // 黄半
-                .completed => "\x1b[32m✓\x1b[0m", // 绿勾:完成
-                .deleted => unreachable,
-            };
-            cmd_output.print("  {s} {s}\n", .{ icon, t.subject });
-            shown += 1;
-        }
-    }
-
-    // 后台 subagent jobs(独立于 todo 任务):running/done/failed/killed。
-    if (app.agent_jobs) |*reg| {
-        const snaps = reg.snapshotJobsInScope(app.allocator, app.agentJobScope()) catch return;
-        defer @import("metacodes-internal").core.agent_job_registry.AgentJobRegistry.freeSnapshots(app.allocator, snaps);
-        if (snaps.len == 0) return;
-        cmd_output.print("\x1b[1mSubagents ({d}):\x1b[0m\n", .{snaps.len});
-        for (snaps) |s| {
-            const icon = switch (s.status) {
-                .running => "\x1b[33m◐\x1b[0m", // 黄半:跑
-                .done => "\x1b[32m●\x1b[0m", // 绿实:完成
-                .failed => "\x1b[31m✗\x1b[0m", // 红叉:失败
-                .killed => "\x1b[90m○\x1b[0m", // 灰:终止
-            };
-            const label = if (s.desc.len > 0) s.desc else s.id;
-            cmd_output.print("  {s} {s} \x1b[2m({d} turns, {d} tool calls)\x1b[0m\n", .{ icon, label, s.turns, s.tool_calls });
-        }
-    }
+fn stopSelectedAgent(app: *app_mod.App, region: *render_region_mod.RenderRegion) !void {
+    const sel = region.ui.phase.input.interaction.agents.sel;
+    if (sel == 0) return;
+    const description = region.stopAgent(app.allocator, sel - 1) orelse return;
+    defer app.allocator.free(description);
+    cmd_output.print("\r\x1b[2K\x1b[33m[stopped agent {s}]\x1b[0m\n", .{description});
 }
 
 /// ! shell mode:执行 shell 命令,实时输出 + 加入对话上下文(不经模型审批/解释)。
-fn handleShellMode(app: *app_mod.App, allocator: std.mem.Allocator, command: []const u8) !void {
+fn handleShellMode(session: *abi_session.Session, allocator: std.mem.Allocator, command: []const u8) !void {
     if (command.len == 0) return;
-    // U11:业务核(Bash execute + 输出进对话上下文)经 SessionService.shellExec
-    // (用户显式 ! = 授权;web/daemon 同源),stdout/stderr 渲染留此。
-    var svc = session_service.SessionService.init(app);
-    const result = svc.shellExec(allocator, command) catch |err| {
-        cmd_output.print("\x1b[31m! error: {s}\x1b[0m\n", .{@errorName(err)});
+    session.forgetRefusal();
+    const response = session.runShell(allocator, command) catch |err| {
+        const why = session.lastRefusal();
+        cmd_output.print("\x1b[31m! error: {s}\x1b[0m\n", .{if (why.len > 0) why else foreground.failureText(err)});
         return;
     };
-    defer allocator.free(result);
-
-    // 显示 stdout/stderr(与回放的会话同一份排版,见 cmd_output.shellOutputText)。
-    const text = try cmd_output.shellOutputText(allocator, session_theme.theme.dim, session_theme.theme.reset, result);
+    defer allocator.free(response);
+    const parsed = std.json.parseFromSlice(struct { result: []const u8 }, allocator, response, .{ .ignore_unknown_fields = true }) catch {
+        cmd_output.print("\x1b[31m! error: InvalidResponse\x1b[0m\n", .{});
+        return;
+    };
+    defer parsed.deinit();
+    const text = try cmd_output.shellOutputText(allocator, session_theme.theme.dim, session_theme.theme.reset, parsed.value.result);
     defer allocator.free(text);
     cmd_output.print("{s}", .{text});
 }
 
-/// 检查到期 cron,逐个把其 prompt 作为 user message 注入并跑一轮 agent_loop。
-fn fireDueCrons(host: *const TurnHost) !void {
-    const app = host.app;
-    const allocator = host.allocator;
-    // Without a model a due prompt stays due (#484).
-    if (app.unbound() != null) return;
-    const due = app.cron_registry.collectDue(allocator, std.math.maxInt(usize)) catch return;
-    defer {
-        for (due) |p| allocator.free(p);
-        allocator.free(due);
-    }
-    for (due) |prompt| {
-        cmd_output.print("\x1b[2m[cron fired]\x1b[0m {s}\n", .{prompt});
-        try app.conversation.appendText(.user, prompt);
-        try runTurn(host, .macro, null);
-    }
-}
-
-/// An interrupted turn, as Claude Code marks it: `⎿  Interrupted · What
-/// should metacodes do instead?`, dim.
 fn printInterrupted() void {
     const th = session_theme.theme;
     cmd_output.print("  {s}{s}  Interrupted · What should metacodes do instead?{s}\n", .{ th.dim, th.gutter, th.reset });
@@ -6191,7 +6000,7 @@ fn printInterrupted() void {
 /// /resume：rest == "" 时列出最近 session；rest 是 session id 时加载。
 /// Returns what a load restored, for the caller to report (and redraw); null
 /// after a listing or a failure, which it reports itself.
-fn handleResume(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !?app_mod.App.ResumedConversation {
+fn handleResume(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8, frontend: *foreground.Frontend, start: *const AbiStart) !?app_mod.App.ResumedConversation {
     const state_dir = app.stateRoot();
     if (state_dir.len == 0) {
         cmd_output.print("no state root (HOME not set)\n", .{});
@@ -6263,76 +6072,32 @@ fn handleResume(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u
         return null;
     };
 
-    // 事务性加载：先在临时 conversation 加载，成功后才 atomic 切换。
-    // 失败时保持原 conversation 和 writer 不变，用户下次输入仍写到原 session。
-    var staged = Conversation.init(app.allocator);
-    // ownership 转移标志：true 时下面的 errdefer 不释放（已交给 app.conversation）。
-    // 不用 errdefer staged.deinit() 是因为 Zig 的 errdefer 无法 cancel；
-    // 在 ownership 转移后若后续 error，errdefer 会 double-free。
-    var staged_owned_here = true;
-    errdefer if (staged_owned_here) staged.deinit();
-
-    transcript_mod.loadTranscript(&staged, path, allocator) catch |err| {
-        // loadTranscript 是原子的,失败时 staged 为空。
-        cmd_output.print("load failed: {s} (session state unchanged)\n", .{resumeLoadFailure(err)});
-        staged.deinit();
-        staged_owned_here = false;
+    _ = path;
+    const config = start.config(app, .{ .saved = target_sid.asSlice() }) catch {
+        cmd_output.print("load failed: this route's authentication setting is too long to pass to the session (session state unchanged)\n", .{});
         return null;
     };
-
-    // 预构造新 writer（dup 可能 OOM，放在切换之前）
-    const dir_owned = try app.allocator.dupe(u8, path);
-    errdefer app.allocator.free(dir_owned);
-    const new_writer = transcript_mod.Writer.openExisting(
-        app.allocator,
-        dir_owned,
-        app.activeModel(),
-        staged.len(),
-    );
-
-    // 到这里所有操作已经成功：真正 atomic 切换。
-    // R2/F2:先清 active skill——必须在 session_id 切走**之前**(clearActiveSkill 按当前
-    // id 注销 skill_runtime 的 ExecutionState;晚清会用新 id 注销不到旧态 → 泄漏),且
-    // 不清则 resumed 会话的下一次 run(如紧跟的 /retry)会带着上一会话的 skill 工具面。
-    app.clearActiveSkill();
-    app.conversation.deinit();
-    app.conversation = staged;
-    staged_owned_here = false; // ownership 已转移给 app.conversation
-    if (app.transcript_writer) |*w| w.deinit();
-    app.transcript_writer = new_writer;
-    app.publishSessionDir();
-    app.loadGoalFromSessionDir(path);
-    // 账本是**本 session 的**文件修改记录。会话身份在下面被切走,留着被放弃会话的条目
-    // 会把它们误报成 resumed session 的改动。
-    app.file_change_journal.reset();
-
-    // #16:切换会话身份——路由键(permission_ctx.session)与 transcript 落点必须一致。resume 前
-    // app.session_id 是启动时 gen 的旧 id,writer 已指向 resumed 目录,但 session_id 没变 → 后续
-    // agent_loop 的 Options.session / 权限对话框路由仍用旧 id(漂移)。同步切到 resumed session id。
-    // A team is live process state, not part of the transcript. Drop
-    // the old roster before changing identity so `/resume` cannot
-    // leave an old worker, inbox, or worktree visible to the new run.
-    if (!std.mem.eql(u8, app.session_id.asSlice(), target_sid.asSlice())) {
-        app.resetSessionToolState();
-        if (app.swarm.hasTeam()) app.swarm.detachTeam();
-    }
-    app.session_id = target_sid;
-    app.permission_ctx.session = target_sid; // 权限对话框路由到本会话视图(M5/M6)
-    app.swarm.session = target_sid;
-    // The resumed conversation did not hand anything to the background; the
-    // jobs earlier foregrounds handed off keep their own sessions (#219).
-    app.handed_off_sessions.clearRetainingCapacity();
-
-    // issue #16:恢复本 session 自己的路由选择。它比 global 窄,所以赢——resume
-    // 回来的会话应该继续用它当时那条路由,而不是这期间变成 global 的那条。
-    // 选择存在但已解析不出来时明说,绝不静默换成别家 provider。
-    return .{ .messages = app.conversation.len(), .route = app.restoreSessionRoute() };
+    frontend.replace(config) catch {
+        cmd_output.print("load failed: {s} (session state unchanged)\n", .{frontend.lastFailure()});
+        return null;
+    };
+    followForeground(app, frontend);
+    return .{ .messages = frontend.session().message_count, .route = app.restoreSessionRoute() };
 }
 
 /// The resumed conversation in the scrollback (`replay.zig`); a failure to
 /// lay it out leaves a dim line instead, the session itself is loaded.
-fn replayConversation(app: *app_mod.App, allocator: std.mem.Allocator, region: *render_region_mod.RenderRegion) void {
-    replay.replay(allocator, .{ .region = region, .theme = &session_theme.theme, .verbose = app.config.verbose }, &app.conversation) catch |err| {
+fn replayConversation(app: *app_mod.App, allocator: std.mem.Allocator, region: *render_region_mod.RenderRegion, session_id: []const u8) void {
+    const kernel = kernel_runtime.started() orelse {
+        cmd_output.print("{s}(conversation not shown: kernel unavailable){s}\n", .{ session_theme.theme.dim, session_theme.theme.reset });
+        return;
+    };
+    var snapshot = saved_transcript.Snapshot.read(allocator, kernel.api, kernel.runtime, app.cwdAbs(), session_id, 1000) catch |err| {
+        cmd_output.print("{s}(conversation not shown: {s}){s}\n", .{ session_theme.theme.dim, @errorName(err), session_theme.theme.reset });
+        return;
+    };
+    defer snapshot.deinit();
+    replay.replayStored(allocator, .{ .region = region, .theme = &session_theme.theme, .verbose = app.config.verbose }, &snapshot) catch |err| {
         cmd_output.print("{s}(conversation not shown: {s}){s}\n", .{ session_theme.theme.dim, @errorName(err), session_theme.theme.reset });
     };
 }
@@ -6365,13 +6130,18 @@ fn printResumed(app: *const app_mod.App, resumed: app_mod.App.ResumedConversatio
 /// Claude Code's exit hint, dim, after an interactive session: the command
 /// that reopens it. Only for a session whose transcript is on disk; one that
 /// never persisted a turn has nothing to resume.
-fn printResumeHint(app: *app_mod.App) void {
-    if (!app.hasPersistedTranscript()) return;
+fn printResumeHint(app: *app_mod.App, frontend: *foreground.Frontend) void {
+    const session = frontend.session();
+    const dir = session.sessionDirectory() catch return;
+    defer session.gpa.free(dir);
+    var path_buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const transcript = std.fmt.bufPrintZ(&path_buffer, "{s}/transcript.jsonl", .{dir}) catch return;
+    if (!pfs.exists(transcript.ptr)) return;
     // `--state-dir` is per invocation; the command must name the same root.
     const state_dir: ?[]const u8 = if (app.config.state_dir != null) app.stateRoot() else null;
     var buffer: [std.fs.max_path_bytes * 2 + 256]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
-    writeResumeHint(&writer, session_theme.theme, app.session_id.asSlice(), state_dir) catch return;
+    writeResumeHint(&writer, session_theme.theme, session.session_id, state_dir) catch return;
     std.debug.print("{s}", .{writer.buffered()});
 }
 
@@ -6602,132 +6372,4 @@ test "vim INSERT mode dispatches every key but its Esc; NORMAL mode runs vim's k
     for ([_]input.Key{ .ctrl_c, .ctrl_d, .shift_tab, .ctrl_o, .ctrl_r, .ctrl_t, .ctrl_g, .ctrl_x, .ctrl_k, .ctrl_l, .tab, .backspace, .shift_enter, .paste_begin }) |key| {
         try std.testing.expect(vimRoute(.normal, key, false) == .dispatch);
     }
-}
-
-test "L2 #16: /resume 切 app.session_id + permission_ctx.session(路由键随会话)" {
-    const a = std.testing.allocator;
-    const ppaths = @import("platform").paths;
-    var home_buf: [512]u8 = undefined;
-    const home = util_fs.testing.perPidDir(&home_buf, "cc-zig-resume-l2-16");
-    _ = pfs.mkdir(home.ptr, 0o755);
-    defer util_fs.testing.rmrfBestEffort(home);
-    // App.init 无显式状态根时取 $HOME/.metacodes;setEnv HOME 后 defer 还原,免污染同 binary 其它测试(单线程顺序跑)。
-    const old_home = std.c.getenv("HOME");
-    ppaths.setEnv("HOME", home.ptr);
-    defer if (old_home) |h| ppaths.setEnv("HOME", h) else ppaths.unsetEnv("HOME");
-    ppaths.setEnv("METACODES_NO_PROBE", "1"); // 跳过 App.init 的终端背景 probe
-
-    // App 用独立 arena(App 是 arena 生命周期设计,避免 testing.allocator 噪声);测试自身用 a。
-    var app_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer app_arena.deinit();
-    var io_rt = @import("platform").signal.threadedIo(a, .{});
-    defer io_rt.deinit();
-    const cfg = types_mod.Config{ .model = "claude-sonnet-4-20250514" };
-    const app = try app_mod.App.init(app_arena.allocator(), io_rt.io(), cfg, "test-key");
-    defer app.deinit();
-    const old_id = app.session_id; // 启动时 gen 的旧 id
-
-    // 造一个磁盘 session(与 handleResume 的 getCwd()+app.stateRoot() 对齐 → listSessions 能找到)。
-    const cwd = try util_fs.getCwd(a);
-    defer a.free(cwd);
-    var conv = Conversation.init(a);
-    defer conv.deinit();
-    try conv.appendText(.user, "resume me");
-    const sid = transcript_mod.genSessionId();
-    var w = try transcript_mod.Writer.init(a, cwd, .{ .path = app.stateRoot() }, "claude-sonnet-4-20250514", sid);
-    w.flush(&conv);
-    w.deinit();
-
-    // #219: a Ctrl+B hand-off before the resume. The resumed conversation is
-    // not the successor of the handed-off one, so it must not show its job.
-    try app.prepareHandOff();
-    app.completeHandOff();
-    try std.testing.expect(app.agentJobScope().contains(old_id));
-
-    // resume by id → 修复前 app.session_id 仍是 old_id(漂移);修复后切到 sid。
-    // 传 app.allocator(生产同款:staged conversation 用 app.allocator,loadTranscript 须同源,否则
-    // conversation 消息块 alloc/free 跨 allocator 泄漏)。
-    const resumed = (try handleResume(app, app_arena.allocator(), sid.asSlice())).?;
-    try std.testing.expectEqual(app.conversation.len(), resumed.messages); // 报告的就是加载进来的
-    try std.testing.expect(!std.mem.eql(u8, &old_id.bytes, &app.session_id.bytes)); // 变了
-    try std.testing.expectEqualStrings(sid.asSlice(), app.session_id.asSlice()); // 切到 resumed
-    try std.testing.expectEqualStrings(sid.asSlice(), app.permission_ctx.session.asSlice()); // 路由键同步
-    try std.testing.expectEqualStrings(app.activeModel(), app.transcript_writer.?.model);
-    try std.testing.expect(!app.agentJobScope().contains(old_id));
-}
-
-const LeadInboxFixture = struct {
-    home_buf: [256]u8 = undefined,
-    home: []const u8 = "",
-    swarm: @import("metacodes-internal").swarm.context.SwarmContext = undefined,
-    lease: @import("metacodes-internal").core.session_id.SessionId = undefined,
-
-    fn init(self: *LeadInboxFixture) !void {
-        const internal = @import("metacodes-internal");
-        const a = testing.allocator;
-        self.home = @import("metacodes-base").util.fs.testing.uniqueDir(&self.home_buf, "cc-zig-lead-wake");
-        try @import("metacodes-base").util.fs.mkdirParents(self.home);
-        self.swarm = .{ .allocator = a, .state_root = self.home, .api_key = "k", .model = "m" };
-        const ctx = internal.tools.context.ToolContext{ .allocator = a, .swarm = &self.swarm };
-        a.free(try internal.swarm.tools.executeTeamCreate(&ctx, "{\"name\":\"proj\"}"));
-        var cfg_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const cfg_path = self.swarm.configPath(&cfg_buf);
-        var seeded = internal.swarm.team.load(a, cfg_path) orelse return error.NoTeamConfig;
-        defer seeded.deinit();
-        self.lease = internal.core.session_id.gen();
-        try seeded.addMember(.{
-            .agent_id = "bob@proj",
-            .name = "bob",
-            .cwd = "/tmp",
-            .session_id = self.swarm.session.asSlice(),
-            .lease_id = self.lease.asSlice(),
-        });
-        try internal.swarm.team.save(a, &seeded, cfg_path);
-    }
-
-    fn deinit(self: *LeadInboxFixture) void {
-        self.swarm.deinit();
-        @import("metacodes-base").util.fs.testing.rmrfBestEffort(self.home);
-    }
-
-    fn deliver(self: *LeadInboxFixture, text: []const u8) !void {
-        var inbox_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const inbox = @import("metacodes-internal").swarm.team.inboxPath(self.home, "proj", "team-lead", &inbox_buf);
-        try @import("metacodes-internal").swarm.mailbox.deliverWithIdentity(testing.allocator, inbox, "bob", text, null, null, self.swarm.session.asSlice(), self.lease.asSlice());
-    }
-
-    fn unread(self: *LeadInboxFixture) !usize {
-        var inbox_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const inbox = @import("metacodes-internal").swarm.team.inboxPath(self.home, "proj", "team-lead", &inbox_buf);
-        var list = try @import("metacodes-internal").swarm.mailbox.readUnread(testing.allocator, inbox);
-        defer list.deinit();
-        return list.items.items.len;
-    }
-};
-
-test "an idle prompt takes a teammate's report from the lead inbox; a prompt being typed in leaves it there" {
-    var fx: LeadInboxFixture = .{};
-    try fx.init();
-    defer fx.deinit();
-    try fx.deliver("here is my result");
-
-    try testing.expect(idleLeadReport(testing.allocator, &fx.swarm, false) == null);
-    try testing.expectEqual(@as(usize, 1), try fx.unread());
-
-    const report = idleLeadReport(testing.allocator, &fx.swarm, true) orelse return error.NoReport;
-    defer testing.allocator.free(report);
-    try testing.expect(std.mem.indexOf(u8, report, "here is my result") != null);
-    try testing.expectEqual(@as(usize, 0), try fx.unread());
-    try testing.expect(idleLeadReport(testing.allocator, &fx.swarm, true) == null);
-}
-
-test "a protocol message left unread in the lead inbox does not wake the idle prompt" {
-    var fx: LeadInboxFixture = .{};
-    try fx.init();
-    defer fx.deinit();
-    try fx.deliver("{\"type\":\"permission_request\",\"request_id\":\"r1\"}");
-
-    try testing.expect(idleLeadReport(testing.allocator, &fx.swarm, true) == null);
-    try testing.expect(idleLeadReport(testing.allocator, &fx.swarm, true) == null);
-    try testing.expectEqual(@as(usize, 1), try fx.unread());
 }

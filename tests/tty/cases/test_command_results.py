@@ -150,3 +150,178 @@ def test_clear_restarts_the_screen_at_the_banner(bin_path):
     if banner is None or echo is None or echo < banner:
         a._fail("/clear should redraw the banner with the command under it")
     a.assert_box_present()
+
+
+def test_btw_answers_from_the_saved_conversation_without_adding_to_it(bin_path):
+    from slow_mock_server import SlowMockServer, text_turn
+    with SlowMockServer([text_turn("FIRST-ANSWER"), text_turn("SIDE-ANSWER"), text_turn("NEXT-ANSWER")]) as srv:
+        raw = run(bin_path, [READY, "type:hello", "key:enter", wait_for("FIRST-ANSWER", 15),
+                             "type:/btw what did you say", "key:enter", wait_for("SIDE-ANSWER", 15),
+                             "type:again", "key:enter", wait_for("NEXT-ANSWER", 15)],
+                  base_url=srv.url, term_size=(30, 110))
+        requests = [r.decode("utf-8", "replace") for r in srv.requests]
+    a = TTYAssert(raw, rows=30, cols=110)
+    side = [r for r in requests if "Side question" in r]
+    if len(side) != 1:
+        a._fail(f"/btw should send one side request, saw {len(side)}")
+    if "FIRST-ANSWER" not in side[0] or "what did you say" not in side[0]:
+        a._fail("/btw should ask with the saved conversation and the question")
+    if "SIDE-ANSWER" in requests[-1] or "Side question" in requests[-1]:
+        a._fail("/btw must not enter the main conversation")
+
+
+def test_retry_sends_the_last_request_again_and_says_when_there_is_nothing_to_retry(bin_path):
+    from slow_mock_server import SlowMockServer, text_turn
+    with SlowMockServer([text_turn("FIRST-ANSWER"), text_turn("RETRIED-ANSWER")]) as srv:
+        raw = run(bin_path, [READY, "type:/retry", "key:enter", wait_for("No user message to retry", 10),
+                             "type:hello", "key:enter", wait_for("FIRST-ANSWER", 15),
+                             "type:/retry", "key:enter", wait_for("RETRIED-ANSWER", 15)],
+                  base_url=srv.url, term_size=(30, 110))
+        requests = list(srv.requests)
+    a = TTYAssert(raw, rows=30, cols=110)
+    if len(requests) != 2:
+        a._fail(f"expected the turn and its retry, got {len(requests)} requests")
+    if requests[0] != requests[1]:
+        first, second = requests
+        at = next((i for i, (x, y) in enumerate(zip(first, second)) if x != y), min(len(first), len(second)))
+        a._fail("/retry should send the dropped answer's request byte for byte; "
+                f"lengths {len(first)} and {len(second)}, first difference at byte {at}: "
+                f"{first[max(0, at - 120):at + 120]!r} against {second[max(0, at - 120):at + 120]!r}")
+    a.assert_prose_contains("No user message to retry")
+    a.assert_prose_contains("RETRIED-ANSWER")
+
+
+def test_request_flags_reach_the_request_the_session_sends(bin_path):
+    from slow_mock_server import SlowMockServer, text_turn
+    with SlowMockServer([text_turn("FLAGGED-ANSWER")]) as srv:
+        run(bin_path, [READY, "type:hello", "key:enter", wait_for("FLAGGED-ANSWER", 15)],
+            base_url=srv.url, extra_args=["--max-tokens", "1234"])
+        requests = list(srv.requests)
+    assert requests, "the turn should reach the model"
+    assert b'"max_tokens":1234' in requests[0], requests[0][:400]
+
+
+def test_a_skill_turned_off_mid_session_leaves_the_next_request(bin_path):
+    from slow_mock_server import SlowMockServer, text_turn
+    home = _home_with_skills()
+    project = _project_dir()
+    with SlowMockServer([text_turn("BEFORE-ANSWER"), text_turn("AFTER-ANSWER")]) as srv:
+        run(bin_path, [READY, "type:hello", "key:enter", wait_for("BEFORE-ANSWER", 15),
+                       "type:/skills", "key:enter", wait_for("Search skills", 10),
+                       "key:down", "strictsleep:0.3",
+                       "key:enter", "strictsleep:0.3", "key:enter", "strictsleep:0.3", "key:enter",
+                       wait_for("off        beta-skill", 10),
+                       "key:esc", wait_for("Updated 1 skill override", 10),
+                       "type:again", "key:enter", wait_for("AFTER-ANSWER", 15)],
+            env={"HOME": home}, cwd=project, base_url=srv.url)
+        requests = list(srv.requests)
+    assert len(requests) == 2, f"expected two turns, got {len(requests)}"
+    assert b"beta-skill" in requests[0], "the first request should offer beta-skill"
+    assert b"beta-skill" not in requests[1], "a Skill turned off in /skills is still offered to the model"
+    assert b"alpha-skill" in requests[1], "the Skill left on should still be offered"
+
+
+def test_skill_override_states_reach_the_model_and_a_user_only_skill_still_runs(bin_path):
+    from slow_mock_server import SlowMockServer, text_turn
+    home = _home_with_skills()
+    project = _project_dir()
+    os.makedirs(os.path.join(project, ".claude"), exist_ok=True)
+    with open(os.path.join(project, ".claude", "settings.local.json"), "w") as f:
+        json.dump({"skillOverrides": {"alpha-skill": "user-invocable-only", "beta-skill": "name-only"}}, f)
+    with SlowMockServer([text_turn("SKILL-DONE")]) as srv:
+        run(bin_path, [READY, "type:/alpha-skill one", "key:enter", wait_for("SKILL-DONE", 15)],
+            env={"HOME": home}, cwd=project, base_url=srv.url)
+        requests = list(srv.requests)
+    assert len(requests) == 1, f"a user-invocable-only Skill should run for the user, got {len(requests)} requests"
+    body = json.loads(requests[0])
+    offered = json.dumps(body.get("tools", [])) + json.dumps(body.get("system", ""))
+    assert "alpha-skill" not in offered, "a user-invocable-only Skill is offered to the model"
+    assert "beta-skill" in offered, "a name-only Skill should still be offered by name"
+    assert "Beta reviews diffs" not in offered, "a name-only Skill is offered with its description"
+    sent = json.dumps(body["messages"])
+    assert "Do it." in sent, "the Skill body never reached the model"
+    assert "Base directory for this skill: " in sent, "the Skill body lacks its base directory line"
+
+
+def test_a_plugin_skill_keeps_its_namespace_beside_a_same_named_skill(bin_path):
+    from slow_mock_server import SlowMockServer, text_turn
+    home = _home_with_skills()
+    os.makedirs(os.path.join(home, ".claude", "skills", "review"))
+    with open(os.path.join(home, ".claude", "skills", "review", "SKILL.md"), "w") as f:
+        f.write("---\nname: review\ndescription: HOME_REVIEW_DESCRIPTION\n---\nHOME_REVIEW_BODY\n")
+    plugin = case_tmpdir("cc-tty-skills-plugin-")
+    os.makedirs(os.path.join(plugin, ".metacodes-plugin"))
+    with open(os.path.join(plugin, ".metacodes-plugin", "plugin.json"), "w") as f:
+        json.dump({"schema_version": 1, "id": "acme.review", "version": "1.0.0", "capabilities": ["skill_bundle"]}, f)
+    os.makedirs(os.path.join(plugin, "skills", "review"))
+    with open(os.path.join(plugin, "skills", "review", "SKILL.md"), "w") as f:
+        f.write("---\nname: review\ndescription: PLUGIN_REVIEW_DESCRIPTION\n---\nPLUGIN_REVIEW_BODY\n")
+    with SlowMockServer([text_turn("PLUGIN-SKILL-DONE")]) as srv:
+        run(bin_path, [READY, "type:/acme_dreview:review", "key:enter", wait_for("PLUGIN-SKILL-DONE", 15)],
+            env={"HOME": home}, cwd=_project_dir(), base_url=srv.url, extra_args=["--plugin-dir", plugin])
+        requests = list(srv.requests)
+    assert len(requests) == 1, f"the plugin Skill should run by its namespaced name, got {len(requests)} requests"
+    body = json.loads(requests[0])
+    offered = json.dumps(body.get("tools", [])) + json.dumps(body.get("system", ""))
+    assert "acme_dreview:review" in offered and "PLUGIN_REVIEW_DESCRIPTION" in offered, "the plugin Skill is not offered under its namespace"
+    assert "HOME_REVIEW_DESCRIPTION" in offered, "the same-named Skill outside the plugin was dropped"
+    sent = json.dumps(body["messages"])
+    assert "PLUGIN_REVIEW_BODY" in sent and "HOME_REVIEW_BODY" not in sent, "the namespaced name ran another Skill"
+
+
+def test_a_skill_call_reads_as_the_line_the_user_typed_in_edit_ctrl_o_and_resume(bin_path):
+    import re
+    from slow_mock_server import SlowMockServer, text_turn
+    home = _home_with_skills()
+    project = _project_dir()
+    with SlowMockServer([text_turn("SKILL-DONE")]) as srv:
+        raw = run(bin_path, [READY, "type:/alpha-skill one two", "key:enter", wait_for("SKILL-DONE", 15),
+                             "type:/edit ", "key:enter", wait_for("1  /alpha-skill one two", 10), "strictsleep:0.3",
+                             "key:ctrl_x", "key:ctrl_o", wait_for("Showing detailed transcript", 10), "strictsleep:0.3",
+                             "key:ctrl_o", "strictsleep:0.5",
+                             "type:/clear", "key:enter", "strictsleep:1.0",
+                             "type:/resume 1", "key:enter", wait_for("SKILL-DONE", 10), "strictsleep:0.5"],
+                  env={"HOME": home}, cwd=project, base_url=srv.url, term_size=(40, 120))
+    text = re.sub(rb"\x1b\[[0-9;?>]*[A-Za-z]", b"", raw).decode("utf-8", "replace")
+    assert "metask.skill-invocation" not in text, "a Skill call record is shown as JSON"
+    assert "# Skill:" not in text, "the Skill body is shown as if the user typed it"
+    viewer = text[text.index("Showing detailed transcript") - 400:text.index("Showing detailed transcript")]
+    assert "❯ /alpha-skill one two" in viewer, "Ctrl+O should show the Skill call as the line the user typed"
+    assert text.count("/alpha-skill one two") >= 4, "the /edit list and the resumed replay should show the Skill call as typed"
+
+
+def test_a_skill_added_mid_session_is_offered_on_the_next_turn(bin_path):
+    import threading
+    from slow_mock_server import SlowMockServer, text_turn
+    home = _home_with_skills()
+    project = _project_dir()
+
+    def add_skill():
+        path = os.path.join(home, ".claude", "skills", "gamma-skill")
+        os.makedirs(path)
+        with open(os.path.join(path, "SKILL.md"), "w") as f:
+            f.write("---\nname: gamma-skill\ndescription: Gamma arrived mid-session\n---\nDo it.\n")
+
+    stop = threading.Event()
+
+    def add_skill_after_the_first_request(srv):
+        while not stop.is_set():
+            if srv.requests:
+                add_skill()
+                return
+            stop.wait(0.05)
+
+    with SlowMockServer([text_turn("FIRST-ANSWER"), text_turn("SECOND-ANSWER")]) as srv:
+        watcher = threading.Thread(target=add_skill_after_the_first_request, args=(srv,))
+        watcher.start()
+        try:
+            run(bin_path, [READY, "type:hello", "key:enter", wait_for("FIRST-ANSWER", 15),
+                           "strictsleep:5", "type:again", "key:enter", wait_for("SECOND-ANSWER", 15)],
+                env={"HOME": home}, cwd=project, base_url=srv.url)
+        finally:
+            stop.set()
+            watcher.join()
+        requests = list(srv.requests)
+    assert len(requests) == 2, f"expected two turns, got {len(requests)}"
+    assert b"gamma-skill" not in requests[0], "gamma-skill did not exist yet"
+    assert b"gamma-skill" in requests[1], "a Skill added mid-session is not offered on the next turn"

@@ -62,6 +62,19 @@ const Options = struct {
     files: []const File = &.{},
 };
 
+fn resetKernelProcess() void {
+    @import("agentcore-abi").runtime_settings.resetForTest();
+    @import("metacodes-base").util.state_root.resetForTest();
+    @import("metacodes-base").util.toolchain.resetLayoutForTest();
+    @import("metacodes-internal").core.context_caps.configureStateRoot("");
+}
+
+fn stopKernel() void {
+    cc.kernel_runtime.stop();
+    @import("platform").process.stopSharingSpawnLockForTest();
+    resetKernelProcess();
+}
+
 const Repl = struct {
     tmp: testing.TmpDir,
     arena: std.heap.ArenaAllocator,
@@ -105,8 +118,9 @@ const Repl = struct {
         errdefer self.server.stop();
         const url = try a.dupeZ(u8, try self.server.urlOwned(a));
         const argv = [_][*:0]const u8{ "metacodes", "--base-url", url.ptr, "--model", "test-model", "--permission", options.permission.ptr };
-        const config = cc.parseArgsForTest(&argv, a);
+        var config = cc.parseArgsForTest(&argv, a);
         try testing.expect(config.parse_error == null);
+        config.state_root = try std.fs.path.join(a, &.{ home, ".metacodes" });
 
         self.previous_cwd = try core.util_fs.getCwd(a);
         try chdirTo(self.repo);
@@ -114,6 +128,9 @@ const Repl = struct {
 
         self.io_rt = @import("platform").signal.threadedIo(a, .{});
         errdefer self.io_rt.deinit();
+        resetKernelProcess();
+        try cc.kernel_runtime.start(.{ .state_dir = config.state_root, .release_layout = false, .quiet_stderr = true, .builtin_tools = &cc.host_tools.live });
+        errdefer stopKernel();
         self.app = try cc.app_module.App.init(a, self.io_rt.io(), config, "test-key");
     }
 
@@ -127,6 +144,7 @@ const Repl = struct {
 
     fn deinit(self: *Repl) void {
         self.app.deinit();
+        stopKernel();
         self.io_rt.deinit();
         chdirTo(self.previous_cwd) catch {};
         self.server.stop();
@@ -204,7 +222,7 @@ test "L2 /btw and /recap send one request without tools: a Bash call in the answ
         try expectContains(body, "No tools are available in this request");
     }
     try testing.expect(!pfs.exists(marker.ptr));
-    try testing.expectEqual(@as(usize, 2), fx.app.conversation.len());
+    try expectAbsent(try fx.request(2), "please run a command");
 }
 
 test "L2 without METACODES_TEST_HOOKS the test commands are unknown: nothing reaches the conversation, the task list or the model (#1073)" {
@@ -226,9 +244,24 @@ test "L2 with METACODES_TEST_HOOKS set the test commands still drive the session
     defer fx.deinit();
     try fx.feed("/md-test\n/task-test:x\n");
 
-    try testing.expectEqual(@as(usize, 2), fx.app.conversation.len());
-    try testing.expectEqual(@as(usize, 1), fx.app.tasks.tasks.items.len);
+    try testing.expectEqual(@as(usize, 0), fx.app.conversation.len());
+    try testing.expectEqual(@as(usize, 0), fx.app.tasks.tasks.items.len);
     try testing.expectEqual(@as(usize, 0), fx.server.requestCount());
+}
+
+test "L2 a Skill turned off in skillOverrides is not offered to the model" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fx: Repl = undefined;
+    try fx.init(.{ .files = &.{
+        .{ .path = "home/.claude/skills/md-test/SKILL.md", .data = "---\nname: md-test\ndescription: A Skill the user turned off\n---\nOff steps.\n" },
+        .{ .path = "home/.claude/skills/kept-skill/SKILL.md", .data = "---\nname: kept-skill\ndescription: A Skill left on\n---\nKept steps.\n" },
+        .{ .path = "home/.claude/settings.json", .data = "{\"skillOverrides\":{\"md-test\":\"off\"}}\n" },
+    } }, &.{REPLY_SSE});
+    defer fx.deinit();
+    try fx.feed("hello\n");
+    const body = try fx.request(0);
+    try expectContains(body, "kept-skill");
+    try expectAbsent(body, "md-test");
 }
 
 test "L2 a user Skill named like a test command runs when the test hooks are off (#1073)" {

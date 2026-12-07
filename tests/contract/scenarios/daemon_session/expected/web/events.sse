@@ -54,7 +54,7 @@ id: <HEX16>-15
 data: {"v":1,"type":"clear_current_tool","run_id":1,"data":null}
 
 id: <HEX16>-16
-data: {"v":1,"type":"tool_result","run_id":1,"data":{"id":"toolu_01","name":"Read","input":"{\"file_path\":\"notes.txt\"}","content":"     1\talpha\n","is_error":false,"elapsed_ms":<N>,"file_refs":[{"locator":{"absolute_path":"notes.txt"},"title":"notes.txt","kind":"read","range":null}]}}
+data: {"v":1,"type":"tool_result","run_id":1,"data":{"id":"toolu_01","name":"Read","input":"{\"file_path\":\"notes.txt\"}","content":"     1\talpha\n","is_error":false,"elapsed_ms":<N>,"file_refs":[{"locator":{"workspace_path":"notes.txt"},"title":"notes.txt","kind":"read","range":null}]}}
 
 id: <HEX16>-17
 data: {"v":1,"type":"diag_turn_end","run_id":1,"data":{"trace_id":"<ID>","depth":0,"turn":1,"tool_calls":1}}

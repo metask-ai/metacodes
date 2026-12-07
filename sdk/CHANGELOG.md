@@ -17,6 +17,13 @@ empty `### Migration`.
 
 ### Added
 
+- `on_ui_request` may answer `METASK_AGENTCORE_UI_UNRENDERABLE` (4) with an
+  empty response when the Host's frontend is connected but has declared that
+  it does not render this kind of request. The model then reads that the
+  frontend cannot render the question or the permission prompt and that the
+  user never saw it, instead of the `METASK_AGENTCORE_UI_UNAVAILABLE` wording
+  for a Host with no way to ask. The Session stays usable, and
+  `permission_provenance` records the outcome as `unavailable`.
 - The run policy adds `host_command`, the command name the user runs the
   Host by. Given, the Session's main system prompt carries the CLI's lines
   naming that command for help and for managing MCP servers; absent or empty,

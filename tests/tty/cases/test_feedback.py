@@ -247,3 +247,119 @@ def test_reproduce_restores_a_reported_session_that_resumes(bin_path):
     screen = screen_of(raw)
     assert "Resumed session (2 messages)" in screen, screen
     assert "remember HERON-42" in screen, screen
+
+    handoff = case_tmpdir("cc-tty-feedback-handoff-")
+    raw = run(bin_path, [wait_for("Resumed session (2 messages)"), READY],
+              term_size=(ROWS, COLS), base_url=None, permission=None,
+              env={"METACODES_HOME": state, "METASK_API_KEY": "tty-dummy-key",
+                   "TMPDIR": handoff, "TEMP": handoff, "TMP": handoff},
+              cwd=project, extra_args=["feedback", "reproduce", bundle])
+    screen = screen_of(raw)
+    assert "Resumed session (2 messages)" in screen, screen
+    assert "remember HERON-42" in screen, screen
+    assert glob.glob(os.path.join(handoff, "metacodes-restored-*.json")) == []
+
+
+def test_failed_reproduce_does_not_open_an_unwritten_handoff_fifo(bin_path):
+    if os.name != "posix":
+        return
+    import signal
+    state = case_tmpdir("cc-tty-feedback-failed-")
+    handoff = case_tmpdir("cc-tty-feedback-failed-handoff-")
+    arrived = threading.Event()
+    reply = threading.Event()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            arrived.set()
+            if reply.wait(15):
+                self.send_error(404)
+
+        def log_message(self, *args):
+            pass
+
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler) as service:
+        service.daemon_threads = True
+        worker = threading.Thread(target=service.serve_forever, daemon=True)
+        worker.start()
+        env = dict(os.environ, METACODES_HOME=state, HOME=state, TMPDIR=handoff,
+                   METACODES_FEEDBACK_URL="http://127.0.0.1:%d" % service.server_address[1],
+                   METACODES_FEEDBACK_TOKEN="test-token")
+        proc = None
+        try:
+            proc = subprocess.Popen([os.path.abspath(bin_path), "feedback", "reproduce", "FB-20261203-ABCDEFGH"],
+                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+            path = os.path.join(handoff, "metacodes-restored-%d.json" % proc.pid)
+            assert arrived.wait(15), "the runner never requested the report"
+            os.mkfifo(path)
+            reply.set()
+            _, stderr = proc.communicate(timeout=10)
+            assert proc.returncode != 0, stderr.decode(errors="replace")
+            assert not os.path.exists(path), "failed reproduce left its handoff behind"
+        finally:
+            reply.set()
+            if proc is not None and proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate(timeout=10)
+            service.shutdown()
+            worker.join()
+
+
+def test_ctrl_c_while_reproduce_downloads_stops_everything_and_restores_nothing(bin_path):
+    if os.name != "posix":
+        return
+    import signal
+    import socket
+    state = case_tmpdir("cc-tty-feedback-cancel-")
+    project = case_tmpdir("cc-tty-feedback-cancel-project-")
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+    port = listener.getsockname()[1]
+    held = []
+    stop = threading.Event()
+
+    def hold():
+        listener.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                conn, _ = listener.accept()
+                held.append(conn)
+            except OSError:
+                continue
+
+    threading.Thread(target=hold, daemon=True).start()
+    env = dict(os.environ, METACODES_HOME=state, HOME=state,
+               METACODES_FEEDBACK_URL="http://127.0.0.1:%d" % port, METACODES_FEEDBACK_TOKEN="test-token")
+    proc = subprocess.Popen([os.path.abspath(bin_path), "feedback", "reproduce", "FB-20261203-ABCDEFGH"],
+                            cwd=project, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            start_new_session=True)
+    try:
+        deadline = time.time() + 15
+        while not held and time.time() < deadline:
+            time.sleep(0.05)
+        assert held, "the runner never asked the feedback service for the report"
+        os.killpg(proc.pid, signal.SIGINT)
+        proc.wait(timeout=10)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            listing = subprocess.run(["ps", "-A", "-ww", "-o", "pid=,command="], stdout=subprocess.PIPE,
+                                     text=True, errors="replace").stdout
+            left = []
+            for line in listing.splitlines():
+                fields = line.split()
+                if len(fields) > 3 and os.path.basename(fields[1]) in ("metacodes", "metacodes-runner") \
+                        and fields[2:4] == ["feedback", "reproduce"]:
+                    left.append(line)
+            if not left:
+                break
+            time.sleep(0.2)
+        assert not left, "still reproducing the report after Ctrl+C: %r" % left
+        assert glob.glob(os.path.join(state, "projects", "*", "*", "transcript.jsonl")) == []
+    finally:
+        stop.set()
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+        for conn in held:
+            conn.close()
+        listener.close()

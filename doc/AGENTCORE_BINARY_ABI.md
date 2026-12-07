@@ -3002,9 +3002,20 @@ permission request with no `on_ui_request`, or answered
 asking: this session has no way to ask for permission and wait for the
 answer. …"*, while a Host's `deny_once`/`deny_session` response still reads
 *"user declined '\<tool\>' via prompt"*. Both keep `code` `permission_denied`
-and `recoverable: false`. The C ABI's types, statuses and callback contract
-are unchanged; `permission_provenance` remains the typed record of the
-callback outcome.
+and `recoverable: false`. `permission_provenance` remains the typed record of
+the callback outcome.
+
+A Host whose frontend is connected but has declared that it does not render
+this kind of request answers `METASK_AGENTCORE_UI_UNRENDERABLE` with the
+canonical empty response. Nobody saw the request, and the model is told so
+with the `unrenderable` wording of
+[WIRE_PROTOCOL.md §2.2](WIRE_PROTOCOL.md#22-routing):
+a permission request is denied *"… the frontend connected to this session
+cannot render permission prompts …"*, and `AskUserQuestion` fails with
+`FrontendCannotRender`, which asks the model to put the question in its reply.
+`METASK_AGENTCORE_UI_UNAVAILABLE` keeps meaning that the Host has no way to
+ask at all. `permission_provenance` records both as `unavailable`, and both
+leave the Session reusable.
 
 ### Completion boundary
 
@@ -4356,7 +4367,7 @@ yet; its budget bounds it.
 |---|---|---|
 | `on_event` | Serialized within one Session; different Sessions may call shared Host state concurrently; an idle observation has a null RunContext | Any value other than `METASK_AGENTCORE_EVENT_CONTINUE` poisons the Session and fails the driving Run, mutation or poll |
 | Host tool `execute` | Different Sessions and parallel tool calls in one Session may invoke it concurrently | `METASK_AGENTCORE_HOST_FAILED`/`METASK_AGENTCORE_HOST_REJECTED` becomes a normal tool result; `METASK_AGENTCORE_HOST_FATAL` aborts and poisons without a model-visible tool result |
-| `on_ui_request` | Synchronous in the Run path | `METASK_AGENTCORE_UI_UNAVAILABLE` is an ordinary reusable outcome; fatal/unknown status or invalid, mismatched, or oversized response aborts and poisons |
+| `on_ui_request` | Synchronous in the Run path | `METASK_AGENTCORE_UI_UNAVAILABLE` and `METASK_AGENTCORE_UI_UNRENDERABLE` are ordinary reusable outcomes; fatal/unknown status or invalid, mismatched, or oversized response aborts and poisons |
 | release callbacks | Exactly once for every accepted Host-owned buffer; no thread affinity | Must not re-enter Run or destroy |
 | `session_abort` | May run concurrently with the matching synchronous Run, including from a callback | Cooperative; callback or provider code that blocks can delay completion |
 | `session_submit_input` | May run concurrently with the matching synchronous Run, with abort, and with other `submit_input` calls, including from a callback | Never blocks on the Run; a refusal changes nothing and never ends, aborts, or poisons the Run |

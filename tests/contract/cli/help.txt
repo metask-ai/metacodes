@@ -131,6 +131,7 @@ Usage: metacodes [options]
                         FindSymbol, Read outline). Servers are only started for a language
                         whose server is installed, inside a git project with a build marker.
   --agent-teams         Enable teams/teammates (TeamCreate/SendMessage; delegate to parallel teammate agents)
-  --teammate-mode <m>   Teammate spawn backend: "process" (out-of-process, worktree-isolated) or "thread" (default, in-process)
+  --teammate-mode <m>   Teammate isolation: "process" gives each teammate its own git worktree (in the REPL a
+                        member session; headless -p starts a separate process) or "thread" (default, shared directory)
   -h, --help            This help
 --- stderr

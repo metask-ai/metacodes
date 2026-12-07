@@ -13,7 +13,10 @@ startup both executables share:
 
 | File | What it is |
 |---|---|
-| `packages/runner/src/startup.zig` | argument parsing, provider and credential resolution, `App` initialization and the dispatch of a run (`-p`, `--resume-response`, `teamwork run`, a teammate process, `--dump-prompt`) |
+| `packages/runner/src/arguments.zig` | argument parsing and process-argument ownership for both executables, including leading `--state-dir`, stdin and image/file inputs |
+| `packages/runner/src/configuration.zig` | state-root configuration loading and notices, provider Host construction, preview selection and provider credential resolution, help and sign-in storage/refresh/scoping; shared product services without an `App` dependency |
+| `packages/runner/src/routing.zig` | provider routes, stored selections and presets, model-list cache and renewal; shared product services without an `App` dependency |
+| `packages/runner/src/startup.zig` | frontend presentation, credential lifetime, `App` initialization and the dispatch of a run (`-p`, `--resume-response`, `teamwork run`, a teammate process, `--dump-prompt`) |
 | `packages/runner/src/app.zig`, `app/` | the `App`: configuration, provider routing, MCP and TinyKG startup, session state |
 | `packages/runner/src/model_picker.zig` | the `/model` picker's state, which the `App` holds and the TUI draws: the models and routes on offer and the choice the host applies through the kernel |
 | `packages/runner/src/next_step.zig` | what to do when a request failed because the sign-in or key was rejected or the balance ran out: the last line of the failure, naming slash commands in the TUI and command lines under `-p` |
@@ -49,6 +52,7 @@ metacodes-runner [--state-dir <dir>] [options] --resume-response <json>
 metacodes-runner [--state-dir <dir>] --preview=teamwork teamwork run --request-file <file> --approve [...]
 metacodes-runner [--state-dir <dir>] teamwork status <id> [--json] | teamwork resume <id> --approve
 metacodes-runner [--state-dir <dir>] doctor [--json | --plain] [--strict]
+metacodes-runner [--state-dir <dir>] feedback reproduce <FB-id | report.zip>
 metacodes-runner [--state-dir <dir>] import <claude-code|codex|workbuddy|dsh> <session-file>
 metacodes-runner [--state-dir <dir>] kg install [--config <path>] [--store <path>] [--port <port>]
 metacodes-runner [--state-dir <dir>] kgd [--config <path>] [--store <path>]
@@ -83,7 +87,7 @@ provider, MCP server or session starts:
 `status`, `resume` and the teamwork MCP server) only read and write kernel
 state and print text or JSON, so they belong to the runner.
 
-`metacodes doctor`, `import`, `kg`, `kgd`, `ledger` and `sealed` start the
+`metacodes doctor`, `feedback`, `import`, `kg`, `kgd`, `ledger` and `sealed` start the
 `bin/metacodes-runner` beside `bin/metacodes` (found through the CLI's own
 physical path) with the whole argv unchanged, a leading `--state-dir <dir>`
 included, before the CLI changes any process state
@@ -96,8 +100,19 @@ ran as `METACODES_INVOKED_COMMAND`, so the runner's hints (`import`'s
 `… --resume <id>`) name it. Without the runner beside it, `metacodes doctor`
 exits 2 and names the missing file; `install` and `update` stay in the CLI,
 so a broken install can still be repaired. `teamwork` still goes through
-`startup.start` in both executables, and `feedback reproduce` stays in the
-CLI, since it opens the restored session interactively.
+`startup.start` in both executables.
+
+`feedback reproduce` is split, since the runner opens no interactive session.
+The runner restores the report's session and never resumes it; given
+`--restored-json <file>` it also writes one JSON line to that file,
+`{"session_id","state_root","model"}`. Without `--no-resume`, `metacodes
+feedback reproduce` runs the runner as a child in the same process group,
+with stdin, stdout and stderr inherited and `--restored-json` naming a
+temporary file, so Ctrl+C stops both; on success it opens the session itself
+as
+`metacodes --state-dir <root> --resume <id> [--model <model>]`. With
+`--no-resume`, or for its help and usage errors, it hands the command over
+like the others.
 
 With `METACODES_LOG` set, these subcommands no longer print the AgentCore
 Runtime's `runtime settings applied` line, since the runner sets the state

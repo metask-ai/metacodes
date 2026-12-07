@@ -370,11 +370,7 @@ pub const MetaskKeyRoute = struct {
     /// `messages_url` without its `/v1/messages` path, or null when it does
     /// not end in one (the same rule `Client.fetchModelsList` derives its
     /// `/v1/models` URL by).
-    pub fn gatewayOriginOf(messages_url: []const u8) ?[]const u8 {
-        const suffix = "/v1/messages";
-        if (!std.mem.endsWith(u8, messages_url, suffix)) return null;
-        return messages_url[0 .. messages_url.len - suffix.len];
-    }
+    pub const gatewayOriginOf = @import("routing.zig").metaskGatewayOrigin;
 
     fn deinit(self: *MetaskKeyRoute, allocator: std.mem.Allocator) void {
         allocator.free(self.gateway_origin);
@@ -537,6 +533,7 @@ pub const App = struct {
     pending_overlay: PendingOverlay = .none,
     /// How that picker opens, when it is not the user's own `/model`.
     pending_picker_preset: ?PickerPreset = null,
+    session_selection_dir: ?[]u8 = null,
     /// One OAuth session per provider, kept for the process.
     ///
     /// Single flight is a property of a `Session` object, so a fresh one per
@@ -755,10 +752,6 @@ pub const App = struct {
     /// web, daemon, headless alike - and writes goal.json when it changes.
     /// Set once `app` has its final address.
     goal_meter: ?@import("metacodes-internal").core.goal.Meter = null,
-    /// User-controlled automatic continuation. /loop on sets enabled + remaining budget;
-    /// the REPL starts continuations only from idle boundaries via agent_loop.run().
-    loop_enabled: bool = false,
-    loop_remaining: u32 = 0,
     /// 预构造的 system prompt（app 启动时一次性 build）。null = build 失败时降级为无 prompt。
     system_prompt: ?[]u8 = null,
     rsi_policy: ?@import("metacodes-internal").skills.rsi.Loaded = null,
@@ -938,8 +931,6 @@ pub const App = struct {
             .read_state = ReadState.init(allocator),
             .tasks = TaskStore.init(allocator),
             .goal_state = GoalState.init(allocator),
-            .loop_enabled = false,
-            .loop_remaining = 0,
             .dyn_registry = DynRegistry.init(allocator),
             .mcp_sessions = .empty,
             .agents = AgentSet.init(allocator),
@@ -2710,6 +2701,7 @@ pub const App = struct {
         const allocator = app.allocator;
         const state_root_default = app.state_root_default;
         defer if (state_root_default) |owned| allocator.free(owned);
+        if (app.session_selection_dir) |dir| allocator.free(dir);
         const command_line_base_url = app.command_line_base_url;
         defer if (command_line_base_url) |url| allocator.free(url);
         // Every background worker stops (and is joined) before anything it
@@ -3852,8 +3844,15 @@ pub const App = struct {
     /// transcript directory, which is the case for one-shot and headless runs
     /// where there is nothing to resume into.
     fn sessionSelectionStore(app: *App) ?provider_config_store.Store {
+        if (app.session_selection_dir) |dir| return provider_config_store.Store.initSessionFile(app.allocator, dir) catch null;
         const writer = app.transcript_writer orelse return null;
         return provider_config_store.Store.initSessionFile(app.allocator, writer.dir) catch null;
+    }
+
+    pub fn setSessionSelectionDir(app: *App, dir: []const u8) error{OutOfMemory}!void {
+        const owned = try app.allocator.dupe(u8, dir);
+        if (app.session_selection_dir) |previous| app.allocator.free(previous);
+        app.session_selection_dir = owned;
     }
 
     fn persistSessionSelection(
@@ -6196,7 +6195,7 @@ pub const App = struct {
         app.skill_watch = watch;
     }
 
-    fn pollSkillChanges(app: *App) void {
+    pub fn pollSkillChanges(app: *App) void {
         const watch = if (app.skill_watch) |*watch| watch else return;
         const now = util_time_mod.nowMs();
         if (now - app.skill_reload_ms < MCP_RELOAD_INTERVAL_MS) return;

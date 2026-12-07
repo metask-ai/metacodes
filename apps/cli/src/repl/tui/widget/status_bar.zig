@@ -1,8 +1,6 @@
 //! StatusBar widget —— RenderRegion 的状态栏(1 行)。
 //!
-//! 两个形态(复刻 Claude Code 观感):
-//! - **idle**(输入期):`{model} · {mode} · {N}tok · ${cost}[· Nbg][· Ncron]`
-//!   等价于旧 statusline.render 的内容,被 RenderRegion 吸收。
+//! 形态(复刻 Claude Code 观感):
 //! - **generating**(生成期):`{spinner} {verb}… ({Xs} · ↓ {out} tokens)`(对齐 cc;esc 在 footer)
 //!
 //! 约定:不自己 write,把行字节(含 SGR+reset,不含尾随 \r\n)写进调用方提供的 writer
@@ -14,57 +12,9 @@ const app_mod = @import("metacodes-runner").app_root;
 const types = @import("metacodes-internal").types;
 const verbs = @import("../verbs.zig");
 const Theme = @import("../theme.zig").Theme;
+const footer = @import("footer.zig");
 
 pub const StatusBar = struct {
-    /// idle 形态:写一行到 writer,返回 1。
-    pub fn renderIdle(
-        writer: anytype,
-        app: *const app_mod.App,
-        theme: Theme,
-    ) !usize {
-        const u = app.usage;
-        const total_tokens = u.input_tokens + u.output_tokens;
-        const cost = u.costUsd(app.activeModel());
-        const mode_str = modeName(app.permMode());
-
-        var tok_buf: [16]u8 = undefined;
-        const tok_str = formatTokens(&tok_buf, total_tokens);
-
-        const bg_count = if (app.jobs) |*j| j.runningCountForOwner(app.session_id) else 0;
-        const cron_count = app.cron_registry.count();
-
-        var extra_buf: [64]u8 = undefined;
-        var extra: []const u8 = "";
-        if (bg_count > 0 and cron_count > 0) {
-            extra = std.fmt.bufPrint(&extra_buf, " · {d}bg · {d}cron", .{ bg_count, cron_count }) catch "";
-        } else if (bg_count > 0) {
-            extra = std.fmt.bufPrint(&extra_buf, " · {d}bg", .{bg_count}) catch "";
-        } else if (cron_count > 0) {
-            extra = std.fmt.bufPrint(&extra_buf, " · {d}cron", .{cron_count}) catch "";
-        }
-
-        // effort 段:非 null 时显示在 model 后(对齐 plan 模式的显式努力档位)。
-        // 读 config.reasoning_effort(直接字段,无需 provider() 的 *App)。
-        // 与 mode_str 分开——effort 是 provider 级,mode 是权限级,语义不同不混。
-        var eb: [16]u8 = undefined;
-        const effort_seg: []const u8 = if (app.config.reasoning_effort) |e|
-            std.fmt.bufPrint(&eb, "{s} · ", .{@tagName(e)}) catch ""
-        else
-            "";
-
-        try writer.print("{s}{s}{s} · {s} · {s} tok · ${d:.4}{s}{s}", .{
-            theme.dim,
-            effort_seg,
-            app.activeModel(),
-            mode_str,
-            tok_str,
-            cost,
-            extra,
-            theme.reset,
-        });
-        return 1;
-    }
-
     /// generating 形态:写一行 spinner,返回 1。对齐 napicc v2.1.170(2026-06-10 实测纠正):
     /// **2s 门控**——前 2 秒只显 `{char} {verb}…`(无计时/token);≥2s 才显
     /// `{char} {verb}… ({Ns} · ↓ {N} tokens)`(token>0 才含 token 段)。旧"30s 门控"认知被实拍推翻。
@@ -190,33 +140,19 @@ pub fn modeName(m: types.PermissionMode) []const u8 {
 /// footer mode part 的人话标题(对齐 cc PermissionMode.ts title,小写化后接 " on")。
 /// default/prompt 返回 ""——调用方据此跳过 mode part(对齐 cc isDefaultMode)。
 pub fn modeTitle(m: types.PermissionMode) []const u8 {
-    return switch (m) {
-        .default, .prompt => "",
-        .accept_edits => "accept edits",
-        .bypass_permissions, .bypass => "bypass permissions",
-        .dont_ask => "don't ask",
-        .auto => "auto mode",
-    };
+    return footer.modeTitle(footer.nativeMode(m));
 }
 
 /// footer mode part 前缀符号(对齐 cc PermissionMode.ts symbol):非 default=⏵⏵。
 pub fn modeSymbol(m: types.PermissionMode) []const u8 {
-    return switch (m) {
-        .default, .prompt => "",
-        .accept_edits, .bypass_permissions, .bypass, .dont_ask, .auto => "\u{23f5}\u{23f5}",
-    };
+    return footer.modeSymbol(footer.nativeMode(m));
 }
 
 /// footer mode part 着色(对齐 cc getModeColor 的 ansi 降级列):
 /// acceptEdits→autoAccept(ansi:magenta) / bypass·dontAsk→error(ansi:red=danger) /
 /// auto→warning(ansi:yellow=warn)。
 pub fn modeColor(theme: Theme, m: types.PermissionMode) []const u8 {
-    return switch (m) {
-        .default, .prompt => theme.dim,
-        .accept_edits => theme.mode_accept,
-        .bypass_permissions, .bypass, .dont_ask => theme.danger,
-        .auto => theme.warn,
-    };
+    return footer.modeColor(theme, footer.nativeMode(m));
 }
 
 /// token 数紧凑格式:<1K 原样;<1M "1.2K";>=1M "1.23M"。(从 statusline.zig 收敛)

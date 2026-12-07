@@ -15,7 +15,7 @@ class BenchFeatureContractTest(unittest.TestCase):
                         and any(isinstance(target, ast.Name) and target.id == "ADVANCED_FEATURES"
                                 for target in node.targets))
         self.assertTrue(features)
-        main = (ROOT / "packages/runner/src/startup.zig").read_text(encoding="utf-8")
+        arguments = (ROOT / "packages/runner/src/arguments.zig").read_text(encoding="utf-8")
         types = (ROOT / "packages/ai/src/types.zig").read_text(encoding="utf-8")
         preview = types.split("pub const PreviewFeature = enum {", 1)[1].split("pub fn", 1)[0]
         for name, entry in features.items():
@@ -24,7 +24,7 @@ class BenchFeatureContractTest(unittest.TestCase):
                 if flag.startswith("--preview="):
                     self.assertIn(flag[len("--preview="):] + ",", preview)
                 else:
-                    self.assertIn('std.mem.eql(u8, arg, "' + flag + '")', main)
+                    self.assertIn('std.mem.eql(u8, arg, "' + flag + '")', arguments)
 
 
 if __name__ == "__main__":

@@ -136,6 +136,13 @@ pub const SessionHost = struct {
         const alloc = self.allocator;
         alloc.destroy(self);
     }
+
+    pub fn releaseAfterSession(ctx: *anyopaque, _: std.mem.Allocator) void {
+        const self: *SessionHost = @ptrCast(@alignCast(ctx));
+        std.debug.assert(self.thread == null);
+        self.abort_fn = null;
+        self.destroy();
+    }
 };
 
 /// SessionId → *SessionHost 加锁表。管创建/移除/关停生命周期。

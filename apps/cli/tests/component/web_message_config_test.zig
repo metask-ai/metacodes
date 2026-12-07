@@ -28,6 +28,7 @@ const core = @import("test_core");
 const pnet = @import("platform").net;
 const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
+const sdk = @import("agentcore-sdk");
 
 const START_MODEL = "claude-sonnet-4-20250514";
 const TURN_MODEL = "claude-opus-4-6";
@@ -46,6 +47,14 @@ const ASK_SSE =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_a\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":7,\"output_tokens\":0}}}\n\n" ++
     "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_ask\",\"name\":\"AskUserQuestion\",\"input\":{}}}\n\n" ++
     "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"questions\\\":[{\\\"question\\\":\\\"Favorite color?\\\",\\\"header\\\":\\\"Color\\\",\\\"options\\\":[{\\\"label\\\":\\\"Red\\\",\\\"description\\\":\\\"r\\\"},{\\\"label\\\":\\\"Blue\\\",\\\"description\\\":\\\"b\\\"}],\\\"multiSelect\\\":false}]}\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":3}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+const BACKGROUND_SHELL_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_bg\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":7,\"output_tokens\":0}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_bg\",\"name\":\"Bash\",\"input\":{}}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"sleep 30\\\",\\\"run_in_background\\\":true}\"}}\n\n" ++
     "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
     "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":3}}\n\n" ++
     "data: {\"type\":\"message_stop\"}\n\n";
@@ -71,13 +80,26 @@ const EnvGuard = struct {
     }
 };
 
+fn resetKernelProcess() void {
+    @import("agentcore-abi").runtime_settings.resetForTest();
+    @import("metacodes-base").util.state_root.resetForTest();
+    @import("metacodes-base").util.toolchain.resetLayoutForTest();
+    @import("metacodes-internal").core.context_caps.configureStateRoot("");
+}
+
+fn stopKernel() void {
+    cc.kernel_runtime.stop();
+    @import("platform").process.stopSharingSpawnLockForTest();
+    resetKernelProcess();
+}
+
 /// A real App over a temporary HOME/state root, talking to a MockServer.
 /// Set up in place: the App keeps pointers to `arena` and `io_rt`.
 const AppFixture = struct {
     tmp: std.testing.TmpDir,
     arena: std.heap.ArenaAllocator,
     io_rt: std.Io.Threaded,
-    guards: [4]EnvGuard,
+    guards: [6]EnvGuard,
     guard_count: usize,
     mock: *harness.MockServer,
     app: *cc.app_module.App,
@@ -88,6 +110,10 @@ const AppFixture = struct {
 
     /// `settings_json`, when given, is the session's `--settings` layer.
     fn setupWithSettings(self: *AppFixture, responses: []const []const u8, settings_json: ?[]const u8) !void {
+        return self.setupConfigured(responses, settings_json, false);
+    }
+
+    fn setupConfigured(self: *AppFixture, responses: []const []const u8, settings_json: ?[]const u8, telemetry: bool) !void {
         self.guard_count = 0;
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
@@ -103,6 +129,10 @@ const AppFixture = struct {
         try self.guard("METACODES_KG_AUTOSTART", "0");
         // The saved login lives at <state root>/auth.json, not wherever the developer points it.
         try self.guard("METACODES_AUTH_FILE", null);
+        if (telemetry) {
+            try self.guard("METACODES_SPANS", "on");
+            try self.guard("OTEL_TRACES_EXPORTER", "none");
+        }
 
         self.mock = try harness.MockServer.startCassette(responses, 0);
         errdefer self.mock.stop();
@@ -120,6 +150,9 @@ const AppFixture = struct {
 
         self.io_rt = @import("platform").signal.threadedIo(allocator, .{});
         errdefer self.io_rt.deinit();
+        resetKernelProcess();
+        try cc.kernel_runtime.start(.{ .state_dir = root, .release_layout = false, .quiet_stderr = true, .builtin_tools = &cc.host_tools.builtin, .progress_updates = config.progress_updates, .telemetry_on = telemetry });
+        errdefer stopKernel();
         self.app = try cc.app_module.App.init(allocator, self.io_rt.io(), config, "test-key");
     }
 
@@ -137,6 +170,7 @@ const AppFixture = struct {
 
     fn deinit(self: *AppFixture) void {
         self.app.deinit();
+        stopKernel();
         self.io_rt.deinit();
         self.mock.stop();
         self.restoreGuards();
@@ -159,13 +193,10 @@ const AppFixture = struct {
         try std.testing.expectEqualStrings(model, stored.selected_model orelse return error.TestExpectedSavedModel);
     }
 
-    fn conversationHas(self: *AppFixture, text: []const u8) bool {
-        for (self.app.conversation.messages.items) |m| {
-            if (m.role != .user) continue;
-            for (m.blocks) |b| switch (b) {
-                .text => |t| if (std.mem.indexOf(u8, t, text) != null) return true,
-                else => {},
-            };
+    fn providerSaw(self: *AppFixture, text: []const u8) bool {
+        for (0..self.mock.requestCount()) |index| {
+            const captured = self.mock.requestAt(index) orelse continue;
+            if (std.mem.indexOf(u8, captured.body(), text) != null) return true;
         }
         return false;
     }
@@ -217,6 +248,292 @@ fn roundtrip(a: std.mem.Allocator, port: u16, raw: []const u8, until: ?[]const u
 fn responseBody(resp: []const u8) []const u8 {
     const sep = std.mem.indexOf(u8, resp, "\r\n\r\n") orelse return "";
     return resp[sep + 4 ..];
+}
+
+const DefaultRunHost = struct {
+    resources: *cc.web_abi_host.OwnedBackend,
+    abi: cc.web_session.WebAbi,
+
+    fn open(app: *cc.app_module.App, saved: bool) !DefaultRunHost {
+        const a = std.testing.allocator;
+        const resources = try cc.web_abi_host.OwnedBackend.create(a);
+        resources.backend.abort = &app.abort;
+        const session = try openDefaultRunSession(app, saved, resources.callbacks());
+        return .{ .resources = resources, .abi = try cc.web_session.WebAbi.init(a, session, app) };
+    }
+
+    fn close(self: *DefaultRunHost) !void {
+        try self.abi.session.close();
+        self.abi.deinit();
+    }
+};
+
+const RUN_ID_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"resume\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":7,\"output_tokens\":0}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+fn openDefaultRunSession(app: *cc.app_module.App, saved: bool, host: cc.abi_session.OwnedHost) !*cc.abi_session.Session {
+    const kernel = cc.kernel_runtime.started() orelse {
+        host.release(host.callbacks.ctx);
+        return error.RuntimeNotStarted;
+    };
+    return cc.abi_session.Session.open(std.testing.allocator, kernel.api, kernel.runtime, .{
+        .provider_kind_code = sdk.types.PROVIDER_ANTHROPIC,
+        .permission_mode_code = sdk.types.PERMISSION_DEFAULT,
+        .api_key = app.api_key,
+        .base_url = app.api_client.base_url,
+        .workspace_root = app.cwdAbs(),
+        .workspace_home = app.homeDir(),
+        .model = app.activeModel(),
+        .allowed_tools = &cc.host_tools.builtin,
+        .saved_session_id = if (saved) app.session_id.asSlice() else "",
+        .new_session_id = if (saved) "" else app.session_id.asSlice(),
+        .reload_hooks = false,
+        .callback_flags = sdk.types.CALLBACK_FLAGS_ALL,
+    }, host);
+}
+
+fn runGoal(session: *cc.abi_session.Session, arena: std.mem.Allocator) !sdk.protocol.Goal {
+    var out = std.mem.zeroes(sdk.types.OwnedBytesV1);
+    defer session.api.bufferRelease()(&out);
+    var diagnostic = std.mem.zeroes(sdk.types.OwnedBytesV1);
+    defer session.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(sdk.types.STATUS_OK, session.api.goal().get()(session.handle, &out, &diagnostic));
+    return (try sdk.protocol.decodeGoalDocument(arena, out.ptr.?[0..@intCast(out.len)])).goal orelse error.MissingGoal;
+}
+
+fn setRunGoal(session: *cc.abi_session.Session) !void {
+    var request_goal = std.mem.zeroes(sdk.types.GoalSetV1);
+    request_goal.struct_size = @sizeOf(sdk.types.GoalSetV1);
+    request_goal.objective = sdk.bytesView("final objective");
+    var diagnostic = std.mem.zeroes(sdk.types.OwnedBytesV1);
+    defer session.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(sdk.types.STATUS_OK, session.api.goal().set()(session.handle, &request_goal, &diagnostic));
+}
+
+fn expectRunHistory(app: *cc.app_module.App, expected: u64) !void {
+    const kernel = cc.kernel_runtime.started() orelse return error.RuntimeNotStarted;
+    const a = std.testing.allocator;
+    for (0..@intCast(expected)) |offset| {
+        const request_json = try std.json.Stringify.valueAlloc(a, .{ .cwd = app.cwdAbs(), .session_id = app.session_id.asSlice(), .offset = offset, .limit = 1 }, .{});
+        defer a.free(request_json);
+        var out = std.mem.zeroes(sdk.types.OwnedBytesV1);
+        defer kernel.api.bufferRelease()(&out);
+        var diagnostic = std.mem.zeroes(sdk.types.OwnedBytesV1);
+        defer kernel.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(sdk.types.STATUS_OK, kernel.api.transcript().readMessages()(kernel.runtime, sdk.bytesView(request_json), &out, &diagnostic));
+        var doc = try std.json.parseFromSlice(std.json.Value, a, out.ptr.?[0..@intCast(out.len)], .{});
+        defer doc.deinit();
+        try std.testing.expectEqual(@as(i64, @intCast(expected)), doc.value.object.get("total").?.integer);
+        const messages = doc.value.object.get("messages").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), messages.len);
+        if (offset == 0) {
+            const blocks = messages[0].object.get("blocks").?.array.items;
+            try std.testing.expectEqualStrings("user", messages[0].object.get("role").?.string);
+            try std.testing.expectEqualStrings("participant", messages[0].object.get("origin").?.string);
+            var input_count: usize = 0;
+            for (blocks) |block| {
+                if (block.object.get("text")) |text| {
+                    if (std.mem.eql(u8, text.string, "first input")) input_count += 1;
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 1), input_count);
+        }
+    }
+}
+
+const RestoredInput = enum { message, batch, history, history_only };
+
+fn finishDefaultRun(host: *DefaultRunHost, app: *cc.app_module.App, kind: RestoredInput, text: []const u8) !void {
+    const wb = &host.resources.backend;
+    var batch: cc.web_session.CommandBatch = .{};
+    defer batch.deinit(std.testing.allocator);
+    switch (kind) {
+        .message => try std.testing.expect(cc.web_session.startAbiSubmission(app, &host.abi, wb, std.testing.allocator, &.{ .text = @constCast(text) })),
+        .batch, .history => {
+            cc.web_session.execAbiCommand(app, &host.abi, wb, std.testing.allocator, text, &batch);
+            if (kind == .history) batch.run_kind = .history;
+            try std.testing.expect(cc.web_session.startAbiPlannedRun(&host.abi, wb, std.testing.allocator, &batch));
+        },
+        .history_only => {
+            batch.run_planned = true;
+            batch.run_kind = .history;
+            try std.testing.expect(cc.web_session.startAbiPlannedRun(&host.abi, wb, std.testing.allocator, &batch));
+        },
+    }
+    const result = (if (kind == .history or kind == .history_only)
+        cc.web_session.runAbiHistory(host.abi.session, &app.abort, wb.runId())
+    else if (kind == .batch)
+        cc.web_session.runAbiInputs(host.abi.session, &app.abort, wb.runId(), batch.inputs.items)
+    else
+        cc.web_session.runAbi(host.abi.session, &app.abort, wb.runId(), text)) catch |err| {
+        std.debug.print("real restored Run refused: {s}: {s}\n", .{ @errorName(err), host.abi.session.lastRefusal() });
+        cc.web_session.announceRunFailed(wb, @errorName(err));
+        return err;
+    };
+    wb.endRun(.{ .stop_reason = "end_turn" });
+    try std.testing.expectEqual(sdk.types.STOP_END_TURN, result.stop_reason_code);
+}
+
+fn expectRestoredRun(kind: RestoredInput, local_floor: u64) !void {
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{ RUN_ID_SSE, RUN_ID_SSE });
+    defer fx.deinit();
+    var live: ?DefaultRunHost = try DefaultRunHost.open(fx.app, false);
+    defer if (live) |*host| host.close() catch unreachable;
+    try setRunGoal(live.?.abi.session);
+    try finishDefaultRun(&live.?, fx.app, .message, "first input");
+    const before = try runGoal(live.?.abi.session, fx.arena.allocator());
+    try std.testing.expectEqual(@as(u64, 10), before.tokens_used);
+    try std.testing.expectEqual(sdk.protocol.GoalStatus.active, before.status);
+    try std.testing.expect(before.token_budget == null);
+    try expectRunHistory(fx.app, 2);
+    try std.testing.expectEqual(@as(usize, 1), fx.mock.requestCount());
+    try live.?.close();
+    live = null;
+    live = try DefaultRunHost.open(fx.app, true);
+    const restored = try runGoal(live.?.abi.session, fx.arena.allocator());
+    try std.testing.expectEqualStrings(before.id, restored.id);
+    try std.testing.expectEqual(@as(u64, 10), restored.tokens_used);
+    try std.testing.expectEqual(@as(u64, 1), live.?.abi.session.last_run_id);
+    live.?.resources.backend.runs = local_floor;
+    try finishDefaultRun(&live.?, fx.app, kind, "continue");
+    const run_id = @max(@as(u64, 1), local_floor) + 1;
+    try std.testing.expectEqual(run_id, live.?.abi.session.last_run_id);
+    try std.testing.expectEqual(@as(u64, 0), live.?.resources.backend.runId());
+    const continued = try runGoal(live.?.abi.session, fx.arena.allocator());
+    try std.testing.expectEqualStrings(before.id, continued.id);
+    try std.testing.expectEqualStrings("final objective", continued.objective);
+    try std.testing.expectEqual(@as(u64, 20), continued.tokens_used);
+    try std.testing.expectEqual(sdk.protocol.GoalStatus.active, continued.status);
+    try std.testing.expect(continued.token_budget == null);
+    try expectRunHistory(fx.app, if (kind == .history_only) 3 else 4);
+    try std.testing.expectEqual(@as(usize, 2), fx.mock.requestCount());
+    const lines = (try live.?.resources.backend.journal.waitSince(std.testing.allocator, 0, 0)).?;
+    defer freeLines(std.testing.allocator, lines);
+    var user_count: usize = 0;
+    var done_count: usize = 0;
+    var core_count: usize = 0;
+    for (lines) |line| {
+        var doc = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, line, .{});
+        defer doc.deinit();
+        if (doc.value.object.get("run_id")) |value| {
+            try std.testing.expectEqual(@as(i64, @intCast(run_id)), value.integer);
+            core_count += 1;
+        }
+        const tag = doc.value.object.get("type").?.string;
+        if (std.mem.eql(u8, tag, "user_message") or std.mem.eql(u8, tag, "run_done")) {
+            try std.testing.expectEqual(@as(i64, @intCast(run_id)), doc.value.object.get("data").?.object.get("run_id").?.integer);
+            if (std.mem.eql(u8, tag, "user_message")) user_count += 1 else done_count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, if (kind == .history_only) 0 else 1), user_count);
+    try std.testing.expectEqual(@as(usize, 1), done_count);
+    try std.testing.expect(core_count > 0);
+    try live.?.close();
+    live = null;
+    live = try DefaultRunHost.open(fx.app, true);
+    try std.testing.expectEqual(run_id, live.?.abi.session.last_run_id);
+    const reopened = try runGoal(live.?.abi.session, fx.arena.allocator());
+    try std.testing.expectEqualStrings(before.id, reopened.id);
+    try std.testing.expectEqual(@as(u64, 20), reopened.tokens_used);
+    try expectRunHistory(fx.app, if (kind == .history_only) 3 else 4);
+    try std.testing.expectEqual(@as(usize, 2), fx.mock.requestCount());
+}
+
+test "L2 restored Run ids: resumes normal Web messages with the same Goal and event identity" {
+    try expectRestoredRun(.message, 0);
+}
+
+test "L2 restored Run ids: resumes planned Web batches with the same Goal and event identity" {
+    try expectRestoredRun(.batch, 0);
+}
+
+test "L2 restored Run ids: resumes current history with the same Goal and event identity" {
+    try expectRestoredRun(.history, 0);
+}
+
+test "L2 restored Run ids: continues history without fabricating a user record" {
+    try expectRestoredRun(.history_only, 0);
+}
+
+test "L2 restored Run ids: respects the larger local counter on all submission paths" {
+    for ([_]RestoredInput{ .message, .batch, .history, .history_only }) |kind| try expectRestoredRun(kind, 7);
+}
+
+fn expectExhaustedRun(kind: RestoredInput, restored_maximum: bool) !void {
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{RUN_ID_SSE});
+    defer fx.deinit();
+    var live: ?DefaultRunHost = try DefaultRunHost.open(fx.app, false);
+    defer if (live) |*host| host.close() catch unreachable;
+    try setRunGoal(live.?.abi.session);
+    if (restored_maximum) live.?.resources.backend.runs = std.math.maxInt(u64) - 1;
+    try finishDefaultRun(&live.?, fx.app, .message, "first input");
+    const before = try runGoal(live.?.abi.session, fx.arena.allocator());
+    try live.?.close();
+    live = null;
+    live = try DefaultRunHost.open(fx.app, true);
+    const session = live.?.abi.session;
+    const wb = &live.?.resources.backend;
+    const saved_id: u64 = if (restored_maximum) std.math.maxInt(u64) else 1;
+    try std.testing.expectEqual(saved_id, session.last_run_id);
+    if (!restored_maximum) wb.runs = std.math.maxInt(u64);
+    const local = wb.runs;
+    const directory = try session.sessionDirectory();
+    defer a.free(directory);
+    var file = try cc.session_checkpoint.File.init(a, directory);
+    defer file.deinit();
+    const bytes = try file.load();
+    defer a.free(bytes);
+    var batch: cc.web_session.CommandBatch = .{};
+    defer batch.deinit(a);
+    switch (kind) {
+        .message => try std.testing.expect(!cc.web_session.startAbiSubmission(fx.app, &live.?.abi, wb, a, &.{ .text = @constCast("refused") })),
+        .batch, .history, .history_only => {
+            if (kind != .history_only) cc.web_session.execAbiCommand(fx.app, &live.?.abi, wb, a, "refused", &batch);
+            batch.run_planned = true;
+            if (kind != .batch) batch.run_kind = .history;
+            try std.testing.expect(!cc.web_session.startAbiPlannedRun(&live.?.abi, wb, a, &batch));
+        },
+    }
+    try std.testing.expectEqual(local, wb.runs);
+    try std.testing.expectEqual(@as(u64, 0), wb.runId());
+    try std.testing.expectEqual(saved_id, session.last_run_id);
+    try session.refresh();
+    try std.testing.expectEqual(@as(u64, 2), session.message_count);
+    const after = try runGoal(session, fx.arena.allocator());
+    try std.testing.expectEqualStrings(before.id, after.id);
+    try std.testing.expectEqual(@as(u64, 10), after.tokens_used);
+    try expectRunHistory(fx.app, 2);
+    try std.testing.expectEqual(@as(usize, 1), fx.mock.requestCount());
+    const unchanged = try file.load();
+    defer a.free(unchanged);
+    try std.testing.expectEqualSlices(u8, bytes, unchanged);
+    const lines = (try wb.journal.waitSince(a, 0, 0)).?;
+    defer freeLines(a, lines);
+    try std.testing.expectEqual(@as(usize, 0), countLines(lines, "\"type\":\"user_message\""));
+    try std.testing.expectEqual(@as(usize, 0), countLines(lines, "\"type\":\"run_done\""));
+    try std.testing.expectEqual(@as(usize, 1), countLines(lines, "RunIdExhausted"));
+}
+
+test "L2 restored Run ids: refuses exhausted message IDs before user history or network changes" {
+    for ([_]bool{ false, true }) |restored| try expectExhaustedRun(.message, restored);
+}
+
+test "L2 restored Run ids: refuses exhausted batch IDs before user history or network changes" {
+    for ([_]bool{ false, true }) |restored| try expectExhaustedRun(.batch, restored);
+}
+
+test "L2 restored Run ids: refuses exhausted history IDs before appending pending text" {
+    for ([_]RestoredInput{ .history, .history_only }) |kind| {
+        for ([_]bool{ false, true }) |restored| try expectExhaustedRun(kind, restored);
+    }
 }
 
 fn postMessage(a: std.mem.Allocator, port: u16, body: []const u8) ![]u8 {
@@ -306,18 +623,25 @@ const WebRun = struct {
     thread: std.Thread = undefined,
     exit_code: u8 = 255,
     failure: ?anyerror = null,
+    ended: std.atomic.Value(bool) = .init(false),
 
     fn start(self: *WebRun) !void {
         self.thread = try std.Thread.spawn(.{}, main, .{self});
         // run() binds the port itself; wait until /state answers.
         var waited: usize = 0;
-        while (waited < 10_000) : (waited += 20) {
+        while (waited < 10_000 and !self.ended.load(.acquire)) : (waited += 20) {
             var st = getState(std.testing.allocator, self.port) catch {
                 core.util_time.sleepMs(20);
                 continue;
             };
             st.deinit();
             return;
+        }
+        if (self.ended.load(.acquire)) {
+            std.debug.print("the web run ended before it listened: {s}; added directories:", .{if (self.failure) |err| @errorName(err) else "no error"});
+            for (self.app.additionalDirs()) |directory| std.debug.print(" [{s}]", .{directory});
+            std.debug.print("\n", .{});
+            self.printOpenRefusal();
         }
         // Stop the loop before reporting: the caller tears the App down next,
         // and a run() still serving on it would read freed memory.
@@ -327,7 +651,35 @@ const WebRun = struct {
         return error.TestWebRunDidNotListen;
     }
 
+    fn printOpenRefusal(self: *WebRun) void {
+        const a = std.testing.allocator;
+        const kernel = cc.kernel_runtime.started() orelse return;
+        const resources = cc.web_abi_host.OwnedBackend.create(a) catch return;
+        var reason: cc.abi_session.Refusal = .{};
+        var host = resources.callbacks();
+        host.open_refusal = &reason;
+        const session = cc.abi_session.Session.open(a, kernel.api, kernel.runtime, .{
+            .provider_kind_code = sdk.types.PROVIDER_ANTHROPIC,
+            .permission_mode_code = sdk.types.PERMISSION_DEFAULT,
+            .api_key = self.app.api_key,
+            .base_url = self.app.api_client.base_url,
+            .workspace_root = self.app.cwdAbs(),
+            .workspace_home = self.app.homeDir(),
+            .model = self.app.activeModel(),
+            .allowed_tools = &cc.host_tools.builtin,
+            .additional_directories = self.app.additionalDirs(),
+            .reload_hooks = false,
+            .callback_flags = sdk.types.CALLBACK_FLAGS_ALL,
+        }, host) catch |err| {
+            std.debug.print("a Session opened with the same directories is refused too: {s}: {s}\n", .{ @errorName(err), reason.text() });
+            return;
+        };
+        std.debug.print("a Session opened with the same directories is accepted\n", .{});
+        session.close() catch {};
+    }
+
     fn main(self: *WebRun) void {
+        defer self.ended.store(true, .release);
         self.exit_code = cc.web_session.run(self.app, self.app.allocator, .{ .address = pnet.loopback(self.port), .version = "0.0.0-test" }) catch |err| {
             self.failure = err;
             return;
@@ -438,9 +790,571 @@ test "L2 web: message model/permission_mode apply before the turn, in order, wit
 
     try web.stop();
     stopped = true;
-    try std.testing.expect(fx.conversationHas("turn one"));
-    try std.testing.expect(fx.conversationHas("turn two"));
-    try std.testing.expect(fx.conversationHas("turn three"));
+    try std.testing.expect(fx.providerSaw("turn one"));
+    try std.testing.expect(fx.providerSaw("turn two"));
+    try std.testing.expect(fx.providerSaw("turn three"));
+}
+
+test "L2 web over ABI: run() answers a posted message on an ABI Session with user_message, its text and run_done" {
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    var stopped = false;
+    defer if (!stopped) web.stop() catch {};
+
+    var before = try getState(a, web.port);
+    defer before.deinit();
+    try std.testing.expectEqual(@as(usize, 24), before.str("session_id").len);
+    const ack = try postMessage(a, web.port, "{\"text\":\"hello abi\"}");
+    defer a.free(ack);
+    try std.testing.expect(std.mem.indexOf(u8, ack, "200 OK") != null);
+
+    const sse = try eventsFrom(a, web.port, &before, "\"run_done\"");
+    defer a.free(sse);
+    const lines = try dataLines(a, sse);
+    defer a.free(lines);
+    const user = try expectLine(lines, "{\"v\":1,\"type\":\"user_message\",\"data\":{\"run_id\":1,\"trace_id\":null,\"text\":\"hello abi\",\"replaces\":null}}");
+    const text = try expectLine(lines, "{\"v\":1,\"type\":\"text_chunk\",\"run_id\":1,\"data\":\"done here\"}");
+    const done = try expectLine(lines, "{\"v\":1,\"type\":\"run_done\",\"data\":{\"run_id\":1,\"trace_id\":null,\"stop_reason\":\"end_turn\",\"error_name\":null,\"model_error\":null}}");
+    try std.testing.expect(user < text and text < done);
+
+    var after = try getState(a, web.port);
+    defer after.deinit();
+    try std.testing.expectEqualStrings(before.str("session_id"), after.str("session_id"));
+    try std.testing.expectEqual(@as(i64, 7), after.int("input_tokens"));
+    try std.testing.expect(!after.field("generating").bool);
+    try std.testing.expect(fx.providerSaw("hello abi"));
+
+    try web.stop();
+    stopped = true;
+}
+
+test "L2 web ABI controls: startup effort and slash effort change the provider request" {
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    try fx.app.setReasoningEffort(.low);
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    defer web.stop() catch {};
+
+    for ([_][]const u8{ "low", "high" }, 0..) |expected, index| {
+        var before = try getState(a, web.port);
+        defer before.deinit();
+        if (index == 1) {
+            const changed = try commandResult(a, web.port, "/effort high", &before);
+            defer a.free(changed);
+            try std.testing.expect(std.mem.indexOf(u8, changed, "\"message\":\"high\"") != null);
+            try postCommand(a, web.port, "/effort invalid");
+        }
+        const ack = try postMessage(a, web.port, "{\"text\":\"use the selected effort\"}");
+        defer a.free(ack);
+        const done = try eventsFrom(a, web.port, &before, "\"run_done\"");
+        defer a.free(done);
+        if (index == 1) try std.testing.expect(std.mem.indexOf(u8, done, "invalid effort") != null);
+        const captured = fx.mock.requestAt(index) orelse return error.TestExpectedProviderRequest;
+        var body = try std.json.parseFromSlice(std.json.Value, a, captured.body(), .{});
+        defer body.deinit();
+        try std.testing.expectEqualStrings(expected, body.value.object.get("output_config").?.object.get("effort").?.string);
+    }
+}
+
+test "L2 web ABI controls: added directories authorize writes and snapshots keep the accepted set" {
+    const a = std.testing.allocator;
+    var external = std.testing.tmpDir(.{});
+    defer external.cleanup();
+    try external.dir.createDirPath(std.testing.io, "initial");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try external.dir.realPath(std.testing.io, &root_buf)];
+    const initial = try std.fs.path.join(a, &.{ root, "initial" });
+    defer a.free(initial);
+    const requested_path = try wireWritePath(a);
+    defer a.free(requested_path);
+    const parent = try a.dupeZ(u8, std.fs.path.dirname(requested_path).?);
+    defer a.free(parent);
+    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const added = std.mem.span(pfs.realpath(parent.ptr, &real_buf) orelse return error.TestTempDirectoryUnavailable);
+    const write_path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ added, std.fs.path.basename(requested_path) }, 0);
+    defer a.free(write_path);
+    defer pfs.unlinkPath(write_path.ptr) catch {};
+    const write_sse = try writeToolSse(a, write_path);
+    defer a.free(write_sse);
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{ write_sse, TEXT_SSE });
+    defer fx.deinit();
+    try fx.app.addDirectory(initial);
+    var svc = cc.session_service.SessionService.init(fx.app);
+    try std.testing.expect(svc.setPermModeNamed("accept-edits").ok);
+
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    defer web.stop() catch {};
+    var before = try getState(a, web.port);
+    defer before.deinit();
+    try std.testing.expectEqualStrings(initial, before.field("additional_dirs").array.items[0].string);
+    const command = try std.fmt.allocPrint(a, "/add-dir {s}", .{added});
+    defer a.free(command);
+    const changed = try commandResult(a, web.port, command, &before);
+    defer a.free(changed);
+    try std.testing.expect(std.mem.indexOf(u8, changed, "\"ok\":true") != null);
+    const missing = try std.fmt.allocPrint(a, "/add-dir {s}/missing", .{root});
+    defer a.free(missing);
+    try postCommand(a, web.port, missing);
+    const ack = try postMessage(a, web.port, "{\"text\":\"write in the added directory\"}");
+    defer a.free(ack);
+    const done = try eventsFrom(a, web.port, &before, "\"run_done\"");
+    defer a.free(done);
+    if (!pfs.exists(write_path.ptr)) std.debug.print("added-directory write did not complete; journal: {s}\n", .{done});
+    try std.testing.expect(pfs.exists(write_path.ptr));
+    try std.testing.expect(std.mem.indexOf(u8, done, "\"kind\":\"permission\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, done, "\"ok\":false") != null);
+    var after = try getState(a, web.port);
+    defer after.deinit();
+    const directories = after.field("additional_dirs").array.items;
+    try std.testing.expectEqual(@as(usize, 2), directories.len);
+    try std.testing.expectEqualStrings(initial, directories[0].string);
+    try std.testing.expectEqualStrings(added, directories[1].string);
+}
+
+fn settingsRulePath(a: std.mem.Allocator, dir: std.Io.Dir) ![:0]u8 {
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try dir.realPath(std.testing.io, &root_buf)];
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/rule.txt", .{root}, 0);
+    for (path) |*c| {
+        if (c.* == '\\') c.* = '/';
+    }
+    return path;
+}
+
+fn expectSettingsRule(settings_json: []const u8, written: bool) !void {
+    const a = std.testing.allocator;
+    var target = std.testing.tmpDir(.{});
+    defer target.cleanup();
+    const path = try settingsRulePath(a, target.dir);
+    defer a.free(path);
+    const write_sse = try writeToolSse(a, path);
+    defer a.free(write_sse);
+    var fx: AppFixture = undefined;
+    try fx.setupWithSettings(&.{ write_sse, TEXT_SSE }, settings_json);
+    defer fx.deinit();
+
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    defer web.stop() catch {};
+    var before = try getState(a, web.port);
+    defer before.deinit();
+    const ack = try postMessage(a, web.port, "{\"text\":\"write the file\"}");
+    defer a.free(ack);
+    const done = try eventsFrom(a, web.port, &before, "\"run_done\"");
+    defer a.free(done);
+    if (std.mem.indexOf(u8, done, "\"run_done\"") == null) std.debug.print("the run did not finish; journal: {s}\n", .{done});
+    try std.testing.expect(std.mem.indexOf(u8, done, "\"run_done\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, done, "\"kind\":\"permission\"") == null);
+    try std.testing.expectEqual(written, pfs.exists(path.ptr));
+    try std.testing.expectEqual(@as(usize, 2), fx.mock.requestCount());
+}
+
+test "L2 web ABI permissions: an allow rule in the settings runs the tool without asking and a deny rule refuses it without asking" {
+    try expectSettingsRule("{\"permissions\":{\"allow\":[\"Write\"]}}", true);
+    try expectSettingsRule("{\"permissions\":{\"deny\":[\"Write\"]}}", false);
+}
+
+test "L2 web ABI permissions: always allow is written to the project's local settings and covers the tool's later calls in the session" {
+    const a = std.testing.allocator;
+    var target = std.testing.tmpDir(.{});
+    defer target.cleanup();
+    const path = try settingsRulePath(a, target.dir);
+    defer a.free(path);
+    const write_sse = try writeToolSse(a, path);
+    defer a.free(write_sse);
+    const other_path = try std.fmt.allocPrintSentinel(a, "{s}.other", .{path}, 0);
+    defer a.free(other_path);
+    const other_write_sse = try writeToolSse(a, other_path);
+    defer a.free(other_write_sse);
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{ write_sse, TEXT_SSE, other_write_sse, TEXT_SSE });
+    defer fx.deinit();
+    var project_buf: [std.fs.max_path_bytes]u8 = undefined;
+    fx.app.permission_ctx.match_ctx.project_root = try fx.arena.allocator().dupe(u8, project_buf[0..try target.dir.realPath(std.testing.io, &project_buf)]);
+
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    defer web.stop() catch {};
+    var before = try getState(a, web.port);
+    defer before.deinit();
+    const ack = try postMessage(a, web.port, "{\"text\":\"write the file\"}");
+    defer a.free(ack);
+    const asked = try eventsFrom(a, web.port, &before, "\"type\":\"ui_request\"");
+    defer a.free(asked);
+    const key = "\"type\":\"ui_request\",\"id\":";
+    const at = std.mem.indexOf(u8, asked, key) orelse return error.TestExpectedUiRequest;
+    const rest = asked[at + key.len ..];
+    const id = try std.fmt.parseInt(i64, rest[0 .. std.mem.indexOfScalar(u8, rest, ',') orelse return error.TestExpectedUiRequest], 10);
+    var answer_buf: [96]u8 = undefined;
+    const answer = try std.fmt.bufPrint(&answer_buf, "{{\"id\":{d},\"choice\":\"allow_always\"}}", .{id});
+    const resp = try request(a, web.port, "POST", "/respond", answer, null);
+    defer a.free(resp);
+    const done = try eventsFrom(a, web.port, &before, "\"run_done\"");
+    defer a.free(done);
+    try std.testing.expect(std.mem.indexOf(u8, done, "\"run_done\"") != null);
+    try std.testing.expect(pfs.exists(path.ptr));
+    const settings = try target.dir.readFileAlloc(std.testing.io, ".claude/settings.local.json", a, .limited(1 << 16));
+    defer a.free(settings);
+    try std.testing.expect(std.mem.indexOf(u8, settings, "\"Write\"") != null);
+
+    var between = try getState(a, web.port);
+    defer between.deinit();
+    const again = try postMessage(a, web.port, "{\"text\":\"write another file\"}");
+    defer a.free(again);
+    const second = try eventsFrom(a, web.port, &between, "\"run_done\"");
+    defer a.free(second);
+    if (std.mem.indexOf(u8, second, "\"run_done\"") == null) std.debug.print("the second run did not finish; journal: {s}\n", .{second});
+    try std.testing.expect(std.mem.indexOf(u8, second, "\"run_done\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, second, "\"type\":\"ui_request\"") == null);
+    try std.testing.expect(pfs.exists(other_path.ptr));
+}
+
+fn runOneWebMessage(fx: *AppFixture) !void {
+    return runWebMessage(fx, "hello");
+}
+
+fn runWebMessage(fx: *AppFixture, text: []const u8) !void {
+    const a = std.testing.allocator;
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    defer web.stop() catch {};
+    var before = try getState(a, web.port);
+    defer before.deinit();
+    const body = try std.fmt.allocPrint(a, "{{\"text\":{f}}}", .{std.json.fmt(text, .{})});
+    defer a.free(body);
+    const ack = try postMessage(a, web.port, body);
+    defer a.free(ack);
+    const done = try eventsFrom(a, web.port, &before, "\"run_done\"");
+    defer a.free(done);
+    if (std.mem.indexOf(u8, done, "\"run_done\"") == null) std.debug.print("the run did not finish; journal: {s}\n", .{done});
+    try std.testing.expect(std.mem.indexOf(u8, done, "\"run_done\"") != null);
+}
+
+test "L2 web ABI session: request overrides from the configuration reach the provider request" {
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    fx.app.config.max_tokens = 1234;
+    try runOneWebMessage(&fx);
+    try std.testing.expect(fx.providerSaw("\"max_tokens\":1234,"));
+}
+
+test "L2 web ABI session: --rsi with --rsi-policy opens the Session and runs a turn" {
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    const instruction = "RSI web fixture";
+    const hash = core.harnessmm.sha256(instruction);
+    const policy = try std.fmt.allocPrint(fx.arena.allocator(),
+        \\{{"schema_version":1,"feature_schema":"{s}","model":"test-model","seed":{{"instruction":"{s}","sha256":"{s}","router":{{"instruction_sha256":"{s}","intercept":1,"weights":[0,0,0,0,0],"threshold":0.5,"minimum":[0,0,0,0,0],"maximum":[100,100,1,1,1]}}}}}}
+    , .{ core.skill_rsi.FEATURE_SCHEMA, instruction, &hash, &hash });
+    try fx.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "rsi-policy.json", .data = policy });
+    fx.app.config.rsi = true;
+    fx.app.config.harnessmm = true;
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try fx.tmp.dir.realPath(std.testing.io, &root_buf)];
+    fx.app.config.rsi_policy_path = try std.fs.path.join(fx.arena.allocator(), &.{ root, "rsi-policy.json" });
+    try runWebMessage(&fx, "read before editing");
+    try std.testing.expectEqual(@as(usize, 1), fx.mock.requestCount());
+}
+
+test "L2 session run policy: the provider's model tiers are sent, and a Session accepts them" {
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    fx.app.model_tiers_table = (try core.model_tiers.parseTableFromConfig(fx.app.allocator,
+        \\{"model_tiers":{"anthropic":{"low":{"model":"tier-low-model","effort":"medium"},"high":{"effort":"high"}}}}
+    )).?;
+    const policy = try cc.session_open.runPolicyJson(fx.app, a, .{ .configured_mcp = false });
+    defer a.free(policy);
+    try std.testing.expect(std.mem.indexOf(u8, policy, "\"model_tiers\":{\"low\":{\"model\":\"tier-low-model\",\"effort\":\"medium\"},\"mid\":{},\"high\":{\"effort\":\"high\"}}") != null);
+    try runOneWebMessage(&fx);
+}
+
+test "L2 web ABI session: a sub-agent asked for the low tier gets the tier in force when its run starts" {
+    const a = std.testing.allocator;
+    const delegate = try taskToolSse(a, "Task", "{\"description\":\"tiered child\",\"prompt\":\"answer\",\"model\":\"low\"}");
+    defer a.free(delegate);
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{ delegate, TEXT_SSE, TEXT_SSE, delegate, TEXT_SSE, TEXT_SSE });
+    defer fx.deinit();
+    fx.app.model_tiers_table = (try core.model_tiers.parseTableFromConfig(fx.app.allocator,
+        \\{"model_tiers":{"anthropic":{"low":{"model":"tier-low-model"}}}}
+    )).?;
+
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    defer web.stop() catch {};
+    const message = "{\"text\":\"delegate\",\"permission_mode\":\"bypassPermissions\"}";
+    var before = try getState(a, web.port);
+    defer before.deinit();
+    const first_ack = try postMessage(a, web.port, message);
+    defer a.free(first_ack);
+    const first = try eventsFrom(a, web.port, &before, "\"run_done\"");
+    defer a.free(first);
+    try std.testing.expect(std.mem.indexOf(u8, first, "\"run_done\"") != null);
+    try std.testing.expectEqual(@as(usize, 3), fx.mock.requestCount());
+    try std.testing.expectEqualStrings("\"tier-low-model\"", try requestModel(fx.mock, 1));
+
+    fx.app.model_tiers_table.?.deinit();
+    fx.app.model_tiers_table = null;
+    var between = try getState(a, web.port);
+    defer between.deinit();
+    const second_ack = try postMessage(a, web.port, message);
+    defer a.free(second_ack);
+    const second = try eventsFrom(a, web.port, &between, "\"run_done\"");
+    defer a.free(second);
+    try std.testing.expect(std.mem.indexOf(u8, second, "\"run_done\"") != null);
+    try std.testing.expectEqual(@as(usize, 6), fx.mock.requestCount());
+    try std.testing.expectEqualStrings("\"" ++ START_MODEL ++ "\"", try requestModel(fx.mock, 4));
+}
+
+test "L2 web ABI session: the route's authentication scheme decides the header the credential travels in" {
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    fx.app.config.auth_scheme = .{ .api_key_header = "x-relay-key" };
+    try runOneWebMessage(&fx);
+    const sent = fx.mock.requestAt(0) orelse return error.TestExpectedProviderRequest;
+    try std.testing.expect(std.ascii.indexOfIgnoreCase(sent.raw, "x-relay-key: test-key") != null);
+}
+
+test "L2 web ABI session: a credential the session replaced between runs is the one the next request carries" {
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    defer web.stop() catch {};
+    var before = try getState(a, web.port);
+    defer before.deinit();
+    const first_ack = try postMessage(a, web.port, "{\"text\":\"first\"}");
+    defer a.free(first_ack);
+    const first = try eventsFrom(a, web.port, &before, "\"run_done\"");
+    defer a.free(first);
+    var idle = try getState(a, web.port);
+    defer idle.deinit();
+    fx.app.api_key = "rotated-test-key";
+    const second_ack = try postMessage(a, web.port, "{\"text\":\"second\"}");
+    defer a.free(second_ack);
+    const second = try eventsFrom(a, web.port, &idle, "\"run_done\"");
+    defer a.free(second);
+    try std.testing.expectEqual(@as(usize, 2), fx.mock.requestCount());
+    const earlier = fx.mock.requestAt(0) orelse return error.TestExpectedProviderRequest;
+    const later = fx.mock.requestAt(1) orelse return error.TestExpectedProviderRequest;
+    try std.testing.expect(std.mem.indexOf(u8, earlier.raw, "Bearer test-key") != null);
+    try std.testing.expect(std.mem.indexOf(u8, later.raw, "Bearer rotated-test-key") != null);
+    try std.testing.expect(std.mem.indexOf(u8, later.body(), "first") != null);
+}
+
+test "L2 web ABI session: a Skill installed for the user is offered to the model" {
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    try fx.tmp.dir.createDirPath(std.testing.io, ".agents/skills/web-offered");
+    try fx.tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".agents/skills/web-offered/SKILL.md", .data = "---\nname: web-offered\ndescription: WEB_SKILL_SENTINEL for the web session\n---\nFollow the web skill.\n" });
+    try runOneWebMessage(&fx);
+    try std.testing.expect(fx.providerSaw("WEB_SKILL_SENTINEL"));
+}
+
+test "L2 web ABI session: a Skill installed between two runs is offered to the model on the next run" {
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{ TEXT_SSE, TEXT_SSE });
+    defer fx.deinit();
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    defer web.stop() catch {};
+    var before = try getState(a, web.port);
+    defer before.deinit();
+    const first_ack = try postMessage(a, web.port, "{\"text\":\"hello\"}");
+    defer a.free(first_ack);
+    const first = try eventsFrom(a, web.port, &before, "\"run_done\"");
+    defer a.free(first);
+    try std.testing.expect(std.mem.indexOf(u8, first, "\"run_done\"") != null);
+    try std.testing.expect(!fx.providerSaw("WEB_LATE_SKILL_SENTINEL"));
+
+    try fx.tmp.dir.createDirPath(std.testing.io, ".agents/skills/web-late");
+    try fx.tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".agents/skills/web-late/SKILL.md", .data = "---\nname: web-late\ndescription: WEB_LATE_SKILL_SENTINEL for the web session\n---\nFollow the late web skill.\n" });
+    var between = try getState(a, web.port);
+    defer between.deinit();
+    const second_ack = try postMessage(a, web.port, "{\"text\":\"hello again\"}");
+    defer a.free(second_ack);
+    const second = try eventsFrom(a, web.port, &between, "\"run_done\"");
+    defer a.free(second);
+    try std.testing.expect(std.mem.indexOf(u8, second, "\"run_done\"") != null);
+    try std.testing.expect(fx.providerSaw("WEB_LATE_SKILL_SENTINEL"));
+}
+
+test "L2 web ABI session: a configured MCP server is connected through the Session and its tools are offered to the model" {
+    const mock_mcp = "zig-out/bin/mock_mcp_server";
+    if (!pfs.exists(mock_mcp)) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = pfs.getCwd(&cwd_buffer) orelse return error.TestNoCwd;
+    const servers = try std.fmt.allocPrint(a, "{{\"mcpServers\":{{\"webmock\":{{\"command\":\"{s}/{s}\"}}}}}}", .{ cwd, mock_mcp });
+    defer a.free(servers);
+    try fx.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = servers });
+    fx.app.config.mcp_connect = .disabled;
+    try runOneWebMessage(&fx);
+    try std.testing.expect(fx.providerSaw("mcp__webmock__"));
+}
+
+test "L2 web ABI commands: edit rewinds the real history and a refused edit starts no run" {
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    defer web.stop() catch {};
+    var before = try getState(a, web.port);
+    defer before.deinit();
+    const ack = try postMessage(a, web.port, "{\"text\":\"original-before-edit-unique\"}");
+    defer a.free(ack);
+    const first = try eventsFrom(a, web.port, &before, "\"run_done\"");
+    defer a.free(first);
+    var idle = try getState(a, web.port);
+    defer idle.deinit();
+    const refused = try commandResult(a, web.port, "/edit 2 cannot-edit-an-assistant", &idle);
+    defer a.free(refused);
+    try std.testing.expect(std.mem.indexOf(u8, refused, "\"ok\":false") != null);
+    const edited = try commandResult(a, web.port, "/edit 1 replacement-after-edit-unique", &idle);
+    defer a.free(edited);
+    const second = try eventsFrom(a, web.port, &idle, "\"run_done\"");
+    defer a.free(second);
+    try std.testing.expect(std.mem.indexOf(u8, second, "\"replaces\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, second, "\"run_id\":2") != null);
+    try std.testing.expectEqual(@as(usize, 2), fx.mock.requestCount());
+    const body = (fx.mock.requestAt(1) orelse return error.TestExpectedProviderRequest).body();
+    try std.testing.expect(std.mem.indexOf(u8, body, "replacement-after-edit-unique") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "original-before-edit-unique") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "done here") == null);
+}
+
+test "L2 web ABI commands: retry reruns the last user message without the answer it replaces, and refuses an empty history" {
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    defer web.stop() catch {};
+    var before = try getState(a, web.port);
+    defer before.deinit();
+    const empty = try commandResult(a, web.port, "/retry", &before);
+    defer a.free(empty);
+    try std.testing.expect(std.mem.indexOf(u8, empty, "\"ok\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, empty, "no user message to retry") != null);
+    try std.testing.expectEqual(@as(usize, 0), fx.mock.requestCount());
+
+    var asked = try getState(a, web.port);
+    defer asked.deinit();
+    const ack = try postMessage(a, web.port, "{\"text\":\"question-to-retry-unique\"}");
+    defer a.free(ack);
+    const first = try eventsFrom(a, web.port, &asked, "\"run_done\"");
+    defer a.free(first);
+    var idle = try getState(a, web.port);
+    defer idle.deinit();
+    const retried = try commandResult(a, web.port, "/retry", &idle);
+    defer a.free(retried);
+    try std.testing.expect(std.mem.indexOf(u8, retried, "\"ok\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, retried, "queued for run") != null);
+    const second = try eventsFrom(a, web.port, &idle, "\"run_done\"");
+    defer a.free(second);
+    try std.testing.expect(std.mem.indexOf(u8, second, "\"run_id\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, second, "\"type\":\"user_message\"") == null);
+    try std.testing.expectEqual(@as(usize, 2), fx.mock.requestCount());
+    const body = (fx.mock.requestAt(1) orelse return error.TestExpectedProviderRequest).body();
+    try std.testing.expect(std.mem.indexOf(u8, body, "question-to-retry-unique") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "done here") == null);
+}
+
+test "L2 web ABI state: tasks created and updated by the kernel appear in the HTTP snapshot" {
+    const a = std.testing.allocator;
+    const create = try taskToolSse(a, "TaskCreate", "{\"subject\":\"original ABI task\",\"description\":\"from the kernel\",\"activeForm\":\"working\"}");
+    defer a.free(create);
+    const update = try taskToolSse(a, "TaskUpdate", "{\"taskId\":\"1\",\"subject\":\"updated ABI task\",\"status\":\"in_progress\",\"owner\":\"worker\"}");
+    defer a.free(update);
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{ create, update, TEXT_SSE });
+    defer fx.deinit();
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    defer web.stop() catch {};
+    var before = try getState(a, web.port);
+    defer before.deinit();
+    try std.testing.expectEqual(@as(usize, 0), before.field("tasks").array.items.len);
+    const ack = try postMessage(a, web.port, "{\"text\":\"create a task and update it\"}");
+    defer a.free(ack);
+    const done = try eventsFrom(a, web.port, &before, "\"run_done\"");
+    defer a.free(done);
+    var after = try getState(a, web.port);
+    defer after.deinit();
+    const tasks = after.field("tasks").array.items;
+    try std.testing.expectEqual(@as(usize, 1), tasks.len);
+    try std.testing.expectEqualStrings("1", tasks[0].object.get("id").?.string);
+    try std.testing.expectEqualStrings("updated ABI task", tasks[0].object.get("subject").?.string);
+    try std.testing.expectEqualStrings("in_progress", tasks[0].object.get("state").?.string);
+    try std.testing.expectEqual(@as(usize, 3), fx.mock.requestCount());
+}
+
+test "L2 web ABI state: trace reads the kernel Session when launched from a project subdirectory" {
+    const a = std.testing.allocator;
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const previous = try a.dupeZ(u8, pfs.getCwd(&cwd_buf) orelse return error.TestCwdUnavailable);
+    defer a.free(previous);
+    const nested = try std.fmt.allocPrintSentinel(a, "{s}/apps/cli", .{previous}, 0);
+    defer a.free(nested);
+    if (pfs.chdir(nested.ptr) != 0) return error.TestChdirFailed;
+    defer _ = pfs.chdir(previous.ptr);
+    var fx: AppFixture = undefined;
+    try fx.setupConfigured(&.{TEXT_SSE}, null, true);
+    defer fx.deinit();
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    defer web.stop() catch {};
+    var before = try getState(a, web.port);
+    defer before.deinit();
+    const ack = try postMessage(a, web.port, "{\"text\":\"record this provider turn\"}");
+    defer a.free(ack);
+    const done = try eventsFrom(a, web.port, &before, "\"run_done\"");
+    defer a.free(done);
+    const response = try request(a, web.port, "GET", "/spans", "", null);
+    defer a.free(response);
+    try std.testing.expect(std.mem.indexOf(u8, response, "200 OK") != null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, responseBody(response), .{});
+    defer parsed.deinit();
+    const spans = parsed.value.object.get("resourceSpans").?.array.items[0].object.get("scopeSpans").?.array.items[0].object.get("spans").?.array.items;
+    try std.testing.expect(spans.len > 0);
+    try std.testing.expect(std.mem.indexOf(u8, response, "chat ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "invoke_agent") != null);
+}
+
+fn taskToolSse(a: std.mem.Allocator, name: []const u8, input: []const u8) ![]u8 {
+    const escaped = try std.json.Stringify.valueAlloc(a, input, .{});
+    defer a.free(escaped);
+    return std.fmt.allocPrint(a, "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_task\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":0}}}}}}\n\n" ++
+        "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_{s}\",\"name\":\"{s}\",\"input\":{{}}}}}}\n\n" ++
+        "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}\n\n" ++
+        "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+        "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+        "data: {{\"type\":\"message_stop\"}}\n\n", .{ name, name, escaped });
 }
 
 /// A stream frame carrying a business code this codebase has never heard of.
@@ -557,10 +1471,10 @@ test "L2 web: a refused field queues nothing; an unusable model applies neither 
 
     try web.stop();
     stopped = true;
-    try std.testing.expect(!fx.conversationHas("turn three"));
-    try std.testing.expect(!fx.conversationHas("bad mode"));
-    try std.testing.expect(!fx.conversationHas("bad model"));
-    try std.testing.expect(!fx.conversationHas("bad key"));
+    try std.testing.expect(!fx.providerSaw("turn three"));
+    try std.testing.expect(!fx.providerSaw("bad mode"));
+    try std.testing.expect(!fx.providerSaw("bad model"));
+    try std.testing.expect(!fx.providerSaw("bad key"));
 }
 
 test "L2 web: /state seq grows across a run; pending_request_id names the open question, then 0" {
@@ -618,8 +1532,8 @@ test "L2 web: /state seq grows across a run; pending_request_id names the open q
 // ── modes the settings disable (disableBypassPermissionsMode, disableAutoMode) ─
 
 fn postCommand(a: std.mem.Allocator, port: u16, cmd: []const u8) !void {
-    var body_buf: [128]u8 = undefined;
-    const body = try std.fmt.bufPrint(&body_buf, "{{\"cmd\":\"{s}\"}}", .{cmd});
+    const body = try std.json.Stringify.valueAlloc(a, .{ .cmd = cmd }, .{});
+    defer a.free(body);
     const resp = try request(a, port, "POST", "/command", body, null);
     defer a.free(resp);
     try std.testing.expect(std.mem.indexOf(u8, resp, "200 OK") != null);
@@ -693,7 +1607,7 @@ test "L2 web: a mode the settings disable is refused on a message and by /mode, 
     try fx.expectLoginModel(START_MODEL);
     try web.stop();
     stopped = true;
-    try std.testing.expect(!fx.conversationHas("escalate"));
+    try std.testing.expect(!fx.providerSaw("escalate"));
     try std.testing.expectEqual(core.types_mod.PermissionMode.default, fx.app.permMode());
 }
 
@@ -805,30 +1719,46 @@ const SessionHost = cc.daemon_registry.SessionHost;
 /// `metacodes serve`'s single-session wiring (daemon/serve.zig), in place.
 const DaemonHost = struct {
     host: *SessionHost,
-    wb: cc.web_backend.WebBackend,
+    wb: *cc.web_backend.WebBackend,
     dctx: cc.daemon_app_driver.DriverCtx,
     config_sink: cc.web_session.WebConfigSink,
     state_src: cc.web_session.StateSource,
+    abi: cc.web_session.WebAbi,
     srv: *cc.web_server.WebServer,
 
     fn start(self: *DaemonHost, app: *cc.app_module.App) !void {
+        return self.startWithCommands(app, &.{});
+    }
+
+    fn startWithCommands(self: *DaemonHost, app: *cc.app_module.App, commands: []const []const u8) !void {
+        return self.startConfigured(app, commands, null);
+    }
+
+    fn startConfigured(self: *DaemonHost, app: *cc.app_module.App, commands: []const []const u8, saved_default: ?bool) !void {
         const a = std.testing.allocator;
-        self.host = try SessionHost.create(a, app.session_id, @ptrCast(&self.dctx), cc.daemon_app_driver.driverFn, null, cc.daemon_app_driver.abortFn);
-        errdefer self.host.destroy();
-        self.wb = cc.web_backend.WebBackend.init(a, &self.host.journal);
-        errdefer self.wb.deinit();
+        const kernel = cc.kernel_runtime.started() orelse return error.RuntimeNotStarted;
+        self.host = try SessionHost.create(a, app.session_id, @ptrCast(&self.dctx), cc.daemon_app_driver.driverFn, null, null);
+        const resources = try cc.web_abi_host.OwnedBackend.adopt(a, &self.host.journal, self.host, SessionHost.releaseAfterSession);
+        resources.inbox = &self.host.inbox;
+        self.wb = &resources.backend;
         self.wb.abort = &app.abort;
         self.wb.usage_totals = &app.usage;
-        self.dctx = .{ .app = app, .wb = &self.wb };
-        self.config_sink = .{ .wb = &self.wb };
+        const session = if (saved_default) |saved|
+            try openDefaultRunSession(app, saved, resources.callbacks())
+        else
+            try cc.web_session.openAbiSession(app, a, kernel, resources);
+        errdefer session.close() catch |err| std.debug.panic("failed daemon fixture destroy: {s}", .{@errorName(err)});
+        self.abi = try cc.web_session.WebAbi.init(a, session, app);
+        errdefer self.abi.deinit();
+        try self.abi.publish();
+        self.dctx = .{ .app = app, .wb = self.wb, .abi = &self.abi };
+        self.config_sink = .{ .wb = self.wb, .mode_source = .kernel };
         app.setConfigEventSink(self.config_sink.sink());
         errdefer app.setConfigEventSink(null);
-        app.permission_ctx.ui_requester = self.wb.requester();
-        errdefer app.permission_ctx.ui_requester = null;
-        self.state_src = .{ .app = app, .wb = &self.wb, .inbox = &self.host.inbox, .journal = &self.host.journal, .generating = &self.host.generating };
+        self.state_src = .{ .app = app, .wb = self.wb, .inbox = &self.host.inbox, .journal = &self.host.journal, .generating = &self.host.generating, .abi = &self.abi };
         self.srv = try cc.web_server.WebServer.start(a, .{ .version = "0.0.0-test" }, .{
             .journal = &self.host.journal,
-            .web_backend = &self.wb,
+            .web_backend = self.wb,
             .inbox = &self.host.inbox,
             .abort = &app.abort,
             .generating = &self.host.generating,
@@ -842,8 +1772,10 @@ const DaemonHost = struct {
         }
         // serve.zig's first journal line (seq 0).
         cc.web_session.journalSessionLifecycle(&self.host.journal, a, .{ .created = app.session_id.asSlice() });
+        for (commands) |command| try self.host.inbox.pushCommand(command);
         // The driver starts last, so no failure above leaves it running over a freed wb.
         try self.host.start();
+        self.host.abort_fn = cc.daemon_app_driver.abortFn;
     }
 
     /// serve.zig's shutdown order: transport first, then the driver, then wb.
@@ -851,10 +1783,11 @@ const DaemonHost = struct {
         const app = self.dctx.app;
         self.host.journal.close();
         self.srv.stop();
-        self.host.destroy();
+        self.host.stopDriver();
+        self.abi.stop() catch |err| std.debug.panic("daemon background stop failed: {s}", .{@errorName(err)});
         app.setConfigEventSink(null);
-        app.permission_ctx.ui_requester = null;
-        self.wb.deinit();
+        self.abi.session.close() catch |err| std.debug.panic("daemon fixture destroy refused: {s}", .{@errorName(err)});
+        self.abi.deinit();
     }
 
     fn resolve(ctx: *anyopaque, id: []const u8) ?cc.web_server.Lease {
@@ -863,7 +1796,7 @@ const DaemonHost = struct {
         return .{
             .view = .{
                 .journal = &self.host.journal,
-                .web_backend = &self.wb,
+                .web_backend = self.wb,
                 .inbox = &self.host.inbox,
                 .abort = &self.dctx.app.abort,
                 .generating = &self.host.generating,
@@ -893,6 +1826,107 @@ const DaemonHost = struct {
         return error.TestTimedOutWaitingForJournal;
     }
 };
+
+fn expectDaemonRestoredRun(planned: bool) !void {
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{ RUN_ID_SSE, RUN_ID_SSE });
+    defer fx.deinit();
+    var live: ?DefaultRunHost = try DefaultRunHost.open(fx.app, false);
+    defer if (live) |*host| host.close() catch unreachable;
+    try setRunGoal(live.?.abi.session);
+    try finishDefaultRun(&live.?, fx.app, .message, "first input");
+    const before = try runGoal(live.?.abi.session, fx.arena.allocator());
+    try std.testing.expectEqual(@as(u64, 10), before.tokens_used);
+    try expectRunHistory(fx.app, 2);
+    try std.testing.expectEqual(@as(usize, 1), fx.mock.requestCount());
+    try live.?.close();
+    live = null;
+    var daemon: DaemonHost = undefined;
+    try daemon.startConfigured(fx.app, if (planned) &.{"continue"} else &.{}, true);
+    var stopped = false;
+    defer if (!stopped) daemon.stop();
+    if (!planned) {
+        const response = try postMessage(a, daemon.srv.port, "{\"text\":\"continue\"}");
+        defer a.free(response);
+        try std.testing.expect(std.mem.indexOf(u8, response, "200 OK") != null);
+    }
+    const lines = try daemon.linesUntil(a, 0, "\"run_done\"");
+    defer freeLines(a, lines);
+    var open: ?u64 = null;
+    var runs: u64 = 1;
+    for (lines) |line| try checkWireLine(a, line, &open, &runs);
+    try std.testing.expect(open == null);
+    try std.testing.expectEqual(@as(u64, 2), runs);
+    try std.testing.expectEqual(@as(usize, 1), countLines(lines, "\"type\":\"user_message\""));
+    try std.testing.expectEqual(@as(usize, 1), countLines(lines, "\"type\":\"run_done\""));
+    daemon.host.stopDriver();
+    const after = try runGoal(daemon.abi.session, fx.arena.allocator());
+    try std.testing.expectEqualStrings(before.id, after.id);
+    try std.testing.expectEqualStrings("final objective", after.objective);
+    try std.testing.expectEqual(@as(u64, 20), after.tokens_used);
+    try std.testing.expectEqual(sdk.protocol.GoalStatus.active, after.status);
+    try std.testing.expect(after.token_budget == null);
+    try std.testing.expectEqual(@as(u64, 2), daemon.abi.session.last_run_id);
+    try expectRunHistory(fx.app, 4);
+    try std.testing.expectEqual(@as(usize, 2), fx.mock.requestCount());
+    daemon.stop();
+    stopped = true;
+    fx.app.abort.reset();
+    live = try DefaultRunHost.open(fx.app, true);
+    try std.testing.expectEqual(@as(u64, 2), live.?.abi.session.last_run_id);
+    const reopened = try runGoal(live.?.abi.session, fx.arena.allocator());
+    try std.testing.expectEqualStrings(before.id, reopened.id);
+    try std.testing.expectEqual(@as(u64, 20), reopened.tokens_used);
+    try expectRunHistory(fx.app, 4);
+    try std.testing.expectEqual(@as(usize, 2), fx.mock.requestCount());
+}
+
+test "L2 restored Run ids: daemon HTTP messages continue the saved Goal using the restored Run identity" {
+    try expectDaemonRestoredRun(false);
+}
+
+test "L2 restored Run ids: daemon planned batches continue the saved Goal using the restored Run identity" {
+    try expectDaemonRestoredRun(true);
+}
+
+test "L2 web over ABI: planned command inputs retain separate ordered text blocks" {
+    const a = std.testing.allocator;
+    const first = "first prompt: 中文\nkeep the next line";
+    const second = "second prompt: \"quoted\"";
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+
+    var daemon: DaemonHost = undefined;
+    try daemon.startWithCommands(fx.app, &.{ first, second });
+    defer daemon.stop();
+    const lines = try daemon.linesUntil(a, 0, "\"run_done\"");
+    defer freeLines(a, lines);
+    try std.testing.expectEqual(@as(usize, 2), countLines(lines, "\"type\":\"user_message\""));
+    try std.testing.expectEqual(@as(usize, 1), countLines(lines, "\"type\":\"run_done\""));
+    try std.testing.expectEqual(@as(usize, 1), fx.mock.requestCount());
+
+    const captured = fx.mock.requestAt(0) orelse return error.TestExpectedProviderRequest;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, captured.body(), .{});
+    defer parsed.deinit();
+    const messages = parsed.value.object.get("messages").?.array.items;
+    var first_position: ?usize = null;
+    var second_position: ?usize = null;
+    var block_position: usize = 0;
+    for (messages) |message| {
+        if (!std.mem.eql(u8, message.object.get("role").?.string, "user")) continue;
+        for (message.object.get("content").?.array.items) |block| {
+            defer block_position += 1;
+            const text = block.object.get("text") orelse continue;
+            if (std.mem.eql(u8, first, text.string)) first_position = block_position;
+            if (std.mem.eql(u8, second, text.string)) second_position = block_position;
+        }
+    }
+    try std.testing.expect(first_position != null);
+    try std.testing.expect(second_position != null);
+    try std.testing.expectEqual(first_position.? + 1, second_position.?);
+}
 
 fn freeLines(a: std.mem.Allocator, lines: [][]u8) void {
     for (lines) |l| a.free(l);
@@ -1071,6 +2105,179 @@ fn waitPendingRequestOtherThan(a: std.mem.Allocator, port: u16, previous: i64) !
         core.util_time.sleepMs(20);
     }
     return error.TestTimedOutWaitingForRequest;
+}
+
+test "L2 web ABI events: idle task invalidation follows the completed Run without another model request" {
+    const a = std.testing.allocator;
+    const create = try taskToolSse(a, "TaskCreate", "{\"subject\":\"idle poll task\",\"description\":\"notification after completion\",\"activeForm\":\"working\"}");
+    defer a.free(create);
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{ create, TEXT_SSE });
+    defer fx.deinit();
+    var daemon: DaemonHost = undefined;
+    try daemon.start(fx.app);
+    defer daemon.stop();
+    const accepted = try postMessage(a, daemon.srv.port, "{\"text\":\"create an idle poll task\"}");
+    defer a.free(accepted);
+    const idle_event = "{\"v\":1,\"type\":\"tasks_changed\",\"data\":";
+    const lines = try daemon.linesUntil(a, 0, idle_event);
+    defer freeLines(a, lines);
+    try std.testing.expect(try expectLine(lines, "\"type\":\"run_done\"") < try expectLine(lines, idle_event));
+    try std.testing.expectEqual(@as(usize, 1), countLines(lines, idle_event));
+    try std.testing.expectEqual(@as(usize, 1), countLines(lines, "\"type\":\"user_message\""));
+    try std.testing.expectEqual(@as(usize, 1), countLines(lines, "\"type\":\"run_done\""));
+    try std.testing.expectEqual(@as(usize, 2), fx.mock.requestCount());
+}
+
+test "L2 web ABI events: unchanged and changed modes are each announced once before acknowledgement without a Run" {
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    var daemon: DaemonHost = undefined;
+    try daemon.start(fx.app);
+    defer daemon.stop();
+    try postCommand(a, daemon.srv.port, "/mode default");
+    const lines = try daemon.linesUntil(a, 0, "permission mode \xe2\x86\x92 default");
+    defer freeLines(a, lines);
+    try std.testing.expectEqual(@as(usize, 1), countLines(lines, "\"type\":\"config_changed\""));
+    try std.testing.expectEqual(@as(usize, 0), countLines(lines, "\"type\":\"user_message\""));
+    try std.testing.expectEqual(@as(usize, 0), countLines(lines, "\"type\":\"run_done\""));
+    try std.testing.expectEqual(@as(usize, 0), fx.mock.requestCount());
+    try postCommand(a, daemon.srv.port, "/mode accept-edits");
+    const cycled = try daemon.linesUntil(a, 0, "permission mode \xe2\x86\x92 accept_edits");
+    defer freeLines(a, cycled);
+    const changed = try expectLine(cycled, "{\"v\":1,\"type\":\"config_changed\",\"data\":{\"mode\":\"accept_edits\"}}");
+    const acknowledged = try expectLine(cycled, "permission mode \xe2\x86\x92 accept_edits");
+    try std.testing.expect(changed < acknowledged);
+    try std.testing.expectEqual(@as(usize, 2), countLines(cycled, "\"type\":\"config_changed\""));
+    try std.testing.expectEqual(@as(usize, 0), fx.mock.requestCount());
+}
+
+test "L2 web ABI commands: text shell text keeps its order without an extra input or provider request" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    var daemon: DaemonHost = undefined;
+    try daemon.startWithCommands(fx.app, &.{ "before-shell-unique", "!printf 'middle-%s-unique' shell", "after-shell-unique" });
+    defer daemon.stop();
+    const lines = try daemon.linesUntil(a, 0, "\"run_done\"");
+    defer freeLines(a, lines);
+    try std.testing.expectEqual(@as(usize, 1), fx.mock.requestCount());
+    try std.testing.expectEqual(@as(usize, 2), countLines(lines, "\"type\":\"user_message\""));
+    try std.testing.expectEqual(@as(usize, 1), countLines(lines, "\"type\":\"run_done\""));
+    try std.testing.expectEqual(@as(u64, 4), daemon.abi.session.message_count);
+    const captured = fx.mock.requestAt(0) orelse return error.TestExpectedProviderRequest;
+    const before = std.mem.indexOf(u8, captured.body(), "before-shell-unique") orelse return error.MissingFirstInput;
+    const middle = std.mem.indexOf(u8, captured.body(), "middle-shell-unique") orelse return error.MissingShellOutput;
+    const after = std.mem.indexOf(u8, captured.body(), "after-shell-unique") orelse return error.MissingLastInput;
+    try std.testing.expect(before < middle and middle < after);
+}
+
+test "L2 web ABI commands: mixed edits keep the shell before a later replacement and remove it when rewinding earlier" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    for ([_]u8{ 1, 3 }) |position| {
+        var fx: AppFixture = undefined;
+        try fx.setup(&.{TEXT_SSE});
+        defer fx.deinit();
+        var command_buffer: [64]u8 = undefined;
+        const edit = try std.fmt.bufPrint(&command_buffer, "/edit {d} replacement-unique", .{position});
+        var daemon: DaemonHost = undefined;
+        try daemon.startWithCommands(fx.app, &.{ "before-shell-unique", "!printf 'middle-%s-unique' shell", "before-edit-unique", edit, "after-edit-unique" });
+        defer daemon.stop();
+        const lines = try daemon.linesUntil(a, 0, "\"run_done\"");
+        defer freeLines(a, lines);
+        try std.testing.expectEqual(@as(usize, 1), fx.mock.requestCount());
+        try std.testing.expectEqual(@as(usize, 1), countLines(lines, "\"type\":\"run_done\""));
+        try std.testing.expectEqual(@as(u64, if (position == 1) 3 else 5), daemon.abi.session.message_count);
+        const captured = fx.mock.requestAt(0) orelse return error.TestExpectedProviderRequest;
+        const body = captured.body();
+        const replacement = std.mem.indexOf(u8, body, "replacement-unique") orelse return error.MissingReplacement;
+        const after = std.mem.indexOf(u8, body, "after-edit-unique") orelse return error.MissingLastInput;
+        try std.testing.expect(replacement < after);
+        try std.testing.expect(std.mem.indexOf(u8, body, "before-edit-unique") == null);
+        if (position == 1) {
+            try std.testing.expect(std.mem.indexOf(u8, body, "before-shell-unique") == null);
+            try std.testing.expect(std.mem.indexOf(u8, body, "middle-shell-unique") == null);
+        } else {
+            const before = std.mem.indexOf(u8, body, "before-shell-unique") orelse return error.MissingFirstInput;
+            const shell = std.mem.indexOf(u8, body, "middle-shell-unique") orelse return error.MissingShellOutput;
+            try std.testing.expect(before < shell and shell < replacement);
+        }
+    }
+}
+
+test "L2 web ABI commands: pending command ends a background wait normally and leaves the later message for its turn" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{ BACKGROUND_SHELL_SSE, TEXT_SSE, TEXT_SSE });
+    defer fx.deinit();
+    var svc = cc.session_service.SessionService.init(fx.app);
+    try std.testing.expect(svc.setPermModeNamed("bypassPermissions").ok);
+    fx.mock.gateResponseAt(1);
+    var daemon: DaemonHost = undefined;
+    try daemon.start(fx.app);
+    defer daemon.stop();
+    defer fx.mock.releaseGatedResponse();
+    const accepted = try postMessage(a, daemon.srv.port, "{\"text\":\"start background work\"}");
+    defer a.free(accepted);
+    try fx.mock.waitUntilResponseGated();
+    try std.testing.expectEqual(@as(usize, 2), fx.mock.requestCount());
+    try postCommand(a, daemon.srv.port, "/mode acceptEdits");
+    const queued = try postMessage(a, daemon.srv.port, "{\"text\":\"message-after-wait-unique\"}");
+    defer a.free(queued);
+    fx.mock.releaseGatedResponse();
+    const lines = try daemon.linesUntil(a, 0, "message-after-wait-unique");
+    defer freeLines(a, lines);
+    const finished = try expectLine(lines, "{\"v\":1,\"type\":\"run_done\",\"data\":{\"run_id\":1,\"trace_id\":null,\"stop_reason\":\"end_turn\",\"error_name\":null,\"model_error\":null}}");
+    const mode = try expectLine(lines, "{\"v\":1,\"type\":\"config_changed\",\"data\":{\"mode\":\"accept_edits\"}}");
+    const message = try expectLine(lines, "{\"v\":1,\"type\":\"user_message\",\"data\":{\"run_id\":2,\"trace_id\":null,\"text\":\"message-after-wait-unique\",\"replaces\":null}}");
+    try std.testing.expect(finished < mode and mode < message);
+    try std.testing.expectEqual(@as(usize, 0), countLines(lines, "\"type\":\"input_adopted\""));
+    const deadline = core.util_time.nowMs() + 5000;
+    while (fx.mock.requestCount() < 3 and core.util_time.nowMs() < deadline) core.util_time.sleepMs(10);
+    try std.testing.expectEqual(@as(usize, 3), fx.mock.requestCount());
+    const captured = fx.mock.requestAt(2) orelse return error.TestExpectedProviderRequest;
+    try std.testing.expect(std.mem.indexOf(u8, captured.body(), "message-after-wait-unique") != null);
+}
+
+test "L2 web ABI commands: prompts and macros keep their original blocks in one request" {
+    const a = std.testing.allocator;
+    const expected = [_][]const u8{
+        "edited before the macros",
+        cc.session_service.COMMIT_PROMPT,
+        cc.session_service.REVIEW_PROMPT,
+        cc.session_service.INIT_PROMPT,
+        "after the macros",
+    };
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    var daemon: DaemonHost = undefined;
+    try daemon.startWithCommands(fx.app, &.{ "discard this queued prompt", "/edit 1 edited before the macros", "/commit", "/review", "/init", expected[4] });
+    defer daemon.stop();
+    const lines = try daemon.linesUntil(a, 0, "\"run_done\"");
+    defer freeLines(a, lines);
+    try std.testing.expectEqual(@as(usize, 3), countLines(lines, "\"type\":\"user_message\""));
+    try std.testing.expectEqual(@as(usize, 1), countLines(lines, "\"type\":\"run_done\""));
+    try std.testing.expectEqual(@as(usize, 1), fx.mock.requestCount());
+    const captured = fx.mock.requestAt(0) orelse return error.TestExpectedProviderRequest;
+    try std.testing.expect(std.mem.indexOf(u8, captured.body(), "discard this queued prompt") == null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, captured.body(), .{});
+    defer parsed.deinit();
+    var found: usize = 0;
+    for (parsed.value.object.get("messages").?.array.items) |message| {
+        if (!std.mem.eql(u8, message.object.get("role").?.string, "user")) continue;
+        for (message.object.get("content").?.array.items) |block| {
+            const text = block.object.get("text") orelse continue;
+            if (found < expected.len and std.mem.eql(u8, expected[found], text.string)) found += 1;
+        }
+    }
+    try std.testing.expectEqual(expected.len, found);
 }
 
 const UdsMessages = struct {
@@ -1296,12 +2503,16 @@ test "#444 the journal check refuses an unversioned line, an unknown type and a 
 /// A provider turn that calls Write on `path`; in `default` mode its
 /// permission prompt goes to the frontend (caller frees).
 fn writeToolSse(a: std.mem.Allocator, path: []const u8) ![]u8 {
+    const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = path, .content = "wire" }, .{});
+    defer a.free(input);
+    const partial = try std.json.Stringify.valueAlloc(a, input, .{});
+    defer a.free(partial);
     return std.fmt.allocPrint(a, "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_w\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
         "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_w\",\"name\":\"Write\",\"input\":{{}}}}}}\n\n" ++
-        "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"file_path\\\":\\\"{s}\\\",\\\"content\\\":\\\"wire\\\"}}\"}}}}\n\n" ++
+        "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}\n\n" ++
         "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
         "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
-        "data: {{\"type\":\"message_stop\"}}\n\n", .{path});
+        "data: {{\"type\":\"message_stop\"}}\n\n", .{partial});
 }
 
 /// Where the granted Write lands: a fresh file under the system temporary
@@ -1433,11 +2644,14 @@ test "L2 web: every journal line is wire v1 and a Run's lines carry its run_id, 
     var stopped = false;
     defer if (!stopped) web.stop() catch {};
 
+    var opened = try getState(a, web.port);
+    defer opened.deinit();
+    const web_session_id = opened.str("session_id");
     var sse: []u8 = &.{};
     const lines = try driveWireScenario(a, web.port, write_path, &sse);
     defer a.free(sse);
     defer a.free(lines);
-    try expectWireScenario(a, lines, fx.app.session_id.asSlice());
+    try expectWireScenario(a, lines, web_session_id);
 
     try web.stop();
     stopped = true;

@@ -376,7 +376,7 @@ pub fn cloneHostStreamTool(allocator: std.mem.Allocator, source: HostStreamTool)
     };
 }
 
-fn cloneInputSchema(allocator: std.mem.Allocator, source: json.InputSchema) std.mem.Allocator.Error!json.InputSchema {
+pub fn cloneInputSchema(allocator: std.mem.Allocator, source: json.InputSchema) std.mem.Allocator.Error!json.InputSchema {
     return .{
         .type = try allocator.dupe(u8, source.type),
         .properties = if (source.properties) |properties| try cloneObject(allocator, properties) else null,

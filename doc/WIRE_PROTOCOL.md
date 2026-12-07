@@ -134,9 +134,12 @@ refuse an `idempotency_key` and never write these fields.
 
 ### 1.2 Runs
 
-A Host numbers the Runs of a Session 1, 2, … in the order they start. A
-restored or rebuilt Session starts again at 1 in a new journal, so the
-journal epoch tells the two apart. A Run's lines run from its
+A fresh Host numbers the Runs of a Session 1, 2, … in the order they start.
+A Host restoring an AgentCore Session chooses the next ID above both its
+recovered `last_run_id` and its locally issued IDs; a new journal epoch does
+not reset the kernel's Run identity. When no unsigned 64-bit ID remains, it
+rejects the message or plan before journaling a Run. A Host rebuilding only
+the legacy App transcript starts at 1 in a new journal. A Run's lines run from its
 `user_message` to its `run_done`, and each carries its `run_id`:
 
 ```text
@@ -148,6 +151,9 @@ journal epoch tells the two apart. A Run's lines run from its
 {"v":1,"type":"run_done","data":{"run_id":2,"trace_id":null,"stop_reason":"end_turn","error_name":null,"model_error":null}}
 ```
 
+- A `tool_result`'s `file_refs` entries name a file inside the workspace by
+  `workspace_path`, its path relative to the workspace root, and a file
+  outside it by `absolute_path`.
 - Every kernel event journaled while the Run is in progress has `run_id`
   after `type`, and `trace_id` when the submission had one. Events between
   Runs have neither: `session_lifecycle`, `config_changed` from a command
@@ -199,7 +205,8 @@ Native SessionHost and AgentCore adapters share
 through `isNoAnswerError(request, err)` to decide whether a callback error
 leaves the Session usable. Permissions and questions leave the Session usable;
 custom requests poison it. AgentCore's `UI_CANCELLED` maps to
-`.cancelled`; the ABI has no timeout/unreadable status and rejects custom
+`.cancelled` and its `UI_UNRENDERABLE` to the `unrenderable` outcome of §2.2;
+the ABI has no timeout/unreadable status and rejects custom
 requests before invoking the Host callback. Invalid callback answers remain
 Host failures. `cancelResponse` retains the wire/terminal
 `InputAborted` result for questions.
@@ -538,8 +545,10 @@ loads.
   listed in `ignored`, so a frontend can declare kinds a newer core would have
   and still be routed correctly by this one.
 - **In-process backends** never declare: the TUI keeps answering `custom`
-  with `error.CustomUiUnsupported`, a run without a requester keeps getting
-  `unavailable`, and the C ABI keeps its own synchronous `UI_UNAVAILABLE`.
+  with `error.CustomUiUnsupported`, and a run without a requester keeps
+  getting `unavailable`. A C ABI Host answers its synchronous `UI_UNAVAILABLE`
+  when it has no way to ask, and `UI_UNRENDERABLE` when its own frontend
+  declared that it does not render the kind.
 
 ## 3. Versioned custom kinds
 

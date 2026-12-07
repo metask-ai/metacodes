@@ -12,7 +12,6 @@ const Theme = @import("theme.zig").Theme;
 const ui_state = @import("ui_state.zig");
 const event = @import("event.zig");
 const complete = @import("../complete.zig");
-const agent_job_registry = @import("metacodes-internal").core.agent_job_registry;
 
 const UiState = ui_state.UiState;
 const Event = event.Event;
@@ -27,7 +26,6 @@ pub const RenderInputs = struct {
     now_ms: i64 = 0,
     theme: Theme,
     use_unicode: bool = true,
-    agent_snaps: []const agent_job_registry.AgentJobRegistry.JobSnapshot = &.{},
     queue_preview: []const []const u8 = &.{},
 };
 

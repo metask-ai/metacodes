@@ -1,0 +1,46 @@
+pub const builtin = [_][]const u8{
+    "Read",
+    "Write",
+    "Edit",
+    "ApplyPatch",
+    "CodeMap",
+    "FindSymbol",
+    "Bash",
+    "BashOutput",
+    "ReadArtifact",
+    "KillShell",
+    "Monitor",
+    "NotebookEdit",
+    "EnterWorktree",
+    "ExitWorktree",
+    "ListMcpResourcesTool",
+    "ReadMcpResourceTool",
+    "PushNotification",
+    "CronCreate",
+    "CronDelete",
+    "CronList",
+    "WebFetch",
+    "AskUserQuestion",
+    "KgRemember",
+    "KgRecall",
+    "KgContext",
+    "FormalAuditTask",
+    "TaskCreate",
+    "TaskGet",
+    "TaskList",
+    "TaskUpdate",
+    "TaskStop",
+    "TaskOutput",
+    "Task",
+    "TaskBatch",
+    "Agent",
+    "ToolSearch",
+    "CallTool",
+    "WebSearch",
+};
+
+pub const live = builtin[0..cron_index].* ++ [_][]const u8{"ScheduleWakeup"} ++ builtin[cron_index..].*;
+
+const cron_index = for (builtin, 0..) |name, index| {
+    if (@import("std").mem.eql(u8, name, "CronCreate")) break index;
+} else builtin.len;

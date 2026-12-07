@@ -12,9 +12,17 @@ pub const Input = struct {
     verbose: bool = false,
     quiet_stderr: bool = false,
     preview_bits: u64 = 0,
+    builtin_tools: []const []const u8 = &.{},
+    enable_teams: bool = false,
+    progress_updates: bool = false,
+    telemetry_on: bool = false,
+    kg_service_executable: []const u8 = "",
+    model_prices: []const sdk.types.ModelPriceV1 = &.{},
 };
 
 pub const StartError = error{ UnsupportedAbi, RuntimeRefused };
+
+const max_builtin_tools = 128;
 
 var g_api: ?sdk.Api = null;
 var g_runtime: ?*sdk.types.RuntimeHandle = null;
@@ -37,28 +45,31 @@ pub fn start(input: Input) StartError!void {
         .log_modules = view(log_levels.modules),
         .log_file = view(""),
         .state_dir = view(input.state_dir),
-        .model_prices = null,
-        .model_price_count = 0,
+        .model_prices = if (input.model_prices.len == 0) null else input.model_prices.ptr,
+        .model_price_count = input.model_prices.len,
         .log_stderr_code = if (input.quiet_stderr) sdk.types.LOG_STDERR_SUPPRESSED else sdk.types.LOG_STDERR_ALLOWED,
         .install_layout_code = if (input.release_layout) sdk.types.INSTALL_LAYOUT_RELEASE else sdk.types.INSTALL_LAYOUT_DEVELOPMENT,
         .signal_policy_code = sdk.types.SIGNAL_POLICY_SIGPIPE_IGNORED,
-        .telemetry_code = sdk.types.TELEMETRY_OFF,
-        .kg_service_executable = view(""),
+        .telemetry_code = if (input.telemetry_on) sdk.types.TELEMETRY_ON else sdk.types.TELEMETRY_OFF,
+        .kg_service_executable = view(input.kg_service_executable),
         .reserved = .{ 0, 0 },
     };
+    var tool_views: [max_builtin_tools]sdk.types.BytesViewV1 = undefined;
+    if (input.builtin_tools.len > tool_views.len) return error.RuntimeRefused;
+    for (input.builtin_tools, tool_views[0..input.builtin_tools.len]) |name, *slot| slot.* = view(name);
     const config: sdk.types.RuntimeConfigV1 = .{
         .struct_size = @sizeOf(sdk.types.RuntimeConfigV1),
         .reserved0 = 0,
-        .builtin_tools = null,
-        .builtin_tool_count = 0,
+        .builtin_tools = if (input.builtin_tools.len == 0) null else &tool_views,
+        .builtin_tool_count = input.builtin_tools.len,
         .host_tools = null,
         .host_tool_count = 0,
         .mcp_servers = null,
         .mcp_server_count = 0,
         .mcp_catalog_limits = null,
-        .enable_teams = 0,
+        .enable_teams = @intFromBool(input.enable_teams),
         .preview = input.preview_bits,
-        .progress_updates = 0,
+        .progress_updates = @intFromBool(input.progress_updates),
         .settings = &settings,
     };
     var diagnostic: sdk.types.OwnedBytesV1 = .{ .ptr = null, .len = 0 };
@@ -87,9 +98,15 @@ pub fn started() ?Started {
 
 pub fn stop() void {
     const api = g_api orelse return;
+    if (!@import("abi_session.zig").retryDeferredCloses()) return;
     var diagnostic: sdk.types.OwnedBytesV1 = .{ .ptr = null, .len = 0 };
-    _ = api.runtime().destroy()(g_runtime, &diagnostic);
-    if (diagnostic.ptr != null) api.bufferRelease()(&diagnostic);
+    const status = api.runtime().destroy()(g_runtime, &diagnostic);
+    defer api.bufferRelease()(&diagnostic);
+    if (status != sdk.types.STATUS_OK) {
+        const message = if (diagnostic.ptr) |ptr| ptr[0..@intCast(diagnostic.len)] else "";
+        std.debug.print("error: the kernel refused Runtime destroy; retaining it: {s}\n", .{message});
+        return;
+    }
     g_api = null;
     g_runtime = null;
 }

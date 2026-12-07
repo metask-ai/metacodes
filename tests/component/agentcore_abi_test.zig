@@ -25231,6 +25231,49 @@ test "L2 run policy: background_job_notifications makes the Run wait for a backg
     try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 4), "task-notification") != null);
 }
 
+test "L2 jobs: describe stays readable while a background shell runs and checkpoint export stays busy" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const launch = teamToolSse("b1", "Bash", "{\\\"command\\\":\\\"sleep 30\\\",\\\"run_in_background\\\":true}");
+    var server = try harness.MockServer.startCassette(&.{ launch, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(fixture.arena());
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    _ = try host.run("start a background watcher");
+    const jobs = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().list(), host.session, "{}"));
+    try std.testing.expectEqualStrings("running", jobs.get("shell").?.array.items[0].object.get("status").?.string);
+    const before = try host.describe();
+    try std.testing.expectEqual(@as(i64, 4), before.get("conversation").?.object.get("message_count").?.integer);
+
+    var checkpoint = PublicCheckpointBuffer{};
+    defer checkpoint.deinit();
+    var limits = publicCheckpointLimits();
+    var sink = checkpoint.sink();
+    var config = std.mem.zeroes(wire.CheckpointExportConfigV1);
+    config.struct_size = @sizeOf(wire.CheckpointExportConfigV1);
+    config.limits = &limits;
+    config.sink = &sink;
+    var result = std.mem.zeroes(wire.CheckpointExportResultV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    const control = fixture.api.sessionControl();
+    try std.testing.expectEqual(wire.STATUS_BUSY, control.exportCheckpoint()(host.session, &config, &result, &diagnostic));
+    fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(@as(usize, 0), checkpoint.bytes.items.len);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.jobs().stopAll()(host.session, &diagnostic));
+    const after = try host.describe();
+    try std.testing.expectEqualStrings(before.get("session_id").?.string, after.get("session_id").?.string);
+    try std.testing.expectEqual(before.get("conversation").?.object.get("message_count").?.integer, after.get("conversation").?.object.get("message_count").?.integer);
+    try std.testing.expectEqual(wire.STATUS_OK, control.exportCheckpoint()(host.session, &config, &result, &diagnostic));
+    try std.testing.expect(checkpoint.bytes.items.len > 0);
+}
+
 test "L2 pending input: the Host can end a job wait normally without consuming a command or a completion" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const PendingProbe = struct {

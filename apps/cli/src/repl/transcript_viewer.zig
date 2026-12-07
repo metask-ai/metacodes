@@ -23,6 +23,7 @@ const input = @import("input.zig");
 const Conversation = @import("metacodes-internal").core.conversation.Conversation;
 const Overlay = @import("tui/overlay.zig").Overlay;
 const remote = @import("tui/remote.zig");
+const transcript = @import("transcript.zig");
 
 /// 把整个对话渲染成可显示的行(owned;caller free 每行 + 数组)。
 /// 每条 message 前加 role 头;tool_use/tool_result 用缩进 + 标记区分。
@@ -31,7 +32,6 @@ pub fn renderToLines(allocator: std.mem.Allocator, conv: *const Conversation) ![
 }
 
 pub fn renderToLinesWithTheme(allocator: std.mem.Allocator, conv: *const Conversation, th: @import("tui/theme.zig").Theme) ![][]u8 {
-    const tool_card = @import("tui/widget/tool_card.zig");
     // 全程持 snapshot 锁:遍历 conv.messages.items 期间禁止 append(realloc 会抽走 items
     // 底层 buffer → UAF)。生成期 watcher 线程经此读快照,与主线程 agent_loop 的 append 互斥。
     // mutex 是同步原语,@constCast 取可变指针不算逻辑修改 conv。锁持有时间 = 一次渲染(O(msgs)),
@@ -39,7 +39,23 @@ pub fn renderToLinesWithTheme(allocator: std.mem.Allocator, conv: *const Convers
     const mut_conv = @constCast(conv);
     mut_conv.lockSnapshot();
     defer mut_conv.unlockSnapshot();
+    return renderMessages(allocator, conv.messages.items, th);
+}
 
+pub fn renderMessagesToLines(allocator: std.mem.Allocator, messages: []const transcript.Message, th: @import("tui/theme.zig").Theme) ![][]u8 {
+    return renderMessages(allocator, messages, th);
+}
+
+fn textOf(block_text: anytype) []const u8 {
+    return if (@TypeOf(block_text) == []const u8) block_text else block_text.text;
+}
+
+fn isHostTextBlock(m: anytype, block_text: anytype) bool {
+    return if (@TypeOf(block_text) == []const u8) host_injection_meter.isHostText(m, block_text) else block_text.host_injected;
+}
+
+fn renderMessages(allocator: std.mem.Allocator, messages: anytype, th: @import("tui/theme.zig").Theme) ![][]u8 {
+    const tool_card = @import("tui/widget/tool_card.zig");
     var lines = std.ArrayList([]u8).empty;
     errdefer {
         for (lines.items) |l| allocator.free(l);
@@ -51,13 +67,13 @@ pub fn renderToLinesWithTheme(allocator: std.mem.Allocator, conv: *const Convers
     const ToolMeta = struct { name: []const u8, input: []const u8 };
     var tool_meta = std.StringHashMap(ToolMeta).init(allocator);
     defer tool_meta.deinit();
-    for (conv.messages.items) |m| {
+    for (messages) |m| {
         for (m.blocks) |b| {
             if (b == .tool_use) try tool_meta.put(b.tool_use.id, .{ .name = b.tool_use.name, .input = b.tool_use.input });
         }
     }
 
-    for (conv.messages.items) |m| {
+    for (messages) |m| {
         // cc 风格 transcript:**不画 ▶ user/◀ assistant 角色头**(对齐 napicc v2.1.170 实拍:viewer
         // 内容与主区同款渲染,assistant=⏺+markdown / user=❯+原文,无角色标签)。这保证 Ctrl+O 进出
         // 渲染等效——退出重绘的行 == 主区已渲染的行,markdown 不会"变源码"、无 ▶/◀ 残留。
@@ -65,10 +81,10 @@ pub fn renderToLinesWithTheme(allocator: std.mem.Allocator, conv: *const Convers
             switch (b) {
                 .text => |t| switch (m.role) {
                     // assistant 文本:逐行过 markdown(渲染等效主区 emitAssistantLine),段首 ⏺ 续行 2 空格。
-                    .assistant => try appendAssistantMarkdown(allocator, &lines, t, th),
+                    .assistant => try appendAssistantMarkdown(allocator, &lines, textOf(t), th),
                     // user 文本:❯ 前缀 + 原文(不渲 markdown,对齐主区 user 回显)。host 注入的
                     // 记录(进度提醒等)主区从不回显,回放也不画——那不是用户敲的。
-                    .user => if (!host_injection_meter.isHostText(m, t)) try appendUserText(allocator, &lines, t, th),
+                    .user => if (!isHostTextBlock(m, t)) try appendUserText(allocator, &lines, textOf(t), th),
                 },
                 .tool_use => |tu| {
                     // tool_card.renderStart 输出多行字符串(2 行带 ANSI);split 进 lines。
@@ -211,7 +227,10 @@ pub fn runWithTheme(fd: c_int, allocator: std.mem.Allocator, conv: *const Conver
 /// 仅为不动 caller 签名(tui_backend/loop 仍传它)——内部丢弃。
 pub fn runWithThemeAnchor(fd: c_int, allocator: std.mem.Allocator, conv: *const Conversation, rows: usize, anchor_hint: usize, th: @import("tui/theme.zig").Theme) !void {
     _ = anchor_hint; // alt-screen 全屏模式不需要区顶 anchor(独立缓冲,绝对定位)
-    const lines = try renderToLinesWithTheme(allocator, conv, th);
+    return runLines(fd, allocator, try renderToLinesWithTheme(allocator, conv, th), rows, th);
+}
+
+pub fn runLines(fd: c_int, allocator: std.mem.Allocator, lines: [][]u8, rows: usize, th: @import("tui/theme.zig").Theme) !void {
     defer freeLines(allocator, lines);
     const prompts = try userPromptLineIndices(allocator, lines);
     defer allocator.free(prompts);

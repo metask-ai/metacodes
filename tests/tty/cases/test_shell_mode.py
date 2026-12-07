@@ -83,3 +83,15 @@ def test_shell_submit_executes(bin_path):
               per_key_drain=0.06)
     prose = re.sub(rb"\x1b\[[0-9;?>]*[A-Za-z]", b"", raw).decode("utf-8", "replace")
     assert "SHELLMODEMARK" in prose, "!cmd 未执行(输出缺 MARKER)"
+
+
+def test_shell_output_reaches_the_next_request(bin_path):
+    from slow_mock_server import SlowMockServer, text_turn
+    from tty_driver import READY, run, wait_for
+    with SlowMockServer([text_turn("AFTER-SHELL")]) as srv:
+        run(bin_path, [READY, "type:!echo SHELL-MARK-42", "key:enter", wait_for("SHELL-MARK-42", 10), "sleep:0.3",
+                       "type:what did it print", "key:enter", wait_for("AFTER-SHELL", 15)],
+            base_url=srv.url)
+        requests = [r.decode("utf-8", "replace") for r in srv.requests]
+    assert requests, "the turn after `!` should reach the model"
+    assert "SHELL-MARK-42" in requests[-1], "the `!` output should be in the next request"

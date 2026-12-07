@@ -302,3 +302,83 @@ def test_started_in_the_home_directory_the_dialog_offers_no_always_and_writes_no
         written = os.path.join(home, ".claude", name)
         if os.path.exists(written):
             a._fail(f"a settings file was written: {written}")
+
+
+def _last_tool_result(request_body):
+    for message in reversed(json.loads(request_body)["messages"]):
+        content = message.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if block.get("type") == "tool_result":
+                    return block
+    return None
+
+
+def test_deny_for_the_rest_of_the_session_covers_later_calls_and_a_looser_mode(bin_path):
+    workspace = os.path.realpath(_repository("cc-tty-dialog-keys-deny-session-"))
+    paths = [os.path.join(workspace, name) for name in ("first.txt", "second.txt", "third.txt")]
+    turns = [
+        slow_text_then_tooluse(n_chunks=1, delay=0.1, tool="Write", tool_input=json.dumps({"file_path": paths[0], "content": "x"})),
+        slow_text_then_tooluse(n_chunks=1, delay=0.1, tool="Write", tool_input=json.dumps({"file_path": paths[1], "content": "x"})),
+        slow_text_then_end(n_chunks=1, delay=0.1),
+        slow_text_then_tooluse(n_chunks=1, delay=0.1, tool="Write", tool_input=json.dumps({"file_path": paths[2], "content": "x"})),
+        slow_text_then_end(n_chunks=1, delay=0.1),
+    ]
+    with SlowMockServer(turns) as srv:
+        raw = run(
+            bin_path,
+            [READY, "type:go", "key:enter", wait_for("Permission required", 15), "strictsleep:0.5", "type:d", "sleep:3",
+             "key:shift_tab", wait_for("accept edits on", 5), "type:again", "key:enter", "sleep:3"],
+            base_url=srv.url,
+            permission="default",
+            cwd=workspace,
+            startup_drain=0.8,
+            per_key_drain=0.05,
+        )
+        requests = list(srv.requests)
+    a = TTYAssert(raw)
+    if a.final.find_row("accept edits on") is None:
+        a._fail("the mode did not change to accept edits")
+    if len(requests) < 5:
+        a._fail(f"expected five model requests, got {len(requests)}")
+    asked = raw.decode("utf-8", "replace").count("No, and deny Write for the rest of this session")
+    for index, path in ((2, paths[1]), (4, paths[2])):
+        result = _last_tool_result(requests[index])
+        if os.path.exists(path) or result is None or not result.get("is_error"):
+            a._fail(f"the Write denied for the session ran again: {path} tool_result={result!r}")
+    if asked == 0:
+        a._fail("the permission dialog never offered the session denial")
+    if b"Permission required" in raw[raw.rfind(b"again"):]:
+        a._fail("the Write denied for the session asked again after the mode change")
+
+
+def test_always_allows_the_next_call_of_the_tool_in_the_same_turn(bin_path):
+    workspace = os.path.realpath(_repository("cc-tty-dialog-keys-allow-tool-"))
+    paths = [os.path.join(workspace, name) for name in ("first.txt", "second.txt")]
+    turns = [
+        slow_text_then_tooluse(n_chunks=1, delay=0.1, tool="Write", tool_input=json.dumps({"file_path": paths[0], "content": "x"})),
+        slow_text_then_tooluse(n_chunks=1, delay=0.1, tool="Write", tool_input=json.dumps({"file_path": paths[1], "content": "x"})),
+        slow_text_then_end(n_chunks=1, delay=0.1),
+    ]
+    with SlowMockServer(turns) as srv:
+        raw = run(
+            bin_path,
+            [READY, "type:go", "key:enter", wait_for("Permission required", 15), "strictsleep:0.5", "type:a", "sleep:3"],
+            base_url=srv.url,
+            permission="default",
+            cwd=workspace,
+            startup_drain=0.8,
+            per_key_drain=0.05,
+        )
+        requests = list(srv.requests)
+    a = TTYAssert(raw)
+    if len(requests) < 3:
+        a._fail(f"expected three model requests, got {len(requests)}")
+    for path in paths:
+        if not os.path.exists(path):
+            a._fail(f"the Write allowed from now on did not run: {path}")
+    if raw.count(b"Permission required") == 0:
+        a._fail("the permission dialog never opened")
+    asked = raw[raw.find(b"first.txt"):]
+    if b"second.txt" in asked and b"Permission required" in asked[asked.find(b"second.txt"):]:
+        a._fail("the second Write in the same turn asked again")

@@ -524,6 +524,7 @@ pub const UI_ANSWERED: u32 = 0;
 pub const UI_UNAVAILABLE: u32 = 1;
 pub const UI_FATAL: u32 = 2;
 pub const UI_CANCELLED: u32 = 3;
+pub const UI_UNRENDERABLE: u32 = 4;
 pub const HOST_OK: u32 = 0;
 pub const HOST_FAILED: u32 = 1;
 pub const HOST_REJECTED: u32 = 2;

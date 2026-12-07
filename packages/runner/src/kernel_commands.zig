@@ -1,5 +1,7 @@
 const std = @import("std");
 const startup = @import("startup.zig");
+const arguments = @import("arguments.zig");
+const configuration = @import("configuration.zig");
 const state_env_mod = @import("app/state_env.zig");
 const kg_autostart = @import("metacodes-internal").kg.autostart;
 const sealed_cli = @import("sealed_cli.zig");
@@ -12,15 +14,16 @@ const build_options = @import("build_info");
 
 const VERSION = @import("metacodes-internal").version.semver;
 const dumpWrite = startup.dumpWrite;
-const hostRoot = startup.hostRoot;
-const localConfigAllowlist = startup.localConfigAllowlist;
+const hostRoot = configuration.hostRoot;
+const localConfigAllowlist = configuration.localConfigAllowlist;
 
 pub const StartKernel = *const fn (state_dir: []const u8) bool;
 
+const feedback_reproduce = @import("feedback_reproduce.zig");
 const KernelCommand = @import("metacodes-internal").kernel_command.KernelCommand;
 
 pub fn run(init: std.process.Init, allocator: std.mem.Allocator, leading: u8, start_kernel: StartKernel) ?u8 {
-    var args = startup.argsIter(init);
+    var args = arguments.argsIter(init);
     defer args.deinit();
     _ = args.next();
     for (0..leading) |_| _ = args.next();
@@ -30,6 +33,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, leading: u8, st
     if (!start_kernel(state_dir)) return 2;
     return switch (command) {
         .doctor => runDoctor(&args, allocator, init.io),
+        .feedback => feedback_reproduce.run(&args, allocator, init.io, state_dir),
         .import => import_cli.run(&args, allocator, state_dir, startup.invokedCommand(allocator)),
         .kgd => runKgd(&args, allocator),
         .kg => runKg(&args, allocator),

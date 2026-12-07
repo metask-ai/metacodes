@@ -11,6 +11,7 @@
 //! ESC / Ctrl+C → error.InputAborted(取消整个 AskUserQuestion,对齐 cc)。
 
 const std = @import("std");
+const sdk = @import("agentcore-sdk");
 const pfs = @import("platform").fs;
 const ansi = @import("../ansi.zig");
 const input_mod = @import("../../input.zig");
@@ -527,6 +528,7 @@ const QState = struct {
     answered: bool = false, // chip ☐/☒:单选已选 / 多选已勾 / Other 已填
     // 已定答案(answered=true 时有效;Submit 时一次性输出)。owned。
     answer: ?[]u8 = null,
+    committed_checks: ?[MAX_OPT]bool = null,
     // preview note:per-option(每个 preview 选项自己的 note)。editing=当前在 note 编辑态。
     note_buf: [MAX_OPT][128]u8 = undefined,
     note_len: [MAX_OPT]usize = [_]usize{0} ** MAX_OPT,
@@ -549,12 +551,23 @@ pub fn run(
     return runTimed(alloc, th, in_fd, questions, out, cols, .interactive);
 }
 
+pub fn runAnswers(
+    arena: std.mem.Allocator,
+    th: Theme,
+    in_fd: c_int,
+    questions: []const ctx.AskQuestion,
+    out: *std.ArrayList(sdk.protocol.Answer),
+    cols: usize,
+) !void {
+    return runTimed(arena, th, in_fd, questions, out, cols, .interactive);
+}
+
 fn runTimed(
     alloc: std.mem.Allocator,
     th: Theme,
     in_fd: c_int,
     questions: []const ctx.AskQuestion,
-    out: *std.ArrayList([]const u8),
+    out: anytype,
     cols: usize,
     timing: answer_gate.Timing,
 ) !void {
@@ -855,6 +868,7 @@ fn advanceView(view: *usize, nq: usize, multi: bool, multi_q: bool) void {
 
 /// 把当前问的选择固化进 st.answer + 标记 answered。
 fn commitQuestion(alloc: std.mem.Allocator, q: ctx.AskQuestion, st: *QState, chat_idx: usize, other_idx: usize, real_n: usize) !void {
+    st.committed_checks = null;
     if (st.answer) |a| {
         alloc.free(a);
         st.answer = null;
@@ -875,6 +889,7 @@ fn commitQuestion(alloc: std.mem.Allocator, q: ctx.AskQuestion, st: *QState, cha
     if (q.multi) {
         if (!anyChecked(st.checked[0..real_n])) return; // 零勾选不算答
         st.answer = @constCast(try joinChecked(alloc, q.options, st.checked[0..real_n]));
+        st.committed_checks = st.checked;
         st.answered = true;
         return;
     }
@@ -883,10 +898,18 @@ fn commitQuestion(alloc: std.mem.Allocator, q: ctx.AskQuestion, st: *QState, cha
 }
 
 /// Submit:把每问答案 append 到 out(未答用首选项 label 兜底)。
-fn finalizeAll(alloc: std.mem.Allocator, questions: []const ctx.AskQuestion, qs: []QState, out: *std.ArrayList([]const u8)) !void {
+fn finalizeAll(alloc: std.mem.Allocator, questions: []const ctx.AskQuestion, qs: []QState, out: anytype) !void {
     for (questions, 0..) |q, qi| {
         const st = &qs[qi];
-        if (st.answer) |a| {
+        if (comptime @TypeOf(out) == *std.ArrayList(sdk.protocol.Answer)) {
+            var values: std.ArrayList([]const u8) = .empty;
+            if (st.committed_checks) |checked| {
+                for (q.options, checked[0..q.options.len]) |option, selected| {
+                    if (selected) try values.append(alloc, try alloc.dupe(u8, option.label));
+                }
+            } else try values.append(alloc, try alloc.dupe(u8, st.answer orelse q.options[0].label));
+            try out.append(alloc, .{ .values = try values.toOwnedSlice(alloc) });
+        } else if (st.answer) |a| {
             try out.append(alloc, a);
             st.answer = null; // 所有权转移给 out,避免 defer 双 free
         } else {
@@ -938,6 +961,34 @@ fn joinChecked(alloc: std.mem.Allocator, options: []const ctx.AskOption, checked
 
 const testing = std.testing;
 const capture = @import("../test_capture.zig");
+
+test "over ABI: answers preserve committed multi-select labels and free text containing commas" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const options = [_]ctx.AskOption{ mkOpt("red, blue", ""), mkOpt("green", "") };
+    const questions = [_]ctx.AskQuestion{
+        .{ .question = "Colors?", .header = "Colors", .multi = true, .options = &options },
+        .{ .question = "Comment?", .header = "Comment", .multi = true, .options = &options },
+    };
+    var states = [_]QState{ .{}, .{} };
+    states[0].checked[0] = true;
+    states[0].checked[1] = true;
+    try commitQuestion(arena, questions[0], &states[0], 3, 2, 2);
+    states[0].checked[0] = false;
+    states[0].selected = 3;
+    states[1].selected = 2;
+    @memcpy(states[1].other_buf[0..10], "some, text");
+    states[1].other_len = 10;
+    try commitQuestion(arena, questions[1], &states[1], 3, 2, 2);
+    var answers: std.ArrayList(sdk.protocol.Answer) = .empty;
+    try finalizeAll(arena, &questions, &states, &answers);
+    try testing.expectEqual(@as(usize, 2), answers.items[0].values.len);
+    try testing.expectEqualStrings("red, blue", answers.items[0].values[0]);
+    try testing.expectEqualStrings("green", answers.items[0].values[1]);
+    try testing.expectEqual(@as(usize, 1), answers.items[1].values.len);
+    try testing.expectEqualStrings("some, text", answers.items[1].values[0]);
+}
 
 fn mkOpt(label: []const u8, desc: []const u8) ctx.AskOption {
     return .{ .label = label, .description = desc };
