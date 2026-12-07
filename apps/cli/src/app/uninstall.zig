@@ -54,6 +54,13 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, log: *std.Io.
     else
         try std.fs.path.join(arena, &.{ options.prefix, record.state_root });
     const kept_state_root: ?[]const u8 = if (!inside(options.prefix, recorded_root)) recorded_root else null;
+    if (kept_state_root != null) {
+        const previous = try std.fs.path.join(arena, &.{ options.prefix, "state" });
+        if (try holdsEntries(arena, io, previous)) {
+            try log.print("uninstall: previous state remains in {s}; move it outside the install prefix or back it up and remove the original before uninstalling\n", .{previous});
+            return error.PreviousStateRemains;
+        }
+    }
     const outcome: Outcome = .{
         .prefix = options.prefix,
         .kept_state_root = kept_state_root,
@@ -77,6 +84,18 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, log: *std.Io.
         try log.writeAll("uninstall: removed the install's state root with it\n");
     }
     return outcome;
+}
+
+fn holdsEntries(arena: std.mem.Allocator, io: std.Io, path: []const u8) !bool {
+    const path_z = try arena.dupeZ(u8, path);
+    if (platform.fs.isSymlink(path_z.ptr)) return false;
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return false,
+        else => return err,
+    };
+    defer dir.close(io);
+    var iterator = dir.iterate();
+    return try iterator.next(io) != null;
 }
 
 fn inside(prefix: []const u8, path: []const u8) bool {

@@ -924,3 +924,41 @@ test "uninstall: refuses a running process or a missing install record without d
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try session.wait(testing.io));
     try waitForProcesses(&env, 0);
 }
+
+test "uninstall: refuses while the previous state inside the prefix still has files" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const staged = try env.stage(.{ .version = "1.0.0" });
+    const shared = try std.fs.path.join(env.arena(), &.{ env.root, "shared-state" });
+    const installed = try install.run(env.arena(), testing.io, staged.dir, .{
+        .prefix = env.prefix,
+        .link_dir = try std.fs.path.join(env.arena(), &.{ env.root, "link" }),
+        .state_dir = shared,
+        .self_check = false,
+    }, &env.log.writer);
+    const previous = try std.fs.path.join(env.arena(), &.{ env.prefix, "state" });
+    const hidden = try std.fs.path.join(env.arena(), &.{ previous, ".credentials" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, previous);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = hidden, .data = "{}" });
+    env.log.clearRetainingCapacity();
+    try testing.expectError(error.PreviousStateRemains, uninstall.run(env.arena(), testing.io, .{
+        .prefix = env.prefix,
+        .executable = installed.executable,
+        .launcher = installed.launcher,
+    }, &env.log.writer));
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), previous) != null);
+    try std.Io.Dir.cwd().access(testing.io, hidden, .{});
+    try std.Io.Dir.cwd().access(testing.io, installed.launcher.?, .{});
+
+    try std.Io.Dir.cwd().deleteFile(testing.io, hidden);
+    const outcome = try uninstall.run(env.arena(), testing.io, .{
+        .prefix = env.prefix,
+        .executable = installed.executable,
+        .launcher = installed.launcher,
+    }, &env.log.writer);
+    try testing.expectEqualStrings(shared, outcome.kept_state_root.?);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, env.prefix, .{}));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, installed.launcher.?, .{}));
+}

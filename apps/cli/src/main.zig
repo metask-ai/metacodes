@@ -633,6 +633,7 @@ fn runUninstall(args: *std.process.Args.Iterator, init: std.process.Init, alloca
             error.InvalidInstallRecord => "the install record is damaged; repair it with `metacodes update` first",
             error.ProcessesRunning => "stop the processes listed above and run uninstall again",
             error.ProcessScanFailed => "processes from this install could not be listed; nothing was removed",
+            error.PreviousStateRemains => "the install's previous state directory still has files; nothing was removed",
             else => "",
         };
         std.debug.print("error: uninstall failed ({s}){s}{s}\n", .{ @errorName(err), if (hint.len > 0) ": " else "", hint });
