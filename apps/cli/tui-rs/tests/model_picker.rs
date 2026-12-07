@@ -891,31 +891,51 @@ fn a_kernel_that_does_not_judge_readiness_lists_everything() {
     assert_eq!(d.state.picker.as_ref().expect("open").offers.len(), 5);
 }
 
+fn kept_notices(d: &Driver) -> Vec<String> {
+    d.state
+        .transcript
+        .cells()
+        .iter()
+        .filter(|c| c.text.starts_with("Kept model"))
+        .map(|c| c.text.clone())
+        .collect()
+}
+
+fn open_and_close_model(d: &mut Driver) {
+    d.event(Event::Paste("/model".into()));
+    d.event(key(KeyCode::Enter));
+    assert!(d.state.picker.is_some(), "the picker opened");
+    d.event(key(KeyCode::Esc));
+    assert!(d.state.picker.is_none());
+}
+
 #[test]
-fn closing_the_picker_without_a_model_says_nothing_was_kept() {
+fn an_unbound_session_keeps_no_model_even_with_an_old_name() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = Driver::new("", 80, 30, dir.path());
     d.kernel.offers = Some(catalog());
-    d.kernel.readiness =
-        metacodes_tui::kernel::ReadinessCheck::Judged(metacodes_tui::kernel::Readiness {
-            providers: Vec::new(),
-            local_config: None,
-        });
-    d.state.info.model = String::new();
+    d.state.info.model = "old-model".into();
     d.state.info.unbound = Some("No model is set up.".into());
-    d.event(Event::Paste("/model".into()));
-    d.event(key(KeyCode::Enter));
-    d.event(key(KeyCode::Esc));
-    assert!(d.state.picker.is_none());
-    assert!(
-        d.state
-            .transcript
-            .cells()
-            .iter()
-            .all(|c| !c.text.starts_with("Kept model")),
-        "{:?}",
-        d.state.transcript.cells()
-    );
+    open_and_close_model(&mut d);
+    assert!(kept_notices(&d).is_empty(), "{:?}", kept_notices(&d));
+    d.state.info.unbound = None;
+    open_and_close_model(&mut d);
+    assert_eq!(kept_notices(&d), ["Kept model as old-model"]);
+}
+
+#[test]
+fn a_bound_session_with_no_model_name_keeps_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 80, 30, dir.path());
+    let nameless = offer("e1", "openrouter", "main", "x/y", "", "[]");
+    d.kernel.offers = Some(format!(r#"{{"offers":[{nameless}]}}"#));
+    d.state.info.model = String::new();
+    d.state.info.unbound = None;
+    open_and_close_model(&mut d);
+    assert!(kept_notices(&d).is_empty(), "{:?}", kept_notices(&d));
+    d.state.info.model = "x/y".into();
+    open_and_close_model(&mut d);
+    assert_eq!(kept_notices(&d), ["Kept model as x/y"]);
 }
 
 fn ready(providers: &[&str]) -> metacodes_tui::kernel::ReadinessCheck {

@@ -778,17 +778,20 @@ fn an_absolute_path_at_the_start_of_a_prompt_goes_to_the_model() {
     let prompt = "/Users/me/Desktop/some-project 读取这个项目，告诉我这个项目是干啥";
     type_and_enter(&mut d, prompt);
     assert_eq!(texts(&d, CellKind::User), vec![prompt.to_string()]);
+    assert_eq!(d.kernel.inputs, vec![prompt.to_string()]);
     assert!(
         texts(&d, CellKind::WarnMark).is_empty(),
         "{:?}",
         texts(&d, CellKind::WarnMark)
     );
+    d.kernel.inputs.clear();
     type_and_enter(&mut d, "/usr/bin/env");
     assert!(
         texts(&d, CellKind::WarnMark).is_empty(),
         "{:?}",
         texts(&d, CellKind::WarnMark)
     );
+    assert_eq!(d.kernel.inputs, vec!["/usr/bin/env".to_string()]);
 }
 
 #[test]
