@@ -864,8 +864,10 @@ the executable belongs to up to date from the source its install record names
 `metacodes uninstall` removes the install the executable belongs to and its own
 launcher, after refusing if another process still runs from that prefix. A state
 root inside the prefix is removed with it; an outside state root is preserved.
-On Windows, removal starts after the CLI process exits. Exit 0 means removal
-completed or was scheduled, 1 means refusal or failure, and 2 means a usage error.
+With an outside state root, it also refuses while the old `<prefix>/state`
+still has files; move that state elsewhere or delete it first. On Windows,
+removal starts after the CLI process exits. Exit 0 means removal completed or
+was scheduled, 1 means refusal or failure, and 2 means a usage error.
 - **Update notice:** an interactive TUI start of a release install offers a
   newer release that a background check, at most once a day, wrote to
   `<state root>/update-check.json`: `1` runs `update` and exits, `3` skips
