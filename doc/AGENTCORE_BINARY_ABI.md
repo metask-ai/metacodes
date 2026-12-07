@@ -4289,8 +4289,13 @@ Run; `WebSearch` uses the same backend on both paths, the server-side
 compacts with the previous model before its first request when the context is
 past the new model's automatic threshold, as the CLI does. After `set_route`
 that compaction goes to the previous route with the previous credential, which
-the Session keeps until that Run ends; the step is dropped when the Run ends,
-whether or not it compacted.
+the Session keeps until that compaction settles. The step is dropped after a
+Run whose compaction with the previous model compacted, saved too little to
+apply or was not needed. A Run that ends before it, or whose compaction is
+aborted, refused by the request gate or the durable owner, or ends in an API
+error, keeps the step, the previous route and its credential for the next Run,
+as the CLI keeps its queued compaction. A summary request the provider fails
+still ends in a degraded summary, which counts as compacted.
 
 The CLI's Run takes ten prompt options. This is what each is on an ABI
 Session:
