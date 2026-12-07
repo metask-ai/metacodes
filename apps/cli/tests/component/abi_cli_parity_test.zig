@@ -1155,17 +1155,21 @@ const AutoFixture = struct {
     }
 
     fn auto(self: *AutoFixture, extra_dirs: []const []const u8) ![]u8 {
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        const status = try self.autoStatus(extra_dirs, &out);
+        if (status != wire.STATUS_OK) std.debug.print("auto refused: {s}\n", .{if (self.rt.diagnostic.ptr) |p| p[0..self.rt.diagnostic.len] else ""});
+        try std.testing.expectEqual(wire.STATUS_OK, status);
+        return self.rt.json(self.arena, &out);
+    }
+
+    fn autoStatus(self: *AutoFixture, extra_dirs: []const []const u8, out: *wire.OwnedBytesV1) !u32 {
         const request = try std.json.Stringify.valueAlloc(self.arena, .{
             .workspace_root = self.project.root,
             .mode = "auto",
             .additional_directories = extra_dirs,
             .reconnect_command = "/mcp reconnect",
         }, .{});
-        var out = std.mem.zeroes(wire.OwnedBytesV1);
-        const status = self.rt.api.mcp().connectConfigured()(self.rt.runtime, sdk.bytesView(request), &out, &self.rt.diagnostic);
-        if (status != wire.STATUS_OK) std.debug.print("auto refused: {s}\n", .{if (self.rt.diagnostic.ptr) |p| p[0..self.rt.diagnostic.len] else ""});
-        try std.testing.expectEqual(wire.STATUS_OK, status);
-        return self.rt.json(self.arena, &out);
+        return self.rt.api.mcp().connectConfigured()(self.rt.runtime, sdk.bytesView(request), out, &self.rt.diagnostic);
     }
 
     fn enable(self: *AutoFixture) !void {
@@ -1332,6 +1336,61 @@ test "L2 configured MCP auto: a server that announces a new tool list is listed 
     const after = (server.requestAt(2) orelse return error.NoRequestCaptured).body();
     try std.testing.expect(has(after, "'g' changed its tools."));
     try std.testing.expect(has(try requestPart(server, 2, "tools"), "\"name\":\"mcp__g__grown\""));
+    try std.testing.expectEqual(@as(usize, 1), (try pids(arena, &ws, "g")).len);
+}
+
+test "L2 configured MCP auto: a server that announces a new tool list and never lists it settles at its startup timeout, keeps its tools and blocks no Run" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const grow = "tests/_harness/mock_mcp_grow_server.py";
+    if (std.c.access(grow, 1) != 0) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const grow_path = try std.fs.path.join(arena, &.{ pfs.getCwd(&cwd_buffer) orelse return error.NoCwd, grow });
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    defer abi.runtime_settings.resetForTest();
+    const startup_timeout_ms = 2_000;
+    const entry = try pidServer(arena, &ws, grow_path, "g", " --stall-relist");
+    try writeServers(&ws, arena, &.{try std.fmt.allocPrint(arena, "{s},\"startupTimeoutMs\":{d}}}", .{ entry[0 .. entry.len - 1], startup_timeout_ms })});
+    const grow_call = try toolReply(arena, &.{.{ .name = "mcp__g__grow", .input = "{}" }});
+    const echo_call = try toolReply(arena, &.{.{ .name = "mcp__g__echo", .input = "{\"message\":\"answered by the kept tools\"}" }});
+    var server = try harness.MockServer.startCassette(&.{ grow_call, REPLY_SSE, echo_call, REPLY_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+    const builtins = [_]wire.BytesViewV1{sdk.bytesView("Read")};
+    var rt: ConfiguredRuntime = undefined;
+    try rt.create(&ws, &builtins);
+    defer rt.destroy();
+    var fx: AutoFixture = undefined;
+    try fx.init(arena, &ws, &rt, url, &builtins);
+    defer fx.deinit();
+
+    _ = try fx.auto(&.{});
+    try fx.enable();
+    try fx.run();
+    try std.testing.expect(has(try fx.auto(&.{}), "\"state\":\"connecting\""));
+    const announced = @import("metacodes-base").util.time.nowMs();
+    const settled = while (@import("metacodes-base").util.time.nowMs() - announced < startup_timeout_ms + 8_000) {
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        const status = try fx.autoStatus(&.{}, &out);
+        rt.api.bufferRelease()(&out);
+        if (status == wire.STATUS_OK) break true;
+        try std.testing.expectEqual(wire.STATUS_BUSY, status);
+        @import("platform").sync.sleepMs(50);
+    } else false;
+    try std.testing.expect(settled);
+    try fx.run();
+    const told = (server.requestAt(2) orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(has(told, "'g' announced changed tools but did not list them (McpRequestTimeout); its previous tools stay."));
+    try std.testing.expect(has(try requestPart(server, 2, "tools"), "\"name\":\"mcp__g__echo\""));
+    try std.testing.expect(!has(try requestPart(server, 2, "tools"), "mcp__g__grown"));
+    const answered = (server.requestAt(3) orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(has(answered, "\"tool_use_id\":\"call-0\""));
+    try std.testing.expect(!has(answered, "\"is_error\":true"));
     try std.testing.expectEqual(@as(usize, 1), (try pids(arena, &ws, "g")).len);
 }
 

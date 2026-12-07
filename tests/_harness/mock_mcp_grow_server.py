@@ -4,6 +4,7 @@ import json
 import sys
 
 grown = False
+stall_relist = "--stall-relist" in sys.argv[1:]
 
 
 def write(message):
@@ -38,6 +39,8 @@ def answer(request):
             "serverInfo": {"name": "mock-grow", "version": "0.1.0"},
         }})
     elif method == "tools/list":
+        if grown and stall_relist:
+            return
         write({"jsonrpc": "2.0", "id": ident, "result": {"tools": tools()}})
     elif method == "tools/call":
         name = request.get("params", {}).get("name")

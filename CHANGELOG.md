@@ -10,6 +10,20 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Fixed
+
+- **A configured MCP server that announces new tools and never lists them no
+  longer holds up every Run.** After `notifications/tools/list_changed`,
+  AgentCore listed the server's tools again with no deadline, so a server
+  that never answered kept the new generation pending: every later
+  `connect_configured` was refused as busy and every Run that used
+  configured servers waited until it was aborted. The list now has the
+  server's startup timeout (`startup_timeout_ms`, 30 seconds by default),
+  set under the client's request lock as tool calls set theirs. When it runs
+  out, the server keeps its connection and the tools it had, the generation
+  settles, and the next Run is told `'<name>' announced changed tools but
+  did not list them (McpRequestTimeout); its previous tools stay.` (#1233).
+
 ## 0.17.0 — 2026-12-07
 
 ### Added

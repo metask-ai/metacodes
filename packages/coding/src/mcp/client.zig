@@ -1741,6 +1741,18 @@ pub const McpClient = struct {
     pub fn listToolsAbortable(self: *McpClient, abort: ?*const AbortSignal) ![]u8 {
         self.request_mutex.lock();
         defer self.releaseRequest();
+        return self.listToolsLocked(abort);
+    }
+
+    pub fn listToolsWithin(self: *McpClient, abort: ?*const AbortSignal, timeout_ms: u32) ![]u8 {
+        self.request_mutex.lock();
+        defer self.releaseRequest();
+        self.transport.setDeadline(util_time.nowMs() + timeout_ms);
+        defer if (self.connection_live) self.transport.setDeadline(null);
+        return self.listToolsLocked(abort);
+    }
+
+    fn listToolsLocked(self: *McpClient, abort: ?*const AbortSignal) ![]u8 {
         if (!self.usable.load(.acquire) or self.retire_requested.load(.acquire)) return error.McpInstanceUnavailable;
         var tools: std.Io.Writer.Allocating = .init(self.allocator);
         defer tools.deinit();

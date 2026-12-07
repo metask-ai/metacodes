@@ -3437,7 +3437,11 @@ When nothing changed it starts nothing and returns the current description,
   it;
 - a connected server that announced `notifications/tools/list_changed` has
   its tools listed again over the same connection; its process and state
-  stay.
+  stay. The list must arrive within the server's startup timeout
+  (`startup_timeout_ms`, 30 seconds by default); a server that does not
+  answer in time keeps its connection and the tools it had, and the
+  generation settles without its new list, so later `connect_configured`
+  calls and Runs are not held up by it.
 
 The working directories are `workspace_root`, `cwd` and
 `additional_directories`, absolute paths; `connect_configured` belongs to the
@@ -3446,6 +3450,8 @@ Runtime, so the Host passes the Session's additional directories here.
 servers is told, at the start of its next Run, what the new generation did,
 in the CLI's words: `'<name>' connected (<n> tools).`, `'<name>' was removed
 from the configuration; its tools are gone.`, `'<name>' changed its tools.`,
+`'<name>' announced changed tools but did not list them (<error>); its
+previous tools stay.` (`McpRequestTimeout` when the startup timeout ran out),
 and `'<name>' was added in <file>, inside this session's working
 directories, so it was not connected automatically; the user loads it with
 `<reconnect_command> <name>`.` (`changed in` for a changed one).
