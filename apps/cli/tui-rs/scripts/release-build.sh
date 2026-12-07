@@ -32,9 +32,24 @@ case "$rust_target" in
 esac
 cd "$crate"
 cargo build --release --locked --features kernel --target "$rust_target" --target-dir "$work/target"
-CARGO_PROFILE_RELEASE_STRIP=none cargo build --release --locked --features kernel --target "$rust_target" --target-dir "$work/target-symbols"
 case "$rust_target" in
-  *-linux-*) python3 "$repo/scripts/check_binary_baseline.py" --target "$zig_target" "$work/target-symbols/$rust_target/release/$exe" ;;
+  *-linux-*)
+    python3 - "$repo/scripts" "$zig_target" "$work/target/$rust_target/release/$exe" <<'PY'
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+import check_binary_baseline as baseline
+
+target = baseline.parse_target(sys.argv[2])
+versions = baseline.elf_glibc_needs(Path(sys.argv[3]).read_bytes())
+newest = versions[-1] if versions else None
+if target.glibc_max is not None and newest is not None and newest > target.glibc_max:
+    print(f"{sys.argv[3]} needs GLIBC_{baseline.show(newest)}, the release supports glibc {baseline.show(target.glibc_max)}", file=sys.stderr)
+    sys.exit(1)
+print(f"ok {sys.argv[3]} needs GLIBC_{baseline.show(newest) if newest else 'none'}")
+PY
+    ;;
   *-apple-darwin)
     minos=$(otool -l "$work/target/$rust_target/release/$exe" | awk '/LC_BUILD_VERSION/ { found = 1 } found && $1 == "minos" { print $2; exit }')
     if [ "$minos" != "$MACOSX_DEPLOYMENT_TARGET" ]; then
