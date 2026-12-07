@@ -10,6 +10,17 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Fixed
+
+- **A teamwork proposal prepared through AgentCore keeps the request as
+  typed.** `teamwork_session.prepare` stored a proposal whose request text
+  pointed into the call's input: into the scratch memory the call released
+  on return when the request had quotes, backslashes or line breaks, and into
+  the host's buffer otherwise. The interviewer's packet, the `interview`
+  answer and the approved run then read freed memory. The proposal now keeps
+  its own copy for as long as it lives, so a host may release its input
+  buffer as soon as `prepare` returns (#1228). The ABI is unchanged.
+
 ## 0.17.0 — 2026-12-07
 
 ### Added
