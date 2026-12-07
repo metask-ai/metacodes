@@ -12,6 +12,14 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **Bench sets Pi's output limit per profile.** A Pi profile's Agent 设置
+  has 单次回复最多输出 token (`max_tokens`), written as the model's
+  `maxTokens` in the `models.json` Pi reads. Without it, Pi stops every reply
+  from a custom endpoint at 16384 tokens, which GLM-5.3-Flash spent on
+  reasoning before its first tool call in all 4 trials of
+  `torch-tensor-parallelism`
+  ([bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md#other-harnesses)).
+
 - **AgentCore: a teammate in its own worktree has the lead's skills.** A
   Session opened in a git worktree of the lead's repository can bind the
   lead's Skill catalog. The lead's configured MCP

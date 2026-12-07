@@ -113,6 +113,8 @@ HARNESSES = {
                "reasoning_effort": {"label": "推理强度", "kind": "choice", "optional": True,
                                     "choices": ("off", "minimal", "low", "medium", "high", "xhigh", "max")},
                "max_turns": {"label": "最多轮数", "kind": "integer", "optional": True, "min": 1, "max": 10000},
+               "max_tokens": {"label": "单次回复最多输出 token", "kind": "integer", "optional": True,
+                              "min": 1024, "max": 1000000},
            }},
 }
 HARNESS_VERSION = re.compile(r"^[0-9][0-9A-Za-z.+-]{0,63}$")
