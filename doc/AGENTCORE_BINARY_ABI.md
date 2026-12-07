@@ -469,12 +469,18 @@ gate observes (#1229). The Cargo steps get the developer's toolchain as an
 explicit `CARGO_HOME` and `RUSTUP_HOME`: the value set in the environment, or
 `.cargo` and `.rustup` under the real `HOME`, or under the account's home
 directory when `HOME` is unset too; with none of them the Cargo steps fail and
-say so. The Zig compiler that the build runner itself invokes is not one of
-these processes. When the build is configured, every run step the gate depends
+say so. A staging step whose output the build caches (QuickJS, TinyKG) runs
+with only `PATH`, the Windows system variables and the locale from the build
+environment, plus its own `HOME`, XDG directories and temporary directory:
+the cache key of a run step holds its whole environment, so an unrelated
+variable would otherwise change the staged tree's path and with it the bytes
+of the release binaries compiled from it. The Zig compiler that the build
+runner itself invokes is not one of these processes. When the build is configured, every run step the gate depends
 on is checked, including the steps a compilation only reaches through its
 module graph (generated C sources and include directories, such as the staged
 QuickJS tree), and a step without such a `HOME`, or a Cargo step without an
-explicit toolchain, fails `agentcore:gate` with its name. macOS bundles are
+explicit toolchain, or a step with a cached output that keeps any other
+variable, fails `agentcore:gate` with its name. macOS bundles are
 repacked from their object members with Apple `ar`/`libtool` before manifest
 hashing; this preserves bundled `compiler_rt` while satisfying Apple `ld`'s
 8-byte Mach-O archive-member alignment. A non-macOS build host therefore fails

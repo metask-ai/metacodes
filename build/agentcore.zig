@@ -639,8 +639,23 @@ const IsolatedHome = struct {
         const cwd = std.Io.Dir.cwd();
         cwd.deleteTree(io, home.path) catch |err| return step.fail("cannot clear {s}: {t}", .{ home.path, err });
         cwd.createDirPath(io, home.path) catch |err| return step.fail("cannot create {s}: {t}", .{ home.path, err });
+        const temporary = step.owner.pathJoin(&.{ home.path, staging_temporary_dir });
+        cwd.createDirPath(io, temporary) catch |err| return step.fail("cannot create {s}: {t}", .{ temporary, err });
     }
 };
+
+const staging_temporary_dir = "tmp";
+const staging_temporary_variables = [_][]const u8{ "TMPDIR", "TEMP", "TMP" };
+const staging_kept_variables = [_][]const u8{ "PATH", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "PROCESSOR_ARCHITECTURE", "LANG", "LC_ALL", "LC_CTYPE" };
+
+pub fn isolateStagingHome(run: *std.Build.Step.Run, name: []const u8) void {
+    const b = run.step.owner;
+    run.clearEnvironment();
+    for (staging_kept_variables) |variable| if (b.graph.environ_map.get(variable)) |value| run.setEnvironmentVariable(variable, value);
+    isolateHome(run, name);
+    const home = isolatedHomeOf(run).?;
+    for (staging_temporary_variables) |variable| run.setEnvironmentVariable(variable, b.pathJoin(&.{ home.path, staging_temporary_dir }));
+}
 
 const removed_home_variables = [_][]const u8{ "CODEX_HOME", "METACODES_HOME" };
 
@@ -695,8 +710,29 @@ fn isolationProblem(b: *std.Build, run: *std.Build.Step.Run, homes: *std.StringH
         const toolchain = env.get(name) orelse return b.fmt("{s} is not passed to Cargo", .{name});
         if (!std.fs.path.isAbsolute(toolchain) or std.mem.startsWith(u8, toolchain, home.path)) return b.fmt("{s} is {s}, not the developer's toolchain", .{ name, toolchain });
     };
+    if (producesCachedOutput(run)) for (env.keys()) |key| {
+        if (!stagingVariable(key)) return b.fmt("its cached output depends on the ambient {s}; isolate it with isolateStagingHome", .{key});
+    };
     if ((homes.getOrPut(b.allocator, home.path) catch @panic("OOM")).found_existing) return b.fmt("another process shares HOME {s}", .{home.path});
     return null;
+}
+
+fn producesCachedOutput(run: *std.Build.Step.Run) bool {
+    if (run.has_side_effects) return false;
+    if (run.captured_stdout != null or run.captured_stderr != null) return true;
+    for (run.argv.items) |arg| switch (arg) {
+        .output_file, .output_directory => return true,
+        else => {},
+    };
+    return false;
+}
+
+fn stagingVariable(key: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(key, "HOME")) return true;
+    for (isolated_xdg_dirs) |entry| if (std.ascii.eqlIgnoreCase(key, entry[0])) return true;
+    for (staging_temporary_variables) |variable| if (std.ascii.eqlIgnoreCase(key, variable)) return true;
+    for (staging_kept_variables) |variable| if (std.ascii.eqlIgnoreCase(key, variable)) return true;
+    return false;
 }
 
 fn runsCargo(run: *std.Build.Step.Run) bool {
