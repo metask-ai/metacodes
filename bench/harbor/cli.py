@@ -453,10 +453,15 @@ def node_command(argv):
 
 
 EXPLAIN_TIMEOUT_S = 900
+EXPLAIN_DENIED_TOOLS = (
+    "Bash,BashOutput,KillShell,Monitor,Write,Edit,ApplyPatch,NotebookEdit,ExecuteCode,WebFetch,WebSearch,"
+    "KgRemember,CronCreate,PushNotification,EnterWorktree,TaskCreate,TaskUpdate,Agent,Task,TaskBatch"
+)
 
 
 def explain_trace(binary, model, prompt):
-    command = [binary, "-", "--json", "--permission", "dontAsk"] + (["--model", model] if model else [])
+    command = [binary, "-", "--json", "--permission", "dontAsk", "--disallowedTools", EXPLAIN_DENIED_TOOLS]
+    command += ["--model", model] if model else []
     with tempfile.TemporaryDirectory(prefix="metacodes-bench-explain-") as workdir:
         try:
             done = subprocess.run(command, input=prompt, capture_output=True, text=True, encoding="utf-8",

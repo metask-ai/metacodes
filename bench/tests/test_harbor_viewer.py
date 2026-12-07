@@ -274,7 +274,8 @@ class TraceCardsTest(unittest.TestCase):
                        "exit \"${FAKE_STATUS:-0}\"\n")
         binary.chmod(0o755)
         self.assertEqual(cli.explain_trace(str(binary), "h200/glm", "分析这些卡片"), "根因：切错了维度")
-        self.assertEqual((root / "argv").read_text().split(), ["-", "--json", "--permission", "dontAsk", "--model", "h200/glm"])
+        self.assertEqual((root / "argv").read_text().split(), ["-", "--json", "--permission", "dontAsk", "--disallowedTools",
+                                                              cli.EXPLAIN_DENIED_TOOLS, "--model", "h200/glm"])
         self.assertEqual((root / "stdin").read_text(), "分析这些卡片")
         self.assertNotEqual(Path((root / "cwd").read_text().strip()).resolve(), Path.cwd().resolve())
         with patch.dict("os.environ", {"FAKE_STATUS": "1"}), self.assertRaisesRegex(ValueError, "退出码 1"):

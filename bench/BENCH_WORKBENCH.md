@@ -2330,8 +2330,10 @@ answer instead of the cards. The prompt is the fixed rubric
 `trace_cards.EXPLAIN_RUBRIC` followed by the cards: for each attempt the
 direct cause of its result, wasted steps, missed checks and what it lacked to
 pass, then what the passing attempts did right and which failures the agent
-itself could avoid. metacodes runs headless (`- --json --permission dontAsk`)
-in an empty temporary directory, on `MODEL` when given and its configured
+itself could avoid. metacodes runs headless (`- --json --permission dontAsk`,
+with the shell, editing, web, memory and agent tools in `--disallowedTools`
+so that no allow rule of the user's settings lets it act) in an empty
+temporary directory, on `MODEL` when given and its configured
 model otherwise; it uses the credentials of that install and is a paid model
 call, made only when asked. `--json` adds the answer as `explanation`.
 
