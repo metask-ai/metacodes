@@ -460,7 +460,8 @@ no AgentCore link input, from discovery through a complete Run.
 and runs the Rust ABI link probe plus crate unit tests. Every process the gate
 runs (its test binaries, the tools it builds and runs, its staging and repack
 scripts, its nested `zig build`s and Cargo) gets a fresh `HOME` of its own
-under the install prefix (`.agentcore-home/<step>`), with `XDG_CONFIG_HOME`,
+in the local Zig cache (`.zig-cache/agentcore-home/<step>`, never the install
+prefix, so a release layout stays exact), with `XDG_CONFIG_HOME`,
 `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` inside it and
 `CODEX_HOME` and `METACODES_HOME` unset, so a developer's
 `~/.codex/config.toml`, `~/.claude.json` or state root cannot change what the

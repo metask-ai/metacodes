@@ -616,7 +616,7 @@ const IsolatedHome = struct {
                 .owner = b,
                 .makeFn = make,
             }),
-            .path = b.pathFromRoot(b.getInstallPath(.prefix, b.fmt(".agentcore-home/{s}", .{name}))),
+            .path = b.pathFromRoot(b.pathJoin(&.{ b.cache_root.path orelse ".", "agentcore-home", name })),
         };
         return home;
     }
