@@ -746,3 +746,51 @@ fn permissions_lists_config_json_rules_and_the_user_layer() {
         last(&d).1
     );
 }
+
+#[test]
+fn the_wheel_scrolls_the_open_viewer_and_leaves_the_transcript_where_it_was() {
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind;
+    let wheel = |kind| {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    let mut d = driver("");
+    d.state.mouse = true;
+    for i in 0..60 {
+        d.state
+            .transcript
+            .push(CellKind::Notice, &format!("line {i}"));
+        let mut q = saved("user", &format!("q{i}"));
+        q.index = 2 * i;
+        let mut a = saved("assistant", &format!("a{i}"));
+        a.index = 2 * i + 1;
+        d.kernel.history.push(q);
+        d.kernel.history.push(a);
+    }
+    d.state.transcript.scroll_to_bottom();
+    let body = d.state.transcript_height();
+    d.event(wheel(MouseEventKind::ScrollUp));
+    d.event(wheel(MouseEventKind::ScrollUp));
+    let anchored = d.state.transcript.top_index(80, body);
+    d.event(ctrl('x'));
+    d.event(ctrl('o'));
+    assert_eq!(d.state.transcript.top_index(80, body), anchored);
+    let max = d.state.viewer.as_ref().expect("viewer").max_top(80, 24);
+    for _ in 0..3 {
+        d.event(wheel(MouseEventKind::ScrollUp));
+    }
+    assert_eq!(d.state.viewer.as_ref().unwrap().top(80, 24), max - 3);
+    d.event(wheel(MouseEventKind::ScrollDown));
+    assert_eq!(d.state.viewer.as_ref().unwrap().top(80, 24), max - 2);
+    assert_eq!(d.state.transcript.top_index(80, body), anchored);
+    d.event(key(KeyCode::Esc));
+    assert!(d.state.viewer.is_none());
+    assert_eq!(d.state.transcript.top_index(80, body), anchored);
+    d.event(wheel(MouseEventKind::ScrollUp));
+    assert_eq!(d.state.transcript.top_index(80, body), anchored - 1);
+}

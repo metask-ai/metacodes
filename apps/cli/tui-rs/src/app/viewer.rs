@@ -192,6 +192,21 @@ impl Viewer {
             .collect()
     }
 
+    pub fn scroll_by(&mut self, lines: isize, width: u16, height: u16) -> Step {
+        let max = self.max_top(width, height);
+        let top = self.top(width, height);
+        let next = if lines < 0 {
+            top.saturating_sub(lines.unsigned_abs())
+        } else {
+            (top + lines.unsigned_abs()).min(max)
+        };
+        if next == top {
+            return Step::None;
+        }
+        self.top = Some(next);
+        Step::Redraw
+    }
+
     pub fn key(&mut self, key: KeyEvent, width: u16, height: u16) -> Step {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let max = self.max_top(width, height);

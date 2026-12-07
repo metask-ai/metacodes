@@ -116,16 +116,37 @@ fn unicode_space_or_format(c: char) -> bool {
     )
 }
 
-pub fn is_command_line(line: &str) -> bool {
-    let Some(rest) = line.trim().strip_prefix('/') else {
-        return false;
-    };
+pub struct Slash<'a> {
+    pub line: &'a str,
+    pub name: &'a str,
+    pub args: &'a str,
+}
+
+pub fn trim_line(line: &str) -> &str {
+    line.trim_matches([' ', '\t', '\r', '\n'])
+}
+
+pub fn slash(line: &str) -> Option<Slash<'_>> {
+    let line = trim_line(line);
+    let rest = line.strip_prefix('/')?;
     let end = rest.find([' ', '\t']).unwrap_or(rest.len());
-    invocation_name(&rest[..end])
+    let name = &rest[..end];
+    if !invocation_name(name) {
+        return None;
+    }
+    Some(Slash {
+        line,
+        name,
+        args: trim_line(&rest[end..]),
+    })
+}
+
+pub fn is_command_line(line: &str) -> bool {
+    slash(line).is_some()
 }
 
 pub fn dispatch(state: &mut UiState, line: &str) -> Option<Vec<Effect>> {
-    let trimmed = line.trim();
+    let trimmed = trim_line(line);
     if trimmed == "exit" {
         return Some(run(state, trimmed, exit::COMMAND.run, ""));
     }
@@ -135,17 +156,9 @@ pub fn dispatch(state: &mut UiState, line: &str) -> Option<Vec<Effect>> {
         state.push_result(&report);
         return Some(vec![Effect::Redraw]);
     }
-    let rest = trimmed.strip_prefix('/')?;
-    if rest.is_empty() {
-        return None;
-    }
-    let (verb, args) = match rest.split_once(char::is_whitespace) {
-        Some((v, a)) => (v, a.trim()),
-        None => (rest, ""),
-    };
-    if !invocation_name(verb) {
-        return None;
-    }
+    let Slash {
+        name: verb, args, ..
+    } = slash(trimmed)?;
     let Some(command) = find(verb) else {
         let head = format!("/{verb}");
         let text = match closest_command(&head) {

@@ -61,6 +61,19 @@ pub fn mouse(state: &mut UiState, ev: MouseEvent) -> Vec<Effect> {
     let width = state.width;
     let body = state.transcript_height();
     let at = (ev.column, ev.row);
+    if let Some(viewer) = &mut state.viewer {
+        let lines = match ev.kind {
+            MouseEventKind::ScrollUp => Some(-(WHEEL_LINES as isize)),
+            MouseEventKind::ScrollDown => Some(WHEEL_LINES as isize),
+            _ => None,
+        };
+        if let Some(lines) = lines {
+            return match viewer.scroll_by(lines, width, state.height) {
+                super::viewer::Step::Redraw => vec![Effect::Redraw],
+                _ => Vec::new(),
+            };
+        }
+    }
     match ev.kind {
         MouseEventKind::ScrollUp => {
             state.transcript.scroll_up_by(width, body, WHEEL_LINES);

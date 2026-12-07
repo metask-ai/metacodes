@@ -534,11 +534,12 @@ pub const DISABLED_TAIL: &str =
     "Re-enable it in /skills or remove the override from your settings to run it.";
 
 pub fn dispatch(state: &mut super::UiState, line: &str) -> Option<Vec<super::Effect>> {
-    let trimmed = line.trim();
-    let rest = trimmed.strip_prefix('/')?;
-    let end = rest.find([' ', '\t']).unwrap_or(rest.len());
-    let head = &rest[..end];
-    if head.is_empty() || crate::commands::find(head).is_some() {
+    let crate::commands::Slash {
+        line: trimmed,
+        name: head,
+        args,
+    } = crate::commands::slash(line)?;
+    if crate::commands::find(head).is_some() {
         return None;
     }
     let catalog = state.skill_catalog.as_ref()?;
@@ -560,7 +561,7 @@ pub fn dispatch(state: &mut super::UiState, line: &str) -> Option<Vec<super::Eff
         values: Vec::new(),
     };
     state.echo_user(trimmed);
-    match parse_values(rest[end..].trim_matches([' ', '\t'])) {
+    match parse_values(args) {
         Ok(values) => Some(vec![
             super::Effect::Kernel(super::calls::Ask::Skill {
                 name: head.to_string(),

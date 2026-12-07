@@ -790,3 +790,40 @@ fn an_absolute_path_at_the_start_of_a_prompt_goes_to_the_model() {
         texts(&d, CellKind::WarnMark)
     );
 }
+
+#[test]
+fn a_line_is_a_command_only_where_zig_takes_it_as_one_and_is_sent_whole_otherwise() {
+    for prompt in [
+        "/model\u{3000}glm-5",
+        "/help\nwhat does this do",
+        "/clear\u{a0}",
+        "/model\u{2003}",
+    ] {
+        let mut d = driver("");
+        assert!(
+            !metacodes_tui::commands::is_command_line(prompt),
+            "{prompt:?}"
+        );
+        type_and_enter(&mut d, prompt);
+        assert!(d.state.picker.is_none(), "{prompt:?}");
+        assert_eq!(d.kernel.inputs, vec![prompt.to_string()], "{prompt:?}");
+        assert!(
+            texts(&d, CellKind::WarnMark).is_empty(),
+            "{prompt:?}: {:?}",
+            texts(&d, CellKind::WarnMark)
+        );
+    }
+    for command in [" \t/help \r\n", "/help\t", "/model\tglm"] {
+        let mut d = driver("");
+        assert!(
+            metacodes_tui::commands::is_command_line(command),
+            "{command:?}"
+        );
+        type_and_enter(&mut d, command);
+        assert!(
+            d.kernel.inputs.is_empty(),
+            "{command:?}: {:?}",
+            d.kernel.inputs
+        );
+    }
+}
