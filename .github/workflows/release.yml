@@ -546,7 +546,7 @@ jobs:
         if: env.RELEASE_PRODUCT != 'agentcore'
         shell: cmd
         run: for %%F in ("%RUNNER_TEMP%\dist\metacodes-*.zip") do powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 "%%F" -Prefix "%RUNNER_TEMP%\installed" -NoPath && "%RUNNER_TEMP%\installed\bin\metacodes.exe" doctor --strict
-      # See build-posix. The Node addon does not support Windows yet.
+      # See build-posix. The release does not package the Node addon for Windows yet.
       - name: Archive (AgentCore SDK)
         if: env.RELEASE_PRODUCT != 'metacodes'
         shell: cmd

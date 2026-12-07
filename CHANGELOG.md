@@ -14,6 +14,13 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **The Node SDK builds and runs on Windows x64.** The addon's library
+  loading, locks and Run threads go through `sdk/node/src/platform.h`
+  (`LoadLibraryExW`, SRW locks and `_beginthreadex` on Windows, `dlopen` and
+  pthreads elsewhere), and on Windows `sdk/node/scripts/build.js` binds the
+  Node-API functions from the host process at load time instead of linking
+  `node.lib`. `SDK bindings (Windows)` builds the addon and runs the Node
+  end-to-end suite ([sdk/node/README.md](sdk/node/README.md#status)).
 - **A new terminal interface, written in Rust.** `apps/cli/tui-rs` is a
   full-screen TUI on ratatui that drives the kernel through the AgentCore C
   ABI, without changing the kernel. An interactive `metacodes` hands the

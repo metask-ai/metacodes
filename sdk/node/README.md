@@ -3,7 +3,7 @@
 Embed the [metacodes](https://github.com/metask-ai/metacodes) agent runtime in a
 Node.js program. A small Node-API addon (`src/addon.c`) loads the AgentCore
 shared library and runs each agent Run on its own thread, so the event loop
-never blocks. No npm dependencies; Node 18 or newer on macOS or Linux.
+never blocks. No npm dependencies; Node 18 or newer on macOS, Linux or Windows x64.
 
 ```js
 const metacodes = require('metacodes');
@@ -129,7 +129,9 @@ mock provider; no network, no API key.
 
 ## Status
 
-Experimental, like the AgentCore ABI it wraps. Not yet published to npm.
-Windows is not supported yet (the addon uses `dlopen` and pthreads). Skills,
+Experimental, like the AgentCore ABI it wraps. The addon builds on macOS,
+Linux and Windows x64; on Windows, Node does not ship its headers, so point
+`NODE_INCLUDE_DIR` at the `include` directory of the `node-api-headers`
+package. Skills,
 MCP, checkpoints, goals and teams exist in the ABI but are not wrapped yet;
 contributions welcome.

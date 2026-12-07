@@ -1033,7 +1033,7 @@ jobs:
   # it builds a ReleaseSafe bundle, which the required gates do not, then runs
   # both packages' end-to-end suites against a loopback mock provider (no
   # network, no key), including the installed wheel in a clean virtualenv.
-  # Windows waits for the Node addon's Windows port. On macOS the pool job
+  # Windows runs the Node package only. On macOS the pool job
   # runs the script when it took the gates (SDK_ON_POOL), the hosted job below
   # otherwise, and `SDK bindings (macOS)` reports wherever it ran (§6).
   sdk-bindings:
@@ -1055,7 +1055,10 @@ jobs:
           - os: Linux
             runner: ubuntu-latest
             target: x86_64-linux-gnu
-    runs-on: ${{ matrix.runner }}
+          - os: Windows
+            runner: windows-latest
+            target: x86_64-windows-gnu
+    runs-on: ${{ needs.scope.outputs.sdk == 'false' && 'ubuntu-latest' || matrix.runner }}
     env:
       SDK: ${{ needs.scope.outputs.sdk }}
     steps: &sdk-steps
@@ -1080,6 +1083,7 @@ jobs:
           restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-
       - name: SDK bindings
         if: env.SDK != 'false'
+        shell: bash
         run: scripts/ci_sdk_bindings.sh ${{ matrix.target }}
       - name: Save the Zig cache for pull requests
         if: env.WARM_CACHE == 'true' && env.SDK != 'false'
