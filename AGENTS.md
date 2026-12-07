@@ -239,8 +239,8 @@ all ([doc/API.md](doc/API.md#preview-features)). When you add a preview feature:
 
 Submit PRs to **metask-ai/metacodes**, including when `origin` is a fork.
 Request independent review after each push. Resolve blocking findings and repeat review and CI after repairs.
-A branch that lives for more than a day, that several tasks share, or that
-changes platform-specific code (paths, processes, terminals, the ABI) gets a
+A branch that lives for more than a day or that several tasks share, and that
+changes platform-specific code (paths, processes, terminals, the ABI), gets a
 full CI run before its review and PR: push it to metask-ai/metacodes and run
 `gh workflow run CI -R metask-ai/metacodes --ref <branch>`, again after large
 merges. Only pull requests trigger CI, so without this the Linux and Windows
