@@ -2503,12 +2503,16 @@ test "#444 the journal check refuses an unversioned line, an unknown type and a 
 /// A provider turn that calls Write on `path`; in `default` mode its
 /// permission prompt goes to the frontend (caller frees).
 fn writeToolSse(a: std.mem.Allocator, path: []const u8) ![]u8 {
+    const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = path, .content = "wire" }, .{});
+    defer a.free(input);
+    const partial = try std.json.Stringify.valueAlloc(a, input, .{});
+    defer a.free(partial);
     return std.fmt.allocPrint(a, "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_w\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
         "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_w\",\"name\":\"Write\",\"input\":{{}}}}}}\n\n" ++
-        "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"file_path\\\":\\\"{s}\\\",\\\"content\\\":\\\"wire\\\"}}\"}}}}\n\n" ++
+        "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}\n\n" ++
         "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
         "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
-        "data: {{\"type\":\"message_stop\"}}\n\n", .{path});
+        "data: {{\"type\":\"message_stop\"}}\n\n", .{partial});
 }
 
 /// Where the granted Write lands: a fresh file under the system temporary
