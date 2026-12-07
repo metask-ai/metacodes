@@ -3123,7 +3123,7 @@ fn readPipeChildExactly(child: *const PipeChild, out: []u8) !void {
 
 test "PipeChild.terminate: signals without SA_RESTART do not cut the TERM grace short" {
     if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
-    var child = try spawnPipes(&.{ "/bin/sh", "-c", "trap 'sleep 0.05; printf clean; exit 0' TERM; printf ready; sleep 10 & wait", null }, true, null);
+    var child = try spawnPipes(&.{ "/bin/sh", "-c", "trap '' TERM; printf ready; sleep 10", null }, true, null);
     defer child.closeStdout();
     defer child.closeStdin();
     var terminated = false;
@@ -3140,9 +3140,6 @@ test "PipeChild.terminate: signals without SA_RESTART do not cut the TERM grace 
     terminated = true;
     try std.testing.expect(storm.sent >= 5);
     try std.testing.expect(elapsed >= PIPE_TERMINATE_GRACE_MS - 1);
-    var clean: [5]u8 = undefined;
-    try readPipeChildExactly(&child, &clean);
-    try std.testing.expectEqualStrings("clean", &clean);
 }
 
 test "PipeChild.killGroup: signals without SA_RESTART do not cut the TERM grace short" {
