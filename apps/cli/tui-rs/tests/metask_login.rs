@@ -8,7 +8,8 @@ use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
 use metacodes_tui::app::Event;
 use metacodes_tui::app::metask::Stage;
-use metacodes_tui::app::next_step::Route;
+use metacodes_tui::app::model_picker::Commit;
+use metacodes_tui::app::model_picker::Scope;
 use metacodes_tui::kernel::Call;
 use metacodes_tui::kernel::CoreEvent;
 use metacodes_tui::kernel::KernelMsg;
@@ -16,6 +17,7 @@ use metacodes_tui::kernel::RunEnd;
 use metacodes_tui::kernel::Slot;
 use metacodes_tui::kernel::StopReason;
 use metacodes_tui::transcript::CellKind;
+use serde_json::json;
 
 const PROVIDERS: &str = r#""providers":[
 {"id":"metask","label":"Metask","aliases":["anthropic"],"key":null,"oauth":true,"oauth_support":"documented","key_grant":null,"key_setup":null,"methods":["browser","device_code"]},
@@ -531,13 +533,43 @@ fn a_long_model_list_counts_what_is_hidden_and_takes_two_digit_numbers() {
     assert_eq!(dialog.chosen_model().unwrap().id, "model-18");
 }
 
-fn on_metask(d: &mut Driver, model: &str, effort: Option<&str>) {
-    d.state.failure_route = Some(Route {
-        metask: true,
-        ..Route::default()
+fn bind(d: &mut Driver, model: &str, effort: Option<&str>, provider: &str, sign_in: bool) {
+    let commit = Commit {
+        offer_id: format!("o-{model}"),
+        revision: 1,
+        display_name: model.into(),
+        controls: Vec::new(),
+        scope: Scope::Session,
+        via: None,
+    };
+    let route = json!({
+        "model": model,
+        "model_line": format!("{model} · {provider}"),
+        "offer": format!("o-{model}"),
+        "provider": provider,
+        "endpoint": "https://gw.example/v1/messages",
+        "credential": provider,
+        "metask_sign_in": sign_in,
+        "effort": effort,
+        "failure_route": {"metask": provider == "Metask", "name": provider, "key_variable": null, "sign_in": null, "key_grant": false},
+    })
+    .to_string();
+    d.event(Event::ModelSelected {
+        commit,
+        result: Ok(route),
     });
-    d.state.info.model = model.into();
-    d.state.effort = effort.map(str::to_string);
+}
+
+fn on_metask(d: &mut Driver, model: &str, effort: Option<&str>) {
+    bind(d, model, effort, "Metask", true);
+}
+
+fn on_metask_key(d: &mut Driver, model: &str, effort: Option<&str>) {
+    bind(d, model, effort, "Metask", false);
+}
+
+fn on_deepseek(d: &mut Driver) {
+    bind(d, "deepseek-chat", None, "DeepSeek", false);
 }
 
 fn run_ends(d: &mut Driver, stop: StopReason, model_error: Option<&str>) {
@@ -557,6 +589,11 @@ fn kept_sel(d: &Driver) -> usize {
     d.state.metask_kept.as_ref().expect("kept step").sel
 }
 
+fn close_kept(d: &mut Driver) {
+    key(d, KeyCode::Esc);
+    assert!(d.state.metask_kept.is_none());
+}
+
 #[test]
 fn the_kept_step_shows_the_metask_model_and_its_active_level() {
     let mut d = driver(true);
@@ -564,7 +601,7 @@ fn the_kept_step_shows_the_metask_model_and_its_active_level() {
     send(&mut d, "/login");
     has(&screen(&d), "Signed in to Metask · glm-5 · reasoning high");
     assert_eq!(kept_sel(&d), 0);
-    key(&mut d, KeyCode::Esc);
+    close_kept(&mut d);
     assert_eq!(
         texts(&d).last().unwrap().1,
         "Still signed in to Metask · /model to change the model"
@@ -575,17 +612,34 @@ fn the_kept_step_shows_the_metask_model_and_its_active_level() {
     let rows = screen(&d);
     has(&rows, "Signed in to Metask · glm-5\n");
     assert!(!rows.contains("reasoning"), "{rows}");
-    key(&mut d, KeyCode::Esc);
+    close_kept(&mut d);
 
-    on_metask(&mut d, "glm-5", Some("high"));
-    d.state.failure_route = Some(Route {
-        name: "DeepSeek".into(),
-        ..Route::default()
-    });
+    on_deepseek(&mut d);
     send(&mut d, "/login");
     let rows = screen(&d);
     has(&rows, "Signed in to Metask\n");
-    assert!(!rows.contains("glm-5"), "{rows}");
+    assert!(!rows.contains("Signed in to Metask ·"), "{rows}");
+}
+
+#[test]
+fn a_metask_api_key_route_shows_no_model_and_its_401_is_not_a_refused_sign_in() {
+    let mut d = driver(true);
+    on_metask_key(&mut d, "glm-5", Some("high"));
+    send(&mut d, "/login");
+    let rows = screen(&d);
+    has(&rows, "Signed in to Metask\n");
+    assert!(!rows.contains("Signed in to Metask ·"), "{rows}");
+    close_kept(&mut d);
+
+    run_ends(&mut d, StopReason::ApiError, Some(REJECTED));
+    send(&mut d, "/login");
+    assert_eq!(kept_sel(&d), 0);
+    assert!(!screen(&d).contains("no longer accepts"));
+    close_kept(&mut d);
+    assert_eq!(
+        texts(&d).last().unwrap().1,
+        "Still signed in to Metask · /model to change the model"
+    );
 }
 
 #[test]
@@ -600,9 +654,9 @@ fn after_metask_refuses_the_sign_in_the_kept_step_picks_sign_in_again() {
         &rows,
         "❯ 2. Sign in again (another account, or a fresh sign-in)",
     );
-    assert!(!rows.contains("glm-5"), "{rows}");
+    assert!(!rows.contains("Signed in to Metask ·"), "{rows}");
     assert_eq!(kept_sel(&d), 1);
-    key(&mut d, KeyCode::Esc);
+    close_kept(&mut d);
     assert_eq!(
         texts(&d).last().unwrap().1,
         "Kept the stored Metask sign-in · /login --reauth signs in again"
@@ -614,6 +668,12 @@ fn after_metask_refuses_the_sign_in_the_kept_step_picks_sign_in_again() {
     assert!(d.state.metask_dialog.is_some());
     key(&mut d, KeyCode::Esc);
 
+    on_deepseek(&mut d);
+    send(&mut d, "/login");
+    assert_eq!(kept_sel(&d), 1);
+    close_kept(&mut d);
+
+    on_metask(&mut d, "glm-5", Some("high"));
     run_ends(&mut d, StopReason::EndTurn, None);
     send(&mut d, "/login");
     has(&screen(&d), "Signed in to Metask · glm-5 · reasoning high");
@@ -621,7 +681,7 @@ fn after_metask_refuses_the_sign_in_the_kept_step_picks_sign_in_again() {
 }
 
 #[test]
-fn only_a_rejected_credential_on_metask_counts_as_a_refusal() {
+fn only_a_rejected_credential_on_the_metask_sign_in_counts_as_a_refusal() {
     let mut d = driver(true);
     on_metask(&mut d, "glm-5", None);
     run_ends(
@@ -632,30 +692,33 @@ fn only_a_rejected_credential_on_metask_counts_as_a_refusal() {
     send(&mut d, "/login");
     has(&screen(&d), "Signed in to Metask · glm-5\n");
     assert_eq!(kept_sel(&d), 0);
-    key(&mut d, KeyCode::Esc);
+    close_kept(&mut d);
 
-    d.state.failure_route = Some(Route {
-        name: "DeepSeek".into(),
-        ..Route::default()
-    });
+    on_deepseek(&mut d);
     run_ends(&mut d, StopReason::ApiError, Some(REJECTED));
     send(&mut d, "/login");
     assert_eq!(kept_sel(&d), 0);
     assert!(!screen(&d).contains("no longer accepts"));
-    key(&mut d, KeyCode::Esc);
+    close_kept(&mut d);
 
     on_metask(&mut d, "glm-5", None);
     run_ends(&mut d, StopReason::ApiError, Some(REJECTED));
-    d.state.failure_route = None;
+    on_deepseek(&mut d);
     run_ends(&mut d, StopReason::EndTurn, None);
     send(&mut d, "/login");
     assert_eq!(kept_sel(&d), 1);
 }
 
-#[test]
-fn a_session_that_started_refused_picks_sign_in_again_until_a_sign_in_completes() {
+fn started_without_sign_in() -> Driver {
     let mut d = driver(true);
-    d.state.info.metask_refused = true;
+    d.state.info.unbound = Some("No model is set up: Metask has no sign-in.\n".into());
+    d.state.info.started_without_metask_sign_in = true;
+    d
+}
+
+#[test]
+fn a_session_that_started_without_its_metask_sign_in_picks_sign_in_again_while_unbound() {
+    let mut d = started_without_sign_in();
     send(&mut d, "/login");
     has(&screen(&d), "Metask no longer accepts the stored sign-in.");
     assert_eq!(kept_sel(&d), 1);
@@ -673,8 +736,26 @@ fn a_session_that_started_refused_picks_sign_in_again_until_a_sign_in_completes(
     );
     key(&mut d, KeyCode::Char('2'));
     assert!(d.state.metask_dialog.is_none());
-    assert!(!d.state.info.metask_refused);
+    assert!(!d.state.metask_refused);
+    assert!(!d.state.info.started_without_metask_sign_in);
     send(&mut d, "/login");
     assert_eq!(kept_sel(&d), 0);
     assert!(!screen(&d).contains("no longer accepts"));
+}
+
+#[test]
+fn moving_a_session_that_started_without_its_metask_sign_in_to_another_model_keeps_the_sign_in() {
+    let mut d = started_without_sign_in();
+    on_deepseek(&mut d);
+    assert_eq!(d.state.info.unbound, None);
+    send(&mut d, "/login");
+    let rows = screen(&d);
+    has(&rows, "Signed in to Metask\n");
+    assert!(!rows.contains("no longer accepts"), "{rows}");
+    assert_eq!(kept_sel(&d), 0);
+    close_kept(&mut d);
+    assert_eq!(
+        texts(&d).last().unwrap().1,
+        "Still signed in to Metask · /model to change the model"
+    );
 }

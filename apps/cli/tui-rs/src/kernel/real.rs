@@ -763,7 +763,7 @@ struct Binding {
     file_key_counts: bool,
     metask_key_requested: bool,
     unbound: Option<String>,
-    metask_refused: bool,
+    started_without_metask_sign_in: bool,
     first_start: bool,
     notices: Vec<String>,
     endpoint_override: Option<(String, String)>,
@@ -819,7 +819,7 @@ impl RealKernel {
             let unbound = chosen.reminder_text();
             let first_start = chosen.unbound == Some(crate::route::Unbound::NothingConfigured)
                 && chosen.reminder.unchosen_local.is_empty();
-            let metask_refused = matches!(
+            let started_without_metask_sign_in = matches!(
                 chosen.unbound,
                 Some(crate::route::Unbound::MissingCredential { metask: true, .. })
             );
@@ -829,7 +829,7 @@ impl RealKernel {
                 file_key_counts: chosen.file_key_counts,
                 metask_key_requested: chosen.metask_key_requested,
                 unbound,
-                metask_refused,
+                started_without_metask_sign_in,
                 first_start,
                 notices: chosen.notices,
                 endpoint_override: chosen.endpoint_override,
@@ -1119,6 +1119,7 @@ impl RealKernel {
         }
         if let Some(binding) = &mut self.binding {
             binding.unbound = None;
+            binding.started_without_metask_sign_in = false;
             binding.first_start = false;
         }
         self.note_failure_route();
@@ -1722,6 +1723,7 @@ impl Kernel for RealKernel {
         self.config.base_url.clear();
         if let Some(binding) = &mut self.binding {
             binding.unbound = Some(why.to_string());
+            binding.started_without_metask_sign_in = false;
             binding.endpoint_override = None;
         }
     }
@@ -1747,7 +1749,10 @@ impl Kernel for RealKernel {
             cwd: self.config.workspace_root.display().to_string(),
             permission_mode: self.config.permission_mode.clone(),
             unbound,
-            metask_refused: self.binding.as_ref().is_some_and(|b| b.metask_refused),
+            started_without_metask_sign_in: self
+                .binding
+                .as_ref()
+                .is_some_and(|b| b.started_without_metask_sign_in),
             first_start: self.binding.as_ref().is_some_and(|b| b.first_start),
             notices: self
                 .binding

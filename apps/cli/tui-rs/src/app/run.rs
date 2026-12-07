@@ -397,6 +397,7 @@ fn prepare_state<K: Kernel>(
         state.route_provider = Some(route.provider_name.clone());
         state.route_endpoint = Some(route.endpoint.clone());
         state.credential_label = Some(route.origin.label().to_string());
+        state.metask_sign_in = route.origin == crate::route::credentials::Origin::MetaskSignIn;
         state.effort = route.effort.clone();
     }
     if let Ok(json) = kernel.model_offers() {

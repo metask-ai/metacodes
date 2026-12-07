@@ -577,15 +577,11 @@ pub fn open(state: &mut UiState, args: MetaskArgs, json: Result<String, String>)
     open_dialog(state, args, others)
 }
 
-fn on_metask(state: &UiState) -> bool {
-    state.failure_route.as_ref().is_some_and(|r| r.metask)
-}
-
 fn standing(state: &UiState) -> Standing {
-    if state.info.metask_refused {
+    if state.metask_refused || state.info.started_without_metask_sign_in {
         return Standing::Refused;
     }
-    if !on_metask(state) || state.info.model.is_empty() {
+    if !state.metask_sign_in || state.info.model.is_empty() {
         return Standing::SignedIn;
     }
     let model = &state.info.model;
@@ -596,17 +592,17 @@ fn standing(state: &UiState) -> Standing {
 }
 
 pub fn note_run_end(state: &mut UiState, stop: Option<StopReason>) {
-    if !on_metask(state) {
+    if !state.metask_sign_in {
         return;
     }
     match stop {
-        Some(StopReason::EndTurn) => state.info.metask_refused = false,
+        Some(StopReason::EndTurn) => state.metask_refused = false,
         Some(StopReason::ApiError)
             if state.model_error.as_ref().is_some_and(|e| {
                 situation(&e.category, e.code.as_deref()) == Some(Situation::CredentialRejected)
             }) =>
         {
-            state.info.metask_refused = true;
+            state.metask_refused = true;
         }
         _ => {}
     }
@@ -963,7 +959,7 @@ pub fn completed(state: &mut UiState, outcome: Result<String, String>) -> Vec<Ef
         ));
         return fx;
     }
-    state.info.metask_refused = false;
+    state.metask_refused = false;
     let answer: Value = outcome
         .ok()
         .and_then(|json| serde_json::from_str(&json).ok())
