@@ -266,7 +266,7 @@ pub struct FakeKernel {
     pub unbound_marks: Vec<String>,
     pub refreshed_offers: Option<String>,
     pub offers: Option<String>,
-    pub readiness: Option<super::Readiness>,
+    pub readiness: super::ReadinessCheck,
     pub offers_error: String,
     pub refuse_run: Option<String>,
     pub refuse_new_session: Option<String>,
@@ -329,7 +329,7 @@ impl FakeKernel {
             unbound_marks: Vec::new(),
             refreshed_offers: None,
             offers: None,
-            readiness: None,
+            readiness: super::ReadinessCheck::Unsupported,
             offers_error: "Unsupported".to_string(),
             refuse_run: None,
             refuse_new_session: None,
@@ -923,6 +923,9 @@ impl Kernel for FakeKernel {
             (None, None, Some(json)) => Ok(json.clone()),
             (None, None, None) => Err(self.offers_error.clone()),
         };
+        if let (Some(json), Ok(_)) = (&self.refreshed_offers, &listed) {
+            self.offers = Some(json.clone());
+        }
         self.send(KernelMsg::OffersRefreshed(listed));
         Ok(())
     }
@@ -939,7 +942,7 @@ impl Kernel for FakeKernel {
         self.offers.clone().ok_or_else(|| self.offers_error.clone())
     }
 
-    fn readiness(&mut self) -> Option<super::Readiness> {
+    fn readiness(&mut self) -> super::ReadinessCheck {
         self.readiness.clone()
     }
 

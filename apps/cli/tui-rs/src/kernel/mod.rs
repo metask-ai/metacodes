@@ -294,6 +294,23 @@ pub struct Readiness {
     pub local_config: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ReadinessCheck {
+    #[default]
+    Unsupported,
+    Judged(Readiness),
+    Failed(String),
+}
+
+impl ReadinessCheck {
+    pub fn judged(self) -> Option<Readiness> {
+        match self {
+            Self::Judged(readiness) => Some(readiness),
+            _ => None,
+        }
+    }
+}
+
 pub trait Kernel {
     fn session_info(&self) -> SessionInfo;
     fn run_input(&mut self, text: &str) -> Result<(), String>;
@@ -353,8 +370,8 @@ pub trait Kernel {
     fn model_offers(&mut self) -> Result<String, String> {
         Err("Unsupported".to_string())
     }
-    fn readiness(&mut self) -> Option<Readiness> {
-        None
+    fn readiness(&mut self) -> ReadinessCheck {
+        ReadinessCheck::Unsupported
     }
     fn current_offer(&self) -> Option<String> {
         None

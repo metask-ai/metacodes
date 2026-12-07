@@ -80,6 +80,10 @@ fn auth_scheme(v: &Value) -> String {
 }
 
 impl Providers {
+    pub fn well_formed(json: &str) -> bool {
+        serde_json::from_str::<Value>(json).is_ok_and(|v| v["providers"].is_array())
+    }
+
     pub fn parse(json: &str) -> Self {
         let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
         let list = v["providers"]

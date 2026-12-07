@@ -466,7 +466,7 @@ fn an_unreadable_list_says_so() {
     );
     assert_eq!(lines[1], "  the model list could not be read");
     assert_eq!(lines[2], "  CoreError: offline");
-    assert_eq!(lines[3], "  esc cancel");
+    assert_eq!(lines[3], "  ctrl+r retry · esc cancel");
 }
 
 fn long_catalog() -> String {
@@ -801,10 +801,11 @@ fn only_providers_with_a_credential_are_listed() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = Driver::new("", 80, 30, dir.path());
     d.kernel.offers = Some(catalog());
-    d.kernel.readiness = Some(metacodes_tui::kernel::Readiness {
-        providers: vec!["metask".into()],
-        local_config: Some("/state/.env".into()),
-    });
+    d.kernel.readiness =
+        metacodes_tui::kernel::ReadinessCheck::Judged(metacodes_tui::kernel::Readiness {
+            providers: vec!["metask".into()],
+            local_config: Some("/state/.env".into()),
+        });
     d.event(Event::Paste("/model".into()));
     d.event(key(KeyCode::Enter));
     let p = d.state.picker.as_ref().expect("open");
@@ -824,10 +825,11 @@ fn with_no_credential_anywhere_model_only_says_where_one_goes_and_keeps_the_inpu
     let dir = tempfile::tempdir().unwrap();
     let mut d = Driver::new("", 80, 30, dir.path());
     d.kernel.offers = Some(catalog());
-    d.kernel.readiness = Some(metacodes_tui::kernel::Readiness {
-        providers: Vec::new(),
-        local_config: Some("/state/.env".into()),
-    });
+    d.kernel.readiness =
+        metacodes_tui::kernel::ReadinessCheck::Judged(metacodes_tui::kernel::Readiness {
+            providers: Vec::new(),
+            local_config: Some("/state/.env".into()),
+        });
     d.event(Event::Paste("/model".into()));
     d.event(key(KeyCode::Enter));
     assert!(d.state.picker.is_none(), "no picker to get stuck in");
@@ -852,10 +854,11 @@ fn an_unbound_session_gets_its_own_reminder_from_model() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = Driver::new("", 80, 30, dir.path());
     d.kernel.offers = Some(catalog());
-    d.kernel.readiness = Some(metacodes_tui::kernel::Readiness {
-        providers: Vec::new(),
-        local_config: Some("/state/.env".into()),
-    });
+    d.kernel.readiness =
+        metacodes_tui::kernel::ReadinessCheck::Judged(metacodes_tui::kernel::Readiness {
+            providers: Vec::new(),
+            local_config: Some("/state/.env".into()),
+        });
     d.state.info.unbound =
         Some("No model is set up.\n  Sign in to Metask:            /login\n".into());
     d.event(Event::Paste("/model".into()));
@@ -893,10 +896,11 @@ fn closing_the_picker_without_a_model_says_nothing_was_kept() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = Driver::new("", 80, 30, dir.path());
     d.kernel.offers = Some(catalog());
-    d.kernel.readiness = Some(metacodes_tui::kernel::Readiness {
-        providers: Vec::new(),
-        local_config: None,
-    });
+    d.kernel.readiness =
+        metacodes_tui::kernel::ReadinessCheck::Judged(metacodes_tui::kernel::Readiness {
+            providers: Vec::new(),
+            local_config: None,
+        });
     d.state.info.model = String::new();
     d.state.info.unbound = Some("No model is set up.".into());
     d.event(Event::Paste("/model".into()));
@@ -912,4 +916,125 @@ fn closing_the_picker_without_a_model_says_nothing_was_kept() {
         "{:?}",
         d.state.transcript.cells()
     );
+}
+
+fn ready(providers: &[&str]) -> metacodes_tui::kernel::ReadinessCheck {
+    metacodes_tui::kernel::ReadinessCheck::Judged(metacodes_tui::kernel::Readiness {
+        providers: providers.iter().map(|p| p.to_string()).collect(),
+        local_config: Some("/state/.env".into()),
+    })
+}
+
+fn providers_shown(d: &Driver) -> Vec<String> {
+    let mut shown: Vec<String> = d
+        .state
+        .picker
+        .as_ref()
+        .expect("open")
+        .offers
+        .iter()
+        .map(|o| o.provider.clone())
+        .collect();
+    shown.sort();
+    shown.dedup();
+    shown
+}
+
+#[test]
+fn a_failed_readiness_check_is_a_catalog_error_that_ctrl_r_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 80, 30, dir.path());
+    d.kernel.offers = Some(catalog());
+    d.kernel.readiness =
+        metacodes_tui::kernel::ReadinessCheck::Failed("provider list: offline".into());
+    d.event(Event::Paste("/model".into()));
+    d.event(key(KeyCode::Enter));
+    let p = d.state.picker.as_ref().expect("still open, not a hint");
+    assert!(
+        p.offers.is_empty(),
+        "nothing is taken as ready: {:?}",
+        p.offers
+    );
+    let overlay = text(&view::overlay_lines(&d.state, 80).unwrap()).join("\n");
+    assert!(overlay.contains("Model (catalog unavailable)"), "{overlay}");
+    assert!(
+        overlay.contains("could not tell which providers have a key: provider list: offline"),
+        "{overlay}"
+    );
+    assert!(overlay.contains("ctrl+r retry · esc cancel"), "{overlay}");
+    d.kernel.readiness = ready(&["openrouter"]);
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('r'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(providers_shown(&d), ["openrouter"]);
+    let overlay = text(&view::overlay_lines(&d.state, 80).unwrap()).join("\n");
+    assert!(!overlay.contains("catalog unavailable"), "{overlay}");
+    assert!(!overlay.contains("ctrl+r retry"), "{overlay}");
+}
+
+#[test]
+fn a_refresh_rereads_which_providers_have_a_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 80, 30, dir.path());
+    d.kernel.offers = Some(catalog());
+    d.kernel.readiness = ready(&["openrouter"]);
+    d.event(Event::Paste("/model".into()));
+    d.event(key(KeyCode::Enter));
+    assert_eq!(providers_shown(&d), ["openrouter"]);
+    d.kernel.readiness = ready(&["metask", "openrouter"]);
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('r'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(providers_shown(&d), ["metask", "openrouter"]);
+    d.kernel.readiness = ready(&["metask"]);
+    d.event(Event::Kernel(
+        metacodes_tui::kernel::KernelMsg::OffersRefreshed(Ok(catalog())),
+    ));
+    assert_eq!(providers_shown(&d), ["metask"]);
+}
+
+#[test]
+fn a_long_path_or_reason_wraps_inside_the_width() {
+    use unicode_width::UnicodeWidthStr;
+    let offers = parse_offers(&catalog());
+    for (local, cols) in [
+        (
+            "/home/someone/with/a/rather/long/path/to/the/install/state/root/.env",
+            80,
+        ),
+        (
+            "/home/someone/with/a/rather/long/path/to/the/install/state/root/.env",
+            60,
+        ),
+        (
+            "/home/某人/一个/相当/长的/路径/通往/安装/状态/根目录/还有/更多/层级/和/更多/层级/.env",
+            60,
+        ),
+    ] {
+        let mut p = Picker::open(None, None);
+        let _ = p.set_readiness(metacodes_tui::kernel::ReadinessCheck::Judged(
+            metacodes_tui::kernel::Readiness {
+                providers: Vec::new(),
+                local_config: Some(local.into()),
+            },
+        ));
+        p.adopt(Ok(offers.clone()));
+        let lines = text(&view::model_picker::lines(&p, cols, false));
+        let joined: String = lines.iter().map(|l| l.trim()).collect();
+        assert!(joined.contains(&local.replace(' ', "")), "{lines:#?}");
+        for line in &lines {
+            assert!(line.width() < usize::from(cols), "{cols}: {line:?}");
+        }
+    }
+    let mut p = Picker::open(None, None);
+    let reason = format!("CoreError: https://gateway.invalid/{}", "x".repeat(150));
+    p.adopt(Err(reason.clone()));
+    let lines = text(&view::model_picker::lines(&p, 60, false));
+    for line in &lines {
+        assert!(line.width() < 60, "{line:?}");
+    }
+    let joined: String = lines.iter().map(|l| l.trim()).collect();
+    assert!(joined.contains(&reason.replace(' ', "")), "{lines:#?}");
 }

@@ -1757,11 +1757,22 @@ impl Kernel for RealKernel {
             .map_err(|e| e.to_string())
     }
 
-    fn readiness(&mut self) -> Option<super::Readiness> {
+    fn readiness(&mut self) -> super::ReadinessCheck {
         use crate::route::catalog::Catalog;
-        let binding = self.binding.take()?;
+        let Some(binding) = self.binding.take() else {
+            return super::ReadinessCheck::Unsupported;
+        };
         let result = (|| {
-            let providers = crate::route::catalog::Providers::parse(&self.providers().ok()?);
+            let listed = match self.providers() {
+                Ok(listed) => listed,
+                Err(err) => return super::ReadinessCheck::Failed(err),
+            };
+            if !crate::route::catalog::Providers::well_formed(&listed) {
+                return super::ReadinessCheck::Failed(
+                    "the provider list could not be read".to_string(),
+                );
+            }
+            let providers = crate::route::catalog::Providers::parse(&listed);
             let binder = crate::route::start::Binder {
                 credentials: &binding.credentials,
                 providers: &providers,
@@ -1777,7 +1788,7 @@ impl Kernel for RealKernel {
                 .collect();
             let local =
                 crate::route::credentials::dotenv::path_in(binding.credentials.state_root());
-            Some(super::Readiness {
+            super::ReadinessCheck::Judged(super::Readiness {
                 providers: ready,
                 local_config: Some(local.display().to_string()),
             })

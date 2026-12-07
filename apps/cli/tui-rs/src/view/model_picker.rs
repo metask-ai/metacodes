@@ -322,7 +322,15 @@ fn wrapped(text: &str, cols: usize) -> Vec<Line<'static>> {
         if !current.is_empty() {
             current.push(' ');
         }
-        current.push_str(word);
+        let mut rest = word;
+        while current.width() + rest.width() > limit {
+            let cut = crate::view::pane::wrap_point(rest, limit - current.width());
+            current.push_str(&rest[..cut]);
+            out.push(Line::styled(format!("  {current}"), theme::dim()));
+            current.clear();
+            rest = &rest[cut..];
+        }
+        current.push_str(rest);
     }
     if !current.is_empty() {
         out.push(Line::styled(format!("  {current}"), theme::dim()));
@@ -345,6 +353,9 @@ fn footer(
             Span::styled(format!("[{}]", picker.scope.label()), theme::accent()),
         ]);
         keys.push(vec![Span::styled("tab scope".to_string(), dim)]);
+    }
+    if picker.status == Status::Failed {
+        keys.push(vec![Span::styled("ctrl+r retry".to_string(), dim)]);
     }
     keys.push(vec![Span::styled(
         if picker.filter.is_empty() {

@@ -300,13 +300,26 @@ impl Picker {
         self.refocus(keep);
     }
 
-    pub fn set_readiness(&mut self, readiness: Option<crate::kernel::Readiness>) {
+    pub fn set_readiness(
+        &mut self,
+        readiness: crate::kernel::ReadinessCheck,
+    ) -> Result<(), String> {
         match readiness {
-            Some(r) => {
+            crate::kernel::ReadinessCheck::Judged(r) => {
                 self.ready = Some(r.providers);
                 self.local_config = r.local_config;
+                Ok(())
             }
-            None => self.ready = None,
+            crate::kernel::ReadinessCheck::Unsupported => {
+                self.ready = None;
+                Ok(())
+            }
+            crate::kernel::ReadinessCheck::Failed(reason) => {
+                self.ready = None;
+                Err(format!(
+                    "could not tell which providers have a key: {reason}"
+                ))
+            }
         }
     }
 

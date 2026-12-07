@@ -257,7 +257,7 @@ fn the_api_key_flag_belongs_only_to_the_provider_the_session_started_on() {
         assert_eq!(s.kernel().session_info().unbound, None);
         let origin = |s: &mut Started| s.kernel().route_summary().expect("bound").origin;
         assert_eq!(origin(&mut s), Origin::Flag);
-        let ready = s.kernel().readiness().expect("judged");
+        let ready = s.kernel().readiness().judged().expect("judged");
         assert!(
             ready.providers.contains(&"deepseek".to_string()),
             "{ready:?}"
@@ -674,7 +674,7 @@ fn the_picker_lists_only_providers_with_a_credential_and_rereads_them() {
             .env("DEEPSEEK_API_KEY", "sk-deepseek-env-1111")
             .file("keys/kimi.json", r#"{"key":"sk-kimi-9999"}"#)
             .start();
-        let ready = s.kernel().readiness().expect("judged");
+        let ready = s.kernel().readiness().judged().expect("judged");
         assert!(
             ready.providers.contains(&"deepseek".to_string()),
             "{ready:?}"
@@ -686,7 +686,7 @@ fn the_picker_lists_only_providers_with_a_credential_and_rereads_them() {
         let local = ready.local_config.expect("path");
         assert!(local.ends_with(".env"), "{local}");
         std::fs::remove_file(s.boot.sandbox.state.join("keys/kimi.json")).unwrap();
-        let ready = s.kernel().readiness().expect("judged");
+        let ready = s.kernel().readiness().judged().expect("judged");
         assert!(!ready.providers.contains(&"kimi".to_string()), "{ready:?}");
         assert!(
             ready.providers.contains(&"deepseek".to_string()),
@@ -699,7 +699,7 @@ fn the_picker_lists_only_providers_with_a_credential_and_rereads_them() {
 fn with_nothing_set_up_no_provider_is_ready() {
     locked(|| {
         let mut s = Boot::new().start();
-        let ready = s.kernel().readiness().expect("judged");
+        let ready = s.kernel().readiness().judged().expect("judged");
         assert!(ready.providers.is_empty(), "{ready:?}");
     });
 }

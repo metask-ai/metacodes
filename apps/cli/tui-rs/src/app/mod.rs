@@ -260,7 +260,7 @@ pub enum Event {
     BackgroundKilled(Result<usize, String>),
     CronDue(Result<Vec<String>, String>),
     PermissionRulesUpdated(Result<(), String>),
-    Offers(Result<String, String>, Option<crate::kernel::Readiness>),
+    Offers(Result<String, String>, crate::kernel::ReadinessCheck),
     ModelSelected {
         commit: model_picker::Commit,
         result: Result<String, String>,
@@ -797,8 +797,11 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 reports::adopt_offers(state, j);
             }
             if let Some(picker) = &mut state.picker {
-                picker.set_readiness(readiness);
-                picker.adopt(json.map(|j| model_picker::parse_offers(&j)));
+                let offers = match picker.set_readiness(readiness) {
+                    Err(reason) => Err(reason),
+                    Ok(()) => json.map(|j| model_picker::parse_offers(&j)),
+                };
+                picker.adopt(offers);
                 if picker.none_configured() {
                     let local = picker.local_config.clone();
                     state.picker = None;
@@ -1732,14 +1735,17 @@ fn offers_refreshed(state: &mut UiState, listed: Result<String, String>) -> Vec<
             state.offers_refreshed_at = Some(state.clock);
         }
         reports::adopt_offers(state, json);
-        if let Some(picker) = &mut state.picker {
-            picker.adopt(Ok(model_picker::parse_offers(json)));
-        }
     }
-    if std::mem::take(&mut state.providers_refresh) {
-        return crate::commands::providers::refreshed(state, listed);
+    let reload = state.picker.is_some();
+    let mut fx = if std::mem::take(&mut state.providers_refresh) {
+        crate::commands::providers::refreshed(state, listed)
+    } else {
+        vec![Effect::Redraw]
+    };
+    if reload {
+        fx.insert(0, Effect::LoadOffers);
     }
-    vec![Effect::Redraw]
+    fx
 }
 
 fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {

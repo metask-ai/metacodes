@@ -712,3 +712,14 @@ fn a_metask_session_about_to_expire_is_renewed_through_the_catalog_refresh() {
     assert!(chosen.route.is_none(), "{chosen:?}");
     no_key_in(&format!("{chosen:?}"));
 }
+
+#[test]
+fn only_a_provider_list_with_a_providers_array_is_well_formed() {
+    use super::catalog::Providers;
+    assert!(Providers::well_formed(r#"{"providers":[]}"#));
+    assert!(Providers::well_formed(r#"{"providers":[{"id":"metask"}]}"#));
+    assert!(!Providers::well_formed(""));
+    assert!(!Providers::well_formed("not json"));
+    assert!(!Providers::well_formed(r#"{"providers":null}"#));
+    assert!(!Providers::well_formed(r#"{"error":"offline"}"#));
+}
