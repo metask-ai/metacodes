@@ -15,7 +15,7 @@ import shlex
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
-from bench.workbuddy.trace import TraceError, load_trace_ir
+from bench.workbuddy.trace import TraceError, load_trace_ir, read_completed_json_lines, transcript_ir
 from bench.harbor.profiling import channel_base
 
 # Where the bundle lands in the task container.  Outside the task's own tree
@@ -32,6 +32,8 @@ REMOTE_LOGS = "/logs/agent"
 
 OUTPUT_FILENAME = "metacodes-output.jsonl"
 TRANSCRIPT_FILENAME = "metacodes-transcript.jsonl"
+TRANSCRIPT_MIRROR_FILENAME = ".metacodes-transcript.partial"
+TRANSCRIPT_MIRROR_SECONDS = 5
 STDERR_FILENAME = "metacodes-stderr.log"
 SESSION_ID_FILENAME = "metacodes-session-id"
 
@@ -592,6 +594,9 @@ def run_command(
     - The session transcript and its session id (the name of the session
       directory) are copied to the log mount even when metacodes fails, then
       metacodes' own exit status is returned.
+    - While metacodes runs, the transcript is mirrored to the log mount every
+      TRANSCRIPT_MIRROR_SECONDS: a timeout tears the container down before the
+      final copy, and the mirror is what `load_trace` rebuilds that trial from.
     """
 
     state = shlex.quote(state_dir)
@@ -613,12 +618,29 @@ def run_command(
         f"export METACODES_KG_BIN={shlex.quote(kg_bin)}",
         'export METACODES_KG_STORE="$state/kg-store"',
         f"mkdir -p {logs} || exit 72",
+        "mirror_transcript() {",
+        "  local found=() line",
+        '  while IFS= read -r line; do found+=("$line"); done'
+        ' < <(find "$state" -type f -name transcript.jsonl 2>/dev/null)',
+        '  [ "${#found[@]}" -eq 1 ] || return 0',
+        f'  cp -- "${{found[0]}}" {logs}/{TRANSCRIPT_MIRROR_FILENAME}'
+        f" && mv -f -- {logs}/{TRANSCRIPT_MIRROR_FILENAME} {logs}/{TRANSCRIPT_FILENAME}",
+        "}",
+        "(",
+        '  nap=""',
+        """  trap 'kill "$nap" 2>/dev/null; exit 0' TERM""",
+        f'  while :; do sleep {TRANSCRIPT_MIRROR_SECONDS} & nap=$!; wait "$nap"; mirror_transcript; done',
+        ") </dev/null >/dev/null 2>&1 &",
+        "mirror=$!",
         f"{shlex.quote(binary)} --state-dir \"$state\" "
         + " ".join(shlex.quote(flag) for flag in flags)
         + " - --json --stream-json"
         + f" <{shlex.quote(instruction_path)}"
         + f" >{logs}/{OUTPUT_FILENAME} 2>{logs}/{STDERR_FILENAME}",
         "status=$?",
+        'kill "$mirror" 2>/dev/null',
+        'wait "$mirror" 2>/dev/null',
+        f"rm -f -- {logs}/{TRANSCRIPT_MIRROR_FILENAME}",
         # A read loop, not `mapfile`: that builtin is bash 4, and macOS ships 3.2.
         "transcripts=()",
         'while IFS= read -r found; do transcripts+=("$found"); done'
@@ -773,40 +795,49 @@ def teamwork_trace(logs_dir: Path) -> Dict[str, Any]:
     }
 
 
-def killed_trace() -> Dict[str, Any]:
+def killed_trace(events: List[Mapping[str, Any]], transcript: List[Mapping[str, Any]]) -> Dict[str, Any]:
     """The trace of a trial Harbor stopped before metacodes reported a result.
 
     A timeout (SIGTERM) or OOM kill tears metacodes down before its single
     terminal `result` event.  That is a failed trial worth zero reward, not a
-    harness fault, so it gets a one-step marker trajectory.
+    harness fault.  Its steps come from the transcript mirrored so far and
+    its counts from the events already streamed, followed by a marker step.
     """
 
+    usage = [event for event in events if event.get("type") == "usage"]
+
+    def total(key: str) -> int:
+        return sum(
+            event[key] for event in usage
+            if isinstance(event.get(key), int) and not isinstance(event.get(key), bool) and event[key] >= 0
+        )
+
+    try:
+        steps = transcript_ir(transcript) if transcript else []
+    except TraceError:
+        steps = []
+    steps.append({
+        "step_id": len(steps) + 1,
+        "source": "system",
+        "message": "metacodes was stopped before it reported a result (timeout, SIGTERM or OOM).",
+        "reasoning_content": None,
+        "tool_calls": [],
+        "observations": [],
+        "extra": {"killed_no_result": True},
+    })
     return {
         "result": {
             "stop_reason": "killed_no_result",
-            "turns": 0,
-            "tool_calls": 0,
-            "input_tokens": 0,
-            "output_tokens": 0,
+            "turns": sum(1 for event in events if event.get("type") == "turn_begin"),
+            "tool_calls": sum(1 for event in events if event.get("type") == "tool_start"),
+            "input_tokens": total("input_tokens"),
+            "output_tokens": total("output_tokens"),
             "cost_usd": 0.0,
             "text": "",
-            "cache_read_input_tokens": 0,
-            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": total("cache_read_input_tokens"),
+            "cache_creation_input_tokens": total("cache_creation_input_tokens"),
         },
-        "steps": [
-            {
-                "step_id": 1,
-                "source": "agent",
-                "message": (
-                    "metacodes was stopped before it reported a result "
-                    "(timeout, SIGTERM or OOM)."
-                ),
-                "reasoning_content": None,
-                "tool_calls": [],
-                "observations": [],
-                "extra": {"killed_no_result": True},
-            }
-        ],
+        "steps": steps,
     }
 
 
@@ -814,21 +845,16 @@ def load_trace(logs_dir: Path) -> Dict[str, Any]:
     """Read the trial's NDJSON output and transcript from the host log dir.
 
     Exactly the no-result case (a killed trial, or no output at all) becomes
-    `killed_trace()`; any other defect in what metacodes wrote is raised.
+    `killed_trace()`, read from what metacodes had written so far; any other
+    defect in what metacodes wrote is raised.
     """
 
     output = Path(logs_dir) / OUTPUT_FILENAME
     transcript = Path(logs_dir) / TRANSCRIPT_FILENAME
-    if not output.is_file():
-        return killed_trace()
-    try:
-        return load_trace_ir(output, transcript)
-    except FileNotFoundError:
-        return killed_trace()
-    except TraceError as exc:
-        if "result event, found 0" in str(exc):
-            return killed_trace()
-        raise
+    events = read_completed_json_lines(output) if output.is_file() else []
+    if not any(event.get("type") == "result" for event in events):
+        return killed_trace(events, read_completed_json_lines(transcript) if transcript.is_file() else [])
+    return load_trace_ir(output, transcript)
 
 
 def final_metrics_fields(result: Mapping[str, Any]) -> Dict[str, Any]:

@@ -119,6 +119,16 @@ status, compatibility boundaries, and entry points are defined by
   that a session with `ToolSearch` already got; before, such a session was
   told nothing. Bytes already sent are unchanged.
 
+### Fixed
+
+- **Bench keeps the trajectory of a metacodes trial killed on timeout.** The
+  session transcript is copied to the log mount every 5 seconds while
+  metacodes runs, so a trial Harbor stops at its time limit shows the steps,
+  tool calls and reasoning up to then, and its turns, tool calls and tokens
+  come from the events already streamed. Before, such a trial showed a single
+  marker step with one turn and no tool calls
+  ([bench/harbor/README.md](bench/harbor/README.md)).
+
 ## 0.16.0 — 2026-12-05
 
 ### Added
