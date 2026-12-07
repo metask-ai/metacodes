@@ -354,7 +354,7 @@ pub fn spawnDetached(argv: []const ?[*:0]const u8, inherit_env: bool) CaptureErr
 pub fn spawnService(argv: []const ?[*:0]const u8, log_fd: c_int) CaptureError!void {
     last_spawn_failure = null;
     if (is_windows) {
-        const handle = try spawnToFilesIn(argv, log_fd, log_fd, null, true, null, .best_effort, .break_away);
+        const handle = try spawnToFilesIn(argv, log_fd, log_fd, null, true, null, .service);
         releaseExited(handle);
         return;
     }
@@ -926,10 +926,13 @@ pub fn spawnToFilesStopping(
     env: ?[]const [:0]const u8,
     tree_stop: TreeStop,
 ) CaptureError!ProcHandle {
-    return spawnToFilesIn(argv, out_fd, err_fd, cwd, inherit_env, env, tree_stop, .inherit);
+    return spawnToFilesIn(argv, out_fd, err_fd, cwd, inherit_env, env, .{ .job = tree_stop });
 }
 
-const JobMembership = enum { inherit, break_away };
+const Placement = union(enum) {
+    job: TreeStop,
+    service,
+};
 
 fn spawnToFilesIn(
     argv: []const ?[*:0]const u8,
@@ -938,8 +941,7 @@ fn spawnToFilesIn(
     cwd: ?[]const u8,
     inherit_env: bool,
     env: ?[]const [:0]const u8,
-    tree_stop: TreeStop,
-    membership: JobMembership,
+    placement: Placement,
 ) CaptureError!ProcHandle {
     last_spawn_failure = null;
     if (is_windows) {
@@ -998,9 +1000,9 @@ fn spawnToFilesIn(
             cmdline.ptr,
             .{
                 .create_no_window = true,
-                .create_suspended = true,
+                .create_suspended = placement == .job,
                 .create_unicode_environment = env_block != null,
-                .create_breakaway_from_job = membership == .break_away,
+                .create_breakaway_from_job = placement == .service,
             },
             cwd_ptr,
             if (env_block) |block| @ptrCast(block.ptr) else null,
@@ -1021,7 +1023,14 @@ fn spawnToFilesIn(
         _ = SetHandleInformation(err_h, HANDLE_FLAG_INHERIT, 0);
         serialUnlock();
         if (created == .FALSE) return windowsSpawnFailure(create_error, cwd);
-        if (builtin.is_test and membership == .break_away) if (test_after_service_created) |hook| hook(pi.hProcess);
+        const tree_stop = switch (placement) {
+            .job => |stop| stop,
+            .service => {
+                if (builtin.is_test) if (test_after_service_created) |hook| hook(pi.hProcess);
+                win.CloseHandle(pi.hThread);
+                return .{ .process = pi.hProcess, .job = null };
+            },
+        };
         const job = jobContaining(pi.hProcess);
         if (job == null and tree_stop == .required) {
             _ = TerminateProcess(pi.hProcess, 1);
