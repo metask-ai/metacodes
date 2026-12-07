@@ -5,7 +5,7 @@
 //! and `serve` start with) connects the stdio mock server named in the user's
 //! `config.json` and registers its tools through `registry_bridge`. Each case
 //! runs one turn on the Run options the TUI, web and serve hosts assemble
-//! (`session_service.buildRunOptions`), with a scripted host in place of their
+//! (`hosted_run.buildRunOptions`), with a scripted host in place of their
 //! dialog, against a loopback provider whose first answer calls
 //! `mcp__plc__echo`, a tool with no annotations. A shell loop in front of the
 //! server appends each line it is sent to a log before passing it on, so the
@@ -22,12 +22,13 @@
 //! Skill tool are still allowed there.
 //!
 //! Cross-module: app + mcp config, client and registry_bridge (a stdio child) +
-//! session_service + agent_loop + permission (decision, settings, prompt).
+//! hosted_run + agent_loop + permission (decision, settings, prompt).
 
 const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const hosted_run = @import("metacodes-runner").hosted_run;
 const core = @import("test_core");
 const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
@@ -235,7 +236,7 @@ const Session = struct {
     fn turn(self: *Session, host: *Host) !core.agent_loop.StopReason {
         const app = self.app;
         try app.conversation.appendText(.user, "set the conveyor speed");
-        var options = cc.session_service.buildRunOptions(app, null);
+        var options = hosted_run.buildRunOptions(app, null);
         options.max_turns = 3;
         options.ui_requester = host.requester();
         app.permission_ctx.ui_requester = host.requester();

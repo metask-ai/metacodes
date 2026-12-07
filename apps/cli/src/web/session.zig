@@ -524,21 +524,6 @@ fn journalShellResult(wb: *WebBackend, web_alloc: std.mem.Allocator, command: []
     wb.journalHost(.{ .command_result = .{ .command = "shell", .ok = true, .message = msg_buf.items } });
 }
 
-/// **U10-D → U11**:构造 web/daemon session 的运行参数(web run() 与 daemon
-/// app_driver 共用)。字段装配走 canonical session_service.buildHostedOptions,只补 web
-/// 宿主专属的 ui_requester(WebBackend 对话框)和有人在看时才接的过程门。
-pub fn webHostedOptions(app: *app_mod.App, wb: *WebBackend, scoped_recall: ?[]const u8) session_service_mod.RunOptions {
-    var options = session_service_mod.buildHostedOptions(app, scoped_recall);
-    options.ui_requester = wb.requester();
-    // 进度更新义务(#114):web 会话有人在看,与 REPL 主 run 同样接上(宿主契约字段,canonical 不带)。
-    options.gates.progress_updates = app.config.progress_updates;
-    options.gates.progress_updates_observe = app.config.progress_updates_observe;
-    // Stall gate: a person resumes the web session with one message, so a run
-    // that keeps getting nothing new back is stopped like in the REPL.
-    options.gates.stall_gate = @import("metacodes-internal").core.stall_gate.modeFor(app.config.stall_gate, .interactive);
-    return options;
-}
-
 const Directories = struct { directories: []const []const u8 };
 
 pub const WebAbi = struct {

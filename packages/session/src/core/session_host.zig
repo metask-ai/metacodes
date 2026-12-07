@@ -162,8 +162,7 @@ pub const CronJob = cron_registry.JobView;
 /// `CronJob.schedule`: `.once`, or `.recurring` with its cron expression.
 pub const CronSchedule = cron_registry.Schedule;
 
-/// How often an idle team lead's inbox, a locked file, is read: the bundled
-/// daemon's `session_service.LeadMail.POLL_MS`.
+/// How often an idle team lead's inbox, a locked file, is read.
 pub const lead_inbox_poll_ms: u64 = 500;
 
 /// The typed `source` and `kind` of the Run that reports a failed teammate

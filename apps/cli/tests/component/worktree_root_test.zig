@@ -19,12 +19,13 @@
 //!     allocator, as the product's on `init.gpa`, so a per-call arena's memory
 //!     is really freed, and poisoned, once the call returns).
 //!
-//! Cross-module: app + session_service + agent_loop + tool_exec + tools/worktree
+//! Cross-module: app + hosted_run + agent_loop + tool_exec + tools/worktree
 //! + tools/bash. chdir is process-wide: each test restores the process cwd.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const cc = @import("cc");
+const hosted_run = @import("metacodes-runner").hosted_run;
 const core = @import("test_core");
 const harness = @import("harness");
 const ppaths = @import("platform").paths;
@@ -247,7 +248,7 @@ const Fixture = struct {
         try self.app.conversation.appendText(.user, prompt);
         var jobs = try core.job_registry.JobRegistry.init(std.testing.allocator);
         defer jobs.deinit();
-        var options = cc.session_service.buildRunOptions(self.app, null);
+        var options = hosted_run.buildRunOptions(self.app, null);
         options.max_turns = 8;
         options.emit_tool_cards = true;
         options.jobs = &jobs;
@@ -304,7 +305,7 @@ test "L2 worktree: a later call, the next Run and Bash follow EnterWorktree; Exi
     try std.testing.expectEqualStrings(worktree, fx.app.permission_ctx.match_ctx.cwd);
 
     // Run 2: assembled from the App, it starts in the worktree.
-    const next = cc.session_service.buildRunOptions(fx.app, null);
+    const next = hosted_run.buildRunOptions(fx.app, null);
     try std.testing.expectEqualStrings(worktree, next.cwd_abs);
     try expectContains(next.system_prompt.?, worktree);
     try expectContains(next.system_prompt.?, WORKTREE_SWITCHED_MODEL);

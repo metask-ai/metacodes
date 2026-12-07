@@ -18,11 +18,12 @@
 //!
 //! Cross-module: app (init, applySkillOverrides) + skills/overrides +
 //! skills/cli_adapter + skills/runtime/model_tool + core/system_prompt +
-//! session_service + agent_loop. chdir is process-wide: the fixture restores
+//! hosted_run + agent_loop. chdir is process-wide: the fixture restores
 //! the process cwd.
 
 const std = @import("std");
 const cc = @import("cc");
+const hosted_run = @import("metacodes-runner").hosted_run;
 const core = @import("test_core");
 const harness = @import("harness");
 const ppaths = @import("platform").paths;
@@ -169,7 +170,7 @@ const Fixture = struct {
         try self.app.conversation.appendText(.user, prompt);
         var jobs = try core.job_registry.JobRegistry.init(std.testing.allocator);
         defer jobs.deinit();
-        var options = cc.session_service.buildRunOptions(self.app, null);
+        var options = hosted_run.buildRunOptions(self.app, null);
         options.max_turns = 4;
         options.jobs = &jobs;
         var sink = core.writer_backend.WriterBackend.initNull();

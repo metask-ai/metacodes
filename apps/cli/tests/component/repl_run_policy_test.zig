@@ -1,5 +1,6 @@
 const std = @import("std");
 const cc = @import("cc");
+const hosted_run = @import("metacodes-runner").hosted_run;
 const core = @import("test_core");
 const harness = @import("harness");
 const pfs = @import("platform").fs;
@@ -200,7 +201,7 @@ test "L2 REPL run policy: prompt Skill macro prompt preserve native request byte
         defer if (control) |c| c.deinit();
         try std.testing.expectEqual(source != .macro, control != null);
         const context = source.userContext(null, synthetic);
-        var native = cc.session_service.buildRunOptions(app, context);
+        var native = hosted_run.buildRunOptions(app, context);
         native.max_turns = 7;
         native.cost_budget_usd = 12;
         if (control) |c| {
@@ -224,7 +225,7 @@ test "L2 REPL run policy: prompt Skill macro prompt preserve native request byte
         }) else null;
         defer if (evaluation) |*e| e.deinit();
         const effective_backend = if (evaluation) |*e| e.backend() else backend;
-        var options = cc.session_service.buildHostedOptions(app, context);
+        var options = hosted_run.buildHostedOptions(app, context);
         policy.assemble(source, app.config, .{
             .project = control,
             .evaluation = &runtime,
@@ -232,8 +233,8 @@ test "L2 REPL run policy: prompt Skill macro prompt preserve native request byte
             .integrity_report = &report,
             .limits = .{ .max_turns = 7, .cost_budget_usd = 12 },
         }).apply(&options);
-        var bridge: cc.session_service.BackendBridge = .{ .backend = &effective_backend };
-        const result = try cc.session_service.runHosted(app, options, bridge.sink(), bridge.input(), app.allocator);
+        var bridge: core.hosted_session.BackendBridge = .{ .backend = &effective_backend };
+        const result = try hosted_run.runHosted(app, options, bridge.sink(), bridge.input(), app.allocator);
         try std.testing.expectEqual(native_result.stop_reason, result.stop_reason);
         try std.testing.expectEqual(before_len + 1, app.conversation.len());
         try std.testing.expectEqual(baseline.len(), app.conversation.len());
@@ -274,7 +275,7 @@ test "L2 REPL run policy: replacing constraints clears every primary gate for Sk
     config.verifier_model = "verifier-test";
     config.learning_turn = true;
     config.test_integrity = true;
-    var options = cc.session_service.buildHostedOptions(fx.app, null);
+    var options = hosted_run.buildHostedOptions(fx.app, null);
     const sources = [_]policy.Source{ .prompt, .skill, .macro, .prompt };
     for (sources) |source| {
         const control = try fx.project(source);
@@ -329,7 +330,7 @@ test "L2 REPL run policy: token and monetary evaluation limits refuse before the
         var report = policy.IntegrityReport.init(a);
         defer report.deinit();
         try fx.app.conversation.appendText(.user, "run under the evaluation ceiling");
-        var options = cc.session_service.buildHostedOptions(fx.app, null);
+        var options = hosted_run.buildHostedOptions(fx.app, null);
         policy.assemble(.prompt, fx.app.config, .{
             .evaluation = &runtime,
             .abort = &fx.app.abort,
@@ -338,8 +339,8 @@ test "L2 REPL run policy: token and monetary evaluation limits refuse before the
         }).apply(&options);
         var silent = Silent{};
         const backend = silent.backend();
-        var bridge: cc.session_service.BackendBridge = .{ .backend = &backend };
-        const result = try cc.session_service.runHosted(fx.app, options, bridge.sink(), bridge.input(), fx.app.allocator);
+        var bridge: core.hosted_session.BackendBridge = .{ .backend = &backend };
+        const result = try hosted_run.runHosted(fx.app, options, bridge.sink(), bridge.input(), fx.app.allocator);
         try std.testing.expectEqual(core.agent_loop.StopReason.budget, result.stop_reason);
         try std.testing.expectEqual(core.util_abort.Reason.evaluation_budget, fx.app.abort.reason());
         try std.testing.expectEqual(@as(usize, 0), fx.server.requestCount());
@@ -362,7 +363,7 @@ test "L2 REPL run policy: a provider cannot execute a tool outside the evaluatio
     var report = policy.IntegrityReport.init(a);
     defer report.deinit();
     try fx.app.conversation.appendText(.user, "use only the allowed tools");
-    var options = cc.session_service.buildHostedOptions(fx.app, null);
+    var options = hosted_run.buildHostedOptions(fx.app, null);
     policy.assemble(.prompt, fx.app.config, .{
         .evaluation = &runtime,
         .abort = &fx.app.abort,
@@ -371,8 +372,8 @@ test "L2 REPL run policy: a provider cannot execute a tool outside the evaluatio
     }).apply(&options);
     var silent = Silent{};
     const backend = silent.backend();
-    var bridge: cc.session_service.BackendBridge = .{ .backend = &backend };
-    const result = try cc.session_service.runHosted(fx.app, options, bridge.sink(), bridge.input(), fx.app.allocator);
+    var bridge: core.hosted_session.BackendBridge = .{ .backend = &backend };
+    const result = try hosted_run.runHosted(fx.app, options, bridge.sink(), bridge.input(), fx.app.allocator);
     try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
     try std.testing.expectEqual(@as(usize, 2), fx.server.requestCount());
     try expectTools(fx.server.requestAt(0).?.body(), true);

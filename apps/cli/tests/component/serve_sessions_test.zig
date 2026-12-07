@@ -1331,7 +1331,7 @@ test "#277 an idle daemon lead takes a teammate's reply as its next turn, withou
     try std.testing.expectEqual(@as(usize, 3), fx.provider.requestCount());
 }
 
-const swarm_lead_poll_ms: u64 = @intCast(cc.session_service.LeadMail.POLL_MS);
+const swarm_lead_poll_ms: u64 = core.session_host.lead_inbox_poll_ms;
 
 // ── an answer from before a restart never reaches a newer request ───────────
 

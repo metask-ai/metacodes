@@ -1,6 +1,7 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const hosted_run = @import("metacodes-runner").hosted_run;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
 const net = @import("platform").net;
@@ -311,7 +312,7 @@ const RunOutcome = struct {
 
 fn runOneTurn(app: *App, wait: *PermissionWait) !RunOutcome {
     try app.conversation.appendText(.user, "touch the marker");
-    var options = cc.session_service.buildRunOptions(app, null);
+    var options = hosted_run.buildRunOptions(app, null);
     options.max_turns = 4;
     options.ui_requester = wait.requester();
     var failure: ?core.api_model_error.Detail = null;

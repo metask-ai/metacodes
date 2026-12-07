@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cc = @import("cc");
+const hosted_run = @import("metacodes-runner").hosted_run;
 const core = @import("test_core");
 const harness = @import("harness");
 const ppaths = @import("platform").paths;
@@ -139,7 +140,7 @@ const Fixture = struct {
 
     fn run(self: *Fixture, prompt: []const u8) !void {
         try self.app.conversation.appendText(.user, prompt);
-        var options = cc.session_service.buildRunOptions(self.app, null);
+        var options = hosted_run.buildRunOptions(self.app, null);
         options.max_turns = 5;
         var sink = core.writer_backend.WriterBackend.initNull();
         const backend = sink.backend();

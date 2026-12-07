@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const hosted_run = @import("metacodes-runner").hosted_run;
 const core = @import("test_core");
 const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
@@ -194,7 +195,7 @@ test "L2 an MCP tool call reaches the TUI as a tool line: the tool and its argum
     const backend = tui.backend();
 
     try app.conversation.appendText(.user, "set the conveyor speed");
-    var options = cc.session_service.buildRunOptions(app, null);
+    var options = hosted_run.buildRunOptions(app, null);
     options.max_turns = 3;
     const result = try core.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
     t.region.leaveGenerating(app);
@@ -257,7 +258,7 @@ test "L2 two MCP calls in one reply each reach the TUI as their call line with t
     const backend = tui.backend();
 
     try app.conversation.appendText(.user, "echo two things");
-    var options = cc.session_service.buildRunOptions(app, null);
+    var options = hosted_run.buildRunOptions(app, null);
     options.max_turns = 3;
     const result = try core.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
     t.region.leaveGenerating(app);
@@ -320,7 +321,7 @@ test "L2 an MCP result whose text holds half a surrogate pair reaches the model 
     const backend = tui.backend();
 
     try app.conversation.appendText(.user, "echo it back");
-    var options = cc.session_service.buildRunOptions(app, null);
+    var options = hosted_run.buildRunOptions(app, null);
     options.max_turns = 3;
     const result = try core.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
     t.region.leaveGenerating(app);
@@ -370,7 +371,7 @@ test "L2 an MCP call the server marks as failed shows its first line of text in 
     const backend = tui.backend();
 
     try app.conversation.appendText(.user, "set the conveyor speed");
-    var options = cc.session_service.buildRunOptions(app, null);
+    var options = hosted_run.buildRunOptions(app, null);
     options.max_turns = 3;
     const result = try core.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
     t.region.leaveGenerating(app);

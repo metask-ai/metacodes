@@ -9,7 +9,7 @@
 //!   permission_ctx.match_ctx.cwd(accept_edits 的工作目录集)
 //!   system_prompt 的环境段(模型看到的 Primary working directory)
 //!
-//! 跨模块:app + session_service + permission + system_prompt(≥3,合 L2)。
+//! 跨模块:app + hosted_run + permission + system_prompt(≥3,合 L2)。
 //! 真 App fixture(对齐 session_api_parity_test 惯例):tmp HOME + NO_PROBE,arena 生命周期。
 //!
 //! 改名本身用"字符串指向一个刚删掉的目录"模拟:在 App 眼里,"记录的路径不存在而进程 cwd
@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const cc = @import("cc");
+const hosted_run = @import("metacodes-runner").hosted_run;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
 
@@ -137,7 +138,7 @@ test "workspace root: 记录的目录不存在而进程 cwd 解析成新名字 �
     const prompt = app.system_prompt orelse return error.TestExpectedSystemPrompt;
     try std.testing.expect(std.mem.indexOf(u8, prompt, process_cwd) != null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, gone) == null);
-    const opts = cc.session_service.buildRunOptions(app, null);
+    const opts = hosted_run.buildRunOptions(app, null);
     try std.testing.expectEqualStrings(process_cwd, opts.cwd_abs);
 
     // 切换过后目录存在,再校验就是 no-op(REPL 与 buildRunOptions 各调一次不会重复告知)。

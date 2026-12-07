@@ -4,7 +4,7 @@
 //! 的会话业务全部经同一条 canonical 管线:
 //!
 //!   raw → session_intent.parse → SessionService.dispatch/execLine → outcome(+RunPlan)
-//!   run 字段装配 → session_service.buildRunOptions(唯一装配点)
+//!   run 字段装配 → hosted_run.buildRunOptions(唯一装配点)
 //!
 //! 本测试在**真 App**(App.init 全初始化,非 undefined 最小化)上驱动 execLine——即 web/
 //! daemon 的字面入口,也是 TUI 各命令分支的下沉终点——证明 mutation 语义单源。
@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const cc = @import("cc");
+const hosted_run = @import("metacodes-runner").hosted_run;
 const core = @import("test_core");
 const harness = @import("harness");
 const ppaths = @import("platform").paths;
@@ -339,33 +340,6 @@ test "U11 parity: prompt/宏/retry/shell 的对话 mutation 全在 service 层" 
     try std.testing.expectEqual(@as(usize, 3), app.conversation.messages.items.len);
 }
 
-test "U11 parity: run Options 装配单源(web 只比 canonical 多 ui_requester)" {
-    var fx: AppFixture = undefined;
-    try fx.setup();
-    defer fx.deinit();
-    const app = fx.app;
-
-    var journal = core.event_journal.EventJournal.init(std.testing.allocator);
-    defer journal.deinit();
-    var wb = cc.web_backend.WebBackend.init(std.testing.allocator, &journal);
-    defer wb.deinit();
-
-    const canonical = session_service.buildRunOptions(app, null);
-    var web_opts = core.hosted_session.loopOptions(app.session_id, &app.abort, cc.web_session.webHostedOptions(app, &wb, null));
-    // web 宿主专属字段:ui_requester(WebBackend 对话框)。抹平后必须与 canonical 完全一致
-    // ——web 再漏字段(旧病:缺 lsp/swarm/background_request)会在此变红。
-    try std.testing.expect(web_opts.ui_requester != null);
-    web_opts.ui_requester = canonical.ui_requester;
-    // 进度更新义务是宿主契约字段(#114):web 有人在看,自己接上;canonical 不带。抹平后比对。
-    try std.testing.expect(web_opts.progress_updates);
-    web_opts.progress_updates = canonical.progress_updates;
-    web_opts.progress_updates_observe = canonical.progress_updates_observe;
-    // 停滞闸门(stall gate)同属宿主契约字段:web 有人能一句话续接,默认 enforce;canonical 不带。
-    try std.testing.expectEqual(@as(?core.stall_gate.Mode, .enforce), web_opts.stall_gate);
-    web_opts.stall_gate = canonical.stall_gate;
-    try std.testing.expect(std.meta.eql(canonical, web_opts));
-}
-
 test "U11 parity: 过程义务门是宿主契约字段,canonical 不带(delivery_cadence 显式排除)" {
     // Codex round 6 (2026-09-21):注入宏 run / web 会话走 canonical 装配,若 canonical 带
     // cadence,一次 `/commit` 就多落一条终局记录,trace 契约(每份 journal 一条)作废。
@@ -379,7 +353,7 @@ test "U11 parity: 过程义务门是宿主契约字段,canonical 不带(delivery
     app.config.delivery_cadence_observe = true;
     app.config.delivery_cadence_first = 1;
     app.config.delivery_cadence_second = 2;
-    const canonical = session_service.buildRunOptions(app, null);
+    const canonical = hosted_run.buildRunOptions(app, null);
     const defaults = core.agent_loop.Options{ .session = canonical.session, .abort = canonical.abort };
     try std.testing.expect(!canonical.delivery_cadence);
     try std.testing.expect(!canonical.delivery_cadence_observe);
@@ -390,11 +364,11 @@ test "U11 parity: 过程义务门是宿主契约字段,canonical 不带(delivery
     app.config.host_check_command = "make check";
     app.config.check_gate = true;
     app.config.check_gate_observe = true;
-    try std.testing.expect(session_service.buildRunOptions(app, null).check_gate == null);
+    try std.testing.expect(hosted_run.buildRunOptions(app, null).check_gate == null);
     // The learning turn rides the check gate's contract: canonical never
     // carries it; the headless primary run does once the gate is armed.
     app.config.learning_turn = true;
-    try std.testing.expect(session_service.buildRunOptions(app, null).learning_turn == null);
+    try std.testing.expect(hosted_run.buildRunOptions(app, null).learning_turn == null);
     const headless_learning = cc.repl_headless.buildOptions(app, null, null, null, false, null, null, null).learning_turn.?;
     try std.testing.expectEqual(core.learning_turn.Mode.enforce, headless_learning.mode);
     app.config.check_gate = false;
@@ -404,16 +378,16 @@ test "U11 parity: 过程义务门是宿主契约字段,canonical 不带(delivery
     // 测试完整性义务同属宿主契约字段:canonical 不带,宏 run 不比对测试、不发记录。
     app.config.test_integrity = true;
     app.config.test_integrity_observe = true;
-    try std.testing.expect(session_service.buildRunOptions(app, null).test_integrity == null);
+    try std.testing.expect(hosted_run.buildRunOptions(app, null).test_integrity == null);
     // #114:进度更新门同样不进 canonical——即便 config 默认开着,宏 run / skill run 也不被提醒。
     app.config.progress_updates = true;
     app.config.progress_updates_observe = true;
-    const again = session_service.buildRunOptions(app, null);
+    const again = hosted_run.buildRunOptions(app, null);
     try std.testing.expect(!again.progress_updates);
     try std.testing.expect(!again.progress_updates_observe);
     // 停滞闸门同样不进 canonical:宏 run / skill run 不会因"无新结果"被停。
     app.config.stall_gate = .enforce;
-    try std.testing.expect(session_service.buildRunOptions(app, null).stall_gate == null);
+    try std.testing.expect(hosted_run.buildRunOptions(app, null).stall_gate == null);
 }
 
 test "R3-1回归: Ctrl+B 身份轮换 —— 新 session_id + 新 transcript 目录,权限路由同步" {
@@ -500,7 +474,7 @@ test "L2 goal (issue #277): every CLI Run charges the App's goal and goal.json f
 
     // REPL, web, daemon and forked Skills build their Options canonically;
     // headless builds its own. Both carry the App's Meter and date announcer.
-    const canonical = session_service.buildRunOptions(app, null);
+    const canonical = hosted_run.buildRunOptions(app, null);
     const headless = cc.repl_headless.buildOptions(app, null, null, null, false, null, null, null);
     try std.testing.expect(canonical.hide_deferred_tools);
     try std.testing.expect(headless.hide_deferred_tools);
@@ -584,14 +558,6 @@ test "L2 /edit (issue #432): web/daemon/TUI edit user message n, rerun from it, 
         try std.testing.expectEqual(@as(usize, 7), app.conversation.len());
     }
 
-    // The TUI's `/edit` alone lists what can be edited, by the number it takes.
-    var listing: std.Io.Writer.Allocating = .init(a);
-    defer listing.deinit();
-    try session_service.writeEditableMessages(&listing.writer, &app.conversation);
-    try std.testing.expect(std.mem.indexOf(u8, listing.written(), "     3  q2\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, listing.written(), "runtime notice") == null);
-    try std.testing.expect(std.mem.indexOf(u8, listing.written(), "a1") == null);
-
     // The web/daemon entry (POST /command) edits message 3 and plans the run.
     var batch: cc.web_session.CommandBatch = .{};
     defer batch.deinit(a);
@@ -642,9 +608,6 @@ test "L2 /edit (issue #432): web/daemon/TUI edit user message n, rerun from it, 
     try std.testing.expect(compacted.run == null);
     try std.testing.expect(std.mem.indexOf(u8, compacted.outcome.render(&buf), "(PositionCompacted)") != null);
     try std.testing.expectEqual(@as(usize, 4), app.conversation.len());
-    listing.clearRetainingCapacity();
-    try session_service.writeEditableMessages(&listing.writer, &app.conversation);
-    try std.testing.expect(std.mem.indexOf(u8, listing.written(), "     1  q1  (compacted; cannot be edited)\n") != null);
     // The first message after the boundary still can: the summary is the
     // context before it, as in every request since the compaction.
     try std.testing.expect(session_service.execLine(&svc, app.allocator, "/edit 3 q2 once more").run != null);

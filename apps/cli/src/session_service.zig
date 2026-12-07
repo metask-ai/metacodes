@@ -21,40 +21,10 @@ const model_command = @import("repl/model_command.zig");
 const theme_mod = @import("repl/tui/theme.zig");
 const session_theme = @import("repl/tui/session_theme.zig");
 const session_intent = @import("session_intent.zig");
-const agent_loop = @import("metacodes-internal").core.agent_loop;
 const hosted_session = @import("metacodes-internal").core.hosted_session;
 const conversation_mod = @import("metacodes-internal").core.conversation;
 const permission_mode = @import("metacodes-internal").permission.mode;
 const util_json = @import("metacodes-base").util.json;
-const util_time = @import("metacodes-base").util.time;
-const log = @import("metacodes-base").util.log;
-const swarm_tools = @import("metacodes-internal").swarm.tools;
-
-/// Teammates' replies and notices waiting in the swarm lead's inbox, for a
-/// driver that idles between messages (issue #277). The REPL reads the inbox
-/// at its own turn boundary; web and daemon read it through this while idle,
-/// so a teammate's answer starts the lead's next turn instead of waiting
-/// unread until the user writes again.
-pub const LeadMail = struct {
-    /// The inbox is a locked file: read it at most this often.
-    pub const POLL_MS: util_time.Millis = 500;
-
-    last_poll_ms: util_time.Millis = 0,
-
-    /// The lead's next input (owned by `allocator`), or null: no team,
-    /// nothing new, or too soon since the last look. Mail it returns is
-    /// marked read.
-    pub fn take(self: *LeadMail, app: *app_mod.App, allocator: std.mem.Allocator) ?[]u8 {
-        if (!app.swarm.hasTeam()) return null;
-        const now = util_time.nowMs();
-        if (now - self.last_poll_ms < POLL_MS) return null;
-        self.last_poll_ms = now;
-        return swarm_tools.pollLeadInbox(allocator, &app.swarm) catch |err| {
-            log.warn("swarm", "lead inbox unreadable: {s}", .{@errorName(err)});
-            return null;
-        };
-    }
-};
 
 pub const CommandOutcome = struct {
     kind: Kind,
@@ -415,42 +385,6 @@ pub const EditArgs = struct {
 
 pub const EDIT_USAGE = "usage: /edit <message number> <new text> (`/edit` alone lists the messages you can edit)";
 
-/// `/edit` without arguments: one line per message the user wrote, with the
-/// number `/edit` takes and the start of its first line. A message behind the
-/// compact boundary is listed as compacted: it cannot be edited.
-pub fn writeEditableMessages(w: *std.Io.Writer, conversation: *const conversation_mod.Conversation) std.Io.Writer.Error!void {
-    const PREVIEW_BYTES = 72;
-    const active_start = conversation.activeStart();
-    var listed: usize = 0;
-    for (conversation.messages.items, 0..) |m, i| {
-        if (!conversation_mod.isUserPrompt(m)) continue;
-        listed += 1;
-        var text: []const u8 = "";
-        var images: usize = 0;
-        for (m.blocks) |b| switch (b) {
-            .text => |t| if (text.len == 0) {
-                text = t;
-            },
-            .image => images += 1,
-            else => {},
-        };
-        const body = std.mem.trim(u8, text, " \t\r\n");
-        const first_line = std.mem.trimEnd(u8, body[0 .. std.mem.indexOfScalar(u8, body, '\n') orelse body.len], " \t\r");
-        const end = @import("metacodes-base").util.utf8.prefixEnd(first_line, PREVIEW_BYTES);
-        const more = end < first_line.len or first_line.len < body.len;
-        try w.print("  {d: >4}  {s}{s}", .{ i + 1, first_line[0..end], if (more) " …" else "" });
-        if (images > 0) try w.print(" [{d} image{s}]", .{ images, if (images == 1) "" else "s" });
-        if (i < active_start) try w.writeAll("  (compacted; cannot be edited)");
-        try w.writeByte('\n');
-    }
-    if (listed == 0) {
-        try w.writeAll("No messages of yours to edit yet.\n");
-    } else {
-        try w.writeAll(EDIT_USAGE);
-        try w.writeByte('\n');
-    }
-}
-
 /// What a refused `/edit` says, on every surface.
 pub fn editRefusal(err: (EditArgs.ParseError || conversation_mod.RewindError)) []const u8 {
     return switch (err) {
@@ -604,112 +538,7 @@ fn shellDispatchImpl(self: *SessionService, alloc: std.mem.Allocator, command: [
     return .{ .outcome = .{ .kind = .shell_ran, .ok = true, .data = .{ .text = "shell command executed; output appended to context" } } };
 }
 
-/// **canonical run Options(U11)**:App 可导出字段的唯一装配点。此前 5 处前端各抄
-/// 一份且互有缺漏(skill 触发的 run 缺 agents/mcp/skills_set/cron/file_change_journal
-/// 等 7 字段;web 缺 lsp/swarm/background_request)——漂移在此收敛。
-/// 宿主专属字段(ui_requester、run_control 三件套、eval gate/policy、max_turns、
-/// spawn_tick_fn)由宿主在返回值上补;emit_tool_cards 默认开,WriterBackend 宿主可关。
 pub const RunOptions = hosted_session.RunOptions;
-pub const EventSink = hosted_session.EventSink;
-pub const BackendBridge = hosted_session.BackendBridge;
-
-pub fn buildHostedOptions(app: *app_mod.App, synthetic_user_input: ?[]const u8) hosted_session.RunOptions {
-    // Nothing provider-visible exists before every MCP server has reported.
-    // The REPL joins at its own join points (interruptibly); a path that got
-    // here without one still sends the complete tool list, it only blocks.
-    if (!app.toolSurfaceReady()) {
-        @import("metacodes-base").util.log.warn("mcp", "a run was assembled before the MCP join; joining now", .{});
-        app.publishMcpServers() catch |err| {
-            @import("metacodes-base").util.log.err("mcp", "tool surface unavailable: {s}", .{@errorName(err)});
-        };
-    }
-    // 会话根目录的唯一校验点:改名了就先跟过去,再装配(cwd_abs / project_dir / system_prompt
-    // 都在这之后读)。REPL 在自己的 run 前也调它以便打印一行;这里的再次调用是 no-op。
-    _ = app.refreshWorkspaceRoot();
-    return .{
-        .workspace = .{
-            .project_dir = app.project_dir_or_empty(),
-            .cwd_abs = app.cwdAbs(),
-            .additional_dirs = app.additionalDirs(),
-            .home_dir = app.homeDir(),
-            .state_root = app.stateRoot(),
-            .artifact_root = app.sessionDir() orelse "",
-            .sandbox = app.sandboxPtr(),
-        },
-        .prompt = .{
-            .preview = app.config.preview.features(),
-            .system_prompt = app.system_prompt,
-            .tool_defs = app.tool_defs,
-            .parent_model = app.activeModel(),
-            .model_tiers = app.activeModelTiers(),
-            .model_switch_compact = app.pendingModelSwitchCompact(),
-            .synthetic_user_input = synthetic_user_input,
-            .inject_user_context = app.user_context,
-            .hide_deferred_tools = true,
-            .harnessmm = app.config.harnessmm,
-            .rsi = app.config.rsi,
-            .rsi_policy = if (app.rsi_policy) |*policy| &policy.parsed.value else null,
-            .metask_ledger_protocol = if (std.ascii.eqlIgnoreCase(app.config.provider_profile orelse "", "metask"))
-                if (app.config.provider_kind == .openai) "openai_chat" else "anthropic_messages"
-            else
-                null,
-        },
-        .objects = .{
-            .read_state = &app.read_state,
-            .jobs = if (app.jobs) |*j| j else null,
-            .job_notifications = if (app.jobs) |*j| j else null,
-            .agent_jobs = if (app.agent_jobs) |*aj| aj else null,
-            .swarm = &app.swarm,
-            .tasks = &app.tasks,
-            .cron_registry = &app.cron_registry,
-            .goal_meter = if (app.goal_meter) |*meter| meter else null,
-            .lsp = app.lsp_service,
-            .kg = if (app.kg) |*k| k else null,
-            .jev = app.jevAdvisor(),
-            .kg_projects_dir = app.kg_projects_dir,
-            .memdir_abs = app.memdir_abs,
-            .api_client = app.anthropicClientOrNull(),
-            .time_announcer = if (app.time_announcer) |*announcer| announcer else null,
-            .dyn_registry = &app.dyn_registry,
-            .host_services = app.hostServices(),
-            .agents = &app.agents,
-            .skills_set = app.currentSkills(),
-            .mcp_sessions = &app.mcp_sessions.items,
-            .mcp_unavailable = app.mcp_unavailable,
-            .tool_result_metrics = &app.tool_result_metrics,
-            .file_change_journal = &app.file_change_journal,
-            .telemetry = @import("metacodes-internal").telemetry.telemetry.forSession(app.sessionDir()),
-        },
-        .signals = .{
-            .mcp_late = app.mcpLateProbe(),
-            .tool_changes = app.toolChangesHook(),
-        },
-    };
-}
-
-pub fn buildRunOptions(app: *app_mod.App, synthetic_user_input: ?[]const u8) agent_loop.Options {
-    return hosted_session.loopOptions(app.session_id, &app.abort, buildHostedOptions(app, synthetic_user_input));
-}
-
-pub fn runHosted(
-    app: *app_mod.App,
-    options: hosted_session.RunOptions,
-    events: hosted_session.EventSink,
-    input: ?hosted_session.HostInput,
-    allocator: std.mem.Allocator,
-) anyerror!agent_loop.RunResult {
-    return app.hosted.run(.{
-        .session = app.session_id,
-        .conversation = &app.conversation,
-        .provider = app.provider(),
-        .permission_ctx = &app.permission_ctx,
-        .abort = &app.abort,
-        .allocator = allocator,
-        .events = events,
-        .input = input,
-        .options = options,
-    });
-}
 
 // ============================================================================
 // Tests

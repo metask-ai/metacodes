@@ -1,6 +1,7 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const hosted_run = @import("metacodes-runner").hosted_run;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
 const region_harness = @import("region_harness.zig");
@@ -139,15 +140,15 @@ const Fixture = struct {
         try app.conversation.appendText(.user, "go");
         const result = switch (path) {
             .direct => direct: {
-                var options = cc.session_service.buildRunOptions(app, null);
+                var options = hosted_run.buildRunOptions(app, null);
                 options.max_turns = 3;
                 break :direct try core.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
             },
             .hosted => hosted: {
-                var options = cc.session_service.buildHostedOptions(app, null);
+                var options = hosted_run.buildHostedOptions(app, null);
                 options.control.max_turns = 3;
-                var bridge = cc.session_service.BackendBridge{ .backend = &backend };
-                break :hosted try cc.session_service.runHosted(app, options, bridge.sink(), bridge.input(), app.allocator);
+                var bridge = core.hosted_session.BackendBridge{ .backend = &backend };
+                break :hosted try hosted_run.runHosted(app, options, bridge.sink(), bridge.input(), app.allocator);
             },
         };
         t.region.leaveGenerating(app);
