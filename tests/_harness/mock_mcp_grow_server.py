@@ -2,6 +2,7 @@
 
 import json
 import sys
+import time
 
 grown = False
 stall_relist = "--stall-relist" in sys.argv[1:]
@@ -44,6 +45,9 @@ def answer(request):
         write({"jsonrpc": "2.0", "id": ident, "result": {"tools": tools()}})
     elif method == "tools/call":
         name = request.get("params", {}).get("name")
+        if name == "stall":
+            while True:
+                time.sleep(60)
         if name == "grow":
             grown = True
             write({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})

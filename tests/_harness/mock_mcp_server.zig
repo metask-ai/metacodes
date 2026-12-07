@@ -15,8 +15,7 @@
 //! - `--die-on-discover`:收到 `server/discover` 立即退出(Rust SDK 一类 server 的行为)。
 //! - `--silent-discover`:对 `server/discover` 不回复。
 //! 工具 "env":回 arguments.name 指定环境变量的值;"cwd":回工作目录;"hang":永不回复,
-//! 直到收到 notifications/cancelled;"cancelled":回最近一次被取消的请求 id;"stall":永不回复,
-//! 从此不再读 stdin。
+//! 直到收到 notifications/cancelled;"cancelled":回最近一次被取消的请求 id。
 
 const std = @import("std");
 const pfs = @import("platform").fs;
@@ -192,9 +191,6 @@ fn handleLine(alloc: std.mem.Allocator, line: []const u8) !void {
         if (std.mem.eql(u8, tool, "hang")) {
             hang_id = id;
             return;
-        }
-        if (std.mem.eql(u8, tool, "stall")) {
-            while (true) @import("platform").sync.sleepMs(1000);
         }
         if (std.mem.eql(u8, tool, "cancelled")) {
             const payload = try std.fmt.allocPrint(alloc,

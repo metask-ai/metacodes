@@ -155,7 +155,14 @@ test "MCP stdio: a request torn by its deadline retires the client, so nothing m
     defer tmp.cleanup();
     var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
-    var client = try connectMock(&.{}, .{ .spawn = undefined, .request_timeout_ms = 300 });
+    const grow = "tests/_harness/mock_mcp_grow_server.py";
+    if (std.c.access(grow, 1) != 0) return error.SkipZigTest;
+    const argv = [_]?[*:0]const u8{ grow, null };
+    var client = try cc.mcp_client.McpClient.connectWith(a, .{
+        .spawn = .{ .argv = &argv },
+        .startup_timeout_ms = 10_000,
+        .request_timeout_ms = 300,
+    });
     defer client.close();
     try std.testing.expectError(
         error.McpRequestTimeout,
