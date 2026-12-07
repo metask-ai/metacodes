@@ -606,6 +606,43 @@ fn with_nothing_set_up_the_session_starts_unbound_with_the_first_start_notice() 
 }
 
 #[test]
+fn the_picker_lists_only_providers_with_a_credential_and_rereads_them() {
+    locked(|| {
+        let mut s = Boot::new()
+            .env("DEEPSEEK_API_KEY", "sk-deepseek-env-1111")
+            .file("keys/kimi.json", r#"{"key":"sk-kimi-9999"}"#)
+            .start();
+        let ready = s.kernel().readiness().expect("judged");
+        assert!(
+            ready.providers.contains(&"deepseek".to_string()),
+            "{ready:?}"
+        );
+        assert!(ready.providers.contains(&"kimi".to_string()), "{ready:?}");
+        for absent in ["metask", "openai", "gemini", "qwen"] {
+            assert!(!ready.providers.contains(&absent.to_string()), "{ready:?}");
+        }
+        let local = ready.local_config.expect("path");
+        assert!(local.ends_with(".env"), "{local}");
+        std::fs::remove_file(s.boot.sandbox.state.join("keys/kimi.json")).unwrap();
+        let ready = s.kernel().readiness().expect("judged");
+        assert!(!ready.providers.contains(&"kimi".to_string()), "{ready:?}");
+        assert!(
+            ready.providers.contains(&"deepseek".to_string()),
+            "{ready:?}"
+        );
+    });
+}
+
+#[test]
+fn with_nothing_set_up_no_provider_is_ready() {
+    locked(|| {
+        let mut s = Boot::new().start();
+        let ready = s.kernel().readiness().expect("judged");
+        assert!(ready.providers.is_empty(), "{ready:?}");
+    });
+}
+
+#[test]
 fn a_named_provider_without_a_key_starts_unbound_with_its_reminder() {
     locked(|| {
         let mut boot = Boot::new();

@@ -651,10 +651,11 @@ impl Driver {
                 }
                 Effect::LoadOffers => {
                     let json = self.kernel.model_offers();
+                    let readiness = self.kernel.readiness();
                     let now = self.state.clock;
                     let fx = metacodes_tui::app::dispatch(
                         &mut self.state,
-                        metacodes_tui::app::Event::Offers(json),
+                        metacodes_tui::app::Event::Offers(json, readiness),
                         now,
                     );
                     self.apply(fx);

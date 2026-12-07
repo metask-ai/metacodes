@@ -256,6 +256,8 @@ pub struct Picker {
     open_more: Option<String>,
     intents: BTreeMap<String, String>,
     focus_current: bool,
+    ready: Option<Vec<String>>,
+    pub local_config: Option<String>,
 }
 
 impl Picker {
@@ -277,7 +279,10 @@ impl Picker {
     pub fn adopt(&mut self, offers: Result<Vec<Offer>, String>) {
         let keep = self.cursor_row();
         match offers {
-            Ok(list) => {
+            Ok(mut list) => {
+                if let Some(ready) = &self.ready {
+                    list.retain(|o| ready.iter().any(|id| id.eq_ignore_ascii_case(&o.provider)));
+                }
                 if self.current.is_none() {
                     self.current = list
                         .iter()
@@ -293,6 +298,20 @@ impl Picker {
             }
         }
         self.refocus(keep);
+    }
+
+    pub fn set_readiness(&mut self, readiness: Option<crate::kernel::Readiness>) {
+        match readiness {
+            Some(r) => {
+                self.ready = Some(r.providers);
+                self.local_config = r.local_config;
+            }
+            None => self.ready = None,
+        }
+    }
+
+    pub fn none_configured(&self) -> bool {
+        self.ready.as_ref().is_some_and(|r| r.is_empty())
     }
 
     pub fn set_page_rows(&mut self, rows: usize) {

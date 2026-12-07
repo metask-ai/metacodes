@@ -795,3 +795,56 @@ fn refreshed(outcome: &str) -> String {
         1,
     )
 }
+
+#[test]
+fn only_providers_with_a_credential_are_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 80, 30, dir.path());
+    d.kernel.offers = Some(catalog());
+    d.kernel.readiness = Some(metacodes_tui::kernel::Readiness {
+        providers: vec!["metask".into()],
+        local_config: Some("/state/.env".into()),
+    });
+    d.event(Event::Paste("/model".into()));
+    d.event(key(KeyCode::Enter));
+    let p = d.state.picker.as_ref().expect("open");
+    assert!(
+        p.offers.iter().all(|o| o.provider == "metask"),
+        "{:?}",
+        p.offers
+    );
+    assert_eq!(p.offers.len(), 3);
+    let overlay = text(&view::overlay_lines(&d.state, 80).unwrap()).join("\n");
+    assert!(!overlay.contains("openrouter"), "{overlay}");
+    assert!(!overlay.contains("Gemini 3"), "{overlay}");
+}
+
+#[test]
+fn with_no_credential_anywhere_the_list_says_where_one_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 80, 30, dir.path());
+    d.kernel.offers = Some(catalog());
+    d.kernel.readiness = Some(metacodes_tui::kernel::Readiness {
+        providers: Vec::new(),
+        local_config: Some("/state/.env".into()),
+    });
+    d.event(Event::Paste("/model".into()));
+    d.event(key(KeyCode::Enter));
+    let p = d.state.picker.as_ref().expect("open");
+    assert!(p.offers.is_empty());
+    let overlay = text(&view::overlay_lines(&d.state, 80).unwrap()).join("\n");
+    assert!(
+        overlay.contains("no providers configured — /login, or configure /state/.env"),
+        "{overlay}"
+    );
+}
+
+#[test]
+fn a_kernel_that_does_not_judge_readiness_lists_everything() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 80, 30, dir.path());
+    d.kernel.offers = Some(catalog());
+    d.event(Event::Paste("/model".into()));
+    d.event(key(KeyCode::Enter));
+    assert_eq!(d.state.picker.as_ref().expect("open").offers.len(), 5);
+}

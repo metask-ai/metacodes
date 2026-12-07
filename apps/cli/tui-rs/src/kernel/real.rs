@@ -1757,6 +1757,42 @@ impl Kernel for RealKernel {
             .map_err(|e| e.to_string())
     }
 
+    fn readiness(&mut self) -> Option<super::Readiness> {
+        use crate::route::catalog::Catalog;
+        let binding = self.binding.take()?;
+        let result = (|| {
+            let providers = crate::route::catalog::Providers::parse(&self.providers().ok()?);
+            let binder = crate::route::start::Binder {
+                credentials: &binding.credentials,
+                providers: &providers,
+                now: crate::route::start::now_seconds(),
+                file_key_counts: binding.file_key_counts,
+                metask_key_requested: binding.metask_key_requested,
+            };
+            let mut ready: Vec<String> = providers
+                .list
+                .iter()
+                .filter(|entry| binder.has_credential(entry))
+                .map(|entry| entry.id.clone())
+                .collect();
+            if binding.unbound.is_none()
+                && let Some(route) = &self.config.route
+                && route.origin == crate::route::credentials::Origin::Flag
+                && !ready.contains(&route.provider)
+            {
+                ready.push(route.provider.clone());
+            }
+            let local =
+                crate::route::credentials::dotenv::path_in(binding.credentials.state_root());
+            Some(super::Readiness {
+                providers: ready,
+                local_config: Some(local.display().to_string()),
+            })
+        })();
+        self.binding = Some(binding);
+        result
+    }
+
     fn refresh_offers(&mut self) -> Result<(), String> {
         if self.refresher.as_ref().is_some_and(|h| !h.is_finished()) {
             return Ok(());

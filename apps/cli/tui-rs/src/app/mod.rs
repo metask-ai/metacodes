@@ -260,7 +260,7 @@ pub enum Event {
     BackgroundKilled(Result<usize, String>),
     CronDue(Result<Vec<String>, String>),
     PermissionRulesUpdated(Result<(), String>),
-    Offers(Result<String, String>),
+    Offers(Result<String, String>, Option<crate::kernel::Readiness>),
     ModelSelected {
         commit: model_picker::Commit,
         result: Result<String, String>,
@@ -791,11 +791,12 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             }
             vec![Effect::Redraw]
         }
-        Event::Offers(json) => {
+        Event::Offers(json, readiness) => {
             if let Ok(j) = &json {
                 reports::adopt_offers(state, j);
             }
             if let Some(picker) = &mut state.picker {
+                picker.set_readiness(readiness);
                 picker.adopt(json.map(|j| model_picker::parse_offers(&j)));
             }
             vec![Effect::Redraw]

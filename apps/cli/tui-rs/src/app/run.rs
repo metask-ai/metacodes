@@ -779,7 +779,10 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
             return Some(Event::AgentStopped { desc, result });
         }
         Effect::Kernel(ask) => return Some(super::calls::perform(kernel, ask)),
-        Effect::LoadOffers => return Some(Event::Offers(kernel.model_offers())),
+        Effect::LoadOffers => {
+            let listed = kernel.model_offers();
+            return Some(Event::Offers(listed, kernel.readiness()));
+        }
         Effect::SelectOffer(commit) => {
             let result = kernel
                 .select_offer(&commit)

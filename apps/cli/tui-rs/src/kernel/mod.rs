@@ -288,6 +288,12 @@ pub enum Reply {
 
 pub type KernelSink = Arc<dyn Fn(KernelMsg) + Send + Sync>;
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Readiness {
+    pub providers: Vec<String>,
+    pub local_config: Option<String>,
+}
+
 pub trait Kernel {
     fn session_info(&self) -> SessionInfo;
     fn run_input(&mut self, text: &str) -> Result<(), String>;
@@ -346,6 +352,9 @@ pub trait Kernel {
     }
     fn model_offers(&mut self) -> Result<String, String> {
         Err("Unsupported".to_string())
+    }
+    fn readiness(&mut self) -> Option<Readiness> {
+        None
     }
     fn current_offer(&self) -> Option<String> {
         None

@@ -438,12 +438,16 @@ pub fn lines(picker: &Picker, width: u16, replying: bool) -> Vec<Line<'static>> 
     let visible = picker.rows();
     if visible.is_empty() {
         let empty = match picker.status {
-            Status::Loading => "loading models…",
-            Status::Failed => "the model list could not be read",
-            Status::Ready if picker.filter.is_empty() => "no models configured",
-            Status::Ready => "no model matches the filter",
+            Status::Loading => "loading models…".to_string(),
+            Status::Failed => "the model list could not be read".to_string(),
+            Status::Ready if picker.filter.is_empty() && picker.none_configured() => format!(
+                "no providers configured — /login, or configure {}",
+                picker.local_config.as_deref().unwrap_or(".env")
+            ),
+            Status::Ready if picker.filter.is_empty() => "no models configured".to_string(),
+            Status::Ready => "no model matches the filter".to_string(),
         };
-        out.extend(wrapped(empty, cols));
+        out.extend(wrapped(&empty, cols));
         if let Some(reason) = picker
             .failure
             .as_ref()
