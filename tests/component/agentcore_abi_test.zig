@@ -19353,6 +19353,31 @@ fn waitMcpLogin(fixture: *AuthFixture, login: *wire.McpLoginHandle) !std.json.Ob
     return error.McpLoginNeverSettled;
 }
 
+fn environmentValue(entries: []const [:0]const u8, name: []const u8) ?[]const u8 {
+    for (entries) |entry| {
+        if (entry.len > name.len and entry[name.len] == '=' and std.mem.eql(u8, entry[0..name.len], name)) return entry[name.len + 1 ..];
+    }
+    return null;
+}
+
+test "L2 #1229 the AgentCore gate runs in a HOME of its own that no developer Codex or Claude configuration, CODEX_HOME or METACODES_HOME reaches" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const entries = try ppaths.environment(arena);
+    const home = ppaths.homeDir() orelse return error.TestExpectedIsolatedHome;
+    try std.testing.expect(ppaths.codexHomeEnv() == null);
+    try std.testing.expect(ppaths.metacodesHomeEnv() == null);
+    for ([_][]const u8{ "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME" }) |name| {
+        const value = environmentValue(entries, name) orelse return error.TestExpectedIsolatedXdgDirectory;
+        try std.testing.expect(std.mem.startsWith(u8, value, home));
+    }
+    for ([_][]const u8{ ".codex", ".claude.json" }) |entry| {
+        const path = try std.fs.path.joinZ(arena, &.{ home, entry });
+        try std.testing.expect(!pfs.exists(path));
+    }
+}
+
 test "L2 mcp management: edit_configuration adds, replaces and removes a server in config.json, list_configuration shows every source, and the login handle refuses what cannot log in and reports a failed discovery" {
     var fixture: AuthFixture = undefined;
     try fixture.init();
