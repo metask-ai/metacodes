@@ -239,6 +239,15 @@ all ([doc/API.md](doc/API.md#preview-features)). When you add a preview feature:
 
 Submit PRs to **metask-ai/metacodes**, including when `origin` is a fork.
 Request independent review after each push. Resolve blocking findings and repeat review and CI after repairs.
+A branch that lives for more than a day, that several tasks share, or that
+changes platform-specific code (paths, processes, terminals, the ABI) gets a
+full CI run before its review and PR: push it to metask-ai/metacodes and run
+`gh workflow run CI -R metask-ai/metacodes --ref <branch>`, again after large
+merges. Only pull requests trigger CI, so without this the Linux and Windows
+failures that a macOS checkout cannot show wait for the PR (#1204: 3h11m of
+repair rounds after the first CI run). A dispatch on a branch other than `main`
+runs the full scope on hosted runners and saves no caches (`doc/CI_DESIGN.md`
+§5, §6).
 Merge only the reviewed head once all required checks and upstream reviews
 pass. Use the [direct merge commands](doc/CI_DESIGN.md#3-pr-only-validation-and-merge-policy)
 to bind the merge to the reviewed commit.
