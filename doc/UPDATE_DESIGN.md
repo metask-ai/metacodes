@@ -743,7 +743,7 @@ its installs had no `update_source`, `update` went to GitHub, and
 | File | Change |
 |---|---|
 | `apps/cli/src/app/release_source.zig` | the default and GitHub bases; `UpdateSource` is `release` or `checkout`, always written |
-| `apps/cli/src/app/release_fetch.zig` | `Layout`, `Files`, `Fetcher.locate` and the `latest.txt` parser |
-| `apps/cli/src/app/update.zig`, `apps/cli/src/app/update_notice.zig` | locate the release before planning; the files come from where it says |
+| `apps/cli/src/app/release_fetch.zig` | `Layout`, `Files`, `Fetcher.latest` (the latest tag and where its files are), `Fetcher.releaseFiles` (where a named release's files are) and the `latest.txt` parser |
+| `apps/cli/src/app/update.zig`, `apps/cli/src/app/update_notice.zig` | without `--version`, `Fetcher.latest` names the tag before planning; with `--version`, the plan comes first and `Fetcher.releaseFiles` finds the files only after it, once an upgrade, downgrade or repair outside `--check` needs them. The update notice uses `Fetcher.latest` |
 | `apps/cli/src/app/install.zig` | the default is written out |
 | `apps/cli/tests/component/update_test.zig` | a loopback CloudBase stand-in: `latest.txt`, `--version`, `--release-base`, a malformed manifest; a record without the member and a GitHub record, with a curl stand-in so no test reaches either host |
