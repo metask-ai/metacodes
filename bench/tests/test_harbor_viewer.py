@@ -21,6 +21,7 @@ from unittest.mock import patch
 from bench.harbor.bench import data, results, trace_cards
 from bench.harbor.bench.workbench import Workbench, model_comparison
 from bench.harbor.viewer import server
+from bench.tests.posix_only import POSIX
 
 
 def _write(path: Path, value) -> None:
@@ -253,12 +254,43 @@ class TraceCardsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             trace_cards.collect(lambda name: None, lambda job, trial: None, ["missing"], [], [])
 
+    def test_the_explain_prompt_carries_the_rubric_and_the_cards(self):
+        prompt = trace_cards.explain_prompt(self.collect(trials=["t1__b"])["cards"])
+        self.assertTrue(prompt.startswith(trace_cards.EXPLAIN_RUBRIC))
+        self.assertIn("### j1 · t1__b：fail", prompt)
+
+    @unittest.skipIf(shutil.which("bash") is None or not POSIX, "the stand-in metacodes is a bash script")
+    def test_explain_runs_metacodes_headless_without_tools_and_returns_its_answer(self):
+        from bench.harbor import cli
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        binary = root / "metacodes"
+        _write(binary, "#!/usr/bin/env bash\n"
+                       f"printf '%s\\n' \"$@\" > {root}/argv\n"
+                       f"cat > {root}/stdin\n"
+                       f"pwd > {root}/cwd\n"
+                       "echo 'diagnostic' >&2\n"
+                       "echo '{\"type\":\"text\",\"text\":\"x\"}'\n"
+                       "echo '{\"type\":\"result\",\"text\":\"  根因：切错了维度  \"}'\n"
+                       "exit \"${FAKE_STATUS:-0}\"\n")
+        binary.chmod(0o755)
+        self.assertEqual(cli.explain_trace(str(binary), "h200/glm", "分析这些卡片"), "根因：切错了维度")
+        self.assertEqual((root / "argv").read_text().split(), ["-", "--json", "--permission", "dontAsk", "--disallowedTools",
+                                                              cli.EXPLAIN_DENIED_TOOLS, "--model", "h200/glm"])
+        self.assertEqual((root / "stdin").read_text(), "分析这些卡片")
+        self.assertNotEqual(Path((root / "cwd").read_text().strip()).resolve(), Path.cwd().resolve())
+        with patch.dict("os.environ", {"FAKE_STATUS": "1"}), self.assertRaisesRegex(ValueError, "退出码 1"):
+            cli.explain_trace(str(binary), "", "x")
+
     def test_the_cli_needs_a_job(self):
         from bench.harbor import cli
         state = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, state, True)
         with self.assertRaises(SystemExit) as raised, patch("sys.stderr"):
             cli.main(["trace", "--state-dir", state])
+        self.assertEqual(raised.exception.code, 2)
+        with self.assertRaises(SystemExit) as raised, patch("sys.stderr"):
+            cli.main(["trace", "--job", "j1", "--explain", "--state-dir", state])
         self.assertEqual(raised.exception.code, 2)
 
 
