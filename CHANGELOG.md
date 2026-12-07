@@ -10,6 +10,17 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Fixed
+
+- **A start on another provider keeps Metask in the model picker.** With a
+  Metask sign-in stored, `metacodes --zig-tui --provider deepseek` (or any
+  start whose route is another provider) left the Metask group out of
+  Ctrl+O and `/model`, and its model list was never fetched. The start now
+  lists the sign-in's models from the copy an earlier start kept and fetches
+  the gateway's list again at the first idle point, as a Metask start does.
+  The route stays on the provider the session started on until a Metask model
+  is picked (#1230).
+
 ## 0.17.0 — 2026-12-07
 
 ### Added
