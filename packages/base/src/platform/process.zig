@@ -260,7 +260,7 @@ pub fn execReplacing(argv: []const ?[*:0]const u8) CaptureError {
     }
     const job = CreateJobObjectW(null, null) orelse return error.SpawnFailed;
     var limits = std.mem.zeroes(JOBOBJECT_EXTENDED_LIMIT_INFORMATION);
-    limits.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    limits.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
     if (SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, @sizeOf(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)) == 0) {
         win.CloseHandle(job);
         return error.SpawnFailed;
@@ -349,11 +349,12 @@ pub fn spawnDetached(argv: []const ?[*:0]const u8, inherit_env: bool) CaptureErr
 /// left as a zombie: POSIX forks an intermediate that calls `setsid`, forks
 /// the service and exits at once, and is reaped here. The report pipe still
 /// tells an exec failure of the service apart from a successful start.
-/// Windows: a windowless process whose handle is released immediately.
+/// Windows: a windowless process whose handle is released immediately,
+/// created outside the caller's Job Object when that job allows breakaway.
 pub fn spawnService(argv: []const ?[*:0]const u8, log_fd: c_int) CaptureError!void {
     last_spawn_failure = null;
     if (is_windows) {
-        const handle = try spawnToFilesWithEnv(argv, log_fd, log_fd, null, true);
+        const handle = try spawnToFilesIn(argv, log_fd, log_fd, null, true, null, .best_effort, .break_away);
         releaseExited(handle);
         return;
     }
@@ -924,6 +925,21 @@ pub fn spawnToFilesStopping(
     env: ?[]const [:0]const u8,
     tree_stop: TreeStop,
 ) CaptureError!ProcHandle {
+    return spawnToFilesIn(argv, out_fd, err_fd, cwd, inherit_env, env, tree_stop, .inherit);
+}
+
+const JobMembership = enum { inherit, break_away };
+
+fn spawnToFilesIn(
+    argv: []const ?[*:0]const u8,
+    out_fd: c_int,
+    err_fd: c_int,
+    cwd: ?[]const u8,
+    inherit_env: bool,
+    env: ?[]const [:0]const u8,
+    tree_stop: TreeStop,
+    membership: JobMembership,
+) CaptureError!ProcHandle {
     last_spawn_failure = null;
     if (is_windows) {
         const out_raw = _get_osfhandle(out_fd);
@@ -977,9 +993,14 @@ pub fn spawnToFilesStopping(
         appendUniqueHandle(&inherit_handles, &inherit_count, nul_r);
         var pi = std.mem.zeroes(win.PROCESS.INFORMATION);
         const cwd_ptr: ?win.LPCWSTR = if (cwd_w) |w| w.ptr else null;
-        const process_result = createProcessWithHandleListEnv(
+        const process_result = createLeavingJobWhenAllowed(
             cmdline.ptr,
-            .{ .create_no_window = true, .create_suspended = true, .create_unicode_environment = env_block != null },
+            .{
+                .create_no_window = true,
+                .create_suspended = true,
+                .create_unicode_environment = env_block != null,
+                .create_breakaway_from_job = membership == .break_away,
+            },
             cwd_ptr,
             if (env_block) |block| @ptrCast(block.ptr) else null,
             &si,
@@ -1775,6 +1796,7 @@ const STD_OUTPUT_HANDLE: win.DWORD = @bitCast(@as(i32, -11));
 const STD_ERROR_HANDLE: win.DWORD = @bitCast(@as(i32, -12));
 const JobObjectExtendedLimitInformation: c_int = 9;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x800;
 const JOBOBJECT_BASIC_LIMIT_INFORMATION = extern struct {
     per_process_user_time_limit: i64,
     per_job_user_time_limit: i64,
@@ -1904,6 +1926,22 @@ fn createProcessWithHandleList(
     handles: []const win.HANDLE,
 ) CaptureError!CreateProcessResult {
     return createProcessWithHandleListEnv(cmdline, flags, cwd, null, startup_info, process_info, handles);
+}
+
+fn createLeavingJobWhenAllowed(
+    cmdline: win.LPWSTR,
+    flags: win.CreateProcessFlags,
+    cwd: ?win.LPCWSTR,
+    environment: ?[*:0]const u16,
+    startup_info: *const win.STARTUPINFOW,
+    process_info: *win.PROCESS.INFORMATION,
+    handles: []const win.HANDLE,
+) CaptureError!CreateProcessResult {
+    const first = try createProcessWithHandleListEnv(cmdline, flags, cwd, environment, startup_info, process_info, handles);
+    if (first.created != .FALSE or !flags.create_breakaway_from_job or first.error_code != ERROR_ACCESS_DENIED) return first;
+    var inside = flags;
+    inside.create_breakaway_from_job = false;
+    return createProcessWithHandleListEnv(cmdline, inside, cwd, environment, startup_info, process_info, handles);
 }
 
 /// `environment` is a double-NUL-terminated UTF-16 block

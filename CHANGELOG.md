@@ -10,6 +10,18 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Fixed
+
+- **On Windows, the TinyKG service a TUI session starts keeps running after
+  the TUI exits.** The hand-over runs `metacodes-tui` in a Job Object that
+  kills everything in it when `metacodes` goes away, and services such as
+  `kgd` were started inside that job, so closing one window stopped the
+  service every other window was using. The hand-over job now allows
+  breakaway and long-lived services are started outside the caller's job;
+  where an outer job forbids breakaway the service starts inside it as
+  before. The TUI and the ordinary processes it starts still end with the
+  hand-over (#1241).
+
 ## 0.17.0 — 2026-12-07
 
 ### Added
