@@ -89,6 +89,7 @@ pub struct SessionSwitches {
     pub configured_mcp: bool,
     pub defer_mcp_tools: bool,
     pub model_tiers: Option<serde_json::Value>,
+    pub host_command: Option<String>,
 }
 
 impl SessionSwitches {
@@ -100,8 +101,96 @@ impl SessionSwitches {
             configured_mcp: true,
             defer_mcp_tools: true,
             model_tiers: None,
+            host_command: Some(command_name_of(std::env::args_os().next().as_deref())),
         }
     }
+}
+
+pub const MCP_RECONNECT_COMMAND: &str = "/mcp reconnect";
+
+pub const MCP_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+pub fn mcp_settled(describe: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(describe)
+        .map(|v| v["configured"]["state"].as_str() != Some("connecting"))
+        .unwrap_or(true)
+}
+
+type McpDescribe = unsafe extern "C" fn(
+    *mut raw::metask_agentcore_runtime,
+    *mut raw::metask_agentcore_owned_bytes_v1,
+    *mut raw::metask_agentcore_owned_bytes_v1,
+) -> u32;
+
+fn mcp_settled_now(
+    api: &sys::Api,
+    runtime: *mut raw::metask_agentcore_runtime,
+    describe: McpDescribe,
+) -> bool {
+    let mut out = api.owned_buffer();
+    let mut error = api.owned_buffer();
+    let status = unsafe { describe(runtime, out.as_mut_ptr(), error.as_mut_ptr()) };
+    status != raw::METASK_AGENTCORE_STATUS_OK || mcp_settled(&buffer_text(&out))
+}
+
+fn wait_for_mcp(
+    api: &sys::Api,
+    runtime: *mut raw::metask_agentcore_runtime,
+    describe: McpDescribe,
+    bridge: &Bridge,
+) -> bool {
+    if mcp_settled_now(api, runtime, describe) {
+        return !bridge.aborting.load(Ordering::SeqCst);
+    }
+    (bridge.sink)(KernelMsg::McpWait(true));
+    while !bridge.aborting.load(Ordering::SeqCst) && !mcp_settled_now(api, runtime, describe) {
+        std::thread::sleep(MCP_WAIT_POLL);
+    }
+    (bridge.sink)(KernelMsg::McpWait(false));
+    !bridge.aborting.load(Ordering::SeqCst)
+}
+
+pub fn follow_mcp_request(root: &str, additional_directories: &[String]) -> String {
+    serde_json::json!({
+        "workspace_root": root,
+        "cwd": root,
+        "mode": "auto",
+        "additional_directories": additional_directories,
+        "reconnect_command": MCP_RECONNECT_COMMAND,
+    })
+    .to_string()
+}
+
+pub const DEFAULT_COMMAND: &str = "metacodes";
+
+pub fn is_command_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with(['-', '.'])
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'+' | b'-'))
+}
+
+pub fn command_name_of(argv0: Option<&std::ffi::OsStr>) -> String {
+    let named = argv0
+        .and_then(|path| std::path::Path::new(path).file_name())
+        .and_then(|name| name.to_str())
+        .map(|name| {
+            if cfg!(windows) {
+                for extension in [".exe", ".cmd"] {
+                    if name.len() > extension.len()
+                        && name.is_char_boundary(name.len() - extension.len())
+                        && name[name.len() - extension.len()..].eq_ignore_ascii_case(extension)
+                    {
+                        return &name[..name.len() - extension.len()];
+                    }
+                }
+            }
+            name
+        })
+        .filter(|name| is_command_name(name));
+    named.unwrap_or(DEFAULT_COMMAND).to_string()
 }
 
 pub fn run_policy_request(
@@ -133,6 +222,9 @@ pub fn policy_request(
     }
     if let Some(tiers) = &switches.model_tiers {
         request.insert("model_tiers".into(), tiers.clone());
+    }
+    if let Some(command) = switches.host_command.as_ref().filter(|c| !c.is_empty()) {
+        request.insert("host_command".into(), serde_json::json!(command));
     }
     if let Some(budget) = budget {
         request.insert("cost_budget_usd".into(), serde_json::json!(budget));
@@ -541,9 +633,17 @@ unsafe extern "C" fn on_ui_request(
             Ok(mut slot) => *slot = Some(tx),
             Err(_) => return raw::METASK_AGENTCORE_UI_UNAVAILABLE,
         }
+        let permission = match &request {
+            UiRequest::Permission(permission) => Some(permission.clone()),
+            UiRequest::AskQuestion(_) => None,
+        };
         (bridge.sink)(KernelMsg::UiRequest(request));
         let Ok(response) = rx.recv() else {
             return raw::METASK_AGENTCORE_UI_CANCELLED;
+        };
+        let response = match permission {
+            Some(permission) => permission.widen(response),
+            None => response,
         };
         match response.encode() {
             Some(body) => {
@@ -806,6 +906,34 @@ impl RealKernel {
             None => false,
         };
         self.mcp_connected = connected;
+    }
+
+    fn follow_mcp(&mut self) -> bool {
+        if !self.config.switches.configured_mcp || !self.mcp_connected {
+            return false;
+        }
+        let Some(call) = self.api.mcp().connect_configured() else {
+            return true;
+        };
+        let request = follow_mcp_request(
+            &self.config.workspace_root.display().to_string(),
+            &self.config.additional_dirs,
+        );
+        match self.runtime_json(call, &request) {
+            Ok(_) => {}
+            Err(err) if err.status == raw::METASK_AGENTCORE_STATUS_BUSY => {}
+            Err(err) => {
+                let why = if err.detail.is_empty() {
+                    status_name(err.status)
+                } else {
+                    err.detail
+                };
+                (self.bridge.sink)(KernelMsg::Warning(format!(
+                    "MCP servers were not checked for changes: {why}"
+                )));
+            }
+        }
+        true
     }
 
     fn model_tiers(&self) -> Option<serde_json::Value> {
@@ -1254,6 +1382,11 @@ impl RealKernel {
         }
         self.settle_once();
         self.join_worker();
+        let mcp_describe = self
+            .follow_mcp()
+            .then(|| self.api.mcp().describe())
+            .flatten();
+        let runtime = Shared(self.runtime.raw);
         let run_fn = self
             .api
             .session()
@@ -1283,6 +1416,15 @@ impl RealKernel {
             .spawn(move || {
                 let api = api;
                 let session = session;
+                let runtime = runtime;
+                if let Some(describe) = mcp_describe
+                    && !wait_for_mcp(&api.0, runtime.0, describe, &bridge)
+                {
+                    bridge.cancel_pending();
+                    running.store(false, Ordering::SeqCst);
+                    (bridge.sink)(KernelMsg::RunEnded(RunEnd::new(RunOutcome::Aborted, None)));
+                    return;
+                }
                 let mut input: raw::metask_agentcore_run_input_v1 = unsafe { std::mem::zeroed() };
                 input.struct_size = size_of::<raw::metask_agentcore_run_input_v1>() as u32;
                 input.kind_code = kind;
@@ -1985,9 +2127,6 @@ impl Kernel for RealKernel {
     }
 
     fn set_permission_mode(&mut self, mode: &str) -> Result<(), String> {
-        if self.is_running() {
-            return Err(status_name(raw::METASK_AGENTCORE_STATUS_INVALID_STATE));
-        }
         let code = sys::permission_mode_code(mode)
             .ok_or_else(|| format!("unknown permission mode {mode}"))?;
         let call = self
@@ -2669,7 +2808,7 @@ impl RealKernel {
                 source_instance_id: view(&source.id),
                 priority: source.priority,
                 reserved0: 0,
-                reserved: [0; 2],
+                skill_namespace: view(""),
             })
             .collect();
         let mut q: raw::metask_agentcore_skill_catalog_query_v1 = unsafe { std::mem::zeroed() };
@@ -2779,6 +2918,14 @@ impl RealKernel {
             .session_control()
             .compact()
             .ok_or_else(|| Self::missing("compact"))?;
+        let messages = self
+            .api
+            .session_control()
+            .describe()
+            .and_then(|describe| self.session_query(describe).ok())
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|value| value["conversation"]["message_count"].as_u64())
+            .unwrap_or(0);
         let mut result: raw::metask_agentcore_compact_result_v1 = unsafe { std::mem::zeroed() };
         result.struct_size = size_of::<raw::metask_agentcore_compact_result_v1>() as u32;
         let mut error = self.api.owned_buffer();
@@ -2796,6 +2943,9 @@ impl RealKernel {
             },
             before_tokens: result.before_context_tokens,
             after_tokens: result.after_context_tokens,
+            messages,
+            window_tokens: result.window_tokens,
+            threshold: result.manual_compact_threshold,
         })
     }
 

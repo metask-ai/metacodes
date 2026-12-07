@@ -49,6 +49,8 @@ fn always_allow_saved_by_the_ui_comes_back_through_update_permission_rules() {
             panic!("expected a permission request, saw {:#?}", inbox.seen);
         };
         assert!(request.responses.contains(&PermissionChoice::AllowSession));
+        assert!(request.responses.contains(&PermissionChoice::AllowTool));
+        assert!(request.responses.contains(&PermissionChoice::DenyTool));
         kernel.answer(UiResponse::Permission {
             choice: PermissionChoice::AllowSession,
             request_id: request.request_id.clone(),
@@ -133,5 +135,41 @@ fn a_busy_session_refuses_a_rule_update_and_a_bad_rule_is_rejected() {
         kernel.abort();
         inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
         assert!(kernel.update_permission_rules(&ok).is_ok());
+    });
+}
+
+#[test]
+fn no_and_deny_for_the_session_refuses_the_tool_for_every_later_call_of_the_same_reply() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let first = sandbox.workspace.join("first.txt");
+        let second = sandbox.workspace.join("elsewhere/second.txt");
+        let provider = MockProvider::start(vec![
+            write_step(&first, "one\n"),
+            write_step(&second, "two\n"),
+            Step::Text("done".into()),
+        ]);
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut kernel =
+            RealKernel::start(kernel_support::config(&sandbox, &provider), sink).expect("start");
+        kernel.run_input("write both").expect("run");
+        let KernelMsg::UiRequest(UiRequest::Permission(request)) =
+            inbox.wait_for(|m| matches!(m, KernelMsg::UiRequest(_) | KernelMsg::RunEnded(_)))
+        else {
+            panic!("expected a permission request, saw {:#?}", inbox.seen);
+        };
+        kernel.answer(UiResponse::Permission {
+            choice: PermissionChoice::DenySession,
+            request_id: request.request_id.clone(),
+            policy_generation: request.policy_generation,
+            rule_id: request.candidate.as_ref().map(|c| c.rule_id.clone()),
+        });
+        let KernelMsg::RunEnded(_) =
+            inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_) | KernelMsg::UiRequest(_)))
+        else {
+            panic!("asked again for {:#?}", inbox.seen.last());
+        };
+        assert!(!first.exists());
+        assert!(!second.exists());
     });
 }

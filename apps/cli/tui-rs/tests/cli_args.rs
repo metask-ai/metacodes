@@ -12,7 +12,19 @@ fn run(args: &[&str]) -> (i32, String, String) {
 }
 
 fn run_with_home(home: Option<&std::ffi::OsStr>, args: &[&str]) -> (i32, String, String) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_metacodes-tui"));
+    run_program(
+        std::path::Path::new(env!("CARGO_BIN_EXE_metacodes-tui")),
+        home,
+        args,
+    )
+}
+
+fn run_program(
+    program: &std::path::Path,
+    home: Option<&std::ffi::OsStr>,
+    args: &[&str],
+) -> (i32, String, String) {
+    let mut command = Command::new(program);
     command
         .args(args)
         .env_clear()
@@ -157,25 +169,134 @@ fn a_real_start_without_a_state_root_uses_dot_metacodes_in_home() {
     assert!(!other.path().join(".metacodes").exists());
 }
 
+#[cfg(feature = "kernel")]
 #[test]
-fn the_state_root_prefers_the_flag_then_the_environment_then_home() {
-    use metacodes_tui::kernel::state_root_from;
+fn an_installed_binary_keeps_its_state_where_install_json_says() {
+    let prefix = tempfile::tempdir().expect("prefix");
+    let bin = prefix.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let program = bin.join("metacodes-tui");
+    std::fs::copy(env!("CARGO_BIN_EXE_metacodes-tui"), &program).unwrap();
+    let manifest = prefix.path().join("etc/metacodes/install.json");
+    std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    std::fs::write(
+        &manifest,
+        r#"{"schema_version":"metacodes-install-v1","state_root":"state"}"#,
+    )
+    .unwrap();
+    let home = tempfile::tempdir().expect("home");
+    let (code, out, err) = run_program(&program, Some(home.path().as_os_str()), &[]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(prefix.path().join("state/projects").is_dir(), "{out}{err}");
+    assert!(!home.path().join(".metacodes").exists());
+
+    std::fs::write(&manifest, "{}").unwrap();
+    let (code, _, err) = run_program(&program, Some(home.path().as_os_str()), &[]);
+    assert_eq!(code, 2);
+    assert_eq!(
+        err,
+        "error: this install's etc/metacodes/install.json is invalid; fix it, or override with --state-dir / METACODES_HOME\n"
+    );
+    assert!(!home.path().join(".metacodes").exists());
+}
+
+#[test]
+fn the_state_root_prefers_the_flag_then_the_environment_then_the_install_then_home() {
+    use metacodes_tui::kernel::StateRootError;
+    use metacodes_tui::kernel::resolve_state_root;
+    use std::path::Path;
     use std::path::PathBuf;
     let some = |s: &str| Some(std::ffi::OsString::from(s));
+    let prefix = tempfile::tempdir().unwrap();
+    let exe = prefix.path().join("bin").join("metacodes-tui");
+    let manifest = prefix.path().join("etc/metacodes/install.json");
+    let resolve = |flag: Option<&str>, env, home| {
+        resolve_state_root(flag.map(Path::new), env, Some(&exe), home)
+    };
     assert_eq!(
-        state_root_from(some("/f"), some("/e"), some("/h")),
-        Some(PathBuf::from("/f"))
+        resolve(Some("/f//"), some("/e"), some("/h")).map(PathBuf::into_os_string),
+        Ok(std::ffi::OsString::from("/f"))
     );
     assert_eq!(
-        state_root_from(some(""), some("/e"), some("/h")),
-        Some(PathBuf::from("/e"))
+        resolve(Some(""), some("/e"), some("/h")),
+        Ok(PathBuf::from("/e"))
     );
     assert_eq!(
-        state_root_from(None, some(""), some("/h")),
-        Some(PathBuf::from("/h/.metacodes"))
+        resolve(None, some("relative"), some("/h")),
+        Err(StateRootError::NotAbsolute)
     );
-    assert_eq!(state_root_from(None, None, some("")), None);
-    assert_eq!(state_root_from(None, None, None), None);
+    assert_eq!(
+        resolve(None, some(""), some("/h")),
+        Ok(PathBuf::from("/h/.metacodes"))
+    );
+    assert_eq!(
+        resolve(None, None, some("")),
+        Err(StateRootError::NoStateRoot)
+    );
+    assert_eq!(resolve(None, None, None), Err(StateRootError::NoStateRoot));
+
+    std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    std::fs::write(
+        &manifest,
+        r#"{"schema_version":"metacodes-install-v1","state_root":"state","extra":1}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        resolve(None, None, some("/h")),
+        Ok(prefix.path().join("state"))
+    );
+    assert_eq!(
+        resolve(None, some("/e"), some("/h")),
+        Ok(PathBuf::from("/e")),
+        "the environment outranks the install"
+    );
+    std::fs::write(
+        &manifest,
+        r#"{"schema_version":"metacodes-install-v1","state_root":"/shared/.metacodes"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        resolve(None, None, some("/h")),
+        Ok(PathBuf::from("/shared/.metacodes"))
+    );
+    for broken in [
+        "not json",
+        r#"{"schema_version":"metacodes-install-v2","state_root":"state"}"#,
+        r#"{"schema_version":"metacodes-install-v1","state_root":""}"#,
+        r#"{"schema_version":"metacodes-install-v1"}"#,
+    ] {
+        std::fs::write(&manifest, broken).unwrap();
+        assert_eq!(
+            resolve(None, None, some("/h")),
+            Err(StateRootError::ManifestInvalid),
+            "{broken}"
+        );
+    }
+    std::fs::write(&manifest, vec![b' '; 16 * 1024]).unwrap();
+    assert_eq!(
+        resolve(None, None, some("/h")),
+        Err(StateRootError::ManifestInvalid)
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            &manifest,
+            r#"{"schema_version":"metacodes-install-v1","state_root":"state"}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::File::open(&manifest).is_err();
+        let result = resolve(None, None, some("/h"));
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o644)).unwrap();
+        if unreadable {
+            assert_eq!(result, Err(StateRootError::ManifestUnreadable));
+        }
+    }
+    assert_eq!(
+        StateRootError::ManifestInvalid.message(),
+        "error: this install's etc/metacodes/install.json is invalid; fix it, or override with --state-dir / METACODES_HOME"
+    );
 }
 
 #[cfg(feature = "kernel")]

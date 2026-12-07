@@ -316,18 +316,21 @@ fn run_kernel(args: Args) -> ExitCode {
         }
     };
     let hint_state_dir = args.state_dir.clone();
-    let Some(state_dir) = metacodes_tui::kernel::state_root_from(
-        args.state_dir.map(Into::into),
-        std::env::var_os("METACODES_HOME"),
+    let flag = args.state_dir.as_ref().map(|d| workspace.join(d));
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.canonicalize().ok());
+    let state_dir = match metacodes_tui::kernel::resolve_state_root(
+        flag.as_deref(),
+        std::env::var_os(metacodes_tui::kernel::STATE_ENV),
+        exe.as_deref(),
         std::env::var_os("HOME"),
-    ) else {
-        eprintln!("metacodes-tui: --state-dir, METACODES_HOME or HOME is required");
-        return ExitCode::from(2);
-    };
-    let state_dir = if state_dir.is_absolute() {
-        state_dir
-    } else {
-        workspace.join(state_dir)
+    ) {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("{}", err.message());
+            return ExitCode::from(2);
+        }
     };
     let add_dirs: Vec<String> = args
         .add_dirs

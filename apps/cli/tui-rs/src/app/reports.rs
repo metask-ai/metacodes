@@ -669,7 +669,7 @@ pub fn short_tokens(tokens: u64) -> String {
     super::calls::approx_tokens(tokens)
 }
 
-fn route_status(out: &mut Styled, state: &UiState, model: &str) {
+fn route_status(out: &mut Styled, state: &UiState, model: &str, describe: &Value) {
     out.plain(&format!("  Model:       {model}"));
     if let Some(preset) = &state.info.preset {
         out.plain(&format!("  Preset:      {preset}"));
@@ -694,8 +694,15 @@ fn route_status(out: &mut Styled, state: &UiState, model: &str) {
     if let Some(effort) = state.effort.as_deref().filter(|e| *e != "none") {
         out.plain(&format!("  Reasoning:   {effort}"));
     }
-    if let Some(window) = state.current_offer.as_ref().and_then(|o| o.context_window) {
-        let used = state.context_tokens;
+    if let Some(offered) = state.current_offer.as_ref().and_then(|o| o.context_window) {
+        let reading = &describe["context"];
+        let (used, window) = match (
+            reading["estimated_tokens"].as_u64(),
+            reading["window_tokens"].as_u64().filter(|w| *w > 0),
+        ) {
+            (Some(used), Some(window)) => (used, window),
+            _ => (state.context_tokens, offered),
+        };
         out.plain(&format!(
             "  Context:     about {} of {} tokens ({}%)",
             short_tokens(used),
@@ -720,7 +727,7 @@ pub fn status_report(state: &UiState, describe: &str) -> Styled {
     if state.info.unbound.is_some() {
         out.plain(&format!("  Model:       {}", super::startup::NOT_SET_LINE));
     } else {
-        route_status(&mut out, state, &model);
+        route_status(&mut out, state, &model, &value);
     }
     let mode = {
         let m = str_of(&value, "permission_mode");

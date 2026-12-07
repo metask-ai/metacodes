@@ -192,6 +192,7 @@ pub struct LiveCard {
 pub struct Generating {
     pub started: Instant,
     pub verb: &'static str,
+    pub waiting: Option<&'static str>,
     pub thinking: Option<Thinking>,
     pub current_tool: Option<String>,
 }
@@ -594,6 +595,7 @@ impl UiState {
         self.phase = Phase::Generating(Generating {
             started: self.clock,
             verb,
+            waiting: None,
             thinking: None,
             current_tool: None,
         });
@@ -1021,6 +1023,21 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
         KernelMsg::TeamworkInterviewed(outcome) => teamwork::interviewed(state, outcome),
         KernelMsg::OffersRefreshed(listed) => offers_refreshed(state, listed),
         KernelMsg::OpenRouterListed(result) => openrouter::listed(state, result),
+        KernelMsg::McpWait(on) => {
+            let Some(g) = state.generating_mut() else {
+                return Vec::new();
+            };
+            if on {
+                g.waiting = Some(MCP_WAIT_VERB);
+            } else if g.waiting == Some(MCP_WAIT_VERB) {
+                g.waiting = None;
+            }
+            vec![Effect::Redraw]
+        }
+        KernelMsg::Warning(text) => {
+            state.transcript.push(CellKind::Warning, &text);
+            vec![Effect::Redraw]
+        }
         KernelMsg::Script(action) => match action {
             ScriptAction::Submit(text) => submit(state, text),
             ScriptAction::Notice(text) => {
@@ -1281,7 +1298,21 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
             state.goal_status = Some(goal.status);
             return Vec::new();
         }
-        CoreEvent::RunState(_) | CoreEvent::StreamBegin | CoreEvent::Other(_) => {
+        CoreEvent::RunState(run) => {
+            let graph =
+                run.phase == "waiting" && run.waiting_for.as_deref() == Some("knowledge_graph");
+            let Some(g) = state.generating_mut() else {
+                return Vec::new();
+            };
+            if graph {
+                g.waiting = Some(KG_WAIT_VERB);
+            } else if g.waiting == Some(KG_WAIT_VERB) {
+                g.waiting = None;
+            } else {
+                return Vec::new();
+            }
+        }
+        CoreEvent::StreamBegin | CoreEvent::Other(_) => {
             return Vec::new();
         }
     }
@@ -1621,6 +1652,10 @@ pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
 }
 
 pub const CRON_POLL: Duration = Duration::from_secs(1);
+
+pub const MCP_WAIT_VERB: &str = "Connecting to MCP servers";
+
+pub const KG_WAIT_VERB: &str = "Starting TinyKG";
 
 pub fn verb_at(now_ms: u64) -> &'static str {
     VERBS[((now_ms & 0xffff) % VERBS.len() as u64) as usize]
@@ -2041,7 +2076,7 @@ fn remember_session_rule(
         }
     };
     match choice {
-        PermissionChoice::AllowSession => {
+        PermissionChoice::AllowSession | PermissionChoice::AllowTool => {
             push(&mut state.session_rules.allow);
             state.rules_dirty = true;
             fx.push(Effect::PersistAllowRule {
@@ -2049,7 +2084,9 @@ fn remember_session_rule(
                 rule: tool.to_string(),
             });
         }
-        PermissionChoice::DenySession => push(&mut state.session_rules.deny),
+        PermissionChoice::DenySession | PermissionChoice::DenyTool => {
+            push(&mut state.session_rules.deny)
+        }
         PermissionChoice::AllowOnce | PermissionChoice::DenyOnce => {}
     }
 }
@@ -2201,9 +2238,6 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
         }
         KeyCode::Char('l') if ctrl => return vec![Effect::ClearAndRedraw],
         KeyCode::BackTab => {
-            if state.is_generating() {
-                return Vec::new();
-            }
             let next = next_permission_mode(&state.info.permission_mode);
             return vec![Effect::SetPermissionMode(next.to_string())];
         }

@@ -7,6 +7,9 @@ use kernel_support::Step;
 use metacodes_tui::kernel::Kernel;
 use metacodes_tui::kernel::KernelMsg;
 use metacodes_tui::kernel::RunOutcome;
+use metacodes_tui::kernel::UiRequest;
+use metacodes_tui::kernel::UiResponse;
+use metacodes_tui::kernel::event::PermissionChoice;
 use metacodes_tui::kernel::real::RealKernel;
 use serde_json::json;
 
@@ -36,5 +39,52 @@ fn accept_edits_set_between_runs_lets_a_write_through_without_asking() {
         };
         assert_eq!(end.outcome, RunOutcome::Completed);
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "ok\n");
+    });
+}
+
+#[test]
+fn accept_edits_set_while_a_reply_waits_on_a_prompt_lets_the_next_write_through() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let first = sandbox.workspace.join("first.txt");
+        let second = sandbox.workspace.join("second.txt");
+        let write = |path: &std::path::Path| {
+            Step::Tool(
+                "Write".into(),
+                json!({"file_path": path.display().to_string(), "content": "ok\n"}),
+            )
+        };
+        let provider = MockProvider::start(vec![
+            write(&first),
+            write(&second),
+            Step::Text("done".into()),
+        ]);
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut kernel =
+            RealKernel::start(kernel_support::config(&sandbox, &provider), sink).expect("start");
+        kernel.run_input("write both").expect("run");
+        let KernelMsg::UiRequest(UiRequest::Permission(request)) =
+            inbox.wait_for(|m| matches!(m, KernelMsg::UiRequest(_) | KernelMsg::RunEnded(_)))
+        else {
+            panic!("expected a permission request, saw {:#?}", inbox.seen);
+        };
+        kernel
+            .set_permission_mode("accept_edits")
+            .expect("mode during a reply");
+        assert_eq!(kernel.session_info().permission_mode, "accept_edits");
+        kernel.answer(UiResponse::Permission {
+            choice: PermissionChoice::AllowOnce,
+            request_id: request.request_id.clone(),
+            policy_generation: request.policy_generation,
+            rule_id: None,
+        });
+        let KernelMsg::RunEnded(end) =
+            inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_) | KernelMsg::UiRequest(_)))
+        else {
+            panic!("asked again: {:#?}", inbox.seen);
+        };
+        assert_eq!(end.outcome, RunOutcome::Completed);
+        assert!(first.exists());
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "ok\n");
     });
 }

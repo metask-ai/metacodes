@@ -343,31 +343,68 @@ fn edit_lists_messages_and_reruns_from_the_chosen_one() {
 }
 
 #[test]
-fn compact_reports_the_kernel_result() {
+fn compact_reports_the_kernel_result_in_the_zig_words() {
     let mut d = driver("");
     d.kernel.compact_report = Some(CompactReport {
         outcome: CompactOutcome::Compacted,
         before_tokens: 120_000,
         after_tokens: 8_200,
+        ..Default::default()
     });
     send(&mut d, "/compact");
     assert_eq!(
         last(&d),
         (
             CellKind::CommandResult,
-            "Compacted the conversation: about 120.0K → 8.2K tokens in context.".into()
+            "Compacted the conversation: 120000 → 8200 context tokens.".into()
         )
     );
-    d.kernel.compact_report = Some(CompactReport {
+    let no_change = |messages, used| CompactReport {
         outcome: CompactOutcome::NoChange,
-        before_tokens: 512,
-        after_tokens: 512,
+        before_tokens: used,
+        after_tokens: used,
+        messages,
+        window_tokens: 200_000,
+        threshold: 100_000,
+    };
+    for (report, text) in [
+        (
+            no_change(12, 36_200),
+            "Nothing to compact: 12 messages use about 36.2K of 200.0K tokens, and /compact acts past 100.0K. Nearer the limit, metacodes compacts on its own and keeps a summary.",
+        ),
+        (
+            no_change(2, 150_000),
+            "Nothing to compact: 2 messages, too few to compact.",
+        ),
+        (no_change(0, 0), "Nothing to compact: 0 messages."),
+        (
+            no_change(5, 100_000),
+            "Nothing to compact: 5 messages use about 100.0K of 200.0K tokens, and /compact acts past 100.0K. Nearer the limit, metacodes compacts on its own and keeps a summary.",
+        ),
+    ] {
+        d.kernel.compact_report = Some(report);
+        send(&mut d, "/compact");
+        assert_eq!(last(&d), (CellKind::CommandResult, text.into()));
+    }
+    d.kernel.compact_report = Some(CompactReport {
+        outcome: CompactOutcome::Degraded,
+        ..Default::default()
     });
     send(&mut d, "/compact");
     assert_eq!(
-        last(&d).1,
-        "Nothing to compact: the conversation uses about 512 tokens."
+        last(&d),
+        (
+            CellKind::ResultWarn,
+            "Compaction fell back to dropping older messages; the summary could not be made."
+                .into()
+        )
     );
+    d.kernel.compact_report = Some(CompactReport {
+        outcome: CompactOutcome::Aborted,
+        ..Default::default()
+    });
+    send(&mut d, "/compact");
+    assert_eq!(last(&d).1, "Compaction was interrupted; nothing changed.");
     send(&mut d, "/compact now");
     assert_eq!(last(&d).1, "/compact takes no arguments");
 }

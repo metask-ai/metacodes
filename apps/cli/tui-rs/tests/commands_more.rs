@@ -309,6 +309,18 @@ fn status_and_config_show_the_session_status() {
         "{}",
         last(&d).1
     );
+    d.kernel.json.insert(
+        Slot::Describe,
+        Ok(r#"{"model":"claude-x","permission_mode":"accept_edits","context":{"estimated_tokens":36200,"window_tokens":128000,"manual_compact_threshold":64000}}"#.into()),
+    );
+    send(&mut d, "/status");
+    assert!(
+        last(&d)
+            .1
+            .contains("\n  Context:     about 36.2K of 128.0K tokens (28%)\n"),
+        "the kernel's reading wins: {}",
+        last(&d).1
+    );
     d.state.info.preset = None;
     std::fs::write(dir.path().join("config.json"), "{}").unwrap();
     send(&mut d, "/config");

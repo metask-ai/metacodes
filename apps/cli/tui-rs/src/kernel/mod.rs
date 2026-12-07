@@ -125,6 +125,8 @@ pub enum KernelMsg {
     TeamworkInterviewed(Result<String, String>),
     OffersRefreshed(Result<String, String>),
     OpenRouterListed(Result<usize, crate::route::openrouter_listing::Failure>),
+    Warning(String),
+    McpWait(bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -268,6 +270,9 @@ pub struct CompactReport {
     pub outcome: CompactOutcome,
     pub before_tokens: u64,
     pub after_tokens: u64,
+    pub messages: u64,
+    pub window_tokens: u64,
+    pub threshold: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -427,16 +432,121 @@ pub fn install_dir_of(exe: &std::path::Path) -> Option<std::path::PathBuf> {
     dir.join(CLI_PROGRAM).is_file().then_some(dir)
 }
 
-pub fn state_root_from(
-    flag: Option<std::ffi::OsString>,
+pub const STATE_ENV: &str = "METACODES_HOME";
+
+pub const INSTALL_MANIFEST: &str = "etc/metacodes/install.json";
+
+pub const INSTALL_SCHEMA: &str = "metacodes-install-v1";
+
+const MAX_MANIFEST_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateRootError {
+    NotAbsolute,
+    ManifestUnreadable,
+    ManifestInvalid,
+    NoStateRoot,
+}
+
+impl StateRootError {
+    pub fn message(self) -> String {
+        match self {
+            StateRootError::NotAbsolute => {
+                format!(
+                    "error: the state root must be an absolute path (--state-dir / {STATE_ENV})"
+                )
+            }
+            StateRootError::ManifestUnreadable => format!(
+                "error: this install's {INSTALL_MANIFEST} is unreadable; fix it, or override with --state-dir / {STATE_ENV}"
+            ),
+            StateRootError::ManifestInvalid => format!(
+                "error: this install's {INSTALL_MANIFEST} is invalid; fix it, or override with --state-dir / {STATE_ENV}"
+            ),
+            StateRootError::NoStateRoot => {
+                format!("metacodes-tui: --state-dir, {STATE_ENV} or HOME is required")
+            }
+        }
+    }
+}
+
+pub fn resolve_state_root(
+    flag: Option<&std::path::Path>,
     env: Option<std::ffi::OsString>,
+    exe: Option<&std::path::Path>,
     home: Option<std::ffi::OsString>,
-) -> Option<std::path::PathBuf> {
+) -> Result<std::path::PathBuf, StateRootError> {
     let given = |v: Option<std::ffi::OsString>| v.filter(|d| !d.is_empty());
-    given(flag)
-        .or_else(|| given(env))
-        .map(std::path::PathBuf::from)
-        .or_else(|| given(home).map(|h| std::path::Path::new(&h).join(DEFAULT_STATE_DIR)))
+    let root = if let Some(dir) = flag.filter(|d| !d.as_os_str().is_empty()) {
+        if !dir.is_absolute() {
+            return Err(StateRootError::NotAbsolute);
+        }
+        dir.to_path_buf()
+    } else if let Some(dir) = given(env) {
+        let dir = std::path::PathBuf::from(dir);
+        if !dir.is_absolute() {
+            return Err(StateRootError::NotAbsolute);
+        }
+        dir
+    } else if let Some(root) = exe
+        .and_then(|e| e.parent())
+        .and_then(|bin| bin.parent())
+        .map(manifest_root)
+        .transpose()?
+        .flatten()
+    {
+        root
+    } else {
+        let home = given(home).ok_or(StateRootError::NoStateRoot)?;
+        std::path::Path::new(&home).join(DEFAULT_STATE_DIR)
+    };
+    Ok(trim_trailing_separators(root))
+}
+
+fn manifest_root(prefix: &std::path::Path) -> Result<Option<std::path::PathBuf>, StateRootError> {
+    use std::io::Read;
+    let path = prefix.join(INSTALL_MANIFEST);
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(_) if !path.exists() => return Ok(None),
+        Err(_) => return Err(StateRootError::ManifestUnreadable),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_MANIFEST_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| StateRootError::ManifestUnreadable)?;
+    if bytes.len() >= MAX_MANIFEST_BYTES {
+        return Err(StateRootError::ManifestInvalid);
+    }
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| StateRootError::ManifestInvalid)?;
+    let field = |name: &str| manifest.get(name).and_then(serde_json::Value::as_str);
+    if field("schema_version") != Some(INSTALL_SCHEMA) {
+        return Err(StateRootError::ManifestInvalid);
+    }
+    let root = field("state_root")
+        .filter(|r| !r.is_empty())
+        .ok_or(StateRootError::ManifestInvalid)?;
+    let root = std::path::Path::new(root);
+    Ok(Some(if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        prefix.join(root)
+    }))
+}
+
+fn trim_trailing_separators(path: std::path::PathBuf) -> std::path::PathBuf {
+    let text = path.to_string_lossy();
+    let mut end = text.len();
+    while end > 1 && matches!(text.as_bytes()[end - 1], b'/' | b'\\') {
+        if end == 3 && text.as_bytes()[1] == b':' {
+            break;
+        }
+        end -= 1;
+    }
+    if end == text.len() {
+        return path;
+    }
+    std::path::PathBuf::from(&text[..end])
 }
 
 pub fn install_dir() -> Option<std::path::PathBuf> {

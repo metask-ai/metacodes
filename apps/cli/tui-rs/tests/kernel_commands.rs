@@ -7,6 +7,7 @@ use kernel_support::Step;
 use metacodes_tui::app::goal;
 use metacodes_tui::app::sessions;
 use metacodes_tui::kernel::Call;
+use metacodes_tui::kernel::CompactOutcome;
 use metacodes_tui::kernel::GoalAction;
 use metacodes_tui::kernel::GoalCall;
 use metacodes_tui::kernel::Kernel;
@@ -116,7 +117,18 @@ fn compact_reports_an_outcome() {
         kernel.run_input("question").expect("run");
         ended(&mut inbox);
         match kernel.call(&Call::Compact).expect("compact") {
-            Reply::Compact(report) => assert!(report.before_tokens > 0, "{report:?}"),
+            Reply::Compact(report) => {
+                assert!(report.before_tokens > 0, "{report:?}");
+                assert_eq!(report.outcome, CompactOutcome::NoChange, "{report:?}");
+                assert_eq!(report.messages, 2, "{report:?}");
+                assert!(report.window_tokens > 0, "{report:?}");
+                assert_eq!(report.threshold, report.window_tokens / 2, "{report:?}");
+                assert!(
+                    metacodes_tui::app::calls::compact_report(&report)
+                        .starts_with("Nothing to compact: 2 messages use about "),
+                    "{report:?}"
+                );
+            }
             other => panic!("{other:?}"),
         }
     });

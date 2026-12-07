@@ -1047,9 +1047,6 @@ impl Kernel for FakeKernel {
     }
 
     fn set_permission_mode(&mut self, mode: &str) -> Result<(), String> {
-        if self.run_active {
-            return Err("InvalidState".to_string());
-        }
         self.modes.push(mode.to_string());
         Ok(())
     }

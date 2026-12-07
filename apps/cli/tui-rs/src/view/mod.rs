@@ -568,9 +568,10 @@ pub fn spinner_line(state: &UiState) -> Option<Line<'static>> {
     } else {
         SPINNER_FRAMES_ASCII[tick % SPINNER_FRAMES_ASCII.len()]
     };
+    let verb = g.waiting.unwrap_or(g.verb);
     let label = match &g.current_tool {
-        Some(tool) => format!("{} · {tool}", g.verb),
-        None => g.verb.to_string(),
+        Some(tool) => format!("{verb} · {tool}"),
+        None => verb.to_string(),
     };
     let mut spans = vec![
         Span::styled(frame.to_string(), theme::accent()),

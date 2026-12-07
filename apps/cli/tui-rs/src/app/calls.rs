@@ -274,20 +274,25 @@ pub fn approx_tokens(tokens: u64) -> String {
 pub fn compact_report(r: &CompactReport) -> String {
     match r.outcome {
         CompactOutcome::Compacted => format!(
-            "Compacted the conversation: about {} → {} tokens in context.",
-            approx_tokens(r.before_tokens),
-            approx_tokens(r.after_tokens)
+            "Compacted the conversation: {} → {} context tokens.",
+            r.before_tokens, r.after_tokens
+        ),
+        CompactOutcome::NoChange if r.messages == 0 => "Nothing to compact: 0 messages.".into(),
+        CompactOutcome::NoChange if r.before_tokens > r.threshold => format!(
+            "Nothing to compact: {} messages, too few to compact.",
+            r.messages
         ),
         CompactOutcome::NoChange => format!(
-            "Nothing to compact: the conversation uses about {} tokens.",
-            approx_tokens(r.before_tokens)
-        ),
-        CompactOutcome::Degraded => format!(
-            "Compacted without a summary: about {} → {} tokens in context.",
+            "Nothing to compact: {} messages use about {} of {} tokens, and /compact acts past {}. Nearer the limit, metacodes compacts on its own and keeps a summary.",
+            r.messages,
             approx_tokens(r.before_tokens),
-            approx_tokens(r.after_tokens)
+            approx_tokens(r.window_tokens),
+            approx_tokens(r.threshold)
         ),
-        CompactOutcome::Aborted => "Compact was cancelled; the conversation is unchanged.".into(),
+        CompactOutcome::Degraded => {
+            "Compaction fell back to dropping older messages; the summary could not be made.".into()
+        }
+        CompactOutcome::Aborted => "Compaction was interrupted; nothing changed.".into(),
     }
 }
 
@@ -358,7 +363,12 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
         Ask::Compact => match outcome {
             Ok(Reply::Compact(report)) => {
                 let text = compact_report(&report);
-                result(state, CellKind::CommandResult, &text)
+                let kind = if report.outcome == CompactOutcome::Degraded {
+                    CellKind::ResultWarn
+                } else {
+                    CellKind::CommandResult
+                };
+                result(state, kind, &text)
             }
             Ok(_) => Vec::new(),
             Err(err) => result(

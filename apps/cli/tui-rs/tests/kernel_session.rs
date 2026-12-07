@@ -84,6 +84,13 @@ fn a_cli_session_offers_the_cli_tools_and_reads_claude_md() {
         ] {
             assert_eq!(policy[switch], Value::Bool(true), "{switch}: {policy}");
         }
+        let command =
+            metacodes_tui::kernel::real::command_name_of(std::env::args_os().next().as_deref());
+        assert_eq!(policy["host_command"], Value::String(command.clone()));
+        assert!(
+            bodies[0].to_string().contains(&command),
+            "the system prompt names {command}"
+        );
     });
 }
 
@@ -423,4 +430,31 @@ fn a_custom_agent_in_the_home_claude_directory_runs_as_a_subagent() {
             "{bodies:#?}"
         );
     });
+}
+
+#[test]
+fn the_host_command_is_the_name_the_binary_was_run_by_when_that_is_one_shell_word() {
+    use metacodes_tui::kernel::real::command_name_of;
+    use std::ffi::OsStr;
+    assert_eq!(
+        command_name_of(Some(OsStr::new("/usr/local/bin/metacodes-dev"))),
+        "metacodes-dev"
+    );
+    assert_eq!(command_name_of(Some(OsStr::new("mc_2.1+x"))), "mc_2.1+x");
+    for odd in ["-zsh", ".hidden", "my mc", "mc;rm", ""] {
+        assert_eq!(
+            command_name_of(Some(OsStr::new(odd))),
+            "metacodes",
+            "{odd:?}"
+        );
+    }
+    assert_eq!(
+        command_name_of(Some(OsStr::new(&"a".repeat(65)))),
+        "metacodes"
+    );
+    assert_eq!(
+        command_name_of(Some(OsStr::new(&"a".repeat(64)))),
+        "a".repeat(64)
+    );
+    assert_eq!(command_name_of(None), "metacodes");
 }

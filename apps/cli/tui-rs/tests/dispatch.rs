@@ -585,3 +585,57 @@ fn the_live_thinking_row_needs_twelve_columns() {
         assert!(!shown(cols));
     }
 }
+
+fn spinner_text(d: &Driver) -> String {
+    view::spinner_line(&d.state)
+        .map(|line| line.spans.iter().map(|s| s.content.to_string()).collect())
+        .unwrap_or_default()
+}
+
+fn run_state(phase: &str, waiting_for: Option<&str>) -> Event {
+    let body = serde_json::json!({"run_state": {
+        "run_id": 1, "transition_seq": 1, "phase": phase, "turn": 0, "tool_calls": 0,
+        "waiting_for": waiting_for,
+    }});
+    Event::Kernel(KernelMsg::Event(
+        CoreEvent::decode(&body.to_string()).unwrap(),
+    ))
+}
+
+#[test]
+fn the_spinner_says_what_a_reply_waits_for_before_its_first_request_like_zig() {
+    let mut d = driver("user q\nassistant a\nend\n");
+    d.advance(2);
+    assert!(d.state.is_generating());
+    let verb = spinner_text(&d);
+    d.event(Event::Kernel(KernelMsg::McpWait(true)));
+    assert!(
+        spinner_text(&d).contains("Connecting to MCP servers…"),
+        "{}",
+        spinner_text(&d)
+    );
+    d.event(run_state("starting", None));
+    assert!(spinner_text(&d).contains("Connecting to MCP servers…"));
+    d.event(Event::Kernel(KernelMsg::McpWait(false)));
+    assert_eq!(spinner_text(&d), verb);
+    d.event(run_state("waiting", Some("knowledge_graph")));
+    assert!(
+        spinner_text(&d).contains("Starting TinyKG…"),
+        "{}",
+        spinner_text(&d)
+    );
+    d.event(Event::Kernel(KernelMsg::McpWait(false)));
+    assert!(spinner_text(&d).contains("Starting TinyKG…"));
+    d.event(run_state("requesting", None));
+    assert_eq!(spinner_text(&d), verb);
+    d.event(Event::Kernel(KernelMsg::Warning(
+        "MCP servers were not checked for changes: Refused".into(),
+    )));
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::Warning,
+            "MCP servers were not checked for changes: Refused".into()
+        )
+    );
+}

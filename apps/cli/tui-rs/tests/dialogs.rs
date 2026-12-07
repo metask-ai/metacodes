@@ -16,6 +16,7 @@ use metacodes_tui::app::gate::Timing;
 use metacodes_tui::app::run::title_phase;
 use metacodes_tui::app::settings;
 use metacodes_tui::app::settings::PermissionPlaces;
+use metacodes_tui::kernel::UiRequest;
 use metacodes_tui::kernel::UiResponse;
 use metacodes_tui::kernel::event::PermissionChoice;
 use metacodes_tui::term::title;
@@ -652,4 +653,80 @@ fn resizing_the_window_closes_the_gate_again() {
     advance_clock(&mut d, ms(20));
     d.event(Event::Tick);
     assert!(d.state.dialog.is_none());
+}
+
+fn permission_with(responses: &str) -> metacodes_tui::kernel::event::PermissionRequest {
+    let json = format!(
+        r#"{{"type":"permission","request_id":"r1","policy_generation":7,"tool":{{"name":"Write"}},"candidate":{{"rule_id":"rule-1"}},"responses":{responses}}}"#
+    );
+    match UiRequest::decode(&json).expect("decode") {
+        UiRequest::Permission(request) => *request,
+        other => panic!("expected a permission request, got {other:?}"),
+    }
+}
+
+fn answer(choice: PermissionChoice) -> UiResponse {
+    UiResponse::Permission {
+        choice,
+        request_id: "r1".into(),
+        policy_generation: 7,
+        rule_id: Some("rule-1".into()),
+    }
+}
+
+#[test]
+fn a_permission_request_with_tokens_this_build_does_not_know_still_opens_the_dialog() {
+    let request = permission_with(r#"["allow_once","deny_once","ask_the_moon","deny_tool"]"#);
+    assert_eq!(
+        request.responses,
+        vec![
+            PermissionChoice::AllowOnce,
+            PermissionChoice::DenyOnce,
+            PermissionChoice::DenyTool
+        ]
+    );
+}
+
+#[test]
+fn always_and_deny_for_the_session_answer_for_the_whole_tool_when_the_kernel_offers_it() {
+    let request = permission_with(
+        r#"["deny_once","deny_session","allow_once","allow_session","deny_tool","allow_tool"]"#,
+    );
+    let widened = |choice| match request.widen(answer(choice)) {
+        UiResponse::Permission {
+            choice, rule_id, ..
+        } => (choice, rule_id),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        widened(PermissionChoice::AllowSession),
+        (PermissionChoice::AllowTool, None)
+    );
+    assert_eq!(
+        widened(PermissionChoice::DenySession),
+        (PermissionChoice::DenyTool, None)
+    );
+    assert_eq!(
+        widened(PermissionChoice::AllowOnce),
+        (PermissionChoice::AllowOnce, Some("rule-1".into()))
+    );
+    let encoded = request
+        .widen(answer(PermissionChoice::DenySession))
+        .encode()
+        .unwrap();
+    assert!(encoded.contains(r#""permission":"deny_tool""#), "{encoded}");
+    assert!(!encoded.contains("rule_id"), "{encoded}");
+}
+
+#[test]
+fn without_the_tool_tokens_the_session_answers_keep_their_rule() {
+    let request = permission_with(r#"["deny_once","deny_session","allow_once","allow_session"]"#);
+    assert_eq!(
+        request.widen(answer(PermissionChoice::AllowSession)),
+        answer(PermissionChoice::AllowSession)
+    );
+    assert_eq!(
+        request.widen(answer(PermissionChoice::DenySession)),
+        answer(PermissionChoice::DenySession)
+    );
 }

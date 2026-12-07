@@ -123,6 +123,8 @@ pub struct RunState {
     pub phase: String,
     pub turn: u32,
     pub tool_calls: u32,
+    #[serde(default)]
+    pub waiting_for: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -411,6 +413,19 @@ pub enum PermissionChoice {
     AllowSession,
     DenyOnce,
     DenySession,
+    AllowTool,
+    DenyTool,
+}
+
+fn known_choices<'de, D>(deserializer: D) -> Result<Vec<PermissionChoice>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let tokens: Vec<Value> = Deserialize::deserialize(deserializer)?;
+    Ok(tokens
+        .into_iter()
+        .filter_map(|token| serde_json::from_value(token).ok())
+        .collect())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -444,10 +459,43 @@ pub struct PermissionRequest {
     pub policy_generation: u64,
     #[serde(default)]
     pub arguments_json: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known_choices")]
     pub responses: Vec<PermissionChoice>,
     #[serde(default)]
     pub candidate: Option<PermissionCandidate>,
+}
+
+impl PermissionRequest {
+    pub fn widen(&self, response: UiResponse) -> UiResponse {
+        let UiResponse::Permission {
+            choice,
+            request_id,
+            policy_generation,
+            rule_id,
+        } = response
+        else {
+            return response;
+        };
+        let wider = match choice {
+            PermissionChoice::AllowSession => PermissionChoice::AllowTool,
+            PermissionChoice::DenySession => PermissionChoice::DenyTool,
+            other => other,
+        };
+        if wider != choice && self.responses.contains(&wider) {
+            return UiResponse::Permission {
+                choice: wider,
+                request_id,
+                policy_generation,
+                rule_id: None,
+            };
+        }
+        UiResponse::Permission {
+            choice,
+            request_id,
+            policy_generation,
+            rule_id,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

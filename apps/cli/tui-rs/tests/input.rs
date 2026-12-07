@@ -621,7 +621,7 @@ fn shell_output_text_reads_stdout_and_stderr_from_the_tool_result() {
 }
 
 #[test]
-fn shift_tab_cycles_default_and_accept_edits_while_idle_only() {
+fn shift_tab_cycles_default_and_accept_edits_during_a_reply_too() {
     let mut d = driver("user q\nassistant a\nend\n");
     d.event(key(KeyCode::BackTab));
     assert_eq!(d.state.info.permission_mode, "accept_edits");
@@ -636,8 +636,8 @@ fn shift_tab_cycles_default_and_accept_edits_while_idle_only() {
     d.advance(2);
     assert!(d.state.is_generating());
     d.event(key(KeyCode::BackTab));
-    assert_eq!(d.state.info.permission_mode, "default");
-    assert_eq!(d.kernel.modes.len(), 2);
+    assert_eq!(d.state.info.permission_mode, "accept_edits");
+    assert_eq!(d.kernel.modes.len(), 3);
     use metacodes_tui::app::next_permission_mode;
     assert_eq!(next_permission_mode("auto"), "default");
     assert_eq!(next_permission_mode("full_access"), "default");

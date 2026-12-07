@@ -211,11 +211,11 @@ impl PermissionDialog {
         let tool = &self.request.tool.name;
         match choice {
             PermissionChoice::AllowOnce => "Yes, once".to_string(),
-            PermissionChoice::AllowSession => {
+            PermissionChoice::AllowSession | PermissionChoice::AllowTool => {
                 format!("Yes, and allow {tool} in this project from now on")
             }
             PermissionChoice::DenyOnce => "No".to_string(),
-            PermissionChoice::DenySession => {
+            PermissionChoice::DenySession | PermissionChoice::DenyTool => {
                 format!("No, and deny {tool} for the rest of this session")
             }
         }
@@ -300,7 +300,10 @@ impl PermissionDialog {
             PermissionChoice::AllowSession | PermissionChoice::DenySession => {
                 self.request.candidate.as_ref().map(|c| c.rule_id.clone())
             }
-            PermissionChoice::AllowOnce | PermissionChoice::DenyOnce => None,
+            PermissionChoice::AllowOnce
+            | PermissionChoice::DenyOnce
+            | PermissionChoice::AllowTool
+            | PermissionChoice::DenyTool => None,
         };
         UiResponse::Permission {
             choice,
