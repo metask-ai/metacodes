@@ -17,6 +17,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from bench.harbor import command as cmd
@@ -241,6 +242,7 @@ FAKE_METACODES = textwrap.dedent(
       mkdir -p "$state/projects/p1/s1"
       echo '{"role":"assistant","blocks":[{"type":"text","text":"done"}]}' > "$state/projects/p1/s1/transcript.jsonl"
     fi
+    sleep "${FAKE_HOLD:-0}"
     echo '{"type":"result","stop_reason":"end_turn","turns":1,"tool_calls":0,"input_tokens":5,"output_tokens":2,"cost_usd":0,"text":"done"}'
     echo "diagnostic" >&2
     if [ -n "${FAKE_LINGER:-}" ]; then
@@ -350,6 +352,31 @@ class RunScriptTest(unittest.TestCase):
         done = self.run_script(extra_env={"FAKE_STATUS": "3"})
         self.assertEqual(done.returncode, 3)
         self.assertTrue((self.logs / cmd.TRANSCRIPT_FILENAME).is_file())
+
+    def test_the_transcript_reaches_the_log_mount_while_metacodes_runs(self):
+        with mock.patch.object(cmd, "TRANSCRIPT_MIRROR_SECONDS", 1):
+            script = cmd.run_command(
+                state_dir=str(self.tmp / "state"), instruction_path=str(self.instruction), flags=self.flags,
+                binary=str(self.binary), kg_bin="/opt/metacodes/vendor/tinykg/tinykg", logs_dir=str(self.logs),
+            )
+        env = {"PATH": os.environ.get("PATH", ""), "RECORD": str(self.record), "FAKE_HOLD": "8"}
+        run = subprocess.Popen([BASH, "-c", script], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(run.wait)
+        self.addCleanup(run.kill)
+        mirrored = self.logs / cmd.TRANSCRIPT_FILENAME
+        deadline = time.monotonic() + 6
+        while not mirrored.is_file() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertIsNone(run.poll())
+        self.assertIn('"done"', mirrored.read_text(encoding="utf-8"))
+
+    def test_the_mirror_leaves_no_partial_copy_behind(self):
+        with mock.patch.object(cmd, "TRANSCRIPT_MIRROR_SECONDS", 1):
+            done = self.run_script(extra_env={"FAKE_HOLD": "2"})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(sorted(path.name for path in self.logs.iterdir()), sorted([
+            cmd.OUTPUT_FILENAME, cmd.STDERR_FILENAME, cmd.TRANSCRIPT_FILENAME, cmd.SESSION_ID_FILENAME,
+        ]))
 
     def test_a_missing_transcript_fails_a_successful_run(self):
         done = self.run_script(extra_env={"FAKE_NO_TRANSCRIPT": "1"})
@@ -521,6 +548,46 @@ class TraceTest(unittest.TestCase):
     def test_output_without_a_result_event_is_a_killed_trial(self):
         self.write(cmd.OUTPUT_FILENAME, [{"type": "text", "text": "partial"}])
         self.assertEqual(cmd.load_trace(self.tmp)["result"]["stop_reason"], "killed_no_result")
+
+    def test_a_killed_trial_keeps_what_metacodes_wrote_before_it_stopped(self):
+        self.write(cmd.OUTPUT_FILENAME, [
+            {"type": "turn_begin", "turn": 1},
+            {"type": "usage", "input_tokens": 10, "output_tokens": 3, "cache_read_input_tokens": 4},
+            {"type": "tool_start", "id": "c1", "name": "Bash", "input": "{}"},
+            {"type": "turn_end", "turn": 1, "tool_calls": 1},
+            {"type": "turn_begin", "turn": 2},
+            {"type": "usage", "input_tokens": 20, "output_tokens": 5, "cache_read_input_tokens": 6},
+        ])
+        with (self.tmp / cmd.OUTPUT_FILENAME).open("a", encoding="utf-8") as stream:
+            stream.write('{"type":"text","te')
+        self.write(cmd.TRANSCRIPT_FILENAME, [
+            {"role": "user", "blocks": [{"type": "text", "text": "do it"}]},
+            {"role": "assistant", "blocks": [
+                {"type": "thinking", "thinking": "plan"},
+                {"type": "tool_use", "id": "c1", "name": "Bash", "input": {"command": "ls"}},
+            ]},
+            {"role": "user", "blocks": [{"type": "tool_result", "tool_use_id": "c1", "content": "a.txt"}]},
+        ])
+        with (self.tmp / cmd.TRANSCRIPT_FILENAME).open("a", encoding="utf-8") as transcript:
+            transcript.write('{"role":"assistant","blo')
+        trace = cmd.load_trace(self.tmp)
+        result = trace["result"]
+        self.assertEqual(result["stop_reason"], "killed_no_result")
+        self.assertEqual((result["turns"], result["tool_calls"]), (2, 1))
+        self.assertEqual((result["input_tokens"], result["output_tokens"], result["cache_read_input_tokens"]), (30, 8, 10))
+        steps = trace["steps"]
+        self.assertEqual([step["source"] for step in steps], ["user", "agent", "system"])
+        self.assertEqual([step["step_id"] for step in steps], [1, 2, 3])
+        self.assertEqual(steps[1]["reasoning_content"], "plan")
+        self.assertEqual(steps[1]["observations"][0]["content"], "a.txt")
+        self.assertTrue(steps[2]["extra"]["killed_no_result"])
+
+    def test_a_killed_trial_with_an_unreadable_transcript_keeps_its_counts(self):
+        self.write(cmd.OUTPUT_FILENAME, [{"type": "turn_begin", "turn": 1}])
+        self.write(cmd.TRANSCRIPT_FILENAME, [{"role": "tool", "blocks": []}])
+        trace = cmd.load_trace(self.tmp)
+        self.assertEqual(trace["result"]["turns"], 1)
+        self.assertEqual([step["source"] for step in trace["steps"]], ["system"])
 
     def test_two_result_events_are_a_defect(self):
         result = {
