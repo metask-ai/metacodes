@@ -80,12 +80,17 @@ pub fn applyProviderRoute(
     defer host.destroy();
     const registry = &host.registry;
 
+    const key_region = if (profile_name) |name|
+        (if (registry.find(name)) |profile| configuration.storedKeyRegion(allocator, config.*, profile) else null)
+    else
+        null;
     const outcome = startup.resolve(allocator, registry, .{
         .provider = profile_name,
         .channel = config.provider_channel,
         .offer_id = config.provider_offer,
         .model = if (config.model_explicit) config.model else null,
         .base_url = config.base_url,
+        .key_region = key_region,
     }) catch {
         std.debug.print("error: out of memory while resolving the provider route\n", .{});
         std.process.exit(2);

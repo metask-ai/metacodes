@@ -10,6 +10,19 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Fixed
+
+- **A key stored from a Global (or international) key page starts on that
+  region's endpoint.** `metacodes login --provider kimi` with the Global page
+  stored the key, but `metacodes --provider kimi` still sent it to
+  `api.moonshot.cn` and the key was refused. When the start uses the stored
+  key and nothing names a channel, the channel of the key page's region on the
+  default channel's wire is used (`global-openai`, `api.moonshot.ai`). The
+  same holds for every provider whose key pages carry a region: `kimi-code`,
+  `minimax`, `qwen` and `zai-coding-plan`. `--channel`, a preset's channel,
+  `--offer`, `--base-url` and a key variable still decide
+  ([doc/PROVIDERS.md](doc/PROVIDERS.md), #1250).
+
 ## 0.17.0 — 2026-12-07
 
 ### Added

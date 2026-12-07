@@ -35,6 +35,7 @@ pub const StartupRequest = struct {
     model: ?[]const u8 = null,
     /// Explicit `--base-url`; validated against the profile/route policy.
     base_url: ?[]const u8 = null,
+    key_region: ?[]const u8 = null,
 };
 
 pub const StartupRoute = struct {
@@ -199,6 +200,7 @@ pub fn resolve(
     };
     const profile = registry.find(provider_name) orelse
         return .{ .failure = .{ .unknown_provider = provider_name } };
+    const default_channel = profile.defaultChannelIn(if (request.channel == null and request.base_url == null) request.key_region else null);
 
     var channel_filter: ?Slug = null;
     if (request.channel) |name| {
@@ -283,12 +285,12 @@ pub fn resolve(
             // model already follow. Only a choice the default channel cannot
             // settle (two wires there) is still reported instead of guessed.
             if (channel_filter == null) {
-                if (onDefaultChannel(&catalog, profile, model)) |chosen| return ownOrFail(allocator, &catalog, profile, chosen, false);
+                if (onDefaultChannel(&catalog, default_channel, model)) |chosen| return ownOrFail(allocator, &catalog, profile, chosen, false);
             }
             return .{ .failure = .{ .ambiguous_model = ambiguity } };
         }
         // Unlisted model: keep the user's exact string on a declared channel.
-        const base = try defaultOffer(&catalog, profile, channel_filter) orelse
+        const base = try defaultOffer(&catalog, default_channel, channel_filter) orelse
             return .{ .failure = .no_route };
         const owned = try ownOrFail(allocator, &catalog, profile, base, true);
         if (owned == .failure) return owned;
@@ -304,7 +306,7 @@ pub fn resolve(
         return .{ .route = route };
     }
 
-    const base = try defaultOffer(&catalog, profile, channel_filter) orelse
+    const base = try defaultOffer(&catalog, default_channel, channel_filter) orelse
         return .{ .failure = .no_route };
     return ownOrFail(allocator, &catalog, profile, base, false);
 }
@@ -384,10 +386,10 @@ fn ownOrFail(
 /// that channel has none or several (a wire choice).
 fn onDefaultChannel(
     catalog: *const registry_mod.OfferCatalog,
-    profile: *const profile_mod.ProviderProfile,
+    default_channel: ?profile_mod.ChannelDescriptor,
     model: []const u8,
 ) ?*const offer_mod.ModelOffer {
-    const default = profile.defaultChannel() orelse return null;
+    const default = default_channel orelse return null;
     var found: ?*const offer_mod.ModelOffer = null;
     for (catalog.items()) |*candidate| {
         if (!candidate.channel_id.eql(default.id)) continue;
@@ -438,11 +440,11 @@ fn overrideRefusal(
 
 fn defaultOffer(
     catalog: *const registry_mod.OfferCatalog,
-    profile: *const profile_mod.ProviderProfile,
+    default_channel: ?profile_mod.ChannelDescriptor,
     channel_filter: ?Slug,
 ) ResolveError!?*const offer_mod.ModelOffer {
     const wanted = channel_filter orelse
-        (if (profile.defaultChannel()) |descriptor| descriptor.id else null);
+        (if (default_channel) |descriptor| descriptor.id else null);
     if (wanted) |id| {
         for (catalog.items()) |*candidate| {
             if (candidate.channel_id.eql(id)) return candidate;

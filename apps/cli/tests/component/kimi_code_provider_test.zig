@@ -57,6 +57,11 @@ const cleared_variables = [_][*:0]const u8{
     "KIMI_CODE_API_KEY",
     "KIMI_API_KEY",
     "MOONSHOT_API_KEY",
+    "MINIMAX_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "ZAI_API_KEY",
+    "GLM_API_KEY",
+    "Z_AI_API_KEY",
     "METASK_API_KEY",
     "METASK_GATEWAY_URL",
     "METACODES_PROVIDER",
@@ -231,6 +236,73 @@ test "L2 Kimi Code: KIMI_CODE_API_KEY reaches the subscription's Responses endpo
     defer platform_route.deinit();
     try std.testing.expectError(error.MissingCredentials, case.secretFor("kimi"));
     try std.testing.expectEqual(@as(usize, 0), platform.requestCount());
+}
+
+fn startRoute(case: *Case, argv: []const [*:0]const u8, provider: []const u8) !core.types_mod.Config {
+    var config = try case.config(argv);
+    cc.applyProviderRoute(&config, case.arena.allocator(), provider);
+    return config;
+}
+
+fn storeKey(case: *Case, provider: []const u8, secret: []const u8, page: []const u8) !void {
+    var registry = try core.provider_registry.ProviderRegistry.initWithBuiltins(std.testing.allocator);
+    defer registry.deinit();
+    const profile = registry.find(provider) orelse return error.UnknownProvider;
+    try core.provider_api_key_store.save(case.arena.allocator(), case.root, profile.id, profile.api_key_setup.?.kind, secret, page, 1_793_000_000);
+}
+
+test "L2 #1250 a Kimi key stored from the Global page starts --provider kimi on api.moonshot.ai, one from the China page on api.moonshot.cn, and --channel or a key variable still decides" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const plain = [_][*:0]const u8{ "metacodes", "--provider", "kimi" };
+
+    try storeKey(&case, "kimi", "sk-moonshot-global", "global");
+    const global = try startRoute(&case, &plain, "kimi");
+    try std.testing.expectEqualStrings("https://api.moonshot.ai/v1/chat/completions", global.base_url.?);
+    try std.testing.expect(global.resolved_channel_id.?.eqlText("global-openai"));
+    const global_secret = try case.secretFor("kimi");
+    defer std.testing.allocator.free(global_secret);
+    try std.testing.expectEqualStrings("sk-moonshot-global", global_secret);
+
+    const with_model = [_][*:0]const u8{ "metacodes", "--provider", "kimi", "--model", "kimi-k3" };
+    const modelled = try startRoute(&case, &with_model, "kimi");
+    try std.testing.expectEqualStrings("https://api.moonshot.ai/v1/chat/completions", modelled.base_url.?);
+    try std.testing.expectEqualStrings("kimi-k3", modelled.model);
+
+    const pinned = [_][*:0]const u8{ "metacodes", "--provider", "kimi", "--channel", "cn-openai" };
+    try std.testing.expectEqualStrings("https://api.moonshot.cn/v1/chat/completions", (try startRoute(&case, &pinned, "kimi")).base_url.?);
+    const anthropic = [_][*:0]const u8{ "metacodes", "--provider", "kimi", "--channel", "cn-anthropic" };
+    try std.testing.expectEqualStrings("https://api.moonshot.cn/anthropic/v1/messages", (try startRoute(&case, &anthropic, "kimi")).base_url.?);
+
+    try case.setEnv("MOONSHOT_API_KEY", "sk-moonshot-from-environment");
+    try std.testing.expectEqualStrings("https://api.moonshot.cn/v1/chat/completions", (try startRoute(&case, &plain, "kimi")).base_url.?);
+    try case.setEnv("MOONSHOT_API_KEY", null);
+
+    try storeKey(&case, "kimi", "sk-moonshot-china", "cn");
+    const china = try startRoute(&case, &plain, "kimi");
+    try std.testing.expectEqualStrings("https://api.moonshot.cn/v1/chat/completions", china.base_url.?);
+    try std.testing.expect(china.resolved_channel_id.?.eqlText("cn-openai"));
+}
+
+test "L2 #1250 a stored key's region picks the regional channel on the default wire for every provider whose key pages carry one" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const Expect = struct { provider: [:0]const u8, page: []const u8, channel: []const u8 };
+    const cases = [_]Expect{
+        .{ .provider = "kimi-code", .page = "global", .channel = "global-responses" },
+        .{ .provider = "minimax", .page = "global", .channel = "global-openai" },
+        .{ .provider = "qwen", .page = "intl", .channel = "intl-openai" },
+        .{ .provider = "zai-coding-plan", .page = "global-personal", .channel = "global-anthropic" },
+        .{ .provider = "zai-coding-plan", .page = "cn-team", .channel = "cn-anthropic" },
+    };
+    for (cases) |expected| {
+        try storeKey(&case, expected.provider, "sk-regional-test", expected.page);
+        const argv = [_][*:0]const u8{ "metacodes", "--provider", expected.provider.ptr };
+        const config = try startRoute(&case, &argv, expected.provider);
+        try std.testing.expectEqualStrings(expected.channel, config.resolved_channel_id.?.slice());
+    }
 }
 
 test "L2 Kimi Code: KIMI_API_KEY belongs to Kimi Code, and the Moonshot platform no longer reads it" {

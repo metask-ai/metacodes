@@ -371,6 +371,27 @@ pub fn resolveProfileCredential(
     return .{ .secret = try allocator.dupe(u8, resolved.secret), .origin = origin };
 }
 
+pub fn storedKeyRegion(
+    allocator: std.mem.Allocator,
+    config: types.Config,
+    profile: *const provider_profile.ProviderProfile,
+) ?[]const u8 {
+    var stored_key = (provider_api_key_store.load(allocator, config.state_root, profile.id) catch return null) orelse return null;
+    defer stored_key.deinit();
+    const region = profile.keyRegion(stored_key.page) orelse return null;
+    var reference_buffer: [provider_ids.MAX_SLUG_LEN]u8 = undefined;
+    const resolved = provider_credential.resolve(.{
+        .provider_id = profile.id,
+        .accepted_kinds = profile.accepted_credential_kinds,
+        .env_aliases = profile.env_aliases,
+        .cli_api_key = config.api_key,
+        .stored_api_key = stored_key.entry(),
+        .env = provider_credential.EnvLookup.process(),
+        .env_fallback = config.credential_env_fallback orelse provider_credential.EnvLookup.empty(),
+    }, &reference_buffer) catch return null;
+    return if (resolved.ref.source == .stored) region else null;
+}
+
 /// `command` is the command the user ran (`invokedCommand`); `local_path`
 /// this install's `<state root>/.env` ("" when it has no state root).
 fn printProviderCredentialHelp(

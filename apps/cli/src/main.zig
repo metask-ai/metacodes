@@ -24,6 +24,7 @@ pub const storedDefaultOn = startup.storedDefaultOn;
 const providerDisplayName = routing.providerDisplayName;
 const nonEmptyEnv = routing.nonEmptyEnv;
 pub const applyStartupOutcome = routing.applyStartupOutcome;
+pub const applyProviderRoute = routing.applyProviderRoute;
 pub const inferProviderKind = routing.inferProviderKind;
 const invokedCommand = startup.invokedCommand;
 pub const TeammateHost = startup.TeammateHost;
