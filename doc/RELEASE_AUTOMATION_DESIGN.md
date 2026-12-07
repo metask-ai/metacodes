@@ -519,8 +519,8 @@ eleven packages, platform packages first:
 | `@metask-labs/metacodes` | `bin/metacodes.js`, which runs the platform package's `unit/bin/metacodes` and passes its exit status through | main project |
 
 npm installs only the platform package whose `os` and `cpu` match, so a user
-downloads one platform. The Node binding has no Windows build
-(`sdk/node/scripts/build.js`), so `@metask-labs/agentcore` has none either.
+downloads one platform. The release does not package the Node binding for
+Windows yet, so `@metask-labs/agentcore` has no Windows package either.
 
 `npm-stage` runs on every release run, dry runs and the nightly schedule
 included: it stages and packs the packages from the `archives-*` artifacts and

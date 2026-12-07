@@ -12,6 +12,13 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **The Node SDK builds and runs on Windows x64.** The addon's library
+  loading, locks and Run threads go through `sdk/node/src/platform.h`
+  (`LoadLibraryExW`, SRW locks and `_beginthreadex` on Windows, `dlopen` and
+  pthreads elsewhere), and on Windows `sdk/node/scripts/build.js` binds the
+  Node-API functions from the host process at load time instead of linking
+  `node.lib`. `SDK bindings (Windows)` builds the addon and runs the Node
+  end-to-end suite ([sdk/node/README.md](sdk/node/README.md#status)).
 - **Bench names what went wrong in each trial and prints compact trace
   cards.** Every trial gets symptoms such as 首轮生成过长 (the first reply
   generated for minutes), 最后无动作结束, 改完未验证, 缺依赖 and 没有留下轨迹,

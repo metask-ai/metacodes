@@ -343,8 +343,8 @@ models. This repository is that engine, released under the MIT license.
 
 We want contributors, and the most useful work right now is:
 
-- **Bindings.** A Go binding, the Windows port of the Node addon, publishing
-  the Python and Node packages, and a 30-line "hello agent" in C.
+- **Bindings.** A Go binding, Windows packages for the Node addon,
+  publishing the Python package, and a 30-line "hello agent" in C.
 - **Quality.** Closing the WorkBuddy Security gap, and offline regression
   fixtures for real failures.
 - **Memory research.** A Markdown-memory or vector-RAG comparison arm against
