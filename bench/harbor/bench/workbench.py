@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from bench.harbor import suites
 from bench.harbor.command import HARNESSES, harness_view
 from bench.harbor.suites import leaderboards
-from bench.harbor.bench import builds, data, executors, monitor, prices, results
+from bench.harbor.bench import builds, data, datasets, executors, monitor, prices, results
 from bench.harbor.bench.harness_versions import HarnessVersions
 from bench.harbor.bench.profiles import (
     ITEM_DONE,
@@ -799,6 +799,7 @@ class Workbench:
         self.setups = SetupManager(manager.config_path) if manager else None
         self.logins = LoginManager(manager.config_path) if manager else None
         self.builds = builds.BuildManager(manager.config_path) if manager else None
+        self.datasets = datasets.DatasetManager(manager.config_path) if manager else None
         self.monitors = monitor.Monitor() if manager else None
         self.harness_releases = HarnessVersions() if manager else None
         if manager is not None:
@@ -1818,6 +1819,24 @@ class Workbench:
         if not self.manager:
             raise ValueError(READ_ONLY)
         return self.builds.cancel()
+
+    def dataset_status(self, suite_id=None) -> Dict[str, Any]:
+        if not self.manager:
+            raise ValueError(READ_ONLY)
+        if suite_id is not None:
+            suite = suites.get(suite_id)
+            return {"suite": suite.id, "dataset": self.datasets.latest(suite.id)}
+        return {"datasets": self.datasets.all_latest()}
+
+    def prepare_dataset(self, request) -> Dict[str, Any]:
+        if not self.manager:
+            raise ValueError(READ_ONLY)
+        return self.datasets.start(request, runtime_env(), str(RUNTIME_ROOT))
+
+    def configure_dataset(self, request) -> Dict[str, Any]:
+        if not self.manager:
+            raise ValueError(READ_ONLY)
+        return self.datasets.configure(request)
 
     def start_login(self) -> Dict[str, Any]:
         if not self.manager:

@@ -240,28 +240,8 @@ def print_suites(value):
 
 
 def prepare_suite(args, root, config, cfg):
-    """Run a harbor-local suite's adapter here, on the execution machine."""
-    suite = suites.get(args.suite)
-    if suite.runner != suites.HARBOR_LOCAL:
-        raise ValueError(suite.name + " 不需要准备数据集")
-    module = suites.adapter_module(suite)
-    if module is None:
-        raise ValueError(suite.name + " 适配器尚未接入")
-    dest = root / "datasets" / suite.id
-    import inspect
-    try:
-        takes_ctx = "ctx" in inspect.signature(module.prepare).parameters
-    except (TypeError, ValueError):
-        takes_ctx = False
-    # Adapters that need the workbench settings (mirrors, options) or its
-    # state root (source checkouts) take the suite Context as `ctx`.
-    produced = Path(module.prepare(dest, ctx=suites.Context(cfg, root)) if takes_ctx
-                    else module.prepare(dest)).resolve()
-    if produced != dest.resolve():
-        cfg.setdefault("datasets", {})[suite.id] = str(produced)
-        atomic_json(config, cfg)
-    tasks = suites.local_tasks(produced)
-    return {"suite": suite.id, "dataset": str(produced), "task_count": len(tasks)}
+    from bench.harbor.bench import datasets
+    return datasets.prepare_suite(args.suite, root, config_path=config, cfg=cfg)
 
 
 def pull_images(args, root, cfg):

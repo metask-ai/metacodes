@@ -347,6 +347,16 @@ footer{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;font-s
 
 .run-dialog .run-form,.run-dialog .field{grid-template-columns:minmax(0,1fr)}
 .run-dialog fieldset{min-width:0}
+.dataset-setup{border:1px solid var(--border);border-radius:6px;padding:12px 14px;background:var(--ground);display:grid;gap:10px;min-width:0}
+.dataset-manage{border:1px solid var(--border);border-radius:6px;padding:8px 12px;margin-top:8px;background:var(--ground);min-width:0}
+.dataset-manage summary{cursor:pointer;font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.dataset-manage-body{display:grid;gap:10px;margin-top:10px;min-width:0}
+.dataset-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;min-width:0}
+.dataset-row input[type=text],.dataset-row input[type=password]{flex:1 1 220px;min-width:0;max-width:100%;background:var(--surface);color:var(--text);border:1px solid var(--control);border-radius:5px;padding:6px 10px;font:inherit;font-size:12px}
+.dataset-meta{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.dataset-job{display:grid;gap:6px;font-size:12px;min-width:0}
+.dataset-job-head{display:flex;flex-wrap:wrap;gap:8px;align-items:baseline}
+.dataset-log{border-bottom:0;padding:4px 0 0}
 .run-dialog .check{flex-wrap:wrap;overflow-wrap:anywhere}
 
 .pos{color:var(--positive)}.neg{color:var(--negative)}.warn{color:var(--warning)}.acc{color:var(--accent)}

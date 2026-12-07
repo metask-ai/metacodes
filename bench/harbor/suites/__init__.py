@@ -680,6 +680,36 @@ def label(suite_id) -> Dict[str, object]:
     }
 
 
+def dataset_info(suite: Suite, ctx: Context) -> Optional[dict]:
+    if suite.runner != HARBOR_LOCAL:
+        return None
+    configured = (ctx.cfg.get("datasets") or {}).get(suite.id)
+    default_dir = ctx.root / "datasets" / suite.id
+    info: dict = {
+        "path": str(ctx.dataset_dir(suite)),
+        "default_path": str(default_dir),
+        "configured": bool(configured),
+        "custom_path": str(configured) if configured else None,
+        "mode": "local" if suite.id == "coding-injection" else "download",
+    }
+    if suite.id == "livemath":
+        from bench.harbor.adapters import _common as adapter_common
+        has_token = bool(
+            ctx.env.get("HF_TOKEN")
+            or ctx.env.get("HUGGING_FACE_HUB_TOKEN")
+            or adapter_common.huggingface_token()
+        )
+        info["requires_hf_token"] = True
+        info["hf_token_configured"] = has_token
+        info["terms_url"] = "https://huggingface.co/datasets/opencompass/LiveMathBench"
+    if suite.id == "gaia2-cli":
+        info["supports_hf_endpoint"] = True
+        endpoint = (ctx.env.get("HF_ENDPOINT") or "").strip()
+        if endpoint:
+            info["hf_endpoint"] = endpoint
+    return info
+
+
 def public(suite: Suite, ctx: Context, common_reasons=()) -> dict:
     suite = resolved(suite)
     reasons = list(common_reasons) + readiness(suite, ctx)
@@ -699,7 +729,8 @@ def public(suite: Suite, ctx: Context, common_reasons=()) -> dict:
             "legacy": suite.legacy, "metrics": list(suite.metrics),
             "judge": shown_judge,
             "description": suite.description, "runner": suite.runner,
-            "dataset": suite.dataset or None, "task_count": count,
+            "dataset": suite.dataset or None, "dataset_config": dataset_info(suite, ctx),
+            "task_count": count,
             "default_tasks": list(suite.default_tasks), "max_tasks": suite.max_tasks,
             "max_concurrency": suite.max_concurrency, "arch": suite.arch or None,
             "available": suite.runner != HARBOR_LOCAL or adapter_module(suite) is not None,
