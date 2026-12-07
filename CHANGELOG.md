@@ -163,6 +163,11 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **`/login kimi` says what to do when the Global key page is blocked
+  (#1028).** platform.kimi.ai answers its sign-in page with Cloudflare's
+  "Sorry, you have been blocked" for some networks, and nothing told the user
+  how to continue. The key setup note now does: create the key from another
+  network or browser and paste it, or set `MOONSHOT_API_KEY`.
 - **Bench keeps the trajectory of a metacodes trial killed on timeout.** The
   session transcript is copied to the log mount every 5 seconds while
   metacodes runs, so a trial Harbor stops at its time limit shows the steps,
@@ -170,11 +175,6 @@ status, compatibility boundaries, and entry points are defined by
   come from the events already streamed. Before, such a trial showed a single
   marker step with one turn and no tool calls
   ([bench/harbor/README.md](bench/harbor/README.md)).
-- **`/login kimi` says what to do when the Global key page is blocked
-  (#1028).** platform.kimi.ai answers its sign-in page with Cloudflare's
-  "Sorry, you have been blocked" for some networks, and nothing told the user
-  how to continue. The key setup note now does: create the key from another
-  network or browser and paste it, or set `MOONSHOT_API_KEY`.
 
 ## 0.16.0 — 2026-12-05
 
