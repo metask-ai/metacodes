@@ -330,6 +330,8 @@ function isMultiAttempt(s) {
 }
 function uncleanPassCount(s) {
   if (!s || s.clean_passed === null || s.clean_passed === undefined) return 0;
+  if (s.clean_valid === null || s.clean_valid === undefined) return 0;
+  if (s.valid === null || s.valid === undefined || s.clean_valid !== s.valid) return 0;
   return Math.max(0, (s.counts?.pass || 0) - s.clean_passed);
 }
 function invalidRate(s) {
@@ -351,20 +353,20 @@ function outcomeLegendStrip(rightNote) {
     rightNote ? h('span', { class: 'faint', text: rightNote }) : null);
 }
 function profileSliceSummary(p, model) {
-  if (model && model !== '__none__' && Array.isArray(p.by_model)) {
-    const found = p.by_model.find((m) => m.model === model);
-    if (found?.summary) return found.summary;
+  if (!model || model === 'all' || model === '__none__') return p.summary || {};
+  if (Array.isArray(p.by_model)) {
+    return p.by_model.find((m) => m.model === model)?.summary || {};
   }
-  return p.summary || {};
+  return (p.models || []).length === 1 && p.models[0] === model ? (p.summary || {}) : {};
 }
 function profileSuiteSlice(p, suiteId, model) {
   const entry = (p.by_suite || []).find((e) => e.suite === suiteId);
   if (!entry) return null;
   if (!model || model === 'all' || model === '__none__') return entry.summary || null;
-  if (Array.isArray(entry.by_model) && entry.by_model.length) {
+  if (Array.isArray(entry.by_model)) {
     return entry.by_model.find((m) => m.model === model)?.summary || null;
   }
-  return (p.models || []).includes(model) ? (entry.summary || null) : null;
+  return (p.models || []).length === 1 && p.models[0] === model ? (entry.summary || null) : null;
 }
 function suiteRateHeadline(score) {
   const hasData = Boolean(score && (score.trials > 0 || score.one_shot_pass_rate != null || score.first_pass_rate != null));
@@ -1262,6 +1264,7 @@ async function renderOverview() {
                   outcomeBar(s.counts || {}, s.trials || 0));
               })()];
 
+          const hasSliceData = s.trials != null;
           const invCls = invRatio >= 0.25 ? 'neg' : invRatio >= 0.15 ? 'warn' : null;
           const waste = s.non_pass_cost_share;
           const wasteCls = waste != null ? (waste >= 0.6 ? 'neg' : waste >= 0.4 ? 'warn' : null) : null;
@@ -1269,7 +1272,10 @@ async function renderOverview() {
           const costMain = s.cost_per_pass != null ? usd(s.cost_per_pass) : usd(s.cost_per_task);
           const costSub = waste != null
             ? `浪费 ${pct(waste)}`
-            : s.cost_per_task != null ? `每题 ${usd(s.cost_per_task)}` : `${groupedItems(p).length} 作业`;
+            : s.cost_per_task != null ? `每题 ${usd(s.cost_per_task)}` : (hasSliceData ? `${groupedItems(p).length} 作业` : '暂无结果');
+          const costTitle = hasSliceData && (p.models || []).length <= 1
+            ? (costsTooltip(p.costs_by_schedule, 'cost_per_pass') || costsTooltip(p.costs_by_schedule, 'cost_per_task'))
+            : null;
 
           return h('tr', {
             class: 'link ov-row' + (checked ? ' selected' : ''),
@@ -1285,9 +1291,9 @@ async function renderOverview() {
               h('div', { class: 'ov-tags' }, ...tagChildren)),
             ...suiteCells,
             h('td', { class: 'num ov-metric-cell' },
-              h('span', { class: 'ov-metric-main' + (invCls ? ' ' + invCls : ''), text: invCount > 0 ? `${pct(invRatio)} (${int(invCount)}/${int(s.trials || 0)})` : '0' }),
-              h('span', { class: 'ov-metric-sub', text: s.provider_invalid_trials ? `Provider 侧 ${int(s.provider_invalid_trials)}` : `有效 ${int(s.valid ?? s.first_valid ?? 0)}` })),
-            h('td', { class: 'num ov-metric-cell', title: costsTooltip(p.costs_by_schedule, 'cost_per_pass') || costsTooltip(p.costs_by_schedule, 'cost_per_task') },
+              h('span', { class: 'ov-metric-main' + (invCls ? ' ' + invCls : ''), text: !hasSliceData ? '—' : invCount > 0 ? `${pct(invRatio)} (${int(invCount)}/${int(s.trials || 0)})` : '0' }),
+              h('span', { class: 'ov-metric-sub', text: !hasSliceData ? '暂无结果' : s.provider_invalid_trials ? `Provider 侧 ${int(s.provider_invalid_trials)}` : `有效 ${int(s.valid ?? s.first_valid ?? 0)}` })),
+            h('td', { class: 'num ov-metric-cell', title: costTitle },
               h('span', { class: 'ov-metric-main', text: costMain }),
               h('span', { class: 'ov-metric-sub' + (wasteCls ? ' ' + wasteCls : ''), text: costSub })),
             h('td', { class: 'num ov-metric-cell' },
@@ -1458,13 +1464,14 @@ async function renderProfile(id) {
       const mid = state.profileModel || 'all';
       if (sid !== 'all') {
         const entry = (b.by_suite || []).find((e) => e.suite === sid);
-        if (entry) {
-          if (mid === 'all') return entry.summary || s;
-          return entry.by_model?.find((m) => m.model === mid)?.summary || {};
-        }
+        if (!entry) return {};
+        if (mid === 'all') return entry.summary || {};
+        if (Array.isArray(entry.by_model)) return entry.by_model.find((m) => m.model === mid)?.summary || {};
+        return (b.models || []).length === 1 && b.models[0] === mid ? (entry.summary || {}) : {};
       }
       if (mid !== 'all') {
-        return (b.by_model || []).find((m) => m.model === mid)?.summary || s;
+        if (Array.isArray(b.by_model)) return b.by_model.find((m) => m.model === mid)?.summary || {};
+        return (b.models || []).length === 1 && b.models[0] === mid ? (s || {}) : {};
       }
       return s;
     })();
@@ -1473,9 +1480,7 @@ async function renderProfile(id) {
       .filter((entry) => (state.profileSuite || 'all') === 'all' || entry.suite === state.profileSuite)
       .map((entry) => ({
         ...entry,
-        score: ((state.profileModel || 'all') === 'all'
-          ? entry.summary
-          : entry.by_model?.find((m) => m.model === state.profileModel)?.summary) || {},
+        score: profileSuiteSlice(b, entry.suite, state.profileModel) || {},
       }));
 
     const chips = suitesPresent.length > 1 ? h('div', { class: 'chips', role: 'group', 'aria-label': '按评测集筛选' },
@@ -1523,7 +1528,12 @@ async function renderProfile(id) {
           wasteRatio != null ? `未通过浪费 ${pct(wasteRatio)}` : null,
           scopedSummary.cost_per_task != null ? `每题 ${usd(scopedSummary.cost_per_task)}` : null,
         ].filter(Boolean).join(' · '),
-        { valCls: wasteCls, title: costsTooltip(b.costs_by_schedule, 'cost_per_pass') || costsTooltip(b.costs_by_schedule, 'cost_per_task') },
+        {
+          valCls: wasteCls,
+          title: (state.profileSuite || 'all') === 'all' && ((state.profileModel || 'all') === 'all' || (b.models || []).length <= 1)
+            ? (costsTooltip(b.costs_by_schedule, 'cost_per_pass') || costsTooltip(b.costs_by_schedule, 'cost_per_task'))
+            : null,
+        },
       ),
       scopedSummary.turns_per_pass_p50 != null
         ? ribbonKpi(

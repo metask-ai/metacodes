@@ -2629,6 +2629,132 @@ ctx.api = async () => cur;
         self.assertEqual(len(result["okRadarCards"]), 1)
         self.assertIn("非干净通过", result["okRadarCards"][0])
 
+    def test_pending_model_slice_does_not_leak_other_models_in_overview_or_profile(self):
+        result = self._run_js("""
+const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+const modelASummary = {
+  counts: { pass: 2, partial: 0, fail: 2, timeout: 0, invalid: 6, running: 0 },
+  trials: 10, valid: 4, one_shot_pass_rate: 0.5, mean_reward: 0.5,
+  first_passed: 2, first_valid: 4, first_pass_rate: 0.5,
+  cost_per_task: 4.0, cost_per_pass: 8.0, non_pass_cost_share: 0.75,
+  tps: 44.0, ttft_p50_ms: 1200, ttft_p95_ms: 11000,
+  provider_invalid_trials: 5, invalid_causes: { rate_limit: 5, env_crash: 1 },
+  requests: 40, profiled_requests: 40, request_service_error_rate: 0.05,
+};
+const profileRow = {
+  id: 'prof-mixed', name: 'mixed-run', status: 'running', can_run: false,
+  created_at: '2026-12-07T01:00:00Z', last_run_at: '2026-12-07T02:00:00Z',
+  profile_version_label: 'v0.12.0', features: [],
+  models: ['model-a', 'model-b'],
+  summary: modelASummary,
+  by_model: [{ model: 'model-a', tasks: 1, summary: modelASummary }],
+  by_suite: [
+    {
+      suite: 'tb', suite_name: 'TB 2.1', summary: modelASummary,
+      by_model: [{ model: 'model-a', summary: modelASummary }],
+    },
+    {
+      suite: 'sw', suite_name: 'SWE', summary: modelASummary,
+      by_model: [],
+    },
+  ],
+  items: [
+    { id: 'i1', suite: 'tb', model: 'model-a', status: 'finished' },
+    { id: 'i2', suite: 'tb', model: 'model-b', status: 'running' },
+  ],
+  tasks: [
+    { suite: 'tb', suite_name: 'TB 2.1', model: 'model-a', task: 't1', job: 'j1', first_status: 'pass', passed: 1, valid: 1, mean_reward: 1, attempts: [{ attempt_number: 1, trial: 't1__1', status: 'pass' }] },
+    { suite: 'tb', suite_name: 'TB 2.1', model: 'model-b', task: 't2', job: 'j2', first_status: 'running', passed: 0, valid: 0, mean_reward: null, attempts: [{ attempt_number: 1, trial: 't2__1', status: 'running' }] },
+  ],
+};
+let mode = 'overview';
+ctx.api = async () => mode === 'overview' ? { jobs: [], runs: [], profiles: [profileRow] } : profileRow;
+(async () => {
+  const ovRoot = await vm.runInContext('renderOverview', ctx)();
+  const groups = () => walk(ovRoot).filter((n) => n.className === 'ov-model-group').map((g) => ({
+    model: g.attrs['data-model'],
+    rows: walk(g).filter((n) => (n.className || '').includes('ov-row')).map((r) => r.textContent),
+  }));
+  const ovAll = groups();
+  walk(ovRoot).find((n) => n.tagName === 'button' && (n.className || '').includes('diag') && n.textContent.startsWith('无效 > 20%')).dispatch('click');
+  const ovInv = groups();
+  walk(ovRoot).find((n) => n.tagName === 'button' && (n.className || '').includes('diag') && n.textContent.startsWith('浪费 > 50%')).dispatch('click');
+  const ovWaste = groups();
+  walk(ovRoot).find((n) => n.tagName === 'button' && (n.className || '').includes('diag') && n.textContent.startsWith('TTFT P95')).dispatch('click');
+  const ovTtft = groups();
+  const emptySuiteSlice = vm.runInContext('profileSuiteSlice', ctx)(profileRow, 'sw', 'model-b');
+
+  mode = 'profile';
+  const profRoot = await vm.runInContext('renderProfile', ctx)('prof-mixed');
+  const modelBChip = walk(profRoot).find((n) => n.tagName === 'button' && n.className === 'chip' && n.textContent === 'model-b');
+  modelBChip.dispatch('click');
+  const profBanner = walk(profRoot).find((n) => n.className === 'profile-banner').textContent;
+  const profRadars = walk(profRoot).filter((n) => (n.className || '').split(' ').includes('radar-card')).map((n) => n.textContent);
+  console.log(JSON.stringify({ ovAll, ovInv, ovWaste, ovTtft, emptySuiteSlice, profBanner, profRadars }));
+})();
+""")
+        self.assertEqual([g["model"] for g in result["ovAll"]], ["model-a", "model-b"])
+        row_a = result["ovAll"][0]["rows"][0]
+        row_b = result["ovAll"][1]["rows"][0]
+        self.assertIn("50%", row_a)
+        self.assertIn("$8.00", row_a)
+        self.assertNotIn("50%", row_b)
+        self.assertNotIn("$8.00", row_b)
+        self.assertNotIn("44.0 tok/s", row_b)
+        self.assertIn("暂无结果", row_b)
+        self.assertEqual([g["model"] for g in result["ovInv"]], ["model-a"])
+        self.assertEqual([g["model"] for g in result["ovWaste"]], ["model-a"])
+        self.assertEqual([g["model"] for g in result["ovTtft"]], ["model-a"])
+        self.assertIsNone(result["emptySuiteSlice"])
+        self.assertNotIn("50%", result["profBanner"])
+        self.assertNotIn("$8.00", result["profBanner"])
+        self.assertNotIn("44.0 tok/s", result["profBanner"])
+        self.assertEqual(result["profRadars"], [])
+
+    def test_unclean_pass_count_requires_complete_clean_valid_coverage(self):
+        result = self._run_js("""
+const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+const mixedLegacySummary = {
+  counts: { pass: 10, partial: 0, fail: 10, timeout: 0, invalid: 0, running: 0 },
+  trials: 20, valid: 20, one_shot_pass_rate: 0.5, mean_reward: 0.5,
+  clean_passed: 5, clean_valid: 10, clean_completion_rate: 0.5,
+  cost_per_task: 1.0, cost_per_pass: 2.0, non_pass_cost_share: 0.2,
+  tool_error_top: [], tps: 50.0, ttft_ms: 800, ttft_p50_ms: 700, ttft_p95_ms: 1500,
+  requests: 20, profiled_requests: 20, request_service_error_rate: 0,
+};
+const completeCoverageSummary = {
+  ...mixedLegacySummary,
+  clean_passed: 7, clean_valid: 20, clean_completion_rate: 7 / 20,
+};
+const profile = {
+  id: 'prof-mixed-clean', name: 'mixed-clean', status: 'finished', can_run: false,
+  created_at: '2026-12-07T01:00:00Z', last_run_at: '2026-12-07T02:00:00Z',
+  profile_version_label: 'v0.12.0', features: [], models: ['model-a'],
+  summary: mixedLegacySummary,
+  by_suite: [{ suite: 'tb', suite_name: 'TB 2.1', summary: mixedLegacySummary, by_model: [{ model: 'model-a', summary: mixedLegacySummary }] }],
+  by_model: [{ model: 'model-a', tasks: 1, summary: mixedLegacySummary }],
+  items: [],
+  tasks: [
+    { suite: 'tb', suite_name: 'TB 2.1', model: 'model-a', task: 't1', job: 'j1', first_status: 'pass', passed: 1, valid: 1, mean_reward: 1, attempts: [{ attempt_number: 1, trial: 't1__1', status: 'pass' }] },
+  ],
+};
+ctx.api = async () => profile;
+(async () => {
+  const mixedCount = vm.runInContext('uncleanPassCount', ctx)(mixedLegacySummary);
+  const missingCleanValid = vm.runInContext('uncleanPassCount', ctx)({ counts: { pass: 10 }, valid: 20, clean_passed: 5 });
+  const completeCount = vm.runInContext('uncleanPassCount', ctx)(completeCoverageSummary);
+  const root = await vm.runInContext('renderProfile', ctx)('prof-mixed-clean');
+  const fullText = root.textContent;
+  const radars = walk(root).filter((n) => (n.className || '').split(' ').includes('radar-card')).map((n) => n.textContent);
+  console.log(JSON.stringify({ mixedCount, missingCleanValid, completeCount, hasUncleanText: fullText.includes('非干净通过'), radars }));
+})();
+""")
+        self.assertEqual(result["mixedCount"], 0)
+        self.assertEqual(result["missingCleanValid"], 0)
+        self.assertEqual(result["completeCount"], 3)
+        self.assertFalse(result["hasUncleanText"])
+        self.assertEqual(result["radars"], [])
+
 
 class PillarMatrixAndSecurityMetricsTest(unittest.TestCase):
     def setUp(self):
