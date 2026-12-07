@@ -43,6 +43,7 @@ metacodes-bench sync --run NAME         # retry an SSH run's final summary
 metacodes-bench monitor [--executor NAME] [--json]   # load, network, mirrors, Docker and caches of an execution machine
 metacodes-bench trace --job JOB [--job JOB]           # symptom counts of each job (see Analyzing traces)
 metacodes-bench trace --job JOB --job JOB --task TASK # one card per attempt of the task, side by side
+metacodes-bench trace --job JOB --task TASK --explain  # the same cards analyzed by this machine's metacodes
 metacodes-bench node info [--json]      # this machine as a Bench node (see Bench nodes)
 metacodes-bench node peers [--json]     # nodes it drives and workbenches that drove it
 metacodes-bench node build              # build one git revision here ({"ref", "repo"} on stdin)
@@ -2322,6 +2323,17 @@ metacodes-bench trace --url http://10.126.126.2:18766/ \
   --job bench-20261204-001654-f4ef20 --job bench-20261204-001654-942b34 \
   --task torch-tensor-parallelism
 ```
+
+`--explain [MODEL]` hands those cards to this machine's metacodes (`--metacodes`,
+the one recorded in `workbench.json`, or `metacodes` on `PATH`) and prints its
+answer instead of the cards. The prompt is the fixed rubric
+`trace_cards.EXPLAIN_RUBRIC` followed by the cards: for each attempt the
+direct cause of its result, wasted steps, missed checks and what it lacked to
+pass, then what the passing attempts did right and which failures the agent
+itself could avoid. metacodes runs headless (`- --json --permission dontAsk`)
+in an empty temporary directory, on `MODEL` when given and its configured
+model otherwise; it uses the credentials of that install and is a paid model
+call, made only when asked. `--json` adds the answer as `explanation`.
 
 ### Metric definitions
 

@@ -15,9 +15,11 @@ import ipaddress
 import json
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -450,7 +452,32 @@ def node_command(argv):
     return node.main(rest[1:], (known.state_dir or default_state_dir()).expanduser().resolve(), VERSION)
 
 
-def trace_command(args, client, store, jobs_dir):
+EXPLAIN_TIMEOUT_S = 900
+
+
+def explain_trace(binary, model, prompt):
+    command = [binary, "-", "--json", "--permission", "dontAsk"] + (["--model", model] if model else [])
+    with tempfile.TemporaryDirectory(prefix="metacodes-bench-explain-") as workdir:
+        try:
+            done = subprocess.run(command, input=prompt, capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", cwd=workdir, timeout=EXPLAIN_TIMEOUT_S)
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError(f"metacodes 分析超过 {EXPLAIN_TIMEOUT_S} 秒") from exc
+    results = []
+    for line in done.stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "result":
+            results.append(event)
+    text = results[-1].get("text") if results else None
+    if done.returncode != 0 or not isinstance(text, str) or not text.strip():
+        raise ValueError(f"metacodes 分析失败（退出码 {done.returncode}）：{done.stderr.strip()[-500:]}")
+    return text.strip()
+
+
+def trace_command(args, client, store, jobs_dir, binary=None):
     from bench.harbor.bench import trace_cards
     if client:
         def job_view(name):
@@ -466,6 +493,10 @@ def trace_command(args, client, store, jobs_dir):
             value = trace_cards.collect(local.job, local.trial, args.job, args.task, args.trial)
         finally:
             local.close()
+    if args.explain is not None:
+        value["explanation"] = explain_trace(binary, args.explain, trace_cards.explain_prompt(value["cards"]))
+        print(json.dumps(value, ensure_ascii=False) if args.json else value["explanation"])
+        return 0
     print(json.dumps(value, ensure_ascii=False) if args.json else trace_cards.render(value), end="" if not args.json else "\n")
     return 0
 
@@ -505,6 +536,8 @@ def main(argv=None):
     parser.add_argument("--task", action="append", default=[], help="运行的任务名，可重复；省略时运行该评测集的推荐样例；trace：只看这些任务")
     parser.add_argument("--job", action="append", default=[], help="trace：作业名，可重复")
     parser.add_argument("--trial", action="append", default=[], help="trace：只看这些 trial，可重复")
+    parser.add_argument("--explain", nargs="?", const="", metavar="MODEL",
+                        help="trace：把卡片交给本机 metacodes 分析（不调用工具），可指定模型")
     parser.add_argument("--dataset", action="append", default=[], metavar="SUITE=DIR",
                         help="已生成的本地 Harbor 数据集目录（harbor-local 评测集）")
     parser.add_argument("--attempts", type=int, default=1)
@@ -656,7 +689,12 @@ def main(argv=None):
         if args.action == "trace":
             if not args.job:
                 parser.error("bench trace 需要 --job，可重复")
-            return trace_command(args, client or running_service(root, config, jobs_dir, store), store, jobs_dir)
+            if args.explain is not None and not (args.task or args.trial):
+                parser.error("bench trace --explain 需要 --task 或 --trial")
+            binary = args.metacodes or (cfg.get("metacodes") or {}).get("binary") or shutil.which("metacodes")
+            if args.explain is not None and not binary:
+                parser.error("bench trace --explain 需要本机的 metacodes（--metacodes 或 PATH）")
+            return trace_command(args, client or running_service(root, config, jobs_dir, store), store, jobs_dir, binary)
         if args.action in ("info", "list"):
             client = client or running_service(root, config, jobs_dir, store)
             if args.action == "info":
