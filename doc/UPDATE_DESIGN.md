@@ -55,10 +55,10 @@ metacodes [--state-dir DIR] update [--check] [--version X.Y.Z]
 
 | Option | Meaning |
 |---|---|
-| (none) | release install: the release `<base>/latest` redirects to. Development install: rebuild the checkout as it is |
+| (none) | release install: the latest release its base names (§4.2 step 2). Development install: rebuild the checkout as it is |
 | `--check` | report what would happen and change nothing. When an update or repair is available it also lists the sessions that would refuse it and the TinyKG service a real run would stop (§4.1 step 4). Exit 0 when there is nothing to do, 3 when an update or repair is available, sessions or not |
 | `--version X.Y.Z` | release install only: that published release instead of the latest |
-| `--release-base URL` | release install only: a mirror of `https://github.com/metask-ai/metacodes/releases` with the same `latest` and `download/<tag>/<asset>` layout. It is recorded, so later updates use it too (§3) |
+| `--release-base URL` | release install only: CloudBase (`https://metacode.metask-ai.com/metacodes`, the default), GitHub (`https://github.com/metask-ai/metacodes/releases`), or a mirror of either layout (§4.2 step 2). It is recorded, so later updates use it too (§3) |
 | `--pull` | development install only: `git pull --ff-only` in the checkout first |
 | `--allow-downgrade` | let `--version` name an older release, or a checkout carry an older version, than the one installed |
 | `--no-sdk` | do not refresh the AgentCore SDK even though the install has one; the installed SDK stays |
@@ -92,7 +92,7 @@ repair.
 ## 3. Where an install updates from: the install record
 
 `etc/metacodes/install.json` (schema `metacodes-install-v1`) gains one
-optional member that says where the install came from:
+member that says where the install came from:
 
 ```json
 {
@@ -111,14 +111,19 @@ or `{"kind": "checkout", "path": "/home/me/src/metacodes"}`.
   ignores unknown members or reads its own keys line by line, so the schema
   stays `metacodes-install-v1`.
 - **Who writes it.** The installer, from two new options:
-  - `metacodes install --release-base URL` records a release source. The
-    default GitHub base is not recorded: a missing member means "the
-    default". Passing the default URL therefore clears a mirror.
+  - `metacodes install --release-base URL` records a release source.
+    Every base is recorded, the default CloudBase base
+    (`https://metacode.metask-ai.com/metacodes`) and GitHub's included. A
+    record without the member, as every release up to 0.17 wrote for the
+    default and for GitHub, updates from CloudBase (§14).
   - `metacodes install --checkout DIR` records a checkout source.
   - Giving both is a usage error.
 - **Neither option given** (an archive installed by hand, or `install.ps1`
   without `-ReleaseBase`): the installer keeps the previous record's source,
-  as it already keeps the recorded state root. A fresh install gets none.
+  as it already keeps the recorded state root. A fresh install, and a record
+  without the member, get the default, written out: the CloudBase installer
+  hands `install.sh` an archive it downloaded, so this is how its installs
+  record `update_source`.
 - **The source is not tied to the channel.** A clean checkout at a release tag
   builds a `stable` unit (release/LAYOUT.md), so `install.sh --dev` can pass
   `--checkout` with a stable unit. And an archive installed by hand over a
@@ -210,12 +215,30 @@ or `{"kind": "checkout", "path": "/home/me/src/metacodes"}`.
 ### 4.2 A release install
 
 1. **Base** by the precedence in §3.
-2. **Tag.** With `--version`, use it. Otherwise GET `<base>/latest`
-   without following the redirect and take the tag from
-   `Location: …/tag/<tag>`. This is the same request `install.sh` makes: it
-   is not the API and has no rate limit. The tag must be a bare stable
-   `X.Y.Z`, the only form `release.yml` publishes. Drafts and pre-releases
-   are never `latest`.
+2. **Tag and files.** A base has one of two layouts
+   (`release_fetch.Layout`):
+   - **`latest.txt`** (CloudBase, the default): GET `<base>/latest.txt`, a
+     `format=1` manifest with `version=X.Y.Z` and `<name>\t<url>\t<sha256>`
+     lines. Every URL must read `<root>/v<version>/<file>` with one shared
+     `<root>`, an `https://` URL (`http://` only when the base itself is
+     loopback). The release's files, `--version` included, are then
+     `<root>/v<tag>/<file>`; for CloudBase that root is
+     `https://downloads.metask-ai.com/metacodes`. No `/latest` redirect is
+     asked for.
+   - **A releases page** (GitHub and its mirrors): GET `<base>/latest`
+     without following the redirect and take the tag from
+     `Location: …/tag/<tag>`. This is the same request `install.sh` makes:
+     it is not the API and has no rate limit. The files are
+     `<base>/download/<tag>/<file>`. With `--version` no request is made
+     here.
+
+   The default base is read as `latest.txt` and GitHub's as a releases page.
+   Any other base is asked for `latest.txt` first, quietly; a 4xx/5xx
+   answer, or a body that does not start with `format=`, makes it a
+   releases page. A `format=` body that is not a valid manifest is refused
+   (`MalformedLatestManifest`), and so is a failure to connect. The tag must
+   be a bare stable `X.Y.Z`, the only form `release.yml` publishes. Drafts
+   and pre-releases are never `latest`.
 3. **Plan.** `planRelease(installed, intact, target, explicit,
    allow_downgrade)` is a pure function with a table test:
 
@@ -232,7 +255,8 @@ or `{"kind": "checkout", "path": "/home/me/src/metacodes"}`.
    record version and the manifest version, so a half-finished upgrade is
    completed, never undone. The order is `install.zig` `isOlder`, made
    public. Update does not get a fourth implementation of semver order.
-4. **Fetch `metacodes-<tag>-SHA256SUMS`** (at most 64 KiB). Parse it
+4. **Fetch `metacodes-<tag>-SHA256SUMS`** (at most 64 KiB) from the
+   release's files (step 2). Parse it
    strictly: `<64 lowercase hex>  <name>` lines, no duplicate names. Select:
    - the CLI asset `metacodes-<tag>-<target.id>.tar.gz` (`.zip` on Windows),
      which is required;
@@ -355,7 +379,11 @@ What update asks of curl, in `Fetcher.baseArgs`:
   archive (the largest 0.6.0 archive is 21 MB), and the size is checked again
   afterwards.
 - **`latest`** is read the way `install.sh` reads it: `-L -I -w
-  '%{url_effective}'`, then `…/tag/<X.Y.Z>`.
+  '%{url_effective}'`, then `…/tag/<X.Y.Z>`. `latest.txt` is a small
+  document, capped like SHA256SUMS.
+- **The download root** of a `latest.txt` base gets its own protocol
+  policy: `=https`, or `=http,https` without a proxy only when the root is
+  loopback, which a base that is not loopback may not name.
 - **Progress:** curl's progress bar at a terminal, and its error message
   otherwise.
 
@@ -365,8 +393,10 @@ refused protocol) or `TransferFailed`. Every byte that matters is checked by
 update itself, not by curl: the archive against the sums, then every file
 against the unit's manifest.
 
-**Trust.** TLS to GitHub → SHA256SUMS → archive digest → unit manifest →
-each file's digest. This is exactly what `install.sh` trusts. A mirror serves
+**Trust.** TLS to the base (CloudBase or GitHub) → SHA256SUMS → archive
+digest → unit manifest → each file's digest. `latest.txt` only names the
+version and the download root; its digests are not used, the SHA256SUMS of
+the release is. This is exactly what `install.sh` trusts. A mirror serves
 both the sums and the archives, so using one means trusting the mirror
 completely, and recording it (§3) makes that trust last. The help text and
 the install summary both name the base in use.
@@ -651,8 +681,8 @@ development install (`update_source.kind = checkout`), an installed version
 with a pre-release part, `METACODES_NO_PROBE` and `METACODES_NO_UPDATE_CHECK`.
 
 - **The check runs in the background, once a day.** It asks the install's
-  release base for `/latest` (§5, without curl's messages, which would draw
-  over the TUI) and writes `<state root>/update-check.json`:
+  release base for its latest release (§4.2 step 2, without curl's
+  messages, which would draw over the TUI) and writes `<state root>/update-check.json`:
   `checked_at` (unix seconds), `base`, `latest` and `skipped`. A failed check
   keeps the last `latest` of the same base and waits a day too. Another base,
   or a clock that went back, checks at once.
@@ -678,3 +708,36 @@ with a pre-release part, `METACODES_NO_PROBE` and `METACODES_NO_UPDATE_CHECK`.
 | `apps/cli/src/app/update_notice.zig` | which installs are offered what, the cache file, the background check |
 | `apps/cli/src/app/release_fetch.zig` | `Fetcher.echo_errors` |
 | `apps/cli/src/main.zig` | the notice before an interactive session, and `metacodes update` from it |
+
+## 14. CloudBase, the default release base (2026-12-08, #1182)
+
+The CloudBase installer
+(`curl -fsSL https://metacode.metask-ai.com/metacodes/install.sh | sh`)
+installs without reaching GitHub: it reads `latest.txt`, downloads the
+archive from `downloads.metask-ai.com`, and runs that release's `install.sh`
+on the archive. An archive named on the command line records nothing, so
+its installs had no `update_source`, `update` went to GitHub, and
+`--release-base https://metacode.metask-ai.com/metacodes` failed with
+`NoLatestTag`: CloudBase has no `/latest` redirect.
+
+- **CloudBase is the default** (`release_source.default_release_base`).
+  A record without `update_source` updates from it, and the installer now
+  always writes the member, so a CloudBase install records it.
+- **GitHub is a recorded base like any other**
+  (`release_source.github_release_base`). `install.sh` downloads from GitHub
+  by default and passes `--release-base` with it, so its installs keep
+  updating from GitHub. An install from an earlier release that recorded
+  nothing for GitHub moves to CloudBase, which publishes the same releases
+  with the same SHA256SUMS.
+- **`--release-base` takes either layout** (§4.2 step 2).
+- **Rollback.** A release up to 0.17 reads a recorded CloudBase base as a
+  releases-page mirror, so after a downgrade to one of those, `update`
+  needs `--release-base https://github.com/metask-ai/metacodes/releases`.
+
+| File | Change |
+|---|---|
+| `apps/cli/src/app/release_source.zig` | the default and GitHub bases; `UpdateSource` is `release` or `checkout`, always written |
+| `apps/cli/src/app/release_fetch.zig` | `Layout`, `Files`, `Fetcher.locate` and the `latest.txt` parser |
+| `apps/cli/src/app/update.zig`, `apps/cli/src/app/update_notice.zig` | locate the release before planning; the files come from where it says |
+| `apps/cli/src/app/install.zig` | the default is written out |
+| `apps/cli/tests/component/update_test.zig` | a loopback CloudBase stand-in: `latest.txt`, `--version`, `--release-base`, a malformed manifest; a record without the member and a GitHub record, with a curl stand-in so no test reaches either host |

@@ -106,7 +106,7 @@ pub const Outcome = struct {
     sdk: ?[]const u8 = null,
     launcher: ?[]const u8 = null,
     in_place: bool = false,
-    update_source: UpdateSource = .default_release,
+    update_source: UpdateSource = .default,
 };
 
 const unit_name = "metacodes-cli";
@@ -154,7 +154,7 @@ const RecordOut = struct {
     schema_version: []const u8,
     version: []const u8,
     state_root: []const u8,
-    update_source: ?release_source.Json,
+    update_source: release_source.Json,
 };
 
 /// `source_root` is the unit the running executable belongs to. `arena`
@@ -261,8 +261,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         try log.print("local configuration: {s}{c}.env (template: {s})\n", .{ resolved_root, std.fs.path.sep, example });
     }
     switch (update_source) {
-        .default_release => try log.print("updates from: {s}\n", .{release_source.default_release_base}),
-        .mirror => |base| try log.print("updates from: {s} (a mirror)\n", .{base}),
+        .release => |base| try log.print("updates from: {s}\n", .{base}),
         .checkout => |path| try log.print("updates from: the checkout {s}\n", .{path}),
     }
 
@@ -378,12 +377,12 @@ fn previousStateRoot(arena: std.mem.Allocator, io: std.Io, prefix: []const u8) !
 /// valid source is dropped with a note rather than carried forward.
 fn previousUpdateSource(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, log: *std.Io.Writer) !UpdateSource {
     const record_path = try std.fs.path.join(arena, &.{ prefix, install_manifest_rel });
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, record_path, arena, .limited(64 << 10)) catch return .default_release;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, record_path, arena, .limited(64 << 10)) catch return .default;
     return switch (try parseRecordSource(arena, bytes)) {
         .valid => |source| source,
         .invalid => {
             try log.print("ignoring the install record's update_source, which is not a valid source\n", .{});
-            return .default_release;
+            return .default;
         },
     };
 }
@@ -395,7 +394,7 @@ fn parseRecordSource(arena: std.mem.Allocator, bytes: []const u8) !ParsedSource 
         error.OutOfMemory => |e| return e,
         else => return .invalid,
     };
-    const member = parsed.update_source orelse return .{ .valid = .default_release };
+    const member = parsed.update_source orelse return .{ .valid = .default };
     const source = (try member.toSource(arena)) orelse return .invalid;
     return .{ .valid = source };
 }
@@ -425,7 +424,7 @@ pub fn readRecord(arena: std.mem.Allocator, io: std.Io, prefix: []const u8) erro
         return error.InvalidInstallRecord;
     return switch (try parseRecordSource(arena, bytes)) {
         .valid => |source| .{ .version = core.version, .state_root = core.state_root, .update_source = source },
-        .invalid => .{ .version = core.version, .state_root = core.state_root, .update_source = .default_release, .invalid_update_source = true },
+        .invalid => .{ .version = core.version, .state_root = core.state_root, .update_source = .default, .invalid_update_source = true },
     };
 }
 
@@ -1119,7 +1118,7 @@ test "install and upgrade rewrite the .env.example template and never create or 
     try testing.expectEqualStrings("DEEPSEEK_API_KEY=mine\n", try read(arena, env));
 }
 
-test "the record names its update source: set, kept across reinstalls, replaced and cleared" {
+test "the record names its update source: set, kept across reinstalls, and replaced" {
     if (is_windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -1131,11 +1130,12 @@ test "the record names its update source: set, kept across reinstalls, replaced 
     const prefix = try fixture.path(arena, "opt/mc");
     const unit = try fixture.unit(arena, "0.3.0", &unit_files);
 
-    // A fresh install without either option: the default, and no member.
     const fresh = try run(arena, testing.io, unit, .{ .prefix = prefix, .self_check = false }, &log.writer);
-    try testing.expect(fresh.update_source == .default_release);
-    try testing.expect(std.mem.indexOf(u8, try read(arena, try fixture.path(arena, "opt/mc/etc/metacodes/install.json")), "update_source") == null);
-    try testing.expect((try readRecord(arena, testing.io, prefix)).update_source == .default_release);
+    try testing.expect(fresh.update_source.isDefault());
+    const default_member = "\"update_source\": {\n    \"kind\": \"release\",\n    \"base\": \"" ++ release_source.default_release_base ++ "\"\n  }";
+    try testing.expect(std.mem.indexOf(u8, try read(arena, try fixture.path(arena, "opt/mc/etc/metacodes/install.json")), default_member) != null);
+    try testing.expect((try readRecord(arena, testing.io, prefix)).update_source.isDefault());
+    try testing.expect(std.mem.indexOf(u8, log.written(), "updates from: " ++ release_source.default_release_base ++ "\n") != null);
 
     // --release-base records the mirror, and a reinstall without it keeps it.
     const mirror = try release_source.parseBase(arena, "https://mirror.example/metacodes/releases/");
@@ -1150,13 +1150,36 @@ test "the record names its update source: set, kept across reinstalls, replaced 
     _ = try run(arena, testing.io, newer, .{ .prefix = prefix, .upgrade = true, .self_check = false }, &log.writer);
     try testing.expect((try readRecord(arena, testing.io, prefix)).update_source.eql(mirror));
 
-    // A checkout replaces it; naming the default base clears any source.
     const checkout = try release_source.parseCheckout(arena, "/home/me/src/metacodes");
     _ = try run(arena, testing.io, newer, .{ .prefix = prefix, .update_source = .{ .set = checkout }, .self_check = false }, &log.writer);
     try testing.expect((try readRecord(arena, testing.io, prefix)).update_source.eql(checkout));
-    _ = try run(arena, testing.io, newer, .{ .prefix = prefix, .update_source = .{ .set = try release_source.parseBase(arena, release_source.default_release_base) }, .self_check = false }, &log.writer);
-    try testing.expect((try readRecord(arena, testing.io, prefix)).update_source == .default_release);
-    try testing.expect(std.mem.indexOf(u8, try read(arena, try fixture.path(arena, "opt/mc/etc/metacodes/install.json")), "update_source") == null);
+    const github = try release_source.parseBase(arena, release_source.github_release_base);
+    _ = try run(arena, testing.io, newer, .{ .prefix = prefix, .update_source = .{ .set = github }, .self_check = false }, &log.writer);
+    try testing.expect((try readRecord(arena, testing.io, prefix)).update_source.eql(github));
+    _ = try run(arena, testing.io, newer, .{ .prefix = prefix, .update_source = .{ .set = try release_source.parseBase(arena, release_source.default_release_base ++ "/") }, .self_check = false }, &log.writer);
+    try testing.expect((try readRecord(arena, testing.io, prefix)).update_source.isDefault());
+    try testing.expect(std.mem.indexOf(u8, try read(arena, try fixture.path(arena, "opt/mc/etc/metacodes/install.json")), default_member) != null);
+}
+
+test "a record without update_source updates from the default, and a reinstall writes it" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const prefix = try fixture.path(arena, "opt/mc");
+    const unit = try fixture.unit(arena, "0.3.0", &unit_files);
+    _ = try run(arena, testing.io, unit, .{ .prefix = prefix, .self_check = false }, &log.writer);
+    const bare = try std.fmt.allocPrint(arena, "{{\n  \"schema_version\": \"{s}\",\n  \"version\": \"0.3.0\",\n  \"state_root\": \"state\"\n}}\n", .{state_root.manifest_schema});
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "opt/mc/etc/metacodes/install.json", .data = bare });
+    try testing.expect((try readRecord(arena, testing.io, prefix)).update_source.isDefault());
+
+    _ = try run(arena, testing.io, unit, .{ .prefix = prefix, .self_check = false }, &log.writer);
+    const written = try read(arena, try fixture.path(arena, "opt/mc/etc/metacodes/install.json"));
+    try testing.expect(std.mem.indexOf(u8, written, "\"base\": \"" ++ release_source.default_release_base ++ "\"") != null);
 }
 
 test "a malformed update_source is dropped with a note and never costs the state root" {
@@ -1187,7 +1210,7 @@ test "a malformed update_source is dropped with a note and never costs the state
         log.clearRetainingCapacity();
         const outcome = try run(arena, testing.io, unit, .{ .prefix = prefix, .self_check = false }, &log.writer);
         try testing.expectEqualStrings(shared, outcome.state_root);
-        try testing.expect(outcome.update_source == .default_release);
+        try testing.expect(outcome.update_source.isDefault());
         try testing.expect(std.mem.indexOf(u8, log.written(), "ignoring the install record's update_source") != null);
     }
 }

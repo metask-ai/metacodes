@@ -6,9 +6,10 @@ usage: metacodes [--state-dir <dir>] update [--check] [--version X.Y.Z] [--relea
 
 Brings this install up to date from where it came from. A release install
 moves to the latest published release (or --version), downloaded from the
-base its install record names; --release-base names a mirror, and the
-record keeps it. A mirror serves both the archives and their sums: using
-one trusts it. A development install is rebuilt from the checkout that
+base its install record names (CloudBase unless it names another);
+--release-base names another base, CloudBase, GitHub or a mirror of either,
+and the record keeps it. A base serves both the archives and their sums:
+using one trusts it. A development install is rebuilt from the checkout that
 built it (--pull fast-forwards that checkout first). Never moves an
 install backwards unless --allow-downgrade.
 Refuses while sessions run from the install (--ignore-running overrides

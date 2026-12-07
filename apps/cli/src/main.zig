@@ -371,9 +371,10 @@ const install_usage =
     \\--upgrade replaces another version of this product's install (state kept),
     \\but never a newer one with an older one unless --allow-downgrade;
     \\--force also replaces foreign files and an existing launcher.
-    \\--release-base records the releases mirror this unit came from, and
-    \\--checkout the checkout that built it, for `metacodes update`; without
-    \\either the install keeps the source its record already names.
+    \\--release-base records the release base this unit came from (CloudBase,
+    \\GitHub or a mirror), and --checkout the checkout that built it, for
+    \\`metacodes update`; without either the install keeps the source its record
+    \\already names, and a fresh install records CloudBase.
     \\
 ;
 
@@ -507,9 +508,10 @@ const update_usage =
     \\
     \\Brings this install up to date from where it came from. A release install
     \\moves to the latest published release (or --version), downloaded from the
-    \\base its install record names; --release-base names a mirror, and the
-    \\record keeps it. A mirror serves both the archives and their sums: using
-    \\one trusts it. A development install is rebuilt from the checkout that
+    \\base its install record names (CloudBase unless it names another);
+    \\--release-base names another base, CloudBase, GitHub or a mirror of either,
+    \\and the record keeps it. A base serves both the archives and their sums:
+    \\using one trusts it. A development install is rebuilt from the checkout that
     \\built it (--pull fast-forwards that checkout first). Never moves an
     \\install backwards unless --allow-downgrade.
     \\Refuses while sessions run from the install (--ignore-running overrides
@@ -640,7 +642,7 @@ fn updateHint(err: anyerror) []const u8 {
     return switch (err) {
         error.NotAnInstall => "this executable has no install record beside it (etc/metacodes/install.json); install with scripts/install.sh, or `metacodes install --prefix <dir>` from a release unit",
         error.InvalidInstallRecord => "the install record is unreadable; reinstall with scripts/install.sh over the same prefix (its state is kept)",
-        error.InvalidUpdateSource => "the install record's update_source is not a valid source; reinstall with scripts/install.sh (--release-base <mirror>, or --dev from the checkout) to rewrite it",
+        error.InvalidUpdateSource => "the install record's update_source is not a valid source; reinstall with scripts/install.sh (--release-base <base>, or --dev from the checkout) to rewrite it",
         error.NoCheckoutRecorded => "this is a development install that records no checkout; run scripts/install.sh --dev in its checkout once, and update works from then on",
         error.OptionNotForSource => "--pull applies to a development install, --version and --release-base to a release install",
         error.CheckWithPull => "--check changes nothing, so it cannot --pull; run `git pull` in the checkout, then --check",
@@ -657,7 +659,8 @@ fn updateHint(err: anyerror) []const u8 {
         error.StagedUnitMismatch => "the downloaded release is not what its name says (above); nothing was changed",
         error.InstallFailed => "the installer failed (above); rerun `metacodes update` to finish",
         error.ProcessScanFailed => "cannot list the running processes, so the update cannot tell whether the install is in use",
-        error.NoLatestTag => "the base's /latest does not redirect to a release tag; is --release-base a mirror of the releases page?",
+        error.NoLatestTag => "the base has no latest.txt, and its /latest does not redirect to a release tag; is --release-base CloudBase, GitHub, or a mirror of either?",
+        error.MalformedLatestManifest => "the base's latest.txt is not a format=1 manifest of a stable release whose files share one https download root; nothing was changed",
         error.HttpStatus, error.ConnectFailed, error.TransferFailed => "the release could not be fetched (curl's message above); nothing was changed. Behind a proxy set https_proxy; or name a mirror with --release-base",
         error.DigestMismatch => "a download does not match the release's SHA256SUMS; nothing was changed",
         error.NoCliAsset => "the release has no archive for this platform",
@@ -2112,7 +2115,7 @@ fn printHelp() void {
         \\  update [--check] [--version X.Y.Z] [--release-base <url>] [--pull] [--allow-downgrade]
         \\         [--no-sdk] [--ignore-running] [--json]
         \\                        Bring this install up to date: the latest release (from its recorded
-        \\                        mirror, if any), or a rebuild of the checkout a development install came from
+        \\                        base, CloudBase by default), or a rebuild of the checkout a development install came from
         \\  -p, --print <prompt>  Headless: run one prompt and exit (no REPL)
         \\  -                     Headless: read prompt from stdin
         \\  --json                Headless: emit NDJSON result event

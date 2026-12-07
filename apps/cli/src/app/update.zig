@@ -1,8 +1,8 @@
 //! `metacodes update`: bring the install the running executable belongs to up
 //! to date from where it came from (doc/UPDATE_DESIGN.md).
 //!
-//! - A release install (`update_source` absent or a mirror) moves to the
-//!   release `<base>/latest` names, or `--version`: the archive is downloaded,
+//! - A release install (`update_source.kind = release`, or absent) moves to
+//!   the release its base names as the latest, or `--version`: the archive is downloaded,
 //!   checked against the release's SHA256SUMS, unpacked by the restricted
 //!   extractor, verified against its own manifest, and then installed by
 //!   *its own* `bin/metacodes install --upgrade`.
@@ -296,11 +296,11 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, out: *std.Io.
             if (options.version != null or options.release_base != null) return error.OptionNotForSource;
             if (is_windows) return error.CheckoutUnsupportedOnWindows;
         },
-        .default_release, .mirror => {
+        .release => {
             if (options.pull) return error.OptionNotForSource;
             // A development install from before `update_source` existed:
             // updating it from a release would replace the build it is.
-            if (std.mem.eql(u8, channel, "pre") and measurement.record.update_source == .default_release and options.release_base == null)
+            if (std.mem.eql(u8, channel, "pre") and measurement.record.update_source.isDefault() and options.release_base == null)
                 return error.NoCheckoutRecorded;
         },
     }
@@ -326,7 +326,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, out: *std.Io.
     const self_pid: Pid = options.hooks.self_pid orelse @intCast(pprocess.currentPid());
     return switch (measurement.record.update_source) {
         .checkout => |checkout| runCheckout(arena, io, options, measurement, checkout, update_dir, self_pid, log),
-        .default_release, .mirror => runRelease(arena, io, options, measurement, update_dir, self_pid, log),
+        .release => runRelease(arena, io, options, measurement, update_dir, self_pid, log),
     };
 }
 
@@ -387,10 +387,9 @@ fn runRelease(
     var report: release_fetch.Report = .{};
     errdefer reportFetch(log, report);
 
-    const target = if (options.version) |v| v else blk: {
-        log.note("checking {s}/latest", .{base});
-        break :blk try fetcher.latestTag(arena, base, &report);
-    };
+    if (options.version == null) log.note("checking {s} for the latest release", .{base});
+    const located = try fetcher.locate(arena, base, options.version, &report);
+    const target = located.tag;
     const plan = planRelease(installed, measurement.intact(), target, options.version != null, options.allow_downgrade);
     outcome.action = plan.action;
     outcome.to = plan.tag;
@@ -416,8 +415,9 @@ fn runRelease(
     var running = try checkSessions(arena, io, prefix, self_pid, options.ignore_running, log);
 
     // Download, verify and unpack everything before anything changes.
-    const sums_url = try std.fmt.allocPrint(arena, "{s}/download/{s}/metacodes-{s}-SHA256SUMS", .{ base, plan.tag, plan.tag });
-    const sums = try release_fetch.parseSums(arena, try fetcher.getSmall(arena, sums_url, release_fetch.max_sums_bytes, &report));
+    const files = try fetcher.at(located.files.origin());
+    const sums_url = try located.files.url(arena, plan.tag, try std.fmt.allocPrint(arena, "metacodes-{s}-SHA256SUMS", .{plan.tag}));
+    const sums = try release_fetch.parseSums(arena, try files.getSmall(arena, sums_url, release_fetch.max_sums_bytes, &report));
     const target_id = if (measurement.manifest) |manifest| (if (manifest.target.id.len > 0) manifest.target.id else hostTargetId()) else hostTargetId();
     const want_sdk = measurement.sdk != null and !options.no_sdk;
     const assets = try release_fetch.selectAssets(arena, sums, plan.tag, target_id, want_sdk);
@@ -425,10 +425,10 @@ fn runRelease(
 
     const staging = try stagingDir(arena, io, update_dir);
     defer std.Io.Dir.cwd().deleteTree(io, staging) catch {};
-    const unit_root = try stageArchive(arena, &fetcher, io, base, plan.tag, assets.cli, staging, "cli", try std.fmt.allocPrint(arena, "metacodes-{s}-{s}", .{ plan.tag, target_id }), &report, log);
+    const unit_root = try stageArchive(arena, &files, io, located.files, plan.tag, assets.cli, staging, "cli", try std.fmt.allocPrint(arena, "metacodes-{s}-{s}", .{ plan.tag, target_id }), &report, log);
     const unit_manifest = try verifyStagedUnit(arena, io, unit_root, plan.tag, target_id, log);
     const sdk_root: ?[]const u8 = if (assets.sdk) |sdk| blk: {
-        const root = try stageArchive(arena, &fetcher, io, base, plan.tag, sdk, staging, "sdk", null, &report, log);
+        const root = try stageArchive(arena, &files, io, located.files, plan.tag, sdk, staging, "sdk", null, &report, log);
         const sdk_manifest = install.readSdkManifest(arena, io, root) catch return error.StagedUnitMismatch;
         if (try install.firstMismatch(arena, io, root, sdk_manifest.files)) |path| {
             log.note("the SDK archive's {s} does not match its manifest", .{path});
@@ -445,7 +445,7 @@ fn runRelease(
     if (sdk_root) |root| try argv.appendSlice(arena, &.{ "--sdk", root });
     if (std.mem.indexOf(u8, help, "--release-base") != null) {
         try argv.appendSlice(arena, &.{ "--release-base", base });
-    } else if (source == .mirror) {
+    } else if (!source.isDefault()) {
         log.note("metacodes {s} cannot record a mirror; the next update reads the default base unless --release-base is given", .{plan.tag});
     }
     if (plan.action == .downgrade and std.mem.indexOf(u8, help, "--allow-downgrade") != null) try argv.append(arena, "--allow-downgrade");
@@ -479,7 +479,7 @@ fn stageArchive(
     arena: std.mem.Allocator,
     fetcher: *const release_fetch.Fetcher,
     io: std.Io,
-    base: []const u8,
+    files: release_fetch.Files,
     tag: []const u8,
     asset: release_fetch.Asset,
     staging: []const u8,
@@ -490,7 +490,7 @@ fn stageArchive(
 ) ![]const u8 {
     const format = unit_archive.Format.of(asset.name) orelse return error.StagedUnitMismatch;
     const archive = try std.fs.path.join(arena, &.{ staging, asset.name });
-    const url = try std.fmt.allocPrint(arena, "{s}/download/{s}/{s}", .{ base, tag, asset.name });
+    const url = try files.url(arena, tag, asset.name);
     log.note("downloading {s}", .{asset.name});
     const bytes = try fetcher.download(arena, io, url, archive, release_fetch.max_archive_bytes, asset.sha256, report);
     log.note("{s}: {d} bytes, SHA-256 matches the release", .{ asset.name, bytes });
