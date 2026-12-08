@@ -11,5 +11,4 @@ while the old <prefix>/state still has files: move that state elsewhere or
 delete it first. On Windows, the files this command itself holds are removed
 by a cleanup process after it exits, which records the result in
 %TEMP%\metacodes-uninstall-<pid>.log.
-
 --- stderr
