@@ -1476,12 +1476,16 @@ spelling, which it also reports back: `\\?\C:\work` is `C:\work`, and
 plain spelling is `INVALID_ARGUMENT`, and the diagnostic names the field: a
 volume GUID path (`\\?\Volume{...}\`), any other device path, a drive or UNC
 path without a root, share or component, and one with an empty, `.` or `..`
-component, a component that ends in `.` or a space, or a `/`. Under its plain
-spelling such a path would name another file or none. This holds for
-`RuntimeSettingsV1.state_dir`, `log_file` and `kg_service_executable`,
-`ProcessPluginSourceV1.root`, `SkillSourceV1.root`, the `workspace_root` and
-`workspace_home` of `SkillCatalogQueryV1` and `SessionHostConfigV1` (create
-and restore), and the `workspace_root`, `cwd`, `directories`,
+component, a component that ends in `.` or a space, a `/`, or a DOS device
+name (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM0`-`COM9`,
+`LPT0`-`LPT9` and the `¹²³` variants, in any case, with or without an
+extension). Under its plain spelling such a path would name another file or
+none. So is a verbatim path whose plain spelling is longer than `MAX_PATH`
+(259 UTF-16 code units): the library opens plain paths without long-path
+support. This holds for `RuntimeSettingsV1.state_dir`, `log_file` and
+`kg_service_executable`, `ProcessPluginSourceV1.root`, `SkillSourceV1.root`,
+the `workspace_root` and `workspace_home` of `SkillCatalogQueryV1` and
+`SessionHostConfigV1` (create and restore), and the `workspace_root`, `cwd`, `directories`,
 `additional_directories`, `path` and `dest_dir` members of the JSON requests
 of the MCP, Skill override, agent, transcript, knowledge-graph and session
 control calls, and for a `METACODES_HOME` the library resolves the state

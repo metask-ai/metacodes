@@ -8839,7 +8839,11 @@ fn sessionInitialize(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const w
         sessionCreateWithState(runtime_handle, create_config, callbacks, &session, out_error, goal)
     else blk: {
         const transcript: ?TranscriptPersistence = if (config.restore_transcript == 1) persistence: {
-            const root = core.state_root.resolve() catch return fail(wire.STATUS_INVALID_STATE, "transcript binding requires a state root", out_error);
+            const root = core.state_root.resolve() catch |err| return fail(
+                wire.STATUS_INVALID_STATE,
+                if (err == error.StateRootVerbatimUnsupported) auth_login.stateRootRefusal(err) else "transcript binding requires a state root",
+                out_error,
+            );
             break :persistence .{ .state_root = .{ .path = root.path } };
         } else null;
         break :blk sessionRestoreWithState(runtime_handle, config.restore_config, callbacks, &session, out_report, out_error, goal, transcript);

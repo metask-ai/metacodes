@@ -10,7 +10,7 @@ pub fn plain(arena: std.mem.Allocator, path: []const u8) Error![]const u8 {
 }
 
 pub fn refusal(comptime field: []const u8) []const u8 {
-    return field ++ " is a Windows verbatim path (\\\\?\\) with no drive-letter or UNC spelling";
+    return field ++ " is a Windows verbatim path (\\\\?\\) with no plain drive-letter or UNC spelling of the same file within MAX_PATH";
 }
 
 pub fn fromJson(arena: std.mem.Allocator, failure: *auth.Failure, comptime field: []const u8, path: []const u8) auth.Error![]const u8 {

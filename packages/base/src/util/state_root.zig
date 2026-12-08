@@ -161,6 +161,11 @@ fn manifestRoot(prefix: []const u8, buf: []u8) Error!?[]u8 {
     }) catch return error.InstallManifestInvalid;
     if (!std.mem.eql(u8, manifest.schema_version, manifest_schema)) return error.InstallManifestInvalid;
     if (manifest.state_root.len == 0) return error.InstallManifestInvalid;
+    switch (pfs.win32VerbatimForm(manifest.state_root)) {
+        .not_verbatim => {},
+        .drive, .unc => return try absoluteInto(manifest.state_root, buf),
+        .unsupported => return error.StateRootVerbatimUnsupported,
+    }
     if (std.fs.path.isAbsolute(manifest.state_root)) return try copyInto(manifest.state_root, buf);
     return try joinInto(buf, &.{ prefix, manifest.state_root });
 }
@@ -177,7 +182,7 @@ fn absoluteInto(dir: []const u8, buf: []u8) Error![]u8 {
 }
 
 fn plain(path: []u8) Error![]u8 {
-    return pfs.stripWin32Verbatim(u8, path) catch error.StateRootVerbatimUnsupported;
+    return pfs.stripWin32Verbatim(path) catch error.StateRootVerbatimUnsupported;
 }
 
 fn copyInto(text: []const u8, buf: []u8) Error![]u8 {
@@ -311,6 +316,19 @@ test "install manifest roots state relative to the prefix or absolutely" {
     try install.writeManifest("{\"schema_version\":\"metacodes-install-v1\",\"state_root\":\"/srv/mc-a\"}");
     const absolute = try resolveFrom(.{ .exe_path = install.exe, .home = "/home/u" }, &buf);
     try std.testing.expectEqualStrings("/srv/mc-a", absolute.path);
+}
+
+test "a verbatim install manifest root is never joined to the prefix" {
+    if (is_windows) return error.SkipZigTest;
+    var install: TestInstall = .{ .tmp = undefined };
+    try install.init();
+    defer install.tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const inputs: Inputs = .{ .exe_path = install.exe, .home = "/home/u" };
+    try install.writeManifest("{\"schema_version\":\"metacodes-install-v1\",\"state_root\":\"\\\\\\\\?\\\\Volume{0b3d8a4e-0000-0000-0000-100000000000}\\\\state\"}");
+    try std.testing.expectError(error.StateRootVerbatimUnsupported, resolveFrom(inputs, &buf));
+    try install.writeManifest("{\"schema_version\":\"metacodes-install-v1\",\"state_root\":\"\\\\\\\\?\\\\C:\\\\mc-state\"}");
+    try std.testing.expectError(error.StateRootNotAbsolute, resolveFrom(inputs, &buf));
 }
 
 test "a broken manifest fails closed instead of falling back to home" {
