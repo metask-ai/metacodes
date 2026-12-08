@@ -38,6 +38,7 @@ pub const api = struct {
     pub const image_capability = @import("metacodes-ai").api.image_capability;
     pub const last_error = @import("metacodes-ai").api.last_error;
     pub const login_worker = @import("metacodes-ai").api.login_worker;
+    pub const metask_listing = @import("metacodes-ai").api.metask_listing;
     pub const metask_oauth = @import("metacodes-ai").api.metask_oauth;
     pub const metask_sign_in = @import("metacodes-ai").api.metask_sign_in;
     pub const model_adapter = @import("metacodes-ai").api.model_adapter;

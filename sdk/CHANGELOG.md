@@ -31,6 +31,17 @@ empty `### Migration`.
   it was interrupted, completed or auto-backgrounded. A request without
   `operation_id` behaves and answers as before. The Zig, Rust, Python and Node
   bindings expose it as `abortShell` / `abort_shell`.
+- `list_offers` takes `metask`, the credential Metask's model list is read
+  with: `{"via":"session"}` for the stored session, or
+  `{"via":"key","api_key","base_url"}` for a Metask key, whose list comes
+  from that key's own gateway and is kept on the machine under that address
+  and key (#1276). Each listing has one 5 s deadline for the whole list. Every
+  offer object, in `list_offers`, `validate_selection` and
+  `resolve_selection`, carries `start_candidate`: false for the Metask Claude
+  entries compiled into the kernel, which serve only a model the user names,
+  true for listed offers and every other provider's. A Host that starts with
+  no chosen model binds the first `start_candidate` offer and reads a missing
+  field as true. Without `metask` a call behaves as before.
 
 ### Changed
 
@@ -63,6 +74,10 @@ empty `### Migration`.
   slot against its own end offset (80 for `run_input_constrained`, 88 for
   `abort_shell`), not against the size of its own struct, and treats a null
   slot as unavailable.
+- A Host that starts with no chosen model binds the first offer whose
+  `start_candidate` is true instead of the first offer, and reads a missing
+  `start_candidate` (a revision-31 library) as true. The compiled Metask
+  Claude offers are no longer a start's model unless the user names one.
 
 ## 0.21.1 — 2026-12-09
 

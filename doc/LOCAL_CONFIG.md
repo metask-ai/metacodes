@@ -168,7 +168,9 @@ only a pool variable still needs `METACODES_PROVIDER` or a provider key.
 
 **Choosing.** `METACODES_PROVIDER` names the provider, by its id or one of its
 aliases as `--provider` takes it. `METACODES_MODEL` names that provider's model,
-as `--model` does; without it the provider's default model is used.
+as `--model` does; without it the provider's default model is used; for
+Metask, the first model of the gateway's list (or the copy kept on this
+machine), and with neither the session starts without a model.
 `METACODES_PRESET` names one of your [presets](#presets) instead, and comes
 before `METACODES_PROVIDER` in the same file. In a session, `/model` changes
 the model and the reasoning effort; the context length follows the model

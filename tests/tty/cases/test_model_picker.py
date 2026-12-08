@@ -681,7 +681,8 @@ def test_picker_on_a_metask_device_login_offers_the_gateway_models(bin_path):
             submit("/model", OPEN) + [wait_for("Device Model B")],
             base_url=None,
             env=_no_vendor_keys(HOME=home, METASK_API_KEY=None, METACODES_BASE_URL=None,
-                                METASK_GATEWAY_URL=None, METASK_SITE_URL="http://127.0.0.1:1"),
+                                METASK_GATEWAY_URL=None, METASK_SITE_URL="http://127.0.0.1:1",
+                                METACODES_NO_PROBE=None),
             extra_args=["--provider", "metask"],
             startup_drain=1.2,
             per_key_drain=0.1,
@@ -708,6 +709,41 @@ def _session_case(mock):
     env.update({"HOME": home, "METACODES_HOME": None, "METACODES_JEV_URL": "off"})
     env.update(mock.env(home))
     return env
+
+
+def _unchosen_session_case(mock, listing):
+    env = _session_case(mock)
+    os.remove(os.path.join(env["HOME"], ".metacodes", "auth.json"))
+    env.update({"METACODES_MODEL": None, "METACODES_NO_PROBE": None if listing else "1"})
+    return env
+
+
+def test_a_session_with_no_chosen_model_starts_on_the_first_model_its_gateway_lists(bin_path):
+    with MetaskMock() as mock:
+        env = _unchosen_session_case(mock, listing=True)
+        raw = run(bin_path, submit("hi", "METASK_MOCK_REPLY"), env=env, base_url=None,
+                  cwd=case_tmpdir("cc-tty-unchosen-work-"), term_size=(30, 120), extra_args=["--zig-tui"])
+        a, text = _screen(raw, rows=30, cols=120)
+        assert "glm-5 · Metask" in " ".join(text.split()), text
+        assert "claude" not in text.lower(), text
+        assert mock.messages == [(f"Bearer {ACCESS_TOKEN}", "glm-5")], mock.messages
+        listings = [r for r in mock.requests if r[0] == "GET" and r[1].startswith("/v1/models")]
+        assert listings == [("GET", "/v1/models", f"Bearer {ACCESS_TOKEN}")], mock.requests
+        assert ACCESS_TOKEN.encode() not in raw
+
+
+def test_a_session_with_no_chosen_model_and_no_model_list_opens_without_a_model(bin_path):
+    with MetaskMock() as mock:
+        env = _unchosen_session_case(mock, listing=False)
+        raw = run(bin_path, submit("hi", "No model is chosen"), env=env, base_url=None,
+                  cwd=case_tmpdir("cc-tty-unchosen-work-"), term_size=(30, 160), extra_args=["--zig-tui"])
+        a, text = _screen(raw, rows=30, cols=160)
+        flat = " ".join(text.split())
+        assert "not set — /model chooses one" in flat, text
+        assert ("No model is chosen: Metask's model list could not be read "
+                "(METACODES_NO_PROBE is set and no copy is kept on this machine).") in flat, text
+        assert mock.messages == [], mock.messages
+        assert not [r for r in mock.requests if r[1].startswith("/v1/models")], mock.requests
 
 
 def test_picker_on_the_session_lists_only_chat_models_with_the_gateways_reasoning_levels(bin_path):

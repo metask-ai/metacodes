@@ -74,6 +74,20 @@ const Case = struct {
     }
 
     fn runIn(self: *Case, cwd: []const u8, env: []const []const u8, args: []const []const u8) !Run {
+        return self.runWith(self.runner, cwd, env, args, true);
+    }
+
+    fn runProbing(self: *Case, env: []const []const u8, args: []const []const u8) !Run {
+        return self.runWith(self.runner, self.work, env, args, false);
+    }
+
+    fn runCli(self: *Case, env: []const []const u8, args: []const []const u8, no_probe: bool) !Run {
+        const raw_cli = std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest;
+        const cli = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, std.mem.span(raw_cli), self.arena());
+        return self.runWith(cli, self.work, env, args, no_probe);
+    }
+
+    fn runWith(self: *Case, binary: []const u8, cwd: []const u8, env: []const []const u8, args: []const []const u8, no_probe: bool) !Run {
         const a = self.arena();
         var argv: std.ArrayList(?[*:0]const u8) = .empty;
         const base = [_][]const u8{
@@ -89,9 +103,12 @@ const Case = struct {
             "METACODES_NO_UPDATE_CHECK=1",
             "METASK_SITE_URL=http://127.0.0.1:9",
         };
-        for (base) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
+        for (base) |arg| {
+            if (!no_probe and std.mem.eql(u8, arg, "METACODES_NO_PROBE=1")) continue;
+            try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
+        }
         for (env) |assignment| try argv.append(a, (try a.dupeZ(u8, assignment)).ptr);
-        for ([_][]const u8{ self.runner, "--state-dir", self.state }) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
+        for ([_][]const u8{ binary, "--state-dir", self.state }) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         try argv.append(a, null);
         const out = try core.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 60_000, null, core.tools_common.MAX_SPAWN_CAPTURE_BYTES, cwd);
@@ -491,4 +508,211 @@ test "runner -p: a provider key the provider rejects, or whose balance ran out, 
     var broke = try harness.MockServer.startRepeatingStatus(BALANCE_BODY, PAYMENT_REQUIRED, "");
     defer broke.stop();
     try expectOneRequestThenNextStep(try case.run(&.{try std.fmt.allocPrint(a, "METACODES_BASE_URL={s}", .{try originOf(a, broke)})}, &.{ "-p", "hi" }), broke, "HTTP 402", "DeepSeek reports no balance or quota left. Top up with DeepSeek, or switch provider: --provider");
+}
+
+const KEPT_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-kept\",\"max_input_tokens\":64000,\"max_tokens\":8000}]}";
+const UNCHOSEN = "error: no model is chosen for metask and its model list is not available; pass --model or choose one with /model";
+const LISTING_KEY = "sk-unit-metask-listing-1276";
+
+fn listingRequests(server: *harness.MockServer) usize {
+    var count: usize = 0;
+    for (0..server.requestCount()) |index| {
+        const captured = server.requestAt(index) orelse continue;
+        if (std.mem.startsWith(u8, requestLine(captured), "GET /v1/models")) count += 1;
+    }
+    return count;
+}
+
+fn expectListingThenTurn(run: Run, server: *harness.MockServer, bearer: []const u8, model: []const u8) !void {
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ run.exit_code, run.stderr });
+    try testing.expectEqual(@as(i32, 0), run.exit_code);
+    try testing.expectEqual(@as(usize, 2), server.requestCount());
+    const listing = server.requestAt(0) orelse return error.NoRequestCaptured;
+    try testing.expect(std.mem.startsWith(u8, requestLine(listing), "GET /v1/models"));
+    var auth_buf: [256]u8 = undefined;
+    const authorization = try std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{bearer});
+    try testing.expectEqualStrings(authorization, headerValue(listing, "authorization") orelse "");
+    const turn = server.requestAt(1) orelse return error.NoRequestCaptured;
+    try testing.expect(std.mem.startsWith(u8, requestLine(turn), "POST /v1/messages "));
+    try testing.expectEqualStrings(authorization, headerValue(turn, "authorization") orelse "");
+    var model_buf: [128]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&model_buf, "\"{s}\"", .{model}), turn.jsonField("model") orelse "");
+}
+
+fn closedOrigin(a: std.mem.Allocator) ![]const u8 {
+    const listener = try @import("platform").net.listenLoopback(0, 1);
+    const port = listener.port;
+    @import("platform").net.closeSocket(listener.sock);
+    return std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
+}
+
+fn keptSessionListing(case: *Case, gateway: []const u8) ?[]u8 {
+    return core.api_metask_listing.kept(testing.allocator, case.state, .{ .session = .{ .gateway = gateway, .bearer = "" } });
+}
+
+test "runner start #1276: a Metask session with no chosen model lists its gateway once and binds the first model listed, with -p and with --provider metask" {
+    for ([_][]const []const u8{ &.{ "-p", "hi" }, &.{ "--provider", "metask", "-p", "hi" } }) |args| {
+        var case: Case = undefined;
+        try case.init();
+        defer case.deinit();
+        const a = case.arena();
+        var gateway = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, ANTHROPIC_SSE }, 0);
+        defer gateway.stop();
+        const origin = try originOf(a, gateway);
+        try case.storeSession(origin);
+
+        const out = try case.runProbing(&.{}, args);
+        try expectListingThenTurn(out, gateway, SESSION_TOKEN, "glm-5");
+        try expectAbsent(out.stderr, SESSION_TOKEN);
+        const kept = keptSessionListing(&case, origin) orelse return error.NotKept;
+        defer testing.allocator.free(kept);
+        try expectContains(kept, "glm-5-air");
+    }
+}
+
+test "runner start #1276: --provider metask with a Metask key and no model lists the key's gateway with the key, once, and binds its first model" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, ANTHROPIC_SSE }, 0);
+    defer gateway.stop();
+    const origin = try originOf(a, gateway);
+    for ([_][]const []const u8{
+        &.{ "--provider", "metask", "--base-url", origin, "-p", "hi" },
+    }) |args| {
+        const out = try case.runProbing(&.{"METASK_API_KEY=" ++ LISTING_KEY}, args);
+        try expectListingThenTurn(out, gateway, LISTING_KEY, "glm-5");
+        try expectAbsent(out.stderr, LISTING_KEY);
+    }
+    const models = try std.fs.path.join(a, &.{ case.state, "cache", "models" });
+    var dir = try std.Io.Dir.openDirAbsolute(testing.io, models, .{ .iterate = true });
+    defer dir.close(testing.io);
+    var it = dir.iterate();
+    var files: usize = 0;
+    while (try it.next(testing.io)) |entry| {
+        const bytes = try dir.readFileAlloc(testing.io, entry.name, a, .limited(1 << 20));
+        try expectAbsent(bytes, LISTING_KEY);
+        files += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), files);
+}
+
+test "runner start #1276: a Metask session whose gateway does not list uses the list kept on this machine, and METACODES_NO_PROBE uses it without asking" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var failing = try harness.MockServer.startHttpCassette(&.{ "{\"error\":\"unavailable\"}", ANTHROPIC_SSE }, &.{ "HTTP/1.1 503 Service Unavailable", "HTTP/1.1 200 OK" });
+    defer failing.stop();
+    const origin = try originOf(a, failing);
+    try case.storeSession(origin);
+    core.api_metask_listing.keep(testing.allocator, case.state, .{ .session = .{ .gateway = origin, .bearer = "" } }, KEPT_MODELS);
+
+    const out = try case.runProbing(&.{}, &.{ "-p", "hi" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try testing.expectEqual(@as(usize, 2), failing.requestCount());
+    try testing.expect(std.mem.startsWith(u8, requestLine(failing.requestAt(0).?), "GET /v1/models"));
+    const turn = failing.requestAt(1).?;
+    try testing.expectEqualStrings("\"glm-kept\"", turn.jsonField("model") orelse "");
+    try testing.expectEqualStrings("Bearer " ++ SESSION_TOKEN, headerValue(turn, "authorization") orelse "");
+
+    var quiet = try harness.MockServer.startCassette(&.{ANTHROPIC_SSE}, 0);
+    defer quiet.stop();
+    const quiet_origin = try originOf(a, quiet);
+    try case.storeSession(quiet_origin);
+    core.api_metask_listing.keep(testing.allocator, case.state, .{ .session = .{ .gateway = quiet_origin, .bearer = "" } }, KEPT_MODELS);
+    const offline = try case.run(&.{}, &.{ "-p", "hi" });
+    try expectRequest(offline, quiet, 1, "/v1/messages", SESSION_TOKEN, "glm-kept");
+}
+
+test "runner start #1276: with no model list and no kept copy, -p, serve and --web stop with exit 2 and send nothing" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    try case.storeSession(try closedOrigin(a));
+    for ([_][]const []const u8{ &.{ "-p", "hi" }, &.{ "serve", "0" }, &.{ "--web", "0" } }) |args| {
+        const out = if (std.mem.eql(u8, args[0], "-p")) try case.runProbing(&.{}, args) else try case.runCli(&.{"METACODES_TUI=zig"}, args, false);
+        errdefer std.debug.print("{s}: exit {d}; stderr:\n{s}\n", .{ args[0], out.exit_code, out.stderr });
+        try testing.expectEqual(@as(i32, 2), out.exit_code);
+        try expectContains(out.stderr, UNCHOSEN);
+        try expectAbsent(out.stderr, SESSION_TOKEN);
+    }
+    try testing.expectEqual(@as(usize, 0), try case.sessionDirectories());
+
+    var quiet = try harness.MockServer.startCassette(&.{ANTHROPIC_SSE}, 0);
+    defer quiet.stop();
+    try case.storeSession(try originOf(a, quiet));
+    const offline = try case.run(&.{}, &.{ "-p", "hi" });
+    try testing.expectEqual(@as(i32, 2), offline.exit_code);
+    try expectContains(offline.stderr, UNCHOSEN);
+    try testing.expectEqual(@as(usize, 0), quiet.requestCount());
+}
+
+test "runner start #1276: a chosen model makes no listing request of the start's own" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, ANTHROPIC_SSE }, 0);
+    defer gateway.stop();
+    try case.storeSession(try originOf(a, gateway));
+    const out = try case.runProbing(&.{}, &.{ "--model", "glm-5-air", "-p", "hi" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try testing.expectEqual(@as(usize, 1), listingRequests(gateway));
+    try testing.expectEqualStrings("\"glm-5-air\"", (gateway.lastRequest() orelse return error.NoRequestCaptured).jsonField("model") orelse "");
+}
+
+test "runner start #1276: signing out deletes the kept list, so the next start lists again" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, ANTHROPIC_SSE, GATEWAY_MODELS, ANTHROPIC_SSE }, 0);
+    defer gateway.stop();
+    const origin = try originOf(a, gateway);
+    try case.storeSession(origin);
+    try expectListingThenTurn(try case.runProbing(&.{}, &.{ "-p", "hi" }), gateway, SESSION_TOKEN, "glm-5");
+    const kept = keptSessionListing(&case, origin) orelse return error.NotKept;
+    testing.allocator.free(kept);
+
+    const signed_out = try case.runCli(&.{}, &.{"logout"}, true);
+    errdefer std.debug.print("logout exit {d}; stderr:\n{s}\n", .{ signed_out.exit_code, signed_out.stderr });
+    try testing.expect(keptSessionListing(&case, origin) == null);
+
+    try case.storeSession(origin);
+    const again = try case.runProbing(&.{}, &.{ "-p", "hi" });
+    try testing.expectEqual(@as(i32, 0), again.exit_code);
+    try testing.expectEqual(@as(usize, 2), listingRequests(gateway));
+}
+
+test "runner start #1276: an expired session with a chosen model is renewed once and the turn carries the renewed token" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, ANTHROPIC_SSE }, 0);
+    defer gateway.stop();
+    const origin = try originOf(a, gateway);
+    const renewed = try std.fmt.allocPrint(a,
+        \\{{"access_token":"at-metask-session-two","refresh_token":"mrt-two","token_type":"bearer","expires_in":3600,"gateway_url":"{s}","models_url":"{s}/v1/models","scope":"read model:invoke"}}
+    , .{ origin, origin });
+    var site = try harness.MockServer.startHttpCassette(&.{renewed}, &.{"HTTP/1.1 200 OK"});
+    defer site.stop();
+    const expired = try std.fmt.allocPrint(a,
+        \\{{"schema_version":1,"access_token":"{s}","refresh_token":"mrt-one","token_type":"bearer","expires_at":1,"scope":"read model:invoke","gateway_url":"{s}","models_url":"{s}/v1/models"}}
+    , .{ SESSION_TOKEN, origin, origin });
+    try case.write("state/oauth/metask.json", expired);
+
+    const out = try case.runProbing(&.{try std.fmt.allocPrint(a, "METASK_SITE_URL={s}", .{try originOf(a, site)})}, &.{ "--model", "glm-5", "-p", "hi" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try testing.expectEqual(@as(usize, 1), site.requestCount());
+    try expectContains(site.requestAt(0).?.raw, "\"grant_type\":\"refresh_token\",\"refresh_token\":\"mrt-one\"");
+    const turn = gateway.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expectEqualStrings("Bearer at-metask-session-two", headerValue(turn, "authorization") orelse "");
+    try testing.expectEqualStrings("\"glm-5\"", turn.jsonField("model") orelse "");
 }

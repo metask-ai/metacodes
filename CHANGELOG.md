@@ -27,6 +27,20 @@ status, compatibility boundaries, and entry points are defined by
   `"interrupted":true`. The CLI and TUI hosts start using it in their own
   change.
 
+### Fixed
+
+- A start that uses the Metask sign-in or names Metask (`--provider metask`,
+  `METACODES_PROVIDER=metask`, `.env`) and chooses no model now starts on the
+  first model the Metask gateway lists, instead of a built-in Claude model the
+  gateway may not serve. The list is read when the start begins, within 5
+  seconds, and a copy is kept on this machine for when the gateway does not
+  answer; with neither, the terminal UI opens without a model (`/model`
+  chooses one) and `-p`, `serve` and `--web` stop with exit 2. Pass `--model`
+  to choose one. `metacodes logout` and `/logout` delete the kept copy. A
+  Metask key used without naming Metask (`--api-key`, or `METASK_API_KEY`
+  alone) still starts on the default model. AgentCore's `list_offers` takes
+  the same `metask` listing and marks each offer `start_candidate` (#1276).
+
 ## 0.18.0 — 2026-12-08
 
 ### Added

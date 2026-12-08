@@ -107,6 +107,9 @@ conversation returns the new status `CHECKPOINT_SUPERSEDED` (35) (see "State
 initialization and restored recording"). It grows the extension profile's
 Session table from 80 to 88 bytes with `abort_shell` at offset 80 (see
 "Shell abort"); discovery argument 1 still returns the 72-byte table.
+`models->list_offers` takes `metask`, the credential Metask's model list is
+read with, and every offer object carries `start_candidate` (see "Model
+offers").
 Revision 16 stays
 skipped: it named the withdrawn first-class PDF input on `main`, and a
 revision keeps a single meaning. The independent public Completion facade
@@ -3345,7 +3348,7 @@ running Session's model; this table only reads and checks.
 
 | Slot | Request | Result |
 |---|---|---|
-| `list_offers(runtime, request_json, out_result_json, out_error)` | `{"provider","search","protocol","capability","offset","limit","refresh":false}` | `{"config_warning","shadowed_notice","catalog_revision","refresh": null \| {"provider":"metask","outcome","reason"},"total","truncated","offers":[…]}`; each offer is `{"offer_id","offer_revision","provider","channel","model","display_name","canonical_model","upstream_model","protocol","endpoint","region","plan","availability","health","default","limits":{"context_window","max_input_tokens","max_output_tokens"},"capabilities":{…},"price","controls":[{"id","label","kind","values","min","max","default","confirmation_required","warning"}]}` |
+| `list_offers(runtime, request_json, out_result_json, out_error)` | `{"provider","search","protocol","capability","offset","limit","refresh":false,"metask": null \| {"via":"session"} \| {"via":"key","api_key","base_url": null \| "…"}}` | `{"config_warning","shadowed_notice","catalog_revision","refresh": null \| {"provider":"metask","outcome","reason"},"total","truncated","offers":[…]}`; each offer is `{"offer_id","offer_revision","provider","channel","model","display_name","canonical_model","upstream_model","protocol","endpoint","region","plan","availability","health","default","start_candidate","limits":{"context_window","max_input_tokens","max_output_tokens"},"capabilities":{…},"price","controls":[{"id","label","kind","values","min","max","default","confirmation_required","warning"}]}` |
 | `validate_selection(runtime, request_json, out_result_json, out_error)` | `{"provider","model","effort"}` | `{"valid","reason","control","offer","effective_controls","cleared","warnings","requires_confirmation"}` |
 | `resolve_selection(runtime, request_json, out_result_json, out_error)` | `{"input","provider"}` | `{"input","tier","model","effort","resolved","ambiguous","matches"}` |
 | `usage_quota(runtime, request_json, out_result_json, out_error)` | `{"status","body","offset_minutes"}` | `{"refusal","resets_at","wait_ms","kind","detail"}` |
@@ -3359,6 +3362,35 @@ stored `/model` default. The reasoning efforts an offer takes are its
 for its models with the stored sign-in first, renewing it when it is stale;
 `refresh.outcome` is `listed`, `not_signed_in` or `failed`, and a failed
 refresh still lists everything else.
+
+`metask` names the credential Metask's list is read with (#1276).
+`{"via":"session"}` reads it with the stored Metask session: with `refresh`
+it asks the session's gateway, renewing the session first when it is stale;
+without `refresh`, or when that fails, it takes the copy of that gateway's
+list kept on this machine; with no session `refresh.outcome` is
+`not_signed_in` and no Metask list is taken. `{"via":"key","api_key",
+"base_url"}` reads it with a Metask key: with `refresh` it sends
+`GET <gateway>/v1/models` with `Bearer <api_key>` to the gateway of the
+Metask address `base_url` would route to (null: the compiled one), and keeps
+the answer under that address and key; without `refresh`, or when that fails,
+it takes that copy. A key the gateway refuses (401, 403) gives `failed` with
+the reason `the Metask key was refused`. An empty or too long `api_key`, one
+with bytes a header cannot carry, a `base_url` the Metask profile refuses for
+`--base-url`, or a session route given either field is `INVALID_ARGUMENT`.
+The key reaches no result, diagnostic, log line or kept file. A call that
+names a route takes only that route's list, and forgets one of the other
+route this process holds; each fetch is bounded by one 5 s deadline for the
+whole list, pages included (a stalled DNS lookup is bounded by the
+resolver). Without `metask`, a call reads the last Metask list this process
+has, as before, and a session `refresh` also keeps its answer on this
+machine.
+
+Every offer object, in `list_offers` and in the `offer`, `resolved` and
+`matches` of `validate_selection` and `resolve_selection`, carries
+`start_candidate`: whether a start that chose no model may bind it. It is
+false for the Metask Claude entries compiled into the kernel, which serve
+only a model the user names, and true for every offer a gateway listed and
+for every other provider's offer.
 
 Every slot that reads offers reads the same catalog: `list_offers`,
 `validate_selection`, `resolve_selection`, the provider table's `list`,

@@ -51,6 +51,16 @@ In the terminal UI, `/login` and `/login metask` do the same. A Metask API key
 works too: `METASK_API_KEY` in your shell or in `<state root>/.env`, or
 `metacodes login --api-key <key>`.
 
+**Which model a start uses.** A start that uses the Metask sign-in or names
+Metask (`--provider metask`, `METACODES_PROVIDER=metask`, `.env`) and chooses
+no model takes the first model of the gateway's model list. It reads the list
+when it starts, waits for it at most 5 seconds, and keeps a copy on this
+machine; when the gateway does not answer it uses that copy, and with neither
+the terminal UI opens without a model (choose one with `/model`) while `-p`,
+`serve` and `--web` stop with exit 2. Pass `--model` to choose one. A key used
+without naming Metask (`--api-key`, or `METASK_API_KEY` alone) still starts on
+the CLI's default model.
+
 **Signed in already?** Then `metacodes login` at a terminal says so and changes
 nothing, and `/login` says so and keeps the sign-in unless you choose *Sign in
 again*.
@@ -68,7 +78,8 @@ uses and why (it never prints a key or a token); `metacodes doctor` checks
 the state root and the files' permissions.
 
 **Sign out.** `metacodes logout` (or `/logout`) revokes the session at Metask,
-removes both files, and forgets a default model that was a Metask one. A
+removes both files, deletes the copy of the model list kept on this machine,
+and forgets a default model that was a Metask one. A
 `METASK_API_KEY` left in your shell or `.env` is named, not removed.
 
 ### Using a manager's login on an SSH node

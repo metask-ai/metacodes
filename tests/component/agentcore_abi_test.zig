@@ -19655,6 +19655,205 @@ test "L2 models: a refreshed Metask listing stays in the catalog validate_select
     try std.testing.expect(offerOf(after, "metask", "glm-5") == null);
 }
 
+const METASK_KEY_1276 = "sk-unit-metask-key-1276";
+const KEY_MODELS_1276 = "{\"object\":\"list\",\"data\":[{\"id\":\"kimi-k3\",\"max_input_tokens\":128000,\"max_tokens\":16000},{\"id\":\"glm-5-air\"}]}";
+
+fn keptListingPath(fixture: *AuthFixture, url: []const u8, auth_name: []const u8, auth_value: []const u8) ![]const u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(url);
+    hasher.update(&.{0});
+    hasher.update(auth_name);
+    hasher.update(&.{0});
+    hasher.update(auth_value);
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return std.fmt.allocPrint(fixture.arena(), "{s}/cache/models/{s}.json", .{ fixture.settings.root, std.fmt.bytesToHex(digest[0..16].*, .lower) });
+}
+
+fn metaskOffers(result: std.json.ObjectMap) []const std.json.Value {
+    const offers = result.get("offers").?.array.items;
+    var first: usize = 0;
+    while (first < offers.len and !std.mem.eql(u8, offers[first].object.get("provider").?.string, "metask")) first += 1;
+    var end = first;
+    while (end < offers.len and std.mem.eql(u8, offers[end].object.get("provider").?.string, "metask")) end += 1;
+    return offers[first..end];
+}
+
+fn expectEveryCandidate(offers: []const std.json.Value, candidate: bool) !void {
+    try std.testing.expect(offers.len > 0);
+    for (offers) |offer| try std.testing.expectEqual(candidate, offer.object.get("start_candidate").?.bool);
+}
+
+fn expectNoFileHolds(dir_path: []const u8, secret: []const u8) !void {
+    var dir = std.Io.Dir.openDirAbsolute(std.testing.io, dir_path, .{ .iterate = true }) catch return;
+    defer dir.close(std.testing.io);
+    var it = dir.iterate();
+    while (try it.next(std.testing.io)) |entry| {
+        const bytes = try dir.readFileAlloc(std.testing.io, entry.name, std.testing.allocator, .limited(1 << 20));
+        defer std.testing.allocator.free(bytes);
+        try expectNoSecret(bytes, &.{secret});
+        try expectNoSecret(entry.name, &.{secret});
+    }
+}
+
+test "L2 #1276 models: a session listing lists the gateway's models first as start candidates, keeps them on disk, and the kept copy answers once the process forgets them" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var gateway = try harness.MockServer.startHttpCassette(&.{AUTH_MODELS}, &.{"HTTP/1.1 200 OK"});
+    var gateway_stopped = false;
+    defer if (!gateway_stopped) gateway.stop();
+    const origin = try authOrigin(a, gateway);
+    const imported = try fixture.importToken("{\"provider\":\"metask\"}", try fixture.tokenJson(origin, AUTH_ACCESS));
+    try std.testing.expectEqual(wire.STATUS_OK, imported.code);
+    const models = fixture.api.models();
+
+    const listed = try expectProviderOk(&fixture, try tableCall(&fixture, models.listOffers(), "{\"provider\":\"metask\",\"refresh\":true,\"metask\":{\"via\":\"session\"}}"));
+    try std.testing.expectEqualStrings("listed", listed.get("refresh").?.object.get("outcome").?.string);
+    const offers = metaskOffers(listed);
+    try expectEveryCandidate(offers, true);
+    try std.testing.expectEqualStrings("glm-5", offers[0].object.get("model").?.string);
+    try std.testing.expectEqual(@as(usize, 1), gateway.requestCount());
+    try std.testing.expect(std.mem.startsWith(u8, authRequestLine(gateway, 0), "GET /v1/models"));
+    try std.testing.expect(std.mem.indexOf(u8, gateway.requestAt(0).?.raw, "Bearer " ++ AUTH_ACCESS) != null);
+    const kept_path = try keptListingPath(&fixture, try std.fmt.allocPrint(a, "{s}/v1/models", .{origin}), "metask-session-list", "");
+    const kept = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, kept_path, a, .limited(1 << 20));
+    try std.testing.expect(std.mem.indexOf(u8, kept, "glm-5") != null);
+    try expectNoSecret(kept, &.{AUTH_ACCESS});
+
+    gateway.stop();
+    gateway_stopped = true;
+    const other_route = try expectProviderOk(&fixture, try tableCall(&fixture, models.listOffers(), "{\"provider\":\"metask\",\"metask\":{\"via\":\"key\",\"api_key\":\"" ++ METASK_KEY_1276 ++ "\",\"base_url\":\"http://127.0.0.1:9\"}}"));
+    try std.testing.expect(offerOf(other_route, "metask", "glm-5") == null);
+    try expectEveryCandidate(metaskOffers(other_route), false);
+    const from_disk = try expectProviderOk(&fixture, try tableCall(&fixture, models.listOffers(), "{\"provider\":\"metask\",\"metask\":{\"via\":\"session\"}}"));
+    try std.testing.expect(from_disk.get("refresh").? == .null);
+    try std.testing.expectEqualStrings("glm-5", metaskOffers(from_disk)[0].object.get("model").?.string);
+    try expectEveryCandidate(metaskOffers(from_disk), true);
+
+    _ = try fixture.object(try fixture.logout("{\"provider\":\"metask\"}"));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, kept_path, .{}));
+}
+
+test "L2 #1276 models: a key listing asks the key's own gateway with the key, never the session's, keeps it under the key's route, and the key reaches no result, log or kept file" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var log_file = try harness.LogFile.create("metask-key-listing-1276");
+    defer log_file.deinit();
+    const previous_log = core.util_log.setLogFileFdForTest(log_file.fd);
+    defer core.util_log.restoreForTest(previous_log);
+    core.util_log.setLevel(.debug);
+
+    var session_gateway = try harness.MockServer.startHttpCassette(&.{AUTH_MODELS}, &.{"HTTP/1.1 200 OK"});
+    defer session_gateway.stop();
+    var key_gateway = try harness.MockServer.startHttpCassette(&.{KEY_MODELS_1276}, &.{"HTTP/1.1 200 OK"});
+    defer key_gateway.stop();
+    const imported = try fixture.importToken("{\"provider\":\"metask\"}", try fixture.tokenJson(try authOrigin(a, session_gateway), AUTH_ACCESS));
+    try std.testing.expectEqual(wire.STATUS_OK, imported.code);
+    const key_origin = try authOrigin(a, key_gateway);
+    const models = fixture.api.models();
+
+    const request = try std.fmt.allocPrint(a, "{{\"provider\":\"metask\",\"refresh\":true,\"metask\":{{\"via\":\"key\",\"api_key\":\"{s}\",\"base_url\":\"{s}\"}}}}", .{ METASK_KEY_1276, key_origin });
+    const answer = try tableCall(&fixture, models.listOffers(), request);
+    try expectNoSecret(answer.json, &.{METASK_KEY_1276});
+    try expectNoSecret(answer.diagnostic, &.{METASK_KEY_1276});
+    const listed = try expectProviderOk(&fixture, answer);
+    try std.testing.expectEqualStrings("listed", listed.get("refresh").?.object.get("outcome").?.string);
+    const offers = metaskOffers(listed);
+    try expectEveryCandidate(offers, true);
+    try std.testing.expectEqualStrings("kimi-k3", offers[0].object.get("model").?.string);
+    for (offers) |offer| try std.testing.expect(std.mem.startsWith(u8, offer.object.get("endpoint").?.string, key_origin));
+    try std.testing.expectEqual(@as(usize, 1), key_gateway.requestCount());
+    try std.testing.expect(std.mem.startsWith(u8, authRequestLine(key_gateway, 0), "GET /v1/models"));
+    try std.testing.expect(std.mem.indexOf(u8, key_gateway.requestAt(0).?.raw, "Bearer " ++ METASK_KEY_1276) != null);
+    try std.testing.expectEqual(@as(usize, 0), session_gateway.requestCount());
+
+    const messages_url = try std.fmt.allocPrint(a, "{s}/v1/messages", .{key_origin});
+    const kept_path = try keptListingPath(&fixture, messages_url, "authorization", "Bearer " ++ METASK_KEY_1276);
+    const kept = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, kept_path, a, .limited(1 << 20));
+    try std.testing.expect(std.mem.indexOf(u8, kept, "kimi-k3") != null);
+    try expectNoFileHolds(try std.fs.path.join(a, &.{ fixture.settings.root, "cache", "models" }), METASK_KEY_1276);
+
+    var refusing = try harness.MockServer.startHttpCassette(&.{"{\"error\":\"invalid key\"}"}, &.{"HTTP/1.1 401 Unauthorized"});
+    defer refusing.stop();
+    const refused_request = try std.fmt.allocPrint(a, "{{\"provider\":\"metask\",\"refresh\":true,\"metask\":{{\"via\":\"key\",\"api_key\":\"{s}\",\"base_url\":\"{s}\"}}}}", .{ METASK_KEY_1276, try authOrigin(a, refusing) });
+    const refused_answer = try tableCall(&fixture, models.listOffers(), refused_request);
+    try expectNoSecret(refused_answer.json, &.{METASK_KEY_1276});
+    const refused = try expectProviderOk(&fixture, refused_answer);
+    try std.testing.expectEqualStrings("failed", refused.get("refresh").?.object.get("outcome").?.string);
+    try std.testing.expectEqualStrings("the Metask key was refused", refused.get("refresh").?.object.get("reason").?.string);
+    try std.testing.expectEqual(@as(usize, 1), refusing.requestCount());
+
+    var log_buf: [1 << 20]u8 = undefined;
+    try expectNoSecret(try log_file.readAll(&log_buf), &.{METASK_KEY_1276});
+}
+
+test "L2 #1276 models: a malformed Metask route is refused as an invalid argument, naming no key" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const models = fixture.api.models();
+    const refusals = [_][]const u8{
+        "{\"metask\":{\"via\":\"key\"}}",
+        "{\"metask\":{\"via\":\"key\",\"api_key\":\"\"}}",
+        "{\"metask\":{\"via\":\"key\",\"api_key\":\"sk unit\"}}",
+        "{\"metask\":{\"via\":\"session\",\"api_key\":\"" ++ METASK_KEY_1276 ++ "\"}}",
+        "{\"metask\":{\"via\":\"gateway\"}}",
+    };
+    for (refusals) |request| {
+        const answer = try tableCall(&fixture, models.listOffers(), request);
+        try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, answer.code);
+        try expectNoSecret(answer.diagnostic, &.{METASK_KEY_1276});
+        try expectNoSecret(answer.json, &.{METASK_KEY_1276});
+    }
+    const insecure = try tableCall(&fixture, models.listOffers(), "{\"metask\":{\"via\":\"key\",\"api_key\":\"" ++ METASK_KEY_1276 ++ "\",\"base_url\":\"http://gateway.example.com\"}}");
+    _ = try expectProviderRefusal(&fixture, insecure, wire.STATUS_INVALID_ARGUMENT, "invalid_base_url");
+    try expectNoSecret(insecure.diagnostic, &.{METASK_KEY_1276});
+}
+
+test "L2 #1276 models: with no Metask listing the compiled Metask entries are no start candidates, other providers' offers are, and validate_selection and resolve_selection say the same" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const models = fixture.api.models();
+    const all = try expectProviderOk(&fixture, try tableCall(&fixture, models.listOffers(), "{}"));
+    try expectEveryCandidate(metaskOffers(all), false);
+    try std.testing.expect(offerOf(all, "metask", "claude-opus-4-6") != null);
+    try std.testing.expect(offerOf(all, "deepseek", "deepseek-v4-pro").?.get("start_candidate").?.bool);
+
+    const not_signed_in = try expectProviderOk(&fixture, try tableCall(&fixture, models.listOffers(), "{\"provider\":\"metask\",\"refresh\":true,\"metask\":{\"via\":\"session\"}}"));
+    try std.testing.expectEqualStrings("not_signed_in", not_signed_in.get("refresh").?.object.get("outcome").?.string);
+    try expectEveryCandidate(metaskOffers(not_signed_in), false);
+
+    const valid = try expectProviderOk(&fixture, try tableCall(&fixture, models.validateSelection(), "{\"provider\":\"metask\",\"model\":\"claude-opus-4-6\"}"));
+    try std.testing.expect(!valid.get("offer").?.object.get("start_candidate").?.bool);
+    const deepseek = try expectProviderOk(&fixture, try tableCall(&fixture, models.validateSelection(), "{\"provider\":\"deepseek\",\"model\":\"deepseek-v4-pro\"}"));
+    try std.testing.expect(deepseek.get("offer").?.object.get("start_candidate").?.bool);
+    const resolved = try expectProviderOk(&fixture, try tableCall(&fixture, models.resolveSelection(), "{\"input\":\"claude-opus-4-6\",\"provider\":\"metask\"}"));
+    try std.testing.expect(!resolved.get("resolved").?.object.get("start_candidate").?.bool);
+    for (resolved.get("matches").?.array.items) |match| try std.testing.expect(!match.object.get("start_candidate").?.bool);
+}
+
+test "L2 #1276 models: a key gateway that accepts and never answers fails the listing within its deadline" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var silent = try harness.MockServer.startCassetteSilentFrom(&.{KEY_MODELS_1276}, 0);
+    defer silent.stop();
+    const request = try std.fmt.allocPrint(a, "{{\"provider\":\"metask\",\"refresh\":true,\"metask\":{{\"via\":\"key\",\"api_key\":\"{s}\",\"base_url\":\"{s}\"}}}}", .{ METASK_KEY_1276, try authOrigin(a, silent) });
+    const started = core.util_time.nowMs();
+    const listed = try expectProviderOk(&fixture, try tableCall(&fixture, fixture.api.models().listOffers(), request));
+    const took = core.util_time.nowMs() - started;
+    try std.testing.expectEqualStrings("failed", listed.get("refresh").?.object.get("outcome").?.string);
+    try std.testing.expectEqualStrings("no answer in time", listed.get("refresh").?.object.get("reason").?.string);
+    try std.testing.expect(took < 5_000 + 1_000);
+    try expectEveryCandidate(metaskOffers(listed), false);
+}
+
 test "L2 provider: set_default, list and describe read OpenRouter's kept listing as the models table does, and an offer id outside the named provider resolves to nothing" {
     var fixture: AuthFixture = undefined;
     try fixture.init();

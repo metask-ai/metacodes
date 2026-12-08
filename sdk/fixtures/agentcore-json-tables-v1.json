@@ -219,6 +219,7 @@
         "availability": "available",
         "health": "unknown",
         "default": false,
+        "start_candidate": true,
         "limits": {
           "context_window": 1048576,
           "max_input_tokens": null,

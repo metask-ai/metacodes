@@ -419,6 +419,8 @@ pub fn defaultClassifyError(status: u16, body: []const u8) ErrorClass {
 
 // ── the profile ──────────────────────────────────────────────────────────────
 
+pub const StartChoice = enum { first_offer, named_only };
+
 pub const ProviderProfile = struct {
     /// Configured instance identity. Two instances may share one
     /// implementation while keeping distinct credentials and channels.
@@ -499,6 +501,7 @@ pub const ProviderProfile = struct {
     /// `serve`, a resumed suspension, the REPL reading a pipe) says so once
     /// on stderr. It never refuses: the terms are the vendor's to enforce.
     subscription_plan: bool = false,
+    start_choice: StartChoice = .first_offer,
 
     /// The key page for a channel's region, else the first page.
     pub fn defaultKeyPage(self: ProviderProfile, channel_id: ?Slug) ?KeyPage {
