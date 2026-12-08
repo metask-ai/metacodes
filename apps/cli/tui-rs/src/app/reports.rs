@@ -141,12 +141,13 @@ pub fn adopt_route(state: &mut UiState, json: &str) {
     state.route_provider = v["provider"].as_str().map(str::to_string);
     state.route_endpoint = v["endpoint"].as_str().map(str::to_string);
     state.credential_label = v["credential"].as_str().map(str::to_string);
+    state.metask_sign_in = v["metask_sign_in"].as_bool().unwrap_or(false);
     if let Some(effort) = v["effort"].as_str() {
         state.effort = Some(effort.to_string());
     }
     state.info.preset = v["preset"].as_str().map(str::to_string);
     state.failure_route = serde_json::from_value(v["failure_route"].clone()).ok();
-    state.info.unbound = None;
+    state.set_unbound(None);
     state.info.first_start = false;
 }
 
@@ -1420,10 +1421,9 @@ fn metask_signed_out(state: &mut UiState, outcome: Result<String, String>) -> Ve
     let mut out = Styled::default();
     if let Some(label) = v["switched"].as_str() {
         adopt_route(state, v["route"].as_str().unwrap_or_default());
-        state.info.unbound = None;
         out.line(vec![s(format!("Switched to {label}"))]);
     } else if let Some(text) = v["unbound"].as_str() {
-        state.info.unbound = Some(text.to_string());
+        state.set_unbound(Some(text.to_string()));
         out.line(vec![warn(text.to_string())]);
     } else {
         return Vec::new();
@@ -1449,7 +1449,7 @@ fn logged_out(state: &mut UiState, provider: &str, outcome: Result<String, Strin
             let text = format!(
                 "This session was using it: no model is set up now (/model, or /login {provider})."
             );
-            state.info.unbound = Some(text.clone());
+            state.set_unbound(Some(text.clone()));
             let mut out = Styled::default();
             out.line(vec![warn(text.clone())]);
             let mut fx = vec![Effect::MarkUnbound(text)];

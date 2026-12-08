@@ -10,6 +10,7 @@ use crate::app::metask::KEPT_LABELS;
 use crate::app::metask::KeptBox;
 use crate::app::metask::MetaskDialog;
 use crate::app::metask::Stage;
+use crate::app::metask::Standing;
 use crate::app::metask::effort_label;
 
 pub fn kept_lines(k: &KeptBox, cols: u16) -> Vec<Line<'static>> {
@@ -17,15 +18,15 @@ pub fn kept_lines(k: &KeptBox, cols: u16) -> Vec<Line<'static>> {
     p.rule();
     p.title("Sign in to Metask");
     p.blank();
-    if k.refused {
-        p.line(
+    match &k.standing {
+        Standing::Refused => p.line(
             theme::warn(),
             "Metask no longer accepts the stored sign-in.",
-        );
-    } else if k.model_and_level.is_empty() {
-        p.text("Signed in to Metask");
-    } else {
-        p.text(&format!("Signed in to Metask · {}", k.model_and_level));
+        ),
+        Standing::SignedIn => p.text("Signed in to Metask"),
+        Standing::OnModel(model_and_level) => {
+            p.text(&format!("Signed in to Metask · {model_and_level}"))
+        }
     }
     p.blank();
     for (i, label) in KEPT_LABELS.iter().enumerate() {

@@ -423,7 +423,7 @@ fn level_5_a_fresh_metask_session_moves_the_route_to_its_gateway() {
     assert_eq!(chosen.decision, Decision::MetaskSession);
     assert_eq!(
         bound(&chosen),
-        ("metask", "glm-5", "sk-unit-stored", Origin::Metask)
+        ("metask", "glm-5", "sk-unit-stored", Origin::MetaskSignIn)
     );
     let route = chosen.route.as_ref().unwrap();
     assert_eq!(route.base_url, "https://gw.example/v1/messages");
@@ -697,7 +697,7 @@ fn a_metask_session_about_to_expire_is_renewed_through_the_catalog_refresh() {
     assert_eq!(chosen.decision, Decision::MetaskSession);
     assert_eq!(
         bound(&chosen),
-        ("metask", "glm-5", "sk-unit-stored", Origin::Metask)
+        ("metask", "glm-5", "sk-unit-stored", Origin::MetaskSignIn)
     );
     no_key_in(&format!("{chosen:?}"));
 
