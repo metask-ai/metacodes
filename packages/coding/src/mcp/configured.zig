@@ -82,9 +82,15 @@ const Relist = struct {
     predecessor: *Connection,
     server: mcp_config.Server,
     thread: ?std.Thread = null,
-    tools_json: ?[]u8 = null,
+    outcome: Outcome = .pending,
     done: std.atomic.Value(bool) = .init(false),
     cancel: AbortSignal = AbortSignal.init(),
+
+    const Outcome = union(enum) {
+        pending,
+        listed: []u8,
+        failed: anyerror,
+    };
 
     fn start(gpa: std.mem.Allocator, predecessor: *Connection, server: mcp_config.Server) !*Relist {
         const self = try gpa.create(Relist);
@@ -103,7 +109,10 @@ const Relist = struct {
     }
 
     fn run(self: *Relist) void {
-        self.tools_json = self.client().listToolsAbortable(&self.cancel) catch null;
+        self.outcome = if (self.client().listToolsWithin(&self.cancel, self.server.startup_timeout_ms)) |tools_json|
+            .{ .listed = tools_json }
+        else |err|
+            .{ .failed = err };
         self.done.store(true, .release);
     }
 
@@ -115,7 +124,10 @@ const Relist = struct {
     fn destroy(self: *Relist) void {
         self.cancel.abort(.user_interrupt);
         self.join();
-        if (self.tools_json) |tools_json| self.client().allocator.free(tools_json);
+        switch (self.outcome) {
+            .listed => |tools_json| self.client().allocator.free(tools_json),
+            .pending, .failed => {},
+        }
         self.predecessor.release();
         self.gpa.destroy(self);
     }
@@ -452,13 +464,22 @@ pub const Servers = struct {
         const a = self.arena.allocator();
         for (self.relists.items) |relist| {
             relist.join();
-            const replaced = if (relist.tools_json) |tools_json| Connection.successor(relist.predecessor, relist.server, tools_json) catch null else null;
+            const replaced: anyerror!*Connection = switch (relist.outcome) {
+                .pending => unreachable,
+                .listed => |tools_json| Connection.successor(relist.predecessor, relist.server, tools_json),
+                .failed => |err| err,
+            };
             if (replaced) |connection| {
                 self.connections.appendAssumeCapacity(connection);
                 if (std.fmt.allocPrint(a, "'{s}' changed its tools.", .{relist.server.name}) catch null) |event| self.events.append(a, event) catch {};
-            } else {
+            } else |err| if (relist.client().isUsable()) {
                 relist.predecessor.retain();
                 self.connections.appendAssumeCapacity(relist.predecessor);
+                if (std.fmt.allocPrint(a, "'{s}' announced changed tools but did not list them ({s}); its previous tools stay.", .{ relist.server.name, @errorName(err) }) catch null) |event| self.events.append(a, event) catch {};
+            } else {
+                const detail = std.fmt.allocPrint(a, "its connection broke while its changed tools were listed ({s}); reconnect this server explicitly", .{@errorName(err)}) catch "its connection broke while its changed tools were listed; reconnect this server explicitly";
+                self.hold(relist.server, .failed, detail) catch {};
+                if (std.fmt.allocPrint(a, "'{s}' announced changed tools but did not list them ({s}), and its connection could not be kept; its tools are gone.", .{ relist.server.name, @errorName(err) }) catch null) |event| self.events.append(a, event) catch {};
             }
         }
         var statuses = std.ArrayList(startup.ServerStatus).initCapacity(a, self.startup.jobs.len) catch null;

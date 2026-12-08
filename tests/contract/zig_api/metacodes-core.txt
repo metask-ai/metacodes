@@ -11719,6 +11719,7 @@ metacodes-core.mcp_client.Transport.setAbort: fn setAbort(self: *Transport, abor
 metacodes-core.mcp_client.Transport.close: fn close(self: *Transport) void
 metacodes-core.mcp_client.Transport.isHttp: fn isHttp(self: *const Transport) bool
 metacodes-core.mcp_client.Transport.cancelsItself: fn cancelsItself(self: *const Transport) bool
+metacodes-core.mcp_client.Transport.frameTorn: fn frameTorn(self: *const Transport) bool
 metacodes-core.mcp_client.Transport.singleResponse: fn singleResponse(self: *const Transport) bool
 metacodes-core.mcp_client.Transport.requestWritten: fn requestWritten(self: *const Transport) bool
 metacodes-core.mcp_client.Transport.lastHttpStatus: fn lastHttpStatus(self: *const Transport) ?u32
@@ -11791,6 +11792,7 @@ metacodes-core.mcp_client.McpClient.callToolBodyWithHeaders: fn callToolBodyWith
 metacodes-core.mcp_client.McpClient.paginateTools: fn paginateTools(self: *McpClient, abort: ?*const AbortSignal, consumer: anytype) !void
 metacodes-core.mcp_client.McpClient.listTools: fn listTools(self: *McpClient) ![]u8
 metacodes-core.mcp_client.McpClient.listToolsAbortable: fn listToolsAbortable(self: *McpClient, abort: ?*const AbortSignal) ![]u8
+metacodes-core.mcp_client.McpClient.listToolsWithin: fn listToolsWithin(self: *McpClient, abort: ?*const AbortSignal, timeout_ms: u32) ![]u8
 metacodes-core.mcp_client.McpClient.callTool: fn callTool(self: *McpClient, name: []const u8, arguments_json: []const u8) ![]u8
 metacodes-core.mcp_client.McpClient.callToolAbortable: fn callToolAbortable(self: *McpClient, name: []const u8, arguments_json: []const u8, abort: ?*const AbortSignal) ![]u8
 metacodes-core.mcp_client.McpClient.listResources: fn listResources(self: *McpClient) ![]u8

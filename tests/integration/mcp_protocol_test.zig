@@ -148,6 +148,41 @@ test "MCP: a timed-out call is cancelled with notifications/cancelled" {
     try std.testing.expect(std.mem.indexOf(u8, report, "cancelled:") != null);
 }
 
+test "MCP stdio: a request torn by its deadline retires the client, so nothing more goes onto that stream" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const grow = "tests/_harness/mock_mcp_grow_server.py";
+    if (std.c.access(grow, 1) != 0) return error.SkipZigTest;
+    const argv = [_]?[*:0]const u8{ grow, null };
+    var client = try cc.mcp_client.McpClient.connectWith(a, .{
+        .spawn = .{ .argv = &argv },
+        .startup_timeout_ms = 10_000,
+        .request_timeout_ms = 300,
+    });
+    defer client.close();
+    try std.testing.expectError(
+        error.McpRequestTimeout,
+        client.callToolBodyAbortable("stall", "{}", root, .{}, null),
+    );
+    try std.testing.expect(client.isUsable());
+
+    const message = try a.alloc(u8, 1024 * 1024);
+    defer a.free(message);
+    @memset(message, 'x');
+    const arguments = try std.fmt.allocPrint(a, "{{\"message\":\"{s}\"}}", .{message});
+    defer a.free(arguments);
+    try std.testing.expectError(
+        error.McpRequestTimeout,
+        client.callToolBodyAbortable("echo", arguments, root, .{}, null),
+    );
+    try std.testing.expect(!client.isUsable());
+    try std.testing.expectError(error.McpInstanceUnavailable, client.callTool("echo", "{\"message\":\"after\"}"));
+}
+
 test "L2 MCP config: env, env_vars, the allowlist, cwd and enabled_tools reach the server" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
