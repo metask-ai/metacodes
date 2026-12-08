@@ -25,7 +25,8 @@ use ratatui::text::Line;
 use ratatui::text::Span;
 use std::ops::Range;
 
-use unicode_width::UnicodeWidthChar;
+use ratatui::buffer::CellWidth;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::Phase;
@@ -663,7 +664,11 @@ pub fn thinking_rows(text: &str, width: usize) -> Vec<String> {
         .split('\n')
         .map(|logical| {
             let visible: String = logical.chars().filter(|c| !c.is_control()).collect();
-            visible.trim().to_string()
+            let drawable: String = visible
+                .graphemes(true)
+                .filter(|g| cells(g) <= width)
+                .collect();
+            drawable.trim().to_string()
         })
         .filter(|logical| !logical.is_empty())
         .collect();
@@ -689,8 +694,15 @@ pub fn thinking_rows(text: &str, width: usize) -> Vec<String> {
 
 const CUT_MARK: &str = "…";
 
+fn cells(text: &str) -> usize {
+    text.graphemes(true)
+        .map(|g| usize::from(g.cell_width()))
+        .sum()
+}
+
 fn cut_rows(line: &str, mut start: usize, width: usize, room: usize) -> Vec<String> {
-    let first = width.saturating_sub(CUT_MARK.width());
+    let mark = cells(CUT_MARK);
+    let first = width.saturating_sub(mark);
     loop {
         let rest = &line[start..];
         let rows = wrap_words(rest, first, width);
@@ -699,7 +711,9 @@ fn cut_rows(line: &str, mut start: usize, width: usize, room: usize) -> Vec<Stri
             continue;
         }
         let mut out: Vec<String> = rows.into_iter().map(|r| rest[r].to_string()).collect();
-        if let Some(head) = out.first_mut() {
+        if let Some(head) = out.first_mut()
+            && cells(head) + mark <= width
+        {
             head.insert_str(0, CUT_MARK);
         }
         return out;
@@ -716,10 +730,10 @@ fn split_words(line: &str) -> Vec<Word> {
     let mut words: Vec<Word> = Vec::new();
     let mut open = false;
     let mut gap = 0;
-    for (at, ch) in line.char_indices() {
-        let end = at + ch.len_utf8();
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if ch == ' ' {
+    for (at, cluster) in line.grapheme_indices(true) {
+        let end = at + cluster.len();
+        let w = cells(cluster);
+        if cluster == " " {
             open = false;
             gap += w;
             continue;
@@ -763,9 +777,9 @@ fn wrap_words(line: &str, first: usize, rest: usize) -> Vec<Range<usize>> {
         }
         let mut start = word.span.start;
         let mut used = 0;
-        for (at, ch) in line[word.span.clone()].char_indices() {
+        for (at, cluster) in line[word.span.clone()].grapheme_indices(true) {
             let at = word.span.start + at;
-            let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+            let w = cells(cluster);
             let limit = if rows.is_empty() { first } else { rest };
             if used > 0 && used + w > limit {
                 rows.push(start..at);
@@ -925,6 +939,71 @@ mod tests {
             thinking_rows("dropped\nthe same\nfixer handles", 8),
             vec!["the same", "fixer", "handles"]
         );
+    }
+
+    fn clusters(text: &str) -> Vec<&str> {
+        unicode_segmentation::UnicodeSegmentation::graphemes(text, true).collect()
+    }
+
+    fn assert_rows_fit_and_keep_clusters(text: &str, width: usize) {
+        let rows = thinking_rows(text, width);
+        let source = clusters(text);
+        assert!(
+            rows.len() <= super::THINKING_ROWS,
+            "{text:?} at {width}: {rows:?}"
+        );
+        for row in &rows {
+            assert!(
+                super::cells(row) <= width,
+                "{text:?} at {width}: {row:?} is wider than the row"
+            );
+            for cluster in clusters(row.strip_prefix('…').unwrap_or(row)) {
+                assert!(
+                    cluster == " " || source.contains(&cluster),
+                    "{text:?} at {width}: {cluster:?} is not a cluster of the text, {rows:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn thinking_rows_never_split_a_grapheme_cluster() {
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let text = format!("x {family} y");
+        assert_eq!(thinking_rows(&text, 8), vec![text.clone()]);
+        assert_eq!(
+            thinking_rows(&format!("ab{family}{family}"), 3),
+            vec!["ab", family, family]
+        );
+        assert_eq!(thinking_rows("🇯🇵🇺🇸🇫🇷", 4), vec!["🇯🇵🇺🇸", "🇫🇷"]);
+        assert_eq!(
+            thinking_rows("e\u{301}e\u{301}e\u{301}", 2),
+            vec!["e\u{301}e\u{301}", "e\u{301}"]
+        );
+    }
+
+    #[test]
+    fn thinking_rows_never_wider_than_the_row() {
+        assert_eq!(thinking_rows("abcdefgh", 1), vec!["f", "g", "h"]);
+        assert_eq!(thinking_rows("abcdefgh", 2), vec!["…d", "ef", "gh"]);
+        assert_eq!(thinking_rows("你好世界今天好", 2), vec!["今", "天", "好"]);
+        assert_eq!(thinking_rows("你好世界今天好", 3), vec!["…今", "天", "好"]);
+        assert_eq!(thinking_rows("a你b", 1), vec!["a", "b"]);
+        assert!(thinking_rows("你好", 1).is_empty());
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let texts = [
+            "abcdefgh".to_string(),
+            "the same fixer handles two overlapping issues".to_string(),
+            "你好世界今天好，我们继续".to_string(),
+            format!("x {family} y {family}{family} z"),
+            "🇯🇵🇺🇸🇫🇷 flags 🇩🇪 and e\u{301}t\u{301}e\u{301}".to_string(),
+            format!("mixed 中文 words{family}and supercalifragilistic 🇯🇵"),
+        ];
+        for text in &texts {
+            for width in 1..=12 {
+                assert_rows_fit_and_keep_clusters(text, width);
+            }
+        }
     }
 
     #[test]
