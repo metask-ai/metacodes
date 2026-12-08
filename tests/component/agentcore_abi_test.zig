@@ -23082,6 +23082,49 @@ test "L2 teamwork prepare: a skip-interview request needs no interviewer, and a 
     _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, teamwork.prepare(), plain.session, "{\"request\":\"Add feature.txt\"}"), wire.STATUS_INVALID_STATE, "preview_disabled");
 }
 
+fn prepareFromReleasedBuffer(host: *TeamworkHost, request: []const u8, task: []const u8) ![]const u8 {
+    const fixture = host.fixture;
+    const request_json = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .request = request }, .{});
+    const answer = host.call(fixture.api.teamwork().prepare(), request_json);
+    @memset(request_json, '}');
+    std.testing.allocator.free(request_json);
+    const first = try answer;
+    if (first.code != wire.STATUS_OK and std.mem.indexOf(u8, first.json, "teamwork_unavailable") != null) return error.SkipZigTest;
+    const prepared = try expectProviderOk(fixture, first);
+    try std.testing.expectEqualStrings(task, prepared.get("request").?.string);
+    return fixture.arena().dupe(u8, prepared.get("run_id").?.string);
+}
+
+test "L2 teamwork prepare: the proposal and the interviewer keep the request after the host releases its input buffer" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var home_tmp = std.testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    var host: TeamworkHost = undefined;
+    try host.init(&fixture, &home_tmp);
+    defer host.deinit();
+    const teamwork = fixture.api.teamwork();
+    const arena = fixture.arena();
+    const task = "Say \"hi\" to the team in C:\\team\nthen add feature.txt";
+
+    for ([_][]const u8{ task, "Add feature.txt" }) |skipped| {
+        const run_id = try prepareFromReleasedBuffer(&host, try std.fmt.allocPrint(arena, "[skip-interview] {s}", .{skipped}), skipped);
+        const drafted = try expectProviderOk(&fixture, try host.call(teamwork.interview(), try std.fmt.allocPrint(arena, "{{\"run_id\":\"{s}\"}}", .{run_id})));
+        try std.testing.expectEqualStrings("drafted", drafted.get("outcome").?.string);
+        try std.testing.expectEqualStrings(skipped, drafted.get("proposal").?.string);
+    }
+
+    const run_id = try prepareFromReleasedBuffer(&host, task, task);
+    const drafted = try expectProviderOk(&fixture, try host.call(teamwork.interview(), try std.fmt.allocPrint(arena, "{{\"run_id\":\"{s}\"}}", .{run_id})));
+    try std.testing.expectEqualStrings("drafted", drafted.get("outcome").?.string);
+    const packet = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try host.runPath(run_id, "seats/interviewer-1/packet.md"), arena, .limited(1 << 16));
+    try std.testing.expect(std.mem.endsWith(u8, packet, "## Request\n\n" ++ task));
+    const rejected = try expectProviderOk(&fixture, try host.call(teamwork.start(), try std.fmt.allocPrint(arena, "{{\"run_id\":\"{s}\",\"decision\":\"reject\"}}", .{run_id})));
+    try std.testing.expectEqualStrings("rejected", rejected.get("outcome").?.string);
+}
+
 const USER_SKILL_CALL_SSE =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_user_skill\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
     "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_user_skill\",\"name\":\"Skill\",\"input\":{}}}\n\n" ++
