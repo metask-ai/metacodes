@@ -100,33 +100,62 @@ fn ctrl_c_key() -> INPUT_RECORD {
     }
 }
 
-fn own_keys(owned: bool) {
-    *KEYS_OWNED.lock().unwrap_or_else(|e| e.into_inner()) = owned;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CtrlC {
+    NotOwned {
+        mode: Option<CONSOLE_MODE>,
+    },
+    Kept {
+        mode: Option<CONSOLE_MODE>,
+        raw_set: bool,
+        retyped: bool,
+    },
 }
 
-fn keep_ctrl_c_a_key(input: HANDLE) -> bool {
-    let owned = KEYS_OWNED.lock().unwrap_or_else(|e| e.into_inner());
-    if !*owned {
-        return false;
-    }
+fn input_mode(input: HANDLE) -> Option<CONSOLE_MODE> {
     let mut mode = 0;
-    let known = unsafe { GetConsoleMode(input, &mut mode) } != 0;
-    let needed = repair(known.then_some(mode));
-    if let Some(raw) = needed.raw_mode {
-        unsafe { SetConsoleMode(input, raw) };
+    (unsafe { GetConsoleMode(input, &mut mode) } != 0).then_some(mode)
+}
+
+fn stdin_mode() -> Option<CONSOLE_MODE> {
+    input_mode(unsafe { GetStdHandle(STD_INPUT_HANDLE) })
+}
+
+fn own_keys(owned: bool, by: &str) {
+    *KEYS_OWNED.lock().unwrap_or_else(|e| e.into_inner()) = owned;
+    super::console_log::record(format_args!(
+        "{by} keys_owned={owned} input_mode={}",
+        super::console_log::mode(stdin_mode())
+    ));
+}
+
+fn keep_ctrl_c_a_key(input: HANDLE) -> CtrlC {
+    let owned = KEYS_OWNED.lock().unwrap_or_else(|e| e.into_inner());
+    let mode = input_mode(input);
+    if !*owned {
+        return CtrlC::NotOwned { mode };
     }
-    if needed.retype_ctrl_c {
+    let needed = repair(mode);
+    let raw_set = match needed.raw_mode {
+        Some(raw) => unsafe { SetConsoleMode(input, raw) != 0 },
+        None => false,
+    };
+    let retyped = needed.retype_ctrl_c && {
         let key = ctrl_c_key();
         let mut written = 0u32;
-        unsafe { WriteConsoleInputW(input, &key, 1, &mut written) };
+        unsafe { WriteConsoleInputW(input, &key, 1, &mut written) != 0 && written == 1 }
+    };
+    CtrlC::Kept {
+        mode,
+        raw_set,
+        retyped,
     }
-    true
 }
 
 pub fn keep_mode() {}
 
 pub fn arm_mode_only() {
-    own_keys(true);
+    own_keys(true, "arm_mode_only");
     ARMED.store(false, Ordering::Release);
     LEN.store(0, Ordering::Release);
     ARMED.store(true, Ordering::Release);
@@ -134,7 +163,7 @@ pub fn arm_mode_only() {
 }
 
 pub fn arm(mouse: bool, kitty: bool) {
-    own_keys(true);
+    own_keys(true, "arm");
     ARMED.store(false, Ordering::Release);
     let bytes = sequence(mouse, kitty);
     let len = bytes.len().min(CAPACITY);
@@ -148,8 +177,16 @@ pub fn arm(mouse: bool, kitty: bool) {
 }
 
 pub fn disarm() {
-    own_keys(false);
+    own_keys(false, "disarm");
     ARMED.store(false, Ordering::Release);
+}
+
+pub fn disarm_keeping_keys() {
+    ARMED.store(false, Ordering::Release);
+    super::console_log::record(format_args!(
+        "disarm_keeping_keys input_mode={}",
+        super::console_log::mode(stdin_mode())
+    ));
 }
 
 pub fn ended_by() -> Option<i32> {
@@ -168,7 +205,8 @@ pub fn wait_for_ending() {
     }
 }
 
-pub fn end_like(_: i32) {
+pub fn end_like(sig: i32) {
+    super::console_log::record(format_args!("end_like ended_by={sig}"));
     super::console::restore();
     std::process::exit(CONTROL_C_EXIT as i32);
 }
@@ -215,8 +253,29 @@ fn rescue() -> bool {
 }
 
 unsafe extern "system" fn on_control(kind: u32) -> BOOL {
-    if kind == CTRL_C_EVENT && keep_ctrl_c_a_key(unsafe { GetStdHandle(STD_INPUT_HANDLE) }) {
-        return TRUE;
+    if kind == CTRL_C_EVENT {
+        match keep_ctrl_c_a_key(unsafe { GetStdHandle(STD_INPUT_HANDLE) }) {
+            CtrlC::Kept {
+                mode,
+                raw_set,
+                retyped,
+            } => {
+                super::console_log::record(format_args!(
+                    "ctrl_event kind={kind} keys_owned=true input_mode={} raw_set={raw_set} reinjected={retyped} returns=TRUE",
+                    super::console_log::mode(mode)
+                ));
+                return TRUE;
+            }
+            CtrlC::NotOwned { mode } => super::console_log::record(format_args!(
+                "ctrl_event kind={kind} keys_owned=false input_mode={} returns=FALSE",
+                super::console_log::mode(mode)
+            )),
+        }
+    } else {
+        super::console_log::record(format_args!(
+            "ctrl_event kind={kind} watched={}",
+            WATCHED.load(Ordering::Acquire)
+        ));
     }
     if closes(kind) && WATCHED.load(Ordering::Acquire) {
         if ENDED_BY
@@ -251,11 +310,21 @@ pub fn install() {
     if INSTALLED.swap(true, Ordering::AcqRel) {
         return;
     }
+    let registered = unsafe { SetConsoleCtrlHandler(Some(on_control), TRUE) } != 0;
+    let error = std::io::Error::last_os_error();
     unsafe {
-        SetConsoleCtrlHandler(Some(on_control), TRUE);
         let previous = SetUnhandledExceptionFilter(Some(on_crash));
         let _ = PREVIOUS.set(previous);
     }
+    super::console_log::record(format_args!(
+        "handler_registered ok={registered} last_error={} input_mode={}",
+        if registered {
+            "none".to_owned()
+        } else {
+            error.to_string()
+        },
+        super::console_log::mode(stdin_mode())
+    ));
 }
 
 #[cfg(test)]
@@ -321,14 +390,28 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_is_kept_from_ending_the_process_only_while_the_tui_owns_the_keys() {
+    fn ctrl_c_is_kept_from_ending_the_process_while_the_tui_owns_the_keys_even_after_a_panic_left_the_screen()
+     {
         let file = tempfile::tempfile().expect("tempfile");
         let not_a_console = std::os::windows::io::AsRawHandle::as_raw_handle(&file) as HANDLE;
-        own_keys(false);
-        assert!(!keep_ctrl_c_a_key(not_a_console));
-        own_keys(true);
-        assert!(keep_ctrl_c_a_key(not_a_console));
+        let kept = CtrlC::Kept {
+            mode: None,
+            raw_set: false,
+            retyped: false,
+        };
+        own_keys(false, "test");
+        assert_eq!(
+            keep_ctrl_c_a_key(not_a_console),
+            CtrlC::NotOwned { mode: None }
+        );
+        own_keys(true, "test");
+        assert_eq!(keep_ctrl_c_a_key(not_a_console), kept);
+        disarm_keeping_keys();
+        assert_eq!(keep_ctrl_c_a_key(not_a_console), kept);
         disarm();
-        assert!(!keep_ctrl_c_a_key(not_a_console));
+        assert_eq!(
+            keep_ctrl_c_a_key(not_a_console),
+            CtrlC::NotOwned { mode: None }
+        );
     }
 }

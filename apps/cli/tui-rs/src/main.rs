@@ -268,6 +268,10 @@ fn main() -> ExitCode {
         Parsed::Refused(why) => return refuse(&why),
         Parsed::Unsupported(unsupported) => return hand_back(&unsupported, argv),
     };
+    metacodes_tui::term::console_log::record(format_args!(
+        "start version={}",
+        env!("METACODES_VERSION")
+    ));
     #[cfg(windows)]
     let _console = metacodes_tui::term::console::begin();
     if args.show_version {
@@ -282,6 +286,7 @@ fn main() -> ExitCode {
     if let Some(sig) = metacodes_tui::term::ended_by() {
         metacodes_tui::term::end_like(sig);
     }
+    metacodes_tui::term::console_log::record(format_args!("exit code={code:?}"));
     code
 }
 

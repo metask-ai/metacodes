@@ -2,6 +2,7 @@ pub mod backend;
 pub mod clipboard;
 #[cfg(windows)]
 pub mod console;
+pub mod console_log;
 pub mod env;
 pub mod input;
 pub mod probe;
@@ -237,6 +238,18 @@ pub fn stop_self() {}
 pub fn restore() {
     #[cfg(any(unix, windows))]
     rescue::disarm();
+    leave_screen();
+}
+
+fn restore_after_panic() {
+    #[cfg(windows)]
+    rescue::disarm_keeping_keys();
+    #[cfg(unix)]
+    rescue::disarm();
+    leave_screen();
+}
+
+fn leave_screen() {
     if !ACTIVE.swap(false, Ordering::SeqCst) {
         return;
     }
@@ -261,7 +274,8 @@ fn install_panic_hook() {
     }
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        restore();
+        console_log::record(format_args!("panic {info}"));
+        restore_after_panic();
         if DEFER_PANIC.with(std::cell::Cell::get) {
             let name = std::thread::current()
                 .name()
