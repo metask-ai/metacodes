@@ -155,20 +155,63 @@ fn a_joined_emoji_last_in_its_row_is_followed_by_the_erase_before_any_move() {
 }
 
 #[test]
-fn plain_and_cjk_rows_are_unchanged_by_the_run_writer() {
+fn a_mixed_cjk_and_ascii_row_is_written_whole_from_its_first_column_and_its_tail_erased() {
     let sink = Sink::default();
     let mut term = terminal(&sink, 40, 4);
-    paint(&mut term, &[(0, 0, "中文 mixed 混排"), (2, 2, "plain")]);
-    let raw = sink.take();
-    let moves = moves(&raw);
-    assert_eq!(moves.first().map(String::as_str), Some("1;1"));
-    assert!(moves.contains(&"3;3".to_string()), "{moves:?}");
-    assert!(
-        !moves.contains(&"1;3".to_string()),
-        "no move after 中: {moves:?}"
+    paint(
+        &mut term,
+        &[(0, 0, "你好 hello world 测试 abc"), (2, 2, "plain")],
     );
-    let out = printed(&raw);
-    assert!(out.starts_with("中文mixed混排plain"), "{out:?}");
+    sink.take();
+    paint(
+        &mut term,
+        &[(0, 0, "你好 hello world 测试 xyz"), (2, 2, "plain")],
+    );
+    let raw = sink.take();
+    assert_eq!(moves(&raw), ["1;1".to_string()]);
+    assert_eq!(printed(&raw), "你好 hello world 测试 xyz");
+    let text = String::from_utf8_lossy(&raw);
+    assert!(
+        text.contains("xyz\x1b[39m\x1b[49m\x1b[59m\x1b[0m\x1b[K"),
+        "{text:?}"
+    );
+}
+
+#[test]
+fn a_row_with_ambiguous_punctuation_is_written_whole() {
+    let sink = Sink::default();
+    let mut term = terminal(&sink, 40, 2);
+    paint(&mut term, &[(0, 0, "* Tuning… (4s · 260 tokens)")]);
+    sink.take();
+    paint(&mut term, &[(0, 0, "* Tuning… (5s · 270 tokens)")]);
+    let raw = sink.take();
+    assert_eq!(moves(&raw), ["1;1".to_string()]);
+    assert_eq!(printed(&raw), "* Tuning… (5s · 270 tokens)");
+}
+
+#[test]
+fn plain_rows_are_still_written_cell_by_cell() {
+    let sink = Sink::default();
+    let mut term = terminal(&sink, 40, 2);
+    paint(&mut term, &[(0, 0, "abcdefghij")]);
+    sink.take();
+    paint(&mut term, &[(0, 0, "Xbcdefghij")]);
+    let raw = sink.take();
+    assert_eq!(moves(&raw), ["1;1".to_string()]);
+    assert_eq!(printed(&raw), "X");
+    assert!(!String::from_utf8_lossy(&raw).contains("\x1b[K"));
+}
+
+#[test]
+fn a_cell_hidden_under_a_wide_character_is_not_written_back() {
+    let sink = Sink::default();
+    let mut term = terminal(&sink, 20, 1);
+    paint(&mut term, &[(0, 0, "ab")]);
+    paint(&mut term, &[(0, 0, "你")]);
+    sink.take();
+    paint(&mut term, &[(0, 0, "x"), (3, 0, "👍")]);
+    let raw = sink.take();
+    assert_eq!(printed(&raw), "x  👍");
 }
 
 #[test]
@@ -177,10 +220,10 @@ fn a_gap_between_changes_after_a_plain_cell_is_still_a_move() {
     let mut term = terminal(&sink, 40, 2);
     paint(&mut term, &[(0, 0, "abcdefghij")]);
     sink.take();
-    paint(&mut term, &[(0, 0, "Xbcdefghi家")]);
+    paint(&mut term, &[(0, 0, "Xbcdefghi?")]);
     let raw = sink.take();
     assert_eq!(moves(&raw)[..2], ["1;1".to_string(), "1;10".to_string()]);
-    assert_eq!(printed(&raw), "X家");
+    assert_eq!(printed(&raw), "X?");
 }
 
 #[test]
@@ -224,4 +267,147 @@ fn styles_still_follow_each_cell() {
         ),
         "{raw:?}"
     );
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Shown {
+    Char(char),
+    Tail,
+}
+
+struct WideAmbiguousConsole {
+    width: usize,
+    rows: Vec<Vec<Shown>>,
+    x: usize,
+    y: usize,
+}
+
+impl WideAmbiguousConsole {
+    const DRAWN_WIDE: &str = "…·•“”‘’—";
+
+    fn new(width: usize, height: usize) -> Self {
+        Self {
+            width,
+            rows: vec![vec![Shown::Char(' '); width]; height],
+            x: 0,
+            y: 0,
+        }
+    }
+
+    fn cells(c: char) -> usize {
+        use unicode_width::UnicodeWidthChar;
+        if Self::DRAWN_WIDE.contains(c) {
+            2
+        } else {
+            c.width().unwrap_or(0)
+        }
+    }
+
+    fn blank(&mut self, x: usize) {
+        let row = &mut self.rows[self.y];
+        match row[x] {
+            Shown::Tail => row[x - 1] = Shown::Char(' '),
+            Shown::Char(c) if Self::cells(c) == 2 && x + 1 < self.width => {
+                row[x + 1] = Shown::Char(' ')
+            }
+            Shown::Char(_) => {}
+        }
+        row[x] = Shown::Char(' ');
+    }
+
+    fn put(&mut self, c: char) {
+        let cells = Self::cells(c);
+        let x = self.x.min(self.width - 1);
+        if cells == 0 || x + cells > self.width {
+            return;
+        }
+        (x..x + cells).for_each(|at| self.blank(at));
+        self.rows[self.y][x] = Shown::Char(c);
+        if cells == 2 {
+            self.rows[self.y][x + 1] = Shown::Tail;
+        }
+        self.x = x + cells;
+    }
+
+    fn feed(&mut self, raw: &[u8]) {
+        let text = String::from_utf8_lossy(raw);
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            if c != '\x1b' {
+                self.put(c);
+                continue;
+            }
+            if chars.next() != Some('[') {
+                continue;
+            }
+            let mut params = String::new();
+            let end = chars
+                .by_ref()
+                .find(|n| {
+                    let done = ('\x40'..='\x7e').contains(n);
+                    if !done {
+                        params.push(*n);
+                    }
+                    done
+                })
+                .unwrap_or(' ');
+            match end {
+                'H' => {
+                    let mut at = params.split(';').map(|n| n.parse().unwrap_or(1));
+                    self.y = at.next().unwrap_or(1) - 1;
+                    self.x = at.next().unwrap_or(1) - 1;
+                }
+                'K' => {
+                    let from = self.x.min(self.width);
+                    self.rows[self.y][from..].fill(Shown::Char(' '));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn ink(&self, y: usize) -> String {
+        self.rows[y]
+            .iter()
+            .filter_map(|cell| match cell {
+                Shown::Char(c) if *c != ' ' => Some(*c),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn a_console_that_draws_ambiguous_punctuation_wide_keeps_no_stale_fragments() {
+    let lines = [
+        "“斜杠”命令有：",
+        "  /permissions 权限",
+        "— /commit 提交",
+        "你问的应该是 REPL",
+        "  /compact 压缩“上下文”",
+        "• /model 选模型",
+        "  /help 帮助……",
+        "/status 状态",
+        "* Tuning… (4s · 260 tokens)",
+    ];
+    let (width, height) = (30u16, 4u16);
+    let sink = Sink::default();
+    let mut term = terminal(&sink, width, height);
+    let mut console = WideAmbiguousConsole::new(width.into(), height.into());
+    for top in 0..lines.len() {
+        let shown: Vec<&str> = (0..usize::from(height))
+            .map(|y| lines.get(top + y).copied().unwrap_or(""))
+            .collect();
+        let rows: Vec<(u16, u16, &str)> = shown
+            .iter()
+            .enumerate()
+            .map(|(y, line)| (0, y as u16, *line))
+            .collect();
+        paint(&mut term, &rows);
+        console.feed(&sink.take());
+        for (y, line) in shown.iter().enumerate() {
+            let ink: String = line.chars().filter(|c| *c != ' ').collect();
+            assert_eq!(console.ink(y), ink, "frame {top} row {y}");
+        }
+    }
 }
