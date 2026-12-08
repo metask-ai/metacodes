@@ -1794,6 +1794,19 @@ pub fn build(b: *std.Build) void {
     });
     const install_selfexe_probe = b.addInstallArtifact(selfexe_probe_exe, .{});
 
+    const handover_probe_mod = b.createModule(.{
+        .root_source_file = b.path("tests/_harness/handover_probe.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addPlatform(b, handover_probe_mod);
+    const handover_probe_exe = b.addExecutable(.{
+        .name = "handover_probe",
+        .root_module = handover_probe_mod,
+    });
+    const install_handover_probe = b.addInstallArtifact(handover_probe_exe, .{});
+
     // update_unit_probe 二进制:`metacodes update` 组件测试里 fixture release unit 的
     // `bin/metacodes`。`install …` 跑真安装器(apps/cli/src/app/install.zig,不做 doctor 自检),
     // 其余调用只记 argv;只链 platform + 安装器那一小块,不拖整个 app 图。
@@ -1845,11 +1858,12 @@ pub fn build(b: *std.Build) void {
         .root_module = replay_mod,
     });
     const install_replay = b.addInstallArtifact(replay_exe, .{});
-    const test_harness_step = b.step("test:harness", "Install the test harness binaries: mock_mcp_server, replay_server, selfexe_probe and update_unit_probe");
+    const test_harness_step = b.step("test:harness", "Install the test harness binaries: mock_mcp_server, replay_server, selfexe_probe, handover_probe and update_unit_probe");
     test_harness_step.dependOn(&install_mock_mcp.step);
     test_harness_step.dependOn(&install_mock_mcp_abi.step);
     test_harness_step.dependOn(&install_replay.step);
     test_harness_step.dependOn(&install_selfexe_probe.step);
+    test_harness_step.dependOn(&install_handover_probe.step);
     test_harness_step.dependOn(&install_update_unit_probe.step);
 
     // ── metacodes-core 可复用库 module(root=src/lib.zig,UI 图不可达)──────────
@@ -2842,7 +2856,7 @@ pub fn build(b: *std.Build) void {
     const aggregate_suite_inputs: AggregateSuiteInputs = .{
         .cli_bin = b.getInstallPath(.bin, exe.out_filename),
         .runner_bin = b.getInstallPath(.bin, runner_exe.out_filename),
-        .installs = &.{ install_cli, install_runner, &install_mock_mcp.step, &install_mock_mcp_abi.step, &install_selfexe_probe.step, &install_update_unit_probe.step },
+        .installs = &.{ install_cli, install_runner, &install_mock_mcp.step, &install_mock_mcp_abi.step, &install_selfexe_probe.step, &install_handover_probe.step, &install_update_unit_probe.step },
         .tinykg = staged_tinykg,
         .tinykgd = staged_tinykgd,
         .lean_kernels = staged_lean_kernels,
