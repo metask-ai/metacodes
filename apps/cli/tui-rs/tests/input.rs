@@ -983,3 +983,36 @@ fn a_held_enter_followed_by_typing_after_the_interval_submits_first() {
     settle_burst(&mut d);
     assert_eq!(d.state.composer.text(), "x");
 }
+
+#[test]
+fn an_explicit_paste_after_a_held_enter_keeps_the_burst_and_the_newline() {
+    let mut d = driver("");
+    console_records(&mut d, "hello\r", std::time::Duration::from_micros(100));
+    d.event(Event::Paste("X".into()));
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "hello\nX");
+    assert!(texts(&d, CellKind::User).is_empty());
+    assert!(d.kernel.inputs.is_empty());
+}
+
+#[test]
+fn a_question_mark_inside_a_burst_is_text_not_the_help_toggle() {
+    let mut d = driver("");
+    console_records(&mut d, "a?", std::time::Duration::from_micros(100));
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "a?");
+    assert!(!d.state.help_open);
+}
+
+#[test]
+fn ctrl_c_during_a_burst_clears_the_buffered_text_too() {
+    let mut d = driver("");
+    console_records(&mut d, "hello", std::time::Duration::from_micros(100));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "");
+    assert!(texts(&d, CellKind::User).is_empty());
+}

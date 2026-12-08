@@ -123,7 +123,6 @@ impl Composer {
     }
 
     pub fn set_text(&mut self, text: &str) {
-        self.paste_burst.drop_held_enter();
         self.textarea.set_text_clearing_elements(text);
         self.textarea.set_cursor(text.len());
         self.clear_undo();
@@ -159,11 +158,16 @@ impl Composer {
         self.textarea.cursor_pos_with_state(area, self.state.get())
     }
 
-    pub fn handle_paste(&mut self, pasted: String, now: Instant) {
+    pub fn flush_burst(&mut self, now: Instant) {
         if self.paste_burst.holds_enter() {
             self.paste_burst.drop_held_enter();
             self.insert_newline(now);
         }
+        self.flush_burst_before_other_input();
+    }
+
+    pub fn handle_paste(&mut self, pasted: String, now: Instant) {
+        self.flush_burst(now);
         let before = self.snapshot();
         self.insert_paste(pasted);
         self.record(before, false);

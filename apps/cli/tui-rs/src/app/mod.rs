@@ -730,8 +730,11 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                     Some(root) if paste::is_large(&text) => paste::store(root, &text),
                     _ => None,
                 };
+                let mut fx = settle_burst(state, now);
                 state.composer.handle_paste(stored.unwrap_or(text), now);
                 state.menu_sel = 0;
+                fx.push(Effect::Redraw);
+                return fx;
             }
             vec![Effect::Redraw]
         }
@@ -2131,6 +2134,29 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     if key.kind == KeyEventKind::Release {
         return Vec::new();
     }
+    let plain_char = matches!(key.code, KeyCode::Char(_))
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    let plain_enter = key.code == KeyCode::Enter && key.modifiers == KeyModifiers::NONE;
+    if plain_char || plain_enter || state.dialog.is_some() || state.viewer.is_some() {
+        return dispatch_key_inner(state, key, now);
+    }
+    let mut fx = settle_burst(state, now);
+    fx.extend(dispatch_key_inner(state, key, now));
+    fx
+}
+
+fn settle_burst(state: &mut UiState, now: Instant) -> Vec<Effect> {
+    let fx = match state.composer.flush_paste_burst_if_due(now) {
+        Flushed::Submitted(text) => submit_composed(state, text),
+        Flushed::Idle | Flushed::Changed => Vec::new(),
+    };
+    state.composer.flush_burst(now);
+    fx
+}
+
+fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     if state.debug_keys {
         match key.code {
@@ -2315,7 +2341,11 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     let plain = !key
         .modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-    if plain && key.code == KeyCode::Char('?') && state.composer.is_empty() {
+    if plain
+        && key.code == KeyCode::Char('?')
+        && state.composer.is_empty()
+        && !state.composer.burst_pending()
+    {
         state.help_open = !state.help_open;
         return vec![Effect::Redraw];
     }
@@ -2488,7 +2518,7 @@ fn plain_key(key: &KeyEvent) -> bool {
 }
 
 fn menu_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
-    if state.dialog.is_some() || !plain_key(&key) {
+    if state.dialog.is_some() || !plain_key(&key) || state.composer.burst_pending() {
         return None;
     }
     if state.is_generating() {
