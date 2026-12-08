@@ -6,8 +6,10 @@
 //! runs the real installer (apps/cli/src/app/install.zig, no doctor), every other call
 //! is only recorded. The mirror serves `latest` as a 302 to `…/tag/<v>`, the
 //! release's SHA256SUMS and its archive (`.tar.gz`, `.zip` on Windows), and
-//! records every request. So each test sees what update sent over the wire,
-//! what it ran, and what the install looks like afterwards.
+//! records every request. Under `/cb` it stands in for CloudBase instead:
+//! `latest.txt` names the version, and `/files/v<v>/` holds the release's
+//! files. So each test sees what update sent over the wire, what it ran, and
+//! what the install looks like afterwards.
 const std = @import("std");
 const builtin = @import("builtin");
 const cc = @import("cc");
@@ -29,6 +31,7 @@ const EXT = if (is_windows) ".zip" else ".tar.gz";
 const LOG_ENV = "METACODES_UPDATE_PROBE_LOG";
 const EXIT_ENV = "METACODES_UPDATE_PROBE_EXIT";
 const HELP_ENV = "METACODES_UPDATE_PROBE_HELP";
+const CURL_EXIT_ENV = "METACODES_UPDATE_PROBE_CURL_EXIT";
 
 // ── the mirror ───────────────────────────────────────────────────────────────
 
@@ -43,6 +46,7 @@ const Mirror = struct {
     gpa: std.mem.Allocator,
     listener: net.Listener,
     routes: std.ArrayList(Route) = .empty,
+    fallback_page: ?[]const u8 = null,
     requests: std.ArrayList([]u8) = .empty,
     mutex: platform.sync.Mutex = .{},
     stopping: std.atomic.Value(bool) = .init(false),
@@ -132,7 +136,10 @@ const Mirror = struct {
                 self.requests.append(self.gpa, copy) catch self.gpa.free(copy);
                 const found: Route = for (self.routes.items) |r| {
                     if (std.mem.eql(u8, r.path, path)) break r;
-                } else .{ .path = path, .status = "404 Not Found", .body = "not here" };
+                } else if (self.fallback_page) |page|
+                    .{ .path = path, .body = page }
+                else
+                    .{ .path = path, .status = "404 Not Found", .body = "not here" };
                 response.print(self.gpa, "HTTP/1.1 {s}\r\nContent-Length: {d}\r\nConnection: close\r\n", .{ found.status, found.body.len }) catch continue;
                 if (found.location) |location| response.print(self.gpa, "Location: {s}\r\n", .{location}) catch continue;
                 response.appendSlice(self.gpa, "\r\n") catch continue;
@@ -188,12 +195,14 @@ const Env = struct {
         platform.paths.setEnv(LOG_ENV, try a.dupeZ(u8, self.log_path));
         platform.paths.unsetEnv(EXIT_ENV);
         platform.paths.unsetEnv(HELP_ENV);
+        platform.paths.unsetEnv(CURL_EXIT_ENV);
     }
 
     fn deinit(self: *Env) void {
         platform.paths.unsetEnv(LOG_ENV);
         platform.paths.unsetEnv(EXIT_ENV);
         platform.paths.unsetEnv(HELP_ENV);
+        platform.paths.unsetEnv(CURL_EXIT_ENV);
         self.mirror.stop();
         self.tmp.cleanup();
         self.arena_state.deinit();
@@ -295,6 +304,41 @@ const Env = struct {
         return release_source.parseBase(self.arena(), try self.base());
     }
 
+    fn cloudBase(self: *Env) ![]const u8 {
+        return std.fmt.allocPrint(self.arena(), "{s}/cb", .{try self.base()});
+    }
+
+    fn cloudBaseSource(self: *Env) !release_source.UpdateSource {
+        return release_source.parseBase(self.arena(), try self.cloudBase());
+    }
+
+    fn publishCloudBase(self: *Env, release: Release) !void {
+        const a = self.arena();
+        const staged = try self.stage(release);
+        const bytes = if (is_windows) try archive_fixture.zip(a, staged.members) else try archive_fixture.tarGz(a, staged.members);
+        const asset = try std.fmt.allocPrint(a, "metacodes-{s}-{s}{s}", .{ release.version, update.hostTargetId(), EXT });
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        const sums = try std.fmt.allocPrint(a, "{s}  {s}\n", .{ &std.fmt.bytesToHex(digest, .lower), asset });
+        try self.mirror.route(.{ .path = try std.fmt.allocPrint(a, "/files/v{s}/{s}", .{ release.version, asset }), .body = bytes });
+        try self.mirror.route(.{ .path = try std.fmt.allocPrint(a, "/files/v{s}/metacodes-{s}-SHA256SUMS", .{ release.version, release.version }), .body = sums });
+    }
+
+    fn setLatestManifest(self: *Env, version: []const u8) !void {
+        const a = self.arena();
+        const files = try std.fmt.allocPrint(a, "{s}/files/v{s}", .{ try self.base(), version });
+        const h = "e" ** 64;
+        try self.mirror.route(.{ .path = "/cb/latest.txt", .body = try std.fmt.allocPrint(a, "format=1\nversion={s}\npublished=2026-12-02\n" ++
+            "installer-sh\t{s}/install.sh\t" ++ h ++ "\n" ++
+            "{s}\t{s}/metacodes-{s}-{s}{s}\t" ++ h ++ "\n", .{ version, files, update.hostTargetId(), files, version, update.hostTargetId(), EXT }) });
+    }
+
+    fn curlStandIn(self: *Env) ![]const u8 {
+        const path = try std.fs.path.join(self.arena(), &.{ self.root, if (is_windows) "curl.exe" else "curl" });
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = self.probe, .flags = .{ .permissions = .executable_file } });
+        return path;
+    }
+
     /// `update.Options` without the prefix, which is always the env's.
     const RunOptions = struct {
         check: bool = false,
@@ -304,6 +348,7 @@ const Env = struct {
         allow_downgrade: bool = false,
         no_sdk: bool = false,
         ignore_running: bool = false,
+        curl: ?[]const u8 = null,
     };
 
     fn run(self: *Env, options: RunOptions) !update.Outcome {
@@ -317,6 +362,7 @@ const Env = struct {
             .allow_downgrade = options.allow_downgrade,
             .no_sdk = options.no_sdk,
             .ignore_running = options.ignore_running,
+            .hooks = .{ .curl = options.curl },
         }, &self.log.writer);
     }
 
@@ -366,6 +412,8 @@ test "update: a release install moves to the latest release from its recorded mi
     try testing.expectEqualStrings("1.0.0", outcome.from);
     try testing.expectEqualStrings("1.1.0", outcome.to);
     try testing.expectEqualStrings(try env.base(), outcome.origin);
+    try testing.expect(env.mirror.requested("/latest.txt"));
+    try testing.expect(env.mirror.requested("/latest"));
 
     // Exactly the installer contract, run from the staged unit.
     try expectLine(env.probeLog(), &.{ "install", "--help" });
@@ -816,6 +864,161 @@ test "update: a development install whose checkout is gone, or on Windows, is re
     }
     try testing.expectError(error.CheckoutMissing, env.run(.{}));
     try testing.expect(std.mem.indexOf(u8, env.log.written(), gone) != null);
+}
+
+test "update: a CloudBase install moves to the version latest.txt names and to a --version, never asking for /latest" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const cloudbase = try env.cloudBaseSource();
+    try env.installDirect(.{ .version = "1.0.0" }, cloudbase);
+    try env.publishCloudBase(.{ .version = "1.1.0" });
+    try env.publishCloudBase(.{ .version = "1.2.0" });
+    try env.setLatestManifest("1.1.0");
+
+    const checked = try env.run(.{ .check = true });
+    try testing.expectEqual(update.Action.upgrade, checked.action);
+    try testing.expectEqualStrings("1.1.0", checked.to);
+    try testing.expect(env.mirror.requested("/cb/latest.txt"));
+    try testing.expect(!env.mirror.requested("SHA256SUMS"));
+
+    const latest = try env.run(.{});
+    try testing.expectEqual(update.Action.upgrade, latest.action);
+    try testing.expectEqualStrings("1.1.0", latest.to);
+    try testing.expectEqualStrings(try env.cloudBase(), latest.origin);
+    try testing.expect(env.mirror.requested("/files/v1.1.0/metacodes-1.1.0-SHA256SUMS"));
+    try testing.expect(env.mirror.requested(try std.fmt.allocPrint(env.arena(), "/files/v1.1.0/metacodes-1.1.0-{s}{s}", .{ update.hostTargetId(), EXT })));
+    try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade", "--release-base", try env.cloudBase() });
+    const measured = try install.measure(env.arena(), testing.io, env.prefix);
+    try testing.expect(measured.intact());
+    try testing.expectEqualStrings("1.1.0", measured.manifest.?.release.version);
+    try testing.expect(measured.record.update_source.eql(cloudbase));
+
+    env.mirror.clearRequests();
+    const pinned = try env.run(.{ .version = "1.2.0" });
+    try testing.expectEqual(update.Action.upgrade, pinned.action);
+    try testing.expect(env.mirror.requested("/files/v1.2.0/metacodes-1.2.0-SHA256SUMS"));
+    try testing.expectEqualStrings("1.2.0", (try install.measure(env.arena(), testing.io, env.prefix)).record.version);
+
+    env.mirror.clearRequests();
+    const newer = try env.run(.{});
+    try testing.expectEqual(update.Action.newer_installed, newer.action);
+    try testing.expect(!env.mirror.requested("SHA256SUMS"));
+    try testing.expect(!env.mirror.requested("/latest"));
+    try testing.expect(!env.mirror.requested("/download/"));
+}
+
+test "update: --release-base names CloudBase over a releases-page source, and the record keeps it" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+    try env.publishCloudBase(.{ .version = "1.1.0" });
+    try env.setLatestManifest("1.1.0");
+
+    const outcome = try env.run(.{ .release_base = try std.fmt.allocPrint(env.arena(), "{s}/", .{try env.cloudBase()}) });
+    try testing.expectEqual(update.Action.upgrade, outcome.action);
+    try testing.expect(!env.mirror.requested("/latest"));
+    try testing.expect((try install.measure(env.arena(), testing.io, env.prefix)).record.update_source.eql(try env.cloudBaseSource()));
+
+    try env.mirror.route(.{ .path = "/cb/latest.txt", .body = "format=1\nversion=1.2.0\n" });
+    env.mirror.clearRequests();
+    env.clearProbeLog();
+    try testing.expectError(error.MalformedLatestManifest, env.run(.{}));
+    try testing.expect(!env.mirror.requested("SHA256SUMS"));
+    try testing.expectEqualStrings("", env.probeLog());
+}
+
+test "update: a record without update_source, as a fresh install leaves it, asks GitHub's /latest; a CloudBase record asks CloudBase's latest.txt" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.installDirect(.{ .version = "1.0.0" }, null);
+    const record_path = try std.fs.path.join(env.arena(), &.{ env.prefix, "etc", "metacodes", "install.json" });
+    const record = try std.Io.Dir.cwd().readFileAlloc(testing.io, record_path, env.arena(), .limited(1 << 16));
+    try testing.expect(std.mem.indexOf(u8, record, "update_source") == null);
+    try testing.expect(std.mem.indexOf(u8, record, "metask-ai.com") == null);
+    const curl = try env.curlStandIn();
+
+    try testing.expectError(error.NoLatestTag, env.run(.{ .curl = curl }));
+    try testing.expect(std.mem.indexOf(u8, env.probeLog(), release_source.default_release_base ++ "/latest\n") != null);
+    try testing.expect(std.mem.indexOf(u8, env.probeLog(), "latest.txt") == null);
+    try testing.expect(std.mem.indexOf(u8, env.probeLog(), release_source.cloudbase_release_base) == null);
+
+    try env.installDirect(.{ .version = "1.0.0" }, try release_source.parseBase(env.arena(), release_source.cloudbase_release_base));
+    env.clearProbeLog();
+    try testing.expectError(error.MalformedLatestManifest, env.run(.{ .curl = curl }));
+    try testing.expect(std.mem.indexOf(u8, env.probeLog(), release_source.cloudbase_release_base ++ "/latest.txt\n") != null);
+    try testing.expect(std.mem.indexOf(u8, env.probeLog(), "/latest\n") == null);
+    try testing.expectEqual(@as(usize, 0), env.mirror.requestCount());
+}
+
+test "update: with --version, an install that is up to date, a refused downgrade and --check decide without a request" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.installDirect(.{ .version = "1.0.0" }, try release_source.parseBase(env.arena(), release_source.cloudbase_release_base));
+    const curl = try env.curlStandIn();
+    platform.paths.setEnv(CURL_EXIT_ENV, "7");
+    env.clearProbeLog();
+
+    try testing.expectEqual(update.Action.up_to_date, (try env.run(.{ .version = "1.0.0", .curl = curl })).action);
+    try testing.expectEqual(update.Action.up_to_date, (try env.run(.{ .version = "1.0.0", .check = true, .curl = curl })).action);
+    try testing.expectError(error.DowngradeRefused, env.run(.{ .version = "0.9.0", .curl = curl }));
+    const checked = try env.run(.{ .version = "1.1.0", .check = true, .curl = curl });
+    try testing.expectEqual(update.Action.upgrade, checked.action);
+    try testing.expect(checked.checked_only);
+    try testing.expectEqualStrings("", env.probeLog());
+
+    try testing.expectError(error.ConnectFailed, env.run(.{ .version = "1.1.0", .curl = curl }));
+    try testing.expect(std.mem.indexOf(u8, env.probeLog(), release_source.cloudbase_release_base ++ "/latest.txt\n") != null);
+    env.clearProbeLog();
+    try testing.expectError(error.ConnectFailed, env.run(.{ .curl = curl }));
+    try testing.expect(std.mem.indexOf(u8, env.probeLog(), release_source.cloudbase_release_base ++ "/latest.txt\n") != null);
+    try testing.expectEqual(@as(usize, 0), env.mirror.requestCount());
+    try testing.expectEqualStrings("1.0.0", (try install.measure(env.arena(), testing.io, env.prefix)).record.version);
+}
+
+const fallback_page = "<!DOCTYPE html><html><head><meta name=\"tcb-spa-fallback\" content=\"true\"><title>Not found</title></head><body>Not found</body></html>\n";
+
+test "update: a mirror that answers a missing file with 200 and its fallback page fails, naming the mirror, and changes nothing" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const cloudbase = try env.cloudBaseSource();
+    try env.installDirect(.{ .version = "1.0.0" }, cloudbase);
+    env.mirror.fallback_page = fallback_page;
+
+    try testing.expectError(error.NoLatestTag, env.run(.{}));
+    try testing.expect(env.mirror.requested("/cb/latest.txt"));
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), try std.fmt.allocPrint(env.arena(), "{s} names no latest release", .{try env.cloudBase()})) != null);
+    try testing.expectError(error.NoLatestTag, env.run(.{ .check = true }));
+
+    try env.setLatestManifest("1.1.0");
+    try testing.expectError(error.MissingOnMirror, env.run(.{}));
+    const sums_message = try std.fmt.allocPrint(env.arena(), "{s} answered {s}/files/v1.1.0/metacodes-1.1.0-SHA256SUMS with a page or unreadable text, not the file", .{ try env.cloudBase(), try env.base() });
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), sums_message) != null);
+    try testing.expectError(error.MissingOnMirror, env.run(.{ .version = "1.2.0" }));
+
+    const sums_path = "/files/v1.1.0/metacodes-1.1.0-SHA256SUMS";
+    for ([_][]const u8{ "not a sums file\n", "a" ** 64 ++ "  x\n" ++ "b" ** 64 ++ "  x\n" }) |unreadable| {
+        try env.mirror.route(.{ .path = sums_path, .body = unreadable });
+        try testing.expectError(error.MissingOnMirror, env.run(.{ .version = "1.1.0" }));
+        try testing.expect(std.mem.indexOf(u8, env.log.written(), try std.fmt.allocPrint(env.arena(), "{s} answered {s}{s} with a page or unreadable text, not the file", .{ try env.cloudBase(), try env.base(), sums_path })) != null);
+    }
+
+    try env.publishCloudBase(.{ .version = "1.1.0" });
+    const asset = try std.fmt.allocPrint(env.arena(), "/files/v1.1.0/metacodes-1.1.0-{s}{s}", .{ update.hostTargetId(), EXT });
+    try env.mirror.route(.{ .path = asset, .body = fallback_page });
+    try testing.expectError(error.MissingOnMirror, env.run(.{}));
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), asset) != null);
+
+    try testing.expectEqualStrings("", env.probeLog());
+    const measured = try install.measure(env.arena(), testing.io, env.prefix);
+    try testing.expect(measured.intact());
+    try testing.expectEqualStrings("1.0.0", measured.record.version);
+    try testing.expect(measured.record.update_source.eql(cloudbase));
+    try env.noStaging();
 }
 
 // ── the contract with future releases ────────────────────────────────────────

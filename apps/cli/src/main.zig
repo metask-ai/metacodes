@@ -511,11 +511,12 @@ const update_usage =
     \\
     \\Brings this install up to date from where it came from. A release install
     \\moves to the latest published release (or --version), downloaded from the
-    \\base its install record names; --release-base names a mirror, and the
-    \\record keeps it. A mirror serves both the archives and their sums: using
-    \\one trusts it. A development install is rebuilt from the checkout that
-    \\built it (--pull fast-forwards that checkout first). Never moves an
-    \\install backwards unless --allow-downgrade.
+    \\base its install record names (GitHub Releases unless it names a mirror);
+    \\--release-base names a mirror, either of GitHub's releases page or of
+    \\CloudBase's latest.txt layout, and the record keeps it. A mirror serves both
+    \\the archives and their sums: using one trusts it. A development install is
+    \\rebuilt from the checkout that built it (--pull fast-forwards that checkout
+    \\first). Never moves an install backwards unless --allow-downgrade.
     \\Refuses while sessions run from the install (--ignore-running overrides
     \\that, except on Windows) and stops this install's TinyKG service.
     \\--check reports and changes nothing: exit 0 when there is nothing to do,
@@ -699,7 +700,7 @@ fn updateHint(err: anyerror) []const u8 {
     return switch (err) {
         error.NotAnInstall => "this executable has no install record beside it (etc/metacodes/install.json); install with scripts/install.sh, or `metacodes install --prefix <dir>` from a release unit",
         error.InvalidInstallRecord => "the install record is unreadable; reinstall with scripts/install.sh over the same prefix (its state is kept)",
-        error.InvalidUpdateSource => "the install record's update_source is not a valid source; reinstall with scripts/install.sh (--release-base <mirror>, or --dev from the checkout) to rewrite it",
+        error.InvalidUpdateSource => "the install record's update_source is not a valid source; reinstall with scripts/install.sh (--release-base <base>, or --dev from the checkout) to rewrite it",
         error.NoCheckoutRecorded => "this is a development install that records no checkout; run scripts/install.sh --dev in its checkout once, and update works from then on",
         error.OptionNotForSource => "--pull applies to a development install, --version and --release-base to a release install",
         error.CheckWithPull => "--check changes nothing, so it cannot --pull; run `git pull` in the checkout, then --check",
@@ -716,7 +717,9 @@ fn updateHint(err: anyerror) []const u8 {
         error.StagedUnitMismatch => "the downloaded release is not what its name says (above); nothing was changed",
         error.InstallFailed => "the installer failed (above); rerun `metacodes update` to finish",
         error.ProcessScanFailed => "cannot list the running processes, so the update cannot tell whether the install is in use",
-        error.NoLatestTag => "the base's /latest does not redirect to a release tag; is --release-base a mirror of the releases page?",
+        error.NoLatestTag => "the release base names no latest release (above): it has no latest.txt, and its /latest does not redirect to a release tag; nothing was changed",
+        error.MalformedLatestManifest => "the release base's latest.txt is not a format=1 manifest of a stable release whose files share one https download root (above); nothing was changed",
+        error.MissingOnMirror => "the release base does not have a file of this release and answered with a page or unreadable text instead (above, with its URL); the mirror is incomplete or behind. Nothing was changed; name another --release-base or wait for the mirror",
         error.HttpStatus, error.ConnectFailed, error.TransferFailed => "the release could not be fetched (curl's message above); nothing was changed. Behind a proxy set https_proxy; or name a mirror with --release-base",
         error.DigestMismatch => "a download does not match the release's SHA256SUMS; nothing was changed",
         error.NoCliAsset => "the release has no archive for this platform",

@@ -199,7 +199,9 @@ session that is still running the old executable keep running, but not keep
 working fully: the Lean kernels are re-hashed against the old executable's
 pins on every use, so its next formal check fails closed until it restarts
 ([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §6.1). `install.sh` records where it
-got the unit — `--release-base <the base it downloaded from>`, or with `--dev`
+got the unit — `--release-base <the base it downloaded from>`, the
+`--release-base` given with an archive (the CloudBase installer names
+`https://metacode.metask-ai.com/metacodes`), or with `--dev`
 `--checkout <checkout>` — for a unit whose installer knows the options, and
 `metacodes update` then brings the install up to date from there.
 

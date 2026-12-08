@@ -13,6 +13,8 @@
 //!     `vendor/tinykg/tinykgd wait-stdin` on a pipe and waits, and
 //!     `wait-stdin` exits when its stdin closes, as tinykgd does when its
 //!     supervisor goes away;
+//!   - a call as `curl` (its first argument is `-q`) exits with
+//!     `METACODES_UPDATE_PROBE_CURL_EXIT` when that is set;
 //!   - anything else (`kg install`, …) exits 0.
 //! Every invocation is appended to `METACODES_UPDATE_PROBE_LOG` as one line:
 //! the arguments after argv[0], tab-separated.
@@ -74,6 +76,9 @@ pub fn main(init: std.process.Init) !u8 {
         defer child.kill(init.io);
         waitForStdin(init.io);
         return 0;
+    }
+    if (a.len > 0 and std.mem.eql(u8, a[0], "-q")) {
+        if (init.environ_map.get("METACODES_UPDATE_PROBE_CURL_EXIT")) |code| return std.fmt.parseInt(u8, code, 10) catch 1;
     }
     if (a.len == 0 or !std.mem.eql(u8, a[0], "install")) return 0;
     if (init.environ_map.get("METACODES_UPDATE_PROBE_EXIT")) |code| return std.fmt.parseInt(u8, code, 10) catch 1;

@@ -1,6 +1,7 @@
 //! The network half of `metacodes update` for a release install
-//! (doc/UPDATE_DESIGN.md §4.2, §5): which tag `<base>/latest` names, the
-//! release's SHA256SUMS, and its assets.
+//! (doc/UPDATE_DESIGN.md §4.2, §5): which tag the base names as the latest
+//! (`<base>/latest.txt`, or the `<base>/latest` redirect), the release's
+//! SHA256SUMS, and its assets.
 //!
 //! Every transfer is a `curl` run, as in `scripts/install.sh`, so proxies
 //! (`https_proxy`, `all_proxy`, SOCKS, `NO_PROXY`), timeouts and retries
@@ -42,6 +43,8 @@ pub const Error = error{
     HttpStatus,
     /// `<base>/latest` did not redirect to `…/tag/<X.Y.Z>`.
     NoLatestTag,
+    MalformedLatestManifest,
+    MissingOnMirror,
     TooLarge,
     DigestMismatch,
     /// The host could not be reached, or TLS failed (`Report.curl_exit`).
@@ -66,16 +69,59 @@ pub const Fetcher = struct {
 
     /// `curl` is the override, or the one on PATH. `arena` owns the path.
     pub fn init(arena: std.mem.Allocator, base: []const u8, user_agent: []const u8, curl: ?[]const u8) !Fetcher {
-        const uri = std.Uri.parse(base) catch return error.InvalidUrl;
-        var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-        const host = (uri.host orelse return error.InvalidUrl).toRaw(&host_buf) catch return error.InvalidUrl;
+        const base_is_loopback = try isLoopbackUrl(base);
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const found = curl orelse (platform.exe_lookup.lookup(if (is_windows) "curl.exe" else "curl", &path_buf) orelse return error.CurlUnavailable);
         return .{
             .curl = try arena.dupe(u8, found),
-            .base_is_loopback = release_source.isLoopbackHost(host),
+            .base_is_loopback = base_is_loopback,
             .user_agent = user_agent,
             .progress = platform.terminal.isatty(2),
+        };
+    }
+
+    pub fn at(self: *const Fetcher, base: []const u8) error{InvalidUrl}!Fetcher {
+        var fetcher = self.*;
+        fetcher.base_is_loopback = try isLoopbackUrl(base);
+        return fetcher;
+    }
+
+    pub fn latest(self: *const Fetcher, arena: std.mem.Allocator, base: []const u8, report: *Report) !Located {
+        if (try self.manifestOf(arena, base, report)) |manifest|
+            return .{ .tag = manifest.version, .files = .{ .download_root = manifest.root } };
+        return .{ .tag = try self.latestTag(arena, base, report), .files = .{ .releases_page = base } };
+    }
+
+    pub fn releaseFiles(self: *const Fetcher, arena: std.mem.Allocator, base: []const u8, report: *Report) !Files {
+        if (try self.manifestOf(arena, base, report)) |manifest| return .{ .download_root = manifest.root };
+        return .{ .releases_page = base };
+    }
+
+    fn manifestOf(self: *const Fetcher, arena: std.mem.Allocator, base: []const u8, report: *Report) !?LatestManifest {
+        const layout = Layout.of(base);
+        if (layout == .releases_page) return null;
+        const manifest = self.latestManifest(arena, base, layout == null, report) catch |err| switch (err) {
+            error.NoLatestManifest => {
+                report.* = .{};
+                return null;
+            },
+            else => |e| return e,
+        };
+        if (try isLoopbackUrl(manifest.root) and !self.base_is_loopback) return error.MalformedLatestManifest;
+        return manifest;
+    }
+
+    fn latestManifest(self: *const Fetcher, arena: std.mem.Allocator, base: []const u8, probe: bool, report: *Report) !LatestManifest {
+        const url = try std.fmt.allocPrint(arena, "{s}/latest.txt", .{base});
+        var quiet = self.*;
+        quiet.echo_errors = self.echo_errors and !probe;
+        const bytes = quiet.getSmall(arena, url, max_sums_bytes, report) catch |err| switch (err) {
+            error.HttpStatus, error.TooLarge, error.MissingOnMirror => return if (probe) error.NoLatestManifest else err,
+            else => |e| return e,
+        };
+        return parseLatestManifest(arena, bytes) catch |err| switch (err) {
+            error.NoLatestManifest => if (probe) err else error.MalformedLatestManifest,
+            else => |e| e,
         };
     }
 
@@ -95,6 +141,7 @@ pub const Fetcher = struct {
         try argv.appendSlice(arena, &.{ "-sS", "-L", "--max-filesize", try std.fmt.allocPrint(arena, "{d}", .{limit}), url });
         const out = try captureCurl(arena, argv.items, url, limit + 1, self.echo_errors, report);
         if (out.len > limit) return error.TooLarge;
+        if (looksLikePage(out)) return error.MissingOnMirror;
         return out;
     }
 
@@ -110,7 +157,11 @@ pub const Fetcher = struct {
         const size = (try std.Io.Dir.cwd().statFile(io, dest, .{})).size;
         if (size > limit) return error.TooLarge;
         const actual = try @import("install.zig").fileDigest(io, dest);
-        if (!std.mem.eql(u8, &actual, expected_hex)) return error.DigestMismatch;
+        if (!std.mem.eql(u8, &actual, expected_hex)) {
+            var head_buf: [512]u8 = undefined;
+            const head = std.Io.Dir.cwd().readFile(io, dest, &head_buf) catch return error.DigestMismatch;
+            return if (looksLikePage(head)) error.MissingOnMirror else error.DigestMismatch;
+        }
         return size;
     }
 
@@ -168,7 +219,105 @@ fn zArgv(arena: std.mem.Allocator, argv: []const []const u8) ![]const ?[*:0]cons
     return out;
 }
 
+fn isLoopbackUrl(url: []const u8) error{InvalidUrl}!bool {
+    const uri = std.Uri.parse(url) catch return error.InvalidUrl;
+    var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    const host = (uri.host orelse return error.InvalidUrl).toRaw(&host_buf) catch return error.InvalidUrl;
+    return release_source.isLoopbackHost(host);
+}
+
 // ── release documents ────────────────────────────────────────────────────────
+
+pub const Layout = enum {
+    latest_manifest,
+    releases_page,
+
+    pub fn of(base: []const u8) ?Layout {
+        if (std.mem.eql(u8, base, release_source.cloudbase_release_base)) return .latest_manifest;
+        if (std.mem.eql(u8, base, release_source.default_release_base)) return .releases_page;
+        return null;
+    }
+};
+
+pub const Files = union(enum) {
+    releases_page: []const u8,
+    download_root: []const u8,
+
+    pub fn url(self: Files, arena: std.mem.Allocator, tag: []const u8, name: []const u8) ![]const u8 {
+        return switch (self) {
+            .releases_page => |base| std.fmt.allocPrint(arena, "{s}/download/{s}/{s}", .{ base, tag, name }),
+            .download_root => |root| std.fmt.allocPrint(arena, "{s}/v{s}/{s}", .{ root, tag, name }),
+        };
+    }
+
+    pub fn origin(self: Files) []const u8 {
+        return switch (self) {
+            .releases_page, .download_root => |base| base,
+        };
+    }
+};
+
+pub const Located = struct { tag: []const u8, files: Files };
+
+pub const LatestManifest = struct {
+    version: []const u8,
+    root: []const u8,
+};
+
+pub fn parseLatestManifest(arena: std.mem.Allocator, bytes: []const u8) !LatestManifest {
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    const first = while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \r");
+        if (line.len > 0) break line;
+    } else return error.NoLatestManifest;
+    if (!std.mem.startsWith(u8, first, "format=")) return error.NoLatestManifest;
+    if (!std.mem.eql(u8, first, "format=1")) return error.MalformedLatestManifest;
+    var version: ?[]const u8 = null;
+    var urls: std.ArrayList([]const u8) = .empty;
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len == 0) continue;
+        if (std.mem.indexOfScalar(u8, line, '\t') == null) {
+            const eq = std.mem.indexOfScalar(u8, line, '=') orelse return error.MalformedLatestManifest;
+            if (!std.mem.eql(u8, line[0..eq], "version")) continue;
+            if (version != null) return error.MalformedLatestManifest;
+            version = line[eq + 1 ..];
+            continue;
+        }
+        var fields = std.mem.splitScalar(u8, line, '\t');
+        const name = fields.next().?;
+        const url = fields.next() orelse return error.MalformedLatestManifest;
+        const hex = fields.next() orelse return error.MalformedLatestManifest;
+        if (fields.next() != null or name.len == 0 or !isSha256Hex(hex)) return error.MalformedLatestManifest;
+        try urls.append(arena, url);
+    }
+    const tag = version orelse return error.MalformedLatestManifest;
+    if (!isStableVersion(tag) or urls.items.len == 0) return error.MalformedLatestManifest;
+    const release_dir = try std.fmt.allocPrint(arena, "/v{s}/", .{tag});
+    var root: ?[]const u8 = null;
+    for (urls.items) |url| {
+        const slash = std.mem.lastIndexOfScalar(u8, url, '/') orelse return error.MalformedLatestManifest;
+        if (slash + 1 == url.len or !std.mem.endsWith(u8, url[0 .. slash + 1], release_dir)) return error.MalformedLatestManifest;
+        const this_root = url[0 .. slash + 1 - release_dir.len];
+        if (root) |seen| {
+            if (!std.mem.eql(u8, seen, this_root)) return error.MalformedLatestManifest;
+        } else root = this_root;
+    }
+    const checked = release_source.checkBase(root.?) catch return error.MalformedLatestManifest;
+    if (checked.len != root.?.len) return error.MalformedLatestManifest;
+    return .{ .version = tag, .root = checked };
+}
+
+pub fn looksLikePage(bytes: []const u8) bool {
+    const start = std.mem.trimStart(u8, bytes, " \t\r\n\xef\xbb\xbf");
+    return start.len > 0 and start[0] == '<';
+}
+
+fn isSha256Hex(text: []const u8) bool {
+    if (text.len != 64) return false;
+    for (text) |c| if (!(std.ascii.isDigit(c) or (c >= 'a' and c <= 'f'))) return false;
+    return true;
+}
 
 /// The `<tag>` of a `…/tag/<tag>` location, when it is a bare stable
 /// `X.Y.Z` (the only form `release.yml` publishes).
@@ -213,7 +362,7 @@ pub fn parseSums(arena: std.mem.Allocator, bytes: []const u8) !Sums {
         if (line.len == 0) continue;
         if (line.len < 67) return error.MalformedSums;
         const hex = line[0..64];
-        for (hex) |c| if (!(std.ascii.isDigit(c) or (c >= 'a' and c <= 'f'))) return error.MalformedSums;
+        if (!isSha256Hex(hex)) return error.MalformedSums;
         if (line[64] != ' ' or (line[65] != ' ' and line[65] != '*')) return error.MalformedSums;
         const name = line[66..];
         if (name.len == 0 or std.mem.indexOfAny(u8, name, "/\\ \t") != null) return error.MalformedSums;
@@ -330,4 +479,67 @@ test "curl exit codes map to what the update reports" {
     try testing.expectEqual(Error.InvalidUrl, curlError(1, &report));
     try testing.expectEqual(Error.TransferFailed, curlError(28, &report));
     try testing.expectEqual(Error.TransferFailed, curlError(56, &report));
+}
+
+test "parseLatestManifest reads CloudBase's latest.txt and its download root" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const h = "d" ** 64;
+    const cloudbase = "format=1\nversion=0.15.0\npublished=2026-12-02\n" ++
+        "installer-sh\thttps://downloads.metask-ai.com/metacodes/v0.15.0/install.sh\t" ++ h ++ "\n" ++
+        "aarch64-macos\thttps://downloads.metask-ai.com/metacodes/v0.15.0/metacodes-0.15.0-aarch64-macos.tar.gz\t" ++ h ++ "\r\n";
+    const latest = try parseLatestManifest(arena, cloudbase);
+    try testing.expectEqualStrings("0.15.0", latest.version);
+    try testing.expectEqualStrings("https://downloads.metask-ai.com/metacodes", latest.root);
+    const loopback = try parseLatestManifest(arena, "format=1\nversion=2.0.0\nx\thttp://127.0.0.1:9/files/v2.0.0/a\t" ++ h ++ "\n");
+    try testing.expectEqualStrings("http://127.0.0.1:9/files", loopback.root);
+
+    try testing.expectError(error.NoLatestManifest, parseLatestManifest(arena, "<html>not found</html>"));
+    try testing.expectError(error.NoLatestManifest, parseLatestManifest(arena, ""));
+    try testing.expectError(error.MalformedLatestManifest, parseLatestManifest(arena, "format=2\nversion=1.0.0\n"));
+    for ([_][]const u8{
+        "format=1\nx\thttps://d.example/v1.0.0/a\t" ++ h ++ "\n",
+        "format=1\nversion=1.0.0-dev\nx\thttps://d.example/v1.0.0-dev/a\t" ++ h ++ "\n",
+        "format=1\nversion=1.0.0\n",
+        "format=1\nversion=1.0.0\nversion=1.0.1\nx\thttps://d.example/v1.0.0/a\t" ++ h ++ "\n",
+        "format=1\nversion=1.0.0\nx\thttps://d.example/v1.0.1/a\t" ++ h ++ "\n",
+        "format=1\nversion=1.0.0\nx\thttps://d.example/v1.0.0/\t" ++ h ++ "\n",
+        "format=1\nversion=1.0.0\nx\thttps://d.example/v1.0.0/a\t" ++ "D" ** 64 ++ "\n",
+        "format=1\nversion=1.0.0\nx\thttps://d.example/v1.0.0/a\n",
+        "format=1\nversion=1.0.0\nx\thttps://d.example/v1.0.0/a\ty.example/v1.0.0/b\t" ++ h ++ "\n",
+        "format=1\nversion=1.0.0\nx\thttps://d.example/v1.0.0/a\t" ++ h ++ "\ny\thttps://e.example/v1.0.0/b\t" ++ h ++ "\n",
+        "format=1\nversion=1.0.0\nx\thttp://d.example/v1.0.0/a\t" ++ h ++ "\n",
+        "format=1\nversion=1.0.0\nx\thttps://u:p@d.example/v1.0.0/a\t" ++ h ++ "\n",
+        "format=1\nversion=1.0.0\nx\thttps://d.example//v1.0.0/a\t" ++ h ++ "\n",
+        "format=1\nversion=1.0.0\njunk\n",
+    }) |bytes| {
+        _ = parseLatestManifest(arena, bytes) catch |err| {
+            try testing.expectEqual(error.MalformedLatestManifest, err);
+            continue;
+        };
+        std.debug.print("accepted: {s}\n", .{bytes});
+        return error.TestExpectedError;
+    }
+}
+
+test "Files: where each layout keeps a release's files" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const page: Files = .{ .releases_page = release_source.default_release_base };
+    try testing.expectEqualStrings(release_source.default_release_base ++ "/download/1.2.3/metacodes-1.2.3-SHA256SUMS", try page.url(arena, "1.2.3", "metacodes-1.2.3-SHA256SUMS"));
+    const root: Files = .{ .download_root = "https://downloads.metask-ai.com/metacodes" };
+    try testing.expectEqualStrings("https://downloads.metask-ai.com/metacodes/v1.2.3/metacodes-1.2.3-SHA256SUMS", try root.url(arena, "1.2.3", "metacodes-1.2.3-SHA256SUMS"));
+    try testing.expectEqual(Layout.latest_manifest, Layout.of(release_source.cloudbase_release_base).?);
+    try testing.expectEqual(Layout.releases_page, Layout.of(release_source.default_release_base).?);
+    try testing.expect(Layout.of("https://mirror.example/r") == null);
+}
+
+test "looksLikePage: a mirror's fallback page is not a document" {
+    try testing.expect(looksLikePage("<!DOCTYPE html><html><head><meta name=\"tcb-spa-fallback\"></head><body>Not found</body></html>"));
+    try testing.expect(looksLikePage("\xef\xbb\xbf\r\n  <html>"));
+    try testing.expect(!looksLikePage("format=1\nversion=1.0.0\n"));
+    try testing.expect(!looksLikePage("a" ** 64 ++ "  metacodes-1.0.0-aarch64-macos.tar.gz\n"));
+    try testing.expect(!looksLikePage(""));
 }

@@ -57,8 +57,14 @@ metacodes update
 
 This brings the install up to date from where it came from. A release install
 moves to the latest published release, downloaded from the same place it came
-from: a mirror named with `install.sh --release-base` (or
-`update --release-base`) is recorded and used again. A development install is
+from: GitHub Releases unless a mirror was named. A mirror named with
+`install.sh --release-base` (or `update --release-base`) is recorded and used
+again; the CloudBase installer
+(`https://metacode.metask-ai.com/metacodes/install.sh`) records CloudBase this
+way. `update --release-base` reads either GitHub's releases-page layout or
+CloudBase's `latest.txt` layout; `install.sh --release-base` downloads only
+from the releases-page layout (`/latest`, `/download/<tag>/`), and with an
+archive only records the base. A development install is
 rebuilt from the checkout that built it; `--pull` fast-forwards that checkout
 first.
 
