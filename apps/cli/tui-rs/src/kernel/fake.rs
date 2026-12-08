@@ -260,6 +260,7 @@ pub struct FakeKernel {
     steps_run: usize,
     pending_request: Option<PermissionRequest>,
     pub inputs: Vec<String>,
+    pub sources: Vec<super::protections::RunSource>,
     tasks_json: Option<String>,
     pub answers: Vec<UiResponse>,
     pub submitted: Vec<(u64, String)>,
@@ -331,6 +332,7 @@ impl FakeKernel {
             steps_run: 0,
             pending_request: None,
             inputs: Vec::new(),
+            sources: Vec::new(),
             tasks_json: None,
             answers: Vec::new(),
             submitted: Vec::new(),
@@ -706,35 +708,13 @@ impl FakeKernel {
     }
 }
 
-impl Kernel for FakeKernel {
-    fn list_tasks(&mut self) -> Option<String> {
-        self.tasks_json.clone()
-    }
-
-    fn session_info(&self) -> SessionInfo {
-        SessionInfo {
-            version: env!("METACODES_VERSION").to_string(),
-            model: "fake-model".into(),
-            model_line: "fake-model · scripted kernel".into(),
-            cwd: std::env::current_dir()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-            permission_mode: "default".into(),
-            unbound: self.unbound.clone(),
-            started_without_metask_sign_in: false,
-            first_start: false,
-            notices: Vec::new(),
-            banner_alerts: self.banner_alerts.clone(),
-            config_problems: self.config_problems.summary(),
-            preset: self.preset.clone(),
-        }
-    }
-
-    fn run_input(&mut self, text: &str) -> Result<(), String> {
+impl FakeKernel {
+    fn start(&mut self, text: &str, source: super::protections::RunSource) -> Result<(), String> {
         if let Some(why) = &self.refuse_run {
             return Err(why.clone());
         }
         self.inputs.push(text.to_string());
+        self.sources.push(source);
         self.history.push(super::event::SavedMessage {
             index: self.history.len(),
             role: "user".into(),
@@ -763,6 +743,39 @@ impl Kernel for FakeKernel {
             )));
         }
         Ok(())
+    }
+}
+
+impl Kernel for FakeKernel {
+    fn list_tasks(&mut self) -> Option<String> {
+        self.tasks_json.clone()
+    }
+
+    fn session_info(&self) -> SessionInfo {
+        SessionInfo {
+            version: env!("METACODES_VERSION").to_string(),
+            model: "fake-model".into(),
+            model_line: "fake-model · scripted kernel".into(),
+            cwd: std::env::current_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            permission_mode: "default".into(),
+            unbound: self.unbound.clone(),
+            started_without_metask_sign_in: false,
+            first_start: false,
+            notices: Vec::new(),
+            banner_alerts: self.banner_alerts.clone(),
+            config_problems: self.config_problems.summary(),
+            preset: self.preset.clone(),
+        }
+    }
+
+    fn run_input(&mut self, text: &str) -> Result<(), String> {
+        self.start(text, super::protections::RunSource::Prompt)
+    }
+
+    fn run_macro(&mut self, text: &str) -> Result<(), String> {
+        self.start(text, super::protections::RunSource::Macro)
     }
 
     fn submit_input(&mut self, text: &str) -> Result<u64, String> {
@@ -857,6 +870,7 @@ impl Kernel for FakeKernel {
                 self.history.truncate(last + 1);
                 let text = self.history[last].blocks[0].text.clone();
                 self.inputs.push(text);
+                self.sources.push(super::protections::RunSource::Macro);
                 self.run_active = true;
                 if !self.remaining() {
                     self.run_active = false;
@@ -912,7 +926,10 @@ impl Kernel for FakeKernel {
                 None => Err("Unsupported".into()),
             },
             Call::RunSkill(run) => self
-                .run_input(&format!("<skill {}>", run.skill_id))
+                .start(
+                    &format!("<skill {}>", run.skill_id),
+                    super::protections::RunSource::Skill,
+                )
                 .map(|()| Reply::Done),
             Call::TeamworkInterview(_) => {
                 if let Some(result) = self.json.get(&super::Slot::TeamworkInterview) {
@@ -924,7 +941,8 @@ impl Kernel for FakeKernel {
                 if self.goal.as_ref().and_then(|g| g["status"].as_str()) != Some("active") {
                     return Err("GoalConflict: GoalNotActive".into());
                 }
-                self.run_input("<goal continuation>").map(|()| Reply::Done)
+                self.start("<goal continuation>", super::protections::RunSource::Macro)
+                    .map(|()| Reply::Done)
             }
         }
     }

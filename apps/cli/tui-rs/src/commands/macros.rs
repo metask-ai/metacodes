@@ -76,7 +76,7 @@ pub fn command_for(prompt: &str) -> Option<&'static str> {
 
 fn submit(state: &mut UiState, prompt: &str) -> Vec<Effect> {
     state.start_generating();
-    vec![Effect::RunInput(prompt.to_string()), Effect::RedrawNow]
+    vec![Effect::RunMacro(prompt.to_string()), Effect::RedrawNow]
 }
 
 fn commit(state: &mut UiState, _args: &str) -> Vec<Effect> {

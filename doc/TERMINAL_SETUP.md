@@ -268,8 +268,10 @@ set -as terminal-features 'xterm*:hyperlinks'
 
 metacodes turns the keyboard protocol on inside tmux without asking (tmux
 would answer for itself, not for the terminal outside it). tmux takes Ctrl+B
-as its prefix, so the hint to run an agent in the background says
-`ctrl+b ctrl+b`: the first Ctrl+B goes to tmux, the second reaches metacodes.
+as its prefix, so the built-in interface's (`--zig-tui`) hint to run an
+agent in the background says `ctrl+b ctrl+b`: the first Ctrl+B goes to tmux,
+the second reaches metacodes. The default interface does not run agents in
+the background yet and shows no such hint.
 
 ### GNU screen
 

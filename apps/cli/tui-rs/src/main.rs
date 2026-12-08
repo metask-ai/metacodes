@@ -10,12 +10,13 @@ use metacodes_tui::kernel::RequestOverrides;
 use metacodes_tui::kernel::fake::FakeKernel;
 use metacodes_tui::kernel::fake::Pace;
 use metacodes_tui::kernel::fake::Script;
+use metacodes_tui::kernel::protections::StallGate;
 use metacodes_tui::route::Secret;
 use metacodes_tui::route::start::Flags;
 use metacodes_tui::zig_interface;
 use metacodes_tui::zig_interface::HandBack;
 
-const USAGE: &str = "usage: metacodes-tui [--provider <id>] [--channel <id>] [--offer <id>] [--preset <name>] [--model <name>] [--base-url <url>] [--api-key <key>] [--reasoning-effort <level>] [--temperature <n>] [--top-p <n>] [--max-tokens <n>] [--permission <mode>] [--settings <file>] [--allowedTools <rules>] [--disallowedTools <rules>] [--add-dir <dir>] [--state-dir <dir>] [--resume <session id>] [--preview | --no-preview | --preview=<list> | --no-preview=<list>] [--no-kitty] [--no-theme] [--verbose]
+const USAGE: &str = "usage: metacodes-tui [--provider <id>] [--channel <id>] [--offer <id>] [--preset <name>] [--model <name>] [--base-url <url>] [--api-key <key>] [--reasoning-effort <level>] [--temperature <n>] [--top-p <n>] [--max-tokens <n>] [--permission <mode>] [--settings <file>] [--allowedTools <rules>] [--disallowedTools <rules>] [--add-dir <dir>] [--state-dir <dir>] [--resume <session id>] [--stall-gate | --stall-gate-observe | --no-stall-gate] [--preview | --no-preview | --preview=<list> | --no-preview=<list>] [--no-kitty] [--no-theme] [--verbose]
        metacodes-tui --version
        metacodes-tui (--demo | --fake-script <file>) [--pace manual|instant|auto:<ms>] [--state-dir <dir>]";
 
@@ -53,6 +54,7 @@ struct Args {
     request: RequestOverrides,
     show_version: bool,
     preview: metacodes_tui::app::preview::Setting,
+    stall_gate: StallGate,
 }
 
 enum Parsed {
@@ -94,6 +96,10 @@ fn parse(argv: Vec<String>) -> Parsed {
             Ok(true) => continue,
             Ok(false) => {}
             Err(_) => return Parsed::Refused(format!("unknown preview feature in '{arg}'")),
+        }
+        if let Some(setting) = StallGate::from_flag(&arg) {
+            a.stall_gate = setting;
+            continue;
         }
         if let Some(value) = arg.strip_prefix("--state-dir=") {
             if value.is_empty() {
@@ -262,6 +268,9 @@ fn main() -> ExitCode {
         Parsed::Refused(why) => return refuse(&why),
         Parsed::Unsupported(unsupported) => return hand_back(&unsupported, argv),
     };
+    metacodes_tui::term::console_log::record(|| {
+        format!("start version={}", env!("METACODES_VERSION"))
+    });
     #[cfg(windows)]
     let _console = metacodes_tui::term::console::begin();
     if args.show_version {
@@ -276,6 +285,7 @@ fn main() -> ExitCode {
     if let Some(sig) = metacodes_tui::term::ended_by() {
         metacodes_tui::term::end_like(sig);
     }
+    metacodes_tui::term::console_log::record(|| format!("exit code={code:?}"));
     code
 }
 
@@ -386,6 +396,7 @@ fn run_kernel(args: Args) -> ExitCode {
         config.permission_mode = mode;
     }
     config.resume_session_id = args.resume;
+    config.stall_gate = args.stall_gate;
     config.additional_dirs = add_dirs.clone();
     config.request_overrides = args.request;
     config.permission_rules = metacodes_tui::app::settings::PermissionPlaces::discover(

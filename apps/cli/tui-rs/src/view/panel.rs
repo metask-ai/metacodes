@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::text::Span;
@@ -11,7 +9,6 @@ use crate::app::UiState;
 use crate::text::truncate_to_width;
 
 pub const MAX_AGENTS_SHOWN: usize = 3;
-pub const BACKGROUND_HINT_AFTER: Duration = Duration::from_millis(2000);
 const PANEL_RESERVED_ROWS: u16 = 8;
 const PANEL_MAX_ROWS: u16 = 12;
 
@@ -86,19 +83,6 @@ pub fn agent_tree(state: &UiState) -> Vec<Line<'static>> {
                 format!("… +{} more", jobs.len() - MAX_AGENTS_SHOWN),
                 theme::dim(),
             ),
-        ]));
-    }
-    if let Some(first) = running.iter().map(|j| j.started).min()
-        && state.clock.saturating_duration_since(first) >= BACKGROUND_HINT_AFTER
-    {
-        let hint = if state.in_tmux {
-            "(ctrl+b ctrl+b to run in background)"
-        } else {
-            "(ctrl+b to run in background)"
-        };
-        out.push(Line::from(vec![
-            Span::raw("     "),
-            Span::styled(hint, theme::dim()),
         ]));
     }
     out

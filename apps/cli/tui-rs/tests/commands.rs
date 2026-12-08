@@ -50,15 +50,14 @@ fn later(d: &mut Driver, ms: u64) {
 const CHAT: &str = "user hello there\nthink weighing it\nassistant hi **you**\ntool Read {\"file_path\":\"src/a.rs\"}\nresult line one\\nline two\nend\nawait-input\nassistant second answer\nend\n";
 
 #[test]
-fn help_opens_a_pane_with_three_tabs_and_scrolls_the_command_list() {
+fn help_opens_a_pane_with_two_tabs_and_scrolls_the_command_list() {
     let mut d = driver("");
     send(&mut d, "/help");
     let s = screen(&d);
     assert!(s.contains("▔▔▔▔"), "{s}");
-    assert!(
-        s.contains("  Help  General  Commands  Custom commands"),
-        "{s}"
-    );
+    assert!(s.contains("  Help  General  Commands"), "{s}");
+    assert!(!s.contains("Custom commands"), "{s}");
+    assert!(!s.contains("No custom commands"), "{s}");
     assert!(
         s.contains("  metacodes understands your codebase, makes edits with your"),
         "{s}"
@@ -85,10 +84,11 @@ fn help_opens_a_pane_with_three_tabs_and_scrolls_the_command_list() {
     assert!(screen(&d).contains("/add-dir <path>"));
 
     d.event(key(KeyCode::Right));
-    assert!(
-        screen(&d).contains("  No custom commands. Add a Skill at .claude/skills/<name>/SKILL.md.")
-    );
+    let s = screen(&d);
+    assert!(s.contains("Shortcuts"), "{s}");
+    assert!(!s.contains("No custom commands"), "{s}");
     d.event(key(KeyCode::Left));
+    assert!(screen(&d).contains("  Browse default commands"));
     d.event(Event::Key(KeyEvent::new(
         KeyCode::BackTab,
         KeyModifiers::SHIFT,

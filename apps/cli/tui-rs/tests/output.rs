@@ -372,7 +372,7 @@ fn run_end_notices_match_the_zig_wording() {
         (
             RunEnd::stopped(StopReason::ToolLoop, 1, 1),
             CellKind::Warning,
-            "Stopped: repeated tool failures (see above). Fix the cause, then type your next step.",
+            "Stopped: the last tool rounds kept failing or brought back nothing new (see above).\nChange direction or give it a new lead, then type your next step.",
         ),
         (
             RunEnd::stopped(StopReason::ToolError, 1, 1),

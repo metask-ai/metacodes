@@ -5,6 +5,7 @@ use std::path::Path;
 use common::Driver;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
+use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
 use metacodes_tui::app::Event;
 use metacodes_tui::commands::closest_command;
@@ -49,11 +50,11 @@ fn edit_distance_counts_a_transposition_as_one_and_ignores_case() {
 
 #[test]
 fn unknown_command_suggests_the_closest_name_within_two_edits() {
-    assert_eq!(closest_command("/clera").as_deref(), Some("/clear"));
-    assert_eq!(closest_command("/exti").as_deref(), Some("/exit"));
-    assert_eq!(closest_command("/clear"), None);
-    assert_eq!(closest_command("/x"), None);
-    assert_eq!(closest_command("/zzzzzz"), None);
+    assert_eq!(closest_command("/clera", 0).as_deref(), Some("/clear"));
+    assert_eq!(closest_command("/exti", 0).as_deref(), Some("/exit"));
+    assert_eq!(closest_command("/clear", 0), None);
+    assert_eq!(closest_command("/x", 0), None);
+    assert_eq!(closest_command("/zzzzzz", 0), None);
 
     let mut d = driver("");
     type_and_enter(&mut d, "/clera now");
@@ -212,8 +213,8 @@ fn slash_opens_the_command_menu_with_zig_names_hints_and_descriptions() {
         d.event(key(KeyCode::Down));
     }
     let rows = menu_rows(&d);
-    assert!(rows[0].starts_with("  /btw"), "{rows:#?}");
-    assert!(rows[9].starts_with("  /exit"), "{rows:#?}");
+    assert!(rows[0].starts_with("  /bug"), "{rows:#?}");
+    assert!(rows[9].starts_with("  /feedback"), "{rows:#?}");
 }
 
 #[test]
@@ -226,7 +227,7 @@ fn slash_menu_matches_prefix_first_then_substring() {
     };
     assert_eq!(names("/co"), vec!["/commit", "/compact", "/cost"]);
     assert_eq!(names("/config"), vec!["/config"]);
-    assert_eq!(names("/ode"), vec!["/mode", "/model", "/models"]);
+    assert_eq!(names("/ode"), vec!["/mode", "/model"]);
     assert_eq!(names("/x y"), Vec::<&str>::new());
     assert_eq!(names("/zzz"), Vec::<&str>::new());
 }
@@ -329,9 +330,9 @@ fn menus_stay_shut_while_a_reply_streams_and_tab_is_swallowed() {
 
 #[test]
 fn unknown_command_suggestions_cover_the_whole_zig_table() {
-    assert_eq!(closest_command("/hlep").as_deref(), Some("/help"));
-    assert_eq!(closest_command("/modle").as_deref(), Some("/mode"));
-    assert_eq!(closest_command("/alais"), None);
+    assert_eq!(closest_command("/hlep", 0).as_deref(), Some("/help"));
+    assert_eq!(closest_command("/modle", 0).as_deref(), Some("/mode"));
+    assert_eq!(closest_command("/alais", 0), None);
 }
 
 #[test]
@@ -341,19 +342,20 @@ fn question_mark_on_an_empty_prompt_toggles_the_shortcut_panel_in_the_footer() {
     assert!(d.state.help_open);
     assert!(d.state.composer.is_empty());
     let rows = d.rows();
-    let panel = &rows[rows.len() - 8..];
+    let panel = &rows[rows.len() - 7..];
     assert_eq!(
         panel[0],
         format!("  {:<31}\\ + return for newline", "! for shell mode")
     );
-    assert_eq!(panel[7], "  ctrl + t to toggle tasks".to_string());
     assert_eq!(
-        panel[6],
+        panel[5],
         format!(
             "  {:<31}pgup / pgdn, home / end in lists",
             "ctrl + o to choose a model"
         )
     );
+    assert_eq!(panel[6], "  ctrl + t to toggle tasks".to_string());
+    assert!(rows.iter().all(|row| !row.contains("ctrl + b")));
     d.event(key(KeyCode::Esc));
     assert!(!d.state.help_open);
     assert!(d.state.composer.is_empty());
@@ -373,9 +375,10 @@ fn question_mark_on_an_empty_prompt_toggles_the_shortcut_panel_in_the_footer() {
 fn shortcut_grid_uses_three_columns_when_wide_enough() {
     use metacodes_tui::view::shortcut_columns;
     assert_eq!(shortcut_columns(80), 2);
-    assert_eq!(shortcut_columns(98), 3);
-    assert_eq!(shortcut_columns(97), 2);
-    assert_eq!(shortcut_columns(69), 1);
+    assert_eq!(shortcut_columns(93), 3);
+    assert_eq!(shortcut_columns(92), 2);
+    assert_eq!(shortcut_columns(65), 2);
+    assert_eq!(shortcut_columns(64), 1);
 }
 
 #[test]
@@ -384,7 +387,7 @@ fn a_question_mark_line_prints_the_shortcut_report() {
     type_and_enter(&mut d, "?");
     let (kind, text) = last(&d);
     assert_eq!(kind, CellKind::CommandResult);
-    assert_eq!(text.lines().count(), 8);
+    assert_eq!(text.lines().count(), 7);
     assert!(text.starts_with("  ! for shell mode"));
 }
 
@@ -741,6 +744,101 @@ fn replacing_or_sending_the_line_forgets_the_undo_steps() {
     assert_eq!(d.state.composer.text(), "one");
 }
 
+const REFUSALS: [&str; 4] = ["not available", "not supported", "METACODES_TUI", "zig-tui"];
+
+fn answer(line: &str) -> String {
+    let mut d = driver("");
+    d.state.preview = u64::MAX;
+    let _ = metacodes_tui::commands::dispatch(&mut d.state, line);
+    d.state
+        .transcript
+        .cells()
+        .iter()
+        .map(|c| c.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '!'))
+        .filter(|w| w.len() >= 2 && w.starts_with(|c: char| c.is_ascii_lowercase()))
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn every_command_the_menu_and_help_list_runs_and_none_answers_that_it_cannot() {
+    use metacodes_tui::commands::REGISTRY;
+    for cmd in metacodes_tui::composer::complete::TABLE {
+        let name = cmd.name.strip_prefix('/').unwrap();
+        let Some(registered) = REGISTRY.iter().find(|c| c.name == name) else {
+            panic!("{} is listed but not registered", cmd.name);
+        };
+        let mut probes = std::collections::BTreeSet::from([String::new()]);
+        probes.extend(words(cmd.desc));
+        probes.extend(words(cmd.hint));
+        probes.extend(words(registered.description));
+        for args in ["", "zz-unknown"] {
+            probes.extend(words(&answer(&format!("{} {args}", cmd.name))));
+        }
+        for word in probes {
+            for args in [word.clone(), format!("{word} x"), format!("{word} 1 2")] {
+                let line = format!("{} {args}", cmd.name);
+                let text = answer(line.trim_end());
+                for refusal in REFUSALS {
+                    assert!(!text.contains(refusal), "{line}: {text}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn teamwork_is_listed_only_while_its_preview_feature_is_on() {
+    use metacodes_tui::app::help::HelpDialog;
+    use metacodes_tui::app::preview::TEAMWORK;
+    use metacodes_tui::composer::complete::compute;
+    for (preview, listed) in [(0, false), (TEAMWORK, true), (!TEAMWORK, false)] {
+        let mut d = driver("");
+        d.state.preview = preview;
+        let help = HelpDialog::new(preview);
+        assert_eq!(
+            help.commands().any(|c| c.name == "/teamwork"),
+            listed,
+            "{preview}"
+        );
+        let report = metacodes_tui::app::lines::help_report(&d.state, 80);
+        assert_eq!(report.contains("/teamwork"), listed, "{report}");
+        d.event(Event::Paste("/team".into()));
+        assert_eq!(
+            d.state.slash_menu().iter().any(|c| c.name == "/teamwork"),
+            listed
+        );
+        let found = compute("/team", 5, Path::new("/work/project"), preview);
+        assert_eq!(found.candidates.contains(&"/teamwork".to_string()), listed);
+        assert_eq!(
+            closest_command("/teamwrk", preview).as_deref() == Some("/teamwork"),
+            listed
+        );
+    }
+}
+
+#[test]
+fn the_footer_hint_names_only_commands_this_interface_runs() {
+    use metacodes_tui::commands::REGISTRY;
+    for hint in metacodes_tui::view::SHORTCUTS {
+        for word in hint.split_whitespace() {
+            let Some(name) = word.strip_prefix('/') else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            assert!(REGISTRY.iter().any(|c| c.name == name), "{hint}");
+        }
+    }
+}
+
 #[test]
 fn a_line_is_a_command_only_when_a_valid_name_follows_the_slash() {
     use metacodes_tui::commands::REGISTRY;
@@ -829,4 +927,156 @@ fn a_line_is_a_command_only_where_zig_takes_it_as_one_and_is_sent_whole_otherwis
             d.kernel.inputs
         );
     }
+}
+
+fn console_records(d: &mut Driver, text: &str, gap: std::time::Duration) {
+    for ch in text.chars() {
+        let (code, modifiers) = match ch {
+            '\r' => (KeyCode::Enter, KeyModifiers::NONE),
+            c if c.is_ascii_uppercase() => (KeyCode::Char(c), KeyModifiers::SHIFT),
+            c => (KeyCode::Char(c), KeyModifiers::NONE),
+        };
+        for kind in [KeyEventKind::Press, KeyEventKind::Release] {
+            d.event(Event::Key(KeyEvent::new_with_kind(code, modifiers, kind)));
+            d.state.clock += gap;
+        }
+    }
+}
+
+fn settle_burst(d: &mut Driver) {
+    d.state.clock += std::time::Duration::from_millis(200);
+    d.event(Event::Tick);
+}
+
+#[test]
+fn a_windows_terminal_paste_of_cjk_lines_fills_the_composer_and_submits_nothing() {
+    let mut d = driver("");
+    console_records(
+        &mut d,
+        "第一行\r第二行\r",
+        std::time::Duration::from_micros(100),
+    );
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "第一行\n第二行\n");
+    assert!(texts(&d, CellKind::User).is_empty());
+    assert!(d.kernel.inputs.is_empty());
+
+    d.event(key(KeyCode::Enter));
+    assert_eq!(
+        texts(&d, CellKind::User),
+        vec!["第一行\n第二行\n".to_string()]
+    );
+}
+
+#[test]
+fn a_conhost_paste_delivered_in_chunks_keeps_every_line_in_the_draft() {
+    let mut d = driver("");
+    for chunk in ["第一", "行\r第", "二行\rok\ra\rb"] {
+        console_records(&mut d, chunk, std::time::Duration::from_micros(50));
+        d.state.clock += std::time::Duration::from_millis(3);
+    }
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "第一行\n第二行\nok\na\nb");
+    assert!(texts(&d, CellKind::User).is_empty());
+    assert!(d.kernel.inputs.is_empty());
+}
+
+#[test]
+fn single_character_lines_pasted_as_key_events_keep_their_order() {
+    let mut d = driver("");
+    console_records(&mut d, "a\rb\rc", std::time::Duration::from_micros(100));
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "a\nb\nc");
+    assert!(texts(&d, CellKind::User).is_empty());
+}
+
+#[test]
+fn an_enter_typed_after_a_pause_still_submits() {
+    let mut d = driver("");
+    console_records(&mut d, "你好", std::time::Duration::from_micros(100));
+    settle_burst(&mut d);
+    console_records(&mut d, "\r", std::time::Duration::from_micros(100));
+    assert_eq!(texts(&d, CellKind::User), vec!["你好".to_string()]);
+
+    typed(&mut d, "ls");
+    console_records(&mut d, "\r", std::time::Duration::from_micros(100));
+    assert_eq!(
+        texts(&d, CellKind::User),
+        vec!["你好".to_string(), "ls".to_string()]
+    );
+    assert_eq!(d.state.composer.text(), "");
+}
+
+#[test]
+fn an_input_method_commit_then_enter_a_millisecond_later_submits() {
+    let mut d = driver("");
+    console_records(&mut d, "你", std::time::Duration::from_micros(100));
+    d.state.clock += std::time::Duration::from_millis(1);
+    console_records(&mut d, "\r", std::time::Duration::from_micros(100));
+    assert!(texts(&d, CellKind::User).is_empty());
+    assert!(d.state.composer.burst_pending());
+    settle_burst(&mut d);
+    assert_eq!(texts(&d, CellKind::User), vec!["你".to_string()]);
+    assert_eq!(d.kernel.inputs, vec!["你".to_string()]);
+    assert_eq!(d.state.composer.text(), "");
+    assert!(!d.state.composer.burst_pending());
+}
+
+#[test]
+fn a_single_line_paste_ending_in_a_newline_submits_once_like_the_zig_repl() {
+    let mut d = driver("");
+    console_records(
+        &mut d,
+        "hello world\r",
+        std::time::Duration::from_micros(100),
+    );
+    assert!(texts(&d, CellKind::User).is_empty());
+    settle_burst(&mut d);
+    assert_eq!(texts(&d, CellKind::User), vec!["hello world".to_string()]);
+    assert_eq!(d.state.composer.text(), "");
+}
+
+#[test]
+fn a_held_enter_followed_by_typing_after_the_interval_submits_first() {
+    let mut d = driver("");
+    console_records(&mut d, "你好", std::time::Duration::from_micros(100));
+    console_records(&mut d, "\r", std::time::Duration::from_micros(100));
+    d.state.clock += std::time::Duration::from_millis(100);
+    console_records(&mut d, "x", std::time::Duration::from_micros(100));
+    assert_eq!(texts(&d, CellKind::User), vec!["你好".to_string()]);
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "x");
+}
+
+#[test]
+fn an_explicit_paste_after_a_held_enter_keeps_the_burst_and_the_newline() {
+    let mut d = driver("");
+    console_records(&mut d, "hello\r", std::time::Duration::from_micros(100));
+    d.event(Event::Paste("X".into()));
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "hello\nX");
+    assert!(texts(&d, CellKind::User).is_empty());
+    assert!(d.kernel.inputs.is_empty());
+}
+
+#[test]
+fn a_question_mark_inside_a_burst_is_text_not_the_help_toggle() {
+    let mut d = driver("");
+    console_records(&mut d, "a?", std::time::Duration::from_micros(100));
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "a?");
+    assert!(!d.state.help_open);
+}
+
+#[test]
+fn ctrl_c_during_a_burst_clears_the_buffered_text_too() {
+    let mut d = driver("");
+    console_records(&mut d, "hello", std::time::Duration::from_micros(100));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "");
+    assert!(texts(&d, CellKind::User).is_empty());
 }

@@ -8,6 +8,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: true,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/agents",
@@ -16,6 +17,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/alias",
@@ -24,14 +26,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: true,
         arg_of: "",
-    },
-    SlashCmd {
-        name: "/btw",
-        desc: "Ask a side question without adding it to the conversation",
-        hint: "<question>",
-        takes_args: true,
-        hidden: false,
-        arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/bug",
@@ -40,6 +35,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/clear",
@@ -48,6 +44,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/commit",
@@ -56,6 +53,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/compact",
@@ -64,6 +62,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/config",
@@ -72,6 +71,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: true,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/cost",
@@ -80,6 +80,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/doctor",
@@ -88,6 +89,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/edit",
@@ -96,6 +98,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: true,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/effort",
@@ -104,6 +107,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/exit",
@@ -112,6 +116,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/feedback",
@@ -120,6 +125,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/goal",
@@ -128,6 +134,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/help",
@@ -136,6 +143,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/hooks",
@@ -144,6 +152,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/init",
@@ -152,14 +161,16 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/kg",
-        desc: "Knowledge graph: status, memory, plan, cleanup",
+        desc: "Knowledge graph: status, plan, sync",
         hint: "",
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/login",
@@ -168,6 +179,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/logout",
@@ -176,6 +188,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/loop",
@@ -184,6 +197,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: true,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/mcp",
@@ -192,6 +206,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/memory",
@@ -200,6 +215,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/mode",
@@ -208,6 +224,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/model",
@@ -216,14 +233,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
-    },
-    SlashCmd {
-        name: "/models",
-        desc: "Choose the account API key for this session",
-        hint: "",
-        takes_args: false,
-        hidden: false,
-        arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/permissions",
@@ -232,22 +242,16 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/providers",
-        desc: "List routes; refresh, enable, disable, or remove one",
+        desc: "List routes; refresh or remove one",
         hint: "",
         takes_args: false,
         hidden: true,
         arg_of: "",
-    },
-    SlashCmd {
-        name: "/recap",
-        desc: "Summarize this session in one line",
-        hint: "",
-        takes_args: false,
-        hidden: false,
-        arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/resume",
@@ -256,6 +260,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/retry",
@@ -264,6 +269,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/review",
@@ -272,6 +278,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/skills",
@@ -280,6 +287,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/status",
@@ -288,6 +296,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/teamwork",
@@ -296,6 +305,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: true,
         hidden: false,
         arg_of: "",
+        needs_preview: crate::app::preview::TEAMWORK,
     },
     SlashCmd {
         name: "/terminal-setup",
@@ -304,6 +314,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/theme",
@@ -312,14 +323,7 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
-    },
-    SlashCmd {
-        name: "/tools",
-        desc: "List available tools",
-        hint: "",
-        takes_args: false,
-        hidden: true,
-        arg_of: "",
+        needs_preview: 0,
     },
     SlashCmd {
         name: "/transcript",
@@ -328,5 +332,6 @@ pub const TABLE: &[SlashCmd] = &[
         takes_args: false,
         hidden: false,
         arg_of: "",
+        needs_preview: 0,
     },
 ];

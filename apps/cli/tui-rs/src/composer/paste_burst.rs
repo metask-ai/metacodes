@@ -48,8 +48,10 @@
 //!   flushes as a normal typed char (`FlushResult::Typed`).
 //! - `last_plain_char_time`/`consecutive_plain_char_burst`: the timing/count heuristic for
 //!   "paste-like" streams.
-//! - `burst_window_until`: the Enter suppression window ("Enter inserts newline") that outlives the
-//!   buffer itself.
+//! - `burst_window_until`: the window after burst activity in which an Enter is held until the next
+//!   input shows whether it was pasted; it outlives the buffer itself.
+//! - `held_enter`/`newline_confirmed`: an Enter waiting one char interval for more input, and
+//!   whether an Enter of this burst already turned out to be pasted.
 //!
 //! # Timing Model
 //!
@@ -99,8 +101,8 @@
 //! - **Pending first char**: `pending_first_char` holds one ASCII char for up to
 //!   `PASTE_BURST_CHAR_INTERVAL` while we wait to see if a burst follows.
 //! - **Active buffer**: `active`/`buffer` holds paste-like content until it times out and flushes.
-//! - **Enter suppress window**: `burst_window_until` keeps Enter treated as newline briefly after
-//!   burst activity so multiline pastes stay grouped.
+//! - **Enter suppress window**: an Enter during burst activity is held for one char interval;
+//!   more input turns it into a newline, silence submits it.
 //!
 //! # ASCII vs Non-ASCII
 //!
@@ -177,6 +179,24 @@ pub(crate) struct PasteBurst {
     active: bool,
     // Hold first fast char briefly to avoid rendering flicker
     pending_first_char: Option<(char, Instant)>,
+    held_enter: Option<Instant>,
+    newline_confirmed: bool,
+}
+
+pub(crate) enum EnterDecision {
+    Newline,
+    Hold,
+    Submit,
+}
+
+pub(crate) enum NewlineAt {
+    Buffer,
+    Composer,
+}
+
+pub(crate) enum HeldEnter {
+    Newline,
+    Submit,
 }
 
 pub(crate) enum CharDecision {
@@ -327,6 +347,10 @@ impl PasteBurst {
     /// false otherwise.
     pub fn append_newline_if_active(&mut self, now: Instant) -> bool {
         if self.is_active() {
+            if let Some((held, _)) = self.pending_first_char.take() {
+                self.buffer.push(held);
+                self.active = true;
+            }
             self.buffer.push('\n');
             self.burst_window_until = Some(now + PASTE_ENTER_SUPPRESS_WINDOW);
             true
@@ -335,10 +359,51 @@ impl PasteBurst {
         }
     }
 
-    /// Decide if Enter should insert a newline (burst context) vs submit.
-    pub fn newline_should_insert_instead_of_submit(&self, now: Instant) -> bool {
+    pub fn on_enter(&mut self, now: Instant) -> EnterDecision {
         let in_burst_window = self.burst_window_until.is_some_and(|until| now <= until);
-        self.is_active() || in_burst_window
+        if self.newline_confirmed && in_burst_window {
+            return EnterDecision::Newline;
+        }
+        let in_char_stream = self
+            .last_plain_char_time
+            .is_some_and(|at| now.saturating_duration_since(at) <= PASTE_BURST_CHAR_INTERVAL);
+        if self.is_active() || in_burst_window || in_char_stream {
+            self.held_enter = Some(now);
+            return EnterDecision::Hold;
+        }
+        EnterDecision::Submit
+    }
+
+    pub fn holds_enter(&self) -> bool {
+        self.held_enter.is_some()
+    }
+
+    pub fn settle_held_enter(&mut self, now: Instant) -> Option<HeldEnter> {
+        let at = self.held_enter.take()?;
+        if now.saturating_duration_since(at) <= PASTE_BURST_CHAR_INTERVAL {
+            Some(HeldEnter::Newline)
+        } else {
+            Some(HeldEnter::Submit)
+        }
+    }
+
+    pub fn held_enter_due(&self, now: Instant) -> bool {
+        self.held_enter
+            .is_some_and(|at| now.saturating_duration_since(at) > PASTE_BURST_CHAR_INTERVAL)
+    }
+
+    pub fn drop_held_enter(&mut self) {
+        self.held_enter = None;
+    }
+
+    pub fn take_newline(&mut self, now: Instant) -> NewlineAt {
+        self.newline_confirmed = true;
+        if self.append_newline_if_active(now) {
+            NewlineAt::Buffer
+        } else {
+            self.extend_window(now);
+            NewlineAt::Composer
+        }
     }
 
     /// Keep the burst window alive.
@@ -424,6 +489,7 @@ impl PasteBurst {
     /// Does not emit or clear the buffered text itself; callers should have
     /// already flushed (if needed) via one of the flush methods above.
     pub fn clear_window_after_non_char(&mut self) {
+        self.newline_confirmed = false;
         self.consecutive_plain_char_burst = 0;
         self.last_plain_char_time = None;
         self.burst_window_until = None;
@@ -443,6 +509,7 @@ impl PasteBurst {
     }
 
     pub fn clear_after_explicit_paste(&mut self) {
+        self.newline_confirmed = false;
         self.last_plain_char_time = None;
         self.consecutive_plain_char_burst = 0;
         self.burst_window_until = None;
@@ -542,8 +609,8 @@ mod tests {
         assert!(burst.is_active());
     }
 
-    /// Behavior: after a paste-like burst, we keep an "enter suppression window" alive briefly so
-    /// a slightly-late Enter still inserts a newline instead of submitting.
+    /// Behavior: after a paste-like burst, a slightly-late Enter is held; it becomes a newline when
+    /// more input follows, and later Enters in the same window are newlines at once.
     #[test]
     fn newline_suppression_window_outlives_buffer_flush() {
         let mut burst = PasteBurst::default();
@@ -564,8 +631,14 @@ mod tests {
         assert!(matches!(burst.flush_if_due(t2), FlushResult::Paste(ref s) if s == "ab"));
         assert!(!burst.is_active());
 
-        assert!(burst.newline_should_insert_instead_of_submit(t2));
-        let t3 = t1 + PASTE_ENTER_SUPPRESS_WINDOW + Duration::from_millis(1);
-        assert!(!burst.newline_should_insert_instead_of_submit(t3));
+        assert!(matches!(burst.on_enter(t2), EnterDecision::Hold));
+        assert!(matches!(
+            burst.settle_held_enter(t2 + Duration::from_millis(1)),
+            Some(HeldEnter::Newline)
+        ));
+        assert!(matches!(burst.take_newline(t2), NewlineAt::Composer));
+        assert!(matches!(burst.on_enter(t2), EnterDecision::Newline));
+        let t3 = t2 + PASTE_ENTER_SUPPRESS_WINDOW + Duration::from_millis(1);
+        assert!(matches!(burst.on_enter(t3), EnterDecision::Submit));
     }
 }

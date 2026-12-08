@@ -51,7 +51,7 @@ pub struct RunOptions {
 }
 
 enum Incoming {
-    Term(crossterm::event::Event),
+    Term(crossterm::event::Event, Instant),
     Kernel(KernelMsg),
     Advance,
     InputClosed,
@@ -260,21 +260,21 @@ where
             let mut closed = false;
             while !batch.is_empty() {
                 for incoming in std::mem::take(&mut batch) {
-                    let event = match incoming {
-                        Incoming::Term(ev) => translate(ev),
-                        Incoming::Kernel(msg) => Some(Event::Kernel(msg)),
+                    let (event, at) = match incoming {
+                        Incoming::Term(ev, read_at) => (translate(ev), Some(read_at)),
+                        Incoming::Kernel(msg) => (Some(Event::Kernel(msg)), None),
                         Incoming::Advance => {
                             kernel.debug_advance();
                             pending.dirty = true;
-                            None
+                            (None, None)
                         }
                         Incoming::InputClosed | Incoming::Ending => {
                             closed = true;
-                            None
+                            (None, None)
                         }
                     };
                     if let Some(event) = event {
-                        let fx = dispatch(&mut state, event, Instant::now());
+                        let fx = dispatch(&mut state, event, at.unwrap_or_else(Instant::now));
                         apply_all(&mut state, fx, &mut kernel, &mut pending);
                     }
                     if pending.quit {
@@ -463,25 +463,50 @@ fn run_line_mode<K: Kernel>(
     } else {
         80
     };
+    crate::term::own_lines();
     let mut state = prepare_state(&mut kernel, options, width, 24, suggestion);
     state.theme = crate::view::theme::Theme::new(variant, cap);
     let mut out = io::stdout().lock();
-    let mut input = io::stdin().lock();
+    let mut input = line_input()?;
     let mut mode = super::lines::LineMode::new(&mut state, &mut kernel, width);
     mode.banner(stdout_tty, &mut out)?;
-    let mut recv = |wait: Duration| loop {
-        match rx.recv_timeout(wait) {
-            Ok(Incoming::Kernel(msg)) => return super::lines::Recv::Msg(msg),
-            Ok(_) => continue,
-            Err(mpsc::RecvTimeoutError::Timeout) => return super::lines::Recv::Timeout,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return super::lines::Recv::Closed,
+    let mut recv = |wait: Duration| {
+        if crate::term::take_interrupt() {
+            return super::lines::Recv::Interrupted;
+        }
+        loop {
+            match rx.recv_timeout(wait) {
+                Ok(Incoming::Kernel(msg)) => return super::lines::Recv::Msg(msg),
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => return super::lines::Recv::Timeout,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return super::lines::Recv::Closed;
+                }
+            }
         }
     };
-    mode.run(&mut input, &mut out, &mut recv)?;
+    let ended = mode.run(input.as_mut(), &mut out, &mut recv)?;
     if state.is_generating() {
         kernel.abort();
     }
+    if ended == super::lines::Ended::Interrupted {
+        drop(out);
+        drop(kernel);
+        interrupt();
+    }
     Ok(())
+}
+
+#[cfg(windows)]
+fn line_input() -> io::Result<Box<dyn super::lines::LineInput>> {
+    let input =
+        super::lines::Interruptible::spawn(|| io::stdin().lock(), crate::term::take_interrupt)?;
+    Ok(Box::new(input))
+}
+
+#[cfg(not(windows))]
+fn line_input() -> io::Result<Box<dyn super::lines::LineInput>> {
+    Ok(Box::new(io::stdin().lock()))
 }
 
 #[derive(Clone, Default)]
@@ -747,6 +772,13 @@ pub fn apply_all<K: Kernel>(
     }
 }
 
+fn run_failed(started: Result<(), String>) -> Option<Event> {
+    let err = started.err()?;
+    Some(Event::Kernel(crate::kernel::KernelMsg::RunEnded(
+        crate::kernel::RunEnd::new(crate::kernel::RunOutcome::Failed, Some(err)),
+    )))
+}
+
 fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Option<Event> {
     let Pending {
         dirty,
@@ -772,13 +804,8 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
             *clear_pending = true;
         }
         Effect::Quit => *quit = true,
-        Effect::RunInput(text) => {
-            if let Err(err) = kernel.run_input(&text) {
-                return Some(Event::Kernel(crate::kernel::KernelMsg::RunEnded(
-                    crate::kernel::RunEnd::new(crate::kernel::RunOutcome::Failed, Some(err)),
-                )));
-            }
-        }
+        Effect::RunInput(text) => return run_failed(kernel.run_input(&text)),
+        Effect::RunMacro(text) => return run_failed(kernel.run_macro(&text)),
         Effect::SubmitInput { local, text } => {
             let input_id = kernel.submit_input(&text).ok();
             return Some(Event::InputSubmitted { local, input_id });
@@ -940,7 +967,7 @@ fn translate(ev: crossterm::event::Event) -> Option<Event> {
 
 fn spawn_input_thread(tx: mpsc::Sender<Incoming>, held: Vec<crossterm::event::Event>) {
     crate::term::input::spawn(held, move |read| match read {
-        crate::term::input::Read::Event(ev) => tx.send(Incoming::Term(ev)).is_ok(),
+        crate::term::input::Read::Event(ev) => tx.send(Incoming::Term(ev, Instant::now())).is_ok(),
         crate::term::input::Read::Closed => {
             let _ = tx.send(Incoming::InputClosed);
             false

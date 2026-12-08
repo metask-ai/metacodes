@@ -95,6 +95,7 @@ cargo test
 | `tests/e2e.rs` | Full conversation in a pty: type, submit, stream, permission, exit |
 | `tests/startup.rs` | Startup timing |
 | `tests/kernel_turn.rs`, `kernel_permission.rs`, `kernel_abort.rs`, `kernel_resume.rs` | Feature `kernel`: `RealKernel` against a loopback mock Anthropic SSE server (`tests/kernel_support/`) |
+| `tests/kernel_protections.rs` | Feature `kernel`: project rules and the run journal are on for a bound or resumed session and off for a new unbound one, and a Run takes the stall gate and journal constraints |
 | `tests/kernel_e2e.rs` | Feature `kernel`: the real binary in a pty with `--kernel`: permission, interrupt, resume, `/clear` |
 
 Kernel tests run with `cargo test --features kernel` and need

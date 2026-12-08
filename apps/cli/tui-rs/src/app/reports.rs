@@ -856,7 +856,7 @@ pub fn doctor_report(state: &UiState) -> Styled {
     out
 }
 
-pub const KG_PENDING: &str = "is not available in this build yet";
+pub const KG_USAGE: &str = "Usage: /kg [plan | sync]";
 
 pub fn kg_unavailable(v: &Value) -> Option<String> {
     if v["ready"].as_bool() == Some(true) {
@@ -902,14 +902,7 @@ pub fn kg_command(state: &mut UiState, args: &str) -> Vec<Effect> {
         "" => vec![ask(Purpose::Kg, Slot::KgStatus, cwd_request(state))],
         "plan" => vec![ask(Purpose::KgPlanRoot, Slot::KgStatus, cwd_request(state))],
         "sync" => vec![ask(Purpose::KgSync, Slot::KgSync, cwd_request(state))],
-        _ => {
-            let verb = arg.split_whitespace().next().unwrap_or(arg);
-            say(
-                state,
-                CellKind::CommandResult,
-                &format!("/kg {verb} {KG_PENDING}"),
-            )
-        }
+        _ => say(state, CellKind::CommandResult, KG_USAGE),
     }
 }
 

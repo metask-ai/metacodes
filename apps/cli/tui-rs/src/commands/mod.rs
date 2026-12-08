@@ -9,6 +9,7 @@ mod doctor;
 mod edit;
 mod effort;
 mod exit;
+mod feedback_cmd;
 mod goal;
 mod help;
 mod hooks;
@@ -21,7 +22,6 @@ mod mcp;
 pub mod memory;
 mod mode;
 mod model;
-mod pending;
 mod permissions;
 pub mod providers;
 mod resume;
@@ -48,7 +48,7 @@ pub const REGISTRY: &[Command] = &[
     add_dir::COMMAND,
     alias::COMMAND,
     agents_cmd::COMMAND,
-    pending::BUG,
+    feedback_cmd::BUG,
     clear::COMMAND,
     macros::COMMIT,
     compact::COMMAND,
@@ -58,7 +58,7 @@ pub const REGISTRY: &[Command] = &[
     edit::COMMAND,
     effort::COMMAND,
     exit::COMMAND,
-    pending::FEEDBACK,
+    feedback_cmd::FEEDBACK,
     goal::COMMAND,
     help::COMMAND,
     hooks::COMMAND,
@@ -71,7 +71,6 @@ pub const REGISTRY: &[Command] = &[
     memory::COMMAND,
     mode::COMMAND,
     model::COMMAND,
-    pending::MODELS,
     permissions::COMMAND,
     providers::COMMAND,
     resume::COMMAND,
@@ -84,6 +83,48 @@ pub const REGISTRY: &[Command] = &[
     theme::COMMAND,
     transcript::COMMAND,
 ];
+
+const fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn registered(slash_name: &str) -> bool {
+    let Some((b'/', name)) = slash_name.as_bytes().split_first() else {
+        return false;
+    };
+    let mut i = 0;
+    while i < REGISTRY.len() {
+        if same(REGISTRY[i].name.as_bytes(), name) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+const fn advertised_commands_run() -> bool {
+    let table = crate::composer::complete::TABLE;
+    let mut i = 0;
+    while i < table.len() {
+        if !registered(table[i].name) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const _: () = assert!(advertised_commands_run());
 
 pub fn find(name: &str) -> Option<&'static Command> {
     REGISTRY.iter().find(|c| c.name == name)
@@ -161,7 +202,7 @@ pub fn dispatch(state: &mut UiState, line: &str) -> Option<Vec<Effect>> {
     } = slash(trimmed)?;
     let Some(command) = find(verb) else {
         let head = format!("/{verb}");
-        let text = match closest_command(&head) {
+        let text = match closest_command(&head, state.preview) {
             Some(suggestion) => format!("Unknown command: {head}. Did you mean {suggestion}?"),
             None => format!("Unknown command: {head}"),
         };
@@ -192,7 +233,7 @@ fn reaches_model(verb: &str, args: &str) -> bool {
     }
 }
 
-pub fn closest_command(query: &str) -> Option<String> {
+pub fn closest_command(query: &str, preview: u64) -> Option<String> {
     let needle = query.strip_prefix('/')?;
     if needle.is_empty() {
         return None;
@@ -200,7 +241,7 @@ pub fn closest_command(query: &str) -> Option<String> {
     let mut best = None;
     let mut best_distance = 3;
     for command in crate::composer::complete::TABLE {
-        if command.hidden {
+        if !command.listed(preview) {
             continue;
         }
         let Some(distance) = edit_distance(needle, &command.name[1..]) else {

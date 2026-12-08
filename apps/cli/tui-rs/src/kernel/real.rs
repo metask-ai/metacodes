@@ -29,6 +29,12 @@ use super::UiRequest;
 use super::UiResponse;
 use super::event::SavedMessage;
 use super::event::SavedPage;
+use super::protections::AbandonedNotice;
+use super::protections::Reopen;
+use super::protections::ReopenSteps;
+use super::protections::RunJournal;
+use super::protections::RunSource;
+use super::protections::StallGate;
 
 const SAVED_PAGE: usize = 1000;
 pub const CREDENTIAL_ORIGIN: &str = "from shell";
@@ -318,6 +324,7 @@ pub struct RealConfig {
     pub switches: SessionSwitches,
     pub full_tools: bool,
     pub progress_updates: bool,
+    pub stall_gate: StallGate,
     pub kernel_log: KernelLog,
     pub kg_service: Option<PathBuf>,
     pub install_layout: bool,
@@ -366,6 +373,7 @@ impl RealConfig {
             switches: SessionSwitches::default(),
             full_tools: false,
             progress_updates: false,
+            stall_gate: StallGate::HostDefault,
             kernel_log: KernelLog::Suppressed,
             kg_service: None,
             install_layout: false,
@@ -567,9 +575,21 @@ struct Bridge {
     pending: Mutex<Option<mpsc::Sender<UiResponse>>>,
     session_id: Mutex<Option<String>>,
     aborting: AtomicBool,
+    abandoned: Mutex<AbandonedNotice>,
 }
 
 impl Bridge {
+    fn note_abandoned(&self, describe: &str) {
+        let fresh = self
+            .abandoned
+            .lock()
+            .ok()
+            .and_then(|mut seen| seen.take_new(describe));
+        if let Some(notice) = fresh {
+            (self.sink)(KernelMsg::Warning(notice));
+        }
+    }
+
     fn note_run(&self, run: *const raw::metask_agentcore_run_context_v1) {
         if run.is_null() {
             return;
@@ -736,6 +756,9 @@ pub struct RealKernel {
     next_input: AtomicU64,
     worker: Option<Worker>,
     persisted: bool,
+    journal: RunJournal,
+    reopen: Reopen,
+    last_constraints: Option<String>,
     login: *mut raw::metask_agentcore_login,
     skill_query: Option<String>,
     interview: Option<JoinHandle<()>>,
@@ -776,6 +799,7 @@ impl RealKernel {
             pending: Mutex::new(None),
             session_id: Mutex::new(None),
             aborting: AtomicBool::new(false),
+            abandoned: Mutex::new(AbandonedNotice::default()),
         });
         let mut kernel = RealKernel {
             api,
@@ -788,6 +812,9 @@ impl RealKernel {
             next_input: AtomicU64::new(1),
             worker: None,
             persisted: false,
+            journal: RunJournal::Ephemeral,
+            reopen: Reopen::Settled,
+            last_constraints: None,
             login: ptr::null_mut(),
             skill_query: None,
             interview: None,
@@ -837,11 +864,14 @@ impl RealKernel {
         kernel.persisted = resume.is_some();
         let fresh = kernel.config.new_session_id.clone();
         kernel.connect_mcp();
-        kernel.session = kernel.create_session(resume.as_deref(), fresh.as_deref())?;
+        (kernel.session, kernel.journal) =
+            kernel.create_session(resume.as_deref(), fresh.as_deref())?;
+        kernel.reopen = Reopen::for_journal(kernel.journal);
         if let Some(id) = resume.or(fresh) {
             *kernel.bridge.session_id.lock().unwrap() = Some(id);
         }
         kernel.prepare_session()?;
+        kernel.note_abandoned();
         kernel.startup_alerts();
         kernel.note_failure_route();
         Ok(kernel)
@@ -967,6 +997,10 @@ impl RealKernel {
             tiers.insert(tier.into(), entry);
         }
         (!tiers.is_empty()).then_some(serde_json::Value::Object(tiers))
+    }
+
+    pub fn last_run_constraints(&self) -> Option<&str> {
+        self.last_constraints.as_deref()
     }
 
     pub fn policy(&self) -> Option<String> {
@@ -1109,6 +1143,7 @@ impl RealKernel {
     }
 
     fn switch_route(&mut self, route: crate::route::Route) -> Result<(), String> {
+        let was_unbound = self.is_unbound();
         let previous = self.config.route.replace(route);
         if let Err(err) = self.apply_route() {
             self.config.route = previous;
@@ -1119,8 +1154,25 @@ impl RealKernel {
             binding.started_without_metask_sign_in = false;
             binding.first_start = false;
         }
+        if was_unbound && let Err(err) = self.reopen_with_journal() {
+            (self.bridge.sink)(KernelMsg::Warning(format!(
+                "The session for the selected model could not be opened ({err}); it is retried before the next turn."
+            )));
+        }
         self.note_failure_route();
         Ok(())
+    }
+
+    fn reopen_with_journal(&mut self) -> Result<(), String> {
+        if self.reopen == Reopen::Settled || self.is_unbound() || self.is_running() {
+            return Ok(());
+        }
+        self.join_worker();
+        self.join_interview();
+        let mut reopen = self.reopen;
+        let result = reopen.run(self);
+        self.reopen = reopen;
+        result
     }
 
     fn renew_metask_sign_in(&mut self) -> bool {
@@ -1198,8 +1250,9 @@ impl RealKernel {
         &self,
         saved: Option<&str>,
         fresh: Option<&str>,
-    ) -> Result<*mut raw::metask_agentcore_session, KernelError> {
+    ) -> Result<(*mut raw::metask_agentcore_session, RunJournal), KernelError> {
         let cfg = &self.config;
+        let journal = RunJournal::for_session(self.is_unbound(), saved.is_some());
         let workspace = cfg.workspace_root.display().to_string();
         let selected = cfg.selected();
         let tool_views: Vec<_> = selected.iter().map(|t| view(t)).collect();
@@ -1229,6 +1282,10 @@ impl RealKernel {
         host.workspace_root = view(&workspace);
         let home = cfg.home_text();
         host.workspace_home = view(&home);
+        host.run_journal_mode_code = match journal {
+            RunJournal::DurableWorkspace => raw::METASK_AGENTCORE_RUN_JOURNAL_DURABLE_WORKSPACE,
+            RunJournal::Ephemeral => raw::METASK_AGENTCORE_RUN_JOURNAL_EPHEMERAL,
+        };
         host.allowed_tools = if tool_views.is_empty() {
             ptr::null()
         } else {
@@ -1251,9 +1308,15 @@ impl RealKernel {
             None => cfg.model.as_str(),
         };
         create.model = view(model);
-        create.persist_transcript = u32::from(cfg.persist_transcript);
+        let fresh = fresh.filter(|_| journal.run_control());
+        create.persist_transcript = u32::from(cfg.persist_transcript && journal.run_control());
         create.saved_session_id = view(saved.unwrap_or(""));
         create.new_session_id = view(fresh.unwrap_or(""));
+        create.run_control_flags = if journal.run_control() {
+            raw::METASK_AGENTCORE_RUN_CONTROL_ALL
+        } else {
+            0
+        };
         let mut callbacks: raw::metask_agentcore_session_callbacks_v1 =
             unsafe { std::mem::zeroed() };
         callbacks.struct_size = size_of::<raw::metask_agentcore_session_callbacks_v1>() as u32;
@@ -1278,7 +1341,16 @@ impl RealKernel {
             )
         };
         check(status, &diagnostic)?;
-        Ok(session)
+        Ok((session, journal))
+    }
+
+    fn note_abandoned(&self) {
+        let Some(describe) = self.api.session_control().describe() else {
+            return;
+        };
+        if let Ok(text) = self.session_query(describe) {
+            self.bridge.note_abandoned(&text);
+        }
     }
 
     fn destroy_session(&mut self) -> Result<(), KernelError> {
@@ -1424,8 +1496,8 @@ impl RealKernel {
         self.join_worker();
     }
 
-    fn start_run(&mut self, kind: u32, text: &str) -> Result<(), String> {
-        self.start_run_with(kind, text, None)
+    fn start_run(&mut self, kind: u32, text: &str, source: RunSource) -> Result<(), String> {
+        self.start_run_with(kind, text, None, source)
     }
 
     fn start_run_with(
@@ -1433,6 +1505,7 @@ impl RealKernel {
         kind: u32,
         text: &str,
         skill: Option<super::SkillRun>,
+        source: RunSource,
     ) -> Result<(), String> {
         if self.is_running() {
             return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
@@ -1440,6 +1513,11 @@ impl RealKernel {
         if self.is_unbound() {
             return Err(UNBOUND_REFUSAL.to_string());
         }
+        self.reopen_with_journal().map_err(|err| {
+            format!(
+                "This turn did not start: the session for the selected model could not be opened ({err})."
+            )
+        })?;
         self.renew_metask_sign_in();
         self.settle_once();
         self.join_worker();
@@ -1451,8 +1529,12 @@ impl RealKernel {
         let run_fn = self
             .api
             .session()
-            .run_input()
-            .ok_or_else(|| "run_input slot missing".to_string())?;
+            .run_input_constrained()
+            .ok_or_else(|| "run_input_constrained slot missing".to_string())?;
+        let describe = self.api.session_control().describe();
+        let constraints =
+            super::protections::run_constraints(source, self.journal, self.config.stall_gate);
+        self.last_constraints = Some(constraints.clone());
         let run_id = self.next_run;
         self.next_run += 1;
         self.running.store(true, Ordering::SeqCst);
@@ -1501,6 +1583,10 @@ impl RealKernel {
                     unsafe { std::mem::zeroed() };
                 options.struct_size = size_of::<raw::metask_agentcore_run_options_v1>() as u32;
                 options.max_turns = max_turns;
+                let mut limits: raw::metask_agentcore_run_constraints_v1 =
+                    unsafe { std::mem::zeroed() };
+                limits.struct_size = size_of::<raw::metask_agentcore_run_constraints_v1>() as u32;
+                limits.policy_json = view(&constraints);
                 let mut result: raw::metask_agentcore_run_result_v1 = unsafe { std::mem::zeroed() };
                 result.struct_size = size_of::<raw::metask_agentcore_run_result_v1>() as u32;
                 let mut diagnostic = api.0.owned_buffer();
@@ -1510,10 +1596,20 @@ impl RealKernel {
                         run_id,
                         &input,
                         &options,
+                        &limits,
                         &mut result,
                         diagnostic.as_mut_ptr(),
                     )
                 };
+                if let Some(describe) = describe {
+                    let mut out = api.0.owned_buffer();
+                    let mut error = api.0.owned_buffer();
+                    if unsafe { describe(session.0, out.as_mut_ptr(), error.as_mut_ptr()) }
+                        == raw::METASK_AGENTCORE_STATUS_OK
+                    {
+                        bridge.note_abandoned(&buffer_text(&out));
+                    }
+                }
                 let end = if status == raw::METASK_AGENTCORE_STATUS_OK {
                     RunEnd::stopped(
                         stop_reason(result.stop_reason_code),
@@ -1891,7 +1987,15 @@ impl Kernel for RealKernel {
     }
 
     fn run_input(&mut self, text: &str) -> Result<(), String> {
-        self.start_run(raw::METASK_AGENTCORE_RUN_INPUT_TEXT, text)
+        self.start_run(
+            raw::METASK_AGENTCORE_RUN_INPUT_TEXT,
+            text,
+            RunSource::Prompt,
+        )
+    }
+
+    fn run_macro(&mut self, text: &str) -> Result<(), String> {
+        self.start_run(raw::METASK_AGENTCORE_RUN_INPUT_TEXT, text, RunSource::Macro)
     }
 
     fn submit_input(&mut self, text: &str) -> Result<u64, String> {
@@ -1915,12 +2019,15 @@ impl Kernel for RealKernel {
         }
         self.join_worker();
         self.join_interview();
-        let fresh = self.create_session(None, None).map_err(|e| e.to_string())?;
+        let (fresh, journal) = self.create_session(None, None).map_err(|e| e.to_string())?;
         self.replace_session(fresh).map_err(|e| e.to_string())?;
+        self.journal = journal;
+        self.reopen = Reopen::for_journal(journal);
         if let Ok(mut slot) = self.bridge.session_id.lock() {
             slot.take();
         }
         self.prepare_session().map_err(|e| e.to_string())?;
+        self.note_abandoned();
         self.persisted = false;
         self.config.resume_session_id = None;
         self.rebind_skills();
@@ -2296,6 +2403,29 @@ impl Kernel for RealKernel {
     }
 }
 
+impl ReopenSteps for RealKernel {
+    fn open_durable(&mut self) -> Result<(), String> {
+        let intended = self.config.new_session_id.clone();
+        let (fresh, journal) = self
+            .create_session(None, intended.as_deref())
+            .map_err(|e| e.to_string())?;
+        self.replace_session(fresh).map_err(|e| e.to_string())?;
+        self.journal = journal;
+        if let Ok(mut slot) = self.bridge.session_id.lock() {
+            *slot = intended;
+        }
+        self.persisted = false;
+        Ok(())
+    }
+
+    fn prepare(&mut self) -> Result<(), String> {
+        self.prepare_session().map_err(|e| e.to_string())?;
+        self.note_abandoned();
+        self.rebind_skills();
+        Ok(())
+    }
+}
+
 impl Drop for RealKernel {
     fn drop(&mut self) {
         self.release_login();
@@ -2511,11 +2641,15 @@ impl RealKernel {
                     )
                 };
                 check(status, &error)?;
-                self.start_run(raw::METASK_AGENTCORE_RUN_INPUT_CONTINUE_HISTORY, "")
-                    .map_err(|detail| KernelError {
-                        status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
-                        detail,
-                    })?;
+                self.start_run(
+                    raw::METASK_AGENTCORE_RUN_INPUT_CONTINUE_HISTORY,
+                    "",
+                    RunSource::Macro,
+                )
+                .map_err(|detail| KernelError {
+                    status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                    detail,
+                })?;
                 Ok(Reply::Done)
             }
             Call::Rewind(position) => {
@@ -2545,9 +2679,12 @@ impl RealKernel {
                     return Ok(Reply::Messages(self.read_session(id)));
                 }
                 self.join_interview();
-                let fresh = self.create_session(Some(id), None)?;
+                let (fresh, journal) = self.create_session(Some(id), None)?;
                 self.replace_session(fresh)?;
+                self.journal = journal;
+                self.reopen = Reopen::for_journal(journal);
                 self.prepare_session()?;
+                self.note_abandoned();
                 self.persisted = true;
                 self.config.resume_session_id = Some(id.clone());
                 if let Ok(mut slot) = self.bridge.session_id.lock() {
@@ -2558,11 +2695,16 @@ impl RealKernel {
             }
             Call::Goal(goal) => self.goal(goal),
             Call::RunSkill(run) => {
-                self.start_run_with(raw::METASK_AGENTCORE_RUN_INPUT_SKILL, "", Some(run.clone()))
-                    .map_err(|detail| KernelError {
-                        status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
-                        detail,
-                    })?;
+                self.start_run_with(
+                    raw::METASK_AGENTCORE_RUN_INPUT_SKILL,
+                    "",
+                    Some(run.clone()),
+                    RunSource::Skill,
+                )
+                .map_err(|detail| KernelError {
+                    status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                    detail,
+                })?;
                 Ok(Reply::Done)
             }
             Call::TeamworkInterview(request) => {
@@ -2575,11 +2717,15 @@ impl RealKernel {
             }
             Call::Json(slot, request) => self.slot_json(*slot, request).map(Reply::Json),
             Call::GoalContinue => {
-                self.start_run(raw::METASK_AGENTCORE_RUN_INPUT_GOAL_CONTINUATION, "")
-                    .map_err(|detail| KernelError {
-                        status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
-                        detail,
-                    })?;
+                self.start_run(
+                    raw::METASK_AGENTCORE_RUN_INPUT_GOAL_CONTINUATION,
+                    "",
+                    RunSource::Macro,
+                )
+                .map_err(|detail| KernelError {
+                    status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                    detail,
+                })?;
                 Ok(Reply::Done)
             }
         }

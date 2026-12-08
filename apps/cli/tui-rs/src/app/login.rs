@@ -961,6 +961,7 @@ fn row(name: String, desc: String, arg_of: &'static str) -> crate::composer::com
         takes_args: false,
         hidden: false,
         arg_of,
+        needs_preview: 0,
     }
 }
 

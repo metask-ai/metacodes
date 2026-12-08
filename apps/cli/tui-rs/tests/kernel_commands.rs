@@ -73,6 +73,10 @@ fn retry_and_edit_rewrite_the_history_the_provider_sees() {
 
         kernel.call(&Call::Retry).expect("retry");
         ended(&mut inbox);
+        assert_eq!(
+            kernel_support::last_constraints(&kernel),
+            kernel_support::macro_constraints()
+        );
         let bodies = provider.bodies();
         assert_eq!(bodies.len(), 3);
         assert_eq!(bodies[2]["messages"], bodies[1]["messages"]);
@@ -229,6 +233,10 @@ fn goal_calls_round_trip_through_the_kernel() {
 
         kernel.call(&Call::GoalContinue).expect("continue");
         ended(&mut inbox);
+        assert_eq!(
+            kernel_support::last_constraints(&kernel),
+            kernel_support::macro_constraints()
+        );
         let texts = kernel_support::user_texts(&provider.bodies()[0]);
         assert!(texts.iter().any(|t| t.contains("Ship twice")), "{texts:#?}");
 

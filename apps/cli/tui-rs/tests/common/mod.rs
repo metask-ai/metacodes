@@ -554,6 +554,23 @@ impl Driver {
                         self.apply(fx);
                     }
                 }
+                Effect::RunMacro(text) => {
+                    if let Err(err) = self.kernel.run_macro(&text) {
+                        let now = self.state.clock;
+                        let end = metacodes_tui::kernel::RunEnd::new(
+                            metacodes_tui::kernel::RunOutcome::Failed,
+                            Some(err),
+                        );
+                        let fx = metacodes_tui::app::dispatch(
+                            &mut self.state,
+                            metacodes_tui::app::Event::Kernel(
+                                metacodes_tui::kernel::KernelMsg::RunEnded(end),
+                            ),
+                            now,
+                        );
+                        self.apply(fx);
+                    }
+                }
                 Effect::SubmitInput { local, text } => {
                     let input_id = self.kernel.submit_input(&text).ok();
                     let now = self.state.clock;

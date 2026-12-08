@@ -2,8 +2,10 @@ pub mod backend;
 pub mod clipboard;
 #[cfg(windows)]
 pub mod console;
+pub mod console_log;
 pub mod env;
 pub mod input;
+pub mod interrupt;
 pub mod probe;
 #[cfg(unix)]
 pub mod rescue;
@@ -90,6 +92,15 @@ pub fn end_like(sig: i32) {
 
 #[cfg(not(any(unix, windows)))]
 pub fn end_like(_: i32) {}
+
+pub fn own_lines() {
+    #[cfg(windows)]
+    rescue::own_lines();
+}
+
+pub fn take_interrupt() -> bool {
+    interrupt::take_pending()
+}
 
 pub fn take_continued() -> bool {
     CONTINUED.swap(false, Ordering::SeqCst)
@@ -237,6 +248,18 @@ pub fn stop_self() {}
 pub fn restore() {
     #[cfg(any(unix, windows))]
     rescue::disarm();
+    leave_screen();
+}
+
+fn restore_after_panic() {
+    #[cfg(windows)]
+    rescue::disarm_keeping_keys();
+    #[cfg(unix)]
+    rescue::disarm();
+    leave_screen();
+}
+
+fn leave_screen() {
     if !ACTIVE.swap(false, Ordering::SeqCst) {
         return;
     }
@@ -254,6 +277,13 @@ pub fn restore() {
     let _ = disable_raw_mode();
 }
 
+fn panic_event(info: &std::panic::PanicHookInfo) -> String {
+    match info.location() {
+        Some(at) => format!("panic at={}:{}", at.file(), at.line()),
+        None => "panic at=unknown".to_owned(),
+    }
+}
+
 fn install_panic_hook() {
     static INSTALLED: AtomicBool = AtomicBool::new(false);
     if INSTALLED.swap(true, Ordering::SeqCst) {
@@ -261,7 +291,8 @@ fn install_panic_hook() {
     }
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        restore();
+        console_log::record(|| panic_event(info));
+        restore_after_panic();
         if DEFER_PANIC.with(std::cell::Cell::get) {
             let name = std::thread::current()
                 .name()
@@ -290,5 +321,38 @@ pub fn print_deferred_panic() {
     let message = DEFERRED_PANIC.lock().ok().and_then(|mut slot| slot.take());
     if let Some(message) = message {
         eprintln!("{message}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_is_logged_by_where_it_happened_and_never_by_what_it_said() {
+        static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let me = std::thread::current().id();
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if std::thread::current().id() == me {
+                SEEN.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(panic_event(info));
+            }
+        }));
+        let formatted = line!() + 1;
+        let first = std::panic::catch_unwind(|| panic!("token={}", "sk-secret-123"));
+        let expected = line!() + 1;
+        let second = std::panic::catch_unwind(|| "x".parse::<u8>().expect("password hunter2"));
+        std::panic::set_hook(previous);
+        assert!(first.is_err() && second.is_err());
+        let seen = std::mem::take(&mut *SEEN.lock().unwrap_or_else(|e| e.into_inner()));
+        assert_eq!(
+            seen,
+            vec![
+                format!("panic at={}:{formatted}", file!()),
+                format!("panic at={}:{expected}", file!()),
+            ]
+        );
     }
 }

@@ -6,11 +6,9 @@ use super::pane::Pane;
 use super::theme;
 use crate::app::help::HelpDialog;
 use crate::app::help::Tab;
-use crate::composer::complete::TABLE;
 
 pub const INTRO: &str = "metacodes understands your codebase, makes edits with your permission, and runs commands, right from your terminal.";
 pub const FOOTER: &str = "←/→ or tab to switch · ↑/↓ to scroll · Esc to close";
-pub const NO_CUSTOM: &str = "No custom commands. Add a Skill at .claude/skills/<name>/SKILL.md.";
 pub const DISMISSED: &str = "Help dialog dismissed";
 
 pub fn lines(help: &HelpDialog, cols: u16, rows: u16) -> Vec<Line<'static>> {
@@ -32,7 +30,6 @@ pub fn lines(help: &HelpDialog, cols: u16, rows: u16) -> Vec<Line<'static>> {
             }
         }
         Tab::Commands => list(&mut p, help, rows as usize, "Browse default commands"),
-        Tab::Custom => p.dim(NO_CUSTOM),
     }
     p.blank();
     p.footer(FOOTER);
@@ -40,11 +37,7 @@ pub fn lines(help: &HelpDialog, cols: u16, rows: u16) -> Vec<Line<'static>> {
 }
 
 fn tabs(p: &mut Pane, active: Tab) {
-    let names = [
-        (Tab::General, "General"),
-        (Tab::Commands, "Commands"),
-        (Tab::Custom, "Custom commands"),
-    ];
+    let names = [(Tab::General, "General"), (Tab::Commands, "Commands")];
     let on = Style::default().add_modifier(Modifier::REVERSED);
     let mut parts: Vec<(Style, &str)> =
         vec![(Style::default().add_modifier(Modifier::BOLD), "Help")];
@@ -56,7 +49,7 @@ fn tabs(p: &mut Pane, active: Tab) {
 }
 
 fn list(p: &mut Pane, help: &HelpDialog, rows: usize, heading: &str) {
-    let entries: Vec<_> = TABLE.iter().filter(|c| !c.hidden).collect();
+    let entries: Vec<_> = help.commands().collect();
     let total = entries.len();
     p.text(heading);
     p.blank();

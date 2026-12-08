@@ -37,6 +37,7 @@ use crossterm::event::KeyModifiers;
 use crate::commands;
 use crate::composer::Composer;
 use crate::composer::ComposerAction;
+use crate::composer::Flushed;
 use crate::composer::complete;
 use crate::composer::paste;
 use crate::kernel::CoreEvent;
@@ -283,6 +284,7 @@ pub enum Effect {
     ClearAndRedraw,
     Quit,
     RunInput(String),
+    RunMacro(String),
     SubmitInput {
         local: u64,
         text: String,
@@ -728,8 +730,11 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                     Some(root) if paste::is_large(&text) => paste::store(root, &text),
                     _ => None,
                 };
-                state.composer.handle_paste(stored.unwrap_or(text));
+                let mut fx = settle_burst(state, now);
+                state.composer.handle_paste(stored.unwrap_or(text), now);
                 state.menu_sel = 0;
+                fx.push(Effect::Redraw);
+                return fx;
             }
             vec![Effect::Redraw]
         }
@@ -771,8 +776,10 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 state.cron_checked = Some(now);
                 fx.push(Effect::TakeDue);
             }
-            if state.composer.flush_paste_burst_if_due(now) {
-                fx.push(Effect::Redraw);
+            match state.composer.flush_paste_burst_if_due(now) {
+                Flushed::Idle => {}
+                Flushed::Changed => fx.push(Effect::Redraw),
+                Flushed::Submitted(text) => fx.extend(submit_composed(state, text)),
             }
             if let Some(p) = state.press
                 && !state.press_active(p.kind)
@@ -1387,11 +1394,7 @@ fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
                 end.turns, end.tool_calls
             ),
         )),
-        StopReason::ToolLoop => Some((
-            CellKind::Warning,
-            "Stopped: repeated tool failures (see above). Fix the cause, then type your next step."
-                .to_string(),
-        )),
+        StopReason::ToolLoop => Some((CellKind::Warning, TOOL_LOOP_STOPPED.to_string())),
         StopReason::ApiError => {
             let next = api_error_next(state);
             Some((
@@ -1425,6 +1428,8 @@ fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
     }
 }
 
+pub const TOOL_LOOP_STOPPED: &str = "Stopped: the last tool rounds kept failing or brought back nothing new (see above).\nChange direction or give it a new lead, then type your next step.";
+
 pub const INTERRUPTED: &str = "  ⎿  Interrupted · What should metacodes do instead?";
 
 fn fire_cron(state: &mut UiState, prompt: String) -> Vec<Effect> {
@@ -1433,7 +1438,7 @@ fn fire_cron(state: &mut UiState, prompt: String) -> Vec<Effect> {
         .push(CellKind::Notice, &format!("[cron fired] {prompt}"));
     state.transcript.scroll_to_bottom();
     state.start_generating();
-    vec![Effect::RunInput(prompt), Effect::RedrawNow]
+    vec![Effect::RunMacro(prompt), Effect::RedrawNow]
 }
 
 fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
@@ -2129,6 +2134,29 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     if key.kind == KeyEventKind::Release {
         return Vec::new();
     }
+    let plain_char = matches!(key.code, KeyCode::Char(_))
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    let plain_enter = key.code == KeyCode::Enter && key.modifiers == KeyModifiers::NONE;
+    if plain_char || plain_enter || state.dialog.is_some() || state.viewer.is_some() {
+        return dispatch_key_inner(state, key, now);
+    }
+    let mut fx = settle_burst(state, now);
+    fx.extend(dispatch_key_inner(state, key, now));
+    fx
+}
+
+fn settle_burst(state: &mut UiState, now: Instant) -> Vec<Effect> {
+    let fx = match state.composer.flush_paste_burst_if_due(now) {
+        Flushed::Submitted(text) => submit_composed(state, text),
+        Flushed::Idle | Flushed::Changed => Vec::new(),
+    };
+    state.composer.flush_burst(now);
+    fx
+}
+
+fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     if state.debug_keys {
         match key.code {
@@ -2313,7 +2341,11 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     let plain = !key
         .modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-    if plain && key.code == KeyCode::Char('?') && state.composer.is_empty() {
+    if plain
+        && key.code == KeyCode::Char('?')
+        && state.composer.is_empty()
+        && !state.composer.burst_pending()
+    {
         state.help_open = !state.help_open;
         return vec![Effect::Redraw];
     }
@@ -2386,17 +2418,19 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
         state.paste_hint = true;
     }
     match action {
-        ComposerAction::Submitted(text) => {
-            state.history_pos = None;
-            let text = if std::mem::take(&mut state.shell_mode) {
-                format!("!{text}")
-            } else {
-                text
-            };
-            submit(state, text)
-        }
+        ComposerAction::Submitted(text) => submit_composed(state, text),
         ComposerAction::None => vec![Effect::Redraw],
     }
+}
+
+fn submit_composed(state: &mut UiState, text: String) -> Vec<Effect> {
+    state.history_pos = None;
+    let text = if std::mem::take(&mut state.shell_mode) {
+        format!("!{text}")
+    } else {
+        text
+    };
+    submit(state, text)
 }
 
 impl UiState {
@@ -2416,10 +2450,9 @@ impl UiState {
             .chain(self.slash_rows.iter())
             .copied()
             .collect();
-        let teamwork = self.preview & preview::TEAMWORK != 0;
         complete::slash_matches_with(self.composer.text(), &rows)
             .into_iter()
-            .filter(|c| teamwork || c.name != "/teamwork")
+            .filter(|c| c.enabled(self.preview))
             .collect()
     }
 
@@ -2432,7 +2465,13 @@ impl UiState {
         if !complete::at_menu_active(text, cursor) {
             return Vec::new();
         }
-        complete::at_candidates(text, cursor, std::path::Path::new(&self.info.cwd)).candidates
+        complete::at_candidates(
+            text,
+            cursor,
+            std::path::Path::new(&self.info.cwd),
+            self.preview,
+        )
+        .candidates
     }
 
     pub fn draft_text(&self) -> String {
@@ -2484,7 +2523,7 @@ fn plain_key(key: &KeyEvent) -> bool {
 }
 
 fn menu_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
-    if state.dialog.is_some() || !plain_key(&key) {
+    if state.dialog.is_some() || !plain_key(&key) || state.composer.burst_pending() {
         return None;
     }
     if state.is_generating() {
@@ -2537,6 +2576,7 @@ fn menu_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
                     state.composer.text(),
                     cursor,
                     std::path::Path::new(&state.info.cwd),
+                    state.preview,
                 );
                 let start = found.replace_start.min(cursor);
                 state.replace_draft(start, cursor, &at[sel]);
@@ -2604,6 +2644,7 @@ fn tab_complete(state: &mut UiState) {
         state.composer.text(),
         cursor,
         std::path::Path::new(&state.info.cwd),
+        state.preview,
     );
     if found.candidates.is_empty() {
         return;

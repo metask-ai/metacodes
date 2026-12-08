@@ -22,7 +22,10 @@ use ratatui::widgets::StatefulWidgetRef;
 
 use key_hint::has_ctrl_or_alt;
 use paste_burst::CharDecision;
+use paste_burst::EnterDecision;
 use paste_burst::FlushResult;
+use paste_burst::HeldEnter;
+use paste_burst::NewlineAt;
 use paste_burst::PasteBurst;
 use textarea::TextArea;
 use textarea::TextAreaState;
@@ -30,6 +33,13 @@ use textarea::TextAreaState;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComposerAction {
     None,
+    Submitted(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Flushed {
+    Idle,
+    Changed,
     Submitted(String),
 }
 
@@ -127,7 +137,7 @@ impl Composer {
     }
 
     pub fn burst_pending(&self) -> bool {
-        self.paste_burst.is_active()
+        self.paste_burst.is_active() || self.paste_burst.holds_enter()
     }
 
     pub fn flush_delay() -> Duration {
@@ -148,7 +158,16 @@ impl Composer {
         self.textarea.cursor_pos_with_state(area, self.state.get())
     }
 
-    pub fn handle_paste(&mut self, pasted: String) {
+    pub fn flush_burst(&mut self, now: Instant) {
+        if self.paste_burst.holds_enter() {
+            self.paste_burst.drop_held_enter();
+            self.insert_newline(now);
+        }
+        self.flush_burst_before_other_input();
+    }
+
+    pub fn handle_paste(&mut self, pasted: String, now: Instant) {
+        self.flush_burst(now);
         let before = self.snapshot();
         self.insert_paste(pasted);
         self.record(before, false);
@@ -160,19 +179,53 @@ impl Composer {
         self.paste_burst.clear_after_explicit_paste();
     }
 
-    pub fn flush_paste_burst_if_due(&mut self, now: Instant) -> bool {
+    pub fn flush_paste_burst_if_due(&mut self, now: Instant) -> Flushed {
+        if self.paste_burst.held_enter_due(now) {
+            self.paste_burst.drop_held_enter();
+            return match self.release_held_enter() {
+                ComposerAction::Submitted(text) => Flushed::Submitted(text),
+                ComposerAction::None => Flushed::Changed,
+            };
+        }
         match self.paste_burst.flush_if_due(now) {
             FlushResult::Paste(pasted) => {
-                self.handle_paste(pasted);
-                true
+                self.insert_burst(pasted);
+                Flushed::Changed
             }
             FlushResult::Typed(ch) => {
                 let before = self.snapshot();
                 self.textarea.insert_str(ch.to_string().as_str());
                 self.record(before, true);
-                true
+                Flushed::Changed
             }
-            FlushResult::None => false,
+            FlushResult::None => Flushed::Idle,
+        }
+    }
+
+    fn insert_burst(&mut self, pasted: String) {
+        let before = self.snapshot();
+        self.insert_paste(pasted);
+        self.record(before, false);
+    }
+
+    fn release_held_enter(&mut self) -> ComposerAction {
+        if let Some(pasted) = self.paste_burst.flush_before_modified_input() {
+            self.insert_burst(pasted);
+        }
+        self.paste_burst.clear_window_after_non_char();
+        let before = self.snapshot();
+        let action = self.submit_draft();
+        if matches!(action, ComposerAction::Submitted(_)) {
+            self.clear_undo();
+        } else {
+            self.record(before, false);
+        }
+        action
+    }
+
+    fn insert_newline(&mut self, now: Instant) {
+        if let NewlineAt::Composer = self.paste_burst.take_newline(now) {
+            self.textarea.insert_str("\n");
         }
     }
 
@@ -180,7 +233,27 @@ impl Composer {
         if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
             return ComposerAction::None;
         }
-        self.flush_paste_burst_if_due(now);
+        let mut released = match self.flush_paste_burst_if_due(now) {
+            Flushed::Submitted(text) => Some(text),
+            Flushed::Idle | Flushed::Changed => None,
+        };
+        match self.paste_burst.settle_held_enter(now) {
+            Some(HeldEnter::Newline) => self.insert_newline(now),
+            Some(HeldEnter::Submit) => {
+                if let ComposerAction::Submitted(text) = self.release_held_enter() {
+                    released = Some(text);
+                }
+            }
+            None => {}
+        }
+        let action = self.handle_live_key(key, now);
+        match released {
+            Some(text) => ComposerAction::Submitted(text),
+            None => action,
+        }
+    }
+
+    fn handle_live_key(&mut self, key: KeyEvent, now: Instant) -> ComposerAction {
         if is_undo_key(&key) {
             self.flush_burst_before_other_input();
             self.undo();
@@ -218,7 +291,7 @@ impl Composer {
                 return ComposerAction::None;
             }
         } else if let Some(pasted) = self.paste_burst.flush_before_modified_input() {
-            self.handle_paste(pasted);
+            self.insert_burst(pasted);
         }
         self.textarea.input(key);
         match key.code {
@@ -233,22 +306,22 @@ impl Composer {
 
     fn flush_burst_before_other_input(&mut self) {
         if let Some(pasted) = self.paste_burst.flush_before_modified_input() {
-            self.handle_paste(pasted);
+            self.insert_burst(pasted);
         }
     }
 
     fn handle_enter(&mut self, now: Instant) -> ComposerAction {
-        if self.paste_burst.is_active() && self.paste_burst.append_newline_if_active(now) {
-            return ComposerAction::None;
+        match self.paste_burst.on_enter(now) {
+            EnterDecision::Newline => {
+                self.insert_newline(now);
+                ComposerAction::None
+            }
+            EnterDecision::Hold => ComposerAction::None,
+            EnterDecision::Submit => self.submit_draft(),
         }
-        if self
-            .paste_burst
-            .newline_should_insert_instead_of_submit(now)
-        {
-            self.textarea.insert_str("\n");
-            self.paste_burst.extend_window(now);
-            return ComposerAction::None;
-        }
+    }
+
+    fn submit_draft(&mut self) -> ComposerAction {
         let cursor = self.textarea.cursor();
         if cursor > 0 && self.textarea.text().as_bytes()[cursor - 1] == b'\\' {
             self.textarea.replace_range(cursor - 1..cursor, "\n");

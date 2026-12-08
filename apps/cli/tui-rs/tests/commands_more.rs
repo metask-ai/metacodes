@@ -538,8 +538,26 @@ fn kg_shows_status_plan_and_sync() {
         last(&d).1,
         "Memory sync done: 2 imported, 0 failed, 1 skipped (index or invalid path)."
     );
-    send(&mut d, "/kg mem");
-    assert_eq!(last(&d).1, "/kg mem is not available in this build yet");
+    for stubbed in [
+        "mem",
+        "projects",
+        "gc",
+        "gc!",
+        "merge 1 2",
+        "forget 3",
+        "forget! 3",
+        "refs 4",
+        "confirm 4 uses 5",
+        "correct 4 uses 5 x",
+        "frob",
+    ] {
+        send(&mut d, &format!("/kg {stubbed}"));
+        assert_eq!(
+            last(&d),
+            (CellKind::CommandResult, reports::KG_USAGE.into())
+        );
+    }
+    assert_eq!(reports::KG_USAGE, "Usage: /kg [plan | sync]");
 }
 
 #[test]
@@ -571,7 +589,9 @@ fn memory_lists_slots_and_resolves_edit_targets() {
     );
     let mut d = driver("");
     send(&mut d, "/memory edit nothing");
-    assert_eq!(last(&d).1, "usage: /memory edit <user|project|local|auto>");
+    assert_eq!(last(&d).1, "usage: /memory edit <user|project|local>");
+    send(&mut d, "/memory edit auto");
+    assert_eq!(last(&d).1, "usage: /memory edit <user|project|local>");
 }
 
 #[test]
@@ -964,25 +984,24 @@ fn providers_lists_routes_and_checks_its_verbs() {
         "* metask/default [anthropic_messages] claude-opus-4-6 ctx=200000\n  kimi/cn-openai [openai_chat] kimi-k3 ctx=? price=?\n2 route(s), catalog revision 7. Ctrl+O or /model to choose one."
     );
     send(&mut d, "/providers enable");
-    assert_eq!(
-        last(&d).1,
-        "usage: /providers [refresh | enable <id> | disable <id> | remove <id>]"
-    );
+    assert_eq!(last(&d).1, "usage: /providers [refresh | remove <id>]");
     send(&mut d, "/providers frob kimi");
-    assert_eq!(
-        last(&d).1,
-        "usage: /providers [refresh | enable <id> | disable <id> | remove <id>]"
-    );
-    send(&mut d, "/providers disable Kimi");
+    assert_eq!(last(&d).1, "usage: /providers [refresh | remove <id>]");
+    send(&mut d, "/providers remove Kimi");
     assert_eq!(
         last(&d),
         (CellKind::ResultDanger, "invalid provider id 'Kimi'".into())
     );
-    send(&mut d, "/providers disable kimi");
-    assert_eq!(
-        last(&d).1,
-        format!("/providers disable {}", reports::KG_PENDING)
-    );
+    for stubbed in ["/providers enable kimi", "/providers disable kimi"] {
+        send(&mut d, stubbed);
+        assert_eq!(
+            last(&d),
+            (
+                CellKind::CommandResult,
+                "usage: /providers [refresh | remove <id>]".into()
+            )
+        );
+    }
     send(&mut d, "/providers refresh");
     assert_eq!(d.kernel.refreshes, 1);
     assert_eq!(
@@ -1008,13 +1027,25 @@ fn providers_lists_routes_and_checks_its_verbs() {
 }
 
 #[test]
-fn models_says_what_this_build_lacks() {
-    let mut d = driver("");
-    send(&mut d, "/models");
-    assert_eq!(
-        last(&d).1,
-        "/models chooses one of the Metask account's API keys, and this session has no account key list. Use /model (or Ctrl+O) to choose a provider, model, and channel."
-    );
+fn commands_this_interface_does_not_list_answer_as_unknown() {
+    for line in ["/btw what is this file for", "/recap", "/tools", "/models"] {
+        let mut d = driver("");
+        let before = d.state.transcript.cells().len();
+        send(&mut d, line);
+        let head = line.split_whitespace().next().unwrap();
+        assert_eq!(
+            d.state.transcript.cells().len(),
+            before + 1,
+            "{line}: {:?}",
+            texts(&d)
+        );
+        let (kind, text) = last(&d);
+        assert_eq!(kind, CellKind::WarnMark, "{line}");
+        assert!(
+            text.starts_with(&format!("Unknown command: {head}")),
+            "{line}: {text}"
+        );
+    }
 }
 
 #[test]

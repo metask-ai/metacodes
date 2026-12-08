@@ -1,5 +1,6 @@
 pub mod event;
 pub mod fake;
+pub mod protections;
 #[cfg(feature = "kernel")]
 pub mod real;
 
@@ -320,6 +321,7 @@ impl ReadinessCheck {
 pub trait Kernel {
     fn session_info(&self) -> SessionInfo;
     fn run_input(&mut self, text: &str) -> Result<(), String>;
+    fn run_macro(&mut self, text: &str) -> Result<(), String>;
     fn submit_input(&mut self, text: &str) -> Result<u64, String>;
     fn abort(&mut self);
     fn answer(&mut self, response: UiResponse);

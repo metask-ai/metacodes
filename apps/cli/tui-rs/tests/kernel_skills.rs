@@ -116,5 +116,9 @@ fn a_bound_skill_runs_from_its_slash_row() {
                 .is_ok()
         );
         inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        assert_eq!(
+            kernel_support::last_constraints(&kernel),
+            kernel_support::skill_constraints()
+        );
     });
 }

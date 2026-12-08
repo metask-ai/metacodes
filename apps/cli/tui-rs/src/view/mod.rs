@@ -351,11 +351,10 @@ fn render_body(state: &UiState, frame: &mut Frame) {
     draw_lines(frame.buffer_mut(), status, &lines);
 }
 
-pub const SHORTCUTS: [&str; 15] = [
+pub const SHORTCUTS: [&str; 13] = [
     "! for shell mode",
     "/ for commands",
     "@ for file paths",
-    "/btw for side question",
     "double tap esc to clear input",
     "shift + tab to cycle modes",
     "ctrl + o to choose a model",
@@ -365,7 +364,6 @@ pub const SHORTCUTS: [&str; 15] = [
     "ctrl + r to search history",
     "ctrl + g to edit in $EDITOR",
     "ctrl + x ctrl + o for transcript",
-    "ctrl + b to run a reply in background",
     "pgup / pgdn, home / end in lists",
 ];
 const SHORTCUT_GAP: usize = 2;

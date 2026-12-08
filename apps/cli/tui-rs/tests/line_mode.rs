@@ -144,6 +144,7 @@ fn help_report_lists_visible_commands_and_skills() {
             takes_args: false,
             hidden: false,
             arg_of: "",
+            needs_preview: 0,
         });
     let report = lines::help_report(&state, 80);
     assert!(report.contains("Skills\n  /deploy"), "{report}");
@@ -302,4 +303,202 @@ fn skills_without_a_terminal_print_a_report() {
         run(None),
         "> Skills unavailable (catalog not loaded; run with METACODES_LOG=warn for the reason)\n> Goodbye!\n"
     );
+}
+
+fn fake_line_mode(script: &str) -> (mpsc::Receiver<KernelMsg>, FakeKernel) {
+    let (tx, rx) = mpsc::channel::<KernelMsg>();
+    let kernel = FakeKernel::new(
+        Script::parse(script).unwrap(),
+        Pace::Manual,
+        std::sync::Arc::new(move |m| {
+            let _ = tx.send(m);
+        }),
+    );
+    (rx, kernel)
+}
+
+#[test]
+fn an_interrupt_during_a_turn_aborts_it_and_the_prompt_comes_back() {
+    let (rx, mut kernel) = fake_line_mode(
+        "await-input\nassistant never streamed\nend\nawait-input\nassistant second\nend\n",
+    );
+    let mut state = UiState::new(kernel.session_info(), 80, 24);
+    let mut out = Vec::new();
+    let mut reader = std::io::Cursor::new(b"first\n".to_vec());
+    let mut interrupts = 1;
+    let mut recv = |wait: Duration| {
+        if interrupts > 0 {
+            interrupts -= 1;
+            return Recv::Interrupted;
+        }
+        match rx.recv_timeout(wait) {
+            Ok(m) => Recv::Msg(m),
+            Err(mpsc::RecvTimeoutError::Timeout) => Recv::Timeout,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Recv::Closed,
+        }
+    };
+    let mut mode = LineMode::new(&mut state, &mut kernel, 80);
+    let ended = mode.run(&mut reader, &mut out, &mut recv).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(ended, lines::Ended::Goodbye, "{out}");
+    assert!(out.contains("Interrupted"), "{out}");
+    assert!(!out.contains("never streamed"), "{out}");
+    assert!(out.ends_with("> Goodbye!\n"), "{out}");
+    assert_eq!(kernel.inputs, vec!["first".to_string()]);
+}
+
+struct Scripted(std::collections::VecDeque<lines::Line>);
+
+impl lines::LineInput for Scripted {
+    fn next_line(&mut self) -> std::io::Result<lines::Line> {
+        Ok(self.0.pop_front().unwrap_or(lines::Line::End))
+    }
+}
+
+#[test]
+fn an_interrupt_at_the_prompt_ends_line_mode_without_a_goodbye() {
+    for script in [
+        vec![lines::Line::Interrupted],
+        vec![
+            lines::Line::Text("more \\".into()),
+            lines::Line::Interrupted,
+        ],
+    ] {
+        let (rx, mut kernel) = fake_line_mode("");
+        let mut state = UiState::new(kernel.session_info(), 80, 24);
+        let mut out = Vec::new();
+        let mut input = Scripted(script.into());
+        let mut recv = |wait: Duration| match rx.recv_timeout(wait) {
+            Ok(m) => Recv::Msg(m),
+            Err(mpsc::RecvTimeoutError::Timeout) => Recv::Timeout,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Recv::Closed,
+        };
+        let mut mode = LineMode::new(&mut state, &mut kernel, 80);
+        let ended = mode.run(&mut input, &mut out, &mut recv).unwrap();
+        assert_eq!(ended, lines::Ended::Interrupted);
+        assert_eq!(String::from_utf8(out).unwrap(), "> \n");
+        assert!(kernel.inputs.is_empty());
+    }
+}
+
+struct Fed {
+    data: std::io::Result<Vec<u8>>,
+    ctrl_c: bool,
+}
+
+fn fed(data: &[u8]) -> Fed {
+    Fed {
+        data: Ok(data.to_vec()),
+        ctrl_c: false,
+    }
+}
+
+struct Blocking {
+    lines: mpsc::Receiver<Fed>,
+    held: Vec<u8>,
+    ctrl_c: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl std::io::Read for Blocking {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = std::io::BufRead::fill_buf(self)?.len().min(buf.len());
+        buf[..n].copy_from_slice(&self.held[..n]);
+        std::io::BufRead::consume(self, n);
+        Ok(n)
+    }
+}
+
+impl std::io::BufRead for Blocking {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.held.is_empty() {
+            let Ok(next) = self.lines.recv() else {
+                return Ok(&[]);
+            };
+            if next.ctrl_c {
+                self.ctrl_c.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.held = next.data?;
+        }
+        Ok(&self.held)
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.held.drain(..n);
+    }
+}
+
+fn interruptible() -> (
+    lines::Interruptible,
+    mpsc::Sender<Fed>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let (feed, lines_rx) = mpsc::channel();
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let taken = flag.clone();
+    let raised = flag.clone();
+    let input = lines::Interruptible::spawn(
+        move || Blocking {
+            lines: lines_rx,
+            held: Vec::new(),
+            ctrl_c: raised,
+        },
+        move || taken.swap(false, std::sync::atomic::Ordering::SeqCst),
+    )
+    .unwrap();
+    (input, feed, flag)
+}
+
+#[test]
+fn an_interrupt_while_the_read_is_blocked_returns_without_waiting_for_the_line() {
+    use lines::LineInput;
+    let (mut input, feed, flag) = interruptible();
+    let raise = flag.clone();
+    let raiser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        raise.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let started = std::time::Instant::now();
+    assert_eq!(input.next_line().unwrap(), lines::Line::Interrupted);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    raiser.join().unwrap();
+    feed.send(fed(b"typed after\n")).unwrap();
+    assert_eq!(
+        input.next_line().unwrap(),
+        lines::Line::Text("typed after".into())
+    );
+    drop(feed);
+    assert_eq!(input.next_line().unwrap(), lines::Line::End);
+}
+
+#[test]
+fn a_read_cut_short_by_ctrl_c_is_an_interrupt_and_not_the_end_of_input() {
+    use lines::LineInput;
+    let aborted = || std::io::Error::from(std::io::ErrorKind::ConnectionAborted);
+    for data in [Ok(Vec::new()), Err(aborted())] {
+        let (mut input, feed, _flag) = interruptible();
+        feed.send(Fed { data, ctrl_c: true }).unwrap();
+        assert_eq!(input.next_line().unwrap(), lines::Line::Interrupted);
+    }
+    let (mut input, feed, _flag) = interruptible();
+    feed.send(fed(b"")).unwrap();
+    assert_eq!(input.next_line().unwrap(), lines::Line::End);
+    let (mut input, feed, _flag) = interruptible();
+    feed.send(Fed {
+        data: Err(aborted()),
+        ctrl_c: false,
+    })
+    .unwrap();
+    assert_eq!(
+        input.next_line().unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionAborted
+    );
+}
+
+#[test]
+fn an_interrupt_left_over_from_a_finished_turn_does_not_end_the_next_prompt() {
+    use lines::LineInput;
+    let (mut input, feed, flag) = interruptible();
+    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    feed.send(fed(b"next\n")).unwrap();
+    assert_eq!(input.next_line().unwrap(), lines::Line::Text("next".into()));
 }
