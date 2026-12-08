@@ -10,6 +10,8 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+## 0.18.0 — 2026-12-08
+
 ### Changed
 
 - **0.17.0 moved the standard release install's state to `~/.metacodes`,
