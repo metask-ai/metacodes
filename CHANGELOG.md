@@ -10,32 +10,6 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
-### Fixed
-
-- **A configured MCP server that announces new tools and never lists them no
-  longer holds up every Run.** After `notifications/tools/list_changed`,
-  AgentCore listed the server's tools again with no deadline, so a server
-  that never answered kept the new generation pending: every later
-  `connect_configured` was refused as busy and every Run that used
-  configured servers waited until it was aborted. The list now has the
-  server's startup timeout (`startup_timeout_ms`, 30 seconds by default),
-  set under the client's request lock as tool calls set theirs. When it runs
-  out, the server keeps its connection and the tools it had, the generation
-  settles, and the next Run is told `'<name>' announced changed tools but
-  did not list them (McpRequestTimeout); its previous tools stay.` The
-  `notifications/cancelled` that stdio and HTTP+SSE servers are then sent
-  for any timed-out or interrupted request has one second of its own, so a
-  server that accepts that POST and never answers it, or a stdio server
-  whose input pipe is full, cannot hold the request past its deadline. A
-  stdio message that a deadline cuts short leaves a partial line in the
-  server's input, so the client is retired instead of writing its next
-  message after it; a re-list whose connection was retired this way does
-  not keep the server's tools, and the next Run is told `'<name>' announced
-  changed tools but did not list them (<error>), and its connection could
-  not be kept; its tools are gone.` On Linux and macOS a stdio write with a
-  deadline no longer blocks past it when the message is larger than the
-  free space in the pipe (#1233).
-
 ## 0.17.0 — 2026-12-07
 
 ### Added
