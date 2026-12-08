@@ -2555,6 +2555,94 @@ class CacheTest(unittest.TestCase):
                 self.assertLess(steps.index(restore), steps.index(save))
 
 
+class RustTuiTest(unittest.TestCase):
+    """apps/cli/tui-rs/ is not the Zig cli package: no suite of ci.yml builds
+    it, tui-rs.yml tests it, and the checks leg's lint reads its scripts and
+    that workflow."""
+
+    RUST = "apps/cli/tui-rs/src/main.rs"
+    ZIG = "apps/cli/src/main.zig"
+
+    def setUp(self) -> None:
+        self.layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, None), ci_scope.build_parts(ROOT, None))
+
+    def decide(self, changes):
+        return ci_scope.decide("pull_request", "HEAD^1", "HEAD", lambda base, candidate: changes,
+                               layout=lambda: self.layout,
+                               requirement=lambda found: ci_scope.ci_requirement(found, lambda path: "", lambda path: ""))
+
+    def test_the_tui_rs_tree_is_its_own_kind(self) -> None:
+        for path in (self.RUST, "apps/cli/tui-rs/Cargo.lock", "apps/cli/tui-rs/scripts/release-build.sh",
+                     "apps/cli/tui-rs/tests/snapshots/a.snap"):
+            with self.subTest(path=path):
+                self.assertEqual(ci_scope.path_kind(path, self.layout), "rust-tui")
+        self.assertEqual(ci_scope.path_kind(self.ZIG, self.layout), "package")
+        self.assertEqual(ci_scope.path_kind("apps/cli/src/tui_handoff.zig", self.layout), "package")
+
+    def test_a_rust_only_change_runs_the_checks_and_no_zig_suite_tty_or_sdk(self) -> None:
+        for changes in ([("M", self.RUST)], [("A", "apps/cli/tui-rs/src/new.rs"), ("D", "apps/cli/tui-rs/src/old.rs")],
+                        [("M", self.RUST), ("M", "doc/TUI_RS.md")]):
+            with self.subTest(changes=changes):
+                scope, reason = self.decide(changes)
+                self.assertEqual(scope, "tests", reason)
+                self.assertIn("only the Rust TUI changed", reason)
+                self.assertIn(ci_scope.RUST_TUI_WORKFLOW, reason)
+                chosen = ci_scope.select(scope, changes, self.layout)
+                self.assertTrue(chosen.suites)
+                self.assertFalse(chosen.units or chosen.integration or chosen.product or chosen.release
+                                 or chosen.offline_eval or chosen.tty or chosen.sdk, chosen)
+                self.assertEqual((chosen.packages, chosen.package_tests, chosen.script_tests), ((), (), ()))
+                self.assertEqual(ci_scope.local_commands(scope, chosen, "zig"), [["zig", "build", "test:contract"]])
+                outputs = ci_scope.scope_outputs(scope, chosen)
+                self.assertEqual((outputs["suites"], outputs["tty"], outputs["units"], outputs["product"]),
+                                 ("true", "false", "false", "false"))
+
+    def test_a_tui_rs_workflow_change_runs_the_checks_leg(self) -> None:
+        self.assertEqual(ci_scope.path_kind(ci_scope.RUST_TUI_WORKFLOW, self.layout), "ci")
+        for status in ("M", "A", "D"):
+            with self.subTest(status=status):
+                changes = [(status, ci_scope.RUST_TUI_WORKFLOW)]
+                requirement = ci_scope.ci_requirement(changes, lambda path: "", lambda path: "")
+                self.assertEqual(requirement, ci_scope.Requirement(frozenset({"checks"})))
+                scope, reason = self.decide(changes)
+                self.assertEqual(scope, "ci", reason)
+                chosen = ci_scope.select(scope, changes, self.layout, requirement=requirement)
+                self.assertTrue(chosen.suites)
+                self.assertFalse(chosen.units or chosen.integration or chosen.product or chosen.release
+                                 or chosen.tty or chosen.sdk or chosen.replay, chosen)
+        changes = [("M", ci_scope.RUST_TUI_WORKFLOW), ("M", self.RUST)]
+        scope, reason = self.decide(changes)
+        self.assertEqual(scope, "ci", reason)
+        self.assertIn("the rest is the tests scope: only the Rust TUI changed", reason)
+
+    def test_a_mixed_zig_and_rust_change_selects_what_the_zig_part_selects(self) -> None:
+        zig = [("M", self.ZIG)]
+        mixed = zig + [("M", self.RUST), ("M", "apps/cli/tui-rs/Cargo.toml")]
+        zig_scope, _ = self.decide(zig)
+        scope, reason = self.decide(mixed)
+        self.assertEqual((zig_scope, scope), ("packages", "packages"), reason)
+        chosen = ci_scope.select(scope, mixed, self.layout)
+        self.assertEqual(chosen, ci_scope.select(zig_scope, zig, self.layout))
+        self.assertEqual((chosen.packages, chosen.package_tests), (("cli",), ("test:cli",)))
+        self.assertTrue(chosen.tty and chosen.integration and chosen.product and chosen.release)
+        with_tests = [("M", "tests/tty/cases/test_layout.py"), ("M", self.RUST)]
+        scope, reason = self.decide(with_tests)
+        self.assertEqual(scope, "tests", reason)
+        self.assertIn("only tests and the Rust TUI changed", reason)
+        self.assertEqual(ci_scope.select(scope, with_tests, self.layout),
+                         ci_scope.select(scope, with_tests[:1], self.layout))
+
+    def test_a_mixed_change_keeps_its_inline_and_suite_narrowing(self) -> None:
+        layout = inline_layout()
+        zig = [("M", "packages/low/src/util/a.zig")]
+        mixed = zig + [("M", self.RUST)]
+        self.assertEqual(ci_scope.classify([path for _, path in mixed], layout=layout)[0], "packages")
+        narrowed = ci_scope.select("packages", zig, layout, graph=inline_graph())
+        chosen = ci_scope.select("packages", mixed, layout, graph=inline_graph())
+        self.assertEqual(chosen.test_selection, "low=b,root,util.a top=uses_a cli=main")
+        self.assertEqual(chosen, narrowed)
+
+
 INLINE_LAYERS = """.{
     .packages = .{
         .{ .name = "low", .paths = .{"packages/low/"}, .allowed_dependencies = .{}, .root = "packages/low/src/root.zig" },
