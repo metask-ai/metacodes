@@ -220,6 +220,7 @@ TEST_BINARIES = {
     "selfexe_probe": "tests/_harness/selfexe_probe.zig",
     "handover_probe": "tests/_harness/handover_probe.zig",
     "update_unit_probe": "apps/cli/tests/_harness/update_unit_probe.zig",
+    "tui_stub": "apps/cli/tests/_harness/tui_stub.zig",
 }
 TEST_ENVIRONMENT = {"METACODES_TEST_CLI_BIN": TTY_BINARY, "METACODES_TEST_RUNNER_BIN": RUNNER_BINARY}
 SKIP_FILES_ENV = "METACODES_TEST_SKIP_FILES"

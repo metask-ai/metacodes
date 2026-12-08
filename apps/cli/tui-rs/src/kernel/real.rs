@@ -166,16 +166,8 @@ pub fn follow_mcp_request(root: &str, additional_directories: &[String]) -> Stri
 
 pub const DEFAULT_COMMAND: &str = "metacodes";
 
-pub fn is_command_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && !name.starts_with(['-', '.'])
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'+' | b'-'))
-}
-
-pub const INVOKED_COMMAND_ENV: &str = "METACODES_INVOKED_COMMAND";
+pub use super::INVOKED_COMMAND_ENV;
+pub use super::is_command_name;
 
 pub fn invoked_command(
     handed_over: Option<std::ffi::OsString>,

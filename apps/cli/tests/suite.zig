@@ -50,6 +50,7 @@ comptime {
     _ = @import("component/base_url_flag_test.zig");
     _ = @import("component/unknown_flag_test.zig");
     _ = @import("component/cli_help_test.zig");
+    _ = @import("component/tui_handoff_test.zig");
     _ = @import("component/launcher_hint_test.zig");
     _ = @import("component/state_env_test.zig");
     _ = @import("component/preset_test.zig");

@@ -873,6 +873,18 @@ was scheduled, 1 means refusal or failure, and 2 means a usage error.
   `<state root>/update-check.json`: `1` runs `update` and exits, `3` skips
   that version. `METACODES_NO_UPDATE_CHECK` or `METACODES_NO_PROBE` turns both
   off (doc/UPDATE_DESIGN.md §13).
+- **Terminal interface:** an interactive start hands the terminal to
+  `metacodes-tui` when that executable sits beside `metacodes`, with the
+  same arguments and the command name in `METACODES_INVOKED_COMMAND`.
+  `--zig-tui` (any position) or `METACODES_TUI=zig` keeps the built-in
+  interface. An argument `metacodes-tui` does not take (`--harnessmm`,
+  `--rsi`, `--lsp`, `--plugin-dir`, `--verifier`, ...) hands the session
+  back: it prints `note: metacodes-tui does not take '<argument>'; using the
+  built-in interface` and starts the `metacodes` beside it with the same
+  arguments and `METACODES_TUI=zig` (and `METACODES_NO_UPDATE_CHECK=1` when
+  `metacodes` handed it over, which already offered the update), whose exit
+  code it exits with. A bad value for an argument it takes is refused with
+  exit 2, and so is an unknown argument when no `metacodes` sits beside it.
 `metacodes --resume <id>` starts the interactive REPL as a stored session of
 the working directory (an id or id prefix, the rule `/resume <id>` uses) with
 its conversation, goal and model route restored, and appends to the same

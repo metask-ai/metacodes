@@ -2272,6 +2272,9 @@ fn printHelp() void {
         \\                        argument to also apply to subcommands; else METACODES_HOME,
         \\                        <prefix>/etc/metacodes/install.json, ~/.metacodes)
         \\  --no-theme            Disable colors
+        \\  --zig-tui             Keep the built-in terminal interface instead of metacodes-tui beside this
+        \\                        executable (env METACODES_TUI=zig); arguments metacodes-tui does not take
+        \\                        start the built-in one as well
         \\  --verbose             Verbose output
         \\  --lsp                 Enable language server integration (default; overrides an earlier --no-lsp)
         \\  --no-lsp              Disable language server integration (Edit/Write diagnostics, CodeMap,
