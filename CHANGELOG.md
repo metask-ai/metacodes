@@ -10,13 +10,6 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
-### Added
-
-- **`metacodes uninstall` removes the current install.** The new subcommand
-  verifies the install record, refuses while another process runs from the
-  prefix, removes only this install's own launcher, and preserves an outside
-  state root. Windows cleanup starts after the CLI exits.
-
 ## 0.17.0 — 2026-12-07
 
 ### Added
