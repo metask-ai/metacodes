@@ -36,7 +36,9 @@ Scopes, narrowest first:
   test:units, on Windows too; `script_tests` names the others),
   `tests/tty/cases/**` (`tty=true`), or another file of the `tests` package in
   layers.zon, which may be a fixture both suites read (`units`, `product`
-  and `tty` run). The gate legs run their checks; a suite no changed test
+  and `tty` run). The Rust TUI (`apps/cli/tui-rs/**`) counts as such a
+  path that no suite belongs to: no suite of ci.yml builds it, tui-rs.yml
+  tests it. The gate legs run their checks; a suite no changed test
   belongs to reports success without running.
 - `packages`: every changed path is one of the above or a file of a product
   package in layers.zon, and every package in the affected set (the changed
@@ -54,7 +56,8 @@ Scopes, narrowest first:
   nor read by a Zig source.
 - `ci`: every changed path is one of the above or a CI file whose affected
   jobs are known: `.github/workflows/ci.yml` (the gate legs whose steps
-  changed, the TTY or SDK jobs), `scripts/ci_scope.py` (the checks leg and
+  changed, the TTY or SDK jobs), `.github/workflows/tui-rs.yml` (the checks
+  leg, whose lint reads every workflow), `scripts/ci_scope.py` (the checks leg and
   a replay of main's last 100 merges, `replay=true`) or a `build/*.zig`
   domain in BUILD_DOMAINS. The rest of the change selects as above, and
   what the CI files affect runs as well.
@@ -118,6 +121,8 @@ LAYER_BASELINE = "layer_baseline.zon"
 BUILD = "build.zig"
 BUILD_DIR = "build/"
 CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
+RUST_TUI_PREFIX = "apps/cli/tui-rs/"
+RUST_TUI_WORKFLOW = ".github/workflows/tui-rs.yml"
 CI_SCOPE_SCRIPT = "scripts/ci_scope.py"
 CI_SCOPE_TESTS = "scripts.tests.test_ci_scope"
 GATE_LEGS = ("checks", "units", "integration", "product", "release")
@@ -225,7 +230,7 @@ TEST_BINARIES = {
 TEST_ENVIRONMENT = {"METACODES_TEST_CLI_BIN": TTY_BINARY, "METACODES_TEST_RUNNER_BIN": RUNNER_BINARY}
 SKIP_FILES_ENV = "METACODES_TEST_SKIP_FILES"
 TEST_SELECTION_ENV = "METACODES_TEST_SELECTION"
-UNRELATED_TO_SUITES = ("docs", "script-test", "tty-test")
+UNRELATED_TO_SUITES = ("docs", "script-test", "tty-test", "rust-tui")
 OTHER_SUITE_INPUTS = ("tests/tty/", "tests/contract/", "tests/test_ids/")
 SCOPE_CHECK_FAILED = "full scope: the scope check failed"
 SHOWN = 5
@@ -264,7 +269,11 @@ def is_eval(path: str) -> bool:
 
 
 def is_ci(path: str) -> bool:
-    return path in (CI_WORKFLOW_PATH, CI_SCOPE_SCRIPT) or path in BUILD_DOMAINS
+    return path in (CI_WORKFLOW_PATH, CI_SCOPE_SCRIPT, RUST_TUI_WORKFLOW) or path in BUILD_DOMAINS
+
+
+def is_rust_tui(path: str) -> bool:
+    return path.startswith(RUST_TUI_PREFIX)
 
 
 def _significant_lines(text: str) -> List[str]:
@@ -573,6 +582,9 @@ def ci_requirement(changes: Sequence["Change"], before: Callable[[str], str],
     for status, path in changes:
         if not is_ci(path):
             continue
+        if path == RUST_TUI_WORKFLOW:
+            legs.add("checks")
+            continue
         if status != "M" and not (status == "A" and path in BUILD_DOMAINS):
             return None
         legs.add("checks")
@@ -698,7 +710,7 @@ def load_layout(read: Callable[[str], str], build_parts: Sequence[str] = ()) -> 
 
 def path_kind(path: str, layout: Optional[Layout], release_sources: Sequence[str] = RELEASE_DOCS,
               document_protocol: bool = False) -> str:
-    """docs, bench, eval, script-test, ci, tty-test, suite-test, package or full."""
+    """docs, bench, eval, script-test, ci, rust-tui, tty-test, suite-test, package or full."""
     if is_docs(path, release_sources) or (path == PROTOCOL and document_protocol):
         return "docs"
     if is_bench(path):
@@ -710,6 +722,8 @@ def path_kind(path: str, layout: Optional[Layout], release_sources: Sequence[str
         return "script-test" if "/" not in name and name.startswith("test_") and name.endswith(".py") else "full"
     if is_ci(path):
         return "ci"
+    if is_rust_tui(path):
+        return "rust-tui"
     if layout is None:
         return "full"
     if layout.package(path) is not None:
@@ -754,6 +768,13 @@ def classify(paths: Sequence[str], deleted: Sequence[str] = (), *,
         return "full", f"full scope: {_shown(unknown)} can affect every suite"
     changed = {layout.package(path) for path in outside if kinds[path] == "package"}
     if not changed:
+        rust_tui = [path for path in outside if kinds[path] == "rust-tui"]
+        if len(rust_tui) == len(outside):
+            return "tests", (f"tests scope: only the Rust TUI changed ({_shown(rust_tui)}); no suite of {CI_WORKFLOW_PATH} "
+                             f"builds it, so the gate legs run their checks and {RUST_TUI_WORKFLOW} tests it")
+        if rust_tui:
+            return "tests", (f"tests scope: only tests and the Rust TUI changed ({_shown(outside)}); only the suites "
+                             f"the tests belong to run, and {RUST_TUI_WORKFLOW} tests the Rust TUI")
         return "tests", f"tests scope: only tests changed ({_shown(outside)}); only the suites they belong to run"
     affected = layout.affected(sorted(changed))
     uncleared = [package for package in affected if layout.violations.get(package)]
@@ -1065,7 +1086,7 @@ def path_tty_domains(
     tty_domains: Optional[TtyDomains],
     binary: Optional[zig_closure.Closure] = None,
 ) -> Optional[Tuple[str, ...]]:
-    if kind in ("docs", "script-test", "bench"):
+    if kind in ("docs", "script-test", "bench", "rust-tui"):
         return ()
     if kind == "tty-test":
         if status != "D" and tty_domains is not None:
@@ -1234,7 +1255,7 @@ def suite_selection(scope: str, changes: Sequence["Change"], layout: Optional[La
                            integration=cli_affected, product=cli_affected, release=cli_affected,
                            packages=affected, package_tests=package_tests, inline_tests=inline, inline_note=note)
     offline_eval = chosen.product and any(
-        kind not in ("docs", "script-test", "tty-test") and not path.startswith(("apps/cli/src/repl/tui/", "apps/cli/tests/"))
+        kind not in ("docs", "script-test", "tty-test", "rust-tui") and not path.startswith(("apps/cli/src/repl/tui/", "apps/cli/tests/"))
         for path, kind in kinds.items()
     )
     chosen = replace(chosen, offline_eval=offline_eval,
