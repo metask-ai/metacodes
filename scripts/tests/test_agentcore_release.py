@@ -1208,6 +1208,30 @@ class WorkflowTest(unittest.TestCase):
         self.assertLess(door, self.text.index("gh release create"))
         self.assertLess(door, self.text.index("gh release upload"))
 
+    def test_a_job_after_a_skippable_job_checks_its_own_needs(self) -> None:
+        import yaml
+        jobs = yaml.safe_load(self.text)["jobs"]
+
+        def needs(name):
+            value = jobs[name].get("needs", [])
+            return [value] if isinstance(value, str) else value
+
+        skippable = {name for name, job in jobs.items() if "if" in job}
+        for name in jobs:
+            seen, stack = set(), list(needs(name))
+            while stack:
+                upstream = stack.pop()
+                if upstream not in seen:
+                    seen.add(upstream)
+                    stack.extend(needs(upstream))
+            if not (seen - set(needs(name))) & skippable:
+                continue
+            with self.subTest(job=name):
+                condition = str(jobs[name].get("if", ""))
+                self.assertIn("!cancelled()", condition)
+                for upstream in needs(name):
+                    self.assertIn(f"needs.{upstream}.result", condition)
+
     def test_each_tag_builds_only_its_product(self) -> None:
         self.assertIn('tags: ["[0-9]+.[0-9]+.[0-9]+", "agentcore-v[0-9]+.[0-9]+.[0-9]+"]', self.text)
         self.assertEqual(self.text.count("if: env.RELEASE_PRODUCT != 'metacodes'"), 5)
@@ -1265,8 +1289,11 @@ if argv[:2] == ["release", "list"]:
 
     def test_the_nightly_rehearsal_never_drafts(self) -> None:
         self.assertIn("  schedule:\n    - cron: ", self.text)
-        self.assertIn("if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}",
-                      self.text)
+        import yaml
+        jobs = yaml.safe_load(self.text)["jobs"]
+        for name in ("publish", "npm"):
+            with self.subTest(job=name):
+                self.assertIn("(github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run))", jobs[name]["if"])
 
     def test_the_rehearsal_runs_in_ci(self) -> None:
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -1593,7 +1620,9 @@ class IntelReleaseWorkflowTest(unittest.TestCase):
         self.assertEqual(set(publish["needs"]), {
             "release-source", "test-macos-intel", "build-posix", "build-windows", "windows-arm-cross",
         })
-        self.assertNotRegex(publish["if"], r"\b(always|failure|cancelled)\s*\(")
+        self.assertNotRegex(publish["if"], r"\b(always|failure)\s*\(")
+        for need in publish["needs"]:
+            self.assertIn(f"needs.{need}.result == 'success'", publish["if"])
 
         for job in ("build-posix", "test-macos-intel", "build-windows"):
             with self.subTest(job=job):
