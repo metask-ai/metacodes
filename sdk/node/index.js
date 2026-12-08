@@ -587,6 +587,10 @@ class Session {
     if (this._active && this._handle) this._native.sessionAbort(this._handle, this._active.runId);
   }
 
+  abortShell(operationId) {
+    this._native.sessionAbortShell(this._handle, operationId);
+  }
+
   /** Hand the active Run more user text; returns its acceptance sequence. */
   submit(text) {
     if (!this._active) throw new Error('no active Run');

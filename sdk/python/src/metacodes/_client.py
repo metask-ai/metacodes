@@ -834,7 +834,7 @@ class Session:
             bridge = None
             if constraints is not None or request_gate is not None:
                 table = self._lib.api.session.contents
-                if table.struct_size < ctypes.sizeof(n.SessionApi) or not table.run_input_constrained:
+                if table.struct_size < 80 or not table.run_input_constrained:
                     raise RuntimeError("the AgentCore library has no per-Run constraints extension")
                 if constraints is not None and not isinstance(constraints, dict):
                     raise TypeError("constraints must be a dict")
@@ -921,6 +921,14 @@ class Session:
     def abort(self) -> None:
         """Ask the active Run to stop; it returns with stop_reason 'aborted'."""
         self._abort_active()
+
+    def abort_shell(self, operation_id: int) -> None:
+        table = self._lib.api.session.contents
+        if table.struct_size < 88 or not table.abort_shell:
+            raise RuntimeError("the AgentCore library has no shell abort extension")
+        diagnostic = n.OwnedBytes()
+        status = table.abort_shell(self._handle, int(operation_id), ctypes.byref(diagnostic))
+        self._lib.check("session.abort_shell", status, diagnostic)
 
     def submit(self, text: str) -> int:
         """Hand the active Run more user text; returns its acceptance sequence."""

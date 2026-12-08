@@ -21,6 +21,11 @@ status, compatibility boundaries, and entry points are defined by
   `RUN_CONTROL_*` bits, and a recording restore no longer overwrites a saved
   transcript that has moved past the checkpoint: it appends only the records
   the transcript lacks, or refuses with `CHECKPOINT_SUPERSEDED` (35).
+- **AgentCore can stop a running `run_shell`** (#1243). A `run_shell` request
+  that carries `operation_id` is stopped from another thread by the new
+  extension-profile Session slot `abort_shell`, and its result then carries
+  `"interrupted":true`. The CLI and TUI hosts start using it in their own
+  change.
 
 ## 0.18.0 — 2026-12-08
 

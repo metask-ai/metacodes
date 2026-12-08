@@ -790,6 +790,16 @@ static void session_finalize(napi_env env, void *data, void *hint) {
     free(session);
 }
 
+static int session_has_run_input_constrained(const metask_agentcore_session_api_v1 *table) {
+    return table->struct_size >= offsetof(metask_agentcore_session_api_v1, run_input_constrained) + sizeof(void *) &&
+           table->run_input_constrained != NULL;
+}
+
+static int session_has_abort_shell(const metask_agentcore_session_api_v1 *table) {
+    return table->struct_size >= offsetof(metask_agentcore_session_api_v1, abort_shell) + sizeof(void *) &&
+           table->abort_shell != NULL;
+}
+
 static session_t *get_session(napi_env env, napi_value value) {
     void *data = NULL;
     if (napi_get_value_external(env, value, &data) != napi_ok || data == NULL) {
@@ -1019,7 +1029,7 @@ static napi_value session_run(napi_env env, napi_callback_info info) {
         napi_valuetype type;
         napi_typeof(env, argv[6], &type);
         if (type == napi_string) {
-            if (g_api->session->struct_size < sizeof(*g_api->session) || !g_api->session->run_input_constrained) {
+            if (!session_has_run_input_constrained(g_api->session)) {
                 free(text.ptr); napi_throw_error(env, "UNSUPPORTED", "the library has no per-Run constraints extension"); return NULL;
             }
             owned_t json;
@@ -1079,6 +1089,58 @@ static napi_value session_abort(napi_env env, napi_callback_info info) {
     napi_value value;
     napi_create_uint32(env, status, &value);
     return value;
+}
+
+static napi_value session_abort_shell(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    session_t *session = get_session(env, argv[0]);
+    if (session == NULL) return NULL;
+    int64_t operation_id = 0;
+    if (argc < 2 || napi_get_value_int64(env, argv[1], &operation_id) != napi_ok || operation_id < 0) {
+        napi_throw_type_error(env, NULL, "operationId must be a non-negative integer");
+        return NULL;
+    }
+    if (!session_has_abort_shell(g_api->session)) {
+        napi_throw_error(env, "UNSUPPORTED", "the library has no shell abort extension");
+        return NULL;
+    }
+    metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
+    uint32_t status = g_api->session->abort_shell(session->handle, (uint64_t)operation_id, &diagnostic);
+    if (status != METASK_AGENTCORE_STATUS_OK) {
+        throw_status(env, "session.abort_shell", status, &diagnostic);
+        return NULL;
+    }
+    g_api->buffer_release(&diagnostic);
+    return NULL;
+}
+
+static napi_value session_table_tails(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    if (g_api == NULL) {
+        napi_throw_error(env, "NOT_LOADED", "the AgentCore library is not loaded");
+        return NULL;
+    }
+    uint32_t struct_size = 0;
+    bool abort_shell = false;
+    if (argc < 2 || napi_get_value_uint32(env, argv[0], &struct_size) != napi_ok ||
+        napi_get_value_bool(env, argv[1], &abort_shell) != napi_ok) {
+        napi_throw_type_error(env, NULL, "expected (structSize, abortShell)");
+        return NULL;
+    }
+    metask_agentcore_session_api_v1 table = *g_api->session;
+    table.struct_size = struct_size;
+    if (!abort_shell) table.abort_shell = NULL;
+    napi_value result, constrained, shell;
+    napi_create_object(env, &result);
+    napi_get_boolean(env, session_has_run_input_constrained(&table), &constrained);
+    napi_get_boolean(env, session_has_abort_shell(&table), &shell);
+    napi_set_named_property(env, result, "runInputConstrained", constrained);
+    napi_set_named_property(env, result, "abortShell", shell);
+    return result;
 }
 
 /* sessionSubmit(session, runId, inputId, text) -> receipt sequence */
@@ -1540,6 +1602,8 @@ NAPI_MODULE_INIT() {
     EXPORT("sessionCreate", session_create);
     EXPORT("sessionRun", session_run);
     EXPORT("sessionAbort", session_abort);
+    EXPORT("sessionAbortShell", session_abort_shell);
+    EXPORT("sessionTableTails", session_table_tails);
     EXPORT("sessionSubmit", session_submit);
     EXPORT("sessionUpdateCredential", session_update_credential);
     EXPORT("sessionDescribe", session_describe);

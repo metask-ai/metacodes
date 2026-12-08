@@ -104,7 +104,9 @@ Revision 31 shipped in AgentCore 0.21.0 and 0.21.1. Revision 32 gives
 `SessionRestoreConfigV1` `run_control_flags` (offset 32) from a reserved
 word, and a recording restore whose saved transcript is not the checkpoint's
 conversation returns the new status `CHECKPOINT_SUPERSEDED` (35) (see "State
-initialization and restored recording").
+initialization and restored recording"). It grows the extension profile's
+Session table from 80 to 88 bytes with `abort_shell` at offset 80 (see
+"Shell abort"); discovery argument 1 still returns the 72-byte table.
 Revision 16 stays
 skipped: it named the withdrawn first-class PDF input on `main`, and a
 revision keeps a single meaning. The independent public Completion facade
@@ -254,7 +256,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 12 | `reserved0` | zero |
 | 16 | `buffer_release` | non-null function |
 | 24 | `runtime` | non-null 40-byte table |
-| 32 | `session` | non-null 72-byte default table; 80-byte negotiated extension |
+| 32 | `session` | non-null 72-byte default table; 88-byte negotiated extension |
 | 40 | `session_control` | non-null 144-byte default table; 168-byte negotiated extension |
 | 48 | `skill` | non-null 40-byte table |
 | 56 | `mcp` | non-null 112-byte table |
@@ -275,7 +277,7 @@ these mandatory slots in this order:
 | Table | Ordered function slots |
 |---|---|
 | Runtime | `create`, `destroy`, `lock_process_spawn`, `unlock_process_spawn` |
-| Session | `create`, `destroy`, `run_input`, `abort`, `submit_input`, `update_credential`, `run_shell`, `request_background` |
+| Session | `create`, `destroy`, `run_input`, `abort`, `submit_input`, `update_credential`, `run_shell`, `request_background`; the extension profile appends the optional `run_input_constrained` and `abort_shell` (see "Per-Run constraints" and "Shell abort") |
 | Session Control | `restore`, `describe`, `set_model`, `update_permission_rules`, `compact`, `abort_compact`, `export_checkpoint`, `set_prompt_profile`, `update_permission_mode`, `rewind_to_user_message`, `set_run_policy`, `reload_hooks`, `set_reasoning_effort`, `set_route`, `set_additional_directories`, `poll_events`, `append_input` |
 | Skill | `resolve_catalog`, `release_catalog`, `bind_policy`, `set_overrides` |
 | MCP | `apply_configuration`, `refresh`, `describe`, `update_selection`, `list_configuration`, `edit_configuration`, `begin_login`, `poll_login`, `submit_login_input`, `cancel_login`, `release_login`, `logout`, `connect_configured` |
@@ -4025,7 +4027,7 @@ except `request_background`, writes a JSON result; a refusal writes
 |---|---|---|
 | `session_control->set_run_policy(session, request_json, out_result_json, out_error)` | `{"cost_budget_usd","check_gate":{"command","mode","max_continuations","timeout_ms"},"isolated_verifier":{"mode","model"},"learning_turn":{"mode","task_hint"},"test_integrity":{"mode"},"stall_gate":{"mode","repeat_rounds","repeat_calls","stale_rounds"},"delivery_cadence":{"observe","first","second"},"progress_updates_observe","background_job_notifications","project_instructions","session_start_date","defer_mcp_tools","harnessmm","rsi","rsi_policy","model_tiers":{"low","mid","high"},"configured_mcp","request_overrides":{"temperature","top_p","max_tokens","prompt_cache_key","parallel_tool_calls","response_format"},"host_command"}` | the policy in effect, every field present |
 | `session_control->reload_hooks(session, request_json, out_result_json, out_error)` | `{}` | `{"pre_tool_use","post_tool_use","stop","pre_compact","post_compact","problems":[{"kind","source","location","message"}]}` |
-| `session->run_shell(session, request_json, out_result_json, out_error)` | `{"command"}` | `{"result","message_position"}` |
+| `session->run_shell(session, request_json, out_result_json, out_error)` | `{"command","operation_id"?}` | `{"result","message_position","interrupted"?}` |
 | `session->request_background(session, run_id, out_error)` | none | none |
 
 ### Per-Run constraints (Revision 32)
@@ -4033,14 +4035,16 @@ except `request_background`, writes a JSON result; a refusal writes
 `session->run_input_constrained(session, run_id, input, options, constraints,
 out_result, out_error)` adds an optional descriptor to the same execution path
 as `run_input`. `RunOptionsV1` remains 40 bytes and `SessionCallbacksV1` remains
-88 bytes. `SessionApiV1` is 80 bytes: its original 72-byte prefix is required,
-and the optional `run_input_constrained` pointer is at offset 72. Consumers
-check the table size before reading this tail. A null descriptor has the old
+88 bytes. `SessionApiV1` is 88 bytes: its original 72-byte prefix is required,
+the optional `run_input_constrained` pointer is at offset 72 and the optional
+`abort_shell` pointer (see "Shell abort") at offset 80. Consumers check each
+slot against its own end offset (80 and 88) before reading it, and treat a
+null slot as unavailable. A null descriptor has the old
 entry's behavior. Source names such as prompt, Skill and macro stay in the Host.
 
 Existing callers keep the original entry, table size and input layouts through
 discovery argument 1. The explicit extension discovery profile exposes this
-80-byte table. Current SDKs negotiate that profile and accept the original
+88-byte table. Current SDKs negotiate that profile and accept the original
 72-byte Revision 32 table on fallback, reporting the extension unavailable.
 Revision checks remain strict.
 
@@ -4229,7 +4233,54 @@ result JSON as a string. The explicit request is the user's authorization, so
 no permission request is raised. A Session without a shell tool is
 `shell_unavailable`, a blank command `empty_command`. When the record would
 exceed the Session's durable budget it is taken back and the call fails with
-`CHECKPOINT_BUDGET_REQUIRED`.
+`CHECKPOINT_BUDGET_REQUIRED`. A request without `operation_id` is unaddressed:
+it cannot be stopped by `abort_shell`, and its result has no `interrupted`
+key. `operation_id` addresses the command for `abort_shell`; zero is
+`invalid_operation_id`, and an id not greater than every id the Session handle
+has admitted is `stale_operation_id`, both `INVALID_ARGUMENT`.
+
+### Shell abort (Revision 32)
+
+`session->abort_shell(session, operation_id, out_error)` is the extension
+profile's slot at offset 80. It stops the `run_shell` call that is running
+with that `operation_id`, the way `abort_compact` stops a compact. Ids are
+per Session handle; the Host picks them, nonzero and increasing, and a refused
+`run_shell` admission consumes none.
+
+| Case | Status |
+|---|---|
+| `operation_id` zero | `INVALID_ARGUMENT` |
+| the command with this id is running | `OK`; repeating it is `OK` too |
+| a command with this id was admitted and has returned, is recording its result, or was auto-backgrounded | `TOO_LATE` |
+| no command with this id has been admitted yet | `INVALID_STATE` |
+| the Session is poisoned or being destroyed | `INVALID_STATE` |
+
+`abort_shell` may run on any thread while `run_shell` blocks on another. It
+never takes the Session's mutation gate. An abort that arrives before the
+command is admitted is refused and not remembered, so it never stops a later
+command; a Host that wants to stop the command retries while its own stop flag
+is set and its `run_shell` call has not returned.
+
+`OK` only means the signal reached the running command. The `run_shell`
+result alone decides how the command ended:
+
+- `"interrupted":true`, with `result` `{"interrupted":true}`, when the Bash
+  tool saw the signal before the process exited and before the
+  auto-background point. The command's process tree is stopped through the
+  shared stop routine, and its partial output is dropped. The Conversation
+  records `[shell] $ <command>` and `{"interrupted":true}` at
+  `message_position`, because the command may already have changed the
+  workspace; the record passes the same durable-budget check and transcript
+  persistence as a completed one.
+- the command's own result when it exited first.
+- `{"auto_backgrounded":true,"job_id",…}` when it reached the 15 s
+  auto-background point first. The job keeps running; `jobs->cancel` stops it,
+  and `abort_shell` answers `TOO_LATE`.
+
+A Host shows the `run_shell` result, never the abort status, and does not
+cancel an auto-backgrounded job on its own. `abort_shell` does not change
+`run_shell`'s other rules: it is `BUSY` unless the Session is idle, and
+`destroy` stays `BUSY` while it runs.
 
 A Session runs no Claude Code hooks until the Host calls `reload_hooks`, so a
 Host that does not use them sees no change. Each call reads the `hooks` of
@@ -4489,6 +4540,7 @@ yet; its budget bounds it.
 | `session_update_credential` | May run concurrently with any call on the same handle except `destroy`: a Run (also from inside its callbacks), compact, checkpoint export, mutations, `abort`, `submit_input`, and other updates, which are linearized | Never blocks and never returns `STATUS_BUSY`; a refusal keeps the previous credential and never ends, aborts, or poisons a Run |
 | `jobs->list_tasks` | May overlap any call on the same handle except `destroy`, including a Run and its callbacks; copies the local task ledger under the task-store lock | A refusal changes no Session state; the returned JSON owns its bytes |
 | `session_abort_compact` | May run concurrently only with the matching synchronous compact | Cancellation propagates to in-flight provider I/O |
+| `session_abort_shell` | May run concurrently with the matching synchronous `run_shell`, from any thread | Stops the command's process tree; `run_shell`'s result decides the outcome |
 | `set_prompt_profile` | An idle-Session mutation like `set_model`; never concurrent with a Run, compact, checkpoint, or another mutation | Busy Session returns `STATUS_BUSY`; refusal leaves the profile unchanged |
 | `update_permission_mode` | Idle, or during a Run (including from its callbacks); never concurrent with compact, checkpoint, or another mutation | Validation or busy refusal leaves mode, policy generation and grants unchanged; during a Run the mode applies from the next permission decision and the generation is published there or when the Run ends; an enabled observation failure occurs after publication and poisons the Session |
 | `poll_events` | Idle-only; callbacks are serialized with other observations | An admitted observation failure poisons the Session; busy refusal changes nothing |
@@ -4511,7 +4563,7 @@ callback attempt to re-enter Run or destroy on the same handle returns
 operation from inside the callback. Matching abort, matching `submit_input`,
 `update_credential`, and `jobs->list_tasks` are the concurrency exceptions to ordinary
 Session operations. The Host must wait for every `session_abort`,
-`session_submit_input`, and `session_abort_compact` call to return before
+`session_submit_input`, `session_abort_compact`, and `session_abort_shell` call to return before
 issuing any subsequent call on the same handle, including a new Run, compact,
 mutation, or destroy; a `session_update_credential` call may overlap any of
 them and must only return before destroy. Every `jobs->list_tasks` call must

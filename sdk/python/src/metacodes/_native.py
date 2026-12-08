@@ -543,6 +543,7 @@ class RunConstraints(ctypes.Structure):
 SessionRunInputConstrainedFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, ctypes.c_uint64,
     ctypes.POINTER(RunInput), ctypes.POINTER(RunOptions), ctypes.POINTER(RunConstraints),
     ctypes.POINTER(RunResult), _DIAG)
+SessionAbortShellFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, ctypes.c_uint64, _DIAG)
 
 
 class SessionApi(ctypes.Structure):
@@ -558,6 +559,7 @@ class SessionApi(ctypes.Structure):
         ("run_shell", ctypes.c_void_p),
         ("request_background", ctypes.c_void_p),
         ("run_input_constrained", SessionRunInputConstrainedFn),
+        ("abort_shell", SessionAbortShellFn),
     ]
 
 
@@ -665,8 +667,9 @@ class ApiV1(ctypes.Structure):
 
 
 assert ctypes.sizeof(ApiV1) == 144, "AgentCore root is 144 bytes"
-assert ctypes.sizeof(SessionApi) == 80, "AgentCore Session table is 80 bytes"
+assert ctypes.sizeof(SessionApi) == 88, "AgentCore Session table is 88 bytes"
 assert SessionApi.run_input_constrained.offset == 72
+assert SessionApi.abort_shell.offset == 80
 assert ctypes.sizeof(RunConstraints) == 72
 assert RunConstraints.on_request.offset == 32
 assert ctypes.sizeof(RequestBound) == 24
@@ -787,7 +790,7 @@ class Library:
                 problems.append("%s table size %d" % (name, table.struct_size))
                 continue
             for field, _ in layout._fields_[2:]:
-                if name == "session" and field == "run_input_constrained":
+                if name == "session" and field in ("run_input_constrained", "abort_shell"):
                     continue
                 if name == "session_control" and field in ("initialize", "export_state", "rollback_for_retry"):
                     continue

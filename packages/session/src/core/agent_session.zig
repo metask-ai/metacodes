@@ -1076,6 +1076,8 @@ const State = enum {
     abort_requested,
     compacting,
     compact_finishing,
+    shell,
+    shell_recording,
     mutating,
     checkpointing,
     poisoned,
@@ -2054,6 +2056,7 @@ pub const AgentSession = struct {
     swarm_self_name: ?[]u8 = null,
     abort_signal: AbortSignal,
     compact_abort_signal: AbortSignal,
+    shell_abort_signal: AbortSignal,
     active_sink: ?EventSink = null,
     session_event_sink: ?SessionEventSink = null,
     host_pending_input: ?HostPendingInputProbe = null,
@@ -2117,6 +2120,8 @@ pub const AgentSession = struct {
     permission_lender: ?*AgentSession = null,
     last_admitted_compact_id: u64 = 0,
     last_terminal_compact_id: u64 = 0,
+    active_shell_id: u64 = 0,
+    last_admitted_shell_id: u64 = 0,
     callback_failed: bool = false,
 
     fn limitSingleAddressWorkers(provider: *const provider_factory.OwnedProvider, base_url: ?[]const u8) void {
@@ -2434,6 +2439,7 @@ pub const AgentSession = struct {
             .swarm_self_name = swarm_self_name,
             .abort_signal = AbortSignal.init(),
             .compact_abort_signal = AbortSignal.init(),
+            .shell_abort_signal = AbortSignal.init(),
             .run_inputs = run_input.Queue.init(allocator, .{}),
             .last_run_id = if (hooks.restored) |restored|
                 restored.last_run_id
@@ -2714,7 +2720,7 @@ pub const AgentSession = struct {
         }
         switch (self.state) {
             .idle, .poisoned => self.state = .destroying,
-            .running, .abort_requested, .compacting, .compact_finishing, .mutating, .checkpointing => {
+            .running, .abort_requested, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing => {
                 self.mutex.unlock();
                 return error.SessionBusy;
             },
@@ -2829,6 +2835,8 @@ pub const AgentSession = struct {
             .abort_requested,
             .compacting,
             .compact_finishing,
+            .shell,
+            .shell_recording,
             .mutating,
             .checkpointing,
             => return error.SessionBusy,
@@ -2874,7 +2882,7 @@ pub const AgentSession = struct {
         }
         switch (self.state) {
             .idle => {},
-            .running, .abort_requested, .compacting, .compact_finishing, .mutating, .checkpointing => {
+            .running, .abort_requested, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing => {
                 self.mutex.unlock();
                 return error.SessionBusy;
             },
@@ -2975,7 +2983,7 @@ pub const AgentSession = struct {
         }
         switch (self.state) {
             .idle => self.state = .mutating,
-            .running, .abort_requested, .compacting, .compact_finishing, .mutating, .checkpointing => {
+            .running, .abort_requested, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing => {
                 self.mutex.unlock();
                 return error.SessionBusy;
             },
@@ -3039,7 +3047,7 @@ pub const AgentSession = struct {
         }
         switch (self.state) {
             .idle => self.state = .mutating,
-            .running, .abort_requested, .compacting, .compact_finishing, .mutating, .checkpointing => {
+            .running, .abort_requested, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing => {
                 self.mutex.unlock();
                 return error.SessionBusy;
             },
@@ -3085,7 +3093,7 @@ pub const AgentSession = struct {
         }
         switch (self.state) {
             .idle => self.state = .mutating,
-            .running, .abort_requested, .compacting, .compact_finishing, .mutating, .checkpointing => {
+            .running, .abort_requested, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing => {
                 self.mutex.unlock();
                 return error.SessionBusy;
             },
@@ -3152,7 +3160,7 @@ pub const AgentSession = struct {
         }
         switch (self.state) {
             .idle => self.state = .mutating,
-            .running, .abort_requested, .compacting, .compact_finishing, .mutating, .checkpointing => {
+            .running, .abort_requested, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing => {
                 self.mutex.unlock();
                 return error.SessionBusy;
             },
@@ -3298,7 +3306,7 @@ pub const AgentSession = struct {
     fn requireIdleForCron(self: *const AgentSession) error{ SessionBusy, InvalidSessionState }!void {
         switch (self.state) {
             .idle => {},
-            .running, .abort_requested, .compacting, .compact_finishing, .mutating, .checkpointing => return error.SessionBusy,
+            .running, .abort_requested, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing => return error.SessionBusy,
             .poisoned, .destroying => return error.InvalidSessionState,
         }
     }
@@ -3355,7 +3363,7 @@ pub const AgentSession = struct {
         defer self.mutex.unlock();
         switch (self.state) {
             .idle => {},
-            .running, .abort_requested, .compacting, .compact_finishing, .mutating, .checkpointing => return error.SessionBusy,
+            .running, .abort_requested, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing => return error.SessionBusy,
             .poisoned, .destroying => return error.InvalidSessionState,
         }
         if (replacement.* != null and self.in_flight_provider_cancels != 0) return error.SessionBusy;
@@ -3434,7 +3442,7 @@ pub const AgentSession = struct {
             .running => self.background_request.store(true, .release),
             .abort_requested => return error.AbortTooLate,
             .poisoned, .destroying => return error.InvalidSessionState,
-            .idle, .compacting, .compact_finishing, .mutating, .checkpointing => return if (run_id != 0 and self.last_run_id == run_id) error.AbortTooLate else error.StaleRun,
+            .idle, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing => return if (run_id != 0 and self.last_run_id == run_id) error.AbortTooLate else error.StaleRun,
         }
     }
 
@@ -3481,7 +3489,7 @@ pub const AgentSession = struct {
         if (self.in_flight_provider_cancels != 0) return error.SessionBusy;
         switch (self.state) {
             .idle => {},
-            .running, .abort_requested, .compacting, .compact_finishing, .mutating, .checkpointing => return error.SessionBusy,
+            .running, .abort_requested, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing => return error.SessionBusy,
             .poisoned, .destroying => return error.InvalidSessionState,
         }
         // Idle under the lock: the setter only stores a field on a provider
@@ -3535,7 +3543,7 @@ pub const AgentSession = struct {
         }
         switch (self.state) {
             .idle => self.state = .mutating,
-            .running, .abort_requested, .compacting, .compact_finishing, .mutating, .checkpointing => {
+            .running, .abort_requested, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing => {
                 self.mutex.unlock();
                 return error.SessionBusy;
             },
@@ -3603,7 +3611,7 @@ pub const AgentSession = struct {
         if (self.in_flight_provider_cancels != 0) return error.SessionBusy;
         switch (self.state) {
             .idle => self.state = .mutating,
-            .running, .abort_requested, .compacting, .compact_finishing, .mutating, .checkpointing => return error.SessionBusy,
+            .running, .abort_requested, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing => return error.SessionBusy,
             .poisoned, .destroying => return error.InvalidSessionState,
         }
     }
@@ -3618,23 +3626,31 @@ pub const AgentSession = struct {
     pub const RewindMutationError = conversation_mod.RewindError || error{ SessionBusy, InvalidSessionState };
 
     pub const SHELL_RECORD_PREFIX = "[shell] $ ";
-    pub const ShellError = error{ OutOfMemory, SessionBusy, InvalidSessionState, ShellUnavailable, EmptyCommand, ShellFailed };
+    pub const SHELL_INTERRUPTED_RESULT = "{\"interrupted\":true}";
+    pub const ShellError = error{ OutOfMemory, SessionBusy, InvalidSessionState, StaleOperation, ShellUnavailable, EmptyCommand, ShellFailed };
+    pub const AbortShellError = error{ InvalidOperationId, AbortTooLate, NotAdmitted, InvalidSessionState };
+
+    pub const ShellOperation = union(enum) {
+        unaddressed,
+        id: u64,
+    };
+
+    pub const ShellOutcome = enum { completed, interrupted };
 
     pub const ShellRecord = struct {
         result_json: []u8,
         message_count_before: usize,
+        outcome: ShellOutcome,
     };
 
-    pub fn runShell(self: *AgentSession, allocator: std.mem.Allocator, command: []const u8) ShellError!ShellRecord {
+    pub fn runShell(self: *AgentSession, allocator: std.mem.Allocator, command: []const u8, operation: ShellOperation) ShellError!ShellRecord {
         if (std.mem.trim(u8, command, " \t\r\n").len == 0) return error.EmptyCommand;
-        try self.beginGoalMutation();
-        defer self.endGoalMutation();
-        const registry = if (self.jobs) |*registry| registry else return error.ShellUnavailable;
-        var shell_abort = AbortSignal.init();
+        const registry = try self.beginShell(operation);
+        defer self.finishShell();
         const provider = self.provider.provider();
         const ctx: tools_root.ToolContext = .{
             .allocator = allocator,
-            .abort = &shell_abort,
+            .abort = &self.shell_abort_signal,
             .jobs = registry,
             .session = self.session_id,
             .artifact_root = self.artifact_root,
@@ -3651,16 +3667,80 @@ pub const AgentSession = struct {
         args.writer.writeAll("{\"command\":") catch return error.OutOfMemory;
         @import("metacodes-base").util.json.writeJsonString(&args.writer, command) catch return error.OutOfMemory;
         args.writer.writeByte('}') catch return error.OutOfMemory;
-        const result = @import("metacodes-coding").tools.bash.execute(&ctx, args.written()) catch |err| return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => error.ShellFailed,
+        const executed = @import("metacodes-coding").tools.bash.execute(&ctx, args.written());
+        self.beginShellRecording();
+        var outcome: ShellOutcome = .completed;
+        const result = executed catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Aborted => blk: {
+                outcome = .interrupted;
+                break :blk allocator.dupe(u8, SHELL_INTERRUPTED_RESULT) catch return error.OutOfMemory;
+            },
+            else => return error.ShellFailed,
         };
         errdefer allocator.free(result);
         const record = std.fmt.allocPrint(allocator, SHELL_RECORD_PREFIX ++ "{s}\n{s}", .{ command, result }) catch return error.OutOfMemory;
         defer allocator.free(record);
         const before = self.conversation.len();
         self.conversation.appendText(.user, record) catch return error.OutOfMemory;
-        return .{ .result_json = result, .message_count_before = before };
+        return .{ .result_json = result, .message_count_before = before, .outcome = outcome };
+    }
+
+    fn beginShell(self: *AgentSession, operation: ShellOperation) ShellError!*JobRegistry {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.in_flight_provider_cancels != 0) return error.SessionBusy;
+        switch (self.state) {
+            .idle => {},
+            .running, .abort_requested, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing => return error.SessionBusy,
+            .poisoned, .destroying => return error.InvalidSessionState,
+        }
+        const registry = if (self.jobs) |*registry| registry else return error.ShellUnavailable;
+        const id: u64 = switch (operation) {
+            .unaddressed => 0,
+            .id => |id| blk: {
+                std.debug.assert(id != 0);
+                if (id <= self.last_admitted_shell_id) return error.StaleOperation;
+                break :blk id;
+            },
+        };
+        self.shell_abort_signal = AbortSignal.init();
+        self.active_shell_id = id;
+        if (id != 0) self.last_admitted_shell_id = id;
+        self.state = .shell;
+        return registry;
+    }
+
+    fn beginShellRecording(self: *AgentSession) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        std.debug.assert(self.state == .shell);
+        self.active_shell_id = 0;
+        self.state = .shell_recording;
+    }
+
+    fn finishShell(self: *AgentSession) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        std.debug.assert(self.state == .shell or self.state == .shell_recording);
+        self.active_shell_id = 0;
+        self.state = .idle;
+    }
+
+    pub fn abortShell(self: *AgentSession, operation_id: u64) AbortShellError!void {
+        if (operation_id == 0) return error.InvalidOperationId;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        switch (self.state) {
+            .poisoned, .destroying => return error.InvalidSessionState,
+            .shell => if (operation_id == self.active_shell_id) {
+                self.shell_abort_signal.abort(.user_interrupt);
+                return;
+            },
+            .idle, .running, .abort_requested, .compacting, .compact_finishing, .shell_recording, .mutating, .checkpointing => {},
+        }
+        if (operation_id <= self.last_admitted_shell_id) return error.AbortTooLate;
+        return error.NotAdmitted;
     }
 
     pub const RetryRollbackError = error{ SessionBusy, InvalidSessionState, NoUserMessage };
@@ -3788,7 +3868,7 @@ pub const AgentSession = struct {
         }
         switch (self.state) {
             .idle => {},
-            .running, .abort_requested, .compacting, .compact_finishing, .mutating, .checkpointing => {
+            .running, .abort_requested, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing => {
                 self.mutex.unlock();
                 return error.SessionBusy;
             },
@@ -3906,7 +3986,7 @@ pub const AgentSession = struct {
                     return error.StaleCompact;
                 return error.InvalidOperationId;
             },
-            .running, .abort_requested, .mutating, .checkpointing, .poisoned, .destroying => {
+            .running, .abort_requested, .shell, .shell_recording, .mutating, .checkpointing, .poisoned, .destroying => {
                 self.mutex.unlock();
                 return error.InvalidSessionState;
             },
@@ -3979,7 +4059,7 @@ pub const AgentSession = struct {
         }
         switch (self.state) {
             .idle => self.state = .mutating,
-            .running, .abort_requested, .compacting, .compact_finishing, .mutating, .checkpointing => {
+            .running, .abort_requested, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing => {
                 self.mutex.unlock();
                 return error.SessionBusy;
             },
@@ -4318,7 +4398,7 @@ pub const AgentSession = struct {
                 replacement.discard();
                 return error.InvalidSessionState;
             },
-            .idle, .running, .abort_requested, .compacting, .compact_finishing, .mutating, .checkpointing => {},
+            .idle, .running, .abort_requested, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing => {},
         }
         return replacement.publish();
     }
@@ -4332,7 +4412,7 @@ pub const AgentSession = struct {
         defer self.mutex.unlock();
         switch (self.state) {
             .poisoned, .destroying => return error.InvalidSessionState,
-            .idle, .running, .abort_requested, .compacting, .compact_finishing, .mutating, .checkpointing => {},
+            .idle, .running, .abort_requested, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing => {},
         }
     }
 
@@ -4366,7 +4446,7 @@ pub const AgentSession = struct {
             // before admission and right after a Run (`checkpointing`), and a
             // submission racing either edge must read as not-yet-admitted or as
             // too late — never as a third outcome.
-            .idle, .compacting, .compact_finishing, .mutating, .checkpointing => {
+            .idle, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing => {
                 const too_late = run_id != 0 and self.last_run_id == run_id;
                 return if (too_late) error.InputTooLate else error.StaleRun;
             },
@@ -4862,7 +4942,7 @@ pub const AgentSession = struct {
                 self.mutex.unlock();
                 return if (too_late) error.AbortTooLate else error.StaleRun;
             },
-            .compacting, .compact_finishing, .mutating, .checkpointing, .poisoned, .destroying => {
+            .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing, .poisoned, .destroying => {
                 self.mutex.unlock();
                 return error.InvalidSessionState;
             },
@@ -4879,7 +4959,7 @@ pub const AgentSession = struct {
         }
         switch (self.state) {
             .idle => {},
-            .running, .abort_requested, .compacting, .compact_finishing, .mutating, .checkpointing => {
+            .running, .abort_requested, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing => {
                 self.mutex.unlock();
                 return error.SessionBusy;
             },
@@ -4925,7 +5005,7 @@ pub const AgentSession = struct {
             return error.InvalidSessionState;
         switch (self.state) {
             .running, .abort_requested => {},
-            .idle, .compacting, .compact_finishing, .mutating, .checkpointing, .poisoned, .destroying => return error.InvalidSessionState,
+            .idle, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing, .poisoned, .destroying => return error.InvalidSessionState,
         }
         self.active_run_started = true;
     }
@@ -4945,7 +5025,7 @@ pub const AgentSession = struct {
             return error.InvalidSessionState;
         switch (self.state) {
             .running, .abort_requested => {},
-            .idle, .compacting, .compact_finishing, .mutating, .checkpointing, .poisoned, .destroying => return error.InvalidSessionState,
+            .idle, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing, .poisoned, .destroying => return error.InvalidSessionState,
         }
         const aborted = self.state == .abort_requested;
         if (self.callback_failed) {
@@ -5057,7 +5137,7 @@ pub const AgentSession = struct {
                 RunIdentity{ .session_id = self.session_id, .run_id = self.active_run_id }
             else
                 null,
-            .idle, .compacting, .compact_finishing, .mutating, .checkpointing, .poisoned, .destroying => null,
+            .idle, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing, .poisoned, .destroying => null,
         };
         if (identity == null and (self.state == .running or self.state == .abort_requested)) {
             if (!self.callback_failed) {
@@ -5600,13 +5680,13 @@ test "AgentSession refuses a credential update once poisoned or destroying, befo
     }
     // Every other state admits the update: it waits for no Run, compaction,
     // checkpoint export or mutation.
-    for ([_]State{ .running, .abort_requested, .compacting, .compact_finishing, .mutating, .checkpointing, .idle }) |state| {
+    for ([_]State{ .running, .abort_requested, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing, .idle }) |state| {
         self.mutex.lock();
         self.state = state;
         self.mutex.unlock();
         _ = try self.updateCredential("busy-state-key");
     }
-    try std.testing.expectEqual(@as(u64, 9), self.credential.currentGeneration());
+    try std.testing.expectEqual(@as(u64, 11), self.credential.currentGeneration());
 }
 
 test "AgentSession initializes per-session permission state" {
@@ -6863,6 +6943,262 @@ test "AgentSession keeps every activity busy until Run provider cancel returns" 
     try std.testing.expectEqual(@as(usize, 0), self.in_flight_provider_cancels);
     _ = try self.beginRun(2, sink_probe.sink());
     _ = self.finishRunLifecycle();
+}
+
+const SHELL_SLEEP_COMMAND = if (@import("builtin").os.tag == .windows) "Start-Sleep -Seconds 30" else "sleep 30";
+
+const ShellTestSession = struct {
+    tmp: std.testing.TmpDir,
+    runtime: *AgentRuntime,
+    session: *AgentSession,
+
+    fn init(self: *ShellTestSession) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const root_len = try self.tmp.dir.realPath(std.testing.io, &root_buffer);
+        self.runtime = try AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{ "Read", "Bash" } });
+        errdefer self.runtime.destroy() catch unreachable;
+        self.session = try self.runtime.createSession(.{
+            .provider_kind = .anthropic,
+            .api_key = "test-key",
+            .model = "test-model",
+            .workspace = .{ .root = root_buffer[0..root_len], .shell = .unrestricted },
+            .allowed_tools = &.{ "Read", "Bash" },
+        });
+    }
+
+    fn deinit(self: *ShellTestSession) void {
+        self.session.destroy() catch unreachable;
+        self.runtime.destroy() catch unreachable;
+        self.tmp.cleanup();
+    }
+};
+
+const ShellTestWorker = struct {
+    session: *AgentSession,
+    command: []const u8,
+    operation: AgentSession.ShellOperation,
+    record: ?AgentSession.ShellRecord = null,
+    failure: ?anyerror = null,
+
+    fn run(ctx: *@This()) void {
+        ctx.record = ctx.session.runShell(std.testing.allocator, ctx.command, ctx.operation) catch |err| {
+            ctx.failure = err;
+            return;
+        };
+    }
+
+    fn deinit(ctx: *@This()) void {
+        if (ctx.record) |record| std.testing.allocator.free(record.result_json);
+    }
+};
+
+fn waitForShellState(self: *AgentSession, wanted: State) void {
+    while (true) {
+        self.mutex.lock();
+        const state = self.state;
+        self.mutex.unlock();
+        if (state == wanted) return;
+        sync.sleepMs(2);
+    }
+}
+
+fn abortShellUntilDelivered(self: *AgentSession, operation_id: u64) !void {
+    while (true) {
+        self.abortShell(operation_id) catch |err| switch (err) {
+            error.NotAdmitted => {
+                sync.sleepMs(2);
+                continue;
+            },
+            else => return err,
+        };
+        return;
+    }
+}
+
+fn expectEveryActivityRefusedDuringShell(self: *AgentSession, fake: *CompactTestProvider) !void {
+    var sink_probe = SinkProbe{};
+    try std.testing.expectError(error.SessionBusy, self.beginRun(1, sink_probe.sink()));
+    try std.testing.expectError(error.SessionBusy, self.compactUsingProvider(1, .{}, fake.provider()));
+    try std.testing.expectError(error.SessionBusy, self.setGoal("goal while a shell runs", null));
+    try std.testing.expectError(error.SessionBusy, self.updateGoal(.{}));
+    try std.testing.expectError(error.SessionBusy, self.clearGoal());
+    try std.testing.expectError(error.SessionBusy, self.setRoute(.{ .provider_kind = .anthropic, .api_key = "route-key", .model = "route-model" }));
+    try std.testing.expectError(error.SessionBusy, self.rewindToUserMessage(conversation_mod.MessagePosition.fromIndex(0)));
+    try std.testing.expectError(error.SessionBusy, self.rollbackForRetry());
+    try std.testing.expectError(error.SessionBusy, self.snapshotCommitted());
+    try std.testing.expectError(error.SessionBusy, self.snapshotCommittedForRunMeasurement());
+    try std.testing.expectError(error.SessionBusy, self.runShell(std.testing.allocator, "true", .{ .id = 99 }));
+    try std.testing.expectError(error.SessionBusy, self.runShell(std.testing.allocator, "true", .unaddressed));
+    try std.testing.expectError(error.SessionBusy, self.destroy());
+    try std.testing.expectError(error.InvalidSessionState, self.abort(1, .user_interrupt));
+    try std.testing.expectError(error.InvalidSessionState, self.abortCompact(1));
+}
+
+fn expectEveryActivityAdmittedAfterShell(self: *AgentSession, fake: *CompactTestProvider) !void {
+    var sink_probe = SinkProbe{};
+    _ = try self.beginRun(1, sink_probe.sink());
+    _ = self.finishRunLifecycle();
+    _ = try self.compactUsingProvider(1, .{}, fake.provider());
+    try self.setGoal("goal after the shell", null);
+    try self.updateGoal(.{});
+    try self.clearGoal();
+    try self.setRoute(.{ .provider_kind = .anthropic, .api_key = "route-key", .model = "route-model" });
+    try self.rollbackForRetry();
+    try self.rewindToUserMessage(conversation_mod.MessagePosition.fromIndex(0));
+    var lease = try self.snapshotCommitted();
+    lease.deinit();
+    var measured = try self.snapshotCommittedForRunMeasurement();
+    measured.deinit();
+}
+
+test "AgentSession abortShell stops the running command addressed by its operation id" {
+    var host: ShellTestSession = undefined;
+    try host.init();
+    defer host.deinit();
+    const self = host.session;
+    try std.testing.expectError(error.NotAdmitted, self.abortShell(1));
+    try std.testing.expectError(error.InvalidOperationId, self.abortShell(0));
+
+    var worker = ShellTestWorker{ .session = self, .command = SHELL_SLEEP_COMMAND, .operation = .{ .id = 1 } };
+    defer worker.deinit();
+    const started = @import("metacodes-base").util.time.nowMs();
+    const thread = try std.Thread.spawn(.{}, ShellTestWorker.run, .{&worker});
+    try abortShellUntilDelivered(self, 1);
+    try self.abortShell(1);
+    thread.join();
+    const elapsed = @import("metacodes-base").util.time.nowMs() - started;
+
+    try std.testing.expect(worker.failure == null);
+    try std.testing.expect(elapsed < 5000);
+    const record = worker.record.?;
+    try std.testing.expectEqual(AgentSession.ShellOutcome.interrupted, record.outcome);
+    try std.testing.expectEqualStrings(AgentSession.SHELL_INTERRUPTED_RESULT, record.result_json);
+    try std.testing.expectEqual(@as(usize, 0), record.message_count_before);
+    try std.testing.expectEqual(@as(usize, 1), self.conversation.len());
+    try std.testing.expectEqualStrings(
+        AgentSession.SHELL_RECORD_PREFIX ++ SHELL_SLEEP_COMMAND ++ "\n" ++ AgentSession.SHELL_INTERRUPTED_RESULT,
+        self.conversation.messages.items[0].blocks[0].text,
+    );
+    try std.testing.expectEqual(State.idle, self.state);
+    try std.testing.expectEqual(@as(u64, 0), self.active_shell_id);
+
+    try std.testing.expectError(error.AbortTooLate, self.abortShell(1));
+    try std.testing.expectError(error.NotAdmitted, self.abortShell(2));
+    try std.testing.expectError(error.StaleOperation, self.runShell(std.testing.allocator, "true", .{ .id = 1 }));
+    try std.testing.expectEqual(@as(u64, 1), self.last_admitted_shell_id);
+    try std.testing.expectEqual(@as(usize, 1), self.conversation.len());
+    try std.testing.expectEqual(State.idle, self.state);
+
+    const unaddressed = try self.runShell(std.testing.allocator, "echo unaddressed", .unaddressed);
+    defer std.testing.allocator.free(unaddressed.result_json);
+    try std.testing.expectEqual(AgentSession.ShellOutcome.completed, unaddressed.outcome);
+    try std.testing.expect(std.mem.indexOf(u8, unaddressed.result_json, "unaddressed") != null);
+    try std.testing.expectEqual(@as(u64, 1), self.last_admitted_shell_id);
+    try std.testing.expectError(error.AbortTooLate, self.abortShell(1));
+
+    const completed = try self.runShell(std.testing.allocator, "echo done", .{ .id = 2 });
+    defer std.testing.allocator.free(completed.result_json);
+    try std.testing.expectEqual(AgentSession.ShellOutcome.completed, completed.outcome);
+    try std.testing.expectError(error.AbortTooLate, self.abortShell(2));
+    try std.testing.expectEqual(@as(usize, 3), self.conversation.len());
+}
+
+test "AgentSession admits no shell command until a borrowed provider cancel returns" {
+    var host: ShellTestSession = undefined;
+    try host.init();
+    defer host.deinit();
+    const self = host.session;
+    var sink_probe = SinkProbe{};
+    _ = try self.beginRun(1, sink_probe.sink());
+    var fake = CompactTestProvider{ .block_cancel = true };
+    const AbortWorker = struct {
+        session: *AgentSession,
+        provider: provider_mod.Provider,
+        failure: ?anyerror = null,
+
+        fn run(ctx: *@This()) void {
+            ctx.session.abortUsingProvider(1, .user_interrupt, ctx.provider) catch |err| {
+                ctx.failure = err;
+            };
+        }
+    };
+    var abort_worker = AbortWorker{ .session = self, .provider = fake.provider() };
+    const abort_thread = try std.Thread.spawn(.{}, AbortWorker.run, .{&abort_worker});
+    while (!fake.cancel_started.load(.acquire)) std.Thread.yield() catch {};
+    _ = self.finishRunLifecycle();
+    try std.testing.expectEqual(@as(usize, 1), self.in_flight_provider_cancels);
+
+    try std.testing.expectError(error.SessionBusy, self.runShell(std.testing.allocator, "echo early", .{ .id = 1 }));
+    try std.testing.expectEqual(@as(u64, 0), self.last_admitted_shell_id);
+    try std.testing.expectEqual(State.idle, self.state);
+    try std.testing.expectError(error.NotAdmitted, self.abortShell(1));
+
+    fake.release_cancel.store(true, .release);
+    abort_thread.join();
+    self.awaitProviderCancelsDrained();
+    try std.testing.expect(abort_worker.failure == null);
+    const admitted = try self.runShell(std.testing.allocator, "echo admitted", .{ .id = 1 });
+    defer std.testing.allocator.free(admitted.result_json);
+    try std.testing.expectEqual(AgentSession.ShellOutcome.completed, admitted.outcome);
+    try std.testing.expectEqual(@as(u64, 1), self.last_admitted_shell_id);
+}
+
+test "AgentSession refuses every other activity while a shell command runs and admits them after it" {
+    var host: ShellTestSession = undefined;
+    try host.init();
+    defer host.deinit();
+    const self = host.session;
+    try self.conversation.appendText(.user, "earlier question");
+    var fake = CompactTestProvider{};
+
+    var worker = ShellTestWorker{ .session = self, .command = SHELL_SLEEP_COMMAND, .operation = .{ .id = 1 } };
+    defer worker.deinit();
+    const thread = try std.Thread.spawn(.{}, ShellTestWorker.run, .{&worker});
+    waitForShellState(self, .shell);
+    try expectEveryActivityRefusedDuringShell(self, &fake);
+    try std.testing.expectEqual(@as(u64, 1), self.last_admitted_shell_id);
+    try self.abortShell(1);
+    thread.join();
+    try std.testing.expect(worker.failure == null);
+    try std.testing.expectEqual(AgentSession.ShellOutcome.interrupted, worker.record.?.outcome);
+    try expectEveryActivityAdmittedAfterShell(self, &fake);
+}
+
+test "AgentSession answers a shell abort as too late and refuses every other activity while the record is written" {
+    var host: ShellTestSession = undefined;
+    try host.init();
+    defer host.deinit();
+    const self = host.session;
+    try self.conversation.appendText(.user, "earlier question");
+    var fake = CompactTestProvider{};
+
+    self.mutex.lock();
+    self.state = .shell_recording;
+    self.active_shell_id = 0;
+    self.last_admitted_shell_id = 1;
+    self.mutex.unlock();
+    try expectEveryActivityRefusedDuringShell(self, &fake);
+    try std.testing.expectError(error.AbortTooLate, self.abortShell(1));
+    try std.testing.expectError(error.NotAdmitted, self.abortShell(2));
+    try std.testing.expectError(error.InvalidOperationId, self.abortShell(0));
+    self.mutex.lock();
+    self.state = .idle;
+    self.mutex.unlock();
+    try expectEveryActivityAdmittedAfterShell(self, &fake);
+
+    for ([_]State{ .poisoned, .destroying }) |terminal| {
+        self.mutex.lock();
+        self.state = terminal;
+        self.mutex.unlock();
+        try std.testing.expectError(error.InvalidSessionState, self.abortShell(1));
+        try std.testing.expectError(error.InvalidSessionState, self.runShell(std.testing.allocator, "true", .{ .id = 2 }));
+        try std.testing.expectEqual(@as(u64, 1), self.last_admitted_shell_id);
+    }
+    self.mutex.lock();
+    self.state = .idle;
+    self.mutex.unlock();
 }
 
 test "AgentSession enforces one active Run and monotonic nonzero run ids" {

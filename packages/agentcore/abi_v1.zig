@@ -10131,6 +10131,32 @@ fn sessionAbortCompact(
     return wire.STATUS_OK;
 }
 
+fn sessionAbortShell(
+    handle: ?*wire.SessionHandle,
+    operation_id: u64,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    emptyError(out_error);
+    const self = sessionFrom(handle orelse
+        return fail(wire.STATUS_INVALID_ARGUMENT, "session is required", out_error));
+    if (operation_id == 0)
+        return fail(wire.STATUS_INVALID_ARGUMENT, "operation_id must be nonzero", out_error);
+    const runtime = self.runtime orelse
+        return fail(wire.STATUS_INVALID_STATE, "Session has no owning Runtime", out_error);
+    var runtime_call = runtime.catalogs.enterCall() catch |err|
+        return failError(catalogLifecycleStatus(err), err, out_error);
+    defer runtime_call.deinit();
+    if (self.facade_poisoned.load(.acquire))
+        return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
+    self.core_session.abortShell(operation_id) catch |err| return switch (err) {
+        error.InvalidOperationId => fail(wire.STATUS_INVALID_ARGUMENT, "operation_id must be nonzero", out_error),
+        error.AbortTooLate => fail(wire.STATUS_TOO_LATE, "the shell command with this operation_id has already returned", out_error),
+        error.NotAdmitted => fail(wire.STATUS_INVALID_STATE, "no shell command with this operation_id has started", out_error),
+        error.InvalidSessionState => fail(wire.STATUS_INVALID_STATE, "the session can no longer be used", out_error),
+    };
+    return wire.STATUS_OK;
+}
+
 fn sessionExportCheckpoint(
     handle: ?*wire.SessionHandle,
     config_ptr: ?*const wire.CheckpointExportConfigV1,
@@ -10222,12 +10248,14 @@ const session_api_v1 = wire.SessionApiV1{
     .update_credential = sessionUpdateCredential,
     .run_shell = SessionJsonCall(sessionRunShell).run,
     .request_background = sessionRequestBackground,
+    .abort_shell = sessionAbortShell,
 };
 
 const legacy_session_api_v1 = blk: {
     var value = session_api_v1;
     value.struct_size = @offsetOf(wire.SessionApiV1, "run_input_constrained");
     value.run_input_constrained = null;
+    value.abort_shell = null;
     break :blk value;
 };
 
@@ -11218,8 +11246,10 @@ test "ABI discovery is versioned" {
     try std.testing.expectEqual(@as(u32, 32), api.kg.?.struct_size);
     try std.testing.expectEqual(@as(u32, 72), api.session.?.struct_size);
     const extended: *const wire.ApiV1 = @ptrCast(@alignCast(metask_agentcore_get_api(wire.ABI_V1_EXTENSIONS).?));
-    try std.testing.expectEqual(@as(u32, 80), extended.session.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 88), extended.session.?.struct_size);
     try std.testing.expect(extended.session.?.run_input_constrained != null);
+    try std.testing.expect(extended.session.?.abort_shell != null);
+    try std.testing.expect(api.session.?.abort_shell == null);
     try std.testing.expect(api.session.?.update_credential != null);
     try std.testing.expect(api.runtime != null);
     try std.testing.expect(api.session != null);

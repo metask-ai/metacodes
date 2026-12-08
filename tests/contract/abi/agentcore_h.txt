@@ -1,4 +1,4 @@
-agentcore.h sha256 4e08985d0052e5562043a079bb24bd4c4e629c55fdbb76e1d1cc4e44e2fe6bb5
+agentcore.h sha256 52bed82427d6cfa14d4cac56ba143227fdb458a4bcb8ff0c5fdf35f0e9d39652
 
 opaque metask_agentcore_runtime
 
@@ -627,6 +627,8 @@ typedef metask_agentcore_session_json_request_fn_v1 = ?*const fn (?*metask_agent
 
 typedef metask_agentcore_session_request_background_fn_v1 = ?*const fn (?*metask_agentcore_session, u64, [*c]metask_agentcore_owned_bytes_v1) u32
 
+typedef metask_agentcore_session_abort_shell_fn_v1 = ?*const fn (?*metask_agentcore_session, u64, [*c]metask_agentcore_owned_bytes_v1) u32
+
 typedef metask_agentcore_mcp_begin_login_fn_v1 = ?*const fn (?*metask_agentcore_runtime, metask_agentcore_bytes_view_v1, [*c]?*metask_agentcore_mcp_login, [*c]metask_agentcore_owned_bytes_v1) u32
 
 typedef metask_agentcore_mcp_poll_login_fn_v1 = ?*const fn (?*metask_agentcore_mcp_login, [*c]metask_agentcore_owned_bytes_v1, [*c]metask_agentcore_owned_bytes_v1) u32
@@ -673,7 +675,7 @@ struct metask_agentcore_run_constraints_v1 size 72 align 8
 
 typedef metask_agentcore_session_run_input_constrained_fn_v1 = ?*const fn (?*metask_agentcore_session, u64, [*c]const metask_agentcore_run_input_v1, [*c]const metask_agentcore_run_options_v1, [*c]const metask_agentcore_run_constraints_v1, [*c]metask_agentcore_run_result_v1, [*c]metask_agentcore_owned_bytes_v1) u32
 
-struct metask_agentcore_session_api_v1 size 80 align 8
+struct metask_agentcore_session_api_v1 size 88 align 8
      0   4 struct_size: u32
      4   4 reserved0: u32
      8   8 create: metask_agentcore_session_create_fn_v1
@@ -685,6 +687,7 @@ struct metask_agentcore_session_api_v1 size 80 align 8
     56   8 run_shell: metask_agentcore_session_json_request_fn_v1
     64   8 request_background: metask_agentcore_session_abort_compact_fn_v1
     72   8 run_input_constrained: metask_agentcore_session_run_input_constrained_fn_v1
+    80   8 abort_shell: metask_agentcore_session_abort_compact_fn_v1
 
 struct metask_agentcore_session_control_api_v1 size 168 align 8
      0   4 struct_size: u32

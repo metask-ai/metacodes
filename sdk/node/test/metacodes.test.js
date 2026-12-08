@@ -443,6 +443,18 @@ test('a second concurrent run on one session is refused', { skip }, async (t) =>
   assert.equal((await first).text, 'first');
 });
 
+test('each optional Session tail is read at its own end offset', { skip }, async (t) => {
+  const provider = await withProvider(t, []);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const tails = (size, abortShell) => session._native.sessionTableTails(size, abortShell);
+  assert.deepEqual(tails(72, true), { runInputConstrained: false, abortShell: false });
+  assert.deepEqual(tails(80, true), { runInputConstrained: true, abortShell: false });
+  assert.deepEqual(tails(88, true), { runInputConstrained: true, abortShell: true });
+  assert.deepEqual(tails(88, false), { runInputConstrained: true, abortShell: false });
+  assert.throws(() => session.abortShell(9), (error) => error.code === 'INVALID_STATE');
+  assert.throws(() => session.abortShell(0), (error) => error.code === 'INVALID_ARGUMENT');
+});
+
 test('two sessions run concurrently', { skip }, async (t) => {
   const provider = await withProvider(t, [['text', 'same'], ['text', 'same']]);
   const runtime = new metacodes.Runtime({ tools: [] });

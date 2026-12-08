@@ -1684,6 +1684,11 @@ pub const SessionRequestBackgroundFnV1 = *const fn (
     run_id: u64,
     out_diagnostic: ?*OwnedBytesV1,
 ) callconv(.c) u32;
+pub const SessionAbortShellFnV1 = *const fn (
+    session: ?*SessionHandle,
+    operation_id: u64,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
 pub const McpBeginLoginFnV1 = *const fn (
     runtime: ?*RuntimeHandle,
     request_json: BytesViewV1,
@@ -1739,6 +1744,7 @@ pub const SessionApiV1 = extern struct {
     run_shell: ?SessionJsonRequestFnV1,
     request_background: ?SessionRequestBackgroundFnV1,
     run_input_constrained: ?SessionRunInputConstrainedFnV1 = null,
+    abort_shell: ?SessionAbortShellFnV1 = null,
 };
 
 pub const REQUEST_GATE_DENY: u32 = 0;
@@ -1999,8 +2005,9 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(RuntimeApiV1));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(RuntimeApiV1, "lock_process_spawn"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(RuntimeApiV1, "unlock_process_spawn"));
-    try std.testing.expectEqual(@as(usize, 80), @sizeOf(SessionApiV1));
+    try std.testing.expectEqual(@as(usize, 88), @sizeOf(SessionApiV1));
     try std.testing.expectEqual(@as(usize, 72), @offsetOf(SessionApiV1, "run_input_constrained"));
+    try std.testing.expectEqual(@as(usize, 80), @offsetOf(SessionApiV1, "abort_shell"));
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(RunConstraintsV1));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(RequestBoundV1));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(RunConstraintsV1, "on_request"));

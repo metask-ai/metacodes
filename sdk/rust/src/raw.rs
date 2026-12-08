@@ -2615,6 +2615,13 @@ pub type metask_agentcore_session_request_background_fn_v1 = ::std::option::Opti
         arg3: *mut metask_agentcore_owned_bytes_v1,
     ) -> u32,
 >;
+pub type metask_agentcore_session_abort_shell_fn_v1 = ::std::option::Option<
+    unsafe extern "C" fn(
+        arg1: *mut metask_agentcore_session,
+        arg2: u64,
+        arg3: *mut metask_agentcore_owned_bytes_v1,
+    ) -> u32,
+>;
 pub type metask_agentcore_mcp_begin_login_fn_v1 = ::std::option::Option<
     unsafe extern "C" fn(
         arg1: *mut metask_agentcore_runtime,
@@ -2779,11 +2786,12 @@ pub struct metask_agentcore_session_api_v1 {
     pub run_shell: metask_agentcore_session_json_request_fn_v1,
     pub request_background: metask_agentcore_session_request_background_fn_v1,
     pub run_input_constrained: metask_agentcore_session_run_input_constrained_fn_v1,
+    pub abort_shell: metask_agentcore_session_abort_shell_fn_v1,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of metask_agentcore_session_api_v1"]
-        [::std::mem::size_of::<metask_agentcore_session_api_v1>() - 80usize];
+        [::std::mem::size_of::<metask_agentcore_session_api_v1>() - 88usize];
     ["Alignment of metask_agentcore_session_api_v1"]
         [::std::mem::align_of::<metask_agentcore_session_api_v1>() - 8usize];
     ["Offset of field: metask_agentcore_session_api_v1::struct_size"]
@@ -2808,6 +2816,8 @@ const _: () = {
         [::std::mem::offset_of!(metask_agentcore_session_api_v1, request_background) - 64usize];
     ["Offset of field: metask_agentcore_session_api_v1::run_input_constrained"]
         [::std::mem::offset_of!(metask_agentcore_session_api_v1, run_input_constrained) - 72usize];
+    ["Offset of field: metask_agentcore_session_api_v1::abort_shell"]
+        [::std::mem::offset_of!(metask_agentcore_session_api_v1, abort_shell) - 80usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

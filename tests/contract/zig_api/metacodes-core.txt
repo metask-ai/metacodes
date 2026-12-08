@@ -893,6 +893,7 @@ metacodes-core.agent_session.AgentSession.swarm: ?swarm_context.SwarmContext = n
 metacodes-core.agent_session.AgentSession.swarm_self_name: ?[]u8 = null
 metacodes-core.agent_session.AgentSession.abort_signal: AbortSignal
 metacodes-core.agent_session.AgentSession.compact_abort_signal: AbortSignal
+metacodes-core.agent_session.AgentSession.shell_abort_signal: AbortSignal
 metacodes-core.agent_session.AgentSession.active_sink: ?EventSink = null
 metacodes-core.agent_session.AgentSession.session_event_sink: ?SessionEventSink = null
 metacodes-core.agent_session.AgentSession.host_pending_input: ?HostPendingInputProbe = null
@@ -916,6 +917,8 @@ metacodes-core.agent_session.AgentSession.permission_heirs_gone: sync.Condition 
 metacodes-core.agent_session.AgentSession.permission_lender: ?*AgentSession = null
 metacodes-core.agent_session.AgentSession.last_admitted_compact_id: u64 = 0
 metacodes-core.agent_session.AgentSession.last_terminal_compact_id: u64 = 0
+metacodes-core.agent_session.AgentSession.active_shell_id: u64 = 0
+metacodes-core.agent_session.AgentSession.last_admitted_shell_id: u64 = 0
 metacodes-core.agent_session.AgentSession.callback_failed: bool = false
 metacodes-core.agent_session.AgentSession.makeDetachedProvider: fn makeDetachedProvider(self: *AgentSession) !provider_factory.OwnedProvider
 metacodes-core.agent_session.AgentSession.create: fn create(runtime: *AgentRuntime, config: SessionConfig) !*AgentSession
@@ -981,11 +984,21 @@ metacodes-core.agent_session.AgentSession.updateGoal: fn updateGoal(self: *Agent
 metacodes-core.agent_session.AgentSession.clearGoal: fn clearGoal(self: *AgentSession) error{ SessionBusy, InvalidSessionState }!void
 metacodes-core.agent_session.AgentSession.RewindMutationError: const = conversation_mod.RewindError || error{ SessionBusy, InvalidSessionState }
 metacodes-core.agent_session.AgentSession.SHELL_RECORD_PREFIX: const = "[shell] $ "
-metacodes-core.agent_session.AgentSession.ShellError: const = error{ OutOfMemory, SessionBusy, InvalidSessionState, ShellUnavailable, EmptyCommand, ShellFailed }
+metacodes-core.agent_session.AgentSession.SHELL_INTERRUPTED_RESULT: const = "{\"interrupted\":true}"
+metacodes-core.agent_session.AgentSession.ShellError: const = error{ OutOfMemory, SessionBusy, InvalidSessionState, StaleOperation, ShellUnavailable, EmptyCommand, ShellFailed }
+metacodes-core.agent_session.AgentSession.AbortShellError: const = error{ InvalidOperationId, AbortTooLate, NotAdmitted, InvalidSessionState }
+metacodes-core.agent_session.AgentSession.ShellOperation: union(enum)
+metacodes-core.agent_session.AgentSession.ShellOperation.unaddressed
+metacodes-core.agent_session.AgentSession.ShellOperation.id: u64
+metacodes-core.agent_session.AgentSession.ShellOutcome: enum
+metacodes-core.agent_session.AgentSession.ShellOutcome.completed
+metacodes-core.agent_session.AgentSession.ShellOutcome.interrupted
 metacodes-core.agent_session.AgentSession.ShellRecord: struct
 metacodes-core.agent_session.AgentSession.ShellRecord.result_json: []u8
 metacodes-core.agent_session.AgentSession.ShellRecord.message_count_before: usize
-metacodes-core.agent_session.AgentSession.runShell: fn runShell(self: *AgentSession, allocator: std.mem.Allocator, command: []const u8) ShellError!ShellRecord
+metacodes-core.agent_session.AgentSession.ShellRecord.outcome: ShellOutcome
+metacodes-core.agent_session.AgentSession.runShell: fn runShell(self: *AgentSession, allocator: std.mem.Allocator, command: []const u8, operation: ShellOperation) ShellError!ShellRecord
+metacodes-core.agent_session.AgentSession.abortShell: fn abortShell(self: *AgentSession, operation_id: u64) AbortShellError!void
 metacodes-core.agent_session.AgentSession.RetryRollbackError: const = error{ SessionBusy, InvalidSessionState, NoUserMessage }
 metacodes-core.agent_session.AgentSession.rollbackForRetry: fn rollbackForRetry(self: *AgentSession) RetryRollbackError!void
 metacodes-core.agent_session.AgentSession.discardShellRecord: fn discardShellRecord(self: *AgentSession, record: ShellRecord) RewindMutationError!void

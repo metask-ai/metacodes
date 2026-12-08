@@ -1356,6 +1356,8 @@ typedef uint32_t (*metask_agentcore_session_json_request_fn_v1)(
     metask_agentcore_owned_bytes_v1 *, metask_agentcore_owned_bytes_v1 *);
 typedef uint32_t (*metask_agentcore_session_request_background_fn_v1)(
     metask_agentcore_session *, uint64_t, metask_agentcore_owned_bytes_v1 *);
+typedef uint32_t (*metask_agentcore_session_abort_shell_fn_v1)(
+    metask_agentcore_session *, uint64_t, metask_agentcore_owned_bytes_v1 *);
 typedef uint32_t (*metask_agentcore_mcp_begin_login_fn_v1)(
     metask_agentcore_runtime *, metask_agentcore_bytes_view_v1,
     metask_agentcore_mcp_login **, metask_agentcore_owned_bytes_v1 *);
@@ -1426,6 +1428,7 @@ typedef struct metask_agentcore_session_api_v1 {
     metask_agentcore_session_json_request_fn_v1 run_shell;
     metask_agentcore_session_request_background_fn_v1 request_background;
     metask_agentcore_session_run_input_constrained_fn_v1 run_input_constrained;
+    metask_agentcore_session_abort_shell_fn_v1 abort_shell;
 } metask_agentcore_session_api_v1;
 
 typedef struct metask_agentcore_session_control_api_v1 {
@@ -1930,10 +1933,11 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_restore_config_v1, 64);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_restore_config_v1, run_control_flags, 32);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_restore_config_v1, reserved, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_runtime_api_v1, 40);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_api_v1, 80);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_api_v1, 88);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_run_constraints_v1, 72);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_request_bound_v1, 24);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_api_v1, run_input_constrained, 72);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_api_v1, abort_shell, 80);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_constraints_v1, on_request, 32);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_control_api_v1, 168);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, export_state, 152);

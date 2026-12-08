@@ -654,9 +654,11 @@ pub fn main(init: std.process.Init) !void {
     if (api.raw.abi_revision != wire.ABI_REVISION) return error.UnexpectedRevision;
     const legacy = try sdk.Api.validate(sdk.metask_agentcore_get_api(wire.ABI_VERSION_V1));
     if (legacy.raw.session.?.struct_size != 72 or legacy.raw.session_control.?.struct_size != 144 or
-        legacy.session().runInputConstrained() != null or legacy.sessionControl().initialize() != null or
+        legacy.session().runInputConstrained() != null or legacy.session().abortShell() != null or
+        legacy.sessionControl().initialize() != null or
         legacy.sessionControl().exportState() != null) return error.UnexpectedLegacySurface;
-    if (api.session().runInputConstrained() == null or api.sessionControl().initialize() == null or api.sessionControl().exportState() == null)
+    if (api.raw.session.?.struct_size != 88 or api.session().runInputConstrained() == null or api.session().abortShell() == null or
+        api.sessionControl().initialize() == null or api.sessionControl().exportState() == null)
         return error.MissingExtensions;
     if (sdk.metask_agentcore_get_api(2) != null) return error.UnexpectedAbi;
     try verifyRevisionMismatchRejection(api);

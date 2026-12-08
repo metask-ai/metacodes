@@ -80,6 +80,11 @@ boundary. It preserves the old RunOptions/callback layouts and Session state.
 See [Per-Run constraints](AGENTCORE_BINARY_ABI.md#per-run-constraints-revision-32)
 for inheritance, background ownership and the four SDK adapters.
 
+A running `run_shell` that carries `"operation_id"` is stopped by the second
+optional Session table tail, `abort_shell` at offset 80 of the 88-byte
+extension table; the `run_shell` result then carries `"interrupted":true`.
+See [Shell abort](AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).
+
 ## Compatibility matrix
 
 | Interface | Entry point | Status | Compatibility rule |

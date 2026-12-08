@@ -3609,14 +3609,21 @@ test "L2 SDK rejects API tables that violate rigid v1 discovery" {
         root.runtime = &child;
         try std.testing.expectError(error.UnsupportedAbi, sdk.Api.validate(&root));
     }
+    const extensions: *const wire.ApiV1 = @ptrCast(@alignCast(abi.metask_agentcore_get_api(wire.ABI_V1_EXTENSIONS) orelse return error.MissingApi));
+    try std.testing.expectEqual(@as(u32, 88), extensions.session.?.struct_size);
     inline for (std.meta.fields(wire.SessionApiV1)[2..]) |field| {
-        var child = actual.session.?.*;
+        var child = extensions.session.?.*;
         @field(child, field.name) = null;
-        var root = actual.*;
+        var root = extensions.*;
         root.session = &child;
         if (comptime std.mem.eql(u8, field.name, "run_input_constrained")) {
             const compatible = try sdk.Api.validate(&root);
             try std.testing.expect(compatible.session().runInputConstrained() == null);
+            try std.testing.expect(compatible.session().abortShell() != null);
+        } else if (comptime std.mem.eql(u8, field.name, "abort_shell")) {
+            const compatible = try sdk.Api.validate(&root);
+            try std.testing.expect(compatible.session().abortShell() == null);
+            try std.testing.expect(compatible.session().runInputConstrained() != null);
         } else {
             try std.testing.expectError(error.UnsupportedAbi, sdk.Api.validate(&root));
         }
@@ -22786,6 +22793,234 @@ test "L2 run_shell: an idle Session runs the command in its workspace, records i
     try bare.init(&fixture, url, fixture.settings.root, &.{}, null, &callbacks, null);
     defer bare.deinit();
     _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, session_api.runShell(), bare.session, "{\"command\":\"true\"}"), wire.STATUS_INVALID_STATE, "shell_unavailable");
+}
+
+const ABI_SHELL_SLEEP = if (@import("builtin").os.tag == .windows)
+    "Set-Content -Path started -Value $PID; Start-Sleep -Seconds 30"
+else
+    "echo $$ > started; exec sleep 30";
+
+const AbiShellWorker = struct {
+    fixture: *AuthFixture,
+    session: ?*wire.SessionHandle,
+    request: []const u8,
+    answer: ?ProviderAnswer = null,
+    failure: ?anyerror = null,
+    finished_ms: i64 = 0,
+
+    fn run(self: *@This()) void {
+        self.answer = sessionJson(self.fixture, self.fixture.api.session().runShell(), self.session, self.request) catch |err| {
+            self.failure = err;
+            return;
+        };
+        self.finished_ms = core.util_time.nowMs();
+    }
+};
+
+fn abiAbortShell(fixture: *AuthFixture, session: ?*wire.SessionHandle, operation_id: u64) !u32 {
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    const call = fixture.api.session().abortShell() orelse return error.MissingApi;
+    const code = call(session, operation_id, &diagnostic);
+    if (code != wire.STATUS_OK) try std.testing.expect(diagnostic.len > 0);
+    return code;
+}
+
+fn waitForFile(path: [:0]const u8) !void {
+    const deadline = core.util_time.nowMs() + 10_000;
+    while (!pfs.exists(path.ptr) and core.util_time.nowMs() < deadline) core.util_time.sleepMs(10);
+    try std.testing.expect(pfs.exists(path.ptr));
+}
+
+test "L2 abort_shell: a run_shell addressed by operation_id stops at once with an interrupted record, and the Session stays usable" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try abiAbortShell(&fixture, host.session, 0));
+    try std.testing.expectEqual(wire.STATUS_INVALID_STATE, try abiAbortShell(&fixture, host.session, 7));
+
+    const request = try std.json.Stringify.valueAlloc(a, .{ .command = ABI_SHELL_SLEEP, .operation_id = @as(u64, 1) }, .{});
+    var worker = AbiShellWorker{ .fixture = &fixture, .session = host.session, .request = request };
+    const started_ms = core.util_time.nowMs();
+    const thread = try std.Thread.spawn(.{}, AbiShellWorker.run, .{&worker});
+    const marker = try a.dupeZ(u8, try std.fs.path.join(a, &.{ fixture.settings.root, "started" }));
+    waitForFile(marker) catch |err| {
+        while (try abiAbortShell(&fixture, host.session, 1) != wire.STATUS_OK) core.util_time.sleepMs(10);
+        thread.join();
+        return err;
+    };
+
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    try std.testing.expectEqual(wire.STATUS_BUSY, fixture.api.session().destroy()(host.session, &diagnostic));
+    fixture.api.bufferRelease()(&diagnostic);
+    var limits = publicCheckpointLimits();
+    var checkpoint = PublicCheckpointBuffer{};
+    defer checkpoint.deinit();
+    var sink = checkpoint.sink();
+    var export_config = std.mem.zeroes(wire.CheckpointExportConfigV1);
+    export_config.struct_size = @sizeOf(wire.CheckpointExportConfigV1);
+    export_config.limits = &limits;
+    export_config.sink = &sink;
+    var export_result = std.mem.zeroes(wire.CheckpointExportResultV1);
+    for ([_]wire.SessionExportCheckpointFnV1{ fixture.api.sessionControl().exportCheckpoint(), fixture.api.sessionControl().exportState().? }) |export_call| {
+        try std.testing.expectEqual(wire.STATUS_BUSY, export_call(host.session, &export_config, &export_result, &diagnostic));
+        fixture.api.bufferRelease()(&diagnostic);
+    }
+    try std.testing.expectEqual(@as(usize, 0), checkpoint.bytes.items.len);
+
+    while (true) {
+        const code = try abiAbortShell(&fixture, host.session, 1);
+        if (code == wire.STATUS_OK) break;
+        try std.testing.expectEqual(wire.STATUS_INVALID_STATE, code);
+        core.util_time.sleepMs(5);
+    }
+    try std.testing.expectEqual(wire.STATUS_OK, try abiAbortShell(&fixture, host.session, 1));
+    thread.join();
+    try std.testing.expect(worker.failure == null);
+    try std.testing.expect(worker.finished_ms - started_ms < 5000);
+
+    const ran = try expectProviderOk(&fixture, worker.answer.?);
+    try expectFixtureShape(&fixture, ran, "session_run_shell_interrupted");
+    try std.testing.expect(ran.get("interrupted").?.bool);
+    try std.testing.expectEqualStrings("{\"interrupted\":true}", ran.get("result").?.string);
+    try std.testing.expectEqual(@as(i64, 1), ran.get("message_position").?.integer);
+    const description = try host.describe();
+    try std.testing.expectEqual(@as(i64, 1), description.get("conversation").?.object.get("message_count").?.integer);
+
+    if (@import("builtin").os.tag != .windows) {
+        const pid_text = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, marker, a, .limited(64));
+        const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, pid_text, " \r\n"), 10);
+        const deadline = core.util_time.nowMs() + 2000;
+        while (true) {
+            std.posix.kill(pid, @enumFromInt(0)) catch |err| {
+                try std.testing.expectEqual(error.ProcessNotFound, err);
+                break;
+            };
+            try std.testing.expect(core.util_time.nowMs() < deadline);
+            core.util_time.sleepMs(10);
+        }
+    }
+
+    try std.testing.expectEqual(wire.STATUS_TOO_LATE, try abiAbortShell(&fixture, host.session, 1));
+    try std.testing.expectEqual(wire.STATUS_INVALID_STATE, try abiAbortShell(&fixture, host.session, 7));
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try abiAbortShell(&fixture, host.session, 0));
+    const session_api = fixture.api.session();
+    _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, session_api.runShell(), host.session, "{\"command\":\"echo zero\",\"operation_id\":0}"), wire.STATUS_INVALID_ARGUMENT, "invalid_operation_id");
+    _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, session_api.runShell(), host.session, "{\"command\":\"echo stale\",\"operation_id\":1}"), wire.STATUS_INVALID_ARGUMENT, "stale_operation_id");
+    try std.testing.expectEqual(@as(i64, 1), (try host.describe()).get("conversation").?.object.get("message_count").?.integer);
+
+    const next = try expectProviderOk(&fixture, try sessionJson(&fixture, session_api.runShell(), host.session, "{\"command\":\"echo next\",\"operation_id\":2}"));
+    try expectFixtureShape(&fixture, next, "session_run_shell");
+    try std.testing.expect(next.get("interrupted") == null);
+    try std.testing.expectEqual(wire.STATUS_TOO_LATE, try abiAbortShell(&fixture, host.session, 2));
+    const done = try host.run("go on");
+    try std.testing.expectEqual(wire.STOP_END_TURN, done.stop_reason_code);
+}
+
+test "L2 abort_shell: the 72 byte Session table has no abort_shell slot and an unaddressed run_shell answers in the old shape" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    const legacy = try sdk.Api.validate(abi.metask_agentcore_get_api(wire.ABI_VERSION_V1));
+    try std.testing.expectEqual(@as(u32, 72), legacy.raw.session.?.struct_size);
+    try std.testing.expect(legacy.session().abortShell() == null);
+    try std.testing.expect(legacy.session().runInputConstrained() == null);
+    try std.testing.expectEqual(@as(u32, 88), fixture.api.raw.session.?.struct_size);
+    try std.testing.expect(fixture.api.session().abortShell() != null);
+
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    try std.testing.expectEqual(wire.STATUS_OK, legacy.session().runShell()(host.session, sdk.bytesView("{\"command\":\"printf unaddressed\"}"), &out, &diagnostic));
+    fixture.api.bufferRelease()(&diagnostic);
+    const ran = try fixture.object(try fixture.take(&out));
+    try expectFixtureShape(&fixture, ran, "session_run_shell");
+    try std.testing.expectEqual(@as(usize, 2), ran.count());
+    try std.testing.expect(std.mem.indexOf(u8, ran.get("result").?.string, "unaddressed") != null);
+    try std.testing.expectEqual(wire.STATUS_INVALID_STATE, try abiAbortShell(&fixture, host.session, 1));
+
+    var eighty = fixture.api.raw.session.?.*;
+    eighty.struct_size = 80;
+    var root = fixture.api.raw.*;
+    root.session = &eighty;
+    const older = try sdk.Api.validate(&root);
+    try std.testing.expect(older.session().abortShell() == null);
+    var input = std.mem.zeroes(wire.RunInputV1);
+    input.struct_size = @sizeOf(wire.RunInputV1);
+    input.kind_code = wire.RUN_INPUT_TEXT;
+    input.text = sdk.bytesView("constrained through an 80 byte table");
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 2;
+    var constraints = std.mem.zeroes(wire.RunConstraintsV1);
+    constraints.struct_size = @sizeOf(wire.RunConstraintsV1);
+    var result = std.mem.zeroes(wire.RunResultV1);
+    const constrained = older.session().runInputConstrained() orelse return error.MissingApi;
+    try std.testing.expectEqual(wire.STATUS_OK, constrained(host.session, 1, &input, &options, &constraints, &result, &diagnostic));
+    fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+}
+
+test "L2 abort_shell: a command auto-backgrounded at 15 s answers TOO_LATE and keeps running until jobs.cancel stops it" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer _ = fixture.api.jobs().stopAll()(host.session, &diagnostic);
+    defer fixture.api.bufferRelease()(&diagnostic);
+
+    const command = if (@import("builtin").os.tag == .windows) "Start-Sleep -Seconds 60" else "sleep 60";
+    const request = try std.json.Stringify.valueAlloc(a, .{ .command = command, .operation_id = @as(u64, 1) }, .{});
+    const ran = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.session().runShell(), host.session, request));
+    try std.testing.expect(ran.get("interrupted") == null);
+    const tool_result = try fixture.object(ran.get("result").?.string);
+    try std.testing.expect(tool_result.get("auto_backgrounded").?.bool);
+    const job_id = tool_result.get("job_id").?.string;
+    try std.testing.expectEqual(wire.STATUS_TOO_LATE, try abiAbortShell(&fixture, host.session, 1));
+
+    const jobs = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().list(), host.session, "{}"));
+    const listed = jobs.get("shell").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), listed.len);
+    try std.testing.expectEqualStrings(job_id, listed[0].object.get("id").?.string);
+    try std.testing.expectEqualStrings("running", listed[0].object.get("status").?.string);
+
+    const cancel = try std.json.Stringify.valueAlloc(a, .{ .kind = "shell", .id = job_id }, .{});
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().cancel(), host.session, cancel));
+    const deadline = core.util_time.nowMs() + 10_000;
+    while (true) {
+        const after = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().list(), host.session, "{}"));
+        const shell = after.get("shell").?.array.items;
+        if (shell.len == 0 or !std.mem.eql(u8, shell[0].object.get("status").?.string, "running")) break;
+        try std.testing.expect(core.util_time.nowMs() < deadline);
+        core.util_time.sleepMs(20);
+    }
 }
 
 test "L2 reload_hooks: a Session runs no hooks until the Host reloads them, then the project's PreToolUse hook runs before the tool and a local settings file with hooks is reported" {

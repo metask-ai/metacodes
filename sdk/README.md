@@ -264,3 +264,18 @@ release. See the [binary contract](../doc/AGENTCORE_BINARY_ABI.md#per-run-constr
 for exact field, validation and thread semantics. Sources and evaluation budget
 accounting remain Host choices; the kernel applies the existing request gate
 and tool ceilings at their original execution boundaries.
+
+## Stopping a shell command
+
+Revision 32's extension profile appends a second optional Session slot,
+`session.abort_shell`, at offset 80 (the table is 88 bytes; discovery argument
+1 still returns the 72-byte table). Each binding reads an optional slot only
+when the table reaches that slot's end offset (80 for
+`run_input_constrained`, 88 for `abort_shell`) and the slot is non-null. A
+`run_shell` request that carries `"operation_id"` can be stopped from another
+thread with `abort_shell(operation_id)`; its result then carries
+`"interrupted":true`. `OK` only means the signal reached the running command,
+so show the `run_shell` result, not the abort status. Zig:
+`api.session().abortShell()`; Rust: `api.session().abort_shell()`; Python:
+`session.abort_shell(operation_id)`; Node: `session.abortShell(operationId)`.
+See the [binary contract](../doc/AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).

@@ -206,6 +206,46 @@ class PythonSdkTest(unittest.TestCase):
                 self.assertEqual(provider.requests, [])
                 self.assertEqual(session.run("ordinary").text, "still usable")
 
+    def test_each_optional_session_tail_is_read_at_its_own_end_offset(self):
+        library = _native.load()
+
+        def tables(size, abort_shell=True):
+            api = _native.ApiV1.from_buffer_copy(library.api)
+            table = _native.SessionApi.from_buffer_copy(library.api.session.contents)
+            table.struct_size = size
+            if not abort_shell:
+                table.abort_shell = _native.SessionAbortShellFn()
+            api.session = ctypes.pointer(table)
+            return api
+
+        self.assertEqual(library.api.session.contents.struct_size, 88)
+        with MockProvider([("text", "allowed")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                with mock.patch.object(session._lib, "api", tables(72)):
+                    with self.assertRaisesRegex(RuntimeError, "no per-Run constraints extension"):
+                        session.run("refused", constraints={})
+                    with self.assertRaisesRegex(RuntimeError, "no shell abort extension"):
+                        session.abort_shell(1)
+                with mock.patch.object(session._lib, "api", tables(80)):
+                    self.assertEqual(session.run("ordinary", constraints={}).text, "allowed")
+                    with self.assertRaisesRegex(RuntimeError, "no shell abort extension"):
+                        session.abort_shell(1)
+                without_slot = tables(88, abort_shell=False)
+                with mock.patch.object(session._lib, "api", without_slot):
+                    with self.assertRaisesRegex(RuntimeError, "no shell abort extension"):
+                        session.abort_shell(1)
+                probe = _native.Library.__new__(_native.Library)
+                probe.path = library.path
+                probe.api = without_slot
+                probe._validate()
+                with self.assertRaises(metacodes.AgentCoreError) as refused:
+                    session.abort_shell(9)
+                self.assertEqual(refused.exception.status_name, "INVALID_STATE")
+                with self.assertRaises(metacodes.AgentCoreError) as zero:
+                    session.abort_shell(0)
+                self.assertEqual(zero.exception.status_name, "INVALID_ARGUMENT")
+
     def test_host_selects_a_new_session_id(self) -> None:
         session_id = "1234567890abcdef12345678"
         with MockProvider([("text", "selected")]) as provider:

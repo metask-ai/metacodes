@@ -23,6 +23,14 @@ empty `### Migration`.
   `restore_config`, under the same rules as `SessionCreateConfigV1`: any bit
   needs a durable Run journal and an unknown bit is `INVALID_ARGUMENT`.
   Checkpoints carry no run controls; 0 keeps the defaults (#1240).
+- `session.abort_shell` stops a running `run_shell` addressed by
+  `operation_id` (#1243). `run_shell` accepts an optional `operation_id`; a
+  command stopped this way answers `"interrupted":true` and is recorded as
+  `{"interrupted":true}`. `OK` from `abort_shell` only means the signal
+  reached the running command: the `run_shell` result still decides whether
+  it was interrupted, completed or auto-backgrounded. A request without
+  `operation_id` behaves and answers as before. The Zig, Rust, Python and Node
+  bindings expose it as `abortShell` / `abort_shell`.
 
 ### Changed
 
@@ -49,6 +57,12 @@ empty `### Migration`.
   struct keeps today's run controls. `STATUS_CHECKPOINT_SUPERSEDED` (35) is
   new: a Host that restores with `restore_transcript = 1` handles it as a
   refused restore that wrote nothing.
+- The extension-profile Session table is 88 bytes and appends `abort_shell`
+  at offset 80; `run_input_constrained` stays at offset 72, and discovery
+  argument 1 still returns 72 bytes. A binding checks each optional Session
+  slot against its own end offset (80 for `run_input_constrained`, 88 for
+  `abort_shell`), not against the size of its own struct, and treats a null
+  slot as unavailable.
 
 ## 0.21.1 — 2026-12-09
 

@@ -142,6 +142,7 @@ export class Session {
   run(prompt: string, options?: RunOptions): Promise<RunResult>;
   stream(prompt: string, options?: RunOptions): EventStream;
   abort(): void;
+  abortShell(operationId: number): void;
   submit(text: string): number;
   /** Revision 25: replace the provider credential in place, also mid-Run. */
   updateCredential(apiKey: string): void;
