@@ -191,7 +191,7 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
 
     const compacted = try session.compact(2);
     try std.testing.expectEqual(wire.COMPACT_NO_CHANGE, compacted.outcome_code);
-    var snapshot = try cc.repl_transcript.Snapshot.read(a, api, runtime.?, root, session.session_id, 1);
+    var snapshot = try cc.transcript.Snapshot.read(a, api, runtime.?, root, session.session_id, 1);
     defer snapshot.deinit();
     try std.testing.expectEqualStrings(session.session_id, snapshot.session_id);
     try std.testing.expectEqual(@as(usize, 4), snapshot.messages.len);
@@ -215,14 +215,14 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
     try cc.repl_replay.replayStored(a, .{ .region = &region, .theme = &cc.tui_theme.monochrome, .verbose = false }, &snapshot);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "hello") != null);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "done") != null);
-    try std.testing.expectError(error.Refused, cc.repl_transcript.Snapshot.read(a, api, runtime.?, root, "222222222222222222222222", 1));
+    try std.testing.expectError(error.Refused, cc.transcript.Snapshot.read(a, api, runtime.?, root, "222222222222222222222222", 1));
     const shell = session.runShell(a, "printf abi-shell-output") catch |err| {
         std.debug.print("shell refused: {s}\n", .{session.lastRefusal()});
         return err;
     };
     defer a.free(shell);
     try std.testing.expect(std.mem.indexOf(u8, shell, "abi-shell-output") != null);
-    var after_shell = try cc.repl_transcript.Snapshot.read(a, api, runtime.?, root, session.session_id, 1);
+    var after_shell = try cc.transcript.Snapshot.read(a, api, runtime.?, root, session.session_id, 1);
     defer after_shell.deinit();
     try std.testing.expectEqual(@as(usize, 5), after_shell.messages.len);
     try std.testing.expectEqual(@as(u64, 5), session.message_count);
@@ -280,7 +280,7 @@ test "L2 abi_session: stored replay respects kernel host markers and joins a tru
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const messages: []const cc.repl_transcript.Message = &.{
+    const messages: []const cc.transcript.Message = &.{
         .{ .index = 0, .role = .user, .origin = .participant, .blocks = &.{.{ .text = .{ .text = "a question", .host_injected = false } }} },
         .{ .index = 1, .role = .user, .origin = .participant, .blocks = &.{.{ .text = .{ .text = "hidden by the kernel", .host_injected = true } }} },
         .{ .index = 2, .role = .assistant, .origin = .participant, .blocks = &.{.{ .text = .{ .text = "The answer", .host_injected = false } }} },

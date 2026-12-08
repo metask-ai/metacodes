@@ -758,7 +758,7 @@ test "L2 REPL a teammate the kernel refuses to open is recorded with the kernel'
     _ = try runText(&frontend, "make a team and delegate");
     try std.testing.expectEqual(@as(usize, 3), server.requestCount());
 
-    var team: cc.repl_teammates.Team = .{ .gpa = a, .api = fixture.api, .runtime = fixture.runtime };
+    var team: cc.teammates.Team = .{ .gpa = a, .api = fixture.api, .runtime = fixture.runtime };
     defer team.close();
     var refused = config;
     refused.team = null;
@@ -794,7 +794,7 @@ test "L2 REPL a teammate stays while its lead runs in the background or its team
     defer frontend.close() catch unreachable;
     _ = try runText(&frontend, "make a team and delegate");
 
-    var team: cc.repl_teammates.Team = .{ .gpa = a, .api = fixture.api, .runtime = fixture.runtime };
+    var team: cc.teammates.Team = .{ .gpa = a, .api = fixture.api, .runtime = fixture.runtime };
     defer team.close();
     var member_config = config;
     member_config.team = null;

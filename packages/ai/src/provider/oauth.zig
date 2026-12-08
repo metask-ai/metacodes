@@ -344,6 +344,48 @@ pub const Session = struct {
         return true;
     }
 
+    pub fn reload(self: *Session) OAuthError!bool {
+        const text = readFile(self.allocator, self.path) catch {
+            self.forget();
+            return false;
+        };
+        defer secureFree(self.allocator, text);
+        if (text.len == 0) {
+            self.forget();
+            return false;
+        }
+        const parsed = try parseStored(self.allocator, text);
+        var tokens = parsed.tokens;
+        self.adoptClientId(parsed.client_id);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.refreshing) {
+            tokens.deinit(self.allocator);
+            return true;
+        }
+        const continues = if (self.tokens) |current| std.mem.eql(u8, current.gateway_url orelse "", tokens.gateway_url orelse "") else false;
+        if (continues) {
+            self.installSuccessorLocked(tokens);
+        } else {
+            if (self.tokens) |*old| old.deinit(self.allocator);
+            self.tokens = tokens;
+            self.superseded_len = 0;
+            self.superseded_next = 0;
+        }
+        self.generation +%= 1;
+        return true;
+    }
+
+    fn forget(self: *Session) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.refreshing) return;
+        if (self.tokens) |*old| old.deinit(self.allocator);
+        self.tokens = null;
+        self.superseded_len = 0;
+        self.superseded_next = 0;
+    }
+
     /// A usable access token, refreshing first when it is at or past expiry.
     ///
     /// The returned slice is owned by the caller: handing out a borrow of state
@@ -1632,4 +1674,46 @@ test "the token store creates every missing parent directory" {
     defer reloaded.deinit();
     try testing.expect(try reloaded.load());
     try testing.expectEqualStrings("rt", reloaded.tokens.?.refresh_token);
+}
+
+test "reload takes another holder's rotation as a successor, a new gateway or a removed store as a new sign-in" {
+    const a = testing.allocator;
+    var session = try tempSession(a, "reload");
+    defer session.deinit();
+    defer removeSession(&session);
+    try seed(a, &session, 10_000);
+
+    var other = try Session.init(a, Slug.lit("openai"), session.path);
+    defer other.deinit();
+    try testing.expect(try other.load());
+    other.mutex.lock();
+    var rotated = other.tokens.?;
+    other.tokens = null;
+    other.mutex.unlock();
+    secureFree(a, rotated.access_token);
+    rotated.access_token = try a.dupe(u8, "access-1");
+    rotated.expires_at = 500;
+    try other.persist(rotated);
+    other.adopt(rotated);
+
+    try testing.expect(try session.reload());
+    try testing.expectEqual(Session.Standing.superseded, session.standing(1_000, "access-0"));
+    try testing.expectEqual(Session.Standing.expiring, session.standing(1_000, "access-1"));
+
+    other.mutex.lock();
+    var moved = other.tokens.?;
+    other.tokens = null;
+    other.mutex.unlock();
+    secureFree(a, moved.access_token);
+    moved.access_token = try a.dupe(u8, "access-2");
+    moved.gateway_url = try a.dupe(u8, "https://other-gateway.example");
+    try other.persist(moved);
+    other.adopt(moved);
+    try testing.expect(try session.reload());
+    try testing.expectEqual(Session.Standing.foreign, session.standing(1_000, "access-1"));
+    try testing.expectEqual(Session.Standing.expiring, session.standing(1_000, "access-2"));
+
+    removePath(session.path);
+    try testing.expect(!try session.reload());
+    try testing.expectEqual(Session.Standing.foreign, session.standing(1_000, "access-2"));
 }

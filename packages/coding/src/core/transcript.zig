@@ -33,6 +33,7 @@ const utf8 = @import("metacodes-base").util.utf8;
 const util_fs = @import("metacodes-base").util.fs;
 const util_time = @import("metacodes-base").util.time;
 const file_lock = @import("metacodes-base").util.file_lock;
+const run_journal = @import("metacodes-guard").core.tool_observation_journal;
 const log = @import("metacodes-base").util.log;
 const sync = @import("platform").sync;
 
@@ -104,6 +105,7 @@ pub const DeleteError = error{
     NotFound,
     NotDirectory,
     LockBusy,
+    SessionOpen,
     AccessDenied,
     PathTooLong,
     DeleteFailed,
@@ -1068,6 +1070,18 @@ pub fn freeSessionList(list: []SessionListEntry, allocator: std.mem.Allocator) v
     allocator.free(list);
 }
 
+const tombstone_infix = ".deleting-";
+
+fn isTombstoneName(name: []const u8) bool {
+    if (name.len == 0 or name[0] != '.') return false;
+    const infix = std.mem.indexOf(u8, name, tombstone_infix) orelse return false;
+    return SessionId.fromSlice(name[1..infix]) != null and SessionId.fromSlice(name[infix + tombstone_infix.len ..]) != null;
+}
+
+const testing_hooks = struct {
+    var before_rename: ?*const fn (session_dir: []const u8, tombstone: [:0]const u8) void = null;
+};
+
 pub fn deleteSession(
     allocator: std.mem.Allocator,
     state_root: StateRoot,
@@ -1094,25 +1108,47 @@ pub fn deleteSession(
         error.PathTooLong => error.PathTooLong,
         error.NoSpace => error.DeleteFailed,
     };
-    var lock_held = true;
-    defer if (lock_held) lock.release();
+    defer lock.release();
 
-    util_fs.removeTreeNoFollow(allocator, dir, .{
-        .skip_name = "transcript.jsonl.lock",
-        .max_depth = 8,
-    }) catch |err| return switch (err) {
-        error.AccessDenied => error.AccessDenied,
-        error.RemoveFailed => error.DeleteFailed,
+    const parent = std.fs.path.dirname(dir) orelse return error.DeleteFailed;
+    const tomb = try std.fmt.allocPrintSentinel(allocator, "{s}/.{s}" ++ tombstone_infix ++ "{s}", .{ parent, id.asSlice(), genSessionId().asSlice() }, 0);
+    defer allocator.free(tomb);
+
+    var lease = run_journal.holdForRemoval(allocator, dir) catch |err| return switch (err) {
+        error.JournalBusy => error.SessionOpen,
+        error.NameTooLong => error.PathTooLong,
         error.OutOfMemory => error.OutOfMemory,
+        else => error.DeleteFailed,
     };
+    defer lease.deinit();
 
-    lock.release();
-    lock_held = false;
+    if (@import("builtin").os.tag == .windows) lease.giveUp();
+    if (@import("builtin").is_test) if (testing_hooks.before_rename) |hook| hook(dir, tomb);
+    if (pfs.renameReplace(dir_z.ptr, tomb.ptr) != 0) return error.DeleteFailed;
+    lease.close();
+    lock.disown();
 
-    if (pfs.rmdir(dir_z.ptr) != 0) {
-        if (pfs.lastErrnoIs(.NOENT)) return;
-        if (isAccessErrno()) return error.AccessDenied;
-        return error.DeleteFailed;
+    removeTombstones(allocator, parent);
+}
+
+fn removeTombstones(allocator: std.mem.Allocator, project_dir: []const u8) void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var names = std.ArrayList([]const u8).empty;
+    {
+        const project_z = arena.dupeZ(u8, project_dir) catch return;
+        var it = pdir.open(project_z.ptr) orelse return;
+        defer pdir.close(&it);
+        while (pdir.next(&it)) |ent| {
+            if (!isTombstoneName(ent.name)) continue;
+            names.append(arena, arena.dupe(u8, ent.name) catch return) catch return;
+        }
+    }
+    for (names.items) |name| {
+        const path = std.fmt.allocPrint(arena, "{s}/{s}", .{ project_dir, name }) catch return;
+        util_fs.removeTreeNoFollow(allocator, path, .{ .max_depth = std.math.maxInt(u32) }) catch |err|
+            log.warn("transcript", "deleted session left {s} behind; the next delete in this project retries it: {s}", .{ path, @errorName(err) });
     }
 }
 
@@ -1804,6 +1840,264 @@ test "flushWithOutcome reports written, permission_denied, path_not_found, and r
     try deleteSession(a, root, "/dummy/cwd", sid);
     try conv.appendText(.user, "after delete");
     try std.testing.expectEqual(FlushOutcome{ .failed = .path_not_found }, writer.flushWithOutcome(&conv));
+}
+
+test "deleteSession refuses a session whose Run lease another holder has, keeps it whole, and deletes it without a trace once the lease is released" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root: StateRoot = .{ .path = root_buf[0..root_len] };
+
+    const sid = genSessionId();
+    var writer = try Writer.init(a, "/dummy/cwd", root, "m", sid);
+    defer writer.deinit();
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "a turn in another process");
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+
+    var journal = try run_journal.Journal.init(writer.dir, sid);
+    var journal_open = true;
+    defer if (journal_open) journal.deinit();
+    try std.testing.expectError(error.SessionOpen, deleteSession(a, root, "/dummy/cwd", sid));
+    const transcript_path = try std.fmt.allocPrintSentinel(a, "{s}/transcript.jsonl", .{writer.dir}, 0);
+    defer a.free(transcript_path);
+    try std.testing.expect(pfs.exists(transcript_path.ptr));
+    try conv.appendText(.assistant, "the turn ends");
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+
+    try journal.finishRun("end_turn");
+    try journal.releaseFinishedRun();
+    journal.deinit();
+    journal_open = false;
+
+    try deleteSession(a, root, "/dummy/cwd", sid);
+    const project = std.fs.path.dirname(writer.dir).?;
+    const project_z = try a.dupeZ(u8, project);
+    defer a.free(project_z);
+    var it = pdir.open(project_z.ptr) orelse return error.TestUnexpectedResult;
+    defer pdir.close(&it);
+    while (pdir.next(&it)) |ent| {
+        if (std.mem.eql(u8, ent.name, ".") or std.mem.eql(u8, ent.name, "..")) continue;
+        std.debug.print("left behind: {s}\n", .{ent.name});
+        return error.TestUnexpectedResult;
+    }
+    try conv.appendText(.user, "after delete");
+    try std.testing.expectEqual(FlushOutcome{ .failed = .path_not_found }, writer.flushWithOutcome(&conv));
+    try std.testing.expect(!pfs.exists(transcript_path.ptr));
+}
+
+fn testDirEntries(a: std.mem.Allocator, path: []const u8) !std.ArrayList([]u8) {
+    const path_z = try a.dupeZ(u8, path);
+    defer a.free(path_z);
+    var names = std.ArrayList([]u8).empty;
+    errdefer testFreeDirEntries(a, &names);
+    var it = pdir.open(path_z.ptr) orelse return error.TestUnexpectedResult;
+    defer pdir.close(&it);
+    while (pdir.next(&it)) |ent| {
+        if (std.mem.eql(u8, ent.name, ".") or std.mem.eql(u8, ent.name, "..")) continue;
+        try names.append(a, try a.dupe(u8, ent.name));
+    }
+    std.sort.heap([]u8, names.items, {}, struct {
+        fn lt(_: void, l: []u8, r: []u8) bool {
+            return std.mem.lessThan(u8, l, r);
+        }
+    }.lt);
+    return names;
+}
+
+fn testFreeDirEntries(a: std.mem.Allocator, names: *std.ArrayList([]u8)) void {
+    for (names.items) |name| a.free(name);
+    names.deinit(a);
+}
+
+fn testExpectDirEntries(a: std.mem.Allocator, path: []const u8, expected: []const []const u8) !void {
+    var names = try testDirEntries(a, path);
+    defer testFreeDirEntries(a, &names);
+    errdefer for (names.items) |name| std.debug.print("found in {s}: {s}\n", .{ path, name });
+    try std.testing.expectEqual(expected.len, names.items.len);
+    for (expected, names.items) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+fn testSavedSession(a: std.mem.Allocator, root: StateRoot, sid: SessionId) ![]u8 {
+    var writer = try Writer.init(a, "/dummy/cwd", root, "m", sid);
+    defer writer.deinit();
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "a saved turn");
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+    return a.dupe(u8, writer.dir);
+}
+
+test "deleteSession leaves a writer blocked on the transcript lock no session to write into" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root: StateRoot = .{ .path = root_buf[0..root_len] };
+
+    const sid = genSessionId();
+    var writer = try Writer.init(a, "/dummy/cwd", root, "m", sid);
+    defer writer.deinit();
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "a turn");
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+    try conv.appendText(.assistant, "a reply flushed while the delete holds the lock");
+
+    const Flusher = struct {
+        var target: *Writer = undefined;
+        var source: *const Conversation = undefined;
+        var thread: ?std.Thread = null;
+        var outcome: FlushOutcome = .written;
+
+        fn flush() void {
+            outcome = target.flushWithOutcome(source);
+        }
+
+        fn startWhileTheDeleteHoldsTheLock(_: []const u8, _: [:0]const u8) void {
+            thread = std.Thread.spawn(.{}, flush, .{}) catch null;
+            util_time.sleepMs(100);
+        }
+    };
+    Flusher.target = &writer;
+    Flusher.source = &conv;
+    Flusher.thread = null;
+    testing_hooks.before_rename = Flusher.startWhileTheDeleteHoldsTheLock;
+    defer testing_hooks.before_rename = null;
+
+    const deleted = deleteSession(a, root, "/dummy/cwd", sid);
+    const thread = Flusher.thread orelse return error.TestUnexpectedResult;
+    thread.join();
+    try deleted;
+    try std.testing.expectEqual(FlushOutcome{ .failed = .path_not_found }, Flusher.outcome);
+    try testExpectDirEntries(a, std.fs.path.dirname(writer.dir).?, &.{});
+}
+
+test "deleteSession that cannot move the session aside leaves it whole and listed, with no lease, lock or tombstone behind" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root: StateRoot = .{ .path = root_buf[0..root_len] };
+
+    const sid = genSessionId();
+    const dir = try testSavedSession(a, root, sid);
+    defer a.free(dir);
+    var before = try testDirEntries(a, dir);
+    defer testFreeDirEntries(a, &before);
+
+    const Occupier = struct {
+        var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        var path_len: usize = 0;
+
+        fn occupyTheTombstone(_: []const u8, tombstone: [:0]const u8) void {
+            var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+            const file = std.fmt.bufPrintZ(&file_buf, "{s}/occupied", .{tombstone}) catch return;
+            util_fs.mkdirParents(tombstone) catch return;
+            const fd = pfs.open(file.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+            if (fd >= 0) pfs.close(fd);
+            @memcpy(path_buf[0..tombstone.len], tombstone);
+            path_len = tombstone.len;
+        }
+    };
+    Occupier.path_len = 0;
+    testing_hooks.before_rename = Occupier.occupyTheTombstone;
+    defer testing_hooks.before_rename = null;
+
+    try std.testing.expectError(error.DeleteFailed, deleteSession(a, root, "/dummy/cwd", sid));
+    testing_hooks.before_rename = null;
+    try std.testing.expect(Occupier.path_len > 0);
+    try util_fs.removeTreeNoFollow(a, Occupier.path_buf[0..Occupier.path_len], .{});
+
+    const after = try a.alloc([]const u8, before.items.len);
+    defer a.free(after);
+    for (before.items, after) |name, *slot| slot.* = name;
+    try testExpectDirEntries(a, dir, after);
+    try testExpectDirEntries(a, std.fs.path.dirname(dir).?, &.{sid.asSlice()});
+    const listed = try listSessions("/dummy/cwd", root, a);
+    defer freeSessionList(listed, a);
+    try std.testing.expectEqual(@as(usize, 1), listed.len);
+    try std.testing.expectEqualStrings(sid.asSlice(), listed[0].id);
+
+    try deleteSession(a, root, "/dummy/cwd", sid);
+    try testExpectDirEntries(a, std.fs.path.dirname(dir).?, &.{});
+}
+
+test "deleteSession removes a deeply nested session whole and leaves no tombstone" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root: StateRoot = .{ .path = root_buf[0..root_len] };
+
+    const sid = genSessionId();
+    const dir = try testSavedSession(a, root, sid);
+    defer a.free(dir);
+    var deep = std.ArrayList(u8).empty;
+    defer deep.deinit(a);
+    try deep.appendSlice(a, dir);
+    for (0..12) |_| try deep.appendSlice(a, "/d");
+    try util_fs.mkdirParents(deep.items);
+    try deep.appendSlice(a, "/leaf\x00");
+    const fd = pfs.open(@ptrCast(deep.items.ptr), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+    try std.testing.expect(fd >= 0);
+    pfs.close(fd);
+
+    try deleteSession(a, root, "/dummy/cwd", sid);
+    try testExpectDirEntries(a, std.fs.path.dirname(dir).?, &.{});
+}
+
+test "deleteSession whose removal fails reports the session deleted, never lists it again, and the next delete removes what it left" {
+    if (@import("builtin").os.tag == .windows or std.c.geteuid() == 0) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root: StateRoot = .{ .path = root_buf[0..root_len] };
+
+    const sid = genSessionId();
+    const dir = try testSavedSession(a, root, sid);
+    defer a.free(dir);
+    const project = std.fs.path.dirname(dir).?;
+    const pinned = try std.fmt.allocPrintSentinel(a, "{s}/pinned", .{dir}, 0);
+    defer a.free(pinned);
+    try util_fs.mkdirParents(pinned);
+    const pinned_file = try std.fmt.allocPrintSentinel(a, "{s}/file", .{pinned}, 0);
+    defer a.free(pinned_file);
+    const fd = pfs.open(pinned_file.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+    try std.testing.expect(fd >= 0);
+    pfs.close(fd);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(pinned.ptr, 0o500));
+
+    try deleteSession(a, root, "/dummy/cwd", sid);
+    const dir_z = try a.dupeZ(u8, dir);
+    defer a.free(dir_z);
+    try std.testing.expect(!pfs.exists(dir_z.ptr));
+    const listed = try listSessions("/dummy/cwd", root, a);
+    defer freeSessionList(listed, a);
+    try std.testing.expectEqual(@as(usize, 0), listed.len);
+    try std.testing.expectError(error.NotFound, deleteSession(a, root, "/dummy/cwd", sid));
+
+    var left = try testDirEntries(a, project);
+    defer testFreeDirEntries(a, &left);
+    try std.testing.expectEqual(@as(usize, 1), left.items.len);
+    try std.testing.expect(isTombstoneName(left.items[0]));
+    const left_pinned = try std.fmt.allocPrintSentinel(a, "{s}/{s}/pinned", .{ project, left.items[0] }, 0);
+    defer a.free(left_pinned);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(left_pinned.ptr, 0o700));
+
+    const next = genSessionId();
+    const next_dir = try testSavedSession(a, root, next);
+    defer a.free(next_dir);
+    try deleteSession(a, root, "/dummy/cwd", next);
+    try testExpectDirEntries(a, project, &.{});
 }
 
 test "deleteSession removes saved session and refuses missing or symlink" {

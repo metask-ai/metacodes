@@ -59,6 +59,24 @@ const BACKGROUND_SHELL_SSE =
     "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":3}}\n\n" ++
     "data: {\"type\":\"message_stop\"}\n\n";
 
+fn toolTurn(comptime id: []const u8, comptime name: []const u8, comptime input_json: []const u8) []const u8 {
+    return "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":7,\"output_tokens\":0}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"" ++ id ++ "\",\"name\":\"" ++ name ++ "\",\"input\":{}}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" ++ input_json ++ "\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":3}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+}
+
+fn textTurn(comptime text: []const u8) []const u8 {
+    return "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":7,\"output_tokens\":0}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"" ++ text ++ "\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+}
+
 const EnvGuard = struct {
     name: [*:0]const u8,
     previous: ?[:0]u8,
@@ -110,10 +128,14 @@ const AppFixture = struct {
 
     /// `settings_json`, when given, is the session's `--settings` layer.
     fn setupWithSettings(self: *AppFixture, responses: []const []const u8, settings_json: ?[]const u8) !void {
-        return self.setupConfigured(responses, settings_json, false);
+        return self.setupConfigured(responses, settings_json, false, false);
     }
 
-    fn setupConfigured(self: *AppFixture, responses: []const []const u8, settings_json: ?[]const u8, telemetry: bool) !void {
+    fn setupTeams(self: *AppFixture, responses: []const []const u8) !void {
+        return self.setupConfigured(responses, null, false, true);
+    }
+
+    fn setupConfigured(self: *AppFixture, responses: []const []const u8, settings_json: ?[]const u8, telemetry: bool, teams: bool) !void {
         self.guard_count = 0;
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
@@ -139,7 +161,8 @@ const AppFixture = struct {
         const url_z = try allocator.dupeZ(u8, try self.mock.urlOwned(allocator));
 
         const argv = [_][*:0]const u8{ "metacodes", "--base-url", url_z.ptr, "--model", START_MODEL, "--permission", "default" };
-        var config = cc.parseArgsForTest(&argv, allocator);
+        const teams_argv = [_][*:0]const u8{ "metacodes", "--base-url", url_z.ptr, "--model", START_MODEL, "--permission", "bypassPermissions", "--agent-teams" };
+        var config = cc.parseArgsForTest(if (teams) &teams_argv else &argv, allocator);
         try std.testing.expect(config.parse_error == null);
         config.state_root = root;
         config.long_horizon_arm = .codex_style; // no TinyKG service in a unit of this size
@@ -151,7 +174,7 @@ const AppFixture = struct {
         self.io_rt = @import("platform").signal.threadedIo(allocator, .{});
         errdefer self.io_rt.deinit();
         resetKernelProcess();
-        try cc.kernel_runtime.start(.{ .state_dir = root, .release_layout = false, .quiet_stderr = true, .builtin_tools = &cc.host_tools.builtin, .progress_updates = config.progress_updates, .telemetry_on = telemetry });
+        try cc.kernel_runtime.start(.{ .state_dir = root, .release_layout = false, .quiet_stderr = true, .builtin_tools = &cc.host_tools.builtin, .progress_updates = config.progress_updates, .telemetry_on = telemetry, .enable_teams = teams });
         errdefer stopKernel();
         self.app = try cc.app_module.App.init(allocator, self.io_rt.io(), config, "test-key");
     }
@@ -1324,7 +1347,7 @@ test "L2 web ABI state: trace reads the kernel Session when launched from a proj
     if (pfs.chdir(nested.ptr) != 0) return error.TestChdirFailed;
     defer _ = pfs.chdir(previous.ptr);
     var fx: AppFixture = undefined;
-    try fx.setupConfigured(&.{TEXT_SSE}, null, true);
+    try fx.setupConfigured(&.{TEXT_SSE}, null, true, false);
     defer fx.deinit();
     var web = WebRun{ .app = fx.app, .port = try freePort() };
     try web.start();
@@ -2742,4 +2765,45 @@ test "L2 serve: the daemon driver journals the same wire v1 lines; SSE and UDS a
     defer freeLines(a, attached);
     try std.testing.expect(attached.len >= journal.len);
     for (journal, attached[0..journal.len]) |journaled, line| try std.testing.expectEqualStrings(journaled, line);
+}
+
+test "L2 web --agent-teams: a Task with a name starts the teammate, and its answer is the lead's next turn" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setupTeams(&.{
+        toolTurn("tu_team", "TeamCreate", "{\\\"name\\\":\\\"crew\\\",\\\"description\\\":\\\"x\\\"}"),
+        toolTurn("tu_task", "Task", "{\\\"name\\\":\\\"worker\\\",\\\"description\\\":\\\"solve\\\",\\\"prompt\\\":\\\"find the answer\\\"}"),
+        textTurn("delegated to worker"),
+        textTurn("the answer is 42"),
+        textTurn("thanks worker"),
+    });
+    defer fx.deinit();
+
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    var stopped = false;
+    defer if (!stopped) web.stop() catch {};
+
+    const ack = try postMessage(a, web.port, "{\"text\":\"form a team and delegate\"}");
+    defer a.free(ack);
+    try std.testing.expect(std.mem.indexOf(u8, ack, "200 OK") != null);
+
+    const deadline = core.util_time.nowMs() + 20_000;
+    while (fx.mock.requestCount() < 5) {
+        if (core.util_time.nowMs() >= deadline) {
+            std.debug.print("provider requests: {d}\n", .{fx.mock.requestCount()});
+            return error.TestTeammateNeverAnswered;
+        }
+        core.util_time.sleepMs(20);
+    }
+    const member = (fx.mock.requestAt(3) orelse return error.TestExpectedProviderRequest).body();
+    try std.testing.expect(std.mem.indexOf(u8, member, "find the answer") != null);
+    const lead = (fx.mock.requestAt(4) orelse return error.TestExpectedProviderRequest).body();
+    try std.testing.expect(std.mem.indexOf(u8, lead, "teammate_id=\\\"worker\\\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lead, "the answer is 42") != null);
+
+    try web.stop();
+    stopped = true;
+    try std.testing.expectEqual(@as(usize, 5), fx.mock.requestCount());
 }

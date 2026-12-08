@@ -144,6 +144,7 @@ test {
     _ = @import("component/jev_memory_plane_test.zig");
     _ = @import("component/tinykgd_resolution_test.zig");
     _ = @import("component/adjacent_symlink_test.zig");
+    _ = @import("component/handover_breakaway_test.zig");
     _ = @import("component/swarm_file_race_test.zig");
     _ = @import("component/agent_session_permission_scope_test.zig");
     _ = @import("component/auth_test.zig");

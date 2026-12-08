@@ -13,6 +13,7 @@ const types = @import("metacodes-ai").types;
 const provider_factory = @import("metacodes-ai").api.provider_factory;
 const model_error = @import("metacodes-ai").api.model_error;
 const credential_cell = @import("metacodes-ai").api.credential_cell;
+const TokenRenewal = @import("metacodes-ai").client.TokenRenewal;
 const image_capability = @import("metacodes-ai").api.image_capability;
 const provider_mod = @import("metacodes-ai").api.provider;
 const conversation_mod = @import("metacodes-kernel").conversation;
@@ -973,6 +974,7 @@ pub const SessionConfig = struct {
     api_key: []const u8,
     model: []const u8,
     base_url: ?[]const u8 = null,
+    token_renewal: TokenRenewal = .{},
     /// What the Host knows about its models' image input (issue #273),
     /// borrowed for the call and copied into the Session. A declaration
     /// outranks the family table and holds for the Session's model, every
@@ -1129,6 +1131,7 @@ pub const Route = struct {
     /// The model id the route's requests carry.
     model: []const u8,
     base_url: ?[]const u8 = null,
+    token_renewal: TokenRenewal = .{},
 };
 
 const AuthScheme = @import("metacodes-ai").provider.credential.AuthScheme;
@@ -1902,6 +1905,7 @@ const PendingModelSwitch = struct {
     previous_context_window: u32,
     current_context_window: u32,
     previous_route: ?PreviousRoute = null,
+    settled: bool = false,
 
     fn compact(self: *PendingModelSwitch) agent_loop.ModelSwitchCompact {
         return .{
@@ -1909,6 +1913,7 @@ const PendingModelSwitch = struct {
             .previous_context_window = self.previous_context_window,
             .current_context_window = self.current_context_window,
             .previous_provider = if (self.previous_route) |*route| route.provider.provider() else null,
+            .settled = &self.settled,
         };
     }
 
@@ -1940,6 +1945,7 @@ pub const AgentSession = struct {
     /// provider — reads it at each request, so `updateCredential` reaches them
     /// all. Destroyed after the last of them.
     credential: *credential_cell.Cell,
+    token_renewal: TokenRenewal = .{},
     model: []u8,
     base_url: ?[]u8,
     openai_protocol: types.OpenAIProtocol,
@@ -2152,6 +2158,7 @@ pub const AgentSession = struct {
         capability_declarations: image_capability.Declarations,
         dialect_resolver: @import("metacodes-ai").api.dialect.Resolver,
         model_context: ?*const @import("metacodes-ai").api.model_context.ModelContext = null,
+        token_renewal: TokenRenewal = .{},
     };
 
     const ProviderPurpose = enum {
@@ -2189,6 +2196,7 @@ pub const AgentSession = struct {
             .capability_declarations = self.model_capabilities,
             .dialect_resolver = self.runtime.plugin_snapshot.dialectResolver(),
             .model_context = &self.runtime.model_context,
+            .token_renewal = self.token_renewal,
         };
     }
 
@@ -2202,7 +2210,7 @@ pub const AgentSession = struct {
             spec.base_url,
             spec.openai_protocol,
             spec.dialect_resolver,
-            provider_factory.Options{ .auth_scheme = spec.auth_scheme, .dialect = spec.dialect, .limits = limitsFor(settings.overrides, spec.model_context), .capability_declarations = spec.capability_declarations },
+            provider_factory.Options{ .auth_scheme = spec.auth_scheme, .dialect = spec.dialect, .limits = limitsFor(settings.overrides, spec.model_context), .capability_declarations = spec.capability_declarations, .token_renewal = spec.token_renewal },
         };
         var owned = switch (settings.purpose) {
             .session, .tool => try @call(.auto, provider_factory.makeProviderWithOptions, args),
@@ -2334,6 +2342,7 @@ pub const AgentSession = struct {
             .capability_declarations = model_capabilities,
             .dialect_resolver = runtime.plugin_snapshot.dialectResolver(),
             .model_context = &runtime.model_context,
+            .token_renewal = config.token_renewal,
         }, .{ .purpose = .session, .overrides = .{}, .effort = config.reasoning_effort });
         errdefer owned_provider.deinit();
 
@@ -2389,6 +2398,7 @@ pub const AgentSession = struct {
             .runtime = runtime,
             .session_id = session_id,
             .credential = credential,
+            .token_renewal = config.token_renewal,
             .model = model,
             .base_url = base_url,
             .openai_protocol = config.openai_protocol,
@@ -2626,6 +2636,7 @@ pub const AgentSession = struct {
             .capability_declarations = self.model_capabilities,
             .ask_host_off_run_thread = false,
             .limits = limitsFor(self.request_overrides, &self.runtime.model_context),
+            .token_renewal = self.token_renewal,
         };
     }
 
@@ -2649,9 +2660,9 @@ pub const AgentSession = struct {
         };
     }
 
-    fn rerouteAgentJobs(self: *AgentSession, endpoint: AgentJobRegistry.Endpoint) error{ OutOfMemory, InvalidSessionState }!void {
+    fn rerouteAgentJobs(self: *AgentSession, endpoint: AgentJobRegistry.Endpoint, token_renewal: TokenRenewal) error{ OutOfMemory, InvalidSessionState }!void {
         const registry = if (self.agent_jobs) |*registry| registry else return;
-        registry.setRoute(endpoint) catch |err| return switch (err) {
+        registry.setRenewingRoute(endpoint, token_renewal) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.RegistryClosed => error.InvalidSessionState,
         };
@@ -2918,7 +2929,7 @@ pub const AgentSession = struct {
             return err;
         };
         errdefer model_switch.discard(self.allocator);
-        self.rerouteAgentJobs(self.agentJobEndpoint(replacement_model, self.base_url, provider_kind, self.openai_protocol, self.auth_scheme, replacement_dialect)) catch |err| {
+        self.rerouteAgentJobs(self.agentJobEndpoint(replacement_model, self.base_url, provider_kind, self.openai_protocol, self.auth_scheme, replacement_dialect), self.token_renewal) catch |err| {
             self.cancelMutation();
             return err;
         };
@@ -4007,6 +4018,7 @@ pub const AgentSession = struct {
             .capability_declarations = self.model_capabilities,
             .dialect_resolver = self.runtime.plugin_snapshot.dialectResolver(),
             .model_context = &self.runtime.model_context,
+            .token_renewal = route.token_renewal,
         }, .{ .purpose = .session, .overrides = self.request_overrides, .effort = effort });
         errdefer provider.deinit();
         var model_switch = try self.planModelSwitch(model, provider.provider().maxInputTokens(), true);
@@ -4015,7 +4027,7 @@ pub const AgentSession = struct {
             .replace => |*pending| pending.previous_route = try self.capturePreviousRoute(pending.previous_model),
             .clear, .keep => {},
         }
-        try self.rerouteAgentJobs(self.agentJobEndpoint(model, base_url, route.provider_kind, route.openai_protocol, auth_scheme, route.dialect));
+        try self.rerouteAgentJobs(self.agentJobEndpoint(model, base_url, route.provider_kind, route.openai_protocol, auth_scheme, route.dialect), route.token_renewal);
 
         self.applyModelSwitch(model_switch);
         self.conversation.invalidateUsageAnchor();
@@ -4031,6 +4043,7 @@ pub const AgentSession = struct {
         self.openai_protocol = route.openai_protocol;
         self.auth_scheme = auth_scheme;
         self.dialect = route.dialect;
+        self.token_renewal = route.token_renewal;
         // Lock order: `mutex`, then the credential's own.
         _ = credential.publish();
         self.mutex.unlock();
@@ -4101,6 +4114,11 @@ pub const AgentSession = struct {
     fn clearPendingModelSwitch(self: *AgentSession) void {
         if (self.pending_model_switch) |*pending| pending.deinit(self.allocator);
         self.pending_model_switch = null;
+    }
+
+    fn clearSettledModelSwitch(self: *AgentSession) void {
+        const pending = self.pending_model_switch orelse return;
+        if (pending.settled) self.clearPendingModelSwitch();
     }
 
     fn cancelMutation(self: *AgentSession) void {
@@ -4491,7 +4509,7 @@ pub const AgentSession = struct {
             },
         };
         defer if (run_control) |control| control.deinit();
-        defer self.clearPendingModelSwitch();
+        defer self.clearSettledModelSwitch();
         // The Run's input enters the Conversation once the Run may go on.
         self.appendRunInput(input) catch |err| {
             if (run_control) |control| control.finishRun(@errorName(err)) catch {};

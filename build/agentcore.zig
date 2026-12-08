@@ -3,6 +3,7 @@ const root = @import("../build.zig");
 const link_probes = @import("../tests/agentcore_artifact_consumer/link_probes.zig");
 const manifest_contract = @import("../tests/agentcore_artifact_consumer/manifest_contract.zig");
 const bundle_sources = @import("agentcore_bundle_sources.zig");
+const toolchain_homes = @import("agentcore_toolchain_homes.zig");
 
 const addNestedBuildCacheArgs = root.addNestedBuildCacheArgs;
 const addPlatform = root.addPlatform;
@@ -37,6 +38,7 @@ pub const Outputs = struct {
     agentcore_target_is_native: bool,
     host_agentcore_triple: []const u8,
     resolved_agentcore_target: []const u8,
+    agentcore_gate_step: *std.Build.Step,
 };
 
 pub fn add(b: *std.Build, inputs: Inputs) Outputs {
@@ -90,25 +92,25 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .root_module = agentcore_abi_test_mod,
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
-    agentcore_package_test_step.dependOn(&addTestRunArtifact(b, agentcore_abi_test).step);
+    agentcore_package_test_step.dependOn(&addIsolatedTestRun(b, agentcore_abi_test).step);
     const agentcore_types_test = addRecordedTest(b, .{
         .name = "agentcore-types-unit",
         .root_module = agentcore_types_mod,
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
-    agentcore_package_test_step.dependOn(&addTestRunArtifact(b, agentcore_types_test).step);
+    agentcore_package_test_step.dependOn(&addIsolatedTestRun(b, agentcore_types_test).step);
     const agentcore_protocol_test = addRecordedTest(b, .{
         .name = "agentcore-protocol-unit",
         .root_module = agentcore_protocol_mod,
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
-    agentcore_package_test_step.dependOn(&addTestRunArtifact(b, agentcore_protocol_test).step);
+    agentcore_package_test_step.dependOn(&addIsolatedTestRun(b, agentcore_protocol_test).step);
     const agentcore_sdk_test = addRecordedTest(b, .{
         .name = "agentcore-sdk-unit",
         .root_module = agentcore_sdk_mod,
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
-    agentcore_package_test_step.dependOn(&addTestRunArtifact(b, agentcore_sdk_test).step);
+    agentcore_package_test_step.dependOn(&addIsolatedTestRun(b, agentcore_sdk_test).step);
     const agentcore_zig_package_build_test_mod = b.createModule(.{
         .root_source_file = b.path("sdk/zig/build.zig"),
         .target = b.graph.host,
@@ -119,7 +121,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .root_module = agentcore_zig_package_build_test_mod,
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
-    agentcore_package_test_step.dependOn(&addTestRunArtifact(b, agentcore_zig_package_build_test).step);
+    agentcore_package_test_step.dependOn(&addIsolatedTestRun(b, agentcore_zig_package_build_test).step);
     const agentcore_manifest_contract_mod = b.createModule(.{
         .root_source_file = b.path("tests/agentcore_artifact_consumer/manifest_contract.zig"),
         .target = target,
@@ -130,7 +132,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .root_module = agentcore_manifest_contract_mod,
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
-    agentcore_package_test_step.dependOn(&addTestRunArtifact(b, agentcore_manifest_contract_test).step);
+    agentcore_package_test_step.dependOn(&addIsolatedTestRun(b, agentcore_manifest_contract_test).step);
     const agentcore_manifest_tool_mod = b.createModule(.{
         .root_source_file = b.path("scripts/agentcore_manifest.zig"),
         .target = b.graph.host,
@@ -161,7 +163,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .root_module = agentcore_manifest_tool_mod,
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
-    agentcore_package_test_step.dependOn(&addTestRunArtifact(b, agentcore_manifest_tool_test).step);
+    agentcore_package_test_step.dependOn(&addIsolatedTestRun(b, agentcore_manifest_tool_test).step);
     const agentcore_symbol_gate_mod = b.createModule(.{
         .root_source_file = b.path("scripts/agentcore_symbol_gate.zig"),
         .target = b.graph.host,
@@ -176,7 +178,17 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .root_module = agentcore_symbol_gate_mod,
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
-    agentcore_package_test_step.dependOn(&addTestRunArtifact(b, agentcore_symbol_gate_test).step);
+    agentcore_package_test_step.dependOn(&addIsolatedTestRun(b, agentcore_symbol_gate_test).step);
+    const agentcore_toolchain_homes_test = addRecordedTest(b, .{
+        .name = "agentcore-toolchain-homes-unit",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("build/agentcore_toolchain_homes.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+        .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
+    });
+    agentcore_package_test_step.dependOn(&addIsolatedTestRun(b, agentcore_toolchain_homes_test).step);
     // header 可编译性检查:走 zig 构建系统原生 C 对象(不 install,只编译)。
     // 不用系统 cc(Windows 没有),也不用 `zig cc -fsyntax-only`(zig 0.16 Windows 实测
     // 对任何输入报 FileNotFound;`-c` 正常)。对象编译 = 语法+类型检查,跨平台等价。
@@ -220,7 +232,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .root_module = agentcore_contract_mod,
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
-    const agentcore_contract_run = addTestRunArtifact(b, agentcore_contract_test);
+    const agentcore_contract_run = addIsolatedTestRun(b, agentcore_contract_test);
     root.wireTinyKgTestInput(agentcore_contract_run, inputs.tinykg);
     agentcore_test_step.dependOn(&agentcore_contract_run.step);
 
@@ -233,6 +245,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     agentcore_lib.bundle_compiler_rt = true;
     const agentcore_symbol_gate_cmd = b.addRunArtifact(agentcore_symbol_gate_tool);
     agentcore_symbol_gate_cmd.addFileArg(agentcore_lib.getEmittedBin());
+    isolateHome(agentcore_symbol_gate_cmd, "agentcore-symbol-gate-static");
     agentcore_package_test_step.dependOn(&agentcore_symbol_gate_cmd.step);
     // The same module as a shared library for Hosts that can only load one
     // (ctypes, Node FFI, JNA, P/Invoke; #182). It exports only the discovery
@@ -256,6 +269,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     agentcore_shared_gate_cmd.addFileArg(agentcore_shared_lib.getEmittedBin());
     if (target.result.os.tag == .windows and target.result.abi == .msvc)
         agentcore_shared_gate_cmd.addArg("--msvc-runtime");
+    isolateHome(agentcore_shared_gate_cmd, "agentcore-symbol-gate-shared");
     agentcore_package_test_step.dependOn(&agentcore_shared_gate_cmd.step);
     const resolved_agentcore_target = target.result.zigTriple(b.allocator) catch @panic("OOM");
     const agentcore_architecture = @tagName(target.result.cpu.arch);
@@ -286,9 +300,11 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
                 installed_agentcore_library,
             });
             repack_agentcore_archive.setCwd(b.path("."));
+            isolateHome(repack_agentcore_archive, "agentcore-macos-archive-repack");
             repack_agentcore_archive.step.dependOn(&install_agentcore_lib.step);
             const installed_symbol_gate = b.addRunArtifact(agentcore_symbol_gate_tool);
             installed_symbol_gate.addArg(installed_agentcore_library);
+            isolateHome(installed_symbol_gate, "agentcore-symbol-gate-installed");
             installed_symbol_gate.step.dependOn(&repack_agentcore_archive.step);
             installed_agentcore_lib_ready = &installed_symbol_gate.step;
         }
@@ -338,6 +354,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
             b.getInstallPath(.prefix, b.fmt("{s}/bin", .{agentcore_bundle_rel})),
         });
         busybox.setCwd(b.path("."));
+        isolateHome(busybox, "agentcore-stage-busybox");
         const license = b.addInstallFileWithDir(b.path("vendor/busybox/LICENSE"), .prefix, b.fmt("{s}/licenses/busybox-LICENSE", .{agentcore_bundle_rel}));
         runner_runtime_step.dependOn(&busybox.step);
         runner_runtime_step.dependOn(&license.step);
@@ -355,6 +372,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         b.getInstallPath(.prefix, b.fmt("{s}/bin", .{agentcore_bundle_rel})),
     });
     stage_agentcore_ripgrep.setCwd(b.path("."));
+    isolateHome(stage_agentcore_ripgrep, "agentcore-stage-ripgrep");
     const missing_agentcore_target = if (target_was_explicit)
         null
     else
@@ -384,6 +402,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         agentcore_shared_file,
     });
     manifest_cmd.setCwd(b.path("."));
+    isolateHome(manifest_cmd, "agentcore-manifest");
     if (missing_agentcore_target) |failure| manifest_cmd.step.dependOn(&failure.step);
     manifest_cmd.step.dependOn(&agentcore_symbol_gate_cmd.step);
     manifest_cmd.step.dependOn(&agentcore_shared_gate_cmd.step);
@@ -418,6 +437,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         b.fmt("-Dtarget={s}", .{resolved_agentcore_target}),
     });
     zig_package_check_cmd.setCwd(b.path("."));
+    isolateHome(zig_package_check_cmd, "agentcore-zig-package-check");
     zig_package_check_cmd.step.dependOn(&manifest_cmd.step);
     const agentcore_rust_step = b.step("agentcore:rust", "Build the bundled metask-agentcore-sys crate for the selected target");
     if (agentcoreRustTarget(target.result)) |rust_target| {
@@ -496,6 +516,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         b.fmt("-Dexpected-strip={s}", .{if (agentcore_strip) "true" else "false"}),
     });
     consumer_cmd.setCwd(b.path("."));
+    isolateHome(consumer_cmd, "agentcore-consumer");
     consumer_cmd.step.dependOn(&manifest_cmd.step);
     const agentcore_consumer_step = b.step("agentcore:consumer", "Run the AgentCore bundle consumer (source-free linking proven by agentcore:bundle's link probes)");
     const host_agentcore_target = b.graph.host.result;
@@ -547,6 +568,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
             });
             rust_native_cmd.setEnvironmentVariable("METASK_AGENTCORE_BUNDLE_DIR", agentcore_install_root_abs);
             rust_native_cmd.setCwd(b.path("."));
+            isolateRustHome(rust_native_cmd, "agentcore-rust-link-probe");
             rust_native_cmd.step.dependOn(&manifest_cmd.step);
             agentcore_gate_step.dependOn(&rust_native_cmd.step);
             const rust_test_cmd = b.addSystemCommand(&.{ "cargo", "test", "--locked" });
@@ -561,6 +583,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
             rust_test_cmd.setEnvironmentVariable("METASK_AGENTCORE_BUNDLE_DIR", agentcore_install_root_abs);
             rust_test_cmd.setEnvironmentVariable("METACODES_PERMISSION_MODES_FIXTURE", b.pathFromRoot("tests/contract/abi/permission_modes.tsv"));
             rust_test_cmd.setCwd(b.path("."));
+            isolateRustHome(rust_test_cmd, "agentcore-rust-test");
             rust_test_cmd.step.dependOn(&manifest_cmd.step);
             agentcore_gate_step.dependOn(&rust_test_cmd.step);
         } else {
@@ -581,7 +604,213 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .agentcore_target_is_native = agentcore_target_is_native,
         .host_agentcore_triple = host_agentcore_triple,
         .resolved_agentcore_target = resolved_agentcore_target,
+        .agentcore_gate_step = agentcore_gate_step,
     };
+}
+
+fn addIsolatedTestRun(b: *std.Build, artifact: *std.Build.Step.Compile) *std.Build.Step.Run {
+    const run = addTestRunArtifact(b, artifact);
+    isolateHome(run, artifact.name);
+    return run;
+}
+
+const IsolatedHome = struct {
+    step: std.Build.Step,
+    path: []const u8,
+
+    fn create(b: *std.Build, name: []const u8) *IsolatedHome {
+        const home = b.allocator.create(IsolatedHome) catch @panic("OOM");
+        home.* = .{
+            .step = std.Build.Step.init(.{
+                .id = .custom,
+                .name = b.fmt("isolated HOME for {s}", .{name}),
+                .owner = b,
+                .makeFn = make,
+            }),
+            .path = b.pathFromRoot(b.pathJoin(&.{ b.cache_root.path orelse ".", "agentcore-home", name })),
+        };
+        return home;
+    }
+
+    fn make(step: *std.Build.Step, options: std.Build.Step.MakeOptions) !void {
+        _ = options;
+        const home: *IsolatedHome = @fieldParentPtr("step", step);
+        const io = step.owner.graph.io;
+        const cwd = std.Io.Dir.cwd();
+        cwd.deleteTree(io, home.path) catch |err| return step.fail("cannot clear {s}: {t}", .{ home.path, err });
+        cwd.createDirPath(io, home.path) catch |err| return step.fail("cannot create {s}: {t}", .{ home.path, err });
+        const temporary = step.owner.pathJoin(&.{ home.path, staging_temporary_dir });
+        cwd.createDirPath(io, temporary) catch |err| return step.fail("cannot create {s}: {t}", .{ temporary, err });
+    }
+};
+
+const staging_temporary_dir = "tmp";
+const staging_temporary_variables = [_][]const u8{ "TMPDIR", "TEMP", "TMP" };
+const staging_kept_variables = [_][]const u8{ "PATH", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "PROCESSOR_ARCHITECTURE", "LANG", "LC_ALL", "LC_CTYPE" };
+
+pub fn isolateStagingHome(run: *std.Build.Step.Run, name: []const u8) void {
+    const b = run.step.owner;
+    run.clearEnvironment();
+    for (staging_kept_variables) |variable| if (b.graph.environ_map.get(variable)) |value| run.setEnvironmentVariable(variable, value);
+    isolateHome(run, name);
+    const home = isolatedHomeOf(run).?;
+    for (staging_temporary_variables) |variable| run.setEnvironmentVariable(variable, b.pathJoin(&.{ home.path, staging_temporary_dir }));
+}
+
+const removed_home_variables = [_][]const u8{ "CODEX_HOME", "METACODES_HOME" };
+
+const isolated_xdg_dirs = [_]struct { []const u8, []const u8 }{
+    .{ "XDG_CONFIG_HOME", ".config" },
+    .{ "XDG_DATA_HOME", ".local/share" },
+    .{ "XDG_STATE_HOME", ".local/state" },
+    .{ "XDG_CACHE_HOME", ".cache" },
+};
+
+pub fn isolateHome(run: *std.Build.Step.Run, name: []const u8) void {
+    const b = run.step.owner;
+    const home = IsolatedHome.create(b, name);
+    run.step.dependOn(&home.step);
+    run.setEnvironmentVariable("HOME", home.path);
+    for (isolated_xdg_dirs) |entry| run.setEnvironmentVariable(entry[0], b.pathJoin(&.{ home.path, entry[1] }));
+    for (removed_home_variables) |variable| run.removeEnvironmentVariable(variable);
+}
+
+pub fn requireIsolatedHomes(b: *std.Build, top: *std.Build.Step) void {
+    var seen: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
+    var homes: std.StringHashMapUnmanaged(void) = .empty;
+    var pending: std.ArrayList(*std.Build.Step) = .empty;
+    var problems: std.ArrayList(u8) = .empty;
+    pending.append(b.allocator, top) catch @panic("OOM");
+    while (pending.pop()) |step| {
+        if ((seen.getOrPut(b.allocator, step) catch @panic("OOM")).found_existing) continue;
+        pending.appendSlice(b.allocator, step.dependencies.items) catch @panic("OOM");
+        if (step.cast(std.Build.Step.Compile)) |compile| appendModuleImpliedSteps(b, compile, &pending);
+        const run = step.cast(std.Build.Step.Run) orelse continue;
+        const problem = isolationProblem(b, run, &homes) orelse continue;
+        problems.print(b.allocator, "\n  {s}: {s}", .{ step.name, problem }) catch @panic("OOM");
+    }
+    if (problems.items.len != 0) top.dependOn(&b.addFail(b.fmt(
+        "{s} runs processes outside a HOME of their own; wrap each in isolateHome (build/agentcore.zig):{s}",
+        .{ top.name, problems.items },
+    )).step);
+}
+
+fn isolationProblem(b: *std.Build, run: *std.Build.Step.Run, homes: *std.StringHashMapUnmanaged(void)) ?[]const u8 {
+    const home = isolatedHomeOf(run) orelse return "no isolated HOME step precedes it";
+    const env = run.environ_map orelse return "it inherits the build environment";
+    const value = env.get("HOME") orelse return "HOME is unset";
+    if (!std.mem.eql(u8, value, home.path)) return b.fmt("HOME is {s}, not {s}", .{ value, home.path });
+    for (isolated_xdg_dirs) |entry| {
+        const expected = b.pathJoin(&.{ home.path, entry[1] });
+        const actual = env.get(entry[0]) orelse return b.fmt("{s} is unset", .{entry[0]});
+        if (!std.mem.eql(u8, actual, expected)) return b.fmt("{s} is {s}, not {s}", .{ entry[0], actual, expected });
+    }
+    for (removed_home_variables) |name| if (env.get(name) != null) return b.fmt("{s} is set", .{name});
+    if (runsCargo(run) and b.graph.host.result.os.tag != .windows) for (rust_toolchain_variables) |name| {
+        const toolchain = env.get(name) orelse return b.fmt("{s} is not passed to Cargo", .{name});
+        if (!std.fs.path.isAbsolute(toolchain) or std.mem.startsWith(u8, toolchain, home.path)) return b.fmt("{s} is {s}, not the developer's toolchain", .{ name, toolchain });
+    };
+    if (producesCachedOutput(run)) for (env.keys()) |key| {
+        if (!stagingVariable(key)) return b.fmt("its cached output depends on the ambient {s}; isolate it with isolateStagingHome", .{key});
+    };
+    if ((homes.getOrPut(b.allocator, home.path) catch @panic("OOM")).found_existing) return b.fmt("another process shares HOME {s}", .{home.path});
+    return null;
+}
+
+fn producesCachedOutput(run: *std.Build.Step.Run) bool {
+    if (run.has_side_effects) return false;
+    if (run.captured_stdout != null or run.captured_stderr != null) return true;
+    for (run.argv.items) |arg| switch (arg) {
+        .output_file, .output_directory => return true,
+        else => {},
+    };
+    return false;
+}
+
+fn stagingVariable(key: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(key, "HOME")) return true;
+    for (isolated_xdg_dirs) |entry| if (std.ascii.eqlIgnoreCase(key, entry[0])) return true;
+    for (staging_temporary_variables) |variable| if (std.ascii.eqlIgnoreCase(key, variable)) return true;
+    for (staging_kept_variables) |variable| if (std.ascii.eqlIgnoreCase(key, variable)) return true;
+    return false;
+}
+
+fn runsCargo(run: *std.Build.Step.Run) bool {
+    if (run.argv.items.len == 0) return false;
+    return switch (run.argv.items[0]) {
+        .bytes => |program| std.mem.eql(u8, std.fs.path.stem(program), "cargo"),
+        else => false,
+    };
+}
+
+fn appendModuleImpliedSteps(b: *std.Build, compile: *std.Build.Step.Compile, pending: *std.ArrayList(*std.Build.Step)) void {
+    var modules: std.AutoArrayHashMapUnmanaged(*std.Build.Module, void) = .empty;
+    modules.put(b.allocator, compile.root_module, {}) catch @panic("OOM");
+    var index: usize = 0;
+    while (index < modules.count()) : (index += 1) {
+        const module = modules.keys()[index];
+        for (module.import_table.values()) |imported| modules.put(b.allocator, imported, {}) catch @panic("OOM");
+        if (module.root_source_file) |path| appendGeneratingStep(b, path, pending);
+        for (module.include_dirs.items) |include_dir| switch (include_dir) {
+            .path, .path_system, .path_after, .framework_path, .framework_path_system, .embed_path => |path| appendGeneratingStep(b, path, pending),
+            .other_step => |other| pending.append(b.allocator, &other.step) catch @panic("OOM"),
+            .config_header_step => |other| pending.append(b.allocator, &other.step) catch @panic("OOM"),
+        };
+        for (module.lib_paths.items) |path| appendGeneratingStep(b, path, pending);
+        for (module.rpaths.items) |rpath| switch (rpath) {
+            .lazy_path => |path| appendGeneratingStep(b, path, pending),
+            .special => {},
+        };
+        for (module.link_objects.items) |link_object| switch (link_object) {
+            .static_path, .assembly_file => |path| appendGeneratingStep(b, path, pending),
+            .other_step => |other| pending.append(b.allocator, &other.step) catch @panic("OOM"),
+            .system_lib => {},
+            .c_source_file => |source| appendGeneratingStep(b, source.file, pending),
+            .c_source_files => |sources| appendGeneratingStep(b, sources.root, pending),
+            .win32_resource_file => |resource| {
+                appendGeneratingStep(b, resource.file, pending);
+                for (resource.include_paths) |path| appendGeneratingStep(b, path, pending);
+            },
+        };
+    }
+}
+
+fn appendGeneratingStep(b: *std.Build, path: std.Build.LazyPath, pending: *std.ArrayList(*std.Build.Step)) void {
+    switch (path) {
+        .src_path, .cwd_relative, .dependency => {},
+        .generated => |generated| pending.append(b.allocator, generated.file.step) catch @panic("OOM"),
+    }
+}
+
+fn isolatedHomeOf(run: *std.Build.Step.Run) ?*IsolatedHome {
+    for (run.step.dependencies.items) |dependency| {
+        if (dependency.makeFn == &IsolatedHome.make) return @fieldParentPtr("step", dependency);
+    }
+    return null;
+}
+
+const rust_toolchain_variables = [_][]const u8{ "CARGO_HOME", "RUSTUP_HOME" };
+
+fn isolateRustHome(run: *std.Build.Step.Run, name: []const u8) void {
+    const b = run.step.owner;
+    if (b.graph.host.result.os.tag != .windows) {
+        const environ = &b.graph.environ_map;
+        const environment: toolchain_homes.Environment = .{
+            .home = environ.get("HOME"),
+            .cargo_home = environ.get("CARGO_HOME"),
+            .rustup_home = environ.get("RUSTUP_HOME"),
+        };
+        const home_is_set = if (environment.home) |home| home.len != 0 else false;
+        const account_home = if (home_is_set) null else toolchain_homes.accountHome(b.graph.io, b.allocator);
+        if (toolchain_homes.resolve(b.allocator, environment, account_home) catch @panic("OOM")) |homes| {
+            run.setEnvironmentVariable("CARGO_HOME", homes.cargo);
+            run.setEnvironmentVariable("RUSTUP_HOME", homes.rustup);
+        } else run.step.dependOn(&b.addFail(b.fmt(
+            "{s} cannot find the Rust toolchain: HOME is unset and the account has no home directory; set CARGO_HOME and RUSTUP_HOME",
+            .{name},
+        )).step);
+    }
+    isolateHome(run, name);
 }
 
 fn addSdkLinkChecks(

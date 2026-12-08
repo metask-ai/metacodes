@@ -861,6 +861,13 @@ the executable belongs to up to date from the source its install record names
     `repair` or `rebuild`.
   - `source` is `release` or `checkout`.
   - A failure prints `{action: "refused", error}` instead.
+`metacodes uninstall` removes the install the executable belongs to and its own
+launcher, after refusing if another process still runs from that prefix. A state
+root inside the prefix is removed with it; an outside state root is preserved.
+With an outside state root, it also refuses while the old `<prefix>/state`
+still has files; move that state elsewhere or delete it first. On Windows,
+removal starts after the CLI process exits. Exit 0 means removal completed or
+was scheduled, 1 means refusal or failure, and 2 means a usage error.
 - **Update notice:** an interactive TUI start of a release install offers a
   newer release that a background check, at most once a day, wrote to
   `<state root>/update-check.json`: `1` runs `update` and exits, `3` skips
@@ -1362,6 +1369,16 @@ sessions at startup, N ≥ 0, then created and destroyed over HTTP, at most M
 live) serve one HTTP/1.1 surface (`apps/cli/src/web/server.zig`). Port 0 lets the
 kernel pick; the startup line prints the address actually bound,
 `<label>: http://<address>:<port>  (Ctrl+C to quit)`.
+
+With `--agent-teams` each session is a team lead, as in the REPL: after each
+of its Runs the session starts the teammates its model asked for
+(`SpawnTeammate`, or `Task` with a `name`), each a Session of its own beside
+the lead (`--teammate-mode process` puts each in its own git worktree), and a
+teammate's answer is the lead's next turn, without a new message. A teammate
+that cannot be started becomes the lead's next turn too, as
+`<teammate-status from="<name>" state="failed">teammate was not started:
+<reason></teammate-status>`. Destroying a session, or stopping the server,
+stops its teammates.
 
 **Endpoints.** With one session the routes below sit at the root; with
 `--sessions N` (any N, 1 included) or `--uds` every session route is under

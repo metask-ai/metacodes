@@ -8,6 +8,7 @@ use crate::kernel::GoalCall;
 use crate::kernel::Kernel;
 use crate::kernel::Reply;
 use crate::kernel::event::SavedMessage;
+use crate::route::credentials::Origin;
 use crate::transcript::CellKind;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +160,7 @@ pub fn bound_route<K: Kernel + ?Sized>(kernel: &K) -> String {
         "provider": route.as_ref().map(|r| r.provider_name.clone()),
         "endpoint": route.as_ref().map(|r| r.endpoint.clone()),
         "credential": route.as_ref().map(|r| r.origin.label()),
+        "metask_sign_in": route.as_ref().is_some_and(|r| r.origin == Origin::MetaskSignIn),
         "effort": route.as_ref().and_then(|r| r.effort.clone()),
         "preset": info.preset,
         "failure_route": kernel.failure_route(),
