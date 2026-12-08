@@ -26602,6 +26602,184 @@ test "L2 Revision 31 set_route to a smaller window compacts on the previous rout
     try std.testing.expect(std.mem.indexOf(u8, turn.body(), old_context[0..1024]) == null);
 }
 
+const SWITCH_OLD_CONTEXT_PREFIX = "A" ** 1024;
+
+fn queueSmallerWindowSwitch(fixture: *PublicSessionFixture) !void {
+    const old_context = try std.testing.allocator.alloc(u8, 200_000);
+    defer std.testing.allocator.free(old_context);
+    @memset(old_context, 'A');
+    var result = try fixture.runText(1, old_context);
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    for (2..7) |run_id| {
+        result = try fixture.runText(run_id, "recent context");
+        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    }
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().setModel()(fixture.session, sdk.bytesView("small-model"), &fixture.diagnostic));
+}
+
+fn expectPreviousModelCompaction(server: *harness.MockServer, compaction_index: usize) !void {
+    const compaction = server.requestAt(compaction_index) orelse return error.NoRequestCaptured;
+    try std.testing.expectEqualStrings("\"big-model\"", compaction.jsonField("model").?);
+    const turn = server.requestAt(compaction_index + 1) orelse return error.NoRequestCaptured;
+    try std.testing.expectEqualStrings("\"small-model\"", turn.jsonField("model").?);
+    try std.testing.expect(std.mem.indexOf(u8, turn.body(), SWITCH_OLD_CONTEXT_PREFIX) == null);
+}
+
+test "L2 issue #1234: a previous-model compaction aborted by the Host stays queued and the next Run compacts with the previous model" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.toml", .data = "[models]\n\"big-model\" = 1000000\n\"small-model\" = 40000\n" });
+    core.util_state_root.resetForTest();
+    defer core.util_state_root.resetForTest();
+    const root_z = try a.dupeZ(u8, root);
+    defer a.free(root_z);
+    ppaths.setEnv(core.util_state_root.env_variable, root_z);
+    defer ppaths.unsetEnv(core.util_state_root.env_variable);
+
+    const bodies = [_][]const u8{FINAL_SSE} ** 9;
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture = try PublicSessionFixture.init(root, url, "big-model");
+    defer fixture.deinit();
+    try queueSmallerWindowSwitch(&fixture);
+
+    const Worker = struct {
+        api: sdk.Api,
+        session: *wire.SessionHandle,
+        status: u32 = wire.STATUS_INTERNAL_ERROR,
+        result: wire.RunResultV1 = std.mem.zeroes(wire.RunResultV1),
+        diagnostic: wire.OwnedBytesV1 = std.mem.zeroes(wire.OwnedBytesV1),
+
+        fn run(self: *@This()) void {
+            var options = std.mem.zeroes(wire.RunOptionsV1);
+            options.struct_size = @sizeOf(wire.RunOptionsV1);
+            options.max_turns = 1;
+            self.status = self.api.session().runText(self.session, 7, sdk.bytesView("continue on the smaller model"), &options, &self.result, &self.diagnostic);
+        }
+    };
+    server.gateResponseAt(6);
+    var worker = Worker{ .api = fixture.api, .session = fixture.session.? };
+    defer fixture.api.bufferRelease()(&worker.diagnostic);
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+    var joined = false;
+    defer if (!joined) {
+        server.releaseGatedResponse();
+        thread.join();
+    };
+    try server.waitUntilResponseGated();
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().abort()(fixture.session, 7, wire.ABORT_USER_REQUEST, &fixture.diagnostic));
+    server.releaseGatedResponse();
+    thread.join();
+    joined = true;
+    try std.testing.expectEqual(wire.STATUS_OK, worker.status);
+    try std.testing.expectEqual(wire.STOP_ABORTED, worker.result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 7), server.requestCount());
+    try std.testing.expectEqualStrings("\"big-model\"", (server.requestAt(6) orelse return error.NoRequestCaptured).jsonField("model").?);
+
+    const result = try fixture.runText(8, "continue on the smaller model");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 9), server.requestCount());
+    try expectPreviousModelCompaction(server, 7);
+}
+
+test "L2 issue #1234: a previous-model compaction the request gate refuses stays queued and the next Run compacts with the previous model" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.toml", .data = "[models]\n\"big-model\" = 1000000\n\"small-model\" = 40000\n" });
+    core.util_state_root.resetForTest();
+    defer core.util_state_root.resetForTest();
+    const root_z = try a.dupeZ(u8, root);
+    defer a.free(root_z);
+    ppaths.setEnv(core.util_state_root.env_variable, root_z);
+    defer ppaths.unsetEnv(core.util_state_root.env_variable);
+
+    const bodies = [_][]const u8{FINAL_SSE} ** 8;
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture = try PublicSessionFixture.init(root, url, "big-model");
+    defer fixture.deinit();
+    try queueSmallerWindowSwitch(&fixture);
+
+    const Gate = struct {
+        calls: usize = 0,
+        fn allow(raw: *anyopaque, _: sdk.RequestGateRequest) !bool {
+            const state: *@This() = @ptrCast(@alignCast(raw));
+            state.calls += 1;
+            return false;
+        }
+        fn destroy(_: *anyopaque) void {}
+    };
+    const raw_extensions = abi.metask_agentcore_get_api(wire.ABI_V1_EXTENSIONS) orelse return error.MissingApi;
+    const extensions = try sdk.Api.validate(@ptrCast(@alignCast(raw_extensions)));
+    const call = extensions.session().runInputConstrained() orelse return error.MissingApi;
+    var gate: Gate = .{};
+    const lease = try sdk.RequestGateLease.create(a, &gate, Gate.allow, Gate.destroy);
+    defer lease.release();
+    const constraints = lease.descriptor("{}");
+    var input = std.mem.zeroes(wire.RunInputV1);
+    input.struct_size = @sizeOf(wire.RunInputV1);
+    input.kind_code = wire.RUN_INPUT_TEXT;
+    input.text = sdk.bytesView("continue on the smaller model");
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 1;
+    var denied = std.mem.zeroes(wire.RunResultV1);
+    const status = call(fixture.session, 7, &input, &options, &constraints, &denied, &fixture.diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, status);
+    try std.testing.expectEqual(wire.STOP_BUDGET, denied.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 1), gate.calls);
+    try std.testing.expectEqual(@as(usize, 6), server.requestCount());
+
+    const result = try fixture.runText(8, "continue on the smaller model");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 8), server.requestCount());
+    try expectPreviousModelCompaction(server, 6);
+}
+
+test "L2 issue #1234: a previous-model compaction that settles clears the queued switch, and the next Run does not compact with the previous model again" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.toml", .data = "[models]\n\"big-model\" = 1000000\n\"small-model\" = 40000\n" });
+    core.util_state_root.resetForTest();
+    defer core.util_state_root.resetForTest();
+    const root_z = try a.dupeZ(u8, root);
+    defer a.free(root_z);
+    ppaths.setEnv(core.util_state_root.env_variable, root_z);
+    defer ppaths.unsetEnv(core.util_state_root.env_variable);
+
+    const bodies = [_][]const u8{FINAL_SSE} ** 9;
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture = try PublicSessionFixture.init(root, url, "big-model");
+    defer fixture.deinit();
+    try queueSmallerWindowSwitch(&fixture);
+
+    var result = try fixture.runText(7, "continue on the smaller model");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 8), server.requestCount());
+    try expectPreviousModelCompaction(server, 6);
+
+    result = try fixture.runText(8, "and once more");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 9), server.requestCount());
+    try std.testing.expectEqualStrings("\"small-model\"", (server.requestAt(8) orelse return error.NoRequestCaptured).jsonField("model").?);
+}
+
 test "L2 Revision 31 a Session in a linked worktree binds the Skill catalog of its repository's main checkout and runs its Skill; a Session outside the repository cannot" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

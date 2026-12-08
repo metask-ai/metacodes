@@ -383,6 +383,7 @@ const PendingModelSwitchCompact = struct {
     previous_model: []u8,
     previous_context_window: u32,
     current_context_window: u32,
+    settled: bool = false,
 };
 
 pub const App = struct {
@@ -4398,6 +4399,7 @@ pub const App = struct {
     pub fn switchModel(app: *App, model_id: []const u8) !void {
         // U3:运行时当前 model 读 activeModel()(活跃 client),非 config.model(仅启动快照)。
         // 必须在更新 client 前读——此刻 activeModel() 返回旧 model(client 未更新)。
+        app.clearSettledModelSwitchCompact();
         const queued: ?model_switch.Queued = if (app.pending_model_switch_compact) |pending| .{
             .sized_for = .{ .model = pending.previous_model, .context_window = pending.previous_context_window },
         } else null;
@@ -4501,13 +4503,20 @@ pub const App = struct {
         app.emitConfig(.{ .model = app.activeModel() });
     }
 
-    pub fn pendingModelSwitchCompact(app: *const App) ?agent_loop.ModelSwitchCompact {
-        const pending = app.pending_model_switch_compact orelse return null;
+    pub fn pendingModelSwitchCompact(app: *App) ?agent_loop.ModelSwitchCompact {
+        app.clearSettledModelSwitchCompact();
+        const pending = if (app.pending_model_switch_compact) |*pending| pending else return null;
         return .{
             .previous_model = pending.previous_model,
             .previous_context_window = pending.previous_context_window,
             .current_context_window = pending.current_context_window,
+            .settled = &pending.settled,
         };
+    }
+
+    fn clearSettledModelSwitchCompact(app: *App) void {
+        const pending = app.pending_model_switch_compact orelse return;
+        if (pending.settled) app.clearPendingModelSwitchCompact();
     }
 
     pub fn clearPendingModelSwitchCompact(app: *App) void {

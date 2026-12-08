@@ -1905,6 +1905,7 @@ const PendingModelSwitch = struct {
     previous_context_window: u32,
     current_context_window: u32,
     previous_route: ?PreviousRoute = null,
+    settled: bool = false,
 
     fn compact(self: *PendingModelSwitch) agent_loop.ModelSwitchCompact {
         return .{
@@ -1912,6 +1913,7 @@ const PendingModelSwitch = struct {
             .previous_context_window = self.previous_context_window,
             .current_context_window = self.current_context_window,
             .previous_provider = if (self.previous_route) |*route| route.provider.provider() else null,
+            .settled = &self.settled,
         };
     }
 
@@ -4114,6 +4116,11 @@ pub const AgentSession = struct {
         self.pending_model_switch = null;
     }
 
+    fn clearSettledModelSwitch(self: *AgentSession) void {
+        const pending = self.pending_model_switch orelse return;
+        if (pending.settled) self.clearPendingModelSwitch();
+    }
+
     fn cancelMutation(self: *AgentSession) void {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -4502,7 +4509,7 @@ pub const AgentSession = struct {
             },
         };
         defer if (run_control) |control| control.deinit();
-        defer self.clearPendingModelSwitch();
+        defer self.clearSettledModelSwitch();
         // The Run's input enters the Conversation once the Run may go on.
         self.appendRunInput(input) catch |err| {
             if (run_control) |control| control.finishRun(@errorName(err)) catch {};
