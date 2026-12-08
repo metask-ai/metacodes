@@ -115,3 +115,36 @@ impl AbandonedNotice {
         (!notice.is_empty()).then_some(notice)
     }
 }
+
+pub trait ReopenSteps {
+    fn open_durable(&mut self) -> Result<(), String>;
+    fn prepare(&mut self) -> Result<(), String>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reopen {
+    Settled,
+    Open,
+    Prepare,
+}
+
+impl Reopen {
+    pub fn for_journal(journal: RunJournal) -> Self {
+        match journal {
+            RunJournal::DurableWorkspace => Reopen::Settled,
+            RunJournal::Ephemeral => Reopen::Open,
+        }
+    }
+
+    pub fn run(&mut self, steps: &mut impl ReopenSteps) -> Result<(), String> {
+        if *self == Reopen::Open {
+            steps.open_durable()?;
+            *self = Reopen::Prepare;
+        }
+        if *self == Reopen::Prepare {
+            steps.prepare()?;
+            *self = Reopen::Settled;
+        }
+        Ok(())
+    }
+}

@@ -30,6 +30,8 @@ use super::UiResponse;
 use super::event::SavedMessage;
 use super::event::SavedPage;
 use super::protections::AbandonedNotice;
+use super::protections::Reopen;
+use super::protections::ReopenSteps;
 use super::protections::RunJournal;
 use super::protections::RunSource;
 use super::protections::StallGate;
@@ -755,6 +757,7 @@ pub struct RealKernel {
     worker: Option<Worker>,
     persisted: bool,
     journal: RunJournal,
+    reopen: Reopen,
     last_constraints: Option<String>,
     login: *mut raw::metask_agentcore_login,
     skill_query: Option<String>,
@@ -810,6 +813,7 @@ impl RealKernel {
             worker: None,
             persisted: false,
             journal: RunJournal::Ephemeral,
+            reopen: Reopen::Settled,
             last_constraints: None,
             login: ptr::null_mut(),
             skill_query: None,
@@ -862,6 +866,7 @@ impl RealKernel {
         kernel.connect_mcp();
         (kernel.session, kernel.journal) =
             kernel.create_session(resume.as_deref(), fresh.as_deref())?;
+        kernel.reopen = Reopen::for_journal(kernel.journal);
         if let Some(id) = resume.or(fresh) {
             *kernel.bridge.session_id.lock().unwrap() = Some(id);
         }
@@ -1159,25 +1164,15 @@ impl RealKernel {
     }
 
     fn reopen_with_journal(&mut self) -> Result<(), String> {
-        if self.journal == RunJournal::DurableWorkspace || self.is_unbound() || self.is_running() {
+        if self.reopen == Reopen::Settled || self.is_unbound() || self.is_running() {
             return Ok(());
         }
         self.join_worker();
         self.join_interview();
-        let intended = self.config.new_session_id.clone();
-        let (fresh, journal) = self
-            .create_session(None, intended.as_deref())
-            .map_err(|e| e.to_string())?;
-        self.replace_session(fresh).map_err(|e| e.to_string())?;
-        self.journal = journal;
-        if let Ok(mut slot) = self.bridge.session_id.lock() {
-            *slot = intended;
-        }
-        self.persisted = false;
-        self.prepare_session().map_err(|e| e.to_string())?;
-        self.note_abandoned();
-        self.rebind_skills();
-        Ok(())
+        let mut reopen = self.reopen;
+        let result = reopen.run(self);
+        self.reopen = reopen;
+        result
     }
 
     fn renew_metask_sign_in(&mut self) -> bool {
@@ -2027,6 +2022,7 @@ impl Kernel for RealKernel {
         let (fresh, journal) = self.create_session(None, None).map_err(|e| e.to_string())?;
         self.replace_session(fresh).map_err(|e| e.to_string())?;
         self.journal = journal;
+        self.reopen = Reopen::for_journal(journal);
         if let Ok(mut slot) = self.bridge.session_id.lock() {
             slot.take();
         }
@@ -2407,6 +2403,29 @@ impl Kernel for RealKernel {
     }
 }
 
+impl ReopenSteps for RealKernel {
+    fn open_durable(&mut self) -> Result<(), String> {
+        let intended = self.config.new_session_id.clone();
+        let (fresh, journal) = self
+            .create_session(None, intended.as_deref())
+            .map_err(|e| e.to_string())?;
+        self.replace_session(fresh).map_err(|e| e.to_string())?;
+        self.journal = journal;
+        if let Ok(mut slot) = self.bridge.session_id.lock() {
+            *slot = intended;
+        }
+        self.persisted = false;
+        Ok(())
+    }
+
+    fn prepare(&mut self) -> Result<(), String> {
+        self.prepare_session().map_err(|e| e.to_string())?;
+        self.note_abandoned();
+        self.rebind_skills();
+        Ok(())
+    }
+}
+
 impl Drop for RealKernel {
     fn drop(&mut self) {
         self.release_login();
@@ -2663,6 +2682,7 @@ impl RealKernel {
                 let (fresh, journal) = self.create_session(Some(id), None)?;
                 self.replace_session(fresh)?;
                 self.journal = journal;
+                self.reopen = Reopen::for_journal(journal);
                 self.prepare_session()?;
                 self.note_abandoned();
                 self.persisted = true;
