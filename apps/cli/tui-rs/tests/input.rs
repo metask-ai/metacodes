@@ -212,8 +212,8 @@ fn slash_opens_the_command_menu_with_zig_names_hints_and_descriptions() {
         d.event(key(KeyCode::Down));
     }
     let rows = menu_rows(&d);
-    assert!(rows[0].starts_with("  /btw"), "{rows:#?}");
-    assert!(rows[9].starts_with("  /exit"), "{rows:#?}");
+    assert!(rows[0].starts_with("  /clear"), "{rows:#?}");
+    assert!(rows[9].starts_with("  /help"), "{rows:#?}");
 }
 
 #[test]
@@ -226,7 +226,7 @@ fn slash_menu_matches_prefix_first_then_substring() {
     };
     assert_eq!(names("/co"), vec!["/commit", "/compact", "/cost"]);
     assert_eq!(names("/config"), vec!["/config"]);
-    assert_eq!(names("/ode"), vec!["/mode", "/model", "/models"]);
+    assert_eq!(names("/ode"), vec!["/mode", "/model"]);
     assert_eq!(names("/x y"), Vec::<&str>::new());
     assert_eq!(names("/zzz"), Vec::<&str>::new());
 }
@@ -341,17 +341,23 @@ fn question_mark_on_an_empty_prompt_toggles_the_shortcut_panel_in_the_footer() {
     assert!(d.state.help_open);
     assert!(d.state.composer.is_empty());
     let rows = d.rows();
-    let panel = &rows[rows.len() - 8..];
+    let panel = &rows[rows.len() - 7..];
     assert_eq!(
         panel[0],
         format!("  {:<31}\\ + return for newline", "! for shell mode")
     );
-    assert_eq!(panel[7], "  ctrl + t to toggle tasks".to_string());
+    assert_eq!(
+        panel[5],
+        format!(
+            "  {:<31}ctrl + b to run a reply in background",
+            "ctrl + o to choose a model"
+        )
+    );
     assert_eq!(
         panel[6],
         format!(
             "  {:<31}pgup / pgdn, home / end in lists",
-            "ctrl + o to choose a model"
+            "ctrl + t to toggle tasks"
         )
     );
     d.event(key(KeyCode::Esc));
@@ -384,7 +390,7 @@ fn a_question_mark_line_prints_the_shortcut_report() {
     type_and_enter(&mut d, "?");
     let (kind, text) = last(&d);
     assert_eq!(kind, CellKind::CommandResult);
-    assert_eq!(text.lines().count(), 8);
+    assert_eq!(text.lines().count(), 7);
     assert!(text.starts_with("  ! for shell mode"));
 }
 
@@ -739,6 +745,37 @@ fn replacing_or_sending_the_line_forgets_the_undo_steps() {
     assert_eq!(d.state.composer.text(), "one");
     d.event(ctrl_key('_'));
     assert_eq!(d.state.composer.text(), "one");
+}
+
+#[test]
+fn every_command_the_menu_and_help_list_runs_in_this_interface() {
+    use metacodes_tui::commands::REGISTRY;
+    for cmd in metacodes_tui::composer::complete::TABLE {
+        let name = cmd.name.strip_prefix('/').unwrap();
+        assert!(REGISTRY.iter().any(|c| c.name == name), "{}", cmd.name);
+    }
+    for name in ["/btw", "/recap", "/tools", "/feedback", "/bug", "/models"] {
+        assert!(
+            metacodes_tui::composer::complete::slash_matches(name).is_empty(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_footer_hint_names_only_commands_this_interface_runs() {
+    use metacodes_tui::commands::REGISTRY;
+    for hint in metacodes_tui::view::SHORTCUTS {
+        for word in hint.split_whitespace() {
+            let Some(name) = word.strip_prefix('/') else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            assert!(REGISTRY.iter().any(|c| c.name == name), "{hint}");
+        }
+    }
 }
 
 #[test]
