@@ -633,6 +633,7 @@ class ProfileManager:
                 raise ValueError("评测配置不存在")
             if record["status"] in PROFILE_ACTIVE:
                 record.update(cancel_requested=True, status="cancelling")
+                self.adopt(record, {r["name"]: r for r in self.runs.runs()})
                 self.save(record)
                 for running in (i for i in record["items"] if i["status"] == "running" and i.get("run")):
                     try:
@@ -661,6 +662,7 @@ class ProfileManager:
             if not items:
                 raise ValueError("作业不存在")
             if action == "cancel":
+                self.adopt(record, {r["name"]: r for r in self.runs.runs()})
                 for item in items:
                     if item["status"] == "pending":
                         item.pop("waiting", None)
@@ -697,6 +699,10 @@ class ProfileManager:
         """Drop one waiting dataset from the queue; the rest of it goes on."""
         with self.lock:
             record, item = self.record_item(profile, index)
+            runs = {r["name"]: r for r in self.runs.runs()}
+            if self.adopt(record, runs):
+                self.settle(record, runs)
+                self.save(record)
             if item["status"] != "pending":
                 raise ValueError("这个评测集已经不在等待了")
             item.pop("waiting", None)
@@ -709,6 +715,10 @@ class ProfileManager:
         """Stop the running dataset; the queue goes on with the next one."""
         with self.lock:
             record, item = self.record_item(profile, index)
+            runs = {r["name"]: r for r in self.runs.runs()}
+            if self.adopt(record, runs):
+                self.settle(record, runs)
+                self.save(record)
             if item["status"] != "running" or not item.get("run"):
                 raise ValueError("这个评测集没有在运行")
             self.runs.cancel(item["run"])
@@ -784,25 +794,50 @@ class ProfileManager:
 
     # -------------------------------------------------------------- scheduler
 
-    def advance(self) -> None:
+    def advance(self, stop: Optional[threading.Event] = None) -> None:
         """Move every active profile forward by at most one step."""
         with self.lock:
-            self._advance()
+            self._advance(stop=stop)
 
-    def _advance(self, launch: bool = True) -> List[Dict[str, Any]]:
+    def _advance(self, launch: bool = True, stop: Optional[threading.Event] = None) -> List[Dict[str, Any]]:
         runs = {r["name"]: r for r in self.runs.runs()}
         records = sorted((r for r in self.records() if r.get("status") in PROFILE_ACTIVE), key=queued_since)
         before = [json.dumps(record, sort_keys=True) for record in records]
         for record in records:
+            if self.adopt(record, runs):
+                self.save(record)
             self.settle(record, runs)
         active = [r for r in records if r["status"] in PROFILE_ACTIVE]
         own = {i.get("run") for r in active for i in r["items"] if i["status"] == "running"}
         standalone = any(r.get("status") in ACTIVE and name not in own for name, r in runs.items())
-        warnings = self.fill(active, runs, launch and not standalone and not self.runs.setup_running())
+        warnings = self.fill(active, runs, launch and not standalone and not self.runs.setup_running(), stop=stop)
         for record, saved in zip(records, before):
             if json.dumps(record, sort_keys=True) != saved:
                 self.save(record)
         return warnings
+
+    def adopt(self, record: Dict[str, Any], runs: Dict[str, Dict[str, Any]]) -> bool:
+        known = {name for item in record.get("items") or [] for name in item_runs(item)}
+        pending = sorted(
+            (item for item in record.get("items") or [] if item.get("status") == "pending"),
+            key=lambda item: (item.get("queued_at") or "", item.get("index", 0)),
+        )
+        if not pending:
+            return False
+        candidates = sorted(
+            (run for run in runs.values() if run.get("profile") == record["id"] and run.get("name") not in known),
+            key=lambda run: (run.get("created_at") or "", run.get("name") or ""),
+        )
+        adopted = False
+        for run in candidates:
+            created = data.parse_time(run.get("created_at"))
+            match = next((item for item in pending if matches_orphaned_run(item, run, created)), None)
+            if match is None:
+                continue
+            attach_launched_run(record, match, run)
+            known.add(run["name"])
+            adopted = True
+        return adopted
 
     def settle(self, record: Dict[str, Any], runs: Dict[str, Dict[str, Any]]) -> None:
         items = record["items"]
@@ -836,17 +871,25 @@ class ProfileManager:
         if not running and not any(i["status"] == "pending" for i in items):
             record.update(status="finished", finished_at=now())
 
-    def fill(self, records: List[Dict[str, Any]], runs: Dict[str, Dict[str, Any]], launch: bool) -> List[Dict[str, Any]]:
+    def fill(self, records: List[Dict[str, Any]], runs: Dict[str, Dict[str, Any]], launch: bool,
+             stop: Optional[threading.Event] = None) -> List[Dict[str, Any]]:
         setting = self.concurrency()
         skipped: set = set()
         stalled = set() if launch else {record["id"] for record in records
                                         if any(i["status"] == "pending" and i.get("waiting") for i in record["items"])}
         while True:
+            if stop is not None and stop.is_set():
+                return []
             adjust, start = self.allocate(records, runs, setting.limit, skipped, stalled)
             if not launch:
                 break
-            blocked = next(((record, item) for (record, item), share in start
-                            if self.launch_item(record, item, share, setting.auto) != "running"), None)
+            blocked = None
+            for (record, item), share in start:
+                if stop is not None and stop.is_set():
+                    return []
+                if self.launch_item(record, item, share, setting.auto) != "running":
+                    blocked = (record, item)
+                    break
             if blocked is None:
                 break
             record, item = blocked
@@ -856,6 +899,8 @@ class ProfileManager:
             runs = {r["name"]: r for r in self.runs.runs()}
         warnings = []
         for (record, item), share in adjust:
+            if stop is not None and stop.is_set():
+                break
             wanted = live_concurrency.Setting(share, setting.auto is True)
             name = item["run"]
             if live_concurrency.read_setting(self.runs.records / (name + ".concurrency"), None) != wanted \
@@ -897,15 +942,10 @@ class ProfileManager:
             if features:
                 request["features"] = features
             launched = self.runs.launch(request, frozen=record.get("metacodes"), harness=record.get("harness"),
-                                        profile=record["id"], pinned=item.get("route"))
-            seq = record.get("next_run_seq", 0)
-            record["next_run_seq"] = seq + 1
-            item.setdefault("run_seqs", {})[launched["name"]] = seq
-            item.pop("waiting", None)
-            item.update(status="running", run=launched["name"], started_at=now(), concurrency=concurrency,
-                        auto_concurrency=launched["auto_concurrency"])
-            record["status"] = "running"
-            record["started_at"] = record.get("started_at") or now()
+                                        profile=record["id"], profile_item=item.get("index"),
+                                        pinned=item.get("route"))
+            attach_launched_run(record, item, launched, concurrency)
+            self.save(record)
             return "running"
         except ExecutorUnreachable as exc:
             waiting = item.setdefault("waiting", {"since": time.time()})
@@ -913,20 +953,25 @@ class ProfileManager:
             if time.time() - waiting["since"] > self.UNREACHABLE_WAIT:
                 item.update(status="failed", finished_at=now(),
                             error=f"执行机器 {self.UNREACHABLE_WAIT // 60} 分钟内一直连不上：{exc}")
+                self.save(record)
                 return "failed"
+            self.save(record)
             return "waiting"
         except (ValueError, OSError) as exc:
             item.update(status="failed", error=str(exc), finished_at=now())
+            self.save(record)
             return "failed"
 
     def wake(self) -> None:
         self._wake.set()
 
     def start(self, interval: float = 2.0) -> None:
+        self._stop.clear()
+
         def loop() -> None:
             while not self._stop.is_set():
                 try:
-                    self.advance()
+                    self.advance(stop=self._stop)
                 except Exception as exc:  # the scheduler must outlive one bad record
                     print(f"bench profiles: {type(exc).__name__}: {exc}", flush=True)
                 self._wake.wait(interval)
@@ -938,6 +983,9 @@ class ProfileManager:
     def stop(self) -> None:
         self._stop.set()
         self.wake()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=10.0)
 
     # -------------------------------------------------------------- migration
 
@@ -995,6 +1043,50 @@ def item_runs(item: Dict[str, Any]) -> List[str]:
         if isinstance(name, str) and name and name not in names:
             names.append(name)
     return names
+
+
+def item_request_tasks(item: Dict[str, Any]) -> List[str]:
+    request = item.get("request")
+    if isinstance(request, dict) and isinstance(request.get("tasks"), list):
+        return list(request["tasks"])
+    return list(item.get("tasks") or [])
+
+
+def matches_orphaned_run(item: Dict[str, Any], run: Dict[str, Any], run_created) -> bool:
+    if item.get("status") != "pending":
+        return False
+    queued = data.parse_time(item.get("queued_at"))
+    if queued is None or run_created is None or run_created < queued:
+        return False
+    profile_item = run.get("profile_item")
+    if profile_item is not None and item.get("index") != profile_item:
+        return False
+    if profile_item is None and run.get("status") not in ACTIVE:
+        return False
+    if item.get("suite") != run.get("suite"):
+        return False
+    if item.get("model") != run.get("model"):
+        return False
+    if item.get("executor") != run.get("executor"):
+        return False
+    if item.get("attempts") != run.get("attempts"):
+        return False
+    return item_request_tasks(item) == list(run.get("tasks") or [])
+
+
+def attach_launched_run(record: Dict[str, Any], item: Dict[str, Any], run: Dict[str, Any],
+                        concurrency: Optional[int] = None) -> None:
+    seq = record.get("next_run_seq", 0)
+    record["next_run_seq"] = seq + 1
+    item.setdefault("run_seqs", {})[run["name"]] = seq
+    item.pop("waiting", None)
+    effective_concurrency = concurrency if concurrency is not None else run.get("concurrency")
+    started_at = run.get("created_at") or now()
+    item.update(status="running", run=run["name"], started_at=started_at, concurrency=effective_concurrency,
+                auto_concurrency=bool(run.get("auto_concurrency", False)))
+    if record.get("status") != "cancelling":
+        record["status"] = "running"
+    record["started_at"] = record.get("started_at") or started_at
 
 
 def forget_item_run(item: Dict[str, Any], name: str) -> bool:

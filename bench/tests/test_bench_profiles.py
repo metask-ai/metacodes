@@ -2116,6 +2116,214 @@ class ProfileTest(unittest.TestCase):
         row = data.trial_row(trial)
         self.assertEqual((row['turns'], row['tool_calls']), (2, 2))
 
+    def test_launch_item_persists_profile_record_before_next_launch(self):
+        self.manager.profiles.stop()
+        self.manager.profiles.set_concurrency(2, False)
+        created = self.client.request('api/profiles/run', self.request())
+        pid = created['id']
+        real_launch = self.manager.launch
+        snapshots = []
+
+        def tracked_launch(request, **kwargs):
+            if len(snapshots) == 1:
+                disk = self.manager.profiles.get(pid)
+                snapshots.append([(i['status'], i.get('run')) for i in disk['items']])
+                raise RuntimeError('simulated crash before second launch')
+            launched = real_launch(request, **kwargs)
+            snapshots.append(launched)
+            return launched
+
+        with patch.object(self.manager, 'launch', side_effect=tracked_launch):
+            with self.assertRaisesRegex(RuntimeError, 'simulated crash'):
+                self.manager.profiles.advance()
+
+        first = snapshots[0]
+        self.assertEqual(first['profile'], pid)
+        self.assertEqual(first['profile_item'], 0)
+        self.assertEqual(snapshots[1], [('running', first['name']), ('pending', None)])
+        disk = self.manager.profiles.get(pid)
+        self.assertEqual([(i['status'], i.get('run')) for i in disk['items']],
+                         [('running', first['name']), ('pending', None)])
+        wait_run(self.manager, first['name'])
+
+    def test_advance_adopts_orphaned_profile_runs_and_unblocks_queue(self):
+        self.manager.profiles.stop()
+        self.manager.profiles.set_concurrency(4, False)
+        created = self.client.request('api/profiles/run', self.request(items=[
+            {'suite': 'terminal-bench-2.1', 'tasks': ['fix-git']},
+            {'suite': 'terminal-bench-2.0', 'tasks': ['fix-git']},
+        ]))
+        pid = created['id']
+        self.client.request('api/profiles/run', self.request(profile=pid, items=[
+            {'suite': 'terminal-bench-2.1', 'tasks': ['cancel-async-tasks']},
+            {'suite': 'terminal-bench-2.0', 'tasks': ['cancel-async-tasks']},
+        ]))
+        record = self.manager.profiles.get(pid)
+        queued_at = '2026-12-07T00:00:10Z'
+        for item in record['items']:
+            item['queued_at'] = queued_at
+        self.manager.profiles.save(record)
+
+        def write_run(name, *, status, created_at, suite, tasks, profile_item=None):
+            entry = {
+                'name': name, 'status': status, 'created_at': created_at,
+                'model': 'tokenjoy/test-model', 'suite': suite, 'executor': 'local',
+                'tasks': tasks, 'attempts': 1, 'concurrency': 1, 'auto_concurrency': False,
+                'profile': pid, 'url': '/#/run/' + name, 'exit_code': 0 if status == 'finished' else None,
+                'error': None,
+            }
+            if status == 'finished':
+                entry['finished_at'] = created_at
+            if profile_item is not None:
+                entry['profile_item'] = profile_item
+            atomic_json(self.manager.records / (name + '.json'), entry)
+
+        write_run('bench-orphan-active', status='running', created_at='2026-12-07T00:00:11Z',
+                  suite='terminal-bench-2.1', tasks=['fix-git'], profile_item=0)
+        write_run('bench-orphan-done', status='finished', created_at='2026-12-07T00:00:11Z',
+                  suite='terminal-bench-2.0', tasks=['fix-git'], profile_item=1)
+        write_run('bench-stale-old', status='running', created_at='2026-12-07T00:00:05Z',
+                  suite='terminal-bench-2.1', tasks=['cancel-async-tasks'], profile_item=2)
+        write_run('bench-legacy-done', status='finished', created_at='2026-12-07T00:00:12Z',
+                  suite='terminal-bench-2.1', tasks=['cancel-async-tasks'])
+        write_run('bench-legacy-active', status='running', created_at='2026-12-07T00:00:13Z',
+                  suite='terminal-bench-2.0', tasks=['cancel-async-tasks'])
+
+        launched_suites = []
+        real_launch = self.manager.launch
+
+        def record_launch(request, **kwargs):
+            launched_suites.append((request['suite'], request['tasks'], kwargs.get('profile_item')))
+            return real_launch(request, **kwargs)
+
+        with patch.object(self.manager, 'launch', side_effect=record_launch):
+            self.manager.profiles.advance()
+
+        after = self.manager.profiles.get(pid)
+        self.assertEqual([(i['status'], i.get('run')) for i in after['items'][:2]],
+                         [('running', 'bench-orphan-active'), ('finished', 'bench-orphan-done')])
+        self.assertEqual((after['items'][3]['status'], after['items'][3].get('run')),
+                         ('running', 'bench-legacy-active'))
+        self.assertEqual(after['items'][2]['status'], 'pending')
+        self.assertEqual(launched_suites, [])
+
+        atomic_json(self.manager.records / 'bench-stale-old.json', {
+            **json.loads((self.manager.records / 'bench-stale-old.json').read_text()),
+            'status': 'finished', 'finished_at': '2026-12-07T00:00:09Z',
+        })
+        with patch.object(self.manager, 'launch', side_effect=record_launch):
+            self.manager.profiles.advance()
+
+        after = self.manager.profiles.get(pid)
+        self.assertEqual(launched_suites, [('terminal-bench-2.1', ['cancel-async-tasks'], 2)])
+        self.assertEqual(after['items'][2]['status'], 'running')
+        wait_run(self.manager, after['items'][2]['run'])
+        for synthetic in ('bench-orphan-active', 'bench-legacy-active'):
+            path = self.manager.records / (synthetic + '.json')
+            atomic_json(path, {**json.loads(path.read_text()), 'status': 'finished',
+                               'finished_at': '2026-12-07T00:00:20Z'})
+
+    def test_cancel_controls_adopt_orphaned_profile_runs(self):
+        self.manager.profiles.stop()
+        created = self.client.request('api/profiles/run', self.request())
+        pid = created['id']
+        record = self.manager.profiles.get(pid)
+        sub = record['items'][0]['submission']
+        for item in record['items']:
+            item['queued_at'] = '2026-12-07T00:00:10Z'
+        self.manager.profiles.save(record)
+
+        def write_active_orphan(name, suite, profile_item):
+            atomic_json(self.manager.records / (name + '.json'), {
+                'name': name, 'status': 'running', 'created_at': '2026-12-07T00:00:11Z',
+                'model': 'tokenjoy/test-model', 'suite': suite, 'executor': 'local',
+                'tasks': ['fix-git'], 'attempts': 1, 'concurrency': 1, 'auto_concurrency': False,
+                'profile': pid, 'profile_item': profile_item, 'url': '/#/run/' + name,
+                'exit_code': None, 'error': None,
+            })
+
+        write_active_orphan('bench-orphan-item', 'terminal-bench-2.1', 0)
+        cancelled_runs = []
+        with patch.object(self.manager, 'cancel', side_effect=lambda name: cancelled_runs.append(name)):
+            with self.assertRaisesRegex(ValueError, '不在等待'):
+                self.manager.profiles.cancel_item(pid, 0)
+            self.manager.profiles.stop_item(pid, 0)
+        self.assertEqual(cancelled_runs, ['bench-orphan-item'])
+
+        record = self.manager.profiles.get(pid)
+        record['items'][0].update(status='pending', run=None)
+        record['items'][0].pop('run_seqs', None)
+        self.manager.profiles.save(record)
+        write_active_orphan('bench-orphan-sub', 'terminal-bench-2.0', 1)
+        cancelled_runs.clear()
+        with patch.object(self.manager, 'cancel', side_effect=lambda name: cancelled_runs.append(name)):
+            self.manager.profiles.submission_action(pid, sub, 'cancel')
+        self.assertEqual(sorted(cancelled_runs), ['bench-orphan-item', 'bench-orphan-sub'])
+
+        record = self.manager.profiles.get(pid)
+        record['status'] = 'queued'
+        record['cancel_requested'] = False
+        for item in record['items']:
+            item.update(status='pending', run=None)
+            item.pop('run_seqs', None)
+            item.pop('cancel_requested', None)
+        self.manager.profiles.save(record)
+        cancelled_runs.clear()
+        with patch.object(self.manager, 'cancel', side_effect=lambda name: cancelled_runs.append(name)):
+            self.manager.profiles.cancel(pid)
+        self.assertEqual(sorted(cancelled_runs), ['bench-orphan-item', 'bench-orphan-sub'])
+        for synthetic in ('bench-orphan-item', 'bench-orphan-sub'):
+            path = self.manager.records / (synthetic + '.json')
+            atomic_json(path, {**json.loads(path.read_text()), 'status': 'cancelled',
+                               'finished_at': '2026-12-07T00:00:20Z'})
+
+    def test_stop_halts_fill_loop_and_closes_workbench_before_socket(self):
+        self.manager.profiles.stop()
+        self.manager.profiles.set_concurrency(2, False)
+        created = self.client.request('api/profiles/run', self.request())
+        pid = created['id']
+        entered = threading.Event()
+        release = threading.Event()
+        real_launch = self.manager.launch
+        calls = []
+
+        def slow_launch(request, **kwargs):
+            calls.append(kwargs.get('profile_item'))
+            entered.set()
+            release.wait(5.0)
+            return real_launch(request, **kwargs)
+
+        with patch.object(self.manager, 'launch', side_effect=slow_launch):
+            self.manager.profiles.start(interval=0.05)
+            self.assertTrue(entered.wait(5.0))
+            stopper = threading.Thread(target=self.manager.profiles.stop)
+            stopper.start()
+            time.sleep(0.05)
+            self.assertTrue(stopper.is_alive())
+            release.set()
+            stopper.join(5.0)
+            self.assertFalse(stopper.is_alive())
+
+        self.assertFalse(self.manager.profiles._thread.is_alive())
+        self.assertEqual(calls, [0])
+        disk = self.manager.profiles.get(pid)
+        self.assertEqual([i['status'] for i in disk['items']], ['running', 'pending'])
+        wait_run(self.manager, disk['items'][0]['run'])
+
+        socket_open_during_close = []
+        real_close = self.workbench.close
+
+        def spy_close():
+            socket_open_during_close.append(self.http.socket.fileno() != -1)
+            real_close()
+
+        self.http.shutdown()
+        with patch.object(self.workbench, 'close', side_effect=spy_close):
+            self.http.server_close()
+
+        self.assertEqual(socket_open_during_close, [True])
+        self.assertEqual(self.http.socket.fileno(), -1)
+
 
 HARNESS_RUN_PROBE = r'''
 import asyncio, json, os, sys, tempfile
