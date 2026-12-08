@@ -26,18 +26,33 @@ file is `.env` in it.
 
 | Install | File |
 |---|---|
-| Standard release installed with `scripts/install.sh` | `~/.metacodes/.env` |
-| Standard Windows release installed with `scripts/install.ps1` | `%USERPROFILE%\.metacodes\.env` (or `%HOME%\.metacodes\.env` when `HOME` is set) |
+| Standard release, installed or last reinstalled by `scripts/install.sh` with release 0.17.0 or later | `~/.metacodes/.env` |
+| Standard Windows release, installed or last reinstalled by `scripts/install.ps1` with release 0.17.0 or later | `%USERPROFILE%\.metacodes\.env` (or `%HOME%\.metacodes\.env` when `HOME` is set) |
+| Standard release installed before 0.17.0 and since upgraded only with `metacodes update` | `<prefix>/state/.env` (`~/.local/opt/metacodes/state/.env`, `%LOCALAPPDATA%\Programs\metacodes\state\.env`) |
 | Release installed at a separate prefix | `<prefix>/state/.env` |
 | Development install, `scripts/install.sh --dev` | `~/.local/opt/metacodes-dev/state/.env` (a linked worktree: `~/.local/opt/metacodes-dev-<worktree directory>/state/.env`) |
 | A build run from a checkout, or an install older than install records | `~/.metacodes/.env` |
 | `--state-dir <dir>`, or `METACODES_HOME=<dir>` | `<dir>/.env` |
 
 The standard release shares its default state with MetaWork. Side-by-side
-installs keep separate files. When rerunning the installer script upgrades a
-standard install from the old default, the old config, credentials and
-sessions stay in their original directory. To resume an old session, run the
-following from the session's working directory.
+installs keep separate files.
+
+Up to 0.16 the standard release kept its state in `<prefix>/state`. Since
+0.17.0, rerunning `scripts/install.sh` or `scripts/install.ps1` over such an
+install (default prefix, and on macOS/Linux the launcher name `metacodes`,
+no `--state-dir`) records `~/.metacodes` instead. Nothing is copied or
+merged: `config.json`, `auth.json`, `oauth/`, `.env`, sessions, the TinyKG
+memory store (`kg/`) and `models.toml` stay in `<prefix>/state`, so metacodes
+may look signed out and `--resume` cannot find the old sessions. An existing
+`~/.metacodes`, such as MetaWork's or an older development build's, is used
+as it is. The installer prints both directories when it switches.
+`metacodes update` does not switch: an install upgraded only with it keeps
+`<prefix>/state` until an install script is rerun. Whether the two upgrade
+paths should agree, and whether the switch should migrate the old state, is
+open in [#1238](https://github.com/metask-ai/metacodes/issues/1238).
+
+To resume an old session, run the following from the session's working
+directory.
 
 ```sh
 metacodes --state-dir "$HOME/.local/opt/metacodes/state" --resume <session-id>
@@ -48,7 +63,9 @@ path with the same leading flag. Use the flag with an interactive start to find
 the ID with `/resume`. On macOS/Linux, `install.sh --uninstall` refuses to remove
 a prefix that still contains old state after switching to an outside root.
 Move the old directory outside the prefix first. An explicit install-time
-`--state-dir` is kept on subsequent upgrades.
+`--state-dir` is kept on subsequent upgrades, so rerunning the script with
+`--state-dir "$HOME/.local/opt/metacodes/state"` (`-StateDir` on Windows)
+keeps the install on its old root.
 
 `metacodes doctor` shows the state root and the file. `metacodes install` and
 `metacodes update` write a template, `.env.example`, beside it, with one line
