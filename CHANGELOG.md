@@ -10,19 +10,6 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
-### Fixed
-
-- **An argument the Rust terminal interface does not take no longer ends an
-  interactive session (#1237).** Since 0.17.0 an interactive `metacodes`
-  hands the terminal to `metacodes-tui`, which refused documented flags such
-  as `--harnessmm`, `--rsi`, `--lsp`, `--plugin-dir` or `--verifier` with
-  `error: unknown flag` and exit 2. It now prints one note and hands the
-  session back to the `metacodes` beside it with the same arguments and
-  `METACODES_TUI=zig`, which keeps the built-in interface, so it never hands
-  over again; on Windows it waits for it and exits with its exit code. A bad
-  value for a flag it takes is still refused. `metacodes --help` and
-  doc/API.md now list `--zig-tui` and `METACODES_TUI=zig`.
-
 ## 0.17.0 — 2026-12-07
 
 ### Added
