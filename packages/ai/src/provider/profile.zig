@@ -555,6 +555,31 @@ pub const ProviderProfile = struct {
         return null;
     }
 
+    pub fn defaultChannelIn(self: ProviderProfile, region: ?[]const u8) ?ChannelDescriptor {
+        const default = self.defaultChannel() orelse return null;
+        const wanted = region orelse return default;
+        if (default.region) |own| if (std.mem.eql(u8, own, wanted)) return default;
+        var same_region: ?ChannelDescriptor = null;
+        for (self.channels) |candidate| {
+            const candidate_region = candidate.region orelse continue;
+            if (!std.mem.eql(u8, candidate_region, wanted)) continue;
+            if (sameWires(candidate, default)) return candidate;
+            if (same_region == null) same_region = candidate;
+        }
+        return same_region orelse default;
+    }
+
+    fn sameWires(left: ChannelDescriptor, right: ChannelDescriptor) bool {
+        if (left.routes.len != right.routes.len) return false;
+        for (left.routes) |candidate| if (right.route(candidate.protocol) == null) return false;
+        return true;
+    }
+
+    pub fn keyRegion(self: ProviderProfile, page_id: ?[]const u8) ?[]const u8 {
+        const page = self.keyPage(page_id orelse return null) orelse return null;
+        return page.region;
+    }
+
     pub fn inventoryFor(self: ProviderProfile, descriptor: ChannelDescriptor) []const ModelEntry {
         return if (descriptor.models.len > 0) descriptor.models else self.models;
     }
