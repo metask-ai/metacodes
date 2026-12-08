@@ -9,7 +9,7 @@ Design: doc/RELEASE_AUTOMATION_DESIGN.md §2a. The AgentCore cut
 `apply_reopen` again to regenerate the same bytes from the base. `release.yml`
 drives the subcommands:
 
-  package-languages       wheel, and the Node package on POSIX, from a built bundle
+  package-languages       wheel and Node package from a built bundle
   fetch-published-sums    every published release's SHA256SUMS
   verify-dist             the door: nothing is drafted unless this passes
 
@@ -29,7 +29,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -408,8 +407,8 @@ def single_bundle(sdk_prefix: Path) -> Path:
 
 
 def package_languages(sdk_prefix: Path, dist: Path, node: bool, formal: bool, root: Path = ROOT) -> List[Path]:
-    """The Python wheel, and on POSIX the Node package, from the bundle the job
-    just archived, each with its `.sha256`. The Node package is assembled outside
+    """The Python wheel and the Node package from the bundle the job just
+    archived, each with its `.sha256`. The Node package is assembled outside
     the checkout: a `prebuilds/` inside it would mark the tree dirty for the
     release steps that follow."""
     bundle = single_bundle(sdk_prefix)
@@ -978,7 +977,7 @@ def verify_dist(
     for tag in sorted(set(wheel_libraries) - wheel_tags):
         findings.append(f"this release has no Python wheel for {tag}")
     node_targets = {p.name[len(f"metacodes-node-{entry.version}-") : -len(".tgz")] for p in nodes}
-    for target in sorted(t for t in sdk_targets - node_targets if "-windows-" not in t):
+    for target in sorted(sdk_targets - node_targets):
         findings.append(f"this release has no Node package for {target}")
     findings.extend(check_published(dist, published_sums))
     return findings
@@ -1084,7 +1083,7 @@ def rehearse(root: Path, target: str, work: Path, zig: str = "zig", optimize: st
             cwd=str(tree),
             check=True,
         )
-        package_languages(prefix, dist, node=os.name != "nt", formal=True, root=tree)
+        package_languages(prefix, dist, node=True, formal=True, root=tree)
         findings = verify_dist(
             tree,
             dist,

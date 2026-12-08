@@ -37,7 +37,7 @@ NPM_PLATFORMS: Dict[str, Tuple[str, str]] = {
     "aarch64-linux-gnu": ("linux", "arm64"),
     "x86_64-windows-gnu": ("win32", "x64"),
 }
-POSIX_TARGETS = ("aarch64-macos", "x86_64-macos", "x86_64-linux-gnu", "aarch64-linux-gnu")
+TARGETS = ("aarch64-macos", "x86_64-macos", "x86_64-linux-gnu", "aarch64-linux-gnu", "x86_64-windows-gnu")
 PLAN_FILE = "packages.json"
 
 AGENTCORE_LOADER = """'use strict';
@@ -97,8 +97,8 @@ class Product:
     targets: Tuple[str, ...]
 
 
-AGENTCORE = Product("agentcore", "Embed the metacodes agent runtime (AgentCore C ABI) in Node.js", POSIX_TARGETS)
-METACODES = Product("metacodes", "metacodes, the coding agent CLI", POSIX_TARGETS + ("x86_64-windows-gnu",))
+AGENTCORE = Product("agentcore", "Embed the metacodes agent runtime (AgentCore C ABI) in Node.js", TARGETS)
+METACODES = Product("metacodes", "metacodes, the coding agent CLI", TARGETS)
 PRODUCTS = (AGENTCORE, METACODES)
 
 

@@ -151,13 +151,13 @@ class NpmPublishTest(unittest.TestCase):
         self.dist.mkdir()
         self.work = Path(self.tmp.name) / "work"
 
-    def test_names_are_eleven_platform_packages_before_their_main_package(self):
+    def test_names_are_platform_packages_before_their_main_package(self):
         names = npm.all_package_names()
-        self.assertEqual(len(names), 11)
-        self.assertEqual(names.index("@metask-labs/agentcore"), 4)
+        self.assertEqual(len(names), 12)
+        self.assertEqual(names.index("@metask-labs/agentcore"), 5)
         self.assertEqual(names[-1], "@metask-labs/metacodes")
         self.assertIn("@metask-labs/metacodes-win32-x64", names)
-        self.assertNotIn("@metask-labs/agentcore-win32-x64", names)
+        self.assertIn("@metask-labs/agentcore-win32-x64", names)
 
     def test_stage_builds_every_package_with_its_platform_and_version(self):
         fake_dist(self.dist)
@@ -168,11 +168,11 @@ class NpmPublishTest(unittest.TestCase):
         self.assertEqual(linux["repository"], npm.REPOSITORY)
         self.assertTrue(os.access(self.work / "agentcore-linux-x64/prebuilds/linux-x64/metacodes.node", os.X_OK))
         main = manifest(self.work / "agentcore")
-        self.assertEqual(main["optionalDependencies"], {name: AGENTCORE_VERSION for name in npm.all_package_names()[:4]})
+        self.assertEqual(main["optionalDependencies"], {name: AGENTCORE_VERSION for name in npm.all_package_names()[:5]})
         cli = manifest(self.work / "metacodes")
         self.assertEqual(cli["version"], CLI_VERSION)
         self.assertEqual(cli["bin"], {"metacodes": "bin/metacodes.js"})
-        self.assertEqual(sorted(cli["optionalDependencies"]), sorted(npm.all_package_names()[5:10]))
+        self.assertEqual(sorted(cli["optionalDependencies"]), sorted(npm.all_package_names()[6:11]))
         self.assertTrue(os.access(self.work / "metacodes-darwin-arm64/unit/bin/metacodes", os.X_OK))
         self.assertTrue((self.work / "metacodes-win32-x64/unit/bin/metacodes.exe").is_file())
         self.assertEqual(manifest(self.work / "metacodes-win32-x64")["cpu"], ["x64"])
@@ -221,7 +221,7 @@ class NpmPublishTest(unittest.TestCase):
         for path in self.dist.glob("metacodes-node-*"):
             path.unlink()
         packages = npm.stage(self.dist, self.work, ROOT, ("metacodes",))
-        self.assertEqual([package.name for package in packages], npm.all_package_names()[5:])
+        self.assertEqual([package.name for package in packages], npm.all_package_names()[6:])
         with self.assertRaisesRegex(npm.NpmError, "no agentcore asset"):
             npm.stage(self.dist, Path(self.tmp.name) / "work-agentcore", ROOT, ("agentcore",))
 
@@ -257,9 +257,9 @@ class NpmPublishTest(unittest.TestCase):
         return directory
 
     def test_publish_skips_what_the_registry_already_has(self):
-        registry = Registry(published=[f"@metask-labs/agentcore-{suffix}@{AGENTCORE_VERSION}" for suffix in ("darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64")] + [f"@metask-labs/agentcore@{AGENTCORE_VERSION}"])
+        registry = Registry(published=[f"@metask-labs/agentcore-{suffix}@{AGENTCORE_VERSION}" for suffix in ("darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64")] + [f"@metask-labs/agentcore@{AGENTCORE_VERSION}"])
         lines = npm.publish(self.plan(), dry_run=False, runner=registry)
-        self.assertEqual(sum(line.endswith("already published") for line in lines), 5)
+        self.assertEqual(sum(line.endswith("already published") for line in lines), 6)
         publishes = [call for call in registry.calls if call[0] == "publish"]
         self.assertEqual(len(publishes), 6)
         self.assertTrue(all("--provenance" in call and call[call.index("--tag") + 1] == "latest" for call in publishes))
@@ -274,7 +274,7 @@ class NpmPublishTest(unittest.TestCase):
     def test_dry_run_checks_every_package_without_the_registry(self):
         registry = Registry(npm_version="9.0.0")
         lines = npm.publish(self.plan("1.2.4-dev"), dry_run=True, runner=registry)
-        self.assertEqual(len(lines), 11)
+        self.assertEqual(len(lines), 12)
         self.assertFalse([call for call in registry.calls if call[0] in ("view", "--version")])
         cli = [call for call in registry.calls if call[1].endswith("metask-labs-metacodes-1.2.4-dev.tgz")][0]
         self.assertEqual((cli[cli.index("--tag") + 1], cli[-1]), ("next", "--dry-run"))
@@ -301,7 +301,7 @@ class NpmPublishTest(unittest.TestCase):
         self.assertIn("@metask-labs/metacodes already reserved", lines)
         publishes = [call for call in registry.calls if call[0] == "publish"]
         deprecations = [call for call in registry.calls if call[0] == "deprecate"]
-        self.assertEqual((len(publishes), len(deprecations)), (10, 10))
+        self.assertEqual((len(publishes), len(deprecations)), (11, 11))
         self.assertTrue(all(call[call.index("--tag") + 1] == "placeholder" for call in publishes))
         self.assertEqual(deprecations[0][1], f"@metask-labs/agentcore-darwin-arm64@{npm.PLACEHOLDER_VERSION}")
 

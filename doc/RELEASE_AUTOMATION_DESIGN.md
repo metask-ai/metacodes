@@ -509,18 +509,19 @@ would fail).
 
 AgentCore and the CLI also go to npm, each under its own version and under the
 `@metask-labs` scope. `scripts/npm_publish.py` turns the release archives into
-eleven packages, platform packages first:
+twelve packages, platform packages first:
 
 | Package | Contents | Version |
 |---|---|---|
-| `@metask-labs/agentcore-<os>-<cpu>` (darwin-arm64, darwin-x64, linux-x64, linux-arm64) | that platform's `metacodes-node-<version>-<target>.tgz`, renamed, with `os` and `cpu` set | AgentCore (`sdk/VERSION`) |
+| `@metask-labs/agentcore-<os>-<cpu>` (darwin-arm64, darwin-x64, linux-x64, linux-arm64, win32-x64) | that platform's `metacodes-node-<version>-<target>.tgz`, renamed, with `os` and `cpu` set | AgentCore (`sdk/VERSION`) |
 | `@metask-labs/agentcore` | a loader that requires the platform package; the platform packages are its `optionalDependencies` | AgentCore |
-| `@metask-labs/metacodes-<os>-<cpu>` (the four above and win32-x64) | the whole release unit under `unit/`, so the executable finds its layout as an installed archive would | main project (`build.zig.zon`) |
+| `@metask-labs/metacodes-<os>-<cpu>` (the five above) | the whole release unit under `unit/`, so the executable finds its layout as an installed archive would | main project (`build.zig.zon`) |
 | `@metask-labs/metacodes` | `bin/metacodes.js`, which runs the platform package's `unit/bin/metacodes` and passes its exit status through | main project |
 
 npm installs only the platform package whose `os` and `cpu` match, so a user
-downloads one platform. The release does not package the Node binding for
-Windows yet, so `@metask-labs/agentcore` has no Windows package either.
+downloads one platform. The Windows release job builds the Node package with
+the Node-API headers of the pinned `node-api-headers` package, because Node on
+Windows ships none.
 
 `npm-stage` runs on every release run, dry runs and the nightly schedule
 included: it stages and packs the packages from the `archives-*` artifacts and
@@ -533,7 +534,7 @@ skips each package the registry already has at that version, so a rerun
 finishes what a failed run left. `npm_publish.py stage --product` stages only
 the product the tag releases: the `@metask-labs/agentcore*` packages on an
 `agentcore-vX.Y.Z` tag, the `@metask-labs/metacodes*` packages on a bare tag,
-and all eleven on a dry run.
+and all twelve on a dry run.
 
 Trusted publishing is configured per package and only for a package that
 exists. `python3 scripts/npm_publish.py bootstrap`, run once by a maintainer
