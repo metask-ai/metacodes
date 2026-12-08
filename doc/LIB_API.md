@@ -388,8 +388,12 @@ driver 就这样做：队列空闲时至多每 `cron_poll_ms` 取一次，只取
 ### 模型能力声明
 
 `SessionConfig.model_capabilities`（`[]const core.image_capability.Declaration`，
-`{model, image_input}`）是 Host 对自己路由上模型是否收图的声明（issue #273），借用一次、
-复制进 Session；同一模型（忽略大小写）出现两次时创建以 `error.DuplicateModel` 失败。
+`{model, image_input, max_input_tokens, max_tokens}`，后三项都可为 null）是 Host 对自己路由上
+模型是否收图、窗口和输出上限的声明（issue #273），借用一次、复制进 Session；同一模型（忽略大小写）
+出现两次时创建以 `error.DuplicateModel` 失败，一项什么都没声明时以 `error.EmptyDeclaration` 失败。
+声明的窗口压过 `models.toml`、provider 目录（只有 Anthropic Messages 路由读）和默认值。
+声明的输出上限在 Messages 和 Bedrock 路由上让位于 run policy 的 `request_overrides.max_tokens`；
+OpenAI 兼容和 Gemini 路由不发输出上限，也不接这个覆盖值，声明只进本地预算。
 声明压过 provider 目录与内置家族表，对 Session 当前模型、每个 `setModel` 目标和工具用的
 provider 都生效。`Provider.imageInput(model_override)` 返回 `{supported, source}`，`source`
 是 `host` / `catalog` / `model_family` / `unknown`——`unknown` 表示没有任何来源说过，

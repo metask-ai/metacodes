@@ -1119,7 +1119,16 @@ queryable as `Capability.image_input` or, with its source, as
 image in user input with `error.ImageInputUnsupported` before any network
 I/O — an image in user input is never silently dropped, OCR'd, or replaced
 with placeholder text (an image *tool result* that cannot be sent becomes an
-explicit placeholder; see below). The truth has three layers, resolved in each
+explicit placeholder; see below). The same declaration can carry the model's
+input window and output limit (`Declaration.max_input_tokens` and
+`max_tokens`, or `ModelProfileV1` over the ABI); they outrank
+`models.toml`, the catalog (read on the Messages route only) and the defaults.
+On the Messages and Bedrock routes the run policy's
+`request_overrides.max_tokens` outranks the declared output limit; the
+OpenAI-compatible and Gemini routes send no output limit and do not apply that
+override
+([AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md#model-token-limits)). The
+image-input truth has three layers, resolved in each
 client's `dialectFor` (Anthropic, OpenAI and Gemini alike) through
 `Dialect.declareImageInput`: a Host declaration
 (`SessionConfig.model_capabilities`, or `SessionHostConfigV1.model_capabilities`

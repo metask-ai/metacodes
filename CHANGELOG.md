@@ -26,6 +26,14 @@ status, compatibility boundaries, and entry points are defined by
   extension-profile Session slot `abort_shell`, and its result then carries
   `"interrupted":true`. The CLI and TUI hosts start using it in their own
   change.
+- **An AgentCore Host can state each model's window and output limit**
+  (#1300). `ModelCapabilityV1.profile` points at a `ModelProfileV1` with
+  `max_input_tokens` and `max_tokens`, with the layout of the `zogien/agent`
+  fork that MetaWork uses. A declaration outranks `models.toml`, the
+  provider's listing and the route's default, and yields only to the run
+  policy's `max_tokens`; it drives the local window check, compaction and
+  the tool-result budget for the Session, `set_model`, `set_route`, sub-agents
+  and a restore.
 
 ### Fixed
 

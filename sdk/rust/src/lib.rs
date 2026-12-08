@@ -1505,6 +1505,7 @@ mod tests {
             256
         );
         assert_eq!(size_of::<raw::metask_agentcore_model_capability_v1>(), 40);
+        assert_eq!(size_of::<raw::metask_agentcore_model_profile_v1>(), 72);
         assert_eq!(
             size_of::<raw::metask_agentcore_session_host_config_v1>(),
             168

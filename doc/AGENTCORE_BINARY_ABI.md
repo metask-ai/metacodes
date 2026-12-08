@@ -110,6 +110,12 @@ Session table from 80 to 88 bytes with `abort_shell` at offset 80 (see
 `models->list_offers` takes `metask`, the credential Metask's model list is
 read with, and every offer object carries `start_candidate` (see "Model
 offers").
+`ModelCapabilityV1` replaces its two reserved words with the nullable
+`profile` pointer (offset 24), which points at a 72-byte `ModelProfileV1`
+stating the model's input window and output limit, and a zero `reserved1`
+(offset 32); its `image_input_code` may be 0 when the profile states a limit
+(see "Model capabilities"). No other table, struct, or descriptor changes
+size.
 Revision 16 stays
 skipped: it named the withdrawn first-class PDF input on `main`, and a
 revision keeps a single meaning. The independent public Completion facade
@@ -222,7 +228,10 @@ optional-capability negotiation, or compatibility shim:
 - `SessionHostConfigV1` stays 168 bytes and replaces two of its three reserved
   words with the `model_capabilities` pointer (offset 144) and
   `model_capability_count` (offset 152), and its last reserved word with the
-  nullable `team` pointer (offset 160); `ModelCapabilityV1` is 40 bytes;
+  nullable `team` pointer (offset 160); `ModelCapabilityV1` is 40 bytes and
+  replaces its two reserved words with the nullable `profile` pointer
+  (offset 24) and a zero `reserved1` (offset 32); `ModelProfileV1` is 72
+  bytes (see "Model capabilities");
 - `GoalSetV1` and `GoalUpdateV1` are respectively 56 and 64 bytes;
 - `TeamConfigV1` is 88 bytes; `TeamApiV1` is 40 bytes;
 - `manifest.json` keeps schema version 1 and records revision 32 and root size
@@ -325,7 +334,11 @@ Team, Session or Session Control table without the slots Revision 30 added is
 of Revision 31's 48, which ends with `take_spawn`, and a Revision 30 library
 rejects a nonzero `SkillPolicyV1.granted_skill_states` or
 `SkillSourceV1.skill_namespace` as nonzero reserved words. A Revision 31
-root is 144 bytes like Revision 32's and fails at the revision check. Equal
+root is 144 bytes like Revision 32's and fails at the revision check; a
+Revision 31 library also rejects a nonzero
+`SessionRestoreConfigV1.run_control_flags` or `ModelCapabilityV1.profile` as
+nonzero reserved words, and its extension-profile Session table is 8 bytes
+short of Revision 32's 88, which ends with `abort_shell`. Equal
 sizes never waive the exact revision check.
 
 A future stability freeze first requires closure of the open items tracked in
@@ -1377,8 +1390,11 @@ Below it `session_compact` returns `OK` with `METASK_AGENTCORE_COMPACT_NO_CHANGE
 `before_context_tokens` equal to `after_context_tokens`, zero usage, and no
 provider request. The context is measured as the CLI measures it: the input the
 last response reported, plus an estimate of every message after it. The
-window is the model's in `<state root>/models.toml` (the CLI's table), then the
-provider's listing, then 200000; a Runtime reads that table once, at creation.
+window is the one the Host declares for the model (`ModelProfileV1.max_input_tokens`,
+see "Model token limits"), then the model's in `<state root>/models.toml` (the
+CLI's table), then, on the Messages route, the provider's listing, then the
+route's default (200000 on Messages); a Runtime reads that table once, at
+creation.
 `CompactResultV1.window_tokens` and `manual_compact_threshold` report the two
 numbers, and `describe`'s `context` object reports the same readings at any
 idle moment: `{"estimated_tokens","window_tokens","manual_compact_threshold"}`.
@@ -1544,12 +1560,16 @@ Whether a model takes image input is answered, strongest first, by:
 Each `ModelCapabilityV1` names one model (non-empty UTF-8, at most
 `MAX_MODEL_CAPABILITY_MODEL_BYTES_V1` = 256 bytes, matched against the model
 a request names ignoring case) and sets `image_input_code` to
-`CAPABILITY_SUPPORTED` (1) or `CAPABILITY_UNSUPPORTED` (2). Zero is not a
-declaration: leave a model out to make no statement. At most
+`CAPABILITY_SUPPORTED` (1), `CAPABILITY_UNSUPPORTED` (2), or, from Revision
+32, zero for no statement about image input. From Revision 32 an entry may
+also point `profile` at a `ModelProfileV1` stating the model's token limits
+(see "Model token limits" below); an entry must state something, so zero
+`image_input_code` needs a profile with at least one nonzero limit. At most
 `MAX_MODEL_CAPABILITIES_V1` = 256 entries; null with a zero count is none; a
 pointer with a zero count, a count with a null pointer, two entries naming the
-same model, an unknown code, a wrong `struct_size`, or non-zero reserved words
-are `INVALID_ARGUMENT`; too many entries or too long a name is
+same model, an unknown code, an entry that states nothing, a wrong
+`struct_size`, a nonzero `reserved1`, or an invalid profile are
+`INVALID_ARGUMENT`; too many entries or too long a name is
 `RESOURCE_LIMIT`; the model names count toward
 `MAX_SESSION_METADATA_BYTES_V1`. Everything is validated before a Session
 exists. The array is borrowed for `create` or `restore` and copied; the
@@ -1565,6 +1585,60 @@ remote refuses it, and that refusal is the Provider's: the Run ends with
 `describe` reports the answer for the current model as
 `"image_input":{"supported":<bool>,"source":"host"|"catalog"|"model_family"|"unknown"}`;
 `source` is `unknown` only together with `supported:false`.
+
+#### Model token limits
+
+`ModelProfileV1` (Revision 32, 72 bytes) is borrowed through
+`ModelCapabilityV1.profile` for the same call as the array:
+
+| Offset | Field | Meaning |
+|---|---|---|
+| 0 | `uint32_t struct_size` | `sizeof(ModelProfileV1)` |
+| 4 | `uint32_t reserved0` | zero |
+| 8 | `uint64_t max_input_tokens` | the model's input window; 0 states none |
+| 16 | `uint64_t max_tokens` | the model's output limit per request; 0 states none |
+| 24 | `uint64_t reserved[6]` | zero |
+
+A limit is a count that fits in 32 bits; a larger one is `INVALID_ARGUMENT`,
+never truncated. A wrong `struct_size` or a nonzero `reserved0` or `reserved`
+word is `INVALID_ARGUMENT`. A profile whose two limits are zero states
+nothing: beside a nonzero `image_input_code` it is accepted and has no effect,
+and with a zero `image_input_code` the entry is refused.
+
+Where each limit comes from depends on the route, strongest first:
+
+| Route | Window | Output limit |
+|---|---|---|
+| Messages (`PROVIDER_ANTHROPIC`) | Host declaration, `models.toml`, the provider's `/v1/models` listing, 200000 | run policy `request_overrides.max_tokens`, Host declaration, the listing, the built-in table (at most half the window except for the run policy's value) |
+| Bedrock | Host declaration, `models.toml`, 200000 | run policy `request_overrides.max_tokens`, Host declaration, the built-in table |
+| OpenAI-compatible | Host declaration, `models.toml`, 128000 | Host declaration, 4096 |
+| Gemini | Host declaration, `models.toml`, 1048576 | Host declaration, 8192 |
+
+Only the Messages route reads a provider listing, as before this revision.
+The OpenAI-compatible and Gemini routes never send an output limit to the
+server, so there the run policy's `max_tokens` does not apply and a declared
+output limit is only the output the local checks reserve inside the window; on
+the Messages and Bedrock routes the output limit is also the request's
+`max_tokens`. The window sets the local window check before each request, the
+automatic and manual compaction thresholds (`describe`'s `context`,
+`CompactResultV1.window_tokens` and `manual_compact_threshold`), the
+tool-result inline budget, and the smaller window `set_model` or `set_route`
+compacts for. Declaring an output limit without the window reserves it inside
+whatever window applies, so a Host that knows only the output limit of a model
+whose window it cannot state usually declares neither.
+
+The limits hold, like image input, for the Session's model, every
+`set_model` target, a route `set_route` selects, the Session's tool-scoped
+and sub-agent providers, and a restore, which uses the profiles of the Host
+config it is given. When a provider rejection states a smaller limit for a
+model the Host gave limits, that learned limit bounds the declared window for
+the tool-result budget and for `describe`'s `max_input_tokens`; learned
+limits already bound the compaction thresholds of every model.
+
+`describe` reports, for the current model, `max_input_tokens` (the window, so
+bounded), `max_tokens` (the output limit the next request uses), and
+`per_result_bytes` and `per_turn_bytes`, the tool-result inline budget that
+window gives.
 
 ### Time context
 

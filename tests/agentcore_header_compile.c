@@ -164,6 +164,11 @@ _Static_assert(METASK_AGENTCORE_MAX_MODEL_CAPABILITIES_V1 == 256ULL &&
                    METASK_AGENTCORE_MAX_MODEL_CAPABILITY_MODEL_BYTES_V1 == 256ULL,
                "model capability limits changed");
 _Static_assert(sizeof(metask_agentcore_model_capability_v1) == 40 &&
+                   sizeof(metask_agentcore_model_profile_v1) == 72 &&
+                   offsetof(metask_agentcore_model_capability_v1, profile) == 24 &&
+                   offsetof(metask_agentcore_model_capability_v1, reserved1) == 32 &&
+                   offsetof(metask_agentcore_model_profile_v1, max_input_tokens) == 8 &&
+                   offsetof(metask_agentcore_model_profile_v1, max_tokens) == 16 &&
                    sizeof(metask_agentcore_session_host_config_v1) == 168,
                "model capability layouts changed");
 _Static_assert(sizeof(metask_agentcore_prompt_section_v1) == 72 &&

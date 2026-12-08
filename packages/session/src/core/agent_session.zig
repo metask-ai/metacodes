@@ -975,11 +975,12 @@ pub const SessionConfig = struct {
     model: []const u8,
     base_url: ?[]const u8 = null,
     token_renewal: TokenRenewal = .{},
-    /// What the Host knows about its models' image input (issue #273),
-    /// borrowed for the call and copied into the Session. A declaration
-    /// outranks the family table and holds for the Session's model, every
-    /// `setModel` target, and tool-scoped providers. Two entries naming the
-    /// same model (ignoring case) fail creation with `error.DuplicateModel`.
+    /// What the Host knows about its models' image input (issue #273) and
+    /// token limits, borrowed for the call and copied into the Session. A
+    /// declaration outranks the family table, models.toml and the catalog,
+    /// and holds for the Session's model, every `setModel` target, and
+    /// tool-scoped providers. Two entries naming the same model (ignoring
+    /// case) fail creation with `error.DuplicateModel`.
     model_capabilities: []const image_capability.Declaration = &.{},
     permission_mode: types.PermissionMode = .default,
     permission_rules: ?permission_settings.RuleSetInput = null,
@@ -5333,6 +5334,58 @@ fn createTestSession(runtime: *AgentRuntime, mode: types.PermissionMode, root: [
         .workspace = .{ .root = root },
         .allowed_tools = &.{"Read"},
     });
+}
+
+test "tool providers answer a child model's window and output limit from the Host's declarations" {
+    const runtime = try createTestRuntime(std.testing.allocator);
+    defer runtime.destroy() catch unreachable;
+    const cwd = try testCwd();
+    defer std.testing.allocator.free(cwd);
+    const session = try runtime.createSession(.{
+        .provider_kind = .openai,
+        .api_key = "test-key",
+        .model = "parent",
+        .workspace = .{ .root = cwd },
+        .allowed_tools = &.{},
+        .model_capabilities = &.{.{ .model = "child", .max_input_tokens = 900_000, .max_tokens = 42_000 }},
+    });
+    defer session.destroy() catch unreachable;
+    var child = try session.toolProviderFactory().make();
+    defer child.deinit();
+    try std.testing.expectEqual(@as(u32, 128_000), child.provider().maxInputTokens());
+    try std.testing.expectEqual(@as(u32, 900_000), child.provider().maxInputTokensFor("CHILD"));
+    try std.testing.expectEqual(@as(u32, 42_000), child.provider().maxTokensFor("child"));
+}
+
+test "a limit the server stated bounds a declared window, and only for a model the Host gave limits" {
+    const context_caps = @import("metacodes-coding").core.context_caps;
+    context_caps.resetForTest();
+    defer context_caps.resetForTest();
+    const runtime = try createTestRuntime(std.testing.allocator);
+    defer runtime.destroy() catch unreachable;
+    const cwd = try testCwd();
+    defer std.testing.allocator.free(cwd);
+    const session = try runtime.createSession(.{
+        .provider_kind = .openai,
+        .api_key = "test-key",
+        .model = "declared",
+        .workspace = .{ .root = cwd },
+        .allowed_tools = &.{},
+        .model_capabilities = &.{
+            .{ .model = "declared", .max_input_tokens = 900_000 },
+            .{ .model = "vision", .image_input = true },
+        },
+    });
+    defer session.destroy() catch unreachable;
+    const provider = session.provider.provider();
+    try std.testing.expectEqual(@as(u32, 900_000), context_caps.boundedInputTokens(provider.maxInputTokens(), provider, null));
+    _ = context_caps.learnInputCap(provider.endpointId(), "declared", 500_000, .observed);
+    try std.testing.expectEqual(@as(u32, 900_000), context_caps.boundedInputTokens(provider.maxInputTokens(), provider, null));
+    _ = context_caps.learnInputCap(provider.endpointId(), "declared", 500_000, .server_message);
+    try std.testing.expectEqual(@as(u32, 500_000), context_caps.boundedInputTokens(provider.maxInputTokens(), provider, null));
+    try std.testing.expectEqual(@as(u32, 300_000), context_caps.boundedInputTokens(300_000, provider, "DECLARED"));
+    _ = context_caps.learnInputCap(provider.endpointId(), "vision", 50_000, .server_message);
+    try std.testing.expectEqual(@as(u32, 128_000), context_caps.boundedInputTokens(provider.maxInputTokensFor("vision"), provider, "vision"));
 }
 
 test "a Run's tier table outlives the run policy that named it, so a background sub-agent keeps reading it after set_run_policy" {

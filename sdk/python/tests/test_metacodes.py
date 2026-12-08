@@ -246,6 +246,36 @@ class PythonSdkTest(unittest.TestCase):
                     session.abort_shell(0)
                 self.assertEqual(zero.exception.status_name, "INVALID_ARGUMENT")
 
+    def test_host_model_limits_reach_describe_the_request_and_set_model(self) -> None:
+        with MockProvider([("text", "one"), ("text", "two")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                for fields in ({}, {"max_tokens": 1 << 32}, {"max_input_tokens": -1}, {"max_tokens": 0.5}, {"image_input": 1}):
+                    with self.assertRaises((TypeError, ValueError)):
+                        self.session(runtime, provider, model_capabilities=[{"model": "other", **fields}])
+                with self.assertRaises(metacodes.AgentCoreError) as duplicate:
+                    self.session(runtime, provider, model_capabilities=[
+                        {"model": "m", "image_input": True},
+                        {"model": "M", "max_tokens": 5},
+                    ])
+                self.assertEqual(duplicate.exception.status_name, "INVALID_ARGUMENT")
+                session = self.session(runtime, provider, model_capabilities=[
+                    {"model": "MOCK-MODEL", "max_input_tokens": 300000, "max_tokens": 52000},
+                    {"model": "other", "image_input": True},
+                ])
+                described = session.describe()
+                self.assertEqual(described["context"]["window_tokens"], 300000)
+                self.assertEqual(described["context"]["manual_compact_threshold"], 150000)
+                self.assertEqual(described["max_input_tokens"], 300000)
+                self.assertEqual(described["max_tokens"], 52000)
+                self.assertEqual(session.run("one").text, "one")
+                self.assertEqual(provider.requests[0]["max_tokens"], 52000)
+                session.set_model("other")
+                described = session.describe()
+                self.assertEqual(described["context"]["window_tokens"], 200000)
+                self.assertEqual(described["image_input"], {"supported": True, "source": "host"})
+                self.assertEqual(session.run("two").text, "two")
+                self.assertEqual(provider.requests[1]["max_tokens"], 32000)
+
     def test_host_selects_a_new_session_id(self) -> None:
         session_id = "1234567890abcdef12345678"
         with MockProvider([("text", "selected")]) as provider:

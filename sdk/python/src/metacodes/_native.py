@@ -63,6 +63,9 @@ STATUS_CALLBACK_FAILED = 8
 PROVIDERS = {"anthropic": 1, "openai": 2, "gemini": 3, "bedrock": 4}
 PROTOCOL_DEFAULT = 0
 OPENAI_PROTOCOL_RESPONSES = 1
+CAPABILITY_SUPPORTED = 1
+CAPABILITY_UNSUPPORTED = 2
+MAX_MODEL_CAPABILITIES = 256
 PERMISSION_MODE_NAMES = {
     1: "default",
     2: "acceptEdits",
@@ -322,6 +325,26 @@ class PermissionRuleSet(ctypes.Structure):
     ]
 
 
+class ModelProfile(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+        ("max_input_tokens", ctypes.c_uint64),
+        ("max_tokens", ctypes.c_uint64),
+        ("reserved", ctypes.c_uint64 * 6),
+    ]
+
+
+class ModelCapability(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("image_input_code", ctypes.c_uint32),
+        ("model", BytesView),
+        ("profile", ctypes.POINTER(ModelProfile)),
+        ("reserved1", ctypes.c_uint64),
+    ]
+
+
 class SessionHostConfig(ctypes.Structure):
     _fields_ = [
         ("struct_size", ctypes.c_uint32),
@@ -341,7 +364,7 @@ class SessionHostConfig(ctypes.Structure):
         ("durable_budget", ctypes.c_void_p),
         ("run_journal_mode_code", ctypes.c_uint32),
         ("protocol_kind_code", ctypes.c_uint32),
-        ("model_capabilities", ctypes.c_void_p),
+        ("model_capabilities", ctypes.POINTER(ModelCapability)),
         ("model_capability_count", ctypes.c_uint64),
         ("team", ctypes.c_void_p),
     ]

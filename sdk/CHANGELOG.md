@@ -45,6 +45,26 @@ empty `### Migration`.
   `provider` is the `anthropic` alias marks the compiled entries
   `start_candidate: true`: a start that names that alias keeps binding the
   first of them, `claude-opus-4-6`, and lists nothing.
+- `ModelCapabilityV1.profile` (offset 24, from the first reserved word; the
+  struct stays 40 bytes, the second word is `reserved1`) points at a 72-byte
+  `ModelProfileV1` stating a model's `max_input_tokens` and `max_tokens` (0
+  states none; a value over 32 bits is `INVALID_ARGUMENT`). A declared window
+  outranks `<state root>/models.toml`, the provider's listing (read on the
+  Messages route only) and the route's default; it sets the local window
+  check, the automatic and manual compaction thresholds and the tool-result
+  inline budget for the Session's model, every `set_model` target, a
+  `set_route` model, tool-scoped and sub-agent providers and a restore. A
+  declared output limit outranks the listing and the built-in table; on the
+  Messages and Bedrock routes the run policy's `request_overrides.max_tokens`
+  outranks it, and on the OpenAI-compatible and Gemini routes, which send no
+  output limit, it is only the output reserved inside the window.
+  `image_input_code` may be 0, no statement about image input, when the
+  profile states a limit. `describe` adds `max_input_tokens`, `max_tokens`,
+  `per_result_bytes` and `per_turn_bytes` for the current model. The Python
+  (`model_capabilities=`) and Node (`modelCapabilities`) clients take the
+  declarations, image input included. The layout and meaning are those of the
+  `zogien/agent` fork's 0.20.0-fork.1 (#1300); the precedence differs (see
+  Changed).
 
 ### Changed
 
@@ -56,6 +76,12 @@ empty `### Migration`.
   `CHECKPOINT_SUPERSEDED` (35) and writes nothing. When it is the same,
   restore no longer rewrites it; when it is a prefix, only the checkpoint's
   records not yet on disk are appended (#1240).
+- A Host's declared window and output limit outrank `<state root>/models.toml`
+  (#1300). The `zogien/agent` fork read `models.toml` first, so a declaration
+  for a model in the table the kernel writes when it is missing was
+  overridden; here the order is the run policy's `request_overrides.max_tokens`
+  (output limit only), the Host declaration, `models.toml`, the provider's
+  listing, then the route's default.
 
 ### Migration
 
@@ -77,9 +103,17 @@ empty `### Migration`.
   slot against its own end offset (80 for `run_input_constrained`, 88 for
   `abort_shell`), not against the size of its own struct, and treats a null
   slot as unavailable.
+- `ModelCapabilityV1`'s two reserved words are now `profile` (offset 24) and
+  `reserved1` (offset 32). A Host that zero-fills the entry, or names
+  `reserved` only to zero it, compiles against the new header by dropping that
+  name; nothing else changes until it sets `profile`. A Host built against the
+  `zogien/agent` fork's 0.20.0-fork.1 header uses the same layout, but that
+  header says revision 31: it moves to a revision-32 bundle (header, SDK and
+  library together) and keeps its code. A Host that kept `models.toml` empty
+  so that its declarations would apply no longer needs to.
 - A Host that starts with no chosen model binds the first offer whose
   `start_candidate` is true instead of the first offer, and reads a missing
-  `start_candidate` (a revision-31 library) as true. The compiled Metask
+  `start_candidate` as true. The compiled Metask
   Claude offers are no longer a start's model unless the user names one, or
   names the `anthropic` alias rather than `metask`.
 

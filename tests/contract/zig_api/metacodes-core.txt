@@ -6364,6 +6364,8 @@ metacodes-core.context_caps.Snapshot.input_cap: u64
 metacodes-core.context_caps.Snapshot.source: Source
 metacodes-core.context_caps.Snapshot.learned_at_ms: i64
 metacodes-core.context_caps.learnedInputCap: fn learnedInputCap(endpoint: []const u8, model: []const u8) ?u64
+metacodes-core.context_caps.reportedProfileInputCap: fn reportedProfileInputCap(provider: Provider, model_override: ?[]const u8) ?u64
+metacodes-core.context_caps.boundedInputTokens: fn boundedInputTokens(window: u32, provider: Provider, model_override: ?[]const u8) u32
 metacodes-core.context_caps.lookup: fn lookup(endpoint: []const u8, model: []const u8) ?Snapshot
 metacodes-core.context_caps.learnInputCap: fn learnInputCap(endpoint: []const u8, model: []const u8, cap: u64, source: Source) LearnOutcome
 metacodes-core.context_caps.noteAccepted: fn noteAccepted(endpoint: []const u8, model: []const u8, prompt_tokens: u64) AcceptOutcome
@@ -7861,6 +7863,7 @@ metacodes-core.formal_artifact_verification.deriveArtifactRevisionForPath: fn de
 metacodes-core.client: file
 metacodes-core.client.AnthropicProvider: struct
 metacodes-core.client.AnthropicProvider.ctx: *anyopaque
+metacodes-core.client.AnthropicProvider.host_capabilities: ?*const image_capability.Declarations = null
 metacodes-core.client.AnthropicProvider.modelFn: *const fn (ctx: *anyopaque) []const u8
 metacodes-core.client.AnthropicProvider.sendStreamFn: *const fn ( ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, user_query: []const u8, ) anyerror!StreamHandle
 metacodes-core.client.AnthropicProvider.sendStreamRetryFn: *const fn ( ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, max_retries: u32, retry_base_ms: u64, reporter: ?RetryReporter, user_query: []const u8, ) anyerror!StreamHandle
@@ -9256,15 +9259,21 @@ metacodes-core.image_capability.Resolution.source: Source
 metacodes-core.image_capability.Resolution.isUnknown: fn isUnknown(self: Resolution) bool
 metacodes-core.image_capability.Declaration: struct
 metacodes-core.image_capability.Declaration.model: []const u8
-metacodes-core.image_capability.Declaration.image_input: bool
+metacodes-core.image_capability.Declaration.image_input: ?bool = null
+metacodes-core.image_capability.Declaration.max_input_tokens: ?u32 = null
+metacodes-core.image_capability.Declaration.max_tokens: ?u32 = null
+metacodes-core.image_capability.Declaration.hasTokenLimits: fn hasTokenLimits(self: Declaration) bool
 metacodes-core.image_capability.Declarations: struct
 metacodes-core.image_capability.Declarations.allocator: ?std.mem.Allocator = null
 metacodes-core.image_capability.Declarations.items: []const Declaration = &.{}
-metacodes-core.image_capability.Declarations.Error: const = error{ DuplicateModel, EmptyModel } || std.mem.Allocator.Error
+metacodes-core.image_capability.Declarations.Error: const = error{ DuplicateModel, EmptyModel, EmptyDeclaration } || std.mem.Allocator.Error
 metacodes-core.image_capability.Declarations.init: fn init(allocator: std.mem.Allocator, source: []const Declaration) Error!Declarations
 metacodes-core.image_capability.Declarations.clone: fn clone(self: Declarations, allocator: std.mem.Allocator) std.mem.Allocator.Error!Declarations
 metacodes-core.image_capability.Declarations.deinit: fn deinit(self: *Declarations) void
+metacodes-core.image_capability.Declarations.forModel: fn forModel(self: Declarations, model: []const u8) ?Declaration
 metacodes-core.image_capability.Declarations.imageInputFor: fn imageInputFor(self: Declarations, model: []const u8) ?bool
+metacodes-core.image_capability.Declarations.maxInputTokensFor: fn maxInputTokensFor(self: Declarations, model: []const u8) ?u32
+metacodes-core.image_capability.Declarations.maxTokensFor: fn maxTokensFor(self: Declarations, model: []const u8) ?u32
 metacodes-core.model_tiers: file
 metacodes-core.model_tiers.Tier: enum
 metacodes-core.model_tiers.Tier.low

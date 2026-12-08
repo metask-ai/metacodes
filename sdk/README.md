@@ -204,9 +204,12 @@ supplies its own `currentDate` block or sets `RunOptionsV1.time_context_code`
 to `TIME_CONTEXT_OFF`; `TIME_CONTEXT_UTC_OFFSET` dates the Run in
 `utc_offset_minutes` instead of the process's zone.
 `SessionHostConfigV1.model_capabilities` lets the Host declare which of its
-models take image input; a declaration outranks the built-in model-family
-table, holds across `set_model` and restore, and `describe` reports the answer
-with its source. An image Run for a model nothing covers is refused as
+models take image input and, through `ModelCapabilityV1.profile`
+(`ModelProfileV1`, Revision 32), each model's input window and output limit; a
+declaration outranks the built-in model-family table, its limits outrank
+`<state root>/models.toml` and the provider's listing, it holds across
+`set_model`, `set_route` and restore, and `describe` reports the answer with
+its source and the limits in effect. An image Run for a model nothing covers is refused as
 `IMAGE_INPUT_CAPABILITY_UNKNOWN` (29), distinct from `IMAGE_INPUT_UNSUPPORTED`
 (28).
 The `goal` table gives a Session one objective with an optional token budget:

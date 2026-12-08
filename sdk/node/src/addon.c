@@ -206,6 +206,70 @@ static int get_string_list(napi_env env, napi_value object, const char *name, st
     return 1;
 }
 
+typedef struct {
+    owned_t *names;
+    metask_agentcore_model_capability_v1 *entries;
+    metask_agentcore_model_profile_v1 *profiles;
+    uint32_t count;
+} model_capabilities_t;
+
+static void free_model_capabilities(model_capabilities_t *list) {
+    for (uint32_t i = 0; i < list->count; i++) free(list->names[i].ptr);
+    free(list->names);
+    free(list->entries);
+    free(list->profiles);
+    memset(list, 0, sizeof(*list));
+}
+
+static int get_model_capabilities(napi_env env, napi_value object, const char *name, model_capabilities_t *out) {
+    napi_value array;
+    napi_valuetype type;
+    bool is_array = false;
+    memset(out, 0, sizeof(*out));
+    if (napi_get_named_property(env, object, name, &array) != napi_ok) return 0;
+    if (napi_typeof(env, array, &type) != napi_ok) return 0;
+    if (type == napi_undefined || type == napi_null) return 1;
+    if (napi_is_array(env, array, &is_array) != napi_ok || !is_array) {
+        napi_throw_type_error(env, NULL, "expected an array of model capabilities");
+        return 0;
+    }
+    uint32_t count = 0;
+    if (napi_get_array_length(env, array, &count) != napi_ok) return 0;
+    if (count == 0) return 1;
+    out->names = (owned_t *)calloc(count, sizeof(owned_t));
+    out->entries = (metask_agentcore_model_capability_v1 *)calloc(count, sizeof(metask_agentcore_model_capability_v1));
+    out->profiles = (metask_agentcore_model_profile_v1 *)calloc(count, sizeof(metask_agentcore_model_profile_v1));
+    if (out->names == NULL || out->entries == NULL || out->profiles == NULL) {
+        free_model_capabilities(out);
+        napi_throw_error(env, NULL, "out of memory");
+        return 0;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        napi_value element;
+        uint32_t max_input_tokens = 0, max_tokens = 0;
+        metask_agentcore_model_capability_v1 *entry = &out->entries[i];
+        out->count = i + 1;
+        if (napi_get_element(env, array, i, &element) != napi_ok ||
+            !get_property_string(env, element, "model", &out->names[i]) ||
+            !get_property_u32(env, element, "imageInput", &entry->image_input_code) ||
+            !get_property_u32(env, element, "maxInputTokens", &max_input_tokens) ||
+            !get_property_u32(env, element, "maxTokens", &max_tokens)) {
+            free_model_capabilities(out);
+            return 0;
+        }
+        entry->struct_size = (uint32_t)sizeof(*entry);
+        entry->model = view_of(&out->names[i]);
+        if (max_input_tokens != 0 || max_tokens != 0) {
+            metask_agentcore_model_profile_v1 *profile = &out->profiles[i];
+            profile->struct_size = (uint32_t)sizeof(*profile);
+            profile->max_input_tokens = max_input_tokens;
+            profile->max_tokens = max_tokens;
+            entry->profile = profile;
+        }
+    }
+    return 1;
+}
+
 /* ---------- blocking calls into JavaScript (tool calls, UI requests) ---------- */
 
 typedef struct {
@@ -832,6 +896,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     uint32_t callback_flags = 0;
     uint32_t pending_input_enabled = 0;
     string_list_t tools = {0}, allow = {0}, ask = {0}, deny = {0};
+    model_capabilities_t model_capabilities = {0};
     metask_agentcore_session_host_config_v1 host;
     memset(&host, 0, sizeof(host));
     host.struct_size = (uint32_t)sizeof(host);
@@ -854,7 +919,8 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
         !get_string_list(env, cfg, "tools", &tools) ||
         !get_string_list(env, cfg, "allow", &allow) ||
         !get_string_list(env, cfg, "ask", &ask) ||
-        !get_string_list(env, cfg, "deny", &deny))
+        !get_string_list(env, cfg, "deny", &deny) ||
+        !get_model_capabilities(env, cfg, "modelCapabilities", &model_capabilities))
         goto done;
 
     host.api_key = view_of(&api_key);
@@ -863,6 +929,8 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     host.workspace_home = view_of(&workspace_home);
     host.allowed_tools = tools.views;
     host.allowed_tool_count = tools.count;
+    host.model_capabilities = model_capabilities.entries;
+    host.model_capability_count = model_capabilities.count;
     metask_agentcore_permission_rule_set_v1 rules;
     memset(&rules, 0, sizeof(rules));
     if (allow.count || ask.count || deny.count) {
@@ -950,6 +1018,7 @@ done:
     free_list(&allow);
     free_list(&ask);
     free_list(&deny);
+    free_model_capabilities(&model_capabilities);
     return external;
 }
 

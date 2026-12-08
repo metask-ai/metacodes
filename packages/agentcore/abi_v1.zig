@@ -3303,6 +3303,8 @@ const AbiSession = struct {
             try session_authority.cloneManifest(a, manifest)
         else
             null;
+        const session_provider = self.core_session.provider.provider();
+        const max_input_tokens = core.context_caps.boundedInputTokens(session_provider.maxInputTokens(), session_provider, null);
         return .{
             .arena = description_arena,
             .session_id = lease.session_id,
@@ -3316,10 +3318,13 @@ const AbiSession = struct {
             .permission_mode = self.core_session.permission_ctx.modeValue(),
             .catalog_generation = self.catalog_generation,
             .model = model,
-            .image_input = self.core_session.provider.provider().imageInput(null),
+            .image_input = session_provider.imageInput(null),
+            .max_input_tokens = max_input_tokens,
+            .max_tokens = session_provider.maxTokens(),
+            .inline_budget = core.result_budget.Budget.fromModel(max_input_tokens),
             .conversation_messages = @intCast(lease.conversation.messages.items.len),
             .compact_boundary = @intCast(lease.conversation.compact_boundary),
-            .context = core.agent_session.AgentSession.ContextUsage.of(lease.conversation, self.core_session.provider.provider().maxInputTokens()),
+            .context = core.agent_session.AgentSession.ContextUsage.of(lease.conversation, session_provider.maxInputTokens()),
             .skill_revision = if (self.skill_binding) |*binding|
                 binding.snapshot().revision
             else
@@ -5489,7 +5494,7 @@ fn parseModelCapabilities(
     const raw = (host.model_capabilities orelse return error.InvalidModelCapabilities)[0..count];
     const out = try arena.alloc(core.image_capability.Declaration, count);
     for (raw, out, 0..) |entry, *slot, i| {
-        if (entry.struct_size != @sizeOf(wire.ModelCapabilityV1) or !allZero(entry.reserved))
+        if (entry.struct_size != @sizeOf(wire.ModelCapabilityV1) or entry.reserved1 != 0)
             return error.InvalidModelCapabilities;
         if (entry.model.len > wire.MAX_MODEL_CAPABILITY_MODEL_BYTES_V1) return error.ResourceLimit;
         try addMetadata(metadata, entry.model.len, wire.MAX_SESSION_METADATA_BYTES_V1);
@@ -5498,9 +5503,15 @@ fn parseModelCapabilities(
         for (out[0..i]) |earlier| {
             if (std.ascii.eqlIgnoreCase(earlier.model, model)) return error.DuplicateModelCapability;
         }
+        const limits = try parseModelProfile(entry.profile);
+        if (entry.image_input_code == 0 and limits.max_input_tokens == null and limits.max_tokens == null)
+            return error.InvalidModelCapabilities;
         slot.* = .{
             .model = model,
+            .max_input_tokens = limits.max_input_tokens,
+            .max_tokens = limits.max_tokens,
             .image_input = switch (entry.image_input_code) {
+                0 => null,
                 wire.CAPABILITY_SUPPORTED => true,
                 wire.CAPABILITY_UNSUPPORTED => false,
                 else => return error.InvalidModelCapabilities,
@@ -5508,6 +5519,26 @@ fn parseModelCapabilities(
         };
     }
     return out;
+}
+
+const ModelTokenLimits = struct {
+    max_input_tokens: ?u32 = null,
+    max_tokens: ?u32 = null,
+};
+
+fn parseModelProfile(raw_ptr: ?*const wire.ModelProfileV1) error{InvalidModelCapabilities}!ModelTokenLimits {
+    const profile = raw_ptr orelse return .{};
+    if (profile.struct_size != @sizeOf(wire.ModelProfileV1) or profile.reserved0 != 0 or !allZero(profile.reserved))
+        return error.InvalidModelCapabilities;
+    return .{
+        .max_input_tokens = try declaredTokenLimit(profile.max_input_tokens),
+        .max_tokens = try declaredTokenLimit(profile.max_tokens),
+    };
+}
+
+fn declaredTokenLimit(value: u64) error{InvalidModelCapabilities}!?u32 {
+    if (value == 0) return null;
+    return std.math.cast(u32, value) orelse error.InvalidModelCapabilities;
 }
 
 fn parsePromptProfile(
@@ -8254,6 +8285,10 @@ const SessionDescriptionJson = struct {
     permission_mode: []const u8,
     catalog_generation: u64,
     model: []const u8,
+    max_input_tokens: u32,
+    max_tokens: u32,
+    per_result_bytes: u32,
+    per_turn_bytes: u32,
     /// Revision 21: whether `model` takes image input and who said so
     /// (`host`, `catalog`, `model_family`, or `unknown`).
     image_input: struct {
@@ -8402,6 +8437,10 @@ fn encodeSessionDescription(
         .permission_mode = permissionModeName(description.permission_mode),
         .catalog_generation = description.catalog_generation,
         .model = description.model,
+        .max_input_tokens = description.max_input_tokens,
+        .max_tokens = description.max_tokens,
+        .per_result_bytes = @intCast(description.inline_budget.per_result_bytes),
+        .per_turn_bytes = @intCast(description.inline_budget.per_turn_bytes),
         .image_input = .{
             .supported = description.image_input.supported,
             .source = description.image_input.source.name(),

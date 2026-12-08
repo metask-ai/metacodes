@@ -10211,8 +10211,13 @@ fn modelCapability(model: []const u8, image_input_code: u32) wire.ModelCapabilit
         .struct_size = @sizeOf(wire.ModelCapabilityV1),
         .image_input_code = image_input_code,
         .model = sdk.bytesView(model),
-        .reserved = [_]u64{0} ** 2,
     };
+}
+
+fn modelProfileCapability(model: []const u8, image_input_code: u32, profile: *const wire.ModelProfileV1) wire.ModelCapabilityV1 {
+    var entry = modelCapability(model, image_input_code);
+    entry.profile = profile;
+    return entry;
 }
 
 /// The Session description's typed `image_input`, through the SDK decoder.
@@ -10474,7 +10479,14 @@ test "Revision 21 Host capability declarations are validated before a Session ex
     const Case = struct { entries: []const wire.ModelCapabilityV1, pointer: bool = true, count: ?u64 = null, status: u32 };
     const long_name = "m" ** (wire.MAX_MODEL_CAPABILITY_MODEL_BYTES_V1 + 1);
     var with_reserved = modelCapability("m", wire.CAPABILITY_SUPPORTED);
-    with_reserved.reserved[1] = 1;
+    with_reserved.reserved1 = 1;
+    const no_limits = wire.ModelProfileV1{};
+    const wide_input = wire.ModelProfileV1{ .max_input_tokens = @as(u64, std.math.maxInt(u32)) + 1 };
+    const wide_output = wire.ModelProfileV1{ .max_input_tokens = 100_000, .max_tokens = @as(u64, std.math.maxInt(u32)) + 1 };
+    const short_profile = wire.ModelProfileV1{ .struct_size = @sizeOf(wire.ModelProfileV1) - 8, .max_input_tokens = 100_000 };
+    const profile_reserved0 = wire.ModelProfileV1{ .reserved0 = 1, .max_input_tokens = 100_000 };
+    var profile_reserved = wire.ModelProfileV1{ .max_input_tokens = 100_000 };
+    profile_reserved.reserved[5] = 1;
     var short_struct = modelCapability("m", wire.CAPABILITY_SUPPORTED);
     short_struct.struct_size -= 8;
     var many: [wire.MAX_MODEL_CAPABILITIES_V1 + 1]wire.ModelCapabilityV1 = undefined;
@@ -10487,9 +10499,16 @@ test "Revision 21 Host capability declarations are validated before a Session ex
     const cases = [_]Case{
         // Same model twice, ignoring case: ambiguous, never resolved by order.
         .{ .entries = &.{ modelCapability("Vendor-M", wire.CAPABILITY_SUPPORTED), modelCapability("vendor-m", wire.CAPABILITY_UNSUPPORTED) }, .status = wire.STATUS_INVALID_ARGUMENT },
-        // Zero is not a declaration; unknown codes are refused.
+        // Zero image input with no limit states nothing; unknown codes are refused.
         .{ .entries = &.{modelCapability("m", 0)}, .status = wire.STATUS_INVALID_ARGUMENT },
+        .{ .entries = &.{modelProfileCapability("m", 0, &no_limits)}, .status = wire.STATUS_INVALID_ARGUMENT },
         .{ .entries = &.{modelCapability("m", 3)}, .status = wire.STATUS_INVALID_ARGUMENT },
+        .{ .entries = &.{modelProfileCapability("m", 3, &wire.ModelProfileV1{ .max_input_tokens = 100_000 })}, .status = wire.STATUS_INVALID_ARGUMENT },
+        .{ .entries = &.{modelProfileCapability("m", wire.CAPABILITY_SUPPORTED, &wide_input)}, .status = wire.STATUS_INVALID_ARGUMENT },
+        .{ .entries = &.{modelProfileCapability("m", wire.CAPABILITY_SUPPORTED, &wide_output)}, .status = wire.STATUS_INVALID_ARGUMENT },
+        .{ .entries = &.{modelProfileCapability("m", 0, &short_profile)}, .status = wire.STATUS_INVALID_ARGUMENT },
+        .{ .entries = &.{modelProfileCapability("m", 0, &profile_reserved0)}, .status = wire.STATUS_INVALID_ARGUMENT },
+        .{ .entries = &.{modelProfileCapability("m", 0, &profile_reserved)}, .status = wire.STATUS_INVALID_ARGUMENT },
         .{ .entries = &.{modelCapability("", wire.CAPABILITY_SUPPORTED)}, .status = wire.STATUS_INVALID_ARGUMENT },
         .{ .entries = &.{with_reserved}, .status = wire.STATUS_INVALID_ARGUMENT },
         .{ .entries = &.{short_struct}, .status = wire.STATUS_INVALID_ARGUMENT },
@@ -27134,6 +27153,353 @@ test "L2 Revision 31 set_route to a smaller window compacts on the previous rout
     try std.testing.expectEqualStrings("\"small-model\"", turn.jsonField("model").?);
     try std.testing.expect(std.mem.indexOf(u8, turn.raw, "second-key") != null);
     try std.testing.expect(std.mem.indexOf(u8, turn.body(), old_context[0..1024]) == null);
+}
+
+fn describeSession(api: sdk.Api, session: ?*wire.SessionHandle) !sdk.ParsedSessionDescription {
+    var out = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer api.bufferRelease()(&out);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, api.sessionControl().describe()(session, &out, &diagnostic));
+    return sdk.decodeSessionDescription(std.testing.allocator, try sdk.borrowedBytes(.{ .ptr = out.ptr, .len = out.len }));
+}
+
+fn expectDescribedLimits(api: sdk.Api, session: ?*wire.SessionHandle, window_tokens: u64, max_tokens: u32) !void {
+    const described = try describeSession(api, session);
+    defer described.deinit();
+    try std.testing.expectEqual(window_tokens, described.value.context.window_tokens);
+    try std.testing.expectEqual(window_tokens / 2, described.value.context.manual_compact_threshold);
+    try std.testing.expectEqual(@as(?u32, @intCast(window_tokens)), described.value.max_input_tokens);
+    try std.testing.expectEqual(@as(?u32, max_tokens), described.value.max_tokens);
+}
+
+test "L2 Revision 32 a Host model profile outranks models.toml for the window, sets the output limit, and yields to the run policy's max_tokens" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.toml", .data = "[models]\n\"profile-model\" = 1000000\n" });
+    core.util_state_root.resetForTest();
+    defer core.util_state_root.resetForTest();
+    const root_z = try a.dupeZ(u8, root);
+    defer a.free(root_z);
+    ppaths.setEnv(core.util_state_root.env_variable, root_z);
+    defer ppaths.unsetEnv(core.util_state_root.env_variable);
+
+    const bodies = [_][]const u8{FINAL_SSE} ** 3;
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var plain = try PublicSessionFixture.init(root, url, "profile-model");
+    try expectDescribedLimits(plain.api, plain.session, 1_000_000, 32_000);
+    plain.deinit();
+
+    const profile = wire.ModelProfileV1{ .max_input_tokens = 300_000, .max_tokens = 52_000 };
+    const no_limits = wire.ModelProfileV1{};
+    const capabilities = [_]wire.ModelCapabilityV1{
+        modelProfileCapability("PROFILE-MODEL", 0, &profile),
+        modelProfileCapability("vision-only", wire.CAPABILITY_SUPPORTED, &no_limits),
+    };
+    var fixture = try PublicSessionFixture.initCapabilities(root, url, "profile-model", wire.PROVIDER_ANTHROPIC, wire.PROTOCOL_DEFAULT, &capabilities);
+    defer fixture.deinit();
+    try expectDescribedLimits(fixture.api, fixture.session, 300_000, 52_000);
+    try expectImageInputDescription(&fixture, false, .unknown);
+
+    var result = try fixture.runText(1, "declared output");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 0), "\"max_tokens\":52000,") != null);
+
+    var out = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer fixture.api.bufferRelease()(&out);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().setRunPolicy()(fixture.session, sdk.bytesView("{\"request_overrides\":{\"max_tokens\":1234}}"), &out, &fixture.diagnostic));
+    result = try fixture.runText(2, "run policy output");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), "\"max_tokens\":1234,") != null);
+    try expectDescribedLimits(fixture.api, fixture.session, 300_000, 1234);
+
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().setModel()(fixture.session, sdk.bytesView("vision-only"), &fixture.diagnostic));
+    const described = try describeSession(fixture.api, fixture.session);
+    defer described.deinit();
+    try std.testing.expectEqual(@as(u64, 200_000), described.value.context.window_tokens);
+    try expectImageInputDescription(&fixture, true, .host);
+}
+
+test "L2 Revision 32 a declared small window stops an oversized request locally, and a declared large window does not compact at the default threshold" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const oversized = try a.alloc(u8, 200_000);
+    defer a.free(oversized);
+    @memset(oversized, 'A');
+
+    const small = wire.ModelProfileV1{ .max_input_tokens = 40_000 };
+    const small_capabilities = [_]wire.ModelCapabilityV1{modelProfileCapability("profile-model", 0, &small)};
+    {
+        var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+        var fixture = try PublicSessionFixture.initCapabilities(root, url, "profile-model", wire.PROVIDER_ANTHROPIC, wire.PROTOCOL_DEFAULT, &small_capabilities);
+        defer fixture.deinit();
+        const result = try fixture.runText(1, oversized);
+        try std.testing.expectEqual(wire.STOP_API_ERROR, result.stop_reason_code);
+        try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+    }
+    {
+        var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+        var fixture = try PublicSessionFixture.init(root, url, "profile-model");
+        defer fixture.deinit();
+        const result = try fixture.runText(1, oversized);
+        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+        try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    }
+
+    const usage_180k = try std.mem.replaceOwned(u8, a, FINAL_SSE, "\"input_tokens\":1,", "\"input_tokens\":180000,");
+    defer a.free(usage_180k);
+    const large = wire.ModelProfileV1{ .max_input_tokens = 1_000_000 };
+    const large_capabilities = [_]wire.ModelCapabilityV1{modelProfileCapability("profile-model", 0, &large)};
+    for ([_]bool{ true, false }) |declared| {
+        const bodies = [_][]const u8{ usage_180k, FINAL_SSE, FINAL_SSE };
+        var server = try harness.MockServer.startCassette(&bodies, 0);
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+        var fixture = if (declared)
+            try PublicSessionFixture.initCapabilities(root, url, "profile-model", wire.PROVIDER_ANTHROPIC, wire.PROTOCOL_DEFAULT, &large_capabilities)
+        else
+            try PublicSessionFixture.init(root, url, "profile-model");
+        defer fixture.deinit();
+        var result = try fixture.runText(1, "first");
+        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+        result = try fixture.runText(2, "second");
+        try std.testing.expectEqual(if (declared) wire.STOP_END_TURN else wire.STOP_API_ERROR, result.stop_reason_code);
+        try std.testing.expectEqual(@as(usize, if (declared) 2 else 1), server.requestCount());
+    }
+}
+
+test "L2 Revision 32 set_model and set_route to a declared smaller window compact with the previous model before the next Run's first request" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const big = wire.ModelProfileV1{ .max_input_tokens = 1_000_000 };
+    const small = wire.ModelProfileV1{ .max_input_tokens = 40_000 };
+    const capabilities = [_]wire.ModelCapabilityV1{
+        modelProfileCapability("big-model", 0, &big),
+        modelProfileCapability("small-model", 0, &small),
+    };
+    {
+        const bodies = [_][]const u8{FINAL_SSE} ** 8;
+        var server = try harness.MockServer.startCassette(&bodies, 0);
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+        var fixture = try PublicSessionFixture.initCapabilities(root, url, "big-model", wire.PROVIDER_ANTHROPIC, wire.PROTOCOL_DEFAULT, &capabilities);
+        defer fixture.deinit();
+        try queueSmallerWindowSwitch(&fixture);
+        try expectDescribedLimits(fixture.api, fixture.session, 40_000, 20_000);
+        const result = try fixture.runText(7, "continue on the smaller model");
+        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+        try std.testing.expectEqual(@as(usize, 8), server.requestCount());
+        try expectPreviousModelCompaction(server, 6);
+    }
+    {
+        const first_bodies = [_][]const u8{FINAL_SSE} ** 7;
+        var first = try harness.MockServer.startCassette(&first_bodies, 0);
+        defer first.stop();
+        const first_url = try first.urlOwned(a);
+        defer a.free(first_url);
+        var second = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+        defer second.stop();
+        const second_url = try second.urlOwned(a);
+        defer a.free(second_url);
+        var fixture = try PublicSessionFixture.initCapabilities(root, first_url, "big-model", wire.PROVIDER_ANTHROPIC, wire.PROTOCOL_DEFAULT, &capabilities);
+        defer fixture.deinit();
+        const old_context = try a.alloc(u8, 200_000);
+        defer a.free(old_context);
+        @memset(old_context, 'A');
+        var result = try fixture.runText(1, old_context);
+        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+        for (2..7) |run_id| {
+            result = try fixture.runText(run_id, "recent context");
+            try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+        }
+        const request = try std.fmt.allocPrint(a, "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"second-key\",\"model\":\"small-model\"}}", .{ wire.PROVIDER_ANTHROPIC, std.json.fmt(second_url, .{}) });
+        defer a.free(request);
+        var out = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+        defer fixture.api.bufferRelease()(&out);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().setRoute()(fixture.session, sdk.bytesView(request), &out, &fixture.diagnostic));
+        try expectDescribedLimits(fixture.api, fixture.session, 40_000, 20_000);
+        result = try fixture.runText(7, "continue on the smaller route");
+        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+        try std.testing.expectEqual(@as(usize, 7), first.requestCount());
+        const compaction = first.requestAt(6) orelse return error.NoRequestCaptured;
+        try std.testing.expectEqualStrings("\"big-model\"", compaction.jsonField("model").?);
+        try std.testing.expectEqual(@as(usize, 1), second.requestCount());
+        const turn = second.requestAt(0) orelse return error.NoRequestCaptured;
+        try std.testing.expect(std.mem.indexOf(u8, turn.body(), old_context[0..1024]) == null);
+    }
+}
+
+test "L2 Revision 32 on the OpenAI-compatible and Gemini routes a declared output limit is the local reservation, the run policy's max_tokens does not apply, and no max_tokens is sent" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const profile = wire.ModelProfileV1{ .max_input_tokens = 300_000, .max_tokens = 52_000 };
+    const capabilities = [_]wire.ModelCapabilityV1{modelProfileCapability("profile-model", 0, &profile)};
+    const Route = struct { provider: u32, body: []const u8, default_window: u64, default_output: u32 };
+    const routes = [_]Route{
+        .{ .provider = wire.PROVIDER_OPENAI, .body = OPENAI_FINAL_SSE, .default_window = 128_000, .default_output = 4096 },
+        .{ .provider = wire.PROVIDER_GEMINI, .body = GEMINI_FINAL_SSE, .default_window = 1_048_576, .default_output = 8192 },
+    };
+    for (routes) |route| {
+        for ([_]bool{ true, false }) |declared| {
+            const bodies = [_][]const u8{ route.body, route.body };
+            var server = try harness.MockServer.startCassette(&bodies, 0);
+            defer server.stop();
+            const url = try server.urlOwned(a);
+            defer a.free(url);
+            var fixture = try PublicSessionFixture.initCapabilities(root, url, "profile-model", route.provider, wire.PROTOCOL_DEFAULT, if (declared) &capabilities else &.{});
+            defer fixture.deinit();
+            const window: u64 = if (declared) 300_000 else route.default_window;
+            const output: u32 = if (declared) 52_000 else route.default_output;
+            try expectDescribedLimits(fixture.api, fixture.session, window, output);
+            var result = try fixture.runText(1, "first");
+            try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+
+            var out = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+            defer fixture.api.bufferRelease()(&out);
+            try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().setRunPolicy()(fixture.session, sdk.bytesView("{\"request_overrides\":{\"max_tokens\":1234}}"), &out, &fixture.diagnostic));
+            try expectDescribedLimits(fixture.api, fixture.session, window, output);
+            result = try fixture.runText(2, "second");
+            try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+            try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+            for (0..2) |index| {
+                const body = try requestBody(server, index);
+                for ([_][]const u8{ "max_tokens", "max_completion_tokens", "max_output_tokens", "maxOutputTokens" }) |field| {
+                    try std.testing.expect(std.mem.indexOf(u8, body, field) == null);
+                }
+            }
+        }
+    }
+}
+
+test "L2 Revision 32 a limit the server states below a declared window bounds describe's max_input_tokens and inline budget" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const too_long =
+        "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 120000 tokens > 100000 maximum\"}}";
+    const bodies = [_][]const u8{
+        FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE,
+        too_long,  FINAL_SSE, FINAL_SSE,
+    };
+    const statuses = [_][]const u8{
+        "HTTP/1.1 200 OK",          "HTTP/1.1 200 OK", "HTTP/1.1 200 OK",
+        "HTTP/1.1 200 OK",          "HTTP/1.1 200 OK", "HTTP/1.1 200 OK",
+        "HTTP/1.1 400 Bad Request", "HTTP/1.1 200 OK", "HTTP/1.1 200 OK",
+    };
+    var server = try harness.MockServer.startHttpCassette(&bodies, &statuses);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const profile = wire.ModelProfileV1{ .max_input_tokens = 150_000, .max_tokens = 20_000 };
+    const capabilities = [_]wire.ModelCapabilityV1{modelProfileCapability("profile-learned-model", 0, &profile)};
+    var fixture = try PublicSessionFixture.initCapabilities(root, url, "profile-learned-model", wire.PROVIDER_ANTHROPIC, wire.PROTOCOL_DEFAULT, &capabilities);
+    defer fixture.deinit();
+    {
+        const described = try describeSession(fixture.api, fixture.session);
+        defer described.deinit();
+        try std.testing.expectEqual(@as(?u32, 150_000), described.value.max_input_tokens);
+        try std.testing.expectEqual(@as(?u32, @intCast(core.result_budget.perResultBytes(150_000))), described.value.per_result_bytes);
+        try std.testing.expectEqual(@as(?u32, @intCast(core.result_budget.perTurnBytes(150_000))), described.value.per_turn_bytes);
+    }
+    const old_context = [_]u8{'A'} ** 8192;
+    var result = try fixture.runText(1, &old_context);
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    for (2..8) |run_id| {
+        result = try fixture.runText(run_id, "recent context");
+        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    }
+    try std.testing.expectEqual(@as(usize, 9), server.requestCount());
+    const described = try describeSession(fixture.api, fixture.session);
+    defer described.deinit();
+    try std.testing.expectEqual(@as(u64, 150_000), described.value.context.window_tokens);
+    try std.testing.expectEqual(@as(?u32, 100_000), described.value.max_input_tokens);
+    try std.testing.expectEqual(@as(?u32, @intCast(core.result_budget.perResultBytes(100_000))), described.value.per_result_bytes);
+    try std.testing.expectEqual(@as(?u32, @intCast(core.result_budget.perTurnBytes(100_000))), described.value.per_turn_bytes);
+    try std.testing.expect(core.result_budget.perTurnBytes(100_000) < core.result_budget.perTurnBytes(150_000));
+}
+
+test "L2 Revision 32 a restored Session uses the restoring Host's model profiles" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const original = wire.ModelProfileV1{ .max_input_tokens = 300_000, .max_tokens = 52_000 };
+    const original_capabilities = [_]wire.ModelCapabilityV1{modelProfileCapability("profile-model", 0, &original)};
+    var fixture = try PublicSessionFixture.initCapabilities(root, url, "profile-model", wire.PROVIDER_ANTHROPIC, wire.PROTOCOL_DEFAULT, &original_capabilities);
+    defer fixture.deinit();
+    var result = try fixture.runText(1, "before export");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+
+    var checkpoint = PublicCheckpointBuffer{};
+    defer checkpoint.deinit();
+    var limits = publicCheckpointLimits();
+    var sink = checkpoint.sink();
+    var export_config = std.mem.zeroes(wire.CheckpointExportConfigV1);
+    export_config.struct_size = @sizeOf(wire.CheckpointExportConfigV1);
+    export_config.limits = &limits;
+    export_config.sink = &sink;
+    var export_result = std.mem.zeroes(wire.CheckpointExportResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().exportCheckpoint()(fixture.session, &export_config, &export_result, &fixture.diagnostic));
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().destroy()(fixture.session, &fixture.diagnostic));
+    fixture.session = null;
+
+    const restored_profile = wire.ModelProfileV1{ .max_input_tokens = 250_000, .max_tokens = 43_000 };
+    const restored_capabilities = [_]wire.ModelCapabilityV1{modelProfileCapability("PROFILE-MODEL", 0, &restored_profile)};
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host.shell_policy_code = wire.SHELL_DISABLED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView(url);
+    host.workspace_root = sdk.bytesView(root);
+    host.workspace_home = sdk.bytesView(root);
+    host.run_journal_mode_code = wire.RUN_JOURNAL_EPHEMERAL;
+    host.model_capabilities = &restored_capabilities;
+    host.model_capability_count = restored_capabilities.len;
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptEvent;
+    var report = try restoreForToolSet(fixture.api, fixture.runtime, &host, &checkpoint, &callbacks, &fixture.session);
+    report.deinit();
+
+    try expectDescribedLimits(fixture.api, fixture.session, 250_000, 43_000);
+    result = try fixture.runText(2, "after restore");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 0), "\"max_tokens\":52000,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), "\"max_tokens\":43000,") != null);
 }
 
 const SWITCH_OLD_CONTEXT_PREFIX = "A" ** 1024;

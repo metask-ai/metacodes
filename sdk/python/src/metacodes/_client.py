@@ -10,9 +10,20 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, TypedDict
 
 from . import _native as n
+
+
+class _ModelCapabilityName(TypedDict):
+    model: str
+
+
+class ModelCapability(_ModelCapabilityName, total=False):
+    image_input: bool
+    max_input_tokens: int
+    max_tokens: int
+
 
 DEFAULT_TOOLS = ("Read",)
 # The CLI agent loop's own default (packages/coding/src/core/agent_loop.zig Options.max_turns).
@@ -522,6 +533,35 @@ class _ConstraintBridge:
             return 2
 
 
+def _model_capabilities(arena: n.ViewArena, entries: Sequence[ModelCapability]):
+    if len(entries) > n.MAX_MODEL_CAPABILITIES:
+        raise ValueError("model_capabilities allows up to %d models" % n.MAX_MODEL_CAPABILITIES)
+    models = arena.keep((n.ModelCapability * len(entries))())
+    for target, source in zip(models, entries):
+        model = source.get("model")
+        if not isinstance(model, str) or not model:
+            raise TypeError("model must be a non-empty string")
+        target.struct_size = ctypes.sizeof(n.ModelCapability)
+        target.model = arena.view(model)
+        if "image_input" in source:
+            if type(source["image_input"]) is not bool:
+                raise TypeError("image_input must be a bool")
+            target.image_input_code = n.CAPABILITY_SUPPORTED if source["image_input"] else n.CAPABILITY_UNSUPPORTED
+        input_limit = source.get("max_input_tokens", 0)
+        output_limit = source.get("max_tokens", 0)
+        for limit in (input_limit, output_limit):
+            if type(limit) is not int or not 0 <= limit < (1 << 32):
+                raise ValueError("model token limits must be unsigned 32-bit integers")
+        if input_limit or output_limit:
+            profile = n.ModelProfile(
+                struct_size=ctypes.sizeof(n.ModelProfile), max_input_tokens=input_limit, max_tokens=output_limit
+            )
+            target.profile = ctypes.pointer(arena.keep(profile))
+        elif not target.image_input_code:
+            raise ValueError("model capability requires image_input or a nonzero token limit")
+    return models, len(models)
+
+
 class Session:
     """One agent conversation. Runs are synchronous and one at a time.
 
@@ -559,6 +599,7 @@ class Session:
         allow: Sequence[str] = (),
         ask: Sequence[str] = (),
         deny: Sequence[str] = (),
+        model_capabilities: Sequence[ModelCapability] = (),
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_ui_request: Optional[Callable[[UiRequest], Optional[Dict[str, Any]]]] = None,
     ) -> None:
@@ -631,6 +672,8 @@ class Session:
             rules.ask, rules.ask_count = arena.views(ask)
             rules.deny, rules.deny_count = arena.views(deny)
             host.permission_rules = ctypes.pointer(arena.keep(rules))
+        if model_capabilities:
+            host.model_capabilities, host.model_capability_count = _model_capabilities(arena, model_capabilities)
         config = n.SessionCreateConfig(struct_size=ctypes.sizeof(n.SessionCreateConfig))
         config.host = ctypes.pointer(host)
         config.model = arena.view(model)

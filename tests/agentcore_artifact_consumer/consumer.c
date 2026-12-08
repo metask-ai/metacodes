@@ -1201,7 +1201,7 @@ int main(int argc, char **argv) {
     /* Revision 21: the Host's own knowledge of its models' image input. The
      * vision model's name is in no built-in family; the Claude name is, and
      * the Host's "unsupported" outranks that family. */
-    metask_agentcore_model_capability_v1 model_capabilities[2];
+    metask_agentcore_model_capability_v1 model_capabilities[3];
     memset(model_capabilities, 0, sizeof(model_capabilities));
     model_capabilities[0].struct_size = (uint32_t)sizeof(model_capabilities[0]);
     model_capabilities[0].image_input_code = METASK_AGENTCORE_CAPABILITY_SUPPORTED;
@@ -1209,8 +1209,15 @@ int main(int argc, char **argv) {
     model_capabilities[1].struct_size = (uint32_t)sizeof(model_capabilities[1]);
     model_capabilities[1].image_input_code = METASK_AGENTCORE_CAPABILITY_UNSUPPORTED;
     model_capabilities[1].model = view("claude-c-consumer");
+    metask_agentcore_model_profile_v1 model_profile = {0};
+    model_profile.struct_size = (uint32_t)sizeof(model_profile);
+    model_profile.max_input_tokens = 300000u;
+    model_profile.max_tokens = 52000u;
+    model_capabilities[2].struct_size = (uint32_t)sizeof(model_capabilities[2]);
+    model_capabilities[2].model = view("c-consumer-model-v2");
+    model_capabilities[2].profile = &model_profile;
     session_host.model_capabilities = model_capabilities;
-    session_host.model_capability_count = 2;
+    session_host.model_capability_count = 3;
     /* A Host persona: replace the kernel identity, add one Host section. */
     metask_agentcore_prompt_section_v1 prompt_sections[2];
     memset(prompt_sections, 0, sizeof(prompt_sections));
@@ -1251,6 +1258,14 @@ int main(int argc, char **argv) {
         api->session->destroy(session, &diagnostic);
         api->runtime->destroy(runtime, &diagnostic);
         return release_error(api, &diagnostic, 16);
+    }
+    if (!description_contains(api, session, "\"window_tokens\":300000") ||
+        !description_contains(api, session, "\"max_input_tokens\":300000") ||
+        !description_contains(api, session, "\"max_tokens\":52000")) {
+        stop_server(&server);
+        api->session->destroy(session, &diagnostic);
+        api->runtime->destroy(runtime, &diagnostic);
+        return release_error(api, &diagnostic, 82);
     }
     metask_agentcore_permission_rule_set_v1 empty_rules = {0};
     empty_rules.struct_size = sizeof(empty_rules);

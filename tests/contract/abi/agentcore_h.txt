@@ -1,4 +1,4 @@
-agentcore.h sha256 52bed82427d6cfa14d4cac56ba143227fdb458a4bcb8ff0c5fdf35f0e9d39652
+agentcore.h sha256 5950b276c820192e5be62dbea161d0546acfefb62e8ed8cf217b95223f9fd681
 
 opaque metask_agentcore_runtime
 
@@ -283,11 +283,19 @@ struct metask_agentcore_durable_budget_profile_v1 size 112 align 8
     72   8 terminal_reserve_bytes: u64
     80  32 reserved: [4]u64
 
+struct metask_agentcore_model_profile_v1 size 72 align 8
+     0   4 struct_size: u32
+     4   4 reserved0: u32
+     8   8 max_input_tokens: u64
+    16   8 max_tokens: u64
+    24  48 reserved: [6]u64
+
 struct metask_agentcore_model_capability_v1 size 40 align 8
      0   4 struct_size: u32
      4   4 image_input_code: u32
      8  16 model: metask_agentcore_bytes_view_v1
-    24  16 reserved: [2]u64
+    24   8 profile: [*c]const metask_agentcore_model_profile_v1
+    32   8 reserved1: u64
 
 struct metask_agentcore_team_config_v1 size 88 align 8
      0   4 struct_size: u32

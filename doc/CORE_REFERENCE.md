@@ -761,7 +761,7 @@ envelope（`rows/cursor/total/truncated`）；其余超限 inline 结果写入 S
 投影；`ReadArtifact` 从首个请求就属于冻结工具目录，避免因溢出动态改 schema 而破坏 prompt cache。
 图像形态结果（`Read` 读图返回的 `{"type":"image",...}`，`result_projection.isImageResult`）豁免两轮投影：
 vision 路由的方言原生消费它（image block / data URL / inlineData），非 vision 路由收到有界占位文本
-（能力真相三层,强者在前:Host 声明(`SessionConfig.model_capabilities`)> provider `/v1/models` 目录的
+（Host 声明里的窗口和输出上限同样压过 `models.toml`、provider 目录（只有 Messages 路由读）和默认值；输出上限在 Messages、Bedrock 上让位于 run policy 的 max_tokens，OpenAI 兼容和 Gemini 不接该覆盖值。能力真相三层,强者在前:Host 声明(`SessionConfig.model_capabilities`)> provider `/v1/models` 目录的
 `image_input` 声明 > `model_adapter.familyImageInput` 家族表;都没说 = `image_input_source == .unknown`,
 按不支持拒绝(issue #273)。三个 client 的 `dialectFor` 都经 `Dialect.declareImageInput` 叠加,
 `Provider.imageInput` 连同来源一起答;`Read` 在执行期按 `ToolContext.image_input_supported` 先门控——活动模型收不了图就

@@ -32,6 +32,23 @@ opts in and includes the `ExecuteCode` JavaScript orchestration tool; Session
 tool selection and ordinary permission checks still apply. Selecting
 `ExecuteCode` with preview disabled is rejected. `preview: true` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 32.
 
+`modelCapabilities` states what you know about your models, one entry per
+model name (matched ignoring case): `imageInput` (`true` or `false`), and
+`maxInputTokens` and `maxTokens`, the window and output limit (unsigned
+32-bit integers; 0 or absent states none). An entry must state at least one of
+them. The limits outrank `models.toml` and the provider's listing, hold across
+`setModel`, and `describe()` reports them as `context.window_tokens`,
+`max_input_tokens` and `max_tokens`:
+
+```js
+const session = runtime.session('my-model', {
+  modelCapabilities: [
+    { model: 'my-model', maxInputTokens: 400000, maxTokens: 32000 },
+    { model: 'my-vision-model', imageInput: true },
+  ],
+});
+```
+
 ## Tools written in JavaScript
 
 ```js
