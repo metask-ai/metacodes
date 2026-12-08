@@ -608,6 +608,7 @@ fn stageQuickJsSources(b: *std.Build) std.Build.LazyPath {
     const stage = b.addSystemCommand(&.{ if (@import("builtin").os.tag == .windows) "python" else "python3", "scripts/stage_quickjs_sources.py", "--out" });
     stage.setCwd(b.path("."));
     const out = stage.addOutputDirectoryArg("quickjs");
+    agentcore.isolateStagingHome(stage, "quickjs-stage");
     stage.addFileInput(b.path("scripts/stage_quickjs_sources.py"));
     stage.addFileInput(b.path("vendor/quickjs/manifest.json"));
     for (pinned.files) |item| stage.addFileInput(b.path(b.fmt("vendor/quickjs/{s}", .{item.path})));
@@ -1438,6 +1439,7 @@ pub fn build(b: *std.Build) void {
             const staged_binary = stage.addOutputFileArg(bin_name);
             stage.addArg("--receipt");
             const staged_receipt = stage.addOutputFileArg("tinykg.provenance.json");
+            agentcore.isolateStagingHome(stage, "tinykg-stage");
             const install_binary = b.addInstallFileWithDir(
                 staged_binary,
                 .{ .custom = "vendor/tinykg" },
@@ -1474,6 +1476,7 @@ pub fn build(b: *std.Build) void {
                 const staged_daemon = daemon_stage.addOutputFileArg(daemon_name);
                 daemon_stage.addArg("--receipt");
                 const staged_daemon_receipt = daemon_stage.addOutputFileArg("tinykgd.provenance.json");
+                agentcore.isolateStagingHome(daemon_stage, "tinykgd-stage");
                 const install_daemon = b.addInstallFileWithDir(staged_daemon, .{ .custom = "vendor/tinykg" }, daemon_name);
                 const install_daemon_receipt = b.addInstallFileWithDir(staged_daemon_receipt, .{ .custom = "vendor/tinykg" }, "tinykgd.provenance.json");
                 // Not part of the default (development) install step; the
@@ -1505,6 +1508,7 @@ pub fn build(b: *std.Build) void {
             const staged_binary = stage.addOutputFileArg(bin_name);
             stage.addArg("--receipt");
             const staged_receipt = stage.addOutputFileArg("tinykg.provenance.json");
+            agentcore.isolateStagingHome(stage, "tinykg-stage");
             const install_binary = b.addInstallFileWithDir(
                 staged_binary,
                 .{ .custom = "vendor/tinykg" },
@@ -1790,6 +1794,19 @@ pub fn build(b: *std.Build) void {
     });
     const install_selfexe_probe = b.addInstallArtifact(selfexe_probe_exe, .{});
 
+    const handover_probe_mod = b.createModule(.{
+        .root_source_file = b.path("tests/_harness/handover_probe.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addPlatform(b, handover_probe_mod);
+    const handover_probe_exe = b.addExecutable(.{
+        .name = "handover_probe",
+        .root_module = handover_probe_mod,
+    });
+    const install_handover_probe = b.addInstallArtifact(handover_probe_exe, .{});
+
     // update_unit_probe 二进制:`metacodes update` 组件测试里 fixture release unit 的
     // `bin/metacodes`。`install …` 跑真安装器(apps/cli/src/app/install.zig,不做 doctor 自检),
     // 其余调用只记 argv;只链 platform + 安装器那一小块,不拖整个 app 图。
@@ -1854,11 +1871,12 @@ pub fn build(b: *std.Build) void {
         .root_module = replay_mod,
     });
     const install_replay = b.addInstallArtifact(replay_exe, .{});
-    const test_harness_step = b.step("test:harness", "Install the test harness binaries: mock_mcp_server, replay_server, selfexe_probe, update_unit_probe and tui_stub");
+    const test_harness_step = b.step("test:harness", "Install the test harness binaries: mock_mcp_server, replay_server, selfexe_probe, handover_probe, update_unit_probe and tui_stub");
     test_harness_step.dependOn(&install_mock_mcp.step);
     test_harness_step.dependOn(&install_mock_mcp_abi.step);
     test_harness_step.dependOn(&install_replay.step);
     test_harness_step.dependOn(&install_selfexe_probe.step);
+    test_harness_step.dependOn(&install_handover_probe.step);
     test_harness_step.dependOn(&install_update_unit_probe.step);
     test_harness_step.dependOn(&install_tui_stub.step);
 
@@ -1888,6 +1906,7 @@ pub fn build(b: *std.Build) void {
     const http_status_gate_run = b.addRunArtifact(http_status_gate_exe);
     http_status_gate_run.setCwd(b.path("."));
     http_status_gate_run.addArg(".");
+    agentcore.isolateHome(http_status_gate_run, "http-status-boundary-gate");
     const http_status_gate_unit = addRecordedTest(b, .{
         .name = "http-status-boundary-gate-unit",
         .root_module = http_status_gate_mod,
@@ -1897,7 +1916,9 @@ pub fn build(b: *std.Build) void {
         "Enforce the unique HTTP response status boundary",
     );
     http_status_gate_step.dependOn(&http_status_gate_run.step);
-    http_status_gate_step.dependOn(&addTestRunArtifact(b, http_status_gate_unit).step);
+    const http_status_gate_unit_run = addTestRunArtifact(b, http_status_gate_unit);
+    agentcore.isolateHome(http_status_gate_unit_run, "http-status-boundary-gate-unit");
+    http_status_gate_step.dependOn(&http_status_gate_unit_run.step);
 
     // One-shot paid feasibility probe for the isolated rule-author adapter.
     // It is intentionally absent from the default install graph; the Python
@@ -2849,7 +2870,7 @@ pub fn build(b: *std.Build) void {
     const aggregate_suite_inputs: AggregateSuiteInputs = .{
         .cli_bin = b.getInstallPath(.bin, exe.out_filename),
         .runner_bin = b.getInstallPath(.bin, runner_exe.out_filename),
-        .installs = &.{ install_cli, install_runner, &install_mock_mcp.step, &install_mock_mcp_abi.step, &install_selfexe_probe.step, &install_update_unit_probe.step, &install_tui_stub.step },
+        .installs = &.{ install_cli, install_runner, &install_mock_mcp.step, &install_mock_mcp_abi.step, &install_selfexe_probe.step, &install_handover_probe.step, &install_update_unit_probe.step, &install_tui_stub.step },
         .tinykg = staged_tinykg,
         .tinykgd = staged_tinykgd,
         .lean_kernels = staged_lean_kernels,
@@ -2923,6 +2944,7 @@ pub fn build(b: *std.Build) void {
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
     const dispatcher_metadata_run = addTestRunArtifact(b, dispatcher_metadata_test);
+    agentcore.isolateHome(dispatcher_metadata_run, "tool-dispatcher-metadata");
     const dispatcher_metadata_step = b.step("test:dispatcher-metadata", "Run the ToolDispatcher metadata acceptance suite");
     dispatcher_metadata_step.dependOn(&dispatcher_metadata_run.step);
     agentcore_package_test_step.dependOn(&dispatcher_metadata_run.step);
@@ -3274,6 +3296,7 @@ pub fn build(b: *std.Build) void {
         .exclude_paths = &.{},
     });
 
+    agentcore.requireIsolatedHomes(b, agentcore_outputs.agentcore_gate_step);
     addLayerCheck(b, gate_static_step, units_test_step);
     addScriptSuiteInventoryCheck(b, gate_static_step);
 }

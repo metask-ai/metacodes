@@ -3,10 +3,9 @@ const sdk = @import("agentcore-sdk");
 const process = @import("platform").process;
 const thread = @import("platform").thread;
 const sync = @import("platform").sync;
-const abi_session = @import("../abi_session.zig");
+const abi_session = @import("abi_session.zig");
 const transcript = @import("transcript.zig");
-const model_switch = @import("../model_switch.zig");
-const foreground = @import("foreground.zig");
+const model_switch = @import("model_switch.zig");
 
 pub const Error = abi_session.Error || model_switch.Error || std.Thread.SpawnError || error{ NoRandomBytes, WorktreeAddFailed };
 
@@ -77,12 +76,12 @@ pub const Team = struct {
         self.gpa.free(failures);
     }
 
-    pub fn retain(self: *Team, frontend: *const foreground.Frontend, foreground_team: ForegroundTeam) void {
-        const lead = frontend.current.identity[0..];
+    pub fn retain(self: *Team, leads: anytype, foreground_team: ForegroundTeam) void {
+        const lead = leads.currentSessionId();
         var index: usize = 0;
         while (index < self.members.items.len) {
             const member = self.members.items[index];
-            const kept = frontend.hostsSession(member.lead_session_id) and
+            const kept = leads.hostsSession(member.lead_session_id) and
                 (!std.mem.eql(u8, member.lead_session_id, lead) or switch (foreground_team) {
                     .unknown => true,
                     .none => false,
@@ -105,8 +104,13 @@ pub const Team = struct {
         if (first) |err| return err;
     }
 
-    pub fn close(self: *Team) void {
+    pub fn stop(self: *Team) void {
         for (self.members.items) |member| member.close();
+        self.members.clearRetainingCapacity();
+    }
+
+    pub fn close(self: *Team) void {
+        self.stop();
         self.members.deinit(self.gpa);
         const failures = self.failures.toOwnedSlice(self.gpa) catch return;
         self.freeFailures(failures);

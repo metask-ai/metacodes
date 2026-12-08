@@ -172,7 +172,7 @@ fn run(frontend: *cc.repl_foreground.Frontend, text: []const u8) !void {
     try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
 }
 
-fn expectInput(message: cc.repl_transcript.Message, expected: []const u8) !void {
+fn expectInput(message: cc.transcript.Message, expected: []const u8) !void {
     try std.testing.expect(message.role == .user and message.origin == .participant);
     var count: usize = 0;
     for (message.blocks) |block| {
@@ -290,7 +290,7 @@ test "L2 REPL loop driver: blockers preserve the count, failed starts consume an
     defer charged.deinit();
     try std.testing.expectEqual(@as(u64, 22), charged.goal.?.tokens_used);
     try std.testing.expectEqual(sdk.protocol.GoalStatus.budget_limited, charged.goal.?.status);
-    var history = try cc.repl_transcript.Snapshot.read(a, fixture.api, fixture.runtime, fixture.root, frontend.session().session_id, 1);
+    var history = try cc.transcript.Snapshot.read(a, fixture.api, fixture.runtime, fixture.root, frontend.session().session_id, 1);
     defer history.deinit();
     try std.testing.expectEqual(@as(usize, 6), history.messages.len);
     try std.testing.expectEqual(@as(usize, 3), server.requestCount());
@@ -357,7 +357,7 @@ test "L2 REPL scheduled: bounded due prompts run once, cancellation is scoped, a
     try std.testing.expectEqual(@as(usize, 6), server.requestCount());
     try expectLastRequest(server, 4, first_text);
     try expectLastRequest(server, 5, second_text);
-    var history = try cc.repl_transcript.Snapshot.read(a, fixture.api, fixture.runtime, fixture.root, frontend.session().session_id, 1);
+    var history = try cc.transcript.Snapshot.read(a, fixture.api, fixture.runtime, fixture.root, frontend.session().session_id, 1);
     defer history.deinit();
     try std.testing.expectEqual(@as(usize, 12), history.messages.len);
     try expectInput(history.messages[8], first_text);
@@ -484,7 +484,7 @@ test "L2 REPL scheduled: loop off cancels only the actual dynamic wakeup and ret
     try std.testing.expectError(error.GoalNotActive, controller.apply(a, .{ .on = 5 }));
     try std.testing.expectEqual(@as(u32, 2), remaining);
     try std.testing.expectEqual(@as(usize, 7), server.requestCount());
-    var history = try cc.repl_transcript.Snapshot.read(a, fixture.api, fixture.runtime, fixture.root, frontend.session().session_id, 1);
+    var history = try cc.transcript.Snapshot.read(a, fixture.api, fixture.runtime, fixture.root, frontend.session().session_id, 1);
     defer history.deinit();
     try std.testing.expectEqual(@as(usize, 14), history.messages.len);
     try std.testing.expectEqual(@as(u64, 14), frontend.session().message_count);

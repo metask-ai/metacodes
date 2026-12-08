@@ -404,3 +404,94 @@ test "L2 key login: /model lists only the region a stored key was made for; a ke
     try std.testing.expect(std.mem.indexOf(u8, app.api_client.base_url, "z.ai") != null);
     try std.testing.expectEqual(@as(usize, 0), check.requestCount());
 }
+
+const KIMI_GLOBAL_KEY = "sk-kimi-global-test";
+const KIMI_CHAT_SSE =
+    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n" ++
+    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n" ++
+    "data: [DONE]\n\n";
+
+fn kimiNoteStart(allocator: std.mem.Allocator) ![]const [*:0]const u8 {
+    const note = core.provider_registry.kimi.PROFILE.api_key_setup.?.note.?;
+    const open = std.mem.indexOf(u8, note, "`metacodes ") orelse return error.NoStartCommand;
+    const command = note[open + 1 ..];
+    var words = std.mem.tokenizeScalar(u8, command[0 .. std.mem.indexOfScalar(u8, command, '`') orelse return error.NoStartCommand], ' ');
+    var argv: std.ArrayList([*:0]const u8) = .empty;
+    while (words.next()) |word| try argv.append(allocator, (try allocator.dupeZ(u8, word)).ptr);
+    return argv.items;
+}
+
+fn kimiStart(case: *Case, io: std.Io, argv: []const [*:0]const u8) !*App {
+    const arena = case.arena.allocator();
+    var config = try case.config(argv);
+    var registry = try core.provider_registry.ProviderRegistry.initWithBuiltins(std.testing.allocator);
+    defer registry.deinit();
+    const outcome = try core.provider_startup.resolve(arena, &registry, .{
+        .provider = config.provider_profile,
+        .channel = config.provider_channel,
+        .model = if (config.model_explicit) config.model else null,
+        .base_url = config.base_url,
+    });
+    if (outcome == .failure) return error.RouteNotResolved;
+    cc.applyStartupOutcome(&config, arena, outcome);
+    const secret = try cc.resolveProviderScopedSecret(arena, config, config.provider_profile.?);
+    return App.init(std.testing.allocator, io, config, secret);
+}
+
+test "L2 key login (#1028): the start the Kimi key note names takes a Global key to the Global endpoint, stored or in MOONSHOT_API_KEY" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const allocator = case.arena.allocator();
+    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+    defer io_runtime.deinit();
+    const start = try kimiNoteStart(allocator);
+
+    try key_store.save(std.testing.allocator, case.root, Slug.lit("kimi"), .api_key, KIMI_GLOBAL_KEY, "global", 1);
+    {
+        const app = try kimiStart(&case, io_runtime.io(), start);
+        defer app.deinit();
+        try std.testing.expect(app.config.resolved_channel_id.?.eqlText("global-openai"));
+        try std.testing.expectEqualStrings("https://api.moonshot.ai/v1/chat/completions", app.openai_client.?.base_url.?);
+        try std.testing.expectEqualStrings(KIMI_GLOBAL_KEY, app.api_key);
+    }
+    {
+        const bare = [_][*:0]const u8{ "metacodes", "--provider", "kimi" };
+        const app = try kimiStart(&case, io_runtime.io(), &bare);
+        defer app.deinit();
+        try std.testing.expect(app.config.resolved_channel_id.?.eqlText("cn-openai"));
+        try std.testing.expectEqualStrings("https://api.moonshot.cn/v1/chat/completions", app.openai_client.?.base_url.?);
+    }
+
+    var server = try harness.MockServer.start(KIMI_CHAT_SSE, 0);
+    defer server.stop();
+    const url = try server.urlOwned(allocator);
+    const base = try std.fmt.allocPrintSentinel(allocator, "{s}/v1", .{url[0 .. url.len - "/v1/messages".len]}, 0);
+    var mocked: std.ArrayList([*:0]const u8) = .empty;
+    try mocked.appendSlice(allocator, start);
+    try mocked.appendSlice(allocator, &.{ "--base-url", base.ptr });
+
+    try std.testing.expect(try key_store.remove(std.testing.allocator, case.root, Slug.lit("kimi")));
+    try case.setEnv("MOONSHOT_API_KEY", KIMI_GLOBAL_KEY);
+    {
+        const app = try kimiStart(&case, io_runtime.io(), start);
+        defer app.deinit();
+        try std.testing.expect(app.config.resolved_channel_id.?.eqlText("global-openai"));
+        try std.testing.expectEqualStrings("https://api.moonshot.ai/v1/chat/completions", app.openai_client.?.base_url.?);
+    }
+    const app = try kimiStart(&case, io_runtime.io(), mocked.items);
+    defer app.deinit();
+    try std.testing.expect(app.config.resolved_channel_id.?.eqlText("global-openai"));
+    const messages = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
+    };
+    var handle = try app.provider().sendStream(&messages, null, null, null, null, null, "");
+    while (try handle.next()) |event| switch (event) {
+        .text, .thinking, .reasoning_item, .web_search_query => |bytes| app.allocator.free(bytes),
+        else => {},
+    };
+    handle.deinit();
+    const captured = server.lastRequest() orelse return error.NoRequestCaptured;
+    try std.testing.expectEqualStrings("POST /v1/chat/completions HTTP/1.1", requestLine(captured));
+    try std.testing.expectEqualStrings("Bearer " ++ KIMI_GLOBAL_KEY, headerValue(captured, "authorization").?);
+}

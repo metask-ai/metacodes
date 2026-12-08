@@ -137,6 +137,7 @@ pub struct SessionInfo {
     pub cwd: String,
     pub permission_mode: String,
     pub unbound: Option<String>,
+    pub started_without_metask_sign_in: bool,
     pub first_start: bool,
     pub notices: Vec<String>,
     pub banner_alerts: Vec<String>,

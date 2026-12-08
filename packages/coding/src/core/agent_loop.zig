@@ -792,6 +792,7 @@ pub const ModelSwitchCompact = struct {
     previous_context_window: u32,
     current_context_window: u32,
     previous_provider: ?provider_mod.Provider = null,
+    settled: *bool,
 };
 
 const CompactWith = struct {
@@ -3119,6 +3120,7 @@ const TurnDriver = struct {
                     return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stop_reason, .turns = turns, .tool_calls = total_tool_calls }) };
                 }
             }
+            msc.settled.* = true;
         };
         if (fast_action == null and previous_model_compact_outcome != .skipped_no_savings) {
             const pre_sampling_compact = try runAutoCompactControlled(

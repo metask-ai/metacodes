@@ -131,6 +131,21 @@ empty `### Migration`.
   skill: <dir>` and a blank line, as the CLI's does, so relative paths in a
   Skill resolve.
 
+### Fixed
+
+- A Session whose `base_url` is the model gateway of the stored Metask
+  sign-in (`<state root>/oauth/metask.json`) and whose credential is that
+  sign-in's access token keeps it valid through a Run, as the CLI does. Before
+  each model request, of the Session, its subagents and its tools alike, a
+  token within two minutes of its expiry is renewed through the stored
+  sign-in, and a pre-stream `401` whose error code is `token_expired`,
+  `invalid_api_key` or `invalid_token` refreshes it once and replays the
+  request. The renewed pair is saved to the store. This holds for a route
+  given at `create` and for one given by `set_route`. A credential that is not
+  the stored sign-in's token, such as a key the Host passed, is never replaced,
+  and a Session on any other endpoint renews nothing. Before, the Session sent
+  the token it was created with for the whole Run.
+
 ### Migration
 
 - ABI revision 31. Revision 30 shipped in 0.19.0 and 0.20.0; a 0.20.0
