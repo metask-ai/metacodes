@@ -10,6 +10,17 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Fixed
+
+- **The Rust TUI lays the screen out again after a Windows console resize.**
+  The console never reported the new size, so a narrower window cut off the
+  right side of the banner and, when it was also shorter, the input box; in
+  Windows Terminal the banner stayed cut after the window was widened again.
+  The TUI now asks the console for window-size events, takes the size from
+  the visible window rather than from the screen buffer the event reports,
+  and checks the terminal size on every pass of its loop, so a size change
+  that brings no event is laid out within half a second (#1283).
+
 ## 0.18.0 — 2026-12-08
 
 ### Added

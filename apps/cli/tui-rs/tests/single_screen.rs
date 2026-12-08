@@ -801,3 +801,63 @@ fn panic_restores_terminal() {
         assert_eq!(lflag & mask, mask, "raw mode not undone after panic");
     }
 }
+
+fn banner_rows(s: &Session) -> (String, String) {
+    let lines = s.lines();
+    let bottom = lines
+        .iter()
+        .find(|l| l.starts_with('╰'))
+        .cloned()
+        .unwrap_or_default();
+    (lines[0].clone(), bottom)
+}
+
+fn assert_banner_whole(s: &Session) {
+    let (top, bottom) = banner_rows(s);
+    let width = s.cols as usize - 1;
+    assert!(
+        top.starts_with('╭') && top.ends_with('╮') && top.chars().count() == width,
+        "top border at {}x{}\n{}",
+        s.cols,
+        s.rows,
+        s.dump()
+    );
+    assert!(
+        bottom.ends_with('╯') && bottom.chars().count() == width,
+        "bottom border at {}x{}\n{}",
+        s.cols,
+        s.rows,
+        s.dump()
+    );
+}
+
+#[test]
+fn a_resize_that_brings_no_event_still_lays_the_screen_out_again() {
+    let Some(perl) = which("perl") else {
+        return;
+    };
+    let (mut spec, dir) = Spawn::demo("user hi\n", 80, 24);
+    let mut args = vec![
+        "-e".to_string(),
+        "use strict; use POSIX qw(sigprocmask SIG_BLOCK); use Config; my %n; \
+         @n{split ' ', $Config{sig_name}} = split ' ', $Config{sig_num}; \
+         sigprocmask(SIG_BLOCK, POSIX::SigSet->new($n{WINCH})) or die; exec @ARGV or die"
+            .to_string(),
+        "--".to_string(),
+        BIN.to_string(),
+    ];
+    args.append(&mut spec.args);
+    spec.args = args;
+    let perl = perl.to_string_lossy().into_owned();
+    spec.program = &perl;
+    let mut s = Session::start(spec, dir);
+    s.wait_step(0);
+    assert_banner_whole(&s);
+    assert_box_after_transcript(&s, 1);
+    s.resize(60, 20);
+    assert_banner_whole(&s);
+    assert_box_after_transcript(&s, 1);
+    s.resize(80, 24);
+    assert_banner_whole(&s);
+    assert_box_after_transcript(&s, 1);
+}

@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 
 use windows_sys::Win32::System::Console::ENABLE_PROCESSED_OUTPUT;
 use windows_sys::Win32::System::Console::ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+use windows_sys::Win32::System::Console::ENABLE_WINDOW_INPUT;
 use windows_sys::Win32::System::Console::GetConsoleCP;
 use windows_sys::Win32::System::Console::GetConsoleMode;
 use windows_sys::Win32::System::Console::GetConsoleOutputCP;
@@ -92,6 +93,7 @@ fn take_over() {
     }
     if let Some(mode) = mode_of(STD_INPUT_HANDLE) {
         INPUT_MODE.keep(mode);
+        set_mode(STD_INPUT_HANDLE, mode | ENABLE_WINDOW_INPUT);
     }
     if let Some(mode) = mode_of(STD_OUTPUT_HANDLE) {
         OUTPUT_MODE.keep(mode);
