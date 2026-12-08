@@ -4197,6 +4197,18 @@ Session on a route that needs them calls `set_route` with the full route
 before the Session's first Run; the Session is idle then, and the first
 request already carries the header and dialect.
 
+A route whose `base_url` is the model gateway of the stored Metask sign-in
+(`<state root>/oauth/metask.json`), given at `create` or by `set_route`, keeps
+that sign-in's access token valid through a Run, as the CLI does
+([API.md](API.md)). Before each model request of the Session, its subagents
+and its tools, a token within two minutes of its expiry is renewed through
+the stored sign-in, and a pre-stream `401` whose error code is
+`token_expired`, `invalid_api_key` or `invalid_token` refreshes it once and
+replays the request. The renewed pair is saved to the store. Only the
+sign-in's own token is replaced: a credential the Host passed that is not
+the stored access token is sent as it is, and a route on any other endpoint
+renews nothing.
+
 `set_additional_directories` replaces the directories beside the workspace
 root that the Session may edit without asking (the CLI's `--add-dir` and
 `/add-dir`), at any idle point, before the first Run included. Each must be an

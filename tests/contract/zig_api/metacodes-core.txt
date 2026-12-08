@@ -692,6 +692,7 @@ metacodes-core.agent_session.SessionConfig.dialect: @import("vendor.zig").Declar
 metacodes-core.agent_session.SessionConfig.api_key: []const u8
 metacodes-core.agent_session.SessionConfig.model: []const u8
 metacodes-core.agent_session.SessionConfig.base_url: ?[]const u8 = null
+metacodes-core.agent_session.SessionConfig.token_renewal: TokenRenewal = .{}
 metacodes-core.agent_session.SessionConfig.model_capabilities: []const image_capability.Declaration = &.{}
 metacodes-core.agent_session.SessionConfig.permission_mode: types.PermissionMode = .default
 metacodes-core.agent_session.SessionConfig.permission_rules: ?permission_settings.RuleSetInput = null
@@ -741,6 +742,7 @@ metacodes-core.agent_session.Route.dialect: @import("vendor.zig").Declaration = 
 metacodes-core.agent_session.Route.api_key: []const u8
 metacodes-core.agent_session.Route.model: []const u8
 metacodes-core.agent_session.Route.base_url: ?[]const u8 = null
+metacodes-core.agent_session.Route.token_renewal: TokenRenewal = .{}
 metacodes-core.agent_session.ModelMutationError: const = error{ SessionBusy, InvalidSessionState, InvalidModel, OutOfMemory, }
 metacodes-core.agent_session.RouteMutationError: const = ModelMutationError || credential_cell.ValidationError || error{ AgentEffortUnsupportedProvider, }
 metacodes-core.agent_session.CredentialUpdateError: const = error{InvalidSessionState} || credential_cell.ReplacementError
@@ -820,6 +822,7 @@ metacodes-core.agent_session.AgentSession.allocator: std.mem.Allocator
 metacodes-core.agent_session.AgentSession.runtime: *AgentRuntime
 metacodes-core.agent_session.AgentSession.session_id: SessionId
 metacodes-core.agent_session.AgentSession.credential: *credential_cell.Cell
+metacodes-core.agent_session.AgentSession.token_renewal: TokenRenewal = .{}
 metacodes-core.agent_session.AgentSession.model: []u8
 metacodes-core.agent_session.AgentSession.base_url: ?[]u8
 metacodes-core.agent_session.AgentSession.openai_protocol: types.OpenAIProtocol
@@ -4322,6 +4325,7 @@ metacodes-core.agent_job_registry.AgentJobRegistry.setModel: fn setModel(self: *
 metacodes-core.agent_job_registry.AgentJobRegistry.setLimits: fn setLimits(self: *AgentJobRegistry, source: @import("model_limits.zig").ModelLimitsSource) !void
 metacodes-core.agent_job_registry.AgentJobRegistry.setApiKey: fn setApiKey(self: *AgentJobRegistry, api_key: []const u8) !void
 metacodes-core.agent_job_registry.AgentJobRegistry.setRoute: fn setRoute(self: *AgentJobRegistry, endpoint: Endpoint) error{ OutOfMemory, RegistryClosed }!void
+metacodes-core.agent_job_registry.AgentJobRegistry.setRenewingRoute: fn setRenewingRoute(self: *AgentJobRegistry, endpoint: Endpoint, token_renewal: client_mod.TokenRenewal) error{ OutOfMemory, RegistryClosed }!void
 metacodes-core.agent_job_registry.AgentJobRegistry.runningCount: fn runningCount(self: *AgentJobRegistry) usize
 metacodes-core.agent_job_registry.AgentJobRegistry.runningCountForSession: fn runningCountForSession(self: *AgentJobRegistry, session: SessionId) usize
 metacodes-core.agent_job_registry.AgentJobRegistry.runningCountInScope: fn runningCountInScope(self: *AgentJobRegistry, scope: SessionScope) usize
@@ -8435,8 +8439,15 @@ metacodes-core.api_credential_cell.Cell.duplicate: fn duplicate(self: *Cell) Cre
 metacodes-core.api_credential_cell.Cell.destroy: fn destroy(self: *Cell) void
 metacodes-core.api_credential_cell.Cell.prepare: fn prepare(self: *Cell, candidate: []const u8) ReplacementError!Replacement
 metacodes-core.api_credential_cell.Cell.header: fn header( self: *Cell, allocator: std.mem.Allocator, scheme: ?auth_header.AuthScheme, ) auth_header.Error!auth_header.Header
+metacodes-core.api_credential_cell.Cell.snapshot: fn snapshot(self: *Cell, allocator: std.mem.Allocator) error{OutOfMemory}!Snapshot
+metacodes-core.api_credential_cell.Cell.replaceIfCurrent: fn replaceIfCurrent(self: *Cell, generation: u64, candidate: []const u8) ReplacementError!bool
 metacodes-core.api_credential_cell.Cell.currentGeneration: fn currentGeneration(self: *Cell) u64
 metacodes-core.api_credential_cell.Cell.matches: fn matches(self: *Cell, candidate: []const u8) bool
+metacodes-core.api_credential_cell.Snapshot: struct
+metacodes-core.api_credential_cell.Snapshot.allocator: std.mem.Allocator
+metacodes-core.api_credential_cell.Snapshot.bytes: []u8
+metacodes-core.api_credential_cell.Snapshot.generation: u64
+metacodes-core.api_credential_cell.Snapshot.erase: fn erase(self: *Snapshot) void
 metacodes-core.api_credential_cell.Replacement: struct
 metacodes-core.api_credential_cell.Replacement.cell: *Cell
 metacodes-core.api_credential_cell.Replacement.bytes: []u8

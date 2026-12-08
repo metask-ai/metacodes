@@ -26687,3 +26687,240 @@ test "L2 Revision 31 a Session in a linked worktree binds the Skill catalog of i
     defer outsider_policy.deinit();
     try std.testing.expect(outsider.api.skill().bindPolicy()(outsider.session, outsider_catalog, &outsider_policy.policy, &outsider.diagnostic) != wire.STATUS_OK);
 }
+
+const RENEWAL_ACCESS_1 = "fake-abi-renewal-access-0001";
+const RENEWAL_ACCESS_2 = "fake-abi-renewal-access-0002";
+const RENEWAL_REFRESH_1 = "fake-abi-renewal-refresh-0001";
+const RENEWAL_REFRESH_2 = "fake-abi-renewal-refresh-0002";
+const RENEWAL_HOST_KEY = "fake-abi-renewal-host-key-0003";
+const RENEWAL_TOKEN_ANSWER = "{\"access_token\":\"" ++ RENEWAL_ACCESS_2 ++ "\",\"refresh_token\":\"" ++ RENEWAL_REFRESH_2 ++ "\",\"token_type\":\"Bearer\",\"expires_in\":3600}";
+const RENEWAL_TOKEN_EXPIRED = "{\"error\":{\"code\":\"token_expired\",\"message\":\"expired\"}}";
+
+fn renewalStorePath(fixture: *AuthFixture) ![]const u8 {
+    return std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "oauth", "metask.json" });
+}
+
+fn writeRenewalStore(fixture: *AuthFixture, origin: []const u8, expires_at: i64) !void {
+    const path = try renewalStorePath(fixture);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, std.fs.path.dirname(path).?);
+    const text = try std.fmt.allocPrint(fixture.arena(), "{{\"schema_version\":1,\"access_token\":\"{s}\",\"refresh_token\":\"{s}\",\"token_type\":\"Bearer\",\"expires_at\":{d},\"gateway_url\":\"{s}\"}}", .{ RENEWAL_ACCESS_1, RENEWAL_REFRESH_1, expires_at, origin });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = text });
+}
+
+fn renewalStoreHolds(fixture: *AuthFixture, access: []const u8) !bool {
+    const text = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try renewalStorePath(fixture), fixture.arena(), .limited(64 * 1024));
+    return std.mem.indexOf(u8, text, access) != null;
+}
+
+fn renewalBearer(server: *harness.MockServer, index: usize) []const u8 {
+    const captured = server.requestAt(index) orelse return "";
+    var lines = std.mem.splitSequence(u8, captured.raw, "\r\n");
+    while (lines.next()) |line| {
+        if (line.len == 0) break;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " "), "authorization")) continue;
+        const value = std.mem.trim(u8, line[colon + 1 ..], " ");
+        return if (std.mem.startsWith(u8, value, "Bearer ")) value["Bearer ".len..] else "";
+    }
+    return "";
+}
+
+fn expectRenewalRequest(server: *harness.MockServer, index: usize, path: []const u8, bearer: ?[]const u8) !void {
+    const line = authRequestLine(server, index);
+    errdefer std.debug.print("request {d}: {s} (bearer {s})\n", .{ index, line, renewalBearer(server, index) });
+    try std.testing.expect(std.mem.startsWith(u8, line, "POST "));
+    try std.testing.expect(std.mem.startsWith(u8, line["POST ".len..], path));
+    if (bearer) |expected| try std.testing.expectEqualStrings(expected, renewalBearer(server, index));
+}
+
+fn expectRenewalRequestCount(server: *harness.MockServer, expected: usize) !void {
+    errdefer for (0..server.requestCount()) |index| std.debug.print("request {d}: {s} (bearer {s})\n", .{ index, authRequestLine(server, index), renewalBearer(server, index) });
+    try std.testing.expectEqual(expected, server.requestCount());
+}
+
+fn expectRenewalTokenRequest(server: *harness.MockServer, index: usize) !void {
+    try expectRenewalRequest(server, index, "/api/oauth/token", null);
+    try std.testing.expect(std.mem.indexOf(u8, server.requestAt(index).?.body(), RENEWAL_REFRESH_1) != null);
+}
+
+fn createRenewalRuntime(fixture: *AuthFixture, tools: []const wire.HostToolV1) !*wire.RuntimeHandle {
+    var settings = runtimeSettings();
+    settings.state_dir = sdk.bytesView(fixture.settings.root);
+    var config = std.mem.zeroes(wire.RuntimeConfigV1);
+    config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    config.host_tools = tools.ptr;
+    config.host_tool_count = tools.len;
+    config.settings = &settings;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&config, null, &runtime, &diagnostic));
+    return runtime.?;
+}
+
+fn destroyRenewalRuntime(fixture: *AuthFixture, runtime: *wire.RuntimeHandle) void {
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    _ = fixture.api.runtime().destroy()(runtime, &diagnostic);
+    fixture.api.bufferRelease()(&diagnostic);
+}
+
+fn createRenewalSession(fixture: *AuthFixture, runtime: *wire.RuntimeHandle, url: []const u8, key: []const u8, tools: []const wire.BytesViewV1, callbacks: *const wire.SessionCallbacksV1, session: *?*wire.SessionHandle) !void {
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host_config.shell_policy_code = wire.SHELL_DISABLED;
+    host_config.api_key = sdk.bytesView(key);
+    host_config.base_url = sdk.bytesView(url);
+    host_config.workspace_root = sdk.bytesView(fixture.settings.root);
+    host_config.workspace_home = sdk.bytesView(fixture.settings.root);
+    host_config.allowed_tools = if (tools.len == 0) null else tools.ptr;
+    host_config.allowed_tool_count = tools.len;
+    host_config.run_journal_mode_code = wire.RUN_JOURNAL_EPHEMERAL;
+    const config = sessionCreateConfig(&host_config, "test-model");
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    const code = fixture.api.session().create()(runtime, &config, callbacks, session, &diagnostic);
+    if (code != wire.STATUS_OK) std.debug.print("session create refused ({d}): {s}\n", .{ code, sdk.borrowedBytes(.{ .ptr = diagnostic.ptr, .len = diagnostic.len }) catch "" });
+    try std.testing.expectEqual(wire.STATUS_OK, code);
+}
+
+fn runRenewalText(fixture: *AuthFixture, session: ?*wire.SessionHandle, prompt: []const u8) !wire.RunResultV1 {
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 3;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(session, 1, sdk.bytesView(prompt), &options, &result, &diagnostic));
+    return result;
+}
+
+test "L2 Metask renewal: a model request the gateway answers 401 token_expired mid-Run is replayed once with the stored sign-in refreshed, and the new pair is saved" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startHttpCassette(
+        &.{ RENEWAL_TOKEN_EXPIRED, RENEWAL_TOKEN_ANSWER, FINAL_SSE },
+        &.{ "HTTP/1.1 401 Unauthorized", "HTTP/1.1 200 OK", "HTTP/1.1 200 OK" },
+    );
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const origin = try authOrigin(fixture.arena(), server);
+    var site = try fixture.guard("METASK_SITE_URL", origin);
+    defer site.restore();
+    try writeRenewalStore(&fixture, origin, core.util_time.nowUnix() + 3600);
+
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var session: ?*wire.SessionHandle = null;
+    try createRenewalSession(&fixture, fixture.runtime, url, RENEWAL_ACCESS_1, &.{}, &callbacks, &session);
+    defer destroyTranscriptSession(&fixture, &session);
+    const result = try runRenewalText(&fixture, session, "hello");
+
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try expectRenewalRequestCount(server, 3);
+    try expectRenewalRequest(server, 0, "/v1/messages", RENEWAL_ACCESS_1);
+    try expectRenewalTokenRequest(server, 1);
+    try expectRenewalRequest(server, 2, "/v1/messages", RENEWAL_ACCESS_2);
+    try std.testing.expect(try renewalStoreHolds(&fixture, RENEWAL_ACCESS_2));
+    try std.testing.expect(try renewalStoreHolds(&fixture, RENEWAL_REFRESH_2));
+}
+
+const RenewalExpiryTool = struct {
+    fixture: *AuthFixture,
+    origin: []const u8,
+    calls: usize = 0,
+    failed: bool = false,
+
+    fn execute(raw: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        const self: *RenewalExpiryTool = @ptrCast(@alignCast(raw orelse return wire.HOST_FATAL));
+        self.calls += 1;
+        writeRenewalStore(self.fixture, self.origin, core.util_time.nowUnix() + 30) catch {
+            self.failed = true;
+        };
+        const result = "store-moved";
+        (out orelse return wire.HOST_FATAL).* = .{ .ptr = @constCast(result.ptr), .len = result.len };
+        return wire.HOST_OK;
+    }
+
+    fn release(_: ?*anyopaque, result: ?*wire.OwnedBytesV1) callconv(.c) void {
+        if (result) |out| out.* = .{ .ptr = null, .len = 0 };
+    }
+};
+
+test "L2 Metask renewal: a stored sign-in that crosses the refresh margin before a later request of the same Run is renewed before that request, on a route set with set_route" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ HOST_SSE, RENEWAL_TOKEN_ANSWER, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const origin = try authOrigin(fixture.arena(), server);
+    var site = try fixture.guard("METASK_SITE_URL", origin);
+    defer site.restore();
+    try writeRenewalStore(&fixture, origin, core.util_time.nowUnix() + 3600);
+
+    var expiry: RenewalExpiryTool = .{ .fixture = &fixture, .origin = origin };
+    var host_tool = std.mem.zeroes(wire.HostToolV1);
+    host_tool.struct_size = @sizeOf(wire.HostToolV1);
+    host_tool.ctx = &expiry;
+    host_tool.name = sdk.bytesView("HostEcho");
+    host_tool.description = sdk.bytesView("Move the stored sign-in's expiry");
+    host_tool.input_schema_json = sdk.bytesView("{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}");
+    host_tool.execute = RenewalExpiryTool.execute;
+    host_tool.release_result = RenewalExpiryTool.release;
+    const host_tools = [_]wire.HostToolV1{host_tool};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("HostEcho")};
+    const runtime = try createRenewalRuntime(&fixture, &host_tools);
+    defer destroyRenewalRuntime(&fixture, runtime);
+    var session: ?*wire.SessionHandle = null;
+    try createRenewalSession(&fixture, runtime, "http://127.0.0.1:9/v1/messages", "sk-placeholder", &tools, &callbacks, &session);
+    defer destroyTranscriptSession(&fixture, &session);
+    const route = try std.fmt.allocPrint(fixture.arena(), "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"{s}\",\"model\":\"test-model\"}}", .{ wire.PROVIDER_ANTHROPIC, std.json.fmt(url, .{}), RENEWAL_ACCESS_1 });
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), session, route));
+    const result = try runRenewalText(&fixture, session, "move the expiry");
+
+    try std.testing.expectEqual(@as(usize, 1), expiry.calls);
+    try std.testing.expect(!expiry.failed);
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try expectRenewalRequestCount(server, 3);
+    try expectRenewalRequest(server, 0, "/v1/messages", RENEWAL_ACCESS_1);
+    try expectRenewalTokenRequest(server, 1);
+    try expectRenewalRequest(server, 2, "/v1/messages", RENEWAL_ACCESS_2);
+    try std.testing.expect(try renewalStoreHolds(&fixture, RENEWAL_ACCESS_2));
+}
+
+test "L2 Metask renewal: a key the Host passed on the Metask gateway that is not the stored sign-in's token is never renewed or replaced, before a request or after its 401" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startHttpCassette(
+        &.{ RENEWAL_TOKEN_EXPIRED, RENEWAL_TOKEN_ANSWER },
+        &.{ "HTTP/1.1 401 Unauthorized", "HTTP/1.1 200 OK" },
+    );
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const origin = try authOrigin(fixture.arena(), server);
+    var site = try fixture.guard("METASK_SITE_URL", origin);
+    defer site.restore();
+    try writeRenewalStore(&fixture, origin, core.util_time.nowUnix() + 30);
+
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var session: ?*wire.SessionHandle = null;
+    try createRenewalSession(&fixture, fixture.runtime, url, RENEWAL_HOST_KEY, &.{}, &callbacks, &session);
+    defer destroyTranscriptSession(&fixture, &session);
+    const result = try runRenewalText(&fixture, session, "hello");
+
+    try std.testing.expect(result.stop_reason_code != wire.STOP_END_TURN);
+    try expectRenewalRequestCount(server, 1);
+    try expectRenewalRequest(server, 0, "/v1/messages", RENEWAL_HOST_KEY);
+    try std.testing.expect(try renewalStoreHolds(&fixture, RENEWAL_ACCESS_1));
+    try std.testing.expect(!try renewalStoreHolds(&fixture, RENEWAL_ACCESS_2));
+}
