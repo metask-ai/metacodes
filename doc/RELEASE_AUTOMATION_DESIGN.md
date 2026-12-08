@@ -527,7 +527,8 @@ Windows ships none.
 included: it stages and packs the packages from the `archives-*` artifacts and
 runs `npm publish --dry-run` on each. `npm` runs only where `publish` does,
 needs both, and holds the only `id-token: write` in the workflow. It runs in
-the GitHub environment `npm`, whose required reviewer approves each release,
+the GitHub environment `npm`, which takes no approval and admits only the
+release tags (`X.Y.Z` and `agentcore-vX.Y.Z`),
 and publishes with npm trusted publishing (`--provenance`, no stored token;
 npm 11.5.1 or newer). It refuses any version that is not a bare `X.Y.Z` and
 skips each package the registry already has at that version, so a rerun
