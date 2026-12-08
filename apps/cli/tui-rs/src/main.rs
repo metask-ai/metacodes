@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -11,6 +12,8 @@ use metacodes_tui::kernel::fake::Pace;
 use metacodes_tui::kernel::fake::Script;
 use metacodes_tui::route::Secret;
 use metacodes_tui::route::start::Flags;
+use metacodes_tui::zig_interface;
+use metacodes_tui::zig_interface::HandBack;
 
 const USAGE: &str = "usage: metacodes-tui [--provider <id>] [--channel <id>] [--offer <id>] [--preset <name>] [--model <name>] [--base-url <url>] [--api-key <key>] [--reasoning-effort <level>] [--temperature <n>] [--top-p <n>] [--max-tokens <n>] [--permission <mode>] [--settings <file>] [--allowedTools <rules>] [--disallowedTools <rules>] [--add-dir <dir>] [--state-dir <dir>] [--resume <session id>] [--preview | --no-preview | --preview=<list> | --no-preview=<list>] [--no-kitty] [--no-theme] [--verbose]
        metacodes-tui --version
@@ -56,6 +59,7 @@ enum Parsed {
     Run(Box<Args>),
     Help,
     Refused(String),
+    Unsupported(String),
 }
 
 fn parse_pace(text: &str) -> Option<Pace> {
@@ -210,26 +214,56 @@ fn parse(argv: Vec<String>) -> Parsed {
                 Some(v) if !v.is_empty() && !v.starts_with('-') => a.resume = Some(v),
                 _ => return Parsed::Refused("missing session id for --resume".into()),
             },
-            other => return Parsed::Refused(format!("unknown flag '{other}'")),
+            other => return Parsed::Unsupported(other.to_string()),
         }
     }
     Parsed::Run(Box::new(a))
 }
 
+fn parse_os(argv: &[OsString]) -> Parsed {
+    match argv
+        .iter()
+        .map(|arg| arg.to_str().map(str::to_owned))
+        .collect::<Option<Vec<String>>>()
+    {
+        Some(argv) => parse(argv),
+        None => Parsed::Unsupported(
+            argv.iter()
+                .find(|arg| arg.to_str().is_none())
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        ),
+    }
+}
+
+fn refuse(why: &str) -> ExitCode {
+    eprintln!("error: {why} (use --help to list supported flags)");
+    ExitCode::from(2)
+}
+
+fn hand_back(unsupported: &str, argv: Vec<OsString>) -> ExitCode {
+    let Some(hand_back) = HandBack::from_process(argv) else {
+        return refuse(&format!("unknown flag '{unsupported}'"));
+    };
+    eprintln!("{}", zig_interface::note(unsupported));
+    let err = zig_interface::replace_with(hand_back.command());
+    eprintln!("error: cannot start {}: {err}", hand_back.program.display());
+    ExitCode::from(2)
+}
+
 fn main() -> ExitCode {
-    #[cfg(windows)]
-    let _console = metacodes_tui::term::console::begin();
-    let args = match parse(std::env::args().skip(1).collect()) {
+    let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let args = match parse_os(&argv) {
         Parsed::Run(args) => args,
         Parsed::Help => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
         }
-        Parsed::Refused(why) => {
-            eprintln!("error: {why} (use --help to list supported flags)");
-            return ExitCode::from(2);
-        }
+        Parsed::Refused(why) => return refuse(&why),
+        Parsed::Unsupported(unsupported) => return hand_back(&unsupported, argv),
     };
+    #[cfg(windows)]
+    let _console = metacodes_tui::term::console::begin();
     if args.show_version {
         println!("metacodes {}", env!("METACODES_VERSION"));
         return ExitCode::SUCCESS;

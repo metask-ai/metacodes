@@ -166,16 +166,8 @@ pub fn follow_mcp_request(root: &str, additional_directories: &[String]) -> Stri
 
 pub const DEFAULT_COMMAND: &str = "metacodes";
 
-pub fn is_command_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && !name.starts_with(['-', '.'])
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'+' | b'-'))
-}
-
-pub const INVOKED_COMMAND_ENV: &str = "METACODES_INVOKED_COMMAND";
+pub use super::INVOKED_COMMAND_ENV;
+pub use super::is_command_name;
 
 pub fn invoked_command(
     handed_over: Option<std::ffi::OsString>,
@@ -763,6 +755,7 @@ struct Binding {
     file_key_counts: bool,
     metask_key_requested: bool,
     unbound: Option<String>,
+    started_without_metask_sign_in: bool,
     first_start: bool,
     notices: Vec<String>,
     endpoint_override: Option<(String, String)>,
@@ -808,6 +801,9 @@ impl RealKernel {
             problems: super::ConfigProblems::default(),
             start_input: None,
         };
+        if let Some(query) = kernel.config.resume_session_id.take() {
+            kernel.config.resume_session_id = Some(kernel.stored_session(&query)?);
+        }
         if let Some(input) = kernel.config.startup.take() {
             kernel.start_input = Some(input.clone());
             let chosen =
@@ -818,12 +814,17 @@ impl RealKernel {
             let unbound = chosen.reminder_text();
             let first_start = chosen.unbound == Some(crate::route::Unbound::NothingConfigured)
                 && chosen.reminder.unchosen_local.is_empty();
+            let started_without_metask_sign_in = matches!(
+                chosen.unbound,
+                Some(crate::route::Unbound::MissingCredential { metask: true, .. })
+            );
             kernel.config.route = chosen.route;
             kernel.binding = Some(Binding {
                 credentials: chosen.credentials,
                 file_key_counts: chosen.file_key_counts,
                 metask_key_requested: chosen.metask_key_requested,
                 unbound,
+                started_without_metask_sign_in,
                 first_start,
                 notices: chosen.notices,
                 endpoint_override: chosen.endpoint_override,
@@ -1113,6 +1114,7 @@ impl RealKernel {
         }
         if let Some(binding) = &mut self.binding {
             binding.unbound = None;
+            binding.started_without_metask_sign_in = false;
             binding.first_start = false;
         }
         self.note_failure_route();
@@ -1716,6 +1718,7 @@ impl Kernel for RealKernel {
         self.config.base_url.clear();
         if let Some(binding) = &mut self.binding {
             binding.unbound = Some(why.to_string());
+            binding.started_without_metask_sign_in = false;
             binding.endpoint_override = None;
         }
     }
@@ -1741,6 +1744,10 @@ impl Kernel for RealKernel {
             cwd: self.config.workspace_root.display().to_string(),
             permission_mode: self.config.permission_mode.clone(),
             unbound,
+            started_without_metask_sign_in: self
+                .binding
+                .as_ref()
+                .is_some_and(|b| b.started_without_metask_sign_in),
             first_start: self.binding.as_ref().is_some_and(|b| b.first_start),
             notices: self
                 .binding
@@ -2417,6 +2424,23 @@ impl RealKernel {
         };
         check(status, &error)?;
         Ok(buffer_text(&out))
+    }
+
+    fn stored_session(&mut self, query: &str) -> Result<String, KernelError> {
+        let listing = match self.dispatch_call(&super::Call::ListSessions)? {
+            super::Reply::Json(json) => json,
+            _ => String::new(),
+        };
+        let list = crate::app::sessions::parse(&listing).unwrap_or_default();
+        crate::app::sessions::named(&list, query)
+            .map(|entry| entry.session_id.clone())
+            .ok_or_else(|| KernelError {
+                status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
+                detail: format!(
+                    "no session matching '{query}' in {} (/resume lists them)",
+                    self.config.workspace_root.display()
+                ),
+            })
     }
 
     fn missing(slot: &str) -> KernelError {

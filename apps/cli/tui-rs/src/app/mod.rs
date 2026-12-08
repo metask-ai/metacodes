@@ -413,6 +413,8 @@ pub struct UiState {
     pub current_offer: Option<model_picker::Offer>,
     pub queued_commit: Option<model_picker::Commit>,
     pub credential_label: Option<String>,
+    pub metask_sign_in: bool,
+    pub metask_refused: bool,
     pub route_provider: Option<String>,
     pub route_endpoint: Option<String>,
     pub context_tokens: u64,
@@ -509,6 +511,8 @@ impl UiState {
             current_offer: None,
             queued_commit: None,
             credential_label: None,
+            metask_sign_in: false,
+            metask_refused: false,
             route_provider: None,
             route_endpoint: None,
             context_tokens: 0,
@@ -523,6 +527,11 @@ impl UiState {
         };
         state.push_banner();
         state
+    }
+
+    pub fn set_unbound(&mut self, reminder: Option<String>) {
+        self.info.unbound = reminder;
+        self.info.started_without_metask_sign_in = false;
     }
 
     pub fn push_banner(&mut self) {
@@ -1432,6 +1441,7 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     if let Some((kind, text)) = stop_notice(state, &end) {
         state.transcript.push(kind, &text);
     }
+    metask::note_run_end(state, end.stop);
     state.model_error = None;
     state.phase = Phase::Input;
     let mut fx = vec![Effect::RunFinished, Effect::RedrawNow];

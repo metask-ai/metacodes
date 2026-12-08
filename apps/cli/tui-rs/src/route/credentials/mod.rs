@@ -205,6 +205,7 @@ impl Env {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
     Metask,
+    MetaskSignIn,
     LocalConfig,
     Environment,
     SavedKey,
@@ -215,7 +216,7 @@ pub enum Origin {
 impl Origin {
     pub fn label(self) -> &'static str {
         match self {
-            Origin::Metask => "Metask",
+            Origin::Metask | Origin::MetaskSignIn => "Metask",
             Origin::LocalConfig => "from .env",
             Origin::Environment => "from shell",
             Origin::SavedKey => "saved key",

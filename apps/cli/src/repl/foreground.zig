@@ -389,6 +389,10 @@ pub const Frontend = struct {
         return true;
     }
 
+    pub fn currentSessionId(self: *const Frontend) []const u8 {
+        return &self.current.identity;
+    }
+
     pub fn hostsSession(self: *const Frontend, session_id: []const u8) bool {
         if (std.mem.eql(u8, &self.current.identity, session_id)) return true;
         for (self.backgrounds.items) |entry| if (std.mem.eql(u8, &entry.identity, session_id)) return true;

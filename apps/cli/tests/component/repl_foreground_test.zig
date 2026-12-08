@@ -111,8 +111,8 @@ const Fixture = struct {
         @memcpy(self.notice[0..self.notice_len], message[0..self.notice_len]);
     }
 
-    fn snapshot(self: *Fixture, id: []const u8) !cc.repl_transcript.Snapshot {
-        return cc.repl_transcript.Snapshot.read(a, self.api, self.runtime, self.root, id, 1);
+    fn snapshot(self: *Fixture, id: []const u8) !cc.transcript.Snapshot {
+        return cc.transcript.Snapshot.read(a, self.api, self.runtime, self.root, id, 1);
     }
 };
 

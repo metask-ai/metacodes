@@ -66,10 +66,16 @@ test "subcommand help writes to stdout" {
         .{ .command = "login", .marker = "metacodes login" },
         .{ .command = "doctor", .marker = "usage: metacodes doctor" },
         .{ .command = "install", .marker = "usage: metacodes install" },
+        .{ .command = "uninstall", .marker = "usage: metacodes uninstall" },
         .{ .command = "sealed", .marker = "usage: metacodes sealed" },
     };
     for (cases) |case| {
         try expectHelp(&.{ case.command, "--help" }, case.marker);
         try expectHelp(&.{ case.command, "-h" }, case.marker);
     }
+}
+
+test "top-level help names the way to keep the built-in terminal interface" {
+    try expectHelp(&.{"--help"}, "  --zig-tui ");
+    try expectHelp(&.{"--help"}, "(env METACODES_TUI=zig)");
 }

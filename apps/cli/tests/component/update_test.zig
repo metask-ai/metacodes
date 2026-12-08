@@ -17,6 +17,7 @@ const harness = @import("harness");
 const platform = @import("platform");
 const net = platform.net;
 const update = cc.app_update;
+const uninstall = cc.app_uninstall;
 const install = cc.app_install;
 const release_source = cc.app_release_source;
 const archive_fixture = cc.app_archive_fixture;
@@ -989,4 +990,130 @@ test "update: the real installer names every option update passes to a release u
     defer testing.allocator.free(help.stdout);
     defer testing.allocator.free(help.stderr);
     try testing.expect(std.mem.indexOf(u8, help.stdout, "  update") != null);
+}
+
+test "uninstall: removes its own install, launcher and inside state root" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const staged = try env.stage(.{ .version = "1.0.0" });
+    const installed = try install.run(env.arena(), testing.io, staged.dir, .{
+        .prefix = env.prefix,
+        .link_dir = try std.fs.path.join(env.arena(), &.{ env.root, "link" }),
+        .self_check = false,
+    }, &env.log.writer);
+    const state_file = try std.fs.path.join(env.arena(), &.{ env.prefix, "state", "config.json" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = state_file, .data = "{}" });
+    env.log.clearRetainingCapacity();
+    const outcome = try uninstall.run(env.arena(), testing.io, .{
+        .prefix = env.prefix,
+        .executable = installed.executable,
+        .launcher = installed.launcher,
+    }, &env.log.writer);
+    try testing.expect(!outcome.scheduled);
+    try testing.expectEqual(@as(?[]const u8, null), outcome.kept_state_root);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, env.prefix, .{}));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, installed.launcher.?, .{}));
+}
+
+test "uninstall: keeps an outside state root and an unrelated launcher" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const staged = try env.stage(.{ .version = "1.0.0" });
+    const shared = try std.fs.path.join(env.arena(), &.{ env.root, "shared-state" });
+    const installed = try install.run(env.arena(), testing.io, staged.dir, .{
+        .prefix = env.prefix,
+        .state_dir = shared,
+        .self_check = false,
+    }, &env.log.writer);
+    const state_file = try std.fs.path.join(env.arena(), &.{ shared, "config.json" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = state_file, .data = "{}" });
+    const other_launcher = try std.fs.path.join(env.arena(), &.{ env.root, "other-launcher" });
+    const other_exe = try std.fs.path.join(env.arena(), &.{ env.root, "other", "bin", EXE });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = other_launcher,
+        .data = try install.launcherBody(env.arena(), other_exe),
+    });
+    const outcome = try uninstall.run(env.arena(), testing.io, .{
+        .prefix = env.prefix,
+        .executable = installed.executable,
+        .launcher = other_launcher,
+    }, &env.log.writer);
+    try testing.expectEqualStrings(shared, outcome.kept_state_root.?);
+    try testing.expectEqual(@as(?[]const u8, null), outcome.launcher);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, env.prefix, .{}));
+    try std.Io.Dir.cwd().access(testing.io, state_file, .{});
+    try std.Io.Dir.cwd().access(testing.io, other_launcher, .{});
+}
+
+test "uninstall: refuses a running process or a missing install record without deleting anything" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const foreign = try std.fs.path.join(env.arena(), &.{ env.root, "foreign" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, foreign);
+    const marker = try std.fs.path.join(env.arena(), &.{ foreign, "keep" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = marker, .data = "keep" });
+    try testing.expectError(error.NotAnInstall, uninstall.run(env.arena(), testing.io, .{
+        .prefix = foreign,
+        .executable = try std.fs.path.join(env.arena(), &.{ foreign, "bin", EXE }),
+    }, &env.log.writer));
+    try std.Io.Dir.cwd().access(testing.io, marker, .{});
+
+    try env.installDirect(.{ .version = "1.0.0" }, null);
+    const exe = try std.fs.path.join(env.arena(), &.{ env.prefix, "bin", EXE });
+    var session = try std.process.spawn(testing.io, .{ .argv = &.{ exe, "wait-stdin" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+    defer session.kill(testing.io);
+    try waitForProcesses(&env, 1);
+    env.log.clearRetainingCapacity();
+    try testing.expectError(error.ProcessesRunning, uninstall.run(env.arena(), testing.io, .{
+        .prefix = env.prefix,
+        .executable = exe,
+    }, &env.log.writer));
+    try std.Io.Dir.cwd().access(testing.io, env.prefix, .{});
+    session.stdin.?.close(testing.io);
+    session.stdin = null;
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try session.wait(testing.io));
+    try waitForProcesses(&env, 0);
+}
+
+test "uninstall: refuses while the previous state inside the prefix still has files" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const staged = try env.stage(.{ .version = "1.0.0" });
+    const shared = try std.fs.path.join(env.arena(), &.{ env.root, "shared-state" });
+    const installed = try install.run(env.arena(), testing.io, staged.dir, .{
+        .prefix = env.prefix,
+        .link_dir = try std.fs.path.join(env.arena(), &.{ env.root, "link" }),
+        .state_dir = shared,
+        .self_check = false,
+    }, &env.log.writer);
+    const previous = try std.fs.path.join(env.arena(), &.{ env.prefix, "state" });
+    const hidden = try std.fs.path.join(env.arena(), &.{ previous, ".credentials" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, previous);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = hidden, .data = "{}" });
+    env.log.clearRetainingCapacity();
+    try testing.expectError(error.PreviousStateRemains, uninstall.run(env.arena(), testing.io, .{
+        .prefix = env.prefix,
+        .executable = installed.executable,
+        .launcher = installed.launcher,
+    }, &env.log.writer));
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), previous) != null);
+    try std.Io.Dir.cwd().access(testing.io, hidden, .{});
+    try std.Io.Dir.cwd().access(testing.io, installed.launcher.?, .{});
+
+    try std.Io.Dir.cwd().deleteFile(testing.io, hidden);
+    const outcome = try uninstall.run(env.arena(), testing.io, .{
+        .prefix = env.prefix,
+        .executable = installed.executable,
+        .launcher = installed.launcher,
+    }, &env.log.writer);
+    try testing.expectEqualStrings(shared, outcome.kept_state_root.?);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, env.prefix, .{}));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, installed.launcher.?, .{}));
 }

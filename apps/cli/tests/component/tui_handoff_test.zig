@@ -1,0 +1,179 @@
+const std = @import("std");
+const builtin = @import("builtin");
+
+const testing = std.testing;
+const is_windows = builtin.os.tag == .windows;
+const STUB = if (is_windows) "zig-out/bin/tui_stub.exe" else "zig-out/bin/tui_stub";
+const ZIG = if (is_windows) "metacodes.exe" else "metacodes";
+const TUI = if (is_windows) "metacodes-tui.exe" else "metacodes-tui";
+const UNKNOWN_PROVIDER = "error: unknown provider 'nobody'; run with a registered provider id or alias\n";
+
+const Tui = enum { stub, unrunnable };
+const Console = enum { no_console, this_console };
+
+const Run = struct {
+    code: u8,
+    stdout: []const u8,
+    stderr: []const u8,
+};
+
+const Install = struct {
+    arena_state: std.heap.ArenaAllocator,
+    tmp: testing.TmpDir,
+    root: []const u8,
+    log: []const u8,
+
+    fn init(self: *Install, tui: Tui) !void {
+        const cli = std.mem.span(std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest);
+        self.arena_state = .init(testing.allocator);
+        errdefer self.arena_state.deinit();
+        self.tmp = testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        const a = self.arena_state.allocator();
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        self.root = try a.dupe(u8, buf[0..try self.tmp.dir.realPath(testing.io, &buf)]);
+        self.log = try std.fs.path.join(a, &.{ self.root, "tui.log" });
+        try self.tmp.dir.createDirPath(testing.io, "bin");
+        try self.tmp.dir.createDirPath(testing.io, "home");
+        try std.Io.Dir.cwd().copyFile(cli, self.tmp.dir, "bin/" ++ ZIG, testing.io, .{});
+        switch (tui) {
+            .stub => std.Io.Dir.cwd().copyFile(STUB, self.tmp.dir, "bin/" ++ TUI, testing.io, .{}) catch |err| {
+                std.debug.print("tui_handoff_test: {s} is missing (zig build test:harness): {s}\n", .{ STUB, @errorName(err) });
+                return err;
+            },
+            .unrunnable => try self.tmp.dir.writeFile(testing.io, .{ .sub_path = "bin/" ++ TUI, .data = "not a program\n" }),
+        }
+    }
+
+    fn deinit(self: *Install) void {
+        self.tmp.cleanup();
+        self.arena_state.deinit();
+    }
+
+    fn run(self: *Install, env: []const [2][]const u8, args: []const []const u8) !Run {
+        return self.runIn(.no_console, env, args);
+    }
+
+    fn runIn(self: *Install, console: Console, env: []const [2][]const u8, args: []const []const u8) !Run {
+        const a = self.arena_state.allocator();
+        var map: std.process.Environ.Map = .init(a);
+        for ([_][]const u8{ "PATH", "SystemRoot", "SYSTEMROOT", "TEMP", "TMP" }) |name| {
+            if (std.c.getenv(try a.dupeZ(u8, name))) |value| try map.put(name, std.mem.span(value));
+        }
+        const home = try std.fs.path.join(a, &.{ self.root, "home" });
+        try map.put("HOME", home);
+        try map.put("USERPROFILE", home);
+        try map.put("METACODES_NO_PROBE", "1");
+        try map.put("METACODES_KG_AUTOSTART", "0");
+        try map.put("METACODES_JEV_URL", "off");
+        try map.put("METACODES_TUI_STUB_LOG", self.log);
+        for (env) |pair| try map.put(pair[0], pair[1]);
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.append(a, try std.fs.path.join(a, &.{ self.root, "bin", ZIG }));
+        try argv.appendSlice(a, &.{ "--state-dir", try std.fs.path.join(a, &.{ self.root, "state" }) });
+        try argv.appendSlice(a, args);
+        const result = try std.process.run(a, testing.io, .{
+            .argv = argv.items,
+            .environ_map = &map,
+            .cwd = .{ .path = self.root },
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } },
+            .create_no_window = console == .no_console,
+        });
+        const code: u8 = switch (result.term) {
+            .exited => |code| code,
+            else => return error.TestUnexpectedResult,
+        };
+        return .{ .code = code, .stdout = result.stdout, .stderr = result.stderr };
+    }
+
+    fn handedOver(self: *Install) []const u8 {
+        return std.Io.Dir.cwd().readFileAlloc(testing.io, self.log, self.arena_state.allocator(), .limited(1 << 20)) catch "";
+    }
+
+    fn statePath(self: *Install) []const u8 {
+        return std.fs.path.join(self.arena_state.allocator(), &.{ self.root, "state" }) catch unreachable;
+    }
+};
+
+fn expectHandedOverOnce(install: *Install, args: []const u8) !void {
+    const a = install.arena_state.allocator();
+    const want = try std.fmt.allocPrint(a, "invoked=metacodes tui=- [--state-dir] [{s}] {s}\n", .{ install.statePath(), args });
+    try testing.expectEqualStrings(want, install.handedOver());
+}
+
+test "an interactive start hands the TUI the arguments as given, with the command the user ran" {
+    var install: Install = undefined;
+    try install.init(.stub);
+    defer install.deinit();
+    const out = try install.run(&.{.{ "METACODES_TUI_STUB_EXIT", "7" }}, &.{ "--harnessmm", "--model", "two words" });
+    errdefer std.debug.print("exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ out.code, out.stdout, out.stderr });
+    try testing.expectEqual(@as(u8, 7), out.code);
+    try expectHandedOverOnce(&install, "[--harnessmm] [--model] [two words]");
+}
+
+test "a flag the TUI hands back ends in the built-in interface, which never hands over again" {
+    var install: Install = undefined;
+    try install.init(.stub);
+    defer install.deinit();
+    const out = try install.run(&.{}, &.{ "--harnessmm", "--provider", "nobody" });
+    errdefer std.debug.print("exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ out.code, out.stdout, out.stderr });
+    try testing.expectEqual(@as(u8, 2), out.code);
+    try testing.expectEqualStrings(UNKNOWN_PROVIDER, out.stderr);
+    try expectHandedOverOnce(&install, "[--harnessmm] [--provider] [nobody]");
+}
+
+test "--zig-tui and METACODES_TUI=zig keep the built-in interface" {
+    var install: Install = undefined;
+    try install.init(.stub);
+    defer install.deinit();
+    const flagged = try install.run(&.{.{ "METACODES_TUI_STUB_EXIT", "7" }}, &.{ "--harnessmm", "--zig-tui", "--provider", "nobody" });
+    try testing.expectEqual(@as(u8, 2), flagged.code);
+    try testing.expectEqualStrings(UNKNOWN_PROVIDER, flagged.stderr);
+    const chosen = try install.run(&.{ .{ "METACODES_TUI_STUB_EXIT", "7" }, .{ "METACODES_TUI", "zig" } }, &.{ "--harnessmm", "--provider", "nobody" });
+    try testing.expectEqual(@as(u8, 2), chosen.code);
+    try testing.expectEqualStrings(UNKNOWN_PROVIDER, chosen.stderr);
+    try testing.expectEqualStrings("", install.handedOver());
+}
+
+test "a TUI that cannot start leaves the session in the built-in interface" {
+    var install: Install = undefined;
+    try install.init(.unrunnable);
+    defer install.deinit();
+    const out = try install.run(&.{}, &.{ "--harnessmm", "--provider", "nobody" });
+    errdefer std.debug.print("exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ out.code, out.stdout, out.stderr });
+    try testing.expectEqual(@as(u8, 2), out.code);
+    try testing.expect(std.mem.startsWith(u8, out.stderr, "warning: cannot start "));
+    try testing.expect(std.mem.indexOf(u8, out.stderr, "; using the built-in interface\n" ++ UNKNOWN_PROVIDER) != null);
+}
+
+test "a key passed on METACODES_API_KEY_FD keeps the session in the built-in interface, which reads it" {
+    var install: Install = undefined;
+    try install.init(.stub);
+    defer install.deinit();
+    const out = try install.run(&.{ .{ "METACODES_TUI_STUB_EXIT", "7" }, .{ "METACODES_API_KEY_FD", "3" } }, &.{ "--provider", "nobody" });
+    errdefer std.debug.print("exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ out.code, out.stdout, out.stderr });
+    try testing.expectEqual(@as(u8, 2), out.code);
+    try testing.expectEqualStrings(UNKNOWN_PROVIDER, out.stderr);
+    try testing.expectEqualStrings("", install.handedOver());
+}
+
+extern "kernel32" fn GetConsoleOutputCP() callconv(.winapi) c_uint;
+extern "kernel32" fn SetConsoleOutputCP(code_page: c_uint) callconv(.winapi) c_int;
+
+test "the TUI gets the console with the code page the user had, and it is still that code page afterwards" {
+    if (!is_windows) return error.SkipZigTest;
+    var console = try @import("platform").test_support.PrivateConsole.begin();
+    defer console.end();
+    const users = 850;
+    try testing.expect(SetConsoleOutputCP(users) != 0);
+    var install: Install = undefined;
+    try install.init(.stub);
+    defer install.deinit();
+    const out = try install.runIn(.this_console, &.{ .{ "METACODES_TUI_STUB_EXIT", "7" }, .{ "METACODES_TUI_STUB_CP", "1" } }, &.{"--harnessmm"});
+    errdefer std.debug.print("exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ out.code, out.stdout, out.stderr });
+    try testing.expectEqual(@as(u8, 7), out.code);
+    const a = install.arena_state.allocator();
+    const want = try std.fmt.allocPrint(a, "invoked=metacodes tui=- cp={d} [--state-dir] [{s}] [--harnessmm]\n", .{ users, install.statePath() });
+    try testing.expectEqualStrings(want, install.handedOver());
+    try testing.expectEqual(@as(c_uint, users), GetConsoleOutputCP());
+}

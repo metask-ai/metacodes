@@ -137,6 +137,7 @@ pub struct SessionInfo {
     pub cwd: String,
     pub permission_mode: String,
     pub unbound: Option<String>,
+    pub started_without_metask_sign_in: bool,
     pub first_start: bool,
     pub notices: Vec<String>,
     pub banner_alerts: Vec<String>,
@@ -422,6 +423,17 @@ pub trait Kernel {
 }
 
 pub const CLI_BIN_ENV: &str = "METACODES_TUI_CLI";
+
+pub const INVOKED_COMMAND_ENV: &str = "METACODES_INVOKED_COMMAND";
+
+pub fn is_command_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with(['-', '.'])
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'+' | b'-'))
+}
 
 pub const CLI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 

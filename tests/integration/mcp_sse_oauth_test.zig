@@ -149,6 +149,62 @@ test "MCP SSE: an endpoint on another origin is refused; a non-stream URL says s
     }, .{ .spawn = undefined, .startup_timeout_ms = 5_000 }));
 }
 
+const StalledList = struct {
+    client: *cc.mcp_client.McpClient,
+    timeout_ms: u32,
+    outcome: anyerror![]u8 = error.Pending,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *StalledList) void {
+        self.outcome = self.client.listToolsWithin(null, self.timeout_ms);
+        self.done.store(true, .release);
+    }
+};
+
+test "MCP SSE: a re-list the server never answers settles at its deadline though the cancel POST is never answered" {
+    var mock = (try Mock.start()) orelse return error.SkipZigTest;
+    var mock_running = true;
+    defer if (mock_running) mock.stop();
+    const a = std.testing.allocator;
+    var buffer: [128]u8 = undefined;
+    var client = try cc.mcp_client.McpClient.connectHttp(a, .{
+        .io = std.testing.io,
+        .url = try mock.url(&buffer, "sse-stall"),
+        .wire = .legacy_sse,
+    }, .{ .spawn = undefined, .startup_timeout_ms = 10_000 });
+    defer client.close();
+    a.free(try client.callTool("grow", "{}"));
+    try std.testing.expect(client.tools_changed.load(.acquire));
+
+    var listing = StalledList{ .client = &client, .timeout_ms = 500 };
+    const started = cc.util_time.nowMs();
+    const thread = try std.Thread.spawn(.{}, StalledList.run, .{&listing});
+    while (!listing.done.load(.acquire) and cc.util_time.nowMs() - started < 8_000) @import("platform").sync.sleepMs(20);
+    const elapsed = cc.util_time.nowMs() - started;
+    const settled = listing.done.load(.acquire);
+    if (!settled) {
+        mock.stop();
+        mock_running = false;
+    }
+    thread.join();
+    if (listing.outcome) |tools| a.free(tools) else |_| {}
+    try std.testing.expect(settled);
+    try std.testing.expect(elapsed < 4_000);
+    try std.testing.expectError(error.McpRequestTimeout, listing.outcome);
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var cancelled: usize = 0;
+    for (try mock.seen(arena.allocator(), "/sse-stall/messages")) |entry| {
+        if (std.mem.eql(u8, field(entry, &.{"method"}) orelse "", "notifications/cancelled")) cancelled += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), cancelled);
+
+    const called = try client.callTool("whoami", "{}");
+    defer a.free(called);
+    try std.testing.expect(std.mem.indexOf(u8, called, "called:whoami") != null);
+}
+
 test "MCP HTTP: an SSE response dropped before its answer resumes with Last-Event-ID" {
     var mock = (try Mock.start()) orelse return error.SkipZigTest;
     defer mock.stop();

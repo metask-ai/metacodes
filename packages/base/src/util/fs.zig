@@ -181,35 +181,67 @@ pub fn removeTreeNoFollow(
         if (opts.skip_name != null) return error.RemoveFailed;
         return unlinkLeafNoFollow(path_z.ptr, st.kind);
     }
-    try removeDirNoFollow(allocator, path, opts.skip_name, 0, opts.max_depth);
+    try removeDirNoFollow(allocator, path, opts.skip_name, opts.max_depth);
 }
 
 fn removeDirNoFollow(
     allocator: std.mem.Allocator,
-    dir: []const u8,
+    root: []const u8,
     skip_name: ?[]const u8,
-    depth: u32,
     max_depth: u32,
 ) RemoveTreeError!void {
-    if (depth > max_depth) return error.RemoveFailed;
+    var path = std.ArrayList(u8).empty;
+    defer path.deinit(allocator);
+    try path.appendSlice(allocator, root);
+    var parent_lens = std.ArrayList(usize).empty;
+    defer parent_lens.deinit(allocator);
+
+    while (true) {
+        const depth = parent_lens.items.len;
+        const subdir = try removeFilesIn(allocator, path.items, if (depth == 0) skip_name else null);
+        if (subdir) |name| {
+            defer allocator.free(name);
+            if (depth >= max_depth) return error.RemoveFailed;
+            try parent_lens.append(allocator, path.items.len);
+            try path.append(allocator, '/');
+            try path.appendSlice(allocator, name);
+            continue;
+        }
+        if (depth == 0 and skip_name != null) return;
+        try path.append(allocator, 0);
+        const removed = pfs.rmdir(@ptrCast(path.items.ptr)) == 0 or pfs.lastErrnoIs(.NOENT);
+        if (!removed) return if (isAccessErrno()) error.AccessDenied else error.RemoveFailed;
+        const parent_len = parent_lens.pop() orelse return;
+        path.shrinkRetainingCapacity(parent_len);
+    }
+}
+
+fn removeFilesIn(
+    allocator: std.mem.Allocator,
+    dir: []const u8,
+    skip_name: ?[]const u8,
+) RemoveTreeError!?[]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     const dir_z = try arena.dupeZ(u8, dir);
-    var it = pdir.open(dir_z.ptr) orelse {
-        if (isNotFoundErrno()) return;
-        if (isAccessErrno()) return error.AccessDenied;
-        return error.RemoveFailed;
-    };
     var names = std.ArrayList([]const u8).empty;
-    while (pdir.next(&it)) |ent| {
-        if (std.mem.eql(u8, ent.name, ".") or std.mem.eql(u8, ent.name, "..")) continue;
-        if (skip_name) |skip| if (std.mem.eql(u8, ent.name, skip)) continue;
-        try names.append(arena, try arena.dupe(u8, ent.name));
+    {
+        var it = pdir.open(dir_z.ptr) orelse {
+            if (isNotFoundErrno()) return null;
+            if (isAccessErrno()) return error.AccessDenied;
+            return error.RemoveFailed;
+        };
+        defer pdir.close(&it);
+        while (pdir.next(&it)) |ent| {
+            if (std.mem.eql(u8, ent.name, ".") or std.mem.eql(u8, ent.name, "..")) continue;
+            if (skip_name) |skip| if (std.mem.eql(u8, ent.name, skip)) continue;
+            try names.append(arena, try arena.dupe(u8, ent.name));
+        }
     }
-    pdir.close(&it);
 
+    var subdir: ?[]const u8 = null;
     for (names.items) |name| {
         const child = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ dir, name }, 0);
         const st = pfs.statNoFollow(child.ptr) catch |err| switch (err) {
@@ -217,17 +249,12 @@ fn removeDirNoFollow(
             error.Unavailable => return if (isAccessErrno()) error.AccessDenied else error.RemoveFailed,
         };
         if (st.kind == .directory) {
-            try removeDirNoFollow(allocator, child, null, depth + 1, max_depth);
+            if (subdir == null) subdir = name;
         } else {
             try unlinkLeafNoFollow(child.ptr, st.kind);
         }
     }
-
-    if (skip_name == null) {
-        if (pfs.rmdir(dir_z.ptr) != 0 and !pfs.lastErrnoIs(.NOENT)) {
-            return if (isAccessErrno()) error.AccessDenied else error.RemoveFailed;
-        }
-    }
+    return if (subdir) |name| try allocator.dupe(u8, name) else null;
 }
 
 /// **生产安全**递归删除 swarm team 目录。**双重护栏**:
@@ -603,6 +630,32 @@ test "removeTreeNoFollow removes directories with more than 512 entries" {
     }
 
     try removeTreeNoFollow(a, target, .{});
+    try std.testing.expect(!pfs.exists(target.ptr));
+}
+
+test "removeTreeNoFollow refuses a tree deeper than max_depth and removes it whole when max_depth allows it" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    const target = try std.fmt.allocPrintSentinel(a, "{s}/deep", .{root}, 0);
+    defer a.free(target);
+    var deepest = std.ArrayList(u8).empty;
+    defer deepest.deinit(a);
+    try deepest.appendSlice(a, target);
+    for (0..12) |_| try deepest.appendSlice(a, "/d");
+    try mkdirParents(deepest.items);
+    try deepest.appendSlice(a, "/leaf\x00");
+    const fd = pfs.open(@ptrCast(deepest.items.ptr), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+    try std.testing.expect(fd >= 0);
+    pfs.close(fd);
+
+    try std.testing.expectError(error.RemoveFailed, removeTreeNoFollow(a, target, .{ .max_depth = 8 }));
+    try std.testing.expect(pfs.exists(target.ptr));
+    try removeTreeNoFollow(a, target, .{ .max_depth = std.math.maxInt(u32) });
     try std.testing.expect(!pfs.exists(target.ptr));
 }
 

@@ -10,23 +10,24 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
-### Changed
+### Fixed
 
-- **`metacodes update` updates from CloudBase by default (#1182).** An install
-  record without `update_source`, as the CloudBase installer
-  (`https://metacode.metask-ai.com/metacodes/install.sh`) left it, now
-  updates from `https://metacode.metask-ai.com/metacodes`: `latest.txt` names
-  the latest version, and the release's SHA256SUMS and archives, `--version`
-  included, come from `https://downloads.metask-ai.com/metacodes/v<tag>/`.
-  `update --release-base https://metacode.metask-ai.com/metacodes` works too;
-  it used to fail with `NoLatestTag`, since CloudBase has no `/latest`
-  redirect. Any other base is asked for `latest.txt` first and read as a
-  GitHub-style releases page (`/latest`, `/download/<tag>/<asset>`) when it
-  has none. The installer now always writes `update_source`, the default
-  included, and records GitHub
-  (`https://github.com/metask-ai/metacodes/releases`) like any other base, so
-  an `install.sh` install keeps updating from GitHub
-  ([doc/UPDATE_DESIGN.md](doc/UPDATE_DESIGN.md) §14).
+- **A start on another provider keeps Metask in the model picker.** With a
+  Metask sign-in stored, `metacodes --zig-tui --provider deepseek` (or any
+  start whose route is another provider) left the Metask group out of
+  Ctrl+O and `/model`, and its model list was never fetched. The start now
+  lists the sign-in's models from the copy an earlier start kept and fetches
+  the gateway's list again at the first idle point, as a Metask start does.
+  The route stays on the provider the session started on until a Metask model
+  is picked. If another process signs Metask in to a different gateway in the
+  meantime, picking a model listed for the old one is refused (`GatewayChanged`).
+- **A Metask sign-in's token is only used at its own gateway.** When another
+  process signed Metask in to a different gateway, a failed pick of another
+  OAuth provider, the turn-boundary token refresh, the pre-send renewal or
+  the refresh after a 401 could put the new sign-in's token on a route still
+  pointed at the old gateway. Each of these now checks the gateway the token
+  was issued for, and a route whose gateway the stored sign-in no longer
+  names keeps its own token until Metask is signed in again (#1230).
 
 ## 0.17.0 — 2026-12-07
 

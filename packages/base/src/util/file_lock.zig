@@ -77,6 +77,10 @@ pub const Lock = struct {
         }
         self.lock_path_len = 0;
     }
+
+    pub fn disown(self: *Lock) void {
+        self.lock_path_len = 0;
+    }
 };
 
 /// 对 target_path 加锁(锁文件为 `<target_path>.lock`)。成功返回 Lock,失败 LockBusy。

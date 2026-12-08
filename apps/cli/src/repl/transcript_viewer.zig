@@ -23,7 +23,7 @@ const input = @import("input.zig");
 const Conversation = @import("metacodes-internal").core.conversation.Conversation;
 const Overlay = @import("tui/overlay.zig").Overlay;
 const remote = @import("tui/remote.zig");
-const transcript = @import("transcript.zig");
+const transcript = @import("../transcript.zig");
 
 /// 把整个对话渲染成可显示的行(owned;caller free 每行 + 数组)。
 /// 每条 message 前加 role 头;tool_use/tool_result 用缩进 + 标记区分。

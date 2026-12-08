@@ -128,3 +128,28 @@ test "model switch compaction: a switch to a wider model queues nothing, and the
     try fx.app.switchModel(NARROW);
     try expectQueued(fx.app, WIDE, 400_000, 100_000);
 }
+
+test "model switch compaction: the switch stays queued until a Run reports its previous-model compaction settled" {
+    var fx: Fixture = undefined;
+    try fx.setup();
+    defer fx.deinit();
+
+    try fx.app.switchModel(NARROW);
+    _ = fx.app.pendingModelSwitchCompact() orelse return error.NoCompactionQueued;
+    try expectQueued(fx.app, WIDE, 400_000, 100_000);
+    const settling = fx.app.pendingModelSwitchCompact() orelse return error.NoCompactionQueued;
+    settling.settled.* = true;
+    try std.testing.expect(fx.app.pendingModelSwitchCompact() == null);
+}
+
+test "model switch compaction: a settled switch is not measured against by the next switch" {
+    var fx: Fixture = undefined;
+    try fx.setup();
+    defer fx.deinit();
+
+    try fx.app.switchModel(NARROW);
+    const settling = fx.app.pendingModelSwitchCompact() orelse return error.NoCompactionQueued;
+    settling.settled.* = true;
+    try fx.app.switchModel(MIDDLE);
+    try std.testing.expect(fx.app.pendingModelSwitchCompact() == null);
+}

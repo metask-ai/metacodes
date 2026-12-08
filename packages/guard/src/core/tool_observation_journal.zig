@@ -406,6 +406,36 @@ pub const LoadedRunDispatches = struct {
     }
 };
 
+pub const RemovalLease = struct {
+    gpa: std.mem.Allocator,
+    path: [:0]u8,
+    lease: Lease,
+
+    pub fn giveUp(self: *RemovalLease) void {
+        if (self.lease.fd < 0) return;
+        self.lease.giveUp(self.path.ptr);
+        self.lease.fd = -1;
+    }
+
+    pub fn close(self: *RemovalLease) void {
+        if (self.lease.fd < 0) return;
+        _ = pfs.close(self.lease.fd);
+        self.lease.fd = -1;
+    }
+
+    pub fn deinit(self: *RemovalLease) void {
+        self.giveUp();
+        self.gpa.free(self.path);
+    }
+};
+
+pub fn holdForRemoval(gpa: std.mem.Allocator, session_dir: []const u8) !RemovalLease {
+    const path = try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ session_dir, LOCK_FILE_NAME }, 0);
+    errdefer gpa.free(path);
+    const lease = try Lease.acquire(path.ptr, null, session_id_mod.gen(), util_time.nowWallNs());
+    return .{ .gpa = gpa, .path = path, .lease = lease };
+}
+
 pub const Journal = struct {
     mutex: sync.Mutex = .{},
     fd: pfs.Fd,
