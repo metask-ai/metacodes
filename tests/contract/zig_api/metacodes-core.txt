@@ -2062,6 +2062,14 @@ metacodes-core.tool_observation_journal.LoadedRunDispatches.formal_decisions: []
 metacodes-core.tool_observation_journal.LoadedRunDispatches.rule_filters: []const RunRuleFilter
 metacodes-core.tool_observation_journal.LoadedRunDispatches.process_signals: ProcessSignals = .{}
 metacodes-core.tool_observation_journal.LoadedRunDispatches.deinit: fn deinit(self: *LoadedRunDispatches) void
+metacodes-core.tool_observation_journal.RemovalLease: struct
+metacodes-core.tool_observation_journal.RemovalLease.gpa: std.mem.Allocator
+metacodes-core.tool_observation_journal.RemovalLease.path: [:0]u8
+metacodes-core.tool_observation_journal.RemovalLease.lease: Lease
+metacodes-core.tool_observation_journal.RemovalLease.giveUp: fn giveUp(self: *RemovalLease) void
+metacodes-core.tool_observation_journal.RemovalLease.close: fn close(self: *RemovalLease) void
+metacodes-core.tool_observation_journal.RemovalLease.deinit: fn deinit(self: *RemovalLease) void
+metacodes-core.tool_observation_journal.holdForRemoval: fn holdForRemoval(gpa: std.mem.Allocator, session_dir: []const u8) !RemovalLease
 metacodes-core.tool_observation_journal.Journal: struct
 metacodes-core.tool_observation_journal.Journal.mutex: sync.Mutex = .{}
 metacodes-core.tool_observation_journal.Journal.fd: pfs.Fd
@@ -4485,7 +4493,7 @@ metacodes-core.transcript.FlushError.io_error
 metacodes-core.transcript.FlushOutcome: union(enum)
 metacodes-core.transcript.FlushOutcome.written
 metacodes-core.transcript.FlushOutcome.failed: FlushError
-metacodes-core.transcript.DeleteError: const = error{ NotFound, NotDirectory, LockBusy, AccessDenied, PathTooLong, DeleteFailed, OutOfMemory, }
+metacodes-core.transcript.DeleteError: const = error{ NotFound, NotDirectory, LockBusy, SessionOpen, AccessDenied, PathTooLong, DeleteFailed, OutOfMemory, }
 metacodes-core.transcript.Writer: struct
 metacodes-core.transcript.Writer.allocator: std.mem.Allocator
 metacodes-core.transcript.Writer.dir: []const u8

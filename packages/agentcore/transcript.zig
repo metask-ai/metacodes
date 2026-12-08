@@ -183,6 +183,13 @@ pub fn deleteSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
     transcript.deleteSession(arena, root, cwd, id) catch |err| return switch (err) {
         error.NotFound => sessionNotFound(failure, request.session_id),
         error.OutOfMemory => auth.outOfMemory(failure),
+        error.SessionOpen => provider.reject(
+            failure,
+            wire.STATUS_LOGICAL_SESSION_CONFLICT,
+            "another process is running a turn in the session",
+            "session_open",
+            &.{.{ .key = "session_id", .value = request.session_id }},
+        ),
         else => provider.reject(
             failure,
             wire.STATUS_CORE_ERROR,

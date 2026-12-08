@@ -25810,7 +25810,7 @@ test "L2 Revision 31 team->take_spawn hands the Host the oldest spawn request wi
     );
 }
 
-fn openJournaledTranscriptSession(fixture: *AuthFixture, url: []const u8, root: []const u8, new_session_id: []const u8, session: *?*wire.SessionHandle) !u32 {
+fn openJournaledTranscriptSession(fixture: *AuthFixture, runtime: ?*wire.RuntimeHandle, url: []const u8, root: []const u8, new_session_id: []const u8, session: *?*wire.SessionHandle) !u32 {
     var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
     host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
     host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
@@ -25829,7 +25829,7 @@ fn openJournaledTranscriptSession(fixture: *AuthFixture, url: []const u8, root: 
     callbacks.on_event = acceptEvent;
     var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
     defer fixture.api.bufferRelease()(&diagnostic);
-    return fixture.api.session().create()(fixture.runtime, &config, &callbacks, session, &diagnostic);
+    return fixture.api.session().create()(runtime, &config, &callbacks, session, &diagnostic);
 }
 
 fn expectLeaseRefusal(fixture: *AuthFixture, session: ?*wire.SessionHandle, run_id: u64) !void {
@@ -25887,7 +25887,7 @@ test "L2 Revision 31 run lease: a saved Session keeps its journal where the CLI 
 
     var session: ?*wire.SessionHandle = null;
     defer destroyTranscriptSession(&fixture, &session);
-    try std.testing.expectEqual(wire.STATUS_OK, try openJournaledTranscriptSession(&fixture, url, root, id, &session));
+    try std.testing.expectEqual(wire.STATUS_OK, try openJournaledTranscriptSession(&fixture, fixture.runtime, url, root, id, &session));
 
     {
         var older_host = try core.tool_observation_journal.Journal.init(earlier, sid);
@@ -25929,6 +25929,61 @@ test "L2 Revision 31 run lease: a saved Session keeps its journal where the CLI 
     server.releaseGatedResponse();
     thread.join();
     try std.testing.expectEqual(wire.STATUS_OK, running.status);
+}
+
+test "L2 #1232 delete_session refuses a saved session whose Run another Runtime is running, keeps it whole, and deletes it once that Run is over" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const bodies = [_][]const u8{ teamTextSse("first"), teamTextSse("second") };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const root = try transcriptWorkspace(&fixture);
+    const id = try arena.dupe(u8, core.session_id.gen().asSlice());
+    const sid = core.session_id.SessionId.fromSlice(id).?;
+    const dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, root, sid);
+    const transcript_file = try std.fs.path.join(arena, &.{ dir, "transcript.jsonl" });
+
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    var other: ?*wire.RuntimeHandle = null;
+    var runtime_diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&runtime_diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&runtime_config, null, &other, &runtime_diagnostic));
+    defer if (other) |handle| {
+        _ = fixture.api.runtime().destroy()(handle, &runtime_diagnostic);
+    };
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(wire.STATUS_OK, try openJournaledTranscriptSession(&fixture, other, url, root, id, &session));
+    try runTranscriptText(&fixture, session, 1, "remember the code word kiwi");
+
+    const transcript = fixture.api.transcript();
+    const delete_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":{s}}}", .{ try quoted(&fixture, root), try quoted(&fixture, id) });
+    server.gateNextResponse();
+    var running = LeasedRun{ .fixture = &fixture, .session = session, .run_id = 2 };
+    const thread = try std.Thread.spawn(.{}, LeasedRun.go, .{&running});
+    try server.waitUntilResponseGated();
+    const refused = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.deleteSession(), delete_req), wire.STATUS_LOGICAL_SESSION_CONFLICT, "session_open");
+    try std.testing.expectEqualStrings(id, refused.get("session_id").?.string);
+    try std.Io.Dir.cwd().access(std.testing.io, transcript_file, .{});
+    server.releaseGatedResponse();
+    thread.join();
+    try std.testing.expectEqual(wire.STATUS_OK, running.status);
+    try std.Io.Dir.cwd().access(std.testing.io, transcript_file, .{});
+    destroyTranscriptSession(&fixture, &session);
+
+    const deleted = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.deleteSession(), delete_req));
+    try std.testing.expect(deleted.get("deleted").?.bool);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, dir, .{}));
+    var project = try std.Io.Dir.cwd().openDir(std.testing.io, std.fs.path.dirname(dir).?, .{ .iterate = true });
+    defer project.close(std.testing.io);
+    var entries = project.iterate();
+    try std.testing.expect((try entries.next(std.testing.io)) == null);
 }
 
 const ToolWideAnswerProbe = struct {
