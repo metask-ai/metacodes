@@ -46,13 +46,35 @@ impl RunJournal {
     }
 }
 
-pub fn run_constraints(journal: RunJournal, stall_gate: StallGate) -> String {
-    let durable = journal == RunJournal::DurableWorkspace;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunSource {
+    Prompt,
+    Skill,
+    Macro,
+}
+
+impl RunSource {
+    pub fn primary(self) -> bool {
+        self == RunSource::Prompt
+    }
+
+    pub fn project_rules(self) -> bool {
+        self != RunSource::Macro
+    }
+}
+
+pub fn run_constraints(source: RunSource, journal: RunJournal, stall_gate: StallGate) -> String {
+    let durable = source.project_rules() && journal == RunJournal::DurableWorkspace;
+    let stall_gate = if source.primary() {
+        stall_gate.interactive_mode()
+    } else {
+        None
+    };
     serde_json::json!({
         "journal": durable,
         "project_rules": durable,
         "policy": {
-            "stall_gate": stall_gate.interactive_mode().map(|mode| serde_json::json!({ "mode": mode })),
+            "stall_gate": stall_gate.map(|mode| serde_json::json!({ "mode": mode })),
         },
     })
     .to_string()
@@ -70,11 +92,21 @@ pub fn abandoned_notice(describe: &str) -> Option<String> {
 
 #[derive(Debug, Default)]
 pub struct AbandonedNotice {
+    session: String,
     last: String,
 }
 
 impl AbandonedNotice {
     pub fn take_new(&mut self, describe: &str) -> Option<String> {
+        let value = serde_json::from_str::<serde_json::Value>(describe).ok()?;
+        let session = value
+            .get("session_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if session != self.session {
+            self.session = session.to_string();
+            self.last.clear();
+        }
         let notice = abandoned_notice(describe).unwrap_or_default();
         if notice == self.last {
             return None;

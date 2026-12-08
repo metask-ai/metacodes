@@ -747,6 +747,13 @@ pub fn apply_all<K: Kernel>(
     }
 }
 
+fn run_failed(started: Result<(), String>) -> Option<Event> {
+    let err = started.err()?;
+    Some(Event::Kernel(crate::kernel::KernelMsg::RunEnded(
+        crate::kernel::RunEnd::new(crate::kernel::RunOutcome::Failed, Some(err)),
+    )))
+}
+
 fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Option<Event> {
     let Pending {
         dirty,
@@ -772,13 +779,8 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
             *clear_pending = true;
         }
         Effect::Quit => *quit = true,
-        Effect::RunInput(text) => {
-            if let Err(err) = kernel.run_input(&text) {
-                return Some(Event::Kernel(crate::kernel::KernelMsg::RunEnded(
-                    crate::kernel::RunEnd::new(crate::kernel::RunOutcome::Failed, Some(err)),
-                )));
-            }
-        }
+        Effect::RunInput(text) => return run_failed(kernel.run_input(&text)),
+        Effect::RunMacro(text) => return run_failed(kernel.run_macro(&text)),
         Effect::SubmitInput { local, text } => {
             let input_id = kernel.submit_input(&text).ok();
             return Some(Event::InputSubmitted { local, input_id });

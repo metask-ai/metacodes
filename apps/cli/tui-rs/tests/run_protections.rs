@@ -2,12 +2,16 @@ mod common;
 use std::path::Path;
 
 use common::Driver;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyModifiers;
 use metacodes_tui::app::Event;
 use metacodes_tui::kernel::KernelMsg;
 use metacodes_tui::kernel::RunEnd;
 use metacodes_tui::kernel::StopReason;
 use metacodes_tui::kernel::protections::AbandonedNotice;
 use metacodes_tui::kernel::protections::RunJournal;
+use metacodes_tui::kernel::protections::RunSource;
 use metacodes_tui::kernel::protections::StallGate;
 use metacodes_tui::kernel::protections::abandoned_notice;
 use metacodes_tui::kernel::protections::run_constraints;
@@ -15,7 +19,11 @@ use metacodes_tui::transcript::CellKind;
 use serde_json::json;
 
 fn constraints(journal: RunJournal, stall_gate: StallGate) -> serde_json::Value {
-    serde_json::from_str(&run_constraints(journal, stall_gate)).unwrap()
+    from(RunSource::Prompt, journal, stall_gate)
+}
+
+fn from(source: RunSource, journal: RunJournal, stall_gate: StallGate) -> serde_json::Value {
+    serde_json::from_str(&run_constraints(source, journal, stall_gate)).unwrap()
 }
 
 fn last(d: &Driver) -> (CellKind, String) {
@@ -122,4 +130,89 @@ fn an_abandoned_run_is_reported_once_as_a_warning() {
     let mut d = Driver::new("", 80, 24, Path::new("/work/project"));
     d.event(Event::Kernel(KernelMsg::Warning(fresh)));
     assert_eq!(last(&d), (CellKind::Warning, notice.to_string()));
+}
+
+#[test]
+fn skills_and_macros_run_without_the_stall_gate_and_macros_without_project_rules() {
+    for gate in [
+        StallGate::HostDefault,
+        StallGate::Enforce,
+        StallGate::Observe,
+    ] {
+        assert_eq!(
+            from(RunSource::Skill, RunJournal::DurableWorkspace, gate),
+            json!({
+                "journal": true,
+                "project_rules": true,
+                "policy": { "stall_gate": null },
+            })
+        );
+        assert_eq!(
+            from(RunSource::Macro, RunJournal::DurableWorkspace, gate),
+            json!({
+                "journal": false,
+                "project_rules": false,
+                "policy": { "stall_gate": null },
+            })
+        );
+    }
+    assert_eq!(
+        from(
+            RunSource::Skill,
+            RunJournal::Ephemeral,
+            StallGate::default()
+        )["journal"],
+        json!(false)
+    );
+}
+
+#[test]
+fn the_abandoned_notice_is_remembered_per_session() {
+    let notice = "The previous Run ended without closing; it was closed as abandoned.";
+    let of = |session: &str| {
+        json!({ "session_id": session, "run_control": { "abandoned_notice": notice } }).to_string()
+    };
+    let mut seen = AbandonedNotice::default();
+    assert_eq!(seen.take_new(&of("a")).as_deref(), Some(notice));
+    assert_eq!(seen.take_new(&of("a")), None);
+    assert_eq!(seen.take_new(&of("b")).as_deref(), Some(notice));
+    assert_eq!(seen.take_new(&of("b")), None);
+    assert_eq!(seen.take_new(&of("a")).as_deref(), Some(notice));
+}
+
+fn type_and_enter(d: &mut Driver, text: &str) {
+    d.event(Event::Paste(text.into()));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+}
+
+fn sources_after(script: &str, act: impl FnOnce(&mut Driver)) -> Vec<RunSource> {
+    let mut d = Driver::new(script, 80, 24, Path::new("/work/project"));
+    act(&mut d);
+    d.kernel.sources.clone()
+}
+
+#[test]
+fn each_run_source_reaches_the_kernel_as_the_zig_repl_classes_it() {
+    assert_eq!(
+        sources_after("assistant ok\nend\n", |d| type_and_enter(d, "hello")),
+        vec![RunSource::Prompt]
+    );
+    for line in ["/commit", "/review", "/init"] {
+        assert_eq!(
+            sources_after("assistant ok\nend\n", |d| type_and_enter(d, line)),
+            vec![RunSource::Macro],
+            "{line}"
+        );
+    }
+    assert_eq!(
+        sources_after("", |d| {
+            d.state.cron_poll = true;
+            d.kernel.due = vec!["check the build".into()];
+            d.event(Event::Tick);
+        }),
+        vec![RunSource::Macro]
+    );
 }

@@ -539,3 +539,31 @@ fn collect_text(content: &Value, out: &mut Vec<String>) {
         _ => {}
     }
 }
+
+pub fn last_constraints(kernel: &metacodes_tui::kernel::real::RealKernel) -> serde_json::Value {
+    serde_json::from_str(kernel.last_run_constraints().expect("a run was started")).unwrap()
+}
+
+pub fn prompt_constraints() -> serde_json::Value {
+    serde_json::json!({
+        "journal": true,
+        "project_rules": true,
+        "policy": { "stall_gate": { "mode": "enforce" } },
+    })
+}
+
+pub fn skill_constraints() -> serde_json::Value {
+    serde_json::json!({
+        "journal": true,
+        "project_rules": true,
+        "policy": { "stall_gate": null },
+    })
+}
+
+pub fn macro_constraints() -> serde_json::Value {
+    serde_json::json!({
+        "journal": false,
+        "project_rules": false,
+        "policy": { "stall_gate": null },
+    })
+}

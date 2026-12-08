@@ -283,6 +283,7 @@ pub enum Effect {
     ClearAndRedraw,
     Quit,
     RunInput(String),
+    RunMacro(String),
     SubmitInput {
         local: u64,
         text: String,
@@ -1431,7 +1432,7 @@ fn fire_cron(state: &mut UiState, prompt: String) -> Vec<Effect> {
         .push(CellKind::Notice, &format!("[cron fired] {prompt}"));
     state.transcript.scroll_to_bottom();
     state.start_generating();
-    vec![Effect::RunInput(prompt), Effect::RedrawNow]
+    vec![Effect::RunMacro(prompt), Effect::RedrawNow]
 }
 
 fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {

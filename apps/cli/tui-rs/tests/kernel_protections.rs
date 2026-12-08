@@ -50,7 +50,7 @@ fn unbound(sandbox: &kernel_support::Sandbox, resume: Option<&str>) -> RealKerne
 fn a_bound_session_enforces_project_rules_and_its_runs_take_the_constraints() {
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();
-        let provider = MockProvider::start(vec![Step::Text("ok".into())]);
+        let provider = MockProvider::start(vec![Step::Text("ok".into()), Step::Text("ok".into())]);
         let (sink, mut inbox) = kernel_support::channel_sink();
         let mut cfg = kernel_support::config(&sandbox, &provider);
         cfg.cli_session();
@@ -62,7 +62,21 @@ fn a_bound_session_enforces_project_rules_and_its_runs_take_the_constraints() {
             unreachable!()
         };
         assert_eq!(end.outcome, RunOutcome::Completed, "{end:?}");
-        assert_eq!(provider.bodies().len(), 1);
+        assert_eq!(
+            kernel_support::last_constraints(&kernel),
+            kernel_support::prompt_constraints()
+        );
+        kernel.run_macro("/init prompt").expect("macro run");
+        let ended = inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        let KernelMsg::RunEnded(end) = ended else {
+            unreachable!()
+        };
+        assert_eq!(end.outcome, RunOutcome::Completed, "{end:?}");
+        assert_eq!(
+            kernel_support::last_constraints(&kernel),
+            kernel_support::macro_constraints()
+        );
+        assert_eq!(provider.bodies().len(), 2);
     });
 }
 
