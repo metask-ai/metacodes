@@ -375,10 +375,9 @@ const install_usage =
     \\--upgrade replaces another version of this product's install (state kept),
     \\but never a newer one with an older one unless --allow-downgrade;
     \\--force also replaces foreign files and an existing launcher.
-    \\--release-base records the release base this unit came from (CloudBase,
-    \\GitHub or a mirror), and --checkout the checkout that built it, for
-    \\`metacodes update`; without either the install keeps the source its record
-    \\already names, and a fresh install records CloudBase.
+    \\--release-base records the releases mirror this unit came from, and
+    \\--checkout the checkout that built it, for `metacodes update`; without
+    \\either the install keeps the source its record already names.
     \\
 ;
 
@@ -512,12 +511,12 @@ const update_usage =
     \\
     \\Brings this install up to date from where it came from. A release install
     \\moves to the latest published release (or --version), downloaded from the
-    \\base its install record names (CloudBase unless it names another);
-    \\--release-base names another base, CloudBase, GitHub or a mirror of either,
-    \\and the record keeps it. A base serves both the archives and their sums:
-    \\using one trusts it. A development install is rebuilt from the checkout that
-    \\built it (--pull fast-forwards that checkout first). Never moves an
-    \\install backwards unless --allow-downgrade.
+    \\base its install record names (GitHub Releases unless it names a mirror);
+    \\--release-base names a mirror, either of GitHub's releases page or of
+    \\CloudBase's latest.txt layout, and the record keeps it. A mirror serves both
+    \\the archives and their sums: using one trusts it. A development install is
+    \\rebuilt from the checkout that built it (--pull fast-forwards that checkout
+    \\first). Never moves an install backwards unless --allow-downgrade.
     \\Refuses while sessions run from the install (--ignore-running overrides
     \\that, except on Windows) and stops this install's TinyKG service.
     \\--check reports and changes nothing: exit 0 when there is nothing to do,
@@ -718,8 +717,9 @@ fn updateHint(err: anyerror) []const u8 {
         error.StagedUnitMismatch => "the downloaded release is not what its name says (above); nothing was changed",
         error.InstallFailed => "the installer failed (above); rerun `metacodes update` to finish",
         error.ProcessScanFailed => "cannot list the running processes, so the update cannot tell whether the install is in use",
-        error.NoLatestTag => "the base has no latest.txt, and its /latest does not redirect to a release tag; is --release-base CloudBase, GitHub, or a mirror of either?",
-        error.MalformedLatestManifest => "the base's latest.txt is not a format=1 manifest of a stable release whose files share one https download root; nothing was changed",
+        error.NoLatestTag => "the release base names no latest release (above): it has no latest.txt, and its /latest does not redirect to a release tag; nothing was changed",
+        error.MalformedLatestManifest => "the release base's latest.txt is not a format=1 manifest of a stable release whose files share one https download root (above); nothing was changed",
+        error.MissingOnMirror => "the release base does not have a file of this release and answered with a page instead (above); the mirror is incomplete or behind. Nothing was changed; name another --release-base or wait for the mirror",
         error.HttpStatus, error.ConnectFailed, error.TransferFailed => "the release could not be fetched (curl's message above); nothing was changed. Behind a proxy set https_proxy; or name a mirror with --release-base",
         error.DigestMismatch => "a download does not match the release's SHA256SUMS; nothing was changed",
         error.NoCliAsset => "the release has no archive for this platform",

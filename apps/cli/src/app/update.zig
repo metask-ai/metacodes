@@ -1,8 +1,9 @@
 //! `metacodes update`: bring the install the running executable belongs to up
 //! to date from where it came from (doc/UPDATE_DESIGN.md).
 //!
-//! - A release install (`update_source.kind = release`, or absent) moves to
-//!   the release its base names as the latest, or `--version`: the archive is downloaded,
+//! - A release install (`update_source` absent or a mirror) moves to the
+//!   release its base names as the latest (`<base>/latest`, or `latest.txt`
+//!   for a CloudBase layout), or `--version`: the archive is downloaded,
 //!   checked against the release's SHA256SUMS, unpacked by the restricted
 //!   extractor, verified against its own manifest, and then installed by
 //!   *its own* `bin/metacodes install --upgrade`.
@@ -296,11 +297,11 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, out: *std.Io.
             if (options.version != null or options.release_base != null) return error.OptionNotForSource;
             if (is_windows) return error.CheckoutUnsupportedOnWindows;
         },
-        .release => {
+        .default_release, .mirror => {
             if (options.pull) return error.OptionNotForSource;
             // A development install from before `update_source` existed:
             // updating it from a release would replace the build it is.
-            if (std.mem.eql(u8, channel, "pre") and measurement.record.update_source.isDefault() and options.release_base == null)
+            if (std.mem.eql(u8, channel, "pre") and measurement.record.update_source == .default_release and options.release_base == null)
                 return error.NoCheckoutRecorded;
         },
     }
@@ -326,7 +327,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, out: *std.Io.
     const self_pid: Pid = options.hooks.self_pid orelse @intCast(pprocess.currentPid());
     return switch (measurement.record.update_source) {
         .checkout => |checkout| runCheckout(arena, io, options, measurement, checkout, update_dir, self_pid, log),
-        .release => runRelease(arena, io, options, measurement, update_dir, self_pid, log),
+        .default_release, .mirror => runRelease(arena, io, options, measurement, update_dir, self_pid, log),
     };
 }
 
@@ -385,7 +386,7 @@ fn runRelease(
 
     const fetcher = try release_fetch.Fetcher.init(arena, base, user_agent, options.hooks.curl);
     var report: release_fetch.Report = .{};
-    errdefer reportFetch(log, report);
+    errdefer |err| reportFetch(log, report, base, err);
 
     const latest: ?release_fetch.Located = if (options.version == null) blk: {
         log.note("checking {s} for the latest release", .{base});
@@ -448,7 +449,7 @@ fn runRelease(
     if (sdk_root) |root| try argv.appendSlice(arena, &.{ "--sdk", root });
     if (std.mem.indexOf(u8, help, "--release-base") != null) {
         try argv.appendSlice(arena, &.{ "--release-base", base });
-    } else if (!source.isDefault()) {
+    } else if (source == .mirror) {
         log.note("metacodes {s} cannot record a mirror; the next update reads the default base unless --release-base is given", .{plan.tag});
     }
     if (plan.action == .downgrade and std.mem.indexOf(u8, help, "--allow-downgrade") != null) try argv.append(arena, "--allow-downgrade");
@@ -471,7 +472,13 @@ fn runRelease(
 
 pub const user_agent = "metacodes-update/" ++ @import("metacodes-base").version.semver;
 
-fn reportFetch(log: Log, report: release_fetch.Report) void {
+fn reportFetch(log: Log, report: release_fetch.Report, base: []const u8, err: anyerror) void {
+    switch (err) {
+        error.MissingOnMirror => log.note("{s} answered {s} with a page, not the file: the release base does not have it", .{ base, report.url }),
+        error.NoLatestTag => log.note("{s} names no latest release: {s}/latest does not redirect to a release tag", .{ base, base }),
+        error.MalformedLatestManifest => log.note("{s}/latest.txt is not a release manifest this update can read", .{base}),
+        else => {},
+    }
     if (report.url.len == 0 or report.curl_exit == 0) return;
     log.note("curl exited {d} for {s} (its message is above)", .{ report.curl_exit, report.url });
 }

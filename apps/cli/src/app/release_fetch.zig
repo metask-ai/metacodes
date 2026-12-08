@@ -44,6 +44,7 @@ pub const Error = error{
     /// `<base>/latest` did not redirect to `…/tag/<X.Y.Z>`.
     NoLatestTag,
     MalformedLatestManifest,
+    MissingOnMirror,
     TooLarge,
     DigestMismatch,
     /// The host could not be reached, or TLS failed (`Report.curl_exit`).
@@ -115,7 +116,7 @@ pub const Fetcher = struct {
         var quiet = self.*;
         quiet.echo_errors = self.echo_errors and !probe;
         const bytes = quiet.getSmall(arena, url, max_sums_bytes, report) catch |err| switch (err) {
-            error.HttpStatus, error.TooLarge => return if (probe) error.NoLatestManifest else err,
+            error.HttpStatus, error.TooLarge, error.MissingOnMirror => return if (probe) error.NoLatestManifest else err,
             else => |e| return e,
         };
         return parseLatestManifest(arena, bytes) catch |err| switch (err) {
@@ -140,6 +141,7 @@ pub const Fetcher = struct {
         try argv.appendSlice(arena, &.{ "-sS", "-L", "--max-filesize", try std.fmt.allocPrint(arena, "{d}", .{limit}), url });
         const out = try captureCurl(arena, argv.items, url, limit + 1, self.echo_errors, report);
         if (out.len > limit) return error.TooLarge;
+        if (looksLikePage(out)) return error.MissingOnMirror;
         return out;
     }
 
@@ -155,7 +157,11 @@ pub const Fetcher = struct {
         const size = (try std.Io.Dir.cwd().statFile(io, dest, .{})).size;
         if (size > limit) return error.TooLarge;
         const actual = try @import("install.zig").fileDigest(io, dest);
-        if (!std.mem.eql(u8, &actual, expected_hex)) return error.DigestMismatch;
+        if (!std.mem.eql(u8, &actual, expected_hex)) {
+            var head_buf: [512]u8 = undefined;
+            const head = std.Io.Dir.cwd().readFile(io, dest, &head_buf) catch return error.DigestMismatch;
+            return if (looksLikePage(head)) error.MissingOnMirror else error.DigestMismatch;
+        }
         return size;
     }
 
@@ -227,8 +233,8 @@ pub const Layout = enum {
     releases_page,
 
     pub fn of(base: []const u8) ?Layout {
-        if (std.mem.eql(u8, base, release_source.default_release_base)) return .latest_manifest;
-        if (std.mem.eql(u8, base, release_source.github_release_base)) return .releases_page;
+        if (std.mem.eql(u8, base, release_source.cloudbase_release_base)) return .latest_manifest;
+        if (std.mem.eql(u8, base, release_source.default_release_base)) return .releases_page;
         return null;
     }
 };
@@ -300,6 +306,11 @@ pub fn parseLatestManifest(arena: std.mem.Allocator, bytes: []const u8) !LatestM
     const checked = release_source.checkBase(root.?) catch return error.MalformedLatestManifest;
     if (checked.len != root.?.len) return error.MalformedLatestManifest;
     return .{ .version = tag, .root = checked };
+}
+
+pub fn looksLikePage(bytes: []const u8) bool {
+    const start = std.mem.trimStart(u8, bytes, " \t\r\n\xef\xbb\xbf");
+    return start.len > 0 and start[0] == '<';
 }
 
 fn isSha256Hex(text: []const u8) bool {
@@ -516,11 +527,19 @@ test "Files: where each layout keeps a release's files" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const page: Files = .{ .releases_page = release_source.github_release_base };
-    try testing.expectEqualStrings(release_source.github_release_base ++ "/download/1.2.3/metacodes-1.2.3-SHA256SUMS", try page.url(arena, "1.2.3", "metacodes-1.2.3-SHA256SUMS"));
+    const page: Files = .{ .releases_page = release_source.default_release_base };
+    try testing.expectEqualStrings(release_source.default_release_base ++ "/download/1.2.3/metacodes-1.2.3-SHA256SUMS", try page.url(arena, "1.2.3", "metacodes-1.2.3-SHA256SUMS"));
     const root: Files = .{ .download_root = "https://downloads.metask-ai.com/metacodes" };
     try testing.expectEqualStrings("https://downloads.metask-ai.com/metacodes/v1.2.3/metacodes-1.2.3-SHA256SUMS", try root.url(arena, "1.2.3", "metacodes-1.2.3-SHA256SUMS"));
-    try testing.expectEqual(Layout.latest_manifest, Layout.of(release_source.default_release_base).?);
-    try testing.expectEqual(Layout.releases_page, Layout.of(release_source.github_release_base).?);
+    try testing.expectEqual(Layout.latest_manifest, Layout.of(release_source.cloudbase_release_base).?);
+    try testing.expectEqual(Layout.releases_page, Layout.of(release_source.default_release_base).?);
     try testing.expect(Layout.of("https://mirror.example/r") == null);
+}
+
+test "looksLikePage: a mirror's fallback page is not a document" {
+    try testing.expect(looksLikePage("<!DOCTYPE html><html><head><meta name=\"tcb-spa-fallback\"></head><body>Not found</body></html>"));
+    try testing.expect(looksLikePage("\xef\xbb\xbf\r\n  <html>"));
+    try testing.expect(!looksLikePage("format=1\nversion=1.0.0\n"));
+    try testing.expect(!looksLikePage("a" ** 64 ++ "  metacodes-1.0.0-aarch64-macos.tar.gz\n"));
+    try testing.expect(!looksLikePage(""));
 }

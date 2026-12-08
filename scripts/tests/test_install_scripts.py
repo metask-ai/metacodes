@@ -276,6 +276,16 @@ class InstallShTest(unittest.TestCase):
         self.assertNotIn("--release-base", argv)
         self.assertNotIn("--checkout", argv)
 
+    def test_an_archive_named_with_a_release_base_records_that_base(self):
+        cloudbase = "https://metacode.metask-ai.com/metacodes"
+        code, err, argv = self.install(self.unit("0.8.0", True, sources=True), self.prefix(None), "--release-base", cloudbase + "/")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(argv[argv.index("--release-base") + 1], cloudbase)
+        self.assertNotIn("--checkout", argv)
+        code, err, argv = self.install(self.unit("0.8.0", True, sources=False), self.prefix(None), "--release-base", cloudbase)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("--release-base", argv)
+
     def test_a_published_release_records_the_mirror_it_came_from(self):
         # Any host with a release does; this one is fixed so the test runs on
         # every POSIX machine (the next test covers the others).

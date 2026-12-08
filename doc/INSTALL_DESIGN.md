@@ -52,7 +52,7 @@ Resolution policy (host layer only, `packages/base/src/util/state_root.zig`, pur
 3. `<prefix>/etc/metacodes/install.json` beside the physical executable:
    `{"schema_version":"metacodes-install-v1","version":"…","state_root":"state"}`,
    a relative root being relative to `<prefix>` so the whole install can move
-   (the `update_source` member says where `metacodes update` looks:
+   (an optional `update_source` member says where `metacodes update` looks:
    [UPDATE_DESIGN.md](UPDATE_DESIGN.md) §3);
 4. `$HOME/.metacodes` (development builds; installs predating this design).
 
@@ -108,7 +108,7 @@ run from an extracted release unit or one staged from source (`release:verify`):
 2. writes the chosen state root into `etc/metacodes/install.json` and creates
    the state root (0700), first, so a copy that fails half way can be
    retried without `--force`. A reinstall or upgrade keeps the existing root
-   by default. The same holds for the update source: `--release-base` (CloudBase, GitHub or a mirror) or
+   by default. The same holds for the update source: `--release-base` (a releases mirror) or
    `--checkout` (the checkout that built a development unit) records one, and
    without either the record keeps what it had;
 3. copies every file the unit's `manifest.json` lists and re-hashes it at the
@@ -187,7 +187,9 @@ session that is still running the old executable keep running, but not keep
 working fully: the Lean kernels are re-hashed against the old executable's
 pins on every use, so its next formal check fails closed until it restarts
 ([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §6.1). `install.sh` records where it
-got the unit — `--release-base <the base it downloaded from>`, or with `--dev`
+got the unit — `--release-base <the base it downloaded from>`, the
+`--release-base` given with an archive (the CloudBase installer names
+`https://metacode.metask-ai.com/metacodes`), or with `--dev`
 `--checkout <checkout>` — for a unit whose installer knows the options, and
 `metacodes update` then brings the install up to date from there.
 
