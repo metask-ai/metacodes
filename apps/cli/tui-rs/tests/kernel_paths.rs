@@ -10,7 +10,6 @@ use crossterm::event::KeyModifiers;
 use metacodes_tui::app::Event;
 use metacodes_tui::app::preview;
 use metacodes_tui::app::teamwork::APPROVE_PROMPT;
-use metacodes_tui::app::teamwork::ESCAPED_REQUEST;
 use metacodes_tui::app::teamwork::STILL_INTERVIEWING;
 use metacodes_tui::kernel::Call;
 use metacodes_tui::kernel::KernelMsg;
@@ -29,14 +28,6 @@ fn key(d: &mut Driver, code: KeyCode) {
 fn last(d: &Driver) -> (CellKind, String) {
     let cell = d.state.transcript.cells().last().unwrap();
     (cell.kind, cell.text.clone())
-}
-
-fn has(d: &Driver, kind: CellKind, text: &str) -> bool {
-    d.state
-        .transcript
-        .cells()
-        .iter()
-        .any(|c| c.kind == kind && c.text == text)
 }
 
 fn overlay(d: &Driver) -> Vec<String> {
@@ -111,14 +102,14 @@ fn plain_approve_sends_no_text_so_the_kernel_keeps_the_draft() {
 }
 
 #[test]
-fn skip_interview_shows_and_approves_the_request_the_host_kept() {
+fn skip_interview_shows_and_approves_the_kernels_proposal() {
     let (mut d, _home) = teamwork(
         r#"{"run_id":"run-7","request":"say \"hi\"","skip_interview":true,"terms":"Budget: $5.00"}"#,
     );
     send(&mut d, "/teamwork [skip-interview] say \"hi\"");
     interviewed(
         &mut d,
-        r#"{"run_id":"run-7","outcome":"drafted","proposal":"\u0000\u0000\u0000"}"#,
+        r#"{"run_id":"run-7","outcome":"drafted","proposal":"say \"hi\""}"#,
     );
     assert_eq!(
         last(&d),
@@ -130,28 +121,54 @@ fn skip_interview_shows_and_approves_the_request_the_host_kept() {
     key(&mut d, KeyCode::Char('y'));
     assert_eq!(
         start_calls(&d),
-        vec![r#"{"decision":"approve","run_id":"run-7","text":"say \"hi\""}"#.to_string()]
+        vec![r#"{"decision":"approve","run_id":"run-7"}"#.to_string()]
     );
 }
 
 #[test]
-fn a_request_the_interviewer_cannot_read_is_rejected_before_the_interview() {
+fn a_request_with_quotes_and_a_backslash_goes_to_the_interviewer() {
     let (mut d, _home) = teamwork(
-        r#"{"run_id":"run-7","request":"fix \"x\"","skip_interview":false,"terms":"Budget: $5.00"}"#,
+        r#"{"run_id":"run-7","request":"fix \"x\" in a\\b","skip_interview":false,"terms":"Budget: $5.00"}"#,
     );
-    d.kernel.json.insert(
-        Slot::TeamworkStart,
-        Ok(r#"{"run_id":"run-7","outcome":"rejected"}"#.into()),
+    send(&mut d, "/teamwork fix \"x\" in a\\b");
+    let prepares: Vec<String> = d
+        .kernel
+        .calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Json(Slot::TeamworkPrepare, request) => Some(request.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        prepares,
+        vec![r#"{"request":"fix \"x\" in a\\b"}"#.to_string()]
     );
-    send(&mut d, "/teamwork fix \"x\"");
-    assert_eq!(interview_calls(&d), 0);
+    assert_eq!(interview_calls(&d), 1);
+    assert!(start_calls(&d).is_empty());
+    assert!(
+        !d.state
+            .transcript
+            .cells()
+            .iter()
+            .any(|c| c.kind == CellKind::ResultWarn)
+    );
+    interviewed(
+        &mut d,
+        r#"{"run_id":"run-7","outcome":"drafted","proposal":"Fix \"x\" in a\\b."}"#,
+    );
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::CommandResult,
+            "Proposed task\n\nFix \"x\" in a\\b.\n\nBudget: $5.00".into()
+        )
+    );
+    key(&mut d, KeyCode::Char('y'));
     assert_eq!(
         start_calls(&d),
-        vec![r#"{"decision":"reject","run_id":"run-7"}"#.to_string()]
+        vec![r#"{"decision":"approve","run_id":"run-7"}"#.to_string()]
     );
-    assert!(has(&d, CellKind::ResultWarn, ESCAPED_REQUEST));
-    assert!(d.state.teamwork.is_none());
-    assert!(last(&d).1.starts_with("Rejected. Nothing was started."));
 }
 
 #[test]
