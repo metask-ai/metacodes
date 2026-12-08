@@ -1993,5 +1993,65 @@ class ReleaseTagLedgerStepTest(Tree):
         self.assertIn("`release.yml` was not started", "\n".join(gh))
 
 
+class InstalledTuiStartsWorkflowTest(unittest.TestCase):
+    STEP = "The installed terminal interface starts"
+    CASES = (
+        ("0.17.0", "metacodes 0.17.0", 0, True),
+        ("0.17.1-dev+0123456789ab", "metacodes 0.17.1-dev", 0, True),
+        ("0.17.0", "metacodes 0.16.0", 0, False),
+        ("0.17.0", "metacodes 0.17.0", 3, False),
+        ("0.17.0", None, 0, False),
+    )
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import yaml
+
+        cls.jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))["jobs"]
+
+    def step(self, job: str) -> dict:
+        steps = self.jobs[job]["steps"]
+        names = [step.get("name") for step in steps]
+        at = names.index(self.STEP)
+        self.assertEqual(names[at - 1], "The archive installs")
+        return steps[at]
+
+    def test_every_native_cli_job_starts_the_installed_interface(self) -> None:
+        for job, shell in (("build-posix", "bash"), ("build-windows", "pwsh")):
+            with self.subTest(job=job):
+                step = self.step(job)
+                self.assertEqual(step["if"], "env.RELEASE_PRODUCT != 'agentcore'")
+                self.assertEqual(step["shell"], shell)
+                self.assertNotIn("continue-on-error", step)
+        self.assertEqual({row["os"] for row in self.jobs["build-posix"]["strategy"]["matrix"]["include"]}, {"Linux", "macOS"})
+
+    def run_step(self, argv: list[str], exe: str, version: str, printed: str | None, code: int) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp) / "installed"
+            (prefix / "bin").mkdir(parents=True)
+            (prefix / "manifest.json").write_text(json.dumps({"release": {"version": version}}), encoding="utf-8")
+            if printed is not None:
+                tui = prefix / "bin" / exe
+                tui.write_text(f"#!/bin/sh\n[ \"$*\" = --version ] || exit 9\necho '{printed}'\nexit {code}\n", encoding="utf-8")
+                tui.chmod(0o755)
+            return subprocess.run(argv, env=dict(os.environ, RUNNER_TEMP=tmp), capture_output=True, text=True)
+
+    def check(self, argv: list[str], exe: str) -> None:
+        for version, printed, code, starts in self.CASES:
+            with self.subTest(version=version, printed=printed, code=code):
+                proc = self.run_step(argv, exe, version, printed, code)
+                self.assertEqual(proc.returncode == 0, starts, proc.stdout + proc.stderr)
+
+    @unittest.skipIf(os.name == "nt", "the POSIX units run it in bash")
+    def test_the_posix_step_requires_the_release_version(self) -> None:
+        script = self.step("build-posix")["run"]
+        self.check(["bash", "-c", script], "metacodes-tui")
+
+    @unittest.skipIf(os.name == "nt" or shutil.which("pwsh") is None, "needs pwsh and a shell script standing in for the .exe")
+    def test_the_windows_step_requires_the_release_version(self) -> None:
+        script = "$ErrorActionPreference = 'stop'\n" + self.step("build-windows")["run"]
+        self.check(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script], "metacodes-tui.exe")
+
+
 if __name__ == "__main__":
     unittest.main()

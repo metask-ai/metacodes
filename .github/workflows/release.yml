@@ -361,6 +361,19 @@ jobs:
           set -euo pipefail
           sh scripts/install.sh --no-link --prefix "$RUNNER_TEMP/installed" "$RUNNER_TEMP"/dist/metacodes-*-${{ matrix.zig_target }}.tar.gz
           "$RUNNER_TEMP/installed/bin/metacodes" doctor --strict
+      - name: The installed terminal interface starts
+        if: env.RELEASE_PRODUCT != 'agentcore'
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix="$RUNNER_TEMP/installed"
+          version=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["release"]["version"].split("+")[0])' "$prefix/manifest.json")
+          printed=$("$prefix/bin/metacodes-tui" --version) || { code=$?; echo "::error::$prefix/bin/metacodes-tui --version exited with $code"; exit 1; }
+          printf '%s\n' "$printed"
+          if [ "$printed" != "metacodes $version" ]; then
+            echo "::error::$prefix/bin/metacodes-tui --version printed '$printed', expected 'metacodes $version'"
+            exit 1
+          fi
       # AgentCore is released under its own agentcore-vX.Y.Z tag
       # (doc/RELEASE_AUTOMATION_DESIGN.md §2a); a main-project tag carries none of it.
       - name: Archive (AgentCore SDK)
@@ -546,6 +559,18 @@ jobs:
         if: env.RELEASE_PRODUCT != 'agentcore'
         shell: cmd
         run: for %%F in ("%RUNNER_TEMP%\dist\metacodes-*.zip") do powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 "%%F" -Prefix "%RUNNER_TEMP%\installed" -NoPath && "%RUNNER_TEMP%\installed\bin\metacodes.exe" doctor --strict
+      - name: The installed terminal interface starts
+        if: env.RELEASE_PRODUCT != 'agentcore'
+        shell: pwsh
+        run: |
+          $prefix = Join-Path $env:RUNNER_TEMP 'installed'
+          $version = ((Get-Content -Raw -LiteralPath (Join-Path $prefix 'manifest.json') | ConvertFrom-Json).release.version -split '\+')[0]
+          $tui = Join-Path (Join-Path $prefix 'bin') 'metacodes-tui.exe'
+          $printed = (& $tui --version | Out-String).Trim()
+          $code = $LASTEXITCODE
+          Write-Output $printed
+          if ($code -ne 0) { Write-Output "::error::$tui --version exited with $code"; exit 1 }
+          if ($printed -cne "metacodes $version") { Write-Output "::error::$tui --version printed '$printed', expected 'metacodes $version'"; exit 1 }
       - name: Archive (AgentCore SDK)
         if: env.RELEASE_PRODUCT != 'metacodes'
         shell: cmd

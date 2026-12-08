@@ -263,8 +263,11 @@ or `{"kind": "checkout", "path": "/home/me/src/metacodes"}`.
    `<unit>/bin/metacodes install --prefix <prefix> --upgrade [--sdk <bundle>]
    [--release-base <base>] [--allow-downgrade]`, with stdin closed, output
    relayed, and the environment inherited.
-   - **No `--state-dir`:** the installer keeps the recorded root
-     (`install.zig` `previousStateRoot`).
+   - **No `--state-dir` and no `--shared-state`:** the installer keeps the
+     recorded root (`install.zig` `previousStateRoot`), including the
+     relative `state` that `scripts/install.sh` and `install.ps1` would
+     replace with `~/.metacodes`
+     ([INSTALL_DESIGN.md](INSTALL_DESIGN.md) §4).
    - **No `--link`:** the launcher execs `<prefix>/bin/metacodes`, and that
      path does not change.
    - **Never `--force`.**

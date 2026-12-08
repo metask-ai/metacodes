@@ -145,10 +145,22 @@ The installer gives an explicit `--state-dir` first priority, followed by
 a recorded absolute root or a custom relative root. With `--shared-state`,
 a fresh install or an upgrade from the relative root `state` uses the
 home directory's `.metacodes` instead. Other fresh installs use
-`<prefix>/state`. The original state stays available with a leading
+`<prefix>/state`. The switch copies and merges nothing: `config.json`,
+`auth.json`, `oauth/`, `.env`, `projects/` (sessions), `kg/` (the TinyKG
+memory store) and `models.toml` stay in `<prefix>/state`, so the user may
+look signed out and `--resume` cannot find the old sessions, and an
+existing `~/.metacodes` (MetaWork's, or an older development build's) is
+used as it is. The installer prints the new and the previous root when it
+switches, and the original state stays available with a leading
 `--state-dir` on CLI invocations. Rerun the installer script to switch an
-existing standard install to this default. `metacodes update` uses the
-recorded root. CI runs both scripts on the verified release unit, and
+existing standard install to this default. `metacodes update` passes no
+`--shared-state` ([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §4.2), so it keeps
+the recorded root: the two upgrade paths disagree for an install whose
+record still names `state`, and only a rerun of the script moves it.
+Whether they should agree, and whether the switch should migrate the old
+state, is open
+([#1238](https://github.com/metask-ai/metacodes/issues/1238)); units up to
+0.16 have no `--shared-state`, which arrived in 0.17.0 (fe5a8358). CI runs both scripts on the verified release unit, and
 release.yml on the archives it publishes. For an isolated install with no
 local config or stored credentials, `install.sh` suggests how to reuse an
 existing authenticated home state directory.

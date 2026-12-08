@@ -94,7 +94,14 @@ data; the check fails unless every such range came back as data. The macOS
 macOS and ARM64 Linux run their full suites natively at release time; the
 release-only Windows ARM64 GNU/MSVC job cross-builds and link-checks SDK
 consumers and must pass before drafting. It does not execute ARM64 code or
-publish an ARM64 Windows CLI unit. On macOS and Linux,
+publish an ARM64 Windows CLI unit. Every native unit (Linux, macOS and
+Windows) installs its own archive with `scripts/install.sh` or
+`scripts/install.ps1` and runs `bin/metacodes doctor --strict`, then starts
+the installed `bin/metacodes-tui --version`: the job fails unless it exits 0
+and prints `metacodes <version>`, the manifest's release version without its
+`+<commit12>` build metadata. An interactive start hands over to that
+executable, so one that cannot start (a missing library, say) would fail every
+interactive session on the platform (#1239). On macOS and Linux,
 `scripts/install.sh` then installs the job's own archives as a published
 release, from a loopback mirror that holds only that unit, so it must pick the
 archive by the host's target. The

@@ -392,7 +392,7 @@ pub fn linkedWorktreeGitDir(alloc: std.mem.Allocator, dir: []const u8) ?[]u8 {
             var common_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
             const common = worktreeCommonDir(current, dot_git, &common_buf) orelse return null;
             var real_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-            const real = pfs.realpath(common.ptr, &real_buf) orelse return null;
+            const real = pfs.finalPath(common.ptr, &real_buf) orelse return null;
             return alloc.dupe(u8, std.mem.span(real)) catch null;
         } else |_| {}
         const parent = std.fs.path.dirname(current) orelse return null;
@@ -407,7 +407,7 @@ pub fn linkedWorktreeGitDir(alloc: std.mem.Allocator, dir: []const u8) ?[]u8 {
 /// `commondir`). Two checkouts with the same value are worktrees of
 /// one repository. Null when `dir` holds no `.git` of its own (a directory
 /// inside a checkout, or no repository) and in a submodule. Owned by `alloc`;
-/// `pfs.realpath` form, physical on POSIX and lexical on Windows.
+/// the physical path (`pfs.finalPath`).
 pub fn checkoutGitDir(alloc: std.mem.Allocator, dir: []const u8) ?[]u8 {
     if (!std.fs.path.isAbsolute(dir)) return null;
     var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
@@ -419,7 +419,7 @@ pub fn checkoutGitDir(alloc: std.mem.Allocator, dir: []const u8) ?[]u8 {
         .regular => worktreeCommonDir(dir, dot_git, &buf) orelse return null,
         .symlink, .other => return null,
     };
-    const real = pfs.realpath(git_dir.ptr, &real_buf) orelse return null;
+    const real = pfs.finalPath(git_dir.ptr, &real_buf) orelse return null;
     return alloc.dupe(u8, std.mem.span(real)) catch null;
 }
 
@@ -622,6 +622,41 @@ test "checkoutGitDir: a main checkout and its linked worktree share one git dire
     defer alloc.free(from_other);
     try testing.expect(!std.mem.eql(u8, from_main, from_other));
     try testing.expect(checkoutGitDir(alloc, sub_dir) == null);
+}
+
+test "checkoutGitDir: on Windows a main checkout named with a lowercase drive letter and its worktree whose .git names it in uppercase share one git directory" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    if (root.len < 3 or root[1] != ':' or !std.ascii.isAlphabetic(root[0])) return error.TestExpectedDriveLetterRoot;
+    const lower_root = try alloc.dupe(u8, root);
+    defer alloc.free(lower_root);
+    lower_root[0] = std.ascii.toLower(root[0]);
+    const upper_root = try alloc.dupe(u8, root);
+    defer alloc.free(upper_root);
+    upper_root[0] = std.ascii.toUpper(root[0]);
+    try tmp.dir.createDirPath(testing.io, "main/.git/worktrees/wt");
+    try tmp.dir.createDirPath(testing.io, "wt");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "main/.git/worktrees/wt/commondir", .data = "../..\n" });
+    const pointer = try std.fmt.allocPrint(alloc, "gitdir: {s}/main/.git/worktrees/wt\n", .{upper_root});
+    defer alloc.free(pointer);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "wt/.git", .data = pointer });
+
+    const main_dir = try std.fs.path.join(alloc, &.{ lower_root, "main" });
+    defer alloc.free(main_dir);
+    const wt_dir = try std.fs.path.join(alloc, &.{ upper_root, "wt" });
+    defer alloc.free(wt_dir);
+    const from_main = checkoutGitDir(alloc, main_dir) orelse return error.TestUnexpectedResult;
+    defer alloc.free(from_main);
+    const from_wt = checkoutGitDir(alloc, wt_dir) orelse return error.TestUnexpectedResult;
+    defer alloc.free(from_wt);
+    try testing.expectEqualStrings(from_main, from_wt);
+    const from_wt_linked = linkedWorktreeGitDir(alloc, wt_dir) orelse return error.TestExpectedGitDir;
+    defer alloc.free(from_wt_linked);
+    try testing.expectEqualStrings(from_main, from_wt_linked);
 }
 
 test "linkedWorktreeGitDir: a linked worktree names its common .git, a main checkout nothing" {
