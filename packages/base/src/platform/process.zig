@@ -2899,7 +2899,7 @@ test "capture: large stdin and stdout make progress together" {
     defer a.free(data);
     for (data, 0..) |*byte, i| byte.* = @intCast(i % 251);
     const argv: []const ?[*:0]const u8 = if (is_windows)
-        &.{ "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput())", null }
+        &.{ "vendor/busybox/bin/busybox-windows-x86_64.exe", "cat", null }
     else
         &.{ "/bin/cat", null };
     const result = try capture(argv, a, .{ .stdin_data = data, .timeout_ms = 30_000, .max_bytes = 2 * 1024 * 1024 });
