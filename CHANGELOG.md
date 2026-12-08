@@ -10,6 +10,8 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+## 0.18.0 — 2026-12-08
+
 ### Added
 
 - **Feedback in the default interface.** `/feedback` and `/bug` in
