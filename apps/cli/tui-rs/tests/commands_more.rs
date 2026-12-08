@@ -1018,6 +1018,21 @@ fn models_says_what_this_build_lacks() {
 }
 
 #[test]
+fn btw_and_recap_point_to_the_zig_interface() {
+    let mut d = driver("");
+    send(&mut d, "/btw what is this file for");
+    assert_eq!(
+        last(&d).1,
+        "/btw is not available in this interface yet; METACODES_TUI=zig (or --zig-tui) has it."
+    );
+    send(&mut d, "/recap");
+    assert_eq!(
+        last(&d).1,
+        "/recap is not available in this interface yet; METACODES_TUI=zig (or --zig-tui) has it."
+    );
+}
+
+#[test]
 fn alias_pins_floats_uses_and_removes_routes_in_config_json() {
     let mut d = driver("");
     let home = tempfile::tempdir().unwrap();

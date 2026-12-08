@@ -76,6 +76,11 @@ status, compatibility boundaries, and entry points are defined by
   skipped every job after it, so `agentcore-v0.21.0` built on every platform
   but never drafted its release or published to npm. The draft and npm jobs
   now check their own needs instead.
+- **The Rust TUI no longer advertises commands it cannot run.** `/btw`,
+  `/recap`, `/tools` and `/models` are left out of the `/` menu, `/help` and the footer hint; typed, `/btw` and `/recap` say they
+  are not available in this interface yet and that `METACODES_TUI=zig` has
+  them (#1299).
+
 - **Windows: the default interface starts again on installs whose
   `etc/metacodes/install.json` has a relative `state_root`** (as
   `metacodes update` leaves it). `metacodes-tui` no longer hands AgentCore a

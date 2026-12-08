@@ -71,7 +71,6 @@ pub const REGISTRY: &[Command] = &[
     memory::COMMAND,
     mode::COMMAND,
     model::COMMAND,
-    pending::MODELS,
     permissions::COMMAND,
     providers::COMMAND,
     resume::COMMAND,
@@ -85,8 +84,52 @@ pub const REGISTRY: &[Command] = &[
     transcript::COMMAND,
 ];
 
+pub const UNAVAILABLE: &[Command] = &[pending::BTW, pending::MODELS, pending::RECAP];
+
+const fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn registered(slash_name: &str) -> bool {
+    let Some((b'/', name)) = slash_name.as_bytes().split_first() else {
+        return false;
+    };
+    let mut i = 0;
+    while i < REGISTRY.len() {
+        if same(REGISTRY[i].name.as_bytes(), name) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+const fn advertised_commands_run() -> bool {
+    let table = crate::composer::complete::TABLE;
+    let mut i = 0;
+    while i < table.len() {
+        if !registered(table[i].name) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const _: () = assert!(advertised_commands_run());
+
 pub fn find(name: &str) -> Option<&'static Command> {
-    REGISTRY.iter().find(|c| c.name == name)
+    REGISTRY.iter().chain(UNAVAILABLE).find(|c| c.name == name)
 }
 
 pub fn invocation_name(name: &str) -> bool {

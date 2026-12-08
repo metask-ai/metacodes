@@ -26,14 +26,6 @@ pub const TABLE: &[SlashCmd] = &[
         arg_of: "",
     },
     SlashCmd {
-        name: "/btw",
-        desc: "Ask a side question without adding it to the conversation",
-        hint: "<question>",
-        takes_args: true,
-        hidden: false,
-        arg_of: "",
-    },
-    SlashCmd {
         name: "/bug",
         desc: "Report a bug, optionally with this session attached",
         hint: "",
@@ -218,14 +210,6 @@ pub const TABLE: &[SlashCmd] = &[
         arg_of: "",
     },
     SlashCmd {
-        name: "/models",
-        desc: "Choose the account API key for this session",
-        hint: "",
-        takes_args: false,
-        hidden: false,
-        arg_of: "",
-    },
-    SlashCmd {
         name: "/permissions",
         desc: "Show permission rules and mode",
         hint: "",
@@ -239,14 +223,6 @@ pub const TABLE: &[SlashCmd] = &[
         hint: "",
         takes_args: false,
         hidden: true,
-        arg_of: "",
-    },
-    SlashCmd {
-        name: "/recap",
-        desc: "Summarize this session in one line",
-        hint: "",
-        takes_args: false,
-        hidden: false,
         arg_of: "",
     },
     SlashCmd {
@@ -311,14 +287,6 @@ pub const TABLE: &[SlashCmd] = &[
         hint: "",
         takes_args: false,
         hidden: false,
-        arg_of: "",
-    },
-    SlashCmd {
-        name: "/tools",
-        desc: "List available tools",
-        hint: "",
-        takes_args: false,
-        hidden: true,
         arg_of: "",
     },
     SlashCmd {
