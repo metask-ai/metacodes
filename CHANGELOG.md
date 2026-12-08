@@ -10,24 +10,6 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
-### Changed
-
-- **`metacodes update` updates from CloudBase by default (#1182).** An install
-  record without `update_source`, as the CloudBase installer
-  (`https://metacode.metask-ai.com/metacodes/install.sh`) left it, now
-  updates from `https://metacode.metask-ai.com/metacodes`: `latest.txt` names
-  the latest version, and the release's SHA256SUMS and archives, `--version`
-  included, come from `https://downloads.metask-ai.com/metacodes/v<tag>/`.
-  `update --release-base https://metacode.metask-ai.com/metacodes` works too;
-  it used to fail with `NoLatestTag`, since CloudBase has no `/latest`
-  redirect. Any other base is asked for `latest.txt` first and read as a
-  GitHub-style releases page (`/latest`, `/download/<tag>/<asset>`) when it
-  has none. The installer now always writes `update_source`, the default
-  included, and records GitHub
-  (`https://github.com/metask-ai/metacodes/releases`) like any other base, so
-  an `install.sh` install keeps updating from GitHub
-  ([doc/UPDATE_DESIGN.md](doc/UPDATE_DESIGN.md) §14).
-
 ## 0.17.0 — 2026-12-07
 
 ### Added
