@@ -211,7 +211,10 @@ selection) remains available when selecting another install from the checkout.
 Both remove only a prefix holding this product's install record, never while a
 session runs from it, together with the launcher only when it is this install's
 own. `metacodes uninstall` stops this install's TinyKG service first, as
-`metacodes update` does. A state root inside the prefix goes with it when it is still the active
+`metacodes update` does, and removes only what the installer put there: the
+files `manifest.json` and an installed SDK manifest list, the install record,
+`.update/`, a state root inside the prefix and the folders that end up empty.
+Anything else is named and kept, and so is the prefix folder that holds it. A state root inside the prefix goes with it when it is still the active
 state root. An outside root such as `~/.metacodes` is kept. With an outside
 root, uninstall refuses to remove the prefix while its old `state` directory
 still has files. Move the old state outside the prefix before uninstalling. On

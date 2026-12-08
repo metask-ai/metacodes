@@ -863,7 +863,10 @@ the executable belongs to up to date from the source its install record names
   - A failure prints `{action: "refused", error}` instead.
 `metacodes uninstall` removes the install the executable belongs to and its own
 launcher, after refusing if another session still runs from that prefix; this
-install's TinyKG service is stopped first. A state root inside the prefix is
+install's TinyKG service is stopped first. It removes only the files the
+install's `manifest.json` (and an installed SDK's) lists, the install record,
+`.update/` and the folders that end up empty; anything else in the prefix is
+named and kept, with the prefix folder. A state root inside the prefix is
 removed with it; an outside state root is preserved. With an outside state
 root, it also refuses while the old `<prefix>/state` still has files; move that
 state elsewhere or delete it first. On Windows it refuses while its current

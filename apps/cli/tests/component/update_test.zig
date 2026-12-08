@@ -1128,6 +1128,66 @@ test "uninstall: refuses a running process or a missing install record without d
     try waitForProcesses(&env, 0);
 }
 
+test "uninstall: removes only what the installer put in the prefix and keeps the rest with the folder" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const staged = try env.stage(.{ .version = "1.0.0" });
+    const installed = try install.run(env.arena(), testing.io, staged.dir, .{ .prefix = env.prefix, .self_check = false }, &env.log.writer);
+    const a = env.arena();
+    const state_file = try std.fs.path.join(a, &.{ env.prefix, "state", "config.json" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = state_file, .data = "{}" });
+    const foreign_file = try std.fs.path.join(a, &.{ env.prefix, "Documents.txt" });
+    const foreign_dir_file = try std.fs.path.join(a, &.{ env.prefix, "Other App", "keep.txt" });
+    const beside_exe = try std.fs.path.join(a, &.{ env.prefix, "bin", "mine" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(foreign_dir_file).?);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = foreign_file, .data = "keep" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = foreign_dir_file, .data = "keep" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = beside_exe, .data = "keep" });
+    env.log.clearRetainingCapacity();
+    const outcome = try uninstall.run(a, testing.io, .{ .prefix = env.prefix, .executable = installed.executable }, &env.log.writer);
+    try testing.expect(outcome.removal == .removed);
+    for ([_][]const u8{ foreign_file, foreign_dir_file, beside_exe }) |path| {
+        try std.Io.Dir.cwd().access(testing.io, path, .{});
+        try testing.expect(std.mem.indexOf(u8, env.log.written(), std.fs.path.dirname(path).?) != null);
+    }
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), foreign_file) != null);
+    for ([_][]const []const u8{ &.{ "bin", EXE }, &.{"manifest.json"}, &.{ "etc", "metacodes", "install.json" }, &.{"vendor"}, &.{"share"}, &.{"etc"}, &.{"state"} }) |rel| {
+        var parts: std.ArrayList([]const u8) = .empty;
+        try parts.append(a, env.prefix);
+        try parts.appendSlice(a, rel);
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try std.fs.path.join(a, parts.items), .{}));
+    }
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), "kept the folder") != null);
+}
+
+test "uninstall: a launcher that cannot be removed leaves the install in place" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const staged = try env.stage(.{ .version = "1.0.0" });
+    const a = env.arena();
+    const link_dir = try std.fs.path.join(a, &.{ env.root, "link" });
+    const installed = try install.run(a, testing.io, staged.dir, .{ .prefix = env.prefix, .link_dir = link_dir, .self_check = false }, &env.log.writer);
+    const link_dir_z = try a.dupeZ(u8, link_dir);
+    try testing.expectEqual(@as(c_int, 0), platform.fs.chmod(link_dir_z.ptr, 0o555));
+    defer _ = platform.fs.chmod(link_dir_z.ptr, 0o755);
+    if (std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ link_dir, "probe" }), .data = "" })) {
+        return error.SkipZigTest;
+    } else |_| {}
+    try testing.expectError(error.AccessDenied, uninstall.run(a, testing.io, .{
+        .prefix = env.prefix,
+        .executable = installed.executable,
+        .launcher = installed.launcher,
+    }, &env.log.writer));
+    try std.Io.Dir.cwd().access(testing.io, installed.executable, .{});
+    try std.Io.Dir.cwd().access(testing.io, installed.launcher.?, .{});
+    try std.Io.Dir.cwd().access(testing.io, try std.fs.path.join(a, &.{ env.prefix, "etc", "metacodes", "install.json" }), .{});
+    try std.Io.Dir.cwd().access(testing.io, try std.fs.path.join(a, &.{ env.prefix, "vendor", "tinykg", TINYKGD }), .{});
+}
+
 test "uninstall: refuses a session but stops this install's TinyKG service itself" {
     var env: Env = undefined;
     try env.init();
