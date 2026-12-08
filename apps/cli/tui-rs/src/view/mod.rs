@@ -23,6 +23,9 @@ use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::text::Span;
+use std::ops::Range;
+
+use unicode_width::UnicodeWidthChar;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::Phase;
@@ -651,35 +654,125 @@ fn generating_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
 }
 
 pub fn thinking_rows(text: &str, width: usize) -> Vec<String> {
-    let mut rows = Vec::new();
-    for logical in text.split('\n') {
-        let trimmed = logical.trim();
-        if trimmed.is_empty() {
+    let lines: Vec<String> = text
+        .split('\n')
+        .map(|logical| {
+            let visible: String = logical.chars().filter(|c| !c.is_control()).collect();
+            visible.trim().to_string()
+        })
+        .filter(|logical| !logical.is_empty())
+        .collect();
+    let mut kept: Vec<String> = Vec::new();
+    for line in lines.iter().rev() {
+        let room = THINKING_ROWS - kept.len();
+        let rows = wrap_words(line, width, width);
+        if rows.len() <= room {
+            kept.extend(rows.into_iter().rev().map(|r| line[r].to_string()));
+            if kept.len() == THINKING_ROWS {
+                break;
+            }
             continue;
         }
-        let mut current = String::new();
-        let mut used = 0;
-        for ch in trimmed.chars() {
-            if ch.is_control() {
-                continue;
-            }
-            let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-            if used > 0 && used + w > width {
-                rows.push(std::mem::take(&mut current));
-                used = 0;
-                if ch == ' ' {
-                    continue;
-                }
-            }
-            current.push(ch);
-            used += w;
+        let start = rows[rows.len() - room].start;
+        let mut cut = cut_rows(line, start, width, room);
+        cut.extend(kept.into_iter().rev());
+        return cut;
+    }
+    kept.reverse();
+    kept
+}
+
+const CUT_MARK: &str = "…";
+
+fn cut_rows(line: &str, mut start: usize, width: usize, room: usize) -> Vec<String> {
+    let first = width.saturating_sub(CUT_MARK.width());
+    loop {
+        let rest = &line[start..];
+        let rows = wrap_words(rest, first, width);
+        if rows.len() > room {
+            start += rows[rows.len() - room].start;
+            continue;
         }
-        if !current.is_empty() {
-            rows.push(current);
+        let mut out: Vec<String> = rows.into_iter().map(|r| rest[r].to_string()).collect();
+        if let Some(head) = out.first_mut() {
+            head.insert_str(0, CUT_MARK);
+        }
+        return out;
+    }
+}
+
+struct Word {
+    span: Range<usize>,
+    width: usize,
+    gap: usize,
+}
+
+fn split_words(line: &str) -> Vec<Word> {
+    let mut words: Vec<Word> = Vec::new();
+    let mut open = false;
+    let mut gap = 0;
+    for (at, ch) in line.char_indices() {
+        let end = at + ch.len_utf8();
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if ch == ' ' {
+            open = false;
+            gap += w;
+            continue;
+        }
+        match words.last_mut() {
+            Some(word) if open && w < 2 => {
+                word.span.end = end;
+                word.width += w;
+            }
+            _ => {
+                words.push(Word {
+                    span: at..end,
+                    width: w,
+                    gap,
+                });
+                gap = 0;
+                open = w < 2;
+            }
         }
     }
-    let skip = rows.len().saturating_sub(THINKING_ROWS);
-    rows.split_off(skip)
+    words
+}
+
+fn wrap_words(line: &str, first: usize, rest: usize) -> Vec<Range<usize>> {
+    let mut rows: Vec<Range<usize>> = Vec::new();
+    let mut row: Option<(Range<usize>, usize)> = None;
+    for word in split_words(line) {
+        let limit = if rows.is_empty() { first } else { rest };
+        if let Some((span, used)) = row.as_mut()
+            && *used + word.gap + word.width <= limit
+        {
+            span.end = word.span.end;
+            *used += word.gap + word.width;
+            continue;
+        }
+        rows.extend(row.take().map(|(span, _)| span));
+        let limit = if rows.is_empty() { first } else { rest };
+        if word.width <= limit {
+            row = Some((word.span, word.width));
+            continue;
+        }
+        let mut start = word.span.start;
+        let mut used = 0;
+        for (at, ch) in line[word.span.clone()].char_indices() {
+            let at = word.span.start + at;
+            let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+            let limit = if rows.is_empty() { first } else { rest };
+            if used > 0 && used + w > limit {
+                rows.push(start..at);
+                start = at;
+                used = 0;
+            }
+            used += w;
+        }
+        row = Some((start..word.span.end, used));
+    }
+    rows.extend(row.map(|(span, _)| span));
+    rows
 }
 
 fn mode_title(mode: &str) -> &'static str {
@@ -754,4 +847,85 @@ pub fn footer_line(state: &UiState) -> Line<'static> {
     }
     spans.push(Span::styled(hint_shown, theme::dim()));
     Line::from(spans)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::thinking_rows;
+
+    #[test]
+    fn thinking_rows_wrap_at_spaces() {
+        assert_eq!(
+            thinking_rows("the same fixer handles", 14),
+            vec!["the same fixer", "handles"]
+        );
+        assert_eq!(thinking_rows("one two three", 8), vec!["one two", "three"]);
+    }
+
+    #[test]
+    fn thinking_rows_break_a_word_wider_than_the_row() {
+        assert_eq!(
+            thinking_rows("supercalifragilistic b", 8),
+            vec!["supercal", "ifragili", "stic b"]
+        );
+        assert_eq!(
+            thinking_rows("go abcdefghij", 5),
+            vec!["go", "abcde", "fghij"]
+        );
+    }
+
+    #[test]
+    fn thinking_rows_break_cjk_between_characters_by_display_width() {
+        assert_eq!(
+            thinking_rows("你好世界今天", 5),
+            vec!["你好", "世界", "今天"]
+        );
+        assert_eq!(thinking_rows("abc你好", 4), vec!["abc", "你好"]);
+        assert_eq!(thinking_rows("see 你好世界", 8), vec!["see 你好", "世界"]);
+    }
+
+    #[test]
+    fn thinking_rows_mark_a_tail_cut_inside_a_logical_line() {
+        assert_eq!(
+            thinking_rows("the same fixer handles two", 10),
+            vec!["…fixer", "handles", "two"]
+        );
+        assert_eq!(
+            thinking_rows("你好世界今天好", 5),
+            vec!["…世界", "今天", "好"]
+        );
+        let text = "Now I see the same fixer handles two overlapping issues at once";
+        let rows = thinking_rows(text, 20);
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].starts_with('…'), "{rows:?}");
+        let words: Vec<&str> = text.split(' ').collect();
+        for row in &rows {
+            assert!(
+                unicode_width::UnicodeWidthStr::width(row.as_str()) <= 20,
+                "{rows:?}"
+            );
+            for word in row.trim_start_matches('…').split(' ') {
+                assert!(words.contains(&word), "{word:?} in {rows:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn thinking_rows_leave_a_tail_that_starts_a_logical_line_unmarked() {
+        assert_eq!(
+            thinking_rows("first line\nsecond\nthird\nfourth", 20),
+            vec!["second", "third", "fourth"]
+        );
+        assert_eq!(
+            thinking_rows("dropped\nthe same\nfixer handles", 8),
+            vec!["the same", "fixer", "handles"]
+        );
+    }
+
+    #[test]
+    fn thinking_rows_skip_blank_lines_and_control_characters() {
+        assert_eq!(thinking_rows("a\n\nb\n  \nc\nd\n", 10), vec!["b", "c", "d"]);
+        assert_eq!(thinking_rows("ab\x1bcd\n\x07\n", 4), vec!["abcd"]);
+        assert!(thinking_rows("\n \n\t\n", 8).is_empty());
+    }
 }
