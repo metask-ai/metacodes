@@ -801,6 +801,9 @@ impl RealKernel {
             problems: super::ConfigProblems::default(),
             start_input: None,
         };
+        if let Some(query) = kernel.config.resume_session_id.take() {
+            kernel.config.resume_session_id = Some(kernel.stored_session(&query)?);
+        }
         if let Some(input) = kernel.config.startup.take() {
             kernel.start_input = Some(input.clone());
             let chosen =
@@ -2421,6 +2424,23 @@ impl RealKernel {
         };
         check(status, &error)?;
         Ok(buffer_text(&out))
+    }
+
+    fn stored_session(&mut self, query: &str) -> Result<String, KernelError> {
+        let listing = match self.dispatch_call(&super::Call::ListSessions)? {
+            super::Reply::Json(json) => json,
+            _ => String::new(),
+        };
+        let list = crate::app::sessions::parse(&listing).unwrap_or_default();
+        crate::app::sessions::named(&list, query)
+            .map(|entry| entry.session_id.clone())
+            .ok_or_else(|| KernelError {
+                status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
+                detail: format!(
+                    "no session matching '{query}' in {} (/resume lists them)",
+                    self.config.workspace_root.display()
+                ),
+            })
     }
 
     fn missing(slot: &str) -> KernelError {

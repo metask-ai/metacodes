@@ -2,6 +2,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const platform = @import("platform");
 
+extern "kernel32" fn GetConsoleOutputCP() callconv(.winapi) c_uint;
+
 const zig_interface = if (builtin.os.tag == .windows) "metacodes.exe" else "metacodes";
 
 pub fn main(init: std.process.Init) !u8 {
@@ -15,6 +17,7 @@ pub fn main(init: std.process.Init) !u8 {
     const env = init.environ_map;
     var line: std.ArrayList(u8) = .empty;
     try line.print(arena, "invoked={s} tui={s}", .{ env.get("METACODES_INVOKED_COMMAND") orelse "-", env.get("METACODES_TUI") orelse "-" });
+    if (builtin.os.tag == .windows and env.get("METACODES_TUI_STUB_CP") != null) try line.print(arena, " cp={d}", .{GetConsoleOutputCP()});
     for (args.items) |arg| try line.print(arena, " [{s}]", .{arg});
     try line.append(arena, '\n');
     if (env.get("METACODES_TUI_STUB_LOG")) |log_path| {

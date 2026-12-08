@@ -42,10 +42,16 @@ pub fn find<'a>(list: &'a [SessionEntry], arg: &str) -> Option<&'a SessionEntry>
     {
         return Some(&list[n - 1]);
     }
-    list.iter().find(|e| e.session_id == arg).or_else(|| {
-        list.iter()
-            .find(|e| !arg.is_empty() && e.session_id.starts_with(arg))
-    })
+    named(list, arg)
+}
+
+pub fn named<'a>(list: &'a [SessionEntry], id_or_prefix: &str) -> Option<&'a SessionEntry> {
+    list.iter()
+        .find(|e| e.session_id == id_or_prefix)
+        .or_else(|| {
+            list.iter()
+                .find(|e| !id_or_prefix.is_empty() && e.session_id.starts_with(id_or_prefix))
+        })
 }
 
 fn say(state: &mut UiState, text: &str) -> Vec<Effect> {

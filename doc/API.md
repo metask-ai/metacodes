@@ -876,8 +876,13 @@ was scheduled, 1 means refusal or failure, and 2 means a usage error.
 - **Terminal interface:** an interactive start hands the terminal to
   `metacodes-tui` when that executable sits beside `metacodes`, with the
   same arguments and the command name in `METACODES_INVOKED_COMMAND`.
-  `--zig-tui` (any position) or `METACODES_TUI=zig` keeps the built-in
-  interface. An argument `metacodes-tui` does not take (`--harnessmm`,
+  `--zig-tui` (any position), `METACODES_TUI=zig` or a key passed on
+  `METACODES_API_KEY_FD` (which only the built-in interface reads) keeps the
+  built-in interface. On Windows `metacodes` gives the console its code page
+  back before the hand-over. `metacodes-tui --resume <id>` takes an id or id
+  prefix of a stored session of the working directory, by the rule
+  `metacodes --resume` uses, and stops with `error: no session matching
+  '<id>' in <dir> (/resume lists them)` when none matches. An argument `metacodes-tui` does not take (`--harnessmm`,
   `--rsi`, `--lsp`, `--plugin-dir`, `--verifier`, ...) hands the session
   back: it prints `note: metacodes-tui does not take '<argument>'; using the
   built-in interface` and starts the `metacodes` beside it with the same

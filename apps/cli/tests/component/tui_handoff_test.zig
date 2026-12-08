@@ -9,6 +9,7 @@ const TUI = if (is_windows) "metacodes-tui.exe" else "metacodes-tui";
 const UNKNOWN_PROVIDER = "error: unknown provider 'nobody'; run with a registered provider id or alias\n";
 
 const Tui = enum { stub, unrunnable };
+const Console = enum { no_console, this_console };
 
 const Run = struct {
     code: u8,
@@ -50,6 +51,10 @@ const Install = struct {
     }
 
     fn run(self: *Install, env: []const [2][]const u8, args: []const []const u8) !Run {
+        return self.runIn(.no_console, env, args);
+    }
+
+    fn runIn(self: *Install, console: Console, env: []const [2][]const u8, args: []const []const u8) !Run {
         const a = self.arena_state.allocator();
         var map: std.process.Environ.Map = .init(a);
         for ([_][]const u8{ "PATH", "SystemRoot", "SYSTEMROOT", "TEMP", "TMP" }) |name| {
@@ -72,6 +77,7 @@ const Install = struct {
             .environ_map = &map,
             .cwd = .{ .path = self.root },
             .timeout = .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } },
+            .create_no_window = console == .no_console,
         });
         const code: u8 = switch (result.term) {
             .exited => |code| code,
@@ -138,4 +144,36 @@ test "a TUI that cannot start leaves the session in the built-in interface" {
     try testing.expectEqual(@as(u8, 2), out.code);
     try testing.expect(std.mem.startsWith(u8, out.stderr, "warning: cannot start "));
     try testing.expect(std.mem.indexOf(u8, out.stderr, "; using the built-in interface\n" ++ UNKNOWN_PROVIDER) != null);
+}
+
+test "a key passed on METACODES_API_KEY_FD keeps the session in the built-in interface, which reads it" {
+    var install: Install = undefined;
+    try install.init(.stub);
+    defer install.deinit();
+    const out = try install.run(&.{ .{ "METACODES_TUI_STUB_EXIT", "7" }, .{ "METACODES_API_KEY_FD", "3" } }, &.{ "--provider", "nobody" });
+    errdefer std.debug.print("exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ out.code, out.stdout, out.stderr });
+    try testing.expectEqual(@as(u8, 2), out.code);
+    try testing.expectEqualStrings(UNKNOWN_PROVIDER, out.stderr);
+    try testing.expectEqualStrings("", install.handedOver());
+}
+
+extern "kernel32" fn GetConsoleOutputCP() callconv(.winapi) c_uint;
+extern "kernel32" fn SetConsoleOutputCP(code_page: c_uint) callconv(.winapi) c_int;
+
+test "the TUI gets the console with the code page the user had, and it is still that code page afterwards" {
+    if (!is_windows) return error.SkipZigTest;
+    var console = try @import("platform").test_support.PrivateConsole.begin();
+    defer console.end();
+    const users = 850;
+    try testing.expect(SetConsoleOutputCP(users) != 0);
+    var install: Install = undefined;
+    try install.init(.stub);
+    defer install.deinit();
+    const out = try install.runIn(.this_console, &.{ .{ "METACODES_TUI_STUB_EXIT", "7" }, .{ "METACODES_TUI_STUB_CP", "1" } }, &.{"--harnessmm"});
+    errdefer std.debug.print("exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ out.code, out.stdout, out.stderr });
+    try testing.expectEqual(@as(u8, 7), out.code);
+    const a = install.arena_state.allocator();
+    const want = try std.fmt.allocPrint(a, "invoked=metacodes tui=- cp={d} [--state-dir] [{s}] [--harnessmm]\n", .{ users, install.statePath() });
+    try testing.expectEqualStrings(want, install.handedOver());
+    try testing.expectEqual(@as(c_uint, users), GetConsoleOutputCP());
 }
