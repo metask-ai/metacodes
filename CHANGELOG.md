@@ -10,19 +10,6 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
-### Fixed
-
-- **A compaction for a smaller model's window is no longer dropped when the
-  Run that tried it stops.** After `set_model` or `set_route` moves to a model
-  with a smaller window, the next Run compacts with the previous model. The
-  Session dropped that step, and the previous route and credential with it,
-  after every Run, so a Run whose compaction was aborted, refused by the request
-  gate or the durable owner, or ended in an API error left every later Run to
-  compact with the smaller model. The step now stays until a Run's compaction
-  with the previous model compacts, saves too little to apply or is not
-  needed. The CLI, which kept the step even after it had compacted, now drops
-  it at the same point (#1234).
-
 ## 0.17.0 — 2026-12-07
 
 ### Added
