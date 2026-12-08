@@ -37,6 +37,7 @@ use crossterm::event::KeyModifiers;
 use crate::commands;
 use crate::composer::Composer;
 use crate::composer::ComposerAction;
+use crate::composer::Flushed;
 use crate::composer::complete;
 use crate::composer::paste;
 use crate::kernel::CoreEvent;
@@ -729,7 +730,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                     Some(root) if paste::is_large(&text) => paste::store(root, &text),
                     _ => None,
                 };
-                state.composer.handle_paste(stored.unwrap_or(text));
+                state.composer.handle_paste(stored.unwrap_or(text), now);
                 state.menu_sel = 0;
             }
             vec![Effect::Redraw]
@@ -772,8 +773,10 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 state.cron_checked = Some(now);
                 fx.push(Effect::TakeDue);
             }
-            if state.composer.flush_paste_burst_if_due(now) {
-                fx.push(Effect::Redraw);
+            match state.composer.flush_paste_burst_if_due(now) {
+                Flushed::Idle => {}
+                Flushed::Changed => fx.push(Effect::Redraw),
+                Flushed::Submitted(text) => fx.extend(submit_composed(state, text)),
             }
             if let Some(p) = state.press
                 && !state.press_active(p.kind)
@@ -2385,17 +2388,19 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
         state.paste_hint = true;
     }
     match action {
-        ComposerAction::Submitted(text) => {
-            state.history_pos = None;
-            let text = if std::mem::take(&mut state.shell_mode) {
-                format!("!{text}")
-            } else {
-                text
-            };
-            submit(state, text)
-        }
+        ComposerAction::Submitted(text) => submit_composed(state, text),
         ComposerAction::None => vec![Effect::Redraw],
     }
+}
+
+fn submit_composed(state: &mut UiState, text: String) -> Vec<Effect> {
+    state.history_pos = None;
+    let text = if std::mem::take(&mut state.shell_mode) {
+        format!("!{text}")
+    } else {
+        text
+    };
+    submit(state, text)
 }
 
 impl UiState {

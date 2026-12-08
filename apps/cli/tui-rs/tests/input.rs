@@ -942,3 +942,44 @@ fn an_enter_typed_after_a_pause_still_submits() {
     );
     assert_eq!(d.state.composer.text(), "");
 }
+
+#[test]
+fn an_input_method_commit_then_enter_a_millisecond_later_submits() {
+    let mut d = driver("");
+    console_records(&mut d, "你", std::time::Duration::from_micros(100));
+    d.state.clock += std::time::Duration::from_millis(1);
+    console_records(&mut d, "\r", std::time::Duration::from_micros(100));
+    assert!(texts(&d, CellKind::User).is_empty());
+    assert!(d.state.composer.burst_pending());
+    settle_burst(&mut d);
+    assert_eq!(texts(&d, CellKind::User), vec!["你".to_string()]);
+    assert_eq!(d.kernel.inputs, vec!["你".to_string()]);
+    assert_eq!(d.state.composer.text(), "");
+    assert!(!d.state.composer.burst_pending());
+}
+
+#[test]
+fn a_single_line_paste_ending_in_a_newline_submits_once_like_the_zig_repl() {
+    let mut d = driver("");
+    console_records(
+        &mut d,
+        "hello world\r",
+        std::time::Duration::from_micros(100),
+    );
+    assert!(texts(&d, CellKind::User).is_empty());
+    settle_burst(&mut d);
+    assert_eq!(texts(&d, CellKind::User), vec!["hello world".to_string()]);
+    assert_eq!(d.state.composer.text(), "");
+}
+
+#[test]
+fn a_held_enter_followed_by_typing_after_the_interval_submits_first() {
+    let mut d = driver("");
+    console_records(&mut d, "你好", std::time::Duration::from_micros(100));
+    console_records(&mut d, "\r", std::time::Duration::from_micros(100));
+    d.state.clock += std::time::Duration::from_millis(100);
+    console_records(&mut d, "x", std::time::Duration::from_micros(100));
+    assert_eq!(texts(&d, CellKind::User), vec!["你好".to_string()]);
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "x");
+}
