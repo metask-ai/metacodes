@@ -21,11 +21,11 @@ status, compatibility boundaries, and entry points are defined by
   a fresh install, and a rerun over an install whose record still names the
   old default `<prefix>/state`, record `~/.metacodes`
   (`.metacodes` under `%HOME%`, else `%USERPROFILE%`, on Windows) as the
-  state root, shared with MetaWork. Nothing is copied or merged: `config.json`, the sign-in
+  state root. Nothing is copied or merged: `config.json`, the sign-in
   (`auth.json`, `oauth/`), `.env`, sessions, the TinyKG memory store and
   `models.toml` stay in `<prefix>/state`, so after the rerun metacodes may
   look signed out and `--resume` cannot find the old sessions, and an
-  existing `~/.metacodes` (MetaWork's, or an older development build's) is
+  existing `~/.metacodes` (for example an older development build's) is
   used as it is. `metacodes --state-dir ~/.local/opt/metacodes/state`
   (`%LOCALAPPDATA%\Programs\metacodes\state` on Windows; the flag before
   any other argument) reopens the old root, for example with
