@@ -51,7 +51,7 @@ pub struct RunOptions {
 }
 
 enum Incoming {
-    Term(crossterm::event::Event),
+    Term(crossterm::event::Event, Instant),
     Kernel(KernelMsg),
     Advance,
     InputClosed,
@@ -260,21 +260,21 @@ where
             let mut closed = false;
             while !batch.is_empty() {
                 for incoming in std::mem::take(&mut batch) {
-                    let event = match incoming {
-                        Incoming::Term(ev) => translate(ev),
-                        Incoming::Kernel(msg) => Some(Event::Kernel(msg)),
+                    let (event, at) = match incoming {
+                        Incoming::Term(ev, read_at) => (translate(ev), Some(read_at)),
+                        Incoming::Kernel(msg) => (Some(Event::Kernel(msg)), None),
                         Incoming::Advance => {
                             kernel.debug_advance();
                             pending.dirty = true;
-                            None
+                            (None, None)
                         }
                         Incoming::InputClosed | Incoming::Ending => {
                             closed = true;
-                            None
+                            (None, None)
                         }
                     };
                     if let Some(event) = event {
-                        let fx = dispatch(&mut state, event, Instant::now());
+                        let fx = dispatch(&mut state, event, at.unwrap_or_else(Instant::now));
                         apply_all(&mut state, fx, &mut kernel, &mut pending);
                     }
                     if pending.quit {
@@ -942,7 +942,7 @@ fn translate(ev: crossterm::event::Event) -> Option<Event> {
 
 fn spawn_input_thread(tx: mpsc::Sender<Incoming>, held: Vec<crossterm::event::Event>) {
     crate::term::input::spawn(held, move |read| match read {
-        crate::term::input::Read::Event(ev) => tx.send(Incoming::Term(ev)).is_ok(),
+        crate::term::input::Read::Event(ev) => tx.send(Incoming::Term(ev, Instant::now())).is_ok(),
         crate::term::input::Read::Closed => {
             let _ = tx.send(Incoming::InputClosed);
             false

@@ -5,6 +5,7 @@ use std::path::Path;
 use common::Driver;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
+use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
 use metacodes_tui::app::Event;
 use metacodes_tui::commands::closest_command;
@@ -862,4 +863,82 @@ fn a_line_is_a_command_only_where_zig_takes_it_as_one_and_is_sent_whole_otherwis
             d.kernel.inputs
         );
     }
+}
+
+fn console_records(d: &mut Driver, text: &str, gap: std::time::Duration) {
+    for ch in text.chars() {
+        let (code, modifiers) = match ch {
+            '\r' => (KeyCode::Enter, KeyModifiers::NONE),
+            c if c.is_ascii_uppercase() => (KeyCode::Char(c), KeyModifiers::SHIFT),
+            c => (KeyCode::Char(c), KeyModifiers::NONE),
+        };
+        for kind in [KeyEventKind::Press, KeyEventKind::Release] {
+            d.event(Event::Key(KeyEvent::new_with_kind(code, modifiers, kind)));
+            d.state.clock += gap;
+        }
+    }
+}
+
+fn settle_burst(d: &mut Driver) {
+    d.state.clock += std::time::Duration::from_millis(200);
+    d.event(Event::Tick);
+}
+
+#[test]
+fn a_windows_terminal_paste_of_cjk_lines_fills_the_composer_and_submits_nothing() {
+    let mut d = driver("");
+    console_records(
+        &mut d,
+        "第一行\r第二行\r",
+        std::time::Duration::from_micros(100),
+    );
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "第一行\n第二行\n");
+    assert!(texts(&d, CellKind::User).is_empty());
+    assert!(d.kernel.inputs.is_empty());
+
+    d.event(key(KeyCode::Enter));
+    assert_eq!(
+        texts(&d, CellKind::User),
+        vec!["第一行\n第二行\n".to_string()]
+    );
+}
+
+#[test]
+fn a_conhost_paste_delivered_in_chunks_keeps_every_line_in_the_draft() {
+    let mut d = driver("");
+    for chunk in ["第一", "行\r第", "二行\rok\ra\rb"] {
+        console_records(&mut d, chunk, std::time::Duration::from_micros(50));
+        d.state.clock += std::time::Duration::from_millis(3);
+    }
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "第一行\n第二行\nok\na\nb");
+    assert!(texts(&d, CellKind::User).is_empty());
+    assert!(d.kernel.inputs.is_empty());
+}
+
+#[test]
+fn single_character_lines_pasted_as_key_events_keep_their_order() {
+    let mut d = driver("");
+    console_records(&mut d, "a\rb\rc", std::time::Duration::from_micros(100));
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "a\nb\nc");
+    assert!(texts(&d, CellKind::User).is_empty());
+}
+
+#[test]
+fn an_enter_typed_after_a_pause_still_submits() {
+    let mut d = driver("");
+    console_records(&mut d, "你好", std::time::Duration::from_micros(100));
+    settle_burst(&mut d);
+    console_records(&mut d, "\r", std::time::Duration::from_micros(100));
+    assert_eq!(texts(&d, CellKind::User), vec!["你好".to_string()]);
+
+    typed(&mut d, "ls");
+    console_records(&mut d, "\r", std::time::Duration::from_micros(100));
+    assert_eq!(
+        texts(&d, CellKind::User),
+        vec!["你好".to_string(), "ls".to_string()]
+    );
+    assert_eq!(d.state.composer.text(), "");
 }

@@ -327,6 +327,10 @@ impl PasteBurst {
     /// false otherwise.
     pub fn append_newline_if_active(&mut self, now: Instant) -> bool {
         if self.is_active() {
+            if let Some((held, _)) = self.pending_first_char.take() {
+                self.buffer.push(held);
+                self.active = true;
+            }
             self.buffer.push('\n');
             self.burst_window_until = Some(now + PASTE_ENTER_SUPPRESS_WINDOW);
             true
@@ -338,7 +342,10 @@ impl PasteBurst {
     /// Decide if Enter should insert a newline (burst context) vs submit.
     pub fn newline_should_insert_instead_of_submit(&self, now: Instant) -> bool {
         let in_burst_window = self.burst_window_until.is_some_and(|until| now <= until);
-        self.is_active() || in_burst_window
+        let in_char_stream = self
+            .last_plain_char_time
+            .is_some_and(|at| now.saturating_duration_since(at) <= PASTE_BURST_CHAR_INTERVAL);
+        self.is_active() || in_burst_window || in_char_stream
     }
 
     /// Keep the burst window alive.
