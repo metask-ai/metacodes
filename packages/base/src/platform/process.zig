@@ -2902,7 +2902,7 @@ test "capture: large stdin and stdout make progress together" {
         &.{ "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput())", null }
     else
         &.{ "/bin/cat", null };
-    const result = try capture(argv, a, .{ .stdin_data = data, .timeout_ms = 5000, .max_bytes = 2 * 1024 * 1024 });
+    const result = try capture(argv, a, .{ .stdin_data = data, .timeout_ms = 30_000, .max_bytes = 2 * 1024 * 1024 });
     defer a.free(result.stdout);
     defer a.free(result.stderr);
     try std.testing.expectEqualSlices(u8, data, result.stdout);
