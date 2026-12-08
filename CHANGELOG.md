@@ -10,17 +10,6 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
-### Fixed
-
-- **A child process gets its whole grace period after TERM (#1029).**
-  Stopping a hook, tool, background job, teammate, MCP or LSP server sends
-  TERM, waits 50 or 200 ms and then sends KILL. A signal that reached the
-  waiting thread (SIGPIPE, SIGIO, the REPL's SIGWINCH) ended the wait early,
-  so KILL followed TERM at once and the child could not finish writing its
-  log, flushing state or removing a lock file. The wait now resumes after a
-  signal, and `util.time.sleepMs` does the same, as `platform.sync.sleepMs`
-  already did.
-
 ## 0.17.0 — 2026-12-07
 
 ### Added
