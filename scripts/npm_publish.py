@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import shutil
@@ -21,6 +22,7 @@ import agentcore_contract as contract  # noqa: E402  (same directory, stdlib onl
 from release_common import CutError  # noqa: E402  (same directory, stdlib only)
 
 SCOPE = "@metask-labs"
+GITHUB_REPOSITORY = "metask-ai/metacodes"
 REPOSITORY = {"type": "git", "url": "git+https://github.com/metask-ai/metacodes.git"}
 HOMEPAGE = "https://github.com/metask-ai/metacodes"
 AUTHOR = "Metask Lab"
@@ -365,10 +367,10 @@ def dist_tag(version: str) -> str:
     return "latest" if STABLE_VERSION.match(version) else "next"
 
 
-def publish(directory: Path, dry_run: bool, runner: Runner = run) -> List[str]:
+def publish(directory: Path, dry_run: bool, runner: Runner = run, manual: bool = False, attached: Runner = run_attached) -> List[str]:
     plan = read_plan(directory)
     if not dry_run:
-        if npm_version(runner) < MINIMUM_NPM:
+        if not manual and npm_version(runner) < MINIMUM_NPM:
             raise NpmError(f"trusted publishing needs npm {'.'.join(map(str, MINIMUM_NPM))} or newer")
         unstable = [f"{entry['name']}@{entry['version']}" for entry in plan if not STABLE_VERSION.match(entry["version"])]
         if unstable:
@@ -380,12 +382,47 @@ def publish(directory: Path, dry_run: bool, runner: Runner = run) -> List[str]:
             done.append(f"{spec} already published")
             continue
         argv = [npm(), "publish", str((directory / entry["file"]).resolve()), "--access", "public", "--tag", dist_tag(entry["version"])]
-        argv.append("--dry-run" if dry_run else "--provenance")
-        result = runner(argv, None)
+        if dry_run:
+            argv.append("--dry-run")
+        elif not manual:
+            argv.append("--provenance")
+        result = (attached if manual and not dry_run else runner)(argv, None)
         if result.returncode != 0:
-            raise NpmError(f"npm publish {spec} failed: {result.stderr.strip()}")
+            raise NpmError(f"npm publish {spec} failed: {(result.stderr or '').strip()}")
         done.append(f"{spec} {'checked' if dry_run else 'published'}")
     return done
+
+
+def release_patterns(tag: str) -> List[str]:
+    if tag.startswith("agentcore-v"):
+        names = [f"metacodes-node-*-{target}.tgz" for target in AGENTCORE.targets]
+    else:
+        names = [f"metacodes-[0-9]*-{target}{'.zip' if target.endswith('windows-gnu') else '.tar.gz'}" for target in METACODES.targets]
+    return [pattern for name in names for pattern in (name, name + ".sha256")]
+
+
+def verify_checksums(dist: Path) -> List[str]:
+    checked = []
+    for sidecar in sorted(dist.glob("*.sha256")):
+        target = dist / sidecar.name[: -len(".sha256")]
+        if not target.is_file():
+            continue
+        expected = sidecar.read_text(encoding="utf-8").split()[0]
+        if hashlib.sha256(target.read_bytes()).hexdigest() != expected:
+            raise NpmError(f"{target.name} does not match {sidecar.name}")
+        checked.append(f"{target.name} sha256 ok")
+    return checked
+
+
+def fetch(tags: Sequence[str], dist: Path, attached: Runner = run_attached) -> List[str]:
+    dist.mkdir(parents=True, exist_ok=True)
+    for tag in tags:
+        argv = [shutil.which("gh") or "gh", "release", "download", tag, "-R", GITHUB_REPOSITORY, "-D", str(dist), "--skip-existing"]
+        for pattern in release_patterns(tag):
+            argv += ["-p", pattern]
+        if attached(argv, None).returncode != 0:
+            raise NpmError(f"gh release download {tag} failed")
+    return verify_checksums(dist)
 
 
 def deprecated(name: str, version: str, runner: Runner = run) -> bool:
@@ -437,6 +474,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     publish_parser = commands.add_parser("publish")
     publish_parser.add_argument("--packages", type=Path, required=True)
     publish_parser.add_argument("--dry-run", action="store_true")
+    publish_parser.add_argument("--manual", action="store_true")
+    fetch_parser = commands.add_parser("fetch")
+    fetch_parser.add_argument("--tag", action="append", required=True)
+    fetch_parser.add_argument("--dist", type=Path, required=True)
     commands.add_parser("bootstrap")
     commands.add_parser("names")
     args = parser.parse_args(argv)
@@ -445,7 +486,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.command == "stage":
             lines = [f"{entry['name']}@{entry['version']} {entry['file']}" for entry in pack(stage(args.dist, args.work, root, ("agentcore", "metacodes") if args.product == "all" else (args.product,)), args.out)]
         elif args.command == "publish":
-            lines = publish(args.packages, args.dry_run)
+            lines = publish(args.packages, args.dry_run, manual=args.manual)
+        elif args.command == "fetch":
+            lines = fetch(args.tag, args.dist)
         elif args.command == "bootstrap":
             lines = bootstrap()
         else:

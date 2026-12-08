@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -270,6 +271,38 @@ class NpmPublishTest(unittest.TestCase):
             npm.publish(self.plan("1.2.4-dev"), dry_run=False, runner=Registry())
         with self.assertRaisesRegex(npm.NpmError, "11.5.1"):
             npm.publish(self.plan(), dry_run=False, runner=Registry(npm_version="10.9.2"))
+
+    def test_manual_publish_runs_npm_attached_without_provenance(self):
+        registry = Registry(published=[f"@metask-labs/agentcore-darwin-arm64@{AGENTCORE_VERSION}"], npm_version="9.0.0")
+        attached = Registry()
+        lines = npm.publish(self.plan(), dry_run=False, runner=registry, manual=True, attached=attached)
+        self.assertIn(f"@metask-labs/agentcore-darwin-arm64@{AGENTCORE_VERSION} already published", lines)
+        self.assertEqual([call for call in registry.calls if call[0] == "publish"], [])
+        publishes = [call for call in attached.calls if call[0] == "publish"]
+        self.assertEqual(len(publishes), len(npm.all_package_names()) - 1)
+        self.assertFalse(any("--provenance" in call for call in publishes))
+        with self.assertRaisesRegex(npm.NpmError, "only X.Y.Z"):
+            npm.publish(self.plan("1.2.4-dev"), dry_run=False, runner=Registry(), manual=True, attached=Registry())
+
+    def test_fetch_downloads_each_tags_archives_and_checks_their_sums(self):
+        calls = []
+
+        def gh(argv, cwd=None):
+            calls.append(list(argv))
+            (self.dist / "metacodes-node-1.0.0-x86_64-windows-gnu.tgz").write_bytes(b"node")
+            digest = hashlib.sha256(b"node").hexdigest()
+            (self.dist / "metacodes-node-1.0.0-x86_64-windows-gnu.tgz.sha256").write_text(f"{digest}  metacodes-node-1.0.0-x86_64-windows-gnu.tgz\n")
+            return subprocess.CompletedProcess(argv, 0, None, None)
+
+        lines = npm.fetch(["agentcore-v1.0.0", "0.9.0"], self.dist, attached=gh)
+        self.assertEqual(lines, ["metacodes-node-1.0.0-x86_64-windows-gnu.tgz sha256 ok"])
+        self.assertEqual([call[3] for call in calls], ["agentcore-v1.0.0", "0.9.0"])
+        self.assertIn("metacodes-node-*-x86_64-windows-gnu.tgz", calls[0])
+        self.assertIn("metacodes-[0-9]*-x86_64-windows-gnu.zip", calls[1])
+        self.assertNotIn("metacodes-[0-9]*-x86_64-linux-gnu-debug.tar.gz", calls[1])
+        (self.dist / "metacodes-node-1.0.0-x86_64-windows-gnu.tgz").write_bytes(b"tampered")
+        with self.assertRaisesRegex(npm.NpmError, "does not match"):
+            npm.verify_checksums(self.dist)
 
     def test_dry_run_checks_every_package_without_the_registry(self):
         registry = Registry(npm_version="9.0.0")

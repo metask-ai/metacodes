@@ -544,6 +544,22 @@ Each package's Trusted Publisher is then GitHub Actions with organization
 `metask-ai`, repository `metacodes`, workflow `release.yml` and environment
 `npm`.
 
+A maintainer can publish a release's packages from their own machine when the
+workflow cannot, for example a release cut before its npm step worked.
+`npm_publish.py fetch` downloads the release's archives with `gh` and checks
+each against its `.sha256`; `stage` and `publish --manual` then pack them and
+publish with the maintainer's `npm login` (npm asks for its two-factor
+confirmation on each package). A manual publish carries no provenance and,
+like the workflow, skips what the registry already has:
+
+```sh
+python3 scripts/npm_publish.py fetch --tag agentcore-vX.Y.Z --dist /tmp/npm-dist
+python3 scripts/npm_publish.py stage --product agentcore --dist /tmp/npm-dist --work /tmp/npm-work --out /tmp/npm-out
+python3 scripts/npm_publish.py publish --packages /tmp/npm-out --manual
+```
+
+For the CLI, `--tag X.Y.Z` and `--product metacodes`.
+
 ### Stage D — reopen development (`scripts/release_cut.py --reopen`)
 
 For the same recursion-guard reason as stage A, the reopen PR is opened by the
