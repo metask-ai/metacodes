@@ -457,7 +457,30 @@ second time against the shared library through `dlopen`/`LoadLibraryEx`, with
 no AgentCore link input, from discovery through a complete Run.
 `agentcore:consumer` additionally runs the resulting programs, while
 `agentcore:gate` combines that native consumer check with the ABI test suite
-and runs the Rust ABI link probe plus crate unit tests. macOS bundles are
+and runs the Rust ABI link probe plus crate unit tests. Every process the gate
+runs (its test binaries, the tools it builds and runs, its staging and repack
+scripts, its nested `zig build`s and Cargo) gets a fresh `HOME` of its own
+in the local Zig cache (`.zig-cache/agentcore-home/<step>`, never the install
+prefix, so a release layout stays exact), with `XDG_CONFIG_HOME`,
+`XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` inside it and
+`CODEX_HOME` and `METACODES_HOME` unset, so a developer's
+`~/.codex/config.toml`, `~/.claude.json` or state root cannot change what the
+gate observes (#1229). The Cargo steps get the developer's toolchain as an
+explicit `CARGO_HOME` and `RUSTUP_HOME`: the value set in the environment, or
+`.cargo` and `.rustup` under the real `HOME`, or under the account's home
+directory when `HOME` is unset too; with none of them the Cargo steps fail and
+say so. A staging step whose output the build caches (QuickJS, TinyKG) runs
+with only `PATH`, the Windows system variables and the locale from the build
+environment, plus its own `HOME`, XDG directories and temporary directory:
+the cache key of a run step holds its whole environment, so an unrelated
+variable would otherwise change the staged tree's path and with it the bytes
+of the release binaries compiled from it. The Zig compiler that the build
+runner itself invokes is not one of these processes. When the build is configured, every run step the gate depends
+on is checked, including the steps a compilation only reaches through its
+module graph (generated C sources and include directories, such as the staged
+QuickJS tree), and a step without such a `HOME`, or a Cargo step without an
+explicit toolchain, or a step with a cached output that keeps any other
+variable, fails `agentcore:gate` with its name. macOS bundles are
 repacked from their object members with Apple `ar`/`libtool` before manifest
 hashing; this preserves bundled `compiler_rt` while satisfying Apple `ld`'s
 8-byte Mach-O archive-member alignment. A non-macOS build host therefore fails
