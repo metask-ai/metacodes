@@ -1,4 +1,3 @@
-use std::fmt;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
@@ -41,7 +40,7 @@ pub fn mode(mode: Option<u32>) -> String {
     }
 }
 
-fn line(elapsed: Duration, pid: u32, thread: &str, what: fmt::Arguments) -> String {
+fn line(elapsed: Duration, pid: u32, thread: &str, what: &str) -> String {
     format!(
         "{}.{:03} pid={pid} thread={thread} {what}\n",
         elapsed.as_secs(),
@@ -54,7 +53,7 @@ fn append(path: &Path, text: &str) -> std::io::Result<()> {
     file.write_all(text.as_bytes())
 }
 
-pub fn record(what: fmt::Arguments) {
+pub fn record(what: impl FnOnce() -> String) {
     let Some(sink) = sink() else {
         return;
     };
@@ -63,7 +62,7 @@ pub fn record(what: fmt::Arguments) {
         Some(name) => name.to_owned(),
         None => format!("{:?}", current.id()),
     };
-    let text = line(sink.started.elapsed(), std::process::id(), &thread, what);
+    let text = line(sink.started.elapsed(), std::process::id(), &thread, &what());
     let _ = append(&sink.path, &text);
 }
 
@@ -87,7 +86,7 @@ mod tests {
             Duration::from_millis(1234),
             42,
             "main",
-            format_args!("ctrl_event kind=0 mode={} owned=true", mode(Some(0x1f7))),
+            &format!("ctrl_event kind=0 mode={} owned=true", mode(Some(0x1f7))),
         );
         assert_eq!(
             text,

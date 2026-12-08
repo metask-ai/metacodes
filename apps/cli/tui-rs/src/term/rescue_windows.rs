@@ -109,16 +109,13 @@ fn ctrl_c_key() -> INPUT_RECORD {
 enum CtrlC {
     Default {
         keys: Keys,
-        mode: Option<CONSOLE_MODE>,
     },
     Kept {
         mode: Option<CONSOLE_MODE>,
         raw_set: bool,
         retyped: bool,
     },
-    Interrupted {
-        mode: Option<CONSOLE_MODE>,
-    },
+    Interrupted,
 }
 
 fn control(kind: u32) -> Control {
@@ -140,23 +137,24 @@ fn stdin_mode() -> Option<CONSOLE_MODE> {
 
 fn own_keys(keys: Keys, by: &str) {
     *KEYS.lock().unwrap_or_else(|e| e.into_inner()) = keys;
-    super::console_log::record(format_args!(
-        "{by} keys={} input_mode={}",
-        keys.name(),
-        super::console_log::mode(stdin_mode())
-    ));
+    super::console_log::record(|| {
+        format!(
+            "{by} keys={} input_mode={}",
+            keys.name(),
+            super::console_log::mode(stdin_mode())
+        )
+    });
 }
 
 fn take_ctrl_event(input: HANDLE, kind: u32) -> CtrlC {
     let keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
-    let mode = input_mode(input);
     match super::interrupt::take(*keys, control(kind)) {
-        Taken::Default => CtrlC::Default { keys: *keys, mode },
+        Taken::Default => CtrlC::Default { keys: *keys },
         Taken::Interrupt => {
             super::interrupt::raise();
-            CtrlC::Interrupted { mode }
+            CtrlC::Interrupted
         }
-        Taken::KeepKey => keep_ctrl_c_a_key(input, mode),
+        Taken::KeepKey => keep_ctrl_c_a_key(input, input_mode(input)),
     }
 }
 
@@ -214,10 +212,12 @@ pub fn disarm() {
 
 pub fn disarm_keeping_keys() {
     ARMED.store(false, Ordering::Release);
-    super::console_log::record(format_args!(
-        "disarm_keeping_keys input_mode={}",
-        super::console_log::mode(stdin_mode())
-    ));
+    super::console_log::record(|| {
+        format!(
+            "disarm_keeping_keys input_mode={}",
+            super::console_log::mode(stdin_mode())
+        )
+    });
 }
 
 pub fn ended_by() -> Option<i32> {
@@ -237,7 +237,7 @@ pub fn wait_for_ending() {
 }
 
 pub fn end_like(sig: i32) {
-    super::console_log::record(format_args!("end_like ended_by={sig}"));
+    super::console_log::record(|| format!("end_like ended_by={sig}"));
     super::console::restore();
     std::process::exit(CONTROL_C_EXIT as i32);
 }
@@ -291,30 +291,38 @@ unsafe extern "system" fn on_control(kind: u32) -> BOOL {
                 raw_set,
                 retyped,
             } => {
-                super::console_log::record(format_args!(
-                    "ctrl_event kind={kind} keys=screen input_mode={} raw_set={raw_set} reinjected={retyped} returns=TRUE",
-                    super::console_log::mode(mode)
-                ));
+                super::console_log::record(|| {
+                    format!(
+                        "ctrl_event kind={kind} keys=screen input_mode={} raw_set={raw_set} reinjected={retyped} returns=TRUE",
+                        super::console_log::mode(mode)
+                    )
+                });
                 return TRUE;
             }
-            CtrlC::Interrupted { mode } => {
-                super::console_log::record(format_args!(
-                    "ctrl_event kind={kind} keys=lines input_mode={} interrupt=raised returns=TRUE",
-                    super::console_log::mode(mode)
-                ));
+            CtrlC::Interrupted => {
+                super::console_log::record(|| {
+                    format!(
+                        "ctrl_event kind={kind} keys=lines input_mode={} interrupt=raised returns=TRUE",
+                        super::console_log::mode(stdin_mode())
+                    )
+                });
                 return TRUE;
             }
-            CtrlC::Default { keys, mode } => super::console_log::record(format_args!(
-                "ctrl_event kind={kind} keys={} input_mode={} returns=FALSE",
-                keys.name(),
-                super::console_log::mode(mode)
-            )),
+            CtrlC::Default { keys } => super::console_log::record(|| {
+                format!(
+                    "ctrl_event kind={kind} keys={} input_mode={} returns=FALSE",
+                    keys.name(),
+                    super::console_log::mode(stdin_mode())
+                )
+            }),
         }
     } else {
-        super::console_log::record(format_args!(
-            "ctrl_event kind={kind} watched={}",
-            WATCHED.load(Ordering::Acquire)
-        ));
+        super::console_log::record(|| {
+            format!(
+                "ctrl_event kind={kind} watched={}",
+                WATCHED.load(Ordering::Acquire)
+            )
+        });
     }
     if closes(kind) && WATCHED.load(Ordering::Acquire) {
         if ENDED_BY
@@ -355,15 +363,17 @@ pub fn install() {
         let previous = SetUnhandledExceptionFilter(Some(on_crash));
         let _ = PREVIOUS.set(previous);
     }
-    super::console_log::record(format_args!(
-        "handler_registered ok={registered} last_error={} input_mode={}",
-        if registered {
-            "none".to_owned()
-        } else {
-            error.to_string()
-        },
-        super::console_log::mode(stdin_mode())
-    ));
+    super::console_log::record(|| {
+        format!(
+            "handler_registered ok={registered} last_error={} input_mode={}",
+            if registered {
+                "none".to_owned()
+            } else {
+                error.to_string()
+            },
+            super::console_log::mode(stdin_mode())
+        )
+    });
 }
 
 #[cfg(test)]
@@ -444,10 +454,7 @@ mod tests {
         own_keys(Keys::Free, "test");
         assert_eq!(
             take_ctrl_event(not_a_console, CTRL_C_EVENT),
-            CtrlC::Default {
-                keys: Keys::Free,
-                mode: None
-            }
+            CtrlC::Default { keys: Keys::Free }
         );
         own_keys(Keys::Screen, "test");
         assert_eq!(take_ctrl_event(not_a_console, CTRL_C_EVENT), kept);
@@ -456,10 +463,7 @@ mod tests {
         disarm();
         assert_eq!(
             take_ctrl_event(not_a_console, CTRL_C_EVENT),
-            CtrlC::Default {
-                keys: Keys::Free,
-                mode: None
-            }
+            CtrlC::Default { keys: Keys::Free }
         );
     }
 
