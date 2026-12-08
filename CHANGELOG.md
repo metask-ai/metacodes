@@ -16,6 +16,11 @@ status, compatibility boundaries, and entry points are defined by
   AgentCore 0.21.0 and 0.21.1; the changes below that touch the binary ABI
   take the next revision instead of changing a released one. A Host rebuilds
   against one revision-32 bundle ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore restores a checkpoint with its run controls** (#1240).
+  `SessionRestoreConfigV1.run_control_flags` chooses a restored Session's
+  `RUN_CONTROL_*` bits, and a recording restore no longer overwrites a saved
+  transcript that has moved past the checkpoint: it appends only the records
+  the transcript lacks, or refuses with `CHECKPOINT_SUPERSEDED` (35).
 
 ## 0.18.0 — 2026-12-08
 

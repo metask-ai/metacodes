@@ -65,6 +65,7 @@ pub const Status = enum(u32) {
     /// Revision 30: `config.json` moved past the request's
     /// `expected_revision`. Nothing was written.
     config_conflict = 34,
+    checkpoint_superseded = 35,
 
     pub fn fromCode(code: u32) error{UnknownStatus}!Status {
         return switch (code) {
@@ -102,6 +103,7 @@ pub const Status = enum(u32) {
             @intFromEnum(Status.not_user_message) => .not_user_message,
             @intFromEnum(Status.message_position_compacted) => .message_position_compacted,
             @intFromEnum(Status.config_conflict) => .config_conflict,
+            @intFromEnum(Status.checkpoint_superseded) => .checkpoint_superseded,
             else => error.UnknownStatus,
         };
     }
@@ -141,6 +143,7 @@ pub const STATUS_MESSAGE_POSITION_OUT_OF_RANGE: u32 = @intFromEnum(Status.messag
 pub const STATUS_NOT_USER_MESSAGE: u32 = @intFromEnum(Status.not_user_message);
 pub const STATUS_MESSAGE_POSITION_COMPACTED: u32 = @intFromEnum(Status.message_position_compacted);
 pub const STATUS_CONFIG_CONFLICT: u32 = @intFromEnum(Status.config_conflict);
+pub const STATUS_CHECKPOINT_SUPERSEDED: u32 = @intFromEnum(Status.checkpoint_superseded);
 
 pub const ProviderKind = enum(u32) {
     anthropic = 1,
@@ -1361,7 +1364,9 @@ pub const SessionRestoreConfigV1 = extern struct {
     host: ?*const SessionHostConfigV1,
     source: ?*const CheckpointSourceV1,
     limits: ?*const CheckpointLimitsV1,
-    reserved: [4]u64,
+    run_control_flags: u32,
+    reserved1: u32,
+    reserved: [3]u64,
 };
 
 pub const SessionInitializeConfigV1 = extern struct {
@@ -1988,6 +1993,9 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(CheckpointExportConfigV1));
     try std.testing.expectEqual(@as(usize, 96), @sizeOf(CheckpointExportResultV1));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(SessionRestoreConfigV1));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(SessionRestoreConfigV1, "run_control_flags"));
+    try std.testing.expectEqual(@as(usize, 36), @offsetOf(SessionRestoreConfigV1, "reserved1"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(SessionRestoreConfigV1, "reserved"));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(RuntimeApiV1));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(RuntimeApiV1, "lock_process_spawn"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(RuntimeApiV1, "unlock_process_spawn"));
@@ -2205,7 +2213,8 @@ test "typed status and stop reason validate every public code" {
     try std.testing.expectEqual(Status.not_user_message, try Status.fromCode(32));
     try std.testing.expectEqual(Status.message_position_compacted, try Status.fromCode(33));
     try std.testing.expectEqual(Status.config_conflict, try Status.fromCode(34));
-    try std.testing.expectError(error.UnknownStatus, Status.fromCode(35));
+    try std.testing.expectEqual(Status.checkpoint_superseded, try Status.fromCode(35));
+    try std.testing.expectError(error.UnknownStatus, Status.fromCode(36));
     try std.testing.expectError(error.UnknownStatus, Status.fromCode(std.math.maxInt(u32)));
     try std.testing.expectError(error.UnknownStopReason, StopReason.fromCode(0));
     try std.testing.expectEqual(StopReason.checkpoint_resource_limit, try StopReason.fromCode(8));

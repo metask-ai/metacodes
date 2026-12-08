@@ -2576,6 +2576,40 @@ const AbiSession = struct {
         return outcome;
     }
 
+    fn bindRestoredTranscript(self: *AbiSession, restored: *const RestoredTranscript) !core.transcript.Writer {
+        var lease = try self.core_session.snapshotCommittedForRunMeasurement();
+        defer lease.deinit();
+        const conversation = lease.conversation;
+        var writer = core.transcript.Writer.openExisting(
+            allocator,
+            try allocator.dupe(u8, restored.claim.dir),
+            self.transcript_model,
+            conversation.len(),
+        );
+        errdefer writer.deinit();
+        self.last_transcript_outcome = switch (restored.state) {
+            .absent => outcome: {
+                restored.claim.writeInitial(self.transcript_model, conversation) catch |err|
+                    return transcriptWriteError(err);
+                break :outcome .written;
+            },
+            .behind => |on_disk| outcome: {
+                restored.claim.appendMissing(self.transcript_model, conversation, on_disk) catch |err|
+                    return transcriptWriteError(err);
+                break :outcome .written;
+            },
+            .same => |meta| outcome: {
+                if (meta) |saved| if (saved.eql(core.transcript.metaFields(self.transcript_model, conversation)))
+                    break :outcome .none;
+                restored.claim.writeMeta(self.transcript_model, conversation) catch |err|
+                    return transcriptWriteError(err);
+                break :outcome .written;
+            },
+        };
+        writer.markFlushed(conversation);
+        return writer;
+    }
+
     fn setTranscriptModel(self: *AbiSession, model: []const u8) void {
         const writer = if (self.transcript_writer) |*writer| writer else return;
         const owned = allocator.dupe(u8, model) catch return;
@@ -5690,6 +5724,7 @@ fn statusText(status: u32) []const u8 {
         wire.STATUS_CHECKPOINT_UNSUPPORTED => "checkpoint unsupported",
         wire.STATUS_CHECKPOINT_INCOMPATIBLE => "checkpoint incompatible",
         wire.STATUS_CHECKPOINT_IO => "checkpoint I/O failed",
+        wire.STATUS_CHECKPOINT_SUPERSEDED => "checkpoint superseded",
         wire.STATUS_LOGICAL_SESSION_CONFLICT => "logical Session conflict",
         wire.STATUS_MCP_NOT_REFRESHED => "MCP catalog not refreshed",
         wire.STATUS_INVALID_MCP_SELECTION => "invalid MCP selection",
@@ -5868,6 +5903,14 @@ fn sessionNewId(config: *const wire.SessionCreateConfigV1, out_error: ?*wire.Own
     const id = hostSessionId(new_text) orelse
         return .{ .refused = fail(wire.STATUS_INVALID_ARGUMENT, "new_session_id is not a session id", out_error) };
     return .{ .chosen = id };
+}
+
+fn runControl(flags: u32) ?core.agent_session.RunControlConfig {
+    if ((flags & ~wire.RUN_CONTROL_ALL) != 0) return null;
+    return .{
+        .abandoned_run = if (flags & wire.RUN_CONTROL_RECORD_ABANDONED != 0) .record_abandoned else .fail_closed,
+        .project_rules = if (flags & wire.RUN_CONTROL_ENFORCE_PROJECT_RULES != 0) .enforced else .ignored,
+    };
 }
 
 fn sessionCreateErrorStatus(err: anyerror) u32 {
@@ -7280,9 +7323,51 @@ const SessionBuildConfig = struct {
     /// Revision 24: team membership, borrowed for the call (issue #277).
     team: ?core.agent_session.TeamConfig = null,
     transcript: ?TranscriptPersistence = null,
+    restored_transcript: ?*const RestoredTranscript = null,
     new_session_id: ?core.session_id.SessionId = null,
     initial_goal: ?*const core.goal.Goal = null,
 };
+
+const RestoredTranscript = struct {
+    claim: *core.transcript.Claim,
+    state: State,
+
+    const State = union(enum) {
+        absent,
+        same: ?core.transcript.MetaFields,
+        behind: usize,
+    };
+};
+
+const Supersession = struct {
+    checkpoint_messages: usize,
+    transcript_messages: ?usize,
+};
+
+fn restoredTranscriptState(
+    checkpoint: *const core.conversation.Conversation,
+    inspected: *const core.transcript.Inspected,
+) ?RestoredTranscript.State {
+    const present = switch (inspected.*) {
+        .absent => return .absent,
+        .present => |*present| present,
+    };
+    if (!present.complete) return null;
+    if (present.meta) |meta| {
+        if (meta.compact_boundary != checkpoint.compact_boundary) return null;
+        if ((meta.compact_summary == null) != (checkpoint.compact_summary == null)) return null;
+        if (meta.compact_summary) |summary| if (!std.mem.eql(u8, summary, checkpoint.compact_summary.?)) return null;
+    }
+    const on_disk = present.conversation.messages.items;
+    const saved = checkpoint.messages.items;
+    if (on_disk.len > saved.len or !session_checkpoint.representableEqual(on_disk, saved[0..on_disk.len])) return null;
+    if (on_disk.len < saved.len) return .{ .behind = on_disk.len };
+    return .{ .same = present.meta };
+}
+
+fn transcriptWriteError(err: anyerror) error{ OutOfMemory, TranscriptBindingFailed } {
+    return if (err == error.OutOfMemory) error.OutOfMemory else error.TranscriptBindingFailed;
+}
 
 const TranscriptPersistence = struct {
     state_root: core.transcript.StateRoot,
@@ -7327,6 +7412,7 @@ const RestoreHostConfig = struct {
     repository_scope_id: ?[64]u8 = null,
     budget_profile: session_budget.Profile = .{},
     run_journal: core.agent_session.RunJournalConfig = .ephemeral,
+    run_control: core.agent_session.RunControlConfig,
     /// Revision 21: current Host declarations; checkpoints carry none.
     model_capabilities: []const core.image_capability.Declaration = &.{},
     /// Revision 24: team membership; the Host re-supplies it at restore, as
@@ -7737,12 +7823,10 @@ fn buildAbiSession(
         self.transcript_writer = if (saved_dir) |dir| blk: {
             saved_dir = null;
             break :blk core.transcript.Writer.openExisting(allocator, dir, self.transcript_model, saved_conversation.len());
-        } else core.transcript.Writer.init(allocator, config.workspace.root, persistence.state_root, self.transcript_model, self.core_session.session_id) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            if (config.restored != null) return error.TranscriptBindingFailed;
-            return err;
-        };
-        if (config.restored != null) self.transcript_writer.?.rewriteOnNextFlush();
+        } else if (config.restored != null)
+            try self.bindRestoredTranscript(config.restored_transcript orelse return error.TranscriptBindingFailed)
+        else
+            try core.transcript.Writer.init(allocator, config.workspace.root, persistence.state_root, self.transcript_model, self.core_session.session_id);
     }
     self.core_session.recordSpansIn(if (self.transcript_writer) |*writer| writer.dir else null);
     // Session materialization proves that the restored state is encodable.
@@ -7762,6 +7846,18 @@ fn restoreCheckpoint(
     source: session_checkpoint.Source,
     limits: session_checkpoint.Limits,
 ) !InternalRestoreResult {
+    var supersession: ?Supersession = null;
+    return restoreCheckpointReporting(runtime, config, current_skill_binding, source, limits, &supersession);
+}
+
+fn restoreCheckpointReporting(
+    runtime: *AbiRuntime,
+    config: RestoreHostConfig,
+    current_skill_binding: *?SkillBinding,
+    source: session_checkpoint.Source,
+    limits: session_checkpoint.Limits,
+    supersession: *?Supersession,
+) !InternalRestoreResult {
     var runtime_call = try runtime.catalogs.enterCall();
     defer runtime_call.deinit();
     var decoded = try session_checkpoint.decodeFromSource(
@@ -7772,6 +7868,43 @@ fn restoreCheckpoint(
     defer decoded.deinit();
     if (config.transcript != null and decoded.descriptor.conversation_mode != .full)
         return error.ProjectionOnlyCheckpoint;
+    var claim: ?core.transcript.Claim = null;
+    defer if (claim) |*held| held.release();
+    var inspected: core.transcript.Inspected = .absent;
+    defer inspected.deinit(allocator);
+    var restored_transcript: ?RestoredTranscript = null;
+    if (config.transcript) |persistence| {
+        const dir = try core.transcript.sessionDir(allocator, persistence.state_root, config.workspace.root, decoded.descriptor.session_id);
+        defer allocator.free(dir);
+        const session_id = decoded.descriptor.session_id;
+        if (!(try runtime.core_runtime.tryReserveSessionId(session_id))) return error.SessionAlreadyOpen;
+        runtime.core_runtime.releaseSessionIdReservation(session_id);
+        claim = core.transcript.Claim.acquire(allocator, dir) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.LockBusy => error.LockBusy,
+            else => error.TranscriptBindingFailed,
+        };
+        const checkpoint_messages = decoded.conversation.len();
+        inspected = claim.?.inspect(allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.UnparsableRecord, error.TranscriptTooLarge, error.TranscriptLineTooLarge => {
+                supersession.* = .{ .checkpoint_messages = checkpoint_messages, .transcript_messages = null };
+                return error.CheckpointSuperseded;
+            },
+            else => return error.TranscriptBindingFailed,
+        };
+        const state = restoredTranscriptState(&decoded.conversation, &inspected) orelse {
+            supersession.* = .{
+                .checkpoint_messages = checkpoint_messages,
+                .transcript_messages = switch (inspected) {
+                    .absent => null,
+                    .present => |*present| present.conversation.len(),
+                },
+            };
+            return error.CheckpointSuperseded;
+        };
+        restored_transcript = .{ .claim = &claim.?, .state = state };
+    }
     // The checkpoint's profile, not the Host's: a restored Session renders the
     // system prompt it rendered before.
     var restored_prompt_profile = prompt_checkpoint.decode(
@@ -8034,10 +8167,12 @@ fn restoreCheckpoint(
         .authority_issue_seeds = authority_issue_seeds.items,
         .budget_profile = config.budget_profile,
         .run_journal = config.run_journal,
+        .run_control = config.run_control,
         .prompt_profile = restored_prompt_profile.profile(),
         .model_capabilities = config.model_capabilities,
         .team = config.team,
         .transcript = config.transcript,
+        .restored_transcript = if (restored_transcript) |*restored| restored else null,
         .initial_goal = config.initial_goal,
     });
     keep_binding = true;
@@ -8403,11 +8538,13 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
     const host = config.host orelse return fail(wire.STATUS_INVALID_ARGUMENT, "Session Host config is required", out_error);
     const callbacks = callbacks_ptr orelse return fail(wire.STATUS_INVALID_ARGUMENT, "session callbacks are required", out_error);
     const out = out_session orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_session is required", out_error);
-    if (config.struct_size != @sizeOf(wire.SessionCreateConfigV1) or config.reserved0 != 0 or (config.run_control_flags & ~wire.RUN_CONTROL_ALL) != 0 or
+    if (config.struct_size != @sizeOf(wire.SessionCreateConfigV1) or config.reserved0 != 0 or
         host.struct_size != @sizeOf(wire.SessionHostConfigV1) or
         callbacks.struct_size != @sizeOf(wire.SessionCallbacksV1) or callbacks.reserved0 != 0 or
         !allZero(callbacks.reserved) or (callbacks.flags & ~wire.CALLBACK_FLAGS_ALL) != 0 or callbacks.on_event == null or
         (callbacks.on_ui_request != null and callbacks.release_response == null))
+        return fail(wire.STATUS_INVALID_ARGUMENT, "invalid Session create, Host, or callback config", out_error);
+    const run_control = runControl(config.run_control_flags) orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "invalid Session create, Host, or callback config", out_error);
     const kind = provider(host.provider_kind_code) orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "unknown provider", out_error);
@@ -8537,10 +8674,7 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
         .mcp_selectors = initial_mcp_selection,
         .budget_profile = budget_profile,
         .run_journal = run_journal,
-        .run_control = .{
-            .abandoned_run = if (config.run_control_flags & wire.RUN_CONTROL_RECORD_ABANDONED != 0) .record_abandoned else .fail_closed,
-            .project_rules = if (config.run_control_flags & wire.RUN_CONTROL_ENFORCE_PROJECT_RULES != 0) .enforced else .ignored,
-        },
+        .run_control = run_control,
         .prompt_profile = prompt_profile,
         .model_capabilities = model_capabilities,
         .team = team_config,
@@ -8609,7 +8743,7 @@ fn sessionRestoreWithState(
     const report_out = out_report orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "out_restore_report_json is required", out_error);
     if (config.struct_size != @sizeOf(wire.SessionRestoreConfigV1) or
-        config.reserved0 != 0 or !allZero(config.reserved) or
+        config.reserved0 != 0 or config.reserved1 != 0 or !allZero(config.reserved) or
         host.struct_size != @sizeOf(wire.SessionHostConfigV1) or
         callbacks.struct_size != @sizeOf(wire.SessionCallbacksV1) or
         callbacks.reserved0 != 0 or !allZero(callbacks.reserved) or (callbacks.flags & ~wire.CALLBACK_FLAGS_ALL) != 0 or
@@ -8618,6 +8752,8 @@ fn sessionRestoreWithState(
         source_raw.struct_size != @sizeOf(wire.CheckpointSourceV1) or
         source_raw.reserved0 != 0 or !allZero(source_raw.reserved) or
         source_raw.read == null)
+        return fail(wire.STATUS_INVALID_ARGUMENT, "invalid restore, Host, callback, or source config", out_error);
+    const run_control = runControl(config.run_control_flags) orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "invalid restore, Host, callback, or source config", out_error);
     var runtime_call = runtime.catalogs.enterCall() catch |err|
         return failError(catalogLifecycleStatus(err), err, out_error);
@@ -8727,7 +8863,8 @@ fn sessionRestoreWithState(
     defer if (current_skill_binding) |*binding|
         binding.deinit(&runtime.catalogs);
     var source = AbiCheckpointSource{ .descriptor = source_raw.* };
-    const restored = restoreCheckpoint(
+    var supersession: ?Supersession = null;
+    const restored = restoreCheckpointReporting(
         runtime,
         .{
             .callbacks = callbacks.*,
@@ -8744,6 +8881,7 @@ fn sessionRestoreWithState(
             .repository_scope_id = repository_scope_id,
             .budget_profile = budget_profile,
             .run_journal = run_journal,
+            .run_control = run_control,
             .model_capabilities = model_capabilities,
             .team = team_config,
             .initial_goal = initial_goal,
@@ -8752,10 +8890,12 @@ fn sessionRestoreWithState(
         &current_skill_binding,
         source.interface(),
         limits,
-    ) catch |err| return failError(switch (err) {
+        &supersession,
+    ) catch |err| return if (supersession) |refused| failSuperseded(refused, out_error) else failError(switch (err) {
         error.OutOfMemory => wire.STATUS_OUT_OF_MEMORY,
         error.ResourceLimit => wire.STATUS_RESOURCE_LIMIT,
-        error.InvalidBudget, error.InvalidProfile, error.InvalidSkillBinding, error.GoalStateConflict => wire.STATUS_INVALID_ARGUMENT,
+        error.LockBusy => wire.STATUS_BUSY,
+        error.InvalidBudget, error.InvalidProfile, error.InvalidSkillBinding, error.GoalStateConflict, error.RunControlRequiresRunJournal => wire.STATUS_INVALID_ARGUMENT,
         error.Corrupt, error.InvalidState => wire.STATUS_CHECKPOINT_CORRUPT,
         error.UnsupportedSchema,
         error.PermissionStateUnsupported,
@@ -8778,6 +8918,15 @@ fn sessionRestoreWithState(
     report_out.* = .{ .ptr = encoded_report.ptr, .len = encoded_report.len };
     session_out.* = restored.session.handle();
     return wire.STATUS_OK;
+}
+
+fn failSuperseded(refused: Supersession, out_error: ?*wire.OwnedBytesV1) u32 {
+    var buf: [192]u8 = undefined;
+    const message = if (refused.transcript_messages) |count|
+        std.fmt.bufPrint(&buf, "checkpoint superseded: the checkpoint has {d} messages and the saved transcript, which differs from it, has {d}; nothing was written", .{ refused.checkpoint_messages, count })
+    else
+        std.fmt.bufPrint(&buf, "checkpoint superseded: the checkpoint has {d} messages and the saved transcript has a record that cannot be read; nothing was written", .{refused.checkpoint_messages});
+    return fail(wire.STATUS_CHECKPOINT_SUPERSEDED, message catch "checkpoint superseded", out_error);
 }
 
 fn sessionInitialize(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const wire.SessionInitializeConfigV1, callbacks: ?*const wire.SessionCallbacksV1, out_session: ?*?*wire.SessionHandle, out_report: ?*wire.OwnedBytesV1, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
@@ -8810,8 +8959,7 @@ fn sessionInitialize(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const w
         break :blk sessionRestoreWithState(runtime_handle, config.restore_config, callbacks, &session, out_report, out_error, goal, transcript);
     };
     if (status != wire.STATUS_OK) return status;
-    const self = sessionFrom(session.?);
-    _ = self.persistTranscript();
+    if (config.create_config != null) _ = sessionFrom(session.?).persistTranscript();
     session_out.* = session;
     return wire.STATUS_OK;
 }
@@ -13283,6 +13431,7 @@ test "checkpoint restores compatible MCP view and exact Session grant" {
         .allowed_tools = &.{},
         .mcp_selectors = &selectors,
         .workspace_scope_id = scope_id,
+        .run_control = .{},
     };
     var no_binding: ?SkillBinding = null;
     const restored = try restoreCheckpoint(
@@ -13703,6 +13852,7 @@ test "checkpoint restore keeps an MCP Session grant only on its own connection (
         .allowed_tools = &.{},
         .mcp_selectors = &EndpointSwapFixture.selectors,
         .workspace_scope_id = [_]u8{0} ** 64,
+        .run_control = .{},
     };
     var no_binding: ?SkillBinding = null;
 
@@ -14813,6 +14963,7 @@ test "Revision 6 AgentCore restore is atomic and continues logical operation IDs
         .workspace = .{ .root = cwd, .home = cwd },
         .allowed_tools = &.{"Read"},
         .workspace_scope_id = scope_id,
+        .run_control = .{},
     };
     var no_binding: ?SkillBinding = null;
 
@@ -15063,6 +15214,7 @@ test "Revision 12 AgentCore restore uses execution identity and degrades unavail
         .workspace = .{ .root = cwd, .home = cwd },
         .allowed_tools = &.{},
         .workspace_scope_id = scope_id,
+        .run_control = .{},
     };
     const all_enabled = skill_availability.Spec{
         .default_state = .enabled,
@@ -15476,6 +15628,7 @@ test "Revision 6 restore preserves Conversation and invalidates unavailable MCP 
         .allowed_tools = &.{},
         .mcp_selectors = &current_mcp_selection,
         .workspace_scope_id = scope_id,
+        .run_control = .{},
     };
     var no_binding: ?SkillBinding = null;
     const first = try restoreCheckpoint(

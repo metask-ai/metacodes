@@ -2287,6 +2287,11 @@ identity and usage, and can bind restored committed history to transcript record
 Its optional `export_state` companion saves raw history and compact positions as
 opaque schema-2 bytes; the old exporter retains its bounded model projection.
 The original restore config remains 64 bytes and its default still writes no files.
+From revision 32 its `run_control_flags` (offset 32) chooses a restored
+Session's run controls for `restore` and `initialize` alike (#1240), and a
+recording restore whose saved transcript is neither the checkpoint's
+conversation nor a complete prefix of it is refused with
+`CHECKPOINT_SUPERSEDED` (35) and writes nothing.
 What the fifteen tables cover, signing in and out through the `auth` table, provider configuration through the `provider` table, model offers through the `models` table, MCP, Skill and agent management, fresh sessions under a Host-chosen `new_session_id`, saved sessions through the `transcript` table, background jobs and the Session task ledger (`list_tasks`) through the `jobs` table, team mail, the knowledge graph through the `kg` table, Teamwork runs, the run policy, shell commands, background requests and hooks, provider protocol selection, the `on_event`
 observation stream and its visible-output tags, stopping and joining background
 work while retaining the readable Session (`jobs->stop_all`), independent

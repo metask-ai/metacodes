@@ -4510,6 +4510,33 @@ metacodes-core.transcript.Writer.rewriteOnNextFlush: fn rewriteOnNextFlush(self:
 metacodes-core.transcript.Writer.flush: fn flush(self: *Writer, conversation: *const Conversation) void
 metacodes-core.transcript.Writer.flushWithOutcome: fn flushWithOutcome(self: *Writer, conversation: *const Conversation) FlushOutcome
 metacodes-core.transcript.Writer.renderMessageJson: fn renderMessageJson(w: *std.Io.Writer, m: *const msg_mod.Message) !void
+metacodes-core.transcript.Writer.markFlushed: fn markFlushed(self: *Writer, conversation: *const Conversation) void
+metacodes-core.transcript.MetaFields: struct
+metacodes-core.transcript.MetaFields.model: []const u8
+metacodes-core.transcript.MetaFields.message_count: usize
+metacodes-core.transcript.MetaFields.title_guess: []const u8
+metacodes-core.transcript.MetaFields.compact_boundary: usize
+metacodes-core.transcript.MetaFields.compact_summary: ?[]const u8
+metacodes-core.transcript.MetaFields.eql: fn eql(a: MetaFields, b: MetaFields) bool
+metacodes-core.transcript.metaFields: fn metaFields(model: []const u8, conversation: *const Conversation) MetaFields
+metacodes-core.transcript.Inspected: union(enum)
+metacodes-core.transcript.Inspected.absent
+metacodes-core.transcript.Inspected.present: Present
+metacodes-core.transcript.Inspected.Present: struct
+metacodes-core.transcript.Inspected.Present.conversation: Conversation
+metacodes-core.transcript.Inspected.Present.complete: bool
+metacodes-core.transcript.Inspected.Present.meta: ?MetaFields
+metacodes-core.transcript.Inspected.deinit: fn deinit(self: *Inspected, allocator: std.mem.Allocator) void
+metacodes-core.transcript.Claim: struct
+metacodes-core.transcript.Claim.allocator: std.mem.Allocator
+metacodes-core.transcript.Claim.dir: []const u8
+metacodes-core.transcript.Claim.lock: file_lock.Lock
+metacodes-core.transcript.Claim.acquire: fn acquire(allocator: std.mem.Allocator, session_dir: []const u8) !Claim
+metacodes-core.transcript.Claim.release: fn release(self: *Claim) void
+metacodes-core.transcript.Claim.inspect: fn inspect(self: *const Claim, allocator: std.mem.Allocator) !Inspected
+metacodes-core.transcript.Claim.writeInitial: fn writeInitial(self: *Claim, model: []const u8, conversation: *const Conversation) !void
+metacodes-core.transcript.Claim.appendMissing: fn appendMissing(self: *Claim, model: []const u8, conversation: *const Conversation, on_disk: usize) !void
+metacodes-core.transcript.Claim.writeMeta: fn writeMeta(self: *Claim, model: []const u8, conversation: *const Conversation) !void
 metacodes-core.transcript.ensureLoadable: fn ensureLoadable(gpa: std.mem.Allocator, messages: []const msg_mod.Message) error{ SessionTooLarge, OutOfMemory }!void
 metacodes-core.transcript.loadTranscript: fn loadTranscript(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator) !void
 metacodes-core.transcript.parseMessageJson: fn parseMessageJson(json: []const u8, allocator: std.mem.Allocator) !msg_mod.Message

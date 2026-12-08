@@ -27258,3 +27258,589 @@ test "L2 Metask renewal: a key the Host passed on the Metask gateway that is not
     try std.testing.expect(try renewalStoreHolds(&fixture, RENEWAL_ACCESS_1));
     try std.testing.expect(!try renewalStoreHolds(&fixture, RENEWAL_ACCESS_2));
 }
+
+const RestoreEntry = enum { initialize, restore };
+
+const RestoreTweak = struct {
+    flags: u32 = 0,
+    reserved1: u32 = 0,
+    reserved: [3]u64 = .{ 0, 0, 0 },
+    journal: u32 = wire.RUN_JOURNAL_DURABLE_WORKSPACE,
+};
+
+const RestoredFile = struct {
+    name: []const u8,
+    bytes: []const u8,
+    inode: u64,
+    modified_wall_ns: i128,
+};
+
+const RestoreRig = struct {
+    fixture: *AuthFixture,
+    url: []const u8,
+    root: []const u8,
+    callbacks: wire.SessionCallbacksV1,
+    checkpoint: PublicCheckpointBuffer = .{},
+    id: []const u8 = "",
+    dir: []const u8 = "",
+    journal_dir: []const u8 = "",
+    diagnostic: []const u8 = "",
+    next_run_id: u64 = 1,
+
+    fn init(fixture: *AuthFixture, url: []const u8, root: []const u8) RestoreRig {
+        return .{ .fixture = fixture, .url = url, .root = root, .callbacks = eventCallbacks(null, acceptEvent) };
+    }
+
+    fn deinit(self: *RestoreRig) void {
+        self.checkpoint.deinit();
+    }
+
+    fn hostConfig(self: *const RestoreRig, journal: u32) wire.SessionHostConfigV1 {
+        var host = initializationHost(self.url, self.root);
+        host.run_journal_mode_code = journal;
+        return host;
+    }
+
+    fn create(self: *RestoreRig, session: *?*wire.SessionHandle, goal_json: []const u8) !void {
+        var host = self.hostConfig(wire.RUN_JOURNAL_DURABLE_WORKSPACE);
+        var create_config = sessionCreateConfig(&host, "test-model");
+        create_config.persist_transcript = 1;
+        var config = std.mem.zeroes(wire.SessionInitializeConfigV1);
+        config.struct_size = @sizeOf(wire.SessionInitializeConfigV1);
+        config.create_config = &create_config;
+        config.initial_goal_json = sdk.bytesView(goal_json);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, self.fixture.api.sessionControl().initialize().?(self.fixture.runtime, &config, &self.callbacks, session, null, &diagnostic));
+        const arena = self.fixture.arena();
+        self.id = try arena.dupe(u8, try describedSessionId(self.fixture, session.*));
+        self.dir = try core.transcript.sessionDir(arena, .{ .path = self.fixture.settings.root }, self.root, core.session_id.SessionId.fromSlice(self.id).?);
+        self.journal_dir = try std.fs.path.join(arena, &.{ self.fixture.settings.root, "agentcore", "sessions", self.id });
+    }
+
+    fn run(self: *RestoreRig, session: ?*wire.SessionHandle, prompt: []const u8) !void {
+        try runTranscriptText(self.fixture, session, self.next_run_id, prompt);
+        self.next_run_id += 1;
+    }
+
+    fn save(self: *RestoreRig, session: ?*wire.SessionHandle) !void {
+        self.checkpoint.deinit();
+        self.checkpoint = .{};
+        try exportInitializationCheckpoint(self.fixture, session, &self.checkpoint);
+    }
+
+    fn open(self: *RestoreRig, entry: RestoreEntry, tweak: RestoreTweak, session: *?*wire.SessionHandle) !u32 {
+        var host = self.hostConfig(tweak.journal);
+        var source = self.checkpoint.source();
+        var limits = publicCheckpointLimits();
+        var restore = std.mem.zeroes(wire.SessionRestoreConfigV1);
+        restore.struct_size = @sizeOf(wire.SessionRestoreConfigV1);
+        restore.host = &host;
+        restore.source = &source;
+        restore.limits = &limits;
+        restore.run_control_flags = tweak.flags;
+        restore.reserved1 = tweak.reserved1;
+        restore.reserved = tweak.reserved;
+        var report = std.mem.zeroes(wire.OwnedBytesV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.fixture.api.bufferRelease()(&report);
+        defer self.fixture.api.bufferRelease()(&diagnostic);
+        const status = switch (entry) {
+            .initialize => status: {
+                var config = std.mem.zeroes(wire.SessionInitializeConfigV1);
+                config.struct_size = @sizeOf(wire.SessionInitializeConfigV1);
+                config.restore_config = &restore;
+                config.restore_transcript = 1;
+                break :status self.fixture.api.sessionControl().initialize().?(self.fixture.runtime, &config, &self.callbacks, session, &report, &diagnostic);
+            },
+            .restore => self.fixture.api.sessionControl().restore()(self.fixture.runtime, &restore, &self.callbacks, session, &report, &diagnostic),
+        };
+        self.diagnostic = try self.fixture.arena().dupe(u8, sdk.borrowedBytes(.{ .ptr = diagnostic.ptr, .len = diagnostic.len }) catch "");
+        if (status != wire.STATUS_OK) {
+            try std.testing.expect(session.* == null);
+            try std.testing.expectEqual(@as(usize, 0), report.len);
+        } else {
+            try std.testing.expect(report.len > 0);
+        }
+        return status;
+    }
+
+    fn path(self: *const RestoreRig, name: []const u8) ![:0]const u8 {
+        return std.fs.path.joinZ(self.fixture.arena(), &.{ self.dir, name });
+    }
+
+    fn read(self: *const RestoreRig, name: []const u8) ![]const u8 {
+        return std.Io.Dir.cwd().readFileAlloc(std.testing.io, try self.path(name), self.fixture.arena(), .limited(16 * 1024 * 1024));
+    }
+
+    fn write(self: *const RestoreRig, name: []const u8, bytes: []const u8) !void {
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try self.path(name), .data = bytes });
+    }
+
+    fn remove(self: *const RestoreRig, name: []const u8) !void {
+        try pfs.unlinkPath((try self.path(name)).ptr);
+    }
+
+    fn files(self: *const RestoreRig) ![]const RestoredFile {
+        const arena = self.fixture.arena();
+        var list: std.ArrayList(RestoredFile) = .empty;
+        var dir = try std.Io.Dir.cwd().openDir(std.testing.io, self.dir, .{ .iterate = true });
+        defer dir.close(std.testing.io);
+        var it = dir.iterate();
+        while (try it.next(std.testing.io)) |entry| {
+            var file = RestoredFile{ .name = try arena.dupe(u8, entry.name), .bytes = "", .inode = 0, .modified_wall_ns = 0 };
+            if (entry.kind == .file) {
+                file.bytes = try self.read(entry.name);
+                const fd = pfs.open((try self.path(entry.name)).ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+                if (fd < 0) return error.OpenFailed;
+                defer _ = pfs.close(fd);
+                const info = try pfs.fileInfo(fd);
+                file.inode = info.inode;
+                file.modified_wall_ns = info.modified_wall_ns;
+            }
+            try list.append(arena, file);
+        }
+        std.sort.heap(RestoredFile, list.items, {}, struct {
+            fn lt(_: void, x: RestoredFile, y: RestoredFile) bool {
+                return std.mem.lessThan(u8, x.name, y.name);
+            }
+        }.lt);
+        return list.items;
+    }
+
+    fn expectFiles(self: *const RestoreRig, expected: []const RestoredFile) !void {
+        const actual = try self.files();
+        try std.testing.expectEqual(expected.len, actual.len);
+        for (expected, actual) |x, y| {
+            try std.testing.expectEqualStrings(x.name, y.name);
+            try std.testing.expectEqualStrings(x.bytes, y.bytes);
+            try std.testing.expectEqual(x.inode, y.inode);
+            try std.testing.expectEqual(x.modified_wall_ns, y.modified_wall_ns);
+        }
+    }
+
+    fn expectFile(self: *const RestoreRig, expected: []const RestoredFile, name: []const u8) !void {
+        const actual = try self.files();
+        for (expected) |x| if (std.mem.eql(u8, x.name, name)) for (actual) |y| if (std.mem.eql(u8, y.name, name)) {
+            try std.testing.expectEqualStrings(x.bytes, y.bytes);
+            try std.testing.expectEqual(x.inode, y.inode);
+            return;
+        };
+        return error.FileMissing;
+    }
+
+    fn plantDeadRun(self: *const RestoreRig, journal_dir: []const u8) !void {
+        var dead = try core.tool_observation_journal.Journal.init(journal_dir, core.session_id.SessionId.fromSlice(self.id).?);
+        defer dead.deinit();
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash("{}", &digest, .{});
+        try std.testing.expect(dead.sink().emit(.{ .dispatch_started = .{
+            .id = "in-flight",
+            .requested_name = "Write",
+            .dispatched_name = "Write",
+            .origin = .authoritative,
+            .agent_depth = 0,
+            .input_bytes = 2,
+            .input_sha256 = std.fmt.bytesToHex(digest, .lower),
+        } }));
+    }
+
+    fn messageTotal(self: *const RestoreRig) !i64 {
+        const request = try std.json.Stringify.valueAlloc(self.fixture.arena(), .{ .cwd = self.root, .session_id = self.id }, .{});
+        const page = try expectProviderOk(self.fixture, try runtimeJson(self.fixture, self.fixture.api.transcript().readMessages(), request));
+        return page.get("total").?.integer;
+    }
+};
+
+fn lineCount(bytes: []const u8) usize {
+    return std.mem.count(u8, bytes, "\n");
+}
+
+fn expectRunControl(fixture: *AuthFixture, session: ?*wire.SessionHandle, project_rules: sdk.protocol.ProjectRules, abandoned_run: sdk.protocol.AbandonedRun) !void {
+    const described = try decodeDescription(fixture.api, session);
+    defer described.deinit();
+    try std.testing.expectEqual(project_rules, described.value.run_control.project_rules);
+    try std.testing.expectEqual(abandoned_run, described.value.run_control.abandoned_run);
+}
+
+test "L2 restore run controls: RUN_CONTROL_ALL reaches a Session restored through initialize and through restore, and a dead Run before it is recorded as abandoned" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var rig = RestoreRig.init(&fixture, try server.urlOwned(fixture.arena()), try transcriptWorkspace(&fixture));
+    defer rig.deinit();
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try rig.create(&session, "");
+    try expectRunControl(&fixture, session, .ignored, .fail_closed);
+    try rig.run(session, "first input");
+    try rig.save(session);
+    destroyTranscriptSession(&fixture, &session);
+    try rig.plantDeadRun(rig.dir);
+
+    try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{ .flags = wire.RUN_CONTROL_ALL }, &session));
+    try expectRunControl(&fixture, session, .enforced, .record_abandoned);
+    try rig.run(session, "carry on");
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    {
+        const described = try decodeDescription(fixture.api, session);
+        defer described.deinit();
+        const notice = described.value.run_control.abandoned_notice orelse return error.NoAbandonedNotice;
+        try std.testing.expect(std.mem.indexOf(u8, notice, "Write") != null);
+    }
+    destroyTranscriptSession(&fixture, &session);
+
+    try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.restore, .{ .flags = wire.RUN_CONTROL_ALL }, &session));
+    try expectRunControl(&fixture, session, .enforced, .record_abandoned);
+    destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.restore, .{ .flags = wire.RUN_CONTROL_RECORD_ABANDONED }, &session));
+    try expectRunControl(&fixture, session, .ignored, .record_abandoned);
+}
+
+test "L2 restore run controls: flags 0 on both entry points keep fail_closed and ignored, and a dead Run closes the next Run" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var rig = RestoreRig.init(&fixture, try server.urlOwned(fixture.arena()), try transcriptWorkspace(&fixture));
+    defer rig.deinit();
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try rig.create(&session, "");
+    try rig.run(session, "first input");
+    try rig.save(session);
+    destroyTranscriptSession(&fixture, &session);
+    for ([_]RestoreEntry{ .initialize, .restore }) |entry| {
+        try std.testing.expectEqual(wire.STATUS_OK, try rig.open(entry, .{}, &session));
+        try expectRunControl(&fixture, session, .ignored, .fail_closed);
+        destroyTranscriptSession(&fixture, &session);
+    }
+    try rig.plantDeadRun(rig.dir);
+    try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{}, &session));
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 2;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expect(fixture.api.session().runText(session, 2, sdk.bytesView("refused"), &options, &result, &diagnostic) != wire.STATUS_OK);
+    try std.testing.expect(std.mem.indexOf(u8, try sdk.borrowedBytes(.{ .ptr = diagnostic.ptr, .len = diagnostic.len }), "UnfinishedRun") != null);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+}
+
+test "L2 restore run controls: invalid run controls and reserved words are INVALID_ARGUMENT on both entry points and write nothing" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    var rig = RestoreRig.init(&fixture, try server.urlOwned(fixture.arena()), try transcriptWorkspace(&fixture));
+    defer rig.deinit();
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try rig.create(&session, "");
+    try rig.run(session, "first input");
+    try rig.save(session);
+    destroyTranscriptSession(&fixture, &session);
+    const before = try rig.files();
+    const refused = [_]RestoreTweak{
+        .{ .flags = wire.RUN_CONTROL_ALL, .journal = wire.RUN_JOURNAL_EPHEMERAL },
+        .{ .flags = wire.RUN_CONTROL_RECORD_ABANDONED, .journal = wire.RUN_JOURNAL_EPHEMERAL },
+        .{ .flags = 1 << 7 },
+        .{ .reserved1 = 1 },
+        .{ .reserved = .{ 1, 0, 0 } },
+        .{ .reserved = .{ 0, 1, 0 } },
+        .{ .reserved = .{ 0, 0, 1 } },
+    };
+    for ([_]RestoreEntry{ .initialize, .restore }) |entry| {
+        for (refused) |tweak| {
+            try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try rig.open(entry, tweak, &session));
+            try rig.expectFiles(before);
+            try std.testing.expect(!pathExists(rig.journal_dir));
+        }
+    }
+}
+
+test "L2 restore superseded: turns a saved_session_id resume added after the checkpoint refuse the recording restore, and every file stays as it was" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var rig = RestoreRig.init(&fixture, try server.urlOwned(fixture.arena()), try transcriptWorkspace(&fixture));
+    defer rig.deinit();
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try rig.create(&session, "{\"goal\":{\"id\":\"0123456789abcdef01234567\",\"objective\":\"keep every turn\",\"status\":\"active\",\"token_budget\":null,\"tokens_used\":0,\"time_used_ms\":0,\"created_at_ms\":1,\"updated_at_ms\":1}}");
+    try rig.run(session, "zig turn");
+    try rig.save(session);
+    destroyTranscriptSession(&fixture, &session);
+
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, rig.url, rig.root, 1, rig.id, &session));
+    try runTranscriptText(&fixture, session, 1, "rust turn one");
+    try runTranscriptText(&fixture, session, 2, "rust turn two");
+    destroyTranscriptSession(&fixture, &session);
+    const before = try rig.files();
+    try std.testing.expectEqual(@as(usize, 6), lineCount(try rig.read("transcript.jsonl")));
+
+    try std.testing.expectEqual(wire.STATUS_CHECKPOINT_SUPERSEDED, try rig.open(.initialize, .{}, &session));
+    try std.testing.expect(std.mem.indexOf(u8, rig.diagnostic, "2 messages") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rig.diagnostic, "has 6") != null);
+    try rig.expectFiles(before);
+    try std.testing.expectEqual(wire.STATUS_CHECKPOINT_SUPERSEDED, try rig.open(.initialize, .{ .flags = wire.RUN_CONTROL_ALL }, &session));
+    try rig.expectFiles(before);
+    try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.restore, .{}, &session));
+    destroyTranscriptSession(&fixture, &session);
+    try rig.expectFiles(before);
+
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, rig.url, rig.root, 1, rig.id, &session));
+    try std.testing.expectEqual(@as(i64, 6), try rig.messageTotal());
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+}
+
+test "L2 restore superseded: a rewind and new turn, a different compact state, an incomplete tail and a damaged record each refuse the restore and stay on disk" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{FINAL_SSE} ** 9;
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(fixture.arena());
+    const root = try transcriptWorkspace(&fixture);
+    const Case = enum { rewind, compact, tail, damaged };
+    for (std.enums.values(Case)) |case| {
+        var rig = RestoreRig.init(&fixture, url, root);
+        defer rig.deinit();
+        var session: ?*wire.SessionHandle = null;
+        defer destroyTranscriptSession(&fixture, &session);
+        try rig.create(&session, "");
+        try rig.run(session, "first input");
+        try rig.run(session, "second input");
+        try rig.save(session);
+        destroyTranscriptSession(&fixture, &session);
+        switch (case) {
+            .rewind => {
+                try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, url, root, 1, rig.id, &session));
+                var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+                defer fixture.api.bufferRelease()(&diagnostic);
+                try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().rewindToUserMessage()(session, 3, &diagnostic));
+                try runTranscriptText(&fixture, session, 1, "a different second input");
+                destroyTranscriptSession(&fixture, &session);
+                try std.testing.expectEqual(@as(usize, 4), lineCount(try rig.read("transcript.jsonl")));
+            },
+            .compact => {
+                const meta = try rig.read("meta.json");
+                const edited = try std.mem.replaceOwned(u8, fixture.arena(), meta, "\"compact_boundary\":0,\"compact_summary\":null", "\"compact_boundary\":2,\"compact_summary\":\"elsewhere\"");
+                try std.testing.expect(!std.mem.eql(u8, meta, edited));
+                try rig.write("meta.json", edited);
+            },
+            .tail => try rig.write("transcript.jsonl", try std.mem.concat(fixture.arena(), u8, &.{ try rig.read("transcript.jsonl"), "{\"role\":\"user\",\"blo" })),
+            .damaged => {
+                const transcript = try rig.read("transcript.jsonl");
+                const at = std.mem.lastIndexOf(u8, transcript, "done") orelse return error.MissingRecord;
+                const damaged = try fixture.arena().dupe(u8, transcript);
+                damaged[at + 1] = 0xff;
+                try rig.write("transcript.jsonl", damaged);
+            },
+        }
+        const before = try rig.files();
+        try std.testing.expectEqual(wire.STATUS_CHECKPOINT_SUPERSEDED, try rig.open(.initialize, .{}, &session));
+        try rig.expectFiles(before);
+        try std.testing.expect(!pathExists(try rig.path("transcript.jsonl.tmp")));
+    }
+}
+
+test "L2 restore same: a transcript equal to the checkpoint keeps its bytes and inode, reports none, and the first Run appends after the delivered records" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var rig = RestoreRig.init(&fixture, try server.urlOwned(fixture.arena()), try transcriptWorkspace(&fixture));
+    defer rig.deinit();
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try rig.create(&session, "");
+    try rig.run(session, "first input");
+    try rig.run(session, "second input");
+    try rig.save(session);
+    destroyTranscriptSession(&fixture, &session);
+    const recorded = try rig.read("transcript.jsonl");
+    try std.testing.expect(std.mem.indexOf(u8, recorded, "\"delivered\":true") != null);
+    const before = try rig.files();
+
+    try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{}, &session));
+    try rig.expectFile(before, "transcript.jsonl");
+    try rig.expectFile(before, "meta.json");
+    try std.testing.expectEqualStrings("none", (try describeTranscript(&fixture, session)).get("last_outcome").?.string);
+    try rig.run(session, "third input");
+    const appended = try rig.read("transcript.jsonl");
+    try std.testing.expect(std.mem.startsWith(u8, appended, recorded));
+    try std.testing.expectEqual(lineCount(recorded) + 2, lineCount(appended));
+}
+
+test "L2 restore metadata: a missing, stale or unreadable meta.json is rewritten alone and reported written; an absent session is written whole" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{FINAL_SSE} ** 5;
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(fixture.arena());
+    const root = try transcriptWorkspace(&fixture);
+    const Case = enum { missing, stale, unreadable, absent };
+    for (std.enums.values(Case)) |case| {
+        var rig = RestoreRig.init(&fixture, url, root);
+        defer rig.deinit();
+        var session: ?*wire.SessionHandle = null;
+        defer destroyTranscriptSession(&fixture, &session);
+        try rig.create(&session, "");
+        try rig.run(session, "first input");
+        try rig.save(session);
+        destroyTranscriptSession(&fixture, &session);
+        const meta = try rig.read("meta.json");
+        const title = (try fixture.object(meta)).get("title_guess").?.string;
+        switch (case) {
+            .missing => try rig.remove("meta.json"),
+            .stale => {
+                const counted = try std.mem.replaceOwned(u8, fixture.arena(), meta, "\"message_count\":2", "\"message_count\":99");
+                const stale = try std.mem.replaceOwned(u8, fixture.arena(), counted, "\"title_guess\":\"", "\"title_guess\":\"stale ");
+                try std.testing.expect(std.mem.startsWith(u8, (try fixture.object(stale)).get("title_guess").?.string, "stale "));
+                try std.testing.expectEqual(@as(i64, 99), (try fixture.object(stale)).get("message_count").?.integer);
+                try rig.write("meta.json", stale);
+            },
+            .unreadable => try rig.write("meta.json", meta[0 .. meta.len / 2]),
+            .absent => {
+                try rig.remove("meta.json");
+                try rig.remove("transcript.jsonl");
+            },
+        }
+        const before = try rig.files();
+        try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{}, &session));
+        if (case != .absent) try rig.expectFile(before, "transcript.jsonl");
+        try std.testing.expectEqual(@as(usize, 2), lineCount(try rig.read("transcript.jsonl")));
+        try std.testing.expectEqualStrings("written", (try describeTranscript(&fixture, session)).get("last_outcome").?.string);
+        const repaired = try fixture.object(try rig.read("meta.json"));
+        try std.testing.expectEqual(@as(i64, 2), repaired.get("message_count").?.integer);
+        try std.testing.expectEqualStrings(title, repaired.get("title_guess").?.string);
+        try std.testing.expectEqualStrings("test-model", repaired.get("model").?.string);
+        if (case == .absent) {
+            try rig.run(session, "after the absent restore");
+            try std.testing.expectEqual(@as(usize, 4), lineCount(try rig.read("transcript.jsonl")));
+        }
+    }
+}
+
+test "L2 restore metadata: a meta.json write that fails after the transcript is written fails the restore, and the retry completes it once" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    var rig = RestoreRig.init(&fixture, try server.urlOwned(fixture.arena()), try transcriptWorkspace(&fixture));
+    defer rig.deinit();
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try rig.create(&session, "");
+    try rig.run(session, "first input");
+    try rig.save(session);
+    destroyTranscriptSession(&fixture, &session);
+    const recorded = try rig.read("transcript.jsonl");
+    try rig.remove("meta.json");
+    try rig.remove("transcript.jsonl");
+    const obstruction = try rig.path("meta.json.tmp");
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, obstruction);
+
+    try std.testing.expectEqual(wire.STATUS_CHECKPOINT_IO, try rig.open(.initialize, .{}, &session));
+    try std.testing.expectEqual(@as(usize, 2), lineCount(try rig.read("transcript.jsonl")));
+    try std.testing.expect(!pathExists(try rig.path("meta.json")));
+    try std.testing.expect(!pathExists(try rig.path("transcript.jsonl.tmp")));
+
+    try std.Io.Dir.cwd().deleteDir(std.testing.io, obstruction);
+    try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{}, &session));
+    try std.testing.expectEqualStrings("written", (try describeTranscript(&fixture, session)).get("last_outcome").?.string);
+    const rewritten = try rig.read("transcript.jsonl");
+    try std.testing.expectEqual(@as(usize, 2), lineCount(rewritten));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rewritten, "first input"));
+    try std.testing.expectEqual(lineCount(recorded), lineCount(rewritten));
+    try std.testing.expect(pathExists(try rig.path("meta.json")));
+}
+
+fn restoreBehind(rig: *RestoreRig, session: *?*wire.SessionHandle) !void {
+    try rig.create(session, "");
+    try rig.run(session.*, "first input");
+    try rig.save(session.*);
+    destroyTranscriptSession(rig.fixture, session);
+    try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.restore, .{}, session));
+    try runTranscriptText(rig.fixture, session.*, 2, "only in the checkpoint");
+    try rig.save(session.*);
+    destroyTranscriptSession(rig.fixture, session);
+    try std.testing.expectEqual(@as(usize, 2), lineCount(try rig.read("transcript.jsonl")));
+}
+
+test "L2 restore behind: a transcript that is a prefix of the checkpoint gets only the missing records appended, with meta.json missing too" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var rig = RestoreRig.init(&fixture, try server.urlOwned(fixture.arena()), try transcriptWorkspace(&fixture));
+    defer rig.deinit();
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try restoreBehind(&rig, &session);
+    const recorded = try rig.read("transcript.jsonl");
+    try rig.remove("meta.json");
+    const before = try rig.files();
+
+    try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{}, &session));
+    try std.testing.expectEqualStrings("written", (try describeTranscript(&fixture, session)).get("last_outcome").?.string);
+    const appended = try rig.read("transcript.jsonl");
+    try std.testing.expect(std.mem.startsWith(u8, appended, recorded));
+    try std.testing.expectEqual(@as(usize, 4), lineCount(appended));
+    try std.testing.expect(std.mem.indexOf(u8, appended, "only in the checkpoint") != null);
+    for (before) |file| if (std.mem.eql(u8, file.name, "transcript.jsonl")) {
+        const fd = pfs.open((try rig.path("transcript.jsonl")).ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        defer _ = pfs.close(fd);
+        try std.testing.expectEqual(file.inode, (try pfs.fileInfo(fd)).inode);
+    };
+    try std.testing.expectEqual(@as(i64, 4), (try fixture.object(try rig.read("meta.json"))).get("message_count").?.integer);
+    try std.testing.expectEqual(@as(i64, 4), try rig.messageTotal());
+}
+
+test "L2 restore behind: an append that fails is CHECKPOINT_IO with the transcript unchanged, and the retry appends the missing records once" {
+    const is_windows = @import("builtin").os.tag == .windows;
+    if (!is_windows and std.c.geteuid() == 0) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var rig = RestoreRig.init(&fixture, try server.urlOwned(fixture.arena()), try transcriptWorkspace(&fixture));
+    defer rig.deinit();
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try restoreBehind(&rig, &session);
+    const recorded = try rig.read("transcript.jsonl");
+    const transcript_path = try rig.path("transcript.jsonl");
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(transcript_path.ptr, 0o444));
+    var read_only = true;
+    defer if (read_only) {
+        _ = pfs.chmod(transcript_path.ptr, 0o600);
+    };
+
+    try std.testing.expectEqual(wire.STATUS_CHECKPOINT_IO, try rig.open(.initialize, .{}, &session));
+    try std.testing.expectEqualStrings(recorded, try rig.read("transcript.jsonl"));
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(transcript_path.ptr, 0o600));
+    read_only = false;
+
+    try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{}, &session));
+    try std.testing.expectEqualStrings("written", (try describeTranscript(&fixture, session)).get("last_outcome").?.string);
+    const appended = try rig.read("transcript.jsonl");
+    try std.testing.expect(std.mem.startsWith(u8, appended, recorded));
+    try std.testing.expectEqual(@as(usize, 4), lineCount(appended));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, appended, "only in the checkpoint"));
+}

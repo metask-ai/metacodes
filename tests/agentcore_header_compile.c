@@ -33,6 +33,12 @@ _Static_assert(METASK_AGENTCORE_MAX_JSON_REQUEST_BYTES_V1 == 65536ULL,
                "provider request byte limit changed");
 _Static_assert(METASK_AGENTCORE_STATUS_CONFIG_CONFLICT == 34u,
                "config conflict status changed");
+_Static_assert(METASK_AGENTCORE_STATUS_CHECKPOINT_SUPERSEDED == 35u,
+               "checkpoint superseded status changed");
+_Static_assert(offsetof(metask_agentcore_session_restore_config_v1, run_control_flags) == 32 &&
+                   offsetof(metask_agentcore_session_restore_config_v1, reserved1) == 36 &&
+                   offsetof(metask_agentcore_session_restore_config_v1, reserved) == 40,
+               "Session restore config layout changed");
 _Static_assert(offsetof(metask_agentcore_api_v1, auth) == 80,
                "AgentCore root auth table moved");
 _Static_assert(sizeof(metask_agentcore_auth_api_v1) == 80,

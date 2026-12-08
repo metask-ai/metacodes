@@ -15,6 +15,26 @@ empty `### Migration`.
 
 ## Unreleased
 
+### Added
+
+- `SessionRestoreConfigV1.run_control_flags` (offset 32, from a reserved
+  word; the struct stays 64 bytes) chooses a restored Session's
+  `RUN_CONTROL_*` run controls, for `restore` and for `initialize` with
+  `restore_config`, under the same rules as `SessionCreateConfigV1`: any bit
+  needs a durable Run journal and an unknown bit is `INVALID_ARGUMENT`.
+  Checkpoints carry no run controls; 0 keeps the defaults (#1240).
+
+### Changed
+
+- A recording restore (`initialize` with `restore_config` and
+  `restore_transcript = 1`) no longer replaces `transcript.jsonl` with an
+  older checkpoint's conversation. When the saved transcript is neither the
+  checkpoint's conversation nor a complete prefix of it, for example because
+  turns were added after the checkpoint, restore is refused with
+  `CHECKPOINT_SUPERSEDED` (35) and writes nothing. When it is the same,
+  restore no longer rewrites it; when it is a prefix, only the checkpoint's
+  records not yet on disk are appended (#1240).
+
 ### Migration
 
 - ABI revision 32. Revision 31 shipped in 0.21.0 and 0.21.1, and a library
@@ -22,6 +42,13 @@ empty `### Migration`.
   the header (`METASK_AGENTCORE_ABI_REVISION`), the Zig, Rust, Python and Node
   bindings and the bundle manifest. Rebuild against the header, SDK and
   library of one revision-32 bundle and update the lock together.
+- `SessionRestoreConfigV1` replaces `reserved[0]` with `run_control_flags`
+  (u32, offset 32) and `reserved1` (u32, offset 36, zero); `reserved` is
+  three words at offset 40. A revision-31 library rejects a nonzero
+  `run_control_flags` as a nonzero reserved word. A Host that zeroes the
+  struct keeps today's run controls. `STATUS_CHECKPOINT_SUPERSEDED` (35) is
+  new: a Host that restores with `restore_transcript = 1` handles it as a
+  refused restore that wrote nothing.
 
 ## 0.21.1 — 2026-12-09
 

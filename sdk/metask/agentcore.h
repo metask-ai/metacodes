@@ -70,6 +70,7 @@ extern "C" {
 /* config.json moved past a provider request's expected_revision; nothing was
  * written. */
 #define METASK_AGENTCORE_STATUS_CONFIG_CONFLICT 34u
+#define METASK_AGENTCORE_STATUS_CHECKPOINT_SUPERSEDED 35u
 
 #define METASK_AGENTCORE_PROVIDER_ANTHROPIC 1u
 #define METASK_AGENTCORE_PROVIDER_OPENAI 2u
@@ -1154,7 +1155,9 @@ typedef struct {
     const metask_agentcore_session_host_config_v1 *host;
     const metask_agentcore_checkpoint_source_v1 *source;
     const metask_agentcore_checkpoint_limits_v1 *limits;
-    uint64_t reserved[4];
+    uint32_t run_control_flags;
+    uint32_t reserved1;
+    uint64_t reserved[3];
 } metask_agentcore_session_restore_config_v1;
 
 typedef struct {
@@ -1924,6 +1927,8 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_checkpoint_source_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_checkpoint_export_config_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_checkpoint_export_result_v1, 96);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_restore_config_v1, 64);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_restore_config_v1, run_control_flags, 32);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_restore_config_v1, reserved, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_runtime_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_api_v1, 80);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_run_constraints_v1, 72);

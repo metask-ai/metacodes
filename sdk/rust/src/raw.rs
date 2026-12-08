@@ -41,6 +41,7 @@ pub const METASK_AGENTCORE_STATUS_MESSAGE_POSITION_OUT_OF_RANGE: u32 = 31;
 pub const METASK_AGENTCORE_STATUS_NOT_USER_MESSAGE: u32 = 32;
 pub const METASK_AGENTCORE_STATUS_MESSAGE_POSITION_COMPACTED: u32 = 33;
 pub const METASK_AGENTCORE_STATUS_CONFIG_CONFLICT: u32 = 34;
+pub const METASK_AGENTCORE_STATUS_CHECKPOINT_SUPERSEDED: u32 = 35;
 pub const METASK_AGENTCORE_PROVIDER_ANTHROPIC: u32 = 1;
 pub const METASK_AGENTCORE_PROVIDER_OPENAI: u32 = 2;
 pub const METASK_AGENTCORE_PROVIDER_GEMINI: u32 = 3;
@@ -2184,7 +2185,9 @@ pub struct metask_agentcore_session_restore_config_v1 {
     pub host: *const metask_agentcore_session_host_config_v1,
     pub source: *const metask_agentcore_checkpoint_source_v1,
     pub limits: *const metask_agentcore_checkpoint_limits_v1,
-    pub reserved: [u64; 4usize],
+    pub run_control_flags: u32,
+    pub reserved1: u32,
+    pub reserved: [u64; 3usize],
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -2202,8 +2205,14 @@ const _: () = {
         [::std::mem::offset_of!(metask_agentcore_session_restore_config_v1, source) - 16usize];
     ["Offset of field: metask_agentcore_session_restore_config_v1::limits"]
         [::std::mem::offset_of!(metask_agentcore_session_restore_config_v1, limits) - 24usize];
+    ["Offset of field: metask_agentcore_session_restore_config_v1::run_control_flags"][::std::mem::offset_of!(
+        metask_agentcore_session_restore_config_v1,
+        run_control_flags
+    ) - 32usize];
+    ["Offset of field: metask_agentcore_session_restore_config_v1::reserved1"]
+        [::std::mem::offset_of!(metask_agentcore_session_restore_config_v1, reserved1) - 36usize];
     ["Offset of field: metask_agentcore_session_restore_config_v1::reserved"]
-        [::std::mem::offset_of!(metask_agentcore_session_restore_config_v1, reserved) - 32usize];
+        [::std::mem::offset_of!(metask_agentcore_session_restore_config_v1, reserved) - 40usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

@@ -100,7 +100,11 @@ the Transcript table from 40 to 56 bytes with `delete_session` and
 `export_session`; `import_session` also takes the `metacodes` source, the
 files `export_session` and the CLI's `/bug` write. No other table, struct, or
 descriptor changes size.
-Revision 31 shipped in AgentCore 0.21.0 and 0.21.1.
+Revision 31 shipped in AgentCore 0.21.0 and 0.21.1. Revision 32 gives
+`SessionRestoreConfigV1` `run_control_flags` (offset 32) from a reserved
+word, and a recording restore whose saved transcript is not the checkpoint's
+conversation returns the new status `CHECKPOINT_SUPERSEDED` (35) (see "State
+initialization and restored recording").
 Revision 16 stays
 skipped: it named the withdrawn first-class PDF input on `main`, and a
 revision keeps a single meaning. The independent public Completion facade
@@ -182,6 +186,10 @@ optional-capability negotiation, or compatibility shim:
   (offset 24) and `utc_offset_minutes` (offset 28), and its last with the
   `uint32_t` `stream_retry_budget` (offset 32) and a zero `reserved0`
   (offset 36);
+- `SessionRestoreConfigV1` replaces its first reserved word with
+  `run_control_flags` (offset 32) and a zero `reserved1` (offset 36),
+  leaving three reserved words at offset 40 (see "Run policy, shell commands
+  and hooks");
 - `ProcessPluginSourceV1` and `RuntimePluginConfigV1` are respectively 48 and
   72 bytes; `HostResultSinkV1` and `HostStreamToolV1` are respectively 56 and
   96 bytes; the single `runtime->create` takes a nullable plugin config, where
@@ -3573,7 +3581,13 @@ compact or rewind:
   `TRANSCRIPT_OUTCOME_NONE` (`0`, persistence off or no operation admitted),
   `TRANSCRIPT_OUTCOME_WRITTEN` (`1`, `transcript.jsonl` and `meta.json` synced
   to disk), or `TRANSCRIPT_OUTCOME_FAILED` (`2`, write failed; the next flush
-  repairs the file from memory).
+  repairs the file from memory). `initialize` with `restore_config` and
+  `restore_transcript = 1` reports in `describe.transcript.last_outcome`
+  `written` when it wrote `transcript.jsonl` and `meta.json` (no saved
+  session), appended the checkpoint's records not yet on disk and
+  `meta.json`, or wrote only a missing, unreadable or stale `meta.json`;
+  `none` when both files already matched the checkpoint; any other result
+  fails the restore and returns no Session.
 - When `transcript_outcome_code` is `TRANSCRIPT_OUTCOME_FAILED`,
   `transcript_error_code` (offset 52 in `RunResultV1`, offset 76 in
   `CompactResultV1`) names the error category: `TRANSCRIPT_ERROR_PERMISSION_DENIED`
@@ -3706,9 +3720,9 @@ The explicit extension discovery profile exposes optional
 `session_control->initialize(runtime, config, callbacks, out_session,
 out_restore_report_json, out_error)` at offset 144 of the 168-byte Session
 Control table. Discovery argument 1 still exposes exactly 144 bytes; an old
-library can omit the new slot. Probe its size before reading it. The original
-64-byte `SessionRestoreConfigV1` and default restore's lack of transcript writes
-are unchanged. The other optional tail slots are `export_state`, at offset 152,
+library can omit the new slot. Probe its size before reading it. The 64-byte
+`SessionRestoreConfigV1` carries `run_control_flags` for both entry points,
+and default restore's lack of transcript writes is unchanged. The other optional tail slots are `export_state`, at offset 152,
 with the existing checkpoint export signature, config, result and sink
 ownership, and the JSON slot `rollback_for_retry` at offset 160 ("Retry").
 
@@ -3772,11 +3786,34 @@ a caller can retry with a fresh checkpoint source. No alternative ID is tried.
 
 Recording binds the restored committed Conversation, logical Session ID and
 compact/rewind positions to the existing Writer and transcript paging service.
-Validation, durable accounting and report allocation precede recording writes.
-The initial flush replaces the Writer baseline from the canonical snapshot,
-including records not yet on disk; it does not assume the restored length was
-already written. It attempts the flush before publication; after a successful
-flush an idle close loses no pending records. Later Runs append to that same service: two original messages followed
+Before it builds the Session, restore takes the saved session's transcript
+lock once and reads `transcript.jsonl` and `meta.json` without writing either.
+It compares only what a checkpoint keeps: the message count, each message's
+role and blocks in order (text, tool use id/name/input, tool result
+id/content/error flag, thinking, image media type and data, reasoning item
+model and JSON), and, when `meta.json` parses, its compact boundary and
+summary. Delivery marks and message origin are not compared. Restore then
+proceeds in one of three cases and writes, under the same lock hold:
+
+- no `transcript.jsonl`: the checkpoint's records, then `meta.json`;
+- the same records: nothing, or only `meta.json` when it is missing,
+  unreadable or stale;
+- every record on disk is complete and the checkpoint's own prefix (it saved
+  records the transcript never received): only the checkpoint's records not
+  yet on disk are appended, then `meta.json`; existing records are not
+  rewritten. A `rewind_to_user_message` made through another Session after
+  the checkpoint and not yet followed by a turn leaves such a prefix too, so
+  this restore brings the rewound records back.
+
+Any other transcript, such as one with turns added after the checkpoint, a
+rewind and another turn, a different compact state, an incomplete final
+record or a record that does not parse, is `CHECKPOINT_SUPERSEDED` (35): no
+Session, no report, and nothing is written to the transcript, `meta.json`,
+the Run journal or the checkpoint. Another process holding the transcript
+lock past its retries is `BUSY`; a write that fails is `CHECKPOINT_IO`, and
+an append that fails leaves the transcript as it was, so a retry with the
+same checkpoint completes it. After a successful restore an idle close loses
+no pending records. Later Runs append to that same service: two original messages followed
 by another ordinary Run produce four, with no extra model request or input.
 Writer flush errors keep its existing warning/`needs_repair` retry behavior;
 they do not turn executed tools into rolled-back effects. Transcript/meta writes
@@ -4214,8 +4251,15 @@ at creation: 0 is `ignored` and `fail_closed`; `RUN_CONTROL_RECORD_ABANDONED`
 journal, be closed as abandoned and the next Run proceed, as the CLI does,
 and keeps its description for `abandoned_notice`; `RUN_CONTROL_ENFORCE_PROJECT_RULES`
 (2) gates each Run by the project's rule bundle. Any bit needs a durable Run
-journal, and an unknown bit is `INVALID_ARGUMENT`. `session_control->restore`
-uses the defaults.
+journal, and an unknown bit is `INVALID_ARGUMENT`.
+`SessionRestoreConfigV1.run_control_flags` (offset 32) chooses them for a
+restored Session, through `session_control->restore` and through
+`session_control->initialize` with `restore_config`, under the same rules;
+its `reserved1` (offset 36) and `reserved` words must be zero. Checkpoints
+carry no run controls: they are current Host configuration on restore, and
+0 keeps the defaults. On a recording restore the durable journal is the saved
+session's, and the first Run settles an earlier Run left in it under the
+restored policy.
 
 ### Route, reasoning effort and additional directories
 

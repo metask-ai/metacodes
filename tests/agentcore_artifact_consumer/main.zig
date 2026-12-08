@@ -78,7 +78,8 @@ comptime {
         @intFromEnum(wire.Status.message_position_out_of_range) != 31 or
         @intFromEnum(wire.Status.not_user_message) != 32 or
         @intFromEnum(wire.Status.message_position_compacted) != 33 or
-        @intFromEnum(wire.Status.config_conflict) != 34)
+        @intFromEnum(wire.Status.config_conflict) != 34 or
+        @intFromEnum(wire.Status.checkpoint_superseded) != 35)
         @compileError("source-free Revision 23-27 codes must match the public contract");
     if (@hasDecl(wire, "SessionRefreshSkillCatalogFnV1") or
         @hasField(wire.ApiV1, "session_refresh_skill_catalog"))
@@ -1171,6 +1172,7 @@ pub fn main(init: std.process.Init) !void {
     restore_config.host = &session_host;
     restore_config.source = &checkpoint_source;
     restore_config.limits = &checkpoint_limits;
+    restore_config.run_control_flags = wire.RUN_CONTROL_ALL;
     var restore_report = std.mem.zeroes(wire.OwnedBytesV1);
     defer api.bufferRelease()(&restore_report);
     var initialize_config = std.mem.zeroes(wire.SessionInitializeConfigV1);
@@ -1193,6 +1195,8 @@ pub fn main(init: std.process.Init) !void {
     restored_catalog = null;
     session_host.skill_catalog = null;
     try probe.registerSession(session.?);
+    if (!std.meta.eql(try describeRunControl(a, api, session), .{ .project_rules = .enforced, .abandoned_run = .record_abandoned }))
+        return error.RestoredRunControlLost;
     {
         const encoded_report = try sdk.borrowedBytes(.{
             .ptr = restore_report.ptr,
@@ -1563,6 +1567,25 @@ fn describedMessageCount(a: std.mem.Allocator, api: sdk.Api, session: ?*wire.Ses
     }));
     defer decoded.deinit();
     return decoded.value.conversation.message_count;
+}
+
+const DescribedRunControl = struct {
+    project_rules: sdk.protocol.ProjectRules,
+    abandoned_run: sdk.protocol.AbandonedRun,
+};
+
+fn describeRunControl(a: std.mem.Allocator, api: sdk.Api, session: ?*wire.SessionHandle) !DescribedRunControl {
+    var diagnostic = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer api.bufferRelease()(&diagnostic);
+    var description = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer api.bufferRelease()(&description);
+    try expectStatus(.ok, api.sessionControl().describe()(session, &description, &diagnostic), diagnostic);
+    const decoded = try sdk.decodeSessionDescription(a, try sdk.borrowedBytes(.{
+        .ptr = description.ptr,
+        .len = description.len,
+    }));
+    defer decoded.deinit();
+    return .{ .project_rules = decoded.value.run_control.project_rules, .abandoned_run = decoded.value.run_control.abandoned_run };
 }
 
 const DescribedPermission = struct {

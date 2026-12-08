@@ -1,4 +1,4 @@
-agentcore.h sha256 f182aa58594d20a4fb4aff26c4486370629454958785e58407994e7b3eb31768
+agentcore.h sha256 4e08985d0052e5562043a079bb24bd4c4e629c55fdbb76e1d1cc4e44e2fe6bb5
 
 opaque metask_agentcore_runtime
 
@@ -514,7 +514,9 @@ struct metask_agentcore_session_restore_config_v1 size 64 align 8
      8   8 host: [*c]const metask_agentcore_session_host_config_v1
     16   8 source: [*c]const metask_agentcore_checkpoint_source_v1
     24   8 limits: [*c]const metask_agentcore_checkpoint_limits_v1
-    32  32 reserved: [4]u64
+    32   4 run_control_flags: u32
+    36   4 reserved1: u32
+    40  24 reserved: [3]u64
 
 struct metask_agentcore_session_initialize_config_v1 size 48 align 8
      0   4 struct_size: u32
@@ -892,6 +894,7 @@ const METASK_AGENTCORE_STATUS_MESSAGE_POSITION_OUT_OF_RANGE = 31
 const METASK_AGENTCORE_STATUS_NOT_USER_MESSAGE = 32
 const METASK_AGENTCORE_STATUS_MESSAGE_POSITION_COMPACTED = 33
 const METASK_AGENTCORE_STATUS_CONFIG_CONFLICT = 34
+const METASK_AGENTCORE_STATUS_CHECKPOINT_SUPERSEDED = 35
 const METASK_AGENTCORE_PROVIDER_ANTHROPIC = 1
 const METASK_AGENTCORE_PROVIDER_OPENAI = 2
 const METASK_AGENTCORE_PROVIDER_GEMINI = 3
