@@ -212,6 +212,10 @@ impl Transcript {
         None
     }
 
+    pub fn content_rows(&self, width: u16) -> usize {
+        self.total_lines(width) + usize::from(self.anchor.is_some() && self.unseen)
+    }
+
     pub fn top_index(&self, width: u16, height: u16) -> usize {
         let total = self.total_lines(width);
         let bottom_top = total.saturating_sub(height as usize);

@@ -361,6 +361,149 @@ fn a_selection_over_a_soft_wrap_copies_the_line_without_the_break() {
     );
 }
 
+fn assert_box_right_after_transcript(d: &Driver) {
+    let areas = metacodes_tui::view::layout(&d.state);
+    let content = d.state.transcript.plain_lines(d.state.width).len() as u16;
+    assert_eq!(areas.transcript.y, 0);
+    assert_eq!(areas.transcript.height, content, "{:#?}", d.screen_rows());
+    assert_eq!(areas.activity.y, areas.transcript.bottom());
+    assert_eq!(areas.notice.y, areas.activity.bottom());
+    assert_eq!(areas.top_rule.y, areas.notice.bottom());
+    assert_eq!(areas.input.y, areas.top_rule.bottom());
+    assert_eq!(areas.bottom_rule.y, areas.input.bottom());
+    assert_eq!(areas.menu.y, areas.bottom_rule.bottom());
+    assert_eq!(areas.status.y, areas.menu.bottom());
+    assert!(areas.status.bottom() < d.state.height);
+    let rows = d.screen_rows();
+    assert!(
+        rows[areas.top_rule.y as usize].starts_with("──"),
+        "{rows:#?}"
+    );
+    assert!(rows[areas.input.y as usize].starts_with('❯'), "{rows:#?}");
+    assert!(
+        rows[areas.status.bottom() as usize..]
+            .iter()
+            .all(|r| r.is_empty()),
+        "{rows:#?}"
+    );
+}
+
+fn assert_box_at_bottom(d: &Driver) {
+    let areas = metacodes_tui::view::layout(&d.state);
+    assert_eq!(areas.transcript.y, 0);
+    assert_eq!(areas.activity.y, areas.transcript.bottom());
+    assert_eq!(areas.top_rule.y, areas.notice.bottom());
+    assert_eq!(areas.status.y, areas.menu.bottom());
+    assert_eq!(areas.status.bottom(), d.state.height);
+    let content = d.state.transcript.plain_lines(d.state.width).len() as u16;
+    assert!(content > areas.transcript.height);
+}
+
+#[test]
+fn a_short_transcript_puts_the_input_right_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("await-input\nassistant hi there\nend\n", 80, 24, dir.path());
+    assert_box_right_after_transcript(&d);
+    let banner_rows = metacodes_tui::view::layout(&d.state).transcript.height;
+    d.event(Event::Paste("go".into()));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    d.advance(4);
+    assert_box_right_after_transcript(&d);
+    assert!(metacodes_tui::view::layout(&d.state).transcript.height > banner_rows);
+    assert!(d.rows().iter().any(|r| r.contains("hi there")));
+}
+
+#[test]
+fn a_full_transcript_keeps_the_box_pinned_to_the_bottom() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new(&common::stream_script(80), 80, 24, dir.path());
+    d.advance(200);
+    assert_box_at_bottom(&d);
+    let areas = metacodes_tui::view::layout(&d.state);
+    let below = d.state.height - areas.top_rule.y;
+    assert_eq!(
+        areas.transcript.height + areas.activity.height + areas.notice.height + below,
+        d.state.height
+    );
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::PageUp,
+        KeyModifiers::NONE,
+    )));
+    assert!(!d.state.transcript.is_following());
+    assert_box_at_bottom(&d);
+}
+
+#[test]
+fn a_resize_from_short_to_full_and_back_moves_the_box() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new(&common::stream_script(6), 80, 24, dir.path());
+    d.advance(20);
+    assert_box_right_after_transcript(&d);
+    let short = d.rows();
+    d.event(Event::Resize(80, 10));
+    assert_box_at_bottom(&d);
+    assert!(
+        d.rows()[..metacodes_tui::view::layout(&d.state).transcript.height as usize]
+            .iter()
+            .any(|r| r.contains("L006"))
+    );
+    d.event(Event::Resize(30, 24));
+    assert_box_at_bottom(&d);
+    d.event(Event::Resize(80, 24));
+    assert_box_right_after_transcript(&d);
+    assert_eq!(d.rows(), short);
+}
+
+#[test]
+fn selection_and_soft_wrap_joints_follow_the_moved_box() {
+    let text = "alpha beta gamma delta epsilon zeta eta theta";
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new(
+        &format!("await-input\nassistant {text}\nend\n"),
+        22,
+        24,
+        dir.path(),
+    );
+    d.event(Event::Paste("go".into()));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    d.advance(4);
+    d.event(Event::Paste("draft".into()));
+    assert_box_right_after_transcript(&d);
+    let areas = metacodes_tui::view::layout(&d.state);
+    let joints = metacodes_tui::view::soft_wraps(&d.state);
+    assert!(!joints.is_empty());
+    assert!(
+        joints
+            .iter()
+            .all(|j| j.row > areas.transcript.y && j.row < areas.transcript.bottom())
+    );
+    let buf = drawn(&d);
+    let start = find_cell(&buf, "alpha");
+    let end = find_cell(&buf, "theta");
+    let sel = Selection {
+        anchor: start,
+        focus: (end.0 + 4, end.1),
+    };
+    assert_eq!(
+        metacodes_tui::app::terminal::selected_text(&buf, &sel, &joints),
+        text
+    );
+    let draft = Selection {
+        anchor: (areas.input.x, areas.input.y),
+        focus: (areas.input.x + 4, areas.input.y),
+    };
+    assert_eq!(
+        metacodes_tui::app::terminal::selected_text(&buf, &draft, &joints),
+        "draft"
+    );
+}
+
 #[test]
 fn ctrl_z_suspends_in_both_phases() {
     let dir = tempfile::tempdir().unwrap();
