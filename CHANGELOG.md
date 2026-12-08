@@ -45,12 +45,67 @@ status, compatibility boundaries, and entry points are defined by
   `@metask-labs/agentcore`
   ([doc/RELEASE_AUTOMATION_DESIGN.md](doc/RELEASE_AUTOMATION_DESIGN.md)).
 - **`metacodes uninstall` removes the current install.** The new subcommand
-  verifies the install record, refuses while another process runs from the
-  prefix, removes only this install's own launcher, and preserves an outside
-  state root. Windows cleanup starts after the CLI exits.
+  verifies the install record, refuses while a session runs from the
+  prefix and stops this install's TinyKG service itself, removes only what
+  the installer put there (anything else in the folder is kept and named),
+  removes only this install's own launcher, and preserves an outside state
+  root. On Windows it refuses to run from inside the install folder, and a
+  windowless cleanup finishes after the CLI exits and records `removed` or
+  `FAILED: ...` in a log whose path uninstall prints; a file that cannot be
+  removed fails the command with its name (#1281).
 
 ### Fixed
 
+- **Windows: the default interface starts again on installs whose
+  `etc/metacodes/install.json` has a relative `state_root`** (as
+  `metacodes update` leaves it). `metacodes-tui` no longer hands AgentCore a
+  `\\?\` path for the state root, the workspace home, skill roots (including
+  `CODEX_HOME`), `--add-dir` or `/add-dir`, and a `directory_presets` entry
+  written in another form matches its directory again (#1272).
+- **Windows: the first Ctrl+C in Windows Terminal no longer ends the TUI**
+  with 0xC000013A (STATUS_CONTROL_C_EXIT). It now interrupts, and a second
+  one exits, as on macOS and Linux, including while the TUI is starting
+  (#1282).
+- **Windows: lines that mix Chinese and English render correctly in the
+  TUI.** Letters were spread out or dropped and stale fragments stayed below;
+  rows with non-ASCII text are now redrawn whole (#1275).
+- **Windows: the startup splash animation plays again** instead of jumping
+  straight to the final Metask Lab wordmark. Only a key press or a paste
+  skips it, and that key still reaches the composer (#1277).
+- **The TUI's live thinking preview wraps at words.** The rows above the
+  spinner broke in the middle of words and CJK phrases, and the first row
+  could start mid-word. Rows now break at spaces by display width without
+  splitting an emoji or other grapheme cluster; only a word wider than the
+  row is broken, and a preview that starts inside a paragraph begins with
+  `…` (#1267).
+- **No blank gap between a short conversation and the TUI's input box.**
+  The thinking preview, spinner, input box and footer now follow the last
+  transcript line, and stay pinned to the bottom once the conversation fills
+  the screen (#1267).
+- **`metacodes update` reads CloudBase, and CloudBase installs update from
+  it (#1182).** `update --release-base https://metacode.metask-ai.com/metacodes`
+  used to fail with `NoLatestTag`, since CloudBase has no `/latest` redirect.
+  A base in CloudBase's layout is now read through its `latest.txt`, and the
+  release's SHA256SUMS and archives come from
+  `https://downloads.metask-ai.com/metacodes/v<tag>/`; any other mirror is
+  asked for `latest.txt` first and read as a GitHub-style releases page when
+  it has none. `scripts/install.sh --release-base URL` records the base for
+  an archive too. A mirror that answers a missing file with an HTML page
+  (CloudBase's "Not found" page comes with status 200) stops the update with
+  the base and the URL named and changes nothing. GitHub Releases stays the
+  default update source ([doc/UPDATE_DESIGN.md](doc/UPDATE_DESIGN.md) §14).
+- **A Windows worktree gets the lead's Skill catalog whatever the drive
+  letter's case.** A Session in a linked worktree was refused
+  (`WrongWorkspace`) the Skill catalog of its repository's main checkout when
+  the main checkout was named with another spelling than the worktree's
+  `.git` file uses, such as `c:\src\repo` against git's
+  `C:/src/repo/.git/worktrees/wt`, a subst drive or a junction. The
+  repository's git directory is now compared by its physical path (#1235).
+- **Every release unit now starts its installed terminal interface.** Each
+  native release job (Linux, macOS, Windows) runs the installed
+  `bin/metacodes-tui --version` after the archive installs and fails unless
+  it prints the release version, so a TUI that cannot start on a platform
+  stops the release (#1239).
 - **A start on another provider keeps Metask in the model picker.** With a
   Metask sign-in stored, `metacodes --zig-tui --provider deepseek` (or any
   start whose route is another provider) left the Metask group out of
