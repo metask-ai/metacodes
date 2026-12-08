@@ -279,7 +279,10 @@ impl Session {
     }
 
     pub fn footer(&self) -> String {
-        self.lines().last().cloned().unwrap_or_default()
+        self.lines()
+            .into_iter()
+            .rfind(|l| !l.is_empty())
+            .unwrap_or_default()
     }
 
     pub fn mark(&self) -> String {
@@ -381,11 +384,7 @@ impl Session {
 
     pub fn input_rows(&self) -> (usize, usize) {
         let lines = self.lines();
-        let h = lines.len();
-        let mut bottom = h - 2;
-        while bottom > 0 && !lines[bottom].starts_with("──") {
-            bottom -= 1;
-        }
+        let bottom = lines.iter().rposition(|l| l.starts_with("──")).unwrap_or(0);
         let mut top = bottom.saturating_sub(1);
         while top > 0 && !lines[top].starts_with("──") {
             top -= 1;
@@ -777,6 +776,20 @@ impl Driver {
     }
 
     pub fn rows(&self) -> Vec<String> {
+        let mut rows = self.screen_rows();
+        if self.state.viewer.is_none() {
+            let areas = metacodes_tui::view::layout(&self.state);
+            let bottom = if areas.dialog.height > 0 {
+                areas.dialog.bottom()
+            } else {
+                areas.status.bottom()
+            };
+            rows.truncate(bottom as usize);
+        }
+        rows
+    }
+
+    pub fn screen_rows(&self) -> Vec<String> {
         use ratatui::{Terminal, backend::TestBackend};
         let (cols, rows) = (self.state.width, self.state.height);
         let mut term = Terminal::new(TestBackend::new(cols, rows)).unwrap();

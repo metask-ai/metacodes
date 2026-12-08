@@ -85,12 +85,32 @@ fn assert_box_at_bottom(s: &Session, draft_rows: usize) {
     );
 }
 
+fn assert_box_after_transcript(s: &Session, draft_rows: usize) {
+    let lines = s.lines();
+    let body = s.body_rows();
+    let (top, bottom) = s.input_rows();
+    assert_eq!(bottom - top, draft_rows, "\n{}", s.dump());
+    assert!(lines[top].starts_with("❯"), "\n{}", s.dump());
+    assert!(lines[top - 1].starts_with("──"), "\n{}", s.dump());
+    assert!(
+        lines[body..top - 1].iter().all(|l| !l.is_empty()),
+        "blank rows between the transcript and the box\n{}",
+        s.dump()
+    );
+    assert!(bottom + 2 < lines.len(), "\n{}", s.dump());
+    assert!(
+        lines[bottom + 2..].iter().all(|l| l.is_empty()),
+        "\n{}",
+        s.dump()
+    );
+}
+
 #[test]
-fn check2_input_box_sticks_to_bottom() {
+fn check2_input_box_follows_a_short_transcript_and_sticks_to_bottom_once_full() {
     let mut s = start(&stream_script(60), 80, 24);
-    assert_box_at_bottom(&s, 1);
+    assert_box_after_transcript(&s, 1);
     s.advance(3, 3);
-    assert_box_at_bottom(&s, 1);
+    assert_box_after_transcript(&s, 1);
     s.advance(40, 43);
     assert_box_at_bottom(&s, 1);
     s.send(b"\x1b[200~one\ntwo\nthree\x1b[201~");
@@ -101,6 +121,12 @@ fn check2_input_box_sticks_to_bottom() {
     assert_box_at_bottom(&s, 3);
     s.resize(60, 20);
     assert_box_at_bottom(&s, 3);
+    s.resize(100, 30);
+    assert_box_at_bottom(&s, 3);
+    s.send(CTRL_END);
+    s.wait_for("follow again", |s| s.status().contains("follow"));
+    s.resize(200, 120);
+    assert_box_after_transcript(&s, 3);
     s.resize(100, 30);
     assert_box_at_bottom(&s, 3);
     s.advance(5, 48);

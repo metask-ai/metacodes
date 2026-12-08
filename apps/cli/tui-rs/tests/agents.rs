@@ -162,5 +162,6 @@ fn the_switcher_sits_under_the_footer() {
     d.event(key(KeyCode::Down));
     let areas = view::layout(&d.state);
     assert_eq!(areas.status.height, 1 + 4);
-    assert_eq!(areas.status.y + areas.status.height, d.state.height);
+    assert_eq!(areas.status.y, areas.menu.y + areas.menu.height);
+    assert!(areas.status.y + areas.status.height <= d.state.height);
 }

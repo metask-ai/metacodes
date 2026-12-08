@@ -92,7 +92,7 @@ pub fn layout(state: &UiState) -> Areas {
     if let Some(overlay) = overlay_lines(state, width) {
         let lines = overlay.len() as u16;
         let dialog_h = lines.min(height.saturating_sub(1));
-        let transcript_h = height - dialog_h;
+        let transcript_h = transcript_rows(state, height - dialog_h);
         let empty = Rect::new(0, transcript_h, width, 0);
         return Areas {
             transcript: Rect::new(0, 0, width, transcript_h),
@@ -124,7 +124,7 @@ pub fn layout(state: &UiState) -> Areas {
     let below = input_rows + fixed + menu_rows;
     let activity_wanted = activity_lines(state, width).len() as u16 + notice_rows;
     let activity_rows = activity_wanted.min(height.saturating_sub(below + 1));
-    let transcript_h = height.saturating_sub(below + activity_rows);
+    let transcript_h = transcript_rows(state, height.saturating_sub(below + activity_rows));
     let mut y = 0;
     let transcript = Rect::new(0, y, width, transcript_h);
     y += transcript_h;
@@ -152,6 +152,11 @@ pub fn layout(state: &UiState) -> Areas {
         status,
         dialog: Rect::new(0, height, width, 0),
     }
+}
+
+fn transcript_rows(state: &UiState, available: u16) -> u16 {
+    let wanted = state.transcript.content_rows(state.width);
+    available.min(u16::try_from(wanted).unwrap_or(u16::MAX))
 }
 
 pub fn render(state: &UiState, frame: &mut Frame) {

@@ -9,14 +9,6 @@ expression: screen(&d)
 "                                                                                "
 "❯ 生成期的布局                                                                  " Hidden by multi-width symbols: [(3, " "), (5, " "), (7, " "), (9, " "), (11, " "), (13, " ")]
 "                                                                                "
-"                                                                                "
-"                                                                                "
-"                                                                                "
-"                                                                                "
-"                                                                                "
-"                                                                                "
-"                                                                                "
-"                                                                                "
 "✻ 第二行思考                                                                    " Hidden by multi-width symbols: [(3, " "), (5, " "), (7, " "), (9, " "), (11, " ")]
 "  第三行思考                                                                    " Hidden by multi-width symbols: [(3, " "), (5, " "), (7, " "), (9, " "), (11, " ")]
 "  第四行思考                                                                    " Hidden by multi-width symbols: [(3, " "), (5, " "), (7, " "), (9, " "), (11, " ")]
@@ -26,5 +18,13 @@ expression: screen(&d)
 "❯ Try "fix typecheck errors"                                                    "
 "─────────────────────────────────────────────────────────────────────────────── "
 " esc to interrupt                                                               "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
 
-cursor: Some(Position { x: 2, y: 21 })
+cursor: Some(Position { x: 2, y: 13 })
