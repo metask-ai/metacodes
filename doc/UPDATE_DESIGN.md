@@ -383,8 +383,9 @@ What update asks of curl, in `Fetcher.baseArgs`:
 - **A page is not a file.** A mirror may answer a file it does not have with
   `200` and an HTML page (CloudBase serves its "Not found" page with
   `tcb-spa-fallback`). A `latest.txt`, SHA256SUMS or archive whose bytes
-  start with `<` is a missing file (`MissingOnMirror`), never data: the
-  update stops, names the base and the URL, and changes nothing.
+  start with `<`, and a SHA256SUMS that does not parse, is a missing file
+  (`MissingOnMirror`), never data: the update stops, names the base and the
+  URL, and changes nothing.
 - **The download root** of a `latest.txt` base gets its own protocol
   policy: `=https`, or `=http,https` without a proxy only when the root is
   loopback, which a base that is not loopback may not name.
@@ -735,7 +736,8 @@ its installs updated from GitHub, and
 - **`metacodes update` reads a `latest.txt` base** (§4.2 step 2), the
   recorded one or one named with `--release-base`.
 - **A mirror that is behind fails loudly.** A missing `latest.txt`, SHA256SUMS
-  or archive, including CloudBase's `200` "Not found" page, stops the update
+  or archive, including CloudBase's `200` "Not found" page and a SHA256SUMS
+  that does not parse, stops the update
   with the base and the URL named (§5). It is never read as data, and never
   turns into "up to date".
 
@@ -745,4 +747,4 @@ its installs updated from GitHub, and
 | `apps/cli/src/app/release_fetch.zig` | `Layout`, `Files`, `Fetcher.latest` (the latest tag and where its files are), `Fetcher.releaseFiles` (where a named release's files are), the `latest.txt` parser, and a page read as `MissingOnMirror` |
 | `apps/cli/src/app/update.zig`, `apps/cli/src/app/update_notice.zig` | without `--version`, `Fetcher.latest` names the tag before planning; with `--version`, the plan comes first and `Fetcher.releaseFiles` finds the files only once an upgrade, downgrade or repair outside `--check` needs them. A failure names the base. The update notice uses `Fetcher.latest` |
 | `scripts/install.sh` | `--release-base` with an archive is passed to the unit |
-| `apps/cli/tests/component/update_test.zig`, `scripts/tests/test_install_scripts.py` | a loopback CloudBase stand-in (`latest.txt`, `--version`, `--release-base`, a malformed manifest, and `200` with a fallback page for every missing file); a fresh install records nothing and asks GitHub; a CloudBase record asks CloudBase; `install.sh` passes `--release-base` with an archive. A curl stand-in keeps every test off both hosts |
+| `apps/cli/tests/component/update_test.zig`, `scripts/tests/test_install_scripts.py` | a loopback CloudBase stand-in (`latest.txt`, `--version`, `--release-base`, a malformed manifest, and `200` with a fallback page for every missing file, and a SHA256SUMS that does not parse); a fresh install records nothing and asks GitHub; a CloudBase record asks CloudBase; `install.sh` passes `--release-base` with a `.tar.gz` archive. A curl stand-in keeps every test off both hosts |

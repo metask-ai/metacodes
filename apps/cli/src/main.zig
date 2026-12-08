@@ -719,7 +719,7 @@ fn updateHint(err: anyerror) []const u8 {
         error.ProcessScanFailed => "cannot list the running processes, so the update cannot tell whether the install is in use",
         error.NoLatestTag => "the release base names no latest release (above): it has no latest.txt, and its /latest does not redirect to a release tag; nothing was changed",
         error.MalformedLatestManifest => "the release base's latest.txt is not a format=1 manifest of a stable release whose files share one https download root (above); nothing was changed",
-        error.MissingOnMirror => "the release base does not have a file of this release and answered with a page instead (above); the mirror is incomplete or behind. Nothing was changed; name another --release-base or wait for the mirror",
+        error.MissingOnMirror => "the release base does not have a file of this release and answered with a page or unreadable text instead (above, with its URL); the mirror is incomplete or behind. Nothing was changed; name another --release-base or wait for the mirror",
         error.HttpStatus, error.ConnectFailed, error.TransferFailed => "the release could not be fetched (curl's message above); nothing was changed. Behind a proxy set https_proxy; or name a mirror with --release-base",
         error.DigestMismatch => "a download does not match the release's SHA256SUMS; nothing was changed",
         error.NoCliAsset => "the release has no archive for this platform",

@@ -996,9 +996,16 @@ test "update: a mirror that answers a missing file with 200 and its fallback pag
 
     try env.setLatestManifest("1.1.0");
     try testing.expectError(error.MissingOnMirror, env.run(.{}));
-    const sums_message = try std.fmt.allocPrint(env.arena(), "{s} answered {s}/files/v1.1.0/metacodes-1.1.0-SHA256SUMS with a page, not the file", .{ try env.cloudBase(), try env.base() });
+    const sums_message = try std.fmt.allocPrint(env.arena(), "{s} answered {s}/files/v1.1.0/metacodes-1.1.0-SHA256SUMS with a page or unreadable text, not the file", .{ try env.cloudBase(), try env.base() });
     try testing.expect(std.mem.indexOf(u8, env.log.written(), sums_message) != null);
     try testing.expectError(error.MissingOnMirror, env.run(.{ .version = "1.2.0" }));
+
+    const sums_path = "/files/v1.1.0/metacodes-1.1.0-SHA256SUMS";
+    for ([_][]const u8{ "not a sums file\n", "a" ** 64 ++ "  x\n" ++ "b" ** 64 ++ "  x\n" }) |unreadable| {
+        try env.mirror.route(.{ .path = sums_path, .body = unreadable });
+        try testing.expectError(error.MissingOnMirror, env.run(.{ .version = "1.1.0" }));
+        try testing.expect(std.mem.indexOf(u8, env.log.written(), try std.fmt.allocPrint(env.arena(), "{s} answered {s}{s} with a page or unreadable text, not the file", .{ try env.cloudBase(), try env.base(), sums_path })) != null);
+    }
 
     try env.publishCloudBase(.{ .version = "1.1.0" });
     const asset = try std.fmt.allocPrint(env.arena(), "/files/v1.1.0/metacodes-1.1.0-{s}{s}", .{ update.hostTargetId(), EXT });

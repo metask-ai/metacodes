@@ -421,7 +421,11 @@ fn runRelease(
     const release_files = if (latest) |found| found.files else try fetcher.releaseFiles(arena, base, &report);
     const files = try fetcher.at(release_files.origin());
     const sums_url = try release_files.url(arena, plan.tag, try std.fmt.allocPrint(arena, "metacodes-{s}-SHA256SUMS", .{plan.tag}));
-    const sums = try release_fetch.parseSums(arena, try files.getSmall(arena, sums_url, release_fetch.max_sums_bytes, &report));
+    const sums_bytes = try files.getSmall(arena, sums_url, release_fetch.max_sums_bytes, &report);
+    const sums = release_fetch.parseSums(arena, sums_bytes) catch |err| return switch (err) {
+        error.MalformedSums, error.DuplicateSum => error.MissingOnMirror,
+        error.OutOfMemory => error.OutOfMemory,
+    };
     const target_id = if (measurement.manifest) |manifest| (if (manifest.target.id.len > 0) manifest.target.id else hostTargetId()) else hostTargetId();
     const want_sdk = measurement.sdk != null and !options.no_sdk;
     const assets = try release_fetch.selectAssets(arena, sums, plan.tag, target_id, want_sdk);
@@ -474,7 +478,7 @@ pub const user_agent = "metacodes-update/" ++ @import("metacodes-base").version.
 
 fn reportFetch(log: Log, report: release_fetch.Report, base: []const u8, err: anyerror) void {
     switch (err) {
-        error.MissingOnMirror => log.note("{s} answered {s} with a page, not the file: the release base does not have it", .{ base, report.url }),
+        error.MissingOnMirror => log.note("{s} answered {s} with a page or unreadable text, not the file: the release base does not have it", .{ base, report.url }),
         error.NoLatestTag => log.note("{s} names no latest release: {s}/latest does not redirect to a release tag", .{ base, base }),
         error.MalformedLatestManifest => log.note("{s}/latest.txt is not a release manifest this update can read", .{base}),
         else => {},
