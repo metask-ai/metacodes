@@ -28,6 +28,30 @@ fn home_prefers_home_then_the_windows_profile() {
 }
 
 #[test]
+fn a_verbatim_home_or_codex_home_loses_its_prefix_at_the_source() {
+    use metacodes_tui::app::skills::codex_home;
+    use metacodes_tui::kernel::env_path;
+    assert_eq!(
+        home_from(some(r"\\?\C:\Users\p"), some(r"C:\Users\q")),
+        Some(PathBuf::from(r"C:\Users\p"))
+    );
+    assert_eq!(
+        home_from(some(""), some(r"\\?\UNC\server\home\p")),
+        Some(PathBuf::from(r"\\server\home\p"))
+    );
+    assert_eq!(env_path(some("")), None);
+    assert_eq!(env_path(None), None);
+    assert_eq!(
+        codex_home(some(r"\\?\D:\codex"), std::path::Path::new("/h")),
+        PathBuf::from(r"D:\codex")
+    );
+    assert_eq!(
+        codex_home(some(""), std::path::Path::new("/h")),
+        PathBuf::from("/h/.codex")
+    );
+}
+
+#[test]
 fn verbatim_drive_and_share_paths_lose_their_prefix() {
     assert_eq!(
         without_verbatim(PathBuf::from(r"\\?\C:\work\repo")),
@@ -167,6 +191,45 @@ mod windows {
             resolve_state_root(None, None, Some(&exe), None),
             Ok(PathBuf::from(r"C:\shared\state"))
         );
+    }
+
+    #[test]
+    fn a_verbatim_home_and_state_root_reach_the_skill_catalog_plain() {
+        let base = tempfile::tempdir().unwrap();
+        let base = real_path(base.path()).unwrap();
+        let (work, home, state) = (base.join("work"), base.join("home"), base.join("state"));
+        for dir in [
+            work.join(r".metacodes\skills"),
+            home.join(r".claude\skills"),
+            state.join("skills"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let request = metacodes_tui::app::skills::catalog_request(
+            &verbatim(&work).display().to_string(),
+            Some(&verbatim(&home)),
+            Some(&verbatim(&state)),
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&request).unwrap();
+        assert_eq!(v["workspace_root"], work.display().to_string());
+        assert_eq!(v["workspace_home"], home.display().to_string());
+        let roots: Vec<&str> = v["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["root"].as_str().unwrap())
+            .collect();
+        let want = [
+            work.join(".metacodes/skills"),
+            state.join("skills"),
+            home.join(".claude/skills"),
+        ];
+        assert_eq!(roots.len(), want.len(), "{request}");
+        for (root, want) in roots.iter().zip(want) {
+            assert_eq!(*root, want.display().to_string());
+            assert!(!root.starts_with(r"\\?\"), "{root}");
+        }
     }
 
     #[test]

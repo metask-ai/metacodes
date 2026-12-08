@@ -91,7 +91,7 @@ jobs:
         working-directory: apps/cli/tui-rs
         run: |
           cargo clippy --locked --lib --bins -- -D warnings
-          cargo clippy --locked --profile test --lib --bins --test windows_paths -- -D warnings
+          cargo clippy --locked --profile test --lib --bins --test windows_paths --test windows_home -- -D warnings
       - name: Tests
         working-directory: apps/cli/tui-rs
-        run: cargo test --locked --no-fail-fast --lib --bins --test windows_paths
+        run: cargo test --locked --no-fail-fast --lib --bins --test windows_paths --test windows_home
