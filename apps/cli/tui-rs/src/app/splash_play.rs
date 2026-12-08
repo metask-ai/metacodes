@@ -4,6 +4,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 use crossterm::cursor::Hide;
+use crossterm::event::Event;
+use crossterm::event::KeyEventKind;
 use crossterm::queue;
 use crossterm::terminal::BeginSynchronizedUpdate;
 use crossterm::terminal::EndSynchronizedUpdate;
@@ -33,34 +35,114 @@ pub trait Clock {
     fn size(&mut self) -> Option<(u16, u16)>;
 }
 
-pub struct RealClock {
-    start: Instant,
-    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    readable: fn(Duration) -> bool,
+pub trait Input {
+    fn key_within(&mut self, wait: Duration) -> bool;
+    fn take_typed(&mut self) -> Vec<Event>;
 }
 
-impl RealClock {
+pub struct Readable(pub fn(Duration) -> bool);
+
+impl Input for Readable {
+    fn key_within(&mut self, wait: Duration) -> bool {
+        (self.0)(wait)
+    }
+
+    fn take_typed(&mut self) -> Vec<Event> {
+        Vec::new()
+    }
+}
+
+pub struct KeyPresses<S> {
+    next: S,
+    typed: Vec<Event>,
+}
+
+impl<S: FnMut(Duration) -> Option<Event>> KeyPresses<S> {
+    pub fn new(next: S) -> Self {
+        Self {
+            next,
+            typed: Vec::new(),
+        }
+    }
+}
+
+impl<S: FnMut(Duration) -> Option<Event>> Input for KeyPresses<S> {
+    fn key_within(&mut self, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match (self.next)(left) {
+                None => return false,
+                Some(event) if is_typed(&event) => {
+                    self.typed.push(event);
+                    return true;
+                }
+                Some(_) if left.is_zero() => return false,
+                Some(_) => {}
+            }
+        }
+    }
+
+    fn take_typed(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.typed)
+    }
+}
+
+fn is_typed(event: &Event) -> bool {
+    match event {
+        Event::Key(key) => key.kind == KeyEventKind::Press,
+        Event::Paste(_) => true,
+        Event::FocusGained | Event::FocusLost | Event::Mouse(_) | Event::Resize(..) => false,
+    }
+}
+
+#[cfg(unix)]
+pub type Platform = Readable;
+
+#[cfg(not(unix))]
+pub type Platform = KeyPresses<fn(Duration) -> Option<Event>>;
+
+#[cfg(unix)]
+fn platform_input() -> Platform {
+    Readable(stdin_readable)
+}
+
+#[cfg(not(unix))]
+fn platform_input() -> Platform {
+    KeyPresses::new(next_console_event)
+}
+
+pub struct RealClock<I = Platform> {
+    start: Instant,
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    input: I,
+}
+
+impl RealClock<Platform> {
     pub fn new() -> Self {
         Self {
             start: Instant::now(),
             stop: None,
-            readable: stdin_readable,
+            input: platform_input(),
         }
     }
 
     pub fn stoppable(stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
-        Self::with_input(stop, stdin_readable)
+        Self::with_input(stop, platform_input())
     }
+}
 
-    pub fn with_input(
-        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        readable: fn(Duration) -> bool,
-    ) -> Self {
+impl<I: Input> RealClock<I> {
+    pub fn with_input(stop: std::sync::Arc<std::sync::atomic::AtomicBool>, input: I) -> Self {
         Self {
             start: Instant::now(),
             stop: Some(stop),
-            readable,
+            input,
         }
+    }
+
+    pub fn take_typed(&mut self) -> Vec<Event> {
+        self.input.take_typed()
     }
 
     fn stopped(&self) -> bool {
@@ -70,13 +152,13 @@ impl RealClock {
     }
 }
 
-impl Default for RealClock {
+impl Default for RealClock<Platform> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Clock for RealClock {
+impl<I: Input> Clock for RealClock<I> {
     fn now(&mut self) -> Duration {
         self.start.elapsed()
     }
@@ -86,7 +168,7 @@ impl Clock for RealClock {
             return true;
         }
         let left = until.saturating_sub(self.start.elapsed());
-        (self.readable)(left) || self.stopped()
+        self.input.key_within(left) || self.stopped()
     }
 
     fn size(&mut self) -> Option<(u16, u16)> {
@@ -106,8 +188,11 @@ fn stdin_readable(wait: Duration) -> bool {
 }
 
 #[cfg(not(unix))]
-fn stdin_readable(wait: Duration) -> bool {
-    crossterm::event::poll(wait).unwrap_or(false)
+fn next_console_event(wait: Duration) -> Option<Event> {
+    match crossterm::event::poll(wait) {
+        Ok(true) => crossterm::event::read().ok(),
+        _ => None,
+    }
 }
 
 pub fn play<B: Backend<Error = io::Error> + Write>(
