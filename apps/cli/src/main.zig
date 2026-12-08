@@ -2387,6 +2387,7 @@ test {
     _ = &@import("app/unit_archive.zig");
     _ = &@import("app/release_fetch.zig");
     _ = &@import("app/update.zig");
+    _ = &@import("app/uninstall.zig");
     _ = &@import("app/update_notice.zig");
     _ = &@import("repl/feedback_flow.zig");
     _ = &@import("app/terminal_setup/jsonc.zig");

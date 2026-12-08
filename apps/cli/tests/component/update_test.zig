@@ -1162,6 +1162,55 @@ test "uninstall: removes only what the installer put in the prefix and keeps the
     try testing.expect(std.mem.indexOf(u8, env.log.written(), "kept the folder") != null);
 }
 
+test "uninstall: a state root recorded as ../ outside the prefix is kept" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const staged = try env.stage(.{ .version = "1.0.0" });
+    const a = env.arena();
+    const installed = try install.run(a, testing.io, staged.dir, .{ .prefix = env.prefix, .self_check = false }, &env.log.writer);
+    const record_file = try std.fs.path.join(a, &.{ env.prefix, "etc", "metacodes", "install.json" });
+    const record = try std.Io.Dir.cwd().readFileAlloc(testing.io, record_file, a, .limited(64 << 10));
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = record_file, .data = try std.mem.replaceOwned(u8, a, record, "\"state_root\": \"state\"", "\"state_root\": \"../keep\"") });
+    try testing.expect(std.mem.indexOf(u8, try std.Io.Dir.cwd().readFileAlloc(testing.io, record_file, a, .limited(64 << 10)), "../keep") != null);
+    const sentinel = try std.fs.path.join(a, &.{ std.fs.path.dirname(env.prefix).?, "keep", "sentinel" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(sentinel).?);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = sentinel, .data = "keep" });
+    const outcome = try uninstall.run(a, testing.io, .{ .prefix = env.prefix, .executable = installed.executable }, &env.log.writer);
+    try testing.expectEqualStrings(std.fs.path.dirname(sentinel).?, outcome.kept_state_root.?);
+    try std.Io.Dir.cwd().access(testing.io, sentinel, .{});
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, env.prefix, .{}));
+}
+
+test "uninstall: never deletes through a link inside the prefix" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const staged = try env.stage(.{ .version = "1.0.0" });
+    const a = env.arena();
+    const installed = try install.run(a, testing.io, staged.dir, .{ .prefix = env.prefix, .self_check = false }, &env.log.writer);
+    const outside = try std.fs.path.join(a, &.{ env.root, "outside" });
+    const vendor = try std.fs.path.join(a, &.{ env.prefix, "vendor" });
+    try std.Io.Dir.cwd().deleteTree(testing.io, vendor);
+    const sentinels = [_][]const u8{
+        try std.fs.path.join(a, &.{ outside, "tinykg", "tinykg" }),
+        try std.fs.path.join(a, &.{ outside, "tinykg", TINYKGD }),
+    };
+    for (sentinels) |path| {
+        try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(path).?);
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = "keep" });
+    }
+    try std.Io.Dir.cwd().symLink(testing.io, outside, vendor, .{ .is_directory = true });
+    env.log.clearRetainingCapacity();
+    const outcome = try uninstall.run(a, testing.io, .{ .prefix = env.prefix, .executable = installed.executable }, &env.log.writer);
+    try testing.expect(outcome.removal == .removed);
+    for (sentinels) |path| try std.Io.Dir.cwd().access(testing.io, path, .{});
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), try std.fmt.allocPrint(a, "{s} is a link to elsewhere", .{vendor})) != null);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, installed.executable, .{}));
+}
+
 test "uninstall: a launcher that cannot be removed leaves the install in place" {
     if (is_windows) return error.SkipZigTest;
     var env: Env = undefined;
@@ -1292,6 +1341,57 @@ test "uninstall: on Windows the installed CLI removes its whole install after it
     }
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, env.prefix, .{}));
     try std.Io.Dir.cwd().access(testing.io, std.fs.path.dirname(env.prefix).?, .{});
+}
+
+test "uninstall: on Windows the installed CLI never deletes through a junction inside the prefix" {
+    if (!is_windows) return error.SkipZigTest;
+    const cli = std.mem.span(std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest);
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    try env.installDirect(.{ .version = "1.0.0" }, null);
+    const exe = try std.fs.path.join(a, &.{ env.prefix, "bin", EXE });
+    try std.Io.Dir.cwd().deleteFile(testing.io, exe);
+    try std.Io.Dir.cwd().copyFile(cli, std.Io.Dir.cwd(), exe, testing.io, .{});
+    const outside = try std.fs.path.join(a, &.{ env.root, "outside" });
+    const vendor = try std.fs.path.join(a, &.{ env.prefix, "vendor" });
+    try std.Io.Dir.cwd().deleteTree(testing.io, vendor);
+    const sentinels = [_][]const u8{
+        try std.fs.path.join(a, &.{ outside, "tinykg", "tinykg.exe" }),
+        try std.fs.path.join(a, &.{ outside, "tinykg", TINYKGD }),
+    };
+    for (sentinels) |path| {
+        try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(path).?);
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = "keep" });
+    }
+    const junction = try std.process.run(a, testing.io, .{ .argv = &.{ "cmd.exe", "/c", "mklink", "/J", vendor, outside } });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, junction.term);
+    const temp = try std.fs.path.join(a, &.{ env.root, "temp" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, temp);
+    var map: std.process.Environ.Map = .init(a);
+    for ([_][]const u8{ "PATH", "SystemRoot", "SYSTEMROOT", "windir", "ComSpec" }) |name| {
+        if (std.c.getenv(try a.dupeZ(u8, name))) |value| try map.put(name, std.mem.span(value));
+    }
+    try map.put("USERPROFILE", try std.fs.path.join(a, &.{ env.root, "home" }));
+    try map.put("TEMP", temp);
+    try map.put("TMP", temp);
+    try map.put("METACODES_NO_PROBE", "1");
+    try map.put("METACODES_KG_AUTOSTART", "0");
+    const result = try runUninstall(a, exe, &map, std.fs.path.dirname(env.root).?);
+    if (result.code != 0) std.debug.print("{s}\n", .{result.output});
+    try testing.expectEqual(@as(u8, 0), result.code);
+    try testing.expect(std.mem.indexOf(u8, result.output, "is a link to elsewhere") != null);
+    var waited: usize = 0;
+    while (waited < 1200 and recordedRemoval(a, temp) == null) : (waited += 1) try std.Io.sleep(testing.io, .fromMilliseconds(100), .awake);
+    const record = recordedRemoval(a, temp) orelse {
+        std.debug.print("uninstall output:\n{s}\ncleanup log:\n{s}\n", .{ result.output, cleanupLog(a, temp) orelse "(none)" });
+        return error.TestUnexpectedResult;
+    };
+    try testing.expect(std.mem.startsWith(u8, record, "removed "));
+    for (sentinels) |path| try std.Io.Dir.cwd().access(testing.io, path, .{});
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, exe, .{}));
+    try std.Io.Dir.cwd().access(testing.io, env.prefix, .{});
 }
 
 const UninstallRun = struct { code: u8, output: []const u8 };

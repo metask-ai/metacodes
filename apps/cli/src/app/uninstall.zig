@@ -64,11 +64,14 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, out: *std.Io.
     if (options.launcher != null and launcher == null) {
         log.note("left {s} alone: it is not this install's launcher", .{options.launcher.?});
     }
-    const recorded_root = if (std.fs.path.isAbsolute(record.state_root))
-        try arena.dupe(u8, record.state_root)
-    else
-        try std.fs.path.join(arena, &.{ options.prefix, record.state_root });
-    const kept_state_root: ?[]const u8 = if (!inside(options.prefix, recorded_root)) recorded_root else null;
+    const state = try classifyStateRoot(arena, options.prefix, record.state_root);
+    const recorded_root = switch (state) {
+        inline else => |path| path,
+    };
+    const kept_state_root: ?[]const u8 = switch (state) {
+        .inside => null,
+        .outside => |path| path,
+    };
     if (kept_state_root != null) {
         const previous = try std.fs.path.join(arena, &.{ options.prefix, "state" });
         if (try holdsEntries(arena, io, previous)) {
@@ -77,6 +80,12 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, out: *std.Io.
         }
     }
     if (is_windows) try refuseCurrentDirectoryInside(options.prefix, log);
+    for (held_until_exit) |rel| {
+        if (try linkedAncestor(arena, options.prefix, try joinRel(arena, options.prefix, rel), false)) |link| {
+            log.note("{s} is a link to elsewhere, so this install's own files cannot be told apart from others; nothing was removed", .{link});
+            return error.LinkInInstall;
+        }
+    }
     const owned = try ownedPaths(arena, io, options.prefix, if (kept_state_root == null) recorded_root else null, log);
 
     const stopped = try update.stopServices(arena, io, options.prefix, self_pid, options.stop_wait_ms, log, "");
@@ -98,7 +107,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, out: *std.Io.
         .after_exit = try scheduleCleanup(arena, io, self_pid, options.prefix, launcher, foreign.len == 0, log),
     } else blk: {
         for (held_until_exit) |rel| try std.Io.Dir.cwd().deleteFile(io, try joinRel(arena, options.prefix, rel));
-        pruneDirs(io, try ancestorDirs(arena, options.prefix, held_until_exit));
+        try pruneDirs(arena, io, options.prefix, try ancestorDirs(arena, options.prefix, held_until_exit));
         if (foreign.len == 0) {
             try std.Io.Dir.cwd().deleteDir(io, options.prefix);
             log.note("removed {s}", .{options.prefix});
@@ -229,6 +238,7 @@ fn removeOwned(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, owned: 
     var failed = false;
     for (owned.files) |path| {
         if (try isHeld(arena, prefix, path)) continue;
+        if (try keptBehindLink(arena, prefix, path, false, log)) continue;
         std.Io.Dir.cwd().deleteFile(io, path) catch |err| switch (err) {
             error.FileNotFound => {},
             else => {
@@ -238,17 +248,60 @@ fn removeOwned(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, owned: 
         };
     }
     for (owned.trees) |path| {
+        if (try keptBehindLink(arena, prefix, path, true, log)) continue;
         std.Io.Dir.cwd().deleteTree(io, path) catch |err| {
             log.note("could not remove {s}: {s}", .{ path, @errorName(err) });
             failed = true;
         };
     }
-    pruneDirs(io, owned.dirs);
+    try pruneDirs(arena, io, prefix, owned.dirs);
     return failed;
 }
 
-fn pruneDirs(io: std.Io, dirs: []const []const u8) void {
-    for (dirs) |dir| std.Io.Dir.cwd().deleteDir(io, dir) catch {};
+fn keptBehindLink(arena: std.mem.Allocator, prefix: []const u8, path: []const u8, include_self: bool, log: update.Log) !bool {
+    const link = (try linkedAncestor(arena, prefix, path, include_self)) orelse return false;
+    log.note("kept {s}: {s} is a link to elsewhere", .{ path, link });
+    return true;
+}
+
+fn pruneDirs(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, dirs: []const []const u8) !void {
+    for (dirs) |dir| {
+        if (try linkedAncestor(arena, prefix, dir, true) != null) continue;
+        std.Io.Dir.cwd().deleteDir(io, dir) catch {};
+    }
+}
+
+fn linkedAncestor(arena: std.mem.Allocator, prefix: []const u8, path: []const u8, include_self: bool) !?[]const u8 {
+    const base = stripVerbatim(prefix);
+    const target = stripVerbatim(path);
+    if (!inside(base, target) or samePath(base, target)) return null;
+    var parts: std.ArrayList([]const u8) = .empty;
+    var components = std.mem.tokenizeAny(u8, target[base.len..], "/\\");
+    while (components.next()) |part| try parts.append(arena, part);
+    const checked = if (include_self) parts.items.len else parts.items.len - 1;
+    var depth: usize = 1;
+    while (depth <= checked) : (depth += 1) {
+        const current = try joinRel(arena, prefix, parts.items[0..depth]);
+        if (platform.fs.isSymlink((try arena.dupeZ(u8, current)).ptr)) return current;
+    }
+    return null;
+}
+
+const StateRoot = union(enum) {
+    inside: []const u8,
+    outside: []const u8,
+};
+
+fn classifyStateRoot(arena: std.mem.Allocator, prefix: []const u8, recorded: []const u8) !StateRoot {
+    const base = try std.fs.path.resolve(arena, &.{stripVerbatim(prefix)});
+    const root = if (std.fs.path.isAbsolute(recorded))
+        try std.fs.path.resolve(arena, &.{stripVerbatim(recorded)})
+    else
+        try std.fs.path.resolve(arena, &.{ base, recorded });
+    if (inside(base, root) and !samePath(base, root)) {
+        return .{ .inside = try std.fs.path.join(arena, &.{ prefix, root[base.len + 1 ..] }) };
+    }
+    return .{ .outside = root };
 }
 
 fn foreignEntries(arena: std.mem.Allocator, io: std.Io, dir_path: []const u8, held: []const RelPath) ![]const []const u8 {
@@ -559,4 +612,21 @@ test "the cleanup runs the system PowerShell with the script encoded, so no path
     try std.testing.expectEqualStrings("powershell.exe", std.mem.span((try cleanupArgv(arena, null, script))[0].?));
     try std.testing.expectEqualStrings("D:\\W", systemRoot(&.{ "=C:=C:\\x", "SYSTEMROOTX=no", "systemroot=D:\\W" }).?);
     try std.testing.expectEqual(@as(?[]const u8, null), systemRoot(&.{"SystemRoot="}));
+}
+
+test "a recorded state root is inside the prefix only when it resolves strictly below it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const sep = std.fs.path.sep_str;
+    const root = if (is_windows) "C:" else "";
+    const prefix = root ++ sep ++ "opt" ++ sep ++ "mc";
+    try std.testing.expectEqualStrings(prefix ++ sep ++ "state", (try classifyStateRoot(arena, prefix, "state")).inside);
+    try std.testing.expectEqualStrings(prefix ++ sep ++ "state", (try classifyStateRoot(arena, prefix, "./x/../state")).inside);
+    try std.testing.expectEqualStrings(root ++ sep ++ "opt" ++ sep ++ "keep", (try classifyStateRoot(arena, prefix, "../keep")).outside);
+    try std.testing.expectEqualStrings(root ++ sep ++ "opt" ++ sep ++ "keep", (try classifyStateRoot(arena, prefix, "state/../../keep")).outside);
+    try std.testing.expectEqualStrings(prefix, (try classifyStateRoot(arena, prefix, ".")).outside);
+    try std.testing.expectEqualStrings(root ++ sep ++ "opt" ++ sep ++ "mc-other", (try classifyStateRoot(arena, prefix, prefix ++ "-other")).outside);
+    try std.testing.expectEqualStrings(root ++ sep ++ "opt" ++ sep ++ "keep", (try classifyStateRoot(arena, prefix, prefix ++ sep ++ ".." ++ sep ++ "keep")).outside);
+    try std.testing.expectEqualStrings(prefix ++ sep ++ "s", (try classifyStateRoot(arena, prefix, prefix ++ sep ++ "s")).inside);
 }
