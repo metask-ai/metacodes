@@ -56,6 +56,11 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **An AgentCore release drafts and publishes to npm again.** The Windows
+  terminal-interface job is skipped on an `agentcore-vX.Y.Z` tag, and GitHub
+  skipped every job after it, so `agentcore-v0.21.0` built on every platform
+  but never drafted its release or published to npm. The draft and npm jobs
+  now check their own needs instead.
 - **Windows: the default interface starts again on installs whose
   `etc/metacodes/install.json` has a relative `state_root`** (as
   `metacodes update` leaves it). `metacodes-tui` no longer hands AgentCore a

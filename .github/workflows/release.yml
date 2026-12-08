@@ -623,6 +623,7 @@ jobs:
   npm-stage:
     name: npm packages
     needs: [release-source, build-posix, build-windows]
+    if: ${{ !cancelled() && needs.release-source.result == 'success' && needs.build-posix.result == 'success' && needs.build-windows.result == 'success' }}
     timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
@@ -653,7 +654,7 @@ jobs:
   publish:
     name: Draft release
     needs: [release-source, build-posix, test-macos-intel, build-windows, windows-arm-cross]
-    if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}
+    if: ${{ !cancelled() && needs.release-source.result == 'success' && needs.build-posix.result == 'success' && needs.test-macos-intel.result == 'success' && needs.build-windows.result == 'success' && needs.windows-arm-cross.result == 'success' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)) }}
     timeout-minutes: 20
     runs-on: ubuntu-latest
     # The only job that can write to the repository, and only through the
@@ -746,7 +747,7 @@ jobs:
   npm:
     name: Publish npm packages
     needs: [release-source, publish, npm-stage]
-    if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}
+    if: ${{ !cancelled() && needs.release-source.result == 'success' && needs.publish.result == 'success' && needs.npm-stage.result == 'success' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)) }}
     timeout-minutes: 20
     runs-on: ubuntu-latest
     environment: npm
