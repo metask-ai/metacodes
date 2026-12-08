@@ -1059,7 +1059,7 @@ test "uninstall: removes its own install, launcher and inside state root" {
         .executable = installed.executable,
         .launcher = installed.launcher,
     }, &env.log.writer);
-    try testing.expect(!outcome.scheduled);
+    try testing.expect(outcome.removal == .removed);
     try testing.expectEqual(@as(?[]const u8, null), outcome.kept_state_root);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, env.prefix, .{}));
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, installed.launcher.?, .{}));
@@ -1126,6 +1126,149 @@ test "uninstall: refuses a running process or a missing install record without d
     session.stdin = null;
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try session.wait(testing.io));
     try waitForProcesses(&env, 0);
+}
+
+test "uninstall: refuses a session but stops this install's TinyKG service itself" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.installDirect(.{ .version = "1.0.0", .tinykgd = .probe }, null);
+    const exe = try std.fs.path.join(env.arena(), &.{ env.prefix, "bin", EXE });
+    var service = try std.process.spawn(testing.io, .{ .argv = &.{ exe, "kgd" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+    defer service.kill(testing.io);
+    try waitForProcesses(&env, 2);
+    {
+        var session = try std.process.spawn(testing.io, .{ .argv = &.{ exe, "wait-stdin" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+        defer session.kill(testing.io);
+        try waitForProcesses(&env, 3);
+        env.log.clearRetainingCapacity();
+        try testing.expectError(error.ProcessesRunning, uninstall.run(env.arena(), testing.io, .{ .prefix = env.prefix, .executable = exe }, &env.log.writer));
+        const text = env.log.written();
+        try testing.expect(std.mem.indexOf(u8, text, try std.fmt.allocPrint(env.arena(), "pid {d}  {s}", .{ pidOf(&session), exe })) != null);
+        try testing.expect(std.mem.indexOf(u8, text, try std.fmt.allocPrint(env.arena(), "pid {d} ", .{pidOf(&service)})) == null);
+        try testing.expectEqual(@as(usize, 3), (try platform.process_scan.listUnder(env.arena(), testing.io, env.prefix)).len);
+        session.stdin.?.close(testing.io);
+        session.stdin = null;
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try session.wait(testing.io));
+    }
+    try waitForProcesses(&env, 2);
+    if (is_windows) return;
+    env.log.clearRetainingCapacity();
+    const outcome = try uninstall.run(env.arena(), testing.io, .{ .prefix = env.prefix, .executable = exe }, &env.log.writer);
+    try testing.expectEqualSlices(update.Pid, &.{pidOf(&service)}, outcome.stopped_services);
+    try testing.expect(outcome.removal == .removed);
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), "uninstall: stopping this install's TinyKG service") != null);
+    _ = try service.wait(testing.io);
+    try waitForProcesses(&env, 0);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, env.prefix, .{}));
+}
+
+test "uninstall: on Windows the installed CLI removes its whole install after it exits and records that it did" {
+    if (!is_windows) return error.SkipZigTest;
+    const cli = std.mem.span(std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest);
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    env.prefix = try std.fs.path.join(a, &.{ env.root, "O\u{2019}Brien \u{5B89}\u{88C5} it's", "mc" });
+    try env.installDirect(.{ .version = "1.0.0", .tinykgd = .probe }, null);
+    const exe = try std.fs.path.join(a, &.{ env.prefix, "bin", EXE });
+    try std.Io.Dir.cwd().deleteFile(testing.io, exe);
+    try std.Io.Dir.cwd().copyFile(cli, std.Io.Dir.cwd(), exe, testing.io, .{});
+    const state_file = try std.fs.path.join(a, &.{ env.prefix, "state", "config.json" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(state_file).?);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = state_file, .data = "{}" });
+    const launcher = try std.fs.path.join(a, &.{ env.root, "link dir", "metacodes.cmd" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(launcher).?);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = launcher, .data = try install.launcherBody(a, exe) });
+    const temp = try std.fs.path.join(a, &.{ env.root, "temp \u{4E34}\u{65F6}" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, temp);
+
+    var map: std.process.Environ.Map = .init(a);
+    for ([_][]const u8{ "PATH", "SystemRoot", "SYSTEMROOT", "windir", "ComSpec" }) |name| {
+        if (std.c.getenv(try a.dupeZ(u8, name))) |value| try map.put(name, std.mem.span(value));
+    }
+    const home = try std.fs.path.join(a, &.{ env.root, "home" });
+    try map.put("USERPROFILE", home);
+    try map.put("TEMP", temp);
+    try map.put("TMP", temp);
+    try map.put("METACODES_LAUNCHER", launcher);
+    try map.put("METACODES_NO_PROBE", "1");
+    try map.put("METACODES_KG_AUTOSTART", "0");
+
+    const tinykgd = try std.fs.path.join(a, &.{ env.prefix, "vendor", "tinykg", TINYKGD });
+    var service = try std.process.spawn(testing.io, .{ .argv = &.{ tinykgd, "wait-stdin" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+    defer service.kill(testing.io);
+    try waitForProcesses(&env, 1);
+
+    const inside = try runUninstall(a, exe, &map, std.fs.path.dirname(exe).?);
+    try testing.expectEqual(@as(u8, 1), inside.code);
+    try testing.expect(std.mem.indexOf(u8, inside.output, "CurrentDirectoryInside") != null);
+    try std.Io.Dir.cwd().access(testing.io, state_file, .{});
+    try waitForProcesses(&env, 1);
+
+    const outside = try runUninstall(a, exe, &map, std.fs.path.dirname(env.root).?);
+    if (outside.code != 0) std.debug.print("{s}\n", .{outside.output});
+    try testing.expectEqual(@as(u8, 0), outside.code);
+    try testing.expect(std.mem.indexOf(u8, outside.output, "uninstall: stopping this install's TinyKG service") != null);
+    _ = try service.wait(testing.io);
+    const log_name = "metacodes-uninstall-";
+    try testing.expect(std.mem.indexOf(u8, outside.output, log_name) != null);
+
+    var waited: usize = 0;
+    while (waited < 1200) : (waited += 1) {
+        const prefix_gone = if (std.Io.Dir.cwd().access(testing.io, env.prefix, .{})) false else |_| true;
+        const launcher_gone = if (std.Io.Dir.cwd().access(testing.io, launcher, .{})) false else |_| true;
+        if (prefix_gone and launcher_gone and recordedRemoval(a, temp) != null) break;
+        try std.Io.sleep(testing.io, .fromMilliseconds(100), .awake);
+    } else {
+        std.debug.print("uninstall output:\n{s}\ncleanup log:\n{s}\n", .{ outside.output, cleanupLog(a, temp) orelse "(none)" });
+        return error.TestUnexpectedResult;
+    }
+    const record = recordedRemoval(a, temp).?;
+    if (!std.mem.startsWith(u8, record, "removed ")) {
+        std.debug.print("cleanup log:\n{s}\n", .{cleanupLog(a, temp).?});
+        return error.TestUnexpectedResult;
+    }
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, env.prefix, .{}));
+    try std.Io.Dir.cwd().access(testing.io, std.fs.path.dirname(env.prefix).?, .{});
+}
+
+const UninstallRun = struct { code: u8, output: []const u8 };
+
+fn runUninstall(a: std.mem.Allocator, exe: []const u8, map: *const std.process.Environ.Map, cwd: []const u8) !UninstallRun {
+    const result = try std.process.run(a, testing.io, .{
+        .argv = &.{ exe, "uninstall" },
+        .environ_map = map,
+        .cwd = .{ .path = cwd },
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } },
+    });
+    const code: u8 = switch (result.term) {
+        .exited => |code| code,
+        else => return error.TestUnexpectedResult,
+    };
+    return .{ .code = code, .output = try std.mem.concat(a, u8, &.{ result.stdout, result.stderr }) };
+}
+
+fn cleanupLog(a: std.mem.Allocator, temp: []const u8) ?[]const u8 {
+    var dir = std.Io.Dir.cwd().openDir(testing.io, temp, .{ .iterate = true }) catch return null;
+    defer dir.close(testing.io);
+    var iterator = dir.iterate();
+    while (iterator.next(testing.io) catch return null) |entry| {
+        if (!std.mem.startsWith(u8, entry.name, "metacodes-uninstall-")) continue;
+        return dir.readFileAlloc(testing.io, entry.name, a, .limited(64 << 10)) catch null;
+    }
+    return null;
+}
+
+fn recordedRemoval(a: std.mem.Allocator, temp: []const u8) ?[]const u8 {
+    const text = cleanupLog(a, temp) orelse return null;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimStart(u8, std.mem.trim(u8, raw, "\r"), "\u{FEFF}");
+        if (std.mem.startsWith(u8, line, "removed ") or std.mem.startsWith(u8, line, "FAILED")) return line;
+    }
+    return null;
 }
 
 test "uninstall: refuses while the previous state inside the prefix still has files" {
