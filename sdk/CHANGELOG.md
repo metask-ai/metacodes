@@ -15,6 +15,8 @@ empty `### Migration`.
 
 ## Unreleased
 
+## 0.21.0 — 2026-12-08
+
 ### Added
 
 - `on_ui_request` may answer `METASK_AGENTCORE_UI_UNRENDERABLE` (4) with an
