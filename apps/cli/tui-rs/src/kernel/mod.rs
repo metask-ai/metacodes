@@ -534,7 +534,7 @@ pub fn resolve_state_root(
         let home = given(home).ok_or(StateRootError::NoStateRoot)?;
         std::path::Path::new(&home).join(DEFAULT_STATE_DIR)
     };
-    Ok(trim_trailing_separators(root))
+    Ok(trim_trailing_separators(without_verbatim(root)))
 }
 
 fn manifest_root(prefix: &std::path::Path) -> Result<Option<std::path::PathBuf>, StateRootError> {

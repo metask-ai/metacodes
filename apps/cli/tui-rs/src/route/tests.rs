@@ -155,7 +155,8 @@ impl Catalog for FakeCatalog {
 }
 
 struct Case {
-    root: tempfile::TempDir,
+    _root: tempfile::TempDir,
+    base: PathBuf,
     env: Vec<(String, String)>,
     flags: Flags,
     default: Value,
@@ -168,8 +169,10 @@ impl Case {
         for dir in ["state", "work"] {
             std::fs::create_dir_all(root.path().join(dir)).expect("mkdir");
         }
+        let base = crate::kernel::real_path(root.path()).expect("real path");
         Case {
-            root,
+            _root: root,
+            base,
             env: Vec::new(),
             flags: Flags::default(),
             default: Value::Null,
@@ -178,11 +181,11 @@ impl Case {
     }
 
     fn state(&self) -> PathBuf {
-        self.root.path().join("state")
+        self.base.join("state")
     }
 
     fn work(&self) -> PathBuf {
-        self.root.path().join("work")
+        self.base.join("work")
     }
 
     fn state_file(self, name: &str, text: &str) -> Self {
@@ -343,6 +346,28 @@ fn level_3_the_directory_preset_comes_before_the_stored_default() {
         .stored_default("metask", "glm-5")
         .work_file(".git/HEAD", "ref: refs/heads/main\n");
     let directory = case.work().display().to_string();
+    let case = case.state_file(
+        "config.json",
+        &json!({
+            "presets": {"here": {"target": {"kind": "auto_route", "selector": "kimi/kimi-k2"}}},
+            "directory_presets": {directory: "here"}
+        })
+        .to_string(),
+    );
+    let chosen = case.chosen();
+    assert_eq!(chosen.decision, Decision::DirectoryPreset);
+    assert_eq!(bound(&chosen).0, "kimi");
+}
+
+#[test]
+fn level_3_a_directory_preset_written_another_way_matches_once_resolved() {
+    let case = Case::new()
+        .env("METASK_API_KEY", "sk-unit-metask")
+        .env("MOONSHOT_API_KEY", "sk-unit-deepseek-shell")
+        .stored_default("metask", "glm-5")
+        .work_file(".git/HEAD", "ref: refs/heads/main\n")
+        .work_file("sub/.keep", "");
+    let directory = case.work().join("sub").join("..").display().to_string();
     let case = case.state_file(
         "config.json",
         &json!({
