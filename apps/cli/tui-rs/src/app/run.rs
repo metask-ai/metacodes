@@ -132,8 +132,9 @@ where
     let size = terminal.size()?;
     let (shown, started) = alongside(
         |startup: Startup| {
-            let wordmark = play_startup_splash(&mut terminal, &options, settled, cap, startup.stop);
-            match wait_for_start(&startup.done, &mut next_term_event) {
+            let mut clock = super::splash_play::RealClock::stoppable(startup.stop);
+            let wordmark = play_startup_splash(&mut terminal, &options, settled, cap, &mut clock);
+            match wait_for_start(&startup.done, clock.take_typed(), &mut next_term_event) {
                 Waited::Ready(held) => (wordmark, held),
                 Waited::Interrupted => interrupt(),
             }
@@ -497,11 +498,16 @@ pub enum Waited {
 
 pub fn wait_for_start(
     done: &std::sync::atomic::AtomicBool,
+    typed: Vec<crossterm::event::Event>,
     next: &mut dyn FnMut(std::time::Duration) -> Option<crossterm::event::Event>,
 ) -> Waited {
+    let mut typed = typed.into_iter();
     let mut held = Vec::new();
     while !done.load(std::sync::atomic::Ordering::SeqCst) {
-        match next(std::time::Duration::from_millis(50)) {
+        match typed
+            .next()
+            .or_else(|| next(std::time::Duration::from_millis(50)))
+        {
             Some(crossterm::event::Event::Key(key))
                 if key.code == crossterm::event::KeyCode::Char('c')
                     && key
@@ -515,6 +521,7 @@ pub fn wait_for_start(
             None => {}
         }
     }
+    held.extend(typed);
     Waited::Ready(held)
 }
 
@@ -570,7 +577,7 @@ fn play_startup_splash(
     options: &RunOptions,
     variant: crate::view::theme::Variant,
     cap: crate::view::color::ColorCapability,
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    clock: &mut super::splash_play::RealClock,
 ) -> io::Result<Option<Vec<ratatui::text::Line<'static>>>> {
     use crate::view::splash;
     let gate = splash::Gate {
@@ -600,7 +607,7 @@ fn play_startup_splash(
         layout,
         splash::style_for(variant, cap),
         seed,
-        &mut super::splash_play::RealClock::stoppable(stop),
+        clock,
     )?;
     Ok(lines)
 }
