@@ -184,7 +184,7 @@ test "L2 REPL footer: real permission changes and delegated work preserve native
     var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
     try std.testing.expectError(error.OutOfMemory, frontend.footerSnapshot(failing.allocator()));
     const kept = try frontend.footerSnapshot(a);
-    var transcript = try cc.repl_transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, frontend.session().session_id, 1);
+    var transcript = try cc.transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, frontend.session().session_id, 1);
     defer transcript.deinit();
     try std.testing.expectEqual(@as(usize, 4), transcript.messages.len);
     try std.testing.expectEqual(@as(usize, 3), server.requestCount());
@@ -216,7 +216,7 @@ test "L2 REPL footer: notification reads observe an empty registry without consu
     try std.testing.expectEqual(@as(usize, 0), fx.during.?.agents.total);
     try std.testing.expectEqual(@as(usize, 0), fx.during.?.agents.running);
     try std.testing.expectEqual(sdk.protocol.PermissionMode.full_access, fx.during.?.mode);
-    var transcript = try cc.repl_transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, frontend.session().session_id, 1);
+    var transcript = try cc.transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, frontend.session().session_id, 1);
     defer transcript.deinit();
     try std.testing.expectEqual(@as(usize, 4), transcript.messages.len);
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());

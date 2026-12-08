@@ -29,6 +29,7 @@ const session_open = @import("../session_open.zig");
 const skill_catalog = @import("../skill_catalog.zig");
 const model_switch = @import("../model_switch.zig");
 const mcp_status = @import("../mcp_status.zig");
+const teammates = @import("../teammates.zig");
 const sync = @import("platform").sync;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const journal_mod = @import("metacodes-base").util.event_journal;
@@ -555,9 +556,10 @@ pub const WebAbi = struct {
     route: model_switch.Synced,
     effort: ?[]const u8 = null,
     skills_stale: bool = false,
+    team: teammates.Team,
 
     pub fn init(gpa: std.mem.Allocator, session: *abi_session.Session, app: *app_mod.App) error{OutOfMemory}!WebAbi {
-        var self: WebAbi = .{ .gpa = gpa, .session = session, .route = .{ .gpa = gpa } };
+        var self: WebAbi = .{ .gpa = gpa, .session = session, .route = .{ .gpa = gpa }, .team = .{ .gpa = gpa, .api = session.api, .runtime = session.runtime } };
         self.effort = if (app.config.reasoning_effort) |effort| effort.name() else null;
         var opened = session_open.route(app) catch return self;
         opened.auth_scheme = .{};
@@ -580,6 +582,7 @@ pub const WebAbi = struct {
     };
 
     pub fn deinit(self: *WebAbi) void {
+        self.team.close();
         self.gpa.free(self.model);
         self.gpa.free(self.session_id);
         self.gpa.free(self.directories_json);
@@ -615,6 +618,7 @@ pub const WebAbi = struct {
     }
 
     pub fn stop(self: *WebAbi) abi_session.Error!void {
+        self.team.stop();
         _ = self.mutex.lock();
         defer _ = self.mutex.unlock();
         try self.session.stopBackgroundWork();
@@ -641,11 +645,63 @@ pub const WebAbi = struct {
         const now = time.nowMs();
         if (now - self.last_mail_poll_ms < 500) return null;
         self.last_mail_poll_ms = now;
+        if (self.keepTeammates(allocator)) |report| return .{ .text = report };
         const text = self.session.pollTeamInput(allocator) catch |err| {
             log.warn("swarm", "lead inbox unreadable: {s}", .{@errorName(err)});
             return null;
         };
         return if (text) |input| .{ .text = input } else null;
+    }
+
+    pub fn startTeammates(self: *WebAbi, app: *app_mod.App) void {
+        if (!app.config.agent_teams) return;
+        const team_name = (self.session.teamName(self.gpa) catch return) orelse return;
+        self.gpa.free(team_name);
+        const kernel = kernel_runtime.started() orelse return;
+        var start = TeammateStart.open(app, self.gpa, kernel) catch |err| {
+            log.warn("swarm", "teammates could not be started: {s}", .{@errorName(err)});
+            return;
+        };
+        defer start.close(self.gpa);
+        const config = start.config(app) catch |err| {
+            log.warn("swarm", "teammates could not be started: {s}", .{@errorName(err)});
+            return;
+        };
+        self.team.fulfil(.{
+            .lead = self.session,
+            .config = config,
+            .placement = start.placement(app),
+            .max_turns = run_max_turns,
+        }) catch log.warn("swarm", "teammates could not be started: out of memory", .{});
+    }
+
+    fn keepTeammates(self: *WebAbi, allocator: std.mem.Allocator) ?[]u8 {
+        const described = self.session.teamName(self.gpa);
+        defer if (described) |maybe| if (maybe) |name| self.gpa.free(name) else {} else |_| {};
+        const foreground_team: teammates.ForegroundTeam = if (described) |maybe|
+            (if (maybe) |name| .{ .named = name } else .none)
+        else |_|
+            .unknown;
+        self.team.retain(self, foreground_team);
+        const failures = self.team.takeFailures() catch return null;
+        defer self.team.freeFailures(failures);
+        if (failures.len == 0) return null;
+        var report: std.ArrayList(u8) = .empty;
+        defer report.deinit(allocator);
+        for (failures) |failure| {
+            log.warn("swarm", "teammate {s} was not started: {s}", .{ failure.name, failure.reason });
+            if (report.items.len > 0) report.appendSlice(allocator, "\n\n") catch return null;
+            report.print(allocator, "<teammate-status from=\"{s}\" state=\"failed\">teammate was not started: {s}</teammate-status>", .{ failure.name, failure.reason }) catch return null;
+        }
+        return report.toOwnedSlice(allocator) catch null;
+    }
+
+    pub fn currentSessionId(self: *const WebAbi) []const u8 {
+        return self.session.session_id;
+    }
+
+    pub fn hostsSession(self: *const WebAbi, session_id: []const u8) bool {
+        return std.mem.eql(u8, self.session.session_id, session_id);
     }
 
     pub fn view(self: *WebAbi, allocator: std.mem.Allocator) error{OutOfMemory}!View {
@@ -802,6 +858,61 @@ fn rememberDeny(ctx: *anyopaque, tool: []const u8) void {
     permission_rules.rememberDeny(@ptrCast(@alignCast(ctx)), tool);
 }
 
+const TeammateStart = struct {
+    rules: *permission_rules.Rules,
+    skills: *skill_catalog.Catalog,
+    policy_json: []u8,
+    worktree_policy_json: ?[]u8,
+    team: sdk.types.TeamConfigV1,
+
+    fn open(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_runtime.Started) !TeammateStart {
+        const rules = try permission_rules.Rules.fromApp(gpa, app);
+        errdefer rules.destroy(gpa);
+        const skills = try session_open.resolveSkills(app, gpa, kernel, session_open.workspaceRoot(app), app.homeDir());
+        errdefer skills.destroy(gpa);
+        const policy_json = try leadPolicy(app, gpa, kernelOwnsMcp(app));
+        errdefer gpa.free(policy_json);
+        const worktree_policy_json = if (worktreePlacement(app)) try session_open.runPolicyJson(app, gpa, .{ .configured_mcp = false }) else null;
+        var team = std.mem.zeroes(sdk.types.TeamConfigV1);
+        team.struct_size = @sizeOf(sdk.types.TeamConfigV1);
+        team.role_code = sdk.types.TEAM_ROLE_LEAD;
+        return .{ .rules = rules, .skills = skills, .policy_json = policy_json, .worktree_policy_json = worktree_policy_json, .team = team };
+    }
+
+    fn close(self: *TeammateStart, gpa: std.mem.Allocator) void {
+        if (self.worktree_policy_json) |policy| gpa.free(policy);
+        gpa.free(self.policy_json);
+        self.skills.destroy(gpa);
+        self.rules.destroy(gpa);
+    }
+
+    fn config(self: *const TeammateStart, app: *app_mod.App) error{ProviderNotOnAbi}!abi_session.Config {
+        return session_open.config(app, .{
+            .route = try session_open.route(app),
+            .session_id = .{ .new = "" },
+            .permission_mode_code = permissionCode(app.permMode()),
+            .rules = &self.rules.set,
+            .skills = self.skills,
+            .team = &self.team,
+            .policy_json = self.policy_json,
+        });
+    }
+
+    fn placement(self: *const TeammateStart, app: *app_mod.App) teammates.Placement {
+        const policy = self.worktree_policy_json orelse return .shared;
+        return .{ .worktree = .{ .state_root = app.stateRoot(), .repo_root = app.project_dir_or_empty(), .run_policy_json = policy } };
+    }
+};
+
+fn worktreePlacement(app: *app_mod.App) bool {
+    return app.config.teammate_out_of_process and app.project_dir_or_empty().len > 0;
+}
+
+fn leadPolicy(app: *app_mod.App, gpa: std.mem.Allocator, configured_mcp: bool) error{OutOfMemory}![]u8 {
+    const stall = @import("metacodes-internal").core.stall_gate.modeFor(app.config.stall_gate, .interactive);
+    return session_open.runPolicyJson(app, gpa, .{ .configured_mcp = configured_mcp, .stall_gate = if (stall) |mode| @tagName(mode) else null });
+}
+
 pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_runtime.Started, resources: *abi_host.OwnedBackend) !*abi_session.Session {
     resources.permission_memory = .{ .ctx = app, .allow = rememberAllow, .deny = rememberDeny };
     var refusal: abi_session.Refusal = .{};
@@ -811,8 +922,7 @@ pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_
     errdefer if (!transferred) {
         host.release(host.callbacks.ctx);
     };
-    const stall = @import("metacodes-internal").core.stall_gate.modeFor(app.config.stall_gate, .interactive);
-    const policy = try session_open.runPolicyJson(app, gpa, .{ .configured_mcp = connectMcp(app, gpa, kernel), .stall_gate = if (stall) |mode| @tagName(mode) else null });
+    const policy = try leadPolicy(app, gpa, connectMcp(app, gpa, kernel));
     defer gpa.free(policy);
     const rules = permission_rules.Rules.fromApp(gpa, app) catch |err| {
         switch (err) {
@@ -1150,6 +1260,8 @@ pub fn runAbiHistory(session: *abi_session.Session, abort: *const AbortSignal, r
 
 const AbiInput = union(enum) { inputs: []const []const u8, history };
 
+const run_max_turns = 400;
+
 fn runAbiInput(session: *abi_session.Session, abort: *const AbortSignal, run_id: u64, input: AbiInput) abi_session.Error!sdk.types.RunResultV1 {
     var watcher: AbortWatch = .{ .session = session, .abort = abort, .run_id = run_id };
     const thread = @import("platform").thread.spawn(.waiter, AbortWatch.watch, .{&watcher}) catch |err| {
@@ -1162,7 +1274,7 @@ fn runAbiInput(session: *abi_session.Session, abort: *const AbortSignal, run_id:
     }
     var options = std.mem.zeroes(sdk.types.RunOptionsV1);
     options.struct_size = @sizeOf(sdk.types.RunOptionsV1);
-    options.max_turns = 400;
+    options.max_turns = run_max_turns;
     return switch (input) {
         .inputs => |inputs| session.runInputs(run_id, inputs, options),
         .history => session.continueHistory(run_id, options),
@@ -1314,6 +1426,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
         defer arena_state.deinit();
         const failure = session.lastModelError(arena_state.allocator());
         wb.endRun(.{ .stop_reason = @tagName(stop), .model_error = if (failure) |detail| modelErrorView(detail) else null });
+        abi.startTeammates(app);
 
         // run 因 abort 结束:据 reason 决定退出还是继续(复位供下一轮)。
         // user_ctrl_c=生成期真 SIGINT → 退出;user_interrupt=浏览器 Stop → 继续。
