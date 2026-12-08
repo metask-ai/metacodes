@@ -27,8 +27,8 @@ pub fn resolve(cwd: &str, dir: &str) -> String {
     } else {
         Path::new(cwd).join(expanded)
     };
-    std::fs::canonicalize(&absolute)
-        .unwrap_or(absolute)
+    crate::kernel::real_path(&absolute)
+        .unwrap_or_else(|_| crate::kernel::without_verbatim(absolute))
         .display()
         .to_string()
 }

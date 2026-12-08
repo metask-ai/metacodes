@@ -534,7 +534,7 @@ pub fn resolve_state_root(
         let home = given(home).ok_or(StateRootError::NoStateRoot)?;
         std::path::Path::new(&home).join(DEFAULT_STATE_DIR)
     };
-    Ok(trim_trailing_separators(root))
+    Ok(trim_trailing_separators(without_verbatim(root)))
 }
 
 fn manifest_root(prefix: &std::path::Path) -> Result<Option<std::path::PathBuf>, StateRootError> {
@@ -588,9 +588,13 @@ pub fn home_from(
     home: Option<std::ffi::OsString>,
     profile: Option<std::ffi::OsString>,
 ) -> Option<std::path::PathBuf> {
-    home.filter(|h| !h.is_empty())
-        .or_else(|| profile.filter(|p| !p.is_empty()))
-        .map(std::path::PathBuf::from)
+    env_path(home).or_else(|| env_path(profile))
+}
+
+pub fn env_path(value: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+    value
+        .filter(|v| !v.is_empty())
+        .map(|v| without_verbatim(std::path::PathBuf::from(v)))
 }
 
 pub fn home_dir() -> Option<std::path::PathBuf> {
