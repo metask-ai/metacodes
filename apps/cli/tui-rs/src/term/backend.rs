@@ -57,13 +57,7 @@ pub fn visible_symbol(symbol: &str) -> &str {
 }
 
 pub fn width_in_doubt(symbol: &str) -> bool {
-    let visible = visible_symbol(symbol);
-    let mut chars = visible.chars();
-    match (chars.next(), chars.next()) {
-        (Some(_), Some(_)) => true,
-        (Some(c), None) => c as u32 >= 0x1F000,
-        _ => false,
-    }
+    visible_symbol(symbol).len() > 1
 }
 
 fn row_in_doubt(buf: &Buffer, y: u16) -> bool {
@@ -107,6 +101,16 @@ impl<W: Write> RowBackend<W> {
             }
         }
         self.shown = grown;
+    }
+
+    fn keep(&mut self, x: u16, y: u16, cell: &Cell) {
+        let covered = x
+            .saturating_add(cell.cell_width())
+            .min(self.shown.area.right());
+        self.shown[(x, y)] = cell.clone();
+        for hidden in x.saturating_add(1)..covered {
+            self.shown[(hidden, y)] = Cell::EMPTY;
+        }
     }
 
     fn send(&mut self, run: Run) -> io::Result<()> {
@@ -153,7 +157,7 @@ impl<W: Write> Backend for RowBackend<W> {
                 .push(x);
         }
         for (x, y, cell) in content {
-            self.shown[(x, y)] = cell.clone();
+            self.keep(x, y, cell);
         }
         let mut run = Run::default();
         for (y, (was_in_doubt, xs)) in rows {
