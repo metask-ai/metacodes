@@ -5054,6 +5054,45 @@ test "L2 public AgentCore OpenAI chat delivers text from usage:null chunks to th
     }
 }
 
+fn issue1218Sse(comptime gap: []const u8) []const u8 {
+    return "event: message_start\n" ++
+        "data:" ++ gap ++ "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_fixture\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"kimi-k3.1-pro\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":8,\"output_tokens\":0}}}\n\n" ++
+        "event: content_block_start\n" ++
+        "data:" ++ gap ++ "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "event: content_block_delta\n" ++
+        "data:" ++ gap ++ "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"42\"}}\n\n" ++
+        "event: content_block_stop\n" ++
+        "data:" ++ gap ++ "{\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "event: message_delta\n" ++
+        "data:" ++ gap ++ "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}\n\n" ++
+        "event: message_stop\n" ++
+        "data:" ++ gap ++ "{\"type\":\"message_stop\"}\n\n";
+}
+
+test "L2 public AgentCore Anthropic stream delivers data lines with or without a space after the colon (issue #1218)" {
+    const a = std.testing.allocator;
+    inline for (.{ "", " " }) |gap| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = try rootPath(&tmp, &root_buf);
+        var server = try harness.MockServer.startCassette(&.{issue1218Sse(gap)}, 0);
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+        var probe = ReconstructionProbe{};
+        var fixture = try PublicSessionFixture.initObserved(root, url, "kimi-k3.1-pro", null, &probe, ReconstructionProbe.event);
+        defer fixture.deinit();
+
+        const result = try fixture.runText(1, "what is the answer");
+        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+        try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+        try std.testing.expectEqualStrings("42", probe.answer[0..probe.answer_len]);
+        try std.testing.expectEqual(@as(usize, 1), probe.final_count);
+        try std.testing.expectEqual(@as(?sdk.protocol.RunStatePhase, .completed), probe.last_phase);
+    }
+}
+
 test "L2 session_set_model preserves Conversation and changes the next Run request" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

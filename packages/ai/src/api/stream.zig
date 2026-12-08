@@ -11,12 +11,18 @@ const model_error = @import("model_error.zig");
 /// still have a hard bound so a missing newline cannot grow memory forever.
 pub const MAX_SSE_LINE_BYTES: usize = 16 * 1024 * 1024;
 
-/// SSE 行解析：提取 `data: ` 之后的 JSON payload；非 data 行返回 null。
+/// SSE 行解析：提取 `data:` 之后的 JSON payload；非 data 行与空 payload 返回 null。
 pub const SseParser = struct {
     pub fn parseLine(_: *SseParser, line: []const u8) ?[]const u8 {
         const trimmed = std.mem.trim(u8, line, " \r\n");
-        if (!std.mem.startsWith(u8, trimmed, "data: ")) return null;
-        return trimmed[6..];
+        const value = fieldValue(trimmed, "data") orelse return null;
+        return if (value.len == 0) null else value;
+    }
+
+    fn fieldValue(line: []const u8, name: []const u8) ?[]const u8 {
+        if (line.len <= name.len or !std.mem.startsWith(u8, line, name) or line[name.len] != ':') return null;
+        const value = line[name.len + 1 ..];
+        return if (std.mem.startsWith(u8, value, " ")) value[1..] else value;
     }
 };
 
@@ -498,6 +504,16 @@ test "SseParser.parseLine non-data returns null" {
 test "SseParser.parseLine empty data returns null" {
     var p = SseParser{};
     try std.testing.expect(p.parseLine("data: ") == null);
+}
+
+test "SseParser.parseLine accepts data without a space after the colon" {
+    var p = SseParser{};
+    try std.testing.expectEqualStrings("{}", p.parseLine("data:{}").?);
+    try std.testing.expectEqualStrings("{\"x\":1}", p.parseLine("data:{\"x\":1}\r\n").?);
+    try std.testing.expectEqualStrings(" {}", p.parseLine("data:  {}").?);
+    try std.testing.expect(p.parseLine("data:") == null);
+    try std.testing.expect(p.parseLine("data") == null);
+    try std.testing.expect(p.parseLine("database: {}") == null);
 }
 
 test "parseEventType message_start" {
@@ -1670,6 +1686,44 @@ test "EventIterator: multiple events in sequence" {
     try std.testing.expectEqualStrings("a", e1.text_delta);
     try std.testing.expectEqualStrings("b", e2.text_delta);
     try std.testing.expect(@as(std.meta.Tag(Event), e3) == .done);
+}
+
+fn issue1218Sse(comptime gap: []const u8) []const u8 {
+    return "event: message_start\n" ++
+        "data:" ++ gap ++ "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_fixture\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"kimi-k3.1-pro\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":8,\"output_tokens\":0}}}\n\n" ++
+        "event: content_block_start\n" ++
+        "data:" ++ gap ++ "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "event: content_block_delta\n" ++
+        "data:" ++ gap ++ "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"42\"}}\n\n" ++
+        "event: content_block_stop\n" ++
+        "data:" ++ gap ++ "{\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "event: message_delta\n" ++
+        "data:" ++ gap ++ "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}\n\n" ++
+        "event: message_stop\n" ++
+        "data:" ++ gap ++ "{\"type\":\"message_stop\"}\n\n";
+}
+
+test "EventIterator: issue #1218 data lines with and without a space after the colon both finish with end_turn" {
+    const a = std.testing.allocator;
+    inline for (.{ "", " " }) |gap| {
+        var reader = std.Io.Reader.fixed(issue1218Sse(gap));
+        var it = EventIterator.init(&reader);
+        defer it.deinit(a);
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(a);
+        var done = false;
+        while (try it.next(a)) |ev| {
+            defer ev.deinit(a);
+            switch (ev) {
+                .text_delta => |t| try text.appendSlice(a, t),
+                .done => done = true,
+                else => {},
+            }
+        }
+        try std.testing.expectEqualStrings("42", text.items);
+        try std.testing.expect(done);
+        try std.testing.expectEqual(StopReason.end_turn, it.last_stop_reason);
+    }
 }
 
 test "EventIterator: after done returns null" {
