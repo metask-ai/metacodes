@@ -9,6 +9,7 @@ mod doctor;
 mod edit;
 mod effort;
 mod exit;
+mod feedback_cmd;
 mod goal;
 mod help;
 mod hooks;
@@ -21,7 +22,6 @@ mod mcp;
 pub mod memory;
 mod mode;
 mod model;
-mod pending;
 mod permissions;
 pub mod providers;
 mod resume;
@@ -48,7 +48,7 @@ pub const REGISTRY: &[Command] = &[
     add_dir::COMMAND,
     alias::COMMAND,
     agents_cmd::COMMAND,
-    pending::BUG,
+    feedback_cmd::BUG,
     clear::COMMAND,
     macros::COMMIT,
     compact::COMMAND,
@@ -58,7 +58,7 @@ pub const REGISTRY: &[Command] = &[
     edit::COMMAND,
     effort::COMMAND,
     exit::COMMAND,
-    pending::FEEDBACK,
+    feedback_cmd::FEEDBACK,
     goal::COMMAND,
     help::COMMAND,
     hooks::COMMAND,
@@ -83,8 +83,6 @@ pub const REGISTRY: &[Command] = &[
     theme::COMMAND,
     transcript::COMMAND,
 ];
-
-pub const UNAVAILABLE: &[Command] = &[pending::BTW, pending::MODELS, pending::RECAP];
 
 const fn same(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -129,7 +127,7 @@ const fn advertised_commands_run() -> bool {
 const _: () = assert!(advertised_commands_run());
 
 pub fn find(name: &str) -> Option<&'static Command> {
-    REGISTRY.iter().chain(UNAVAILABLE).find(|c| c.name == name)
+    REGISTRY.iter().find(|c| c.name == name)
 }
 
 pub fn invocation_name(name: &str) -> bool {
@@ -204,7 +202,7 @@ pub fn dispatch(state: &mut UiState, line: &str) -> Option<Vec<Effect>> {
     } = slash(trimmed)?;
     let Some(command) = find(verb) else {
         let head = format!("/{verb}");
-        let text = match closest_command(&head) {
+        let text = match closest_command(&head, state.preview) {
             Some(suggestion) => format!("Unknown command: {head}. Did you mean {suggestion}?"),
             None => format!("Unknown command: {head}"),
         };
@@ -235,7 +233,7 @@ fn reaches_model(verb: &str, args: &str) -> bool {
     }
 }
 
-pub fn closest_command(query: &str) -> Option<String> {
+pub fn closest_command(query: &str, preview: u64) -> Option<String> {
     let needle = query.strip_prefix('/')?;
     if needle.is_empty() {
         return None;
@@ -243,7 +241,7 @@ pub fn closest_command(query: &str) -> Option<String> {
     let mut best = None;
     let mut best_distance = 3;
     for command in crate::composer::complete::TABLE {
-        if command.hidden {
+        if !command.listed(preview) {
             continue;
         }
         let Some(distance) = edit_distance(needle, &command.name[1..]) else {

@@ -14,6 +14,17 @@ pub struct SlashCmd {
     pub takes_args: bool,
     pub hidden: bool,
     pub arg_of: &'static str,
+    pub needs_preview: u64,
+}
+
+impl SlashCmd {
+    pub fn enabled(&self, preview: u64) -> bool {
+        preview & self.needs_preview == self.needs_preview
+    }
+
+    pub fn listed(&self, preview: u64) -> bool {
+        !self.hidden && self.enabled(preview)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,7 +115,7 @@ pub fn at_menu_active(line: &str, cursor: usize) -> bool {
     upto[token_start(upto)..].starts_with('@')
 }
 
-pub fn compute(line: &str, cursor: usize, cwd: &Path) -> Completion {
+pub fn compute(line: &str, cursor: usize, cwd: &Path, preview: u64) -> Completion {
     let cursor = cursor.min(line.len());
     let upto = &line[..cursor];
     let trimmed = upto.trim_start_matches(is_ws);
@@ -112,7 +123,11 @@ pub fn compute(line: &str, cursor: usize, cwd: &Path) -> Completion {
         let start = upto.len() - trimmed.len();
         let candidates = TABLE
             .iter()
-            .filter(|c| !(c.hidden && c.name != trimmed) && c.name.starts_with(trimmed))
+            .filter(|c| {
+                c.enabled(preview)
+                    && !(c.hidden && c.name != trimmed)
+                    && c.name.starts_with(trimmed)
+            })
             .map(|c| c.name.to_string())
             .collect();
         return Completion {
@@ -134,9 +149,9 @@ pub fn compute(line: &str, cursor: usize, cwd: &Path) -> Completion {
     path_candidates(cwd, token, tok_start)
 }
 
-pub fn at_candidates(line: &str, cursor: usize, cwd: &Path) -> Completion {
+pub fn at_candidates(line: &str, cursor: usize, cwd: &Path, preview: u64) -> Completion {
     let cursor = cursor.min(line.len());
-    compute(&line[..cursor], cursor, cwd)
+    compute(&line[..cursor], cursor, cwd, preview)
 }
 
 fn path_candidates(cwd: &Path, token: &str, tok_start: usize) -> Completion {

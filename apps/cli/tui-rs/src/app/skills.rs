@@ -467,6 +467,7 @@ pub fn menu_rows(catalog: &BoundCatalog) -> Vec<crate::composer::complete::Slash
             takes_args: s.takes_args,
             hidden: false,
             arg_of: "",
+            needs_preview: 0,
         })
         .collect()
 }

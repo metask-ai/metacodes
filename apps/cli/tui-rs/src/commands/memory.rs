@@ -71,8 +71,7 @@ pub fn edit_target(home: Option<&Path>, cwd: &str, slot: &str) -> Result<PathBuf
         "project" | "local" if cwd.is_empty() => Err("no cwd"),
         "project" => Ok(Path::new(cwd).join("CLAUDE.md")),
         "local" => Ok(Path::new(cwd).join("CLAUDE.local.md")),
-        "auto" => Err("auto-memory disabled"),
-        _ => Err("usage: /memory edit <user|project|local|auto>"),
+        _ => Err("usage: /memory edit <user|project|local>"),
     }
 }
 

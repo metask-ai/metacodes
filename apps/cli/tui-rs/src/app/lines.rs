@@ -182,8 +182,9 @@ pub fn help_report(state: &UiState, cols: u16) -> String {
         &mut out,
         crate::composer::complete::TABLE.iter(),
         "Commands",
+        state.preview,
     );
-    command_list(&mut out, state.skill_rows.iter(), "Skills");
+    command_list(&mut out, state.skill_rows.iter(), "Skills", state.preview);
     out.push_str("Shortcuts\n");
     for line in crate::view::shortcut_lines(cols) {
         out.push_str(&crate::view::theme::fold_ascii(&line));
@@ -196,9 +197,10 @@ fn command_list<'a>(
     out: &mut String,
     rows: impl Iterator<Item = &'a crate::composer::complete::SlashCmd> + Clone,
     title: &str,
+    preview: u64,
 ) {
     use unicode_width::UnicodeWidthStr;
-    let shown: Vec<_> = rows.filter(|c| !c.hidden).collect();
+    let shown: Vec<_> = rows.filter(|c| c.listed(preview)).collect();
     if shown.is_empty() {
         return;
     }

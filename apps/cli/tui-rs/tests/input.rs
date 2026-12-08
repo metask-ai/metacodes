@@ -50,11 +50,11 @@ fn edit_distance_counts_a_transposition_as_one_and_ignores_case() {
 
 #[test]
 fn unknown_command_suggests_the_closest_name_within_two_edits() {
-    assert_eq!(closest_command("/clera").as_deref(), Some("/clear"));
-    assert_eq!(closest_command("/exti").as_deref(), Some("/exit"));
-    assert_eq!(closest_command("/clear"), None);
-    assert_eq!(closest_command("/x"), None);
-    assert_eq!(closest_command("/zzzzzz"), None);
+    assert_eq!(closest_command("/clera", 0).as_deref(), Some("/clear"));
+    assert_eq!(closest_command("/exti", 0).as_deref(), Some("/exit"));
+    assert_eq!(closest_command("/clear", 0), None);
+    assert_eq!(closest_command("/x", 0), None);
+    assert_eq!(closest_command("/zzzzzz", 0), None);
 
     let mut d = driver("");
     type_and_enter(&mut d, "/clera now");
@@ -330,9 +330,9 @@ fn menus_stay_shut_while_a_reply_streams_and_tab_is_swallowed() {
 
 #[test]
 fn unknown_command_suggestions_cover_the_whole_zig_table() {
-    assert_eq!(closest_command("/hlep").as_deref(), Some("/help"));
-    assert_eq!(closest_command("/modle").as_deref(), Some("/mode"));
-    assert_eq!(closest_command("/alais"), None);
+    assert_eq!(closest_command("/hlep", 0).as_deref(), Some("/help"));
+    assert_eq!(closest_command("/modle", 0).as_deref(), Some("/mode"));
+    assert_eq!(closest_command("/alais", 0), None);
 }
 
 #[test]
@@ -744,17 +744,81 @@ fn replacing_or_sending_the_line_forgets_the_undo_steps() {
     assert_eq!(d.state.composer.text(), "one");
 }
 
+const REFUSALS: [&str; 4] = ["not available", "not supported", "METACODES_TUI", "zig-tui"];
+
+fn answer(line: &str) -> String {
+    let mut d = driver("");
+    d.state.preview = u64::MAX;
+    let _ = metacodes_tui::commands::dispatch(&mut d.state, line);
+    d.state
+        .transcript
+        .cells()
+        .iter()
+        .map(|c| c.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '!'))
+        .filter(|w| w.len() >= 2 && w.starts_with(|c: char| c.is_ascii_lowercase()))
+        .map(str::to_string)
+        .collect()
+}
+
 #[test]
-fn every_command_the_menu_and_help_list_runs_in_this_interface() {
+fn every_command_the_menu_and_help_list_runs_and_none_answers_that_it_cannot() {
     use metacodes_tui::commands::REGISTRY;
     for cmd in metacodes_tui::composer::complete::TABLE {
         let name = cmd.name.strip_prefix('/').unwrap();
-        assert!(REGISTRY.iter().any(|c| c.name == name), "{}", cmd.name);
+        let Some(registered) = REGISTRY.iter().find(|c| c.name == name) else {
+            panic!("{} is listed but not registered", cmd.name);
+        };
+        let mut probes = std::collections::BTreeSet::from([String::new()]);
+        probes.extend(words(cmd.desc));
+        probes.extend(words(cmd.hint));
+        probes.extend(words(registered.description));
+        for args in ["", "zz-unknown"] {
+            probes.extend(words(&answer(&format!("{} {args}", cmd.name))));
+        }
+        for word in probes {
+            for args in [word.clone(), format!("{word} x"), format!("{word} 1 2")] {
+                let line = format!("{} {args}", cmd.name);
+                let text = answer(line.trim_end());
+                for refusal in REFUSALS {
+                    assert!(!text.contains(refusal), "{line}: {text}");
+                }
+            }
+        }
     }
-    for name in ["/btw", "/recap", "/tools", "/models"] {
-        assert!(
-            metacodes_tui::composer::complete::slash_matches(name).is_empty(),
-            "{name}"
+}
+
+#[test]
+fn teamwork_is_listed_only_while_its_preview_feature_is_on() {
+    use metacodes_tui::app::help::HelpDialog;
+    use metacodes_tui::app::preview::TEAMWORK;
+    use metacodes_tui::composer::complete::compute;
+    for (preview, listed) in [(0, false), (TEAMWORK, true), (!TEAMWORK, false)] {
+        let mut d = driver("");
+        d.state.preview = preview;
+        let help = HelpDialog::new(preview);
+        assert_eq!(
+            help.commands().any(|c| c.name == "/teamwork"),
+            listed,
+            "{preview}"
+        );
+        let report = metacodes_tui::app::lines::help_report(&d.state, 80);
+        assert_eq!(report.contains("/teamwork"), listed, "{report}");
+        d.event(Event::Paste("/team".into()));
+        assert_eq!(
+            d.state.slash_menu().iter().any(|c| c.name == "/teamwork"),
+            listed
+        );
+        let found = compute("/team", 5, Path::new("/work/project"), preview);
+        assert_eq!(found.candidates.contains(&"/teamwork".to_string()), listed);
+        assert_eq!(
+            closest_command("/teamwrk", preview).as_deref() == Some("/teamwork"),
+            listed
         );
     }
 }

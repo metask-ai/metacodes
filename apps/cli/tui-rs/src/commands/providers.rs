@@ -2,21 +2,20 @@ use super::Command;
 use crate::app::Effect;
 use crate::app::UiState;
 use crate::app::reports;
-use crate::app::reports::KG_PENDING;
 use crate::app::reports::Purpose;
 use crate::kernel::Slot;
 use crate::transcript::CellKind;
 
 pub const COMMAND: Command = Command {
     name: "providers",
-    description: "List routes; refresh, enable, disable, or remove one",
+    description: "List routes; refresh or remove one",
     takes_args: true,
     run,
 };
 
 const SLUG_MAX: usize = 64;
 
-pub const USAGE: &str = "usage: /providers [refresh | enable <id> | disable <id> | remove <id>]";
+pub const USAGE: &str = "usage: /providers [refresh | remove <id>]";
 
 fn say(state: &mut UiState, kind: CellKind, text: &str) -> Vec<Effect> {
     state.transcript.push(kind, text);
@@ -40,7 +39,7 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
     let Some(target) = parts.next() else {
         return say(state, CellKind::CommandResult, USAGE);
     };
-    if !matches!(verb, "enable" | "disable" | "remove") {
+    if verb != "remove" {
         return say(state, CellKind::CommandResult, USAGE);
     }
     let valid = target
@@ -58,18 +57,11 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
             &format!("invalid provider id '{target}'"),
         );
     }
-    if verb == "remove" {
-        return vec![reports::ask(
-            Purpose::ProviderRemoveRevision(target.to_string()),
-            Slot::Providers,
-            String::new(),
-        )];
-    }
-    say(
-        state,
-        CellKind::CommandResult,
-        &format!("/providers {verb} {KG_PENDING}"),
-    )
+    vec![reports::ask(
+        Purpose::ProviderRemoveRevision(target.to_string()),
+        Slot::Providers,
+        String::new(),
+    )]
 }
 
 pub const NOT_SIGNED_IN: &str =

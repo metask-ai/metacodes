@@ -11,6 +11,6 @@ pub const COMMAND: Command = Command {
 };
 
 fn run(state: &mut UiState, _args: &str) -> Vec<Effect> {
-    state.help_dialog = Some(HelpDialog::new());
+    state.help_dialog = Some(HelpDialog::new(state.preview));
     vec![Effect::Redraw]
 }

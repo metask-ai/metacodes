@@ -2450,10 +2450,9 @@ impl UiState {
             .chain(self.slash_rows.iter())
             .copied()
             .collect();
-        let teamwork = self.preview & preview::TEAMWORK != 0;
         complete::slash_matches_with(self.composer.text(), &rows)
             .into_iter()
-            .filter(|c| teamwork || c.name != "/teamwork")
+            .filter(|c| c.enabled(self.preview))
             .collect()
     }
 
@@ -2466,7 +2465,13 @@ impl UiState {
         if !complete::at_menu_active(text, cursor) {
             return Vec::new();
         }
-        complete::at_candidates(text, cursor, std::path::Path::new(&self.info.cwd)).candidates
+        complete::at_candidates(
+            text,
+            cursor,
+            std::path::Path::new(&self.info.cwd),
+            self.preview,
+        )
+        .candidates
     }
 
     pub fn draft_text(&self) -> String {
@@ -2571,6 +2576,7 @@ fn menu_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
                     state.composer.text(),
                     cursor,
                     std::path::Path::new(&state.info.cwd),
+                    state.preview,
                 );
                 let start = found.replace_start.min(cursor);
                 state.replace_draft(start, cursor, &at[sel]);
@@ -2638,6 +2644,7 @@ fn tab_complete(state: &mut UiState) {
         state.composer.text(),
         cursor,
         std::path::Path::new(&state.info.cwd),
+        state.preview,
     );
     if found.candidates.is_empty() {
         return;

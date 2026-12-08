@@ -4,7 +4,7 @@ use crate::app::UiState;
 
 pub const COMMAND: Command = Command {
     name: "kg",
-    description: "Knowledge graph: status, memory, plan, cleanup",
+    description: "Knowledge graph: status, plan, sync",
     takes_args: true,
     run,
 };

@@ -144,6 +144,7 @@ fn help_report_lists_visible_commands_and_skills() {
             takes_args: false,
             hidden: false,
             arg_of: "",
+            needs_preview: 0,
         });
     let report = lines::help_report(&state, 80);
     assert!(report.contains("Skills\n  /deploy"), "{report}");
