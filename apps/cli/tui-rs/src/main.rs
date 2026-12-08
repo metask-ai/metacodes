@@ -356,7 +356,7 @@ fn run_kernel(args: Args) -> ExitCode {
     let flag = args.state_dir.as_ref().map(|d| workspace.join(d));
     let exe = std::env::current_exe()
         .ok()
-        .and_then(|e| e.canonicalize().ok());
+        .and_then(|e| metacodes_tui::kernel::real_path(&e).ok());
     let state_dir = match metacodes_tui::kernel::resolve_state_root(
         flag.as_deref(),
         std::env::var_os(metacodes_tui::kernel::STATE_ENV),

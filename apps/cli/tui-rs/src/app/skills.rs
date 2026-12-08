@@ -264,22 +264,24 @@ pub fn token_estimate(row: &SkillRow) -> String {
     }
 }
 
+pub fn codex_home(named: Option<std::ffi::OsString>, home: &Path) -> std::path::PathBuf {
+    crate::kernel::env_path(named).unwrap_or_else(|| home.join(".codex"))
+}
+
 pub fn catalog_request(
     cwd: &str,
     home: Option<&Path>,
     state_root: Option<&Path>,
 ) -> Option<String> {
-    let home = home?;
-    let root = Path::new(cwd);
+    let home = crate::kernel::without_verbatim(home?.to_path_buf());
+    let state_root = state_root.map(|s| crate::kernel::without_verbatim(s.to_path_buf()));
+    let root = crate::kernel::without_verbatim(Path::new(cwd).to_path_buf());
     let workspace = [
         (root.join(".metacodes/skills"), "metacodes.workspace", 4),
         (root.join(".claude/skills"), "claude.workspace", 2),
         (root.join(".codex/skills"), "codex.workspace", 1),
     ];
-    let codex_home = std::env::var_os("CODEX_HOME")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| home.join(".codex"));
+    let codex_home = codex_home(std::env::var_os("CODEX_HOME"), &home);
     let mut user = vec![
         (home.join(".claude/skills"), "claude.user", 2),
         (codex_home.join("skills"), "codex.user", 1),
@@ -310,7 +312,7 @@ pub fn catalog_request(
     }
     Some(
         json!({
-            "workspace_root": cwd,
+            "workspace_root": root.display().to_string(),
             "workspace_home": home.display().to_string(),
             "user_priority": 3,
             "workspace_priority": 3,

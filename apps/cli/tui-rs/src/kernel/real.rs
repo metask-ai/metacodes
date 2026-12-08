@@ -63,7 +63,9 @@ pub fn kg_service(
             return Some(beside);
         }
     }
-    let program = PathBuf::from(named.unwrap_or_else(|| super::CLI_PROGRAM.into()));
+    let program = super::without_verbatim(PathBuf::from(
+        named.unwrap_or_else(|| super::CLI_PROGRAM.into()),
+    ));
     if program.is_absolute() {
         return program.is_file().then_some(program);
     }
@@ -71,7 +73,7 @@ pub fn kg_service(
         return None;
     }
     std::env::split_paths(&path?)
-        .map(|dir| dir.join(&program))
+        .map(|dir| super::without_verbatim(dir.join(&program)))
         .find(|candidate| candidate.is_absolute() && candidate.is_file())
 }
 

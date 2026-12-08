@@ -208,7 +208,7 @@ fn remembered_for(config: &ConfigFacts, key: &str) -> Option<String> {
         return Some(name.clone());
     }
     config.directory_presets.iter().find_map(|(path, name)| {
-        let resolved = std::fs::canonicalize(path).ok()?;
+        let resolved = crate::kernel::real_path(Path::new(path)).ok()?;
         (trim_separators(&resolved.display().to_string()) == key).then(|| name.clone())
     })
 }
