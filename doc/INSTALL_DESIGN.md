@@ -209,13 +209,25 @@ got the unit — `--release-base <the base it downloaded from>`, the
 `install.sh --uninstall` (with the same `--dev`/`--prefix`/`--link-name`
 selection) remains available when selecting another install from the checkout.
 Both remove only a prefix holding this product's install record, never while a
-process runs from it, together with the launcher only when it is this install's
-own. A state root inside the prefix goes with it when it is still the active
+session runs from it, together with the launcher only when it is this install's
+own. `metacodes uninstall` stops this install's TinyKG service first, as
+`metacodes update` does, and removes only what the installer put there: the
+files `manifest.json` and an installed SDK manifest list, the install record,
+`.update/`, a state root inside the prefix and the folders that end up empty.
+Anything else is named and kept, and so is the prefix folder that holds it. A state root inside the prefix goes with it when it is still the active
 state root. An outside root such as `~/.metacodes` is kept. With an outside
 root, uninstall refuses to remove the prefix while its old `state` directory
 still has files. Move the old state outside the prefix before uninstalling. On
-Windows a detached cleanup process waits for the CLI to exit before removing
-the prefix.
+Windows a running executable cannot be deleted, so `metacodes uninstall`
+refuses while its current directory is inside the prefix, removes everything
+except its own executable and the install record itself, and only then starts
+a windowless PowerShell cleanup outside its Job Object where the job allows
+breakaway. The cleanup waits for the CLI to exit, removes those two files,
+their now empty folders, the prefix and the launcher, retrying for about 30
+seconds, and appends `removed <prefix>` or `FAILED: still there: ...` to
+`%TEMP%\metacodes-uninstall-<pid>.log`, whose path the CLI prints. A file the
+CLI cannot remove fails the command before the cleanup is scheduled, with the
+install record and executable still in place, so uninstall can run again.
 
 ## 5. Kernels in release builds
 

@@ -271,11 +271,13 @@ pub fn hostTargetId() []const u8 {
 
 // ── the run ──────────────────────────────────────────────────────────────────
 
-const Log = struct {
+pub const Log = struct {
     w: *std.Io.Writer,
+    label: []const u8 = "update",
 
-    fn note(self: Log, comptime fmt: []const u8, args: anytype) void {
-        self.w.print("update: " ++ fmt ++ "\n", args) catch {};
+    pub fn note(self: Log, comptime fmt: []const u8, args: anytype) void {
+        self.w.print("{s}: ", .{self.label}) catch {};
+        self.w.print(fmt ++ "\n", args) catch {};
         self.w.flush() catch {};
     }
 };
@@ -461,7 +463,7 @@ fn runRelease(
         log.note("metacodes {s} has no `update`; coming back needs scripts/install.sh", .{plan.tag});
     }
 
-    outcome.stopped_services = try stopServices(arena, io, prefix, self_pid, options.hooks.stop_wait_ms, log);
+    outcome.stopped_services = try stopServices(arena, io, prefix, self_pid, options.hooks.stop_wait_ms, log, next_session_note);
     // A session that started while the service stopped.
     running = try checkSessions(arena, io, prefix, self_pid, options.ignore_running, log);
     outcome.running_sessions = running;
@@ -610,8 +612,10 @@ fn serviceRoots(arena: std.mem.Allocator, services: []const process_scan.Process
     return roots.items;
 }
 
+const next_session_note = "; the next session starts the new one";
+
 /// Stop this install's TinyKG service and wait for both of its processes.
-fn stopServices(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, self_pid: Pid, wait_ms: u64, log: Log) ![]const Pid {
+pub fn stopServices(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, self_pid: Pid, wait_ms: u64, log: Log, comptime then: []const u8) ![]const Pid {
     const processes = process_scan.listUnder(arena, io, prefix) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         else => return error.ProcessScanFailed,
@@ -631,7 +635,7 @@ fn stopServices(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, self_p
         };
         try stopped.append(arena, service.pid);
     }
-    log.note("stopping this install's TinyKG service (pid {any}); the next session starts the new one", .{stopped.items});
+    log.note("stopping this install's TinyKG service (pid {any})" ++ then, .{stopped.items});
     const deadline = time.nowMs() + @as(i64, @intCast(wait_ms));
     for (classes.services) |service| {
         while (process_scan.alive(service.pid)) {
@@ -812,7 +816,7 @@ fn runCheckout(
     }
     if (options.check) return checkedOnly(arena, io, prefix, self_pid, options.ignore_running, log, outcome);
     var running = try checkSessions(arena, io, prefix, self_pid, options.ignore_running, log);
-    outcome.stopped_services = try stopServices(arena, io, prefix, self_pid, options.hooks.stop_wait_ms, log);
+    outcome.stopped_services = try stopServices(arena, io, prefix, self_pid, options.hooks.stop_wait_ms, log, next_session_note);
     running = try checkSessions(arena, io, prefix, self_pid, options.ignore_running, log);
     outcome.running_sessions = running;
 

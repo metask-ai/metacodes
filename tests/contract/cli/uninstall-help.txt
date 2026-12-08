@@ -5,8 +5,10 @@ usage: metacodes uninstall
 
 Removes this install, including a state root inside its prefix. An outside
 state root is kept. Only this install's own launcher is removed. The command
-refuses while another session or this install's TinyKG service is running.
-With an outside state root, it also refuses while the old <prefix>/state
-still has files: move that state elsewhere or delete it first.
-On Windows, removal starts when this command exits.
+refuses while another session runs from the install, and stops this
+install's TinyKG service itself. With an outside state root, it also refuses
+while the old <prefix>/state still has files: move that state elsewhere or
+delete it first. On Windows, the files this command itself holds are removed
+by a cleanup process after it exits, which records the result in
+%TEMP%\metacodes-uninstall-<pid>.log.
 --- stderr

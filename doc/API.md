@@ -862,12 +862,21 @@ the executable belongs to up to date from the source its install record names
   - `source` is `release` or `checkout`.
   - A failure prints `{action: "refused", error}` instead.
 `metacodes uninstall` removes the install the executable belongs to and its own
-launcher, after refusing if another process still runs from that prefix. A state
-root inside the prefix is removed with it; an outside state root is preserved.
-With an outside state root, it also refuses while the old `<prefix>/state`
-still has files; move that state elsewhere or delete it first. On Windows,
-removal starts after the CLI process exits. Exit 0 means removal completed or
-was scheduled, 1 means refusal or failure, and 2 means a usage error.
+launcher, after refusing if another session still runs from that prefix; this
+install's TinyKG service is stopped first. It removes only the files the
+install's `manifest.json` (and an installed SDK's) lists, the install record,
+`.update/` and the folders that end up empty; anything else in the prefix is
+named and kept, with the prefix folder. A state root inside the prefix is
+removed with it; an outside state root is preserved. With an outside state
+root, it also refuses while the old `<prefix>/state` still has files; move that
+state elsewhere or delete it first. On Windows it refuses while its current
+directory is inside the prefix, removes everything but its own executable and
+install record before it exits, and leaves those two, their folders, the prefix
+and the launcher to a cleanup process that starts when the CLI exits and writes
+`removed <prefix>` or `FAILED: ...` to `%TEMP%\metacodes-uninstall-<pid>.log`.
+Exit 0 means removal completed or only that cleanup is left, 1 means refusal or
+failure (a file that could not be removed is named, and the install stays
+removable by running uninstall again), and 2 means a usage error.
 - **Update notice:** an interactive TUI start of a release install offers a
   newer release that a background check, at most once a day, wrote to
   `<state root>/update-check.json`: `1` runs `update` and exits, `3` skips

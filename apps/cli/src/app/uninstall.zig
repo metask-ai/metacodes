@@ -2,27 +2,55 @@ const std = @import("std");
 const builtin = @import("builtin");
 const platform = @import("platform");
 const install = @import("install.zig");
+const update = @import("update.zig");
+const state_root = @import("metacodes-base").util.state_root;
 
 const is_windows = builtin.os.tag == .windows;
 const process_scan = platform.process_scan;
+const exe_name = if (is_windows) "metacodes.exe" else "metacodes";
 
 pub const Options = struct {
     prefix: []const u8,
     executable: []const u8,
     launcher: ?[]const u8 = null,
     self_pid: ?process_scan.Pid = null,
+    stop_wait_ms: u64 = 10_000,
 };
 
 pub const Outcome = struct {
     prefix: []const u8,
     kept_state_root: ?[]const u8,
     launcher: ?[]const u8,
-    scheduled: bool,
+    stopped_services: []const process_scan.Pid,
+    removal: Removal,
 };
 
-pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, log: *std.Io.Writer) !Outcome {
+pub const Removal = union(enum) {
+    removed,
+    after_exit: Cleanup,
+};
+
+pub const Cleanup = struct {
+    files: []const []const u8,
+    dirs: []const []const u8,
+    required: []const []const u8,
+    log: []const u8,
+};
+
+const RelPath = []const []const u8;
+
+const record_path: RelPath = blk: {
+    var parts: []const []const u8 = &.{};
+    var components = std.mem.tokenizeScalar(u8, state_root.manifest_relative_path, '/');
+    while (components.next()) |part| parts = parts ++ &[_][]const u8{part};
+    break :blk parts;
+};
+const held_until_exit: []const RelPath = if (is_windows) &.{ &.{ "bin", exe_name }, record_path } else &.{record_path};
+
+pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, out: *std.Io.Writer) anyerror!Outcome {
+    const log: update.Log = .{ .w = out, .label = "uninstall" };
     if (!std.fs.path.isAbsolute(options.prefix) or std.fs.path.dirname(options.prefix) == null) return error.UnsafePrefix;
-    const expected_executable = try std.fs.path.join(arena, &.{ options.prefix, "bin", if (is_windows) "metacodes.exe" else "metacodes" });
+    const expected_executable = try std.fs.path.join(arena, &.{ options.prefix, "bin", exe_name });
     if (!samePath(expected_executable, options.executable)) return error.NotAnInstall;
     const record = install.readRecord(arena, io, options.prefix) catch |err| return switch (err) {
         error.NoInstallRecord => error.NotAnInstall,
@@ -30,60 +58,433 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, log: *std.Io.
         else => err,
     };
     const self_pid: process_scan.Pid = options.self_pid orelse @intCast(platform.process.currentPid());
-    const processes = process_scan.listUnder(arena, io, options.prefix) catch |err| switch (err) {
-        error.OutOfMemory => |e| return e,
-        else => return error.ProcessScanFailed,
-    };
-    var running: std.ArrayList(process_scan.Process) = .empty;
-    for (processes) |process| {
-        if (process.pid != self_pid) try running.append(arena, process);
-    }
-    if (running.items.len > 0) {
-        try log.print("uninstall: these processes still run from {s}:\n", .{options.prefix});
-        for (running.items) |process| try log.print("  pid {d}  {s}\n", .{ process.pid, process.exe });
-        try log.writeAll("uninstall: stop them first, including kgd and open sessions\n");
-        return error.ProcessesRunning;
-    }
+    try refuseSessions(arena, io, options.prefix, self_pid, log);
 
     const launcher = try ownedLauncher(arena, io, options.launcher, options.executable);
     if (options.launcher != null and launcher == null) {
-        try log.print("uninstall: left {s} alone: it is not this install's launcher\n", .{options.launcher.?});
+        log.note("left {s} alone: it is not this install's launcher", .{options.launcher.?});
     }
-    const recorded_root = if (std.fs.path.isAbsolute(record.state_root))
-        try arena.dupe(u8, record.state_root)
-    else
-        try std.fs.path.join(arena, &.{ options.prefix, record.state_root });
-    const kept_state_root: ?[]const u8 = if (!inside(options.prefix, recorded_root)) recorded_root else null;
+    const state = try classifyStateRoot(arena, options.prefix, record.state_root);
+    const recorded_root = switch (state) {
+        inline else => |path| path,
+    };
+    const kept_state_root: ?[]const u8 = switch (state) {
+        .inside => null,
+        .outside => |path| path,
+    };
     if (kept_state_root != null) {
         const previous = try std.fs.path.join(arena, &.{ options.prefix, "state" });
         if (try holdsEntries(arena, io, previous)) {
-            try log.print("uninstall: previous state remains in {s}; move it outside the install prefix or back it up and remove the original before uninstalling\n", .{previous});
+            log.note("previous state remains in {s}; move it outside the install prefix or back it up and remove the original before uninstalling", .{previous});
             return error.PreviousStateRemains;
         }
     }
-    const outcome: Outcome = .{
+    if (is_windows) try refuseCurrentDirectoryInside(options.prefix, log);
+    for (held_until_exit) |rel| {
+        if (try linkedAncestor(arena, options.prefix, try joinRel(arena, options.prefix, rel), false)) |link| {
+            log.note("{s} is a link to elsewhere, so this install's own files cannot be told apart from others; nothing was removed", .{link});
+            return error.LinkInInstall;
+        }
+    }
+    const owned = try ownedPaths(arena, io, options.prefix, if (kept_state_root == null) recorded_root else null, log);
+
+    const stopped = try update.stopServices(arena, io, options.prefix, self_pid, options.stop_wait_ms, log, "");
+    if (stopped.len > 0) try refuseSessions(arena, io, options.prefix, self_pid, log);
+
+    if (!is_windows) {
+        if (launcher) |path| {
+            try std.Io.Dir.cwd().deleteFile(io, path);
+            log.note("removed the launcher {s}", .{path});
+        }
+    }
+    if (try removeOwned(arena, io, options.prefix, owned, log)) return error.RemovalIncomplete;
+    const foreign = try foreignEntries(arena, io, options.prefix, held_until_exit);
+    if (foreign.len > 0) {
+        log.note("left these in {s}: the installer did not put them there", .{options.prefix});
+        for (foreign) |path| log.w.print("  {s}\n", .{path}) catch {};
+    }
+    const removal: Removal = if (is_windows) .{
+        .after_exit = try scheduleCleanup(arena, io, self_pid, options.prefix, launcher, foreign.len == 0, log),
+    } else blk: {
+        for (held_until_exit) |rel| try std.Io.Dir.cwd().deleteFile(io, try joinRel(arena, options.prefix, rel));
+        try pruneDirs(arena, io, options.prefix, try ancestorDirs(arena, options.prefix, held_until_exit));
+        if (foreign.len == 0) {
+            try std.Io.Dir.cwd().deleteDir(io, options.prefix);
+            log.note("removed {s}", .{options.prefix});
+        } else {
+            log.note("removed this install's files from {s} and kept the folder", .{options.prefix});
+        }
+        break :blk .removed;
+    };
+    if (kept_state_root) |path| {
+        log.note("kept the outside state root {s}", .{path});
+    } else {
+        log.note("removed the install's state root with it", .{});
+    }
+    return .{
         .prefix = options.prefix,
         .kept_state_root = kept_state_root,
         .launcher = launcher,
-        .scheduled = is_windows,
+        .stopped_services = stopped,
+        .removal = removal,
     };
-    if (is_windows) {
-        try scheduleWindowsCleanup(arena, self_pid, options.prefix, launcher);
-        try log.print("uninstall: removal of {s} starts when this process exits\n", .{options.prefix});
-    } else {
-        if (launcher) |path| {
-            try std.Io.Dir.cwd().deleteFile(io, path);
-            try log.print("uninstall: removed the launcher {s}\n", .{path});
+}
+
+fn refuseSessions(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, self_pid: process_scan.Pid, log: update.Log) !void {
+    const processes = process_scan.listUnder(arena, io, prefix) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        else => return error.ProcessScanFailed,
+    };
+    const classes = try update.classify(arena, processes, prefix, self_pid);
+    if (classes.sessions.len == 0) return;
+    log.note("these processes still run from {s}:", .{prefix});
+    for (classes.sessions) |process| log.w.print("  pid {d}  {s}\n", .{ process.pid, process.exe }) catch {};
+    log.note("end these sessions first; this install's TinyKG service is stopped by uninstall itself", .{});
+    return error.ProcessesRunning;
+}
+
+fn refuseCurrentDirectoryInside(prefix: []const u8, log: update.Log) !void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = platform.fs.getCwd(&buf) orelse return;
+    if (!inside(prefix, cwd)) return;
+    log.note("the current directory {s} is inside {s}, and Windows cannot remove a folder a program is in; change to another directory and run uninstall again", .{ cwd, prefix });
+    return error.CurrentDirectoryInside;
+}
+
+const Owned = struct {
+    files: []const []const u8,
+    trees: []const []const u8,
+    dirs: []const []const u8,
+};
+
+fn ownedPaths(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, inside_state_root: ?[]const u8, log: update.Log) !Owned {
+    const manifest = install.readUnitManifest(arena, io, prefix) catch |err| {
+        log.note("cannot read {s}{c}manifest.json ({s}), so which files the installer put in {s} is unknown", .{ prefix, std.fs.path.sep, @errorName(err), prefix });
+        return error.InstallFilesUnknown;
+    };
+    var files: std.ArrayList([]const u8) = .empty;
+    var trees: std.ArrayList([]const u8) = .empty;
+    var anchors: std.ArrayList([]const u8) = .empty;
+    for (manifest.files) |file| try files.append(arena, try joinListed(arena, prefix, &.{}, file.path, log));
+    try files.append(arena, try joinRel(arena, prefix, &.{"manifest.json"}));
+    try files.append(arena, try joinRel(arena, prefix, record_path));
+    const sdk_rel: RelPath = &.{ "sdk", "agentcore" };
+    const sdk_root = try joinRel(arena, prefix, sdk_rel);
+    if (std.Io.Dir.cwd().access(io, try std.fs.path.join(arena, &.{ sdk_root, "manifest.json" }), .{})) {
+        const sdk = install.readSdkManifest(arena, io, sdk_root) catch |err| {
+            log.note("cannot read {s}{c}manifest.json ({s}), so which SDK files the installer put there is unknown", .{ sdk_root, std.fs.path.sep, @errorName(err) });
+            return error.InstallFilesUnknown;
+        };
+        for (sdk.files) |file| try files.append(arena, try joinListed(arena, prefix, sdk_rel, file.path, log));
+        try files.append(arena, try joinRel(arena, prefix, &.{ "sdk", "agentcore", "manifest.json" }));
+    } else |_| {}
+    try trees.append(arena, try joinRel(arena, prefix, &.{".update"}));
+    if (inside_state_root) |root| {
+        if (!samePath(root, prefix)) try trees.append(arena, root);
+    }
+    try anchors.append(arena, try joinRel(arena, prefix, &.{ "state", "x" }));
+    try anchors.appendSlice(arena, files.items);
+    try anchors.appendSlice(arena, trees.items);
+    return .{ .files = files.items, .trees = trees.items, .dirs = try ancestorsOf(arena, prefix, anchors.items) };
+}
+
+fn joinListed(arena: std.mem.Allocator, prefix: []const u8, base: RelPath, listed: []const u8, log: update.Log) ![]const u8 {
+    var parts: std.ArrayList([]const u8) = .empty;
+    try parts.appendSlice(arena, base);
+    var components = std.mem.tokenizeAny(u8, listed, "/\\");
+    while (components.next()) |part| {
+        if (std.mem.eql(u8, part, "..") or std.mem.eql(u8, part, ".")) {
+            log.note("the manifest lists {s}, which is not a path inside the install", .{listed});
+            return error.InstallFilesUnknown;
         }
-        try std.Io.Dir.cwd().deleteTree(io, options.prefix);
-        try log.print("uninstall: removed {s}\n", .{options.prefix});
+        try parts.append(arena, part);
     }
-    if (kept_state_root) |path| {
-        try log.print("uninstall: kept the outside state root {s}\n", .{path});
-    } else {
-        try log.writeAll("uninstall: removed the install's state root with it\n");
+    if (listed.len == 0 or std.fs.path.isAbsolute(listed) or parts.items.len == base.len or (listed.len > 1 and listed[1] == ':')) {
+        log.note("the manifest lists {s}, which is not a path inside the install", .{listed});
+        return error.InstallFilesUnknown;
     }
-    return outcome;
+    return joinRel(arena, prefix, parts.items);
+}
+
+fn ancestorsOf(arena: std.mem.Allocator, prefix: []const u8, paths: []const []const u8) ![]const []const u8 {
+    var dirs: std.ArrayList([]const u8) = .empty;
+    for (paths) |path| {
+        var current = std.fs.path.dirname(path);
+        while (current) |dir| : (current = std.fs.path.dirname(dir)) {
+            if (!inside(prefix, dir) or samePath(prefix, dir)) break;
+            for (dirs.items) |known| {
+                if (samePath(known, dir)) break;
+            } else try dirs.append(arena, dir);
+        }
+    }
+    std.mem.sort([]const u8, dirs.items, {}, deeperFirst);
+    return dirs.items;
+}
+
+fn ancestorDirs(arena: std.mem.Allocator, prefix: []const u8, held: []const RelPath) ![]const []const u8 {
+    var paths: std.ArrayList([]const u8) = .empty;
+    for (held) |rel| try paths.append(arena, try joinRel(arena, prefix, rel));
+    return ancestorsOf(arena, prefix, paths.items);
+}
+
+fn isHeld(arena: std.mem.Allocator, prefix: []const u8, path: []const u8) !bool {
+    for (held_until_exit) |rel| {
+        if (samePath(try joinRel(arena, prefix, rel), path)) return true;
+    }
+    return false;
+}
+
+fn removeOwned(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, owned: Owned, log: update.Log) !bool {
+    var failed = false;
+    for (owned.files) |path| {
+        if (try isHeld(arena, prefix, path)) continue;
+        if (try keptBehindLink(arena, prefix, path, false, log)) continue;
+        std.Io.Dir.cwd().deleteFile(io, path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => {
+                log.note("could not remove {s}: {s}", .{ path, @errorName(err) });
+                failed = true;
+            },
+        };
+    }
+    for (owned.trees) |path| {
+        if (try keptBehindLink(arena, prefix, path, true, log)) continue;
+        std.Io.Dir.cwd().deleteTree(io, path) catch |err| {
+            log.note("could not remove {s}: {s}", .{ path, @errorName(err) });
+            failed = true;
+        };
+    }
+    try pruneDirs(arena, io, prefix, owned.dirs);
+    return failed;
+}
+
+fn keptBehindLink(arena: std.mem.Allocator, prefix: []const u8, path: []const u8, include_self: bool, log: update.Log) !bool {
+    const link = (try linkedAncestor(arena, prefix, path, include_self)) orelse return false;
+    log.note("kept {s}: {s} is a link to elsewhere", .{ path, link });
+    return true;
+}
+
+fn pruneDirs(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, dirs: []const []const u8) !void {
+    for (dirs) |dir| {
+        if (try linkedAncestor(arena, prefix, dir, true) != null) continue;
+        std.Io.Dir.cwd().deleteDir(io, dir) catch {};
+    }
+}
+
+fn linkedAncestor(arena: std.mem.Allocator, prefix: []const u8, path: []const u8, include_self: bool) !?[]const u8 {
+    const base = stripVerbatim(prefix);
+    const target = stripVerbatim(path);
+    if (!inside(base, target) or samePath(base, target)) return null;
+    var parts: std.ArrayList([]const u8) = .empty;
+    var components = std.mem.tokenizeAny(u8, target[base.len..], "/\\");
+    while (components.next()) |part| try parts.append(arena, part);
+    const checked = if (include_self) parts.items.len else parts.items.len - 1;
+    var depth: usize = 1;
+    while (depth <= checked) : (depth += 1) {
+        const current = try joinRel(arena, prefix, parts.items[0..depth]);
+        if (platform.fs.isSymlink((try arena.dupeZ(u8, current)).ptr)) return current;
+    }
+    return null;
+}
+
+const StateRoot = union(enum) {
+    inside: []const u8,
+    outside: []const u8,
+};
+
+fn classifyStateRoot(arena: std.mem.Allocator, prefix: []const u8, recorded: []const u8) !StateRoot {
+    const base = try std.fs.path.resolve(arena, &.{stripVerbatim(prefix)});
+    const root = if (std.fs.path.isAbsolute(recorded))
+        try std.fs.path.resolve(arena, &.{stripVerbatim(recorded)})
+    else
+        try std.fs.path.resolve(arena, &.{ base, recorded });
+    if (inside(base, root) and !samePath(base, root)) {
+        return .{ .inside = try std.fs.path.join(arena, &.{ prefix, root[base.len + 1 ..] }) };
+    }
+    return .{ .outside = root };
+}
+
+fn foreignEntries(arena: std.mem.Allocator, io: std.Io, dir_path: []const u8, held: []const RelPath) ![]const []const u8 {
+    var found: std.ArrayList([]const u8) = .empty;
+    try collectForeign(arena, io, dir_path, held, &found);
+    return found.items;
+}
+
+fn collectForeign(arena: std.mem.Allocator, io: std.Io, dir_path: []const u8, held: []const RelPath, found: *std.ArrayList([]const u8)) !void {
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer dir.close(io);
+    var iterator = dir.iterate();
+    while (try iterator.next(io)) |entry| {
+        const path = try std.fs.path.join(arena, &.{ dir_path, entry.name });
+        var below: std.ArrayList(RelPath) = .empty;
+        var is_held = false;
+        for (held) |rel| {
+            if (!sameName(rel[0], entry.name)) continue;
+            if (rel.len == 1) is_held = true else try below.append(arena, rel[1..]);
+        }
+        if (is_held) continue;
+        if (below.items.len > 0 and entry.kind == .directory) {
+            try collectForeign(arena, io, path, below.items, found);
+            continue;
+        }
+        try found.append(arena, path);
+    }
+}
+
+fn scheduleCleanup(arena: std.mem.Allocator, io: std.Io, self_pid: process_scan.Pid, prefix: []const u8, launcher: ?[]const u8, prefix_emptied: bool, log: update.Log) !Cleanup {
+    const cleanup = try cleanupPlan(arena, prefix, held_until_exit, launcher, platform.paths.tempDir(), self_pid, prefix_emptied);
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cleanup.log, .data = try cleanupHeader(arena, self_pid, prefix, cleanup) }) catch |err| {
+        log.note("could not write the cleanup record {s}: {s}", .{ cleanup.log, @errorName(err) });
+        return error.CleanupNotStarted;
+    };
+    errdefer std.Io.Dir.cwd().deleteFile(io, cleanup.log) catch {};
+    const argv = try cleanupArgv(arena, systemRoot(try platform.paths.environment(arena)), try cleanupScript(arena, self_pid, cleanup));
+    const null_fd = platform.fs.open(platform.paths.null_device, .{ .ACCMODE = .WRONLY }, 0);
+    if (null_fd < 0) return error.CleanupNotStarted;
+    defer platform.fs.close(null_fd);
+    platform.process.spawnService(argv, null_fd) catch |err| {
+        log.note("could not start the cleanup process {s}: {s}", .{ std.mem.span(argv[0].?), @errorName(err) });
+        return error.CleanupNotStarted;
+    };
+    log.note("removed this install's files from {s} except what this process holds; a cleanup process removes the rest when it exits:", .{prefix});
+    for (cleanup.files) |path| log.w.print("  {s}\n", .{path}) catch {};
+    log.note("the cleanup records whether it finished in {s}", .{cleanup.log});
+    return cleanup;
+}
+
+fn cleanupPlan(arena: std.mem.Allocator, prefix: []const u8, held: []const RelPath, launcher: ?[]const u8, temp_dir: []const u8, self_pid: process_scan.Pid, prefix_emptied: bool) !Cleanup {
+    var files: std.ArrayList([]const u8) = .empty;
+    for (held) |rel| try files.append(arena, try joinRel(arena, prefix, rel));
+    var dirs: std.ArrayList([]const u8) = .empty;
+    try dirs.appendSlice(arena, try ancestorDirs(arena, prefix, held));
+    try dirs.append(arena, prefix);
+    if (launcher) |path| try files.append(arena, path);
+    var required: std.ArrayList([]const u8) = .empty;
+    try required.appendSlice(arena, files.items);
+    if (prefix_emptied) try required.append(arena, prefix);
+    return .{
+        .files = files.items,
+        .dirs = dirs.items,
+        .required = required.items,
+        .log = try std.fmt.allocPrint(arena, "{s}{c}metacodes-uninstall-{d}.log", .{ std.mem.trimEnd(u8, temp_dir, "\\/"), std.fs.path.sep, self_pid }),
+    };
+}
+
+fn deeperFirst(_: void, a: []const u8, b: []const u8) bool {
+    return separators(a) > separators(b);
+}
+
+fn separators(path: []const u8) usize {
+    return std.mem.count(u8, path, "/") + std.mem.count(u8, path, "\\");
+}
+
+fn joinRel(arena: std.mem.Allocator, prefix: []const u8, rel: RelPath) ![]const u8 {
+    var parts: std.ArrayList([]const u8) = .empty;
+    try parts.append(arena, prefix);
+    try parts.appendSlice(arena, rel);
+    return std.fs.path.join(arena, parts.items);
+}
+
+fn cleanupHeader(arena: std.mem.Allocator, self_pid: process_scan.Pid, prefix: []const u8, cleanup: Cleanup) ![]const u8 {
+    var text: std.Io.Writer.Allocating = .init(arena);
+    try text.writer.print("metacodes uninstall (pid {d}) removed {s} except these, which a cleanup process removes after it exits:\r\n", .{ self_pid, prefix });
+    for (cleanup.files) |path| try text.writer.print("  {s}\r\n", .{path});
+    for (cleanup.dirs) |path| try text.writer.print("  {s}\r\n", .{path});
+    try text.writer.writeAll("The cleanup adds a line starting with \"removed\" or \"FAILED\". If neither follows, it did not finish: delete what is left by hand.\r\n");
+    return text.written();
+}
+
+fn cleanupScript(arena: std.mem.Allocator, self_pid: process_scan.Pid, cleanup: Cleanup) ![]const u8 {
+    var text: std.Io.Writer.Allocating = .init(arena);
+    const w = &text.writer;
+    try w.writeAll("$ErrorActionPreference = 'Stop'\n$ProgressPreference = 'SilentlyContinue'\n");
+    try w.print("$log = {s}\n", .{try powershellLiteral(arena, cleanup.log)});
+    try w.print("$files = {s}\n", .{try powershellArray(arena, cleanup.files)});
+    try w.print("$dirs = {s}\n", .{try powershellArray(arena, cleanup.dirs)});
+    try w.print("$required = {s}\n", .{try powershellArray(arena, cleanup.required)});
+    try w.print("try {{ Wait-Process -Id {d} -Timeout 60 -ErrorAction SilentlyContinue }} catch {{}}\n", .{self_pid});
+    try w.writeAll(
+        \\$failure = 'none'
+        \\$left = @()
+        \\for ($attempt = 1; $attempt -le 60; $attempt++) {
+        \\  try {
+        \\    foreach ($file in $files) { if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force } }
+        \\    foreach ($dir in $dirs) {
+        \\      if (Test-Path -LiteralPath $dir) {
+        \\        if (@(Get-ChildItem -LiteralPath $dir -Force).Count -eq 0) { Remove-Item -LiteralPath $dir -Force }
+        \\      }
+        \\    }
+        \\  } catch { $failure = "$_" }
+        \\  $left = @($required | Where-Object { Test-Path -LiteralPath $_ })
+        \\  if ($left.Count -eq 0) { break }
+        \\  Start-Sleep -Milliseconds 500
+        \\}
+        \\if ($left.Count -eq 0) {
+        \\  Add-Content -LiteralPath $log -Encoding UTF8 -Value ('removed ' + ($required -join '; '))
+        \\} else {
+        \\  Add-Content -LiteralPath $log -Encoding UTF8 -Value ('FAILED: still there: ' + ($left -join '; ') + '. Last error: ' + $failure)
+        \\}
+        \\
+    );
+    return text.written();
+}
+
+fn cleanupArgv(arena: std.mem.Allocator, system_root: ?[]const u8, script: []const u8) ![]const ?[*:0]const u8 {
+    const powershell: [:0]const u8 = if (system_root) |root|
+        try std.fmt.allocPrintSentinel(arena, "{s}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", .{std.mem.trimEnd(u8, root, "\\/")}, 0)
+    else
+        "powershell.exe";
+    const utf16 = try std.unicode.utf8ToUtf16LeAlloc(arena, script);
+    const bytes = std.mem.sliceAsBytes(utf16);
+    const encoded = try arena.allocSentinel(u8, std.base64.standard.Encoder.calcSize(bytes.len), 0);
+    _ = std.base64.standard.Encoder.encode(encoded, bytes);
+    const argv = try arena.alloc(?[*:0]const u8, 9);
+    @memcpy(argv, &[_]?[*:0]const u8{ powershell.ptr, "-NoLogo", "-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", encoded.ptr, null });
+    return argv;
+}
+
+fn systemRoot(environment: []const [:0]const u8) ?[]const u8 {
+    for (environment) |entry| {
+        const eq = std.mem.indexOfScalarPos(u8, entry, 1, '=') orelse continue;
+        if (std.ascii.eqlIgnoreCase(entry[0..eq], "SystemRoot") and eq + 1 < entry.len) return entry[eq + 1 ..];
+    }
+    return null;
+}
+
+const powershell_quotes = [_][]const u8{ "'", "\u{2018}", "\u{2019}", "\u{201A}", "\u{201B}" };
+
+fn powershellLiteral(arena: std.mem.Allocator, value: []const u8) ![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    try text.append(arena, '\'');
+    var i: usize = 0;
+    outer: while (i < value.len) {
+        for (powershell_quotes) |quote| {
+            if (std.mem.startsWith(u8, value[i..], quote)) {
+                try text.appendSlice(arena, quote);
+                try text.appendSlice(arena, quote);
+                i += quote.len;
+                continue :outer;
+            }
+        }
+        try text.append(arena, value[i]);
+        i += 1;
+    }
+    try text.append(arena, '\'');
+    return text.items;
+}
+
+fn powershellArray(arena: std.mem.Allocator, values: []const []const u8) ![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(arena, "@(");
+    for (values, 0..) |value, i| {
+        if (i > 0) try text.appendSlice(arena, ", ");
+        try text.appendSlice(arena, try powershellLiteral(arena, value));
+    }
+    try text.append(arena, ')');
+    return text.items;
 }
 
 fn holdsEntries(arena: std.mem.Allocator, io: std.Io, path: []const u8) !bool {
@@ -107,10 +508,12 @@ fn inside(prefix: []const u8, path: []const u8) bool {
     return stripped_path[stripped_prefix.len] == '/' or (is_windows and stripped_path[stripped_prefix.len] == '\\');
 }
 
+fn sameName(a: []const u8, b: []const u8) bool {
+    return if (is_windows) std.ascii.eqlIgnoreCase(a, b) else std.mem.eql(u8, a, b);
+}
+
 fn samePath(a: []const u8, b: []const u8) bool {
-    const stripped_a = stripVerbatim(a);
-    const stripped_b = stripVerbatim(b);
-    return if (is_windows) std.ascii.eqlIgnoreCase(stripped_a, stripped_b) else std.mem.eql(u8, stripped_a, stripped_b);
+    return sameName(stripVerbatim(a), stripVerbatim(b));
 }
 
 fn stripVerbatim(path: []const u8) []const u8 {
@@ -130,46 +533,100 @@ fn ownedLauncher(arena: std.mem.Allocator, io: std.Io, candidate: ?[]const u8, e
     return path;
 }
 
-fn scheduleWindowsCleanup(arena: std.mem.Allocator, self_pid: process_scan.Pid, prefix: []const u8, launcher: ?[]const u8) !void {
-    if (!is_windows) return;
-    const command = try windowsCleanupCommand(arena, self_pid, prefix, launcher);
-    const command_z = try arena.dupeZ(u8, command);
-    const argv = [_]?[*:0]const u8{
-        "powershell.exe",
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        command_z.ptr,
-        null,
-    };
-    try platform.process.spawnDetached(&argv, true);
-}
-
-fn windowsCleanupCommand(arena: std.mem.Allocator, self_pid: process_scan.Pid, prefix: []const u8, launcher: ?[]const u8) ![]const u8 {
-    const prefix_literal = try powershellLiteral(arena, prefix);
-    const remove_launcher = if (launcher) |path|
-        try std.fmt.allocPrint(arena, " Remove-Item -LiteralPath {s} -Force -ErrorAction Stop;", .{try powershellLiteral(arena, path)})
-    else
-        "";
-    return std.fmt.allocPrint(
-        arena,
-        "Wait-Process -Id {d} -ErrorAction SilentlyContinue; Remove-Item -LiteralPath {s} -Recurse -Force -ErrorAction Stop;{s}",
-        .{ self_pid, prefix_literal, remove_launcher },
-    );
-}
-
-fn powershellLiteral(arena: std.mem.Allocator, value: []const u8) ![]const u8 {
-    const escaped = try std.mem.replaceOwned(u8, arena, value, "'", "''");
-    return std.fmt.allocPrint(arena, "'{s}'", .{escaped});
-}
-
-test "windows cleanup waits for the CLI and quotes literal paths" {
+test "a PowerShell literal doubles every quote PowerShell ends a literal with and keeps the rest" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const command = try windowsCleanupCommand(arena_state.allocator(), 42, "C:\\Users\\A' B\\mc", "C:\\Users\\A' B\\bin\\metacodes.cmd");
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("'C:\\Users\\A'' B\\mc'", try powershellLiteral(arena, "C:\\Users\\A' B\\mc"));
+    try std.testing.expectEqualStrings("'C:\\Users\\O\u{2019}\u{2019}Brien \u{674E} \u{2018}\u{2018}x\u{201A}\u{201A}\u{201B}\u{201B}\\mc'", try powershellLiteral(arena, "C:\\Users\\O\u{2019}Brien \u{674E} \u{2018}x\u{201A}\u{201B}\\mc"));
+    try std.testing.expectEqualStrings("@('a', 'b''c')", try powershellArray(arena, &.{ "a", "b'c" }));
+}
+
+test "the cleanup removes what this process holds, their folders deepest first, the prefix and the launcher" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const sep = std.fs.path.sep_str;
+    const prefix = "C:" ++ sep ++ "Users" ++ sep ++ "O\u{2019}Brien \u{674E}" ++ sep ++ "mc";
+    const held: []const RelPath = &.{ &.{ "bin", "metacodes.exe" }, record_path };
+    const cleanup = try cleanupPlan(arena, prefix, held, "C:" ++ sep ++ "link" ++ sep ++ "metacodes.cmd", "C:" ++ sep ++ "Temp" ++ sep, 42, true);
+    try std.testing.expectEqual(@as(usize, 3), cleanup.files.len);
+    try std.testing.expectEqualStrings(prefix ++ sep ++ "bin" ++ sep ++ "metacodes.exe", cleanup.files[0]);
+    try std.testing.expectEqualStrings(prefix ++ sep ++ "etc" ++ sep ++ "metacodes" ++ sep ++ "install.json", cleanup.files[1]);
+    try std.testing.expectEqualStrings("C:" ++ sep ++ "link" ++ sep ++ "metacodes.cmd", cleanup.files[2]);
+    try std.testing.expectEqual(@as(usize, 4), cleanup.dirs.len);
+    try std.testing.expectEqualStrings(prefix ++ sep ++ "etc" ++ sep ++ "metacodes", cleanup.dirs[0]);
+    for (cleanup.dirs[1..3]) |dir| {
+        const bin = std.mem.eql(u8, dir, prefix ++ sep ++ "bin");
+        try std.testing.expect(bin or std.mem.eql(u8, dir, prefix ++ sep ++ "etc"));
+    }
+    try std.testing.expectEqualStrings(prefix, cleanup.dirs[3]);
+    try std.testing.expectEqualStrings("C:" ++ sep ++ "Temp" ++ sep ++ "metacodes-uninstall-42.log", cleanup.log);
+
+    const script = try cleanupScript(arena, 42, cleanup);
+    try std.testing.expect(std.mem.indexOf(u8, script, "Wait-Process -Id 42 -Timeout 60") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "$log = 'C:" ++ sep ++ "Temp" ++ sep ++ "metacodes-uninstall-42.log'\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "$files = @('" ++ "C:" ++ sep ++ "Users" ++ sep ++ "O\u{2019}\u{2019}Brien \u{674E}" ++ sep ++ "mc" ++ sep ++ "bin" ++ sep ++ "metacodes.exe', ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, ", 'C:" ++ sep ++ "Users" ++ sep ++ "O\u{2019}\u{2019}Brien \u{674E}" ++ sep ++ "mc')\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "Remove-Item -LiteralPath $file -Force") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "-Recurse") == null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "'FAILED: still there: '") != null);
+
+    const header = try cleanupHeader(arena, 42, prefix, cleanup);
+    for (cleanup.files) |path| try std.testing.expect(std.mem.indexOf(u8, header, path) != null);
+    try std.testing.expect(std.mem.indexOf(u8, header, "\"FAILED\"") != null);
+    try std.testing.expectEqual(@as(usize, 4), cleanup.required.len);
+    try std.testing.expectEqualStrings(prefix, cleanup.required[3]);
+
+    const kept = try cleanupPlan(arena, prefix, held, null, "C:" ++ sep ++ "Temp", 42, false);
+    try std.testing.expectEqual(@as(usize, 2), kept.required.len);
+    for (kept.required) |path| try std.testing.expect(!std.mem.eql(u8, path, prefix));
+    try std.testing.expectEqualStrings(prefix, kept.dirs[kept.dirs.len - 1]);
+    const kept_script = try cleanupScript(arena, 42, kept);
+    try std.testing.expect(std.mem.indexOf(u8, kept_script, "$required = @('" ++ "C:" ++ sep ++ "Users" ++ sep ++ "O\u{2019}\u{2019}Brien \u{674E}" ++ sep ++ "mc" ++ sep ++ "bin" ++ sep ++ "metacodes.exe', 'C:" ++ sep ++ "Users" ++ sep ++ "O\u{2019}\u{2019}Brien \u{674E}" ++ sep ++ "mc" ++ sep ++ "etc" ++ sep ++ "metacodes" ++ sep ++ "install.json')\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kept_script, "Get-ChildItem -LiteralPath $dir -Force).Count -eq 0) { Remove-Item -LiteralPath $dir -Force }") != null);
+}
+
+test "the cleanup runs the system PowerShell with the script encoded, so no path is reparsed on its command line" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const script = "Remove-Item -LiteralPath 'C:\\O\u{2019}\u{2019}Brien \u{674E}\\x \"y\"'\n";
+    const argv = try cleanupArgv(arena, "C:\\Win Dir\\", script);
+    try std.testing.expectEqual(@as(usize, 9), argv.len);
+    try std.testing.expectEqual(@as(?[*:0]const u8, null), argv[8]);
+    try std.testing.expectEqualStrings("C:\\Win Dir\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", std.mem.span(argv[0].?));
+    const encoded = std.mem.span(argv[7].?);
+    const bytes = try arena.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(encoded));
+    try std.base64.standard.Decoder.decode(bytes, encoded);
+    const units = try arena.alloc(u16, bytes.len / 2);
+    for (units, 0..) |*unit, i| unit.* = std.mem.readInt(u16, bytes[2 * i ..][0..2], .little);
+    try std.testing.expectEqualStrings(script, try std.unicode.utf16LeToUtf8Alloc(arena, units));
+
+    const cmdline = try platform.process.buildWindowsCmdline(arena, argv);
     try std.testing.expectEqualStrings(
-        "Wait-Process -Id 42 -ErrorAction SilentlyContinue; Remove-Item -LiteralPath 'C:\\Users\\A'' B\\mc' -Recurse -Force -ErrorAction Stop; Remove-Item -LiteralPath 'C:\\Users\\A'' B\\bin\\metacodes.cmd' -Force -ErrorAction Stop;",
-        command,
+        try std.fmt.allocPrint(arena, "\"C:\\Win Dir\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoLogo -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand {s}", .{encoded}),
+        try std.unicode.utf16LeToUtf8Alloc(arena, cmdline),
     );
+
+    try std.testing.expectEqualStrings("powershell.exe", std.mem.span((try cleanupArgv(arena, null, script))[0].?));
+    try std.testing.expectEqualStrings("D:\\W", systemRoot(&.{ "=C:=C:\\x", "SYSTEMROOTX=no", "systemroot=D:\\W" }).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), systemRoot(&.{"SystemRoot="}));
+}
+
+test "a recorded state root is inside the prefix only when it resolves strictly below it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const sep = std.fs.path.sep_str;
+    const root = if (is_windows) "C:" else "";
+    const prefix = root ++ sep ++ "opt" ++ sep ++ "mc";
+    try std.testing.expectEqualStrings(prefix ++ sep ++ "state", (try classifyStateRoot(arena, prefix, "state")).inside);
+    try std.testing.expectEqualStrings(prefix ++ sep ++ "state", (try classifyStateRoot(arena, prefix, "./x/../state")).inside);
+    try std.testing.expectEqualStrings(root ++ sep ++ "opt" ++ sep ++ "keep", (try classifyStateRoot(arena, prefix, "../keep")).outside);
+    try std.testing.expectEqualStrings(root ++ sep ++ "opt" ++ sep ++ "keep", (try classifyStateRoot(arena, prefix, "state/../../keep")).outside);
+    try std.testing.expectEqualStrings(prefix, (try classifyStateRoot(arena, prefix, ".")).outside);
+    try std.testing.expectEqualStrings(root ++ sep ++ "opt" ++ sep ++ "mc-other", (try classifyStateRoot(arena, prefix, prefix ++ "-other")).outside);
+    try std.testing.expectEqualStrings(root ++ sep ++ "opt" ++ sep ++ "keep", (try classifyStateRoot(arena, prefix, prefix ++ sep ++ ".." ++ sep ++ "keep")).outside);
+    try std.testing.expectEqualStrings(prefix ++ sep ++ "s", (try classifyStateRoot(arena, prefix, prefix ++ sep ++ "s")).inside);
 }

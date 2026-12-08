@@ -599,10 +599,12 @@ const uninstall_usage =
     \\
     \\Removes this install, including a state root inside its prefix. An outside
     \\state root is kept. Only this install's own launcher is removed. The command
-    \\refuses while another session or this install's TinyKG service is running.
-    \\With an outside state root, it also refuses while the old <prefix>/state
-    \\still has files: move that state elsewhere or delete it first.
-    \\On Windows, removal starts when this command exits.
+    \\refuses while another session runs from the install, and stops this
+    \\install's TinyKG service itself. With an outside state root, it also refuses
+    \\while the old <prefix>/state still has files: move that state elsewhere or
+    \\delete it first. On Windows, the files this command itself holds are removed
+    \\by a cleanup process after it exits, which records the result in
+    \\%TEMP%\metacodes-uninstall-<pid>.log.
     \\
 ;
 
@@ -640,6 +642,10 @@ fn runUninstall(args: *std.process.Args.Iterator, init: std.process.Init, alloca
             error.ProcessesRunning => "stop the processes listed above and run uninstall again",
             error.ProcessScanFailed => "processes from this install could not be listed; nothing was removed",
             error.PreviousStateRemains => "the install's previous state directory still has files; nothing was removed",
+            error.ServiceDidNotStop => "this install's TinyKG service did not stop; nothing was removed",
+            error.CurrentDirectoryInside => "run uninstall from a directory outside the install; nothing was removed",
+            error.RemovalIncomplete => "the files listed above could not be removed; close what uses them and run uninstall again",
+            error.CleanupNotStarted => "the cleanup process for the files this command holds could not start; run uninstall again",
             else => "",
         };
         std.debug.print("error: uninstall failed ({s}){s}{s}\n", .{ @errorName(err), if (hint.len > 0) ": " else "", hint });
@@ -2381,6 +2387,7 @@ test {
     _ = &@import("app/unit_archive.zig");
     _ = &@import("app/release_fetch.zig");
     _ = &@import("app/update.zig");
+    _ = &@import("app/uninstall.zig");
     _ = &@import("app/update_notice.zig");
     _ = &@import("repl/feedback_flow.zig");
     _ = &@import("app/terminal_setup/jsonc.zig");
