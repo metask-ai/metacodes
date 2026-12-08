@@ -14,6 +14,7 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::TRUE;
 use windows_sys::Win32::Storage::FileSystem::WriteFile;
 use windows_sys::Win32::System::Console::CONSOLE_MODE;
+use windows_sys::Win32::System::Console::CTRL_BREAK_EVENT;
 use windows_sys::Win32::System::Console::CTRL_C_EVENT;
 use windows_sys::Win32::System::Console::CTRL_CLOSE_EVENT;
 use windows_sys::Win32::System::Console::CTRL_LOGOFF_EVENT;
@@ -41,6 +42,10 @@ use windows_sys::core::BOOL;
 
 pub use super::undo::sequence;
 
+use super::interrupt::Control;
+use super::interrupt::Keys;
+use super::interrupt::Taken;
+
 pub const HANGUP: i32 = 1;
 pub const CONTROL_C_EXIT: u32 = 0xC000_013A;
 pub const CLOSE_GRACE: Duration = Duration::from_millis(4000);
@@ -61,7 +66,7 @@ static ENDED_BY: AtomicI32 = AtomicI32::new(0);
 static BYTES: Slot<[u8; CAPACITY]> = Slot(UnsafeCell::new([0; CAPACITY]));
 static ENDING: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 static PREVIOUS: OnceLock<LPTOP_LEVEL_EXCEPTION_FILTER> = OnceLock::new();
-static KEYS_OWNED: Mutex<bool> = Mutex::new(false);
+static KEYS: Mutex<Keys> = Mutex::new(Keys::Free);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Repair {
@@ -102,7 +107,8 @@ fn ctrl_c_key() -> INPUT_RECORD {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CtrlC {
-    NotOwned {
+    Default {
+        keys: Keys,
         mode: Option<CONSOLE_MODE>,
     },
     Kept {
@@ -110,6 +116,17 @@ enum CtrlC {
         raw_set: bool,
         retyped: bool,
     },
+    Interrupted {
+        mode: Option<CONSOLE_MODE>,
+    },
+}
+
+fn control(kind: u32) -> Control {
+    match kind {
+        CTRL_C_EVENT => Control::CtrlC,
+        CTRL_BREAK_EVENT => Control::CtrlBreak,
+        _ => Control::Other,
+    }
 }
 
 fn input_mode(input: HANDLE) -> Option<CONSOLE_MODE> {
@@ -121,20 +138,29 @@ fn stdin_mode() -> Option<CONSOLE_MODE> {
     input_mode(unsafe { GetStdHandle(STD_INPUT_HANDLE) })
 }
 
-fn own_keys(owned: bool, by: &str) {
-    *KEYS_OWNED.lock().unwrap_or_else(|e| e.into_inner()) = owned;
+fn own_keys(keys: Keys, by: &str) {
+    *KEYS.lock().unwrap_or_else(|e| e.into_inner()) = keys;
     super::console_log::record(format_args!(
-        "{by} keys_owned={owned} input_mode={}",
+        "{by} keys={} input_mode={}",
+        keys.name(),
         super::console_log::mode(stdin_mode())
     ));
 }
 
-fn keep_ctrl_c_a_key(input: HANDLE) -> CtrlC {
-    let owned = KEYS_OWNED.lock().unwrap_or_else(|e| e.into_inner());
+fn take_ctrl_event(input: HANDLE, kind: u32) -> CtrlC {
+    let keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
     let mode = input_mode(input);
-    if !*owned {
-        return CtrlC::NotOwned { mode };
+    match super::interrupt::take(*keys, control(kind)) {
+        Taken::Default => CtrlC::Default { keys: *keys, mode },
+        Taken::Interrupt => {
+            super::interrupt::raise();
+            CtrlC::Interrupted { mode }
+        }
+        Taken::KeepKey => keep_ctrl_c_a_key(input, mode),
     }
+}
+
+fn keep_ctrl_c_a_key(input: HANDLE, mode: Option<CONSOLE_MODE>) -> CtrlC {
     let needed = repair(mode);
     let raw_set = match needed.raw_mode {
         Some(raw) => unsafe { SetConsoleMode(input, raw) != 0 },
@@ -154,8 +180,13 @@ fn keep_ctrl_c_a_key(input: HANDLE) -> CtrlC {
 
 pub fn keep_mode() {}
 
+pub fn own_lines() {
+    own_keys(Keys::Lines, "own_lines");
+    install();
+}
+
 pub fn arm_mode_only() {
-    own_keys(true, "arm_mode_only");
+    own_keys(Keys::Screen, "arm_mode_only");
     ARMED.store(false, Ordering::Release);
     LEN.store(0, Ordering::Release);
     ARMED.store(true, Ordering::Release);
@@ -163,7 +194,7 @@ pub fn arm_mode_only() {
 }
 
 pub fn arm(mouse: bool, kitty: bool) {
-    own_keys(true, "arm");
+    own_keys(Keys::Screen, "arm");
     ARMED.store(false, Ordering::Release);
     let bytes = sequence(mouse, kitty);
     let len = bytes.len().min(CAPACITY);
@@ -177,7 +208,7 @@ pub fn arm(mouse: bool, kitty: bool) {
 }
 
 pub fn disarm() {
-    own_keys(false, "disarm");
+    own_keys(Keys::Free, "disarm");
     ARMED.store(false, Ordering::Release);
 }
 
@@ -253,21 +284,29 @@ fn rescue() -> bool {
 }
 
 unsafe extern "system" fn on_control(kind: u32) -> BOOL {
-    if kind == CTRL_C_EVENT {
-        match keep_ctrl_c_a_key(unsafe { GetStdHandle(STD_INPUT_HANDLE) }) {
+    if control(kind) != Control::Other {
+        match take_ctrl_event(unsafe { GetStdHandle(STD_INPUT_HANDLE) }, kind) {
             CtrlC::Kept {
                 mode,
                 raw_set,
                 retyped,
             } => {
                 super::console_log::record(format_args!(
-                    "ctrl_event kind={kind} keys_owned=true input_mode={} raw_set={raw_set} reinjected={retyped} returns=TRUE",
+                    "ctrl_event kind={kind} keys=screen input_mode={} raw_set={raw_set} reinjected={retyped} returns=TRUE",
                     super::console_log::mode(mode)
                 ));
                 return TRUE;
             }
-            CtrlC::NotOwned { mode } => super::console_log::record(format_args!(
-                "ctrl_event kind={kind} keys_owned=false input_mode={} returns=FALSE",
+            CtrlC::Interrupted { mode } => {
+                super::console_log::record(format_args!(
+                    "ctrl_event kind={kind} keys=lines input_mode={} interrupt=raised returns=TRUE",
+                    super::console_log::mode(mode)
+                ));
+                return TRUE;
+            }
+            CtrlC::Default { keys, mode } => super::console_log::record(format_args!(
+                "ctrl_event kind={kind} keys={} input_mode={} returns=FALSE",
+                keys.name(),
                 super::console_log::mode(mode)
             )),
         }
@@ -389,9 +428,12 @@ mod tests {
         assert_eq!(key.dwControlKeyState, LEFT_CTRL_PRESSED);
     }
 
+    static KEYS_IN_TESTS: Mutex<()> = Mutex::new(());
+
     #[test]
     fn ctrl_c_is_kept_from_ending_the_process_while_the_tui_owns_the_keys_even_after_a_panic_left_the_screen()
      {
+        let _alone = KEYS_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let file = tempfile::tempfile().expect("tempfile");
         let not_a_console = std::os::windows::io::AsRawHandle::as_raw_handle(&file) as HANDLE;
         let kept = CtrlC::Kept {
@@ -399,19 +441,55 @@ mod tests {
             raw_set: false,
             retyped: false,
         };
-        own_keys(false, "test");
+        own_keys(Keys::Free, "test");
         assert_eq!(
-            keep_ctrl_c_a_key(not_a_console),
-            CtrlC::NotOwned { mode: None }
+            take_ctrl_event(not_a_console, CTRL_C_EVENT),
+            CtrlC::Default {
+                keys: Keys::Free,
+                mode: None
+            }
         );
-        own_keys(true, "test");
-        assert_eq!(keep_ctrl_c_a_key(not_a_console), kept);
+        own_keys(Keys::Screen, "test");
+        assert_eq!(take_ctrl_event(not_a_console, CTRL_C_EVENT), kept);
         disarm_keeping_keys();
-        assert_eq!(keep_ctrl_c_a_key(not_a_console), kept);
+        assert_eq!(take_ctrl_event(not_a_console, CTRL_C_EVENT), kept);
         disarm();
         assert_eq!(
-            keep_ctrl_c_a_key(not_a_console),
-            CtrlC::NotOwned { mode: None }
+            take_ctrl_event(not_a_console, CTRL_C_EVENT),
+            CtrlC::Default {
+                keys: Keys::Free,
+                mode: None
+            }
         );
+    }
+
+    #[test]
+    fn the_handler_takes_ctrl_c_and_ctrl_break_in_line_mode_and_leaves_them_to_windows_otherwise() {
+        let _alone = KEYS_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _pending = super::super::interrupt::PENDING_IN_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        super::super::interrupt::take_pending();
+        own_keys(Keys::Lines, "test");
+        for kind in [CTRL_C_EVENT, CTRL_BREAK_EVENT] {
+            assert_eq!(unsafe { on_control(kind) }, TRUE);
+            assert!(super::super::interrupt::take_pending());
+        }
+        own_keys(Keys::Free, "test");
+        for kind in [CTRL_C_EVENT, CTRL_BREAK_EVENT] {
+            assert_eq!(unsafe { on_control(kind) }, FALSE);
+            assert!(!super::super::interrupt::take_pending());
+        }
+        own_keys(Keys::Screen, "test");
+        assert_eq!(unsafe { on_control(CTRL_BREAK_EVENT) }, FALSE);
+        assert!(!super::super::interrupt::take_pending());
+        own_keys(Keys::Free, "test");
+    }
+
+    #[test]
+    fn windows_control_events_map_to_the_shared_kinds() {
+        assert_eq!(control(CTRL_C_EVENT), Control::CtrlC);
+        assert_eq!(control(CTRL_BREAK_EVENT), Control::CtrlBreak);
+        assert_eq!(control(CTRL_CLOSE_EVENT), Control::Other);
     }
 }

@@ -1,6 +1,7 @@
 use std::io;
 use std::io::BufRead;
 use std::io::Write;
+use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -22,7 +23,110 @@ const WAIT: Duration = Duration::from_millis(100);
 pub enum Recv {
     Msg(KernelMsg),
     Timeout,
+    Interrupted,
     Closed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Line {
+    Text(String),
+    End,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    Goodbye,
+    Interrupted,
+}
+
+pub trait LineInput {
+    fn next_line(&mut self) -> io::Result<Line>;
+}
+
+impl<R: BufRead + ?Sized> LineInput for R {
+    fn next_line(&mut self) -> io::Result<Line> {
+        Ok(match read_line(self)? {
+            Some(text) => Line::Text(text),
+            None => Line::End,
+        })
+    }
+}
+
+type Answer = io::Result<Option<String>>;
+
+pub struct Interruptible {
+    ask: mpsc::Sender<()>,
+    answers: mpsc::Receiver<Answer>,
+    asked: bool,
+    interrupted: Box<dyn FnMut() -> bool>,
+}
+
+impl Interruptible {
+    pub fn spawn<R: BufRead>(
+        open: impl FnOnce() -> R + Send + 'static,
+        interrupted: impl FnMut() -> bool + 'static,
+    ) -> io::Result<Self> {
+        let (ask, asks) = mpsc::channel::<()>();
+        let (tell, answers) = mpsc::channel::<Answer>();
+        std::thread::Builder::new()
+            .name("line-input".into())
+            .spawn(move || {
+                let mut input = open();
+                while asks.recv().is_ok() {
+                    let answer = read_line(&mut input);
+                    let more = matches!(answer, Ok(Some(_)));
+                    if tell.send(answer).is_err() || !more {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            ask,
+            answers,
+            asked: false,
+            interrupted: Box::new(interrupted),
+        })
+    }
+
+    fn settle(&mut self, answer: Answer) -> io::Result<Line> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if (self.interrupted)() {
+                return Ok(Line::Interrupted);
+            }
+            if Instant::now() >= deadline {
+                return answer.map(|_| Line::End);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl LineInput for Interruptible {
+    fn next_line(&mut self) -> io::Result<Line> {
+        if !self.asked {
+            (self.interrupted)();
+            self.asked = self.ask.send(()).is_ok();
+        }
+        loop {
+            if (self.interrupted)() {
+                return Ok(Line::Interrupted);
+            }
+            match self.answers.recv_timeout(WAIT) {
+                Ok(Ok(Some(text))) => {
+                    self.asked = false;
+                    return Ok(Line::Text(text));
+                }
+                Ok(answer) => {
+                    self.asked = false;
+                    return self.settle(answer);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return self.settle(Ok(None)),
+            }
+        }
+    }
 }
 
 pub fn draws_tui(stdin_tty: bool, term: Option<&str>) -> bool {
@@ -234,16 +338,34 @@ impl<'a, K: Kernel> LineMode<'a, K> {
 
     pub fn run(
         &mut self,
-        input: &mut dyn BufRead,
+        input: &mut dyn LineInput,
         out: &mut dyn Write,
         recv: &mut dyn FnMut(Duration) -> Recv,
-    ) -> io::Result<()> {
+    ) -> io::Result<Ended> {
+        let ended = self.converse(input, out, recv)?;
+        if ended == Ended::Interrupted {
+            out.write_all(b"\n")?;
+        }
+        out.flush()?;
+        Ok(ended)
+    }
+
+    fn converse(
+        &mut self,
+        input: &mut dyn LineInput,
+        out: &mut dyn Write,
+        recv: &mut dyn FnMut(Duration) -> Recv,
+    ) -> io::Result<Ended> {
         loop {
             out.write_all(PROMPT.as_bytes())?;
             out.flush()?;
-            let Some(line) = read_line(input)? else {
-                out.write_all(GOODBYE.as_bytes())?;
-                break;
+            let line = match input.next_line()? {
+                Line::Text(line) => line,
+                Line::End => {
+                    out.write_all(GOODBYE.as_bytes())?;
+                    return Ok(Ended::Goodbye);
+                }
+                Line::Interrupted => return Ok(Ended::Interrupted),
             };
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -259,10 +381,11 @@ impl<'a, K: Kernel> LineMode<'a, K> {
                 let mut acc = Accumulator::default();
                 let mut status = acc.feed_line(&line);
                 while status == Status::More {
-                    let Some(next) = read_line(input)? else {
-                        break;
-                    };
-                    status = acc.feed_line(&next);
+                    match input.next_line()? {
+                        Line::Text(next) => status = acc.feed_line(&next),
+                        Line::End => break,
+                        Line::Interrupted => return Ok(Ended::Interrupted),
+                    }
                 }
                 acc.finish()
             };
@@ -278,10 +401,9 @@ impl<'a, K: Kernel> LineMode<'a, K> {
             }
             if quit {
                 out.write_all(GOODBYE.as_bytes())?;
-                break;
+                return Ok(Ended::Goodbye);
             }
         }
-        out.flush()
     }
 
     fn submit(&mut self, text: String, recv: &mut dyn FnMut(Duration) -> Recv) -> bool {
@@ -293,12 +415,12 @@ impl<'a, K: Kernel> LineMode<'a, K> {
             if pending.quit || !self.state.is_generating() {
                 return pending.quit;
             }
-            let event = match recv(WAIT) {
-                Recv::Msg(msg) => Event::Kernel(msg),
-                Recv::Timeout => Event::Tick,
+            let fx = match recv(WAIT) {
+                Recv::Msg(msg) => dispatch(self.state, Event::Kernel(msg), Instant::now()),
+                Recv::Timeout => dispatch(self.state, Event::Tick, Instant::now()),
+                Recv::Interrupted => vec![super::Effect::Abort],
                 Recv::Closed => return true,
             };
-            let fx = dispatch(self.state, event, Instant::now());
             self.apply(fx, &mut pending);
         }
     }
@@ -341,7 +463,7 @@ impl<'a, K: Kernel> LineMode<'a, K> {
     }
 }
 
-fn read_line(input: &mut dyn BufRead) -> io::Result<Option<String>> {
+fn read_line<R: BufRead + ?Sized>(input: &mut R) -> io::Result<Option<String>> {
     let mut line = String::new();
     if input.read_line(&mut line)? == 0 {
         return Ok(None);

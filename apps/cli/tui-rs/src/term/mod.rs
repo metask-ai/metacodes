@@ -5,6 +5,7 @@ pub mod console;
 pub mod console_log;
 pub mod env;
 pub mod input;
+pub mod interrupt;
 pub mod probe;
 #[cfg(unix)]
 pub mod rescue;
@@ -91,6 +92,15 @@ pub fn end_like(sig: i32) {
 
 #[cfg(not(any(unix, windows)))]
 pub fn end_like(_: i32) {}
+
+pub fn own_lines() {
+    #[cfg(windows)]
+    rescue::own_lines();
+}
+
+pub fn take_interrupt() -> bool {
+    interrupt::take_pending()
+}
 
 pub fn take_continued() -> bool {
     CONTINUED.swap(false, Ordering::SeqCst)

@@ -463,25 +463,50 @@ fn run_line_mode<K: Kernel>(
     } else {
         80
     };
+    crate::term::own_lines();
     let mut state = prepare_state(&mut kernel, options, width, 24, suggestion);
     state.theme = crate::view::theme::Theme::new(variant, cap);
     let mut out = io::stdout().lock();
-    let mut input = io::stdin().lock();
+    let mut input = line_input()?;
     let mut mode = super::lines::LineMode::new(&mut state, &mut kernel, width);
     mode.banner(stdout_tty, &mut out)?;
-    let mut recv = |wait: Duration| loop {
-        match rx.recv_timeout(wait) {
-            Ok(Incoming::Kernel(msg)) => return super::lines::Recv::Msg(msg),
-            Ok(_) => continue,
-            Err(mpsc::RecvTimeoutError::Timeout) => return super::lines::Recv::Timeout,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return super::lines::Recv::Closed,
+    let mut recv = |wait: Duration| {
+        if crate::term::take_interrupt() {
+            return super::lines::Recv::Interrupted;
+        }
+        loop {
+            match rx.recv_timeout(wait) {
+                Ok(Incoming::Kernel(msg)) => return super::lines::Recv::Msg(msg),
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => return super::lines::Recv::Timeout,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return super::lines::Recv::Closed;
+                }
+            }
         }
     };
-    mode.run(&mut input, &mut out, &mut recv)?;
+    let ended = mode.run(input.as_mut(), &mut out, &mut recv)?;
     if state.is_generating() {
         kernel.abort();
     }
+    if ended == super::lines::Ended::Interrupted {
+        drop(out);
+        drop(kernel);
+        interrupt();
+    }
     Ok(())
+}
+
+#[cfg(windows)]
+fn line_input() -> io::Result<Box<dyn super::lines::LineInput>> {
+    let input =
+        super::lines::Interruptible::spawn(|| io::stdin().lock(), crate::term::take_interrupt)?;
+    Ok(Box::new(input))
+}
+
+#[cfg(not(windows))]
+fn line_input() -> io::Result<Box<dyn super::lines::LineInput>> {
+    Ok(Box::new(io::stdin().lock()))
 }
 
 #[derive(Clone, Default)]
