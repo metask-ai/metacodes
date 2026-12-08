@@ -11,6 +11,28 @@ const follow = @import("follow.zig");
 const McpSession = @import("registry_bridge.zig").McpSession;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 
+const SharedClient = struct {
+    gpa: std.mem.Allocator,
+    refs: std.atomic.Value(usize) = .init(1),
+    client: McpClient,
+
+    fn create(gpa: std.mem.Allocator, client: McpClient) !*SharedClient {
+        const self = try gpa.create(SharedClient);
+        self.* = .{ .gpa = gpa, .client = client };
+        return self;
+    }
+
+    fn retain(self: *SharedClient) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    fn release(self: *SharedClient, close_client: bool) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        if (close_client) self.client.close();
+        self.gpa.destroy(self);
+    }
+};
+
 const Connection = struct {
     gpa: std.mem.Allocator,
     refs: std.atomic.Value(usize) = .init(1),
@@ -18,36 +40,42 @@ const Connection = struct {
     sessions: std.ArrayList(mcp_session.McpSessionEntry) = .empty,
     configuration_fingerprint: [32]u8,
     reuse_fingerprint: [32]u8,
-    /// The connection whose client this one shares with a relisted tool
-    /// set; that one closes the client.
-    predecessor: ?*Connection = null,
+    shared: *SharedClient,
 
-    /// The same client and server with the tools `tools_json` lists.
-    fn successor(predecessor: *Connection, server: mcp_config.Server, tools_json: []const u8) !*Connection {
-        const gpa = predecessor.gpa;
+    fn create(
+        gpa: std.mem.Allocator,
+        shared: *SharedClient,
+        server: mcp_config.Server,
+        tools_json: []const u8,
+        configuration_fingerprint: [32]u8,
+        reuse_fingerprint: [32]u8,
+    ) !*Connection {
         const connection = try gpa.create(Connection);
+        shared.retain();
         connection.* = .{
             .gpa = gpa,
             .registry = DynRegistry.init(gpa),
-            .configuration_fingerprint = predecessor.configuration_fingerprint,
-            .reuse_fingerprint = predecessor.reuse_fingerprint,
-            .predecessor = predecessor,
+            .configuration_fingerprint = configuration_fingerprint,
+            .reuse_fingerprint = reuse_fingerprint,
+            .shared = shared,
         };
-        predecessor.retain();
         errdefer connection.destroy(false);
         try connection.sessions.ensureUnusedCapacity(gpa, 1);
         const name = try gpa.dupe(u8, server.name);
         errdefer gpa.free(name);
-        const client = predecessor.sessions.items[0].client;
-        var session = McpSession.init(gpa, client);
+        var session = McpSession.init(gpa, &shared.client);
         errdefer session.deinit();
         try session.registerToolsFromJsonFiltered(&connection.registry, name, tools_json, .{
             .enabled = server.enabled_tools,
             .disabled = server.disabled_tools,
             .http_param_headers = server.transport == .http,
         });
-        connection.sessions.appendAssumeCapacity(.{ .name = name, .client = client, .session = session });
+        connection.sessions.appendAssumeCapacity(.{ .name = name, .client = &shared.client, .session = session });
         return connection;
+    }
+
+    fn successor(predecessor: *Connection, server: mcp_config.Server, tools_json: []const u8) !*Connection {
+        return create(predecessor.gpa, predecessor.shared, server, tools_json, predecessor.configuration_fingerprint, predecessor.reuse_fingerprint);
     }
 
     fn retain(self: *Connection) void {
@@ -61,17 +89,13 @@ const Connection = struct {
     fn destroy(self: *Connection, close_client: bool) void {
         for (self.sessions.items) |*entry| {
             entry.session.deinit();
-            if (self.predecessor == null) {
-                if (close_client) entry.client.close();
-                self.gpa.destroy(entry.client);
-            }
             self.gpa.free(entry.name);
         }
         self.sessions.deinit(self.gpa);
         self.registry.deinit();
-        const predecessor = self.predecessor;
+        const shared = self.shared;
         self.gpa.destroy(self);
-        if (predecessor) |owner| owner.release();
+        shared.release(close_client);
     }
 };
 
@@ -82,9 +106,15 @@ const Relist = struct {
     predecessor: *Connection,
     server: mcp_config.Server,
     thread: ?std.Thread = null,
-    tools_json: ?[]u8 = null,
+    outcome: Outcome = .pending,
     done: std.atomic.Value(bool) = .init(false),
     cancel: AbortSignal = AbortSignal.init(),
+
+    const Outcome = union(enum) {
+        pending,
+        listed: []u8,
+        failed: anyerror,
+    };
 
     fn start(gpa: std.mem.Allocator, predecessor: *Connection, server: mcp_config.Server) !*Relist {
         const self = try gpa.create(Relist);
@@ -103,7 +133,10 @@ const Relist = struct {
     }
 
     fn run(self: *Relist) void {
-        self.tools_json = self.client().listToolsAbortable(&self.cancel) catch null;
+        self.outcome = if (self.client().listToolsWithin(&self.cancel, self.server.startup_timeout_ms)) |tools_json|
+            .{ .listed = tools_json }
+        else |err|
+            .{ .failed = err };
         self.done.store(true, .release);
     }
 
@@ -115,7 +148,10 @@ const Relist = struct {
     fn destroy(self: *Relist) void {
         self.cancel.abort(.user_interrupt);
         self.join();
-        if (self.tools_json) |tools_json| self.client().allocator.free(tools_json);
+        switch (self.outcome) {
+            .listed => |tools_json| self.client().allocator.free(tools_json),
+            .pending, .failed => {},
+        }
         self.predecessor.release();
         self.gpa.destroy(self);
     }
@@ -452,13 +488,22 @@ pub const Servers = struct {
         const a = self.arena.allocator();
         for (self.relists.items) |relist| {
             relist.join();
-            const replaced = if (relist.tools_json) |tools_json| Connection.successor(relist.predecessor, relist.server, tools_json) catch null else null;
+            const replaced: anyerror!*Connection = switch (relist.outcome) {
+                .pending => unreachable,
+                .listed => |tools_json| Connection.successor(relist.predecessor, relist.server, tools_json),
+                .failed => |err| err,
+            };
             if (replaced) |connection| {
                 self.connections.appendAssumeCapacity(connection);
                 if (std.fmt.allocPrint(a, "'{s}' changed its tools.", .{relist.server.name}) catch null) |event| self.events.append(a, event) catch {};
-            } else {
+            } else |err| if (relist.client().isUsable()) {
                 relist.predecessor.retain();
                 self.connections.appendAssumeCapacity(relist.predecessor);
+                if (std.fmt.allocPrint(a, "'{s}' announced changed tools but did not list them ({s}); its previous tools stay.", .{ relist.server.name, @errorName(err) }) catch null) |event| self.events.append(a, event) catch {};
+            } else {
+                const detail = std.fmt.allocPrint(a, "its connection broke while its changed tools were listed ({s}); reconnect this server explicitly", .{@errorName(err)}) catch "its connection broke while its changed tools were listed; reconnect this server explicitly";
+                self.hold(relist.server, .failed, detail) catch {};
+                if (std.fmt.allocPrint(a, "'{s}' announced changed tools but did not list them ({s}), and its connection could not be kept; its tools are gone.", .{ relist.server.name, @errorName(err) }) catch null) |event| self.events.append(a, event) catch {};
             }
         }
         var statuses = std.ArrayList(startup.ServerStatus).initCapacity(a, self.startup.jobs.len) catch null;
@@ -512,15 +557,17 @@ pub const Servers = struct {
             if (std.mem.eql(u8, candidate.server.name, server.name)) break candidate;
         } else unreachable;
         const reuse_fingerprint = try reuseFingerprint(self.arena.allocator(), job, self.cwd);
-        const connection = try self.gpa.create(Connection);
-        connection.* = .{
-            .gpa = self.gpa,
-            .registry = DynRegistry.init(self.gpa),
-            .configuration_fingerprint = configurationFingerprint(server.transport, if (job.launch) |launch| launch.cwd else self.cwd),
-            .reuse_fingerprint = reuse_fingerprint,
-        };
+        const shared = try SharedClient.create(self.gpa, client.*);
+        defer shared.release(false);
+        const connection = try Connection.create(
+            self.gpa,
+            shared,
+            server,
+            tools_json,
+            configurationFingerprint(server.transport, if (job.launch) |launch| launch.cwd else self.cwd),
+            reuse_fingerprint,
+        );
         errdefer connection.destroy(false);
-        _ = try startup.registerServer(self.gpa, &connection.registry, &connection.sessions, server, client, tools_json);
         const count = try self.appendConnection(connection);
         self.connections.appendAssumeCapacity(connection);
         return count;
@@ -668,4 +715,78 @@ test "configured MCP connection fingerprint binds the endpoint without headers" 
     try std.testing.expectEqualSlices(u8, &first, &configurationFingerprint(transport, "/other"));
     transport.http.url = "https://mcp.example/two";
     try std.testing.expect(!std.mem.eql(u8, &first, &configurationFingerprint(transport, "/workspace")));
+}
+
+const RelistCycle = struct {
+    manager: Manager = .{},
+    inputs: startup.Startup.Inputs,
+    abort: AbortSignal = AbortSignal.init(),
+
+    fn begin(self: *RelistCycle, gpa: std.mem.Allocator) !*Servers {
+        return (try self.manager.connectAuto(gpa, self.inputs, "metacodes", .{ .working_roots = &.{} })) orelse error.NothingToConnect;
+    }
+
+    fn settle(self: *RelistCycle, servers: *Servers) !void {
+        defer servers.release();
+        try servers.awaitReady(&self.abort);
+        self.manager.latest().?.release();
+    }
+};
+
+fn answers(servers: *const Servers, tool: []const u8, arguments: []const u8, expected: []const u8) !bool {
+    const client = servers.sessions_view[0].client;
+    const reply = try client.callTool(tool, arguments);
+    defer client.allocator.free(reply);
+    return std.mem.indexOf(u8, reply, expected) != null;
+}
+
+test "configured MCP re-lists free each replaced tool registry with its generation" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const grow = "tests/_harness/mock_mcp_grow_server.py";
+    if (std.c.access(grow, 1) != 0) return error.SkipZigTest;
+    var debug: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .init;
+    defer std.testing.expect(debug.deinit() == .ok) catch @panic("leak");
+    const gpa = debug.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = @import("platform").fs.getCwd(&cwd_buffer) orelse return error.NoCwd;
+    const config = try std.fmt.allocPrint(std.testing.allocator, "{{\"mcpServers\":{{\"g\":{{\"command\":\"{s}/{s}\"}}}}}}", .{ cwd, grow });
+    defer std.testing.allocator.free(config);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = config });
+
+    var cycle = RelistCycle{ .inputs = .{
+        .io = std.testing.io,
+        .state_root = root,
+        .home = root,
+        .cwd = root,
+        .workspace_root = root,
+        .codex_home = root,
+        .server_logs = false,
+    } };
+    defer cycle.manager.deinit();
+    try cycle.settle(try cycle.begin(gpa));
+
+    var live: [8]usize = undefined;
+    for (&live) |*bytes| {
+        bytes.* = debug.total_requested_bytes;
+        const replaced = cycle.manager.latest().?;
+        defer replaced.release();
+        try std.testing.expect(try answers(replaced, "grow", "{}", "grown"));
+        const pending = try cycle.begin(gpa);
+        try std.testing.expect(replaced.connections.items[0].registry.find("mcp__g__echo") != null);
+        try std.testing.expect(try answers(replaced, "echo", "{\"message\":\"before the new list\"}", "before the new list"));
+        try cycle.settle(pending);
+        const current = cycle.manager.latest().?;
+        defer current.release();
+        try std.testing.expect(current != replaced);
+        try std.testing.expect(current.connections.items[0].registry.find("mcp__g__grown") != null);
+    }
+    const growth = live[live.len - 1] -| live[1];
+    if (growth > 2048) {
+        std.debug.print("live bytes after each re-list: {any}\n", .{live});
+        return error.TestUnexpectedResult;
+    }
 }

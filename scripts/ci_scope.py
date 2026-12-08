@@ -124,6 +124,7 @@ GATE_LEGS = ("checks", "units", "integration", "product", "release")
 BUILD_DOMAINS = {
     "build/agentcore.zig": ("checks", "units", "release", "sdk", "tty"),
     "build/agentcore_bundle_sources.zig": ("checks", "units", "release", "sdk", "tty"),
+    "build/agentcore_toolchain_homes.zig": ("checks", "units", "release", "sdk", "tty"),
     "build/checks.zig": ("checks", "units"),
     "build/docs.zig": ("checks", "units"),
     "build/eval.zig": ("checks", "product"),
@@ -217,6 +218,7 @@ TEST_BINARIES = {
     "mock_mcp_server": "tests/_harness/mock_mcp_server.zig",
     "mock_mcp_abi_server": "tests/_harness/mock_mcp_abi_server.zig",
     "selfexe_probe": "tests/_harness/selfexe_probe.zig",
+    "handover_probe": "tests/_harness/handover_probe.zig",
     "update_unit_probe": "apps/cli/tests/_harness/update_unit_probe.zig",
     "tui_stub": "apps/cli/tests/_harness/tui_stub.zig",
 }

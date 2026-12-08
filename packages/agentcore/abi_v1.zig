@@ -52,6 +52,7 @@ pub const team_mail = @import("team_mail.zig");
 pub const kg_admin = @import("kg.zig");
 pub const run_controls = @import("run_controls.zig");
 pub const session_route = @import("session_route.zig");
+const metask_renewal = @import("metask_renewal.zig");
 pub const teamwork_admin = @import("teamwork_admin.zig");
 pub const teamwork_session = @import("teamwork_session.zig");
 
@@ -7623,6 +7624,7 @@ fn buildAbiSession(
         .api_key = config.api_key,
         .model = config.model,
         .base_url = config.base_url,
+        .token_renewal = metask_renewal.forRoute(config.base_url),
         .permission_mode = config.permission_mode,
         .permission_rules = config.permission_rules,
         .workspace = workspace,
@@ -10299,6 +10301,7 @@ fn sessionSetRoute(self: *AbiSession, request: []const u8, failure: *auth_login.
         .api_key = route.api_key,
         .model = route.model,
         .base_url = base_url,
+        .token_renewal = metask_renewal.forRoute(base_url),
     }, failure);
     self.core_session.metask_ledger = usesMetaskGateway(base_url);
     self.commitDurableReplacement(projected);

@@ -74,6 +74,7 @@ pub const CLASSIC_VERSIONS = [_][]const u8{
 
 /// MRTR rounds one request may take before the client gives up.
 const MAX_INPUT_ROUNDS: usize = 8;
+const CANCEL_NOTICE_TIMEOUT_MS: i64 = 1_000;
 
 /// elicitation 回调:server 请求用户输入时被调(Classic 的 `elicitation/create` 请求与
 /// Modern 的 MRTR 输入需求共用)。入参 = elicitation params JSON(含 message/requestedSchema);
@@ -994,7 +995,7 @@ pub const McpClient = struct {
     }
 
     fn releaseRequest(self: *McpClient) void {
-        if (self.retire_requested.load(.acquire)) self.retire();
+        if (self.retire_requested.load(.acquire) or (self.connection_live and self.transport.frameTorn())) self.retire();
         self.request_mutex.unlock();
     }
 
@@ -1163,9 +1164,8 @@ pub const McpClient = struct {
                 defer self.allocator.free(params);
                 const note = protocol.serializeNotification(self.allocator, "notifications/cancelled", params) catch return err;
                 defer self.allocator.free(note);
-                // The request's deadline (or interrupt) must not stop the
-                // notice that ends it.
-                self.transport.setDeadline(null);
+                self.transport.setDeadline(util_time.nowMs() + CANCEL_NOTICE_TIMEOUT_MS);
+                defer self.transport.setDeadline(null);
                 self.transport.setAbort(null);
                 self.transport.send(note, .{ .method = "notifications/cancelled", .kind = .notification }) catch {};
                 return if (err == error.Timeout) error.McpRequestTimeout else err;
@@ -1742,6 +1742,19 @@ pub const McpClient = struct {
         self.request_mutex.lock();
         defer self.releaseRequest();
         if (!self.usable.load(.acquire) or self.retire_requested.load(.acquire)) return error.McpInstanceUnavailable;
+        return self.listToolsLocked(abort);
+    }
+
+    pub fn listToolsWithin(self: *McpClient, abort: ?*const AbortSignal, timeout_ms: u32) ![]u8 {
+        self.request_mutex.lock();
+        defer self.releaseRequest();
+        if (!self.usable.load(.acquire) or self.retire_requested.load(.acquire)) return error.McpInstanceUnavailable;
+        self.transport.setDeadline(util_time.nowMs() + timeout_ms);
+        defer if (self.connection_live) self.transport.setDeadline(null);
+        return self.listToolsLocked(abort);
+    }
+
+    fn listToolsLocked(self: *McpClient, abort: ?*const AbortSignal) ![]u8 {
         var tools: std.Io.Writer.Allocating = .init(self.allocator);
         defer tools.deinit();
         try tools.writer.writeAll("{\"tools\":[");

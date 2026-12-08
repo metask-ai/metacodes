@@ -184,7 +184,7 @@ test "L2 REPL task panel: real task transitions preserve native rows, folding, T
     const expected_line = try std.fmt.allocPrint(a, "\x1b[2K  {s}◼{s} working中文\r\n", .{ th.warn, th.reset });
     defer a.free(expected_line);
     try std.testing.expectEqualStrings(expected_line, golden.written());
-    var transcript = try cc.repl_transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, session.session_id, 1);
+    var transcript = try cc.transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, session.session_id, 1);
     defer transcript.deinit();
     try std.testing.expectEqual(@as(usize, 16), transcript.messages.len);
     try std.testing.expectEqual(@as(usize, 8), server.requestCount());
@@ -217,7 +217,7 @@ test "L2 REPL task panel: notification reads stay scoped and owned snapshots sur
     try std.testing.expectEqual(@as(usize, 0), isolated.tasks.len);
     var snapshot = try panel.Snapshot.read(a, session);
     defer snapshot.deinit();
-    var transcript = try cc.repl_transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, session.session_id, 1);
+    var transcript = try cc.transcript.Snapshot.read(a, fx.api, fx.runtime, fx.root, session.session_id, 1);
     defer transcript.deinit();
     try std.testing.expectEqual(@as(usize, 6), transcript.messages.len);
     try std.testing.expectEqual(@as(usize, 3), server.requestCount());

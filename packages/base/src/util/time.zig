@@ -90,7 +90,7 @@ pub fn sleepMs(ms: u64) void {
     }
     var req: std.c.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
     var rem: std.c.timespec = undefined;
-    _ = std.c.nanosleep(&req, &rem);
+    while (std.c.nanosleep(&req, &rem) != 0) req = rem;
 }
 
 /// 等 `duration` 在它的时钟上真正走完才返回,每次等待都是取消点。与请求竞速的截止任务都走这里。
@@ -105,6 +105,36 @@ pub fn sleepAtLeast(io: std.Io, duration: std.Io.Clock.Duration) std.Io.Cancelab
 }
 
 const TickServicedClock = @import("platform").test_support.TickServicedClock;
+
+fn ignoreInterruptSignal(_: std.posix.SIG) callconv(.c) void {}
+
+const OneInterrupt = struct {
+    target: std.c.pthread_t,
+
+    fn run(self: *const OneInterrupt) void {
+        sleepMs(20);
+        _ = std.c.pthread_kill(self.target, std.posix.SIG.USR1);
+    }
+};
+
+test "sleepMs sleeps the whole time when a signal without SA_RESTART interrupts it" {
+    if (is_windows) return error.SkipZigTest;
+    const action: std.posix.Sigaction = .{
+        .handler = .{ .handler = ignoreInterruptSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    var previous: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.USR1, &action, &previous);
+    defer std.posix.sigaction(std.posix.SIG.USR1, &previous, null);
+    const interrupter = OneInterrupt{ .target = std.c.pthread_self() };
+    const thread = try std.Thread.spawn(.{}, OneInterrupt.run, .{&interrupter});
+    const began = nowMs();
+    sleepMs(150);
+    const elapsed = nowMs() - began;
+    thread.join();
+    try std.testing.expect(elapsed >= 149);
+}
 
 test "nowMs is monotonic and positive" {
     const a = nowMs();
