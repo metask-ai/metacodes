@@ -707,7 +707,7 @@ class LocalSetupTest(SetupFixture):
             self.assertEqual(psycopg["status"], "ok")
         login = self.step(progress, "login")
         self.assertEqual(login["status"], "manual")
-        self.assertEqual(login["command"], f"{self.templates / 'metacodes'} --state-dir {self.root / 'nobody'} login")
+        self.assertEqual(login["command"], f"{self.templates / 'metacodes'} --state-dir {self.root / 'nobody'} login --reauth")
         cfg.pop("store")
         atomic_json(self.config, cfg)
         self.assertEqual(self.step(setup.run_setup(self.config, dry_run=True), "psycopg")["status"], "skipped")
@@ -2637,7 +2637,8 @@ class SetupHttpTest(SetupFixture):
             time.sleep(0.1)
         self.assertEqual((status["verification_uri"], status["user_code"]), ("https://example.invalid/device", "ABCD-1234"))
         self.assertEqual(self.calls("metacodes")[0][1],
-                         ["--state-dir", str(self.root / "account"), "login", "--provider", "metask", "--no-browser"])
+                         ["--state-dir", str(self.root / "account"), "login", "--provider", "metask", "--no-browser",
+                          "--reauth"])
         # A restarted service has no sign-in of its own: the earlier log's
         # expired device code is not shown as an unfinished sign-in.
         fresh = setup.LoginManager(self.config)

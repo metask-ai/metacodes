@@ -34,10 +34,11 @@ the registered OAuth client when the profile declares none.
 device; at a terminal it then asks for the model and reasoning level, as
 the browser sign-in does.
 
-At a terminal with a Metask sign-in stored, `login` and `login --provider
-metask` say so and change nothing. --reauth signs in again: that ends the
-stored sign-in at Metask, and other metacodes windows on this machine move
-to the new one. Without a terminal they behave as before.
+With a Metask sign-in stored, `login` and `login --provider metask` say so
+and change nothing. --reauth signs in again: that ends the stored sign-in
+at Metask, and other metacodes windows on this machine move to the new
+one, also when the stored one no longer works. Without a terminal it is
+the same: the command exits 0 and starts no new sign-in.
 
 A provider that signs in with an API key (the GLM Coding Plan) opens the
 page the key is created on, reads the pasted key without showing it,

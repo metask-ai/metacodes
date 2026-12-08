@@ -10,6 +10,24 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Fixed
+
+- **`metacodes login` keeps a stored Metask sign-in without a terminal
+  too.** Without a terminal, `metacodes login` and `metacodes login
+  --provider metask` started a new device sign-in even when a working
+  session was stored. They now print the stored sign-in, exit 0 and contact
+  nobody, as they do at a terminal; a stored session whose one-hour access
+  token has expired still counts, since the next start renews it with the
+  refresh token, and only a session that does not load starts a new sign-in.
+  `--reauth` signs in again (#1053).
+- **The Bench workbench asks for the new sign-in it needs.** Its 登录 button
+  runs `metacodes login --provider metask --no-browser --reauth`, the setup
+  step names `metacodes login --reauth`, and the messages for a Metask
+  session that was refused or no longer refreshes name `metacodes login
+  --reauth`. `--reauth` arrived in 0.16.0, so a workbench pointed at an
+  earlier metacodes binary (`--metacodes <path>`) gets an unknown-argument
+  error from the button; use metacodes 0.16.0 or later there.
+
 ## 0.18.0 — 2026-12-08
 
 ### Added

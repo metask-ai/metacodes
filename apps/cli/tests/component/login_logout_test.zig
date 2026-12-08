@@ -1582,7 +1582,7 @@ test "metacodes login --provider metask without a terminal revokes the session i
     const site_env = try std.fmt.allocPrint(a, "METASK_SITE_URL={s}", .{origin});
     const secrets = [_][]const u8{ SESSION_TOKEN, NEW_SESSION_TOKEN, THIRD_SESSION_TOKEN, "mrt-" };
 
-    const out = try runCli(&case, cli, &.{site_env}, &.{ "login", "--provider", "metask", "--no-browser" });
+    const out = try runCli(&case, cli, &.{site_env}, &.{ "login", "--provider", "metask", "--no-browser", "--reauth" });
     errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
     try testing.expectEqual(@as(i32, 0), out.exit_code);
     try expectContains(out.stderr, "Stored Metask OAuth session. No secret was printed.\nMetask revoked the previous sign-in.\n");
@@ -1602,6 +1602,84 @@ test "metacodes login --provider metask without a terminal revokes the session i
     try testing.expectEqual(@as(usize, 6), site.requestCount());
     try expectRevocationOf(site, 5, NEW_SESSION_TOKEN);
     for (secrets) |secret| try expectAbsent(refused.stderr, secret);
+}
+
+test "metacodes login without a terminal keeps a stored Metask sign-in, also with its access token expired, and --reauth signs in again (#1053)" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const cli = (try cliPath(&case)) orelse return error.SkipZigTest;
+    try case.enter();
+    const a = case.arena();
+    var replies = [_][]const u8{ DEVICE_GRANT, "", "" };
+    var site = try harness.MockServer.startHttpCassette(&replies, &.{ "HTTP/1.1 200 OK", "HTTP/1.1 200 OK", "HTTP/1.1 200 OK" });
+    defer site.stop();
+    const origin = try originOf(a, site);
+    replies[1] = try case.tokenJson(origin, NEW_SESSION_TOKEN);
+    const site_env = try std.fmt.allocPrint(a, "METASK_SITE_URL={s}", .{origin});
+    const secrets = [_][]const u8{ SESSION_TOKEN, NEW_SESSION_TOKEN, "mrt-" };
+
+    var session = try core.provider_oauth.Session.initHome(testing.allocator, case.state, core.provider_ids.Slug.lit("metask"));
+    defer session.deinit();
+    try session.importOutcome(.{
+        .access_token = SESSION_TOKEN,
+        .refresh_token = "mrt-" ++ SESSION_TOKEN,
+        .expires_in_seconds = 600,
+        .gateway_url = origin,
+        .models_url = try std.fmt.allocPrint(a, "{s}/v1/models", .{origin}),
+    }, 0);
+
+    const kept_runs = [_][]const []const u8{
+        &.{ "login", "--provider", "metask", "--no-browser" },
+        &.{"login"},
+        &.{ "login", "--no-browser" },
+    };
+    for (kept_runs) |args| {
+        const kept = try runCli(&case, cli, &.{site_env}, args);
+        errdefer std.debug.print("{s}: exit {d}; stderr:\n{s}\n", .{ args[args.len - 1], kept.exit_code, kept.stderr });
+        try testing.expectEqual(@as(i32, 0), kept.exit_code);
+        try expectContains(kept.stderr, "A Metask sign-in is already stored here;");
+        try expectContains(kept.stderr, "The next start renews its access token with the stored refresh token when it has expired.\n");
+        try expectContains(kept.stderr, "login --reauth` signs in again, also when the stored one no longer works");
+        try expectAbsent(kept.stderr, "Stored Metask OAuth session");
+        for (secrets) |secret| try expectAbsent(kept.stderr, secret);
+        try testing.expectEqual(@as(usize, 0), site.requestCount());
+        try testing.expectEqualStrings("mrt-" ++ SESSION_TOKEN, try storedRefreshToken(&case));
+    }
+
+    const again = try runCli(&case, cli, &.{site_env}, &.{ "login", "--provider", "metask", "--no-browser", "--reauth" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ again.exit_code, again.stderr });
+    try testing.expectEqual(@as(i32, 0), again.exit_code);
+    try expectContains(again.stderr, "Stored Metask OAuth session. No secret was printed.\n");
+    try expectAbsent(again.stderr, "already stored here");
+    try testing.expectEqual(@as(usize, 3), site.requestCount());
+    try testing.expect(std.mem.startsWith(u8, requestLine(site.requestAt(0).?), "POST /api/oauth/device"));
+    try testing.expect(std.mem.startsWith(u8, requestLine(site.requestAt(1).?), "POST /api/oauth/token "));
+    try expectRevocationOf(site, 2, SESSION_TOKEN);
+    try testing.expectEqualStrings("mrt-" ++ NEW_SESSION_TOKEN, try storedRefreshToken(&case));
+}
+
+test "metacodes login without a terminal and with no stored sign-in still signs in (#1053)" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const cli = (try cliPath(&case)) orelse return error.SkipZigTest;
+    try case.enter();
+    const a = case.arena();
+    var replies = [_][]const u8{ DEVICE_GRANT, "" };
+    var site = try harness.MockServer.startHttpCassette(&replies, &.{ "HTTP/1.1 200 OK", "HTTP/1.1 200 OK" });
+    defer site.stop();
+    const origin = try originOf(a, site);
+    replies[1] = try case.tokenJson(origin, NEW_SESSION_TOKEN);
+    const site_env = try std.fmt.allocPrint(a, "METASK_SITE_URL={s}", .{origin});
+
+    const out = try runCli(&case, cli, &.{site_env}, &.{ "login", "--provider", "metask", "--no-browser" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try expectContains(out.stderr, "Stored Metask OAuth session. No secret was printed.\n");
+    try expectAbsent(out.stderr, "already stored here");
+    try testing.expectEqual(@as(usize, 2), site.requestCount());
+    try testing.expectEqualStrings("mrt-" ++ NEW_SESSION_TOKEN, try storedRefreshToken(&case));
 }
 
 test "metacodes login --reauth goes only with the Metask sign-in in the browser or with a code (#1053)" {

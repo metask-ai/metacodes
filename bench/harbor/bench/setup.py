@@ -1944,7 +1944,7 @@ def step_login(s: Setup):
         return "ok", "工作台机器已登录 Metask" + ("（远程执行使用本机解析的 Key）" if s.remote else "")
     except ValueError as exc:
         binary = (s.cfg.get("metacodes") or {}).get("binary") or "metacodes"
-        command = [binary] + (["--state-dir", state] if state else []) + ["login"]
+        command = [binary] + (["--state-dir", state] if state else []) + ["login", "--reauth"]
         raise Manual(str(exc) + "。需要本人登录：在终端运行下面的命令，或在页面点“登录”获取设备码",
                      display(command)) from None
 
@@ -2055,7 +2055,7 @@ class SetupManager:
 
 
 class LoginManager:
-    """`metacodes login --provider metask --no-browser` for the page: the
+    """`metacodes login --provider metask --no-browser --reauth` for the page: the
     device flow prints a verification URL and code, then waits for the user
     to approve it in their own browser. No password reaches the workbench."""
 
@@ -2071,7 +2071,8 @@ class LoginManager:
         if not binary or not Path(binary).is_file():
             raise ValueError("工作台不知道 metacodes 可执行文件位置，请在终端运行 metacodes login")
         state = cfg.get("account_state_dir")
-        argv = [binary] + (["--state-dir", state] if state else []) + ["login", "--provider", "metask", "--no-browser"]
+        login = ["login", "--provider", "metask", "--no-browser", "--reauth"]
+        argv = [binary] + (["--state-dir", state] if state else []) + login
         with self.lock:
             if self.process is not None and self.process.poll() is None:
                 return self.status()

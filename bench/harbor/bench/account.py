@@ -47,7 +47,7 @@ class SessionLogin:
             raise ValueError("Metask 会话不可用，请重新运行 metacodes login") from None
         if (not isinstance(doc, dict) or type(doc.get("expires_at")) is not int
                 or any(not isinstance(doc.get(k), str) or not doc[k] for k in ("access_token", "refresh_token", "gateway_url"))):
-            raise ValueError("Metask 会话格式无效，请重新运行 metacodes login")
+            raise ValueError("Metask 会话格式无效，请重新运行 metacodes login --reauth")
         origin_url(doc["gateway_url"])
         return doc
 
@@ -69,7 +69,7 @@ class SessionLogin:
                 "refresh_token": current["refresh_token"]})
             if (not isinstance(token, dict) or type(token.get("expires_in")) is not int or token["expires_in"] <= 0
                     or any(not isinstance(token.get(k), str) or not token[k] for k in ("access_token", "refresh_token"))):
-                raise ValueError("Metask 登录刷新失败，请重新运行 metacodes login")
+                raise ValueError("Metask 登录刷新失败，请重新运行 metacodes login --reauth")
             latest = self.read()
             if latest["gateway_url"] != expected_gateway:
                 raise SessionGatewayChanged()
