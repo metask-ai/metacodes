@@ -284,3 +284,40 @@ fn the_prompt_switch_reads_off_0_false_and_no() {
         assert!(feedback::switched_on(on), "{on:?}");
     }
 }
+
+#[test]
+fn accepting_the_error_prompt_without_a_saved_session_sends_nothing_more() {
+    for reply in [Ok(None), Err("transcript_unreadable".to_string())] {
+        let (mut d, _root) = driver();
+        d.kernel.export_reply = reply;
+        api_error(&mut d, r#"{"category":"server_error","message":"500"}"#);
+        send(&mut d, "y");
+        assert_eq!(d.kernel.feedback_calls.len(), 1);
+        assert!(call(&d, 0).0.contains(&"--automatic".to_string()));
+        assert!(
+            last(&d).1.ends_with("nothing more was sent."),
+            "{}",
+            last(&d).1
+        );
+        assert!(!feedback::active(&d.state));
+    }
+}
+
+#[test]
+fn input_queued_during_the_failed_run_is_not_taken_as_the_answer() {
+    let (mut d, _root) = driver();
+    d.state.queued.push(metacodes_tui::app::Queued {
+        local: 1,
+        text: "n".into(),
+        sent: false,
+        input_id: None,
+    });
+    api_error(&mut d, r#"{"category":"server_error","message":"500"}"#);
+    assert!(!feedback::active(&d.state));
+    assert_ne!(last(&d).1, feedback::ASK_ERROR_SESSION);
+    assert_eq!(d.kernel.feedback_calls.len(), 1);
+
+    d.state.queued.clear();
+    api_error(&mut d, r#"{"category":"overloaded","message":"busy"}"#);
+    assert_eq!(last(&d).1, feedback::ASK_ERROR_SESSION);
+}

@@ -30,6 +30,7 @@ pub const NOT_SENT: &str = "Not sent.";
 pub const SENDING: &str = "Sending…";
 pub const NOTHING_SAVED: &str =
     "This session has nothing saved yet; sending the report without it.";
+pub const NOTHING_SAVED_ERROR: &str = "This session has nothing saved yet; nothing more was sent.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -523,9 +524,21 @@ pub fn done(state: &mut UiState, done: Done) -> Vec<Effect> {
             }
             Vec::new()
         }
+        Done::Staged(Ok(None)) if error_flow(state) => {
+            say(state, CellKind::ResultDim, NOTHING_SAVED_ERROR);
+            close(state)
+        }
         Done::Staged(Ok(None)) => {
             say(state, CellKind::ResultDim, NOTHING_SAVED);
             send(state, None)
+        }
+        Done::Staged(Err(err)) if error_flow(state) => {
+            say(
+                state,
+                CellKind::ResultWarn,
+                &format!("The session files could not be read ({err}); nothing more was sent."),
+            );
+            close(state)
         }
         Done::Staged(Err(err)) => {
             say(
@@ -564,6 +577,14 @@ pub fn done(state: &mut UiState, done: Done) -> Vec<Effect> {
     };
     fx.push(Effect::Redraw);
     fx
+}
+
+fn error_flow(state: &UiState) -> bool {
+    state
+        .feedback
+        .flow
+        .as_ref()
+        .is_some_and(|f| f.kind == Kind::Error)
 }
 
 fn sent(state: &mut UiState, outcome: Outcome) -> Vec<Effect> {
@@ -679,11 +700,15 @@ pub fn after_model_error(state: &mut UiState) -> Vec<Effect> {
     if state.feedback.prompted || state.feedback.flow.is_some() {
         return fx;
     }
-    state.feedback.prompted = true;
     if !state.feedback.prompt {
+        state.feedback.prompted = true;
         say(state, CellKind::ResultDim, HINT_BUG);
         return fx;
     }
+    if !state.queued.is_empty() {
+        return fx;
+    }
+    state.feedback.prompted = true;
     state.feedback.flow = Some(Flow {
         kind: Kind::Error,
         step: Step::Attach,
