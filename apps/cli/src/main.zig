@@ -118,6 +118,7 @@ pub const app_module = @import("metacodes-runner").app_root;
 pub const app_mcp_startup = @import("metacodes-runner").app.mcp_startup;
 pub const app_install = @import("app/install.zig");
 pub const app_update = @import("app/update.zig");
+pub const app_uninstall = @import("app/uninstall.zig");
 pub const app_release_source = @import("app/release_source.zig");
 pub const app_archive_fixture = @import("app/archive_fixture.zig");
 pub const tui_render_region = @import("repl/tui/render_region.zig");
@@ -589,6 +590,61 @@ fn runUpdate(args: *std.process.Args.Iterator, init: std.process.Init, allocator
     return 0;
 }
 
+const uninstall_usage =
+    \\usage: metacodes uninstall
+    \\
+    \\Removes this install, including a state root inside its prefix. An outside
+    \\state root is kept. Only this install's own launcher is removed. The command
+    \\refuses while another session or this install's TinyKG service is running.
+    \\With an outside state root, it also refuses while the old <prefix>/state
+    \\still has files: move that state elsewhere or delete it first.
+    \\On Windows, removal starts when this command exits.
+    \\
+;
+
+fn runUninstall(args: *std.process.Args.Iterator, init: std.process.Init, allocator: std.mem.Allocator) u8 {
+    const uninstall = @import("app/uninstall.zig");
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            dumpWrite(uninstall_usage);
+            return 0;
+        }
+        std.debug.print("error: unknown uninstall argument '{s}'\n{s}", .{ arg, uninstall_usage });
+        return 2;
+    }
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe = @import("platform").paths.selfExeRealPath(&exe_buf) orelse {
+        std.debug.print("error: cannot locate this executable\n", .{});
+        return 1;
+    };
+    const prefix = @import("metacodes-base").util.state_root.prefixOf(exe) orelse {
+        std.debug.print("error: this executable is not inside an install (<prefix>/bin/metacodes)\n", .{});
+        return 1;
+    };
+    var log: std.Io.Writer.Allocating = .init(allocator);
+    defer log.deinit();
+    _ = uninstall.run(allocator, init.io, .{
+        .prefix = prefix,
+        .executable = exe,
+        .launcher = @import("platform").paths.launcherEnv(),
+    }, &log.writer) catch |err| {
+        dumpWrite(log.written());
+        const hint: []const u8 = switch (err) {
+            error.UnsafePrefix => "refusing to remove a filesystem root",
+            error.NotAnInstall => "no valid metacodes install record belongs to this executable",
+            error.InvalidInstallRecord => "the install record is damaged; repair it with `metacodes update` first",
+            error.ProcessesRunning => "stop the processes listed above and run uninstall again",
+            error.ProcessScanFailed => "processes from this install could not be listed; nothing was removed",
+            error.PreviousStateRemains => "the install's previous state directory still has files; nothing was removed",
+            else => "",
+        };
+        std.debug.print("error: uninstall failed ({s}){s}{s}\n", .{ @errorName(err), if (hint.len > 0) ": " else "", hint });
+        return 1;
+    };
+    dumpWrite(log.written());
+    return 0;
+}
+
 fn offerUpdateThenHandOver(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) void {
     const tui = tui_handoff.target(allocator);
     offerUpdate(init, allocator, state_root, tui != null);
@@ -696,7 +752,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     _ = args.next(); // 跳过 argv[0](程序名)
     for (0..leading) |_| _ = args.next(); // a leading --state-dir, already applied
     const cmd = args.next() orelse return null;
-    const subcommands = [_][]const u8{ "bench", "install", "logout", "login", "mcp", "providers", "terminal-setup", "update" };
+    const subcommands = [_][]const u8{ "bench", "install", "logout", "login", "mcp", "providers", "terminal-setup", "uninstall", "update" };
     for (subcommands) |name| {
         if (std.mem.eql(u8, cmd, name)) break;
     } else return null;
@@ -707,6 +763,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     if (std.mem.eql(u8, cmd, "install")) return runInstall(&args, allocator, init.io);
     // `update` repairs an install whose state root may be broken, like `doctor`.
     if (std.mem.eql(u8, cmd, "update")) return runUpdate(&args, init, allocator);
+    if (std.mem.eql(u8, cmd, "uninstall")) return runUninstall(&args, init, allocator);
     if (std.mem.eql(u8, cmd, "bench")) {
         std.debug.print("{s}", .{bench_moved});
         return 2;
@@ -2113,6 +2170,7 @@ fn printHelp() void {
         \\         [--no-sdk] [--ignore-running] [--json]
         \\                        Bring this install up to date: the latest release (from its recorded
         \\                        mirror, if any), or a rebuild of the checkout a development install came from
+        \\  uninstall               Remove this install and its own launcher; an outside state root is kept
         \\  -p, --print <prompt>  Headless: run one prompt and exit (no REPL)
         \\  -                     Headless: read prompt from stdin
         \\  --json                Headless: emit NDJSON result event

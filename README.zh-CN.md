@@ -172,6 +172,7 @@ metacodes                                  # 交互式 TUI
 metacodes -p "explain src/main.zig" --json # headless，输出一条 NDJSON 结果
 metacodes --web                            # 浏览器 UI，127.0.0.1:7777
 metacodes doctor                           # 查看每个运行时组件从哪里解析
+metacodes uninstall                        # 卸载当前安装，保留外部状态目录
 ```
 
 从源码构建需要 Zig 0.16：
