@@ -14,6 +14,7 @@ import argparse
 import ipaddress
 import json
 import os
+import signal
 import socketserver
 import sys
 import threading
@@ -188,7 +189,7 @@ def make_handler(workbench: Workbench, public_url=None):
                     self.send_json(workbench.cancel(payload.get("name")))
                 elif path == "/api/stop" and payload == {}:
                     self.send_json({"stopped": True})
-                    threading.Thread(target=self.server.shutdown, daemon=True).start()
+                    self.server.request_shutdown()
                 else:
                     self.send_json({"error": "not found"}, 404)
             except (ValueError, TypeError) as exc:
@@ -353,11 +354,18 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
         self.stopping = threading.Event()
         super().__init__(*args, **kwargs)
 
+    def request_shutdown(self):
+        if not self.stopping.is_set():
+            self.stopping.set()
+            threading.Thread(target=self.shutdown, daemon=True).start()
+
     def server_close(self):
         self.stopping.set()
-        super().server_close()
-        if self.workbench is not None:
-            self.workbench.close()
+        try:
+            if self.workbench is not None:
+                self.workbench.close()
+        finally:
+            super().server_close()
 
     def server_bind(self):
         # HTTPServer otherwise reverse-resolves the bind address. A public
@@ -406,11 +414,19 @@ def main(argv=None) -> int:
                                     "store": workbench.library.store.config.describe()})
         args.ready_file.chmod(0o600)
     print("Bench 工作台：" + url, flush=True)
+    previous_sigterm = None
+    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+        def handle_sigterm(_signum, _frame):
+            server.request_shutdown()
+
+        previous_sigterm = signal.signal(signal.SIGTERM, handle_sigterm)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
         server.server_close()
     return 0
 
