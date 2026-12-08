@@ -18,8 +18,11 @@ Three commands, one job each:
 - `/model` chooses a model. It takes no key and signs in to nothing.
 
 Everything below lives in your install's **state root**, which
-`metacodes doctor` prints: `~/.local/opt/metacodes/state` for a release
-install, `~/.local/opt/metacodes-dev/state` for a development one,
+`metacodes doctor` prints: `~/.metacodes` for a standard release install
+(`~/.local/opt/metacodes/state` for one made before 0.17.0 and upgraded only
+with `metacodes update`, [LOCAL_CONFIG.md](LOCAL_CONFIG.md#where-the-file-is)),
+`<prefix>/state` for a release at another prefix,
+`~/.local/opt/metacodes-dev/state` for a development one,
 `~/.metacodes` for a build run from a checkout, or the directory
 `--state-dir` names. Side-by-side installs keep separate state roots, so a
 key stored in one is not seen by another.

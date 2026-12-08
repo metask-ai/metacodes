@@ -285,7 +285,8 @@ that page's address back into metacodes to finish it here. Either sign-in is
 kept as the Metask session, and a plain `metacodes` uses it.
 
 To use your own provider key instead of signing in, put it in the install's
-`~/.local/opt/metacodes/state/.env` and start again:
+`.env` (`~/.metacodes/.env` for a standard release install; `metacodes
+doctor` prints the path) and start again:
 [doc/LOCAL_CONFIG.md](doc/LOCAL_CONFIG.md). `metacodes` opens even with
 nothing set up, and says how to do either; `/logout` switches back from the
 Metask account to that key.

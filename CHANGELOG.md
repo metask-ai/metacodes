@@ -10,6 +10,32 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Changed
+
+- **0.17.0 moved the standard release install's state to `~/.metacodes`,
+  and only the install scripts make that move.** This was missing from the
+  0.17.0 notes (fe5a8358). For a release install at the default prefix
+  (`~/.local/opt/metacodes` with the launcher name `metacodes`, or
+  `%LOCALAPPDATA%\Programs\metacodes` on Windows) and no `--state-dir`,
+  `scripts/install.sh` and `scripts/install.ps1` now pass `--shared-state`:
+  a fresh install, and a rerun over an install whose record still names the
+  old default `<prefix>/state`, record `~/.metacodes`
+  (`.metacodes` under `%HOME%`, else `%USERPROFILE%`, on Windows) as the
+  state root, shared with MetaWork. Nothing is copied or merged: `config.json`, the sign-in
+  (`auth.json`, `oauth/`), `.env`, sessions, the TinyKG memory store and
+  `models.toml` stay in `<prefix>/state`, so after the rerun metacodes may
+  look signed out and `--resume` cannot find the old sessions, and an
+  existing `~/.metacodes` (MetaWork's, or an older development build's) is
+  used as it is. `metacodes --state-dir ~/.local/opt/metacodes/state`
+  (`%LOCALAPPDATA%\Programs\metacodes\state` on Windows; the flag before
+  any other argument) reopens the old root, for example with
+  `--resume <session-id>` from the session's directory; rerunning the
+  script with `--state-dir <old root>` (`-StateDir` on Windows) keeps the
+  install on it. `metacodes update` does not pass `--shared-state`, so an
+  install upgraded only with `metacodes update` keeps `<prefix>/state` until
+  the script is rerun. Whether the two upgrade paths should agree and
+  whether the switch should migrate state is open in #1238
+  ([doc/LOCAL_CONFIG.md](doc/LOCAL_CONFIG.md#where-the-file-is)).
 ### Added
 
 - **`metacodes uninstall` removes the current install.** The new subcommand
