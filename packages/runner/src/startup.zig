@@ -1272,6 +1272,7 @@ pub fn hostStateRoot() error{StateRootRejected}![]const u8 {
     const resolved = state_root.resolve() catch |err| {
         switch (err) {
             error.StateRootNotAbsolute => std.debug.print("error: the state root must be an absolute path (--state-dir / {s})\n", .{state_root.env_variable}),
+            error.StateRootVerbatimUnsupported => std.debug.print("error: the state root (--state-dir / {s}) is a Windows verbatim path (\\\\?\\) with no drive-letter or UNC spelling\n", .{state_root.env_variable}),
             error.InstallManifestInvalid, error.InstallManifestUnreadable => std.debug.print(
                 "error: this install's {s} is {s}; fix it, or override with --state-dir / {s}\n",
                 .{ state_root.manifest_relative_path, if (err == error.InstallManifestInvalid) "invalid" else "unreadable", state_root.env_variable },
