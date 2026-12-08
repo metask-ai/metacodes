@@ -10,28 +10,6 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
-### Fixed
-
-- **An argument the Rust terminal interface does not take no longer ends an
-  interactive session (#1237).** Since 0.17.0 an interactive `metacodes`
-  hands the terminal to `metacodes-tui`, which refused documented flags such
-  as `--harnessmm`, `--rsi`, `--lsp`, `--plugin-dir` or `--verifier` with
-  `error: unknown flag` and exit 2. It now prints one note and hands the
-  session back to the `metacodes` beside it with the same arguments and
-  `METACODES_TUI=zig`, which keeps the built-in interface, so it never hands
-  over again; on Windows it waits for it and exits with its exit code. A bad
-  value for a flag it takes is still refused. `metacodes --help` and
-  doc/API.md now list `--zig-tui` and `METACODES_TUI=zig`.
-- **The hand-over to `metacodes-tui` keeps `--resume` prefixes, keys on
-  `METACODES_API_KEY_FD` and the Windows code page (#1242).** `metacodes-tui
-  --resume <prefix>` now resolves the prefix to the stored session the way
-  `metacodes --resume` does, instead of failing the start with exit 2. A key
-  passed on `METACODES_API_KEY_FD` keeps the built-in interface, which reads
-  it, where the descriptor was closed by the hand-over and the key ignored.
-  On Windows `metacodes` gives the console its code page back before it
-  hands over, so the code page the user had (936, say) is the one left after
-  the session instead of UTF-8.
-
 ## 0.17.0 — 2026-12-07
 
 ### Added
