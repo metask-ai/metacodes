@@ -552,13 +552,16 @@ fn model_errors_and_script_notices_become_cells() {
         1,
         0,
     ))));
+    let cells = d.state.transcript.cells();
+    let notice = &cells[cells.len() - 2];
     assert_eq!(
-        last(&d),
+        (notice.kind, notice.text.as_str()),
         (
             CellKind::Error,
-            "API request failed; the turn stopped.\n  Too many requests\nRetry with /retry, or switch models or compact the context first.".into()
+            "API request failed; the turn stopped.\n  Too many requests\nRetry with /retry, or switch models or compact the context first."
         )
     );
+    assert_eq!(last(&d).1, metacodes_tui::app::feedback::ASK_ERROR_SESSION);
 }
 
 #[test]

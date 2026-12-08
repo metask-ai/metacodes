@@ -17,5 +17,7 @@ fn run(state: &mut UiState, _args: &str) -> Vec<Effect> {
     state.loop_remaining = None;
     state.push_banner();
     state.echo_user("/clear");
-    vec![Effect::NewSession, Effect::ClearAndRedraw]
+    let mut fx = crate::app::feedback::new_session(state);
+    fx.extend([Effect::NewSession, Effect::ClearAndRedraw]);
+    fx
 }

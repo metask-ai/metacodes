@@ -1352,7 +1352,15 @@ fn notice_after_a_turn(s: &mut Started, state: &mut metacodes_tui::app::UiState)
         let now = state.clock;
         metacodes_tui::app::dispatch(state, Event::Kernel(msg), now);
     }
-    state.transcript.cells().last().unwrap().text.clone()
+    state
+        .transcript
+        .cells()
+        .iter()
+        .rev()
+        .find(|c| c.kind == metacodes_tui::transcript::CellKind::Error)
+        .unwrap()
+        .text
+        .clone()
 }
 
 fn failed_turn_notice(s: &mut Started) -> String {

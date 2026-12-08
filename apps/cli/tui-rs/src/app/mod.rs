@@ -1,6 +1,7 @@
 pub mod agents;
 pub mod calls;
 pub mod dialog;
+pub mod feedback;
 pub mod gate;
 pub mod goal;
 pub mod help;
@@ -247,6 +248,7 @@ pub enum Event {
     },
     ShellDone(Result<String, String>),
     TerminalSetupDone(Result<String, String>),
+    Feedback(feedback::Done),
     PermissionModeSet(Result<String, String>),
     AllowRulePersisted(Result<String, String>),
     ThemeSaved(Result<(), String>),
@@ -287,6 +289,7 @@ pub enum Effect {
     },
     RunShell(String),
     TerminalSetup(Vec<String>),
+    Feedback(feedback::Job),
     SetPermissionMode(String),
     PersistAllowRule {
         places: settings::PermissionPlaces,
@@ -369,6 +372,7 @@ pub struct UiState {
     pub spinner_fed: bool,
     pub discarded_segment: bool,
     pub model_error: Option<ModelError>,
+    pub feedback: feedback::Feedback,
     pub failure_route: Option<next_step::Route>,
     pub verbose: bool,
     pub agents: Vec<AgentJob>,
@@ -467,6 +471,7 @@ impl UiState {
             spinner_fed: false,
             discarded_segment: false,
             model_error: None,
+            feedback: feedback::Feedback::from_env(),
             failure_route: None,
             verbose: false,
             agents: Vec::new(),
@@ -909,6 +914,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             }
             vec![Effect::Redraw]
         }
+        Event::Feedback(done) => feedback::done(state, done),
         Event::TerminalSetupDone(result) => {
             let kitty = state.kitty;
             let (kind, text) = match result {
@@ -1442,9 +1448,15 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
         state.transcript.push(kind, &text);
     }
     metask::note_run_end(state, end.stop);
+    let reported = if end.stop == Some(StopReason::ApiError) {
+        feedback::after_model_error(state)
+    } else {
+        Vec::new()
+    };
     state.model_error = None;
     state.phase = Phase::Input;
     let mut fx = vec![Effect::RunFinished, Effect::RedrawNow];
+    fx.extend(reported);
     if let Some(commit) = state.queued_commit.take() {
         fx.push(Effect::SelectOffer(commit));
     }
@@ -1610,6 +1622,18 @@ pub fn replay(state: &mut UiState, messages: &[SavedMessage]) {
 }
 
 pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
+    let mut answered = Vec::new();
+    if feedback::active(state) && !state.is_generating() {
+        match feedback::answer(state, &text) {
+            feedback::Answered::Taken(fx) => return fx,
+            feedback::Answered::PassOn(fx) => answered = fx,
+        }
+    }
+    answered.extend(submit_input(state, text));
+    answered
+}
+
+fn submit_input(state: &mut UiState, text: String) -> Vec<Effect> {
     if state.is_generating() {
         let local = state.next_local;
         state.next_local += 1;

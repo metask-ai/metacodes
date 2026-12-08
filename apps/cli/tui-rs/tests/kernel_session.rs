@@ -301,7 +301,7 @@ fn a_refused_request_ends_the_run_with_the_provider_error() {
         assert_eq!(end.stop, Some(metacodes_tui::kernel::StopReason::ApiError));
         let seen = format!("{:?}", inbox.seen);
         assert!(
-            seen.contains("ModelError(ModelError { category: \"invalid_request\", message: \"MOCK-BAD-REQUEST\", code: Some(\"invalid_request_error\"), retry_after_ms: None })"),
+            seen.contains("ModelError(ModelError { category: \"invalid_request\", message: \"MOCK-BAD-REQUEST\", code: Some(\"invalid_request_error\"), retry_after_ms: None, retry: Some(\"not_retryable\"), http_status: Some(400), request_id: None, attempts: Some(1) })"),
             "{seen}"
         );
     });
@@ -476,4 +476,42 @@ fn a_name_handed_over_by_metacodes_wins_over_the_tui_binary_name() {
             "{odd:?}"
         );
     }
+}
+
+#[test]
+fn feedback_stages_the_saved_session_with_its_secrets_masked() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![Step::Text("noted".into())]);
+        let (mut kernel, mut inbox) = cli_kernel(&sandbox, &provider);
+        let early = tempfile::tempdir().unwrap();
+        assert_eq!(kernel.export_session(early.path()), Ok(None));
+        run(
+            &mut kernel,
+            &mut inbox,
+            "my key is sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789",
+        );
+        let staged = tempfile::tempdir().unwrap();
+        let exported: Value =
+            serde_json::from_str(&kernel.export_session(staged.path()).unwrap().unwrap()).unwrap();
+        assert_eq!(
+            exported["session_id"].as_str(),
+            kernel.resume_id().as_deref()
+        );
+        let files = exported["files"].as_array().unwrap();
+        let transcript = files
+            .iter()
+            .find(|f| f["name"] == "transcript.jsonl")
+            .unwrap();
+        assert!(
+            transcript["masked_lines"].as_u64().unwrap() >= 1,
+            "{exported}"
+        );
+        let body = std::fs::read_to_string(staged.path().join("transcript.jsonl")).unwrap();
+        assert!(body.contains("noted"), "{body}");
+        assert!(
+            !body.contains("abcdefghijklmnopqrstuvwxyz0123456789"),
+            "{body}"
+        );
+    });
 }

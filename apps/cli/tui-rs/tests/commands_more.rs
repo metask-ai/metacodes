@@ -1008,12 +1008,8 @@ fn providers_lists_routes_and_checks_its_verbs() {
 }
 
 #[test]
-fn feedback_bug_and_models_say_what_this_build_lacks() {
+fn models_says_what_this_build_lacks() {
     let mut d = driver("");
-    send(&mut d, "/feedback the menu is slow");
-    assert_eq!(last(&d).1, format!("/feedback {}", reports::KG_PENDING));
-    send(&mut d, "/bug");
-    assert_eq!(last(&d).1, format!("/bug {}", reports::KG_PENDING));
     send(&mut d, "/models");
     assert_eq!(
         last(&d).1,

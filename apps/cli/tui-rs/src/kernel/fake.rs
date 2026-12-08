@@ -308,6 +308,10 @@ pub struct FakeKernel {
     pub json: std::collections::HashMap<super::Slot, Result<String, String>>,
     pub json_queue:
         std::collections::HashMap<super::Slot, std::collections::VecDeque<Result<String, String>>>,
+    pub exports: Vec<std::path::PathBuf>,
+    pub export_reply: Result<Option<String>, String>,
+    pub feedback_calls: Vec<(Vec<String>, bool)>,
+    pub feedback_replies: std::collections::VecDeque<Result<String, String>>,
 }
 
 impl FakeKernel {
@@ -374,6 +378,10 @@ impl FakeKernel {
             state_root: None,
             json: std::collections::HashMap::new(),
             json_queue: std::collections::HashMap::new(),
+            exports: Vec::new(),
+            export_reply: Err("Unsupported".to_string()),
+            feedback_calls: Vec::new(),
+            feedback_replies: std::collections::VecDeque::new(),
         };
         if kernel.pace == Pace::Instant {
             kernel.run_until_blocked();
@@ -808,6 +816,21 @@ impl Kernel for FakeKernel {
 
     fn state_root(&self) -> Option<std::path::PathBuf> {
         self.state_root.clone()
+    }
+
+    fn export_session(&mut self, dest_dir: &std::path::Path) -> Result<Option<String>, String> {
+        self.exports.push(dest_dir.to_path_buf());
+        self.export_reply.clone()
+    }
+
+    fn feedback(&mut self, args: &[String], wait: bool) -> Result<String, String> {
+        self.feedback_calls.push((args.to_vec(), wait));
+        if !wait {
+            return Ok(String::new());
+        }
+        self.feedback_replies
+            .pop_front()
+            .unwrap_or_else(|| Err("Unsupported".to_string()))
     }
 
     fn call(&mut self, call: &super::Call) -> Result<super::Reply, String> {

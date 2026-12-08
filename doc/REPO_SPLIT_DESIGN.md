@@ -448,7 +448,7 @@ Ctrl+C、等它结束并带回退出码（`platform.process.execReplacing`）。
 | `teamwork run`、`status`、`resume` 和 teamwork MCP 服务 | 能，运行器已接受同样的参数；等 META-367 a2 合入后做 |
 | 打印模式（`-p`、`-`、`--resume-response`） | 能，运行器就是为它写的（`doc/HEADLESS_RUNNER.md`） |
 | `feedback reproduce` | 已做：运行器下载、解包并恢复（恢复逻辑在 core，ABI 为 `transcript->import_session`，来源 `metacodes`），用 `--restored-json <文件>` 报告会话；TUI 在同一进程组里等它结束后打开 |
-| `/feedback`、`/bug` 和报错上报（`repl/feedback_flow.zig`、`main.zig` 的 `feedback.build`） | 不能：在 REPL 里交互，上传用 Metask 凭据和内核的 HTTP 栈。要么给 ABI 加一张反馈表，要么随切 Session 时把它作为宿主的一个运行器子命令（如 `feedback submit`）；待定 |
+| `/feedback`、`/bug` 和报错上报（`repl/feedback_flow.zig`、`main.zig` 的 `feedback.build`） | 已做（`metacodes-tui`）：会话文件经 `transcript->export_session` 收集并脱敏到草稿目录，预览和问答在 TUI；上报内容、Metask 令牌、`Idempotency-Key`、上传和导出 zip 由运行器子命令 `metacodes feedback send` / `feedback export` 完成（`packages/runner/src/feedback_send.zig`，复用 `feedback.zig`、`feedback_bundle.zig`），ABI 没有反馈表。Zig REPL 仍在进程内调用同一份 runner 代码 |
 | 交互会话、`--web`、`serve` 和其余各组 | 不能，它们是 TUI 自己的运行路径，要经 ABI Session |
 
 ## 8. 第 2、3 步的任务分解

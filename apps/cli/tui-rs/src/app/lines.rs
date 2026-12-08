@@ -287,7 +287,7 @@ impl<'a, K: Kernel> LineMode<'a, K> {
     fn submit(&mut self, text: String, recv: &mut dyn FnMut(Duration) -> Recv) -> bool {
         let mut pending = Pending::default();
         let fx = super::submit(self.state, text);
-        super::run::apply_all(self.state, fx, self.kernel, &mut pending);
+        self.apply(fx, &mut pending);
         loop {
             self.refuse_dialog(&mut pending);
             if pending.quit || !self.state.is_generating() {
@@ -299,7 +299,15 @@ impl<'a, K: Kernel> LineMode<'a, K> {
                 Recv::Closed => return true,
             };
             let fx = dispatch(self.state, event, Instant::now());
-            super::run::apply_all(self.state, fx, self.kernel, &mut pending);
+            self.apply(fx, &mut pending);
+        }
+    }
+
+    fn apply(&mut self, fx: Vec<super::Effect>, pending: &mut Pending) {
+        super::run::apply_all(self.state, fx, self.kernel, pending);
+        while !pending.quit && !pending.after_frame.is_empty() {
+            let held = std::mem::take(&mut pending.after_frame);
+            super::run::apply_all(self.state, held, self.kernel, pending);
         }
     }
 

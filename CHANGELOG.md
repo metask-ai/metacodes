@@ -10,6 +10,21 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Added
+
+- **Feedback in the default interface.** `/feedback` and `/bug` in
+  `metacodes-tui` were placeholders that said they were not available, and a
+  failed model request was not reported. Both commands now ask whether to
+  attach this session, preview its masked files and upload them only after a
+  second yes; a failed upload offers a zip. A turn that ends with
+  `api_error` sends the same background error report as the built-in
+  interface, with nothing of the session, then asks once per session whether
+  to send the session too, through the same preview.
+  `METACODES_FEEDBACK_PROMPT=off` leaves that question out. The TUI sends
+  through the new `metacodes feedback send` and `feedback export`, which use
+  the built-in interface's report, token and upload code
+  ([doc/API.md](doc/API.md#feedback)).
+
 ### Changed
 
 - **0.17.0 moved the standard release install's state to `~/.metacodes`,
