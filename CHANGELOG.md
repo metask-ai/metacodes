@@ -38,6 +38,12 @@ status, compatibility boundaries, and entry points are defined by
   ([doc/LOCAL_CONFIG.md](doc/LOCAL_CONFIG.md#where-the-file-is)).
 ### Added
 
+- **AgentCore releases publish a Windows x64 Node package.** The Windows
+  release job builds `metacodes-node-<version>-x86_64-windows-gnu.tgz`,
+  `verify-dist` refuses an AgentCore release without it, and npm gets
+  `@metask-labs/agentcore-win32-x64` as one more optional dependency of
+  `@metask-labs/agentcore`
+  ([doc/RELEASE_AUTOMATION_DESIGN.md](doc/RELEASE_AUTOMATION_DESIGN.md)).
 - **`metacodes uninstall` removes the current install.** The new subcommand
   verifies the install record, refuses while another process runs from the
   prefix, removes only this install's own launcher, and preserves an outside

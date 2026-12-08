@@ -859,7 +859,7 @@ class DoorTest(Tree):
         node_fixture(self.dist, "0.13.0", b"another library")
         self.assertIn("not the one in the AgentCore archive", self.findings())
 
-    def test_a_missing_node_package_is_refused_except_on_windows(self) -> None:
+    def test_a_missing_node_package_is_refused(self) -> None:
         next(self.dist.glob("metacodes-node-*")).unlink()
         self.assertIn(f"no Node package for {TARGET}", self.findings())
 
@@ -1210,7 +1210,7 @@ class WorkflowTest(unittest.TestCase):
 
     def test_each_tag_builds_only_its_product(self) -> None:
         self.assertIn('tags: ["[0-9]+.[0-9]+.[0-9]+", "agentcore-v[0-9]+.[0-9]+.[0-9]+"]', self.text)
-        self.assertEqual(self.text.count("if: env.RELEASE_PRODUCT != 'metacodes'"), 4)
+        self.assertEqual(self.text.count("if: env.RELEASE_PRODUCT != 'metacodes'"), 5)
         self.assertEqual(self.text.count("agentcore_release.py package-languages"), 2)
         self.assertEqual(self.text.count("agentcore:archive -Dtarget"), 4)
         self.assertEqual(self.text.count('-Dagentcore-archive-dir="$RUNNER_TEMP/tui-sdk-dist"'), 2)

@@ -571,15 +571,18 @@ jobs:
           Write-Output $printed
           if ($code -ne 0) { Write-Output "::error::$tui --version exited with $code"; exit 1 }
           if ($printed -cne "metacodes $version") { Write-Output "::error::$tui --version printed '$printed', expected 'metacodes $version'"; exit 1 }
-      # See build-posix. The release does not package the Node addon for Windows yet.
       - name: Archive (AgentCore SDK)
         if: env.RELEASE_PRODUCT != 'metacodes'
         shell: cmd
         run: zig build agentcore:archive -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\sdk" -Dagentcore-archive-dir="%RUNNER_TEMP%\dist"
-      - name: Language packages (Python wheel)
+      - name: Node-API headers
         if: env.RELEASE_PRODUCT != 'metacodes'
         shell: cmd
-        run: python scripts\agentcore_release.py package-languages --sdk-prefix "%RUNNER_TEMP%\sdk" --dist "%RUNNER_TEMP%\dist"
+        run: call npm install --no-save --prefix "%RUNNER_TEMP%\node-api-headers" node-api-headers@1.9.0 && echo NODE_INCLUDE_DIR=%RUNNER_TEMP%\node-api-headers\node_modules\node-api-headers\include>> "%GITHUB_ENV%"
+      - name: Language packages (Python wheel, Node package)
+        if: env.RELEASE_PRODUCT != 'metacodes'
+        shell: cmd
+        run: python scripts\agentcore_release.py package-languages --sdk-prefix "%RUNNER_TEMP%\sdk" --dist "%RUNNER_TEMP%\dist" --node
       - name: Archives are reproducible
         if: env.RELEASE_PRODUCT != 'agentcore'
         shell: cmd
