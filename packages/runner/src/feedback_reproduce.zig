@@ -5,9 +5,11 @@ const util_fs = @import("metacodes-internal").util.fs;
 const util_time = @import("metacodes-internal").util.time;
 const platform = @import("metacodes-internal").platform;
 const feedback = @import("feedback.zig");
+const feedback_send = @import("feedback_send.zig");
 
 const usage =
     \\usage: metacodes feedback reproduce <FB-id | report.zip> [--no-resume]
+    \\       metacodes feedback send | export [...]   (feedback send --help)
     \\
     \\Restores the session attached to a feedback report as a new local session
     \\of the current directory, prints the report's version, model and
@@ -25,6 +27,7 @@ pub fn run(args: anytype, gpa: std.mem.Allocator, io: std.Io, state_root: []cons
         std.debug.print("{s}", .{usage});
         return 0;
     }
+    if (std.meta.stringToEnum(feedback_send.Action, action)) |sending| return feedback_send.run(sending, args, gpa, io, state_root);
     if (!std.mem.eql(u8, action, "reproduce")) {
         std.debug.print("error: unknown feedback command '{s}'\n{s}", .{ action, usage });
         return 2;

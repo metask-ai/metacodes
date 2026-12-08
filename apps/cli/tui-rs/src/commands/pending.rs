@@ -1,14 +1,14 @@
 use super::Command;
 use crate::app::Effect;
 use crate::app::UiState;
-use crate::app::reports::KG_PENDING;
+use crate::app::feedback;
 use crate::transcript::CellKind;
 
 pub const FEEDBACK: Command = Command {
     name: "feedback",
-    description: "Send us a suggestion",
+    description: "Send us a suggestion, optionally with this session attached",
     takes_args: true,
-    run: feedback,
+    run: suggestion,
 };
 
 pub const BUG: Command = Command {
@@ -27,20 +27,16 @@ pub const MODELS: Command = Command {
 
 pub const NO_KEY_LIST: &str = "/models chooses one of the Metask account's API keys, and this session has no account key list. Use /model (or Ctrl+O) to choose a provider, model, and channel.";
 
-fn say(state: &mut UiState, text: &str) -> Vec<Effect> {
-    state.transcript.push(CellKind::CommandResult, text);
-    state.transcript.scroll_to_bottom();
-    vec![Effect::Redraw]
+fn suggestion(state: &mut UiState, args: &str) -> Vec<Effect> {
+    feedback::start(state, feedback::Kind::Suggestion, args)
 }
 
-fn feedback(state: &mut UiState, _args: &str) -> Vec<Effect> {
-    say(state, &format!("/feedback {KG_PENDING}"))
-}
-
-fn bug(state: &mut UiState, _args: &str) -> Vec<Effect> {
-    say(state, &format!("/bug {KG_PENDING}"))
+fn bug(state: &mut UiState, args: &str) -> Vec<Effect> {
+    feedback::start(state, feedback::Kind::Bug, args)
 }
 
 fn models(state: &mut UiState, _args: &str) -> Vec<Effect> {
-    say(state, NO_KEY_LIST)
+    state.transcript.push(CellKind::CommandResult, NO_KEY_LIST);
+    state.transcript.scroll_to_bottom();
+    vec![Effect::Redraw]
 }

@@ -402,8 +402,15 @@ fn run_end_notices_match_the_zig_wording() {
     ];
     for (run_end, kind, text) in cases {
         let mut d = driver("");
+        d.state.feedback.prompt = false;
+        let asks_for_a_report = run_end.stop == Some(StopReason::ApiError);
         end(&mut d, run_end);
-        assert_eq!(last(&d), (kind, text.to_string()));
+        let cells = d.state.transcript.cells();
+        let notice = &cells[cells.len() - 1 - usize::from(asks_for_a_report)];
+        assert_eq!((notice.kind, notice.text.clone()), (kind, text.to_string()));
+        if asks_for_a_report {
+            assert_eq!(last(&d).1, metacodes_tui::app::feedback::HINT_BUG);
+        }
     }
     let mut d = driver("");
     let before = d.state.transcript.cells().len();

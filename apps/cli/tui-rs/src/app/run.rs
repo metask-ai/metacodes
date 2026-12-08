@@ -819,6 +819,7 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
             ));
         }
         Effect::RunShell(command) => return Some(Event::ShellDone(kernel.run_shell(&command))),
+        Effect::Feedback(job) => return super::feedback::perform(kernel, job),
         Effect::TerminalSetup(args) => {
             let mut full = vec!["terminal-setup".to_string()];
             full.extend(args);

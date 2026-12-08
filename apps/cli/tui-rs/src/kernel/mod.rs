@@ -414,6 +414,17 @@ pub trait Kernel {
     fn state_root(&self) -> Option<std::path::PathBuf> {
         None
     }
+    fn export_session(&mut self, _dest_dir: &std::path::Path) -> Result<Option<String>, String> {
+        Err("Unsupported".to_string())
+    }
+    fn feedback(&mut self, args: &[String], wait: bool) -> Result<String, String> {
+        let root = self.state_root();
+        if wait {
+            cli_stdout(self, args, root.as_deref(), FEEDBACK_TIMEOUT)
+        } else {
+            spawn_cli(self, args, root.as_deref()).map(|()| String::new())
+        }
+    }
     fn spawn(
         &mut self,
         command: &mut std::process::Command,
@@ -623,21 +634,31 @@ pub fn cli_program_in(
     }
 }
 
-pub fn run_cli<K: Kernel + ?Sized>(
-    kernel: &mut K,
+pub const FEEDBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
+fn cli_command(
     args: &[String],
     state_root: Option<&std::path::Path>,
-) -> Result<String, String> {
+) -> (std::ffi::OsString, std::process::Command) {
     let program = cli_program_in(std::env::var_os(CLI_BIN_ENV), install_dir().as_deref());
     let mut command = std::process::Command::new(&program);
-    command
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+    command.args(args).stdin(std::process::Stdio::null());
     if let Some(root) = state_root {
         command.env("METACODES_HOME", root);
     }
+    (program, command)
+}
+
+fn cli_output<K: Kernel + ?Sized>(
+    kernel: &mut K,
+    args: &[String],
+    state_root: Option<&std::path::Path>,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    let (program, mut command) = cli_command(args, state_root);
+    command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     let child = kernel
         .spawn(&mut command)
         .map_err(|e| format!("{}: {e}", program.to_string_lossy()))?;
@@ -646,18 +667,26 @@ pub fn run_cli<K: Kernel + ?Sized>(
     std::thread::spawn(move || {
         let _ = tx.send(child.wait_with_output());
     });
-    let output = match rx.recv_timeout(CLI_TIMEOUT) {
-        Ok(output) => output.map_err(|e| e.to_string())?,
+    match rx.recv_timeout(timeout) {
+        Ok(output) => output.map_err(|e| e.to_string()),
         Err(_) => {
             kill_pid(pid);
-            return Err(format!(
+            Err(format!(
                 "{} {} did not finish in {} s",
                 program.to_string_lossy(),
                 args.join(" "),
-                CLI_TIMEOUT.as_secs()
-            ));
+                timeout.as_secs()
+            ))
         }
-    };
+    }
+}
+
+pub fn run_cli<K: Kernel + ?Sized>(
+    kernel: &mut K,
+    args: &[String],
+    state_root: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let output = cli_output(kernel, args, state_root, CLI_TIMEOUT)?;
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     if output.status.success() {
@@ -665,6 +694,38 @@ pub fn run_cli<K: Kernel + ?Sized>(
     } else {
         Err(text)
     }
+}
+
+pub fn cli_stdout<K: Kernel + ?Sized>(
+    kernel: &mut K,
+    args: &[String],
+    state_root: Option<&std::path::Path>,
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    let output = cli_output(kernel, args, state_root, timeout)?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
+}
+
+pub fn spawn_cli<K: Kernel + ?Sized>(
+    kernel: &mut K,
+    args: &[String],
+    state_root: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let (program, mut command) = cli_command(args, state_root);
+    command
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = kernel
+        .spawn(&mut command)
+        .map_err(|e| format!("{}: {e}", program.to_string_lossy()))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 #[cfg(unix)]

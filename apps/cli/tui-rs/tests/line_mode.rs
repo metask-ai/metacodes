@@ -20,6 +20,15 @@ use metacodes_tui::kernel::fake::Pace;
 use metacodes_tui::kernel::fake::Script;
 
 fn line_mode(script: &str, input: &str) -> (String, Vec<String>) {
+    let (out, kernel) = line_mode_with(script, input, |_| {});
+    (out, kernel.inputs)
+}
+
+fn line_mode_with(
+    script: &str,
+    input: &str,
+    prepare: impl FnOnce(&mut FakeKernel),
+) -> (String, FakeKernel) {
     let (tx, rx) = mpsc::channel::<KernelMsg>();
     let mut kernel = FakeKernel::new(
         Script::parse(script).unwrap(),
@@ -28,6 +37,7 @@ fn line_mode(script: &str, input: &str) -> (String, Vec<String>) {
             let _ = tx.send(m);
         }),
     );
+    prepare(&mut kernel);
     let mut state = UiState::new(kernel.session_info(), 80, 24);
     let mut out = Vec::new();
     let mut reader = std::io::Cursor::new(input.as_bytes().to_vec());
@@ -39,8 +49,21 @@ fn line_mode(script: &str, input: &str) -> (String, Vec<String>) {
     let mut mode = LineMode::new(&mut state, &mut kernel, 80);
     mode.banner(false, &mut out).unwrap();
     mode.run(&mut reader, &mut out, &mut recv).unwrap();
-    let inputs = kernel.inputs.clone();
-    (String::from_utf8(out).unwrap(), inputs)
+    (String::from_utf8(out).unwrap(), kernel)
+}
+
+#[test]
+fn piped_feedback_is_sent_after_its_answers() {
+    let (out, kernel) = line_mode_with("", "/feedback piped idea\nn\n", |k| {
+        k.feedback_replies
+            .push_back(Ok(r#"{"key":"k","outcome":"accepted","id":"FB-9"}"#.into()));
+    });
+    assert_eq!(kernel.feedback_calls.len(), 1, "{out}");
+    assert_eq!(
+        kernel.feedback_calls[0].0[..4],
+        ["feedback", "send", "--kind", "suggestion"]
+    );
+    assert!(out.contains("Thanks! Sent as FB-9."), "{out}");
 }
 
 #[test]

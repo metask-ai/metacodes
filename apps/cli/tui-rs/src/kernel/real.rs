@@ -1949,6 +1949,26 @@ impl Kernel for RealKernel {
         Some(self.config.state_dir.clone())
     }
 
+    fn export_session(&mut self, dest_dir: &std::path::Path) -> Result<Option<String>, String> {
+        let Some(id) = self.resume_id() else {
+            return Ok(None);
+        };
+        let call = self
+            .api
+            .transcript()
+            .export_session()
+            .ok_or_else(|| Self::missing("transcript export_session").to_string())?;
+        let request = serde_json::json!({
+            "cwd": self.config.workspace_root.display().to_string(),
+            "session_id": id,
+            "dest_dir": dest_dir.display().to_string(),
+        })
+        .to_string();
+        self.runtime_json(call, &request)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+
     fn spawn(&mut self, command: &mut Command) -> std::io::Result<Child> {
         spawn_locked(command)
     }

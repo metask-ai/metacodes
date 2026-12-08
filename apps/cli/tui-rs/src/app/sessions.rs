@@ -120,5 +120,7 @@ pub fn resumed(state: &mut UiState, line: &str, messages: &[SavedMessage]) -> Ve
         ),
     );
     state.transcript.scroll_to_bottom();
-    vec![Effect::ClearAndRedraw]
+    let mut fx = super::feedback::new_session(state);
+    fx.push(Effect::ClearAndRedraw);
+    fx
 }

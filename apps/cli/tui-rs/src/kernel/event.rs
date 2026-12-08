@@ -137,6 +137,14 @@ pub struct ModelError {
     pub code: Option<String>,
     #[serde(default)]
     pub retry_after_ms: Option<u64>,
+    #[serde(default)]
+    pub retry: Option<String>,
+    #[serde(default)]
+    pub http_status: Option<u16>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub attempts: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

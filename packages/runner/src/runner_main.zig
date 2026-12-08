@@ -18,6 +18,7 @@ const help =
     \\  metacodes-runner [--state-dir <dir>] teamwork status <id> [--json] | teamwork resume <id> --approve
     \\  metacodes-runner [--state-dir <dir>] doctor [--json | --plain] [--strict]
     \\  metacodes-runner [--state-dir <dir>] feedback reproduce <FB-id | report.zip>
+    \\  metacodes-runner [--state-dir <dir>] feedback send | export [...]
     \\  metacodes-runner [--state-dir <dir>] import <claude-code|codex|workbuddy|dsh> <session-file>
     \\  metacodes-runner [--state-dir <dir>] kg install [--config <path>] [--store <path>] [--port <port>]
     \\  metacodes-runner [--state-dir <dir>] kgd [--config <path>] [--store <path>]
@@ -43,6 +44,7 @@ pub fn main(init: std.process.Init) !void {
     startup.initializeProcess(init, build_options.release_layout, printHelp);
     defer startup.restoreProcess();
     startup.recordForwardedCommand(allocator);
+    @import("feedback.zig").build = .{ .commit = build_options.commit, .dirty = build_options.dirty };
     const leading_state_dir = startup.begin(init, allocator);
     if (kernel_commands.run(init, allocator, leading_state_dir.consumed, startKernelForCommand)) |code| {
         std.process.exit(code);

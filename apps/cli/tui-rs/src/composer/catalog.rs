@@ -115,7 +115,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/feedback",
-        desc: "Send us a suggestion",
+        desc: "Send us a suggestion, optionally with this session attached",
         hint: "",
         takes_args: false,
         hidden: false,

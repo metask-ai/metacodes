@@ -574,6 +574,15 @@ impl Driver {
                     );
                     self.apply(fx);
                 }
+                Effect::Feedback(job) => {
+                    if let Some(event) =
+                        metacodes_tui::app::feedback::perform(&mut self.kernel, job)
+                    {
+                        let now = self.state.clock;
+                        let fx = metacodes_tui::app::dispatch(&mut self.state, event, now);
+                        self.apply(fx);
+                    }
+                }
                 Effect::TerminalSetup(args) => {
                     let mut full = vec!["terminal-setup".to_string()];
                     full.extend(args);
