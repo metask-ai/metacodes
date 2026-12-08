@@ -10,6 +10,13 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Added
+
+- **`metacodes uninstall` removes the current install.** The new subcommand
+  verifies the install record, refuses while another process runs from the
+  prefix, removes only this install's own launcher, and preserves an outside
+  state root. Windows cleanup starts after the CLI exits.
+
 ### Fixed
 
 - **A start on another provider keeps Metask in the model picker.** With a
@@ -28,6 +35,160 @@ status, compatibility boundaries, and entry points are defined by
   pointed at the old gateway. Each of these now checks the gateway the token
   was issued for, and a route whose gateway the stored sign-in no longer
   names keeps its own token until Metask is signed in again (#1230).
+- **A child process gets its whole grace period after TERM (#1029).**
+  Stopping a hook, tool, background job, teammate, MCP or LSP server sends
+  TERM, waits 50 or 200 ms and then sends KILL. A signal that reached the
+  waiting thread (SIGPIPE, SIGIO, the REPL's SIGWINCH) ended the wait early,
+  so KILL followed TERM at once and the child could not finish writing its
+  log, flushing state or removing a lock file. The wait now resumes after a
+  signal, and `util.time.sleepMs` does the same, as `platform.sync.sleepMs`
+  already did.
+- **`/login kimi` says what to do when the Global key page is blocked
+  (#1028).** platform.kimi.ai answers its sign-in page with Cloudflare's
+  "Sorry, you have been blocked" for some networks, and nothing told the user
+  how to continue. The key setup note now does: create the key from another
+  network or browser, choose the Global plan and paste it or set
+  `MOONSHOT_API_KEY`, then start with
+  `metacodes --provider kimi --channel global-openai`; a plain
+  `--provider kimi` starts on the China channel and sends the key to
+  api.moonshot.cn.
+- **Anthropic streams whose `data:` lines have no space after the colon are
+  read.** The SSE parser took the payload only after the literal `data: `, so
+  a gateway that writes `data:{...}` (as some `kimi-k3.1-pro` endpoints do)
+  had every frame skipped and the run ended as `StreamIncomplete`. The field
+  value now starts after the colon, with one leading space removed when
+  present, as the SSE specification says (#1218).
+- **A teamwork proposal prepared through AgentCore keeps the request as
+  typed.** `teamwork_session.prepare` stored a proposal whose request text
+  pointed into the call's input: into the scratch memory the call released
+  on return when the request had quotes, backslashes or line breaks, and into
+  the host's buffer otherwise. The interviewer's packet, the `interview`
+  answer and the approved run then read freed memory. The proposal now keeps
+  its own copy for as long as it lives, so a host may release its input
+  buffer as soon as `prepare` returns (#1228). The ABI is unchanged.
+- **AgentCore: a Session on the Metask sign-in renews its token during a
+  Run.** A Session whose endpoint is the gateway of the stored Metask sign-in
+  and whose credential is that sign-in's access token now does what the CLI
+  does: before each request a token within two minutes of expiry is renewed,
+  and a pre-stream `401` `token_expired` refreshes the sign-in once and
+  replays the request with the new token. Before, a long Run kept sending the
+  token it started with and failed once it expired, and the Host could not
+  replace it, since `set_route` waits for the Run to end. A key the Host
+  passed is never replaced ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **A compaction for a smaller model's window is no longer dropped when the
+  Run that tried it stops.** After `set_model` or `set_route` moves to a model
+  with a smaller window, the next Run compacts with the previous model. The
+  Session dropped that step, and the previous route and credential with it,
+  after every Run, so a Run whose compaction was aborted, refused by the request
+  gate or the durable owner, or ended in an API error left every later Run to
+  compact with the smaller model. The step now stays until a Run's compaction
+  with the previous model compacts, saves too little to apply or is not
+  needed. The CLI, which kept the step even after it had compacted, now drops
+  it at the same point (#1234).
+- **`transcript->delete_session` no longer deletes a saved session another
+  process is running.** It takes the session's Run lease, as a Run does, and
+  refuses with `LOGICAL_SESSION_CONFLICT` (`session_open`) while another
+  Runtime or process holds it, removing nothing. It also moves the session
+  directory aside before removing it, with the transcript lock and the lease
+  held, so a writer waiting on the lock can no longer recreate a truncated
+  session. A delete that cannot move the session aside leaves it whole and
+  listed, with no lease or lock file behind; once it is moved, the session is
+  deleted however deeply it is nested, and anything a failed removal leaves is
+  removed by the next delete in that project
+  ([doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md), #1232).
+- **A key stored from a Global (or international) key page starts on that
+  region's endpoint.** `metacodes login --provider kimi` with the Global page
+  stored the key, but `metacodes --provider kimi` still sent it to
+  `api.moonshot.cn` and the key was refused. When the start uses the stored
+  key and nothing names a channel, the channel of the key page's region on the
+  default channel's wire is used (`global-openai`, `api.moonshot.ai`). The
+  same holds for every provider whose key pages carry a region: `kimi-code`,
+  `minimax`, `qwen` and `zai-coding-plan`. `--channel`, a preset's channel,
+  `--offer`, `--base-url`, `--api-key`, a key on `METACODES_API_KEY_FD` and a
+  key variable still decide, so a key handed on the descriptor is never sent
+  to the stored key's region ([doc/PROVIDERS.md](doc/PROVIDERS.md), #1250).
+- **`--web` and `serve` with `--agent-teams` start the teammates their lead
+  asks for (#1244).** Their sessions opened as team leads with the team
+  tools, but nothing took the lead's spawn requests, so `Task` with a `name`
+  (or `SpawnTeammate`) answered "requested" and the work never ran. The web
+  and daemon drivers now run the step the REPL runs after each lead Run: they
+  open each requested teammate as a Session beside the lead (in its own git
+  worktree under `--teammate-mode process`). A teammate's answer becomes the
+  lead's next turn, and so does a teammate that could not be started.
+  Destroying a session or stopping the server stops its teammates. The
+  teammate launcher (`teammates.zig`) and the transcript reader it uses
+  moved out of `apps/cli/src/repl/` into `apps/cli/src/`, so the web and
+  daemon hosts do not import the REPL.
+- **`zig build agentcore:gate` passes on a machine that has
+  `~/.codex/config.toml`.** The gate's test processes inherited the
+  developer's `HOME`, so a Codex config that trusts a parent of the checkout
+  made the MCP management contract test see its untrusted-project fixture as
+  trusted. Every process the gate runs, its tests, tools, staging scripts
+  (QuickJS included), nested builds and Cargo, now runs in a fresh `HOME` of
+  its own with the XDG directories inside it and `CODEX_HOME` and
+  `METACODES_HOME` unset, Cargo keeps the developer's toolchain even when
+  `HOME`, `CARGO_HOME` and `RUSTUP_HOME` are unset, and a run step in the gate
+  without its own `HOME` fails the gate
+  ([doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md), #1229).
+- **A configured MCP server that announces new tools and never lists them no
+  longer holds up every Run.** After `notifications/tools/list_changed`,
+  AgentCore listed the server's tools again with no deadline, so a server
+  that never answered kept the new generation pending: every later
+  `connect_configured` was refused as busy and every Run that used
+  configured servers waited until it was aborted. The list now has the
+  server's startup timeout (`startup_timeout_ms`, 30 seconds by default),
+  set under the client's request lock as tool calls set theirs. When it runs
+  out, the server keeps its connection and the tools it had, the generation
+  settles, and the next Run is told `'<name>' announced changed tools but
+  did not list them (McpRequestTimeout); its previous tools stay.` The
+  `notifications/cancelled` that stdio and HTTP+SSE servers are then sent
+  for any timed-out or interrupted request has one second of its own, so a
+  server that accepts that POST and never answers it, or a stdio server
+  whose input pipe is full, cannot hold the request past its deadline. A
+  stdio message that a deadline cuts short leaves a partial line in the
+  server's input, so the client is retired instead of writing its next
+  message after it; a re-list whose connection was retired this way does
+  not keep the server's tools, and the next Run is told `'<name>' announced
+  changed tools but did not list them (<error>), and its connection could
+  not be kept; its tools are gone.` On Linux and macOS a stdio write with a
+  deadline no longer blocks past it when the message is larger than the
+  free space in the pipe (#1233).
+- **On Windows, the TinyKG service a TUI session starts keeps running after
+  the TUI exits.** The hand-over runs `metacodes-tui` in a Job Object that
+  kills everything in it when `metacodes` goes away, and services such as
+  `kgd` were started inside that job, so closing one window stopped the
+  service every other window was using. The hand-over job now allows
+  breakaway and long-lived services are started outside the caller's job;
+  where an outer job forbids breakaway the service starts inside it as
+  before. The TUI and the ordinary processes it starts still end with the
+  hand-over (#1241).
+- **An argument the Rust terminal interface does not take no longer ends an
+  interactive session (#1237).** Since 0.17.0 an interactive `metacodes`
+  hands the terminal to `metacodes-tui`, which refused documented flags such
+  as `--harnessmm`, `--rsi`, `--lsp`, `--plugin-dir` or `--verifier` with
+  `error: unknown flag` and exit 2. It now prints one note and hands the
+  session back to the `metacodes` beside it with the same arguments and
+  `METACODES_TUI=zig`, which keeps the built-in interface, so it never hands
+  over again; on Windows it waits for it and exits with its exit code. A bad
+  value for a flag it takes is still refused. `metacodes --help` and
+  doc/API.md now list `--zig-tui` and `METACODES_TUI=zig`.
+- **The hand-over to `metacodes-tui` keeps `--resume` prefixes, keys on
+  `METACODES_API_KEY_FD` and the Windows code page (#1242).** `metacodes-tui
+  --resume <prefix>` now resolves the prefix to the stored session the way
+  `metacodes --resume` does, instead of failing the start with exit 2. A key
+  passed on `METACODES_API_KEY_FD` keeps the built-in interface, which reads
+  it, where the descriptor was closed by the hand-over and the key ignored.
+  On Windows `metacodes` gives the console its code page back before it
+  hands over, so the code page the user had (936, say) is the one left after
+  the session instead of UTF-8.
+- **A configured MCP server that changes its tools at every Run no longer
+  grows AgentCore's memory with each change.** Every re-list after
+  `notifications/tools/list_changed` kept the previous connection, with its
+  whole tool registry, alive for as long as the newest one, so a long-lived
+  Host held one registry per change. A re-listed connection now shares only
+  the server's client with the one it replaces, and each registry is freed
+  with the last generation that uses it. The old tools still answer until
+  the new list is published (#1236).
 
 ## 0.17.0 — 2026-12-07
 
