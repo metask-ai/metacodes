@@ -81,15 +81,20 @@ fn agent_tree_follows_the_zig_layout() {
         ]
     );
     tick(&mut d, Duration::from_secs(3));
-    assert_eq!(
-        activity(&d).last().unwrap(),
-        "     (ctrl+b to run in background)"
-    );
     d.state.in_tmux = true;
-    assert_eq!(
-        activity(&d).last().unwrap(),
-        "     (ctrl+b ctrl+b to run in background)"
+    assert!(
+        activity(&d).iter().all(|line| !line.contains("ctrl+b")),
+        "{:?}",
+        activity(&d)
     );
+}
+
+#[test]
+fn the_shortcut_sheet_does_not_offer_ctrl_b_which_has_no_handler() {
+    for line in metacodes_tui::view::SHORTCUTS {
+        assert!(!line.contains("ctrl + b"), "{line}");
+        assert!(!line.contains("background"), "{line}");
+    }
 }
 
 #[test]

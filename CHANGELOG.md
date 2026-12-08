@@ -80,6 +80,13 @@ status, compatibility boundaries, and entry points are defined by
   `/recap`, `/tools` and `/models` are left out of the `/` menu, `/help` and the footer hint; typed, `/btw` and `/recap` say they
   are not available in this interface yet and that `METACODES_TUI=zig` has
   them (#1299).
+- **The default (Rust) terminal interface runs with the REPL's protections
+  again.** Since 0.17.0 it did not turn on the stall gate, project rules or
+  the durable run journal, so a Run that kept making no progress was not
+  stopped, a project's rule bundle was not enforced and a Run left over after
+  a crash was not closed or reported; it now sends them as the Zig interface
+  does. It also no longer advertises Ctrl+B to run in the background, which it
+  does not support yet.
 
 - **Windows: the default interface starts again on installs whose
   `etc/metacodes/install.json` has a relative `state_root`** (as

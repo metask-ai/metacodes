@@ -1,5 +1,6 @@
 pub mod event;
 pub mod fake;
+pub mod protections;
 #[cfg(feature = "kernel")]
 pub mod real;
 

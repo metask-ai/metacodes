@@ -1387,11 +1387,7 @@ fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
                 end.turns, end.tool_calls
             ),
         )),
-        StopReason::ToolLoop => Some((
-            CellKind::Warning,
-            "Stopped: repeated tool failures (see above). Fix the cause, then type your next step."
-                .to_string(),
-        )),
+        StopReason::ToolLoop => Some((CellKind::Warning, TOOL_LOOP_STOPPED.to_string())),
         StopReason::ApiError => {
             let next = api_error_next(state);
             Some((
@@ -1424,6 +1420,8 @@ fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
         }
     }
 }
+
+pub const TOOL_LOOP_STOPPED: &str = "Stopped: the last tool rounds kept failing or brought back nothing new (see above).\nChange direction or give it a new lead, then type your next step.";
 
 pub const INTERRUPTED: &str = "  ⎿  Interrupted · What should metacodes do instead?";
 

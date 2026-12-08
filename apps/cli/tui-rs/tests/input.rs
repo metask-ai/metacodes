@@ -349,17 +349,12 @@ fn question_mark_on_an_empty_prompt_toggles_the_shortcut_panel_in_the_footer() {
     assert_eq!(
         panel[5],
         format!(
-            "  {:<31}ctrl + b to run a reply in background",
+            "  {:<31}pgup / pgdn, home / end in lists",
             "ctrl + o to choose a model"
         )
     );
-    assert_eq!(
-        panel[6],
-        format!(
-            "  {:<31}pgup / pgdn, home / end in lists",
-            "ctrl + t to toggle tasks"
-        )
-    );
+    assert_eq!(panel[6], "  ctrl + t to toggle tasks".to_string());
+    assert!(rows.iter().all(|row| !row.contains("ctrl + b")));
     d.event(key(KeyCode::Esc));
     assert!(!d.state.help_open);
     assert!(d.state.composer.is_empty());
@@ -379,9 +374,10 @@ fn question_mark_on_an_empty_prompt_toggles_the_shortcut_panel_in_the_footer() {
 fn shortcut_grid_uses_three_columns_when_wide_enough() {
     use metacodes_tui::view::shortcut_columns;
     assert_eq!(shortcut_columns(80), 2);
-    assert_eq!(shortcut_columns(98), 3);
-    assert_eq!(shortcut_columns(97), 2);
-    assert_eq!(shortcut_columns(69), 1);
+    assert_eq!(shortcut_columns(93), 3);
+    assert_eq!(shortcut_columns(92), 2);
+    assert_eq!(shortcut_columns(65), 2);
+    assert_eq!(shortcut_columns(64), 1);
 }
 
 #[test]
