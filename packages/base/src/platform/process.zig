@@ -562,9 +562,7 @@ pub const PipeChild = struct {
             win.CloseHandle(self.proc);
         } else {
             _ = std.c.kill(-self.proc, std.c.SIG.TERM);
-            const req = std.c.timespec{ .sec = 0, .nsec = 200 * std.time.ns_per_ms };
-            var rem: std.c.timespec = undefined;
-            _ = std.c.nanosleep(&req, &rem);
+            psync.sleepMs(PIPE_TERMINATE_GRACE_MS);
             _ = std.c.kill(-self.proc, std.c.SIG.KILL);
             _ = waitpidRetry(self.proc);
         }
@@ -1084,6 +1082,8 @@ fn reapPid(h: if (is_windows) win.HANDLE else std.c.pid_t) ReapStatus {
 }
 
 pub const KILL_GRACE_MS: u64 = 200;
+const PIPE_TERMINATE_GRACE_MS: u64 = 200;
+const GROUP_KILL_GRACE_MS: u64 = 50;
 
 /// 杀子进程树 = terminate → KILL_GRACE_MS → forceKill。POSIX killpg（-pid=杀整组，因
 /// spawnToFiles 已 setpgid(pid,pid) 使 pgid==pid）；不在这里收尸，未收尸的 leader 让 pgid 不被复用。
@@ -1091,11 +1091,7 @@ pub const KILL_GRACE_MS: u64 = 200;
 /// 打开的文件不会撞上共享冲突。之后须 reapBlocking 收尸。
 pub fn killJob(h: ProcHandle) void {
     terminate(h);
-    if (!is_windows) {
-        const req = std.c.timespec{ .sec = 0, .nsec = @intCast(KILL_GRACE_MS * std.time.ns_per_ms) };
-        var rem: std.c.timespec = undefined;
-        _ = std.c.nanosleep(&req, &rem);
-    }
+    if (!is_windows) psync.sleepMs(KILL_GRACE_MS);
     forceKill(h);
 }
 
@@ -1176,9 +1172,7 @@ fn posixExitCode(status: c_int) i32 {
 
 fn killGroupPosix(pgid: std.c.pid_t) void {
     _ = std.c.kill(-pgid, std.c.SIG.TERM);
-    const req = std.c.timespec{ .sec = 0, .nsec = 50_000_000 };
-    var rem: std.c.timespec = undefined;
-    _ = std.c.nanosleep(&req, &rem);
+    psync.sleepMs(GROUP_KILL_GRACE_MS);
     _ = std.c.kill(-pgid, std.c.SIG.KILL);
 }
 
@@ -3115,6 +3109,73 @@ test "PipeChild.terminate kills TERM-ignoring descendants after the leader exits
     var status: c_int = 0;
     try std.testing.expectEqual(@as(std.c.pid_t, -1), std.c.waitpid(child.proc, &status, 1));
     try std.testing.expect(std.c.errno(-1) == .CHILD);
+}
+
+fn readPipeChildExactly(child: *const PipeChild, out: []u8) !void {
+    var total: usize = 0;
+    while (total < out.len) {
+        try std.testing.expect(child.pollReadable(2000));
+        const n = child.read(out[total..]);
+        try std.testing.expect(n > 0);
+        total += @intCast(n);
+    }
+}
+
+test "PipeChild.terminate: signals without SA_RESTART do not cut the TERM grace short" {
+    if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    var child = try spawnPipes(&.{ "/bin/sh", "-c", "trap '' TERM; printf ready; sleep 10", null }, true, null);
+    defer child.closeStdout();
+    defer child.closeStdin();
+    var terminated = false;
+    defer if (!terminated) child.terminate();
+    var ready: [5]u8 = undefined;
+    try readPipeChildExactly(&child, &ready);
+    try std.testing.expectEqualStrings("ready", &ready);
+    var storm = SignalStorm{ .target = std.c.pthread_self() };
+    try storm.start();
+    const began = nowMs();
+    child.terminate();
+    const elapsed = nowMs() - began;
+    storm.finish();
+    terminated = true;
+    try std.testing.expect(storm.sent >= 5);
+    try std.testing.expect(elapsed >= PIPE_TERMINATE_GRACE_MS - 1);
+}
+
+test "PipeChild.killGroup: signals without SA_RESTART do not cut the TERM grace short" {
+    if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    var child = try spawnPipes(&.{ "/bin/sh", "-c", "trap '' TERM; printf ready; sleep 10", null }, true, null);
+    defer child.closeStdout();
+    defer child.closeStdin();
+    var ready: [5]u8 = undefined;
+    try readPipeChildExactly(&child, &ready);
+    var storm = SignalStorm{ .target = std.c.pthread_self() };
+    try storm.start();
+    const began = nowMs();
+    child.killGroup();
+    const elapsed = nowMs() - began;
+    storm.finish();
+    const deadline = nowMs() + 2000;
+    while (child.tryWait() == .running and nowMs() < deadline) psync.sleepMs(5);
+    try std.testing.expect(storm.sent >= 1);
+    try std.testing.expect(elapsed >= GROUP_KILL_GRACE_MS - 1);
+}
+
+test "killJob: signals without SA_RESTART do not cut the TERM grace short" {
+    if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    const devnull = std.c.open("/dev/null", .{ .ACCMODE = .WRONLY });
+    try std.testing.expect(devnull >= 0);
+    defer _ = std.c.close(devnull);
+    const proc = try spawnToFiles(&.{ "/bin/sh", "-c", "trap '' TERM; sleep 10", null }, devnull, devnull, null);
+    var storm = SignalStorm{ .target = std.c.pthread_self() };
+    try storm.start();
+    const began = nowMs();
+    killJob(proc);
+    const elapsed = nowMs() - began;
+    storm.finish();
+    reapBlocking(proc);
+    try std.testing.expect(storm.sent >= 5);
+    try std.testing.expect(elapsed >= KILL_GRACE_MS - 1);
 }
 
 test "openPipeCloexec marks both ends close-on-exec" {
