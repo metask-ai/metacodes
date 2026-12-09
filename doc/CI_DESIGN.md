@@ -26,12 +26,19 @@ conditions, never by skipping a job, for two reasons:
 
 `.github/workflows/tui-rs.yml` (`TUI (Rust)`) is the one pull request
 workflow with a `paths` filter, and it may keep it only because it is not
-required. It runs when a pull request touches `apps/cli/tui-rs/**`,
-`apps/cli/src/tui_handoff.zig`, `sdk/rust/**` or the workflow itself, and on
-a manual dispatch; each job of its platform matrix builds the AgentCore
-bundle the `kernel` feature links, then runs `cargo fmt --check`, `cargo
-clippy` and `cargo test` in `apps/cli/tui-rs`, without and with that
-feature. No job of `ci.yml` builds or runs the Rust TUI: the TTY shards drive
+required. It runs on changes to `apps/cli/tui-rs/**`, the CLI handoff,
+the version and terminal fixtures the tests read,
+or the workflow itself. It also supports manual dispatch. Linux and macOS
+fetch the released AgentCore archive pinned for their target under
+`apps/cli/tui-rs/agentcore-lock/`. The lock verifies the archive SHA-256
+and ABI revision. The `kernel` feature compiles the bindings in that
+archive and links its static library. To upgrade, regenerate both entries
+with `python3 scripts/agentcore_release.py lock --version VERSION --target TARGET`
+and set the bundle reader checkout in `tui-rs.yml` to that release's commit.
+The reader and release ledger then come from the pinned revision on every PR.
+Both platforms run format, Clippy and tests, including Clippy and tests with
+the `kernel` feature. Windows runs its native Clippy and test selection.
+No job of `ci.yml` builds or runs the Rust TUI: the TTY shards drive
 `metacodes-debug` with no `metacodes-tui` beside it, and the release leg
 stages none. Requiring `TUI (Rust)`, or moving its jobs into `ci.yml` as a
 leg `ci_scope.py` selects, is a maintainer decision (#1239); a required one

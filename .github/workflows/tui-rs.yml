@@ -5,7 +5,10 @@ on:
     paths:
       - "apps/cli/tui-rs/**"
       - "apps/cli/src/tui_handoff.zig"
-      - "sdk/rust/**"
+      - "apps/cli/src/repl/tui/char_width.zig"
+      - "packages/base/src/version.zig"
+      - "tests/tty/screen.py"
+      - "tests/tty/terminal_width.py"
       - ".github/workflows/tui-rs.yml"
   workflow_dispatch:
 
@@ -39,20 +42,27 @@ jobs:
       CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+      - name: Check out the bundle reader and release ledger
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          version: 0.16.0
-          use-cache: false
+          ref: 99261fe972685fdf457945220fedf1010412cfe0
+          path: .bundle-tools
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/
+            /sdk/agentcore-releases.json
       - name: Rust toolchain
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
           rustup default "$RUST_TOOLCHAIN"
           rustc --version
-      - name: Build the AgentCore bundle the kernel feature links
+      - name: Fetch the locked AgentCore bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ matrix.target }}
         run: |
-          zig build agentcore:archive -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/sdk" -Dagentcore-archive-dir="$RUNNER_TEMP/dist"
-          bundle=$(find "$RUNNER_TEMP/sdk/agentcore" -mindepth 1 -maxdepth 1 -type d | head -n 1)
-          test -n "$bundle"
+          bundle=$(python3 .bundle-tools/scripts/agentcore_release.py fetch-bundle --lock "apps/cli/tui-rs/agentcore-lock/$TARGET.json" --out "$RUNNER_TEMP/sdk")
           echo "METASK_AGENTCORE_BUNDLE_DIR=$bundle" >> "$GITHUB_ENV"
       - name: Format
         working-directory: apps/cli/tui-rs
