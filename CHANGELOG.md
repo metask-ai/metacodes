@@ -12,16 +12,6 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
-- tui-rs: the default interface draws in colour on Windows. It took its
-  colour depth only from `TERM` and `COLORTERM`, which Windows consoles do
-  not set, so every Windows user got the monochrome interface. When neither
-  names a depth and the console has virtual terminal processing on, Windows
-  Terminal (`WT_SESSION`) and the VS Code terminal (`TERM_PROGRAM=vscode`)
-  get 24-bit colour, ConEmu (`ConEmuANSI=ON`) 256 colours, conhost on
-  Windows 10 1703 (build 15063) or later 24-bit colour and an older conhost
-  16 colours. A console without virtual terminal processing stays
-  monochrome. `FORCE_COLOR`, `NO_COLOR`, `TERM=dumb` and an explicit
-  `TERM`/`COLORTERM` still decide first.
 - tui-rs: on Windows, keys that were already waiting in the console when
   `metacodes` started no longer end the startup splash on its first frame.
   On unix the startup probe reads them before the splash and the composer
