@@ -2,6 +2,7 @@ const std = @import("std");
 const wire = @import("metask_agentcore_types");
 const auth = @import("auth.zig");
 const provider = @import("provider.zig");
+const host_path = @import("host_path.zig");
 const agent_session = @import("metacodes-session").core.agent_session;
 const types = @import("metacodes-ai").types;
 const custom_admin = @import("metacodes-ai").provider.custom_admin;
@@ -113,7 +114,8 @@ pub fn setAdditionalDirectories(session: *AgentSession, request_json: []const u8
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const request = try provider.parse(DirectoriesRequest, arena_state.allocator(), request_json, failure);
-    session.setAdditionalDirectories(request.directories) catch |err| return switch (err) {
+    const directories = try host_path.allFromJson(arena_state.allocator(), failure, "directories", request.directories);
+    session.setAdditionalDirectories(directories) catch |err| return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
         error.SessionBusy => auth.refuse(failure, wire.STATUS_BUSY, "additional directories change only while the session is idle"),
         error.InvalidSessionState => auth.refuse(failure, wire.STATUS_INVALID_STATE, "the session can no longer be used"),

@@ -905,6 +905,91 @@ fn stripWin32ExtendedPrefix(final: []u16) []u16 {
     return final[ext.len..];
 }
 
+pub const Win32VerbatimForm = enum { not_verbatim, drive, unc, unsupported };
+
+pub const win32_max_plain_path_units = 259;
+
+const verbatim_prefix = "\\\\?\\";
+const verbatim_unc_marker = "UNC\\";
+const verbatim_unc_plain_start = verbatim_prefix.len + verbatim_unc_marker.len - 2;
+
+pub fn win32VerbatimForm(path: []const u8) Win32VerbatimForm {
+    if (!std.mem.startsWith(u8, path, verbatim_prefix)) return .not_verbatim;
+    const rest = path[verbatim_prefix.len..];
+    if (rest.len >= 3 and std.ascii.isAlphabetic(rest[0]) and rest[1] == ':' and rest[2] == '\\') {
+        if (!plainComponents(rest[3..], 0) or !withinPlainLimit(rest)) return .unsupported;
+        return .drive;
+    }
+    if (rest.len >= verbatim_unc_marker.len and std.ascii.eqlIgnoreCase(rest[0..verbatim_unc_marker.len], verbatim_unc_marker)) {
+        const tail = rest[verbatim_unc_marker.len..];
+        if (std.mem.eql(u8, tail, "?") or std.mem.startsWith(u8, tail, "?\\")) return .unsupported;
+        if (!plainComponents(tail, 2) or !withinPlainLimit(path[verbatim_unc_plain_start..])) return .unsupported;
+        return .unc;
+    }
+    return .unsupported;
+}
+
+fn withinPlainLimit(plain: []const u8) bool {
+    const units = std.unicode.calcUtf16LeLen(plain) catch return false;
+    return units <= win32_max_plain_path_units;
+}
+
+pub fn stripWin32Verbatim(path: []u8) error{UnsupportedVerbatimPath}![]u8 {
+    return switch (win32VerbatimForm(path)) {
+        .not_verbatim => path,
+        .drive => path[verbatim_prefix.len..],
+        .unc => {
+            path[verbatim_unc_plain_start] = '\\';
+            return path[verbatim_unc_plain_start..];
+        },
+        .unsupported => error.UnsupportedVerbatimPath,
+    };
+}
+
+pub fn plainWin32Path(allocator: std.mem.Allocator, path: []const u8) error{ OutOfMemory, UnsupportedVerbatimPath }![]u8 {
+    return switch (win32VerbatimForm(path)) {
+        .not_verbatim => allocator.dupe(u8, path),
+        .drive => allocator.dupe(u8, path[verbatim_prefix.len..]),
+        .unc => std.mem.concat(allocator, u8, &.{ "\\\\", path[verbatim_prefix.len + verbatim_unc_marker.len ..] }),
+        .unsupported => error.UnsupportedVerbatimPath,
+    };
+}
+
+fn plainComponents(tail: []const u8, min_count: usize) bool {
+    if (tail.len == 0) return min_count == 0;
+    var count: usize = 0;
+    var components = std.mem.splitScalar(u8, tail, '\\');
+    while (components.next()) |component| {
+        if (component.len == 0 and components.peek() == null and count > 0) break;
+        if (!plainComponent(component)) return false;
+        count += 1;
+    }
+    return count >= min_count;
+}
+
+fn plainComponent(component: []const u8) bool {
+    if (component.len == 0) return false;
+    const last = component[component.len - 1];
+    if (last == '.' or last == ' ') return false;
+    if (std.mem.indexOfScalar(u8, component, '/') != null) return false;
+    return !isWin32ReservedName(component);
+}
+
+const reserved_device_names = [_][]const u8{ "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$" };
+const reserved_numbered_devices = [_][]const u8{ "COM", "LPT" };
+const reserved_device_suffixes = [_][]const u8{ "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "\u{B9}", "\u{B2}", "\u{B3}" };
+
+fn isWin32ReservedName(component: []const u8) bool {
+    const stem_end = std.mem.indexOfAny(u8, component, ".:") orelse component.len;
+    const stem = std.mem.trimEnd(u8, component[0..stem_end], " ");
+    for (reserved_device_names) |name| if (std.ascii.eqlIgnoreCase(stem, name)) return true;
+    for (reserved_numbered_devices) |device| {
+        if (stem.len <= device.len or !std.ascii.eqlIgnoreCase(stem[0..device.len], device)) continue;
+        for (reserved_device_suffixes) |suffix| if (std.mem.eql(u8, stem[device.len..], suffix)) return true;
+    }
+    return false;
+}
+
 extern "kernel32" fn CreateFileW(
     lpFileName: [*:0]const u16,
     dwDesiredAccess: u32,
@@ -1771,6 +1856,135 @@ test "open with NOFOLLOW refuses a symlink and reports ELOOP, not a stale errno"
     const fd = open(link.ptr, .{ .ACCMODE = .RDONLY }, 0);
     try std.testing.expect(fd >= 0);
     close(fd);
+}
+
+test "plainWin32Path gives a verbatim drive or UNC path its plain spelling on every platform" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "\\\\?\\C:\\Users\\me\\state", "C:\\Users\\me\\state" },
+        .{ "\\\\?\\c:\\", "c:\\" },
+        .{ "\\\\?\\D:\\work\\", "D:\\work\\" },
+        .{ "\\\\?\\C:\\用户\\状态", "C:\\用户\\状态" },
+        .{ "\\\\?\\UNC\\srv\\share\\dir", "\\\\srv\\share\\dir" },
+        .{ "\\\\?\\unc\\srv\\share", "\\\\srv\\share" },
+        .{ "C:\\Users\\me", "C:\\Users\\me" },
+        .{ "\\\\srv\\share\\x", "\\\\srv\\share\\x" },
+        .{ "\\\\.\\C:\\x", "\\\\.\\C:\\x" },
+        .{ "//?/C:/x", "//?/C:/x" },
+        .{ "/home/me/state", "/home/me/state" },
+        .{ "relative\\dir", "relative\\dir" },
+        .{ "", "" },
+    };
+    for (cases) |case| {
+        const plain = try plainWin32Path(a, case[0]);
+        defer a.free(plain);
+        try std.testing.expectEqualStrings(case[1], plain);
+    }
+}
+
+test "plainWin32Path refuses a verbatim path whose plain spelling would name another path or none" {
+    const refused = [_][]const u8{
+        "\\\\?\\Volume{0b3d8a4e-0000-0000-0000-100000000000}\\state",
+        "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\state",
+        "\\\\?\\pipe\\name",
+        "\\\\?\\C:",
+        "\\\\?\\C:state",
+        "\\\\?\\",
+        "\\\\?\\UNC\\srv",
+        "\\\\?\\UNC\\srv\\",
+        "\\\\?\\UNC\\\\share",
+        "\\\\?\\UNC\\?\\share",
+        "\\\\?\\C:\\a\\..\\b",
+        "\\\\?\\C:\\a\\.\\b",
+        "\\\\?\\C:\\name.",
+        "\\\\?\\C:\\name \\b",
+        "\\\\?\\C:\\a\\\\b",
+        "\\\\?\\C:\\\\a",
+        "\\\\?\\C:\\a/b",
+    };
+    for (refused) |path| {
+        try std.testing.expectEqual(Win32VerbatimForm.unsupported, win32VerbatimForm(path));
+        try std.testing.expectError(error.UnsupportedVerbatimPath, plainWin32Path(std.testing.allocator, path));
+    }
+}
+
+test "stripWin32Verbatim rewrites a UTF-8 verbatim path in place and refuses an unsupported one" {
+    var drive = "\\\\?\\C:\\x\\y".*;
+    try std.testing.expectEqualStrings("C:\\x\\y", try stripWin32Verbatim(&drive));
+    var unc = "\\\\?\\UNC\\srv\\share\\x".*;
+    try std.testing.expectEqualStrings("\\\\srv\\share\\x", try stripWin32Verbatim(&unc));
+    var plain = "C:\\x".*;
+    try std.testing.expectEqualStrings("C:\\x", try stripWin32Verbatim(&plain));
+    var volume = "\\\\?\\Volume{1}\\x".*;
+    try std.testing.expectError(error.UnsupportedVerbatimPath, stripWin32Verbatim(&volume));
+    try std.testing.expectEqualStrings("\\\\?\\Volume{1}\\x", &volume);
+}
+
+test "plainWin32Path refuses a component Windows reads as a DOS device in any spelling" {
+    const refused = [_][]const u8{
+        "\\\\?\\C:\\NUL",
+        "\\\\?\\C:\\nul.txt",
+        "\\\\?\\C:\\state\\Con",
+        "\\\\?\\C:\\prn.log\\x",
+        "\\\\?\\C:\\aux.tar.gz",
+        "\\\\?\\C:\\NUL .txt",
+        "\\\\?\\C:\\CONIN$",
+        "\\\\?\\C:\\conout$.x",
+        "\\\\?\\C:\\nul:stream",
+        "\\\\?\\C:\\COM1",
+        "\\\\?\\C:\\com9.txt",
+        "\\\\?\\C:\\COM0",
+        "\\\\?\\C:\\Lpt5",
+        "\\\\?\\C:\\LPT0.dat",
+        "\\\\?\\C:\\COM\u{B9}",
+        "\\\\?\\C:\\lpt\u{B2}.txt",
+        "\\\\?\\C:\\COM\u{B3}",
+        "\\\\?\\UNC\\NUL\\share",
+        "\\\\?\\UNC\\srv\\aux",
+    };
+    for (refused) |path| {
+        try std.testing.expectEqual(Win32VerbatimForm.unsupported, win32VerbatimForm(path));
+        try std.testing.expectError(error.UnsupportedVerbatimPath, plainWin32Path(std.testing.allocator, path));
+    }
+    const kept = [_][]const u8{ "\\\\?\\C:\\NULL", "\\\\?\\C:\\console", "\\\\?\\C:\\COM10", "\\\\?\\C:\\LPT", "\\\\?\\C:\\xnul.txt", "\\\\?\\C:\\COM\u{B4}", "\\\\?\\C:\\.nul" };
+    for (kept) |path| try std.testing.expectEqual(Win32VerbatimForm.drive, win32VerbatimForm(path));
+}
+
+test "plainWin32Path refuses a verbatim path whose plain spelling exceeds MAX_PATH" {
+    const a = std.testing.allocator;
+    const fits = try std.mem.concat(a, u8, &.{ "\\\\?\\C:\\", "a" ** (win32_max_plain_path_units - 3) });
+    defer a.free(fits);
+    const plain = try plainWin32Path(a, fits);
+    defer a.free(plain);
+    try std.testing.expectEqual(win32_max_plain_path_units, plain.len);
+    const long = try std.mem.concat(a, u8, &.{ "\\\\?\\C:\\", "a" ** (win32_max_plain_path_units - 2) });
+    defer a.free(long);
+    try std.testing.expectError(error.UnsupportedVerbatimPath, plainWin32Path(a, long));
+    const long_unc = try std.mem.concat(a, u8, &.{ "\\\\?\\UNC\\srv\\share\\", "b" ** (win32_max_plain_path_units - 11) });
+    defer a.free(long_unc);
+    try std.testing.expectError(error.UnsupportedVerbatimPath, plainWin32Path(a, long_unc));
+    const wide = try std.mem.concat(a, u8, &.{ "\\\\?\\C:\\", "用" ** 200 });
+    defer a.free(wide);
+    const wide_plain = try plainWin32Path(a, wide);
+    defer a.free(wide_plain);
+    try std.testing.expectEqual(@as(usize, 3 + 200 * 3), wide_plain.len);
+}
+
+test "finalPath's prefix strip keeps its old behavior for every verbatim form" {
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "\\\\?\\C:\\x\\y", "C:\\x\\y" },
+        .{ "\\\\?\\UNC\\srv\\share\\x", "\\\\srv\\share\\x" },
+        .{ "\\\\?\\Volume{0b3d8a4e-0000-0000-0000-100000000000}\\state", "Volume{0b3d8a4e-0000-0000-0000-100000000000}\\state" },
+        .{ "\\\\?\\C:\\NUL", "C:\\NUL" },
+        .{ "C:\\x", "C:\\x" },
+    };
+    for (cases) |case| {
+        var wide: [128]u16 = undefined;
+        const len = try std.unicode.utf8ToUtf16Le(&wide, case[0]);
+        var expected: [128]u16 = undefined;
+        const expected_len = try std.unicode.utf8ToUtf16Le(&expected, case[1]);
+        try std.testing.expectEqualSlices(u16, expected[0..expected_len], stripWin32ExtendedPrefix(wide[0..len]));
+    }
 }
 
 test "finalPath follows a symlink to the physical path" {
