@@ -129,9 +129,15 @@ pub fn outOfMemory(failure: *Failure) Error {
 }
 
 pub fn resolvedRoot(failure: *Failure) Error![]const u8 {
-    const resolved = state_root.resolve() catch
-        return refuse(failure, wire.STATUS_INVALID_STATE, "no state root: pass RuntimeSettingsV1.state_dir or set METACODES_HOME");
+    const resolved = state_root.resolve() catch |err| return refuse(failure, wire.STATUS_INVALID_STATE, stateRootRefusal(err));
     return resolved.path;
+}
+
+pub fn stateRootRefusal(err: state_root.Error) []const u8 {
+    return switch (err) {
+        error.StateRootVerbatimUnsupported => @import("host_path.zig").refusal("the state root (METACODES_HOME)"),
+        else => "no state root: pass RuntimeSettingsV1.state_dir or set METACODES_HOME",
+    };
 }
 
 pub fn parseRequest(comptime T: type, arena: std.mem.Allocator, bytes: []const u8, failure: *Failure) Error!T {
