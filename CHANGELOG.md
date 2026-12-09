@@ -12,6 +12,46 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **Windows: the mouse wheel scrolls the conversation in the default
+  interface, a drag copies and a right-click pastes.** `metacodes-tui` draws
+  on the alternate screen, where the terminal keeps no scrollback, and it
+  left the mouse off on Windows, so earlier conversation could be reached
+  only with PageUp. While it owns the console it now turns the console's
+  mouse input on (`ENABLE_MOUSE_INPUT`) and QuickEdit off
+  (`ENABLE_QUICK_EDIT_MODE`), and it puts the input mode back as it was when
+  it lends the console to an editor and when it ends, however it ends. The
+  wheel scrolls the conversation a line per notch. Releasing a left-button
+  drag copies the text under it, in a local session to the Windows clipboard
+  too. A right-click now reaches metacodes instead of the console, so in a
+  local session a right-click outside a drag pastes the Windows clipboard's
+  text into the prompt as one paste, line breaks included; over SSH it
+  pastes nothing. To select with the terminal, hold Shift while dragging in
+  Windows Terminal, or use Edit › Mark in the classic console window, whose
+  QuickEdit selection is off while metacodes runs. With `"mouse": false` in
+  `config.json` or `METACODES_NO_MOUSE` the console keeps its input mode and
+  the wheel does not scroll the conversation
+  ([doc/TERMINAL_SETUP.md](doc/TERMINAL_SETUP.md#the-default-interface),
+  #1352).
+- **Windows: both interfaces draw in colour.** The default interface
+  (`metacodes-tui`) and the built-in one (`--zig-tui`) took their colour
+  depth only from `TERM` and `COLORTERM`, which Windows consoles do not set,
+  so every Windows user got an interface without colour. When neither names
+  a depth and the console has virtual terminal processing on (the built-in
+  interface turns it on at start), Windows Terminal (`WT_SESSION`) and the
+  VS Code terminal (`TERM_PROGRAM=vscode`) get 24-bit colour, ConEmu
+  (`ConEmuANSI=ON`) 256 colours, conhost on Windows 10 1703 (build 15063) or
+  later 24-bit colour and an older conhost 16 colours. A console without
+  virtual terminal processing stays without colour. `FORCE_COLOR`,
+  `NO_COLOR`, `TERM=dumb` and an explicit `TERM`/`COLORTERM` still decide
+  first (#1329, #1351).
+- **The Rust TUI lays the screen out again after a Windows console resize.**
+  The console never reported the new size, so a narrower window cut off the
+  right side of the banner and, when it was also shorter, the input box; in
+  Windows Terminal the banner stayed cut after the window was widened again.
+  The TUI now asks the console for window-size events, takes the size from
+  the visible window rather than from the screen buffer the event reports,
+  and checks the terminal size on every pass of its loop, so a size change
+  that brings no event is laid out within half a second (#1283, #1322).
 - tui-rs: on Windows, keys that were already waiting in the console when
   `metacodes` started no longer end the startup splash on its first frame.
   On unix the startup probe reads them before the splash and the composer
@@ -23,6 +63,19 @@ status, compatibility boundaries, and entry points are defined by
   ended (`splash outcome=completed|skipped_by_key|stopped|resized` with the
   frame count, the time, the number of keys already queued and the key that
   skipped it) or why it did not play (`splash skipped reason=...`) (#1277).
+- **Windows Bash output in the ANSI or OEM code page reaches the model as
+  text.** Output from `cmd` and native Windows tools in a code page such as
+  936 (GBK) was not valid UTF-8, so the model got it as base64 and it was
+  budgeted and stored as binary. Completed results, the auto-background
+  snapshot and `BashOutput` now decode it with `MultiByteToWideChar`, trying
+  the ANSI code page first and the OEM code page second, and
+  `<channel>_source_encoding` names the code page. A character split at the
+  end of a read is left for the next read while the job can still print, and
+  a `BashOutput` page whose `max_bytes` is smaller than one character still
+  returns that character.
+  Binary output and output no code page decodes stay base64 with their
+  original bytes; valid UTF-8 and other platforms are unchanged
+  ([doc/API.md](doc/API.md), #1292, #1338).
 - **AgentCore and `--state-dir` take a Windows verbatim path under its plain
   spelling.** A Host could pass `\\?\C:\work` or
   `\\?\UNC\srv\share\work`, as `realpath` and
@@ -40,6 +93,264 @@ status, compatibility boundaries, and entry points are defined by
   `CON` or `COM1.txt`, or a plain spelling longer than `MAX_PATH`. The CLI
   reports such a root as `StateRootVerbatimUnsupported` (#1273,
   [doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md#host-paths-in-windows-verbatim-form)).
+- **The model picker no longer offers built-in Claude models to a Metask
+  sign-in while the gateway's list loads.** In every new `metacodes-tui`
+  process, `/model` first showed the six Claude models the Metask profile
+  carries for its API-key route and replaced them moments later with the
+  gateway's list, so a model the gateway does not offer could be picked.
+  With a Metask sign-in stored, the picker now lists Metask's models only as
+  the gateway listed them in this run. Until it answers, the picker says
+  `loading models…`, or lists the other providers under a line saying Metask
+  is being asked; a gateway that does not answer is shown with its reason,
+  and `Ctrl+R` asks again. The built-in models are listed only when Metask
+  also has an API key; API-key routes and OpenRouter are unchanged
+  ([doc/API.md](doc/API.md), #1353).
+- **Shift+Enter inserts a newline in `metacodes-tui` inside tmux, and in an
+  xterm that answers the keyboard-protocol query.** The default interface
+  now turns on xterm modifyOtherKeys (`ESC [>4;2m`) together with the Kitty
+  keyboard protocol, where the built-in interface does, and turns it off
+  again on exit, on a signal and after a panic;
+  `METACODES_NO_KEYBOARD_ENHANCEMENT` keeps both off. It also reads the
+  `ESC [27;<modifiers>;<key>~` form those keys then arrive in, which the
+  terminal library dropped: tmux with `extended-keys on` and its default key
+  format, and xterm with modifyOtherKeys on, sent Shift+Enter that way and
+  it was lost. A stock xterm that does not answer the query at startup is
+  asked for neither protocol, so Shift+Enter still submits there: end the
+  line with `\` and press Enter. The library is now a patched copy of
+  crossterm 0.29.0 (`apps/cli/tui-rs/THIRD_PARTY.md`). `/doctor` says
+  `on (Kitty protocol, modifyOtherKeys)`
+  ([doc/TERMINAL_SETUP.md](doc/TERMINAL_SETUP.md#other-terminals), #1302,
+  #1334).
+- **The default interface's footer says when an MCP server failed.**
+  `metacodes-tui` showed MCP servers only in the spinner of a turn that
+  waited for them, so a server that failed or needed a login went unnoticed.
+  Its footer now reads `connecting to MCP servers (n/total)` while they
+  connect and then, like the built-in interface, `1 MCP server failed · /mcp`
+  or `1 MCP server needs auth · /mcp` until `/mcp` or the next turn;
+  `/mcp reconnect` shows the outcome again
+  ([doc/SKILLS_AND_MCP.md](doc/SKILLS_AND_MCP.md), #1302, #1330).
+- **Up and Down move through a wrapped line before they recall history.**
+  In `metacodes-tui` a draft longer than the prompt is wide wraps onto
+  several rows; Up and Down now move between those rows and recall history
+  only from the first or last row, as they already did across lines ended by
+  a newline. Rows of double-width characters (Chinese, Japanese, Korean)
+  move by display column too, and a full row no longer traps the cursor
+  (#1302, #1330).
+- **Shift+Tab while the kernel is busy is kept for the end of the turn.**
+  When the session could not change its permission mode at once,
+  `metacodes-tui` dropped the change. It now keeps it, the footer says
+  `→ accept edits once this turn ends` (or the mode chosen), and the mode is
+  set when the turn ends, as in the built-in interface. Another refusal is
+  shown as `Permission mode not changed: <reason>` (#1302, #1330).
+- **Rerunning the install script over a pre-0.17 standard install moves
+  its state into `~/.metacodes` instead of leaving it behind (#1238).**
+  `config.json`, the sign-in (`auth.json`, `oauth/`), `.env`, sessions, the
+  TinyKG memory store and `models.toml` move with renames, and directories
+  both sides have (MetaWork's `agentcore/`, `cache/`, `logs/`) are merged
+  without replacing anything. A `~/.metacodes` that already holds another
+  sign-in, configuration or sessions, such as an older development build's,
+  is no longer adopted: the install stays on `<prefix>/state` and touches
+  neither directory. A move that fails part way, or would leave a file
+  behind, is undone and keeps `<prefix>/state` as well; while a metacodes
+  session runs from the install nothing moves until the installer runs again,
+  and a move interrupted by a crash is finished by the next run, which
+  carries on only when `~/.metacodes` holds nothing but what the interrupted
+  move listed in its `.metacodes-migration` journal. A `models.toml` in
+  `~/.metacodes` that is exactly the bundled default does not count as
+  another set and is replaced by the moved one, and `metacodes install`,
+  `update` and `uninstall` (and their `--help`) no longer write a
+  `models.toml` into `~/.metacodes` before the installer has chosen the
+  state root. Before, the switch copied nothing, so the user looked signed
+  out, `--resume` found no old sessions, and a stale `~/.metacodes` was used
+  as it was. The docs no longer say the standard release shares its state
+  with MetaWork, which keeps its own since MetaWork 0.3.5 (#1317).
+- **Installing a stable release by hand over a `--dev` install no longer
+  leaves `metacodes update` rebuilding the checkout;** the install now
+  updates from the default release base. `--release-base`, `--checkout` and
+  `install.sh --dev` keep their source (#1317).
+- **`metacodes login` keeps a stored Metask sign-in without a terminal
+  too.** Without a terminal, `metacodes login` and `metacodes login
+  --provider metask` started a new device sign-in even when a working
+  session was stored. They now print the stored sign-in, exit 0 and contact
+  nobody, as they do at a terminal; a stored session whose one-hour access
+  token has expired still counts, since the next start renews it with the
+  refresh token. With no stored session, or one that does not load, `login
+  --provider metask` starts a device sign-in as before, while a bare `login`
+  without a terminal still exits 1, since it chooses the model at a
+  terminal. `--reauth` signs in again (#1053, #1321).
+- **`metacodes login --help` and the other subcommands' help no longer
+  write a `models.toml` into the state root.** `login`, `mcp`, `providers`
+  and `terminal-setup` started the agent kernel before reading their
+  arguments, and starting it writes the bundled default `models.toml` into a
+  state root that has none: without an install record, `~/.metacodes`. Their
+  `--help` (`-h`, `providers help`, and the help of a subcommand such as
+  `mcp add --help`) now prints before the kernel starts, and `login` checks
+  its arguments first; `install`, `update` and `uninstall` are covered by
+  the install entry above. The help text is unchanged (#1335).
+- **A flag that is missing its value is refused instead of ignored
+  (#1302).** `--model`, `--base-url`, `--api-key`, `--settings`,
+  `--allowedTools`, `--disallowedTools` and `--add-dir` (and their dashed
+  spellings) given last without a value were ignored by both `metacodes-tui`
+  and the built-in interface, so the session started without them (and
+  `metacodes --model` then failed on credentials with exit 1). Both
+  interfaces, and `metacodes-runner`, now stop with `error: missing value
+  for <flag> (use --help to list supported flags)` and exit 2, as their
+  other value flags already did and as
+  [doc/API.md](doc/API.md#cli-surface) promises for the flag surface
+  (#1331).
+- **`metacodes-tui` no longer ignores `METACODES_OPENAI_PROTOCOL`,
+  `METACODES_RECORD_DIR` and `METACODES_LONG_HORIZON_ARM` (#1302).** It reads
+  none of them, so a session started with one set ran without it. Like
+  `--openai-protocol` and `--record`, each now hands the session to the
+  built-in interface beside it, which reads it, after `note: metacodes-tui
+  does not read <name>; using the built-in interface`; with no `metacodes`
+  beside it, it exits 2 (#1331).
+- **Piped `metacodes-tui` sessions take their answers from
+  `METACODES_ANSWERS` (#1302).** With its input a pipe or `TERM=dumb`, it
+  refused every permission request and question even when
+  `METACODES_ANSWERS` named an answer file. It now answers them from that
+  file in order, as the built-in REPL does: `y` or `a` allows once and
+  anything else denies, a question takes an option number (comma-separated
+  for several) or the line itself, and once the file runs out a permission
+  is denied and a question takes its first option (#1331).
+- **`metacodes-tui` takes a `/teamwork` request with quotes, backslashes or
+  line breaks.** While a teamwork proposal still pointed into `prepare`'s
+  input (#1228), the TUI refused such a request unless it started with
+  `[skip-interview]`, and kept its own copy of the request alive for the
+  call. Since the proposal keeps its own copy, the request goes to the
+  interviewer as typed, the `[skip-interview]` proposal shown for approval
+  is the one AgentCore drafted, and approving it no longer resends the
+  request as edited text (#1280, #1323).
+- **An MCP tool whose connection is gone stops the run instead of reading as
+  retryable.** A call on a closed or retired MCP connection, one the server
+  refused for authorization, and one whose server process exited were
+  reported to the model as `recoverable: true`, so they never counted toward
+  the environment-fault stop and the model could keep calling the server.
+  They are now `system_error` with `recoverable: false`: each is shown as an
+  environment fault and the third one in a run ends it with `tool_loop`. On
+  the AgentCore ABI path every MCP failure had been reported as recoverable;
+  it now uses the same classification, with its JSON diagnostic unchanged
+  (#1319, #1347).
+- **`ReadArtifact` no longer reports an artifact as not stored when the
+  store could not be read.** A store directory that denied access, or an
+  entry replaced by a symlink, reached the model as `ReadArtifact failed
+  with ArtifactNotFound`; and in a Session that had stored nothing yet, an
+  unknown ID failed with `ArtifactDirectoryStatFailed` instead. An ID the
+  store does not hold, including in a fresh Session, is now always
+  `ArtifactNotFound`, with the same bytes as before. A store that cannot be
+  read, a store that fails its safety check and a stored copy whose bytes no
+  longer match the ID each get their own message, which names the cause and
+  says whether to retry; the first two say that it is unknown whether the ID
+  is stored. `Grep` with `artifact_id` reports the same faults. `Grep` now
+  checks an artifact's bytes against its ID before searching them, so a
+  damaged copy is reported instead of searched.
+  `tool_result_artifact.readChunk` and `resolveSearchPath` return the
+  explicit `ReadError` set (new: `ArtifactOpenFailed`), and
+  `ReadFailure.of` classifies it (#1293, #1349).
+- **The mouse documentation states each interface's default.**
+  `metacodes-tui` reports the mouse, on Windows too (above), unless
+  `config.json` says `"mouse": false`; the built-in interface leaves it to
+  the terminal unless it says `"mouse": true`. `METACODES_NO_MOUSE` turns it
+  off in both
+  ([doc/TERMINAL_SETUP.md](doc/TERMINAL_SETUP.md#selecting-text-with-the-mouse),
+  #1302, #1330).
+- **The Bench workbench asks for the new sign-in it needs.** Its 登录 button
+  runs `metacodes login --provider metask --no-browser --reauth`, the setup
+  step names `metacodes login --reauth`, and the messages for a Metask
+  session that was refused or no longer refreshes name `metacodes login
+  --reauth`. `--reauth` arrived in 0.16.0: when the workbench's metacodes
+  (`--metacodes <path>`) records an earlier version, the button refuses and
+  asks for an upgrade to 0.16.0 or later instead of starting a sign-in that
+  would fail. A sign-in that fails now shows its exit code and the last
+  lines of its log on the page instead of only returning to 未登录 (#1053,
+  #1321).
+- **A test binary whose tests all passed no longer fails the build with
+  `test runner failed to respond for 5m`.** Zig 0.16's build runner let a
+  child process inherit the pipe of another child started at the same
+  moment (every inheritable handle on Windows; on macOS a `fork` between
+  `pipe` and the `fcntl` that marks it close-on-exec). A finished test
+  binary's output then stayed open for as long as the other child ran, and
+  the step failed after `--test-timeout` when that was a five-minute
+  compilation: `mcp-test` and `teamwork-test` on Windows,
+  `tool-dispatcher-metadata` on macOS. `build.zig` now starts one child at
+  a time (`build/spawn_serial.zig`, `zig build test:spawn-serial`).
+  `METACODES_TEST_RUNNER_TRACE=<directory>` makes every test binary record
+  its protocol steps; it replaces `METACODES_PICKER_TRACE`, which only
+  `picker-test` read, and the Windows units leg prints the records when it
+  fails (#1231, #1346).
+- **The Rust TUI's tests no longer fail now and then on Linux with `Text
+  file busy`.** A test wrote a script, or copied a program, and then ran it.
+  The tests of one binary run as threads, and a child forked by another test
+  keeps every open descriptor until it execs, so the file could still be
+  open for writing when it was started. Linux refuses to start such a file
+  (`ETXTBSY`); macOS does not, so only the Linux job failed, and the
+  `openrouter_listing` fake-curl tests reported it as `Err(Other)`. Tests now
+  link a checked-in script and copy programs with `cp`
+  (`apps/cli/tui-rs/tests/common/runnable.rs`), and a model-list fetch that
+  could not start `curl` keeps the cause for the test to print. What the
+  model picker shows is unchanged (#1304, #1350).
+
+### Changed
+
+- **Slash commands typed while a reply is being generated work right away
+  in `metacodes-tui`.** The slash menu and `Tab` completion open during a
+  reply, where the menu used to be hidden and a submitted command waited for
+  the end of the turn, and each command does one of three things. View and
+  interface commands (`/help`, `/status`, `/cost`, `/transcript`, `/mcp`,
+  `/permissions`, `/hooks`, `/doctor`, `/theme`, `/agents`, `/kg`,
+  `/providers`, `/mode`, ...) run at once. `/model`, `/alias use`,
+  `/effort <level>`, `/skills` and `/mcp reconnect` run at once and take
+  effect when the reply ends (`→ <model> once this reply finishes`).
+  Commands that start or replace a turn or change the session a turn holds
+  (`/clear`, `/compact`, `/retry`, `/edit <n> <text>`, `/init`, `/review`,
+  `/commit`, `/resume <id>`, `/login`, `/logout`, `/exit`, `/add-dir`,
+  `/feedback`, most of `/goal` and `/loop`, a skill's `/<name>`, ...) wait
+  and say so: `/compact will run when this reply finishes · Esc interrupts
+  the reply and cancels it`. Esc and Ctrl+C interrupt the reply as before;
+  an interrupted reply now drops the commands that were waiting. A slash
+  command is never sent to the model: waiting input used to be joined into
+  one prompt at the end of the turn, so `/compact` typed next to a message
+  reached the model as text. `/status` during a reply shows what the session
+  last reported ([doc/API.md](doc/API.md#cli-surface), #1354).
+- **The drag-to-copy notice says how much was copied.** After a mouse drag
+  copies text, `metacodes-tui` and the built-in interface show `✓ Copied
+  2,207 chars` in the accent color instead of a dim `Copied to clipboard`,
+  and `✓ Sent 2,207 chars to the terminal's clipboard` when OSC 52 was the
+  only way. The count is in characters with thousands separators (`1 char`,
+  `中文` counts 2). Inside a tmux that drops OSC 52 the notice reads `! tmux
+  did not pass it on: set-clipboard on` in the warning color. A narrow
+  terminal gets a shorter form on the same row (`✓ Sent 2,207 chars`, then
+  `✓ 2,207 chars`). The monochrome theme writes `+` for `✓`; what is copied
+  and where it goes is unchanged
+  ([doc/TERMINAL_SETUP.md](doc/TERMINAL_SETUP.md), #1339).
+- **Release installs and updates print only what you need.** `install.sh`
+  without `--dev`, `install.ps1`, and `metacodes update` from a release or
+  mirror print the installed version and how to run it, plus anything you
+  must do, such as opening a new terminal on Windows. The paths, update
+  source, downloads, TinyKG repin and the self-check verdict need
+  `--verbose` (`-Verbose` for `install.ps1`). The line about moving your
+  earlier state into `~/.metacodes` (above) is still printed. When a release
+  install's self-check fails, the doctor's report goes to
+  `metacodes-install-<pid>.log` in the temporary directory; the error names
+  that file and says to run the installer again (#1317).
+- **Source builds print one line per build step.** `scripts/install.sh
+  --dev`, and `metacodes update` of a development install, write the lake and
+  zig output to `zig-out/dev-unit.log` in the checkout instead of the
+  terminal. When a step fails, the script prints the last 40 lines of that
+  log and its path, and exits with the step's exit code. A development
+  install still prints its full summary, including `doctor: ok`, and a
+  failing doctor's whole report, now with its stderr, which was dropped
+  before (#1317).
+
+### Removed
+
+- **Vim mode is gone.** The built-in interface no longer has a vim editing
+  mode for the prompt, and `/vim` is no longer a command anywhere: web and
+  daemon hosts that send `/vim` through `POST /command` get an unsupported
+  command answer (`CommandUnsupported`) and nothing changes, as the TUI
+  already treated it as an unknown command. A `config.json` or settings file
+  that still mentions vim keeps working; the entry is ignored without a
+  warning (#1302, #1333).
 
 ## 0.18.0 — 2026-12-08
 
