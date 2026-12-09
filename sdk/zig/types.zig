@@ -1560,6 +1560,7 @@ pub const SessionAbortCompactFnV1 = *const fn (
     operation_id: u64,
     out_diagnostic: ?*OwnedBytesV1,
 ) callconv(.c) u32;
+pub const SessionExportIncrementFnV1 = *const fn (?*SessionHandle, ?*const CheckpointExportConfigV1, ?*const CheckpointSinkV1, ?*const [32]u8, ?*u64, ?*CheckpointExportResultV1, ?*OwnedBytesV1) callconv(.c) u32;
 pub const SessionExportCheckpointFnV1 = *const fn (
     session: ?*SessionHandle,
     config: ?*const CheckpointExportConfigV1,
@@ -1787,6 +1788,7 @@ pub const SessionControlApiV1 = extern struct {
     initialize: ?SessionInitializeFnV1 = null,
     export_state: ?SessionExportCheckpointFnV1 = null,
     rollback_for_retry: ?SessionJsonRequestFnV1 = null,
+    export_increment: ?SessionExportIncrementFnV1 = null,
 };
 
 pub const SkillApiV1 = extern struct {
@@ -1996,7 +1998,7 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(RunConstraintsV1));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(RequestBoundV1));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(RunConstraintsV1, "on_request"));
-    try std.testing.expectEqual(@as(usize, 168), @sizeOf(SessionControlApiV1));
+    try std.testing.expectEqual(@as(usize, 176), @sizeOf(SessionControlApiV1));
     try std.testing.expectEqual(@as(usize, 152), @offsetOf(SessionControlApiV1, "export_state"));
     try std.testing.expectEqual(@as(usize, 160), @offsetOf(SessionControlApiV1, "rollback_for_retry"));
     try std.testing.expectEqual(@as(usize, 144), @offsetOf(SessionControlApiV1, "initialize"));

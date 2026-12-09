@@ -15,6 +15,12 @@ empty `### Migration`.
 
 ## Unreleased
 
+### Added
+
+- The negotiated Session Control table exposes `export_increment`. Hosts can
+  reuse the previously committed message bytes across saves and stream the
+  resulting full session into the existing restore API.
+
 ## 0.21.1 — 2026-12-09
 
 ### Changed

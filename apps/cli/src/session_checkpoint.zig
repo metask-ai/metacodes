@@ -2,10 +2,11 @@ const std = @import("std");
 const sdk = @import("agentcore-sdk");
 const wire = sdk.types;
 const pfs = @import("platform").fs;
+const storage = @import("checkpoint_storage.zig");
 const files = @import("metacodes-base").util.fs;
 
 pub const filename = "agentcore.checkpoint";
-pub const max_bytes = 64 * 1024 * 1024;
+pub const max_bytes = storage.max_bytes;
 pub const Error = error{ OutOfMemory, Busy, Refused, CheckpointIo, CheckpointPersistenceUnavailable };
 
 pub fn limits() wire.CheckpointLimitsV1 {
@@ -38,33 +39,27 @@ pub const File = struct {
         self.gpa.free(self.path);
     }
 
-    pub fn load(self: *const File) error{ OutOfMemory, CheckpointIo, NotFound }![]u8 {
-        const path = try self.gpa.dupeZ(u8, self.path);
-        defer self.gpa.free(path);
-        var flags: pfs.O = .{ .ACCMODE = .RDONLY, .NOFOLLOW = true };
-        if (@import("builtin").os.tag != .windows) flags.NONBLOCK = true;
-        const fd = pfs.open(path.ptr, flags, 0);
-        if (fd < 0) return if (pfs.lastErrnoIs(.NOENT)) error.NotFound else error.CheckpointIo;
-        defer pfs.close(fd);
-        const info = pfs.fileInfo(fd) catch return error.CheckpointIo;
-        if (!info.is_regular or info.size > max_bytes) return error.CheckpointIo;
-        var bytes: std.ArrayList(u8) = .empty;
-        errdefer bytes.deinit(self.gpa);
-        var buffer: [64 * 1024]u8 = undefined;
-        while (true) {
-            const count = pfs.read(fd, &buffer);
-            if (count < 0 and pfs.lastErrnoIs(.INTR)) continue;
-            if (count < 0) return error.CheckpointIo;
-            if (count == 0) break;
-            const n: usize = @intCast(count);
-            if (n > max_bytes - bytes.items.len) return error.CheckpointIo;
-            try bytes.appendSlice(self.gpa, buffer[0..n]);
-        }
-        return bytes.toOwnedSlice(self.gpa);
+    pub fn open(self: *const File) storage.Error!storage.Stored {
+        return storage.Stored.open(self.gpa, self.path);
     }
 
-    pub fn save(self: *const File, api: sdk.Api, session: *wire.SessionHandle) Error!void {
+    pub fn load(self: *const File) storage.Error![]u8 {
+        var saved = try self.open();
+        defer saved.deinit();
+        const bytes = try self.gpa.alloc(u8, saved.prefix.len + saved.remaining + saved.digest.len - saved.tail_offset);
+        errdefer self.gpa.free(bytes);
+        var at: usize = 0;
+        while (at < bytes.len) at += try saved.next(bytes[at..]);
+        return bytes;
+    }
+
+    pub fn save(self: *const File, api: sdk.Api, session: *wire.SessionHandle, expected: ?[32]u8) Error![32]u8 {
         const export_state = api.sessionControl().exportState() orelse return error.CheckpointPersistenceUnavailable;
+        if (std.fs.path.dirname(self.path)) |dir| files.mkdirParents(dir) catch return error.CheckpointIo;
+        const guard = storage.lock(self.gpa, self.path) catch return error.CheckpointIo;
+        defer pfs.close(guard);
+        const previous = storage.currentCommit(self.gpa, self.path) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.CheckpointIo;
+        if (!std.meta.eql(expected, if (previous) |old| @as(?[32]u8, old.digest) else null)) return error.Busy;
         var buffer: Buffer = .{ .gpa = self.gpa };
         defer buffer.bytes.deinit(self.gpa);
         var sink = std.mem.zeroes(wire.CheckpointSinkV1);
@@ -79,11 +74,24 @@ pub const File = struct {
         var result = std.mem.zeroes(wire.CheckpointExportResultV1);
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         defer api.bufferRelease()(&diagnostic);
+        if (api.sessionControl().exportIncrement()) |export_increment| {
+            var messages: Buffer = .{ .gpa = self.gpa };
+            defer messages.bytes.deinit(self.gpa);
+            var message_sink = sink;
+            message_sink.ctx = &messages;
+            var reused: u64 = 0;
+            const parent = if (previous) |*old| if (old.slot != null) &old.digest else null else null;
+            try check(export_increment(session, &config, &message_sink, parent, &reused, &result, &diagnostic));
+            if (reused > max_bytes or buffer.bytes.items.len + reused + messages.bytes.items.len + 32 != result.total_bytes) return error.CheckpointIo;
+            try storage.publish(self.gpa, self.path, previous, reused, buffer.bytes.items, messages.bytes.items, result.digest);
+            return result.digest;
+        }
         try check(export_state(session, &config, &result, &diagnostic));
         files.writeAtomicPrivate(self.gpa, self.path, buffer.bytes.items) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             else => error.CheckpointIo,
         };
+        return result.digest;
     }
 };
 
@@ -101,11 +109,49 @@ fn restoreWithRecording(api: sdk.Api, runtime: *wire.RuntimeHandle, host: *const
     source.struct_size = @sizeOf(wire.CheckpointSourceV1);
     source.ctx = &input;
     source.read = Reader.read;
+    return restoreSource(api, runtime, host, callbacks, &source, record, out, report, diagnostic);
+}
+
+pub fn restoreFile(api: sdk.Api, runtime: *wire.RuntimeHandle, host: *const wire.SessionHostConfigV1, callbacks: *const wire.SessionCallbacksV1, saved: *storage.Stored, out: *?*wire.SessionHandle, report: *wire.OwnedBytesV1, diagnostic: *wire.OwnedBytesV1) u32 {
+    var reader: FileSource = .{ .saved = saved };
+    var source = std.mem.zeroes(wire.CheckpointSourceV1);
+    source.struct_size = @sizeOf(wire.CheckpointSourceV1);
+    source.ctx = &reader;
+    source.read = FileSource.read;
+    return restoreSource(api, runtime, host, callbacks, &source, true, out, report, diagnostic);
+}
+
+const FileSource = struct {
+    saved: *storage.Stored,
+    buffer: [8192]u8 = undefined,
+    start: usize = 0,
+    end: usize = 0,
+
+    fn read(raw: ?*anyopaque, destination: ?[*]u8, capacity: u64, out_len: ?*u64) callconv(.c) u32 {
+        const self: *FileSource = @ptrCast(@alignCast(raw.?));
+        const out = destination.?[0..@intCast(capacity)];
+        if (self.start == self.end) {
+            if (out.len >= self.buffer.len) {
+                out_len.?.* = self.saved.next(out) catch return wire.CHECKPOINT_IO_FAILED;
+                return wire.CHECKPOINT_IO_OK;
+            }
+            self.start = 0;
+            self.end = self.saved.next(&self.buffer) catch return wire.CHECKPOINT_IO_FAILED;
+        }
+        const n = @min(out.len, self.end - self.start);
+        @memcpy(out[0..n], self.buffer[self.start..][0..n]);
+        self.start += n;
+        out_len.?.* = n;
+        return wire.CHECKPOINT_IO_OK;
+    }
+};
+
+fn restoreSource(api: sdk.Api, runtime: *wire.RuntimeHandle, host: *const wire.SessionHostConfigV1, callbacks: *const wire.SessionCallbacksV1, source: *const wire.CheckpointSourceV1, record: bool, out: *?*wire.SessionHandle, report: *wire.OwnedBytesV1, diagnostic: *wire.OwnedBytesV1) u32 {
     var bounds = limits();
     var config = std.mem.zeroes(wire.SessionRestoreConfigV1);
     config.struct_size = @sizeOf(wire.SessionRestoreConfigV1);
     config.host = host;
-    config.source = &source;
+    config.source = source;
     config.limits = &bounds;
     if (record) {
         const initialize = api.sessionControl().initialize() orelse return wire.STATUS_CHECKPOINT_UNSUPPORTED;
