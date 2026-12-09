@@ -24,6 +24,73 @@ executable once (it is saved in `workbench.json`): setup picks the Linux
 release of the same version and the page's 登录 button runs its `login`.
 `metacodes bench` itself now only prints these instructions.
 
+### Primary coding benchmarks
+
+The leaderboard opens at `#/leaderboard/primary`. It reports FrontierCode-AA
+2.0 (132 tasks), Terminal-Bench 4.1 (66) and SWE-Atlas-QnA-AA (124) as the
+three equal-weight components of a local v2.1 Coding Agent Index.
+FrontierHarness Eval v1.1 (62 tasks) has its own score alongside that index.
+The existing FrontierHarness runner remains available in the catalog.
+
+Provide one agent variant's final, externally graded attempts in JSON. Use
+`metacodes-bench score-primary --results grades.json` to validate the file
+and print the report, or set `METACODES_BENCH_PRIMARY_RESULTS` to its absolute
+path on the viewer service. An incomplete example follows.
+
+```json
+{
+  "variant": "example-harness / example-model / max",
+  "suites": {
+    "terminal-bench-4.1": {
+      "integrity_review_complete": true,
+      "tasks": {
+        "example-task": {
+          "1": {"outcome": "graded", "score": 1, "cost_usd": 0.4, "total_tokens": 16000},
+          "2": {"outcome": "blocked"},
+          "3": {"outcome": "graded", "score": 0, "fallback": true}
+        }
+      }
+    }
+  }
+}
+```
+
+The accepted suite IDs are `frontiercode-aa-2.0`, `terminal-bench-4.1`,
+`swe-atlas-qna-aa` and `frontier-harness-eval-1.1`. The exporter supplies the
+versioned task identities, judge verdicts and final attempt for each repeat
+after retries and integrity review. The three index components are checked
+for complete counts and unique task IDs. SWE-Atlas and FrontierHarness task
+IDs are also checked against their pinned catalogs. The variant identifies the harness,
+model, reasoning settings and other settings that change behaviour.
+
+Each task contributes the mean of slots 1, 2 and 3. Each task has the same
+weight in its suite. A suite score requires full coverage, and the index is
+100 times the mean of its three suite scores. Graded scores are on 0–1.
+Terminal-Bench and SWE-Atlas require binary verdicts. FrontierCode accepts
+zero or 0.7–1. Errors (`error`), timeouts (`timeout`), blocked refusals
+(`blocked`) and otherwise passing attempts zeroed by audit
+(`reward_hacking`) contribute zero. A fallback keeps its final outcome and
+counts toward the refusal rate. A suite's reward-hacking rate is available
+after all passing attempts were audited (`integrity_review_complete`).
+
+A graded SWE-Atlas attempt can supply `rubric_votes` instead of `score`.
+Map every criterion ID for the task to five boolean judge votes (yes = true),
+and supply the boolean `tracked_files_modified`. A majority of three decides
+each criterion. Negative criteria invert that verdict. Every criterion must
+pass and tracked files must be unchanged to earn 1. The 124 task IDs and
+1,306 criterion IDs and polarities in `swe_atlas_qna_aa_criteria.json` are
+derived from the [AA dataset and judge configuration (Apache-2.0)](https://huggingface.co/datasets/ArtificialAnalysis/SWE-Atlas-QnA-AA/tree/1f28d51b6e191e9f2bfdc22b09d92eecdab6654e).
+The upstream grader generates the five votes with GPT-6 Luna (xhigh).
+
+Optional `cost_usd`, `total_tokens`, `input_tokens`, `cache_read_tokens`,
+`cache_write_tokens`, `reasoning_tokens`, `output_tokens`, `agent_seconds` and `wall_seconds` come
+from the grader or telemetry exporter. Cost uses the provider's API pricing.
+Missing observations are omitted at each averaging step. The report consumes
+final verdicts and costs. Running the original datasets, applying their judges
+and verifying the provenance of the input are upstream responsibilities.
+FrontierCode-AA requires access to its private tasks and grader.
+[Scoring methodology](https://artificialanalysis.ai/methodology/coding-agents-benchmarking)
+
 ```sh
 metacodes-bench                         # start/reuse service and open browser
 metacodes-bench --no-open               # print the workbench link

@@ -877,6 +877,7 @@ function route() {
   if (parts[0] === 'job' && parts[1] && parts[2]) return { view: 'trial', job: parts[1], trial: parts[2] };
   if (parts[0] === 'job' && parts[1]) return { view: 'job', job: parts[1] };
   if (parts[0] === 'leaderboard' && parts[1] === 'artificial-analysis') return { view: 'artificial-analysis' };
+  if (parts[0] === 'leaderboard' && parts[1] === 'primary') return { view: 'primary-board' };
   if (parts[0] === 'leaderboard') return { view: 'leaderboard', suite: parts[1] || null };
   if (parts[0] === 'compare') return { view: 'compare', jobs: (parts[1] || '').split(',').filter(Boolean) };
   if (parts[0] === 'batch' && parts[1]) return { view: 'batch', batch: parts[1] };
@@ -963,6 +964,7 @@ async function render() {
     else if (r.view === 'trial') node = await renderTrial(r.job, r.trial);
     else if (r.view === 'leaderboard') node = await renderLeaderboard(r.suite);
     else if (r.view === 'artificial-analysis') node = await renderArtificialAnalysis();
+    else if (r.view === 'primary-board') node = await renderPrimaryBoard();
     else if (r.view === 'trace') node = await renderTraceCompare(r);
     else if (r.view === 'batch') node = await renderBatch(r.batch);
     else node = await renderCompare(r.jobs, r.profile);
@@ -5624,9 +5626,36 @@ function boardDetails(key, label, ...content) {
 }
 
 function boardSourceNav(current) {
-  const sources = [['bench', '#/leaderboard', 'Bench 对照'], ['aa', '#/leaderboard/artificial-analysis', 'Artificial Analysis']];
+  const sources = [['primary', '#/leaderboard/primary', '主力评测'], ['bench', '#/leaderboard', 'Bench 对照'],
+    ['aa', '#/leaderboard/artificial-analysis', 'Artificial Analysis']];
   return h('nav', { class: 'board-source-nav', 'aria-label': '榜单来源' }, sources.map(([key, href, label]) =>
     h('a', { href, 'aria-current': current === key ? 'page' : null, text: label })));
+}
+
+async function renderPrimaryBoard() {
+  state.live = false;
+  navCurrent('leaderboard');
+  $('#title').textContent = '主力评测';
+  crumbs([{ text: 'Agent 榜单', href: '#/leaderboard' }, { text: '主力评测' }]);
+  const d = await api('/api/leaderboard/primary');
+  const names = {
+    'frontiercode-aa-2.0': 'FrontierCode-AA 2.0', 'terminal-bench-4.1': 'Terminal-Bench 4.1',
+    'swe-atlas-qna-aa': 'SWE-Atlas-QnA-AA', 'frontier-harness-eval-1.1': 'FrontierHarness Eval v1.1',
+  };
+  const table = h('table', {}, h('thead', {}, h('tr', {}, ['评测集', '指数权重', '完成三次尝试的任务', '得分', '美元 / 题', 'Token / 题', 'Agent 时间 / 题']
+    .map((label) => h('th', { text: label })))),
+    h('tbody', {}, Object.entries(d.suites).map(([key, row]) => {
+      const frontier = key === 'frontier-harness-eval-1.1';
+      return h('tr', {}, h('td', {}, frontier ? link('#/leaderboard/' + key, names[key]) : names[key]),
+        h('td', { text: frontier ? '独立报告' : '⅓' }), h('td', { text: row.complete_tasks + ' / ' + row.expected_tasks }),
+        h('td', { text: pct(row.score, 1) }), h('td', { text: usd(row.cost_usd) }),
+        h('td', { text: compact(row.total_tokens) }), h('td', { text: dur(row.agent_seconds) }));
+    })));
+  return h('div', {}, boardSourceNav('primary'),
+    panel('本地 Coding Agent Index v' + d.index_version, d.variant,
+      h('div', { class: 'panel-body' },
+        h('strong', { text: d.local_index === null ? '三项成绩齐备后计算指数' : d.local_index.toFixed(2) + ' / 100' }),
+        h('div', { class: 'table-scroll' }, table))));
 }
 
 async function renderArtificialAnalysis() {

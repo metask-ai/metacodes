@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from bench.harbor import suites
 from bench.harbor.command import HARNESSES, harness_view
 from bench.harbor.suites import artificial_analysis, leaderboards
-from bench.harbor.bench import builds, data, datasets, executors, monitor, prices, results
+from bench.harbor.bench import builds, data, datasets, executors, monitor, prices, primary_scores, results
 from bench.harbor.bench.harness_versions import HarnessVersions
 from bench.harbor.bench.profiles import (
     ITEM_DONE,
@@ -1071,6 +1071,12 @@ class Workbench:
             if view:
                 views.append(view)
         return sorted(views, key=lambda view: view["started_at"] or "", reverse=True)
+
+    def primary_board(self):
+        path = os.environ.get("METACODES_BENCH_PRIMARY_RESULTS")
+        if path:
+            return primary_scores.read_report(Path(path))
+        return primary_scores.report({"variant": "尚未导入本地成绩", "suites": {}})
 
     def artificial_analysis_board(self):
         snapshot_path = os.environ.get("METACODES_BENCH_ARTIFICIAL_ANALYSIS_SNAPSHOT")
