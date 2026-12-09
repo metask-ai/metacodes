@@ -126,6 +126,10 @@ impl TerminalEnv {
         (cfg!(target_os = "macos") || cfg!(windows)) && !self.ssh
     }
 
+    pub fn pastes_natively(&self) -> bool {
+        self.windows && !self.ssh
+    }
+
     pub fn link_host(&self) -> Option<String> {
         if self.windows || !self.ssh {
             return None;

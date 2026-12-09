@@ -201,3 +201,72 @@ fn copy_natively(text: &str) -> bool {
     unsafe { CloseClipboard() };
     copied
 }
+
+pub fn text_from_utf16(units: &[u16]) -> String {
+    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
+}
+
+#[cfg(not(windows))]
+pub fn read_text() -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+pub fn read_text() -> Option<String> {
+    use windows_sys::Win32::System::DataExchange::CloseClipboard;
+    use windows_sys::Win32::System::DataExchange::GetClipboardData;
+    use windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    use windows_sys::Win32::System::DataExchange::OpenClipboard;
+    use windows_sys::Win32::System::Memory::GlobalLock;
+    use windows_sys::Win32::System::Memory::GlobalSize;
+    use windows_sys::Win32::System::Memory::GlobalUnlock;
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+
+    let format = u32::from(CF_UNICODETEXT);
+    if unsafe { IsClipboardFormatAvailable(format) } == 0 {
+        return None;
+    }
+    let deadline = Instant::now() + NATIVE_TIMEOUT;
+    while unsafe { OpenClipboard(std::ptr::null_mut()) } == 0 {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let text = unsafe {
+        let memory = GetClipboardData(format);
+        if memory.is_null() {
+            None
+        } else {
+            let source = GlobalLock(memory).cast::<u16>();
+            if source.is_null() {
+                None
+            } else {
+                let units = std::slice::from_raw_parts(source, GlobalSize(memory) / 2);
+                let text = text_from_utf16(units);
+                GlobalUnlock(memory);
+                Some(text)
+            }
+        }
+    };
+    unsafe { CloseClipboard() };
+    text
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_put_on_the_windows_clipboard_is_read_back_whole() {
+        let before = read_text();
+        let text = "第一行\r\nline two 😀";
+        if copy_natively(text) {
+            assert_eq!(read_text().as_deref(), Some(text));
+        }
+        if let Some(before) = before {
+            copy_natively(&before);
+        }
+    }
+}

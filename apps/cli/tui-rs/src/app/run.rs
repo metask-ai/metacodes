@@ -179,6 +179,7 @@ where
     state.transcript_on = kernel.state_root().is_some();
     state.kitty = guard.kitty_enabled();
     state.mouse = guard.mouse_enabled();
+    state.right_click_pastes = guard.mouse_enabled() && term_env.pastes_natively();
     state.debug_keys = options.debug_keys;
     state.verbose = options.verbose;
     state.in_tmux = term_env.inside_tmux();
@@ -900,7 +901,8 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
         Effect::Suspend
         | Effect::ExternalEdit { .. }
         | Effect::CopySelection(_)
-        | Effect::CopyText(_) => jobs.push(effect),
+        | Effect::CopyText(_)
+        | Effect::PasteClipboard => jobs.push(effect),
     }
     None
 }
@@ -1035,6 +1037,9 @@ fn run_terminal_job(
             let notice = crate::term::clipboard::copy(&text, env, terminal.backend_mut());
             Ok(Some(Event::Copied(Some(notice))))
         }
+        Effect::PasteClipboard => Ok(crate::term::clipboard::read_text()
+            .filter(|text| !text.is_empty())
+            .map(Event::Paste)),
         _ => Ok(None),
     }
 }

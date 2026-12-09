@@ -701,6 +701,48 @@ fn wheel_scrolls_one_line_per_notch_and_a_drag_copies_on_release() {
 }
 
 #[test]
+fn a_right_click_asks_for_the_clipboard_and_the_text_lands_as_one_paste() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new(&common::stream_script(3), 80, 24, dir.path());
+    d.state.mouse = true;
+    d.event(mouse(MouseEventKind::Down(MouseButton::Right), 5, 5));
+    assert!(
+        d.terminal.is_empty(),
+        "off where the terminal pastes itself"
+    );
+    d.state.right_click_pastes = true;
+    d.event(mouse(MouseEventKind::Down(MouseButton::Right), 5, 5));
+    d.event(mouse(MouseEventKind::Up(MouseButton::Right), 5, 5));
+    assert_eq!(d.terminal, vec![Effect::PasteClipboard]);
+    d.event(mouse(MouseEventKind::Down(MouseButton::Left), 2, 1));
+    d.event(mouse(MouseEventKind::Down(MouseButton::Right), 5, 5));
+    assert_eq!(d.terminal.len(), 1, "a drag in progress is not pasted into");
+    d.event(mouse(MouseEventKind::Up(MouseButton::Left), 2, 1));
+    let cells = d.state.transcript.cells().len();
+    d.event(Event::Paste("first line\r\nsecond line\r\n".into()));
+    assert_eq!(d.state.composer.text(), "first line\nsecond line\n");
+    assert_eq!(
+        d.state.transcript.cells().len(),
+        cells,
+        "the pasted newlines submit nothing"
+    );
+    d.state.mouse = false;
+    d.event(mouse(MouseEventKind::Down(MouseButton::Right), 5, 5));
+    assert_eq!(d.terminal.len(), 1);
+}
+
+#[test]
+fn only_a_local_windows_console_pastes_on_a_right_click() {
+    let mut local = env_of(&[]);
+    local.windows = true;
+    assert!(local.pastes_natively());
+    let mut remote = env_of(&[("SSH_CONNECTION", "1")]);
+    remote.windows = true;
+    assert!(!remote.pastes_natively());
+    assert!(!env_of(&[("TERM", "xterm")]).pastes_natively());
+}
+
+#[test]
 fn an_empty_visual_falls_back_to_editor() {
     use metacodes_tui::app::terminal::editor_from;
     let s = |v: &str| Some(v.to_string());

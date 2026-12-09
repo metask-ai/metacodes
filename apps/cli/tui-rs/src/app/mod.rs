@@ -335,6 +335,7 @@ pub enum Effect {
     },
     CopySelection(terminal::Selection),
     CopyText(String),
+    PasteClipboard,
 }
 
 pub struct UiState {
@@ -430,6 +431,7 @@ pub struct UiState {
     pub additional_dirs: Vec<String>,
     pub theme: crate::view::theme::Theme,
     pub mouse: bool,
+    pub right_click_pastes: bool,
     pub selection: Option<terminal::Selection>,
     pub copied: Option<crate::term::clipboard::CopyNotice>,
 }
@@ -529,6 +531,7 @@ impl UiState {
             additional_dirs: Vec::new(),
             theme: crate::view::theme::Theme::default(),
             mouse: false,
+            right_click_pastes: false,
             selection: None,
             copied: None,
         };

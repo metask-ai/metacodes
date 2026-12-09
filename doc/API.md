@@ -797,8 +797,9 @@ or it runs inside GNU screen: the wheel scrolls the conversation and a
 left-button drag copies. On Windows it does so through the console input
 mode (`ENABLE_MOUSE_INPUT` on, `ENABLE_QUICK_EDIT_MODE` off while it owns
 the console, the original mode back when it lends the console or ends), and
-a drag also copies to the Windows clipboard; Windows Terminal selects for
-itself with Shift held
+a drag also copies to the Windows clipboard and, in a local session, a
+right-click pastes the Windows clipboard's text into the prompt as one
+paste; Windows Terminal selects for itself with Shift held
 ([TERMINAL_SETUP.md](TERMINAL_SETUP.md#the-default-interface)).
 `metacodes mcp add <name> <url> [--type http|sse] [--header <name>=<value>]... [--force] [--no-check]`,
 `metacodes mcp add <name> [--env <name>=<value>]... [--force] [--no-check] -- <command> [<arg>...]`

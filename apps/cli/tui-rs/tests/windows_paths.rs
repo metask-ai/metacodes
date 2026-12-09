@@ -392,3 +392,43 @@ fn pointer_motion_without_a_button_never_reaches_the_app_and_the_rest_of_the_mou
         assert_eq!(taken(&mut filter, event.clone()), vec![event]);
     }
 }
+
+#[test]
+fn a_right_click_on_a_local_windows_console_pastes_the_clipboard_as_one_paste() {
+    assert!(console_env(&[], true).pastes_natively());
+    assert!(!console_env(&[("SSH_TTY", "x")], true).pastes_natively());
+    assert!(!console_env(&[], false).pastes_natively());
+
+    let mut state = long_conversation(true);
+    let right = || mouse(MouseEventKind::Down(MouseButton::Right), 5, 5);
+    assert_eq!(send(&mut state, right()), Vec::new());
+    state.right_click_pastes = true;
+    assert_eq!(send(&mut state, right()), vec![Effect::PasteClipboard]);
+    send(
+        &mut state,
+        mouse(MouseEventKind::Down(MouseButton::Left), 2, 1),
+    );
+    assert_eq!(send(&mut state, right()), Vec::new());
+    send(
+        &mut state,
+        mouse(MouseEventKind::Up(MouseButton::Left), 2, 1),
+    );
+
+    let cells = state.transcript.cells().len();
+    send(&mut state, Event::Paste("one\r\ntwo\r\n".into()));
+    assert_eq!(state.composer.text(), "one\ntwo\n");
+    assert_eq!(state.transcript.cells().len(), cells);
+}
+
+#[test]
+fn clipboard_text_ends_at_its_terminator_and_keeps_every_character_before_it() {
+    use metacodes_tui::term::clipboard::text_from_utf16;
+    let wide = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+    let mut held = wide("第一行\r\nline two 😀");
+    held.extend([0, u16::from(b'x'), 0]);
+    assert_eq!(text_from_utf16(&held), "第一行\r\nline two 😀");
+    assert_eq!(text_from_utf16(&wide("no terminator")), "no terminator");
+    assert_eq!(text_from_utf16(&[0]), "");
+    assert_eq!(text_from_utf16(&[]), "");
+    assert_eq!(text_from_utf16(&[0xd800, u16::from(b'a')]), "\u{fffd}a");
+}

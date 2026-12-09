@@ -261,16 +261,20 @@ On Windows the console reports the mouse, not escape sequences. While the
 interface owns the console it turns the console's mouse input on
 (`ENABLE_MOUSE_INPUT`) and QuickEdit off (`ENABLE_QUICK_EDIT_MODE`), and it
 puts the input mode back as it was when it lends the console to an editor
-and when it ends, however it ends. Meanwhile:
+and when it ends, however it ends. A right-click then reaches metacodes
+instead of the console, so in a local session metacodes pastes for it: a
+right-click outside a drag puts the text on the Windows clipboard into the
+prompt as one paste, line breaks included, as Ctrl+V does. Meanwhile:
 
 | Console | Select and paste while metacodes runs |
 | --- | --- |
-| Windows Terminal | hold Shift while dragging to select with the terminal; Ctrl+V or Ctrl+Shift+V pastes |
-| The classic console window (`conhost`) | QuickEdit selection and right-click paste are off: use Edit › Mark and Edit › Paste in the window menu (Alt+Space) |
+| Windows Terminal | hold Shift while dragging to select with the terminal; right-click, Ctrl+V or Ctrl+Shift+V pastes |
+| The classic console window (`conhost`) | QuickEdit selection is off: select with Edit › Mark in the window menu (Alt+Space); right-click pastes |
 
 With `"mouse": false` or `METACODES_NO_MOUSE` the console keeps its input
 mode: the terminal selects and pastes as it does at the shell, and the
-wheel does not scroll the conversation.
+wheel does not scroll the conversation. Over SSH a right-click pastes
+nothing: the clipboard metacodes could read is the remote machine's.
 
 ## Multiplexers and remote sessions
 
