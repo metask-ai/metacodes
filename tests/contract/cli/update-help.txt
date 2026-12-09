@@ -3,6 +3,7 @@ exit: 0
 --- stdout
 usage: metacodes [--state-dir <dir>] update [--check] [--version X.Y.Z] [--release-base <url>]
                  [--pull] [--allow-downgrade] [--no-sdk] [--ignore-running] [--json]
+                 [--verbose]
 
 Brings this install up to date from where it came from. A release install
 moves to the latest published release (or --version), downloaded from the
@@ -16,4 +17,9 @@ Refuses while sessions run from the install (--ignore-running overrides
 that, except on Windows) and stops this install's TinyKG service.
 --check reports and changes nothing: exit 0 when there is nothing to do,
 3 when there is. --json prints the result as one JSON document.
+A release update prints the new version and how to run it, and the
+installer's output only when it fails. A development rebuild prints one
+line a build step and writes the build output to a log in the checkout.
+--verbose shows the downloads, the whole build, the installer's doctor
+report and the TinyKG repin.
 --- stderr

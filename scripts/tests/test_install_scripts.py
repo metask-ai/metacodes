@@ -18,7 +18,8 @@ loopback mirror, is installed with `--release-base <base>` when the unit's
 `install --help` names that option and without it otherwise; an archive or unit
 named on the command line is installed with the `--release-base` it was given
 (the CloudBase installer names its base this way), and without one with
-neither, so the install keeps the source it had.
+neither, so the install keeps the source it had (a stable unit over a checkout
+source takes the default release base instead).
 """
 import hashlib
 import http.server
@@ -68,7 +69,7 @@ def posix_shells():
 # check) and records the arguments of the install it is asked to do.
 STUB = """#!/bin/sh
 if [ "$1" = install ] && [ "$2" = --help ]; then
-  echo "usage: metacodes install --prefix <dir> [--upgrade]{guard_option} [--force]{source_options}{shared_option}" >&2
+  echo "usage: metacodes install --prefix <dir> [--upgrade]{guard_option} [--force]{source_options}{shared_option}{verbose_option}" >&2
   exit 0
 fi
 printf '%s\\n' "$@" > "$STUB_ARGV"
@@ -85,7 +86,7 @@ class InstallShTest(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def unit(self, version, guards, sources=False, parent=None, shared_state=False):
+    def unit(self, version, guards, sources=False, parent=None, shared_state=False, verbose=False):
         """A release unit of `version`; `guards`: its install refuses
         downgrades; `sources`: it can record where it came from."""
         unit = Path(tempfile.mkdtemp(dir=parent or self.tmp, prefix="unit-"))
@@ -99,7 +100,9 @@ class InstallShTest(unittest.TestCase):
         exe.write_text(
             STUB.replace("{guard_option}", " [--allow-downgrade]" if guards else "").replace(
                 "{source_options}", " [--release-base <url> | --checkout <dir>]" if sources else ""
-            ).replace("{shared_option}", " [--shared-state]" if shared_state else ""),
+            ).replace("{shared_option}", " [--shared-state]" if shared_state else "").replace(
+                "{verbose_option}", " [--verbose]" if verbose else ""
+            ),
             encoding="utf-8",
         )
         exe.chmod(0o755)
@@ -138,7 +141,7 @@ class InstallShTest(unittest.TestCase):
             (directory / name).chmod(0o755)
         return directory
 
-    def install(self, unit, prefix, *options, shell="/bin/sh", host=None):
+    def install(self, unit, prefix, *options, shell="/bin/sh", host=None, env=None):
         """Runs install.sh; returns (exit code, stderr, the unit's install
         arguments or None when the unit was not asked to install). A `unit` of
         None installs a published release (`options` name the mirror); `host`
@@ -156,6 +159,7 @@ class InstallShTest(unittest.TestCase):
                 "HOME": str(self.tmp / "home"),
                 "STUB_ARGV": str(argv_file),
                 "LC_ALL": "en_US.UTF-8",
+                **(env or {}),
             },
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -331,7 +335,8 @@ class InstallShTest(unittest.TestCase):
                 code, err, argv = self.install(None, self.prefix(None), "--release-base", mirror.base, "--version", "0.8.0",
                                                host=self.host(system, machine, translated))
                 self.assertEqual(code, 0, err)
-                self.assertIn(f"metacodes 0.8.0 for {target} from {mirror.base}", err)
+                self.assertIn("install.sh: downloading metacodes 0.8.0...", err)
+                self.assertNotIn(mirror.base, err)
                 self.assertTrue(mirror.served(f"/download/0.8.0/metacodes-0.8.0-{target}.tar.gz"))
                 self.assertIsNotNone(argv)
 
@@ -345,6 +350,100 @@ class InstallShTest(unittest.TestCase):
                 self.assertIn(f"no metacodes release is built for {system} {machine}", err)
                 self.assertEqual(mirror.requests, [])
                 self.assertIsNone(argv)
+
+    def test_a_release_install_keeps_its_technical_notes_for_verbose(self):
+        (self.tmp / "home" / ".metacodes").mkdir()
+        (self.tmp / "home" / ".metacodes" / "auth.json").write_text("{}", encoding="utf-8")
+        host = self.host("Linux", "x86_64")
+        with ReleaseMirror(self, "0.8.0", "x86_64-linux-gnu", True) as mirror:
+            code, err, argv = self.install(None, self.prefix("0.7.0"), "--release-base", mirror.base, host=host)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(err.splitlines(), ["install.sh: downloading metacodes 0.8.0..."])
+            self.assertNotIn("--verbose", argv)
+
+            code, err, argv = self.install(None, self.prefix("0.7.0"), "--release-base", mirror.base, "--verbose", host=host)
+            self.assertEqual(code, 0, err)
+            self.assertIn(f"install.sh: metacodes 0.8.0 for x86_64-linux-gnu from {mirror.base}", err)
+            self.assertIn("this install keeps its own state in", err)
+
+    def checkout(self):
+        checkout = Path(tempfile.mkdtemp(dir=self.tmp, prefix="checkout-"))
+        for rel in ("build.zig", "release/manifest_contract.zig"):
+            (checkout / rel).parent.mkdir(parents=True, exist_ok=True)
+            (checkout / rel).write_text("// fixture\n", encoding="utf-8")
+        (checkout / "scripts").mkdir()
+        (checkout / "scripts" / "kernel_pins.py").write_text("", encoding="utf-8")
+        tools = Path(tempfile.mkdtemp(dir=self.tmp, prefix="tools-"))
+        (tools / "zig").write_text(
+            "#!/bin/sh\n"
+            'step=$2; prefix=""\n'
+            'while [ $# -gt 0 ]; do if [ "$1" = --prefix ]; then prefix=$2; fi; shift; done\n'
+            'i=1; while [ $i -le 100 ]; do echo "$step output line $i"; i=$((i + 1)); done\n'
+            'echo "$step diagnostic" >&2\n'
+            '[ "$step" != "$STUB_FAIL_STEP" ] || exit 7\n'
+            'if [ "$step" = release:verify ]; then mkdir -p "$prefix" && cp -R "$STUB_UNIT/." "$prefix"; fi\n',
+            encoding="utf-8",
+        )
+        (tools / "lake").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        for name in ("zig", "lake"):
+            (tools / name).chmod(0o755)
+        return checkout, tools
+
+    def dev_install(self, *options, fail_step="", shell="/bin/sh", verbose_unit=True):
+        checkout, tools = self.checkout()
+        unit = self.unit("0.9.0-dev", True, sources=True, verbose=verbose_unit)
+        code, err, argv = self.install(
+            None, self.tmp / "opt" / "dev", "--source", str(checkout), *options,
+            shell=shell, host=tools, env={"STUB_UNIT": str(unit), "STUB_FAIL_STEP": fail_step},
+        )
+        return code, err, argv, checkout / "zig-out" / "dev-unit.log"
+
+    def test_a_dev_build_writes_its_output_to_a_log_and_prints_one_line_a_step(self):
+        for shell in posix_shells():
+            with self.subTest(shell=shell):
+                code, err, argv, log = self.dev_install(shell=shell)
+                self.assertEqual(code, 0, err)
+                self.assertIn("install.sh: building the Lean kernels...", err)
+                self.assertIn("install.sh: building and verifying metacodes...", err)
+                self.assertIn(f"build log: {log}", err)
+                self.assertNotIn("output line", err)
+                self.assertNotIn("diagnostic", err)
+                self.assertLessEqual(len(err.splitlines()), 5, err)
+                written = log.read_text(encoding="utf-8").splitlines()
+                self.assertIn("kernels:stage output line 100", written)
+                self.assertIn("release:verify diagnostic", written)
+                self.assertIn("--checkout", argv)
+                self.assertNotIn("--verbose", argv)
+
+    def test_a_failed_dev_build_prints_the_last_40_lines_of_its_log_and_keeps_the_exit_code(self):
+        for shell in posix_shells():
+            with self.subTest(shell=shell):
+                code, err, argv, log = self.dev_install(fail_step="release:verify", shell=shell)
+                self.assertEqual(code, 7, err)
+                self.assertIsNone(argv)
+                lines = err.splitlines()
+                self.assertIn("release:verify output line 62", lines)
+                self.assertIn("release:verify output line 100", lines)
+                self.assertIn("release:verify diagnostic", lines)
+                self.assertNotIn("release:verify output line 61", lines)
+                self.assertNotIn("kernels:stage output line 100", lines)
+                self.assertIn(f"install.sh: building and verifying metacodes failed (exit 7); the last 40 lines of {log}:", lines)
+                self.assertIn(f"install.sh: the full build log is {log}", lines)
+                self.assertIn("kernels:stage output line 1", log.read_text(encoding="utf-8").splitlines())
+
+    def test_verbose_prints_the_whole_build_and_asks_a_unit_that_knows_it_for_its_full_report(self):
+        code, err, argv, log = self.dev_install("--verbose")
+        self.assertEqual(code, 0, err)
+        lines = err.splitlines()
+        self.assertIn("kernels:stage output line 1", lines)
+        self.assertIn("release:verify diagnostic", lines)
+        self.assertNotIn("build log:", err)
+        self.assertFalse(log.exists())
+        self.assertIn("--verbose", argv)
+
+        code, err, argv, _ = self.dev_install("--verbose", verbose_unit=False)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("--verbose", argv)
 
 
 class ReleaseMirror:

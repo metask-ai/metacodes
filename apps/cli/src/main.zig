@@ -364,20 +364,29 @@ const install_usage =
     \\                         [--sdk <agentcore-bundle-dir>]
     \\                         [--link <bin-dir> [--link-name <name>]] [--upgrade]
     \\                         [--allow-downgrade] [--force]
-    \\                         [--release-base <url> | --checkout <dir>]
+    \\                         [--release-base <url> | --checkout <dir>] [--verbose]
     \\
     \\Installs the release unit this executable belongs to at <dir> as one isolated
     \\install: its own state root (default <dir>/state), kernels, TinyKG and, with
     \\--sdk, the AgentCore SDK under <dir>/sdk/agentcore. --link writes a launcher
     \\into a directory on PATH. Ends with the installed `doctor --strict`.
+    \\A release install prints only its version, how to run it, whether
+    \\--shared-state moved earlier state, and on a failed self-check the file
+    \\holding the doctor's report. An install from a
+    \\checkout (--checkout) also prints the files, state root, update source,
+    \\launcher and "doctor: ok"; --verbose prints all of that and the doctor's
+    \\whole report.
     \\--shared-state uses the home .metacodes directory for fresh installs and
-    \\upgrades from the relative state directory. --state-dir takes precedence.
+    \\upgrades from the relative state directory, moving that directory's
+    \\contents there unless it already holds another set. --state-dir takes
+    \\precedence.
     \\--upgrade replaces another version of this product's install (state kept),
     \\but never a newer one with an older one unless --allow-downgrade;
     \\--force also replaces foreign files and an existing launcher.
     \\--release-base records the releases mirror this unit came from, and
     \\--checkout the checkout that built it, for `metacodes update`; without
-    \\either the install keeps the source its record already names.
+    \\either the install keeps the source its record already names, except that
+    \\a stable release replaces a checkout with the default release source.
     \\
 ;
 
@@ -412,6 +421,8 @@ fn runInstall(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io
             options.allow_downgrade = true;
         } else if (std.mem.eql(u8, arg, "--force")) {
             options.force = true;
+        } else if (std.mem.eql(u8, arg, "--verbose")) {
+            options.verbose = true;
         } else if (std.mem.eql(u8, arg, "--release-base") or std.mem.eql(u8, arg, "--checkout")) {
             if (options.update_source != .keep) {
                 std.debug.print("error: --release-base and --checkout name one update source; give one\n{s}", .{install_usage});
@@ -452,6 +463,8 @@ fn runInstall(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io
         return 1;
     };
     // The template lists this version's built-in providers (#486).
+    options.bundled_models = state_env_mod.bundled_models_toml;
+    options.blocks_migration = @import("app/update.zig").blocksMigration;
     options.local_config_template = state_env_mod.renderBuiltinExample(allocator) catch {
         std.debug.print("error: out of memory\n", .{});
         return 1;
@@ -471,7 +484,11 @@ fn runInstall(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io
             error.LinkOccupied => "the launcher name is taken by something else; pass --link-name or --force",
             error.LinkOwnedByAnotherInstall => "that launcher belongs to another metacodes install (above). Update that install instead (a development install: scripts/install.sh --dev from its checkout; a release: --prefix <its prefix>), install this one beside it with --link-name <another name>, or pass --force to point the launcher here",
             error.NoHomeDirectory => "--shared-state needs an absolute home directory; set HOME (or USERPROFILE on Windows) or pass --state-dir",
-            error.SelfCheckFailed => "the installed executable's `doctor --strict` failed (output above)",
+            error.SelfCheckFailed => "the installed metacodes failed its self-check (details above); run the installer again, and if it fails again, report it with those details",
+            error.ReplaceRefused => if (builtin.os.tag == .windows)
+                "metacodes is still running from this install, so its files cannot be replaced; close every metacodes window and run the installer again, and if it still fails, restart Windows first"
+            else
+                "a file in the install folder could not be replaced; make sure you may write to it, then run the installer again",
             else => "",
         };
         std.debug.print("error: install failed ({s}){s}{s}\n", .{ @errorName(err), if (hint.len > 0) ": " else "", hint });
@@ -480,6 +497,11 @@ fn runInstall(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io
     dumpWrite(log.written());
     var summary: std.Io.Writer.Allocating = .init(allocator);
     defer summary.deinit();
+    if (outcome.detail == .brief) {
+        summary.writer.print("metacodes {s} is installed.\n  run: {s}\n", .{ outcome.version, outcome.command() }) catch {};
+        dumpWrite(summary.written());
+        return 0;
+    }
     summary.writer.print("metacodes {s} is installed at {s}\n  run: {s}\n", .{ outcome.version, outcome.prefix, outcome.launcher orelse outcome.executable }) catch {};
     summary.writer.print("  update: {s} update\n", .{outcome.launcher orelse outcome.executable}) catch {};
     if (outcome.launcher == null) summary.writer.print("  add {s}{c}bin to PATH, or reinstall with --link <dir on PATH>\n", .{ outcome.prefix, std.fs.path.sep }) catch {};
@@ -508,6 +530,7 @@ fn writeInstallNextStep(w: *std.Io.Writer, state_root: []const u8, command: []co
 const update_usage =
     \\usage: metacodes [--state-dir <dir>] update [--check] [--version X.Y.Z] [--release-base <url>]
     \\                 [--pull] [--allow-downgrade] [--no-sdk] [--ignore-running] [--json]
+    \\                 [--verbose]
     \\
     \\Brings this install up to date from where it came from. A release install
     \\moves to the latest published release (or --version), downloaded from the
@@ -521,6 +544,11 @@ const update_usage =
     \\that, except on Windows) and stops this install's TinyKG service.
     \\--check reports and changes nothing: exit 0 when there is nothing to do,
     \\3 when there is. --json prints the result as one JSON document.
+    \\A release update prints the new version and how to run it, and the
+    \\installer's output only when it fails. A development rebuild prints one
+    \\line a build step and writes the build output to a log in the checkout.
+    \\--verbose shows the downloads, the whole build, the installer's doctor
+    \\report and the TinyKG repin.
     \\
 ;
 
@@ -547,6 +575,8 @@ fn runUpdate(args: *std.process.Args.Iterator, init: std.process.Init, allocator
             options.ignore_running = true;
         } else if (std.mem.eql(u8, arg, "--json")) {
             json = true;
+        } else if (std.mem.eql(u8, arg, "--verbose")) {
+            options.verbose = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             dumpWrite(update_usage);
             return 0;
@@ -565,6 +595,7 @@ fn runUpdate(args: *std.process.Args.Iterator, init: std.process.Init, allocator
         std.debug.print("error: this executable is not inside an install (<prefix>/bin/metacodes)\n", .{});
         return 1;
     };
+    options.command = update.commandName(allocator, init.io, exe);
 
     var stderr_buf: [4096]u8 = undefined;
     // Streaming, not positional: stderr may be a file other writers share.
@@ -768,10 +799,6 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     for (subcommands) |name| {
         if (std.mem.eql(u8, cmd, name)) break;
     } else return null;
-    // `install` creates a state root and `update` must be able to repair one:
-    // neither needs this process's own.
-    const repairs_state_root = std.mem.eql(u8, cmd, "install") or std.mem.eql(u8, cmd, "update");
-    if (repairs_state_root) kernel_runtime.start(.{ .release_layout = build_options.release_layout }) catch return 2;
     if (std.mem.eql(u8, cmd, "install")) return runInstall(&args, allocator, init.io);
     // `update` repairs an install whose state root may be broken, like `doctor`.
     if (std.mem.eql(u8, cmd, "update")) return runUpdate(&args, init, allocator);
