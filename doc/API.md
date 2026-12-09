@@ -1288,6 +1288,23 @@ the same reason.
 
 `ReadArtifact` returns bounded byte ranges from a stored result. The model receives the artifact ID and offset.
 
+A read that fails tells the model which of four things happened, and says an
+artifact is not stored only when the store says so:
+
+| What the store found | What the model receives (`error.detail`) |
+|---|---|
+| The ID is not in the store, or the Session has stored nothing yet (no store directory) | `ReadArtifact failed with ArtifactNotFound` |
+| The store could not be read: a directory or entry that denies access, a failed stat, read or seek, an entry that changed during the read | A storage fault naming the cause (`ArtifactOpenFailed`, `ArtifactDirectoryStatFailed`, ...): whether the ID is stored is unknown; retry once, then use the preview in the original result or run the producing tool again |
+| The store failed a safety check: a symlink in the store path or in place of the entry, a store path that is not a directory, group- or world-accessible permissions, a hard-linked entry | A storage fault naming the cause (`ArtifactPathSymlink`, `ArtifactDirectoryUnsafe`, `ArtifactUnsafeFile`): whether the ID is stored is unknown; do not retry, tell the user |
+| The entry is there but its bytes no longer hash to the ID | The stored copy is damaged (`ArtifactHashMismatch`): no bytes are returned; do not retry this ID |
+
+`Grep` with `artifact_id` checks the entry's bytes against the ID before it
+searches them, and reports the same storage faults and the same damaged
+copy; an ID the store does not hold stays
+`artifact '<id>' is not searchable: ArtifactNotFound`.
+`tool_result_artifact.ReadFailure.of` gives the same four classes to Zig
+callers of `readChunk` and `resolveSearchPath`.
+
 `ReadArtifact` remains exempt from result projection, but its recovery cost is
 bounded per turn. Before the batch executes, the agent loop walks the turn's
 tool calls in slot order and charges each `ReadArtifact` call its upper bound,
