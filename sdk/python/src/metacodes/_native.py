@@ -610,6 +610,7 @@ class SessionControlApi(ctypes.Structure):
         ("initialize", SessionInitializeFn),
         ("export_state", ctypes.c_void_p),
         ("rollback_for_retry", ctypes.c_void_p),
+        ("export_increment", ctypes.c_void_p),
     ]
 
 
@@ -696,7 +697,7 @@ assert SessionApi.abort_shell.offset == 80
 assert ctypes.sizeof(RunConstraints) == 72
 assert RunConstraints.on_request.offset == 32
 assert ctypes.sizeof(RequestBound) == 24
-assert ctypes.sizeof(SessionControlApi) == 168, "AgentCore extended Session Control table is 168 bytes"
+assert ctypes.sizeof(SessionControlApi) == 176, "AgentCore extended Session Control table is 176 bytes"
 assert SessionControlApi.export_state.offset == 152
 assert SessionControlApi.initialize.offset == 144
 assert ctypes.sizeof(SessionInitializeConfig) == 48
@@ -815,7 +816,7 @@ class Library:
             for field, _ in layout._fields_[2:]:
                 if name == "session" and field in ("run_input_constrained", "abort_shell"):
                     continue
-                if name == "session_control" and field in ("initialize", "export_state", "rollback_for_retry"):
+                if name == "session_control" and field in ("initialize", "export_state", "rollback_for_retry", "export_increment"):
                     continue
                 slot = getattr(table, field)
                 if not slot:

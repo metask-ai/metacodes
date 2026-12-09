@@ -28671,6 +28671,105 @@ test "L2 restore run controls: flags 0 on both entry points keep fail_closed and
     try std.testing.expectEqual(@as(usize, 1), server.requestCount());
 }
 
+const IncrementalSave = struct {
+    metadata: PublicCheckpointBuffer = .{},
+    messages: PublicCheckpointBuffer = .{},
+    digest: [32]u8 = undefined,
+    published: bool = false,
+
+    fn deinit(self: *IncrementalSave) void {
+        self.metadata.deinit();
+        self.messages.deinit();
+    }
+
+    fn save(self: *IncrementalSave, fixture: *AuthFixture, session: ?*wire.SessionHandle) !u64 {
+        var limits = publicCheckpointLimits();
+        var metadata: PublicCheckpointBuffer = .{};
+        errdefer metadata.deinit();
+        var appended: PublicCheckpointBuffer = .{};
+        defer appended.deinit();
+        var metadata_sink = metadata.sink();
+        var message_sink = appended.sink();
+        var config = std.mem.zeroes(wire.CheckpointExportConfigV1);
+        config.struct_size = @sizeOf(wire.CheckpointExportConfigV1);
+        config.limits = &limits;
+        config.sink = &metadata_sink;
+        var reused: u64 = std.math.maxInt(u64);
+        var result = std.mem.zeroes(wire.CheckpointExportResultV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diagnostic);
+        const parent: ?*const [32]u8 = if (self.published) &self.digest else null;
+        const export_increment = fixture.api.sessionControl().exportIncrement() orelse return error.MissingExportIncrement;
+        try std.testing.expectEqual(wire.STATUS_OK, export_increment(session, &config, &message_sink, parent, &reused, &result, &diagnostic));
+        try std.testing.expect(reused <= self.messages.bytes.items.len);
+        self.messages.bytes.shrinkRetainingCapacity(@intCast(reused));
+        try self.messages.bytes.appendSlice(std.heap.c_allocator, appended.bytes.items);
+        self.metadata.deinit();
+        self.metadata = metadata;
+        self.digest = result.digest;
+        self.published = true;
+        try std.testing.expectEqual(result.total_bytes, self.metadata.bytes.items.len + self.messages.bytes.items.len + self.digest.len);
+        return reused;
+    }
+
+    fn publishInto(self: *const IncrementalSave, checkpoint: *PublicCheckpointBuffer) !void {
+        checkpoint.deinit();
+        checkpoint.* = .{};
+        try checkpoint.bytes.appendSlice(std.heap.c_allocator, self.metadata.bytes.items);
+        try checkpoint.bytes.appendSlice(std.heap.c_allocator, self.messages.bytes.items);
+        try checkpoint.bytes.appendSlice(std.heap.c_allocator, &self.digest);
+    }
+};
+
+test "L2 rev32 incremental saves and restore: a rewind starts a new baseline, and a restored increment keeps its run controls on both entry points and continues the stream" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var rig = RestoreRig.init(&fixture, try server.urlOwned(fixture.arena()), try transcriptWorkspace(&fixture));
+    defer rig.deinit();
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try rig.create(&session, "");
+    var saves: IncrementalSave = .{};
+    defer saves.deinit();
+
+    try rig.run(session, "first input");
+    try rig.run(session, "second input");
+    try std.testing.expectEqual(@as(u64, 0), try saves.save(&fixture, session));
+    const two_turns = saves.messages.bytes.items.len;
+    try std.testing.expect(two_turns > 0);
+    try rig.run(session, "third input");
+    try std.testing.expectEqual(@as(u64, two_turns), try saves.save(&fixture, session));
+
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().rewindToUserMessage()(session, 3, &diagnostic));
+    try std.testing.expectEqual(@as(u64, 0), try saves.save(&fixture, session));
+    const rewound = saves.messages.bytes.items.len;
+    try std.testing.expect(rewound < two_turns);
+    try std.testing.expectEqual(@as(i64, 2), try rig.messageTotal());
+    destroyTranscriptSession(&fixture, &session);
+
+    for ([_]RestoreEntry{ .initialize, .restore }) |entry| {
+        try saves.publishInto(&rig.checkpoint);
+        try std.testing.expectEqual(wire.STATUS_OK, try rig.open(entry, .{ .flags = wire.RUN_CONTROL_ALL }, &session));
+        try expectRunControl(&fixture, session, .enforced, .record_abandoned);
+        try std.testing.expectEqual(@as(u64, rewound), try saves.save(&fixture, session));
+        try std.testing.expectEqual(@as(usize, rewound), saves.messages.bytes.items.len);
+        destroyTranscriptSession(&fixture, &session);
+    }
+    try std.testing.expectEqual(@as(i64, 2), try rig.messageTotal());
+
+    try saves.publishInto(&rig.checkpoint);
+    try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{ .flags = wire.RUN_CONTROL_ALL }, &session));
+    try rig.run(session, "after restore");
+    try std.testing.expectEqual(@as(u64, rewound), try saves.save(&fixture, session));
+    try std.testing.expect(saves.messages.bytes.items.len > rewound);
+    try std.testing.expectEqual(@as(i64, 4), try rig.messageTotal());
+}
+
 test "L2 restore run controls: invalid run controls and reserved words are INVALID_ARGUMENT on both entry points and write nothing" {
     var fixture: AuthFixture = undefined;
     try fixture.init();

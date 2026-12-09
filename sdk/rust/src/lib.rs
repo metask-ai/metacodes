@@ -404,6 +404,16 @@ impl SessionControlApi {
         unsafe { ptr::addr_of!((*self.raw.as_ptr()).export_state).read() }
     }
 
+    pub fn export_increment(self) -> raw::metask_agentcore_session_export_increment_fn_v1 {
+        if (self.table().struct_size as usize)
+            < std::mem::offset_of!(raw::metask_agentcore_session_control_api_v1, export_increment)
+                + size_of::<raw::metask_agentcore_session_export_increment_fn_v1>()
+        {
+            return None;
+        }
+        unsafe { ptr::addr_of!((*self.raw.as_ptr()).export_increment).read() }
+    }
+
     pub fn rollback_for_retry(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
         if (self.table().struct_size as usize)
             < std::mem::offset_of!(raw::metask_agentcore_session_control_api_v1, rollback_for_retry)
@@ -1555,7 +1565,7 @@ mod tests {
         );
         assert_eq!(
             size_of::<raw::metask_agentcore_session_control_api_v1>(),
-            168
+            176
         );
         assert_eq!(size_of::<SessionControlPrefixV1>(), 144);
         assert_eq!(

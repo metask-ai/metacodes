@@ -1032,6 +1032,14 @@ const ctx = {{
     addEventListener() {{}},
   }},
 }};
+function showDiagnostics(root) {{
+  const nodes = [root];
+  for (const node of nodes) {{
+    if (node.tagName === 'button' && node.textContent === '诊断明细') return node.dispatch('click');
+    nodes.push(...(node.children || []));
+  }}
+  throw new Error('missing diagnostics control');
+}}
 vm.createContext(ctx);
 vm.runInContext(fs.readFileSync({json.dumps(str(self.VIEWER_JS))}, 'utf8'), ctx);
 {script}
@@ -1234,6 +1242,7 @@ const payload = {
 ctx.api = async () => payload;
 (async () => {
   const root = await vm.runInContext('renderOverview', ctx)();
+  showDiagnostics(root);
   const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
   const readTags = () => walk(root).filter((n) => n.className === 'ov-tags').map((group) => group.children.map((child) => child.textContent));
   const collapsed = readTags();
@@ -1707,6 +1716,15 @@ ctx.api = async () => {
 };
 (async () => {
   const ov = await vm.runInContext('renderOverview', ctx)();
+  const queue = walk(ov).filter((n) => n.className === 'home-lane-row');
+  const picker = walk(ov).find((n) => n.attrs?.['aria-label'] === 'MetaCodes 版本与模型');
+  const initial = queue[0].textContent;
+  picker.value = JSON.stringify(['p1', 'm1']);
+  picker.dispatch('change');
+  const history = walk(ov).find((n) => n.className === 'home-lane-row').textContent;
+  if (queue.length !== 1 || !initial.includes('运行中') || !history.includes('在队列中') || !history.includes('空闲'))
+    throw Error('active and historical versions must share one queue entry');
+  showDiagnostics(ov);
   for (const box of walk(ov).filter((n) => n.tagName === 'input' && n.attrs.type === 'checkbox')) {
     box.checked = true;
     box.dispatch('change');
@@ -2567,6 +2585,7 @@ let fetches = 0;
 ctx.api = async () => { fetches += 1; return payload; };
 (async () => {
   const root = await vm.runInContext('renderOverview', ctx)();
+  showDiagnostics(root);
   const groups = () => walk(root).filter((n) => n.className === 'ov-model-group').map((g) => ({
     model: g.attrs['data-model'],
     rows: walk(g).filter((n) => (n.className || '').includes('ov-row')).map((r) => r.textContent),
@@ -2724,6 +2743,7 @@ let mode = 'overview';
 ctx.api = async () => mode === 'overview' ? { jobs: [], runs: [], profiles: [profileRow] } : profileRow;
 (async () => {
   const ovRoot = await vm.runInContext('renderOverview', ctx)();
+  showDiagnostics(ovRoot);
   const groups = () => walk(ovRoot).filter((n) => n.className === 'ov-model-group').map((g) => ({
     model: g.attrs['data-model'],
     rows: walk(g).filter((n) => (n.className || '').includes('ov-row')).map((r) => r.textContent),
@@ -2942,6 +2962,7 @@ const payload = {
 ctx.api = async () => payload;
 (async () => {
   const root = await vm.runInContext('renderOverview', ctx)();
+  showDiagnostics(root);
   const group = walk(root).find((n) => n.className === 'ov-model-group');
   const hasTableScroll = walk(group).some((n) => (n.className || '').split(' ').includes('table-scroll'));
   const hasTable = walk(group).some((n) => n.tagName === 'table');
@@ -3035,6 +3056,7 @@ const profilePayload = {
 ctx.api = async (url) => (String(url).startsWith('/api/profile') ? profilePayload : jobsPayload);
 (async () => {
   const ov = await vm.runInContext('renderOverview', ctx)();
+  showDiagnostics(ov);
   const rows = walk(ov).filter((n) => (n.className || '').split(' ').includes('ov-row'));
   const badRow = rows.find((r) => textOf(r).includes('bad-prof'));
   const okRow = rows.find((r) => textOf(r).includes('ok-prof'));

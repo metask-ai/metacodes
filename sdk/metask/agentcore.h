@@ -1277,6 +1277,10 @@ typedef uint32_t (*metask_agentcore_session_compact_fn_v1)(
     metask_agentcore_owned_bytes_v1 *);
 typedef uint32_t (*metask_agentcore_session_abort_compact_fn_v1)(
     metask_agentcore_session *, uint64_t, metask_agentcore_owned_bytes_v1 *);
+typedef uint32_t (*metask_agentcore_session_export_increment_fn_v1)(
+    metask_agentcore_session *, const metask_agentcore_checkpoint_export_config_v1 *,
+    const metask_agentcore_checkpoint_sink_v1 *, const uint8_t (*)[32], uint64_t *,
+    metask_agentcore_checkpoint_export_result_v1 *, metask_agentcore_owned_bytes_v1 *);
 typedef uint32_t (*metask_agentcore_session_export_checkpoint_fn_v1)(
     metask_agentcore_session *, const metask_agentcore_checkpoint_export_config_v1 *,
     metask_agentcore_checkpoint_export_result_v1 *, metask_agentcore_owned_bytes_v1 *);
@@ -1466,6 +1470,7 @@ typedef struct metask_agentcore_session_control_api_v1 {
     metask_agentcore_session_initialize_fn_v1 initialize;
     metask_agentcore_session_export_checkpoint_fn_v1 export_state;
     metask_agentcore_session_json_request_fn_v1 rollback_for_retry;
+    metask_agentcore_session_export_increment_fn_v1 export_increment;
 } metask_agentcore_session_control_api_v1;
 
 typedef struct metask_agentcore_skill_api_v1 {
@@ -1952,7 +1957,8 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_request_bound_v1, 24);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_api_v1, run_input_constrained, 72);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_api_v1, abort_shell, 80);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_constraints_v1, on_request, 32);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_control_api_v1, 168);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_control_api_v1, 176);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, export_increment, 168);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, export_state, 152);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, rollback_for_retry, 160);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_initialize_config_v1, 48);

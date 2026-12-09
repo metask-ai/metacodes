@@ -106,7 +106,10 @@ word, and a recording restore whose saved transcript is not the checkpoint's
 conversation returns the new status `CHECKPOINT_SUPERSEDED` (35) (see "State
 initialization and restored recording"). It grows the extension profile's
 Session table from 80 to 88 bytes with `abort_shell` at offset 80 (see
-"Shell abort"); discovery argument 1 still returns the 72-byte table.
+"Shell abort"); discovery argument 1 still returns the 72-byte table. The
+extension profile's Session Control table grows from 168 to 176 bytes with
+`export_increment` at offset 168 (see "State initialization and restored
+recording").
 `models->list_offers` takes `metask`, the credential Metask's model list is
 read with, and every offer object carries `start_candidate` (see "Model
 offers").
@@ -269,7 +272,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 16 | `buffer_release` | non-null function |
 | 24 | `runtime` | non-null 40-byte table |
 | 32 | `session` | non-null 72-byte default table; 88-byte negotiated extension |
-| 40 | `session_control` | non-null 144-byte default table; 168-byte negotiated extension |
+| 40 | `session_control` | non-null 144-byte default table; 176-byte negotiated extension |
 | 48 | `skill` | non-null 40-byte table |
 | 56 | `mcp` | non-null 112-byte table |
 | 64 | `goal` | non-null 40-byte table |
@@ -3854,7 +3857,7 @@ item stays opaque). Messages before `compact_boundary` were summarized into
 
 The explicit extension discovery profile exposes optional
 `session_control->initialize(runtime, config, callbacks, out_session,
-out_restore_report_json, out_error)` at offset 144 of the 168-byte Session
+out_restore_report_json, out_error)` at offset 144 of the 176-byte Session
 Control table. Discovery argument 1 still exposes exactly 144 bytes; an old
 library can omit the new slot. Probe its size before reading it. The 64-byte
 `SessionRestoreConfigV1` carries `run_control_flags` for both entry points,
@@ -3873,6 +3876,29 @@ oversized exports are refused before any sink write. The ordinary Run budget
 continues to measure the canonical model projection; exporting an archive does
 not change that accounting representation. New libraries read both schemas;
 older libraries refuse schema 2 as unsupported. Hosts still store opaque bytes.
+
+Hosts saving after each Run can probe the optional `export_increment` slot at
+offset 168. Pass the usual full-state export config with a sink for metadata,
+a second sink for encoded messages, and the last **durably published** result
+digest (or null for a baseline). On success, retain the first `reused_bytes`
+of the previous message stream and append the message sink output. A zero
+offset starts a new message stream. Replace the metadata on every save,
+including saves with no new messages. Publish the metadata, committed message
+length and returned digest together. A failed call or failed publication can
+be retried with the last published digest. A changed history prefix, compaction
+boundary, limit profile or unrecognized digest causes a new baseline; a
+`rewind_to_user_message` changes the history prefix, so the save after it is
+one.
+
+Supply metadata, the committed message stream and the 32-byte result digest
+in that order to the existing restore source. Schema 3 verifies
+`SHA256(metadata || SHA256(messages))`. Its full logical length is
+`result.total_bytes`, including the digest and reused bytes. Both sinks are
+borrowed synchronously. The same full-state limits, busy barrier and restore
+authority checks apply, and `SessionRestoreConfigV1.run_control_flags`
+chooses the restored Session's run controls as for any other restore; the
+restored Session continues the same message stream. Hosts requiring a file
+readable by earlier libraries can use `export_state`.
 
 `SessionInitializeConfigV1` is a separate, strict 48-byte descriptor:
 

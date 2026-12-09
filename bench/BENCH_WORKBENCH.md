@@ -32,6 +32,17 @@ three equal-weight components of a local v2.1 Coding Agent Index.
 FrontierHarness Eval v1.1 (62 tasks) has its own score alongside that index.
 The existing FrontierHarness runner remains available in the catalog.
 
+The run picker also lists the three v2.1 components. FrontierCode-AA 2.0
+requires an authorized Harbor task directory including the graders. The
+Terminal-Bench 4.1 entry runs 25 engineering tasks against the 4.1.0 registry
+version. For SWE-Atlas-QnA-AA use `metacodes-bench prepare --suite swe-atlas-qna-aa`
+or the picker’s prepare button. The adapter downloads the pinned AA Parquet
+and judge configuration and builds 64 engineering Q&A tasks across five
+repositories. The judge uses the workbench's credential relay and requires
+access to GPT-6 Luna. In provider mode configure `judges.swe-atlas-qna-aa.model`
+to the corresponding imported provider/model. Each criterion receives five
+votes at xhigh reasoning effort. Subset runs only cover the selected tasks.
+
 Provide one agent variant's final, externally graded attempts in JSON. Use
 `metacodes-bench score-primary --results grades.json` to validate the file
 and print the report. On the workbench host, run

@@ -2484,6 +2484,17 @@ pub type metask_agentcore_session_abort_compact_fn_v1 = ::std::option::Option<
         arg3: *mut metask_agentcore_owned_bytes_v1,
     ) -> u32,
 >;
+pub type metask_agentcore_session_export_increment_fn_v1 = ::std::option::Option<
+    unsafe extern "C" fn(
+        arg1: *mut metask_agentcore_session,
+        arg2: *const metask_agentcore_checkpoint_export_config_v1,
+        arg3: *const metask_agentcore_checkpoint_sink_v1,
+        arg4: *const [::std::os::raw::c_uchar; 32usize],
+        arg5: *mut u64,
+        arg6: *mut metask_agentcore_checkpoint_export_result_v1,
+        arg7: *mut metask_agentcore_owned_bytes_v1,
+    ) -> u32,
+>;
 pub type metask_agentcore_session_export_checkpoint_fn_v1 = ::std::option::Option<
     unsafe extern "C" fn(
         arg1: *mut metask_agentcore_session,
@@ -2875,11 +2886,12 @@ pub struct metask_agentcore_session_control_api_v1 {
     pub initialize: metask_agentcore_session_initialize_fn_v1,
     pub export_state: metask_agentcore_session_export_checkpoint_fn_v1,
     pub rollback_for_retry: metask_agentcore_session_json_request_fn_v1,
+    pub export_increment: metask_agentcore_session_export_increment_fn_v1,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of metask_agentcore_session_control_api_v1"]
-        [::std::mem::size_of::<metask_agentcore_session_control_api_v1>() - 168usize];
+        [::std::mem::size_of::<metask_agentcore_session_control_api_v1>() - 176usize];
     ["Alignment of metask_agentcore_session_control_api_v1"]
         [::std::mem::align_of::<metask_agentcore_session_control_api_v1>() - 8usize];
     ["Offset of field: metask_agentcore_session_control_api_v1::struct_size"]
@@ -2947,6 +2959,10 @@ const _: () = {
         metask_agentcore_session_control_api_v1,
         rollback_for_retry
     ) - 160usize];
+    ["Offset of field: metask_agentcore_session_control_api_v1::export_increment"][::std::mem::offset_of!(
+        metask_agentcore_session_control_api_v1,
+        export_increment
+    ) - 168usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

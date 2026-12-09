@@ -266,7 +266,27 @@ def tau3_suite(domain: str, name: str, description: str) -> Suite:
                  group="tau3-bench")
 
 
+TERMINAL_41_ENGINEERING = (
+    "batched-eval-parity", "biped-contact-dynamics", "cad-model", "coq-block-bound",
+    "cumulative-layout-shift", "distributed-dedup", "embedding-drift-monitor",
+    "fp8-rmsnorm-gemm", "freecad-impeller", "freecad-platform-drawing",
+    "heat-pump-warranty", "ks-solver-cpp", "lake-temp-glm", "layout-config-recreation",
+    "layout-config-recreation2", "math-eval-grader", "mp-checkpoint-consolidation",
+    "mvcc-lsm-compaction", "nextjs-performance", "react-lead-form", "satb-audio-transcription",
+    "sound-change-cascade", "takens-embedding-lean", "vba-userform-port", "vf2-speedup-networkx",
+)
+
 SUITES: Tuple[Suite, ...] = (
+    Suite("frontiercode-aa-2.0", "long-horizon-coding", "FrontierCode-AA 2.0",
+          "官方 132 道软件工程题，题库及验证器需授权。可指定已授权的 Harbor 任务目录。",
+          HARBOR_LOCAL, adapter="frontiercode_aa", max_tasks=132),
+    Suite("terminal-bench-4.1", "long-horizon-coding", "Terminal-Bench 4.1",
+          "官方 66 题；此选题集提供其中的 25 道工程、数值和数据处理题，使用 4.1 验证器。",
+          HARBOR_REGISTRY, dataset="terminal-bench/terminal-bench@4.1.0", filter_prefix="terminal-bench/",
+          tasks=TERMINAL_41_ENGINEERING, default_tasks=("coq-block-bound",), max_tasks=len(TERMINAL_41_ENGINEERING)),
+    Suite("swe-atlas-qna-aa", "long-horizon-coding", "SWE-Atlas-QnA-AA",
+          "官方 124 道仓库问答；准备数据后可选择工程问答子集，使用 AA 的逐条五票评委配置。",
+          HARBOR_LOCAL, adapter="swe_atlas_aa", max_tasks=124),
     Suite("frontier-harness-eval-1.1", "long-horizon-coding", "FrontierHarness Eval v1.1",
           "FrontierHarness 榜单的 62 道固定版本命令行任务（45 道 TB2.1 衍生 + 17 道新题，覆盖工程、科学、数据、系统、ML、安全），"
           "每题独立容器运行，测试脚本判分；用于比较不同 harness",
@@ -580,7 +600,8 @@ def judge(suite: Suite, cfg, *, root=None, imported_model=None) -> Optional[Dict
         raise ValueError(f"workbench.json 的 judges.{suite.id} 只接受 model")
     if auth_mode(cfg) != "metask" and not entry:
         return None
-    model = entry.get("model", imported_model or declared["default_model"])
+    preferred = declared.get("fixed_model") or imported_model or declared["default_model"]
+    model = entry.get("model", preferred)
     provider = None
     store = None
     if isinstance(model, str):
@@ -595,6 +616,8 @@ def judge(suite: Suite, cfg, *, root=None, imported_model=None) -> Optional[Dict
     from bench.harbor.profiling import JUDGE_ENV_NAME, JUDGE_MODEL
     if not isinstance(model, str) or not JUDGE_MODEL.fullmatch(model):
         raise ValueError(f"judges.{suite.id}.model 无效：{str(model)[:80]}")
+    if declared.get("fixed_model") and model.removeprefix("openai/") != declared["fixed_model"]:
+        raise ValueError(f"{suite.name} 需要 {declared['fixed_model']} 评委")
     env = dict(declared["env"])
     if set(env) - {"api_key", "base_url", "model", "ca_file"} or \
             not all(k in env for k in ("api_key", "base_url", "model")) or \
@@ -642,6 +665,8 @@ def task_filters(suite: Suite, tasks: List[str]) -> List[str]:
 def infer(dataset) -> Optional[str]:
     if not isinstance(dataset, str):
         return None
+    if dataset == "terminal-bench/terminal-bench@4.1.0":
+        return "terminal-bench-4.1"
     if dataset in ("frontier-harness-eval/frontier-harness-eval",) or dataset.startswith("frontier-harness-eval/frontier-harness-eval@"):
         return "frontier-harness-eval-1.1"
     if dataset in ("terminal-bench/terminal-bench-2-1",) or dataset.startswith("terminal-bench/terminal-bench-2-1@"):
@@ -690,7 +715,7 @@ def dataset_info(suite: Suite, ctx: Context) -> Optional[dict]:
         "default_path": str(default_dir),
         "configured": bool(configured),
         "custom_path": str(configured) if configured else None,
-        "mode": "local" if suite.id == "coding-injection" else "download",
+        "mode": {"coding-injection": "local", "frontiercode-aa-2.0": "import"}.get(suite.id, "download"),
     }
     if suite.id == "livemath":
         from bench.harbor.adapters import _common as adapter_common

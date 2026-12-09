@@ -50,7 +50,7 @@ const state = { auto: true, countdown: POLL_S, timer: null, busy: false, overvie
   jobFilter: 'all', jobSymptom: 'all', jobSearch: '', suite: null, comparisons: new Map(), sort: { key: 'task', dir: 1 }, selected: new Set(),
   suitePick: null, profileSuite: 'all', profileModel: 'all', taskFilter: 'all', taskSearch: '', taskSort: 'default',
   profileId: null, profileExpanded: false, selectedTaskKey: null, drawerClosed: false,
-  overviewFilter: 'all', overviewDiag: 'all', overviewSearch: '', overviewSort: 'recent', expandedGates: new Set(),
+  overviewDetails: false, overviewFilter: 'all', overviewDiag: 'all', overviewSearch: '', overviewSort: 'recent', expandedGates: new Set(),
   priceSchedule: 'openrouter', boardPriceSchedule: 'auto',
   boardModel: {}, boardExpanded: {}, boardSelected: {}, boardPareto: {},
   selfBoardSelection: new Map(),
@@ -1368,6 +1368,79 @@ function multiProfileCompareDock(chosen, onChange = render) {
     picksBox);
 }
 
+const agentSelections = new Map();
+const agentKey = (p) => p.harness?.name || (p.metacodes ? 'metacodes' : p.id);
+const agentLabels = new Map([['pi', 'Pi'], ['codex', 'Codex CLI'], ['claude-code', 'Claude Code'], ['metacodes', 'MetaCodes']]);
+const agentName = (p) => agentLabels.get(agentKey(p)) || p.harness?.name || profileName(p);
+const agentVersion = (p) => p.harness?.version || versionLabel(p) || profileName(p);
+const sliceKey = ({ p, model }) => JSON.stringify([p.id, model]);
+
+function agentQueue(pairs, compare, redraw, toggleComparison) {
+  const agents = new Map();
+  for (const pair of pairs) {
+    const key = agentKey(pair.p);
+    if (!agents.has(key)) agents.set(key, []);
+    agents.get(key).push(pair);
+  }
+
+  const rows = [...agents].map(([key, options]) => {
+    const running = options.find(({ p }) => profileActive(p));
+    const selected = options.find((x) => sliceKey(x) === agentSelections.get(key)) || running || options[0];
+    const { p, model } = selected;
+    const name = agentName(p);
+    const open = (suite) => {
+      state.profileModel = model === '__none__' ? 'all' : model;
+      state.profileSuite = suite;
+      state.taskFilter = 'all';
+      state.taskSort = 'default';
+      state.profileExpanded = false;
+      location.hash = profileHref(p);
+    };
+    const label = (x) => {
+      const version = agentVersion(x.p);
+      const ambiguous = options.some((y) => y.p.id !== x.p.id && agentVersion(y.p) === version && y.model === x.model);
+      return [version, x.model === '__none__' ? '未指定模型' : x.model, ambiguous ? profileName(x.p) : null].filter(Boolean).join(' · ');
+    };
+    const versions = new Set(options.map((x) => agentVersion(x.p)));
+    const picker = options.length > 1
+      ? h('select', { 'aria-label': name + ' 版本与模型', onchange: (e) => { agentSelections.set(key, e.target.value); redraw(); } },
+        options.map((x) => h('option', { value: sliceKey(x), selected: x === selected, text: label(x) })))
+      : h('span', { class: 'home-slice mono', text: label(selected) });
+    const identity = h('div', { class: 'home-identity' }, h('div', { class: 'home-name' },
+      h('input', { type: 'checkbox', checked: state.selected.has(p.id), 'aria-label': '对比 ' + profileName(p),
+        onchange: (e) => toggleComparison(p.id, e.target.checked) }),
+      h('button', { class: 'home-link', onclick: () => open('all'), text: name }),
+      h('small', { class: 'muted', text: versions.size + ' 个版本' })), picker);
+    const active = profileActive(p);
+    const result = (suite, title, summary) => {
+      const headline = suiteRateHeadline(summary);
+      return h('button', { class: 'home-result', onclick: () => open(suite), title },
+        h('span', { text: title }), h('div', {}, h('b', { class: headline.cls, text: headline.main }), h('small', { text: headline.sub })),
+        outcomeBar(summary.counts || {}, summary.trials));
+    };
+    const scores = [];
+    for (const entry of p.by_suite || []) {
+      const s = profileSuiteSlice(p, entry.suite, model);
+      if (s?.trials > 0) scores.push(result(entry.suite, entry.suite_name || entry.suite, s));
+    }
+    const summary = profileSliceSummary(p, model);
+    if (!p.by_suite?.length && summary.trials > 0) scores.push(result('all', '有效通过率', summary));
+    const node = h('article', { class: 'home-lane-row' }, identity,
+      h('div', { class: 'home-progress' }, h('span', { class: 'home-status' + (active ? ' acc' : ''), text: PROFILE_STATUS[p.status] || p.status || '未知' }),
+        !active && running ? h('small', { class: 'muted', text: agentVersion(running.p) + ' 在队列中' }) : null,
+        active && p.progress?.planned ? h('span', { class: 'mono', title: '当前版本所有模型的进度', text: progressText(p) }) : null,
+        active && p.progress?.planned ? h('progress', { max: p.progress.planned, value: p.progress.done, 'aria-label': '当前版本已完成 trial' }) : null),
+      h('div', { class: 'home-scores' }, scores.length ? scores : h('span', { class: 'faint', text: '暂无评测结果' })),
+      h('button', { class: 'home-action', onclick: () => open('all'), text: active ? '查看进度 →' : '查看档案 →' }));
+    return { running: Boolean(running), selected, node };
+  }).sort((a, b) => compare(a.selected, b.selected));
+
+  const lane = (title, items) => h('section', { class: 'panel home-panel' },
+    h('div', { class: 'home-section-head' }, h('h2', { text: title }), h('small', { class: 'muted', text: items.length + ' 个 Agent' })),
+    items.length ? items.map((item) => item.node) : h('div', { class: 'empty', text: '当前筛选下没有 Agent' }));
+  return h('div', { class: 'stack' }, lane('运行队列', rows.filter((r) => r.running)), lane('其余 Agent', rows.filter((r) => !r.running)));
+}
+
 async function renderOverview() {
   state.overviewDirty = false;
   navCurrent('overview');
@@ -1413,17 +1486,18 @@ async function renderOverview() {
       modelKey === '__none__' ? !(p.models || []).length : (p.models || []).includes(modelKey)
     ));
     const scopedPairs = activeModelKeys.flatMap((mk) => rowsForModel(mk).map((p) => ({ p, mk })));
+    const countAgents = (items) => state.overviewDetails ? items.length : new Set(items.map(agentKey)).size;
     const diagDefs = [
       ['running', '运行中'],
       ['high-invalid', '无效 > 20%'],
       ['high-waste', '浪费 > 50%'],
       ['slow-ttft', 'TTFT P95 > 8s'],
-    ].map(([key, label]) => [key, label, scopedPairs.filter(({ p, mk }) => overviewDiagMatch(p, mk, key)).length])
+    ].map(([key, label]) => [key, label, countAgents(scopedPairs.filter(({ p, mk }) => overviewDiagMatch(p, mk, key)).map(({ p }) => p))])
       .filter(([key, , count]) => count > 0 || state.overviewDiag === key);
 
     const modelButtons = [
-      ['all', allModels.length > 1 ? '全部模型' : '全部 Profile', profiles.length],
-      ...(allModels.length > 1 ? allModels.map((m) => [m, m, profiles.filter((p) => (p.models || []).includes(m)).length]) : []),
+      ['all', !state.overviewDetails ? '全部 Agent' : allModels.length > 1 ? '全部模型' : '全部 Profile', countAgents(profiles)],
+      ...(allModels.length > 1 ? allModels.map((m) => [m, m, countAgents(profiles.filter((p) => (p.models || []).includes(m)))]) : []),
     ];
     const modelChips = h('div', { class: 'chips', role: 'group', 'aria-label': '按模型筛选' },
       modelButtons.map(([key, label, count]) => h('button', { type: 'button', class: 'chip', 'aria-pressed': String(state.overviewFilter === key),
@@ -1432,7 +1506,7 @@ async function renderOverview() {
       diagDefs.map(([key, label, count]) => h('button', { type: 'button', class: 'chip diag', 'aria-pressed': String(state.overviewDiag === key),
         onclick: () => { state.overviewDiag = state.overviewDiag === key ? 'all' : key; redraw(); } },
         label, ' ', h('span', { class: 'mono faint', text: String(count) })))) : null;
-    const search = h('input', { type: 'search', placeholder: '搜索 Profile / 版本 / gate', value: state.overviewSearch, 'aria-label': '搜索 Profile',
+    const search = h('input', { type: 'search', placeholder: !state.overviewDetails ? '搜索 Agent / 版本' : '搜索 Profile / 版本 / gate', value: state.overviewSearch, 'aria-label': '搜索 Profile',
       onfocus: () => { state.editing = true; }, onblur: () => { state.editing = false; },
       oninput: (e) => { state.overviewSearch = e.target.value; drawMatrix(); } });
     const sortSelect = h('select', { 'aria-label': '排序方式', onchange: (e) => { state.overviewSort = e.target.value; drawMatrix(); } },
@@ -1445,8 +1519,11 @@ async function renderOverview() {
       ].map(([val, label]) => h('option', { value: val, selected: state.overviewSort === val, text: label })));
     const indexBar = profiles.length ? h('div', { class: 'index-bar' },
       h('div', { class: 'overview-filters' }, modelChips, diagChips ? h('span', { class: 'diag-sep', 'aria-hidden': 'true' }) : null, diagChips),
-      h('div', { class: 'index-controls' }, search, sortSelect)) : null;
-    const legendStrip = profiles.length ? outcomeLegendStrip(
+      h('div', { class: 'index-controls' }, search, sortSelect,
+        h('button', { type: 'button', class: 'button sm', 'aria-pressed': String(state.overviewDetails),
+          onclick: () => { state.overviewDetails = !state.overviewDetails; redraw(); } },
+        state.overviewDetails ? '返回运行队列' : '诊断明细'))) : null;
+    const legendStrip = profiles.length && state.overviewDetails ? outcomeLegendStrip(
       allModels.length > 1
         ? '按模型分表 · 每项指标均给出判断与下一步，点击直达对应问题题'
         : `成本口径：${pricing?.label || PRICE_LABELS[state.priceSchedule]} · 点击任意指标或评测集直达问题题`,
@@ -1460,31 +1537,39 @@ async function renderOverview() {
       const q = (state.overviewSearch || '').trim().toLowerCase();
       const matchesSearch = (p) => {
         if (!q) return true;
-        const hay = [profileName(p), versionLabel(p) || '', (p.models || []).join(' '), (p.features || []).join(' ')].join(' ').toLowerCase();
+        const hay = [agentName(p), profileName(p), versionLabel(p) || '', (p.models || []).join(' '), (p.features || []).join(' ')].join(' ').toLowerCase();
         return hay.includes(q);
       };
-      const groups = activeModelKeys.map((modelKey) => {
-        const rows = rowsForModel(modelKey)
-          .filter((p) => matchesSearch(p) && overviewDiagMatch(p, modelKey, state.overviewDiag))
-          .sort((a, b) => {
-            const sa = profileSliceSummary(a, modelKey);
-            const sb = profileSliceSummary(b, modelKey);
-            if (state.overviewSort === 'rate') return (sb.one_shot_pass_rate ?? sb.first_pass_rate ?? -1) - (sa.one_shot_pass_rate ?? sa.first_pass_rate ?? -1);
-            if (state.overviewSort === 'cost') return (sa.cost_per_pass ?? sa.cost_per_task ?? Infinity) - (sb.cost_per_pass ?? sb.cost_per_task ?? Infinity);
-            if (state.overviewSort === 'invalid') return invalidRate(sb) - invalidRate(sa);
-            if (state.overviewSort === 'waste') return (sb.non_pass_cost_share ?? -1) - (sa.non_pass_cost_share ?? -1);
-            return String(b.last_run_at || b.created_at || '').localeCompare(String(a.last_run_at || a.created_at || ''));
-          });
-        return { modelKey, rows };
-      }).filter((g) => g.rows.length > 0);
+      const compareRows = (a, b) => {
+        const sa = profileSliceSummary(a.p, a.model);
+        const sb = profileSliceSummary(b.p, b.model);
+        if (state.overviewSort === 'rate') return (sb.one_shot_pass_rate ?? sb.first_pass_rate ?? -1) - (sa.one_shot_pass_rate ?? sa.first_pass_rate ?? -1);
+        if (state.overviewSort === 'cost') return (sa.cost_per_pass ?? sa.cost_per_task ?? Infinity) - (sb.cost_per_pass ?? sb.cost_per_task ?? Infinity);
+        if (state.overviewSort === 'invalid') return invalidRate(sb) - invalidRate(sa);
+        if (state.overviewSort === 'waste') return (sb.non_pass_cost_share ?? -1) - (sa.non_pass_cost_share ?? -1);
+        return String(b.p.last_run_at || b.p.created_at || '').localeCompare(String(a.p.last_run_at || a.p.created_at || ''));
+      };
+      const pairs = scopedPairs.filter(({ p, mk }) => matchesSearch(p) && overviewDiagMatch(p, mk, state.overviewDiag))
+        .map(({ p, mk }) => ({ p, model: mk })).sort(compareRows);
 
-      if (!groups.length) {
+      if (!pairs.length) {
         matrixWrap.replaceChildren(h('div', { class: 'panel' }, h('div', { class: 'empty' },
           profiles.length ? '没有符合条件的 Profile。' : '还没有 Profile。',
           !profiles.length && canRun ? h('button', { class: 'button', onclick: openRunDialog, style: 'margin-left:10px' }, '创建首个作业') : null)));
         return;
       }
 
+      if (!state.overviewDetails) {
+        matrixWrap.replaceChildren(agentQueue(pairs, compareRows, drawMatrix, (id, checked) => {
+          if (checked) state.selected.add(id);
+          else state.selected.delete(id);
+          redraw();
+        }));
+        return;
+      }
+      const groups = activeModelKeys.map((modelKey) => ({
+        modelKey, rows: pairs.filter((pair) => pair.model === modelKey).map((pair) => pair.p),
+      })).filter(({ rows }) => rows.length);
       matrixWrap.replaceChildren(...groups.map(({ modelKey, rows }) => {
         const suiteMap = new Map();
         for (const p of rows) {
@@ -3135,7 +3220,8 @@ function runForm(c, refreshForm, dialog, close) {
       cfg.requires_hf_token ? h('div', { class: 'dataset-meta' },
         '受限数据集：需先在 Hugging Face 同意条款（非商业用途），再提供 HF_TOKEN：',
         cfg.terms_url ? h('a', { href: cfg.terms_url, target: '_blank', rel: 'noopener noreferrer', text: cfg.terms_url }) : null) : null,
-      h('div', { class: 'dataset-row' }, prepareBtn, tokenInput, endpointInput),
+      cfg.mode === 'import' ? h('div', { class: 'dataset-meta', text: '请填写已授权的题库与验证器目录。' })
+        : h('div', { class: 'dataset-row' }, prepareBtn, tokenInput, endpointInput),
       h('div', { class: 'dataset-row' }, pathInput, saveBtn, clearBtn),
       feedbackEl,
       jobSlot,
@@ -5678,7 +5764,7 @@ async function renderArtificialAnalysis() {
   const sourceLink = h('a', { href: d.source, target: '_blank', rel: 'noopener noreferrer', text: '查看来源 ↗' });
   if (d.status || !d.rows.length) {
     const message = d.message || (d.status === 'unconfigured'
-      ? '尚未导入官方榜单数据。请使用有权限的 Coding Agents JSON 导出配置 Bench。' : '已导入的榜单暂无结果。');
+      ? '尚未配置官方榜单数据源。配置 Coding Agents API 密钥后，工作台将每小时自动同步。' : '已导入的榜单暂无结果。');
     return h('div', {}, boardSourceNav('aa'), panel('Artificial Analysis', null,
       h('div', { class: 'empty', text: message }), sourceLink));
   }
@@ -5725,7 +5811,9 @@ async function renderArtificialAnalysis() {
     h('section', { class: 'agent-board' },
       h('div', { class: 'agent-board-head' },
         h('div', {}, h('h2', { text: 'Artificial Analysis' }),
-          h('small', { class: 'muted', text: `Coding Agent Index v${d.version} · 官方数据快照` })),
+          h('small', { class: 'muted', text: `Coding Agent Index v${d.version} · ` +
+            (d.synced_at ? '上次同步 ' + new Date(d.synced_at).toLocaleString() : '官方数据快照') +
+            (d.message ? ' · ' + d.message : '') })),
         sourceLink),
       h('div', { class: 'aa-layout' },
         h('div', { class: 'aa-metrics', role: 'group', 'aria-label': '对比指标' }, buttons),

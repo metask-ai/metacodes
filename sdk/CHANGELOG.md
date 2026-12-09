@@ -65,6 +65,9 @@ empty `### Migration`.
   declarations, image input included. The layout and meaning are those of the
   `zogien/agent` fork's 0.20.0-fork.1 (#1300); the precedence differs (see
   Changed).
+- The negotiated Session Control table exposes `export_increment`. Hosts can
+  reuse the previously committed message bytes across saves and stream the
+  resulting full session into the existing restore API.
 
 ### Changed
 
@@ -116,6 +119,16 @@ empty `### Migration`.
   `start_candidate` as true. The compiled Metask
   Claude offers are no longer a start's model unless the user names one, or
   names the `anthropic` alias rather than `metask`.
+- The extension-profile Session Control table is 176 bytes and appends
+  `export_increment` at offset 168 after `rollback_for_retry` (160); discovery
+  argument 1 still returns 144 bytes. A binding checks it against its own end
+  offset (176), as for the Session table's optional slots. A restore of an
+  incremental save (metadata, the committed message stream, then the 32-byte
+  digest) takes `run_control_flags` like any other restore and continues the
+  same message stream; a `rewind_to_user_message`, a compaction or changed
+  limits since the last published save make the next `export_increment` a new
+  baseline (`reused_bytes` 0), so a Host must not keep the old stream past it.
+
 ### Fixed
 
 - A Host path in the Windows verbatim form (`\\?\C:\work`,

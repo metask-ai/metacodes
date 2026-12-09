@@ -1013,6 +1013,7 @@ pub const Conversation = struct {
             .content = content,
             .is_error = tr.is_error,
         } };
+        self.shrink_epoch +%= 1;
         self.noteShrinkAtLocked(message_index);
         self.mutation_version +%= 1;
     }
