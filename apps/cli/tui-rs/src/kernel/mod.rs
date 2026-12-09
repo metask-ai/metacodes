@@ -332,10 +332,17 @@ pub enum Reply {
 
 pub type KernelSink = Arc<dyn Fn(KernelMsg) + Send + Sync>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MetaskCredential {
+    pub sign_in: bool,
+    pub key: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Readiness {
     pub providers: Vec<String>,
     pub local_config: Option<String>,
+    pub metask: MetaskCredential,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

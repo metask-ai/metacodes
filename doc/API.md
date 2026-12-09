@@ -352,7 +352,14 @@ says that OpenRouter's model list is still downloading (how much has come)
 or why it did not come (`Ctrl+R` downloads it again) and the list fills in
 when it comes, and closing without a
 choice prints `kept <model>` (transcript
-viewing moved to `Ctrl+X Ctrl+O`, also `/transcript`); `/providers` lists routes
+viewing moved to `Ctrl+X Ctrl+O`, also `/transcript`); with a Metask sign-in
+stored, `metacodes-tui` lists Metask's models only as the sign-in's gateway
+listed them in this run (at the sign-in, or when the picker asks: the first
+one of a run does, and a later one once the answer is a minute old): until
+the gateway answers the picker says `loading models…`, or lists the other
+providers under a line saying Metask is being asked; a gateway that does not
+answer is said with its reason and `Ctrl+R` asks again; the Metask profile's
+built-in models are listed only when Metask has an API key; `/providers` lists routes
 and takes `refresh`, `enable <id>`, `disable <id>`, `remove <id>`; `/alias`
 names a route (`pin`, `float`, `use`, `remove`); `/models` still selects the
 account key of a key route; `/login` alone runs the Metask browser sign-in
@@ -470,12 +477,14 @@ share one input pipeline (`apps/cli/src/session_intent.zig` + `apps/cli/src/sess
 - **Service verbs** (equivalent across hosts): `/model use <id>`, `/mode
   [name]`, `/effort <level>` (a level the current route declares, or any
   level when the route has no catalog entry), `/compact`, `/add-dir <path>`, `/theme <v>`,
-  `/vim`, `/retry`, `/edit <n> <text>`, `/commit`, `/review`, `/init`, plus
+  `/retry`, `/edit <n> <text>`, `/commit`, `/review`, `/init`, plus
   prompt and `!cmd` submission; `/mode` alone reports the mode in force and
   changes nothing. Web/daemon reach them via `POST /command`
   (queued to the driver thread; result arrives as a `command_result` journal
   event, run-producing commands then execute a normal agent run). Display-only verbs (`/help`,
   `/tools`, …) are terminal-rendered; web/daemon report them as unsupported.
+  There is no vim editing mode: `/vim` is not a verb, so web/daemon answer it
+  as an unsupported command (`CommandUnsupported`) and change nothing.
   `/add-dir` takes an existing directory (a relative path is read from the
   session's working directory) and records its absolute path; a missing path
   or a file is refused with `FileNotFound` or `NotDir`.
@@ -773,17 +782,22 @@ terminal alone or the change failed ([TERMINAL_SETUP.md](TERMINAL_SETUP.md)).
 turning on the Kitty keyboard protocol and xterm modifyOtherKeys in any
 terminal, and from asking the terminal about them at startup
 ([TERMINAL_SETUP.md](TERMINAL_SETUP.md#turning-the-keyboard-protocol-off)).
-The interactive TUI leaves the mouse to the terminal unless
+The built-in interface (`--zig-tui`) leaves the mouse to the terminal unless
 `<state root>/config.json` says `"mouse": true` (a missing key, `false` or a
 value that is not a boolean leaves it there). With it, on macOS and Linux the
 TUI reports the mouse (`ESC[?1002h`, `ESC[?1006h`) while it reads keys, so
 dragging with the left button copies the text under the drag when the button
 is released: the TUI sends it as OSC 52 and, in a local session on macOS,
-also to `pbcopy`. The prompt then shows `Copied to clipboard` when `pbcopy`
-took it, `Sent to the terminal's clipboard` when OSC 52 was the only way,
-and, inside a tmux whose `set-clipboard` is not `on` (asked once at start
-with `tmux show-options -sv set-clipboard`), `tmux did not pass it on:
-set-clipboard on`. `METACODES_NO_MOUSE` (any value) keeps mouse reporting
+also to `pbcopy`. The prompt then shows, right-aligned above the input box,
+`✓ Copied <n> chars` in the accent color when `pbcopy` took it (in a local
+Windows session `metacodes-tui` shows it whenever it puts the text in the
+Windows clipboard: a mouse drag, or Ctrl+Y on a login link),
+`✓ Sent <n> chars to the terminal's clipboard` when OSC 52 was the only
+way, and, inside a tmux whose `set-clipboard` is not `on` (asked once at
+start with `tmux show-options -sv set-clipboard`), `! tmux did not pass it
+on: set-clipboard on` in the warning color. `<n>` counts characters with
+thousands separators (`1 char`, `2,207 chars`); the monochrome theme writes
+`+` for `✓`. `METACODES_NO_MOUSE` (any value) keeps mouse reporting
 and drag-to-copy off even then, and GNU screen never gets them. The TUI
 keeps a copy of the text it printed and asks the terminal for the cursor
 position (`ESC[6n`) to place it on the screen.
@@ -791,7 +805,17 @@ Text that other programs printed may not match what the drag covered. While
 the mouse is reported, the wheel no longer scrolls the terminal's scrollback
 and the terminal's own selection needs its modifier key (Shift in most
 terminals, Option in iTerm2). Linux needs a terminal that accepts OSC 52.
-Windows keeps the terminal's own selection.
+On Windows the built-in interface keeps the terminal's own selection.
+The default interface (`metacodes-tui`) draws on the alternate screen and
+reports the mouse unless `"mouse"` is `false`, `METACODES_NO_MOUSE` is set
+or it runs inside GNU screen: the wheel scrolls the conversation and a
+left-button drag copies. On Windows it does so through the console input
+mode (`ENABLE_MOUSE_INPUT` on, `ENABLE_QUICK_EDIT_MODE` off while it owns
+the console, the original mode back when it lends the console or ends), and
+a drag also copies to the Windows clipboard and, in a local session, a
+right-click pastes the Windows clipboard's text into the prompt as one
+paste; Windows Terminal selects for itself with Shift held
+([TERMINAL_SETUP.md](TERMINAL_SETUP.md#the-default-interface)).
 `metacodes mcp add <name> <url> [--type http|sse] [--header <name>=<value>]... [--force] [--no-check]`,
 `metacodes mcp add <name> [--env <name>=<value>]... [--force] [--no-check] -- <command> [<arg>...]`
 and `metacodes mcp add-json <name> '<json>'` write a server into `mcpServers`
@@ -815,9 +839,13 @@ answers the new token with 401 or 403, and a browser that does not come back
 within `METACODES_LOGIN_CALLBACK_TIMEOUT_MS`; nothing is stored then), and 2
 for a usage error
 ([SKILLS_AND_MCP.md](SKILLS_AND_MCP.md#authorization-oauth)).
-The flag surface is fail-closed: an unknown flag or positional argument exits with code
-2 and names the offender — nothing is silently ignored, because evaluation
-harnesses pass treatment configuration through this surface. Headless
+The flag surface is fail-closed: an unknown flag or a positional argument
+exits with code 2 and names the offender, and so do `--model`, `--base-url`,
+`--api-key`, `--settings`, `--allowedTools`/`--allowed-tools`,
+`--disallowedTools`/`--disallowed-tools` and `--add-dir` given without a
+value (`error: missing value for <flag>`). No unknown argument is silently
+ignored, because evaluation harnesses pass treatment configuration through
+this surface. Headless
 automation uses `-p/--print` (or `-` for stdin) with `--json`/`--stream-json`
 NDJSON output; introspection uses `--dump-prompt` and `--dump-plugins`.
 `metacodes-runner` takes the same print-mode options and prints the same
@@ -903,8 +931,25 @@ removable by running uninstall again), and 2 means a usage error.
   built-in interface` and starts the `metacodes` beside it with the same
   arguments and `METACODES_TUI=zig` (and `METACODES_NO_UPDATE_CHECK=1` when
   `metacodes` handed it over, which already offered the update), whose exit
-  code it exits with. A bad value for an argument it takes is refused with
-  exit 2, and so is an unknown argument when no `metacodes` sits beside it.
+  code it exits with. `METACODES_OPENAI_PROTOCOL`, `METACODES_RECORD_DIR`
+  and `METACODES_LONG_HORIZON_ARM`, which only the built-in interface reads,
+  hand the session back the same way when set (even to an empty value), with
+  `note: metacodes-tui does not read <name>; using the built-in interface`.
+  A missing or bad value for an argument it takes is refused with exit 2
+  (`error: missing value for <flag>`), before any hand-back, and so is an
+  unknown argument or one of those variables when no `metacodes` sits beside
+  it. When its input is a pipe, `TERM` is `dumb`, or the full screen cannot
+  start (a Windows console without VT processing, for example),
+  `metacodes-tui` answers permission requests and questions from the file
+  `METACODES_ANSWERS` names,
+  one answer per non-empty line, in order, as the built-in REPL does: an
+  answer that starts with `y` or `a` (either case) allows once and any other
+  denies, writing `[Permission] <tool>: queued answer '<answer>' -> allowed`
+  (or `denied`) to stderr; a question takes an option number, comma-separated
+  numbers for one that allows several, or the line as its answer. Once the
+  answers run out a permission request is denied and a question takes its
+  first option. A file it cannot read is a warning on stderr; without the
+  variable it refuses every request.
 - **Input during a reply (`metacodes-tui`):** while a reply is being
   generated the slash menu and `Tab` completion work as they do at the idle
   prompt, and what a typed line does depends on what it is. Plain text goes

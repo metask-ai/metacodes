@@ -97,6 +97,11 @@ pub fn mouse(state: &mut UiState, ev: MouseEvent) -> Vec<Effect> {
             }
             None => Vec::new(),
         },
+        MouseEventKind::Down(MouseButton::Right)
+            if state.right_click_pastes && state.selection.is_none() =>
+        {
+            vec![Effect::PasteClipboard]
+        }
         MouseEventKind::Up(MouseButton::Left) => {
             let Some(mut sel) = state.selection.take() else {
                 return Vec::new();

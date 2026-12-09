@@ -767,7 +767,6 @@ pub struct RealKernel {
     refresher: Option<JoinHandle<()>>,
     listing: Option<JoinHandle<()>>,
     binding: Option<Binding>,
-    teamwork_request: Option<String>,
     hooks: Option<Result<String, String>>,
     mcp_connected: bool,
     alerts: Vec<String>,
@@ -823,7 +822,6 @@ impl RealKernel {
             refresher: None,
             listing: None,
             binding: None,
-            teamwork_request: None,
             hooks: None,
             mcp_connected: false,
             alerts: Vec::new(),
@@ -2169,6 +2167,13 @@ impl Kernel for RealKernel {
             super::ReadinessCheck::Judged(super::Readiness {
                 providers: ready,
                 local_config: Some(local.display().to_string()),
+                metask: super::MetaskCredential {
+                    sign_in: binding.credentials.metask_session().is_some(),
+                    key: binding
+                        .credentials
+                        .metask_key(binding.file_key_counts)
+                        .is_some(),
+                },
             })
         })();
         self.binding = Some(binding);
@@ -2270,7 +2275,8 @@ impl Kernel for RealKernel {
                     found.key.expose(),
                     listing::RETRY_PAUSE,
                     crate::route::start::now_seconds,
-                );
+                )
+                .map_err(|fault| fault.failure());
                 drop(found);
                 sink(KernelMsg::OpenRouterListed(result));
             })
@@ -2445,7 +2451,6 @@ impl Drop for RealKernel {
         if let Some(handle) = self.interview.take() {
             if !handle.is_finished() {
                 std::mem::forget(handle);
-                std::mem::forget(self.teamwork_request.take());
                 self.runtime.leak = true;
                 return;
             }
@@ -2900,18 +2905,13 @@ impl RealKernel {
                     .ok_or_else(|| Self::missing("teamwork snapshot"))?,
                 request,
             ),
-            Slot::TeamworkPrepare => {
-                let call = self
-                    .api
+            Slot::TeamworkPrepare => self.session_json(
+                self.api
                     .teamwork()
                     .prepare()
-                    .ok_or_else(|| Self::missing("teamwork prepare"))?;
-                let previous = self.teamwork_request.replace(request.to_string());
-                let kept = self.teamwork_request.as_deref().unwrap_or_default();
-                let result = self.session_json(call, kept);
-                drop(previous);
-                result
-            }
+                    .ok_or_else(|| Self::missing("teamwork prepare"))?,
+                request,
+            ),
             Slot::TeamworkStart if self.is_unbound() => Err(KernelError {
                 status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
                 detail: UNBOUND_REFUSAL.to_string(),

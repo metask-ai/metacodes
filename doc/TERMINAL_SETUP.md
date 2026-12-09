@@ -206,14 +206,18 @@ changed.
 
 ## Selecting text with the mouse
 
-metacodes leaves the mouse to the terminal: the wheel scrolls the terminal's
+What follows describes the built-in interface (`--zig-tui`), up to [the
+default interface](#the-default-interface), which reports the mouse unless
+it is told not to, on Windows too.
+
+The built-in interface leaves the mouse to the terminal: the wheel scrolls the terminal's
 scrollback and the terminal's own selection works without a key held. With
 `"mouse": true` in `<state root>/config.json` (read when metacodes starts),
 dragging over text copies it through metacodes instead: on macOS and Linux
 the interactive TUI turns on mouse reporting (`ESC [?1002h`, `ESC [?1006h`)
 while it reads keys, and when the left button is released, metacodes copies
 the text under the drag through OSC 52 (and `pbcopy` in a local macOS
-session). It stays off on Windows and inside GNU screen, and when
+session). In the built-in interface it stays off on Windows and inside GNU screen, and when
 `METACODES_NO_MOUSE` is set (to any value, even `0`), whatever
 `config.json` says.
 
@@ -238,13 +242,53 @@ Apple Terminal ignores it, iTerm2 takes it once Settings › General ›
 Selection › Applications in terminal may access clipboard is on, and tmux
 passes it on only with `set-clipboard on` (its default, `external`, keeps
 what programs send). In a local macOS session `pbcopy` copies the text
-anyway; over SSH OSC 52 is the only way. The prompt says which happened:
+anyway; over SSH OSC 52 is the only way. The prompt says which happened
+and how many characters were copied, right-aligned above the input box:
 
 | Prompt says | When |
 | --- | --- |
-| `Copied to clipboard` | `pbcopy` took the text (a local macOS session) |
-| `Sent to the terminal's clipboard` | OSC 52 was the only way: whether it arrived depends on the terminal |
-| `tmux did not pass it on: set-clipboard on` | inside tmux, whose `set-clipboard` is not `on` (metacodes asks tmux once at start) |
+| `✓ Copied 2,207 chars` (accent color) | `pbcopy` took the text (a local macOS session), or `metacodes-tui` put it in the Windows clipboard (a local Windows session: a mouse drag, or Ctrl+Y on a login link) |
+| `✓ Sent 2,207 chars to the terminal's clipboard` (accent color) | OSC 52 was the only way: whether it arrived depends on the terminal |
+| `! tmux did not pass it on: set-clipboard on` (warning color) | inside tmux, whose `set-clipboard` is not `on` (metacodes asks tmux once at start) |
+
+The count is in characters, so `中文` counts as 2, and a single character
+reads `1 char`. The monochrome theme writes `+` for `✓`, and without color
+the text stays the same. A terminal too narrow for the whole notice gets a
+shorter one on the same row: `✓ Sent 2,207 chars`, then `✓ 2,207 chars`
+(`! tmux: set-clipboard on`, then `! set-clipboard on`), cut to the width
+as a last resort.
+
+### The default interface
+
+The default interface (`metacodes-tui`) draws on the terminal's alternate
+screen and keeps the conversation itself, so the terminal has no scrollback
+of it. It reports the mouse unless `config.json` says `"mouse": false`,
+`METACODES_NO_MOUSE` is set or it runs inside GNU screen. The wheel scrolls
+the conversation a line per notch, and releasing a left-button drag copies
+the text under it as described above; in a local Windows session the text
+also goes to the Windows clipboard. PageUp and PageDown scroll the
+conversation a screen at a time, with the mouse on or off.
+
+On Windows the console reports the mouse, not escape sequences. While the
+interface owns the console it turns the console's mouse input on
+(`ENABLE_MOUSE_INPUT`) and QuickEdit off (`ENABLE_QUICK_EDIT_MODE`), and it
+puts the input mode back as it was when it lends the console to an editor
+and when it ends, however it ends. Windows Terminal, like every terminal
+behind ConPTY, then reports the pointer moving with no button held as well;
+metacodes ignores that. A right-click then reaches metacodes
+instead of the console, so in a local session metacodes pastes for it: a
+right-click outside a drag puts the text on the Windows clipboard into the
+prompt as one paste, line breaks included, as Ctrl+V does. Meanwhile:
+
+| Console | Select and paste while metacodes runs |
+| --- | --- |
+| Windows Terminal | hold Shift while dragging to select with the terminal; a right-click goes to metacodes, which pastes, instead of doing what the terminal does with a right-click; Ctrl+V and Ctrl+Shift+V paste too |
+| The classic console window (`conhost`) | QuickEdit selection is off: select with Edit › Mark in the window menu (Alt+Space); right-click pastes |
+
+With `"mouse": false` or `METACODES_NO_MOUSE` the console keeps its input
+mode: the terminal selects and pastes as it does at the shell, and the
+wheel does not scroll the conversation. Over SSH a right-click pastes
+nothing: the clipboard metacodes could read is the remote machine's.
 
 ## Multiplexers and remote sessions
 

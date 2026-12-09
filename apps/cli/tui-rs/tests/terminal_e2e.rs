@@ -49,9 +49,7 @@ fn launch(setup: Setup<'_>) -> Session {
         .push(("TMPDIR".into(), dir.path().to_string_lossy().into_owned()));
     if let Some(body) = setup.editor {
         let path = dir.path().join("editor.sh");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        runnable::script(&path, body);
         spec.env
             .push(("EDITOR".into(), path.to_string_lossy().into_owned()));
     }
@@ -276,16 +274,18 @@ fn mouse_on_scrolls_with_the_wheel_and_copies_a_drag_through_osc52() {
         sent,
         metacodes_tui::term::clipboard::base64(row.trim_end().as_bytes())
     );
+    let notice = format!(
+        "✓ Sent {} to the terminal's clipboard",
+        metacodes_tui::term::clipboard::char_count(
+            std::num::NonZeroUsize::new(row.trim_end().chars().count()).unwrap()
+        )
+    );
     s.wait_for("copy notice", |s| {
-        s.lines()
-            .iter()
-            .any(|l| l.ends_with("Sent to the terminal's clipboard"))
+        s.lines().iter().any(|l| l.ends_with(notice.as_str()))
     });
     s.send(b"x");
     s.wait_for("notice gone after a key", |s| {
-        !s.lines()
-            .iter()
-            .any(|l| l.contains("Sent to the terminal's clipboard"))
+        !s.lines().iter().any(|l| l.contains(notice.as_str()))
     });
     quit(&mut s);
     let tail = tail_after(&s.raw, b"\x1b]52;c;");
@@ -379,8 +379,18 @@ fn keyboard_bytes(env: Vec<(&str, String)>) -> (bool, bool) {
     });
     ready(&mut s);
     quit(&mut s);
-    assert_eq!(s.count(b"\x1b[>4;2m"), 0, "modifyOtherKeys stays off");
-    (s.count(KITTY_ASK) > 0, s.count(KITTY_PUSH) > 0)
+    let pushed = s.count(KITTY_PUSH) > 0;
+    assert_eq!(
+        s.count(b"\x1b[>4;2m") > 0,
+        pushed,
+        "modifyOtherKeys goes on exactly with the Kitty protocol"
+    );
+    assert_eq!(
+        s.count(b"\x1b[>4m") > 0,
+        pushed,
+        "and goes off when the TUI leaves"
+    );
+    (s.count(KITTY_ASK) > 0, pushed)
 }
 
 #[test]

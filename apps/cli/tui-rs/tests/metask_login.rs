@@ -194,6 +194,52 @@ fn browser_sign_in_lists_models_then_levels_and_completes_with_the_choice() {
 }
 
 #[test]
+fn the_models_a_sign_in_listed_are_in_the_picker_without_waiting_for_the_gateway_again() {
+    use metacodes_tui::app::model_picker::Status;
+    let mut d = driver(false);
+    open_in_browser(&mut d);
+    poll(
+        &mut d,
+        &format!(
+            r#"{{"state":"awaiting_completion","transcript":"","accepts_pasted_address":false,"account":"dev@example.com",{MODELS}}}"#
+        ),
+    );
+    key(&mut d, KeyCode::Enter);
+    d.kernel.json.insert(
+        Slot::LoginComplete,
+        Ok(r#"{"replaced":"nothing_replaced","default_forgotten":false}"#.into()),
+    );
+    key(&mut d, KeyCode::Enter);
+    assert!(d.state.metask_dialog.is_none());
+    d.kernel.readiness =
+        metacodes_tui::kernel::ReadinessCheck::Judged(metacodes_tui::kernel::Readiness {
+            providers: vec!["metask".into()],
+            metask: metacodes_tui::kernel::MetaskCredential {
+                sign_in: true,
+                key: false,
+            },
+            ..Default::default()
+        });
+    d.kernel.offers = Some(
+        r#"{"offers":[{"offer_id":"g1","offer_revision":1,"provider":"metask","channel":"default","model":"glm-5","display_name":"glm-5","protocol":"anthropic_messages","controls":[]}]}"#
+            .into(),
+    );
+    d.event(Event::Paste("/model".into()));
+    let now = d.state.clock;
+    let fx = metacodes_tui::app::dispatch(
+        &mut d.state,
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        now,
+    );
+    d.apply_effects(fx);
+    assert!(d.state.offers_refreshing);
+    let picker = d.state.picker.as_ref().expect("the picker is open");
+    assert_eq!(picker.status, Status::Ready);
+    assert_eq!(picker.offers.len(), 1);
+    assert_eq!(picker.offers[0].model, "glm-5");
+}
+
+#[test]
 fn device_code_with_a_single_level_completes_at_once_and_a_refusal_changes_nothing() {
     let mut d = driver(false);
     send(&mut d, "/login metask");

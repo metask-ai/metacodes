@@ -1,0 +1,48 @@
+---
+source: tests/render.rs
+expression: "screens.join(\"\\n\\n\")"
+---
+"╭─ metacodes v0.0.0-test ─────────────────────────────────╮ "
+"│  fake-model · scripted kernel                           │ "
+"│  /work/project                                          │ "
+"╰─────────────────────────────────────────────────────────╯ "
+"                                                            "
+"                                        ✓ Copied 2,207 chars"
+"─────────────────────────────────────────────────────────── "
+"❯ Try "fix typecheck errors"                                "
+"─────────────────────────────────────────────────────────── "
+" ? for shortcuts                                            "
+"                                                            "
+"                                                            "
+
+cursor: Some(Position { x: 2, y: 7 })
+
+"╭─ metacodes v0.0.0-test ─────────────────────────────────╮ "
+"│  fake-model · scripted kernel                           │ "
+"│  /work/project                                          │ "
+"╰─────────────────────────────────────────────────────────╯ "
+"                                                            "
+"              ✓ Sent 2,207 chars to the terminal's clipboard"
+"─────────────────────────────────────────────────────────── "
+"❯ Try "fix typecheck errors"                                "
+"─────────────────────────────────────────────────────────── "
+" ? for shortcuts                                            "
+"                                                            "
+"                                                            "
+
+cursor: Some(Position { x: 2, y: 7 })
+
+"╭─ metacodes v0.0.0-test ─────────────────────────────────╮ "
+"│  fake-model · scripted kernel                           │ "
+"│  /work/project                                          │ "
+"╰─────────────────────────────────────────────────────────╯ "
+"                                                            "
+"                 ! tmux did not pass it on: set-clipboard on"
+"─────────────────────────────────────────────────────────── "
+"❯ Try "fix typecheck errors"                                "
+"─────────────────────────────────────────────────────────── "
+" ? for shortcuts                                            "
+"                                                            "
+"                                                            "
+
+cursor: Some(Position { x: 2, y: 7 })

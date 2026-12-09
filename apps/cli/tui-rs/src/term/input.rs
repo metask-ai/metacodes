@@ -4,6 +4,7 @@ use crossterm::event::Event;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
+use crossterm::event::MouseEventKind;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
@@ -118,6 +119,17 @@ impl AnswerFilter {
     }
 }
 
+pub fn pointer_moved(ev: &Event) -> bool {
+    matches!(ev, Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved)
+}
+
+pub fn taken(filter: &mut AnswerFilter, ev: Event) -> Vec<Event> {
+    if pointer_moved(&ev) {
+        return Vec::new();
+    }
+    filter.feed(ev)
+}
+
 pub fn spawn<F>(held: Vec<Event>, mut deliver: F)
 where
     F: FnMut(Read) -> bool + Send + 'static,
@@ -125,7 +137,7 @@ where
     thread::spawn(move || {
         let mut filter = AnswerFilter::default();
         for ev in held {
-            for ev in filter.feed(ev) {
+            for ev in taken(&mut filter, ev) {
                 if !deliver(Read::Event(ev)) {
                     return;
                 }
@@ -147,7 +159,7 @@ where
                 }
                 Ok(true) => match crossterm::event::read() {
                     Ok(ev) => {
-                        for ev in filter.feed(ev) {
+                        for ev in taken(&mut filter, ev) {
                             if !deliver(Read::Event(ev)) {
                                 return;
                             }

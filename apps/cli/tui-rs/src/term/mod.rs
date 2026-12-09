@@ -3,6 +3,7 @@ pub mod clipboard;
 #[cfg(windows)]
 pub mod console;
 pub mod console_log;
+pub mod console_mouse;
 pub mod env;
 pub mod input;
 pub mod interrupt;
@@ -33,8 +34,10 @@ use crossterm::terminal::LeaveAlternateScreen;
 use crossterm::terminal::disable_raw_mode;
 use crossterm::terminal::enable_raw_mode;
 
+pub const MODIFY_OTHER_KEYS_ON: &str = "\x1b[>4;2m";
 pub const MOUSE_ENABLE: &str = "\x1b[?1002h\x1b[?1006h";
 pub const MOUSE_DISABLE: &str = "\x1b[?1006l\x1b[?1002l";
+pub const MOUSE_OVER_VT: bool = cfg!(not(windows));
 pub const AUTOWRAP_OFF: &str = "\x1b[?7l";
 pub const AUTOWRAP_ON: &str = "\x1b[?7h";
 pub const FAIL_RAW_ENV: &str = "METACODES_TUI_TEST_FAIL_RAW";
@@ -174,15 +177,16 @@ impl TermGuard {
                 out,
                 PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
             )?;
+            out.write_all(MODIFY_OTHER_KEYS_ON.as_bytes())?;
+            out.flush()?;
         }
         KITTY.store(self.kitty, Ordering::SeqCst);
         if self.mouse {
-            out.write_all(MOUSE_ENABLE.as_bytes())?;
-            out.flush()?;
+            report_mouse(&mut out)?;
         }
         MOUSE.store(self.mouse, Ordering::SeqCst);
         #[cfg(any(unix, windows))]
-        rescue::arm(self.mouse, self.kitty);
+        rescue::arm(self.mouse && MOUSE_OVER_VT, self.kitty);
         Ok(())
     }
 
@@ -235,6 +239,28 @@ impl Drop for TermGuard {
     }
 }
 
+#[cfg(not(windows))]
+fn report_mouse(out: &mut impl Write) -> io::Result<()> {
+    out.write_all(MOUSE_ENABLE.as_bytes())?;
+    out.flush()
+}
+
+#[cfg(windows)]
+fn report_mouse(_: &mut impl Write) -> io::Result<()> {
+    console::report_mouse();
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn release_mouse(out: &mut impl Write) {
+    let _ = out.write_all(MOUSE_DISABLE.as_bytes());
+}
+
+#[cfg(windows)]
+fn release_mouse(_: &mut impl Write) {
+    console::release_mouse();
+}
+
 #[cfg(unix)]
 pub fn stop_self() {
     unsafe {
@@ -266,10 +292,11 @@ fn leave_screen() {
     let mut out = io::stdout();
     let _ = execute!(out, EndSynchronizedUpdate);
     if MOUSE.swap(false, Ordering::SeqCst) {
-        let _ = out.write_all(MOUSE_DISABLE.as_bytes());
+        release_mouse(&mut out);
     }
     if KITTY.swap(false, Ordering::SeqCst) {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
+        let _ = out.write_all(undo::MODIFY_OTHER_KEYS_OFF.as_bytes());
     }
     let _ = out.write_all(AUTOWRAP_ON.as_bytes());
     let _ = execute!(out, DisableBracketedPaste, LeaveAlternateScreen, Show);

@@ -1,8 +1,10 @@
 pub mod agents;
+pub mod answer_queue;
 pub mod calls;
 pub mod dialog;
 pub mod feedback;
 pub mod gate;
+pub mod gateway_list;
 pub mod goal;
 pub mod help;
 pub mod lines;
@@ -25,6 +27,7 @@ pub mod teamwork;
 pub mod terminal;
 pub mod viewer;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::Duration;
 use std::time::Instant;
@@ -224,6 +227,44 @@ pub struct Queued {
     pub input_id: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeTone {
+    Dim,
+    Accent,
+    Warn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub text: Cow<'static, str>,
+    pub tone: NoticeTone,
+}
+
+impl Notice {
+    fn dim(text: &'static str, width: usize) -> Self {
+        Self {
+            text: Cow::Borrowed(crate::text::truncate_to_width(text, width).trim_end()),
+            tone: NoticeTone::Dim,
+        }
+    }
+}
+
+pub fn fit_notice(forms: Vec<String>, width: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+    let last = forms.len().saturating_sub(1);
+    for (i, form) in forms.into_iter().enumerate() {
+        if form.width() <= width {
+            return form;
+        }
+        if i == last {
+            return crate::text::truncate_to_width(&form, width)
+                .trim_end()
+                .to_string();
+        }
+    }
+    String::new()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Phase {
     Input,
@@ -336,6 +377,7 @@ pub enum Effect {
     },
     CopySelection(terminal::Selection),
     CopyText(String),
+    PasteClipboard,
 }
 
 pub struct UiState {
@@ -364,6 +406,7 @@ pub struct UiState {
     pub offers_refreshing: bool,
     pub offers_wait_shown: bool,
     pub offers_refreshed_at: Option<Instant>,
+    pub gateway_list: gateway_list::GatewayList,
     pub queued: Vec<Queued>,
     pub next_local: u64,
     pub debug_keys: bool,
@@ -433,6 +476,7 @@ pub struct UiState {
     pub additional_dirs: Vec<String>,
     pub theme: crate::view::theme::Theme,
     pub mouse: bool,
+    pub right_click_pastes: bool,
     pub selection: Option<terminal::Selection>,
     pub copied: Option<crate::term::clipboard::CopyNotice>,
 }
@@ -465,6 +509,7 @@ impl UiState {
             offers_refreshing: false,
             offers_wait_shown: false,
             offers_refreshed_at: None,
+            gateway_list: gateway_list::GatewayList::default(),
             queued: Vec::new(),
             next_local: 1,
             debug_keys: false,
@@ -534,6 +579,7 @@ impl UiState {
             additional_dirs: Vec::new(),
             theme: crate::view::theme::Theme::default(),
             mouse: false,
+            right_click_pastes: false,
             selection: None,
             copied: None,
         };
@@ -576,13 +622,21 @@ impl UiState {
         }
     }
 
-    pub fn above_box_notice(&self) -> Option<&'static str> {
+    pub fn above_box_notice(&self) -> Option<Notice> {
+        let width = usize::from(self.width);
         if self.press_active(PressKind::ClearInput) {
-            Some("Esc again to clear")
+            Some(Notice::dim("Esc again to clear", width))
         } else if let Some(notice) = self.copied.filter(|_| !self.is_generating()) {
-            Some(notice.text())
+            Some(Notice {
+                text: Cow::Owned(fit_notice(notice.forms(), width)),
+                tone: if notice.warns() {
+                    NoticeTone::Warn
+                } else {
+                    NoticeTone::Accent
+                },
+            })
         } else if self.paste_hint && !self.is_generating() {
-            Some("Ctrl+Y to paste deleted text")
+            Some(Notice::dim("Ctrl+Y to paste deleted text", width))
         } else {
             None
         }
@@ -672,9 +726,28 @@ fn waits_for_offers(effect: &Effect) -> bool {
     )
 }
 
+fn changes_metask_sign_in(effect: &Effect) -> bool {
+    use crate::kernel::Slot;
+    let Effect::Kernel(calls::Ask::Slot { slot, request, .. }) = effect else {
+        return false;
+    };
+    match slot {
+        Slot::LoginComplete => true,
+        Slot::AuthLogout => serde_json::from_str::<serde_json::Value>(request)
+            .ok()
+            .and_then(|v| v["provider"].as_str().map(str::to_string))
+            .is_none_or(|provider| provider == crate::route::start::METASK),
+        _ => false,
+    }
+}
+
 fn settle_offers_first(state: &mut UiState, fx: Vec<Effect>) -> Vec<Effect> {
     if fx.iter().any(|e| matches!(e, Effect::RefreshOffers)) {
         state.offers_refreshing = true;
+    }
+    if fx.iter().any(changes_metask_sign_in) {
+        state.gateway_list.sign_in_changed();
+        state.offers_refreshed_at = None;
     }
     if !state.offers_refreshing || state.offers_wait_shown || !fx.iter().any(waits_for_offers) {
         return fx;
@@ -834,7 +907,11 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             if let Ok(j) = &json {
                 reports::adopt_offers(state, j);
             }
+            let shown = state
+                .gateway_list
+                .shown(&readiness, state.offers_refreshing);
             if let Some(picker) = &mut state.picker {
+                picker.gateway = shown;
                 let offers = match picker.set_readiness(readiness) {
                     Err(reason) => Err(reason),
                     Ok(()) => json.map(|j| model_picker::parse_offers(&j)),
@@ -1927,14 +2004,8 @@ pub fn open_picker(state: &mut UiState, filter: &str) -> Vec<Effect> {
 fn offers_refreshed(state: &mut UiState, listed: Result<String, String>) -> Vec<Effect> {
     state.offers_refreshing = false;
     state.offers_wait_shown = false;
-    state.offers_refreshed_at = None;
+    state.offers_refreshed_at = state.gateway_list.answered(&listed).then_some(state.clock);
     if let Ok(json) = &listed {
-        let outcome = serde_json::from_str::<serde_json::Value>(json)
-            .ok()
-            .and_then(|v| v["refresh"]["outcome"].as_str().map(str::to_string));
-        if outcome.as_deref() == Some("listed") {
-            state.offers_refreshed_at = Some(state.clock);
-        }
         reports::adopt_offers(state, json);
     }
     let reload = state.picker.is_some();
@@ -1997,11 +2068,19 @@ fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
             vec![Effect::Redraw]
         }
         model_picker::Outcome::Commit(commit) => vec![Effect::SelectOffer(commit), Effect::Redraw],
-        model_picker::Outcome::Refresh => vec![Effect::RefreshOffers, Effect::Redraw],
-        model_picker::Outcome::RetryList => vec![
-            Effect::RefreshOpenRouter(openrouter::Trigger::Retry),
-            Effect::Redraw,
-        ],
+        model_picker::Outcome::Refresh => {
+            picker.gateway_asked_again();
+            vec![Effect::RefreshOffers, Effect::Redraw]
+        }
+        model_picker::Outcome::RetryList => {
+            let mut fx = vec![Effect::RefreshOpenRouter(openrouter::Trigger::Retry)];
+            if picker.gateway.unread_reason().is_some() {
+                picker.gateway_asked_again();
+                fx.push(Effect::RefreshOffers);
+            }
+            fx.push(Effect::Redraw);
+            fx
+        }
     }
 }
 

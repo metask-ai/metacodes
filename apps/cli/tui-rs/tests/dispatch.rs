@@ -238,7 +238,7 @@ fn esc_twice_clears_the_draft_into_history() {
     assert_eq!(d.state.above_box_notice(), None);
     d.event(Event::Paste("keep me".into()));
     d.event(key(KeyCode::Esc));
-    assert_eq!(d.state.above_box_notice(), Some("Esc again to clear"));
+    assert_eq!(d.notice().as_deref(), Some("Esc again to clear"));
     assert_eq!(d.state.composer.text(), "keep me");
     d.event(key(KeyCode::Esc));
     assert_eq!(d.state.composer.text(), "");
