@@ -133,8 +133,17 @@ where
     let (shown, started) = alongside(
         |startup: Startup| {
             let mut clock = super::splash_play::RealClock::stoppable(startup.stop);
-            let wordmark = play_startup_splash(&mut terminal, &options, settled, cap, &mut clock);
-            match wait_for_start(&startup.done, clock.take_typed(), &mut next_term_event) {
+            let queued = clock.queued().len();
+            let played = play_startup_splash(&mut terminal, &options, settled, cap, &mut clock);
+            let typed = clock.take_typed();
+            if let Ok(Some(played)) = &played {
+                let elapsed = super::splash_play::Clock::now(&mut clock);
+                crate::term::console_log::record(|| {
+                    super::splash_play::outcome_line(played, elapsed, queued, &typed)
+                });
+            }
+            let wordmark = played.map(|played| played.and_then(|played| played.wordmark));
+            match wait_for_start(&startup.done, typed, &mut next_term_event) {
                 Waited::Ready(held) => (wordmark, held),
                 Waited::Interrupted => interrupt(),
             }
@@ -617,7 +626,7 @@ fn play_startup_splash(
     variant: crate::view::theme::Variant,
     cap: crate::view::color::ColorCapability,
     clock: &mut super::splash_play::RealClock,
-) -> io::Result<Option<Vec<ratatui::text::Line<'static>>>> {
+) -> io::Result<Option<super::splash_play::Played>> {
     use crate::view::splash;
     let gate = splash::Gate {
         stdin_tty: io::stdin().is_terminal(),
@@ -630,8 +639,12 @@ fn play_startup_splash(
         term_dumb: std::env::var("TERM").is_ok_and(|t| t == "dumb"),
         size: crossterm::terminal::size().ok(),
     };
-    let Ok(layout) = splash::decide(gate) else {
-        return Ok(None);
+    let layout = match splash::decide(gate) {
+        Ok(layout) => layout,
+        Err(skip) => {
+            crate::term::console_log::record(|| format!("splash skipped reason={skip:?}"));
+            return Ok(None);
+        }
     };
     let seed = if std::env::var_os(TEST_MARKS_ENV).is_some() {
         0
@@ -641,14 +654,14 @@ fn play_startup_splash(
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0)
     };
-    let (_, lines) = super::splash_play::play(
+    super::splash_play::play(
         terminal,
         layout,
         splash::style_for(variant, cap),
         seed,
         clock,
-    )?;
-    Ok(lines)
+    )
+    .map(Some)
 }
 
 pub const NO_PROBE_ENV: &str = "METACODES_NO_PROBE";
