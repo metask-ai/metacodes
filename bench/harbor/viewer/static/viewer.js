@@ -2201,12 +2201,8 @@ async function renderProfile(id) {
     });
 
     const priceBar = priceStrip(b.costs_by_schedule, b.pricing?.schedule || state.priceSchedule, 'cost_per_task');
-    const banner = h('section', { class: 'profile-banner', 'aria-label': authCount ? '权威评测汇总' : '各题最新结果' },
-      (chips || modelChips || authCount) ? h('div', { class: 'banner-scope-bar' },
-        h('div', { class: 'banner-scope-groups' }, chips, modelChips),
-        h('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' },
-          authCount ? h('span', { class: 'tag pos', text: `已指定 ${authCount} 项权威评测` }) : null,
-          h('span', { class: 'mono muted', style: 'font-size:11.5px', text: `${scopeLabel} · ${scopedTasks.length} 道题` }))) : null,
+    const diagnostics = h('details', { class: 'profile-diagnostics', 'data-key': 'profile-diagnostics-' + b.id },
+      h('summary', {}, '指标与诊断', anomalies.length ? h('span', { class: 'warn', text: `${anomalies.length} 项异常` }) : null),
       h('div', { class: 'kpi-ribbon' },
         h('div', { class: 'ribbon-zone agent' },
           h('div', { class: 'ribbon-zone-hd' },
@@ -2221,12 +2217,6 @@ async function renderProfile(id) {
       priceBar ? h('div', { class: 'ribbon-price-row' }, priceBar) : null,
       radarStrip,
       h('div', { class: 'suite-matrix-section' },
-        h('div', { class: 'suite-dist-bar' },
-          h('div', { class: 'suite-dist-head' },
-            h('span', { class: 'muted', text: `首次结局分布（${scopeLabel} · 点击状态筛选下方任务）` }),
-            h('span', { class: 'mono muted', text: `${scopedTasks.length} 道题` })),
-          outcomeBar(scopedCounts, scopedTasks.length, true),
-          statusPills),
         suiteRows.length ? h('div', { class: 'table-scroll' },
           h('table', { class: 'suite-table' },
             h('thead', {}, h('tr', {},
@@ -2237,7 +2227,22 @@ async function renderProfile(id) {
               h('th', { class: 'num', text: '无效样本' }),
               h('th', { class: 'num', text: '通过成本 / 浪费' }),
               h('th', { class: 'num', text: '工具热点 / 轮数' }))),
-            h('tbody', {}, ...suiteRows))) : null));
+            h('tbody', {}, ...suiteRows))) : null),
+      toolHotspotPanel(scopedSummary, scopeLabel));
+
+    const banner = h('section', { class: 'profile-banner', 'aria-label': authCount ? '权威评测汇总' : '各题最新结果' },
+      (chips || modelChips || authCount) ? h('div', { class: 'banner-scope-bar' },
+        h('div', { class: 'banner-scope-groups' }, chips, modelChips),
+        authCount ? h('span', { class: 'tag pos', text: `已指定 ${authCount} 项权威评测` }) : null) : null,
+      h('div', { class: 'suite-dist-bar' },
+        h('div', { class: 'profile-score' },
+          hasPartialCredit(scopedSummary) ? null : h('span', { text: '有效通过率' }),
+          h('strong', { text: heroHl.main }),
+          h('small', { text: heroHl.sub })),
+        h('span', { class: 'muted', text: '首次结局分布' }),
+        outcomeBar(scopedCounts, scopedTasks.length, true),
+        statusPills),
+      diagnostics);
 
     const jobsStrip = h('section', { class: 'jobs-strip' },
       h('div', { class: 'jobs-strip-left' },
@@ -2386,7 +2391,6 @@ async function renderProfile(id) {
         h('div', { class: 'sec-grid' }, infoPanel, diagPanel));
     };
     const expandedArea = state.profileExpanded ? buildExpanded() : null;
-    const hotspotPanel = toolHotspotPanel(scopedSummary, scopeLabel);
 
     const search = h('input', { type: 'search', placeholder: '搜索任务', value: state.taskSearch || '', 'aria-label': '搜索任务',
       onfocus: () => { state.editing = true; }, onblur: () => { state.editing = false; },
@@ -2507,7 +2511,7 @@ async function renderProfile(id) {
     workspace.append(tasksPanel, drawer);
     drawWorkspace();
 
-    return [banner, jobsStrip, authPanel, expandedArea, hotspotPanel, workspace];
+    return [banner, jobsStrip, authPanel, expandedArea, workspace];
   });
 }
 
