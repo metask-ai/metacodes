@@ -482,8 +482,8 @@ on Windows) and `needed`, the libraries the loader must find, read from the
 built image. Bundle assembly refuses a shared library that exports anything
 else or needs anything a clean installation of its OS lacks, with one
 exception: an MSVC-ABI DLL needs the Visual C++ runtime (`VCRUNTIME140.dll`),
-which its Host provides (Python ships it); the `x86_64-windows-gnu` release
-bundle needs only Windows system DLLs. The native gate runs the C consumer a
+which its Host provides (Python ships it). Windows x64 SDK releases after
+0.21.1 use the MSVC ABI. The native gate runs the C consumer a
 second time against the shared library through `dlopen`/`LoadLibraryEx`, with
 no AgentCore link input, from discovery through a complete Run.
 `agentcore:consumer` additionally runs the resulting programs, while

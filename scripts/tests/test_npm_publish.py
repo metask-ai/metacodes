@@ -232,6 +232,17 @@ class NpmPublishTest(unittest.TestCase):
         with self.assertRaisesRegex(npm.NpmError, "aarch64-linux-gnu"):
             npm.stage(self.dist, self.work, ROOT)
 
+    def test_windows_node_package_accepts_legacy_archives_and_rejects_ambiguous_inputs(self):
+        fake_dist(self.dist)
+        msvc = self.dist / f"metacodes-node-{AGENTCORE_VERSION}-x86_64-windows-msvc.tgz"
+        legacy = self.dist / f"metacodes-node-{AGENTCORE_VERSION}-x86_64-windows-gnu.tgz"
+        shutil.copyfile(msvc, legacy)
+        with self.assertRaisesRegex(npm.NpmError, "two agentcore assets"):
+            npm.stage_agentcore(self.dist, self.work)
+        msvc.unlink()
+        npm.stage_agentcore(self.dist, self.work)
+        self.assertEqual(manifest(self.work / "agentcore-win32-x64")["name"], "@metask-labs/agentcore-win32-x64")
+
     def test_stage_refuses_two_versions_of_one_product(self):
         fake_dist(self.dist)
         target = "x86_64-macos"
@@ -298,6 +309,7 @@ class NpmPublishTest(unittest.TestCase):
         self.assertEqual(lines, ["metacodes-node-1.0.0-x86_64-windows-gnu.tgz sha256 ok"])
         self.assertEqual([call[3] for call in calls], ["agentcore-v1.0.0", "0.9.0"])
         self.assertIn("metacodes-node-*-x86_64-windows-gnu.tgz", calls[0])
+        self.assertIn("metacodes-node-*-x86_64-windows-msvc.tgz", calls[0])
         self.assertIn("metacodes-[0-9]*-x86_64-windows-gnu.zip", calls[1])
         self.assertNotIn("metacodes-[0-9]*-x86_64-linux-gnu-debug.tar.gz", calls[1])
         (self.dist / "metacodes-node-1.0.0-x86_64-windows-gnu.tgz").write_bytes(b"tampered")

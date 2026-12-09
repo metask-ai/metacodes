@@ -2201,12 +2201,8 @@ async function renderProfile(id) {
     });
 
     const priceBar = priceStrip(b.costs_by_schedule, b.pricing?.schedule || state.priceSchedule, 'cost_per_task');
-    const banner = h('section', { class: 'profile-banner', 'aria-label': authCount ? '权威评测汇总' : '各题最新结果' },
-      (chips || modelChips || authCount) ? h('div', { class: 'banner-scope-bar' },
-        h('div', { class: 'banner-scope-groups' }, chips, modelChips),
-        h('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' },
-          authCount ? h('span', { class: 'tag pos', text: `已指定 ${authCount} 项权威评测` }) : null,
-          h('span', { class: 'mono muted', style: 'font-size:11.5px', text: `${scopeLabel} · ${scopedTasks.length} 道题` }))) : null,
+    const diagnostics = h('details', { class: 'profile-diagnostics', 'data-key': 'profile-diagnostics-' + b.id },
+      h('summary', {}, '指标与诊断', anomalies.length ? h('span', { class: 'warn', text: `${anomalies.length} 项异常` }) : null),
       h('div', { class: 'kpi-ribbon' },
         h('div', { class: 'ribbon-zone agent' },
           h('div', { class: 'ribbon-zone-hd' },
@@ -2221,12 +2217,6 @@ async function renderProfile(id) {
       priceBar ? h('div', { class: 'ribbon-price-row' }, priceBar) : null,
       radarStrip,
       h('div', { class: 'suite-matrix-section' },
-        h('div', { class: 'suite-dist-bar' },
-          h('div', { class: 'suite-dist-head' },
-            h('span', { class: 'muted', text: `首次结局分布（${scopeLabel} · 点击状态筛选下方任务）` }),
-            h('span', { class: 'mono muted', text: `${scopedTasks.length} 道题` })),
-          outcomeBar(scopedCounts, scopedTasks.length, true),
-          statusPills),
         suiteRows.length ? h('div', { class: 'table-scroll' },
           h('table', { class: 'suite-table' },
             h('thead', {}, h('tr', {},
@@ -2237,7 +2227,22 @@ async function renderProfile(id) {
               h('th', { class: 'num', text: '无效样本' }),
               h('th', { class: 'num', text: '通过成本 / 浪费' }),
               h('th', { class: 'num', text: '工具热点 / 轮数' }))),
-            h('tbody', {}, ...suiteRows))) : null));
+            h('tbody', {}, ...suiteRows))) : null),
+      toolHotspotPanel(scopedSummary, scopeLabel));
+
+    const banner = h('section', { class: 'profile-banner', 'aria-label': authCount ? '权威评测汇总' : '各题最新结果' },
+      (chips || modelChips || authCount) ? h('div', { class: 'banner-scope-bar' },
+        h('div', { class: 'banner-scope-groups' }, chips, modelChips),
+        authCount ? h('span', { class: 'tag pos', text: `已指定 ${authCount} 项权威评测` }) : null) : null,
+      h('div', { class: 'suite-dist-bar' },
+        h('div', { class: 'profile-score' },
+          hasPartialCredit(scopedSummary) ? null : h('span', { text: '有效通过率' }),
+          h('strong', { text: heroHl.main }),
+          h('small', { text: heroHl.sub })),
+        h('span', { class: 'muted', text: '首次结局分布' }),
+        outcomeBar(scopedCounts, scopedTasks.length, true),
+        statusPills),
+      diagnostics);
 
     const jobsStrip = h('section', { class: 'jobs-strip' },
       h('div', { class: 'jobs-strip-left' },
@@ -2386,7 +2391,6 @@ async function renderProfile(id) {
         h('div', { class: 'sec-grid' }, infoPanel, diagPanel));
     };
     const expandedArea = state.profileExpanded ? buildExpanded() : null;
-    const hotspotPanel = toolHotspotPanel(scopedSummary, scopeLabel);
 
     const search = h('input', { type: 'search', placeholder: '搜索任务', value: state.taskSearch || '', 'aria-label': '搜索任务',
       onfocus: () => { state.editing = true; }, onblur: () => { state.editing = false; },
@@ -2507,7 +2511,7 @@ async function renderProfile(id) {
     workspace.append(tasksPanel, drawer);
     drawWorkspace();
 
-    return [banner, jobsStrip, authPanel, expandedArea, hotspotPanel, workspace];
+    return [banner, jobsStrip, authPanel, expandedArea, workspace];
   });
 }
 
@@ -2664,7 +2668,7 @@ const DATASET_STATUS = { running: '准备中', done: '已完成', failed: '失�
 
 const RUNNERS = { 'harbor-registry': 'Harbor 注册表', 'harbor-local': '本地生成数据集' };
 // The LLM judge that scores a suite/run: model id and how it is reached.
-const judgeText = (j) => '评委 ' + j.model + (j.via === 'metask' ? '（Metask 网关）' : j.via === 'provider' ? '（导入的 Provider）' : j.via === 'host_env' ? '（执行机器环境变量）' : '');
+const judgeText = (j) => '评委 ' + j.model + (j.via === 'metask' ? '（Metask 网关）' : j.via === 'provider' ? '（导入的 Provider）' : j.via === 'host_env' ? '（执行机器环境变量）' : '') + (j.custom_judge ? ' · 自定义评测' : '');
 
 function openRunDialog() {
   if (document.querySelector('.run-dialog[open]')) return;
@@ -3220,8 +3224,7 @@ function runForm(c, refreshForm, dialog, close) {
       cfg.requires_hf_token ? h('div', { class: 'dataset-meta' },
         '受限数据集：需先在 Hugging Face 同意条款（非商业用途），再提供 HF_TOKEN：',
         cfg.terms_url ? h('a', { href: cfg.terms_url, target: '_blank', rel: 'noopener noreferrer', text: cfg.terms_url }) : null) : null,
-      cfg.mode === 'import' ? h('div', { class: 'dataset-meta', text: '请填写已授权的题库与验证器目录。' })
-        : h('div', { class: 'dataset-row' }, prepareBtn, tokenInput, endpointInput),
+      h('div', { class: 'dataset-row' }, prepareBtn, tokenInput, endpointInput),
       h('div', { class: 'dataset-row' }, pathInput, saveBtn, clearBtn),
       feedbackEl,
       jobSlot,
@@ -3238,6 +3241,36 @@ function runForm(c, refreshForm, dialog, close) {
     }
     return h('div', { class: 'dataset-setup' }, ...rows);
   }
+  function judgeControl(s) {
+    const choices = c.judge_models || [];
+    const cfg = s.judge_config;
+    const current = s.judge?.via === 'metask' ? 'metask/' + s.judge.model : s.judge?.model;
+    const selected = cfg.model ? (current || cfg.model) : '';
+    const missing = current && s.judge?.via !== 'host_env' && !choices.some((m) => m.id === current);
+    const select = h('select', { 'aria-label': s.name + ' 评委模型', disabled: !c.can_run },
+      h('option', { value: '', text: '使用默认设置' }),
+      selected && !choices.some((m) => m.id === selected) ? h('option', { value: selected, disabled: true, text: selected }) : null,
+      choices.map((m) => h('option', { value: m.id, text: m.label })));
+    select.value = selected;
+    const feedback = h('div', { role: 'status', class: 'dataset-meta',
+      text: missing ? '当前模型未在评委目录中列出，请选择可用评委。' : '' });
+    const save = h('button', { type: 'button', class: 'button', disabled: true, onclick: async () => {
+      save.disabled = select.disabled = true;
+      try {
+        await api('/api/judges/config', { suite: s.id, model: select.value || null });
+        await refreshForm();
+      } catch (error) {
+        feedback.textContent = error.message;
+        save.disabled = select.disabled = false;
+      }
+    } }, '保存评委');
+    select.addEventListener('change', () => { save.disabled = select.value === selected; });
+    return h('div', { class: 'dataset-setup' },
+      h('div', { class: 'dataset-row' }, h('label', {}, '评委模型 ', select), save),
+      h('div', { class: 'dataset-meta', text: s.judge ? judgeText(s.judge) : '尚未配置评委' }),
+      cfg.published_model ? h('div', { class: 'dataset-meta', text: '官方评委为 ' + cfg.published_model + '。选择其他模型将记为自定义评测。' }) : null,
+      feedback);
+  }
   function suiteBox(s, entry) {
     const seen = new Set(setupReasons());
     const reasons = [];
@@ -3251,6 +3284,7 @@ function runForm(c, refreshForm, dialog, close) {
     const head = h('div', { class: 'suite-box-head' }, h('span', { class: 'muted', text: s.description || '' }), remove);
     const box = h('fieldset', {}, h('legend', { text: `${s.name} · ${(c.categories || []).find((x) => x.id === s.category)?.name || ''}` }), head,
       reasons.length ? h('div', { class: 'callout' }, reasons.map((text) => h('p', { text }))) : null);
+    if (s.judge_config) box.append(judgeControl(s));
     const localDataset = s.runner === 'harbor-local' && s.available;
     const datasetReady = (s.task_count !== null && s.task_count !== undefined && s.task_count > 0) || Boolean(entry && Array.isArray(entry.tasks) && entry.tasks.length);
     if (localDataset && !datasetReady) box.append(datasetControl(s, false));
@@ -5949,6 +5983,7 @@ async function renderLogin() {
   state.live = login.running;
   state.poll = login.running;
   const signedIn = catalog.login.signed_in || login.signed_in;
+  const failed = !login.running && login.exit_code !== null && login.exit_code !== undefined && login.exit_code !== 0;
   const button = h('button', { class: 'button', disabled: login.running, onclick: async () => {
     button.disabled = true;
     try { await api('/api/login', {}); await render(); }
@@ -5957,7 +5992,9 @@ async function renderLogin() {
   return panel('Metask 登录', login.running ? '等待确认' : signedIn ? '已登录' : '未登录', h('div', { class: 'panel-body' },
     login.running && login.verification_uri ? h('p', {}, '打开 ', h('a', { href: login.verification_uri,
       target: '_blank', rel: 'noopener noreferrer', text: login.verification_uri }), ' 并输入代码 ', h('b', { text: login.user_code })) : null,
-    login.running && !login.verification_uri ? '正在获取设备码…' : null, button));
+    login.running && !login.verification_uri ? '正在获取设备码…' : null,
+    failed ? h('p', { text: `登录失败（退出码 ${login.exit_code}）` }) : null,
+    failed && login.log_tail ? h('pre', { class: 'muted', text: login.log_tail }) : null, button));
 }
 
 async function renderDatabase() {

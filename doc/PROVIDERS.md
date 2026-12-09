@@ -63,9 +63,9 @@ the CLI's default model. Naming the `anthropic` alias instead of `metask`
 (`--provider anthropic`, `METACODES_PROVIDER=anthropic`) with no model starts
 on the first built-in model, `claude-opus-4-6`, and reads no model list.
 
-**Signed in already?** Then `metacodes login` at a terminal says so and changes
-nothing, and `/login` says so and keeps the sign-in unless you choose *Sign in
-again*.
+**Signed in already?** Then `metacodes login` says so and changes nothing,
+also without a terminal, and `/login` says so and keeps the sign-in unless
+you choose *Sign in again*.
 `metacodes login --reauth` (or `/login --reauth`) signs in again directly:
 that ends the stored sign-in at Metask, and other metacodes windows on this
 machine move to the new one.

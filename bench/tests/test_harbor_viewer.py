@@ -1047,6 +1047,21 @@ vm.runInContext(fs.readFileSync({json.dumps(str(self.VIEWER_JS))}, 'utf8'), ctx)
         proc = subprocess.run([node, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", check=True)
         return json.loads(proc.stdout)
 
+    def test_login_page_shows_the_exit_code_and_log_of_a_failed_login(self):
+        result = self._run_js("""
+ctx.api = async (url) => url === '/api/workbench'
+  ? { can_run: true, login: { available: true, signed_in: false } }
+  : { running: false, exit_code: 2, verification_uri: null, user_code: null, signed_in: false,
+      log_tail: "error: unknown login/logout argument '--reauth'" };
+(async () => {
+  const root = await vm.runInContext('renderLogin', ctx)();
+  const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+  console.log(JSON.stringify({ texts: walk(root).map((n) => n.textContent) }));
+})();
+""")
+        self.assertIn("登录失败（退出码 2）", result["texts"])
+        self.assertIn("error: unknown login/logout argument '--reauth'", result["texts"])
+
     def test_create_run_stays_visible_during_overview_refresh(self):
         result = self._run_js("""
 FakeNode.prototype.querySelector = () => null;

@@ -1908,6 +1908,55 @@ test "representableEqual covers every field of the types the checkpoint codec wr
     try Expect.fields(message.ReasoningItem, &.{ "model", "json" });
 }
 
+test "cleared user image drops durable checkpoint usage and roundtrips as text placeholder" {
+    const allocator = std.testing.allocator;
+    var conversation = Conversation.init(allocator);
+    defer conversation.deinit();
+    const img_data = "A" ** 8192;
+    try conversation.appendUserParts(&.{
+        .{ .text = "screenshot 1" },
+        .{ .image = .{ .media_type = "image/png", .data = img_data } },
+    });
+    try conversation.appendText(.assistant, "noted");
+    conversation.markDelivered(.{ .image_placeholder_ids = &.{} });
+    try conversation.appendUserParts(&.{
+        .{ .text = "screenshot 2" },
+        .{ .image = .{ .media_type = "image/png", .data = "B" ** 8192 } },
+    });
+
+    const limits = Limits{ .hard_bytes = 1024 * 1024 };
+    const snap = Snapshot{
+        .session_id = core.session_id.gen(),
+        .checkpoint_generation = 1,
+        .last_run_id = 1,
+        .last_compact_id = 0,
+        .terminal_kind = .run,
+        .terminal_id = 1,
+        .model = "claude-sonnet-4",
+        .conversation = &conversation,
+        .policy_generation = 1,
+        .catalog_generation = 1,
+        .authority = .{ .skill = "", .permission = "", .mcp = "" },
+    };
+    const before = try measureSnapshot(snap, limits);
+    const trimmed = core.result_projection.trimDeliveredImageBytes(&conversation, 8192 + 128);
+    try std.testing.expectEqual(@as(usize, 1), trimmed.reduction.cleared);
+    const after = try measureSnapshot(snap, limits);
+    try std.testing.expect(before.total_bytes - after.total_bytes > 7500);
+
+    var sink = TestSink{ .allocator = allocator };
+    defer sink.deinit();
+    _ = try exportToSink(snap, limits, .{ .ctx = &sink, .write_fn = TestSink.write });
+    var decoded = try decodeFixture(allocator, sink.bytes.items);
+    defer decoded.deinit();
+    try std.testing.expect(decoded.conversation.messages.items[0].blocks[1] == .text);
+    try std.testing.expectEqualStrings(
+        core.conversation.USER_IMAGE_CLEARED_STUB,
+        decoded.conversation.messages.items[0].blocks[1].text,
+    );
+    try std.testing.expect(decoded.conversation.messages.items[2].blocks[1] == .image);
+}
+
 test "incremental checkpoint exports the same suffix for short and long histories and verifies the retained prefix" {
     const a = std.testing.allocator;
     const limits: Limits = .{ .hard_bytes = 4 * 1024 * 1024 };

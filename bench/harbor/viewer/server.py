@@ -175,6 +175,8 @@ def make_handler(workbench: Workbench, public_url=None):
                     self.send_json(workbench.cancel_build())
                 elif path == "/api/datasets/prepare":
                     self.send_json(workbench.prepare_dataset(payload), 202)
+                elif path == "/api/judges/config":
+                    self.send_json(workbench.configure_judge(payload))
                 elif path == "/api/datasets/config":
                     self.send_json(workbench.configure_dataset(payload))
                 elif path == "/api/login" and payload == {}:
