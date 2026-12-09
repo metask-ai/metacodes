@@ -87,6 +87,15 @@ fn slots(d: &Driver) -> Vec<Slot> {
         .collect()
 }
 
+fn session_calls(d: &Driver) -> Vec<Call> {
+    d.kernel
+        .calls
+        .iter()
+        .filter(|c| !c.overlaps_run())
+        .cloned()
+        .collect()
+}
+
 fn held_note(command: &str) -> String {
     format!("{command} {HELD_COMMAND_NOTE}")
 }
@@ -249,6 +258,12 @@ fn only_calls_that_read_beside_a_run_pass_while_one_is_active() {
     }
     assert!(Call::Conversation.overlaps_run());
     assert!(Call::ListSessions.overlaps_run());
+    let reads = r#"{"workspace_root":"/w","changes":[],"names":["tidy"]}"#;
+    let writes =
+        r#"{"workspace_root":"/w","changes":[{"name":"tidy","state":"off"}],"names":["tidy"]}"#;
+    assert!(Call::Json(Slot::SkillOverrides, reads.into()).overlaps_run());
+    assert!(!Call::Json(Slot::SkillOverrides, writes.into()).overlaps_run());
+    assert!(!Call::Json(Slot::SkillOverrides, "not json".into()).overlaps_run());
     for call in [
         Call::Compact,
         Call::Retry,
@@ -323,7 +338,7 @@ fn status_typed_during_a_reply_prints_at_once_and_the_reply_goes_on() {
     assert!(!d.state.is_generating());
     assert_eq!(d.kernel.inputs, vec!["q".to_string()]);
     assert_eq!(texts(&d, CellKind::User), vec!["q", "/status"]);
-    assert_eq!(texts(&d, CellKind::Assistant), vec!["ab"]);
+    assert_eq!(texts(&d, CellKind::Assistant), vec!["a", "b"]);
 }
 
 #[test]
@@ -435,7 +450,7 @@ fn effort_during_a_reply_is_kept_and_set_when_the_reply_ends() {
     d.advance(2);
     assert!(!d.state.is_generating());
     assert_eq!(
-        d.kernel.calls,
+        session_calls(&d),
         vec![Call::Json(
             Slot::SetReasoningEffort,
             r#"{"reasoning_effort":"high"}"#.into()
@@ -459,7 +474,7 @@ fn compact_during_a_reply_waits_with_a_note_and_runs_when_the_reply_ends() {
     });
     send(&mut d, "/compact");
     assert_eq!(queued(&d), vec!["/compact"]);
-    assert!(d.kernel.calls.is_empty());
+    assert_eq!(session_calls(&d), Vec::<Call>::new());
     assert!(d.kernel.submitted.is_empty());
     assert_eq!(
         texts(&d, CellKind::Notice).last().unwrap(),
@@ -474,7 +489,7 @@ fn compact_during_a_reply_waits_with_a_note_and_runs_when_the_reply_ends() {
     d.advance(2);
     assert!(!d.state.is_generating());
     assert!(d.state.queued.is_empty());
-    assert_eq!(d.kernel.calls, vec![Call::Compact]);
+    assert_eq!(session_calls(&d), vec![Call::Compact]);
     assert_eq!(texts(&d, CellKind::User), vec!["q", "/compact"]);
     assert_eq!(
         d.state.transcript.cells().last().unwrap().text,
@@ -513,7 +528,7 @@ fn commands_that_start_or_replace_the_turn_wait_for_the_reply() {
             "/goal set ship it"
         ]
     );
-    assert!(d.kernel.calls.is_empty());
+    assert_eq!(session_calls(&d), Vec::<Call>::new());
     assert!(d.kernel.submitted.is_empty());
     assert!(!d.quit);
     assert!(d.state.is_generating());
@@ -559,7 +574,7 @@ fn a_slash_command_is_never_sent_to_the_model() {
         d.kernel.inputs,
         vec!["q".to_string(), "look at the tests".to_string()]
     );
-    assert_eq!(d.kernel.calls, vec![Call::Compact]);
+    assert_eq!(session_calls(&d), vec![Call::Compact]);
     assert_eq!(queued(&d), vec!["then tidy up"]);
     assert!(!d.state.is_generating());
     d.event(Event::Tick);
@@ -603,7 +618,7 @@ fn a_waiting_message_stays_put_while_a_dialog_is_open() {
     send(&mut d, "/compact");
     send(&mut d, "and again");
     d.advance(2);
-    assert_eq!(d.kernel.calls, vec![Call::Compact]);
+    assert_eq!(session_calls(&d), vec![Call::Compact]);
     assert_eq!(queued(&d), vec!["and again"]);
     d.state.help_dialog = Some(metacodes_tui::app::help::HelpDialog::new(0));
     d.event(Event::Tick);
@@ -624,7 +639,7 @@ fn esc_still_interrupts_the_reply_and_cancels_a_waiting_command() {
     assert!(!d.state.slash_menu().is_empty());
     d.event(key(KeyCode::Esc));
     assert!(!d.state.is_generating());
-    assert!(d.kernel.calls.is_empty());
+    assert_eq!(session_calls(&d), Vec::<Call>::new());
     let notices = texts(&d, CellKind::Notice);
     assert!(notices.contains(&INTERRUPTED.to_string()), "{notices:#?}");
     assert!(
@@ -707,4 +722,175 @@ fn idle_commands_run_at_once_without_a_note() {
     assert!(d.state.pending_effort.is_none());
     assert!(texts(&d, CellKind::Notice).is_empty());
     assert_eq!(d.state.effort.as_deref(), Some("high"));
+}
+
+fn kinds_and_texts(d: &Driver) -> Vec<(CellKind, String)> {
+    d.state
+        .transcript
+        .cells()
+        .iter()
+        .filter(|c| c.kind != CellKind::Banner)
+        .map(|c| (c.kind, c.text.clone()))
+        .collect()
+}
+
+#[test]
+fn the_reply_goes_on_below_what_a_command_printed() {
+    let mut d = replying(REPLY);
+    send(&mut d, "/cost");
+    let cost = d.state.transcript.cells().last().unwrap().text.clone();
+    assert!(cost.starts_with("Total cost:"), "{cost}");
+    d.advance(1);
+    assert_eq!(
+        kinds_and_texts(&d),
+        vec![
+            (CellKind::User, "q".to_string()),
+            (CellKind::Assistant, "a".to_string()),
+            (CellKind::User, "/cost".to_string()),
+            (CellKind::CommandResult, cost),
+            (CellKind::Assistant, "b".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn the_reply_goes_on_below_the_note_of_a_waiting_command() {
+    let mut d = replying(REPLY);
+    d.kernel.compact_report = Some(CompactReport::default());
+    send(&mut d, "/compact");
+    d.advance(1);
+    assert_eq!(
+        kinds_and_texts(&d),
+        vec![
+            (CellKind::User, "q".to_string()),
+            (CellKind::Assistant, "a".to_string()),
+            (CellKind::Notice, held_note("/compact")),
+            (CellKind::Assistant, "b".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn a_model_choice_that_fails_when_the_reply_ends_says_so() {
+    let mut d = replying(REPLY);
+    d.kernel.offers = Some(OFFERS.into());
+    d.kernel.offer_in_use = Some("o1".into());
+    d.state.offer_in_use = Some("o1".into());
+    send(&mut d, "/model");
+    d.kernel.refuse_selection = Some("Busy".into());
+    d.event(Event::Paste("deep".into()));
+    d.event(key(KeyCode::Enter));
+    assert_eq!(
+        texts(&d, CellKind::Notice).last().unwrap(),
+        "→ DeepSeek V4 once this reply finishes"
+    );
+    d.kernel.refuse_selection = Some("NoCredential: openrouter has no key".into());
+    d.advance(2);
+    assert!(!d.state.is_generating());
+    assert!(d.state.picker.is_none());
+    assert!(d.state.queued_commit.is_none());
+    assert!(d.kernel.selections.is_empty());
+    assert_eq!(d.state.offer_in_use.as_deref(), Some("o1"));
+    let last = d.state.transcript.cells().last().unwrap();
+    assert_eq!(last.kind, CellKind::ResultDanger);
+    assert_eq!(
+        last.text,
+        "switch to DeepSeek V4 failed (NoCredential: openrouter has no key); the previous route is still active"
+    );
+}
+
+const SKILL_LIST: &str = r#"{"schema":"metask.skill-catalog/v1","health":"healthy","skills":[{"invocation_name":"tidy","description":"Tidies files","source":{"source_scope":"workspace"},"user_invocable":true},{"invocation_name":"release","description":"Cuts a release","source":{"source_scope":"user"},"user_invocable":true}],"issues":[]}"#;
+
+fn override_writes(d: &Driver) -> Vec<serde_json::Value> {
+    d.kernel
+        .calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Json(Slot::SkillOverrides, request) => {
+                let v: serde_json::Value = serde_json::from_str(request).unwrap();
+                v["changes"]
+                    .as_array()
+                    .is_some_and(|c| !c.is_empty())
+                    .then(|| v["changes"].clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn skill_changes_made_during_a_reply_are_saved_when_the_reply_ends() {
+    use metacodes_tui::kernel::Kernel;
+    let mut d = replying(REPLY);
+    d.kernel
+        .json
+        .insert(Slot::SkillCatalog, Ok(SKILL_LIST.into()));
+    d.kernel.json.insert(
+        Slot::SkillOverrides,
+        Ok(r#"{"settings_path":"/work/project/.claude/settings.local.json","states":[{"name":"tidy","state":"on"},{"name":"release","state":"on"}]}"#.into()),
+    );
+    send(&mut d, "/skills");
+    assert!(d.state.skills_dialog.is_some());
+    d.event(key(KeyCode::Enter));
+    d.event(key(KeyCode::Esc));
+    assert!(d.state.skills_dialog.is_none());
+    assert!(d.state.is_generating());
+    assert_eq!(override_writes(&d), Vec::<serde_json::Value>::new());
+    assert_eq!(
+        d.state.transcript.cells().last().unwrap().text,
+        "→ 1 skill override once this reply finishes"
+    );
+    let write = Call::Json(
+        Slot::SkillOverrides,
+        r#"{"workspace_root":"/work/project","changes":[{"name":"tidy","state":"off"}],"names":[]}"#.into(),
+    );
+    assert_eq!(d.kernel.call(&write), Err("Busy".to_string()));
+    d.kernel.calls.pop();
+    send(&mut d, "/skills");
+    d.event(key(KeyCode::Down));
+    d.event(key(KeyCode::Enter));
+    d.event(key(KeyCode::Esc));
+    assert_eq!(
+        d.state.transcript.cells().last().unwrap().text,
+        "→ 2 skill overrides once this reply finishes"
+    );
+    assert_eq!(override_writes(&d), Vec::<serde_json::Value>::new());
+    d.advance(2);
+    assert!(!d.state.is_generating());
+    assert_eq!(
+        override_writes(&d),
+        vec![serde_json::json!([
+            {"name":"tidy","state":"name-only"},
+            {"name":"release","state":"name-only"}
+        ])]
+    );
+    assert!(d.state.pending_skill_changes.is_empty());
+    assert_eq!(
+        d.state.transcript.cells().last().unwrap().text,
+        "Updated 2 skill overrides"
+    );
+}
+
+#[test]
+fn skill_changes_made_at_the_idle_prompt_are_saved_at_once() {
+    let mut d = Driver::new("", 100, 30, Path::new("/work/project"));
+    d.kernel
+        .json
+        .insert(Slot::SkillCatalog, Ok(SKILL_LIST.into()));
+    d.kernel.json.insert(
+        Slot::SkillOverrides,
+        Ok(r#"{"states":[{"name":"tidy","state":"on"},{"name":"release","state":"on"}]}"#.into()),
+    );
+    send(&mut d, "/skills");
+    d.event(key(KeyCode::Enter));
+    d.event(key(KeyCode::Esc));
+    assert_eq!(
+        override_writes(&d),
+        vec![serde_json::json!([{"name":"tidy","state":"name-only"}])]
+    );
+    assert!(d.state.pending_skill_changes.is_empty());
+    assert_eq!(
+        d.state.transcript.cells().last().unwrap().text,
+        "Updated 1 skill override"
+    );
 }

@@ -225,10 +225,18 @@ pub enum Call {
     Json(Slot, String),
 }
 
+fn changes_skill_overrides(request: &str) -> bool {
+    match serde_json::from_str::<serde_json::Value>(request) {
+        Ok(v) => v["changes"].as_array().is_some_and(|c| !c.is_empty()),
+        Err(_) => true,
+    }
+}
+
 impl Call {
     pub fn overlaps_run(&self) -> bool {
         match self {
             Call::Conversation | Call::ListSessions => true,
+            Call::Json(Slot::SkillOverrides, request) => !changes_skill_overrides(request),
             Call::Json(slot, _) => slot.overlaps_run(),
             _ => false,
         }
@@ -277,7 +285,7 @@ pub enum Slot {
 }
 
 impl Slot {
-    pub fn overlaps_run(self) -> bool {
+    fn overlaps_run(self) -> bool {
         matches!(
             self,
             Slot::Agents

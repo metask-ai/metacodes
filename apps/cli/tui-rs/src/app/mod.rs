@@ -420,6 +420,7 @@ pub struct UiState {
     pub current_offer: Option<model_picker::Offer>,
     pub queued_commit: Option<model_picker::Commit>,
     pub pending_effort: Option<String>,
+    pub pending_skill_changes: Vec<(String, skills::SkillState)>,
     pub credential_label: Option<String>,
     pub metask_sign_in: bool,
     pub metask_refused: bool,
@@ -520,6 +521,7 @@ impl UiState {
             current_offer: None,
             queued_commit: None,
             pending_effort: None,
+            pending_skill_changes: Vec::new(),
             credential_label: None,
             metask_sign_in: false,
             metask_refused: false,
@@ -1474,6 +1476,10 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     if let Some(effort) = state.pending_effort.take() {
         fx.push(reports::effort_request(&effort));
     }
+    let skill_changes = std::mem::take(&mut state.pending_skill_changes);
+    if !skill_changes.is_empty() {
+        fx.push(reports::save_skill_changes(state, &skill_changes));
+    }
     if state.rules_dirty {
         fx.push(Effect::UpdatePermissionRules {
             places: state.permission_places.clone(),
@@ -1738,7 +1744,11 @@ pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
 
 fn submit_input(state: &mut UiState, text: String) -> Vec<Effect> {
     if state.is_generating() {
-        match during_reply(state, &text) {
+        let class = during_reply(state, &text);
+        if class.is_some() {
+            state.close_segment();
+        }
+        match class {
             Some(DuringReply::Now | DuringReply::NextTurn) => {
                 state.push_history(&text);
                 state.paste_hint = false;
@@ -1977,6 +1987,7 @@ fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
                     .map(|o| o.display_name.clone())
                     .unwrap_or_else(|| state.info.model.clone());
                 if !name.trim().is_empty() && state.info.unbound.is_none() {
+                    state.close_segment();
                     state
                         .transcript
                         .push(CellKind::Notice, &format!("Kept model as {name}"));
@@ -2024,6 +2035,7 @@ fn model_selected(
         }
         Err(why) if why.starts_with("Busy") && state.is_generating() => {
             state.picker = None;
+            state.close_segment();
             state.transcript.push(
                 CellKind::Notice,
                 &format!("→ {} once this reply finishes", commit.display_name),
@@ -2031,13 +2043,24 @@ fn model_selected(
             state.transcript.scroll_to_bottom();
             state.queued_commit = Some(commit);
         }
-        Err(why) => {
-            if let Some(picker) = &mut state.picker {
+        Err(why) => match &mut state.picker {
+            Some(picker) => {
                 picker.notice = Some(format!(
                     "switch failed ({why}); the previous route is still active"
                 ));
             }
-        }
+            None => {
+                state.close_segment();
+                state.transcript.push(
+                    CellKind::ResultDanger,
+                    &format!(
+                        "switch to {} failed ({why}); the previous route is still active",
+                        commit.display_name
+                    ),
+                );
+                state.transcript.scroll_to_bottom();
+            }
+        },
     }
     vec![Effect::Redraw]
 }
@@ -2366,6 +2389,7 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
             help::Step::Redraw => vec![Effect::Redraw],
             help::Step::Done => {
                 state.help_dialog = None;
+                state.close_segment();
                 state
                     .transcript
                     .push(CellKind::ResultDim, crate::view::help::DISMISSED);

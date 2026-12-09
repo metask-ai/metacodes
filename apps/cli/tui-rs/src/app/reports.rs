@@ -181,19 +181,38 @@ pub fn close_skills(state: &mut UiState) -> Vec<Effect> {
         return Vec::new();
     };
     let changes = dialog.changes();
+    state.close_segment();
     if changes.is_empty() {
         return say(state, CellKind::ResultDim, "No changes");
     }
+    if state.is_generating() {
+        for (name, skill_state) in changes {
+            state.pending_skill_changes.retain(|(n, _)| n != &name);
+            state.pending_skill_changes.push((name, skill_state));
+        }
+        let n = state.pending_skill_changes.len();
+        return say(
+            state,
+            CellKind::Notice,
+            &format!(
+                "→ {n} skill override{} once this reply finishes",
+                if n == 1 { "" } else { "s" }
+            ),
+        );
+    }
+    vec![save_skill_changes(state, &changes), Effect::Redraw]
+}
+
+pub fn save_skill_changes(
+    state: &UiState,
+    changes: &[(String, super::skills::SkillState)],
+) -> Effect {
     let names = super::skills::bound_names(state);
-    let request = super::skills::states_request(&state.info.cwd, &changes, &names);
-    vec![
-        ask(
-            Purpose::SkillSaved(changes.len()),
-            Slot::SkillOverrides,
-            request,
-        ),
-        Effect::Redraw,
-    ]
+    ask(
+        Purpose::SkillSaved(changes.len()),
+        Slot::SkillOverrides,
+        super::skills::states_request(&state.info.cwd, changes, &names),
+    )
 }
 
 fn say(state: &mut UiState, kind: CellKind, text: &str) -> Vec<Effect> {

@@ -155,6 +155,17 @@ fn runtime_reads_pass_beside_an_active_run_and_session_changes_stay_busy() {
             Call::Json(Slot::Describe, "{}".into()),
             Call::Json(Slot::ReloadHooks, "{}".into()),
             Call::Json(
+                Slot::SkillOverrides,
+                metacodes_tui::app::skills::states_request(
+                    &sandbox.workspace.display().to_string(),
+                    &[(
+                        "tidy".to_string(),
+                        metacodes_tui::app::skills::SkillState::Off,
+                    )],
+                    &[],
+                ),
+            ),
+            Call::Json(
                 Slot::SetReasoningEffort,
                 r#"{"reasoning_effort":"high"}"#.into(),
             ),
