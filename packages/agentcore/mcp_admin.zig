@@ -2,6 +2,7 @@ const std = @import("std");
 const wire = @import("metask_agentcore_types");
 const auth = @import("auth.zig");
 const provider = @import("provider.zig");
+const host_path = @import("host_path.zig");
 const platform = @import("platform");
 const core_auth = @import("metacodes-ai").core.auth;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
@@ -85,7 +86,9 @@ fn resolveServers(arena: std.mem.Allocator, root: []const u8, workspace_root: ?[
 }
 
 fn resolved(arena: std.mem.Allocator, root: []const u8, workspace_root: ?[]const u8, cwd: ?[]const u8, failure: *Failure) Error!mcp_config.Resolved {
-    return resolveServers(arena, root, workspace_root, cwd) catch auth.outOfMemory(failure);
+    const plain_workspace_root = try host_path.optionalFromJson(arena, failure, "workspace_root", workspace_root);
+    const plain_cwd = try host_path.optionalFromJson(arena, failure, "cwd", cwd);
+    return resolveServers(arena, root, plain_workspace_root, plain_cwd) catch auth.outOfMemory(failure);
 }
 
 fn configPath(arena: std.mem.Allocator, root: []const u8, failure: *Failure) Error![]const u8 {
