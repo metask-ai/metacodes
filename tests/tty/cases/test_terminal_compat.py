@@ -11,6 +11,7 @@ test_keyboard_probe),换行是文本、Enter 不提交、Ctrl+R/Esc 被丢掉,�
 macos-26 runner 上首个输入框实测晚到过 2.2 s(启动后 0.8 + 0.8 s 就开始打字)。
 """
 import os
+import re
 import sys
 
 from tty_driver import READY, case_tmpdir, run, wait_for
@@ -242,11 +243,11 @@ def test_windows_console_shift_enter_record_is_a_newline(bin_path):
 
 
 def test_colorless_conpty_keeps_unicode_frame(bin_path):
-    """PowerShell often has no TERM; color fallback must keep the Unicode TUI glyphs."""
+    """A terminal without color must keep the Unicode TUI glyphs."""
     raw = run(
         bin_path,
         [READY],
-        env={"FORCE_COLOR": None, "TERM": None, "COLORTERM": None, "NO_COLOR": None},
+        env={"FORCE_COLOR": None, "TERM": None, "COLORTERM": None, "NO_COLOR": "1"},
     )
     assert "╭".encode("utf-8") in raw, "no-color TTY must keep the banner's rounded top corner"
     assert "╰".encode("utf-8") in raw, "no-color TTY must keep the banner's rounded bottom corner"
@@ -254,6 +255,29 @@ def test_colorless_conpty_keeps_unicode_frame(bin_path):
     if a.box_top_row() is None or a.box_bottom_row() is None:
         a._fail("no-color TTY must draw the input box with full-width ─ rules")
     assert b"+-" not in raw, "ASCII box is reserved for explicit /theme mono"
+
+
+COLOR_SGR = re.compile(rb"\x1b\[([0-9;]*)m")
+
+
+def _color_sgrs(raw):
+    found = []
+    for match in COLOR_SGR.finditer(raw):
+        params = [int(p) for p in match.group(1).split(b";") if p]
+        if any(30 <= n <= 38 or 90 <= n <= 97 for n in params):
+            found.append(params)
+    return found
+
+
+def test_a_windows_console_without_term_gets_color(bin_path):
+    if sys.platform != "win32":
+        raise SkipTest("only a Windows console decides its color without TERM")
+    raw = run(
+        bin_path,
+        [READY],
+        env={"FORCE_COLOR": None, "TERM": None, "COLORTERM": None, "NO_COLOR": None},
+    )
+    assert _color_sgrs(raw), "a Windows console with VT output must get color without TERM or COLORTERM"
 
 
 MODE_PAIRS = {
