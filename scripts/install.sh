@@ -31,7 +31,8 @@ usage: install.sh [options] [ARCHIVE|UNIT-DIR]
 Where the release unit comes from (one of):
   (nothing)           the latest published release, downloaded and SHA-256 checked
   --version X.Y.Z     that published release instead of the latest
-  --dev               build the checkout this script belongs to (needs zig, elan, python3)
+  --dev               build the checkout this script belongs to (needs zig, elan, python3;
+                      with cargo on PATH the install gets the Rust interface too)
   --source DIR        build the checkout at DIR (implies --dev; use it with curl | sh)
 
 What to do:
@@ -259,8 +260,19 @@ build_step() {
   exit "$step_status"
 }
 
+tui_targets() {
+  case "$1" in
+    aarch64-macos) echo "aarch64-apple-darwin aarch64-macos.13.0" ;;
+    x86_64-macos) echo "x86_64-apple-darwin x86_64-macos.13.0" ;;
+    x86_64-linux-gnu) echo "x86_64-unknown-linux-gnu x86_64-linux-gnu.2.31" ;;
+    aarch64-linux-gnu) echo "aarch64-unknown-linux-gnu aarch64-linux-gnu.2.31" ;;
+    *) die "no Rust interface is built for $1" ;;
+  esac
+}
+
 # Build a release unit from a checkout, the way release.yml does: kernels
-# first, their digests pinned into the executable, then release:verify.
+# first, their digests pinned into the executable, the Rust interface against
+# the AgentCore bundle when cargo is there, then release:verify.
 build_from_source() { # <checkout> <unit-dir> <target>
   command -v zig >/dev/null 2>&1 || die "--dev needs zig 0.16 on PATH"
   command -v python3 >/dev/null 2>&1 || die "--dev needs python3 on PATH"
@@ -278,19 +290,44 @@ build_from_source() { # <checkout> <unit-dir> <target>
     : > "$build_log"
     note "$building; build log: $build_log"
   fi
+  tui="$2-tui"
+  want_tui=0
+  if [ -f "$1/apps/cli/tui-rs/scripts/release-build.sh" ]; then
+    if command -v cargo >/dev/null 2>&1; then
+      want_tui=1
+    else
+      note "cargo is not on PATH, so this install comes without the Rust interface and uses the built-in one; install Rust (https://rustup.rs) and rerun to add it"
+    fi
+  fi
   build_step "building the Lean kernels" "$1" zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "$2"
   pins=$(cd "$1" && python3 scripts/kernel_pins.py "$2" </dev/null)
-  # $pins is two -D options; it is split on purpose.
-  # shellcheck disable=SC2086
-  build_step "building and verifying metacodes" "$1" zig build release:verify -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "$2" $pins
-  if [ -z "$sdk" ] && [ "$want_sdk" = 1 ]; then
+  build_sdk=0
+  if [ -z "$sdk" ] && [ "$want_sdk" = 1 ]; then build_sdk=1; fi
+  if [ "$want_tui" = 1 ] || [ "$build_sdk" = 1 ]; then
+    rm -rf "$tui/sdk"
     mkdir -p "$work/sdk-dist"
-    build_step "building the AgentCore SDK" "$1" zig build agentcore:archive -Dtarget="$3" -Doptimize=ReleaseSafe -Dagentcore-archive-dir="$work/sdk-dist"
+    build_step "building the AgentCore SDK" "$1" zig build agentcore:archive -Dtarget="$3" -Doptimize=ReleaseSafe --prefix "$tui/sdk" -Dagentcore-archive-dir="$work/sdk-dist"
+  fi
+  if [ "$build_sdk" = 1 ]; then
     for candidate in "$work"/sdk-dist/metask-agentcore-*-"$3".tar.gz; do
       [ -f "$candidate" ] && sdk=$candidate
     done
     [ -n "$sdk" ] || die "agentcore:archive produced no SDK archive for $3"
   fi
+  if [ "$want_tui" = 1 ]; then
+    bundle=""
+    for candidate in "$tui"/sdk/agentcore/*/; do
+      [ -d "$candidate" ] && bundle=${candidate%/}
+    done
+    [ -n "$bundle" ] || die "agentcore:archive staged no AgentCore bundle under $tui/sdk/agentcore"
+    targets=$(tui_targets "$3")
+    build_step "building the Rust interface" "$1" env METACODES_TUI_WORK="$tui/work" sh apps/cli/tui-rs/scripts/release-build.sh "${targets% *}" "${targets#* }" "$bundle" "$tui"
+    set -- "$@" "-Dtui-bin=$tui/metacodes-tui" "-Dtui-notices=$tui/metacodes-tui-NOTICES.md"
+  fi
+  checkout=$1; unit_dir=$2; shift 3
+  # $pins is two -D options; it is split on purpose.
+  # shellcheck disable=SC2086
+  build_step "building and verifying metacodes" "$checkout" zig build release:verify -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "$unit_dir" $pins "$@"
 }
 
 # The install a --dev from <checkout> produces is named after the checkout:

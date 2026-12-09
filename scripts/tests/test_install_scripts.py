@@ -121,12 +121,12 @@ class InstallShTest(unittest.TestCase):
             )
         return prefix
 
-    def host(self, system, machine, translated=None):
+    def host(self, system, machine, translated=None, directory=None):
         """A PATH entry that makes install.sh see another host: `uname -s` /
         `uname -m` answer `system` / `machine`, and `sysctl -n
         sysctl.proc_translated` answers `translated` (1 in a Rosetta shell on
         Apple Silicon) or fails as on Linux and older macOS."""
-        directory = Path(tempfile.mkdtemp(dir=self.tmp, prefix="host-"))
+        directory = directory or Path(tempfile.mkdtemp(dir=self.tmp, prefix="host-"))
         real_uname = shutil.which("uname")
         (directory / "uname").write_text(
             f'#!/bin/sh\ncase "$1" in -s) echo {system} ;; -m) echo {machine} ;; *) exec {real_uname} "$@" ;; esac\n',
@@ -366,37 +366,82 @@ class InstallShTest(unittest.TestCase):
             self.assertIn(f"install.sh: metacodes 0.8.0 for x86_64-linux-gnu from {mirror.base}", err)
             self.assertIn("this install keeps its own state in", err)
 
-    def checkout(self):
+    def checkout(self, tui=False, cargo=False):
         checkout = Path(tempfile.mkdtemp(dir=self.tmp, prefix="checkout-"))
         for rel in ("build.zig", "release/manifest_contract.zig"):
             (checkout / rel).parent.mkdir(parents=True, exist_ok=True)
             (checkout / rel).write_text("// fixture\n", encoding="utf-8")
         (checkout / "scripts").mkdir()
         (checkout / "scripts" / "kernel_pins.py").write_text("", encoding="utf-8")
+        if tui:
+            release_build = checkout / "apps" / "cli" / "tui-rs" / "scripts" / "release-build.sh"
+            release_build.parent.mkdir(parents=True)
+            release_build.write_text(
+                "#!/bin/sh\n"
+                'printf \'%s\\n\' "$@" "$METACODES_TUI_WORK" > "$STUB_RECORD/release-build"\n'
+                'cargo build --release --locked --features kernel --target "$1" || exit $?\n'
+                'mkdir -p "$4" && : > "$4/metacodes-tui" && : > "$4/metacodes-tui-NOTICES.md"\n',
+                encoding="utf-8",
+            )
         tools = Path(tempfile.mkdtemp(dir=self.tmp, prefix="tools-"))
         (tools / "zig").write_text(
             "#!/bin/sh\n"
             'step=$2; prefix=""\n'
+            'printf \'%s\\n\' "$@" > "$STUB_RECORD/zig-$step"\n'
             'while [ $# -gt 0 ]; do if [ "$1" = --prefix ]; then prefix=$2; fi; shift; done\n'
             'i=1; while [ $i -le 100 ]; do echo "$step output line $i"; i=$((i + 1)); done\n'
             'echo "$step diagnostic" >&2\n'
             '[ "$step" != "$STUB_FAIL_STEP" ] || exit 7\n'
+            'if [ "$step" = agentcore:archive ]; then mkdir -p "$prefix/agentcore/fixture-bundle"; fi\n'
             'if [ "$step" = release:verify ]; then mkdir -p "$prefix" && cp -R "$STUB_UNIT/." "$prefix"; fi\n',
             encoding="utf-8",
         )
         (tools / "lake").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        for name in ("zig", "lake"):
+        names = ["zig", "lake"]
+        if cargo:
+            (tools / "cargo").write_text(
+                "#!/bin/sh\n"
+                'printf \'%s\\n\' "$@" > "$STUB_RECORD/cargo"\n'
+                'echo "cargo output line"\n'
+                '[ "$STUB_FAIL_STEP" != cargo ] || exit 7\n',
+                encoding="utf-8",
+            )
+            names.append("cargo")
+        for name in names:
             (tools / name).chmod(0o755)
         return checkout, tools
 
+    def path_without(self, name):
+        entries = []
+        for entry in os.environ.get("PATH", os.defpath).split(os.pathsep):
+            if not entry or not os.access(os.path.join(entry, name), os.X_OK):
+                entries.append(entry)
+                continue
+            shadow = Path(tempfile.mkdtemp(dir=self.tmp, prefix="path-"))
+            for item in os.listdir(entry):
+                if item != name:
+                    os.symlink(os.path.join(entry, item), shadow / item)
+            entries.append(str(shadow))
+        return os.pathsep.join(entries)
+
     def dev_install(self, *options, fail_step="", shell="/bin/sh", verbose_unit=True):
-        checkout, tools = self.checkout()
-        unit = self.unit("0.9.0-dev", True, sources=True, verbose=verbose_unit)
-        code, err, argv = self.install(
-            None, self.tmp / "opt" / "dev", "--source", str(checkout), *options,
-            shell=shell, host=tools, env={"STUB_UNIT": str(unit), "STUB_FAIL_STEP": fail_step},
-        )
+        code, err, argv, checkout, _ = self.dev_build(*options, fail_step=fail_step, shell=shell, verbose_unit=verbose_unit)
         return code, err, argv, checkout / "zig-out" / "dev-unit.log"
+
+    def dev_build(self, *options, tui=False, cargo=False, host=None, fail_step="", shell="/bin/sh", verbose_unit=True):
+        checkout, tools = self.checkout(tui=tui, cargo=cargo)
+        if host:
+            self.host(*host, directory=tools)
+        unit = self.unit("0.9.0-dev", True, sources=True, verbose=verbose_unit)
+        record = Path(tempfile.mkdtemp(dir=self.tmp, prefix="record-"))
+        env = {"STUB_UNIT": str(unit), "STUB_FAIL_STEP": fail_step, "STUB_RECORD": str(record)}
+        if tui and not cargo:
+            env["PATH"] = f"{tools}{os.pathsep}{self.path_without('cargo')}"
+        code, err, argv = self.install(
+            None, self.tmp / "opt" / "dev", "--source", str(checkout), *options, shell=shell, host=tools, env=env,
+        )
+        recorded = {entry.name: entry.read_text(encoding="utf-8").splitlines() for entry in record.iterdir()}
+        return code, err, argv, checkout, recorded
 
     def test_a_dev_build_writes_its_output_to_a_log_and_prints_one_line_a_step(self):
         for shell in posix_shells():
@@ -444,6 +489,94 @@ class InstallShTest(unittest.TestCase):
         code, err, argv, _ = self.dev_install("--verbose", verbose_unit=False)
         self.assertEqual(code, 0, err)
         self.assertNotIn("--verbose", argv)
+
+    def test_a_dev_build_with_cargo_builds_the_rust_interface_into_the_unit(self):
+        for shell in posix_shells():
+            with self.subTest(shell=shell):
+                code, err, argv, checkout, recorded = self.dev_build(tui=True, cargo=True, host=("Darwin", "arm64"), shell=shell)
+                self.assertEqual(code, 0, err)
+                tui = checkout / "zig-out" / "dev-unit-tui"
+                bundle = tui / "sdk" / "agentcore" / "fixture-bundle"
+                self.assertEqual(
+                    recorded["release-build"],
+                    ["aarch64-apple-darwin", "aarch64-macos.13.0", str(bundle), str(tui), str(tui / "work")],
+                )
+                archive = recorded["zig-agentcore:archive"]
+                self.assertEqual(archive[archive.index("--prefix") + 1], str(tui / "sdk"))
+                self.assertIn("-Dtarget=aarch64-macos", archive)
+                verify = recorded["zig-release:verify"]
+                self.assertIn(f"-Dtui-bin={tui / 'metacodes-tui'}", verify)
+                self.assertIn(f"-Dtui-notices={tui / 'metacodes-tui-NOTICES.md'}", verify)
+                self.assertEqual(verify[verify.index("--prefix") + 1], str(checkout / "zig-out" / "dev-unit"))
+                self.assertIn("--target", recorded["cargo"])
+                lines = err.splitlines()
+                self.assertIn("install.sh: building the Rust interface...", lines)
+                self.assertLess(
+                    lines.index("install.sh: building the Rust interface..."),
+                    lines.index("install.sh: building and verifying metacodes..."),
+                )
+                self.assertNotIn("cargo is not on PATH", err)
+                self.assertNotIn("cargo output line", err)
+                self.assertLessEqual(len(lines), 5, err)
+                log = (checkout / "zig-out" / "dev-unit.log").read_text(encoding="utf-8").splitlines()
+                self.assertIn("cargo output line", log)
+                self.assertIn("--checkout", argv)
+
+    def test_a_dev_build_without_cargo_says_so_in_one_line_and_still_installs(self):
+        for shell in posix_shells():
+            with self.subTest(shell=shell):
+                code, err, argv, checkout, recorded = self.dev_build(tui=True, cargo=False, shell=shell)
+                self.assertEqual(code, 0, err)
+                notes = [line for line in err.splitlines() if "Rust interface" in line]
+                self.assertEqual(
+                    notes,
+                    [
+                        "install.sh: cargo is not on PATH, so this install comes without the Rust interface and "
+                        "uses the built-in one; install Rust (https://rustup.rs) and rerun to add it"
+                    ],
+                )
+                self.assertNotIn("release-build", recorded)
+                self.assertNotIn("zig-agentcore:archive", recorded)
+                self.assertFalse([arg for arg in recorded["zig-release:verify"] if arg.startswith("-Dtui-")])
+                self.assertFalse((checkout / "zig-out" / "dev-unit-tui").exists())
+                self.assertIn("--checkout", argv)
+                self.assertEqual(argv[argv.index("--checkout") + 1], str(checkout))
+
+    def test_a_checkout_without_the_rust_interface_builds_as_before(self):
+        code, err, argv, _, recorded = self.dev_build(tui=False, cargo=True)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("Rust interface", err)
+        self.assertNotIn("cargo", recorded)
+        self.assertFalse([arg for arg in recorded["zig-release:verify"] if arg.startswith("-Dtui-")])
+        self.assertIn("--checkout", argv)
+
+    def test_a_failed_rust_build_fails_the_install(self):
+        code, err, argv, checkout, recorded = self.dev_build(tui=True, cargo=True, fail_step="cargo")
+        self.assertEqual(code, 7, err)
+        self.assertIsNone(argv)
+        self.assertNotIn("zig-release:verify", recorded)
+        log = checkout / "zig-out" / "dev-unit.log"
+        self.assertIn(f"install.sh: building the Rust interface failed (exit 7); the last 40 lines of {log}:", err.splitlines())
+        self.assertIn("cargo output line", err.splitlines())
+
+    def test_the_rust_interface_is_built_for_the_targets_release_yml_builds_it_for(self):
+        import yaml
+
+        jobs = yaml.safe_load((ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8"))["jobs"]
+        rows = {row["zig_target"]: row for row in jobs["build-posix"]["strategy"]["matrix"]["include"]}
+        hosts = {
+            "aarch64-macos": ("Darwin", "arm64"),
+            "x86_64-macos": ("Darwin", "x86_64", 0),
+            "x86_64-linux-gnu": ("Linux", "x86_64"),
+            "aarch64-linux-gnu": ("Linux", "aarch64"),
+        }
+        self.assertEqual(sorted(rows), sorted(hosts))
+        for target, host in hosts.items():
+            with self.subTest(target=target):
+                code, err, _, _, recorded = self.dev_build(tui=True, cargo=True, host=host)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(recorded["release-build"][:2], [rows[target]["rust_target"], rows[target]["cli_target"]])
+                self.assertIn(f"-Dtarget={target}", recorded["zig-agentcore:archive"])
 
 
 class ReleaseMirror:

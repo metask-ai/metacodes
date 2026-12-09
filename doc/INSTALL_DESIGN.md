@@ -235,9 +235,17 @@ existing authenticated home state directory.
   release before the installer) is refused rather than executed: its
   executable would read `install` as a prompt;
 - **a checkout** (`--dev`, or `--source <dir>` when piped): kernels,
-  `kernel_pins.py`, `release:verify` and `agentcore:archive`, ReleaseSafe as
-  release.yml builds them, into `<checkout>/zig-out/dev-unit`. The build
-  prints one line a step and writes its output to
+  `kernel_pins.py`, `agentcore:archive`, the Rust interface and
+  `release:verify`, ReleaseSafe as release.yml builds them, into
+  `<checkout>/zig-out/dev-unit`. The Rust interface is built when `cargo` is
+  on `PATH`: `apps/cli/tui-rs/scripts/release-build.sh` for the host's
+  release target, against the AgentCore bundle just staged, into
+  `<checkout>/zig-out/dev-unit-tui`, and `release:verify` takes it with
+  `-Dtui-bin` and `-Dtui-notices`, so the unit carries `bin/metacodes-tui`
+  as a published one does. Without `cargo` the script says in one line that
+  this install comes without the Rust interface and uses the built-in one,
+  and installs the rest; a Rust build that fails stops the install like any
+  other step. The build prints one line a step and writes its output to
   `<checkout>/zig-out/dev-unit.log`; a failed step prints the last 40 lines
   of that log and its path, and `install.sh` exits with the step's exit code.
   `--verbose` sends the whole build output to the terminal instead, and
