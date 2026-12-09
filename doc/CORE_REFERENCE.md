@@ -927,6 +927,18 @@ glm-5.3-flash:catalog 推出的可用输入 917,504,实测 ≈883K 就拒)。所
 `context_window_exceeded_recovery`(压缩应答了拒绝)或 `context_window_exceeded_trim`(退到削一对)
 时,两个前端都渲染成 recovery 而非压缩。
 
+**没说明口径的上限按总上限读,这一点和 `zogien/agent` fork 刻意不同**。
+`Input exceeds the context limit (N tokens)` 只给出 N,没说它限制的是输入,还是输入加输出。fork 按输入上限读
+(`d4e47c27` 解析出 `unspecified_limit`,`0c920183` 的登记表连口径一起存):学到的输入上限 = N。这里按总上限读
+(`ContextWindowNumbers.inputCap`):学到的输入上限 = N − 请求的 max_tokens,max_tokens 取
+`provider.maxTokensFor` 的值(run policy > Host 声明 > 列表)。理由有两条。① 读错的代价不对称:N 其实是总上限
+却按输入上限读,阈值仍在真实上限之上,输入超过 N − max_tokens 的请求照样被拒,而每次读到的还是同一个 N,
+学不到更低的值;N 其实是输入上限却按总上限读,只是早 max_tokens 这么多开始压缩。② 和别处一致:同类措辞
+`context length (N tokens)` 一直按总上限读,压力模型对每个窗口也先扣输出预留。Host 从 fork 换到官方包
+(MetaWork)要知道三件事:同一条拒绝学到的上限比 fork 小 max_tokens,自动压缩相应提前;给了
+`ModelProfileV1` 的模型,`describe` 的 `max_input_tokens` 和工具结果预算跟着这个较小的值;fork 写下的
+`context_caps.json` 这里读得懂,其中按输入上限存的值沿用到下一次被拒,那时换成 N − max_tokens。
+
 模型可用 `ReadArtifact` 指定偏移量分段读取已保存的输出。
 读取失败时分四种情况告诉模型,只有 store 里确实没有才说没有:ID 不在 store 里(含本 session 还没存过
 任何结果、store 目录不存在)是 `ArtifactNotFound`;store 读不了(目录或条目拒绝访问、stat/读/seek
