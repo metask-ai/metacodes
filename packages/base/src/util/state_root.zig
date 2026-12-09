@@ -77,6 +77,7 @@ pub const Resolved = struct {
 pub const Error = error{
     /// `--state-dir` / `METACODES_HOME` / a manifest root that is not absolute.
     StateRootNotAbsolute,
+    StateRootVerbatimUnsupported,
     /// install.json exists but cannot be read.
     InstallManifestUnreadable,
     /// install.json is not a `metacodes-install-v1` document with a non-empty `state_root`.
@@ -100,10 +101,15 @@ pub const Inputs = struct {
 /// the root, and every prefix check against it, sees one spelling.
 pub fn resolveFrom(inputs: Inputs, buf: []u8) Error!Resolved {
     const resolved = try resolveRaw(inputs, buf);
-    return .{ .path = trimTrailingSeparators(resolved.path), .source = resolved.source };
+    return .{ .path = trimTrailingSeparators(try plain(resolved.path)), .source = resolved.source };
 }
 
-fn resolveRaw(inputs: Inputs, buf: []u8) Error!Resolved {
+const RawResolved = struct {
+    path: []u8,
+    source: Source,
+};
+
+fn resolveRaw(inputs: Inputs, buf: []u8) Error!RawResolved {
     if (nonEmpty(inputs.flag)) |dir| return .{ .path = try absoluteInto(dir, buf), .source = .flag };
     if (nonEmpty(inputs.env)) |dir| return .{ .path = try absoluteInto(dir, buf), .source = .env };
     if (inputs.exe_path) |exe| if (prefixOf(exe)) |prefix| {
@@ -128,7 +134,7 @@ pub fn prefixOf(exe_path: []const u8) ?[]const u8 {
     return std.fs.path.dirname(bin_dir);
 }
 
-fn manifestRoot(prefix: []const u8, buf: []u8) Error!?[]const u8 {
+fn manifestRoot(prefix: []const u8, buf: []u8) Error!?[]u8 {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const manifest_path = try joinZ(&path_buf, &.{ prefix, manifest_relative_path });
     const fd = pfs.open(manifest_path.ptr, .{ .ACCMODE = .RDONLY }, 0);
@@ -155,6 +161,11 @@ fn manifestRoot(prefix: []const u8, buf: []u8) Error!?[]const u8 {
     }) catch return error.InstallManifestInvalid;
     if (!std.mem.eql(u8, manifest.schema_version, manifest_schema)) return error.InstallManifestInvalid;
     if (manifest.state_root.len == 0) return error.InstallManifestInvalid;
+    switch (pfs.win32VerbatimForm(manifest.state_root)) {
+        .not_verbatim => {},
+        .drive, .unc => return try absoluteInto(manifest.state_root, buf),
+        .unsupported => return error.StateRootVerbatimUnsupported,
+    }
     if (std.fs.path.isAbsolute(manifest.state_root)) return try copyInto(manifest.state_root, buf);
     return try joinInto(buf, &.{ prefix, manifest.state_root });
 }
@@ -164,18 +175,23 @@ fn nonEmpty(value: ?[]const u8) ?[]const u8 {
     return if (text.len == 0) null else text;
 }
 
-fn absoluteInto(dir: []const u8, buf: []u8) Error![]const u8 {
-    if (!std.fs.path.isAbsolute(dir)) return error.StateRootNotAbsolute;
-    return copyInto(dir, buf);
+fn absoluteInto(dir: []const u8, buf: []u8) Error![]u8 {
+    const path = try plain(try copyInto(dir, buf));
+    if (!std.fs.path.isAbsolute(path)) return error.StateRootNotAbsolute;
+    return path;
 }
 
-fn copyInto(text: []const u8, buf: []u8) Error![]const u8 {
+fn plain(path: []u8) Error![]u8 {
+    return pfs.stripWin32Verbatim(path) catch error.StateRootVerbatimUnsupported;
+}
+
+fn copyInto(text: []const u8, buf: []u8) Error![]u8 {
     if (text.len > buf.len) return error.PathTooLong;
     @memcpy(buf[0..text.len], text);
     return buf[0..text.len];
 }
 
-fn joinInto(buf: []u8, parts: []const []const u8) Error![]const u8 {
+fn joinInto(buf: []u8, parts: []const []const u8) Error![]u8 {
     var fba = std.heap.FixedBufferAllocator.init(buf);
     return std.fs.path.join(fba.allocator(), parts) catch error.PathTooLong;
 }
@@ -207,7 +223,8 @@ pub fn adoptFlagOverride(dir: []const u8) (Error || error{AlreadyResolved})!void
     defer _ = init_mutex.unlock();
     if (cached) |result| {
         const resolved = result catch return error.AlreadyResolved;
-        if (std.mem.eql(u8, resolved.path, dir)) return;
+        var plain_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (std.mem.eql(u8, resolved.path, try absoluteInto(dir, &plain_buf))) return;
         return error.AlreadyResolved;
     }
     flag_override = try absoluteInto(dir, &flag_override_buf);
@@ -301,6 +318,19 @@ test "install manifest roots state relative to the prefix or absolutely" {
     try std.testing.expectEqualStrings("/srv/mc-a", absolute.path);
 }
 
+test "a verbatim install manifest root is never joined to the prefix" {
+    if (is_windows) return error.SkipZigTest;
+    var install: TestInstall = .{ .tmp = undefined };
+    try install.init();
+    defer install.tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const inputs: Inputs = .{ .exe_path = install.exe, .home = "/home/u" };
+    try install.writeManifest("{\"schema_version\":\"metacodes-install-v1\",\"state_root\":\"\\\\\\\\?\\\\Volume{0b3d8a4e-0000-0000-0000-100000000000}\\\\state\"}");
+    try std.testing.expectError(error.StateRootVerbatimUnsupported, resolveFrom(inputs, &buf));
+    try install.writeManifest("{\"schema_version\":\"metacodes-install-v1\",\"state_root\":\"\\\\\\\\?\\\\C:\\\\mc-state\"}");
+    try std.testing.expectError(error.StateRootNotAbsolute, resolveFrom(inputs, &buf));
+}
+
 test "a broken manifest fails closed instead of falling back to home" {
     if (is_windows) return error.SkipZigTest;
     var install: TestInstall = .{ .tmp = undefined };
@@ -349,6 +379,34 @@ test "the resolved root has one spelling: no trailing separator" {
     try std.testing.expectEqualStrings("/x", (try resolveFrom(.{ .env = "/x//" }, &buf)).path);
     try std.testing.expectEqualStrings("/", (try resolveFrom(.{ .env = "/" }, &buf)).path);
     try std.testing.expectEqualStrings("/home/u/.metacodes", (try resolveFrom(.{ .home = "/home/u/" }, &buf)).path);
+}
+
+test "a verbatim --state-dir or METACODES_HOME resolves to its plain spelling; one without a plain spelling is refused" {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const volume = "\\\\?\\Volume{0b3d8a4e-0000-0000-0000-100000000000}\\state";
+    try std.testing.expectError(error.StateRootVerbatimUnsupported, resolveFrom(.{ .flag = volume }, &buf));
+    try std.testing.expectError(error.StateRootVerbatimUnsupported, resolveFrom(.{ .env = volume }, &buf));
+    try std.testing.expectError(error.StateRootVerbatimUnsupported, resolveFrom(.{ .env = "\\\\?\\C:\\state.\\x" }, &buf));
+    if (!is_windows) {
+        try std.testing.expectError(error.StateRootNotAbsolute, resolveFrom(.{ .flag = "\\\\?\\C:\\state" }, &buf));
+        return;
+    }
+    const flag = try resolveFrom(.{ .flag = "\\\\?\\C:\\state\\" }, &buf);
+    try std.testing.expectEqualStrings("C:\\state", flag.path);
+    try std.testing.expectEqual(Source.flag, flag.source);
+    try std.testing.expectEqualStrings("\\\\srv\\share\\state", (try resolveFrom(.{ .env = "\\\\?\\UNC\\srv\\share\\state" }, &buf)).path);
+    try std.testing.expectEqualStrings("C:\\Users\\me\\.metacodes", (try resolveFrom(.{ .home = "\\\\?\\C:\\Users\\me" }, &buf)).path);
+}
+
+test "Windows: adoptFlagOverride accepts the verbatim spelling of the root the process already resolved" {
+    if (!is_windows) return error.SkipZigTest;
+    resetForTest();
+    defer resetForTest();
+    try setFlagOverride("\\\\?\\C:\\mc-state");
+    try std.testing.expectEqualStrings("C:\\mc-state", (try resolve()).path);
+    try adoptFlagOverride("\\\\?\\C:\\mc-state");
+    try adoptFlagOverride("C:\\mc-state");
+    try std.testing.expectError(error.AlreadyResolved, adoptFlagOverride("C:\\other"));
 }
 
 test "prefixOf is the executable's grandparent" {
