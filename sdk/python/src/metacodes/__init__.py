@@ -25,7 +25,7 @@ from ._client import (
 )
 from ._native import ABI_REVISION, BUILTIN_TOOLS, AgentCoreError, candidate_library_paths, permission_mode_code
 
-__version__ = "0.21.1.dev0"
+__version__ = "0.21.1"
 
 __all__ = [
     "ABI_REVISION",

@@ -15,6 +15,23 @@ empty `### Migration`.
 
 ## Unreleased
 
+## 0.21.1 — 2026-12-09
+
+### Changed
+
+- `packages/runner` adds `metacodes feedback send` and `export` subcommands
+  reusing the core feedback and bundle implementation. The AgentCore C ABI
+  is unchanged (ABI v1 revision 31).
+
+### Fixed
+
+- `0.21.0` was published as a GitHub Release without its npm packages because
+  the release workflow's `npm-stage`, `publish` and `npm` jobs were skipped
+  alongside the unrelated `tui-windows` job on `agentcore-v*` tags. This
+  release republishes ABI revision 31 through the repaired release workflow so
+  `@metask-labs/agentcore` and all five platform packages (including
+  `@metask-labs/agentcore-win32-x64`) are published to npm.
+
 ## 0.21.0 — 2026-12-08
 
 ### Added
