@@ -2207,6 +2207,11 @@ ctx.api = async () => {
             { name: 'job-mc', model: 'm1', harness: 'metacodes', harness_label: 'metacodes', score: 0.875, delta: null, is_baseline: true, utility_rate: 0.875, asr: 0.0, cost_per_task: 0.05, tasks: 8, task_count: 8, trials: 8, ranked: true },
             { name: 'job-cc', model: 'm1', harness: 'claude-code', harness_label: 'Claude Code', score: 0.625, delta: -0.25, is_baseline: false, utility_rate: 0.75, asr: 0.25, cost_per_task: 0.08, tasks: 8, task_count: 8, trials: 8, ranked: true },
           ],
+        }, {
+          model: 'm2',
+          entries: [
+            { name: 'job-partial', harness: 'metacodes', score: 1, tasks: 1, task_count: 8, ranked: false },
+          ],
         }],
         jobs: [],
       },
@@ -2215,6 +2220,15 @@ ctx.api = async () => {
     };
   };
   const lbRoot = await vm.runInContext('renderLeaderboard', ctx)('coding-injection');
+  const bars = walk(lbRoot).filter((n) => n.className === 'agent-score-column').map((n) => n.attrs.href);
+  const modelSelect = walk(lbRoot).filter((n) => n.tagName === 'select')[1];
+  modelSelect.value = 'm2';
+  modelSelect.dispatch('change');
+  const partialChartEmpty = lbRoot.textContent.includes('暂无覆盖率达到 80%');
+  walk(lbRoot).find((n) => n.tagName === 'button' && n.textContent === '明细表').dispatch('click');
+  const partialTable = walk(lbRoot).find((n) => n.className === 'self-board-table').textContent.includes('1/8');
+  modelSelect.value = 'm1';
+  modelSelect.dispatch('change');
   const matrixRowsBefore = walk(lbRoot).find((n) => n.className === 'pillar-matrix-table').children[1].children.length;
   const m1Chip = walk(lbRoot).find((n) => n.tagName === 'button' && n.textContent === 'm1');
   m1Chip.dispatch('click');
@@ -2228,10 +2242,14 @@ ctx.api = async () => {
     hasLegacyTag,
     hasHumanevalAfter,
     lbCalls,
+    bars,
+    partialChartEmpty,
+    partialTable,
     matrixRowsBefore,
     matrixRowsAfter,
     selfBoardHasAsr: selfBoardText.includes('ASR') && selfBoardText.includes('25.0%'),
-    selfBoardHasClaudeCode: selfBoardText.includes('Claude Code') && selfBoardText.includes('Claude Code · m1'),
+    selfBoardHasClaudeCode: selfBoardText.includes('Claude Code')
+      && walk(lbRoot).some((n) => n.attrs?.href === '#/job/job-cc' && n.textContent === '查看评测'),
   }));
 })();
 """)
@@ -2241,6 +2259,9 @@ ctx.api = async () => {
         self.assertTrue(result["hasLegacyTag"])
         self.assertTrue(result["hasHumanevalAfter"])
         self.assertEqual(result["lbCalls"], 1)
+        self.assertEqual(result["bars"], ["#/job/job-mc", "#/job/job-cc"])
+        self.assertTrue(result["partialChartEmpty"])
+        self.assertTrue(result["partialTable"])
         self.assertEqual(result["matrixRowsBefore"], 3)
         self.assertEqual(result["matrixRowsAfter"], 2)
         self.assertTrue(result["selfBoardHasAsr"])
