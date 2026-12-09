@@ -57,12 +57,13 @@ _Static_assert(sizeof(metask_agentcore_session_api_v1) == 80,
                "Session table layout changed");
 _Static_assert(METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1 == 16384ULL,
                "credential byte limit changed");
-_Static_assert(sizeof(metask_agentcore_session_control_api_v1) == 168 &&
+_Static_assert(sizeof(metask_agentcore_session_control_api_v1) == 176 &&
                    offsetof(metask_agentcore_session_control_api_v1, poll_events) == 128 &&
                    offsetof(metask_agentcore_session_control_api_v1, append_input) == 136 &&
                    offsetof(metask_agentcore_session_control_api_v1, initialize) == 144 &&
                    offsetof(metask_agentcore_session_control_api_v1, export_state) == 152 &&
-                   offsetof(metask_agentcore_session_control_api_v1, rollback_for_retry) == 160,
+                   offsetof(metask_agentcore_session_control_api_v1, rollback_for_retry) == 160 &&
+                   offsetof(metask_agentcore_session_control_api_v1, export_increment) == 168,
                "Session Control table layout changed");
 _Static_assert(sizeof(metask_agentcore_session_initialize_config_v1) == 48 &&
                    offsetof(metask_agentcore_session_initialize_config_v1, initial_goal_json) == 24 &&

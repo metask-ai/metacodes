@@ -484,6 +484,11 @@ pub const SessionControlApi = struct {
         return self.raw.initialize;
     }
 
+    pub fn exportIncrement(self: SessionControlApi) ?types.SessionExportIncrementFnV1 {
+        if (self.raw.struct_size < @offsetOf(types.SessionControlApiV1, "export_increment") + @sizeOf(?types.SessionExportIncrementFnV1)) return null;
+        return self.raw.export_increment;
+    }
+
     pub fn exportState(self: SessionControlApi) ?types.SessionExportCheckpointFnV1 {
         if (self.raw.struct_size < @offsetOf(types.SessionControlApiV1, "export_state") + @sizeOf(?types.SessionExportCheckpointFnV1)) return null;
         return self.raw.export_state;

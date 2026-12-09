@@ -336,12 +336,14 @@ test "L2 product checkpoint: failed replacement retains the old checkpoint and l
     var session: ?*Session = try fixture.open(server, false);
     defer if (session) |live| live.close() catch unreachable;
     try fixture.setGoal(session.?.handle.?, "old objective", 0);
+    try session.?.appendText("committed input");
     try session.?.saveCheckpoint();
     var file = try savedFile(session.?);
     defer file.deinit();
     const old = try file.load();
     defer a.free(old);
     try fixture.finishGoal(session.?.handle.?);
+    try session.?.appendText("retry this input");
     const staged = try std.fmt.allocPrint(a, "{s}.tmp", .{file.path});
     defer a.free(staged);
     try std.Io.Dir.cwd().createDir(std.testing.io, staged, .default_dir);
@@ -1004,4 +1006,48 @@ test "L2 host C3: a missing batch extension clears prior adoption counts and mod
 
 test "L2 host C3: an empty batch clears prior adoption counts and model errors" {
     try expectRefusedInputClearsState(.empty_batch);
+}
+
+fn savedMessages(file: *checkpoint.File) !struct { slot: u1, bytes: usize } {
+    var stored = try file.open();
+    defer stored.deinit();
+    return .{ .slot = stored.slot.?, .bytes = stored.remaining };
+}
+
+test "L2 product checkpoint: reopened session appends only new records to the same message file" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ answer, answer }, 0);
+    defer server.stop();
+    var session: ?*Session = try fixture.open(server, false);
+    defer if (session) |live| live.close() catch unreachable;
+    _ = try charge(&fixture, session.?);
+    var file = try savedFile(session.?);
+    defer file.deinit();
+    try session.?.close();
+    session = null;
+    const base = try savedMessages(&file);
+    session = try fixture.open(server, true);
+    _ = try session.?.runText(2, "continue", options());
+    try session.?.saveCheckpoint();
+    const appended = try savedMessages(&file);
+    try std.testing.expectEqual(base.slot, appended.slot);
+    try std.testing.expect(appended.bytes > base.bytes);
+    try session.?.close();
+    session = null;
+    try std.testing.expectEqualDeep(appended, try savedMessages(&file));
+    session = try fixture.open(server, true);
+    try fixture.history(4, "do the work");
+    try session.?.rewindToUserMessage(1);
+    try session.?.appendText("replacement");
+    try session.?.close();
+    session = null;
+    const replaced = try savedMessages(&file);
+    try std.testing.expect(replaced.slot != base.slot);
+    const obsolete = try std.fmt.allocPrint(a, "{s}.messages.{d}", .{ file.path, base.slot });
+    defer a.free(obsolete);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, obsolete, .{}));
+    session = try fixture.open(server, true);
+    try fixture.history(1, "replacement");
 }
