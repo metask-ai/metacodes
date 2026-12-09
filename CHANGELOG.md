@@ -26,6 +26,31 @@ status, compatibility boundaries, and entry points are defined by
   `~/.metacodes` was used as it was. The docs no longer say the standard
   release shares its state with MetaWork, which keeps its own since
   MetaWork 0.3.5.
+- **Installing a stable release by hand over a `--dev` install no longer
+  leaves `metacodes update` rebuilding the checkout;** the install now
+  updates from the default release base. `--release-base`, `--checkout` and
+  `install.sh --dev` keep their source.
+
+### Changed
+
+- **Release installs and updates print only what you need.** `install.sh`
+  without `--dev`, `install.ps1`, and `metacodes update` from a release or
+  mirror print the installed version and how to run it, plus anything you
+  must do, such as opening a new terminal on Windows. The paths, update
+  source, downloads, TinyKG repin and the self-check verdict need
+  `--verbose` (`-Verbose` for `install.ps1`). The line about moving your
+  earlier state into `~/.metacodes` (above) is still printed. When a release
+  install's self-check fails, the doctor's report goes to
+  `metacodes-install-<pid>.log` in the temporary directory; the error names
+  that file and says to run the installer again.
+- **Source builds print one line per build step.** `scripts/install.sh
+  --dev`, and `metacodes update` of a development install, write the lake and
+  zig output to `zig-out/dev-unit.log` in the checkout instead of the
+  terminal. When a step fails, the script prints the last 40 lines of that
+  log and its path, and exits with the step's exit code. A development
+  install still prints its full summary, including `doctor: ok`, and a
+  failing doctor's whole report, now with its stderr, which was dropped
+  before.
 
 ## 0.18.0 — 2026-12-08
 
