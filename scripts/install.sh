@@ -70,7 +70,8 @@ files and other launchers are never replaced without --force.
 
 Once installed, `metacodes update` brings the install up to date from where it
 came from: the release mirror it was downloaded from, or for --dev the checkout
-that built it (doc/UPDATE_DESIGN.md).
+that built it. A release installed over a --dev install updates from releases
+again, from --release-base when given (doc/UPDATE_DESIGN.md).
 EOF
 }
 
@@ -494,7 +495,8 @@ main() {
   # unit, or the base a published release came from. An archive or unit named
   # on the command line records the --release-base it was given (the CloudBase
   # installer names its own), and without one nothing, so the install keeps
-  # what it had.
+  # what it had, except that a stable unit replaces a checkout with the
+  # default release base.
   if [ "$unit_sources" = 1 ]; then
     if [ "$dev" = 1 ]; then
       set -- "$@" --checkout "$source_dir"

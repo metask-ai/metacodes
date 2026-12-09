@@ -119,11 +119,17 @@ or `{"kind": "checkout", "path": "/home/me/src/metacodes"}`.
 - **Neither option given** (an archive installed by hand, or `install.ps1`
   without `-ReleaseBase`): the installer keeps the previous record's source,
   as it already keeps the recorded state root. A fresh install gets none.
-- **The source is not tied to the channel.** A clean checkout at a release tag
-  builds a `stable` unit (release/LAYOUT.md), so `install.sh --dev` can pass
-  `--checkout` with a stable unit. And an archive installed by hand over a
-  development prefix keeps updating from the checkout, which is the prefix's
-  source.
+  The one exception is a checkout source under a `stable` unit: a published
+  release installed by hand over a development prefix records no source, so
+  it updates from the default release base without the user doing anything.
+  Otherwise the next `metacodes update` would rebuild the checkout over the
+  release just installed. A `pre` unit keeps the checkout, and so does a
+  mirror under any unit.
+- **An explicit option decides.** `--release-base` records its base and
+  `--checkout` its checkout whatever the unit's channel: a clean checkout at
+  a release tag builds a `stable` unit (release/LAYOUT.md), and
+  `install.sh --dev` passes `--checkout` with it, so a development install
+  keeps its checkout.
 - **A malformed member never costs the state root.** `update_source` is
   parsed apart from the rest of the record. A member that is not a valid
   source is dropped with a note by the installer, and refused by `update`

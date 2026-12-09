@@ -110,7 +110,9 @@ run from an extracted release unit or one staged from source (`release:verify`):
    retried without `--force`. A reinstall or upgrade keeps the existing root
    by default. The same holds for the update source: `--release-base` (a releases mirror) or
    `--checkout` (the checkout that built a development unit) records one, and
-   without either the record keeps what it had;
+   without either the record keeps what it had, except that a stable unit
+   over a checkout source updates from the default release base
+   ([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §3);
 3. copies every file the unit's `manifest.json` lists and re-hashes it at the
    destination (a damaged unit fails on the first mismatch); when it replaces
    another version, removes the files the old manifest listed and the new one

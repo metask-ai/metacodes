@@ -18,7 +18,8 @@ loopback mirror, is installed with `--release-base <base>` when the unit's
 `install --help` names that option and without it otherwise; an archive or unit
 named on the command line is installed with the `--release-base` it was given
 (the CloudBase installer names its base this way), and without one with
-neither, so the install keeps the source it had.
+neither, so the install keeps the source it had (a stable unit over a checkout
+source takes the default release base instead).
 """
 import hashlib
 import http.server

@@ -866,6 +866,42 @@ test "update: a development install whose checkout is gone, or on Windows, is re
     try testing.expect(std.mem.indexOf(u8, env.log.written(), gone) != null);
 }
 
+test "update: a stable release installed by hand over a development install updates from releases, not its checkout" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const checkout = try Checkout.create(&env, "1.0.1-dev");
+    try checkout.installed(&env, try checkout.head(&env), false, "1.0.1-dev+abc");
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(env.arena(), &.{ checkout.dir, "build.zig" }), .data = "// moved\n" });
+    try checkout.commitAll(&env);
+    const before = try env.run(.{ .check = true });
+    try testing.expectEqual(update.SourceKind.checkout, before.source);
+    try testing.expectEqual(update.Action.rebuild, before.action);
+
+    try env.installDirect(.{ .version = "1.0.1" }, null);
+    try testing.expect((try install.measure(env.arena(), testing.io, env.prefix)).record.update_source == .default_release);
+
+    const curl = try env.curlStandIn();
+    try testing.expectError(error.NoLatestTag, env.run(.{ .check = true, .curl = curl }));
+    try testing.expect(std.mem.indexOf(u8, env.probeLog(), release_source.default_release_base ++ "/latest\n") != null);
+    try testing.expectEqualStrings("", checkout.argsLog(&env));
+
+    try env.publish(.{ .version = "1.0.2" }, false);
+    try env.setLatest("1.0.2");
+    const after = try env.run(.{ .check = true, .release_base = try env.base() });
+    try testing.expectEqual(update.SourceKind.release, after.source);
+    try testing.expectEqual(update.Action.upgrade, after.action);
+    try testing.expect(std.mem.indexOf(u8, try jsonOf(&env, after), "\"source\":\"release\"") != null);
+    try testing.expectEqualStrings("", checkout.argsLog(&env));
+
+    try env.installDirect(.{ .version = "1.0.1" }, try release_source.parseCheckout(env.arena(), checkout.dir));
+    try testing.expect((try install.measure(env.arena(), testing.io, env.prefix)).record.update_source.eql(try release_source.parseCheckout(env.arena(), checkout.dir)));
+    const dev_again = try env.run(.{ .check = true, .allow_downgrade = true });
+    try testing.expectEqual(update.SourceKind.checkout, dev_again.source);
+    try testing.expectEqual(update.Action.rebuild, dev_again.action);
+}
+
 test "update: a CloudBase install moves to the version latest.txt names and to a --version, never asking for /latest" {
     var env: Env = undefined;
     try env.init();

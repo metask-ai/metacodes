@@ -379,7 +379,8 @@ const install_usage =
     \\--force also replaces foreign files and an existing launcher.
     \\--release-base records the releases mirror this unit came from, and
     \\--checkout the checkout that built it, for `metacodes update`; without
-    \\either the install keeps the source its record already names.
+    \\either the install keeps the source its record already names, except that
+    \\a stable release replaces a checkout with the default release source.
     \\
 ;
 
