@@ -347,22 +347,27 @@ const models_file = "models.toml";
 const Move = struct { from: []const u8, to: []const u8, discard: bool = false };
 
 fn migrateLegacyState(arena: std.mem.Allocator, io: std.Io, from: []const u8, to: []const u8, bundled_models: ?[]const u8, blocked: bool) !Migration {
-    if (try firstHeldEntry(arena, io, from, bundled_models) == null) return .nothing_to_move;
     const cwd = std.Io.Dir.cwd();
     const marker = try std.fs.path.join(arena, &.{ to, migration_marker });
-    const resuming = if (cwd.readFileAlloc(io, marker, arena, .limited(std.fs.max_path_bytes))) |named| std.mem.eql(u8, named, from) else |_| false;
-    if (!resuming and try firstHeldEntry(arena, io, to, bundled_models) != null) return .kept_occupied;
+    const journal: ?[]const []const u8 = readJournal(arena, io, marker, from);
+    if (try firstHeldEntry(arena, io, from, bundled_models, &.{}) == null) {
+        if (journal != null) cwd.deleteFile(io, marker) catch {};
+        return .nothing_to_move;
+    }
+    if (try firstHeldEntry(arena, io, to, bundled_models, journal orelse &.{}) != null) return .kept_occupied;
     if (blocked) return .kept_running;
     cwd.createDirPath(io, to) catch |err| return .{ .kept_failed = err };
-    cwd.writeFile(io, .{ .sub_path = marker, .data = from }) catch |err| return .{ .kept_failed = err };
+    var record = Journal.open(arena, io, marker, from, journal != null) catch |err| return .{ .kept_failed = err };
     var moves: std.ArrayList(Move) = .empty;
-    const kept: ?Migration = if (mergeStateInto(arena, io, from, to, bundled_models, &moves)) |_|
-        (if (firstHeldEntry(arena, io, from, bundled_models)) |left| (if (left) |name| Migration{ .kept_left_behind = name } else null) else |err| Migration{ .kept_failed = err })
+    const merged = mergeStateInto(arena, io, from, to, bundled_models, &moves, &record);
+    record.file.close(io);
+    const kept: ?Migration = if (merged) |_|
+        (if (firstHeldEntry(arena, io, from, bundled_models, &.{})) |left| (if (left) |name| Migration{ .kept_left_behind = name } else null) else |err| Migration{ .kept_failed = err })
     else |err|
         Migration{ .kept_failed = err };
     if (kept) |reason| {
         undoMoves(io, moves.items) catch return .kept_split;
-        if (resuming) return .kept_split;
+        if (journal != null) return .kept_split;
         cwd.deleteFile(io, marker) catch {};
         return reason;
     }
@@ -372,17 +377,50 @@ fn migrateLegacyState(arena: std.mem.Allocator, io: std.Io, from: []const u8, to
     return .moved;
 }
 
-fn firstHeldEntry(arena: std.mem.Allocator, io: std.Io, path: []const u8, bundled_models: ?[]const u8) !?[]const u8 {
+fn readJournal(arena: std.mem.Allocator, io: std.Io, marker: []const u8, from: []const u8) ?[]const []const u8 {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, marker, arena, .limited(1 << 20)) catch return null;
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    if (!std.mem.eql(u8, lines.first(), from)) return null;
+    var names: std.ArrayList([]const u8) = .empty;
+    while (lines.next()) |line| {
+        if (line.len > 0) names.append(arena, line) catch return null;
+    }
+    return names.items;
+}
+
+const Journal = struct {
+    file: std.Io.File,
+    end: u64,
+
+    fn open(arena: std.mem.Allocator, io: std.Io, marker: []const u8, from: []const u8, resuming: bool) !Journal {
+        const file = try std.Io.Dir.cwd().createFile(io, marker, .{ .truncate = !resuming, .read = true });
+        errdefer file.close(io);
+        var journal: Journal = .{ .file = file, .end = (try file.stat(io)).size };
+        if (!resuming) try journal.append(arena, io, from);
+        return journal;
+    }
+
+    fn append(self: *Journal, arena: std.mem.Allocator, io: std.Io, line: []const u8) !void {
+        if (std.mem.indexOfScalar(u8, line, '\n') != null) return error.UnsupportedName;
+        const bytes = try std.fmt.allocPrint(arena, "{s}\n", .{line});
+        try self.file.writePositionalAll(io, bytes, self.end);
+        self.end += bytes.len;
+        try self.file.sync(io);
+    }
+};
+
+fn firstHeldEntry(arena: std.mem.Allocator, io: std.Io, path: []const u8, bundled_models: ?[]const u8, listed: []const []const u8) !?[]const u8 {
     var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return null,
         else => return err,
     };
     defer dir.close(io);
     var iterator = dir.iterate();
-    while (try iterator.next(io)) |entry| {
+    entries: while (try iterator.next(io)) |entry| {
         if (isDisposableStateEntry(entry.name)) continue;
         if (entry.kind == .file and sameEntryName(entry.name, models_file) and
             isBundledModels(arena, io, try std.fs.path.join(arena, &.{ path, entry.name }), bundled_models)) continue;
+        for (listed) |name| if (sameEntryName(entry.name, name)) continue :entries;
         return try arena.dupe(u8, entry.name);
     }
     return null;
@@ -405,7 +443,7 @@ fn isBundledModels(arena: std.mem.Allocator, io: std.Io, path: []const u8, bundl
     return std.mem.eql(u8, bytes, bundled);
 }
 
-fn mergeStateInto(arena: std.mem.Allocator, io: std.Io, from: []const u8, to: []const u8, bundled_models: ?[]const u8, moves: *std.ArrayList(Move)) !void {
+fn mergeStateInto(arena: std.mem.Allocator, io: std.Io, from: []const u8, to: []const u8, bundled_models: ?[]const u8, moves: *std.ArrayList(Move), journal: ?*Journal) !void {
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, to);
     var names: std.ArrayList([]const u8) = .empty;
@@ -420,6 +458,7 @@ fn mergeStateInto(arena: std.mem.Allocator, io: std.Io, from: []const u8, to: []
         const destination = try std.fs.path.join(arena, &.{ to, name });
         const existing = cwd.statFile(io, destination, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => {
+                if (journal) |record| try record.append(arena, io, name);
                 try cwd.rename(source, cwd, destination, io);
                 try moves.append(arena, .{ .from = source, .to = destination });
                 continue;
@@ -428,9 +467,13 @@ fn mergeStateInto(arena: std.mem.Allocator, io: std.Io, from: []const u8, to: []
         };
         const incoming = try cwd.statFile(io, source, .{ .follow_symlinks = false });
         if (existing.kind == .directory and incoming.kind == .directory) {
-            try mergeStateInto(arena, io, source, destination, null, moves);
+            try mergeStateInto(arena, io, source, destination, null, moves, null);
         } else if (existing.kind == .file and incoming.kind == .file and sameEntryName(name, models_file) and isBundledModels(arena, io, destination, bundled_models)) {
             const aside = try std.fmt.allocPrint(arena, "{s}.replaced-{d}", .{ destination, @import("platform").process.currentPid() });
+            if (journal) |record| {
+                try record.append(arena, io, std.fs.path.basename(aside));
+                try record.append(arena, io, name);
+            }
             try cwd.rename(destination, cwd, aside, io);
             try moves.append(arena, .{ .from = destination, .to = aside, .discard = true });
             try cwd.rename(source, cwd, destination, io);
@@ -1502,6 +1545,72 @@ test "a legacy models.toml that cannot be moved, a link or another spelling, nev
     }
 }
 
+test "a marker naming the legacy root does not adopt a shared root entry it never listed (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var legacy: LegacyFixture = .{};
+    try legacy.init(arena);
+    defer legacy.fixture.tmp.cleanup();
+    try legacy.put(arena, "opt/mc/state/auth.json", "auth");
+    try legacy.put(arena, "home/.metacodes/oauth/metask.json", "oauth");
+    try legacy.put(arena, "home/.metacodes/config.json", "someone else's config");
+    const marker = legacy.legacy;
+    try legacy.put(arena, "home/.metacodes/.metacodes-migration", marker);
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const outcome = try legacy.upgrade(arena, &log.writer);
+    try testing.expectEqualStrings(legacy.legacy, outcome.state_root);
+    try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/auth.json")));
+    try testing.expectEqualStrings("someone else's config", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/config.json")));
+    try testing.expectEqualStrings("oauth", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/oauth/metask.json")));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try legacy.fixture.path(arena, "home/.metacodes/auth.json"), .{}));
+    try testing.expectEqualStrings(marker, try read(arena, try legacy.fixture.path(arena, "home/.metacodes/.metacodes-migration")));
+    try testing.expect(std.mem.indexOf(u8, log.written(), "already holds another set") != null);
+}
+
+test "a rerun after every entry was moved removes the marker that names the legacy root (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var legacy: LegacyFixture = .{};
+    try legacy.init(arena);
+    defer legacy.fixture.tmp.cleanup();
+    try legacy.put(arena, "home/.metacodes/auth.json", "auth");
+    try legacy.put(arena, "home/.metacodes/.metacodes-migration", try std.fmt.allocPrint(arena, "{s}\nauth.json\n", .{legacy.legacy}));
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const outcome = try legacy.upgrade(arena, &log.writer);
+    try testing.expectEqualStrings(legacy.shared, outcome.state_root);
+    try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/auth.json")));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try legacy.fixture.path(arena, "home/.metacodes/.metacodes-migration"), .{}));
+}
+
+test "the marker lists each entry before it is moved (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var legacy: LegacyFixture = .{};
+    try legacy.init(arena);
+    defer legacy.fixture.tmp.cleanup();
+    try std.Io.Dir.cwd().deleteFile(testing.io, try legacy.fixture.path(arena, "opt/mc/state/.env.example"));
+    try legacy.put(arena, "opt/mc/state/auth.json", "auth");
+    try legacy.put(arena, "home/.metacodes/logs/new.log", "new log");
+    const locked = try arena.dupeZ(u8, legacy.legacy);
+    try testing.expectEqual(@as(c_int, 0), @import("platform").fs.chmod(locked.ptr, 0o500));
+    defer _ = @import("platform").fs.chmod(locked.ptr, 0o700);
+    try legacy.put(arena, "home/.metacodes/.metacodes-migration", try std.fmt.allocPrint(arena, "{s}\n", .{legacy.legacy}));
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const outcome = try run(arena, testing.io, legacy.newer, .{ .prefix = legacy.prefix, .upgrade = true, .shared_state = true, .home = legacy.home, .self_check = false }, &log.writer);
+    try testing.expectEqualStrings(legacy.legacy, outcome.state_root);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s}\nauth.json\n", .{legacy.legacy}), try read(arena, try legacy.fixture.path(arena, "home/.metacodes/.metacodes-migration")));
+}
+
 test "a move interrupted part way is finished by the next run (#1238)" {
     if (is_windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -1514,7 +1623,7 @@ test "a move interrupted part way is finished by the next run (#1238)" {
     try legacy.put(arena, "opt/mc/state/projects/p/s1/transcript.jsonl", "session");
     try legacy.put(arena, "home/.metacodes/config.json", "config");
     try legacy.put(arena, "home/.metacodes/oauth/metask.json", "oauth");
-    try legacy.put(arena, "home/.metacodes/.metacodes-migration", legacy.legacy);
+    try legacy.put(arena, "home/.metacodes/.metacodes-migration", try std.fmt.allocPrint(arena, "{s}\nconfig.json\noauth\n", .{legacy.legacy}));
 
     var log: std.Io.Writer.Allocating = .init(arena);
     const outcome = try legacy.upgrade(arena, &log.writer);

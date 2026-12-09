@@ -180,13 +180,18 @@ without regard to case on macOS and Windows, and a link is never read
 through. Before it moves anything the installer looks for processes running
 from the prefix (`update.classify`): a session keeps `state` for this run
 with one line asking to close it and run the installer again, while this
-install's TinyKG service alone is stopped (`update.stopServices`) and the
-move goes ahead. The move writes `.metacodes-migration`, naming the legacy
-root, into the shared root first and removes it when the move or its undo
-has finished; a run that finds that marker naming the same legacy root
-finishes the move instead of treating the shared root as taken, and when an
-undo itself fails the marker stays and one line says that each folder holds
-part of the state. `install`, `update` and
+install's TinyKG service alone is stopped (`update.stopServices`); the
+processes are then scanned again, since a session may have started while the
+service stopped, and only with none the move goes ahead. The move keeps a
+journal, `.metacodes-migration` in the shared root: its first line names the
+legacy root, and each top-level entry is appended, and synced, before it is
+renamed. A run that finds a journal naming the same legacy root finishes the
+move, but only when every entry the shared root holds besides the
+disposable ones is listed in it; anything unlisted makes the shared root
+taken, as without a journal. The journal is removed when the move or its
+undo has finished, and by a run that finds nothing left to move; when an
+undo itself fails it stays and one line says that each folder holds part of
+the state. `install`, `update` and
 `uninstall` (and their `--help`) start no kernel Runtime, so they never load
 or write `models.toml` in a state root of their own: the installer writes
 only `.env.example` into the state root it chose. The

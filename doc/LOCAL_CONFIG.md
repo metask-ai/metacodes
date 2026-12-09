@@ -55,7 +55,9 @@ moves this time: close it and run the installer again. A move that fails part
 way, for example because a running metacodes holds a file open on Windows, or
 that would leave a file behind, such as a `models.toml` that is a link, is
 undone and the install stays on `<prefix>/state` as well. A move interrupted
-by a crash is finished by the next run of the installer. The installer says
+by a crash is finished by the next run of the installer: it lists what it
+moves in `~/.metacodes/.metacodes-migration`, and the next run carries on only
+when `~/.metacodes` holds nothing else. The installer says
 which of these happened.
 `metacodes update` does not switch: an install upgraded only with it keeps
 `<prefix>/state` until an install script is rerun. Whether the two upgrade

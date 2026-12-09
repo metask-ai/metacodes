@@ -490,14 +490,25 @@ fn runRelease(
     return outcome;
 }
 
-pub fn blocksMigration(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, out: *std.Io.Writer, verbose: bool) bool {
-    const processes = process_scan.listUnder(arena, io, prefix) catch return true;
-    const self_pid: Pid = @intCast(pprocess.currentPid());
-    const classes = classify(arena, processes, prefix, self_pid) catch return true;
-    if (classes.sessions.len > 0) return true;
-    if (classes.services.len == 0) return false;
-    _ = stopServices(arena, io, prefix, self_pid, 10_000, .{ .w = out, .label = "install", .full = verbose }, "") catch return true;
-    return false;
+pub const blocksMigration = migrationBlocker(struct {
+    fn none() void {}
+}.none);
+
+pub fn migrationBlocker(comptime after_stop: fn () void) fn (std.mem.Allocator, std.Io, []const u8, *std.Io.Writer, bool) bool {
+    return struct {
+        fn blocks(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, out: *std.Io.Writer, verbose: bool) bool {
+            const processes = process_scan.listUnder(arena, io, prefix) catch return true;
+            const self_pid: Pid = @intCast(pprocess.currentPid());
+            const classes = classify(arena, processes, prefix, self_pid) catch return true;
+            if (classes.sessions.len > 0) return true;
+            if (classes.services.len == 0) return false;
+            _ = stopServices(arena, io, prefix, self_pid, 10_000, .{ .w = out, .label = "install", .full = verbose }, "") catch return true;
+            after_stop();
+            const after = process_scan.listUnder(arena, io, prefix) catch return true;
+            const again = classify(arena, after, prefix, self_pid) catch return true;
+            return again.sessions.len > 0;
+        }
+    }.blocks;
 }
 
 pub fn commandName(arena: std.mem.Allocator, io: std.Io, exe: []const u8) ?[]const u8 {

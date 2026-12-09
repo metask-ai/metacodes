@@ -749,6 +749,58 @@ test "install: a session running from the prefix keeps the legacy state root thi
     try testing.expect(std.mem.indexOf(u8, env.log.written(), "moved your settings, sign-in and sessions") != null);
 }
 
+var late_session_exe: []const u8 = "";
+var late_session_prefix: []const u8 = "";
+var late_session: ?std.process.Child = null;
+
+fn startLateSession() void {
+    late_session = std.process.spawn(testing.io, .{ .argv = &.{ late_session_exe, "wait-stdin" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore }) catch return;
+    var tries: usize = 0;
+    while (tries < 200) : (tries += 1) {
+        var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+        defer scratch.deinit();
+        const found = platform.process_scan.listUnder(scratch.allocator(), testing.io, late_session_prefix) catch return;
+        if (found.len > 0) return;
+        std.Io.sleep(testing.io, .fromMilliseconds(25), .awake) catch return;
+    }
+}
+
+test "install: a session that starts while the TinyKG service stops still keeps the legacy state root (#1238)" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    try env.installDirect(.{ .version = "1.0.0", .tinykgd = .probe }, null);
+    const legacy = try std.fs.path.join(a, &.{ env.prefix, "state" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ legacy, "auth.json" }), .data = "auth" });
+    const home = try std.fs.path.join(a, &.{ env.root, "home" });
+    const staged = try env.stage(.{ .version = "1.1.0", .tinykgd = .probe });
+    const exe = try std.fs.path.join(a, &.{ env.prefix, "bin", EXE });
+    late_session_exe = exe;
+    late_session_prefix = env.prefix;
+    defer if (late_session) |*session| {
+        session.kill(testing.io);
+        late_session = null;
+    };
+
+    var service = try std.process.spawn(testing.io, .{ .argv = &.{ exe, "kgd" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+    defer service.kill(testing.io);
+    try waitForProcesses(&env, 2);
+    env.log.clearRetainingCapacity();
+    const outcome = try install.run(a, testing.io, staged.dir, .{
+        .prefix = env.prefix,
+        .upgrade = true,
+        .shared_state = true,
+        .home = home,
+        .self_check = false,
+        .blocks_migration = update.migrationBlocker(startLateSession),
+    }, &env.log.writer);
+    try testing.expect(late_session != null);
+    try testing.expectEqualStrings(legacy, outcome.state_root);
+    try testing.expectEqualStrings("auth", try std.Io.Dir.cwd().readFileAlloc(testing.io, try std.fs.path.join(a, &.{ legacy, "auth.json" }), a, .limited(64)));
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), "metacodes is running") != null);
+}
+
 test "update: a session running from the install refuses the update; this install's TinyKG service is stopped" {
     var env: Env = undefined;
     try env.init();
