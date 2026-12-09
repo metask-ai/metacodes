@@ -37,6 +37,23 @@ status, compatibility boundaries, and entry points are defined by
   anything else denies, a question takes an option number (comma-separated
   for several) or the line itself, and once the file runs out a permission
   is denied and a question takes its first option.
+- **AgentCore and `--state-dir` take a Windows verbatim path under its plain
+  spelling.** A Host could pass `\\?\C:\work` or
+  `\\?\UNC\srv\share\work`, as `realpath` and
+  `GetFinalPathNameByHandleW` produce, and AgentCore kept it, appended
+  children with `/` and failed later with `MkdirFailed` (#1272). Every
+  host-supplied path of the AgentCore ABI (`RuntimeSettingsV1.state_dir`,
+  `log_file`, `kg_service_executable`, plugin and Skill roots, the workspace
+  roots of Session creation, restore and the Skill catalog, and the path
+  members of the JSON control requests) and the state root resolved from
+  `--state-dir`, `METACODES_HOME` or the install manifest now use `C:\work`
+  or `\\srv\share\work`. A verbatim path with no equivalent plain
+  spelling is refused, naming the field: a volume GUID or other device path,
+  a missing root, server or share, an empty, `.`, `..`, dot- or
+  space-terminated or `/`-carrying component, a DOS device name such as
+  `CON` or `COM1.txt`, or a plain spelling longer than `MAX_PATH`. The CLI
+  reports such a root as `StateRootVerbatimUnsupported` (#1273,
+  [doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md#host-paths-in-windows-verbatim-form)).
 
 ## 0.18.0 — 2026-12-08
 
