@@ -811,8 +811,8 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
             return Some(Event::InputSubmitted { local, input_id });
         }
         Effect::SetPermissionMode(mode) => {
-            let result = kernel.set_permission_mode(&mode).map(|()| mode);
-            return Some(Event::PermissionModeSet(result));
+            let result = kernel.set_permission_mode(&mode);
+            return Some(Event::PermissionModeSet { mode, result });
         }
         Effect::PersistAllowRule { places, rule } => {
             let result = super::settings::add_allow_rule(&places, &rule)

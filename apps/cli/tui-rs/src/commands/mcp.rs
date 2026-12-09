@@ -27,6 +27,7 @@ pub fn parse_reconnect(rest: &str) -> Option<Option<String>> {
 fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
     let root = state.info.cwd.clone();
     if args.is_empty() {
+        state.mcp.acknowledge();
         let request = serde_json::json!({ "workspace_root": root }).to_string();
         return vec![reports::ask(Purpose::Mcp, Slot::McpConfiguration, request)];
     }

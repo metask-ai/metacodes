@@ -21,6 +21,7 @@ pub enum Purpose {
     Mcp,
     McpLive(String),
     McpReconnect(Option<String>),
+    McpProgress,
     Effort(Option<String>),
     AddDir(String),
     Kg,
@@ -943,8 +944,10 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                 .unwrap_or_default();
             mcp_report(&config, json.ok().as_deref(), &root).push(state)
         }
+        Purpose::McpProgress => super::mcp::polled(state, json),
         Purpose::McpReconnect(server) => match json {
             Ok(_) => {
+                state.mcp.restart();
                 let text = match server {
                     Some(name) => format!("Reconnecting {name}… (see /mcp)"),
                     None => "Connecting MCP servers… (see /mcp)".to_string(),

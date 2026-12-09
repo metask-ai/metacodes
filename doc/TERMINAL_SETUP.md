@@ -206,22 +206,32 @@ changed.
 
 ## Selecting text with the mouse
 
-metacodes leaves the mouse to the terminal: the wheel scrolls the terminal's
-scrollback and the terminal's own selection works without a key held. With
-`"mouse": true` in `<state root>/config.json` (read when metacodes starts),
-dragging over text copies it through metacodes instead: on macOS and Linux
-the interactive TUI turns on mouse reporting (`ESC [?1002h`, `ESC [?1006h`)
-while it reads keys, and when the left button is released, metacodes copies
-the text under the drag through OSC 52 (and `pbcopy` in a local macOS
-session). It stays off on Windows and inside GNU screen, and when
-`METACODES_NO_MOUSE` is set (to any value, even `0`), whatever
-`config.json` says.
+The two interfaces start with different defaults; `"mouse"` in
+`<state root>/config.json` (read when metacodes starts) changes either one,
+and a missing key or a value that is not a boolean keeps the default.
+
+- The default interface (`metacodes-tui`) draws in the terminal's alternate
+  screen and handles the mouse itself on macOS and Linux: it turns on mouse
+  reporting (`ESC [?1002h`, `ESC [?1006h`), the wheel scrolls its
+  transcript, and dragging over text selects it. Put `"mouse": false` in
+  `config.json` to leave the mouse to the terminal instead.
+- The built-in interface (`--zig-tui`, `METACODES_TUI=zig`) leaves the mouse
+  to the terminal: the wheel scrolls the terminal's scrollback and the
+  terminal's own selection works without a key held. With `"mouse": true` in
+  `config.json` it turns on mouse reporting while it reads keys.
+
+With mouse reporting on, releasing the left button copies the text under the
+drag through OSC 52 (and `pbcopy` in a local macOS session). Neither
+interface turns it on on Windows, where the terminal's own selection always
+works, or inside GNU screen, or when `METACODES_NO_MOUSE` is set (to any
+value, even `0`), whatever `config.json` says.
 
 While it is on, the terminal hands the mouse to metacodes:
 
-- The wheel does not scroll the terminal's scrollback, at the prompt or
-  during a reply. In the transcript viewer (Ctrl+X Ctrl+O) it scrolls the
-  transcript.
+- The wheel does not scroll the terminal's scrollback. In the default
+  interface it scrolls the transcript; in the built-in interface it does
+  nothing at the prompt or during a reply. In the transcript viewer
+  (Ctrl+X Ctrl+O) it scrolls the transcript in both.
 - The terminal's own selection, with its own copy and context menu, needs the
   key that makes the terminal skip mouse reporting:
 

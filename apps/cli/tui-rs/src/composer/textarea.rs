@@ -251,6 +251,24 @@ impl TextArea {
         if idx == 0 { None } else { Some(idx - 1) }
     }
 
+    fn visual_row_end(&self, lines: &[Range<usize>], row: usize) -> usize {
+        let start = lines[row].start;
+        let end = lines[row].end.saturating_sub(1);
+        match lines.get(row + 1) {
+            Some(next) if next.start == end => self.text[start..end]
+                .grapheme_indices(true)
+                .last()
+                .map_or(end, |(i, _)| start + i),
+            _ => end,
+        }
+    }
+
+    pub fn cursor_visual_row(&self, width: u16) -> (usize, usize) {
+        let lines = self.wrapped_lines(width);
+        let row = Self::wrapped_line_index_by_start(&lines, self.cursor_pos).unwrap_or(0);
+        (row, lines.len())
+    }
+
     fn move_to_display_col_on_line(
         &mut self,
         line_start: usize,
@@ -667,9 +685,8 @@ impl TextArea {
                         .preferred_col
                         .unwrap_or_else(|| self.text[cur_range.start..self.cursor_pos].width());
                     if idx > 0 {
-                        let prev = &lines[idx - 1];
-                        let line_start = prev.start;
-                        let line_end = prev.end.saturating_sub(1);
+                        let line_start = lines[idx - 1].start;
+                        let line_end = self.visual_row_end(lines, idx - 1);
                         Some((target_col, Some((line_start, line_end))))
                     } else {
                         Some((target_col, None))
@@ -730,9 +747,8 @@ impl TextArea {
                         .preferred_col
                         .unwrap_or_else(|| self.text[cur_range.start..self.cursor_pos].width());
                     if idx + 1 < lines.len() {
-                        let next = &lines[idx + 1];
-                        let line_start = next.start;
-                        let line_end = next.end.saturating_sub(1);
+                        let line_start = lines[idx + 1].start;
+                        let line_end = self.visual_row_end(lines, idx + 1);
                         Some((target_col, Some((line_start, line_end))))
                     } else {
                         Some((target_col, None))

@@ -431,6 +431,129 @@ fn mcp_lists_configured_servers_with_their_state() {
     assert_eq!(request["workspace_root"], "/work/project");
 }
 
+fn mcp_progress(settled: u32, failed: u32, needs_auth: u32) -> Result<String, String> {
+    Ok(format!(
+        r#"{{"configured":{{"state":"connecting","total":3,"settled":{settled},"failed":{failed},"needs_auth":{needs_auth},"servers":[]}}}}"#
+    ))
+}
+
+fn footer(d: &Driver) -> String {
+    metacodes_tui::view::footer_line(&d.state).to_string()
+}
+
+fn describe_calls(d: &Driver) -> usize {
+    json_calls(d)
+        .iter()
+        .filter(|(slot, _)| *slot == Slot::McpDescribe)
+        .count()
+}
+
+#[test]
+fn the_footer_names_failed_mcp_servers_until_mcp_like_the_zig_repl() {
+    use metacodes_tui::app::mcp::MCP_POLL;
+    let mut d = driver("");
+    d.kernel
+        .json
+        .insert(Slot::McpDescribe, mcp_progress(1, 0, 0));
+    d.event(Event::Tick);
+    assert_eq!(
+        footer(&d),
+        " ? for shortcuts · connecting to MCP servers (1/3)"
+    );
+    d.kernel
+        .json
+        .insert(Slot::McpDescribe, mcp_progress(3, 2, 1));
+    d.event(Event::Tick);
+    assert_eq!(describe_calls(&d), 1);
+    d.state.clock += MCP_POLL;
+    d.event(Event::Tick);
+    assert_eq!(
+        footer(&d),
+        " ? for shortcuts · 1 MCP server failed, 1 MCP server needs auth · /mcp"
+    );
+    let line = metacodes_tui::view::footer_line(&d.state);
+    assert_eq!(
+        line.spans.last().unwrap().style,
+        metacodes_tui::view::theme::danger()
+    );
+    d.state.clock += MCP_POLL;
+    d.event(Event::Tick);
+    assert_eq!(describe_calls(&d), 2);
+    d.event(Event::Paste("draft".into()));
+    assert_eq!(
+        footer(&d),
+        " 1 MCP server failed, 1 MCP server needs auth · /mcp"
+    );
+    d.state.set_draft("");
+    d.kernel.json.insert(
+        Slot::McpConfiguration,
+        Ok(r#"{"servers":[],"pending":[],"disabled":[],"problems":[]}"#.into()),
+    );
+    send(&mut d, "/mcp");
+    assert_eq!(footer(&d), " ? for shortcuts");
+    d.kernel
+        .json
+        .insert(Slot::McpConnect, Ok(r#"{"state":"connecting"}"#.into()));
+    d.kernel
+        .json
+        .insert(Slot::McpDescribe, mcp_progress(3, 1, 1));
+    send(&mut d, "/mcp reconnect");
+    d.state.clock += MCP_POLL;
+    d.event(Event::Tick);
+    assert_eq!(
+        footer(&d),
+        " ? for shortcuts · 1 MCP server needs auth · /mcp"
+    );
+    assert_eq!(
+        metacodes_tui::view::footer_line(&d.state)
+            .spans
+            .last()
+            .unwrap()
+            .style,
+        metacodes_tui::view::theme::warn()
+    );
+}
+
+#[test]
+fn a_turn_puts_the_mcp_failure_notice_away_but_not_while_servers_connect() {
+    use metacodes_tui::app::mcp::MCP_POLL;
+    let mut d = driver("user q\nassistant a\nend\nuser r\nassistant b\nend\n");
+    d.kernel
+        .json
+        .insert(Slot::McpDescribe, mcp_progress(2, 0, 0));
+    d.event(Event::Tick);
+    d.advance(1);
+    assert!(d.state.is_generating());
+    d.advance(2);
+    assert!(!d.state.is_generating());
+    d.kernel
+        .json
+        .insert(Slot::McpDescribe, mcp_progress(3, 2, 0));
+    d.state.clock += MCP_POLL;
+    d.event(Event::Tick);
+    assert_eq!(footer(&d), " ? for shortcuts · 2 MCP servers failed · /mcp");
+    d.advance(1);
+    assert!(d.state.is_generating());
+    assert_eq!(footer(&d), " esc to interrupt");
+    d.advance(2);
+    assert!(!d.state.is_generating());
+    assert_eq!(footer(&d), " ? for shortcuts");
+}
+
+#[test]
+fn no_configured_mcp_servers_stops_the_footer_from_asking() {
+    use metacodes_tui::app::mcp::MCP_POLL;
+    let mut d = driver("");
+    d.kernel
+        .json
+        .insert(Slot::McpDescribe, Ok(r#"{"tools":[]}"#.into()));
+    d.event(Event::Tick);
+    d.state.clock += MCP_POLL;
+    d.event(Event::Tick);
+    assert_eq!(describe_calls(&d), 1);
+    assert_eq!(footer(&d), " ? for shortcuts");
+}
+
 #[test]
 fn mcp_names_why_a_reconnect_target_is_refused_and_shows_unloaded_servers() {
     let mut d = driver("");

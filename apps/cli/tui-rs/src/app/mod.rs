@@ -8,6 +8,7 @@ pub mod help;
 pub mod lines;
 pub mod login;
 pub mod login_flow;
+pub mod mcp;
 pub mod metask;
 pub mod model_picker;
 pub mod next_step;
@@ -250,7 +251,10 @@ pub enum Event {
     ShellDone(Result<String, String>),
     TerminalSetupDone(Result<String, String>),
     Feedback(feedback::Done),
-    PermissionModeSet(Result<String, String>),
+    PermissionModeSet {
+        mode: String,
+        result: Result<(), String>,
+    },
     AllowRulePersisted(Result<String, String>),
     ThemeSaved(Result<(), String>),
     AgentOutput {
@@ -432,6 +436,8 @@ pub struct UiState {
     pub mouse: bool,
     pub selection: Option<terminal::Selection>,
     pub copied: Option<crate::term::clipboard::CopyNotice>,
+    pub pending_mode: Option<String>,
+    pub mcp: mcp::Watch,
 }
 
 impl UiState {
@@ -531,6 +537,8 @@ impl UiState {
             mouse: false,
             selection: None,
             copied: None,
+            pending_mode: None,
+            mcp: mcp::Watch::default(),
         };
         state.push_banner();
         state
@@ -608,6 +616,7 @@ impl UiState {
             self.verb_seed = self.verb_seed.wrapping_add(1);
             verb
         };
+        self.mcp.acknowledge();
         self.phase = Phase::Generating(Generating {
             started: self.clock,
             verb,
@@ -776,6 +785,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 state.cron_checked = Some(now);
                 fx.push(Effect::TakeDue);
             }
+            fx.extend(mcp::tick(state, now));
             match state.composer.flush_paste_burst_if_due(now) {
                 Flushed::Idle => {}
                 Flushed::Changed => fx.push(Effect::Redraw),
@@ -915,9 +925,23 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             }
             Vec::new()
         }
-        Event::PermissionModeSet(result) => {
-            if let Ok(mode) = result {
-                state.info.permission_mode = mode;
+        Event::PermissionModeSet { mode, result } => {
+            match result {
+                Ok(()) => {
+                    state.info.permission_mode = mode;
+                    state.pending_mode = None;
+                }
+                Err(err) if err.starts_with(BUSY) => {
+                    state.pending_mode = (mode != state.info.permission_mode).then_some(mode);
+                }
+                Err(err) => {
+                    state.pending_mode = None;
+                    state.transcript.push(
+                        CellKind::ResultWarn,
+                        &format!("Permission mode not changed: {err}"),
+                    );
+                    state.transcript.scroll_to_bottom();
+                }
             }
             vec![Effect::Redraw]
         }
@@ -1471,6 +1495,9 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
             session: state.session_rules.clone(),
         });
     }
+    if let Some(mode) = state.pending_mode.take() {
+        fx.push(Effect::SetPermissionMode(mode));
+    }
     let aborted = end.outcome == RunOutcome::Aborted;
     if state.queued.is_empty() {
         fx.extend(goal::after_run(state, aborted));
@@ -1691,6 +1718,8 @@ fn submit_input(state: &mut UiState, text: String) -> Vec<Effect> {
 }
 
 pub const CRON_POLL: Duration = Duration::from_secs(1);
+
+pub const BUSY: &str = "Busy";
 
 pub const MCP_WAIT_VERB: &str = "Connecting to MCP servers";
 
@@ -2310,8 +2339,13 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
         }
         KeyCode::Char('l') if ctrl => return vec![Effect::ClearAndRedraw],
         KeyCode::BackTab => {
-            let next = next_permission_mode(&state.info.permission_mode);
-            return vec![Effect::SetPermissionMode(next.to_string())];
+            let from = state
+                .pending_mode
+                .as_deref()
+                .unwrap_or(&state.info.permission_mode);
+            return vec![Effect::SetPermissionMode(
+                next_permission_mode(from).to_string(),
+            )];
         }
         KeyCode::Char('r') if ctrl => {
             if !state.is_generating() {
@@ -2664,10 +2698,11 @@ fn tab_complete(state: &mut UiState) {
 }
 
 fn history_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
-    let text = state.composer.text();
-    let cursor = state.composer.cursor();
+    let (row, rows) = state
+        .composer
+        .cursor_row(crate::view::input_width(state.width));
     match key.code {
-        KeyCode::Up if !text[..cursor].contains('\n') && !state.history.is_empty() => {
+        KeyCode::Up if row == 0 && !state.history.is_empty() => {
             let pos = match state.history_pos {
                 None => {
                     state.history_stash = state.draft_text();
@@ -2681,7 +2716,7 @@ fn history_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
             state.set_draft(&entry);
             Some(vec![Effect::Redraw])
         }
-        KeyCode::Down if !text[cursor..].contains('\n') && state.history_pos.is_some() => {
+        KeyCode::Down if row + 1 >= rows && state.history_pos.is_some() => {
             let pos = state.history_pos.unwrap_or(0) + 1;
             if pos >= state.history.len() {
                 state.history_pos = None;
