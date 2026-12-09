@@ -27,6 +27,18 @@ python3 -m bench.harbor.viewer.server --jobs-dir ~/harbor-runs --port 18766
 | trial `#/job/<job>/<trial>` | per-request token distribution and context composition, time split (model / tools / other) and per-tool timing, verifier tests, the whole trajectory with each call's execution time, verifier output and metacodes stderr |
 | 对比 `#/compare/<job>,<job>` | the same tasks across jobs (models), the pass rate on tasks every job scored |
 | 榜单 `#/leaderboard/<suite>` | published results of other agents and models on the suite, with this workbench's jobs ranked among them |
+| Artificial Analysis `#/leaderboard/artificial-analysis` | official Coding Agent Index snapshot, token usage, cost, execution time, safety refusals, reward hacking by evaluation, and same-model harness comparison |
+
+The Artificial Analysis view reads an official Coding Agents API export. The
+[API reference](https://artificialanalysis.ai/data-api/docs/reference) documents
+the Pro+ endpoint `/api/v2/language/agents/coding`. Save a complete response
+as JSON, or put all response objects in a JSON array for a multi-page export.
+Pass the file's absolute path to the Bench service process in
+`METACODES_BENCH_ARTIFICIAL_ANALYSIS_SNAPSHOT`. The file can be replaced
+with a newer complete export. The viewer reads it on refresh, shows its index
+version, and uses only result fields. Keep the API key out of the export and
+Bench configuration. Use an export licensed for the audience of your Bench
+instance. The index uses the source's benchmark versions and has its own view.
 
 Outcomes follow [doc/BENCHMARKS.md](../../../doc/BENCHMARKS.md): `invalid`
 (verifier timeout, provider or environment failure, no reward) stays out of

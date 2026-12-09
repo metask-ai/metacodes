@@ -270,6 +270,13 @@ def make_handler(workbench: Workbench, public_url=None):
                 self.send_json(workbench.store_status(self.authorized()))
             elif path == "/api/leaderboard":
                 self.send_found(workbench.leaderboard(query.get("suite"), price=query.get("price")), "no published board for this suite")
+            elif path == "/api/leaderboard/primary":
+                try:
+                    self.send_json(workbench.primary_board())
+                except (OSError, ValueError):
+                    self.send_json({"error": "无法读取主力评测成绩，请使用 score-primary 核对结果文件"}, 422)
+            elif path == "/api/leaderboard/artificial-analysis":
+                self.send_json(workbench.artificial_analysis_board())
             elif path == "/api/run":
                 self.send_found(workbench.run(query.get("name"), worker_log=query.get("log") == "1"), "no such run")
             elif path == "/api/jobs":

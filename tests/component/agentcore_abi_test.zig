@@ -18117,6 +18117,10 @@ const AuthFixture = struct {
     arena_state: std.heap.ArenaAllocator,
 
     fn init(self: *AuthFixture) !void {
+        return self.initStateDir(.plain);
+    }
+
+    fn initStateDir(self: *AuthFixture, spelling: enum { plain, verbatim }) !void {
         try self.settings.init();
         core.util_state_root.resetForTest();
         self.arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -18130,7 +18134,10 @@ const AuthFixture = struct {
         const raw_api = abi.metask_agentcore_get_api(wire.ABI_V1_EXTENSIONS) orelse return error.MissingApi;
         self.api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
         var settings = runtimeSettings();
-        settings.state_dir = sdk.bytesView(self.settings.root);
+        settings.state_dir = sdk.bytesView(switch (spelling) {
+            .plain => self.settings.root,
+            .verbatim => try verbatimSpelling(self.arena(), self.settings.root),
+        });
         var config = std.mem.zeroes(wire.RuntimeConfigV1);
         config.struct_size = @sizeOf(wire.RuntimeConfigV1);
         config.settings = &settings;
@@ -24810,6 +24817,319 @@ test "L2 session control: set_additional_directories lets an accept-edits Sessio
     try std.testing.expect(pathExists(target));
 
     _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setAdditionalDirectories(), session, "{\"directories\":[\"relative/dir\"]}"), wire.STATUS_INVALID_ARGUMENT, "invalid_directory");
+}
+
+fn verbatimSpelling(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+    if (std.mem.startsWith(u8, path, "\\\\")) return std.mem.concat(arena, u8, &.{ "\\\\?\\UNC\\", path[2..] });
+    return std.mem.concat(arena, u8, &.{ "\\\\?\\", path });
+}
+
+const VOLUME_GUID_PATH = "\\\\?\\Volume{0b3d8a4e-0000-0000-0000-100000000000}\\state";
+
+fn expectNamedRefusal(code: u32, diagnostic: []const u8, field: []const u8) !void {
+    return expectNamedStatus(wire.STATUS_INVALID_ARGUMENT, code, diagnostic, field);
+}
+
+fn expectNamedStatus(status: u32, code: u32, diagnostic: []const u8, field: []const u8) !void {
+    var buffer: [256]u8 = undefined;
+    const expected = try std.fmt.bufPrint(&buffer, "{s} is a Windows verbatim path", .{field});
+    if (code != status or std.mem.indexOf(u8, diagnostic, expected) == null) {
+        std.debug.print("expected status {d} naming {s}, got {d}: {s}\n", .{ status, field, code, diagnostic });
+        return error.VerbatimPathNotRefused;
+    }
+}
+
+const JsonPathCase = struct {
+    call: wire.JsonRequestFnV1,
+    request: []const u8,
+    field: []const u8,
+};
+
+test "L2 Windows: a verbatim state root, workspace root and additional directory reach a working Session under their plain spelling (#1273)" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.initStateDir(.verbatim);
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    try std.testing.expectEqualStrings(fixture.settings.root, (try core.util_state_root.resolve()).path);
+
+    var outside = std.testing.tmpDir(.{});
+    defer outside.cleanup();
+    var outside_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const outside_root = try rootPath(&outside, &outside_buffer);
+    const target = try std.fs.path.join(arena, &.{ outside_root, "notes.txt" });
+    const input_json = try std.json.Stringify.valueAlloc(arena, .{ .file_path = target, .content = "OUTSIDE-MARKER" }, .{});
+    const escaped_input = try quoted(&fixture, input_json);
+    const write_sse = try toolUseSse(arena, "w1", "Write", escaped_input[1 .. escaped_input.len - 1]);
+    const bodies = [_][]const u8{ write_sse, FINAL_SSE, write_sse, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const workspace = try transcriptWorkspace(&fixture);
+    const verbatim_workspace = try verbatimSpelling(arena, workspace);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Write")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.initConfigured(&fixture, url, verbatim_workspace, &tools, null, &callbacks, null, wire.RUN_JOURNAL_EPHEMERAL, true);
+    defer host.deinit();
+    const session = host.session;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().updatePermissionMode()(session, wire.PERMISSION_ACCEPT_EDITS, &diagnostic));
+
+    try runControlText(&fixture, session, 1, "write the notes");
+    try std.testing.expect(!pathExists(target));
+
+    const request = try std.fmt.allocPrint(arena, "{{\"directories\":[{s}]}}", .{try quoted(&fixture, try verbatimSpelling(arena, outside_root))});
+    const echoed = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setAdditionalDirectories(), session, request));
+    const directories = echoed.get("directories").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), directories.len);
+    try std.testing.expectEqualStrings(outside_root, directories[0].string);
+    try runControlText(&fixture, session, 2, "write the notes again");
+    try std.testing.expect(pathExists(target));
+
+    const session_id = try arena.dupe(u8, try describedSessionId(&fixture, session));
+    const sid = core.session_id.SessionId.fromSlice(session_id).?;
+    const saved = try std.fs.path.join(arena, &.{ try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, workspace, sid), "transcript.jsonl" });
+    try std.testing.expect(pathExists(saved));
+    const cwd_request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{try quoted(&fixture, verbatim_workspace)});
+    const listed = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().listSessions(), cwd_request));
+    const sessions = listed.get("sessions").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), sessions.len);
+    try std.testing.expectEqualStrings(session_id, sessions[0].object.get("session_id").?.string);
+}
+
+test "L2 a host path in a verbatim form with no plain spelling is INVALID_ARGUMENT naming its field (#1273)" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const volume_json = try quoted(&fixture, VOLUME_GUID_PATH);
+
+    inline for (.{ "state_dir", "log_file", "kg_service_executable" }) |field| {
+        var settings = runtimeSettings();
+        @field(settings, field) = sdk.bytesView(VOLUME_GUID_PATH);
+        var config = std.mem.zeroes(wire.RuntimeConfigV1);
+        config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+        config.settings = &settings;
+        var runtime: ?*wire.RuntimeHandle = null;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const code = fixture.api.runtime().create()(&config, null, &runtime, &diagnostic);
+        try std.testing.expect(runtime == null);
+        try expectNamedRefusal(code, try fixture.take(&diagnostic), "RuntimeSettingsV1." ++ field);
+    }
+
+    {
+        const sources = [_]wire.ProcessPluginSourceV1{.{
+            .struct_size = @sizeOf(wire.ProcessPluginSourceV1),
+            .layer_code = wire.PLUGIN_LAYER_SESSION,
+            .root = sdk.bytesView(VOLUME_GUID_PATH),
+            .reserved = [_]u64{0} ** 3,
+        }};
+        const plugins = wire.RuntimePluginConfigV1{
+            .struct_size = @sizeOf(wire.RuntimePluginConfigV1),
+            .reserved0 = 0,
+            .process_plugins = &sources,
+            .process_plugin_count = sources.len,
+            .host_stream_tools = null,
+            .host_stream_tool_count = 0,
+            .reserved = [_]u64{0} ** 4,
+        };
+        var config = std.mem.zeroes(wire.RuntimeConfigV1);
+        config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+        var runtime: ?*wire.RuntimeHandle = null;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const code = fixture.api.runtime().create()(&config, &plugins, &runtime, &diagnostic);
+        try std.testing.expect(runtime == null);
+        try expectNamedRefusal(code, try fixture.take(&diagnostic), "ProcessPluginSourceV1.root");
+    }
+
+    const workspace = try transcriptWorkspace(&fixture);
+    inline for (.{ "workspace_root", "workspace_home" }) |field| {
+        var query = wire.SkillCatalogQueryV1{
+            .struct_size = @sizeOf(wire.SkillCatalogQueryV1),
+            .reserved0 = 0,
+            .workspace_root = sdk.bytesView(workspace),
+            .workspace_home = sdk.bytesView(workspace),
+            .workspace_epoch = sdk.bytesView("verbatim-epoch"),
+            .additional_sources = null,
+            .additional_source_count = 0,
+            .default_user_source_priority = 0,
+            .default_workspace_source_priority = 0,
+        };
+        @field(query, field) = sdk.bytesView(VOLUME_GUID_PATH);
+        var catalog: ?*wire.SkillCatalogHandle = null;
+        var descriptor = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&descriptor);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const code = fixture.api.skill().resolveCatalog()(fixture.runtime, &query, &catalog, &descriptor, &diagnostic);
+        try std.testing.expect(catalog == null);
+        try expectNamedRefusal(code, try fixture.take(&diagnostic), "SkillCatalogQueryV1." ++ field);
+    }
+    {
+        const sources = [_]wire.SkillSourceV1{.{
+            .struct_size = @sizeOf(wire.SkillSourceV1),
+            .scope_code = wire.SKILL_SOURCE_USER,
+            .root = sdk.bytesView(VOLUME_GUID_PATH),
+            .source_instance_id = sdk.bytesView("verbatim-source"),
+            .priority = 0,
+            .reserved0 = 0,
+            .skill_namespace = sdk.bytesView(""),
+        }};
+        const query = wire.SkillCatalogQueryV1{
+            .struct_size = @sizeOf(wire.SkillCatalogQueryV1),
+            .reserved0 = 0,
+            .workspace_root = sdk.bytesView(workspace),
+            .workspace_home = sdk.bytesView(workspace),
+            .workspace_epoch = sdk.bytesView("verbatim-epoch"),
+            .additional_sources = &sources,
+            .additional_source_count = sources.len,
+            .default_user_source_priority = 0,
+            .default_workspace_source_priority = 0,
+        };
+        var catalog: ?*wire.SkillCatalogHandle = null;
+        var descriptor = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&descriptor);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const code = fixture.api.skill().resolveCatalog()(fixture.runtime, &query, &catalog, &descriptor, &diagnostic);
+        try std.testing.expect(catalog == null);
+        try expectNamedRefusal(code, try fixture.take(&diagnostic), "SkillSourceV1.root");
+    }
+
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    inline for (.{ "workspace_root", "workspace_home" }) |field| {
+        var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+        host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+        host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+        host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+        host_config.shell_policy_code = wire.SHELL_DISABLED;
+        host_config.api_key = sdk.bytesView("test-key");
+        host_config.base_url = sdk.bytesView(url);
+        host_config.workspace_root = sdk.bytesView(workspace);
+        host_config.workspace_home = sdk.bytesView(workspace);
+        @field(host_config, field) = sdk.bytesView(VOLUME_GUID_PATH);
+        const config = sessionCreateConfig(&host_config, "test-model");
+        const callbacks = eventCallbacks(null, acceptEvent);
+        var refused: ?*wire.SessionHandle = null;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const code = fixture.api.session().create()(fixture.runtime, &config, &callbacks, &refused, &diagnostic);
+        try std.testing.expect(refused == null);
+        try expectNamedRefusal(code, try fixture.take(&diagnostic), "SessionHostConfigV1." ++ field);
+    }
+
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, createControlSession(&fixture, fixture.runtime, wire.PROVIDER_ANTHROPIC, url, workspace, &.{}, wire.RUN_JOURNAL_EPHEMERAL, 0, &session));
+    defer destroyTranscriptSession(&fixture, &session);
+    const directories = try std.fmt.allocPrint(arena, "{{\"directories\":[{s},{s}]}}", .{ try quoted(&fixture, workspace), volume_json });
+    const refused_directories = try sessionJson(&fixture, fixture.api.sessionControl().setAdditionalDirectories(), session, directories);
+    try expectNamedRefusal(refused_directories.code, refused_directories.diagnostic, "directories");
+    const described = try decodeDescription(fixture.api, session);
+    defer described.deinit();
+
+    const transcript = fixture.api.transcript();
+    const cwd_request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{volume_json});
+    const refused_cwd = try runtimeJson(&fixture, transcript.listSessions(), cwd_request);
+    try expectNamedRefusal(refused_cwd.code, refused_cwd.diagnostic, "cwd");
+    try std.testing.expectEqualStrings("", refused_cwd.json);
+    const workspace_json = try quoted(&fixture, workspace);
+    const mcp = fixture.api.mcp();
+    const cases = [_]JsonPathCase{
+        .{ .call = mcp.listConfiguration(), .request = try std.fmt.allocPrint(arena, "{{\"workspace_root\":{s}}}", .{volume_json}), .field = "workspace_root" },
+        .{ .call = mcp.listConfiguration(), .request = try std.fmt.allocPrint(arena, "{{\"workspace_root\":{s},\"cwd\":{s}}}", .{ workspace_json, volume_json }), .field = "cwd" },
+        .{ .call = mcp.editConfiguration(), .request = try std.fmt.allocPrint(arena, "{{\"action\":\"remove\",\"name\":\"verbatim\",\"workspace_root\":{s}}}", .{volume_json}), .field = "workspace_root" },
+        .{ .call = mcp.logout(), .request = try std.fmt.allocPrint(arena, "{{\"name\":\"verbatim\",\"cwd\":{s}}}", .{volume_json}), .field = "cwd" },
+        .{ .call = mcp.connectConfigured(), .request = try std.fmt.allocPrint(arena, "{{\"workspace_root\":{s}}}", .{volume_json}), .field = "workspace_root" },
+        .{ .call = mcp.connectConfigured(), .request = try std.fmt.allocPrint(arena, "{{\"workspace_root\":{s},\"cwd\":{s}}}", .{ workspace_json, volume_json }), .field = "cwd" },
+        .{ .call = mcp.connectConfigured(), .request = try std.fmt.allocPrint(arena, "{{\"workspace_root\":{s},\"mode\":\"auto\",\"additional_directories\":[{s}]}}", .{ workspace_json, volume_json }), .field = "additional_directories" },
+        .{ .call = transcript.resolveSessionId(), .request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"x\"}}", .{volume_json}), .field = "cwd" },
+        .{ .call = transcript.readMessages(), .request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"x\"}}", .{volume_json}), .field = "cwd" },
+        .{ .call = transcript.deleteSession(), .request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"x\"}}", .{volume_json}), .field = "cwd" },
+        .{ .call = transcript.importSession(), .request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"codex\",\"path\":{s}}}", .{ workspace_json, volume_json }), .field = "path" },
+        .{ .call = transcript.exportSession(), .request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"x\",\"dest_dir\":{s}}}", .{ workspace_json, volume_json }), .field = "dest_dir" },
+        .{ .call = fixture.api.skill().setOverrides(), .request = try std.fmt.allocPrint(arena, "{{\"workspace_root\":{s}}}", .{volume_json}), .field = "workspace_root" },
+        .{ .call = fixture.api.agents().list(), .request = try std.fmt.allocPrint(arena, "{{\"workspace_root\":{s}}}", .{volume_json}), .field = "workspace_root" },
+        .{ .call = fixture.api.kg().status(), .request = cwd_request, .field = "cwd" },
+        .{ .call = fixture.api.kg().planView(), .request = cwd_request, .field = "cwd" },
+        .{ .call = fixture.api.kg().sync(), .request = cwd_request, .field = "cwd" },
+    };
+    for (cases) |case| {
+        const refused = try runtimeJson(&fixture, case.call, case.request);
+        try expectNamedRefusal(refused.code, refused.diagnostic, case.field);
+        try std.testing.expectEqualStrings("", refused.json);
+    }
+    var login: ?*wire.McpLoginHandle = null;
+    var login_diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    const login_code = mcp.beginLogin()(fixture.runtime, sdk.bytesView(try std.fmt.allocPrint(arena, "{{\"name\":\"verbatim\",\"workspace_root\":{s}}}", .{volume_json})), &login, &login_diagnostic);
+    try std.testing.expect(login == null);
+    try expectNamedRefusal(login_code, try fixture.take(&login_diagnostic), "workspace_root");
+}
+
+test "L2 a verbatim METACODES_HOME with no plain spelling is named when a Session persists, restores or lists its transcript (#1273)" {
+    var settings: SettingsFixture = undefined;
+    try settings.init();
+    defer settings.deinit();
+    var home = try EnvOverride.set("METACODES_HOME", VOLUME_GUID_PATH);
+    defer home.restore();
+    core.util_state_root.resetForTest();
+    defer core.util_state_root.resetForTest();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_V1_EXTENSIONS) orelse return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, api.runtime().create()(&runtime_config, null, &runtime, &diagnostic));
+    defer _ = api.runtime().destroy()(runtime.?, null);
+    const field = "the state root (METACODES_HOME)";
+    const callbacks = eventCallbacks(null, acceptEvent);
+
+    var restore = std.mem.zeroes(wire.SessionRestoreConfigV1);
+    restore.struct_size = @sizeOf(wire.SessionRestoreConfigV1);
+    var initialize_config = std.mem.zeroes(wire.SessionInitializeConfigV1);
+    initialize_config.struct_size = @sizeOf(wire.SessionInitializeConfigV1);
+    initialize_config.restore_config = &restore;
+    initialize_config.restore_transcript = 1;
+    var restored: ?*wire.SessionHandle = null;
+    var report = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&report);
+    const restore_code = api.sessionControl().initialize().?(runtime, &initialize_config, &callbacks, &restored, &report, &diagnostic);
+    try std.testing.expect(restored == null);
+    try expectNamedStatus(wire.STATUS_INVALID_STATE, restore_code, try sdk.borrowedBytes(.{ .ptr = diagnostic.ptr, .len = diagnostic.len }), field);
+    api.bufferRelease()(&diagnostic);
+
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host_config.shell_policy_code = wire.SHELL_DISABLED;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView("http://127.0.0.1:9");
+    host_config.workspace_root = sdk.bytesView(settings.root);
+    host_config.workspace_home = sdk.bytesView(settings.root);
+    var create_config = sessionCreateConfig(&host_config, "test-model");
+    create_config.persist_transcript = 1;
+    var created: ?*wire.SessionHandle = null;
+    const create_code = api.session().create()(runtime, &create_config, &callbacks, &created, &diagnostic);
+    try std.testing.expect(created == null);
+    try expectNamedStatus(wire.STATUS_INVALID_STATE, create_code, try sdk.borrowedBytes(.{ .ptr = diagnostic.ptr, .len = diagnostic.len }), field);
+    api.bufferRelease()(&diagnostic);
+
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&out);
+    const cwd_request = try std.fmt.allocPrint(arena, "{{\"cwd\":{f}}}", .{std.json.fmt(settings.root, .{})});
+    const list_code = api.transcript().listSessions()(runtime, sdk.bytesView(cwd_request), &out, &diagnostic);
+    try expectNamedStatus(wire.STATUS_INVALID_STATE, list_code, try sdk.borrowedBytes(.{ .ptr = diagnostic.ptr, .len = diagnostic.len }), field);
 }
 
 test "L2 session create: run_control_flags record an abandoned Run instead of closing the Session, and describe hands the Host what was abandoned" {

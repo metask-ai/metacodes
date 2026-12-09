@@ -2,6 +2,7 @@ const std = @import("std");
 const wire = @import("metask_agentcore_types");
 const auth = @import("auth.zig");
 const provider = @import("provider.zig");
+const host_path = @import("host_path.zig");
 const pfs = @import("platform").fs;
 const pdir = @import("platform").dir;
 const transcript = @import("metacodes-coding").core.transcript;
@@ -60,7 +61,8 @@ pub fn importSession(request_json: []const u8, failure: *Failure) Error![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const request = try provider.parse(ImportRequest, arena, request_json, failure);
+    var request = try provider.parse(ImportRequest, arena, request_json, failure);
+    request.path = try host_path.fromJson(arena, failure, "path", request.path);
     const cwd = try canonicalCwd(arena, request.cwd, failure);
     const saved = std.mem.eql(u8, request.source, session_bundle.source_name);
     const foreign: ?session_import.Source = if (saved) null else session_import.Source.fromName(request.source) orelse
@@ -209,7 +211,8 @@ pub fn exportSession(request_json: []const u8, failure: *Failure) Error![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const request = try provider.parse(ExportRequest, arena, request_json, failure);
+    var request = try provider.parse(ExportRequest, arena, request_json, failure);
+    request.dest_dir = try host_path.fromJson(arena, failure, "dest_dir", request.dest_dir);
     const cwd = try canonicalCwd(arena, request.cwd, failure);
     const root = try stateRoot(failure);
     const id = SessionId.fromSlice(request.session_id) orelse return sessionNotFound(failure, request.session_id);
@@ -270,7 +273,8 @@ fn stateRoot(failure: *Failure) Error!transcript.StateRoot {
     return .{ .path = try auth.resolvedRoot(failure) };
 }
 
-fn canonicalCwd(arena: std.mem.Allocator, cwd: []const u8, failure: *Failure) Error![]const u8 {
+fn canonicalCwd(arena: std.mem.Allocator, host_cwd: []const u8, failure: *Failure) Error![]const u8 {
+    const cwd = try host_path.fromJson(arena, failure, "cwd", host_cwd);
     if (cwd.len == 0 or !std.fs.path.isAbsolute(cwd))
         return provider.invalid(failure, "invalid_cwd", &.{.{ .key = "cwd", .value = cwd }});
     const workspace = skill_catalog_handles.CanonicalWorkspace.init(arena, cwd, cwd) catch |err| return switch (err) {
