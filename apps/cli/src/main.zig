@@ -2423,7 +2423,6 @@ test {
     _ = &@import("repl/complete.zig");
     _ = &@import("repl/paste.zig");
     _ = &@import("repl/transcript_viewer.zig");
-    _ = &@import("repl/vim.zig");
     _ = &@import("repl/tui/ansi.zig");
     _ = &@import("repl/tui/term.zig");
     _ = &@import("repl/tui/overlay.zig");

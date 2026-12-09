@@ -106,7 +106,7 @@ renderInput/GenFrame = 把现 renderFrameInner/drawGenRegion 的**纯计算行�
 逐阶段实施→测试→改 bug→下一阶段。每阶段编译+全量单测绿。
 
 - **阶段0 骨架+纯测试 ✅**:新建 ui_state.zig/event.zig/ui.zig + main.zig 导出 + tests/component/{ui_state,ui_render}_test.zig(23 内存级测试:dispatch 状态转移 + render 帧内容 + 全链路)。反向破坏验证(禁 `?` 拦截→测试红)证明真锚定。主循环未接线(零风险增量)。
-- **阶段1 ? help + Ctrl+O transcript ✅**:RenderRegion 加 `ui:UiState`+`applyEvent`+`renderOverlayInner`(复用 renderFrameInner 的 erase/prev_rows 骨架,中段换 ui.render);readLineRaw 非 vim 路径 key 先经 applyEvent 分流(overlay 消费/pass_to_editor)。Ctrl+O **从退 raw mode 旁路改成视图态**(overlay=.transcript,复用 renderToLinesWithTheme,不进 alt screen)。`?` 空框即时切 help。5 个 pty 测试。**修 1 真 bug**:ui.render 末行带 \r\n 致光标回顶偏移、help 关闭后标题残留——renderOverlayInner 画完先 up(1) 回区最后一行对齐 renderFrameInner 约定。
+- **阶段1 ? help + Ctrl+O transcript ✅**:RenderRegion 加 `ui:UiState`+`applyEvent`+`renderOverlayInner`(复用 renderFrameInner 的 erase/prev_rows 骨架,中段换 ui.render);readLineRaw 的 key 先经 applyEvent 分流(overlay 消费/pass_to_editor)。Ctrl+O **从退 raw mode 旁路改成视图态**(overlay=.transcript,复用 renderToLinesWithTheme,不进 alt screen)。`?` 空框即时切 help。5 个 pty 测试。**修 1 真 bug**:ui.render 末行带 \r\n 致光标回顶偏移、help 关闭后标题残留——renderOverlayInner 画完先 up(1) 回区最后一行对齐 renderFrameInner 约定。
 - **阶段2 footer ✅**:drawFooter 改读 self.ui.footer(app fallback);ui.renderFooterLine 升级完整版(左+右 tokens 两端对齐)pub 复用。诚实范围:输入期 footer 单线程裸读本安全,未强行接 usage_sink(无净收益);多线程 usage 事件归后续。
 - **阶段3 spinner+phase ✅**:enterGenerating/tickSpinner/leaveGenerating 同步写 self.ui.{spinner,phase}(双写过渡)。渲染零风险(drawGenRegion 暂仍读旧字段)。
 - **阶段4 tools ✅**:setCurrentTool/clearCurrentTool/addToolCard/clearToolCard/setToolProgress 同步写 self.ui.tools(双写过渡)。

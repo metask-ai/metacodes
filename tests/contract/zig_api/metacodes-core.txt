@@ -9355,7 +9355,6 @@ metacodes-core.types.Config.teammate_cwd: []const u8 = ""
 metacodes-core.types.Config.teammate_key_fd: ?c_int = null
 metacodes-core.types.Config.teammate_key_route: ?[]const u8 = null
 metacodes-core.types.Config.teammate_out_of_process: bool = false
-metacodes-core.types.Config.vim_mode: bool = false
 metacodes-core.types.Config.prompt: ?[]const u8 = null
 metacodes-core.types.Config.images: ?[]const u8 = null
 metacodes-core.types.Config.json_output: bool = false

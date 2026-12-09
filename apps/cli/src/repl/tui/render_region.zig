@@ -690,13 +690,6 @@ pub const RenderRegion = struct {
         return self.pickerOpenLocked() or self.agentView() != .closed;
     }
 
-    pub fn cancelCtrlXPrefix(self: *RenderRegion) void {
-        self.lock();
-        defer self.unlock();
-        const ix = self.ui.interaction() orelse return;
-        ix.ctrl_x_armed = false;
-    }
-
     fn helpOpen(self: *const RenderRegion) bool {
         const ix = self.ui.interactionConst() orelse return false;
         return ix.help_open;
@@ -3295,19 +3288,6 @@ test "escapeClosesOverlay holds exactly where Esc does not reach the prompt's ow
         _ = ui_mod.dispatch(&r.ui, .{ .key = .{ .key = .esc, .now_ms = 1_000 } });
         try std.testing.expectEqual(!closes, r.ui.inputPhase().?.press.kind == .clear_input);
     }
-}
-
-test "cancelCtrlXPrefix ends a pending Ctrl+X the way any key through dispatch does (#660)" {
-    var r = RenderRegion.init(std.testing.allocator, 2, theme_mod.select(.dark, .basic_16), .basic_16);
-    defer r.deinit();
-    r.beginInput(.builtin);
-    defer r.endInput();
-    _ = ui_mod.dispatch(&r.ui, .{ .key = .{ .key = .ctrl_x } });
-    try std.testing.expect(r.ui.interaction().?.ctrl_x_armed);
-    r.cancelCtrlXPrefix();
-    try std.testing.expect(!r.ui.interaction().?.ctrl_x_armed);
-    const after = ui_mod.dispatch(&r.ui, .{ .key = .{ .key = .ctrl_k } });
-    try std.testing.expectEqual(event_mod.LoopAction.pass_to_editor, after.action);
 }
 
 test "input box border is a full-width rule without corners" {

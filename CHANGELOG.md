@@ -10,6 +10,16 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Removed
+
+- **Vim mode is gone.** The built-in interface no longer has a vim editing
+  mode for the prompt, and `/vim` is no longer a command anywhere: web and
+  daemon hosts that send `/vim` through `POST /command` get an unsupported
+  command answer (`CommandUnsupported`) and nothing changes, as the TUI
+  already treated it as an unknown command. A `config.json` or settings file
+  that still mentions vim keeps working; the entry is ignored without a
+  warning (#1302).
+
 ## 0.18.0 — 2026-12-08
 
 ### Added
