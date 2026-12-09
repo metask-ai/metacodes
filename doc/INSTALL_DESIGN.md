@@ -135,6 +135,11 @@ run from an extracted release unit or one staged from source (`release:verify`):
    (POSIX) and requires every runtime asset adjacent and the state root to come
    from the install record.
 
+A file the installer cannot replace ends the install with `ReplaceRefused`
+and a plain hint instead of a bare `AccessDenied`: on Windows that is a
+metacodes still running from the install, whose executable cannot be
+replaced, and the hint asks to close it and run the installer again.
+
 What it prints depends on who installs. A release install (no `--checkout`
 in its record) is for everyday users: it prints `metacodes <version> is
 installed.` and `run: <command>`, and nothing else on success; a failed

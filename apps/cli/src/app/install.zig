@@ -100,6 +100,7 @@ pub const Error = error{
     LinkOwnedByAnotherInstall,
     SelfCheckFailed,
     PathTooLong,
+    ReplaceRefused,
 };
 
 pub const Detail = enum { brief, full, verbose };
@@ -266,18 +267,18 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         const destination = try std.fs.path.join(arena, &.{ prefix, file.path });
         if (!in_place) {
             const source = try std.fs.path.join(arena, &.{ source_root, file.path });
-            try cwd.copyFile(source, cwd, destination, io, .{ .make_path = true });
+            cwd.copyFile(source, cwd, destination, io, .{ .make_path = true }) catch |err| return replaceError(err);
         }
         try expectDigest(arena, io, destination, file.sha256);
     }
     if (!in_place) {
-        try cwd.copyFile(
+        cwd.copyFile(
             try std.fs.path.join(arena, &.{ source_root, "manifest.json" }),
             cwd,
             try std.fs.path.join(arena, &.{ prefix, "manifest.json" }),
             io,
             .{},
-        );
+        ) catch |err| return replaceError(err);
     }
     if (previous) |old| try removeDropped(arena, io, prefix, old, manifest, detail_log);
     try detail_log.print("installed metacodes {s}: {d} files verified under {s}\n", .{ version, manifest.files.len, prefix });
@@ -318,6 +319,13 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         .kept_split => try log.print("moving your settings, sign-in and sessions from {s} to {s} stopped part way, so each folder holds part of them; run the installer again to finish the move\n", .{ legacy_root, chosen_root }),
     }
     return outcome;
+}
+
+fn replaceError(err: anyerror) anyerror {
+    return switch (err) {
+        error.AccessDenied, error.PermissionDenied => error.ReplaceRefused,
+        else => err,
+    };
 }
 
 const Migration = union(enum) {
@@ -1550,6 +1558,26 @@ test "a legacy models.toml that cannot be moved, a link or another spelling, nev
             try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/auth.json")));
         }
     }
+}
+
+test "a file the install cannot replace is refused as such, not as a bare AccessDenied" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const prefix = try fixture.path(arena, "opt/mc");
+    _ = try run(arena, testing.io, try fixture.unit(arena, "0.3.0", &unit_files), .{ .prefix = prefix, .self_check = false }, &log.writer);
+    try fixture.tmp.dir.deleteTree(testing.io, "unit");
+    const newer = try fixture.unit(arena, "0.4.0", &[_][2][]const u8{ .{ "bin/metacodes", "exe 0.4" }, unit_files[1], unit_files[2] });
+    const bin = try arena.dupeZ(u8, try fixture.path(arena, "opt/mc/bin"));
+    try testing.expectEqual(@as(c_int, 0), @import("platform").fs.chmod(bin.ptr, 0o500));
+    defer _ = @import("platform").fs.chmod(bin.ptr, 0o700);
+    try testing.expectError(error.ReplaceRefused, run(arena, testing.io, newer, .{ .prefix = prefix, .upgrade = true, .self_check = false }, &log.writer));
 }
 
 test "a marker naming the legacy root does not adopt a shared root entry it never listed (#1238)" {

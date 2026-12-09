@@ -485,6 +485,10 @@ fn runInstall(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io
             error.LinkOwnedByAnotherInstall => "that launcher belongs to another metacodes install (above). Update that install instead (a development install: scripts/install.sh --dev from its checkout; a release: --prefix <its prefix>), install this one beside it with --link-name <another name>, or pass --force to point the launcher here",
             error.NoHomeDirectory => "--shared-state needs an absolute home directory; set HOME (or USERPROFILE on Windows) or pass --state-dir",
             error.SelfCheckFailed => "the installed metacodes failed its self-check (details above); run the installer again, and if it fails again, report it with those details",
+            error.ReplaceRefused => if (builtin.os.tag == .windows)
+                "metacodes is running from this install, so its files cannot be replaced; close every metacodes window, then run the installer again"
+            else
+                "a file in the install folder could not be replaced; make sure you may write to it, then run the installer again",
             else => "",
         };
         std.debug.print("error: install failed ({s}){s}{s}\n", .{ @errorName(err), if (hint.len > 0) ": " else "", hint });

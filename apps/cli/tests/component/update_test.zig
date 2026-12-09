@@ -336,6 +336,13 @@ const Env = struct {
             "{s}\t{s}/metacodes-{s}-{s}{s}\t" ++ h ++ "\n", .{ version, files, update.hostTargetId(), files, version, update.hostTargetId(), EXT }) });
     }
 
+    fn sideSession(self: *Env) ![]const u8 {
+        const path = try std.fs.path.join(self.arena(), &.{ self.prefix, "sessions", EXE });
+        try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(path).?);
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = self.probe, .flags = .{ .permissions = .executable_file } });
+        return path;
+    }
+
     fn curlStandIn(self: *Env) ![]const u8 {
         const path = try std.fs.path.join(self.arena(), &.{ self.root, if (is_windows) "curl.exe" else "curl" });
         try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = self.probe, .flags = .{ .permissions = .executable_file } });
@@ -726,7 +733,7 @@ test "install: a session running from the prefix keeps the legacy state root thi
     const options: install.Options = .{ .prefix = env.prefix, .upgrade = true, .shared_state = true, .home = home, .self_check = false, .blocks_migration = update.blocksMigration };
 
     {
-        var session = try std.process.spawn(testing.io, .{ .argv = &.{ exe, "wait-stdin" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+        var session = try std.process.spawn(testing.io, .{ .argv = &.{ try env.sideSession(), "wait-stdin" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
         defer session.kill(testing.io);
         try waitForProcesses(&env, 1);
         env.log.clearRetainingCapacity();
@@ -747,6 +754,21 @@ test "install: a session running from the prefix keeps the legacy state root thi
     try testing.expectEqualStrings(shared, moved.state_root);
     try testing.expectEqualStrings("auth", try std.Io.Dir.cwd().readFileAlloc(testing.io, try std.fs.path.join(a, &.{ shared, "auth.json" }), a, .limited(64)));
     try testing.expect(std.mem.indexOf(u8, env.log.written(), "moved your settings, sign-in and sessions") != null);
+}
+
+test "install: on Windows a session running the installed executable makes the install refuse in plain words" {
+    if (!is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    try env.installDirect(.{ .version = "1.0.0" }, null);
+    const staged = try env.stage(.{ .version = "1.1.0" });
+    const exe = try std.fs.path.join(a, &.{ env.prefix, "bin", EXE });
+    var session = try std.process.spawn(testing.io, .{ .argv = &.{ exe, "wait-stdin" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+    defer session.kill(testing.io);
+    try waitForProcesses(&env, 1);
+    try testing.expectError(error.ReplaceRefused, install.run(a, testing.io, staged.dir, .{ .prefix = env.prefix, .upgrade = true, .self_check = false }, &env.log.writer));
 }
 
 var late_session_exe: []const u8 = "";
@@ -776,7 +798,7 @@ test "install: a session that starts while the TinyKG service stops still keeps 
     const home = try std.fs.path.join(a, &.{ env.root, "home" });
     const staged = try env.stage(.{ .version = "1.1.0", .tinykgd = .probe });
     const exe = try std.fs.path.join(a, &.{ env.prefix, "bin", EXE });
-    late_session_exe = exe;
+    late_session_exe = try env.sideSession();
     late_session_prefix = env.prefix;
     defer if (late_session) |*session| {
         session.kill(testing.io);
