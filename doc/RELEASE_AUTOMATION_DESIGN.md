@@ -183,7 +183,7 @@ release can be locked by its version. Every other commit of `main` or of a
 maintenance branch (not the `release/X.Y.Z` branch of a release PR), one job per
 PR CI platform runs `zig build agentcore:archive -Doptimize=ReleaseSafe` for
 `x86_64-linux-gnu` (`ubuntu-latest`), `aarch64-macos` (`macos-latest`) and
-`x86_64-windows-gnu` (`windows-latest`; the Windows ABI the release ships). The
+`x86_64-windows-msvc` (`windows-latest`; the Windows ABI the SDK release ships). The
 archive is the one a release builds, with the development version
 `X.Y.Z-dev+<commit12>` and `source.commit` set to the full commit:
 `metask-agentcore-0.18.1-dev+4e673974a1b2-x86_64-linux-gnu.tar.gz` and its

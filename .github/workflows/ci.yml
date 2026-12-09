@@ -1057,7 +1057,7 @@ jobs:
             target: x86_64-linux-gnu
           - os: Windows
             runner: windows-latest
-            target: x86_64-windows-gnu
+            target: x86_64-windows-msvc
     runs-on: ${{ needs.scope.outputs.sdk == 'false' && 'ubuntu-latest' || matrix.runner }}
     env:
       SDK: ${{ needs.scope.outputs.sdk }}

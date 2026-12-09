@@ -11,6 +11,9 @@ const SessionId = core.session_id.SessionId;
 
 pub const STATE_SCHEMA_REVISION: u32 = 1;
 pub const FULL_STATE_SCHEMA_REVISION: u32 = 2;
+const split_schema_revision: u32 = 3;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+
 pub const ConversationMode = enum { projected, full };
 /// Persisted compatibility marker for the current checkpoint envelope. This is
 /// intentionally independent from the public AgentCore API table revision.
@@ -125,7 +128,14 @@ pub const Descriptor = struct {
     catalog_generation: u64,
 };
 
+pub const SavedMessages = struct {
+    messages: MessagePrefix,
+    inactive_bytes: u64,
+    digest: [32]u8,
+};
+
 pub const Decoded = struct {
+    saved: ?SavedMessages = null,
     allocator: std.mem.Allocator,
     descriptor: Descriptor,
     model: []u8,
@@ -161,6 +171,7 @@ pub const Source = struct {
 };
 
 pub const ExportReport = struct {
+    generation: u64,
     total_bytes: u64,
     chunk_count: u64,
     digest: [DIGEST_BYTES]u8,
@@ -192,7 +203,23 @@ pub fn exportToSink(snapshot: Snapshot, limits: Limits, sink: Sink) Error!Export
     const measured = try measure(snapshot, limits);
     var header = encodeHeader(snapshot, measured);
     var writer = Writer.init(sink, limits, measured.total_bytes);
-    try writer.writeHashed(&header);
+    try writePrefix(&writer, &header, snapshot);
+    for (snapshotMessages(snapshot)) |item|
+        try writeMessage(&writer, item);
+    var digest: [DIGEST_BYTES]u8 = undefined;
+    writer.hasher.final(&digest);
+    try writer.writeDigest(&digest);
+    if (writer.written != measured.total_bytes) return error.Corrupt;
+    return .{
+        .generation = snapshot.checkpoint_generation,
+        .total_bytes = measured.total_bytes,
+        .chunk_count = writer.chunk_count,
+        .digest = digest,
+    };
+}
+
+fn writePrefix(writer: *Writer, header: *const [HEADER_BYTES]u8, snapshot: Snapshot) Error!void {
+    try writer.writeHashed(header);
     try writer.writeHashed(snapshot.model);
     if (snapshot.conversation.compact_summary) |summary|
         try writer.writeHashed(summary);
@@ -201,16 +228,38 @@ pub fn exportToSink(snapshot: Snapshot, limits: Limits, sink: Sink) Error!Export
     try writer.writeHashed(snapshot.authority.mcp);
     try writer.writeHashed(snapshot.prompt_profile);
     try writer.writeHashed(snapshot.goal);
-    for (snapshotMessages(snapshot)) |item|
-        try writeMessage(&writer, item);
-    var digest: [DIGEST_BYTES]u8 = undefined;
-    writer.hasher.final(&digest);
-    try writer.writeDigest(&digest);
-    if (writer.written != measured.total_bytes) return error.Corrupt;
+}
+
+pub const MessagePrefix = struct {
+    count: usize = 0,
+    bytes: u64 = 0,
+    hasher: Sha256 = Sha256.init(.{}),
+};
+
+pub const Increment = struct {
+    report: ExportReport,
+    messages: MessagePrefix,
+};
+
+pub fn exportIncrement(snapshot: Snapshot, limits: Limits, prefix_sink: Sink, message_sink: Sink, saved: MessagePrefix) Error!Increment {
+    try limits.validate();
+    const measured = try measureWithPrefix(snapshot, limits, saved);
+    var header = encodeHeader(snapshot, measured);
+    putInt(&header, 16, u32, split_schema_revision);
+    var writer = Writer.init(prefix_sink, limits, measured.total_bytes);
+    try writePrefix(&writer, &header, snapshot);
+    var metadata_hash = writer.hasher;
+    writer.hasher = saved.hasher;
+    writer.sink = message_sink;
+    writer.written += saved.bytes;
+    const messages = snapshotMessages(snapshot);
+    for (messages[saved.count..]) |item| try writeMessage(&writer, item);
+    if (writer.written != measured.total_bytes - DIGEST_BYTES) return error.Corrupt;
+    var message_hash = writer.hasher;
+    metadata_hash.update(&message_hash.finalResult());
     return .{
-        .total_bytes = measured.total_bytes,
-        .chunk_count = writer.chunk_count,
-        .digest = digest,
+        .messages = .{ .count = messages.len, .bytes = measured.message_bytes, .hasher = writer.hasher },
+        .report = .{ .generation = snapshot.checkpoint_generation, .total_bytes = measured.total_bytes, .chunk_count = writer.chunk_count, .digest = metadata_hash.finalResult() },
     };
 }
 
@@ -323,11 +372,16 @@ pub fn decodeFromSource(
     );
     errdefer allocator.free(goal);
 
+    const split = getInt(&header, 16, u32) == split_schema_revision;
+    var metadata_hash = reader.hasher;
+    if (split) reader.hasher = Sha256.init(.{});
     var conversation = Conversation.init(allocator);
     errdefer conversation.deinit();
     if (parsed.descriptor.conversation_mode == .projected) {
         if (summary) |bytes| try conversation.appendText(.assistant, bytes);
     }
+    const message_start = reader.position;
+    var inactive_bytes: u64 = 0;
     var message_index: u64 = 0;
     while (message_index < parsed.measurement.message_count) : (message_index += 1) {
         const item = try readMessage(
@@ -336,6 +390,7 @@ pub fn decodeFromSource(
             parsed.messages_end,
             limits,
         );
+        if (message_index + 1 == parsed.measurement.compact_boundary) inactive_bytes = reader.position - message_start;
         conversation.append(item) catch |err| switch (err) {
             error.OutOfMemory => {
                 item.deinit(allocator);
@@ -348,7 +403,12 @@ pub fn decodeFromSource(
         try conversation.restoreCompactState(@intCast(parsed.measurement.compact_boundary), summary);
 
     var expected_digest: [DIGEST_BYTES]u8 = undefined;
+    const message_hasher = reader.hasher;
     reader.hasher.final(&expected_digest);
+    if (split) {
+        metadata_hash.update(&expected_digest);
+        metadata_hash.final(&expected_digest);
+    }
     var actual_digest: [DIGEST_BYTES]u8 = undefined;
     try reader.readUnhashed(&actual_digest);
     if (!std.mem.eql(u8, &expected_digest, &actual_digest))
@@ -368,6 +428,11 @@ pub fn decodeFromSource(
     return .{
         .allocator = allocator,
         .descriptor = parsed.descriptor,
+        .saved = if (split) .{
+            .messages = .{ .count = conversation.len(), .bytes = parsed.measurement.message_bytes, .hasher = message_hasher },
+            .inactive_bytes = inactive_bytes,
+            .digest = actual_digest,
+        } else null,
         .model = model,
         .conversation = conversation,
         .skill_state = skill_state,
@@ -386,6 +451,10 @@ fn snapshotMessages(snapshot: Snapshot) []const message.Message {
 }
 
 fn measure(snapshot: Snapshot, limits: Limits) Error!Measurement {
+    return measureWithPrefix(snapshot, limits, .{});
+}
+
+fn measureWithPrefix(snapshot: Snapshot, limits: Limits, saved: MessagePrefix) Error!Measurement {
     if (snapshot.checkpoint_generation == 0 or snapshot.model.len == 0 or
         !std.unicode.utf8ValidateSlice(snapshot.model))
         return error.Corrupt;
@@ -411,8 +480,9 @@ fn measure(snapshot: Snapshot, limits: Limits) Error!Measurement {
     if (restored_message_count > limits.max_messages) return error.ResourceLimit;
     const compact_boundary: u64 = if (snapshot.conversation_mode == .full) snapshot.conversation.compact_boundary else 0;
     if (compact_boundary > message_count) return error.Corrupt;
-    var message_bytes: u64 = 0;
-    for (active_messages) |item|
+    if (saved.count > active_messages.len) return error.Corrupt;
+    var message_bytes = saved.bytes;
+    for (active_messages[saved.count..]) |item|
         message_bytes = try checkedAdd(message_bytes, try measureMessage(item, limits));
     if (message_bytes > limits.max_section_bytes) return error.ResourceLimit;
     var payload_bytes = try checkedAdd(model_bytes, summary_bytes);
@@ -593,7 +663,7 @@ fn parseHeader(header: *const [HEADER_BYTES]u8, limits: Limits) Error!ParsedHead
     if (!std.mem.eql(u8, header[0..magic.len], magic)) return error.Corrupt;
     const conversation_mode: ConversationMode = switch (getInt(header, 16, u32)) {
         STATE_SCHEMA_REVISION => .projected,
-        FULL_STATE_SCHEMA_REVISION => .full,
+        FULL_STATE_SCHEMA_REVISION, split_schema_revision => .full,
         else => return error.UnsupportedSchema,
     };
     const marker = getInt(header, 20, u32);
@@ -1711,4 +1781,98 @@ test "tag-7 块内的非法 UTF-8 → Corrupt(与 rev-16 解码器一致,不冒�
     const fixture = try revision16TagSevenFixture(allocator, "r\xff.pd");
     defer allocator.free(fixture);
     try std.testing.expectError(error.Corrupt, decodeFixture(allocator, fixture));
+}
+
+test "cleared user image drops durable checkpoint usage and roundtrips as text placeholder" {
+    const allocator = std.testing.allocator;
+    var conversation = Conversation.init(allocator);
+    defer conversation.deinit();
+    const img_data = "A" ** 8192;
+    try conversation.appendUserParts(&.{
+        .{ .text = "screenshot 1" },
+        .{ .image = .{ .media_type = "image/png", .data = img_data } },
+    });
+    try conversation.appendText(.assistant, "noted");
+    conversation.markDelivered(.{ .image_placeholder_ids = &.{} });
+    try conversation.appendUserParts(&.{
+        .{ .text = "screenshot 2" },
+        .{ .image = .{ .media_type = "image/png", .data = "B" ** 8192 } },
+    });
+
+    const limits = Limits{ .hard_bytes = 1024 * 1024 };
+    const snap = Snapshot{
+        .session_id = core.session_id.gen(),
+        .checkpoint_generation = 1,
+        .last_run_id = 1,
+        .last_compact_id = 0,
+        .terminal_kind = .run,
+        .terminal_id = 1,
+        .model = "claude-sonnet-4",
+        .conversation = &conversation,
+        .policy_generation = 1,
+        .catalog_generation = 1,
+        .authority = .{ .skill = "", .permission = "", .mcp = "" },
+    };
+    const before = try measureSnapshot(snap, limits);
+    const trimmed = core.result_projection.trimDeliveredImageBytes(&conversation, 8192 + 128);
+    try std.testing.expectEqual(@as(usize, 1), trimmed.reduction.cleared);
+    const after = try measureSnapshot(snap, limits);
+    try std.testing.expect(before.total_bytes - after.total_bytes > 7500);
+
+    var sink = TestSink{ .allocator = allocator };
+    defer sink.deinit();
+    _ = try exportToSink(snap, limits, .{ .ctx = &sink, .write_fn = TestSink.write });
+    var decoded = try decodeFixture(allocator, sink.bytes.items);
+    defer decoded.deinit();
+    try std.testing.expect(decoded.conversation.messages.items[0].blocks[1] == .text);
+    try std.testing.expectEqualStrings(
+        core.conversation.USER_IMAGE_CLEARED_STUB,
+        decoded.conversation.messages.items[0].blocks[1].text,
+    );
+    try std.testing.expect(decoded.conversation.messages.items[2].blocks[1] == .image);
+}
+
+test "incremental checkpoint exports the same suffix for short and long histories and verifies the retained prefix" {
+    const a = std.testing.allocator;
+    const limits: Limits = .{ .hard_bytes = 4 * 1024 * 1024 };
+    for ([_]usize{ 1, 1024 }) |history_count| {
+        var conversation = Conversation.init(a);
+        defer conversation.deinit();
+        for (0..history_count) |_| try conversation.appendText(.user, "prior message");
+        var snapshot: Snapshot = .{
+            .session_id = core.session_id.gen(),
+            .checkpoint_generation = 1,
+            .last_run_id = 0,
+            .last_compact_id = 0,
+            .terminal_id = 0,
+            .terminal_kind = .none,
+            .model = "incremental",
+            .conversation = &conversation,
+            .conversation_mode = .full,
+        };
+        var meta: TestSink = .{ .allocator = a };
+        defer meta.deinit();
+        var log: TestSink = .{ .allocator = a };
+        defer log.deinit();
+        const metadata_sink: Sink = .{ .ctx = &meta, .write_fn = TestSink.write };
+        const message_sink: Sink = .{ .ctx = &log, .write_fn = TestSink.write };
+        const base = try exportIncrement(snapshot, limits, metadata_sink, message_sink, .{});
+        const old_bytes = log.bytes.items.len;
+        snapshot.checkpoint_generation += 1;
+        try conversation.appendText(.user, "hello");
+        try conversation.appendText(.assistant, "world");
+        meta.bytes.clearRetainingCapacity();
+        const appended = try exportIncrement(snapshot, limits, metadata_sink, message_sink, base.messages);
+        try std.testing.expectEqual(@as(usize, 38), log.bytes.items.len - old_bytes);
+        try meta.bytes.appendSlice(a, log.bytes.items);
+        try meta.bytes.appendSlice(a, &appended.report.digest);
+        try std.testing.expectEqual(appended.report.total_bytes, meta.bytes.items.len);
+        var source: TestSource = .{ .bytes = meta.bytes.items, .step = 5 };
+        var decoded = try decodeFromSource(a, .{ .ctx = &source, .read_fn = TestSource.read }, limits);
+        defer decoded.deinit();
+        try std.testing.expectEqualDeep(conversation.messages.items, decoded.conversation.messages.items);
+        meta.bytes.items[meta.bytes.items.len - DIGEST_BYTES - log.bytes.items.len + 14] ^= 1;
+        source.offset = 0;
+        try std.testing.expectError(error.Corrupt, decodeFromSource(a, .{ .ctx = &source, .read_fn = TestSource.read }, limits));
+    }
 }

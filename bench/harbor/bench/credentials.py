@@ -34,7 +34,7 @@ CHECK_INTERVAL = 30
 # After a transient refresh failure (network, 5xx), wait this long before the
 # next attempt; the old token stays in use until it expires.
 RETRY_AFTER = 30
-EXPIRED_MESSAGE = "Metask 登录已失效，请重新登录（metacodes login）后再运行评测"
+EXPIRED_MESSAGE = "Metask 登录已失效，请重新登录（metacodes login --reauth）后再运行评测"
 UNREACHABLE_MESSAGE = "Metask 登录刷新失败且令牌已过期，请检查网络或重新登录后再运行评测"
 
 
@@ -189,10 +189,10 @@ def for_judge(spec, source):
     account = (source.account if isinstance(source, SessionCredential)
                else Account(spec.get("account_state_dir"), spec.get("account_gateway")))
     try:
-        secret = account.credential(model, any_endpoint=True)
+        secret = account.credential(model, endpoint="chat_completions")
     except ValueError as exc:
         raise ValueError(f"评委模型 {model} 不在当前 Metask 账号的模型目录中（{exc}）；"
-                         f"请在 workbench.json 的 judges.{spec.get('suite') or '<评测集>'}.model 换成可用模型") from None
+                         "请在工作台为该评测集选择可用的评委模型") from None
     if isinstance(source, SessionCredential) or (not account.session and secret == source.current()):
         return source, account.gateway
     return (SessionCredential(account) if account.session else StaticCredential(secret)), account.gateway

@@ -15,6 +15,12 @@ empty `### Migration`.
 
 ## Unreleased
 
+### Added
+
+- The negotiated Session Control table exposes `export_increment`. Hosts can
+  reuse the previously committed message bytes across saves and stream the
+  resulting full session into the existing restore API.
+
 ### Fixed
 
 - A Host path in the Windows verbatim form (`\\?\C:\work`,
