@@ -247,6 +247,7 @@ test "L2 SessionHost edit-and-rerun (issue #432): the Run sees messages before t
         try std.testing.expectEqual(@as(usize, 8), snapshot.messages);
     }
 
+    try hosted.session.read_state.record("read-in-dropped-turn", 1, 1);
     // Positions that cannot be rerun fail the Run by name and change nothing.
     const MessagePosition = cc.conversation.MessagePosition;
     try hosted.submit(.{ .text = "not a reply", .replaces = try MessagePosition.fromOrdinal(2) });
@@ -261,6 +262,8 @@ test "L2 SessionHost edit-and-rerun (issue #432): the Run sees messages before t
         defer snapshot.deinit(a);
         try std.testing.expectEqual(@as(usize, 8), snapshot.messages);
     }
+
+    try std.testing.expect(hosted.session.read_state.get("read-in-dropped-turn") != null);
 
     // Edit message 3 and rerun from it.
     try hosted.submit(.{ .text = "do not write anything", .trace_id = "edit", .replaces = try MessagePosition.fromOrdinal(3) });
@@ -282,6 +285,7 @@ test "L2 SessionHost edit-and-rerun (issue #432): the Run sees messages before t
         defer snapshot.deinit(a);
         try std.testing.expectEqual(@as(usize, 4), snapshot.messages);
     }
+    try std.testing.expect(hosted.session.read_state.get("read-in-dropped-turn") == null);
     // Context only: what the dropped turns did to the workspace stays.
     try std.testing.expect(try exists(workspace, "dropped.txt"));
 

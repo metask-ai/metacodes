@@ -347,6 +347,10 @@ EOF
 
 ### 7.1 换路径之后（任务 3.2）
 
+#1204 合入后，三个宿主都通过 AgentCore 的 ABI Session 运行。组件测试仍可用
+`apps/cli/tests/helpers/hosted_run.zig` 装配旧 App。下面记录的是任务 3.2 完成时的
+中间状态和当时的统计命令，可在该节所列历史版本上复核。
+
 TUI、web 和 daemon 不再直接调 `agent_loop.run`，而是经 `App.hosted`（`HostedSession`，
 `packages/session/src/core/hosted_session.zig`）运行。宿主交给它的是一份分组的运行参数
 `hosted_session.RunOptions`，由 `session_service.buildHostedOptions` 统一装配，web 和 daemon 用

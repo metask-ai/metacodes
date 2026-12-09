@@ -449,12 +449,10 @@ path unchanged.
 
 ## Session command surface (UI-neutral)
 
-All three interactive hosts (terminal REPL, `--web`, `serve`/`serve --sessions N`)
-share one input pipeline (`apps/cli/src/session_intent.zig` + `apps/cli/src/session_service.zig`):
-
-    raw input → session_intent.parse → InputIntent
-      → SessionService.dispatch (validate → mutate → optional RunPlan)
-      → host submits the run via session_service.buildRunOptions
+The terminal REPL, `--web` and `serve` parse input with
+`apps/cli/src/session_intent.zig`. Web and daemon dispatch commands through
+`web/session.zig` and submit runs through an AgentCore ABI session. The REPL
+uses the same session interface with its terminal input queue.
 
 - **Intent classes.** `!cmd` is the shell lane; `/verb …` resolves against the
   built-in verb table (`session_intent.BUILTIN_VERBS`, built-ins win over
@@ -473,10 +471,9 @@ share one input pipeline (`apps/cli/src/session_intent.zig` + `apps/cli/src/sess
   `/add-dir` takes an existing directory (a relative path is read from the
   session's working directory) and records its absolute path; a missing path
   or a file is refused with `FileNotFound` or `NotDir`.
-- **Run assembly.** `session_service.buildRunOptions` is the only place App
-  state is projected into `agent_loop.Options`; hosts add only host-specific
-  fields (UI requester, run-control observers, budgets).
-- Equivalence is locked by `apps/cli/tests/component/session_api_parity_test.zig`.
+- The web and daemon drivers collect prompts, macros and edits into a command
+  batch. A shell command flushes earlier inputs to the session before it runs.
+  Host configuration commands return a `CommandOutcome` for the journal.
 
 ### Edit and rerun
 
@@ -2353,10 +2350,7 @@ member Sessions carry a `SessionHostConfigV1.team`, delegation records a spawn
 request the Host fulfils, and the `team` table's `describe` and `poll` read the
 roster and take a teammate's reply. The CLI's `/goal` uses the same rules;
 `/goal run [n]` continues toward the goal for up to n turns and `/goal stop`
-ends that (`/loop on [n]` and `/loop off` still do the same). Every CLI entry
-point - REPL, web, daemon, forked Skills, headless - charges the App's goal
-through `session_service.buildRunOptions` and writes goal.json when it
-changes.
+ends that (`/loop on [n]` and `/loop off` still do the same). Interactive hosts use the session goal across runs.
 
 ## Errors and ownership
 

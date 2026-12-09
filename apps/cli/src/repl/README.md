@@ -7,7 +7,7 @@
 - `input.zig` / `multiline.zig` / `paste.zig` / `vim.zig` / `complete.zig` /
   `history.zig` — termios raw mode 行编辑、多行、粘贴检测、vim 键位、
   补全与历史。
-- `render.zig` / `progress.zig` / `transcript_viewer.zig`
+- `render.zig` / `transcript_viewer.zig`
   — Markdown/ANSI 渲染与状态显示。
 - `tui/` — 状态驱动 TUI(架构见
   [doc/TUI_STATE_ARCHITECTURE.md](../../../../doc/TUI_STATE_ARCHITECTURE.md);
