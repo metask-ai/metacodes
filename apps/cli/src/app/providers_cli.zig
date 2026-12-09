@@ -103,14 +103,10 @@ pub fn run(args: *std.process.Args.Iterator, gpa: std.mem.Allocator, io: std.Io,
         return 2;
     };
     while (args.next()) |arg| rest.append(arena, arena.dupe(u8, arg) catch return outOfMemory()) catch return outOfMemory();
-    if (std.mem.eql(u8, sub, "--help") or std.mem.eql(u8, sub, "-h") or std.mem.eql(u8, sub, "help")) {
+    if (asksForHelp(sub, rest.items)) {
         stdoutWrite(HELP);
         return 0;
     }
-    for (rest.items) |arg| if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-        stdoutWrite(HELP);
-        return 0;
-    };
     if (state_root.len == 0) {
         std.debug.print("error: no state root; pass --state-dir or set METACODES_HOME\n", .{});
         return 1;
@@ -131,6 +127,21 @@ pub fn run(args: *std.process.Args.Iterator, gpa: std.mem.Allocator, io: std.Io,
     }
     std.debug.print("error: unknown providers subcommand '{s}'\n{s}", .{ sub, USAGE });
     return 2;
+}
+
+pub fn printsOnlyHelp(args: []const []const u8) bool {
+    if (args.len == 0) return false;
+    return asksForHelp(args[0], args[1..]);
+}
+
+fn asksForHelp(sub: []const u8, rest: []const []const u8) bool {
+    if (isHelpFlag(sub) or std.mem.eql(u8, sub, "help")) return true;
+    for (rest) |arg| if (isHelpFlag(arg)) return true;
+    return false;
+}
+
+fn isHelpFlag(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h");
 }
 
 // ── what the kernel's provider table takes and answers ───────────────────────
@@ -1512,6 +1523,15 @@ test "protocol, auth and dialect arguments are checked before the kernel sees th
     try testing.expectEqualStrings("header:X-Relay-Token:Token ", authArgument(arena, .{ .scheme = "header", .header = "X-Relay-Token", .prefix = "Token " }));
     try testing.expectEqualStrings("header:x-api-key", authArgument(arena, .{ .scheme = "header", .header = "x-api-key" }));
     try testing.expectEqualStrings("bearer", authArgument(arena, .{ .scheme = "bearer" }));
+}
+
+test "providers help is known before the kernel starts, the way run answers it" {
+    try testing.expect(printsOnlyHelp(&.{"--help"}));
+    try testing.expect(printsOnlyHelp(&.{"help"}));
+    try testing.expect(printsOnlyHelp(&.{ "add", "relay", "--base-url", "https://relay.example", "-h" }));
+    try testing.expect(!printsOnlyHelp(&.{}));
+    try testing.expect(!printsOnlyHelp(&.{"list"}));
+    try testing.expect(!printsOnlyHelp(&.{ "remove", "help" }));
 }
 
 test "a pick reads numbers and ranges, each model once" {
