@@ -921,6 +921,12 @@ glm-5.3-flash:catalog 推出的可用输入 917,504,实测 ≈883K 就拒)。所
 时,两个前端都渲染成 recovery 而非压缩。
 
 模型可用 `ReadArtifact` 指定偏移量分段读取已保存的输出。
+读取失败时分四种情况告诉模型,只有 store 里确实没有才说没有:ID 不在 store 里(含本 session 还没存过
+任何结果、store 目录不存在)是 `ArtifactNotFound`;store 读不了(目录或条目拒绝访问、stat/读/seek
+失败、读的过程中条目被改)和 store 没过安全检查(路径或条目是 symlink、路径不是目录、权限对组或其他人
+开放、条目有硬链接)都报成存储故障并带原因,说明“是否存着未知”,前者可重试一次,后者不要重试;
+条目在但字节和 ID 的摘要对不上报成已损坏,不返回任何字节。带 `artifact_id` 的 `Grep` 报同样的存储
+故障。分类在 `tool_result_artifact.ReadFailure`(`doc/API.md` 有对照表)。
 
 **配额与可见性**:`MAX_SESSION_BYTES` 检查每次发布都做一次全目录扫描,**刻意保持精确**
 ——session root 由子 agent 与跨进程 swarm teammate 共享,缓存总量只能是下界,信它就会

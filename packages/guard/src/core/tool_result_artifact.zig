@@ -663,6 +663,61 @@ pub const Chunk = struct {
     }
 };
 
+pub const ReadError = error{
+    ArtifactRootUnavailable,
+    InvalidReadLimit,
+    InvalidArtifactId,
+    InvalidReadOffset,
+    ArtifactNotFound,
+    ArtifactDirectoryStatFailed,
+    ArtifactOpenFailed,
+    ArtifactStatFailed,
+    ArtifactSeekFailed,
+    ArtifactReadFailed,
+    ArtifactChangedDuringRead,
+    CloseOnExecFailed,
+    ArtifactPathSymlink,
+    ArtifactDirectoryUnsafe,
+    ArtifactUnsafeFile,
+    ArtifactHashMismatch,
+    ArtifactTooLarge,
+    OutOfMemory,
+};
+
+pub const ReadFailure = enum {
+    not_stored,
+    unreadable,
+    untrusted,
+    damaged,
+
+    pub fn of(err: ReadError) ?ReadFailure {
+        return switch (err) {
+            error.ArtifactRootUnavailable,
+            error.InvalidReadLimit,
+            error.InvalidArtifactId,
+            error.InvalidReadOffset,
+            error.OutOfMemory,
+            => null,
+            error.ArtifactNotFound => .not_stored,
+            error.ArtifactDirectoryStatFailed,
+            error.ArtifactOpenFailed,
+            error.ArtifactStatFailed,
+            error.ArtifactSeekFailed,
+            error.ArtifactReadFailed,
+            error.ArtifactChangedDuringRead,
+            error.CloseOnExecFailed,
+            => .unreadable,
+            error.ArtifactPathSymlink,
+            error.ArtifactDirectoryUnsafe,
+            error.ArtifactUnsafeFile,
+            => .untrusted,
+            error.ArtifactHashMismatch,
+            error.ArtifactTooLarge,
+            => .damaged,
+        };
+    }
+};
+
 pub const FileSnapshot = struct {
     sha256: [ID_HEX_BYTES]u8,
     bytes: u64,
@@ -1216,18 +1271,17 @@ pub fn resolveSearchPath(
     allocator: std.mem.Allocator,
     session_root: []const u8,
     artifact_id: []const u8,
-) ![]u8 {
+) ReadError![]u8 {
     if (session_root.len == 0) return error.ArtifactRootUnavailable;
     const digest = parseArtifactId(artifact_id) orelse return error.InvalidArtifactId;
     const directory = try artifactDirectory(allocator, session_root);
     defer allocator.free(directory);
-    try validateSecureDirectory(allocator, session_root, directory);
+    if (try inspectSecureDirectory(allocator, session_root, directory) == .absent) return error.ArtifactNotFound;
     const path = try artifactPath(allocator, directory, digest);
     errdefer allocator.free(path);
     const path_z = try allocator.dupeZ(u8, path);
     defer allocator.free(path_z);
-    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
-    if (fd < 0) return error.ArtifactNotFound;
+    const fd = try openStoredBlob(path_z.ptr);
     defer _ = pfs.close(fd);
     const info = pfs.fileInfo(fd) catch return error.ArtifactStatFailed;
     if (!safeArtifactInfo(info)) return error.ArtifactUnsafeFile;
@@ -1240,19 +1294,18 @@ pub fn readChunk(
     artifact_id: []const u8,
     offset: u64,
     limit: usize,
-) !Chunk {
+) ReadError!Chunk {
     if (session_root.len == 0) return error.ArtifactRootUnavailable;
     if (limit == 0 or limit > MAX_READ_BYTES) return error.InvalidReadLimit;
     const digest = parseArtifactId(artifact_id) orelse return error.InvalidArtifactId;
     const directory = try artifactDirectory(allocator, session_root);
     defer allocator.free(directory);
-    try validateSecureDirectory(allocator, session_root, directory);
+    if (try inspectSecureDirectory(allocator, session_root, directory) == .absent) return error.ArtifactNotFound;
     const path = try artifactPath(allocator, directory, digest);
     defer allocator.free(path);
     const path_z = try allocator.dupeZ(u8, path);
     defer allocator.free(path_z);
-    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
-    if (fd < 0) return error.ArtifactNotFound;
+    const fd = try openStoredBlob(path_z.ptr);
     defer _ = pfs.close(fd);
     try pfs.makeCloseOnExec(fd);
     const before = pfs.fileInfo(fd) catch return error.ArtifactStatFailed;
@@ -1334,7 +1387,16 @@ fn artifactPath(allocator: std.mem.Allocator, directory: []const u8, digest: [ID
 fn ensureSecureDirectory(allocator: std.mem.Allocator, root: []const u8, directory: []const u8) !void {
     try rejectSymlink(allocator, root);
     try util_fs.mkdirParents(directory);
-    try validateSecureDirectory(allocator, root, directory);
+    if (try inspectSecureDirectory(allocator, root, directory) == .absent) return error.ArtifactDirectoryStatFailed;
+}
+
+fn openStoredBlob(path: [*:0]const u8) error{ ArtifactNotFound, ArtifactUnsafeFile, ArtifactOpenFailed }!pfs.Fd {
+    pfs.setErrno(.SUCCESS);
+    const fd = pfs.open(path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    if (fd >= 0) return fd;
+    if (pfs.lastErrnoIs(.NOENT)) return error.ArtifactNotFound;
+    if (pfs.lastErrnoIs(.LOOP)) return error.ArtifactUnsafeFile;
+    return error.ArtifactOpenFailed;
 }
 
 fn ensureSecureSpoolDirectory(allocator: std.mem.Allocator, root: []const u8, directory: []const u8) !void {
@@ -1352,17 +1414,38 @@ fn ensureSecureSpoolDirectory(allocator: std.mem.Allocator, root: []const u8, di
     }
 }
 
-fn validateSecureDirectory(allocator: std.mem.Allocator, root: []const u8, directory: []const u8) !void {
-    try rejectSymlink(allocator, root);
+const StoreDirectory = enum { present, absent };
+
+const InspectError = error{ ArtifactPathSymlink, ArtifactDirectoryStatFailed, ArtifactDirectoryUnsafe, OutOfMemory };
+
+fn inspectSecureDirectory(allocator: std.mem.Allocator, root: []const u8, directory: []const u8) InspectError!StoreDirectory {
+    if (builtin.os.tag == .windows) {
+        try rejectSymlink(allocator, root);
+    } else {
+        if (try storeDirectory(allocator, root) == .absent) return .absent;
+        try requireTrustedDirectory(allocator, root);
+    }
     const tool_results = try std.fmt.allocPrint(allocator, "{s}/tool-results", .{root});
     defer allocator.free(tool_results);
-    try rejectSymlink(allocator, tool_results);
-    try rejectSymlink(allocator, directory);
-    if (builtin.os.tag != .windows) {
-        try requireTrustedDirectory(allocator, root);
-        try requirePrivateDirectory(allocator, tool_results);
-        try requirePrivateDirectory(allocator, directory);
+    for ([_][]const u8{ tool_results, directory }) |path| {
+        if (try storeDirectory(allocator, path) == .absent) return .absent;
+        if (builtin.os.tag != .windows) try requirePrivateDirectory(allocator, path);
     }
+    return .present;
+}
+
+fn storeDirectory(allocator: std.mem.Allocator, path: []const u8) InspectError!StoreDirectory {
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+    const info = pfs.statNoFollow(path_z.ptr) catch |err| switch (err) {
+        error.NotFound => return .absent,
+        error.Unavailable => return error.ArtifactDirectoryStatFailed,
+    };
+    return switch (info.kind) {
+        .directory => .present,
+        .symlink => error.ArtifactPathSymlink,
+        .regular, .other => error.ArtifactDirectoryUnsafe,
+    };
 }
 
 fn requireTrustedDirectory(allocator: std.mem.Allocator, path: []const u8) !void {
@@ -2034,6 +2117,83 @@ test "artifact reader rejects unsafe roots and invalid ranges" {
     if (std.c.symlink(root_z.ptr, link_root.ptr) != 0) return error.SkipZigTest;
     defer pfs.unlinkPath(link_root.ptr) catch {};
     try std.testing.expectError(error.ArtifactPathSymlink, readChunk(allocator, link_root, receipt.id(), 0, 1));
+}
+
+test "artifact reader reports not stored only when the store or the entry is absent" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const unknown = ID_PREFIX ++ "a" ** ID_HEX_BYTES;
+
+    const absent_root = try std.fmt.allocPrint(allocator, "{s}/session-not-created", .{root});
+    defer allocator.free(absent_root);
+    try std.testing.expectError(error.ArtifactNotFound, readChunk(allocator, absent_root, unknown, 0, 1));
+    try std.testing.expectError(error.ArtifactNotFound, resolveSearchPath(allocator, absent_root, unknown));
+    try std.testing.expectError(error.ArtifactNotFound, readChunk(allocator, root, unknown, 0, 1));
+    try std.testing.expectError(error.ArtifactNotFound, resolveSearchPath(allocator, root, unknown));
+
+    const receipt = try persist(allocator, root, "stored");
+    try std.testing.expectError(error.ArtifactNotFound, readChunk(allocator, root, unknown, 0, 1));
+    try std.testing.expectError(error.ArtifactNotFound, resolveSearchPath(allocator, root, unknown));
+    try std.testing.expectEqual(ReadFailure.not_stored, ReadFailure.of(error.ArtifactNotFound).?);
+
+    if (builtin.os.tag == .windows or @import("platform").paths.uid() == 0) return;
+    const directory = try artifactDirectory(allocator, root);
+    defer allocator.free(directory);
+    const directory_z = try allocator.dupeZ(u8, directory);
+    defer allocator.free(directory_z);
+    {
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(directory_z.ptr, 0o000));
+        defer _ = pfs.chmod(directory_z.ptr, 0o700);
+        try std.testing.expectError(error.ArtifactOpenFailed, readChunk(allocator, root, receipt.id(), 0, 1));
+        try std.testing.expectError(error.ArtifactOpenFailed, readChunk(allocator, root, unknown, 0, 1));
+        try std.testing.expectError(error.ArtifactOpenFailed, resolveSearchPath(allocator, root, receipt.id()));
+    }
+    const tool_results = try std.fmt.allocPrintSentinel(allocator, "{s}/tool-results", .{root}, 0);
+    defer allocator.free(tool_results);
+    {
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(tool_results.ptr, 0o000));
+        defer _ = pfs.chmod(tool_results.ptr, 0o700);
+        try std.testing.expectError(error.ArtifactDirectoryStatFailed, readChunk(allocator, root, unknown, 0, 1));
+        try std.testing.expectError(error.ArtifactDirectoryStatFailed, resolveSearchPath(allocator, root, unknown));
+    }
+    try std.testing.expectEqual(ReadFailure.unreadable, ReadFailure.of(error.ArtifactOpenFailed).?);
+    try std.testing.expectEqual(ReadFailure.unreadable, ReadFailure.of(error.ArtifactDirectoryStatFailed).?);
+
+    var chunk = try readChunk(allocator, root, receipt.id(), 0, 6);
+    defer chunk.deinit();
+    try std.testing.expectEqualStrings("stored", chunk.bytes);
+}
+
+test "artifact reader refuses a symlinked entry and a store path that is not a directory" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const receipt = try persist(allocator, root, "stored");
+
+    if (builtin.os.tag != .windows) {
+        var blob_buffer: [128]u8 = undefined;
+        const blob = try std.fmt.bufPrint(&blob_buffer, "tool-results/sha256/{s}.blob", .{receipt.sha256[0..]});
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "decoy", .data = "stored" });
+        try tmp.dir.deleteFile(std.testing.io, blob);
+        const decoy = try std.fmt.allocPrint(allocator, "{s}/decoy", .{root});
+        defer allocator.free(decoy);
+        try tmp.dir.symLink(std.testing.io, decoy, blob, .{});
+        try std.testing.expectError(error.ArtifactUnsafeFile, readChunk(allocator, root, receipt.id(), 0, 1));
+        try std.testing.expectError(error.ArtifactUnsafeFile, resolveSearchPath(allocator, root, receipt.id()));
+    }
+    try std.testing.expectEqual(ReadFailure.untrusted, ReadFailure.of(error.ArtifactUnsafeFile).?);
+
+    try tmp.dir.deleteTree(std.testing.io, "tool-results");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "tool-results", .data = "not a directory" });
+    try std.testing.expectError(error.ArtifactDirectoryUnsafe, readChunk(allocator, root, receipt.id(), 0, 1));
+    try std.testing.expectError(error.ArtifactDirectoryUnsafe, resolveSearchPath(allocator, root, receipt.id()));
+    try std.testing.expectEqual(ReadFailure.untrusted, ReadFailure.of(error.ArtifactDirectoryUnsafe).?);
+    try std.testing.expectEqual(ReadFailure.damaged, ReadFailure.of(error.ArtifactHashMismatch).?);
 }
 
 test "unfinished spool rollback removes private bytes before publication" {

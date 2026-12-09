@@ -2200,6 +2200,13 @@ metacodes-core.tool_result_artifact.Chunk.total_bytes: u64
 metacodes-core.tool_result_artifact.Chunk.next_offset: ?u64
 metacodes-core.tool_result_artifact.Chunk.allocator: std.mem.Allocator
 metacodes-core.tool_result_artifact.Chunk.deinit: fn deinit(self: *Chunk) void
+metacodes-core.tool_result_artifact.ReadError: const = error{ ArtifactRootUnavailable, InvalidReadLimit, InvalidArtifactId, InvalidReadOffset, ArtifactNotFound, ArtifactDirectoryStatFailed, ArtifactOpenFailed, ArtifactStatFailed, ArtifactSeekFailed, ArtifactReadFailed, ArtifactChangedDuringRead, CloseOnExecFailed, ArtifactPathSymlink, ArtifactDirectoryUnsafe, ArtifactUnsafeFile, ArtifactHashMismatch, ArtifactTooLarge, OutOfMemory, }
+metacodes-core.tool_result_artifact.ReadFailure: enum
+metacodes-core.tool_result_artifact.ReadFailure.not_stored
+metacodes-core.tool_result_artifact.ReadFailure.unreadable
+metacodes-core.tool_result_artifact.ReadFailure.untrusted
+metacodes-core.tool_result_artifact.ReadFailure.damaged
+metacodes-core.tool_result_artifact.ReadFailure.of: fn of(err: ReadError) ?ReadFailure
 metacodes-core.tool_result_artifact.FileSnapshot: struct
 metacodes-core.tool_result_artifact.FileSnapshot.sha256: [ID_HEX_BYTES]u8
 metacodes-core.tool_result_artifact.FileSnapshot.bytes: u64
@@ -2215,8 +2222,8 @@ metacodes-core.tool_result_artifact.SessionUsage.used_bytes: u64
 metacodes-core.tool_result_artifact.SessionUsage.limit_bytes: u64
 metacodes-core.tool_result_artifact.SessionUsage.observed: bool
 metacodes-core.tool_result_artifact.sessionUsage: fn sessionUsage(session_root: []const u8) SessionUsage
-metacodes-core.tool_result_artifact.resolveSearchPath: fn resolveSearchPath( allocator: std.mem.Allocator, session_root: []const u8, artifact_id: []const u8, ) ![]u8
-metacodes-core.tool_result_artifact.readChunk: fn readChunk( allocator: std.mem.Allocator, session_root: []const u8, artifact_id: []const u8, offset: u64, limit: usize, ) !Chunk
+metacodes-core.tool_result_artifact.resolveSearchPath: fn resolveSearchPath( allocator: std.mem.Allocator, session_root: []const u8, artifact_id: []const u8, ) ReadError![]u8
+metacodes-core.tool_result_artifact.readChunk: fn readChunk( allocator: std.mem.Allocator, session_root: []const u8, artifact_id: []const u8, offset: u64, limit: usize, ) ReadError!Chunk
 metacodes-core.tool_result_artifact.sha256Hex: fn sha256Hex(bytes: []const u8) [ID_HEX_BYTES]u8
 metacodes-core.tool_result: file
 metacodes-core.tool_result.PROJECTION_SCHEMA: const = "metacodes.tool-result-projection.v1"
@@ -10224,6 +10231,7 @@ metacodes-core.read_artifact.Request.offset: u64
 metacodes-core.read_artifact.Request.deinit: fn deinit(self: Request, allocator: std.mem.Allocator) void
 metacodes-core.read_artifact.describeRequest: fn describeRequest(allocator: std.mem.Allocator, args: []const u8) !Request
 metacodes-core.read_artifact.execute: fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8
+metacodes-core.read_artifact.explainStoreFailure: fn explainStoreFailure(ctx: *const ToolContext, artifact_id: []const u8, err: artifact.ReadError) bool
 metacodes-core.tools_bash_output: file
 metacodes-core.tools_bash_output.ENVELOPE_OVERHEAD_BYTES: const result_budget.Encoded = .of(512)
 metacodes-core.tools_bash_output.MAX_MAX_BYTES: const usize = 256 * 1024
