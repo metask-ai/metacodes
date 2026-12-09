@@ -276,6 +276,11 @@ tui_targets() {
   esac
 }
 
+plain_stage_dir() {
+  [ ! -L "$1/zig-out" ] && [ ! -L "$2" ] && mkdir -p "$2" 2>/dev/null &&
+    [ "$(cd "$2" && pwd -P)" = "$(cd "$1" && pwd -P)/zig-out/${2##*/}" ]
+}
+
 # Build a release unit from a checkout, the way release.yml does: kernels
 # first, their digests pinned into the executable, the Rust interface against
 # the AgentCore bundle when cargo is there and builds it, then release:verify.
@@ -299,20 +304,26 @@ build_from_source() { # <checkout> <unit-dir> <target>
   tui="$2-tui"
   want_tui=0
   if [ -f "$1/apps/cli/tui-rs/scripts/release-build.sh" ]; then
-    if command -v cargo >/dev/null 2>&1; then
+    if ! command -v cargo >/dev/null 2>&1; then
+      note "cargo is not on PATH, so this install comes without the Rust interface and uses the built-in one; install Rust (https://rustup.rs) and rerun to add it"
+    elif plain_stage_dir "$1" "$tui"; then
       want_tui=1
     else
-      note "cargo is not on PATH, so this install comes without the Rust interface and uses the built-in one; install Rust (https://rustup.rs) and rerun to add it"
+      note "$tui is not a plain directory of this checkout (it, or the zig-out above it, is a symlink or a file), so the Rust interface is not built and this install uses the built-in one; make it a plain directory and rerun to add it"
     fi
   fi
   build_step "building the Lean kernels" "$1" zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "$2"
   pins=$(cd "$1" && python3 scripts/kernel_pins.py "$2" </dev/null)
   build_sdk=0
   if [ -z "$sdk" ] && [ "$want_sdk" = 1 ]; then build_sdk=1; fi
+  sdk_stage="$work/sdk-stage"
+  if [ "$want_tui" = 1 ]; then
+    sdk_stage="$tui/sdk"
+    rm -rf "$sdk_stage"
+  fi
   if [ "$want_tui" = 1 ] || [ "$build_sdk" = 1 ]; then
-    rm -rf "$tui/sdk"
     mkdir -p "$work/sdk-dist"
-    build_step "building the AgentCore SDK" "$1" zig build agentcore:archive -Dtarget="$3" -Doptimize=ReleaseSafe --prefix "$tui/sdk" -Dagentcore-archive-dir="$work/sdk-dist"
+    build_step "building the AgentCore SDK" "$1" zig build agentcore:archive -Dtarget="$3" -Doptimize=ReleaseSafe --prefix "$sdk_stage" -Dagentcore-archive-dir="$work/sdk-dist"
   fi
   if [ "$build_sdk" = 1 ]; then
     for candidate in "$work"/sdk-dist/metask-agentcore-*-"$3".tar.gz; do
@@ -322,10 +333,10 @@ build_from_source() { # <checkout> <unit-dir> <target>
   fi
   if [ "$want_tui" = 1 ]; then
     bundle=""
-    for candidate in "$tui"/sdk/agentcore/*/; do
+    for candidate in "$sdk_stage"/agentcore/*/; do
       [ -d "$candidate" ] && bundle=${candidate%/}
     done
-    [ -n "$bundle" ] || die "agentcore:archive staged no AgentCore bundle under $tui/sdk/agentcore"
+    [ -n "$bundle" ] || die "agentcore:archive staged no AgentCore bundle under $sdk_stage/agentcore"
     targets=$(tui_targets "$3")
     if run_step "building the Rust interface" "$1" env METACODES_TUI_WORK="$tui/work" sh apps/cli/tui-rs/scripts/release-build.sh "${targets% *}" "${targets#* }" "$bundle" "$tui"; then
       set -- "$@" "-Dtui-bin=$tui/metacodes-tui" "-Dtui-notices=$tui/metacodes-tui-NOTICES.md"

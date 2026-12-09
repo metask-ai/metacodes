@@ -141,7 +141,7 @@ class InstallShTest(unittest.TestCase):
             (directory / name).chmod(0o755)
         return directory
 
-    def install(self, unit, prefix, *options, shell="/bin/sh", host=None, env=None):
+    def install(self, unit, prefix, *options, shell="/bin/sh", host=None, env=None, sdk=False):
         """Runs install.sh; returns (exit code, stderr, the unit's install
         arguments or None when the unit was not asked to install). A `unit` of
         None installs a published release (`options` name the mirror); `host`
@@ -151,7 +151,7 @@ class InstallShTest(unittest.TestCase):
             argv_file.unlink()
         path = os.environ.get("PATH", os.defpath)
         completed = subprocess.run(
-            [shell, str(INSTALL_SH), "--no-link", "--no-sdk", "--prefix", str(prefix), *options, *([str(unit)] if unit else [])],
+            [shell, str(INSTALL_SH), "--no-link", *([] if sdk else ["--no-sdk"]), "--prefix", str(prefix), *options, *([str(unit)] if unit else [])],
             # A user locale whose collation is not ASCII order: the order must
             # not depend on it.
             env={
@@ -386,14 +386,21 @@ class InstallShTest(unittest.TestCase):
         tools = Path(tempfile.mkdtemp(dir=self.tmp, prefix="tools-"))
         (tools / "zig").write_text(
             "#!/bin/sh\n"
-            'step=$2; prefix=""; tui_bin=""\n'
+            'step=$2; prefix=""; tui_bin=""; archives=""; target=""\n'
             'printf \'%s\\n\' "$@" > "$STUB_RECORD/zig-$step"\n'
-            'for arg in "$@"; do case "$arg" in -Dtui-bin=*) tui_bin=${arg#-Dtui-bin=} ;; esac; done\n'
+            'for arg in "$@"; do case "$arg" in\n'
+            '  -Dtui-bin=*) tui_bin=${arg#-Dtui-bin=} ;;\n'
+            '  -Dagentcore-archive-dir=*) archives=${arg#-Dagentcore-archive-dir=} ;;\n'
+            '  -Dtarget=*) target=${arg#-Dtarget=} ;;\n'
+            'esac; done\n'
             'while [ $# -gt 0 ]; do if [ "$1" = --prefix ]; then prefix=$2; fi; shift; done\n'
             'i=1; while [ $i -le 100 ]; do echo "$step output line $i"; i=$((i + 1)); done\n'
             'echo "$step diagnostic" >&2\n'
             '[ "$step" != "$STUB_FAIL_STEP" ] || exit 7\n'
-            'if [ "$step" = agentcore:archive ]; then mkdir -p "$prefix/agentcore/fixture-bundle"; fi\n'
+            'if [ "$step" = agentcore:archive ]; then\n'
+            '  mkdir -p "$prefix/agentcore/fixture-bundle/sdk" && : > "$prefix/agentcore/fixture-bundle/sdk/manifest.json"\n'
+            '  tar -czf "$archives/metask-agentcore-0.9.0-$target.tar.gz" -C "$prefix/agentcore/fixture-bundle" sdk\n'
+            'fi\n'
             'if [ "$step" = release:verify ]; then mkdir -p "$prefix" && cp -R "$STUB_UNIT/." "$prefix"; fi\n'
             'if [ "$step" = release:verify ] && [ -n "$tui_bin" ]; then cp "$tui_bin" "$prefix/bin/metacodes-tui"; fi\n',
             encoding="utf-8",
@@ -430,7 +437,9 @@ class InstallShTest(unittest.TestCase):
         code, err, argv, checkout, _ = self.dev_build(*options, fail_step=fail_step, shell=shell, verbose_unit=verbose_unit)
         return code, err, argv, checkout / "zig-out" / "dev-unit.log"
 
-    def dev_build(self, *options, tui=False, cargo=False, host=None, fail_step="", shell="/bin/sh", verbose_unit=True, fixture=None):
+    def dev_build(
+        self, *options, tui=False, cargo=False, host=None, fail_step="", shell="/bin/sh", verbose_unit=True, fixture=None, sdk=False
+    ):
         checkout, tools = fixture or self.checkout(tui=tui, cargo=cargo)
         if host:
             self.host(*host, directory=tools)
@@ -440,7 +449,7 @@ class InstallShTest(unittest.TestCase):
         if tui and not cargo:
             env["PATH"] = f"{tools}{os.pathsep}{self.path_without('cargo')}"
         code, err, argv = self.install(
-            None, self.tmp / "opt" / "dev", "--source", str(checkout), *options, shell=shell, host=tools, env=env,
+            None, self.tmp / "opt" / "dev", "--source", str(checkout), *options, shell=shell, host=tools, env=env, sdk=sdk,
         )
         recorded = {entry.name: entry.read_text(encoding="utf-8").splitlines() for entry in record.iterdir()}
         return code, err, argv, checkout, recorded
@@ -602,6 +611,85 @@ class InstallShTest(unittest.TestCase):
         self.assertFalse((checkout / "zig-out" / "dev-unit.log").exists())
         self.assertFalse([arg for arg in recorded["zig-release:verify"] if arg.startswith("-Dtui-")])
         self.assertIn("--checkout", argv)
+
+    def staged_elsewhere(self, shape, cargo=True):
+        checkout, tools = self.checkout(tui=True, cargo=cargo)
+        outside = Path(tempfile.mkdtemp(dir=self.tmp, prefix="outside-"))
+        stage = checkout / "zig-out" / "dev-unit-tui"
+        if shape == "zig-out is a symlink":
+            (checkout / "zig-out").symlink_to(outside, target_is_directory=True)
+            keep = outside / "dev-unit-tui" / "sdk" / "keep"
+        elif shape == "the stage is a symlink":
+            (checkout / "zig-out").mkdir()
+            stage.symlink_to(outside, target_is_directory=True)
+            keep = outside / "sdk" / "keep"
+        else:
+            (checkout / "zig-out").mkdir()
+            stage.write_text("kept\n", encoding="utf-8")
+            keep = stage
+        if keep != stage:
+            keep.parent.mkdir(parents=True)
+            keep.write_text("kept\n", encoding="utf-8")
+        return (checkout, tools), outside, stage, keep
+
+    def test_a_rust_stage_that_is_not_a_directory_of_the_checkout_is_left_alone(self):
+        for shape in ("the stage is a symlink", "zig-out is a symlink", "the stage is a file"):
+            with self.subTest(shape=shape):
+                fixture, outside, stage, keep = self.staged_elsewhere(shape)
+                code, err, argv, _, recorded = self.dev_build(tui=True, cargo=True, fixture=fixture)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(keep.read_text(encoding="utf-8"), "kept\n")
+                self.assertEqual(
+                    [line for line in err.splitlines() if "Rust interface" in line],
+                    [
+                        f"install.sh: {stage} is not a plain directory of this checkout (it, or the zig-out above it, "
+                        "is a symlink or a file), so the Rust interface is not built and this install uses the "
+                        "built-in one; make it a plain directory and rerun to add it"
+                    ],
+                )
+                self.assertNotIn("release-build", recorded)
+                self.assertNotIn("cargo", recorded)
+                self.assertNotIn("zig-agentcore:archive", recorded)
+                self.assertFalse([arg for arg in recorded["zig-release:verify"] if arg.startswith("-Dtui-")])
+                self.assertIn("--checkout", argv)
+                if shape == "the stage is a symlink":
+                    self.assertEqual(sorted(str(path.relative_to(outside)) for path in outside.rglob("*")), ["sdk", "sdk/keep"])
+
+    def test_an_sdk_build_never_clears_a_rust_stage_outside_the_checkout(self):
+        for cargo in (False, True):
+            with self.subTest(cargo=cargo):
+                fixture, outside, stage, keep = self.staged_elsewhere("the stage is a symlink", cargo=cargo)
+                code, err, argv, _, recorded = self.dev_build(tui=True, cargo=cargo, fixture=fixture, sdk=True)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(keep.read_text(encoding="utf-8"), "kept\n")
+                self.assertEqual(sorted(str(path.relative_to(outside)) for path in outside.rglob("*")), ["sdk", "sdk/keep"])
+                archive = recorded["zig-agentcore:archive"]
+                self.assertFalse(archive[archive.index("--prefix") + 1].startswith(str(stage)))
+                self.assertIn("--sdk", argv)
+                self.assertNotIn("release-build", recorded)
+
+    def test_a_dev_build_clears_the_bundle_an_earlier_build_staged(self):
+        fixture = self.checkout(tui=True, cargo=True)
+        stage = fixture[0] / "zig-out" / "dev-unit-tui"
+        stale = stage / "sdk" / "agentcore" / "zz-earlier-bundle"
+        stale.mkdir(parents=True)
+        code, err, _, _, recorded = self.dev_build(tui=True, cargo=True, fixture=fixture)
+        self.assertEqual(code, 0, err)
+        self.assertFalse(stale.exists())
+        self.assertEqual(recorded["release-build"][2], str(stage / "sdk" / "agentcore" / "fixture-bundle"))
+
+    def test_a_bundle_directory_that_is_a_symlink_is_replaced_and_not_followed(self):
+        fixture = self.checkout(tui=True, cargo=True)
+        stage = fixture[0] / "zig-out" / "dev-unit-tui"
+        outside = Path(tempfile.mkdtemp(dir=self.tmp, prefix="outside-"))
+        (outside / "keep").write_text("kept\n", encoding="utf-8")
+        stage.mkdir(parents=True)
+        (stage / "sdk").symlink_to(outside, target_is_directory=True)
+        code, err, _, _, recorded = self.dev_build(tui=True, cargo=True, fixture=fixture)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(sorted(path.name for path in outside.iterdir()), ["keep"])
+        self.assertFalse((stage / "sdk").is_symlink())
+        self.assertEqual(recorded["release-build"][2], str(stage / "sdk" / "agentcore" / "fixture-bundle"))
 
     def test_the_rust_interface_is_built_for_the_targets_release_yml_builds_it_for(self):
         import yaml

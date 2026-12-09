@@ -248,8 +248,14 @@ existing authenticated home state directory.
   names the build log, the failed build's output stays in that log, the
   rest of the unit is installed and the exit code is 0. Rerunning
   `install.sh --dev` once the build works, or the next `metacodes update`
-  that rebuilds the checkout, adds the interface. Every other step that
-  fails stops the install. The build prints one line a step and writes its
+  that rebuilds the checkout, adds the interface. The script clears the
+  bundle an earlier build staged under `zig-out/dev-unit-tui`, so it builds
+  the interface only when that path and the `zig-out` above it are plain
+  directories of the checkout; when either is a symlink or a file it
+  deletes and writes nothing there, says so in one line and installs
+  without the interface, and an SDK it still has to build is staged in the
+  run's temporary directory. Every other step that fails stops the
+  install. The build prints one line a step and writes its
   output to `<checkout>/zig-out/dev-unit.log`; such a step prints the last 40 lines
   of that log and its path, and `install.sh` exits with the step's exit code.
   `--verbose` sends the whole build output to the terminal instead, and
