@@ -244,9 +244,13 @@ existing authenticated home state directory.
   `-Dtui-bin` and `-Dtui-notices`, so the unit carries `bin/metacodes-tui`
   as a published one does. Without `cargo` the script says in one line that
   this install comes without the Rust interface and uses the built-in one,
-  and installs the rest; a Rust build that fails stops the install like any
-  other step. The build prints one line a step and writes its output to
-  `<checkout>/zig-out/dev-unit.log`; a failed step prints the last 40 lines
+  and installs the rest. A Rust build that fails does the same: one line
+  names the build log, the failed build's output stays in that log, the
+  rest of the unit is installed and the exit code is 0. Rerunning
+  `install.sh --dev` once the build works, or the next `metacodes update`
+  that rebuilds the checkout, adds the interface. Every other step that
+  fails stops the install. The build prints one line a step and writes its
+  output to `<checkout>/zig-out/dev-unit.log`; such a step prints the last 40 lines
   of that log and its path, and `install.sh` exits with the step's exit code.
   `--verbose` sends the whole build output to the terminal instead, and
   passes `--verbose` on to a unit whose `install --help` names it

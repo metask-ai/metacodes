@@ -244,19 +244,25 @@ download_asset() {
   echo "$work/$3"
 }
 
-build_step() {
+run_step() {
   what=$1; dir=$2; shift 2
   note "$what..."
-  if [ "$verbose" = 1 ]; then
-    (cd "$dir" && "$@") </dev/null >&2
-    return
-  fi
   step_status=0
-  (cd "$dir" && "$@") </dev/null >>"$build_log" 2>&1 || step_status=$?
-  [ "$step_status" = 0 ] && return
-  echo "install.sh: $what failed (exit $step_status); the last 40 lines of $build_log:" >&2
-  tail -n 40 "$build_log" >&2
-  note "the full build log is $build_log"
+  if [ "$verbose" = 1 ]; then
+    (cd "$dir" && "$@") </dev/null >&2 || step_status=$?
+  else
+    (cd "$dir" && "$@") </dev/null >>"$build_log" 2>&1 || step_status=$?
+  fi
+  return "$step_status"
+}
+
+build_step() {
+  run_step "$@" && return
+  if [ "$verbose" = 0 ]; then
+    echo "install.sh: $what failed (exit $step_status); the last 40 lines of $build_log:" >&2
+    tail -n 40 "$build_log" >&2
+    note "the full build log is $build_log"
+  fi
   exit "$step_status"
 }
 
@@ -272,7 +278,7 @@ tui_targets() {
 
 # Build a release unit from a checkout, the way release.yml does: kernels
 # first, their digests pinned into the executable, the Rust interface against
-# the AgentCore bundle when cargo is there, then release:verify.
+# the AgentCore bundle when cargo is there and builds it, then release:verify.
 build_from_source() { # <checkout> <unit-dir> <target>
   command -v zig >/dev/null 2>&1 || die "--dev needs zig 0.16 on PATH"
   command -v python3 >/dev/null 2>&1 || die "--dev needs python3 on PATH"
@@ -321,8 +327,12 @@ build_from_source() { # <checkout> <unit-dir> <target>
     done
     [ -n "$bundle" ] || die "agentcore:archive staged no AgentCore bundle under $tui/sdk/agentcore"
     targets=$(tui_targets "$3")
-    build_step "building the Rust interface" "$1" env METACODES_TUI_WORK="$tui/work" sh apps/cli/tui-rs/scripts/release-build.sh "${targets% *}" "${targets#* }" "$bundle" "$tui"
-    set -- "$@" "-Dtui-bin=$tui/metacodes-tui" "-Dtui-notices=$tui/metacodes-tui-NOTICES.md"
+    if run_step "building the Rust interface" "$1" env METACODES_TUI_WORK="$tui/work" sh apps/cli/tui-rs/scripts/release-build.sh "${targets% *}" "${targets#* }" "$bundle" "$tui"; then
+      set -- "$@" "-Dtui-bin=$tui/metacodes-tui" "-Dtui-notices=$tui/metacodes-tui-NOTICES.md"
+    else
+      if [ "$verbose" = 1 ]; then where="the output above"; else where=$build_log; fi
+      note "the Rust interface did not build (see $where), so this install uses the built-in one; fix the build and rerun to add it"
+    fi
   fi
   checkout=$1; unit_dir=$2; shift 3
   # $pins is two -D options; it is split on purpose.
