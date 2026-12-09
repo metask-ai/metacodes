@@ -65,6 +65,7 @@ pub const tool_args = @import("metacodes-guard").tools.common;
 pub const call_tool = @import("metacodes-coding").tools.call_tool;
 pub const tool_catalog = @import("metacodes-coding").core.tool_catalog;
 pub const tool_context = @import("metacodes-coding").tools.context;
+pub const tool_error = @import("metacodes-coding").core.tool_error;
 pub const tool_exec = @import("metacodes-coding").core.tool_exec;
 pub const tool_file_target = @import("metacodes-coding").tools.file_target;
 pub const transcript = @import("metacodes-coding").core.transcript;
