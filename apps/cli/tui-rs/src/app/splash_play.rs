@@ -26,23 +26,50 @@ use crate::view::splash::SplashStyle;
 pub enum Outcome {
     Completed,
     SkippedByKey,
+    Stopped,
     Resized,
+}
+
+impl Outcome {
+    pub fn name(self) -> &'static str {
+        match self {
+            Outcome::Completed => "completed",
+            Outcome::SkippedByKey => "skipped_by_key",
+            Outcome::Stopped => "stopped",
+            Outcome::Resized => "resized",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Woken {
+    Due,
+    Key,
+    Stop,
 }
 
 pub trait Clock {
     fn now(&mut self) -> Duration;
-    fn wait_key(&mut self, until: Duration) -> bool;
+    fn wait_key(&mut self, until: Duration) -> Woken;
     fn size(&mut self) -> Option<(u16, u16)>;
 }
 
 pub trait Input {
+    fn take_queued(&mut self) -> Vec<Event>;
     fn key_within(&mut self, wait: Duration) -> bool;
     fn take_typed(&mut self) -> Vec<Event>;
 }
 
+pub const QUEUED_QUIET: Duration = Duration::from_millis(10);
+pub const QUEUED_LIMIT: usize = 4096;
+
 pub struct Readable(pub fn(Duration) -> bool);
 
 impl Input for Readable {
+    fn take_queued(&mut self) -> Vec<Event> {
+        Vec::new()
+    }
+
     fn key_within(&mut self, wait: Duration) -> bool {
         (self.0)(wait)
     }
@@ -67,6 +94,18 @@ impl<S: FnMut(Duration) -> Option<Event>> KeyPresses<S> {
 }
 
 impl<S: FnMut(Duration) -> Option<Event>> Input for KeyPresses<S> {
+    fn take_queued(&mut self) -> Vec<Event> {
+        let mut queued = Vec::new();
+        for _ in 0..QUEUED_LIMIT {
+            match (self.next)(QUEUED_QUIET) {
+                None => break,
+                Some(event) if is_typed(&event) => queued.push(event),
+                Some(_) => {}
+            }
+        }
+        queued
+    }
+
     fn key_within(&mut self, wait: Duration) -> bool {
         let deadline = Instant::now() + wait;
         loop {
@@ -115,15 +154,18 @@ fn platform_input() -> Platform {
 pub struct RealClock<I = Platform> {
     start: Instant,
     stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    queued: Vec<Event>,
     input: I,
 }
 
 impl RealClock<Platform> {
     pub fn new() -> Self {
+        let mut input = platform_input();
         Self {
+            queued: input.take_queued(),
             start: Instant::now(),
             stop: None,
-            input: platform_input(),
+            input,
         }
     }
 
@@ -133,16 +175,23 @@ impl RealClock<Platform> {
 }
 
 impl<I: Input> RealClock<I> {
-    pub fn with_input(stop: std::sync::Arc<std::sync::atomic::AtomicBool>, input: I) -> Self {
+    pub fn with_input(stop: std::sync::Arc<std::sync::atomic::AtomicBool>, mut input: I) -> Self {
         Self {
+            queued: input.take_queued(),
             start: Instant::now(),
             stop: Some(stop),
             input,
         }
     }
 
+    pub fn queued(&self) -> &[Event] {
+        &self.queued
+    }
+
     pub fn take_typed(&mut self) -> Vec<Event> {
-        self.input.take_typed()
+        let mut typed = std::mem::take(&mut self.queued);
+        typed.extend(self.input.take_typed());
+        typed
     }
 
     fn stopped(&self) -> bool {
@@ -163,12 +212,17 @@ impl<I: Input> Clock for RealClock<I> {
         self.start.elapsed()
     }
 
-    fn wait_key(&mut self, until: Duration) -> bool {
+    fn wait_key(&mut self, until: Duration) -> Woken {
         if self.stopped() {
-            return true;
+            return Woken::Stop;
         }
         let left = until.saturating_sub(self.start.elapsed());
-        self.input.key_within(left) || self.stopped()
+        let key = self.input.key_within(left);
+        match (key, self.stopped()) {
+            (true, _) => Woken::Key,
+            (false, true) => Woken::Stop,
+            (false, false) => Woken::Due,
+        }
     }
 
     fn size(&mut self) -> Option<(u16, u16)> {
@@ -195,13 +249,19 @@ fn next_console_event(wait: Duration) -> Option<Event> {
     }
 }
 
+pub struct Played {
+    pub outcome: Outcome,
+    pub frames: u32,
+    pub wordmark: Option<Vec<Line<'static>>>,
+}
+
 pub fn play<B: Backend<Error = io::Error> + Write>(
     terminal: &mut Terminal<B>,
     layout: Layout,
     style: SplashStyle,
     seed: u64,
     clock: &mut dyn Clock,
-) -> io::Result<(Outcome, Option<Vec<Line<'static>>>)> {
+) -> io::Result<Played> {
     let size = (layout.cols, clock.size().map_or(0, |s| s.1));
     let mut sp = Splash::new(layout, style, seed);
     let mut frames: u32 = 0;
@@ -217,17 +277,43 @@ pub fn play<B: Backend<Error = io::Error> + Write>(
         sp.compose(t, frames);
         draw(terminal, &sp.lines())?;
         frames += 1;
-        if clock.wait_key(FRAME * frames) {
-            break Outcome::SkippedByKey;
+        match clock.wait_key(FRAME * frames) {
+            Woken::Due => {}
+            Woken::Key => break Outcome::SkippedByKey,
+            Woken::Stop => break Outcome::Stopped,
         }
     };
     if outcome == Outcome::Resized || clock.size() != Some(size) {
-        return Ok((Outcome::Resized, None));
+        return Ok(Played {
+            outcome: Outcome::Resized,
+            frames,
+            wordmark: None,
+        });
     }
     sp.compose_final();
     let lines = sp.lines();
     draw(terminal, &lines)?;
-    Ok((outcome, Some(lines)))
+    Ok(Played {
+        outcome,
+        frames,
+        wordmark: Some(lines),
+    })
+}
+
+pub fn outcome_line(played: &Played, elapsed: Duration, queued: usize, typed: &[Event]) -> String {
+    let key = match (played.outcome, typed.last()) {
+        (Outcome::SkippedByKey, Some(Event::Key(key))) => {
+            format!(" key={:?} modifiers={:?}", key.code, key.modifiers)
+        }
+        (Outcome::SkippedByKey, Some(Event::Paste(_))) => " key=paste".to_owned(),
+        _ => String::new(),
+    };
+    format!(
+        "splash outcome={} frames={} elapsed_ms={} queued={queued}{key}",
+        played.outcome.name(),
+        played.frames,
+        elapsed.as_millis()
+    )
 }
 
 fn draw<B: Backend<Error = io::Error> + Write>(
