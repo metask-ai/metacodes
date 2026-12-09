@@ -12,31 +12,6 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
-- **The default interface's footer says when an MCP server failed.**
-  `metacodes-tui` showed MCP servers only in the spinner of a turn that
-  waited for them, so a server that failed or needed a login went unnoticed.
-  Its footer now reads `connecting to MCP servers (n/total)` while they
-  connect and then, like the built-in interface, `1 MCP server failed · /mcp`
-  or `1 MCP server needs auth · /mcp` until `/mcp` or the next turn;
-  `/mcp reconnect` shows the outcome again
-  ([doc/SKILLS_AND_MCP.md](doc/SKILLS_AND_MCP.md)).
-- **Up and Down move through a wrapped line before they recall history.**
-  In `metacodes-tui` a draft longer than the prompt is wide wraps onto
-  several rows; Up and Down now move between those rows and recall history
-  only from the first or last row, as they already did across lines ended by
-  a newline. Rows of double-width characters (Chinese, Japanese, Korean)
-  move by display column too, and a full row no longer traps the cursor.
-- **Shift+Tab while the kernel is busy is kept for the end of the turn.**
-  When the session could not change its permission mode at once,
-  `metacodes-tui` dropped the change. It now keeps it, the footer says
-  `→ accept edits once this turn ends` (or the mode chosen), and the mode is
-  set when the turn ends, as in the built-in interface. Another refusal is
-  shown as `Permission mode not changed: <reason>`.
-- **The mouse documentation states each interface's default.**
-  `metacodes-tui` reports the mouse on macOS and Linux unless `config.json`
-  says `"mouse": false`; the built-in interface leaves it to the terminal
-  unless it says `"mouse": true`. `METACODES_NO_MOUSE` turns it off in both
-  ([doc/TERMINAL_SETUP.md](doc/TERMINAL_SETUP.md#selecting-text-with-the-mouse)).
 - tui-rs: on Windows, keys that were already waiting in the console when
   `metacodes` started no longer end the startup splash on its first frame.
   On unix the startup probe reads them before the splash and the composer
