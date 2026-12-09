@@ -172,7 +172,21 @@ writes; the legacy root's own `models.toml` replaces that one. A shared root
 holding anything else, such as an older development build's sign-in or an
 edited `models.toml`, is left alone and the install keeps `state`.
 A failed rename undoes the renames before it, a replaced default
-`models.toml` included, and keeps `state` too. `install`, `update` and
+`models.toml` included, and keeps `state` too, and so does an entry that
+could not be moved: when the merge leaves anything but disposable entries in
+`<prefix>/state` (a `models.toml` that is a link, or another spelling of a
+name the shared root already has), every rename is undone. Names compare
+without regard to case on macOS and Windows, and a link is never read
+through. Before it moves anything the installer looks for processes running
+from the prefix (`update.classify`): a session keeps `state` for this run
+with one line asking to close it and run the installer again, while this
+install's TinyKG service alone is stopped (`update.stopServices`) and the
+move goes ahead. The move writes `.metacodes-migration`, naming the legacy
+root, into the shared root first and removes it when the move or its undo
+has finished; a run that finds that marker naming the same legacy root
+finishes the move instead of treating the shared root as taken, and when an
+undo itself fails the marker stays and one line says that each folder holds
+part of the state. `install`, `update` and
 `uninstall` (and their `--help`) start no kernel Runtime, so they never load
 or write `models.toml` in a state root of their own: the installer writes
 only `.env.example` into the state root it chose. The

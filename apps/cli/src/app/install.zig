@@ -65,6 +65,7 @@ pub const Options = struct {
     self_check: bool = true,
     verbose: bool = false,
     bundled_models: ?[]const u8 = null,
+    blocks_migration: ?*const fn (std.mem.Allocator, std.Io, []const u8, *std.Io.Writer, bool) bool = null,
     /// The text of `<state root>/.env.example`, the local-configuration
     /// template (#486; `state_env.renderExample`). Written on every install
     /// and upgrade, so it lists the providers of the version installed;
@@ -233,7 +234,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
     const chosen_root = try chooseStateRoot(arena, options, previous_root, options.home orelse @import("platform").paths.homeDir());
     const legacy_root = try std.fs.path.join(arena, &.{ prefix, "state" });
     const migration: Migration = if (options.shared_state and std.mem.eql(u8, previous_root orelse "", "state"))
-        try migrateLegacyState(arena, io, legacy_root, chosen_root, options.bundled_models)
+        try migrateLegacyState(arena, io, legacy_root, chosen_root, options.bundled_models, if (options.blocks_migration) |blocks| blocks(arena, io, prefix, log, options.verbose) else false)
     else
         .not_switching;
     const recorded_root = if (migration.keepsLegacyRoot()) "state" else chosen_root;
@@ -312,6 +313,9 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         .moved => try log.print("moved your settings, sign-in and sessions from {s} to {s}\n", .{ legacy_root, chosen_root }),
         .kept_occupied => try log.print("kept your settings, sign-in and sessions in {s}: {s} already holds another set\n", .{ legacy_root, chosen_root }),
         .kept_failed => |err| try log.print("kept your settings, sign-in and sessions in {s}: moving them to {s} failed ({s})\n", .{ legacy_root, chosen_root, @errorName(err) }),
+        .kept_left_behind => |name| try log.print("kept your settings, sign-in and sessions in {s}: {s} could not be moved to {s}\n", .{ legacy_root, name, chosen_root }),
+        .kept_running => try log.print("metacodes is running, so your settings, sign-in and sessions stay in {s} this time; close it and run the installer again to move them\n", .{legacy_root}),
+        .kept_split => try log.print("moving your settings, sign-in and sessions from {s} to {s} stopped part way, so each folder holds part of them; run the installer again to finish the move\n", .{ legacy_root, chosen_root }),
     }
     return outcome;
 }
@@ -322,37 +326,55 @@ const Migration = union(enum) {
     moved,
     kept_occupied,
     kept_failed: anyerror,
+    kept_left_behind: []const u8,
+    kept_running,
+    kept_split,
 
     fn keepsLegacyRoot(self: Migration) bool {
         return switch (self) {
-            .kept_occupied, .kept_failed => true,
+            .kept_occupied, .kept_failed, .kept_left_behind, .kept_running, .kept_split => true,
             .not_switching, .nothing_to_move, .moved => false,
         };
     }
 };
 
-const disposable_state_entries = [_][]const u8{ ".env.example", "agentcore", "cache", "logs" };
+const migration_marker = ".metacodes-migration";
+
+const disposable_state_entries = [_][]const u8{ ".env.example", "agentcore", "cache", "logs", migration_marker };
 
 const models_file = "models.toml";
 
 const Move = struct { from: []const u8, to: []const u8, discard: bool = false };
 
-fn migrateLegacyState(arena: std.mem.Allocator, io: std.Io, from: []const u8, to: []const u8, bundled_models: ?[]const u8) !Migration {
-    if (!try holdsState(arena, io, from, bundled_models)) return .nothing_to_move;
-    if (try holdsState(arena, io, to, bundled_models)) return .kept_occupied;
+fn migrateLegacyState(arena: std.mem.Allocator, io: std.Io, from: []const u8, to: []const u8, bundled_models: ?[]const u8, blocked: bool) !Migration {
+    if (try firstHeldEntry(arena, io, from, bundled_models) == null) return .nothing_to_move;
+    const cwd = std.Io.Dir.cwd();
+    const marker = try std.fs.path.join(arena, &.{ to, migration_marker });
+    const resuming = if (cwd.readFileAlloc(io, marker, arena, .limited(std.fs.max_path_bytes))) |named| std.mem.eql(u8, named, from) else |_| false;
+    if (!resuming and try firstHeldEntry(arena, io, to, bundled_models) != null) return .kept_occupied;
+    if (blocked) return .kept_running;
+    cwd.createDirPath(io, to) catch |err| return .{ .kept_failed = err };
+    cwd.writeFile(io, .{ .sub_path = marker, .data = from }) catch |err| return .{ .kept_failed = err };
     var moves: std.ArrayList(Move) = .empty;
-    mergeStateInto(arena, io, from, to, bundled_models, &moves) catch |err| {
-        try undoMoves(io, moves.items);
-        return .{ .kept_failed = err };
-    };
-    for (moves.items) |move| if (move.discard) std.Io.Dir.cwd().deleteFile(io, move.to) catch {};
-    if (!try holdsState(arena, io, from, bundled_models)) std.Io.Dir.cwd().deleteTree(io, from) catch {};
+    const kept: ?Migration = if (mergeStateInto(arena, io, from, to, bundled_models, &moves)) |_|
+        (if (firstHeldEntry(arena, io, from, bundled_models)) |left| (if (left) |name| Migration{ .kept_left_behind = name } else null) else |err| Migration{ .kept_failed = err })
+    else |err|
+        Migration{ .kept_failed = err };
+    if (kept) |reason| {
+        undoMoves(io, moves.items) catch return .kept_split;
+        if (resuming) return .kept_split;
+        cwd.deleteFile(io, marker) catch {};
+        return reason;
+    }
+    for (moves.items) |move| if (move.discard) cwd.deleteFile(io, move.to) catch {};
+    cwd.deleteFile(io, marker) catch {};
+    cwd.deleteTree(io, from) catch {};
     return .moved;
 }
 
-fn holdsState(arena: std.mem.Allocator, io: std.Io, path: []const u8, bundled_models: ?[]const u8) !bool {
+fn firstHeldEntry(arena: std.mem.Allocator, io: std.Io, path: []const u8, bundled_models: ?[]const u8) !?[]const u8 {
     var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return false,
+        error.FileNotFound, error.NotDir => return null,
         else => return err,
     };
     defer dir.close(io);
@@ -361,9 +383,9 @@ fn holdsState(arena: std.mem.Allocator, io: std.Io, path: []const u8, bundled_mo
         if (isDisposableStateEntry(entry.name)) continue;
         if (entry.kind == .file and sameEntryName(entry.name, models_file) and
             isBundledModels(arena, io, try std.fs.path.join(arena, &.{ path, entry.name }), bundled_models)) continue;
-        return true;
+        return try arena.dupe(u8, entry.name);
     }
-    return false;
+    return null;
 }
 
 fn isDisposableStateEntry(name: []const u8) bool {
@@ -374,7 +396,7 @@ fn isDisposableStateEntry(name: []const u8) bool {
 }
 
 fn sameEntryName(name: []const u8, wanted: []const u8) bool {
-    return if (is_windows) std.ascii.eqlIgnoreCase(name, wanted) else std.mem.eql(u8, name, wanted);
+    return if (is_windows or builtin.os.tag.isDarwin()) std.ascii.eqlIgnoreCase(name, wanted) else std.mem.eql(u8, name, wanted);
 }
 
 fn isBundledModels(arena: std.mem.Allocator, io: std.Io, path: []const u8, bundled_models: ?[]const u8) bool {
@@ -1432,6 +1454,78 @@ test "a shared root whose models.toml differs from the bundled one keeps the leg
     try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/auth.json")));
     try testing.expectEqualStrings(bundled_models_fixture ++ "edited = 1\n", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/models.toml")));
     try testing.expect(std.mem.indexOf(u8, log.written(), "already holds another set") != null);
+}
+
+test "a legacy models.toml that cannot be moved, a link or another spelling, never reports moved with it left behind (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    {
+        var legacy: LegacyFixture = .{};
+        try legacy.init(arena);
+        defer legacy.fixture.tmp.cleanup();
+        try legacy.put(arena, "opt/mc/state/auth.json", "auth");
+        try legacy.put(arena, "opt/mc/state/mine.toml", "[models]\nmine = 1000\n");
+        try legacy.fixture.tmp.dir.symLink(testing.io, "mine.toml", "opt/mc/state/models.toml", .{});
+        try legacy.put(arena, "home/.metacodes/models.toml", bundled_models_fixture);
+
+        var log: std.Io.Writer.Allocating = .init(arena);
+        const outcome = try legacy.upgrade(arena, &log.writer);
+        try testing.expectEqualStrings(legacy.legacy, outcome.state_root);
+        try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/auth.json")));
+        try testing.expectEqualStrings("[models]\nmine = 1000\n", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/models.toml")));
+        try testing.expectEqualStrings(bundled_models_fixture, try read(arena, try legacy.fixture.path(arena, "home/.metacodes/models.toml")));
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try legacy.fixture.path(arena, "home/.metacodes/auth.json"), .{}));
+        try testing.expect(std.mem.indexOf(u8, log.written(), "kept your settings, sign-in and sessions") != null);
+    }
+    {
+        var legacy: LegacyFixture = .{};
+        try legacy.init(arena);
+        defer legacy.fixture.tmp.cleanup();
+        try legacy.put(arena, "opt/mc/state/auth.json", "auth");
+        try legacy.put(arena, "opt/mc/state/MODELS.TOML", "[models]\nmine = 1000\n");
+        try legacy.put(arena, "home/.metacodes/models.toml", bundled_models_fixture);
+
+        var log: std.Io.Writer.Allocating = .init(arena);
+        const outcome = try legacy.upgrade(arena, &log.writer);
+        if (std.mem.eql(u8, outcome.state_root, legacy.shared)) {
+            try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, legacy.legacy, .{}));
+            try testing.expectEqualStrings("[models]\nmine = 1000\n", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/MODELS.TOML")));
+            try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/auth.json")));
+        } else {
+            try testing.expectEqualStrings(legacy.legacy, outcome.state_root);
+            try testing.expectEqualStrings("[models]\nmine = 1000\n", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/MODELS.TOML")));
+            try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/auth.json")));
+        }
+    }
+}
+
+test "a move interrupted part way is finished by the next run (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var legacy: LegacyFixture = .{};
+    try legacy.init(arena);
+    defer legacy.fixture.tmp.cleanup();
+    try legacy.put(arena, "opt/mc/state/auth.json", "auth");
+    try legacy.put(arena, "opt/mc/state/projects/p/s1/transcript.jsonl", "session");
+    try legacy.put(arena, "home/.metacodes/config.json", "config");
+    try legacy.put(arena, "home/.metacodes/oauth/metask.json", "oauth");
+    try legacy.put(arena, "home/.metacodes/.metacodes-migration", legacy.legacy);
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const outcome = try legacy.upgrade(arena, &log.writer);
+    try testing.expectEqualStrings(legacy.shared, outcome.state_root);
+    try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/auth.json")));
+    try testing.expectEqualStrings("session", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/projects/p/s1/transcript.jsonl")));
+    try testing.expectEqualStrings("config", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/config.json")));
+    try testing.expectEqualStrings("oauth", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/oauth/metask.json")));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, legacy.legacy, .{}));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try legacy.fixture.path(arena, "home/.metacodes/.metacodes-migration"), .{}));
+    try testing.expect(std.mem.indexOf(u8, log.written(), "moved your settings, sign-in and sessions") != null);
 }
 
 test "a failed move after the bundled models.toml was set aside puts it back (#1238)" {

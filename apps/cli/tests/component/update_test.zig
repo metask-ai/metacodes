@@ -638,7 +638,7 @@ test "update: a release update prints the new version and how to run it; --verbo
 
     try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
     _ = try env.run(.{});
-    try testing.expectEqualStrings("update: metacodes 1.0.0 → 1.1.0\nmetacodes 1.1.0 is updated.\n  run: metacodes\n", env.log.written());
+    try testing.expectEqualStrings(try std.fmt.allocPrint(env.arena(), "update: metacodes 1.0.0 → 1.1.0\nmetacodes 1.1.0 is updated.\n  run: {s}\n", .{try std.fs.path.join(env.arena(), &.{ env.prefix, "bin", EXE })}), env.log.written());
 
     _ = try env.run(.{});
     try testing.expectEqualStrings("update: metacodes 1.1.0 is up to date\n", env.log.written());
@@ -709,6 +709,44 @@ test "update: options that do not fit the source, and a development install with
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = manifest_path, .data = try std.mem.replaceOwned(u8, env.arena(), manifest, "\"stable\"", "\"pre\"") });
     try testing.expectError(error.NoCheckoutRecorded, env.run(.{}));
     try testing.expectEqual(@as(usize, 0), env.mirror.requestCount());
+}
+
+test "install: a session running from the prefix keeps the legacy state root this time; a TinyKG service alone is stopped and the state moved (#1238)" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    try env.installDirect(.{ .version = "1.0.0", .tinykgd = .probe }, null);
+    const legacy = try std.fs.path.join(a, &.{ env.prefix, "state" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ legacy, "auth.json" }), .data = "auth" });
+    const home = try std.fs.path.join(a, &.{ env.root, "home" });
+    const shared = try std.fs.path.join(a, &.{ home, ".metacodes" });
+    const staged = try env.stage(.{ .version = "1.1.0", .tinykgd = .probe });
+    const exe = try std.fs.path.join(a, &.{ env.prefix, "bin", EXE });
+    const options: install.Options = .{ .prefix = env.prefix, .upgrade = true, .shared_state = true, .home = home, .self_check = false, .blocks_migration = update.blocksMigration };
+
+    {
+        var session = try std.process.spawn(testing.io, .{ .argv = &.{ exe, "wait-stdin" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+        defer session.kill(testing.io);
+        try waitForProcesses(&env, 1);
+        env.log.clearRetainingCapacity();
+        const kept = try install.run(a, testing.io, staged.dir, options, &env.log.writer);
+        try testing.expectEqualStrings("1.1.0", kept.version);
+        try testing.expectEqualStrings(legacy, kept.state_root);
+        try testing.expectEqualStrings("auth", try std.Io.Dir.cwd().readFileAlloc(testing.io, try std.fs.path.join(a, &.{ legacy, "auth.json" }), a, .limited(64)));
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try std.fs.path.join(a, &.{ shared, "auth.json" }), .{}));
+        try testing.expect(std.mem.indexOf(u8, env.log.written(), "metacodes is running") != null);
+    }
+    try waitForProcesses(&env, 0);
+
+    var service = try std.process.spawn(testing.io, .{ .argv = &.{ exe, "kgd" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+    defer service.kill(testing.io);
+    try waitForProcesses(&env, 2);
+    env.log.clearRetainingCapacity();
+    const moved = try install.run(a, testing.io, staged.dir, options, &env.log.writer);
+    try testing.expectEqualStrings(shared, moved.state_root);
+    try testing.expectEqualStrings("auth", try std.Io.Dir.cwd().readFileAlloc(testing.io, try std.fs.path.join(a, &.{ shared, "auth.json" }), a, .limited(64)));
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), "moved your settings, sign-in and sessions") != null);
 }
 
 test "update: a session running from the install refuses the update; this install's TinyKG service is stopped" {

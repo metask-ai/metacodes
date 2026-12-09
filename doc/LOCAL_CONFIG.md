@@ -50,9 +50,13 @@ entry without replacing anything already there. A `models.toml` in
 one. A `~/.metacodes` that already holds anything besides those three
 directories, `.env.example` and that default `models.toml`, such as an older
 development build's sign-in, is left alone and the install stays on
-`<prefix>/state`. A move that fails part way, for example because a running
-metacodes holds a file open on Windows, is undone and the install stays on
-`<prefix>/state` as well. The installer says which of these happened.
+`<prefix>/state`. While a metacodes session runs from the install, nothing
+moves this time: close it and run the installer again. A move that fails part
+way, for example because a running metacodes holds a file open on Windows, or
+that would leave a file behind, such as a `models.toml` that is a link, is
+undone and the install stays on `<prefix>/state` as well. A move interrupted
+by a crash is finished by the next run of the installer. The installer says
+which of these happened.
 `metacodes update` does not switch: an install upgraded only with it keeps
 `<prefix>/state` until an install script is rerun. Whether the two upgrade
 paths should agree is open in [#1238](https://github.com/metask-ai/metacodes/issues/1238).

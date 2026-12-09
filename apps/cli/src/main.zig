@@ -464,6 +464,7 @@ fn runInstall(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io
     };
     // The template lists this version's built-in providers (#486).
     options.bundled_models = state_env_mod.bundled_models_toml;
+    options.blocks_migration = @import("app/update.zig").blocksMigration;
     options.local_config_template = state_env_mod.renderBuiltinExample(allocator) catch {
         std.debug.print("error: out of memory\n", .{});
         return 1;

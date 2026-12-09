@@ -45,7 +45,7 @@ pub const Options = struct {
     no_sdk: bool = false,
     ignore_running: bool = false,
     verbose: bool = false,
-    command: []const u8 = "metacodes",
+    command: ?[]const u8 = null,
     /// A leading `--state-dir`: the TinyKG repin must look at the same root
     /// the user's sessions do.
     state_dir: ?[]const u8 = null,
@@ -482,19 +482,29 @@ fn runRelease(
     if (log.full) {
         log.note("metacodes {s} is installed at {s}; changes: {s}", .{ plan.tag, prefix, try std.fs.path.join(arena, &.{ prefix, "share", "doc", try std.fmt.allocPrint(arena, "CHANGELOG-{s}.md", .{plan.tag}) }) });
     } else {
-        log.w.print("metacodes {s} is updated.\n  run: {s}\n", .{ plan.tag, options.command }) catch {};
+        const command = options.command orelse try std.fs.path.join(arena, &.{ prefix, "bin", if (is_windows) "metacodes.exe" else "metacodes" });
+        log.w.print("metacodes {s} is updated.\n  run: {s}\n", .{ plan.tag, command }) catch {};
         log.w.flush() catch {};
     }
     if (running.len > 0) log.note("{d} session(s) still run the previous version; restart them", .{running.len});
     return outcome;
 }
 
-pub fn commandName(arena: std.mem.Allocator, io: std.Io, exe: []const u8) []const u8 {
-    const fallback = "metacodes";
-    const launcher = platform.paths.launcherEnv() orelse return fallback;
-    const body = std.Io.Dir.cwd().readFileAlloc(io, launcher, arena, .limited(64 << 10)) catch return fallback;
-    const target = (install.launcherTarget(arena, body) catch return fallback) orelse return fallback;
-    if (!samePath(target, exe)) return fallback;
+pub fn blocksMigration(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, out: *std.Io.Writer, verbose: bool) bool {
+    const processes = process_scan.listUnder(arena, io, prefix) catch return true;
+    const self_pid: Pid = @intCast(pprocess.currentPid());
+    const classes = classify(arena, processes, prefix, self_pid) catch return true;
+    if (classes.sessions.len > 0) return true;
+    if (classes.services.len == 0) return false;
+    _ = stopServices(arena, io, prefix, self_pid, 10_000, .{ .w = out, .label = "install", .full = verbose }, "") catch return true;
+    return false;
+}
+
+pub fn commandName(arena: std.mem.Allocator, io: std.Io, exe: []const u8) ?[]const u8 {
+    const launcher = platform.paths.launcherEnv() orelse return null;
+    const body = std.Io.Dir.cwd().readFileAlloc(io, launcher, arena, .limited(64 << 10)) catch return null;
+    const target = (install.launcherTarget(arena, body) catch return null) orelse return null;
+    if (!samePath(target, exe)) return null;
     return install.commandOf(launcher);
 }
 
