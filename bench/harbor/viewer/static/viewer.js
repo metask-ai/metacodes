@@ -1368,7 +1368,96 @@ function multiProfileCompareDock(chosen, onChange = render) {
     picksBox);
 }
 
+const homeSelections = new Map();
+const homeAgent = (p) => p.harness?.name || (p.metacodes ? 'metacodes' : p.id);
+const homeNames = { pi: 'Pi', codex: 'Codex CLI', 'claude-code': 'Claude Code', metacodes: 'MetaCodes' };
+
+function agentHome(layout, pairs, redraw, compare) {
+  const agents = new Map();
+  for (const pair of pairs) {
+    const key = homeAgent(pair.p);
+    if (!agents.has(key)) agents.set(key, []);
+    agents.get(key).push(pair);
+  }
+  const rows = [...agents].map(([key, options]) => {
+    const token = ({ p, model }) => JSON.stringify([p.id, model]);
+    const running = layout === 'B' && options.find((x) => profileActive(x.p));
+    const alerted = layout === 'C' && options.find((x) => {
+      const s = profileSliceSummary(x.p, x.model);
+      return s.counts?.invalid || s.non_pass_cost_share >= 0.5 || s.ttft_p95_ms > 8000;
+    });
+    const selected = options.find((x) => token(x) === homeSelections.get(key)) || running || alerted || options[0];
+    const { p, model } = selected;
+    const name = homeNames[key] || key;
+    const score = profileSliceSummary(p, model);
+    const suites = (p.by_suite || []).map((entry) => ({ entry, summary: profileSuiteSlice(p, entry.suite, model) }))
+      .filter(({ summary }) => summary?.trials > 0);
+    const open = (suite, filter = 'all', sort = 'default') => {
+      state.profileModel = model === '__none__' ? 'all' : model;
+      state.profileSuite = suite;
+      state.taskFilter = filter;
+      state.taskSort = sort;
+      state.profileExpanded = filter !== 'all';
+      location.hash = profileHref(p);
+    };
+    const version = (item) => item.harness?.version || versionLabel(item) || profileName(item);
+    const versionCount = new Set(options.map(({ p: item }) => version(item))).size;
+    const label = (x) => [version(x.p), x.model === '__none__' ? '未指定模型' : x.model,
+      options.some((y) => y.p.id !== x.p.id && version(y.p) === version(x.p) && y.model === x.model) ? profileName(x.p) : ''].filter(Boolean).join(' · ');
+    const picker = options.length > 1
+      ? h('select', { 'aria-label': name + ' 版本与模型', onchange: (e) => { homeSelections.set(key, e.target.value); redraw(); } },
+        options.map((x) => h('option', { value: token(x), selected: x === selected, text: label(x) })))
+      : h('span', { class: 'home-slice mono', text: label(selected) });
+    const identity = h('div', { class: 'home-identity' }, h('div', { class: 'home-name' },
+      h('input', { type: 'checkbox', checked: state.selected.has(p.id), 'aria-label': '对比 ' + profileName(p),
+        onchange: (e) => compare(p.id, e.target.checked) }),
+      h('button', { class: 'home-link', onclick: () => open('all'), text: name }),
+      h('small', { class: 'muted', text: versionCount + ' 个版本' })), picker);
+    const active = profileActive(p);
+    const status = h('span', { class: 'home-status' + (active ? ' acc' : ''), text: PROFILE_STATUS[p.status] || p.status || '未知' });
+    const action = (text, suite, filter, sort) => h('button', { class: 'home-action', onclick: () => open(suite, filter, sort), text });
+    const result = (entry, summary) => {
+      const headline = suiteRateHeadline(summary);
+      return h('button', { class: 'home-result', onclick: () => open(entry.suite), title: entry.suite_name || entry.suite },
+        h('span', { text: entry.suite_name || entry.suite }), h('div', {}, h('b', { class: headline.cls, text: headline.main }),
+          h('small', { text: headline.sub })), layout === 'B' ? outcomeBar(summary.counts || {}, summary.trials) : null);
+    };
+    const scores = suites.length ? suites.map(({ entry, summary }) => result(entry, summary)) : [h('span', { class: 'faint', text: '暂无评测结果' })];
+    const invalid = score.counts?.invalid || 0;
+    const risks = [];
+    if (invalid) risks.push(action(int(invalid) + ' 次无效 / ' + int(score.trials) + ' 次尝试', 'all', 'invalid'));
+    if (score.non_pass_cost_share >= 0.5) risks.push(action('未通过成本占 ' + pct(score.non_pass_cost_share), 'all', 'all', 'tokens-desc'));
+    if (score.ttft_p95_ms > 8000) risks.push(action('首字延迟 P95 ' + (score.ttft_p95_ms / 1000).toFixed(1) + 's', 'all'));
+    if (!risks.length) risks.push(h('span', { class: 'muted', text: score.trials ? '暂无异常提示' : '等待首批结果' }));
+    return { identity, status, active, scores, risks, invalid, p,
+      attention: invalid > 0 || score.non_pass_cost_share >= 0.5 || score.ttft_p95_ms > 8000,
+      action: action(active ? '查看进度 →' : '查看档案 →', 'all') };
+  });
+  const head = (title, note) => h('div', { class: 'home-section-head' }, h('h2', { text: title }), h('small', { class: 'muted', text: note }));
+  const n = rows.length;
+  const group = (title, note, children) => h('section', { class: 'panel home-panel' }, head(title, note), children);
+  const results = (r) => h('div', { class: 'home-scores' }, r.scores);
+  if (layout === 'A') {
+    return group('Agent 评测概览', n + ' 个 Agent', [
+      h('div', { class: 'home-grid home-labels' }, ...['Agent / 当前版本与模型', '状态', '各评测集有效成绩'].map((text) => h('span', { text }))),
+      ...rows.map((r) => h('div', { class: 'home-grid home-row' }, r.identity, r.status, results(r)))]);
+  }
+  if (layout === 'B') {
+    const lane = (title, items, running) => group(title, items.length + ' 个 Agent', items.length ? items.map((r) => {
+      const prog = r.p.progress;
+      return h('article', { class: 'home-lane-row' }, r.identity, h('div', { class: 'home-progress' }, r.status,
+        prog?.planned ? h('span', { class: 'mono', text: progressText(r.p) }) : null,
+        prog?.planned && running ? h('progress', { max: prog.planned, value: prog.done, 'aria-label': '已完成 trial' }) : null),
+        results(r), r.action);
+    }) : [h('div', { class: 'empty', text: '当前筛选下没有 Agent' })]);
+    return h('div', { class: 'stack' }, lane('运行队列', rows.filter((r) => r.active), true), lane('其余 Agent', rows.filter((r) => !r.active), false));
+  }
+  return group('评测诊断', rows.filter((r) => r.attention).length + ' 个 Agent 需复核', [...rows].sort((a,b) => Number(b.attention)-Number(a.attention)).map((r) =>
+    h('article', { class: 'home-diagnosis' }, r.identity, h('div', { class: 'home-findings' }, r.status, ...r.risks), results(r))));
+}
+
 async function renderOverview() {
+  const layout = /^\?home=([ABC])$/.exec(location.search)?.[1];
   state.overviewDirty = false;
   navCurrent('overview');
   $('#title').textContent = 'Profiles';
@@ -1413,17 +1502,18 @@ async function renderOverview() {
       modelKey === '__none__' ? !(p.models || []).length : (p.models || []).includes(modelKey)
     ));
     const scopedPairs = activeModelKeys.flatMap((mk) => rowsForModel(mk).map((p) => ({ p, mk })));
+    const countAgents = (items) => layout ? new Set(items.map(homeAgent)).size : items.length;
     const diagDefs = [
       ['running', '运行中'],
       ['high-invalid', '无效 > 20%'],
       ['high-waste', '浪费 > 50%'],
       ['slow-ttft', 'TTFT P95 > 8s'],
-    ].map(([key, label]) => [key, label, scopedPairs.filter(({ p, mk }) => overviewDiagMatch(p, mk, key)).length])
+    ].map(([key, label]) => [key, label, countAgents(scopedPairs.filter(({ p, mk }) => overviewDiagMatch(p, mk, key)).map(({ p }) => p))])
       .filter(([key, , count]) => count > 0 || state.overviewDiag === key);
 
     const modelButtons = [
-      ['all', allModels.length > 1 ? '全部模型' : '全部 Profile', profiles.length],
-      ...(allModels.length > 1 ? allModels.map((m) => [m, m, profiles.filter((p) => (p.models || []).includes(m)).length]) : []),
+      ['all', layout ? '全部 Agent' : allModels.length > 1 ? '全部模型' : '全部 Profile', countAgents(profiles)],
+      ...(allModels.length > 1 ? allModels.map((m) => [m, m, countAgents(profiles.filter((p) => (p.models || []).includes(m)))]) : []),
     ];
     const modelChips = h('div', { class: 'chips', role: 'group', 'aria-label': '按模型筛选' },
       modelButtons.map(([key, label, count]) => h('button', { type: 'button', class: 'chip', 'aria-pressed': String(state.overviewFilter === key),
@@ -1432,7 +1522,7 @@ async function renderOverview() {
       diagDefs.map(([key, label, count]) => h('button', { type: 'button', class: 'chip diag', 'aria-pressed': String(state.overviewDiag === key),
         onclick: () => { state.overviewDiag = state.overviewDiag === key ? 'all' : key; redraw(); } },
         label, ' ', h('span', { class: 'mono faint', text: String(count) })))) : null;
-    const search = h('input', { type: 'search', placeholder: '搜索 Profile / 版本 / gate', value: state.overviewSearch, 'aria-label': '搜索 Profile',
+    const search = h('input', { type: 'search', placeholder: layout ? '搜索 Agent / 版本' : '搜索 Profile / 版本 / gate', value: state.overviewSearch, 'aria-label': '搜索 Profile',
       onfocus: () => { state.editing = true; }, onblur: () => { state.editing = false; },
       oninput: (e) => { state.overviewSearch = e.target.value; drawMatrix(); } });
     const sortSelect = h('select', { 'aria-label': '排序方式', onchange: (e) => { state.overviewSort = e.target.value; drawMatrix(); } },
@@ -1460,21 +1550,22 @@ async function renderOverview() {
       const q = (state.overviewSearch || '').trim().toLowerCase();
       const matchesSearch = (p) => {
         if (!q) return true;
-        const hay = [profileName(p), versionLabel(p) || '', (p.models || []).join(' '), (p.features || []).join(' ')].join(' ').toLowerCase();
+        const hay = [layout ? homeNames[homeAgent(p)] || homeAgent(p) : '', profileName(p), versionLabel(p) || '', (p.models || []).join(' '), (p.features || []).join(' ')].join(' ').toLowerCase();
         return hay.includes(q);
+      };
+      const compareRows = (a, modelA, b, modelB) => {
+        const sa = profileSliceSummary(a, modelA);
+        const sb = profileSliceSummary(b, modelB);
+        if (state.overviewSort === 'rate') return (sb.one_shot_pass_rate ?? sb.first_pass_rate ?? -1) - (sa.one_shot_pass_rate ?? sa.first_pass_rate ?? -1);
+        if (state.overviewSort === 'cost') return (sa.cost_per_pass ?? sa.cost_per_task ?? Infinity) - (sb.cost_per_pass ?? sb.cost_per_task ?? Infinity);
+        if (state.overviewSort === 'invalid') return invalidRate(sb) - invalidRate(sa);
+        if (state.overviewSort === 'waste') return (sb.non_pass_cost_share ?? -1) - (sa.non_pass_cost_share ?? -1);
+        return String(b.last_run_at || b.created_at || '').localeCompare(String(a.last_run_at || a.created_at || ''));
       };
       const groups = activeModelKeys.map((modelKey) => {
         const rows = rowsForModel(modelKey)
           .filter((p) => matchesSearch(p) && overviewDiagMatch(p, modelKey, state.overviewDiag))
-          .sort((a, b) => {
-            const sa = profileSliceSummary(a, modelKey);
-            const sb = profileSliceSummary(b, modelKey);
-            if (state.overviewSort === 'rate') return (sb.one_shot_pass_rate ?? sb.first_pass_rate ?? -1) - (sa.one_shot_pass_rate ?? sa.first_pass_rate ?? -1);
-            if (state.overviewSort === 'cost') return (sa.cost_per_pass ?? sa.cost_per_task ?? Infinity) - (sb.cost_per_pass ?? sb.cost_per_task ?? Infinity);
-            if (state.overviewSort === 'invalid') return invalidRate(sb) - invalidRate(sa);
-            if (state.overviewSort === 'waste') return (sb.non_pass_cost_share ?? -1) - (sa.non_pass_cost_share ?? -1);
-            return String(b.last_run_at || b.created_at || '').localeCompare(String(a.last_run_at || a.created_at || ''));
-          });
+          .sort((a, b) => compareRows(a, modelKey, b, modelKey));
         return { modelKey, rows };
       }).filter((g) => g.rows.length > 0);
 
@@ -1485,6 +1576,16 @@ async function renderOverview() {
         return;
       }
 
+      if (layout) {
+        const pairs = groups.flatMap(({ modelKey, rows }) => rows.map((p) => ({ p, model: modelKey })))
+          .sort((a, b) => compareRows(a.p, a.model, b.p, b.model));
+        matrixWrap.replaceChildren(agentHome(layout, pairs, drawMatrix, (id, checked) => {
+          if (checked) state.selected.add(id);
+          else state.selected.delete(id);
+          redraw();
+        }));
+        return;
+      }
       matrixWrap.replaceChildren(...groups.map(({ modelKey, rows }) => {
         const suiteMap = new Map();
         for (const p of rows) {
@@ -1656,7 +1757,7 @@ async function renderOverview() {
       }));
     }
     drawMatrix();
-    return [concurrencyBar, indexBar, legendStrip, dock, matrixWrap, legacy];
+    return [concurrencyBar, indexBar, layout ? null : legendStrip, dock, matrixWrap, legacy];
   });
 }
 
