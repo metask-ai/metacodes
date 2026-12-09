@@ -12,14 +12,6 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
-- **`metacodes-tui` takes a `/teamwork` request with quotes, backslashes or
-  line breaks.** While a teamwork proposal still pointed into `prepare`'s
-  input (#1228), the TUI refused such a request unless it started with
-  `[skip-interview]`, and kept its own copy of the request alive for the
-  call. Since the proposal keeps its own copy, the request goes to the
-  interviewer as typed, the `[skip-interview]` proposal shown for approval
-  is the one AgentCore drafted, and approving it no longer resends the
-  request as edited text (#1280).
 - tui-rs: on Windows, keys that were already waiting in the console when
   `metacodes` started no longer end the startup splash on its first frame.
   On unix the startup probe reads them before the splash and the composer
