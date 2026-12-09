@@ -914,7 +914,10 @@ glm-5.3-flash:catalog 推出的可用输入 917,504,实测 ≈883K 就拒)。所
 **撞墙是一次测量,不是一个要绕过的坑**。采样请求被拒为 context-window-exceeded 时
 (`recoverContextWindowExceeded`):① 从错误正文解析数字(`error_class.parseContextWindowNumbers`,
 多方言尽力而为),有则记 `.server_message`,没有则用上次被接受的 prompt 大小记 `.observed`(任何后端
-都提供的下界);② 把 usage 锚点写成"已满"(Codex `set_total_tokens_full`);③ 强制走一次摘要压缩并
+都提供的下界)。只有紧跟在措辞后面、写成上限的数字才算数:`context length exceeded. Request ID: 987654`
+里的请求 ID 不是上限(#1296);`Input exceeds the context limit (N tokens)` 没说 N 是输入上限还是总上限
+(`unspecified_limit`),按总上限读,扣掉请求的 max_tokens。模型名不超过 256 字节
+(`context_caps.MAX_MODEL_BYTES`,不小于 ABI 的 `MAX_MODEL_CAPABILITY_MODEL_BYTES_V1`)的都能记住上限;② 把 usage 锚点写成"已满"(Codex `set_total_tokens_full`);③ 强制走一次摘要压缩并
 在同一 turn 重试,每 turn 限 1 次(mecode `PRE_SEND_CONTEXT_COMPACT_RETRY_LIMIT`);④ 只有压缩无物可丢时
 才退到"删最老一对"——Rust 参考里那个一条条削的循环包的是**摘要请求**,从来不是采样请求。之后被
 接受的 prompt 若大于学到的上限:服务端自述作废、观测下界抬高(`context_caps.noteAccepted`)。

@@ -283,3 +283,94 @@ test "L2 small window: a request at the blocking limit is compacted, not stopped
     try std.testing.expectEqual(@as(u32, 1), cap.auto_compacts);
     try std.testing.expectEqualStrings("pre_sampling_pending_turn_threshold", cap.last_cause);
 }
+
+const RecoveryRun = struct {
+    stop_reason: cc.agent_loop.StopReason,
+    requests: usize,
+    learned: ?context_caps.Snapshot,
+    max_tokens: u32,
+};
+
+fn runRejectedOnce(comptime model: []const u8, comptime reject_body: []const u8) !RecoveryRun {
+    const a = std.testing.allocator;
+    const bodies = [_][]const u8{ reject_body, SUMMARY_SSE, FINAL_SSE };
+    const statuses = [_][]const u8{ "HTTP/1.1 400 Bad Request", "HTTP/1.1 200 OK", "HTTP/1.1 200 OK" };
+    var srv = try harness.MockServer.startHttpCassette(&bodies, &statuses);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+
+    var io_runtime = @import("platform").signal.threadedIo(a, .{});
+    defer io_runtime.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "test-key", model, url);
+    defer client.deinit();
+
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    const filler = "f" ** 60_000;
+    try conv.appendText(.user, "task " ++ filler);
+    try conv.appendText(.assistant, "reply " ++ filler);
+    try conv.appendText(.user, "current request");
+
+    var cap = Capture{ .allocator = a };
+    defer cap.text.deinit(a);
+    const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll };
+    const perm = cc.permission.createContext(.bypass_permissions, a);
+    const result = try cc.agent_loop.run(
+        &conv,
+        client.provider(),
+        &.{},
+        &perm,
+        .{ .max_turns = 2, .colorize = false, .auto_compact_keep_recent = 1 },
+        &backend,
+        a,
+    );
+    return .{
+        .stop_reason = result.stop_reason,
+        .requests = srv.requestCount(),
+        .learned = context_caps.lookup(url, model),
+        .max_tokens = client.provider().maxTokens(),
+    };
+}
+
+test "L2 context recovery: a request ID after the context-length wording is not learned as the server's limit" {
+    context_caps.resetForTest();
+    defer context_caps.resetForTest();
+    const run = try runRejectedOnce(
+        "test-model",
+        "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"context length exceeded. Request ID: 987654\"}}",
+    );
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, run.stop_reason);
+    try std.testing.expectEqual(@as(usize, 3), run.requests);
+    const learned = run.learned orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(context_caps.Source.observed, learned.source);
+    try std.testing.expect(learned.input_cap < 200_000);
+}
+
+test "L2 context recovery: a context limit stated in tokens is learned, less the output the request reserves" {
+    context_caps.resetForTest();
+    defer context_caps.resetForTest();
+    const run = try runRejectedOnce(
+        "test-model",
+        "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Input exceeds the context limit (150000 tokens). Request ID: 987654\"}}",
+    );
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, run.stop_reason);
+    try std.testing.expectEqual(@as(usize, 3), run.requests);
+    const learned = run.learned orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(context_caps.Source.server_message, learned.source);
+    try std.testing.expect(run.max_tokens > 0);
+    try std.testing.expectEqual(@as(u64, 150_000 - @as(u64, run.max_tokens)), learned.input_cap);
+}
+
+test "L2 context recovery: a model name of 129 to 256 bytes keeps the limit the server stated" {
+    defer context_caps.resetForTest();
+    inline for (.{ "m" ** 129, "m" ** 256 }) |model| {
+        context_caps.resetForTest();
+        const run = try runRejectedOnce(model, REJECT_BODY);
+        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, run.stop_reason);
+        try std.testing.expectEqual(@as(usize, 3), run.requests);
+        const learned = run.learned orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u64, 150_000), learned.input_cap);
+        try std.testing.expectEqual(context_caps.Source.server_message, learned.source);
+    }
+}
