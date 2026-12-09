@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install metacodes on macOS or Linux: the TUI, TinyKG (CLI + daemon) and both
 # Lean kernels, the AgentCore SDK, and a launcher on PATH. The standard
-# release shares the home state root with MetaWork. Rerunning upgrades in place.
+# release keeps its state in ~/.metacodes. Rerunning upgrades in place.
 #
 #   curl -fsSL https://raw.githubusercontent.com/metask-ai/metacodes/main/scripts/install.sh | sh
 #   curl -fsSL https://raw.githubusercontent.com/metask-ai/metacodes/main/scripts/install.sh | sh -s -- --version 0.3.0

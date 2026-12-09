@@ -10,6 +10,23 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Fixed
+
+- **Rerunning the install script over a pre-0.17 standard install moves
+  its state into `~/.metacodes` instead of leaving it behind (#1238).**
+  `config.json`, the sign-in (`auth.json`, `oauth/`), `.env`, sessions, the
+  TinyKG memory store and `models.toml` move with renames, and directories
+  both sides have (MetaWork's `agentcore/`, `cache/`, `logs/`) are merged
+  without replacing anything. A `~/.metacodes` that already holds another
+  sign-in, configuration or sessions, such as an older development build's,
+  is no longer adopted: the install stays on `<prefix>/state` and touches
+  neither directory. A move that fails part way is undone and keeps
+  `<prefix>/state` as well. Before, the switch copied nothing, so the user
+  looked signed out, `--resume` found no old sessions, and a stale
+  `~/.metacodes` was used as it was. The docs no longer say the standard
+  release shares its state with MetaWork, which keeps its own since
+  MetaWork 0.3.5.
+
 ## 0.18.0 — 2026-12-08
 
 ### Added

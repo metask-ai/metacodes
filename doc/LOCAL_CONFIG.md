@@ -34,22 +34,26 @@ file is `.env` in it.
 | A build run from a checkout, or an install older than install records | `~/.metacodes/.env` |
 | `--state-dir <dir>`, or `METACODES_HOME=<dir>` | `<dir>/.env` |
 
-The standard release shares its default state with MetaWork. Side-by-side
-installs keep separate files.
+Side-by-side installs keep separate files. MetaWork keeps its own state
+elsewhere; only the per-session tool-output files of its AgentCore host land
+in `~/.metacodes/agentcore/sessions/`.
 
 Up to 0.16 the standard release kept its state in `<prefix>/state`. Since
 0.17.0, rerunning `scripts/install.sh` or `scripts/install.ps1` over such an
 install (default prefix, and on macOS/Linux the launcher name `metacodes`,
-no `--state-dir`) records `~/.metacodes` instead. Nothing is copied or
-merged: `config.json`, `auth.json`, `oauth/`, `.env`, sessions, the TinyKG
-memory store (`kg/`) and `models.toml` stay in `<prefix>/state`, so metacodes
-may look signed out and `--resume` cannot find the old sessions. An existing
-`~/.metacodes`, such as MetaWork's or an older development build's, is used
-as it is. The installer prints both directories when it switches.
+no `--state-dir`) moves `<prefix>/state` into `~/.metacodes` and records
+that instead: `config.json`, `auth.json`, `oauth/`, `.env`, sessions, the
+TinyKG memory store (`kg/`) and `models.toml` move, and a directory both
+sides have (MetaWork's `agentcore/`, `cache/`, `logs/`) is merged entry by
+entry without replacing anything already there. A `~/.metacodes` that already
+holds anything besides those three directories and `.env.example`, such as
+an older development build's sign-in, is left alone and the install stays on
+`<prefix>/state`. A move that fails part way, for example because a running
+metacodes holds a file open on Windows, is undone and the install stays on
+`<prefix>/state` as well. The installer says which of these happened.
 `metacodes update` does not switch: an install upgraded only with it keeps
 `<prefix>/state` until an install script is rerun. Whether the two upgrade
-paths should agree, and whether the switch should migrate the old state, is
-open in [#1238](https://github.com/metask-ai/metacodes/issues/1238).
+paths should agree is open in [#1238](https://github.com/metask-ai/metacodes/issues/1238).
 
 To resume an old session, run the following from the session's working
 directory.

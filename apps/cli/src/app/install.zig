@@ -68,6 +68,7 @@ pub const Options = struct {
     /// and upgrade, so it lists the providers of the version installed;
     /// `.env` itself is never created or touched. Null writes none.
     local_config_template: ?[]const u8 = null,
+    home: ?[]const u8 = null,
 };
 
 pub const SourceChoice = union(enum) {
@@ -213,8 +214,13 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
     // The record first: a copy that fails half way leaves a prefix that the
     // same version may retry without --force.
     const previous_root = if (options.state_dir == null) try previousStateRoot(arena, io, prefix) else null;
-    const recorded_root = try chooseStateRoot(arena, options, previous_root, @import("platform").paths.homeDir());
-    const switch_from_legacy = options.shared_state and std.mem.eql(u8, previous_root orelse "", "state");
+    const chosen_root = try chooseStateRoot(arena, options, previous_root, options.home orelse @import("platform").paths.homeDir());
+    const legacy_root = try std.fs.path.join(arena, &.{ prefix, "state" });
+    const migration: Migration = if (options.shared_state and std.mem.eql(u8, previous_root orelse "", "state"))
+        try migrateLegacyState(arena, io, legacy_root, chosen_root)
+    else
+        .not_switching;
+    const recorded_root = if (migration.keepsLegacyRoot()) "state" else chosen_root;
     const resolved_root = if (std.fs.path.isAbsolute(recorded_root)) recorded_root else try std.fs.path.join(arena, &.{ prefix, recorded_root });
     try util_fs.mkdirParents(resolved_root);
     const update_source: UpdateSource = switch (options.update_source) {
@@ -254,7 +260,8 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
     }
     if (previous) |old| try removeDropped(arena, io, prefix, old, manifest, log);
     try log.print("installed metacodes {s}: {d} files verified under {s}\n", .{ version, manifest.files.len, prefix });
-    try log.print("state root: {s}{s}\n", .{ resolved_root, if (previous_root != null and !switch_from_legacy) " (kept from the install record)" else "" });
+    const kept_record = if (previous_root) |root| std.mem.eql(u8, root, recorded_root) else false;
+    try log.print("state root: {s}{s}\n", .{ resolved_root, if (kept_record) " (kept from the install record)" else "" });
     if (options.local_config_template) |template| {
         const example = try std.fs.path.join(arena, &.{ resolved_root, local_config_example });
         try cwd.writeFile(io, .{ .sub_path = example, .data = template });
@@ -279,11 +286,99 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
     if (sdk_manifest) |sdk| outcome.sdk = try installSdk(arena, io, options.sdk.?, sdk, prefix, log);
     if (launcher) |plan| outcome.launcher = try writeLauncher(arena, io, plan, log);
     if (options.self_check) try selfCheck(arena, outcome, log);
-    if (switch_from_legacy) {
-        const old_root = try std.fs.path.join(arena, &.{ prefix, "state" });
-        try log.print("shared state: {s}\nprevious state: {s} (config, credentials and sessions remain there; use a leading --state-dir to reopen them)\n", .{ resolved_root, old_root });
+    switch (migration) {
+        .not_switching, .nothing_to_move => {},
+        .moved => try log.print("moved your settings, sign-in and sessions from {s} to {s}\n", .{ legacy_root, chosen_root }),
+        .kept_occupied => try log.print("kept your settings, sign-in and sessions in {s}: {s} already holds another set\n", .{ legacy_root, chosen_root }),
+        .kept_failed => |err| try log.print("kept your settings, sign-in and sessions in {s}: moving them to {s} failed ({s})\n", .{ legacy_root, chosen_root, @errorName(err) }),
     }
     return outcome;
+}
+
+const Migration = union(enum) {
+    not_switching,
+    nothing_to_move,
+    moved,
+    kept_occupied,
+    kept_failed: anyerror,
+
+    fn keepsLegacyRoot(self: Migration) bool {
+        return switch (self) {
+            .kept_occupied, .kept_failed => true,
+            .not_switching, .nothing_to_move, .moved => false,
+        };
+    }
+};
+
+const disposable_state_entries = [_][]const u8{ ".env.example", "agentcore", "cache", "logs" };
+
+const Move = struct { from: []const u8, to: []const u8 };
+
+fn migrateLegacyState(arena: std.mem.Allocator, io: std.Io, from: []const u8, to: []const u8) !Migration {
+    if (!try holdsState(io, from)) return .nothing_to_move;
+    if (try holdsState(io, to)) return .kept_occupied;
+    var moves: std.ArrayList(Move) = .empty;
+    mergeStateInto(arena, io, from, to, &moves) catch |err| {
+        try undoMoves(io, moves.items);
+        return .{ .kept_failed = err };
+    };
+    if (!try holdsState(io, from)) std.Io.Dir.cwd().deleteTree(io, from) catch {};
+    return .moved;
+}
+
+fn holdsState(io: std.Io, path: []const u8) !bool {
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return false,
+        else => return err,
+    };
+    defer dir.close(io);
+    var iterator = dir.iterate();
+    while (try iterator.next(io)) |entry| {
+        if (!isDisposableStateEntry(entry.name)) return true;
+    }
+    return false;
+}
+
+fn isDisposableStateEntry(name: []const u8) bool {
+    for (disposable_state_entries) |disposable| {
+        if (if (is_windows) std.ascii.eqlIgnoreCase(name, disposable) else std.mem.eql(u8, name, disposable)) return true;
+    }
+    return false;
+}
+
+fn mergeStateInto(arena: std.mem.Allocator, io: std.Io, from: []const u8, to: []const u8, moves: *std.ArrayList(Move)) !void {
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, to);
+    var names: std.ArrayList([]const u8) = .empty;
+    {
+        var dir = try cwd.openDir(io, from, .{ .iterate = true });
+        defer dir.close(io);
+        var iterator = dir.iterate();
+        while (try iterator.next(io)) |entry| try names.append(arena, try arena.dupe(u8, entry.name));
+    }
+    for (names.items) |name| {
+        const source = try std.fs.path.join(arena, &.{ from, name });
+        const destination = try std.fs.path.join(arena, &.{ to, name });
+        const existing = cwd.statFile(io, destination, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => {
+                try cwd.rename(source, cwd, destination, io);
+                try moves.append(arena, .{ .from = source, .to = destination });
+                continue;
+            },
+            else => return err,
+        };
+        const incoming = try cwd.statFile(io, source, .{ .follow_symlinks = false });
+        if (existing.kind == .directory and incoming.kind == .directory) try mergeStateInto(arena, io, source, destination, moves);
+    }
+}
+
+fn undoMoves(io: std.Io, moves: []const Move) !void {
+    const cwd = std.Io.Dir.cwd();
+    var index = moves.len;
+    while (index > 0) {
+        index -= 1;
+        try cwd.rename(moves[index].to, cwd, moves[index].from, io);
+    }
 }
 
 fn chooseStateRoot(arena: std.mem.Allocator, options: Options, previous_root: ?[]const u8, home: ?[]const u8) ![]const u8 {
@@ -1082,6 +1177,134 @@ test "a reinstall or upgrade keeps the recorded state root unless --state-dir na
     const first = try run(arena, testing.io, newer, .{ .prefix = fresh, .self_check = false }, &log.writer);
     try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ fresh, "state" }), first.state_root);
     try testing.expect(std.mem.indexOf(u8, try read(arena, try fixture.path(arena, "opt/fresh/etc/metacodes/install.json")), "\"state_root\": \"state\"") != null);
+}
+
+const LegacyFixture = struct {
+    fixture: Fixture = .{ .tmp = undefined },
+    prefix: []const u8 = "",
+    home: []const u8 = "",
+    shared: []const u8 = "",
+    legacy: []const u8 = "",
+    newer: []const u8 = "",
+
+    fn init(self: *LegacyFixture, arena: std.mem.Allocator) !void {
+        try self.fixture.init();
+        self.prefix = try self.fixture.path(arena, "opt/mc");
+        self.home = try self.fixture.path(arena, "home");
+        self.shared = try self.fixture.path(arena, "home/.metacodes");
+        self.legacy = try self.fixture.path(arena, "opt/mc/state");
+        var log: std.Io.Writer.Allocating = .init(arena);
+        _ = try run(arena, testing.io, try self.fixture.unit(arena, "0.16.0", &unit_files), .{ .prefix = self.prefix, .self_check = false, .local_config_template = "template" }, &log.writer);
+        try self.fixture.tmp.dir.deleteTree(testing.io, "unit");
+        self.newer = try self.fixture.unit(arena, "0.17.0", &unit_files);
+    }
+
+    fn put(self: *LegacyFixture, arena: std.mem.Allocator, rel: []const u8, data: []const u8) !void {
+        const full = try self.fixture.path(arena, rel);
+        try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(full).?);
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = full, .data = data });
+    }
+
+    fn upgrade(self: *LegacyFixture, arena: std.mem.Allocator, log: *std.Io.Writer) !Outcome {
+        return run(arena, testing.io, self.newer, .{ .prefix = self.prefix, .upgrade = true, .shared_state = true, .home = self.home, .self_check = false, .local_config_template = "template" }, log);
+    }
+
+    fn record(self: *LegacyFixture, arena: std.mem.Allocator) ![]u8 {
+        return read(arena, try self.fixture.path(arena, "opt/mc/etc/metacodes/install.json"));
+    }
+};
+
+test "the switch to the shared root moves the legacy state there, beside what MetaWork left (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var legacy: LegacyFixture = .{};
+    try legacy.init(arena);
+    defer legacy.fixture.tmp.cleanup();
+    try legacy.put(arena, "opt/mc/state/auth.json", "auth");
+    try legacy.put(arena, "opt/mc/state/oauth/metask.json", "oauth");
+    try legacy.put(arena, "opt/mc/state/projects/p/s1/transcript.jsonl", "session");
+    try legacy.put(arena, "opt/mc/state/agentcore/sessions/cli/artifact", "cli artifact");
+    try legacy.put(arena, "opt/mc/state/cache/models/m.json", "old cache");
+    try legacy.put(arena, "home/.metacodes/agentcore/sessions/metawork/artifact", "metawork artifact");
+    try legacy.put(arena, "home/.metacodes/cache/models/m.json", "new cache");
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const outcome = try legacy.upgrade(arena, &log.writer);
+    try testing.expectEqualStrings(legacy.shared, outcome.state_root);
+    try testing.expect(std.mem.indexOf(u8, try legacy.record(arena), legacy.shared) != null);
+    try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/auth.json")));
+    try testing.expectEqualStrings("oauth", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/oauth/metask.json")));
+    try testing.expectEqualStrings("session", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/projects/p/s1/transcript.jsonl")));
+    try testing.expectEqualStrings("cli artifact", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/agentcore/sessions/cli/artifact")));
+    try testing.expectEqualStrings("metawork artifact", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/agentcore/sessions/metawork/artifact")));
+    try testing.expectEqualStrings("new cache", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/cache/models/m.json")));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, legacy.legacy, .{}));
+    try testing.expect(std.mem.indexOf(u8, log.written(), "moved your settings, sign-in and sessions") != null);
+}
+
+test "the switch keeps the legacy root when the shared root already holds another sign-in (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var legacy: LegacyFixture = .{};
+    try legacy.init(arena);
+    defer legacy.fixture.tmp.cleanup();
+    try legacy.put(arena, "opt/mc/state/auth.json", "current");
+    try legacy.put(arena, "home/.metacodes/auth.json", "stale");
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const outcome = try legacy.upgrade(arena, &log.writer);
+    try testing.expectEqualStrings(legacy.legacy, outcome.state_root);
+    try testing.expect(std.mem.indexOf(u8, try legacy.record(arena), "\"state_root\": \"state\"") != null);
+    try testing.expectEqualStrings("current", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/auth.json")));
+    try testing.expectEqualStrings("stale", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/auth.json")));
+    try testing.expect(std.mem.indexOf(u8, log.written(), "already holds another set") != null);
+}
+
+test "the switch with nothing in the legacy root moves nothing and says nothing about it (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var legacy: LegacyFixture = .{};
+    try legacy.init(arena);
+    defer legacy.fixture.tmp.cleanup();
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const outcome = try legacy.upgrade(arena, &log.writer);
+    try testing.expectEqualStrings(legacy.shared, outcome.state_root);
+    try testing.expect(std.mem.indexOf(u8, log.written(), "your settings") == null);
+}
+
+test "a move that fails part way is undone and the legacy root kept (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var legacy: LegacyFixture = .{};
+    try legacy.init(arena);
+    defer legacy.fixture.tmp.cleanup();
+    try legacy.put(arena, "opt/mc/state/auth.json", "auth");
+    try legacy.put(arena, "opt/mc/state/config.json", "config");
+    try legacy.put(arena, "opt/mc/state/logs/old.log", "old log");
+    try legacy.put(arena, "home/.metacodes/logs/new.log", "new log");
+    const locked = try arena.dupeZ(u8, try legacy.fixture.path(arena, "home/.metacodes/logs"));
+    try testing.expectEqual(@as(c_int, 0), @import("platform").fs.chmod(locked.ptr, 0o500));
+    defer _ = @import("platform").fs.chmod(locked.ptr, 0o700);
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const outcome = try legacy.upgrade(arena, &log.writer);
+    try testing.expectEqualStrings(legacy.legacy, outcome.state_root);
+    try testing.expect(std.mem.indexOf(u8, try legacy.record(arena), "\"state_root\": \"state\"") != null);
+    try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/auth.json")));
+    try testing.expectEqualStrings("config", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/config.json")));
+    try testing.expectEqualStrings("old log", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/logs/old.log")));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try legacy.fixture.path(arena, "home/.metacodes/auth.json"), .{}));
+    try testing.expect(std.mem.indexOf(u8, log.written(), "failed (") != null);
 }
 
 test "install and upgrade rewrite the .env.example template and never create or touch .env (#486)" {
