@@ -2,6 +2,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
+use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
 use windows_sys::Win32::System::Console::ENABLE_PROCESSED_OUTPUT;
 use windows_sys::Win32::System::Console::ENABLE_VIRTUAL_TERMINAL_PROCESSING;
 use windows_sys::Win32::System::Console::ENABLE_WINDOW_INPUT;
@@ -15,6 +16,7 @@ use windows_sys::Win32::System::Console::STD_OUTPUT_HANDLE;
 use windows_sys::Win32::System::Console::SetConsoleCP;
 use windows_sys::Win32::System::Console::SetConsoleMode;
 use windows_sys::Win32::System::Console::SetConsoleOutputCP;
+use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
 
 use super::console_mouse;
 use super::console_mouse::InputMode;
@@ -100,6 +102,12 @@ pub fn begin() -> Session {
 
 pub fn vt() -> bool {
     VT.load(Ordering::Acquire)
+}
+
+pub fn build() -> Option<u32> {
+    let mut info: OSVERSIONINFOW = unsafe { std::mem::zeroed() };
+    info.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
+    (unsafe { RtlGetVersion(&mut info) } == 0).then_some(info.dwBuildNumber)
 }
 
 fn mode_of(which: STD_HANDLE) -> Option<u32> {
