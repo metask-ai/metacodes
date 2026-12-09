@@ -29,7 +29,7 @@ class UpstreamBenchTest(unittest.TestCase):
             self.assertEqual(sync.cache.read_bytes(), saved)
             self.assertNotIn("example", saved.decode())
 
-    def test_registry_task_selection_and_fixed_judge(self):
+    def test_registry_task_selection_and_default_judge(self):
         suite = suites.get("terminal-bench-4.1")
         ctx = suites.Context({}, Path("."))
         self.assertEqual(suites.harbor_dataset_args(suite, ctx), ["-d", "terminal-bench/terminal-bench@4.1.0"])
@@ -40,8 +40,8 @@ class UpstreamBenchTest(unittest.TestCase):
             suites.validate_tasks(suite, ctx, ["*"])
         atlas = suites.get("swe-atlas-qna-aa")
         self.assertEqual(suites.judge(atlas, {}, imported_model="other")["model"], "gpt-6-luna")
-        with self.assertRaises(ValueError):
-            suites.judge(atlas, {"judges": {atlas.id: {"model": "other"}}})
+        custom = suites.judge(atlas, {"judges": {atlas.id: {"model": "other"}}})
+        self.assertTrue(suites.routed_judge_label(custom)["custom_judge"])
 
     def test_five_judge_votes_and_negative_polarity(self):
         spec = {"prompt": "Q", "rubric": [
@@ -61,3 +61,7 @@ class UpstreamBenchTest(unittest.TestCase):
         self.assertEqual(score, 1)
         self.assertEqual([len(v) for v in ballots.values()], [5, 5])
         self.assertEqual(grade(spec, "gpt-6-luna", "answer", "today", lambda _: True)[0], 0)
+        requests = []
+        grade(spec, "other", "answer", "today", lambda r: requests.append(r) or True)
+        self.assertEqual([r["model"] for r in requests], ["other"] * 10)
+        self.assertNotIn("reasoning_effort", requests[0])

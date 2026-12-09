@@ -82,6 +82,23 @@ def _update_dataset_config(config_path: Path, suite_id: str, value: Optional[str
         return cfg
 
 
+def configure_judge(config_path, suite, model):
+    with _config_lock(config_path):
+        cfg = settings(config_path)
+        judges = dict(cfg.get("judges") or {})
+        if model is None:
+            judges.pop(suite.id, None)
+        else:
+            judges[suite.id] = {"model": model}
+        if judges:
+            cfg["judges"] = judges
+        else:
+            cfg.pop("judges", None)
+        suites.judge(suite, cfg, root=config_path.parent)
+        atomic_json(config_path, cfg)
+    return {"suite": suite.id, "model": model}
+
+
 def prepare_suite(
     suite_id: str,
     root: Path,

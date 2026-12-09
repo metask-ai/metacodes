@@ -1863,6 +1863,20 @@ class Workbench:
             raise ValueError(READ_ONLY)
         return self.datasets.start(request, runtime_env(), str(RUNTIME_ROOT))
 
+    def configure_judge(self, request):
+        if not self.manager:
+            raise ValueError(READ_ONLY)
+        if not isinstance(request, dict) or set(request) != {"suite", "model"}:
+            raise ValueError("请指定评测集和评委模型")
+        suite = suites.get(request["suite"])
+        if suite.runner != suites.HARBOR_LOCAL or not getattr(suites.adapter_module(suite), "JUDGE", None):
+            raise ValueError(suite.name + " 无需评委模型")
+        model = request["model"]
+        if model is not None and not any(m["id"] == model for m in self.manager.catalog()["judge_models"]):
+            raise ValueError("请选择目录中支持评分的模型")
+        with self.manager.lock:
+            return datasets.configure_judge(self.manager.config_path, suite, model)
+
     def configure_dataset(self, request) -> Dict[str, Any]:
         if not self.manager:
             raise ValueError(READ_ONLY)

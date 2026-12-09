@@ -18,7 +18,7 @@ LICENSE = c.Pin("LICENSE", RAW + "LICENSE", sha256="c71d239df91726fc519c6eb72d31
 NOTICE = c.Pin("NOTICE", RAW + "NOTICE", sha256="5ea9f8035f189adcc1e600caf813b9216ca68fc32fd9ef5aa3fc6e612e1b85a4")
 REPOSITORIES = {"kovidgoyal/kitty", "paperless-ngx/paperless-ngx", "grafana/grafana",
                 "Automattic/wp-calypso", "grafana/k6"}
-JUDGE = {"default_model": "gpt-6-luna", "fixed_model": "gpt-6-luna",
+JUDGE = {"default_model": "gpt-6-luna", "published_model": "gpt-6-luna",
          "env": {"api_key": "JUDGE_API_KEY", "base_url": "JUDGE_BASE_URL", "model": "JUDGE_MODEL",
                  "ca_file": "SSL_CERT_FILE"}}
 GRADER = Path(__file__).with_name("graders") / "swe_atlas_aa_grader.py"
@@ -34,8 +34,18 @@ print(json.dumps([pq.read_table(sys.argv[1], columns=columns).to_pylist(), judge
 
 def check(ctx):
     if ctx.auth_mode() == "provider" and not (ctx.cfg.get("judges") or {}).get(SUITE_ID):
-        return ["SWE-Atlas-QnA-AA 需要为该评测配置 GPT-6 Luna 评委"]
+        return ["SWE-Atlas-QnA-AA 需要为该评测选择评委模型"]
     return []
+
+
+def validate_judge_tasks(dataset, tasks, judge):
+    if judge["model"].removeprefix("openai/") == JUDGE["published_model"]:
+        return
+    expected = GRADER.read_bytes()
+    for task in tasks:
+        grader = dataset / task / "tests" / "grade.py"
+        if not grader.is_file() or grader.read_bytes() != expected:
+            raise ValueError(f"SWE-Atlas-QnA-AA 的题目 {task} 需要更新评分脚本，请在工作台重新准备数据集后使用自选评委")
 
 
 def _build(inputs, scratch):

@@ -444,7 +444,7 @@ class RunManager:
         return {"id": suite.id, "tasks": tasks, "default_tasks": [t for t in suite.default_tasks if t in known]}
 
     def suite_entry(self, suite, ctx, global_reasons, harbor_reasons, states, default_executor,
-                    workbench_harbor="unknown"):
+                    workbench_harbor="unknown", judge_ids=()):
         """A suite's catalog entry with its readiness on every executor.
 
         `executors[name].reasons` is everything that keeps this suite from
@@ -454,6 +454,11 @@ class RunManager:
         """
         entry = suites.public(suite, ctx)
         own = entry["reasons"]
+        judge = entry["judge"]
+        config = entry["judge_config"] or {}
+        if judge and judge["via"] == "metask" and (config.get("model") or config.get("published_model")):
+            if "metask/" + judge["model"] not in judge_ids:
+                own.append(f"评委模型 {judge['model']} 不在当前 Metask 账号的评委目录中，请为该评测集选择可用评委")
         by_executor = {}
         for state in states:
             combo = harbor_reasons + state["reasons"]
@@ -479,12 +484,14 @@ class RunManager:
         reasons = []
         effort = None
         warnings, account_summary, account_groups = [], None, []
+        judge_models = []
         imported = self.providers.models()
         if mode == "metask":
             models, model = [], ""
             try:
                 account = self.account_catalog(cfg)
                 models, model = account["models"], account["default_model"]
+                judge_models = account["judge_models"]
                 effort = account["reasoning_effort"]
                 warnings, account_summary = account["warnings"], account["account_summary"]
                 account_groups = account["account_groups"]
@@ -531,6 +538,7 @@ class RunManager:
             warnings.append(f"导入的 Provider {provider} 与 --provider-config 中的同名 Provider 冲突，"
                             "它的模型已隐藏；请删除后换一个标识重新导入")
         models = models + [m for m in imported if m["provider"] not in shadowing]
+        judge_models = judge_models + [m for m in models if m.get("judge_capable")]
         states, default_executor, problems = self.executor_states(cfg)
         reasons += problems
         global_reasons = list(reasons)
@@ -541,8 +549,9 @@ class RunManager:
         ctx = self.suite_context(cfg)
         # Registry suites on SSH executors are downloaded on this machine.
         local_harbor = executors.workbench_harbor(cfg) if any(s["kind"] == "ssh" for s in states) else None
+        judge_ids = {m["id"] for m in judge_models}
         catalog_suites = [self.suite_entry(s, ctx, global_reasons, harbor_reasons, states, default_executor,
-                                           local_harbor) for s in suites.ALL]
+                                           local_harbor, judge_ids) for s in suites.ALL]
         # Top-level readiness keeps its original meaning: the default suite
         # on the default executor.
         default_entry = next(e for e in catalog_suites if e["id"] == suites.DEFAULT_SUITE)
@@ -555,7 +564,7 @@ class RunManager:
                           "signed_in": signed_in},
                 "dataset": DATASET, "tasks": SAMPLE_TASKS,
                 "default_suite": suites.DEFAULT_SUITE, "categories": suites.categories(),
-                "suites": catalog_suites, "models": models,
+                "suites": catalog_suites, "models": models, "judge_models": judge_models,
                 "default_model": model or (models[0]["id"] if models else ""),
                 "key_env": key_env, "ready": not reasons, "reasons": reasons,
                 "authentication": {"kind": mode, "label": "Metask 账号（执行机器已登录）" if signed_in else
@@ -783,8 +792,9 @@ class RunManager:
                  if imported else {"source": catalog["authentication"]["kind"]})
         cfg = settings(self.config_path)
         judge = suites.judge(suite, cfg, root=self.providers.root, imported_model=model if imported else None)
+        if judge and (judge.get("provider") or pinned is None or "judge" in pinned):
+            route["judge"] = {k: v for k, v in judge.items() if k != "published_model"}
         if judge and judge.get("provider"):
-            route["judge"] = judge
             problem = ssh_loopback_problem(state["kind"], state["name"], judge["provider"], judge["upstream"])
             if problem:
                 raise ValueError(problem)
@@ -827,6 +837,10 @@ class RunManager:
                                  "运行时它会被换成本次评测的 relay 占位令牌；请给模型的 provider 改用另一个密钥变量（key_env）")
         ctx = self.suite_context()
         tasks = suites.validate_tasks(suite, ctx, request.get("tasks"))
+        if judge:
+            validate_judge = getattr(suites.adapter_module(suite), "validate_judge_tasks", None)
+            if validate_judge:
+                validate_judge(ctx.dataset_dir(suite), tasks, judge)
         attempts, concurrency = request.get("attempts", 1), request.get("concurrency", 1)
         for name, value, limit in (("attempts", attempts, 5), ("concurrency", concurrency, suite.max_concurrency)):
             if type(value) is not int or value < 1 or (limit is not None and value > limit):

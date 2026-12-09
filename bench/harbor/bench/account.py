@@ -294,9 +294,7 @@ class Account:
         result.sort(key=lambda key: key["secret"] != login.get("api_key"))
         return result
 
-    def model_directory(self, key, any_endpoint=False):
-        """The models a key serves; Anthropic Messages capable ones unless
-        `any_endpoint` (an LLM judge calls Chat Completions)."""
+    def model_directory(self, key):
         try:
             document = self.request("/v1/models", key["secret"])
         except AccountHTTPError as exc:
@@ -306,27 +304,29 @@ class Account:
         rows = document.get("data") if isinstance(document, dict) else None
         if not isinstance(rows, list):
             raise ValueError("Metask 模型目录格式无效")
-        def messages_supported(model):
-            value = model
-            for name in ("capabilities", "endpoints", "messages"):
-                value = value.get(name) if isinstance(value, dict) else None
-            return not isinstance(value, dict) or value.get("supported") is not False
-        return [m for m in rows if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"]
-                and (any_endpoint or messages_supported(m))]
+        return [m for m in rows if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"]]
 
-    def credential(self, model=None, key_id=None, any_endpoint=False):
+    @staticmethod
+    def supports_endpoint(model, endpoint):
+        value = model
+        for name in ("capabilities", "endpoints", endpoint):
+            value = value.get(name) if isinstance(value, dict) else None
+        return not isinstance(value, dict) or value.get("supported") is not False
+
+    def credential(self, model=None, key_id=None, endpoint="messages"):
         for key in self.keys():
             if key_id is not None and key["id"] != key_id:
                 continue
             name = model.removeprefix("metask/") if model else None
-            if name is None or any(m["id"] == name for m in self.model_directory(key, any_endpoint)):
+            if name is None or any(m["id"] == name and self.supports_endpoint(m, endpoint)
+                                   for m in self.model_directory(key)):
                 return self.oauth_bearer() if self.session else key["secret"]
         raise ValueError("所选模型的账号 Key 已不可用，请刷新模型目录后重试")
 
     def catalog(self):
         login = self.login()
         keys = self.keys()
-        models, routes, warnings = {}, {}, []
+        models, judge_models, routes, warnings = {}, {}, {}, []
         if not self.session and not login.get("oauth"):
             warnings.append("当前为 Key 登录，仅显示此 Key 的模型；完成 Metask 账号登录后可读取全部模型组")
         groups = []
@@ -359,16 +359,19 @@ class Account:
                 available += 1
                 for item in directory:
                     model_id = "metask/" + item["id"]
-                    if model_id not in models:
-                        models[model_id] = {"id": model_id, "label": item.get("display_name") or item["id"]}
+                    choice = {"id": model_id, "label": item.get("display_name") or item["id"]}
+                    if self.supports_endpoint(item, "chat_completions"):
+                        judge_models.setdefault(model_id, choice)
+                    if self.supports_endpoint(item, "messages") and model_id not in models:
+                        models[model_id] = choice
                         routes[model_id] = key["id"]
-        if not models:
+        if not models and not judge_models:
             raise ValueError("Metask 账号没有可读取的模型目录，请检查模型组和登录状态")
         default = "metask/" + str(login.get("selected_model") or "")
         if default not in models:
-            default = next(iter(models))
+            default = next(iter(models), "")
         effort = login.get("reasoning_effort")
-        return {"models": list(models.values()), "routes": routes, "default_model": default,
+        return {"models": list(models.values()), "judge_models": list(judge_models.values()), "routes": routes, "default_model": default,
                 "account_groups": groups,
                 "warnings": warnings, "account_summary": {"groups": len(keys), "available_groups": available, "models": len(models)},
                 "reasoning_effort": effort if effort in ("none", "low", "medium", "high", "xhigh", "max") else None}

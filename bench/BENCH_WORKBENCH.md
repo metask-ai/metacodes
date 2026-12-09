@@ -38,10 +38,12 @@ Terminal-Bench 4.1 entry runs 25 engineering tasks against the 4.1.0 registry
 version. For SWE-Atlas-QnA-AA use `metacodes-bench prepare --suite swe-atlas-qna-aa`
 or the picker’s prepare button. The adapter downloads the pinned AA Parquet
 and judge configuration and builds 64 engineering Q&A tasks across five
-repositories. The judge uses the workbench's credential relay and requires
-access to GPT-6 Luna. In provider mode configure `judges.swe-atlas-qna-aa.model`
-to the corresponding imported provider/model. Each criterion receives five
-votes at xhigh reasoning effort. Subset runs only cover the selected tasks.
+repositories. In the run picker, select a judged suite and save its judge separately from
+the answering model. The selection persists in `judges.<suite>.model`.
+SWE-Atlas defaults to the published GPT-6 Luna judge with xhigh reasoning effort.
+Choosing another judge marks the run as a custom evaluation, using five votes
+per criterion and the selected model's own reasoning default. Re-prepare older
+SWE-Atlas datasets before using a custom judge. Subset runs only cover the selected tasks.
 
 Provide one agent variant's final, externally graded attempts in JSON. Use
 `metacodes-bench score-primary --results grades.json` to validate the file

@@ -273,7 +273,7 @@ class Providers:
                 # Pass/fail only: replies and error bodies stay on the
                 # Provider page.
                 result.append({"id": entry["id"] + "/" + model, "label": (entry.get("name") or entry["id"]) + " / " + model + status,
-                               "source": "provider", "provider": entry["id"],
+                               "source": "provider", "provider": entry["id"], "judge_capable": "openai_chat" in entry_protocols(entry),
                                "probe": {"ok": bool(probe.get("ok")), "at": probe.get("at")} if probe else None})
         return result
 

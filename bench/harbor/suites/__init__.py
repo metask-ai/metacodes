@@ -600,7 +600,7 @@ def judge(suite: Suite, cfg, *, root=None, imported_model=None) -> Optional[Dict
         raise ValueError(f"workbench.json 的 judges.{suite.id} 只接受 model")
     if auth_mode(cfg) != "metask" and not entry:
         return None
-    preferred = declared.get("fixed_model") or imported_model or declared["default_model"]
+    preferred = declared.get("published_model") or imported_model or declared["default_model"]
     model = entry.get("model", preferred)
     provider = None
     store = None
@@ -616,14 +616,14 @@ def judge(suite: Suite, cfg, *, root=None, imported_model=None) -> Optional[Dict
     from bench.harbor.profiling import JUDGE_ENV_NAME, JUDGE_MODEL
     if not isinstance(model, str) or not JUDGE_MODEL.fullmatch(model):
         raise ValueError(f"judges.{suite.id}.model 无效：{str(model)[:80]}")
-    if declared.get("fixed_model") and model.removeprefix("openai/") != declared["fixed_model"]:
-        raise ValueError(f"{suite.name} 需要 {declared['fixed_model']} 评委")
     env = dict(declared["env"])
     if set(env) - {"api_key", "base_url", "model", "ca_file"} or \
             not all(k in env for k in ("api_key", "base_url", "model")) or \
             not all(isinstance(v, str) and JUDGE_ENV_NAME.fullmatch(v) for v in env.values()):
         raise ValueError(suite.id + " 适配器的 JUDGE.env 无效")
     result = {"model": model, "env": env}
+    if declared.get("published_model"):
+        result["published_model"] = declared["published_model"]
     if provider:
         route = store.run_route(provider + "/" + model)
         native = next(iter(route["config"]["custom_providers"].values()))
@@ -640,8 +640,11 @@ def judge(suite: Suite, cfg, *, root=None, imported_model=None) -> Optional[Dict
 
 def routed_judge_label(judge):
     provider = judge.get("provider")
-    return {"model": provider + "/" + judge["model"] if provider else judge["model"],
-            "via": "provider" if provider else "metask"}
+    label = {"model": provider + "/" + judge["model"] if provider else judge["model"],
+             "via": "provider" if provider else "metask"}
+    if judge.get("published_model"):
+        label["custom_judge"] = judge["model"].removeprefix("openai/") != judge["published_model"]
+    return label
 
 
 def judge_label(suite: Suite, cfg, env=None, *, root=None, imported_model=None) -> Optional[Dict]:
@@ -746,13 +749,17 @@ def public(suite: Suite, ctx: Context, common_reasons=()) -> dict:
         shown_judge = judge_label(suite, ctx.cfg, ctx.env, root=ctx.root)
     except ValueError:
         shown_judge = None
+    declared = getattr(adapter_module(suite), "JUDGE", None) if suite.runner == HARBOR_LOCAL else None
+    configured = (ctx.cfg.get("judges") or {}).get(suite.id)
+    judge_config = {"model": configured.get("model") if isinstance(configured, dict) else None,
+                    "published_model": declared.get("published_model")} if declared else None
     meta = CATEGORY_META[suite.category]
     return {"id": suite.id, "category": suite.category, "name": suite.name,
             "scope": meta["scope"], "scope_name": SCOPE_NAMES[meta["scope"]],
             "included_in_agent_score": meta["included_in_agent_score"],
             "role": suite.role or None, "group": suite.group or None,
             "legacy": suite.legacy, "metrics": list(suite.metrics),
-            "judge": shown_judge,
+            "judge": shown_judge, "judge_config": judge_config,
             "description": suite.description, "runner": suite.runner,
             "dataset": suite.dataset or None, "dataset_config": dataset_info(suite, ctx),
             "task_count": count,
