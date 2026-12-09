@@ -169,7 +169,10 @@ scope decision; a CI file whose effect is not known takes the full scope.
   `agentcore.zig` units, release, SDK bindings and TTY (its native-target
   outputs control `windows:tty`); `checks.zig` (source
   guards and script suites) and `docs.zig` units; `eval.zig` product;
-  `release.zig` units and release. A file not listed, a removed one and
+  `release.zig` units and release; `spawn_serial.zig` (every child process
+  the build starts, §4) every gate leg, SDK bindings and TTY, and its test
+  and the child that test spawns (`spawn_serial_test.zig`,
+  `spawn_serial_child.zig`) units. A file not listed, a removed one and
   `build.zig` itself take the full scope.
 - **`.github/workflows/ci.yml`.** The job blocks of the base and candidate
   are compared, without comments and blank lines. A changed step of a gate
@@ -600,6 +603,24 @@ The rules that keep the split from dropping coverage:
   test's namespace is the same whichever root compiled it. The
   `scripts/tests` suites and the evaluation shards record too. The legs
   upload the records as `test-ids-raw-<leg>`; no test runs twice for it.
+- **The build spawns one child process at a time.** `build.zig` replaces
+  `b.graph.io` with the wrapper of `build/spawn_serial.zig`, which holds a
+  lock across every `processSpawn`. Zig 0.16's `std.Io.Threaded` lets a
+  child inherit the pipe ends of another child spawned at the same moment:
+  on Windows every inheritable handle crosses `CreateProcessW`, and macOS
+  has no `pipe2`, so a `fork` on another thread can land between `pipe` and
+  the `fcntl` that marks its ends close-on-exec (Linux has `pipe2`). The
+  build runner waits for a test binary's stdout and stderr to end after its
+  last test. While a longer-lived child, such as a five-minute ReleaseSmall
+  compilation, holds a copy of them, that end does not come, and the step
+  fails with `test runner failed to respond for 5m` and no test name
+  although every test passed (#1231). A step whose duration in the Build
+  Summary equals an unrelated longer step's is the same thing, ended in
+  time. `zig build test:spawn-serial`, part of `test:units`, spawns children
+  side by side through the wrapper and fails when a finished child's output
+  does not end, and fails when the graph's `Io` is not the wrapper. The lock
+  covers the children of this build's runner; a test that leaves a process
+  of its own running with the binary's stderr still fails this way.
   `Test IDs (Linux)` waits for every Linux leg to pass, merges the records
   into the `test-ids` artifact (kept 90 days) and, on a pull request,
   compares it with the IDs recorded on the base's tree. The comparison goes
