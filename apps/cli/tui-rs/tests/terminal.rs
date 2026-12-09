@@ -1,6 +1,7 @@
 mod common;
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::Duration;
 
@@ -242,26 +243,31 @@ fn copy_sends_osc52_and_the_notice_says_where_it_went() {
         clipboard::tmux_clipboard("invalid option: set-clipboard"),
         TmuxClipboard::Unknown
     );
+    let two = NonZeroUsize::new(2).unwrap();
     assert_eq!(
-        clipboard::notice_for(true, TmuxClipboard::Drops),
-        CopyNotice::SystemClipboard
+        clipboard::notice_for(true, TmuxClipboard::Drops, two),
+        CopyNotice::SystemClipboard { chars: two }
     );
     assert_eq!(
-        clipboard::notice_for(false, TmuxClipboard::Unknown),
-        CopyNotice::TerminalClipboard
+        clipboard::notice_for(false, TmuxClipboard::Unknown, two),
+        CopyNotice::TerminalClipboard { chars: two }
     );
     assert_eq!(
-        clipboard::notice_for(false, TmuxClipboard::Drops),
+        clipboard::notice_for(false, TmuxClipboard::Drops, two),
         CopyNotice::TmuxDropped
     );
-    assert_eq!(CopyNotice::SystemClipboard.text(), "Copied to clipboard");
+    let chars = NonZeroUsize::new(2_207).unwrap();
     assert_eq!(
-        CopyNotice::TerminalClipboard.text(),
-        "Sent to the terminal's clipboard"
+        CopyNotice::SystemClipboard { chars }.text(),
+        "✓ Copied 2,207 chars"
+    );
+    assert_eq!(
+        CopyNotice::TerminalClipboard { chars }.text(),
+        "✓ Sent 2,207 chars to the terminal's clipboard"
     );
     assert_eq!(
         CopyNotice::TmuxDropped.text(),
-        "tmux did not pass it on: set-clipboard on"
+        "! tmux did not pass it on: set-clipboard on"
     );
     assert!(clipboard::pipe_to(Path::new("/usr/bin/true"), "x"));
     assert!(!clipboard::pipe_to(Path::new("/usr/bin/false"), "x"));
@@ -269,7 +275,39 @@ fn copy_sends_osc52_and_the_notice_says_where_it_went() {
     let mut out = Vec::new();
     let notice = clipboard::copy("hi", &env_of(&[("SSH_TTY", "/dev/x")]), &mut out);
     assert_eq!(out, b"\x1b]52;c;aGk=\x07");
-    assert_eq!(notice, CopyNotice::TerminalClipboard);
+    assert_eq!(notice, Some(CopyNotice::TerminalClipboard { chars: two }));
+    let mut out = Vec::new();
+    let notice = clipboard::copy("中文", &env_of(&[("SSH_TTY", "/dev/x")]), &mut out);
+    assert_eq!(out, clipboard::osc52("中文").as_bytes());
+    assert_eq!(notice, Some(CopyNotice::TerminalClipboard { chars: two }));
+    let mut out = Vec::new();
+    let notice = clipboard::copy("", &env_of(&[("SSH_TTY", "/dev/x")]), &mut out);
+    assert_eq!(out, b"\x1b]52;c;\x07");
+    assert_eq!(notice, None);
+}
+
+#[test]
+fn the_copy_notice_counts_characters_with_thousands_separators() {
+    let count = |n: usize| clipboard::char_count(NonZeroUsize::new(n).unwrap());
+    assert_eq!(count(1), "1 char");
+    assert_eq!(count(2), "2 chars");
+    assert_eq!(count(999), "999 chars");
+    assert_eq!(count(1_000), "1,000 chars");
+    assert_eq!(count(2_207), "2,207 chars");
+    assert_eq!(count(999_999), "999,999 chars");
+    assert_eq!(count(1_234_567), "1,234,567 chars");
+    let mut out = Vec::new();
+    let notice = clipboard::copy("中文字符", &env_of(&[("SSH_TTY", "/dev/x")]), &mut out);
+    assert_eq!(
+        notice.unwrap().text(),
+        "✓ Sent 4 chars to the terminal's clipboard"
+    );
+    let mut out = Vec::new();
+    let notice = clipboard::copy("x", &env_of(&[("SSH_TTY", "/dev/x")]), &mut out);
+    assert_eq!(
+        notice.unwrap().text(),
+        "✓ Sent 1 char to the terminal's clipboard"
+    );
 }
 
 #[test]
@@ -682,8 +720,10 @@ fn wheel_scrolls_one_line_per_notch_and_a_drag_copies_on_release() {
     d.event(mouse(MouseEventKind::Down(MouseButton::Left), 4, 4));
     d.event(mouse(MouseEventKind::Up(MouseButton::Left), 4, 4));
     assert_eq!(d.terminal.len(), 1, "a click without a drag copies nothing");
-    d.event(Event::Copied(Some(CopyNotice::SystemClipboard)));
-    assert_eq!(d.state.above_box_notice(), Some("Copied to clipboard"));
+    d.event(Event::Copied(Some(CopyNotice::SystemClipboard {
+        chars: NonZeroUsize::new(2_207).unwrap(),
+    })));
+    assert_eq!(d.notice().as_deref(), Some("✓ Copied 2,207 chars"));
     d.event(key(KeyCode::Char('a')));
     assert_eq!(d.state.above_box_notice(), None);
 }

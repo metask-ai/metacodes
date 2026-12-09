@@ -742,7 +742,7 @@ pub const RenderRegion = struct {
         return ui_mod.exitHint(&self.ui);
     }
 
-    fn aboveBoxNotice(self: *const RenderRegion) ?[]const u8 {
+    fn aboveBoxNotice(self: *const RenderRegion) ?ui_mod.AboveBoxNotice {
         return ui_mod.aboveBoxNotice(&self.ui);
     }
 
@@ -1230,14 +1230,16 @@ pub const RenderRegion = struct {
         new_rows += task_tab_rows;
 
         // -- 框上方右对齐提示(对齐 cc):`Esc again to clear` / DIFF#9 `Ctrl+Y to paste deleted text`--
-        if (self.aboveBoxNotice()) |hint| {
+        if (self.aboveBoxNotice()) |notice| {
+            var notice_buf: ui_mod.NoticeBuf = undefined;
+            const hint = ui_mod.noticeLine(&notice_buf, self.theme, notice);
             w.writeAll(ansi.clear.line) catch {};
-            const hw = displayWidth(hint);
+            const hw = displayWidth(hint.text);
             if (self.cols > hw) {
                 var g: usize = 0;
                 while (g < self.cols - hw) : (g += 1) w.writeAll(" ") catch {};
             }
-            w.print("{s}{s}{s}", .{ self.theme.dim, hint, self.theme.reset }) catch {};
+            w.print("{s}{s}{s}", .{ hint.style, hint.text, self.theme.reset }) catch {};
             w.writeAll("\r\n") catch {};
             new_rows += 1;
         }

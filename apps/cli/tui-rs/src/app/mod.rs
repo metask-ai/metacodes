@@ -25,6 +25,7 @@ pub mod teamwork;
 pub mod terminal;
 pub mod viewer;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::Duration;
 use std::time::Instant;
@@ -221,6 +222,28 @@ pub struct Queued {
     pub text: String,
     pub sent: bool,
     pub input_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeTone {
+    Dim,
+    Accent,
+    Warn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub text: Cow<'static, str>,
+    pub tone: NoticeTone,
+}
+
+impl Notice {
+    fn dim(text: &'static str) -> Self {
+        Self {
+            text: Cow::Borrowed(text),
+            tone: NoticeTone::Dim,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -571,13 +594,20 @@ impl UiState {
         }
     }
 
-    pub fn above_box_notice(&self) -> Option<&'static str> {
+    pub fn above_box_notice(&self) -> Option<Notice> {
         if self.press_active(PressKind::ClearInput) {
-            Some("Esc again to clear")
+            Some(Notice::dim("Esc again to clear"))
         } else if let Some(notice) = self.copied.filter(|_| !self.is_generating()) {
-            Some(notice.text())
+            Some(Notice {
+                text: Cow::Owned(notice.text()),
+                tone: if notice.warns() {
+                    NoticeTone::Warn
+                } else {
+                    NoticeTone::Accent
+                },
+            })
         } else if self.paste_hint && !self.is_generating() {
-            Some("Ctrl+Y to paste deleted text")
+            Some(Notice::dim("Ctrl+Y to paste deleted text"))
         } else {
             None
         }

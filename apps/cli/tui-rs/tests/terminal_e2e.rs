@@ -276,16 +276,18 @@ fn mouse_on_scrolls_with_the_wheel_and_copies_a_drag_through_osc52() {
         sent,
         metacodes_tui::term::clipboard::base64(row.trim_end().as_bytes())
     );
+    let notice = format!(
+        "✓ Sent {} to the terminal's clipboard",
+        metacodes_tui::term::clipboard::char_count(
+            std::num::NonZeroUsize::new(row.trim_end().chars().count()).unwrap()
+        )
+    );
     s.wait_for("copy notice", |s| {
-        s.lines()
-            .iter()
-            .any(|l| l.ends_with("Sent to the terminal's clipboard"))
+        s.lines().iter().any(|l| l.ends_with(notice.as_str()))
     });
     s.send(b"x");
     s.wait_for("notice gone after a key", |s| {
-        !s.lines()
-            .iter()
-            .any(|l| l.contains("Sent to the terminal's clipboard"))
+        !s.lines().iter().any(|l| l.contains(notice.as_str()))
     });
     quit(&mut s);
     let tail = tail_after(&s.raw, b"\x1b]52;c;");

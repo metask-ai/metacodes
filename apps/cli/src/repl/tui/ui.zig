@@ -433,16 +433,57 @@ pub fn exitHint(state: *const UiState) ?[]const u8 {
 
 /// The one-line notice right-aligned above the input box: the Esc double
 /// press outranks the yank hint.
-pub fn aboveBoxNotice(state: *const UiState) ?[]const u8 {
+pub fn aboveBoxNotice(state: *const UiState) ?AboveBoxNotice {
     const p = state.inputPhaseConst() orelse return null;
-    if (p.press.kind == .clear_input) return "Esc again to clear";
-    if (p.copied) |notice| return switch (notice) {
-        .system_clipboard => "Copied to clipboard",
-        .terminal_clipboard => "Sent to the terminal's clipboard",
-        .tmux_dropped => "tmux did not pass it on: set-clipboard on",
-    };
-    if (p.paste_hint) return "Ctrl+Y to paste deleted text";
+    if (p.press.kind == .clear_input) return .{ .hint = "Esc again to clear" };
+    if (p.copied) |notice| return .{ .copied = notice };
+    if (p.paste_hint) return .{ .hint = "Ctrl+Y to paste deleted text" };
     return null;
+}
+
+pub const AboveBoxNotice = union(enum) {
+    hint: []const u8,
+    copied: ui_state.CopyNotice,
+};
+
+pub const NoticeLine = struct {
+    style: []const u8,
+    text: []const u8,
+};
+
+pub const NoticeBuf = [128]u8;
+
+pub fn noticeLine(buf: *NoticeBuf, th: Theme, notice: AboveBoxNotice) NoticeLine {
+    const copied = switch (notice) {
+        .hint => |text| return .{ .style = th.dim, .text = text },
+        .copied => |copied| copied,
+    };
+    var w: std.Io.Writer = .fixed(buf);
+    const style = switch (copied) {
+        .system_clipboard => |chars| blk: {
+            w.print("{s} Copied ", .{th.icon_check}) catch unreachable;
+            writeCharCount(&w, chars) catch unreachable;
+            break :blk th.accent;
+        },
+        .terminal_clipboard => |chars| blk: {
+            w.print("{s} Sent ", .{th.icon_check}) catch unreachable;
+            writeCharCount(&w, chars) catch unreachable;
+            w.writeAll(" to the terminal's clipboard") catch unreachable;
+            break :blk th.accent;
+        },
+        .tmux_dropped => return .{ .style = th.warn, .text = "! tmux did not pass it on: set-clipboard on" },
+    };
+    return .{ .style = style, .text = w.buffered() };
+}
+
+pub fn writeCharCount(w: *std.Io.Writer, chars: usize) std.Io.Writer.Error!void {
+    var digits: [20]u8 = undefined;
+    const text = std.fmt.bufPrint(&digits, "{d}", .{chars}) catch unreachable;
+    for (text, 0..) |d, i| {
+        if (i > 0 and (text.len - i) % 3 == 0) try w.writeByte(',');
+        try w.writeByte(d);
+    }
+    try w.writeAll(if (chars == 1) " char" else " chars");
 }
 
 /// A suggestion menu the draft opens on its own: `/models`, `/model`, the `/`
@@ -836,15 +877,54 @@ test "shortcut grid: three columns when they fit, fewer on a narrow terminal" {
 }
 
 test "the notice above the box after a copy says where the text went" {
+    const theme_mod = @import("theme.zig");
     var state = UiState.in(.{ .input = .{} });
     const p = state.inputPhase().?;
     try testing.expect(aboveBoxNotice(&state) == null);
-    p.copied = .system_clipboard;
-    try testing.expectEqualStrings("Copied to clipboard", aboveBoxNotice(&state).?);
-    p.copied = .terminal_clipboard;
-    try testing.expectEqualStrings("Sent to the terminal's clipboard", aboveBoxNotice(&state).?);
-    p.copied = .tmux_dropped;
-    try testing.expectEqualStrings("tmux did not pass it on: set-clipboard on", aboveBoxNotice(&state).?);
+    var buf: NoticeBuf = undefined;
+    const cases = [_]struct { notice: ui_state.CopyNotice, unicode: []const u8, ascii: []const u8, warns: bool }{
+        .{ .notice = .{ .system_clipboard = 2207 }, .unicode = "✓ Copied 2,207 chars", .ascii = "+ Copied 2,207 chars", .warns = false },
+        .{ .notice = .{ .terminal_clipboard = 2207 }, .unicode = "✓ Sent 2,207 chars to the terminal's clipboard", .ascii = "+ Sent 2,207 chars to the terminal's clipboard", .warns = false },
+        .{ .notice = .tmux_dropped, .unicode = "! tmux did not pass it on: set-clipboard on", .ascii = "! tmux did not pass it on: set-clipboard on", .warns = true },
+    };
+    for (cases) |c| {
+        p.copied = c.notice;
+        const notice = aboveBoxNotice(&state).?;
+        const dark = noticeLine(&buf, theme_mod.dark, notice);
+        try testing.expectEqualStrings(c.unicode, dark.text);
+        try testing.expectEqualStrings(if (c.warns) theme_mod.dark.warn else theme_mod.dark.accent, dark.style);
+        const light = noticeLine(&buf, theme_mod.light, notice);
+        try testing.expectEqualStrings(c.unicode, light.text);
+        try testing.expectEqualStrings(if (c.warns) theme_mod.light.warn else theme_mod.light.accent, light.style);
+        const no_color = noticeLine(&buf, theme_mod.select(.dark, .none), notice);
+        try testing.expectEqualStrings(c.unicode, no_color.text);
+        try testing.expectEqualStrings("", no_color.style);
+        const mono = noticeLine(&buf, theme_mod.monochrome, notice);
+        try testing.expectEqualStrings(c.ascii, mono.text);
+        try testing.expectEqualStrings("", mono.style);
+    }
+    p.copied = null;
+    p.paste_hint = true;
+    const hint = noticeLine(&buf, theme_mod.dark, aboveBoxNotice(&state).?);
+    try testing.expectEqualStrings("Ctrl+Y to paste deleted text", hint.text);
+    try testing.expectEqualStrings(theme_mod.dark.dim, hint.style);
+}
+
+test "the copy notice writes its count with thousands separators" {
+    var buf: [64]u8 = undefined;
+    for ([_]struct { n: usize, text: []const u8 }{
+        .{ .n = 1, .text = "1 char" },
+        .{ .n = 2, .text = "2 chars" },
+        .{ .n = 999, .text = "999 chars" },
+        .{ .n = 1000, .text = "1,000 chars" },
+        .{ .n = 2207, .text = "2,207 chars" },
+        .{ .n = 999_999, .text = "999,999 chars" },
+        .{ .n = 1_234_567, .text = "1,234,567 chars" },
+    }) |c| {
+        var w: std.Io.Writer = .fixed(&buf);
+        try writeCharCount(&w, c.n);
+        try testing.expectEqualStrings(c.text, w.buffered());
+    }
 }
 
 test "Ctrl+Z asks to suspend the process at the prompt, during a reply and over an open picker" {

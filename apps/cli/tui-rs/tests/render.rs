@@ -164,3 +164,20 @@ fn exit_hint_and_esc_notice_80x24() {
     )));
     insta::assert_snapshot!(format!("{esc}\n\n{}", screen(&d)));
 }
+
+#[test]
+fn copy_notices_above_the_box_60x12() {
+    use metacodes_tui::term::clipboard::CopyNotice;
+    let chars = std::num::NonZeroUsize::new(2_207).unwrap();
+    let mut screens = Vec::new();
+    for notice in [
+        CopyNotice::SystemClipboard { chars },
+        CopyNotice::TerminalClipboard { chars },
+        CopyNotice::TmuxDropped,
+    ] {
+        let mut d = driver("", 60, 12, 0, "");
+        d.event(Event::Copied(Some(notice)));
+        screens.push(screen(&d));
+    }
+    insta::assert_snapshot!(screens.join("\n\n"));
+}
