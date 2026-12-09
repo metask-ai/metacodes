@@ -796,6 +796,7 @@ class Workbench:
             library = library_for(library.roots, manager)
         self.library = library
         self.manager = manager
+        self.aa_sync = artificial_analysis.LeaderboardSync(manager.config_path.parent) if manager else None
         self.setups = SetupManager(manager.config_path) if manager else None
         self.logins = LoginManager(manager.config_path) if manager else None
         self.builds = builds.BuildManager(manager.config_path) if manager else None
@@ -820,6 +821,8 @@ class Workbench:
     def sync_in_background(self) -> None:
         """Historical imports can take a while; a service serves meanwhile."""
         self.library.start_background()
+        if self.aa_sync and not os.environ.get("METACODES_BENCH_ARTIFICIAL_ANALYSIS_SNAPSHOT"):
+            self.aa_sync.start()
 
     def watch_changes(self) -> None:
         self.library.watch()
@@ -831,6 +834,8 @@ class Workbench:
         return self.library.wait_change(seen, timeout)
 
     def close(self) -> None:
+        if self.aa_sync:
+            self.aa_sync.stop.set()
         if self.profiles is not None:
             self.profiles.stop()
         self.library.close()
@@ -1089,6 +1094,8 @@ class Workbench:
     def artificial_analysis_board(self):
         snapshot_path = os.environ.get("METACODES_BENCH_ARTIFICIAL_ANALYSIS_SNAPSHOT")
         if not snapshot_path:
+            if self.aa_sync:
+                return self.aa_sync.board()
             return {"source": artificial_analysis.SOURCE, "rows": [], "status": "unconfigured"}
         try:
             return artificial_analysis.snapshot(data.read_json(Path(snapshot_path)))

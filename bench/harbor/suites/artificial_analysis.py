@@ -1,7 +1,71 @@
+import http.client
+import json
+import threading
+from datetime import datetime, timezone
 from sys import float_info
 
 
 SOURCE = "https://artificialanalysis.ai/zh/agents/coding-agents"
+
+
+def _api_page(key, page):
+    connection = http.client.HTTPSConnection("artificialanalysis.ai", timeout=30)
+    try:
+        connection.request("GET", f"/api/v2/language/agents/coding?page={page}", headers={"x-api-key": key})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError(f"官方 API 返回 HTTP {response.status}")
+        return json.load(response)
+    finally:
+        connection.close()
+
+
+class LeaderboardSync:
+    def __init__(self, root):
+        self.key_file = root / "artificial-analysis.key"
+        self.cache = root / "artificial-analysis-board.json"
+        self.stop = threading.Event()
+        self.message = ""
+
+    def refresh(self):
+        from bench.harbor.bench.runner import atomic_json
+        key = self.key_file.read_text(encoding="utf-8").strip()
+        if not key or not key.isascii() or not key.isprintable():
+            raise ValueError("榜单 API 密钥文件格式无效")
+        pages = [_api_page(key, 1)]
+        count = _object(_object(pages[0]).get("pagination")).get("total_pages")
+        if type(count) is not int or count < 1:
+            raise ValueError("官方 API 分页无效")
+        for number in range(2, count + 1):
+            if self.stop.is_set():
+                return
+            pages.append(_api_page(key, number))
+        board = snapshot(pages)
+        atomic_json(self.cache, {**board, "synced_at": datetime.now(timezone.utc).isoformat()})
+
+    def _run(self):
+        while not self.stop.is_set():
+            try:
+                self.refresh()
+                self.message = ""
+            except (OSError, ValueError, http.client.HTTPException) as exc:
+                self.message = str(exc) if isinstance(exc, ValueError) and str(exc).startswith("官方 API 返回 HTTP ") else "官方榜单同步失败"
+            self.stop.wait(600 if self.message else 3600)
+
+    def start(self):
+        if self.key_file.is_file():
+            threading.Thread(target=self._run, name="aa-leaderboard", daemon=True).start()
+
+    def board(self):
+        try:
+            board = json.loads(self.cache.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            if not self.key_file.is_file():
+                return {"source": SOURCE, "rows": [], "status": "unconfigured"}
+            board = {"source": SOURCE, "rows": [], "status": "syncing", "message": "正在同步官方榜单"}
+        if self.message:
+            board["message"] = self.message
+        return board
 
 
 def _text(value):

@@ -27,9 +27,14 @@ python3 -m bench.harbor.viewer.server --jobs-dir ~/harbor-runs --port 18766
 | trial `#/job/<job>/<trial>` | per-request token distribution and context composition, time split (model / tools / other) and per-tool timing, verifier tests, the whole trajectory with each call's execution time, verifier output and metacodes stderr |
 | 对比 `#/compare/<job>,<job>` | the same tasks across jobs (models), the pass rate on tasks every job scored |
 | 榜单 `#/leaderboard/<suite>` | published results of other agents and models on the suite, with this workbench's jobs ranked among them |
-| Artificial Analysis `#/leaderboard/artificial-analysis` | official Coding Agent Index snapshot, token usage, cost, execution time, safety refusals, reward hacking by evaluation, and same-model harness comparison |
+| Artificial Analysis `#/leaderboard/artificial-analysis` | official Coding Agent Index, token usage, cost, execution time, safety refusals and same-model harness comparison |
 
-The Artificial Analysis view reads an official Coding Agents API export. The
+To sync the official leaderboard at startup and every hour, provision the
+Coding Agents Pro+ API key in `<state-dir>/bench/artificial-analysis.key`
+on the service host (readable only by the service account), then restart the viewer.
+A failed refresh keeps the last complete snapshot and retries in ten minutes.
+The viewer can also read an official Coding Agents API export. The manual file
+takes precedence when configured. The
 [API reference](https://artificialanalysis.ai/data-api/docs/reference) documents
 the Pro+ endpoint `/api/v2/language/agents/coding`. Save a complete response
 as JSON, or put all response objects in a JSON array for a multi-page export.
