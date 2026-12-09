@@ -19,6 +19,16 @@ pub const Decoded = struct {
     code_page: CodePage,
 };
 
+pub const Tail = enum { complete, open };
+
+pub const max_pending_bytes = 3;
+
+pub const Prefix = struct {
+    text: []u8,
+    code_page: CodePage,
+    source_len: usize,
+};
+
 pub const Decoder = struct {
     candidates: [2]?CodePage,
     convert: Convert,
@@ -30,16 +40,86 @@ pub const Decoder = struct {
     }
 
     pub fn decode(self: Decoder, allocator: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!?Decoded {
-        if (std.unicode.utf8ValidateSlice(bytes)) return null;
+        const prefix = try self.decodePrefix(allocator, bytes, .complete) orelse return null;
+        return .{ .text = prefix.text, .code_page = prefix.code_page };
+    }
+
+    pub fn decodePrefix(self: Decoder, allocator: std.mem.Allocator, bytes: []const u8, tail: Tail) error{OutOfMemory}!?Prefix {
+        if (isUtf8(bytes, tail)) return null;
+        const pending: usize = if (tail == .open) max_pending_bytes else 0;
         for (self.candidates, 0..) |candidate, index| {
             const code_page = candidate orelse continue;
             if (code_page == .utf8) continue;
             if (index > 0 and self.candidates[0] == code_page) continue;
-            if (try self.convert(allocator, code_page, bytes)) |text| return .{ .text = text, .code_page = code_page };
+            if (try self.prefixEndingBy(allocator, code_page, bytes, bytes.len, pending)) |prefix| return prefix;
+        }
+        return null;
+    }
+
+    pub fn shrinkPrefix(self: Decoder, allocator: std.mem.Allocator, prefix: Prefix, bytes: []const u8, limit: anytype) error{OutOfMemory}!Prefix {
+        if (limit.fits(prefix.text)) return prefix;
+        var best: Prefix = .{ .text = try allocator.alloc(u8, 0), .code_page = prefix.code_page, .source_len = 0 };
+        errdefer allocator.free(best.text);
+        var low: usize = 0;
+        var high = prefix.source_len;
+        while (high - low > 1) {
+            const middle = low + (high - low) / 2;
+            const candidate = try self.prefixEndingBy(allocator, prefix.code_page, bytes, middle, max_pending_bytes) orelse {
+                high = middle;
+                continue;
+            };
+            if (!limit.fits(candidate.text)) {
+                allocator.free(candidate.text);
+                high = middle;
+                continue;
+            }
+            low = middle;
+            if (candidate.source_len > best.source_len) {
+                allocator.free(best.text);
+                best = candidate;
+            } else {
+                allocator.free(candidate.text);
+            }
+        }
+        allocator.free(prefix.text);
+        return best;
+    }
+
+    fn prefixEndingBy(self: Decoder, allocator: std.mem.Allocator, code_page: CodePage, bytes: []const u8, end: usize, pending: usize) error{OutOfMemory}!?Prefix {
+        var dropped: usize = 0;
+        while (dropped <= pending and dropped <= end) : (dropped += 1) {
+            const source_len = end - dropped;
+            const text = try self.convert(allocator, code_page, bytes[0..source_len]) orelse continue;
+            if (isPlainText(text)) return .{ .text = text, .code_page = code_page, .source_len = source_len };
+            allocator.free(text);
         }
         return null;
     }
 };
+
+pub fn isPlainText(text: []const u8) bool {
+    for (text) |byte| {
+        if (byte < 0x20 and byte != '\n' and byte != '\r' and byte != '\t') return false;
+    }
+    return true;
+}
+
+fn isUtf8(bytes: []const u8, tail: Tail) bool {
+    if (std.unicode.utf8ValidateSlice(bytes)) return true;
+    if (tail == .complete) return false;
+    const start = incompleteUtf8Tail(bytes) orelse return false;
+    return std.unicode.utf8ValidateSlice(bytes[0..start]);
+}
+
+fn incompleteUtf8Tail(bytes: []const u8) ?usize {
+    if (bytes.len == 0) return null;
+    var start = bytes.len - 1;
+    while (start > 0 and bytes.len - start < 4 and bytes[start] & 0xc0 == 0x80) : (start -= 1) {}
+    const length = std.unicode.utf8ByteSequenceLength(bytes[start]) catch return null;
+    if (length <= bytes.len - start) return null;
+    for (bytes[start + 1 ..]) |byte| if (byte & 0xc0 != 0x80) return null;
+    return start;
+}
 
 pub var test_system_output: if (builtin.is_test) ?Decoder else void = if (builtin.is_test) null else {};
 
@@ -146,6 +226,60 @@ test "bytes no candidate code page accepts stay undecoded" {
     try std.testing.expectEqual(@as(?Decoded, null), try decoder.decode(std.testing.allocator, "\xb1"));
     try std.testing.expectEqual(@as(?Decoded, null), try decoder.decode(std.testing.allocator, "\x81\x00"));
     try std.testing.expectEqual(@as(?Decoded, null), try Decoder.none.decode(std.testing.allocator, testing.beijing_gbk));
+}
+
+test "text that decodes to control characters is not decoded" {
+    const decoder: Decoder = .{ .candidates = .{ testing.cp936, null }, .convert = testing.gbkSubset };
+    try std.testing.expectEqual(@as(?Decoded, null), try decoder.decode(std.testing.allocator, testing.beijing_gbk ++ "\x00\x01"));
+    const decoded = (try decoder.decode(std.testing.allocator, testing.beijing_gbk ++ "\t\r\n")).?;
+    defer std.testing.allocator.free(decoded.text);
+    try std.testing.expectEqualStrings("北京\t\r\n", decoded.text);
+}
+
+test "an open stream leaves an incomplete trailing sequence for the next read" {
+    const allocator = std.testing.allocator;
+    const decoder: Decoder = .{ .candidates = .{ testing.cp936, testing.cp437 }, .convert = testing.gbkSubset };
+    const split = testing.beijing_gbk[0..3];
+    const open = (try decoder.decodePrefix(allocator, split, .open)).?;
+    defer allocator.free(open.text);
+    try std.testing.expectEqualStrings("北", open.text);
+    try std.testing.expectEqual(@as(usize, 2), open.source_len);
+    try std.testing.expectEqual(@as(?Prefix, null), try decoder.decodePrefix(allocator, split, .complete));
+    const lone = (try decoder.decodePrefix(allocator, split[0..1], .open)).?;
+    defer allocator.free(lone.text);
+    try std.testing.expectEqualStrings("", lone.text);
+    try std.testing.expectEqual(@as(usize, 0), lone.source_len);
+}
+
+test "an open stream of UTF-8 cut inside a code point is left to the UTF-8 path" {
+    const decoder: Decoder = .{ .candidates = .{ testing.cp936, null }, .convert = mustNotConvert };
+    const cut = "北京"[0..4];
+    try std.testing.expectEqual(@as(?Prefix, null), try decoder.decodePrefix(std.testing.allocator, cut, .open));
+}
+
+const MaxBytes = struct {
+    max: usize,
+    fn fits(self: MaxBytes, text: []const u8) bool {
+        return text.len <= self.max;
+    }
+};
+
+test "a decoded prefix shrinks to a limit on a character boundary of the source" {
+    const allocator = std.testing.allocator;
+    const decoder: Decoder = .{ .candidates = .{ testing.cp936, null }, .convert = testing.gbkSubset };
+    const bytes = "a" ++ testing.beijing_gbk ** 4;
+    const whole = (try decoder.decodePrefix(allocator, bytes, .complete)).?;
+    const shrunk = try decoder.shrinkPrefix(allocator, whole, bytes, MaxBytes{ .max = 8 });
+    defer allocator.free(shrunk.text);
+    try std.testing.expectEqualStrings("a北京", shrunk.text);
+    try std.testing.expectEqual(@as(usize, 5), shrunk.source_len);
+    const kept = (try decoder.decodePrefix(allocator, bytes, .complete)).?;
+    const same = try decoder.shrinkPrefix(allocator, kept, bytes, MaxBytes{ .max = 100 });
+    defer allocator.free(same.text);
+    try std.testing.expectEqual(bytes.len, same.source_len);
+    const nothing_fits = try decoder.shrinkPrefix(allocator, (try decoder.decodePrefix(allocator, bytes, .complete)).?, bytes, MaxBytes{ .max = 0 });
+    defer allocator.free(nothing_fits.text);
+    try std.testing.expectEqual(@as(usize, 0), nothing_fits.source_len);
 }
 
 test "the system decoder is empty off Windows" {

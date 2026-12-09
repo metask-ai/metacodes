@@ -13,13 +13,15 @@ status, compatibility boundaries, and entry points are defined by
 ### Fixed
 
 - **Windows Bash output in the ANSI or OEM code page reaches the model as
-  text.** Output from `cmd` and native Windows tools in a code
-  page such as 936 (GBK) was not valid UTF-8, so the model got it as base64 and
-  it was budgeted and stored as binary. A completed channel that is not UTF-8
-  is now decoded with `MultiByteToWideChar`, ANSI code page first and OEM
-  second, and `<channel>_source_encoding` names the code page. Binary output
-  and output no code page decodes stay base64 with their original bytes; valid
-  UTF-8 and other platforms are unchanged
+  text.** Output from `cmd` and native Windows tools in a code page such as
+  936 (GBK) was not valid UTF-8, so the model got it as base64 and it was
+  budgeted and stored as binary. Completed results, the auto-background
+  snapshot and `BashOutput` now decode it with `MultiByteToWideChar`, trying
+  the ANSI code page first and the OEM code page second, and
+  `<channel>_source_encoding` names the code page. A character split at the
+  end of a read is left for the next read while the job can still print.
+  Binary output and output no code page decodes stay base64 with their
+  original bytes; valid UTF-8 and other platforms are unchanged
   ([doc/API.md](doc/API.md), #1292).
 
 ## 0.18.0 — 2026-12-08
