@@ -12,13 +12,16 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
-- **`metacodes-tui` refuses a flag that is missing its value (#1302).**
-  `--model`, `--base-url`, `--api-key`, `--settings`, `--allowedTools`,
-  `--disallowedTools` and `--add-dir` (and their dashed spellings) given last
-  without a value were ignored and the session started without them. They now
-  stop with `error: missing value for <flag> (use --help to list supported
-  flags)` and exit 2, as the other flags and the built-in interface's flags
-  already did ([doc/API.md](doc/API.md#cli-surface)).
+- **A flag that is missing its value is refused instead of ignored
+  (#1302).** `--model`, `--base-url`, `--api-key`, `--settings`,
+  `--allowedTools`, `--disallowedTools` and `--add-dir` (and their dashed
+  spellings) given last without a value were ignored by both `metacodes-tui`
+  and the built-in interface, so the session started without them (and
+  `metacodes --model` then failed on credentials with exit 1). Both
+  interfaces, and `metacodes-runner`, now stop with `error: missing value
+  for <flag> (use --help to list supported flags)` and exit 2, as their
+  other value flags already did and as
+  [doc/API.md](doc/API.md#cli-surface) promises for the flag surface.
 - **`metacodes-tui` no longer ignores `METACODES_OPENAI_PROTOCOL`,
   `METACODES_RECORD_DIR` and `METACODES_LONG_HORIZON_ARM` (#1302).** It reads
   none of them, so a session started with one set ran without it. Like

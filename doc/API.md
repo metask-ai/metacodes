@@ -809,8 +809,9 @@ answers the new token with 401 or 403, and a browser that does not come back
 within `METACODES_LOGIN_CALLBACK_TIMEOUT_MS`; nothing is stored then), and 2
 for a usage error
 ([SKILLS_AND_MCP.md](SKILLS_AND_MCP.md#authorization-oauth)).
-The flag surface is fail-closed: an unknown flag or positional argument exits with code
-2 and names the offender — nothing is silently ignored, because evaluation
+The flag surface is fail-closed: an unknown flag, a positional argument or a
+value flag given without its value (`error: missing value for <flag>`) exits
+with code 2 and names the offender — nothing is silently ignored, because evaluation
 harnesses pass treatment configuration through this surface. Headless
 automation uses `-p/--print` (or `-` for stdin) with `--json`/`--stream-json`
 NDJSON output; introspection uses `--dump-prompt` and `--dump-plugins`.
