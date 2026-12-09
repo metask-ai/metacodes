@@ -140,14 +140,26 @@ fn multiplexer_layers_are_told_apart() {
 }
 
 #[test]
-fn mouse_selection_is_off_under_gnu_screen_windows_and_the_env_switch() {
+fn mouse_selection_is_off_under_gnu_screen_and_the_env_switch() {
     assert!(env_of(&[("TERM", "xterm")]).mouse_allowed());
     assert!(!env_of(&[("TERM", "screen")]).mouse_allowed());
     assert!(!env_of(&[("TERM", "xterm"), ("STY", "1.pts")]).mouse_allowed());
     assert!(!env_of(&[("TERM", "xterm"), ("METACODES_NO_MOUSE", "")]).mouse_allowed());
-    let mut windows = env_of(&[("TERM", "xterm")]);
-    windows.windows = true;
-    assert!(!windows.mouse_allowed());
+}
+
+#[test]
+fn the_mouse_is_reported_on_windows_too_unless_the_env_switch_is_set() {
+    let windows = |pairs: &[(&str, &str)]| {
+        let mut env = env_of(pairs);
+        env.windows = true;
+        env
+    };
+    assert!(windows(&[]).mouse_allowed());
+    assert!(windows(&[("TERM", "xterm-256color")]).mouse_allowed());
+    assert!(windows(&[("WT_SESSION", "1")]).mouse_allowed());
+    assert!(!windows(&[("METACODES_NO_MOUSE", "")]).mouse_allowed());
+    assert!(!windows(&[("METACODES_NO_MOUSE", "0")]).mouse_allowed());
+    assert!(!windows(&[("TERM", "screen")]).mouse_allowed());
 }
 
 #[test]
@@ -686,6 +698,48 @@ fn wheel_scrolls_one_line_per_notch_and_a_drag_copies_on_release() {
     assert_eq!(d.state.above_box_notice(), Some("Copied to clipboard"));
     d.event(key(KeyCode::Char('a')));
     assert_eq!(d.state.above_box_notice(), None);
+}
+
+#[test]
+fn a_right_click_asks_for_the_clipboard_and_the_text_lands_as_one_paste() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new(&common::stream_script(3), 80, 24, dir.path());
+    d.state.mouse = true;
+    d.event(mouse(MouseEventKind::Down(MouseButton::Right), 5, 5));
+    assert!(
+        d.terminal.is_empty(),
+        "off where the terminal pastes itself"
+    );
+    d.state.right_click_pastes = true;
+    d.event(mouse(MouseEventKind::Down(MouseButton::Right), 5, 5));
+    d.event(mouse(MouseEventKind::Up(MouseButton::Right), 5, 5));
+    assert_eq!(d.terminal, vec![Effect::PasteClipboard]);
+    d.event(mouse(MouseEventKind::Down(MouseButton::Left), 2, 1));
+    d.event(mouse(MouseEventKind::Down(MouseButton::Right), 5, 5));
+    assert_eq!(d.terminal.len(), 1, "a drag in progress is not pasted into");
+    d.event(mouse(MouseEventKind::Up(MouseButton::Left), 2, 1));
+    let cells = d.state.transcript.cells().len();
+    d.event(Event::Paste("first line\r\nsecond line\r\n".into()));
+    assert_eq!(d.state.composer.text(), "first line\nsecond line\n");
+    assert_eq!(
+        d.state.transcript.cells().len(),
+        cells,
+        "the pasted newlines submit nothing"
+    );
+    d.state.mouse = false;
+    d.event(mouse(MouseEventKind::Down(MouseButton::Right), 5, 5));
+    assert_eq!(d.terminal.len(), 1);
+}
+
+#[test]
+fn only_a_local_windows_console_pastes_on_a_right_click() {
+    let mut local = env_of(&[]);
+    local.windows = true;
+    assert!(local.pastes_natively());
+    let mut remote = env_of(&[("SSH_CONNECTION", "1")]);
+    remote.windows = true;
+    assert!(!remote.pastes_natively());
+    assert!(!env_of(&[("TERM", "xterm")]).pastes_natively());
 }
 
 #[test]

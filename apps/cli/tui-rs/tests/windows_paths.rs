@@ -1,9 +1,20 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use crossterm::event::KeyModifiers;
+use crossterm::event::MouseButton;
+use crossterm::event::MouseEvent;
+use crossterm::event::MouseEventKind;
+use metacodes_tui::app::Effect;
+use metacodes_tui::app::Event;
+use metacodes_tui::app::UiState;
+use metacodes_tui::app::terminal::Selection;
 use metacodes_tui::app::terminal::web_url;
 use metacodes_tui::kernel::home_from;
 use metacodes_tui::kernel::without_verbatim;
+use metacodes_tui::term::env::TerminalEnv;
+use metacodes_tui::term::input::AnswerFilter;
+use metacodes_tui::transcript::CellKind;
 
 fn some(s: &str) -> Option<OsString> {
     Some(s.into())
@@ -257,4 +268,167 @@ mod windows {
             extra.join("missing").display().to_string()
         );
     }
+}
+
+fn console_env(pairs: &[(&str, &str)], windows: bool) -> TerminalEnv {
+    let mut env = TerminalEnv::from_lookup(|name| {
+        pairs
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.to_string())
+    });
+    env.windows = windows;
+    env
+}
+
+fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> crossterm::event::Event {
+    crossterm::event::Event::Mouse(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    })
+}
+
+fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
+    Event::Mouse(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    })
+}
+
+fn long_conversation(mouse_on: bool) -> UiState {
+    let mut state = UiState::new(metacodes_tui::kernel::SessionInfo::default(), 80, 24);
+    for line in 0..200 {
+        state
+            .transcript
+            .push(CellKind::CommandResult, &format!("line {line}"));
+    }
+    state.transcript.scroll_to_bottom();
+    state.mouse = mouse_on;
+    state
+}
+
+fn send(state: &mut UiState, event: Event) -> Vec<Effect> {
+    let now = state.clock;
+    metacodes_tui::app::dispatch(state, event, now)
+}
+
+#[test]
+fn a_windows_console_reports_the_mouse_unless_it_is_switched_off() {
+    assert!(console_env(&[], true).mouse_allowed());
+    assert!(console_env(&[("WT_SESSION", "1")], true).mouse_allowed());
+    assert!(!console_env(&[("METACODES_NO_MOUSE", "1")], true).mouse_allowed());
+    assert!(console_env(&[("TERM", "xterm")], false).mouse_allowed());
+}
+
+#[test]
+fn the_wheel_scrolls_the_conversation_back_and_forth_and_does_nothing_with_the_mouse_off() {
+    let mut state = long_conversation(true);
+    assert!(state.transcript.is_following());
+    let up = send(&mut state, mouse(MouseEventKind::ScrollUp, 5, 5));
+    assert_eq!(up, vec![Effect::Redraw]);
+    assert!(!state.transcript.is_following());
+    send(&mut state, mouse(MouseEventKind::ScrollUp, 5, 5));
+    send(&mut state, mouse(MouseEventKind::ScrollDown, 5, 5));
+    assert!(!state.transcript.is_following());
+    send(&mut state, mouse(MouseEventKind::ScrollDown, 5, 5));
+    assert!(state.transcript.is_following());
+
+    let mut off = long_conversation(false);
+    assert_eq!(
+        send(&mut off, mouse(MouseEventKind::ScrollUp, 5, 5)),
+        Vec::new()
+    );
+    assert!(off.transcript.is_following());
+}
+
+#[test]
+fn a_left_drag_asks_for_the_selection_to_be_copied_when_the_button_is_released() {
+    let mut state = long_conversation(true);
+    send(
+        &mut state,
+        mouse(MouseEventKind::Down(MouseButton::Left), 2, 1),
+    );
+    send(
+        &mut state,
+        mouse(MouseEventKind::Drag(MouseButton::Left), 9, 2),
+    );
+    let released = send(
+        &mut state,
+        mouse(MouseEventKind::Up(MouseButton::Left), 10, 2),
+    );
+    assert_eq!(
+        released,
+        vec![
+            Effect::CopySelection(Selection {
+                anchor: (2, 1),
+                focus: (10, 2)
+            }),
+            Effect::Redraw
+        ]
+    );
+    assert!(state.selection.is_none());
+}
+
+#[test]
+fn pointer_motion_without_a_button_never_reaches_the_app_and_the_rest_of_the_mouse_does() {
+    use metacodes_tui::term::input::taken;
+    let mut filter = AnswerFilter::default();
+    assert_eq!(
+        taken(&mut filter, mouse_event(MouseEventKind::Moved, 3, 4)),
+        Vec::new()
+    );
+    for kind in [
+        MouseEventKind::ScrollUp,
+        MouseEventKind::ScrollDown,
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Drag(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        let event = mouse_event(kind, 3, 4);
+        assert_eq!(taken(&mut filter, event.clone()), vec![event]);
+    }
+}
+
+#[test]
+fn a_right_click_on_a_local_windows_console_pastes_the_clipboard_as_one_paste() {
+    assert!(console_env(&[], true).pastes_natively());
+    assert!(!console_env(&[("SSH_TTY", "x")], true).pastes_natively());
+    assert!(!console_env(&[], false).pastes_natively());
+
+    let mut state = long_conversation(true);
+    let right = || mouse(MouseEventKind::Down(MouseButton::Right), 5, 5);
+    assert_eq!(send(&mut state, right()), Vec::new());
+    state.right_click_pastes = true;
+    assert_eq!(send(&mut state, right()), vec![Effect::PasteClipboard]);
+    send(
+        &mut state,
+        mouse(MouseEventKind::Down(MouseButton::Left), 2, 1),
+    );
+    assert_eq!(send(&mut state, right()), Vec::new());
+    send(
+        &mut state,
+        mouse(MouseEventKind::Up(MouseButton::Left), 2, 1),
+    );
+
+    let cells = state.transcript.cells().len();
+    send(&mut state, Event::Paste("one\r\ntwo\r\n".into()));
+    assert_eq!(state.composer.text(), "one\ntwo\n");
+    assert_eq!(state.transcript.cells().len(), cells);
+}
+
+#[test]
+fn clipboard_text_ends_at_its_terminator_and_keeps_every_character_before_it() {
+    use metacodes_tui::term::clipboard::text_from_utf16;
+    let wide = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+    let mut held = wide("第一行\r\nline two 😀");
+    held.extend([0, u16::from(b'x'), 0]);
+    assert_eq!(text_from_utf16(&held), "第一行\r\nline two 😀");
+    assert_eq!(text_from_utf16(&wide("no terminator")), "no terminator");
+    assert_eq!(text_from_utf16(&[0]), "");
+    assert_eq!(text_from_utf16(&[]), "");
+    assert_eq!(text_from_utf16(&[0xd800, u16::from(b'a')]), "\u{fffd}a");
 }

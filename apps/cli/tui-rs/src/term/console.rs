@@ -16,6 +16,9 @@ use windows_sys::Win32::System::Console::SetConsoleCP;
 use windows_sys::Win32::System::Console::SetConsoleMode;
 use windows_sys::Win32::System::Console::SetConsoleOutputCP;
 
+use super::console_mouse;
+use super::console_mouse::InputMode;
+
 pub const UTF8: u32 = 65001;
 
 struct Kept {
@@ -49,6 +52,35 @@ static INPUT_CP: Kept = Kept::new();
 static OUTPUT_CP: Kept = Kept::new();
 static INPUT_MODE: Kept = Kept::new();
 static OUTPUT_MODE: Kept = Kept::new();
+static MOUSE_MODE: Kept = Kept::new();
+
+struct StdinMode;
+
+impl InputMode for StdinMode {
+    fn mode(&self) -> Option<u32> {
+        mode_of(STD_INPUT_HANDLE)
+    }
+
+    fn set_mode(&mut self, mode: u32) -> bool {
+        set_mode(STD_INPUT_HANDLE, mode)
+    }
+}
+
+pub fn report_mouse() -> bool {
+    match console_mouse::begin(&mut StdinMode) {
+        Some(before) => {
+            MOUSE_MODE.keep(before);
+            true
+        }
+        None => false,
+    }
+}
+
+pub fn release_mouse() {
+    if let Some(before) = MOUSE_MODE.take() {
+        console_mouse::end(&mut StdinMode, before);
+    }
+}
 
 pub struct Session(());
 
@@ -108,6 +140,7 @@ pub fn restore() {
         set_mode(STD_OUTPUT_HANDLE, mode);
     }
     if let Some(mode) = INPUT_MODE.take() {
+        MOUSE_MODE.take();
         set_mode(STD_INPUT_HANDLE, mode);
     }
     if let Some(cp) = OUTPUT_CP.take() {
