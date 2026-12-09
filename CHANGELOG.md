@@ -12,15 +12,6 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
-- **`metacodes login --help` and the other subcommands' help no longer
-  write a `models.toml` into the state root.** `login`, `mcp`, `providers`,
-  `terminal-setup`, `install` and `update` started the agent kernel before
-  reading their arguments, and starting it writes the bundled default
-  `models.toml` into a state root that has none: without an install record,
-  `~/.metacodes`. Their `--help` (`-h`, `providers help`, and the help of a
-  subcommand such as `mcp add --help`) now prints before the kernel starts,
-  `login` checks its arguments first, and `install` and `update` no longer
-  start it at all, like `uninstall`. The help text is unchanged.
 - tui-rs: on Windows, keys that were already waiting in the console when
   `metacodes` started no longer end the startup splash on its first frame.
   On unix the startup probe reads them before the splash and the composer
