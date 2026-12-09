@@ -7377,21 +7377,19 @@ const SavedTranscriptRead = struct {
 
 const AbsentTranscript = struct {
     dir: []const u8,
-    session_lock: ?core.session_lock.SessionLock = null,
     lock_holder_out: ?*core.session_lock.LockHolder = null,
 
     fn read(ctx: *anyopaque, _: *core.conversation.Conversation) core.agent_session.RestoredSessionState.ReadError!void {
-        const self: *AbsentTranscript = @ptrCast(@alignCast(ctx));
-        core.util_fs.mkdirParents(self.dir) catch |err| return switch (err) {
-            error.PathTooLong => error.PathTooLong,
-            error.MkdirFailed => error.SessionLockFailed,
-        };
-        var lock = try core.session_lock.SessionLock.acquireWithHolder(self.dir, self.lock_holder_out);
-        errdefer lock.release();
+        const self: *const AbsentTranscript = @ptrCast(@alignCast(ctx));
+        var lock_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const lock_path = std.fmt.bufPrintZ(&lock_buf, "{s}/{s}", .{ self.dir, core.session_lock.FILE_NAME }) catch return error.PathTooLong;
+        if (pfs.exists(lock_path.ptr)) {
+            var lock = try core.session_lock.SessionLock.acquireWithHolder(self.dir, self.lock_holder_out);
+            lock.release();
+        }
         var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{self.dir}) catch return error.PathTooLong;
         if (pfs.exists(file.ptr)) return error.TranscriptExists;
-        self.session_lock = lock;
     }
 };
 
@@ -7753,7 +7751,6 @@ fn buildAbiSession(
         .dir = new_dir orelse "",
         .lock_holder_out = config.lock_holder_out,
     };
-    defer if (absent_read.session_lock) |*lock| lock.release();
     self.core_session = if (config.restored) |decoded|
         try runtime.core_runtime.createRestoredSession(core_config, .{
             .session_id = decoded.descriptor.session_id,
@@ -7836,9 +7833,13 @@ fn buildAbiSession(
             const writer = try core.transcript.Writer.openExistingWithHolder(allocator, dir, self.transcript_model, saved_conversation.len(), config.lock_holder_out);
             saved_dir = null;
             break :blk writer;
-        } else if (absent_read.session_lock) |held_lock| blk: {
-            const dir = new_dir.?;
-            absent_read.session_lock = null;
+        } else if (new_dir) |dir| blk: {
+            try core.util_fs.mkdirParents(dir);
+            var held_lock = try core.session_lock.SessionLock.acquireWithHolder(dir, config.lock_holder_out);
+            errdefer held_lock.release();
+            var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+            const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{dir}) catch return error.PathTooLong;
+            if (pfs.exists(file.ptr)) return error.TranscriptExists;
             new_dir = null;
             break :blk core.transcript.Writer.openExistingWithLock(allocator, dir, self.transcript_model, 0, held_lock);
         } else core.transcript.Writer.initWithHolder(allocator, config.workspace.root, persistence.state_root, self.transcript_model, self.core_session.session_id, config.lock_holder_out) catch |err| {

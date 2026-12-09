@@ -21,9 +21,6 @@ fn subdir(tmp: *std.testing.TmpDir, name: []const u8, buffer: []u8) ![]const u8 
     var sub = try tmp.dir.openDir(std.testing.io, name, .{});
     defer sub.close(std.testing.io);
     const len = try sub.realPath(std.testing.io, buffer);
-    for (buffer[0..len]) |*c| {
-        if (c.* == '\\') c.* = '/';
-    }
     return buffer[0..len];
 }
 
@@ -88,11 +85,15 @@ test "L2 SessionHost enforces cross-host exclusive session occupancy while idle 
     var host2 = SessionHost.init(a, rt2, .{});
     defer host2.deinit();
 
-    const hosted = try host1.open(.{ .config = config });
-    const id = hosted.id;
-    try hosted.submit(.{ .text = "remember albatross" });
-    try waitFor(&hosted.journal, "\"type\":\"run_done\"", 1);
-    var snap = try hosted.snapshot(a);
+    var hosted: ?*cc.session_host.HostedSession = try host1.open(.{ .config = config });
+    const id = hosted.?.id;
+    defer if (hosted) |h| {
+        host1.release(h);
+        host1.close(id) catch {};
+    };
+    try hosted.?.submit(.{ .text = "remember albatross" });
+    try waitFor(&hosted.?.journal, "\"type\":\"run_done\"", 1);
+    var snap = try hosted.?.snapshot(a);
     defer snap.deinit(a);
     try std.testing.expectEqual(cc.session_host.Phase.idle, snap.phase);
 
@@ -120,17 +121,23 @@ test "L2 SessionHost enforces cross-host exclusive session occupancy while idle 
     const transcript_path = try std.fmt.bufPrintZ(&path_buf, "{s}/transcript.jsonl", .{listed[0].path});
     try std.testing.expect(pfs.exists(transcript_path.ptr));
 
-    host1.release(hosted);
+    host1.release(hosted.?);
+    hosted = null;
     try host1.close(id);
 
-    const resumed = try host2.open(.{ .config = config, .id = id, .mode = .@"resume" });
-    try resumed.submit(.{ .text = "what word" });
-    try waitFor(&resumed.journal, "\"type\":\"run_done\"", 1);
+    var resumed: ?*cc.session_host.HostedSession = try host2.open(.{ .config = config, .id = id, .mode = .@"resume" });
+    defer if (resumed) |r| {
+        host2.release(r);
+        host2.close(id) catch {};
+    };
+    try resumed.?.submit(.{ .text = "what word" });
+    try waitFor(&resumed.?.journal, "\"type\":\"run_done\"", 1);
     const body = (server.lastRequest() orelse return error.NoRequestCaptured).body();
     try std.testing.expect(std.mem.indexOf(u8, body, "remember albatross") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "albatross stored") != null);
 
-    host2.release(resumed);
+    host2.release(resumed.?);
+    resumed = null;
     try host2.close(id);
     try cc.transcript.deleteSession(a, .{ .path = state }, workspace, id);
 }

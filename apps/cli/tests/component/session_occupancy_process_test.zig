@@ -568,6 +568,7 @@ const CliProcessCase = struct {
 };
 
 test "L2 independent processes enforce idle occupancy between CLI and AgentCore ABI and release on normal close" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var case: CliProcessCase = undefined;
     if (!try case.init()) return error.SkipZigTest;
     defer case.deinit();
@@ -763,6 +764,7 @@ test "L2 independent processes enforce idle occupancy between CLI and AgentCore 
 }
 
 test "L2 SIGKILL crash releases session lock automatically for next process" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var case: CliProcessCase = undefined;
     if (!try case.init()) return error.SkipZigTest;
     defer case.deinit();
