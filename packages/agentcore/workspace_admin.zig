@@ -2,6 +2,7 @@ const std = @import("std");
 const wire = @import("metask_agentcore_types");
 const auth = @import("auth.zig");
 const provider = @import("provider.zig");
+const host_path = @import("host_path.zig");
 const platform = @import("platform");
 const overrides_mod = @import("metacodes-coding").skills.overrides;
 const agent_set = @import("metacodes-coding").agents.set;
@@ -31,7 +32,8 @@ pub fn setSkillOverrides(request_json: []const u8, failure: *Failure) Error![]u8
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const request = try provider.parse(OverridesRequest, arena, request_json, failure);
+    var request = try provider.parse(OverridesRequest, arena, request_json, failure);
+    request.workspace_root = try host_path.fromJson(arena, failure, "workspace_root", request.workspace_root);
     if (request.workspace_root.len == 0 or !std.fs.path.isAbsolute(request.workspace_root))
         return provider.invalid(failure, "invalid_workspace_root", &.{.{ .key = "workspace_root", .value = request.workspace_root }});
     var changes: std.ArrayList(overrides_mod.Change) = .empty;
@@ -84,7 +86,8 @@ pub fn listAgents(request_json: []const u8, failure: *Failure) Error![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const request = try provider.parse(AgentsRequest, arena, request_json, failure);
+    var request = try provider.parse(AgentsRequest, arena, request_json, failure);
+    request.workspace_root = try host_path.optionalFromJson(arena, failure, "workspace_root", request.workspace_root);
     const root = try auth.resolvedRoot(failure);
     var set = agent_set.AgentSet.init(allocator);
     defer set.deinit();
