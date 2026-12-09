@@ -360,7 +360,7 @@ pub const KeyParser = struct {
                     // 同批到达的 ESC CR(Meta+Return)= 换行,同 Kitty 的 13;2u:/terminal-setup 让
                     // Apple Terminal 的 Shift+Return、VS Code 的 shift+enter 发的就是它(Claude Code 的
                     // VS Code 绑定同款;xterm/VTE/Konsole/Alacritty 的 Alt+Enter 也是)。分两次到达的是
-                    // 人按的 Esc 再按 Enter:照旧两个键(vim 回 NORMAL 后提交、反向搜索取消)。
+                    // 人按的 Esc 再按 Enter:照旧两个键(反向搜索取消)。
                     '\r' => if (self.esc_burst) return .shift_enter,
                     else => {},
                 }
@@ -1792,7 +1792,7 @@ pub const LineEditor = struct {
             // clears the draft) or, during a reply, the watcher's interrupt.
             .esc => return .none,
             // 全局快捷键(↑↓/Tab/Shift+Tab/Ctrl+R/T/O/G/X/L/Z)由 dispatch(ui.zig)拦截,
-            // editor 正常收不到;此处兜底返 .none(防御:vim/边界路径若漏到这不崩)。
+            // editor 正常收不到;此处兜底返 .none(防御:边界路径若漏到这不崩)。
             .up, .down, .tab, .shift_tab, .ctrl_r, .ctrl_t, .ctrl_o, .ctrl_b, .ctrl_g, .ctrl_x, .ctrl_l, .ctrl_z => return .none,
             .page_up, .page_down => return .none, // viewing 视口翻页键,editor 不处理(dispatch 拦截)
             .mouse, .cursor_position, .unknown => return .none,

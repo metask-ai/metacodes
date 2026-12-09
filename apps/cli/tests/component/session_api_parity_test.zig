@@ -160,7 +160,50 @@ test "parity: web/daemon 对终端命令 /status 回答 unsupported,不当作 Sk
     }
 }
 
-test "U11 parity: execLine 在真 App 上的 config mutation 语义(mode/vim/compact)" {
+test "parity: /vim is no verb, so web/daemon answer it as unsupported and nothing changes" {
+    var fx: AppFixture = undefined;
+    try fx.setup();
+    defer fx.deinit();
+    const a = std.testing.allocator;
+    var journal = core.event_journal.EventJournal.init(a);
+    defer journal.deinit();
+    var wb = cc.web_backend.WebBackend.init(a, &journal);
+    defer wb.deinit();
+
+    for (session_intent.BUILTIN_VERBS) |spec| try std.testing.expect(!std.mem.eql(u8, spec.name, "vim"));
+    const intent = session_intent.parse("/vim");
+    try std.testing.expect(intent == .skill);
+    try std.testing.expectEqualStrings("vim", intent.skill.head);
+
+    const messages_before = fx.app.conversation.messages.items.len;
+    var svc = session_service.SessionService.init(fx.app);
+    const dispatched = session_service.execLine(&svc, fx.arena.allocator(), "/vim");
+    try std.testing.expectEqual(session_service.CommandOutcome.Kind.unhandled, dispatched.outcome.kind);
+    try std.testing.expect(dispatched.run == null);
+
+    var batch: cc.web_session.CommandBatch = .{};
+    defer batch.deinit(a);
+    try std.testing.expect(cc.web_session.execCommand(fx.app, &wb, a, "/vim", &batch) == null);
+    try std.testing.expect(!batch.run_planned);
+    try std.testing.expectEqual(messages_before, fx.app.conversation.messages.items.len);
+
+    const lines = (try journal.waitSince(a, 0, 1)) orelse return error.NoJournal;
+    defer {
+        for (lines) |line| a.free(line);
+        a.free(lines);
+    }
+    const unsupported = "{\"v\":1,\"type\":\"command_result\",\"data\":{\"command\":\"vim\",\"ok\":false,\"error_name\":\"CommandUnsupported\",\"message\":\"unsupported here: /vim\"}}";
+    var found = false;
+    for (lines) |line| {
+        if (std.mem.eql(u8, line, unsupported)) found = true;
+    }
+    if (!found) {
+        for (lines) |line| std.debug.print("journal: {s}\n", .{line});
+    }
+    try std.testing.expect(found);
+}
+
+test "U11 parity: execLine 在真 App 上的 config mutation 语义(mode/compact)" {
     var fx: AppFixture = undefined;
     try fx.setup();
     defer fx.deinit();
@@ -179,11 +222,6 @@ test "U11 parity: execLine 在真 App 上的 config mutation 语义(mode/vim/com
     const bad = session_service.execLine(&svc, alloc, "/mode not-a-mode");
     try std.testing.expectEqual(session_service.CommandOutcome.Kind.err, bad.outcome.kind);
     try std.testing.expectEqual(core.types_mod.PermissionMode.accept_edits, app.permMode()); // 未变
-
-    // /vim 翻转(TUI 渲染留终端,状态变更单源)。
-    const vim_before = app.config.vim_mode;
-    try std.testing.expectEqual(session_service.CommandOutcome.Kind.vim_changed, session_service.execLine(&svc, alloc, "/vim").outcome.kind);
-    try std.testing.expect(app.config.vim_mode != vim_before);
 
     // /compact 结构化载荷(TUI/web 各自渲染同一份数据)。
     const d_compact = session_service.execLine(&svc, alloc, "/compact");

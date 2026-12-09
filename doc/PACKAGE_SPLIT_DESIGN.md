@@ -131,7 +131,7 @@ The `repl` files that import nothing of the cli outside `repl/` (29,260
 lines, 687 inline tests): `cmd_output`, `complete`, `history`, `input`,
 `model_command`, `model_picker`, `model_picker_view`, `msg_queue`,
 `multiline`, `paste`, `progress`, `render`, `stream_json_backend`,
-`transcript_viewer`, `user_echo`, `vim`, and in `tui/`: `ansi`, `bg_probe`,
+`transcript_viewer`, `user_echo`, and in `tui/`: `ansi`, `bg_probe`,
 `char_width`, `config`, `event`, `frame_scheduler`, `layout`, `overlay`,
 `reflow`, `remote`, `screen_mirror`, `splash`, `splash_player`, `term`,
 `test_capture`, `theme`, `ui_state`, `verbs`, `zero_width`,
