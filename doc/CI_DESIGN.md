@@ -621,6 +621,17 @@ The rules that keep the split from dropping coverage:
   does not end, and fails when the graph's `Io` is not the wrapper. The lock
   covers the children of this build's runner; a test that leaves a process
   of its own running with the binary's stderr still fails this way.
+- **A test binary can record its protocol steps.** With
+  `METACODES_TEST_RUNNER_TRACE=<directory>` (or `--trace-dir=<directory>`),
+  every binary that runs `scripts/recording_test_runner.zig` under the
+  build runner writes each step to a file of its own there: startup, the
+  metadata answer, every command it waits for, each test's start and
+  result, and the exit (`<binary>.log`, then `<binary>.2.log` when the
+  build runner restarts it or a second binary has the name). The Windows
+  units leg sets it, and its `Test runner events` step prints the last
+  lines of every file when the suite fails. A binary whose last line is
+  `exiting` finished and something else kept its output open; any other
+  last line is where the runner stopped.
   `Test IDs (Linux)` waits for every Linux leg to pass, merges the records
   into the `test-ids` artifact (kept 90 days) and, on a pull request,
   compares it with the IDs recorded on the base's tree. The comparison goes
