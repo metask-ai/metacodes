@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -175,6 +176,41 @@ class LoginStatusTest(unittest.TestCase):
             self.assertIsNone(status["verification_uri"])
             self.assertIsNone(status["user_code"])
             self.assertFalse(status["running"])
+
+    def fake_metacodes(self, root, body):
+        binary = root / "metacodes"
+        binary.write_text(f"#!{sys.executable}\n" + body)
+        binary.chmod(0o755)
+        return binary
+
+    @unittest.skipUnless(POSIX, 'fake executable is POSIX')
+    def test_a_metacodes_before_0_16_is_refused_before_login_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker = root / "ran"
+            binary = self.fake_metacodes(root, f"open({str(marker)!r}, 'w').close()\n")
+            config = root / "workbench.json"
+            for version in ("0.15.0", "0.15.3-dev"):
+                atomic_json(config, {"metacodes": {"binary": str(binary), "version": version}})
+                with self.assertRaisesRegex(ValueError, f"{version}.*0\\.16\\.0"):
+                    LoginManager(config).start(dict(os.environ))
+                self.assertFalse(marker.exists())
+
+    @unittest.skipUnless(POSIX, 'fake executable is POSIX')
+    def test_a_failed_login_reports_its_exit_code_and_the_end_of_its_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lines = [f"line {n}" for n in range(40)] + ["error: unknown login/logout argument '--reauth'"]
+            binary = self.fake_metacodes(root, f"import sys\nprint({chr(10).join(lines)!r}, file=sys.stderr)\nsys.exit(2)\n")
+            config = root / "workbench.json"
+            atomic_json(config, {"metacodes": {"binary": str(binary), "version": "0.18.0"}})
+            manager = LoginManager(config)
+            manager.start(dict(os.environ))
+            manager.process.wait(timeout=30)
+            status = manager.status()
+            self.assertEqual(status["exit_code"], 2)
+            self.assertFalse(status["signed_in"])
+            self.assertEqual(status["log_tail"].splitlines(), lines[-20:])
 
 
 HARNESS = {'name': 'claude-code', 'version': '2.1.187'}

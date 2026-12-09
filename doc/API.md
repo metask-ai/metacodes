@@ -244,11 +244,16 @@ authorization page does, ends Metask's browser sign-in and `metacodes mcp
 login` as it ends `login --provider <id>`'s OAuth: each says what the
 server said and stores nothing (#749).
 
-With a session stored, the sign-in replaces it only when asked: at a
-terminal `metacodes login` and `metacodes login --provider metask` say a
-sign-in is stored and change nothing unless given `--reauth`, and `/login`
-and `/login metask` replace it only after *Sign in again* or with `--reauth`
-(#1053); without a terminal the commands behave as before.
+With a session stored, the sign-in replaces it only when asked: `metacodes
+login` and `metacodes login --provider metask` say a sign-in is stored, exit
+0 and change nothing unless given `--reauth`, and `/login` and `/login
+metask` replace it only after *Sign in again* or with `--reauth` (#1053).
+This holds without a terminal too: the stored session is kept even when its
+access token has expired, since the next start renews it with the refresh
+token. With no stored session, or one that does not load, `login --provider
+metask` starts a device sign-in, and a bare `login` without a terminal exits
+1, since it asks for the model at a terminal. A caller that needs a new
+sign-in, as the Bench workbench's 登录 button does, passes `--reauth`.
 Every Metask sign-in that replaces a stored session (this one, `metacodes
 login`, `/login`, `/login metask`) revokes the replaced one at
 `$METASK_SITE_URL/api/oauth/revoke`, as `metacodes logout` revokes the current
@@ -841,7 +846,7 @@ does not restore feature permission or execute historical graphs; inactive
 host guidance is omitted only from provider projection. C ABI layouts are
 unchanged by these selections and AgentCore Sessions do not implicitly inherit CLI features.
 `metacodes update [--check] [--version X.Y.Z] [--release-base <url>] [--pull]
-[--allow-downgrade] [--no-sdk] [--ignore-running] [--json]` brings the install
+[--allow-downgrade] [--no-sdk] [--ignore-running] [--json] [--verbose]` brings the install
 the executable belongs to up to date from the source its install record names
 (doc/UPDATE_DESIGN.md).
 - **Exit codes:** 0 when it is done or there is nothing to do, 1 when it is
@@ -1180,13 +1185,16 @@ the real bytes. Because images bypass the byte budgets, the bytes they put
 on the wire are capped separately at `types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST`
 (16 MiB, under every wired provider's inline-image request limit): the
 projection spills the largest images of the current turn beyond the cap into
-artifact envelopes, and before each request the agent loop stubs the oldest
-already-delivered image results until the active history fits
+artifact envelopes, and before each request the agent loop clears the oldest
+already-delivered images — both image tool results and first-class user
+`.image` blocks — until the active history fits
 (`agent_loop.Options.image_request_bytes_cap`, also applied as the
-projection's per-turn image cap). The total counts first-class user images
-too (they are never cleared but consume the allowance) and a fresh tool turn
-is projected against what the cap leaves after such non-trimmable images.
-Only results whose persisted watermark says the picture was received
+projection's per-turn image cap). A cleared user image is replaced in place
+with the deterministic `conversation.USER_IMAGE_CLEARED_STUB` text block so the
+model does not invent what it can no longer see and the removed bytes stop
+counting toward durable session usage. A fresh tool turn is projected against
+what the cap leaves after undelivered (non-trimmable) images.
+Only images whose persisted watermark says the picture was received
 natively are ever trimmed; when the non-trimmable remainder still exceeds
 the cap the agent loop logs it explicitly and lets the provider decide. On Gemini 3, `image/gif`
 results travel as a sibling `inline_data` part rather than inside the

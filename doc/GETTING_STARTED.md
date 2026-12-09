@@ -47,7 +47,9 @@ and installs it beside the released one: the main checkout as `metacodes-dev`
 (`~/.local/opt/metacodes-dev`), a linked worktree as
 `metacodes-dev-<worktree directory>`, each with a state root of its own. An
 install is a copy, so rebuilding or removing the checkout leaves it running;
-`--dev --uninstall` removes it again.
+`--dev --uninstall` removes it again. The build prints one line a step and
+writes its output to `zig-out/dev-unit.log` in the checkout; a failed step
+prints the last 40 lines of that log, and `--verbose` shows the whole build.
 
 ### Update an install
 
@@ -100,24 +102,24 @@ and the state root.
 ### Isolated installs
 
 Standard release installs with `scripts/install.sh` (macOS/Linux) or
-`scripts/install.ps1` (Windows) share the home `.metacodes` directory with
-MetaWork. For side-by-side installs, give each its own
+`scripts/install.ps1` (Windows) keep their state in the home `.metacodes`
+directory. For side-by-side installs, give each its own
 `--prefix` and launcher name (`--link-name`). These installs default to
 `<prefix>/state`. The installer records the chosen root in
 `<prefix>/etc/metacodes/install.json`.
 
 A standard install made before 0.17.0 kept its state in `<prefix>/state`.
-Rerunning `scripts/install.sh` or `scripts/install.ps1` over it switches it
-to `~/.metacodes` and copies nothing: config, credentials, `.env`, sessions,
-the TinyKG memory store and `models.toml` stay in the old directory, so
-metacodes may look signed out and `--resume` cannot find old sessions, and
-an existing `~/.metacodes`, such as MetaWork's, is used as it is.
-`metacodes --state-dir ~/.local/opt/metacodes/state` (the flag first)
-reopens the old root. `metacodes update` does not switch, so an install
+Rerunning `scripts/install.sh` or `scripts/install.ps1` over it moves that
+state (config, sign-in, `.env`, sessions, the TinyKG memory store,
+`models.toml`) into `~/.metacodes` and switches to it. When `~/.metacodes`
+already holds another sign-in, configuration or sessions, for example an
+older development build's, the install stays on `<prefix>/state` and
+touches neither directory; when the move fails part way, it is undone and
+the install stays there too. `metacodes update` does not switch, so an install
 upgraded only with it stays on `<prefix>/state`; whether the two should
 agree is open in [#1238](https://github.com/metask-ai/metacodes/issues/1238).
 See [Local configuration](LOCAL_CONFIG.md#where-the-file-is) for the Windows
-paths and for keeping the old root.
+paths.
 
 `--sdk` adds the
 AgentCore SDK under `<prefix>/sdk/agentcore/` (`include/metask/agentcore.h`,
@@ -125,7 +127,10 @@ AgentCore SDK under `<prefix>/sdk/agentcore/` (`include/metask/agentcore.h`,
 
 The scripts only unpack (and refuse a downgrade for a release up to 0.5.0,
 whose own install does not); the install is `bin/metacodes install` (`--help`
-lists its options), which ends with the installed `doctor --strict`;
+lists its options), which ends with the installed `doctor --strict`. A
+release install prints only its version and how to run it (`--verbose` shows
+the paths, the update source and the doctor's report; a failed check names the
+file that holds the report);
 `--upgrade` replaces another version of the same product (the scripts always
 pass it) but not a newer one with an older one unless `--allow-downgrade`,
 `--force` also foreign files and another launcher. A launcher name held by

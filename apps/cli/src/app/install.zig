@@ -63,18 +63,23 @@ pub const Options = struct {
     update_source: SourceChoice = .keep,
     /// Run the installed executable's `doctor --strict` (tests switch it off).
     self_check: bool = true,
+    verbose: bool = false,
+    bundled_models: ?[]const u8 = null,
+    blocks_migration: ?*const fn (std.mem.Allocator, std.Io, []const u8, *std.Io.Writer, bool) bool = null,
     /// The text of `<state root>/.env.example`, the local-configuration
     /// template (#486; `state_env.renderExample`). Written on every install
     /// and upgrade, so it lists the providers of the version installed;
     /// `.env` itself is never created or touched. Null writes none.
     local_config_template: ?[]const u8 = null,
+    home: ?[]const u8 = null,
 };
 
 pub const SourceChoice = union(enum) {
     /// The previous record's source (`--release-base` and `--checkout` both
-    /// absent): an archive installed by hand over a mirrored or development
-    /// install keeps updating from where it did. A fresh install gets the
-    /// default.
+    /// absent): an archive installed by hand over a mirrored install keeps
+    /// updating from the mirror. A stable unit installed over a development
+    /// install updates from the default release base instead of the checkout.
+    /// A fresh install gets the default.
     keep,
     /// `--release-base` (`release_source.parseBase`) or `--checkout`
     /// (`release_source.parseCheckout`).
@@ -95,9 +100,13 @@ pub const Error = error{
     LinkOwnedByAnotherInstall,
     SelfCheckFailed,
     PathTooLong,
+    ReplaceRefused,
 };
 
+pub const Detail = enum { brief, full, verbose };
+
 pub const Outcome = struct {
+    detail: Detail = .full,
     version: []const u8,
     prefix: []const u8,
     executable: []const u8,
@@ -107,7 +116,17 @@ pub const Outcome = struct {
     launcher: ?[]const u8 = null,
     in_place: bool = false,
     update_source: UpdateSource = .default_release,
+
+    pub fn command(self: Outcome) []const u8 {
+        return commandOf(self.launcher orelse return self.executable);
+    }
 };
+
+pub fn commandOf(launcher: []const u8) []const u8 {
+    const name = std.fs.path.basename(launcher);
+    if (is_windows and name.len > 4 and std.ascii.endsWithIgnoreCase(name, ".cmd")) return name[0 .. name.len - 4];
+    return name;
+}
 
 const unit_name = "metacodes-cli";
 const unit_schema: u32 = 2;
@@ -210,17 +229,28 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
     else
         null;
 
+    const sessions_running = if (options.blocks_migration) |blocks| blocks(arena, io, prefix, log, options.verbose) else false;
+
     // The record first: a copy that fails half way leaves a prefix that the
     // same version may retry without --force.
     const previous_root = if (options.state_dir == null) try previousStateRoot(arena, io, prefix) else null;
-    const recorded_root = try chooseStateRoot(arena, options, previous_root, @import("platform").paths.homeDir());
-    const switch_from_legacy = options.shared_state and std.mem.eql(u8, previous_root orelse "", "state");
+    const chosen_root = try chooseStateRoot(arena, options, previous_root, options.home orelse @import("platform").paths.homeDir());
+    const legacy_root = try std.fs.path.join(arena, &.{ prefix, "state" });
+    const migration: Migration = if (options.shared_state and std.mem.eql(u8, previous_root orelse "", "state"))
+        try migrateLegacyState(arena, io, legacy_root, chosen_root, options.bundled_models, sessions_running)
+    else
+        .not_switching;
+    const recorded_root = if (migration.keepsLegacyRoot()) "state" else chosen_root;
     const resolved_root = if (std.fs.path.isAbsolute(recorded_root)) recorded_root else try std.fs.path.join(arena, &.{ prefix, recorded_root });
     try util_fs.mkdirParents(resolved_root);
     const update_source: UpdateSource = switch (options.update_source) {
         .set => |chosen| chosen,
-        .keep => try previousUpdateSource(arena, io, prefix, log),
+        .keep => keepUpdateSource(try previousUpdateSource(arena, io, prefix, log), manifest.release.channel),
     };
+    const detail: Detail = if (options.verbose) .verbose else if (update_source == .checkout) .full else .brief;
+    var discard_buf: [256]u8 = undefined;
+    var discarding: std.Io.Writer.Discarding = .init(&discard_buf);
+    const detail_log = if (detail == .brief) &discarding.writer else log;
     const record = try std.json.Stringify.valueAlloc(arena, RecordOut{
         .schema_version = state_root.manifest_schema,
         .version = version,
@@ -239,34 +269,36 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         const destination = try std.fs.path.join(arena, &.{ prefix, file.path });
         if (!in_place) {
             const source = try std.fs.path.join(arena, &.{ source_root, file.path });
-            try cwd.copyFile(source, cwd, destination, io, .{ .make_path = true });
+            cwd.copyFile(source, cwd, destination, io, .{ .make_path = true }) catch |err| return replaceError(err);
         }
         try expectDigest(arena, io, destination, file.sha256);
     }
     if (!in_place) {
-        try cwd.copyFile(
+        cwd.copyFile(
             try std.fs.path.join(arena, &.{ source_root, "manifest.json" }),
             cwd,
             try std.fs.path.join(arena, &.{ prefix, "manifest.json" }),
             io,
             .{},
-        );
+        ) catch |err| return replaceError(err);
     }
-    if (previous) |old| try removeDropped(arena, io, prefix, old, manifest, log);
-    try log.print("installed metacodes {s}: {d} files verified under {s}\n", .{ version, manifest.files.len, prefix });
-    try log.print("state root: {s}{s}\n", .{ resolved_root, if (previous_root != null and !switch_from_legacy) " (kept from the install record)" else "" });
+    if (previous) |old| try removeDropped(arena, io, prefix, old, manifest, detail_log);
+    try detail_log.print("installed metacodes {s}: {d} files verified under {s}\n", .{ version, manifest.files.len, prefix });
+    const kept_record = if (previous_root) |root| std.mem.eql(u8, root, recorded_root) else false;
+    try detail_log.print("state root: {s}{s}\n", .{ resolved_root, if (kept_record) " (kept from the install record)" else "" });
     if (options.local_config_template) |template| {
         const example = try std.fs.path.join(arena, &.{ resolved_root, local_config_example });
         try cwd.writeFile(io, .{ .sub_path = example, .data = template });
-        try log.print("local configuration: {s}{c}.env (template: {s})\n", .{ resolved_root, std.fs.path.sep, example });
+        try detail_log.print("local configuration: {s}{c}.env (template: {s})\n", .{ resolved_root, std.fs.path.sep, example });
     }
     switch (update_source) {
-        .default_release => try log.print("updates from: {s}\n", .{release_source.default_release_base}),
-        .mirror => |base| try log.print("updates from: {s} (a mirror)\n", .{base}),
-        .checkout => |path| try log.print("updates from: the checkout {s}\n", .{path}),
+        .default_release => try detail_log.print("updates from: {s}\n", .{release_source.default_release_base}),
+        .mirror => |base| try detail_log.print("updates from: {s} (a mirror)\n", .{base}),
+        .checkout => |path| try detail_log.print("updates from: the checkout {s}\n", .{path}),
     }
 
     var outcome: Outcome = .{
+        .detail = detail,
         .version = version,
         .prefix = prefix,
         .executable = executable,
@@ -276,14 +308,204 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         .update_source = update_source,
     };
 
-    if (sdk_manifest) |sdk| outcome.sdk = try installSdk(arena, io, options.sdk.?, sdk, prefix, log);
-    if (launcher) |plan| outcome.launcher = try writeLauncher(arena, io, plan, log);
-    if (options.self_check) try selfCheck(arena, outcome, log);
-    if (switch_from_legacy) {
-        const old_root = try std.fs.path.join(arena, &.{ prefix, "state" });
-        try log.print("shared state: {s}\nprevious state: {s} (config, credentials and sessions remain there; use a leading --state-dir to reopen them)\n", .{ resolved_root, old_root });
+    if (sdk_manifest) |sdk| outcome.sdk = try installSdk(arena, io, options.sdk.?, sdk, prefix, detail_log);
+    if (launcher) |plan| outcome.launcher = try writeLauncher(arena, io, plan, detail_log);
+    if (options.self_check) try selfCheck(arena, io, outcome, log);
+    switch (migration) {
+        .not_switching, .nothing_to_move => {},
+        .moved => try log.print("moved your settings, sign-in and sessions from {s} to {s}\n", .{ legacy_root, chosen_root }),
+        .kept_occupied => try log.print("kept your settings, sign-in and sessions in {s}: {s} already holds another set\n", .{ legacy_root, chosen_root }),
+        .kept_failed => |err| try log.print("kept your settings, sign-in and sessions in {s}: moving them to {s} failed ({s})\n", .{ legacy_root, chosen_root, @errorName(err) }),
+        .kept_left_behind => |name| try log.print("kept your settings, sign-in and sessions in {s}: {s} could not be moved to {s}\n", .{ legacy_root, name, chosen_root }),
+        .kept_running => try log.print("metacodes is running, so your settings, sign-in and sessions stay in {s} this time; close it and run the installer again to move them\n", .{legacy_root}),
+        .kept_split => try log.print("moving your settings, sign-in and sessions from {s} to {s} stopped part way, so each folder holds part of them; run the installer again to finish the move\n", .{ legacy_root, chosen_root }),
     }
     return outcome;
+}
+
+fn replaceError(err: anyerror) anyerror {
+    return switch (err) {
+        error.AccessDenied, error.PermissionDenied => error.ReplaceRefused,
+        else => err,
+    };
+}
+
+const Migration = union(enum) {
+    not_switching,
+    nothing_to_move,
+    moved,
+    kept_occupied,
+    kept_failed: anyerror,
+    kept_left_behind: []const u8,
+    kept_running,
+    kept_split,
+
+    fn keepsLegacyRoot(self: Migration) bool {
+        return switch (self) {
+            .kept_occupied, .kept_failed, .kept_left_behind, .kept_running, .kept_split => true,
+            .not_switching, .nothing_to_move, .moved => false,
+        };
+    }
+};
+
+const migration_marker = ".metacodes-migration";
+
+const disposable_state_entries = [_][]const u8{ ".env.example", "agentcore", "cache", "logs", migration_marker };
+
+const models_file = "models.toml";
+
+const Move = struct { from: []const u8, to: []const u8, discard: bool = false };
+
+fn migrateLegacyState(arena: std.mem.Allocator, io: std.Io, from: []const u8, to: []const u8, bundled_models: ?[]const u8, blocked: bool) !Migration {
+    const cwd = std.Io.Dir.cwd();
+    const marker = try std.fs.path.join(arena, &.{ to, migration_marker });
+    const journal: ?JournalRecord = readJournal(arena, io, marker, from);
+    if (try firstHeldEntry(arena, io, from, bundled_models, &.{}) == null) {
+        if (journal != null) cwd.deleteFile(io, marker) catch {};
+        return .nothing_to_move;
+    }
+    if (try firstHeldEntry(arena, io, to, bundled_models, if (journal) |record| record.names else &.{}) != null) return .kept_occupied;
+    if (blocked) return .kept_running;
+    cwd.createDirPath(io, to) catch |err| return .{ .kept_failed = err };
+    var record = Journal.open(arena, io, marker, from, journal) catch |err| return .{ .kept_failed = err };
+    var moves: std.ArrayList(Move) = .empty;
+    const merged = mergeStateInto(arena, io, from, to, bundled_models, &moves, &record);
+    record.file.close(io);
+    const kept: ?Migration = if (merged) |_|
+        (if (firstHeldEntry(arena, io, from, bundled_models, &.{})) |left| (if (left) |name| Migration{ .kept_left_behind = name } else null) else |err| Migration{ .kept_failed = err })
+    else |err|
+        Migration{ .kept_failed = err };
+    if (kept) |reason| {
+        undoMoves(io, moves.items) catch return .kept_split;
+        if (journal != null) return .kept_split;
+        cwd.deleteFile(io, marker) catch {};
+        return reason;
+    }
+    for (moves.items) |move| if (move.discard) cwd.deleteFile(io, move.to) catch {};
+    cwd.deleteFile(io, marker) catch {};
+    cwd.deleteTree(io, from) catch {};
+    return .moved;
+}
+
+const JournalRecord = struct { names: []const []const u8, complete: u64 };
+
+fn readJournal(arena: std.mem.Allocator, io: std.Io, marker: []const u8, from: []const u8) ?JournalRecord {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, marker, arena, .limited(1 << 20)) catch return null;
+    const complete = if (std.mem.lastIndexOfScalar(u8, bytes, '\n')) |last| last + 1 else return null;
+    var lines = std.mem.splitScalar(u8, bytes[0 .. complete - 1], '\n');
+    if (!std.mem.eql(u8, lines.first(), from)) return null;
+    var names: std.ArrayList([]const u8) = .empty;
+    while (lines.next()) |line| {
+        if (line.len > 0) names.append(arena, line) catch return null;
+    }
+    return .{ .names = names.items, .complete = complete };
+}
+
+const Journal = struct {
+    file: std.Io.File,
+    end: u64,
+
+    fn open(arena: std.mem.Allocator, io: std.Io, marker: []const u8, from: []const u8, resumed: ?JournalRecord) !Journal {
+        const file = try std.Io.Dir.cwd().createFile(io, marker, .{ .truncate = resumed == null, .read = true });
+        errdefer file.close(io);
+        var journal: Journal = .{ .file = file, .end = 0 };
+        if (resumed) |record| {
+            try file.setLength(io, record.complete);
+            try file.sync(io);
+            journal.end = record.complete;
+        } else try journal.append(arena, io, from);
+        return journal;
+    }
+
+    fn append(self: *Journal, arena: std.mem.Allocator, io: std.Io, line: []const u8) !void {
+        if (std.mem.indexOfScalar(u8, line, '\n') != null) return error.UnsupportedName;
+        const bytes = try std.fmt.allocPrint(arena, "{s}\n", .{line});
+        try self.file.writePositionalAll(io, bytes, self.end);
+        self.end += bytes.len;
+        try self.file.sync(io);
+    }
+};
+
+fn firstHeldEntry(arena: std.mem.Allocator, io: std.Io, path: []const u8, bundled_models: ?[]const u8, listed: []const []const u8) !?[]const u8 {
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return null,
+        else => return err,
+    };
+    defer dir.close(io);
+    var iterator = dir.iterate();
+    entries: while (try iterator.next(io)) |entry| {
+        if (isDisposableStateEntry(entry.name)) continue;
+        if (entry.kind == .file and sameEntryName(entry.name, models_file) and
+            isBundledModels(arena, io, try std.fs.path.join(arena, &.{ path, entry.name }), bundled_models)) continue;
+        for (listed) |name| if (sameEntryName(entry.name, name)) continue :entries;
+        return try arena.dupe(u8, entry.name);
+    }
+    return null;
+}
+
+fn isDisposableStateEntry(name: []const u8) bool {
+    for (disposable_state_entries) |disposable| {
+        if (sameEntryName(name, disposable)) return true;
+    }
+    return false;
+}
+
+fn sameEntryName(name: []const u8, wanted: []const u8) bool {
+    return if (is_windows or builtin.os.tag.isDarwin()) std.ascii.eqlIgnoreCase(name, wanted) else std.mem.eql(u8, name, wanted);
+}
+
+fn isBundledModels(arena: std.mem.Allocator, io: std.Io, path: []const u8, bundled_models: ?[]const u8) bool {
+    const bundled = bundled_models orelse return false;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(bundled.len + 1)) catch return false;
+    return std.mem.eql(u8, bytes, bundled);
+}
+
+fn mergeStateInto(arena: std.mem.Allocator, io: std.Io, from: []const u8, to: []const u8, bundled_models: ?[]const u8, moves: *std.ArrayList(Move), journal: ?*Journal) !void {
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, to);
+    var names: std.ArrayList([]const u8) = .empty;
+    {
+        var dir = try cwd.openDir(io, from, .{ .iterate = true });
+        defer dir.close(io);
+        var iterator = dir.iterate();
+        while (try iterator.next(io)) |entry| try names.append(arena, try arena.dupe(u8, entry.name));
+    }
+    for (names.items) |name| {
+        const source = try std.fs.path.join(arena, &.{ from, name });
+        const destination = try std.fs.path.join(arena, &.{ to, name });
+        const existing = cwd.statFile(io, destination, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => {
+                if (journal) |record| try record.append(arena, io, name);
+                try cwd.rename(source, cwd, destination, io);
+                try moves.append(arena, .{ .from = source, .to = destination });
+                continue;
+            },
+            else => return err,
+        };
+        const incoming = try cwd.statFile(io, source, .{ .follow_symlinks = false });
+        if (existing.kind == .directory and incoming.kind == .directory) {
+            try mergeStateInto(arena, io, source, destination, null, moves, null);
+        } else if (existing.kind == .file and incoming.kind == .file and sameEntryName(name, models_file) and isBundledModels(arena, io, destination, bundled_models)) {
+            const aside = try std.fmt.allocPrint(arena, "{s}.replaced-{d}", .{ destination, @import("platform").process.currentPid() });
+            if (journal) |record| {
+                try record.append(arena, io, std.fs.path.basename(aside));
+                try record.append(arena, io, name);
+            }
+            try cwd.rename(destination, cwd, aside, io);
+            try moves.append(arena, .{ .from = destination, .to = aside, .discard = true });
+            try cwd.rename(source, cwd, destination, io);
+            try moves.append(arena, .{ .from = source, .to = destination });
+        }
+    }
+}
+
+fn undoMoves(io: std.Io, moves: []const Move) !void {
+    const cwd = std.Io.Dir.cwd();
+    var index = moves.len;
+    while (index > 0) {
+        index -= 1;
+        try cwd.rename(moves[index].to, cwd, moves[index].from, io);
+    }
 }
 
 fn chooseStateRoot(arena: std.mem.Allocator, options: Options, previous_root: ?[]const u8, home: ?[]const u8) ![]const u8 {
@@ -389,6 +611,15 @@ fn previousUpdateSource(arena: std.mem.Allocator, io: std.Io, prefix: []const u8
 }
 
 const ParsedSource = union(enum) { valid: UpdateSource, invalid };
+
+const Channel = enum { stable, pre };
+
+fn keepUpdateSource(previous: UpdateSource, channel: []const u8) UpdateSource {
+    return switch (previous) {
+        .checkout => if (std.meta.stringToEnum(Channel, channel) == .stable) .default_release else previous,
+        .default_release, .mirror => previous,
+    };
+}
 
 fn parseRecordSource(arena: std.mem.Allocator, bytes: []const u8) !ParsedSource {
     const parsed = std.json.parseFromSliceLeaky(RecordSource, arena, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
@@ -638,26 +869,77 @@ fn writeLauncher(arena: std.mem.Allocator, io: std.Io, plan: Launcher, log: *std
 
 /// The installed executable vouches for itself: every runtime asset resolves
 /// adjacent and matches, and the state root comes from this install's record.
-fn selfCheck(arena: std.mem.Allocator, outcome: Outcome, log: *std.Io.Writer) !void {
+fn selfCheck(arena: std.mem.Allocator, io: std.Io, outcome: Outcome, log: *std.Io.Writer) !void {
     const process = @import("platform").process;
     const exe_z = try arena.dupeZ(u8, outcome.executable);
     const argv = [_]?[*:0]const u8{ exe_z.ptr, "doctor", "--strict", null };
     // An empty environment on POSIX: no HOME, no METACODES_HOME, no override
     // pair can stand in for what the install itself provides.
-    const captured = process.capture(&argv, arena, .{ .timeout_ms = 120_000, .inherit_env = false }) catch
+    const captured = process.capture(&argv, arena, .{ .timeout_ms = 120_000, .inherit_env = false }) catch |err| {
+        try log.print("the installed metacodes could not run its self-check (doctor --strict): {s}\n", .{@errorName(err)});
         return error.SelfCheckFailed;
-    try log.writeAll(captured.stdout);
-    if (captured.exit_code != 0) return error.SelfCheckFailed;
-    const reported = parseStateRootLine(captured.stdout) orelse return error.SelfCheckFailed;
-    if (std.mem.eql(u8, reported.source, "install") and std.mem.eql(u8, reported.path, outcome.state_root)) return;
+    };
+    const verdict = judgeDoctor(captured, outcome.state_root);
+    switch (verdict) {
+        .ok, .env_override => switch (outcome.detail) {
+            .brief => {},
+            .full => try log.writeAll("doctor: ok\n"),
+            .verbose => try log.writeAll(captured.stdout),
+        },
+        .failed, .wrong_root => if (outcome.detail == .brief) {
+            const report = try doctorReportPath(arena);
+            var text: std.Io.Writer.Allocating = .init(arena);
+            try writeDoctorOutput(&text.writer, captured);
+            if (verdict == .wrong_root) try writeWrongRoot(&text.writer, verdict.wrong_root, outcome.state_root);
+            std.Io.Dir.cwd().writeFile(io, .{ .sub_path = report, .data = text.written() }) catch {
+                try log.writeAll(text.written());
+                return error.SelfCheckFailed;
+            };
+            try log.print("the installed metacodes failed its self-check; the details are in {s}\n", .{report});
+            return error.SelfCheckFailed;
+        } else try writeDoctorOutput(log, captured),
+    }
+    switch (verdict) {
+        .ok => {},
+        .env_override => |path| try log.print("note: METACODES_HOME ({s}) overrides this install's state root while it is set\n", .{path}),
+        .failed => return error.SelfCheckFailed,
+        .wrong_root => |reported| {
+            try writeWrongRoot(log, reported, outcome.state_root);
+            return error.SelfCheckFailed;
+        },
+    }
+}
+
+fn writeWrongRoot(w: *std.Io.Writer, reported: StateRootLine, expected: []const u8) !void {
+    try w.print("the installed doctor resolved state_root {s} (source={s}), expected {s} from the install record\n", .{ reported.path, reported.source, expected });
+}
+
+fn doctorReportPath(arena: std.mem.Allocator) ![]const u8 {
+    const name = try std.fmt.allocPrint(arena, "metacodes-install-{d}.log", .{@import("platform").process.currentPid()});
+    return std.fs.path.join(arena, &.{ @import("platform").paths.tempDir(), name });
+}
+
+const DoctorVerdict = union(enum) {
+    ok,
+    env_override: []const u8,
+    failed,
+    wrong_root: StateRootLine,
+};
+
+fn judgeDoctor(captured: @import("platform").process.Captured, state_root_path: []const u8) DoctorVerdict {
+    if (captured.exit_code != 0) return .failed;
+    const reported = parseStateRootLine(captured.stdout) orelse return .failed;
+    if (std.mem.eql(u8, reported.source, "install") and std.mem.eql(u8, reported.path, state_root_path)) return .ok;
     // Windows always hands the child the caller's environment, so an exported
     // METACODES_HOME legitimately wins there; POSIX must read the record.
-    if (is_windows and std.mem.eql(u8, reported.source, "env")) {
-        try log.print("note: METACODES_HOME ({s}) overrides this install's state root while it is set\n", .{reported.path});
-        return;
-    }
-    try log.print("the installed doctor resolved state_root {s} (source={s}), expected {s} from the install record\n", .{ reported.path, reported.source, outcome.state_root });
-    return error.SelfCheckFailed;
+    if (is_windows and std.mem.eql(u8, reported.source, "env")) return .{ .env_override = reported.path };
+    return .{ .wrong_root = reported };
+}
+
+fn writeDoctorOutput(log: *std.Io.Writer, captured: @import("platform").process.Captured) !void {
+    try log.print("doctor --strict exited with {d}:\n", .{captured.exit_code});
+    try log.writeAll(captured.stdout);
+    if (captured.stderr.len > 0) try log.writeAll(captured.stderr);
 }
 
 const StateRootLine = struct { path: []const u8, source: []const u8 };
@@ -734,6 +1016,10 @@ const Fixture = struct {
 
     /// A minimal v2 unit under `unit/` whose manifest lists `files`.
     fn unit(self: *Fixture, arena: std.mem.Allocator, version: []const u8, files: []const [2][]const u8) ![]const u8 {
+        return self.channelUnit(arena, version, null, files);
+    }
+
+    fn channelUnit(self: *Fixture, arena: std.mem.Allocator, version: []const u8, channel: ?Channel, files: []const [2][]const u8) ![]const u8 {
         var entries: std.ArrayList(FileEntry) = .empty;
         for (files) |file| {
             const rel = try std.fs.path.join(arena, &.{ "unit", file[0] });
@@ -747,9 +1033,9 @@ const Fixture = struct {
         const manifest = try std.json.Stringify.valueAlloc(arena, .{
             .schema_version = unit_schema,
             .name = unit_name,
-            .release = .{ .version = version },
+            .release = .{ .version = version, .channel = channel },
             .files = entries.items,
-        }, .{});
+        }, .{ .emit_null_optional_fields = false });
         try self.tmp.dir.writeFile(testing.io, .{ .sub_path = "unit/manifest.json", .data = manifest });
         return self.path(arena, "unit");
     }
@@ -1084,6 +1370,391 @@ test "a reinstall or upgrade keeps the recorded state root unless --state-dir na
     try testing.expect(std.mem.indexOf(u8, try read(arena, try fixture.path(arena, "opt/fresh/etc/metacodes/install.json")), "\"state_root\": \"state\"") != null);
 }
 
+const bundled_models_fixture = "[models]\ndefault = 200000\n";
+
+const LegacyFixture = struct {
+    fixture: Fixture = .{ .tmp = undefined },
+    prefix: []const u8 = "",
+    home: []const u8 = "",
+    shared: []const u8 = "",
+    legacy: []const u8 = "",
+    newer: []const u8 = "",
+
+    fn init(self: *LegacyFixture, arena: std.mem.Allocator) !void {
+        try self.fixture.init();
+        self.prefix = try self.fixture.path(arena, "opt/mc");
+        self.home = try self.fixture.path(arena, "home");
+        self.shared = try self.fixture.path(arena, "home/.metacodes");
+        self.legacy = try self.fixture.path(arena, "opt/mc/state");
+        var log: std.Io.Writer.Allocating = .init(arena);
+        _ = try run(arena, testing.io, try self.fixture.unit(arena, "0.16.0", &unit_files), .{ .prefix = self.prefix, .self_check = false, .local_config_template = "template" }, &log.writer);
+        try self.fixture.tmp.dir.deleteTree(testing.io, "unit");
+        self.newer = try self.fixture.unit(arena, "0.17.0", &unit_files);
+    }
+
+    fn put(self: *LegacyFixture, arena: std.mem.Allocator, rel: []const u8, data: []const u8) !void {
+        const full = try self.fixture.path(arena, rel);
+        try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(full).?);
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = full, .data = data });
+    }
+
+    fn upgrade(self: *LegacyFixture, arena: std.mem.Allocator, log: *std.Io.Writer) !Outcome {
+        return run(arena, testing.io, self.newer, .{ .prefix = self.prefix, .upgrade = true, .shared_state = true, .home = self.home, .self_check = false, .local_config_template = "template", .bundled_models = bundled_models_fixture }, log);
+    }
+
+    fn record(self: *LegacyFixture, arena: std.mem.Allocator) ![]u8 {
+        return read(arena, try self.fixture.path(arena, "opt/mc/etc/metacodes/install.json"));
+    }
+};
+
+test "the switch to the shared root moves the legacy state there, beside what MetaWork left (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var legacy: LegacyFixture = .{};
+    try legacy.init(arena);
+    defer legacy.fixture.tmp.cleanup();
+    try legacy.put(arena, "opt/mc/state/auth.json", "auth");
+    try legacy.put(arena, "opt/mc/state/oauth/metask.json", "oauth");
+    try legacy.put(arena, "opt/mc/state/projects/p/s1/transcript.jsonl", "session");
+    try legacy.put(arena, "opt/mc/state/agentcore/sessions/cli/artifact", "cli artifact");
+    try legacy.put(arena, "opt/mc/state/cache/models/m.json", "old cache");
+    try legacy.put(arena, "home/.metacodes/agentcore/sessions/metawork/artifact", "metawork artifact");
+    try legacy.put(arena, "home/.metacodes/cache/models/m.json", "new cache");
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const outcome = try legacy.upgrade(arena, &log.writer);
+    try testing.expectEqualStrings(legacy.shared, outcome.state_root);
+    try testing.expect(std.mem.indexOf(u8, try legacy.record(arena), legacy.shared) != null);
+    try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/auth.json")));
+    try testing.expectEqualStrings("oauth", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/oauth/metask.json")));
+    try testing.expectEqualStrings("session", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/projects/p/s1/transcript.jsonl")));
+    try testing.expectEqualStrings("cli artifact", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/agentcore/sessions/cli/artifact")));
+    try testing.expectEqualStrings("metawork artifact", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/agentcore/sessions/metawork/artifact")));
+    try testing.expectEqualStrings("new cache", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/cache/models/m.json")));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, legacy.legacy, .{}));
+    try testing.expect(std.mem.indexOf(u8, log.written(), "moved your settings, sign-in and sessions") != null);
+}
+
+test "the switch keeps the legacy root when the shared root already holds another sign-in (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var legacy: LegacyFixture = .{};
+    try legacy.init(arena);
+    defer legacy.fixture.tmp.cleanup();
+    try legacy.put(arena, "opt/mc/state/auth.json", "current");
+    try legacy.put(arena, "home/.metacodes/auth.json", "stale");
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const outcome = try legacy.upgrade(arena, &log.writer);
+    try testing.expectEqualStrings(legacy.legacy, outcome.state_root);
+    try testing.expect(std.mem.indexOf(u8, try legacy.record(arena), "\"state_root\": \"state\"") != null);
+    try testing.expectEqualStrings("current", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/auth.json")));
+    try testing.expectEqualStrings("stale", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/auth.json")));
+    try testing.expect(std.mem.indexOf(u8, log.written(), "already holds another set") != null);
+}
+
+test "the switch with nothing in the legacy root moves nothing and says nothing about it (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var legacy: LegacyFixture = .{};
+    try legacy.init(arena);
+    defer legacy.fixture.tmp.cleanup();
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const outcome = try legacy.upgrade(arena, &log.writer);
+    try testing.expectEqualStrings(legacy.shared, outcome.state_root);
+    try testing.expect(std.mem.indexOf(u8, log.written(), "your settings") == null);
+}
+
+test "a shared root holding only the bundled models.toml takes the legacy state and its own models.toml (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var legacy: LegacyFixture = .{};
+    try legacy.init(arena);
+    defer legacy.fixture.tmp.cleanup();
+    try legacy.put(arena, "opt/mc/state/auth.json", "auth");
+    try legacy.put(arena, "opt/mc/state/models.toml", "[models]\nmine = 1000\n");
+    try legacy.put(arena, "home/.metacodes/models.toml", bundled_models_fixture);
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const outcome = try legacy.upgrade(arena, &log.writer);
+    try testing.expectEqualStrings(legacy.shared, outcome.state_root);
+    try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/auth.json")));
+    try testing.expectEqualStrings("[models]\nmine = 1000\n", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/models.toml")));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, legacy.legacy, .{}));
+    var shared = try std.Io.Dir.cwd().openDir(testing.io, legacy.shared, .{ .iterate = true });
+    defer shared.close(testing.io);
+    var entries = shared.iterate();
+    while (try entries.next(testing.io)) |entry| try testing.expect(std.mem.indexOf(u8, entry.name, ".replaced-") == null);
+    try testing.expect(std.mem.indexOf(u8, log.written(), "moved your settings, sign-in and sessions") != null);
+}
+
+test "a shared root whose models.toml differs from the bundled one keeps the legacy root (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var legacy: LegacyFixture = .{};
+    try legacy.init(arena);
+    defer legacy.fixture.tmp.cleanup();
+    try legacy.put(arena, "opt/mc/state/auth.json", "auth");
+    try legacy.put(arena, "home/.metacodes/models.toml", bundled_models_fixture ++ "edited = 1\n");
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const outcome = try legacy.upgrade(arena, &log.writer);
+    try testing.expectEqualStrings(legacy.legacy, outcome.state_root);
+    try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/auth.json")));
+    try testing.expectEqualStrings(bundled_models_fixture ++ "edited = 1\n", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/models.toml")));
+    try testing.expect(std.mem.indexOf(u8, log.written(), "already holds another set") != null);
+}
+
+test "a legacy models.toml that cannot be moved, a link or another spelling, never reports moved with it left behind (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    {
+        var legacy: LegacyFixture = .{};
+        try legacy.init(arena);
+        defer legacy.fixture.tmp.cleanup();
+        try legacy.put(arena, "opt/mc/state/auth.json", "auth");
+        try legacy.put(arena, "opt/mc/state/mine.toml", "[models]\nmine = 1000\n");
+        try legacy.fixture.tmp.dir.symLink(testing.io, "mine.toml", "opt/mc/state/models.toml", .{});
+        try legacy.put(arena, "home/.metacodes/models.toml", bundled_models_fixture);
+
+        var log: std.Io.Writer.Allocating = .init(arena);
+        const outcome = try legacy.upgrade(arena, &log.writer);
+        try testing.expectEqualStrings(legacy.legacy, outcome.state_root);
+        try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/auth.json")));
+        try testing.expectEqualStrings("[models]\nmine = 1000\n", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/models.toml")));
+        try testing.expectEqualStrings(bundled_models_fixture, try read(arena, try legacy.fixture.path(arena, "home/.metacodes/models.toml")));
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try legacy.fixture.path(arena, "home/.metacodes/auth.json"), .{}));
+        try testing.expect(std.mem.indexOf(u8, log.written(), "kept your settings, sign-in and sessions") != null);
+    }
+    {
+        var legacy: LegacyFixture = .{};
+        try legacy.init(arena);
+        defer legacy.fixture.tmp.cleanup();
+        try legacy.put(arena, "opt/mc/state/auth.json", "auth");
+        try legacy.put(arena, "opt/mc/state/MODELS.TOML", "[models]\nmine = 1000\n");
+        try legacy.put(arena, "home/.metacodes/models.toml", bundled_models_fixture);
+
+        var log: std.Io.Writer.Allocating = .init(arena);
+        const outcome = try legacy.upgrade(arena, &log.writer);
+        if (std.mem.eql(u8, outcome.state_root, legacy.shared)) {
+            try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, legacy.legacy, .{}));
+            try testing.expectEqualStrings("[models]\nmine = 1000\n", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/MODELS.TOML")));
+            try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/auth.json")));
+        } else {
+            try testing.expectEqualStrings(legacy.legacy, outcome.state_root);
+            try testing.expectEqualStrings("[models]\nmine = 1000\n", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/MODELS.TOML")));
+            try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/auth.json")));
+        }
+    }
+}
+
+test "a file the install cannot replace is refused as such, not as a bare AccessDenied" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const prefix = try fixture.path(arena, "opt/mc");
+    _ = try run(arena, testing.io, try fixture.unit(arena, "0.3.0", &unit_files), .{ .prefix = prefix, .self_check = false }, &log.writer);
+    try fixture.tmp.dir.deleteTree(testing.io, "unit");
+    const newer = try fixture.unit(arena, "0.4.0", &[_][2][]const u8{ .{ "bin/metacodes", "exe 0.4" }, unit_files[1], unit_files[2] });
+    const bin = try arena.dupeZ(u8, try fixture.path(arena, "opt/mc/bin"));
+    try testing.expectEqual(@as(c_int, 0), @import("platform").fs.chmod(bin.ptr, 0o500));
+    defer _ = @import("platform").fs.chmod(bin.ptr, 0o700);
+    try testing.expectError(error.ReplaceRefused, run(arena, testing.io, newer, .{ .prefix = prefix, .upgrade = true, .self_check = false }, &log.writer));
+}
+
+test "a marker naming the legacy root does not adopt a shared root entry it never listed (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var legacy: LegacyFixture = .{};
+    try legacy.init(arena);
+    defer legacy.fixture.tmp.cleanup();
+    try legacy.put(arena, "opt/mc/state/auth.json", "auth");
+    try legacy.put(arena, "home/.metacodes/oauth/metask.json", "oauth");
+    try legacy.put(arena, "home/.metacodes/config.json", "someone else's config");
+    const marker = legacy.legacy;
+    try legacy.put(arena, "home/.metacodes/.metacodes-migration", marker);
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const outcome = try legacy.upgrade(arena, &log.writer);
+    try testing.expectEqualStrings(legacy.legacy, outcome.state_root);
+    try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/auth.json")));
+    try testing.expectEqualStrings("someone else's config", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/config.json")));
+    try testing.expectEqualStrings("oauth", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/oauth/metask.json")));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try legacy.fixture.path(arena, "home/.metacodes/auth.json"), .{}));
+    try testing.expectEqualStrings(marker, try read(arena, try legacy.fixture.path(arena, "home/.metacodes/.metacodes-migration")));
+    try testing.expect(std.mem.indexOf(u8, log.written(), "already holds another set") != null);
+}
+
+test "a journal line cut short by a crash lists nothing, so a shared root entry of that name stays someone else's (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var legacy: LegacyFixture = .{};
+    try legacy.init(arena);
+    defer legacy.fixture.tmp.cleanup();
+    try legacy.put(arena, "opt/mc/state/auth.json", "auth");
+    try legacy.put(arena, "home/.metacodes/config.json", "moved config");
+    try legacy.put(arena, "home/.metacodes/oauth/metask.json", "someone else's oauth");
+    const marker = try std.fmt.allocPrint(arena, "{s}\nconfig.json\noauth", .{legacy.legacy});
+    try legacy.put(arena, "home/.metacodes/.metacodes-migration", marker);
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const outcome = try legacy.upgrade(arena, &log.writer);
+    try testing.expectEqualStrings(legacy.legacy, outcome.state_root);
+    try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/auth.json")));
+    try testing.expectEqualStrings("someone else's oauth", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/oauth/metask.json")));
+    try testing.expectEqualStrings("moved config", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/config.json")));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try legacy.fixture.path(arena, "home/.metacodes/auth.json"), .{}));
+    try testing.expectEqualStrings(marker, try read(arena, try legacy.fixture.path(arena, "home/.metacodes/.metacodes-migration")));
+    try testing.expect(std.mem.indexOf(u8, log.written(), "already holds another set") != null);
+}
+
+test "a rerun after every entry was moved removes the marker that names the legacy root (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var legacy: LegacyFixture = .{};
+    try legacy.init(arena);
+    defer legacy.fixture.tmp.cleanup();
+    try legacy.put(arena, "home/.metacodes/auth.json", "auth");
+    try legacy.put(arena, "home/.metacodes/.metacodes-migration", try std.fmt.allocPrint(arena, "{s}\nauth.json\n", .{legacy.legacy}));
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const outcome = try legacy.upgrade(arena, &log.writer);
+    try testing.expectEqualStrings(legacy.shared, outcome.state_root);
+    try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/auth.json")));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try legacy.fixture.path(arena, "home/.metacodes/.metacodes-migration"), .{}));
+}
+
+test "the marker lists each entry before it is moved (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var legacy: LegacyFixture = .{};
+    try legacy.init(arena);
+    defer legacy.fixture.tmp.cleanup();
+    try std.Io.Dir.cwd().deleteFile(testing.io, try legacy.fixture.path(arena, "opt/mc/state/.env.example"));
+    try legacy.put(arena, "opt/mc/state/auth.json", "auth");
+    try legacy.put(arena, "home/.metacodes/logs/new.log", "new log");
+    const locked = try arena.dupeZ(u8, legacy.legacy);
+    try testing.expectEqual(@as(c_int, 0), @import("platform").fs.chmod(locked.ptr, 0o500));
+    defer _ = @import("platform").fs.chmod(locked.ptr, 0o700);
+    try legacy.put(arena, "home/.metacodes/.metacodes-migration", try std.fmt.allocPrint(arena, "{s}\n", .{legacy.legacy}));
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const outcome = try run(arena, testing.io, legacy.newer, .{ .prefix = legacy.prefix, .upgrade = true, .shared_state = true, .home = legacy.home, .self_check = false }, &log.writer);
+    try testing.expectEqualStrings(legacy.legacy, outcome.state_root);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s}\nauth.json\n", .{legacy.legacy}), try read(arena, try legacy.fixture.path(arena, "home/.metacodes/.metacodes-migration")));
+}
+
+test "a move interrupted part way is finished by the next run (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var legacy: LegacyFixture = .{};
+    try legacy.init(arena);
+    defer legacy.fixture.tmp.cleanup();
+    try legacy.put(arena, "opt/mc/state/auth.json", "auth");
+    try legacy.put(arena, "opt/mc/state/projects/p/s1/transcript.jsonl", "session");
+    try legacy.put(arena, "home/.metacodes/config.json", "config");
+    try legacy.put(arena, "home/.metacodes/oauth/metask.json", "oauth");
+    try legacy.put(arena, "home/.metacodes/.metacodes-migration", try std.fmt.allocPrint(arena, "{s}\nconfig.json\noauth\n", .{legacy.legacy}));
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const outcome = try legacy.upgrade(arena, &log.writer);
+    try testing.expectEqualStrings(legacy.shared, outcome.state_root);
+    try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/auth.json")));
+    try testing.expectEqualStrings("session", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/projects/p/s1/transcript.jsonl")));
+    try testing.expectEqualStrings("config", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/config.json")));
+    try testing.expectEqualStrings("oauth", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/oauth/metask.json")));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, legacy.legacy, .{}));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try legacy.fixture.path(arena, "home/.metacodes/.metacodes-migration"), .{}));
+    try testing.expect(std.mem.indexOf(u8, log.written(), "moved your settings, sign-in and sessions") != null);
+}
+
+test "a failed move after the bundled models.toml was set aside puts it back (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var legacy: LegacyFixture = .{};
+    try legacy.init(arena);
+    defer legacy.fixture.tmp.cleanup();
+    try std.Io.Dir.cwd().deleteFile(testing.io, try legacy.fixture.path(arena, "opt/mc/state/.env.example"));
+    try legacy.put(arena, "opt/mc/state/models.toml", "[models]\nmine = 1000\n");
+    try legacy.put(arena, "home/.metacodes/models.toml", bundled_models_fixture);
+    const locked = try arena.dupeZ(u8, legacy.legacy);
+    try testing.expectEqual(@as(c_int, 0), @import("platform").fs.chmod(locked.ptr, 0o500));
+    defer _ = @import("platform").fs.chmod(locked.ptr, 0o700);
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const outcome = try run(arena, testing.io, legacy.newer, .{ .prefix = legacy.prefix, .upgrade = true, .shared_state = true, .home = legacy.home, .self_check = false, .bundled_models = bundled_models_fixture }, &log.writer);
+    try testing.expectEqualStrings(legacy.legacy, outcome.state_root);
+    try testing.expectEqualStrings(bundled_models_fixture, try read(arena, try legacy.fixture.path(arena, "home/.metacodes/models.toml")));
+    try testing.expectEqualStrings("[models]\nmine = 1000\n", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/models.toml")));
+    var shared = try std.Io.Dir.cwd().openDir(testing.io, legacy.shared, .{ .iterate = true });
+    defer shared.close(testing.io);
+    var entries = shared.iterate();
+    while (try entries.next(testing.io)) |entry| try testing.expect(std.mem.indexOf(u8, entry.name, ".replaced-") == null);
+    try testing.expect(std.mem.indexOf(u8, log.written(), "failed (") != null);
+}
+
+test "a move that fails part way is undone and the legacy root kept (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var legacy: LegacyFixture = .{};
+    try legacy.init(arena);
+    defer legacy.fixture.tmp.cleanup();
+    try legacy.put(arena, "opt/mc/state/auth.json", "auth");
+    try legacy.put(arena, "opt/mc/state/config.json", "config");
+    try legacy.put(arena, "opt/mc/state/logs/old.log", "old log");
+    try legacy.put(arena, "home/.metacodes/logs/new.log", "new log");
+    const locked = try arena.dupeZ(u8, try legacy.fixture.path(arena, "home/.metacodes/logs"));
+    try testing.expectEqual(@as(c_int, 0), @import("platform").fs.chmod(locked.ptr, 0o500));
+    defer _ = @import("platform").fs.chmod(locked.ptr, 0o700);
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const outcome = try legacy.upgrade(arena, &log.writer);
+    try testing.expectEqualStrings(legacy.legacy, outcome.state_root);
+    try testing.expect(std.mem.indexOf(u8, try legacy.record(arena), "\"state_root\": \"state\"") != null);
+    try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/auth.json")));
+    try testing.expectEqualStrings("config", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/config.json")));
+    try testing.expectEqualStrings("old log", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/logs/old.log")));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try legacy.fixture.path(arena, "home/.metacodes/auth.json"), .{}));
+    try testing.expect(std.mem.indexOf(u8, log.written(), "failed (") != null);
+}
+
 test "install and upgrade rewrite the .env.example template and never create or touch .env (#486)" {
     if (is_windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -1157,6 +1828,48 @@ test "the record names its update source: set, kept across reinstalls, replaced 
     _ = try run(arena, testing.io, newer, .{ .prefix = prefix, .update_source = .{ .set = try release_source.parseBase(arena, release_source.default_release_base) }, .self_check = false }, &log.writer);
     try testing.expect((try readRecord(arena, testing.io, prefix)).update_source == .default_release);
     try testing.expect(std.mem.indexOf(u8, try read(arena, try fixture.path(arena, "opt/mc/etc/metacodes/install.json")), "update_source") == null);
+}
+
+test "a stable unit over a development install updates from the default base; --release-base, --checkout and a pre unit keep their choice" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const prefix = try fixture.path(arena, "opt/mc");
+    const record_path = try fixture.path(arena, "opt/mc/etc/metacodes/install.json");
+    const checkout = try release_source.parseCheckout(arena, "/home/me/src/metacodes");
+
+    const dev = try fixture.channelUnit(arena, "0.3.0-dev", .pre, &unit_files);
+    _ = try run(arena, testing.io, dev, .{ .prefix = prefix, .update_source = .{ .set = checkout }, .self_check = false }, &log.writer);
+    const pre_kept = try run(arena, testing.io, dev, .{ .prefix = prefix, .self_check = false }, &log.writer);
+    try testing.expect(pre_kept.update_source.eql(checkout));
+    try testing.expect((try readRecord(arena, testing.io, prefix)).update_source.eql(checkout));
+
+    try fixture.tmp.dir.deleteTree(testing.io, "unit");
+    const stable = try fixture.channelUnit(arena, "0.3.0", .stable, &unit_files);
+    log.clearRetainingCapacity();
+    const switched = try run(arena, testing.io, stable, .{ .prefix = prefix, .upgrade = true, .self_check = false, .verbose = true }, &log.writer);
+    try testing.expect(switched.update_source == .default_release);
+    try testing.expect((try readRecord(arena, testing.io, prefix)).update_source == .default_release);
+    try testing.expect(std.mem.indexOf(u8, try read(arena, record_path), "update_source") == null);
+    try testing.expect(std.mem.indexOf(u8, log.written(), "updates from: " ++ release_source.default_release_base ++ "\n") != null);
+    try testing.expect(std.mem.indexOf(u8, log.written(), "/home/me/src/metacodes") == null);
+
+    log.clearRetainingCapacity();
+    const dev_at_tag = try run(arena, testing.io, stable, .{ .prefix = prefix, .update_source = .{ .set = checkout }, .self_check = false }, &log.writer);
+    try testing.expect(dev_at_tag.update_source.eql(checkout));
+    try testing.expect((try readRecord(arena, testing.io, prefix)).update_source.eql(checkout));
+
+    const mirror = try release_source.parseBase(arena, "https://mirror.example/metacodes/releases");
+    const named = try run(arena, testing.io, stable, .{ .prefix = prefix, .update_source = .{ .set = mirror }, .self_check = false }, &log.writer);
+    try testing.expect(named.update_source.eql(mirror));
+    const mirror_kept = try run(arena, testing.io, stable, .{ .prefix = prefix, .self_check = false }, &log.writer);
+    try testing.expect(mirror_kept.update_source.eql(mirror));
+    try testing.expect((try readRecord(arena, testing.io, prefix)).update_source.eql(mirror));
 }
 
 test "a malformed update_source is dropped with a note and never costs the state root" {
@@ -1253,6 +1966,123 @@ test "the doctor state_root line parses paths with spaces" {
     try testing.expectEqualStrings("/a b/state", line.path);
     try testing.expectEqualStrings("install", line.source);
     try testing.expect(parseStateRootLine("ripgrep /x\n") == null);
+}
+
+fn doctorUnit(fixture: *Fixture, arena: std.mem.Allocator, version: []const u8, reported_root: []const u8, exit_code: u8) ![]const u8 {
+    const script = try std.fmt.allocPrint(arena,
+        \\#!/bin/sh
+        \\echo 'ripgrep /opt/mc/bin/rg sha256=0123'
+        \\echo 'tinykg_daemon /opt/mc/vendor/tinykg/tinykgd sha256=4567'
+        \\echo 'state_root {s} source=install error=-'
+        \\echo 'doctor diagnostic' >&2
+        \\exit {d}
+        \\
+    , .{ reported_root, exit_code });
+    const files = [_][2][]const u8{ .{ "bin/metacodes", script }, unit_files[1], unit_files[2] };
+    const dir = try fixture.unit(arena, version, &files);
+    try fixture.tmp.dir.deleteFile(testing.io, "unit/bin/metacodes");
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "unit/bin/metacodes", .data = script, .flags = .{ .permissions = .executable_file } });
+    return dir;
+}
+
+test "a release install prints nothing of its own, a checkout install its paths and doctor: ok, verbose the doctor's report" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+
+    const prefix = try fixture.path(arena, "opt/mc");
+    const unit = try doctorUnit(&fixture, arena, "0.4.0", try std.fs.path.join(arena, &.{ prefix, "state" }), 0);
+    const bin_dir = try fixture.path(arena, "bin");
+
+    var brief: std.Io.Writer.Allocating = .init(arena);
+    const released = try run(arena, testing.io, unit, .{ .prefix = prefix, .link_dir = bin_dir, .link_name = "mc", .local_config_template = "# template\n" }, &brief.writer);
+    try testing.expectEqualStrings("", brief.written());
+    try testing.expectEqual(Detail.brief, released.detail);
+    try testing.expectEqualStrings("mc", released.command());
+
+    var full: std.Io.Writer.Allocating = .init(arena);
+    const checkout: UpdateSource = .{ .checkout = try fixture.path(arena, "src") };
+    const built = try run(arena, testing.io, unit, .{ .prefix = prefix, .link_dir = bin_dir, .link_name = "mc", .update_source = .{ .set = checkout } }, &full.writer);
+    try testing.expectEqual(Detail.full, built.detail);
+    for ([_][]const u8{ "installed metacodes 0.4.0: 3 files verified under ", "state root: ", "updates from: the checkout ", "launcher: ", "\ndoctor: ok\n" }) |line| {
+        try testing.expect(std.mem.indexOf(u8, full.written(), line) != null);
+    }
+    try testing.expect(std.mem.indexOf(u8, full.written(), "sha256=") == null);
+    try testing.expect(std.mem.indexOf(u8, full.written(), "doctor diagnostic") == null);
+
+    var verbose: std.Io.Writer.Allocating = .init(arena);
+    const detailed = try run(arena, testing.io, unit, .{ .prefix = prefix, .update_source = .{ .set = .default_release }, .verbose = true }, &verbose.writer);
+    try testing.expectEqual(Detail.verbose, detailed.detail);
+    try testing.expect(std.mem.indexOf(u8, verbose.written(), "updates from: ") != null);
+    try testing.expect(std.mem.indexOf(u8, verbose.written(), "ripgrep /opt/mc/bin/rg sha256=0123\ntinykg_daemon /opt/mc/vendor/tinykg/tinykgd sha256=4567\nstate_root ") != null);
+    try testing.expect(std.mem.indexOf(u8, verbose.written(), "doctor: ok") == null);
+}
+
+test "a failing doctor's report goes to a file for a release install and to the log for a checkout install" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+
+    const failing = try doctorUnit(&fixture, arena, "0.4.0", try fixture.path(arena, "opt/a/state"), 3);
+    var log: std.Io.Writer.Allocating = .init(arena);
+    try testing.expectError(error.SelfCheckFailed, run(arena, testing.io, failing, .{ .prefix = try fixture.path(arena, "opt/a") }, &log.writer));
+    const report = try doctorReportPath(arena);
+    defer std.Io.Dir.cwd().deleteFile(testing.io, report) catch {};
+    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "the installed metacodes failed its self-check; the details are in {s}\n", .{report}), log.written());
+    const saved = try read(arena, report);
+    try testing.expect(std.mem.startsWith(u8, saved, "doctor --strict exited with 3:\nripgrep /opt/mc/bin/rg sha256=0123\n"));
+    try testing.expect(std.mem.indexOf(u8, saved, "doctor diagnostic\n") != null);
+
+    log.clearRetainingCapacity();
+    const checkout: UpdateSource = .{ .checkout = try fixture.path(arena, "src") };
+    try testing.expectError(error.SelfCheckFailed, run(arena, testing.io, failing, .{ .prefix = try fixture.path(arena, "opt/a"), .update_source = .{ .set = checkout } }, &log.writer));
+    try testing.expect(std.mem.indexOf(u8, log.written(), "doctor --strict exited with 3:\nripgrep /opt/mc/bin/rg sha256=0123\n") != null);
+    try testing.expect(std.mem.indexOf(u8, log.written(), "doctor diagnostic\n") != null);
+
+    try fixture.tmp.dir.deleteTree(testing.io, "unit");
+    const elsewhere = try doctorUnit(&fixture, arena, "0.4.0", "/somewhere/else", 0);
+    log.clearRetainingCapacity();
+    try testing.expectError(error.SelfCheckFailed, run(arena, testing.io, elsewhere, .{ .prefix = try fixture.path(arena, "opt/b"), .verbose = true }, &log.writer));
+    try testing.expect(std.mem.indexOf(u8, log.written(), "doctor --strict exited with 0:\nripgrep ") != null);
+    try testing.expect(std.mem.indexOf(u8, log.written(), "the installed doctor resolved state_root /somewhere/else (source=install)") != null);
+}
+
+test "a release install prints only the line about moved state, and nothing when a switch moves nothing (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+
+    const home = try fixture.path(arena, "home");
+    const shared = try std.fs.path.join(arena, &.{ home, ".metacodes" });
+    const unit = try doctorUnit(&fixture, arena, "0.4.0", shared, 0);
+    var log: std.Io.Writer.Allocating = .init(arena);
+
+    const empty = try fixture.path(arena, "opt/empty");
+    _ = try run(arena, testing.io, unit, .{ .prefix = empty, .self_check = false }, &log.writer);
+    log.clearRetainingCapacity();
+    _ = try run(arena, testing.io, unit, .{ .prefix = empty, .shared_state = true, .upgrade = true, .home = home }, &log.writer);
+    try testing.expectEqualStrings("", log.written());
+
+    try fixture.tmp.dir.deleteTree(testing.io, "home");
+    const prefix = try fixture.path(arena, "opt/mc");
+    _ = try run(arena, testing.io, unit, .{ .prefix = prefix, .self_check = false }, &log.writer);
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "opt/mc/state/auth.json", .data = "{}" });
+    log.clearRetainingCapacity();
+    const outcome = try run(arena, testing.io, unit, .{ .prefix = prefix, .shared_state = true, .upgrade = true, .home = home }, &log.writer);
+    try testing.expectEqualStrings(shared, outcome.state_root);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "moved your settings, sign-in and sessions from {s}{c}state to {s}\n", .{ prefix, std.fs.path.sep, shared }), log.written());
 }
 
 test "upgrade never moves an install to an older version unless asked" {
