@@ -12,14 +12,6 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
-- **The Rust TUI lays the screen out again after a Windows console resize.**
-  The console never reported the new size, so a narrower window cut off the
-  right side of the banner and, when it was also shorter, the input box; in
-  Windows Terminal the banner stayed cut after the window was widened again.
-  The TUI now asks the console for window-size events, takes the size from
-  the visible window rather than from the screen buffer the event reports,
-  and checks the terminal size on every pass of its loop, so a size change
-  that brings no event is laid out within half a second (#1283).
 - tui-rs: on Windows, keys that were already waiting in the console when
   `metacodes` started no longer end the startup splash on its first frame.
   On unix the startup probe reads them before the splash and the composer
