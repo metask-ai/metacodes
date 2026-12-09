@@ -29,3 +29,28 @@ Source paths are relative to the metacode-rust root.
 it reads the bundle root from `METASK_AGENTCORE_BUNDLE_DIR` only and, instead of
 building the bundle's crate, includes the bundle's `bindings/rust/src` files at
 build time. Nothing from the bundle is checked in here.
+
+## crossterm
+
+`third_party/crossterm/` is crossterm 0.29.0 from crates.io (MIT, license text
+in `third_party/crossterm/LICENSE`), the `.crate` whose SHA-256 is
+`d8b9f2e4c67f833b660cdb0a3523065869fb35570177239812ed4c905aeff87b` (the
+checksum `Cargo.lock` recorded for it), upstream commit
+`36d95b26a26e64b0f8c12edfe11f410a6d56a812`
+(`third_party/crossterm/.cargo_vcs_info.json`). `Cargo.toml` puts it in place
+of the registry crate with `[patch.crates-io]`, so ratatui uses it too. The
+files are those of the 0.29.0 `.crate` with line endings normalized to LF
+(upstream ships most of them with CRLF), less the upstream repository files
+`.github/`, `.gitignore`, `.travis.yml`, `docs/`, `README.md`, `CHANGELOG.md`
+and `examples/README.md`, plus one three-line patch:
+
+- `src/event/sys/unix/parse.rs`, `parse_csi_special_key_code`: a sequence
+  `CSI 27 ; <modifiers> ; <code> ~` (xterm modifyOtherKeys, and tmux's
+  default `extended-keys-format`) is parsed as the CSI u sequence
+  `CSI <code> ; <modifiers> u`, so Shift+Enter (`CSI 27;2;13~`) and Ctrl+letter
+  (`CSI 27;5;99~`) become key events; crossterm 0.29.0 rejects it and drops
+  the bytes. Three lines, before `let mut split`.
+
+Drop the directory and the `[patch.crates-io]` entry when an upgrade to a
+crossterm that parses this form on its own lands;
+`tests/single_screen.rs` (`check5_*`) shows whether it does.

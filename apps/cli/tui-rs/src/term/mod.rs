@@ -34,6 +34,7 @@ use crossterm::terminal::LeaveAlternateScreen;
 use crossterm::terminal::disable_raw_mode;
 use crossterm::terminal::enable_raw_mode;
 
+pub const MODIFY_OTHER_KEYS_ON: &str = "\x1b[>4;2m";
 pub const MOUSE_ENABLE: &str = "\x1b[?1002h\x1b[?1006h";
 pub const MOUSE_DISABLE: &str = "\x1b[?1006l\x1b[?1002l";
 pub const MOUSE_OVER_VT: bool = cfg!(not(windows));
@@ -176,6 +177,8 @@ impl TermGuard {
                 out,
                 PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
             )?;
+            out.write_all(MODIFY_OTHER_KEYS_ON.as_bytes())?;
+            out.flush()?;
         }
         KITTY.store(self.kitty, Ordering::SeqCst);
         if self.mouse {
@@ -293,6 +296,7 @@ fn leave_screen() {
     }
     if KITTY.swap(false, Ordering::SeqCst) {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
+        let _ = out.write_all(undo::MODIFY_OTHER_KEYS_OFF.as_bytes());
     }
     let _ = out.write_all(AUTOWRAP_ON.as_bytes());
     let _ = execute!(out, DisableBracketedPaste, LeaveAlternateScreen, Show);

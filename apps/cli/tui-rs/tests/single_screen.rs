@@ -334,10 +334,24 @@ fn check5_shift_enter_bytes_written_straight_to_the_pty() {
     println!("CSI 13;2u -> {kitty}; CSI 27;2;13~ -> {xterm}; ESC CR -> {esc_cr}");
     assert_eq!(kitty, "newline");
     assert_eq!(esc_cr, "newline");
-    assert_eq!(
-        xterm, "dropped",
-        "crossterm 0.29 drops xterm modifyOtherKeys; if this now passes the gap is gone"
-    );
+    assert_eq!(xterm, "newline");
+}
+
+#[test]
+fn check5_modify_other_keys_ctrl_letters_reach_the_tui() {
+    let mut s = start("user hi\n", 80, 24);
+    s.send(b"abc");
+    s.wait_for("draft abc", |s| {
+        s.draft_lines().first().is_some_and(|l| l == "abc")
+    });
+    s.send(b"\x1b[27;5;97~");
+    s.settle(Duration::from_millis(80));
+    s.send(b"x");
+    s.wait_for("Ctrl+A moved to the start", |s| {
+        s.draft_lines().first().is_some_and(|l| l == "xabc")
+    });
+    s.send(b"\x1b[27;5;99~");
+    s.wait_for("Ctrl+C cleared the draft", |s| s.draft_lines() == [""]);
 }
 
 struct Tmux {
@@ -498,6 +512,23 @@ fn check5_tmux_csi_u_with_modify_other_keys_request() {
         "on + csi-u, pane asks modifyOtherKeys",
         EK_ON_CSIU,
         REQUEST_MOK,
+    );
+}
+
+#[test]
+fn check5_tmux_xterm_format_when_the_tui_asks_for_modified_keys() {
+    let Some(outcomes) = tmux_outcomes("set -g extended-keys on\n", "c5", "") else {
+        println!("tmux not found; skipped");
+        return;
+    };
+    println!("tmux on + xterm, TUI asks: {outcomes:?}");
+    assert_eq!(
+        outcomes,
+        vec![
+            ("CSI 13;2u", "newline"),
+            ("CSI 27;2;13~", "newline"),
+            ("ESC CR", "newline"),
+        ]
     );
 }
 

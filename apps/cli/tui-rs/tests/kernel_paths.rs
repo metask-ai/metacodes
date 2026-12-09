@@ -311,7 +311,7 @@ fn doctor_and_banner_show_the_counted_problems() {
     let keyboard = report.text().lines().nth(4).unwrap().to_string();
     if std::env::var_os("METACODES_NO_KEYBOARD_ENHANCEMENT").is_none() {
         assert!(
-            keyboard.starts_with("Keyboard:         on (Kitty protocol) · "),
+            keyboard.starts_with("Keyboard:         on (Kitty protocol, modifyOtherKeys) · "),
             "{keyboard}"
         );
     }

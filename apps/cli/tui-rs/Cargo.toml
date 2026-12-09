@@ -6,6 +6,7 @@ publish = false
 license = "MIT"
 
 [workspace]
+exclude = ["third_party/crossterm"]
 
 [[bin]]
 name = "metacodes-tui"
@@ -37,6 +38,9 @@ insta = "1"
 portable-pty = "0.9"
 tempfile = "3"
 vt100 = "0.16"
+
+[patch.crates-io]
+crossterm = { path = "third_party/crossterm" }
 
 [profile.release]
 strip = true
