@@ -229,13 +229,15 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
     else
         null;
 
+    const sessions_running = if (options.blocks_migration) |blocks| blocks(arena, io, prefix, log, options.verbose) else false;
+
     // The record first: a copy that fails half way leaves a prefix that the
     // same version may retry without --force.
     const previous_root = if (options.state_dir == null) try previousStateRoot(arena, io, prefix) else null;
     const chosen_root = try chooseStateRoot(arena, options, previous_root, options.home orelse @import("platform").paths.homeDir());
     const legacy_root = try std.fs.path.join(arena, &.{ prefix, "state" });
     const migration: Migration = if (options.shared_state and std.mem.eql(u8, previous_root orelse "", "state"))
-        try migrateLegacyState(arena, io, legacy_root, chosen_root, options.bundled_models, if (options.blocks_migration) |blocks| blocks(arena, io, prefix, log, options.verbose) else false)
+        try migrateLegacyState(arena, io, legacy_root, chosen_root, options.bundled_models, sessions_running)
     else
         .not_switching;
     const recorded_root = if (migration.keepsLegacyRoot()) "state" else chosen_root;

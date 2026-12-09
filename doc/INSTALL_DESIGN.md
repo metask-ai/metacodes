@@ -135,10 +135,14 @@ run from an extracted release unit or one staged from source (`release:verify`):
    (POSIX) and requires every runtime asset adjacent and the state root to come
    from the install record.
 
-A file the installer cannot replace ends the install with `ReplaceRefused`
-and a plain hint instead of a bare `AccessDenied`: on Windows that is a
-metacodes still running from the install, whose executable cannot be
-replaced, and the hint asks to close it and run the installer again.
+Before it writes anything the installer stops this install's TinyKG service
+(`update.stopServices`, as `metacodes update` does): on Windows `tinykgd.exe`
+keeps running after the last window closes (#1241) and would hold its file.
+A file the installer still cannot replace ends the install with
+`ReplaceRefused` and a plain hint instead of a bare `AccessDenied`: on
+Windows that is a metacodes session still running from the install, or a
+service that would not stop, and the hint asks to close every metacodes
+window and run the installer again.
 
 What it prints depends on who installs. A release install (no `--checkout`
 in its record) is for everyday users: it prints `metacodes <version> is
@@ -182,10 +186,10 @@ could not be moved: when the merge leaves anything but disposable entries in
 `<prefix>/state` (a `models.toml` that is a link, or another spelling of a
 name the shared root already has), every rename is undone. Names compare
 without regard to case on macOS and Windows, and a link is never read
-through. Before it moves anything the installer looks for processes running
-from the prefix (`update.classify`): a session keeps `state` for this run
-with one line asking to close it and run the installer again, while this
-install's TinyKG service alone is stopped (`update.stopServices`); the
+through. The installer looks for processes running from the prefix
+(`update.classify`) before it moves anything: a session keeps `state` for
+this run with one line asking to close it and run the installer again, while
+this install's TinyKG service alone is stopped (`update.stopServices`); the
 processes are then scanned again, since a session may have started while the
 service stopped, and only with none the move goes ahead. The move keeps a
 journal, `.metacodes-migration` in the shared root: its first line names the

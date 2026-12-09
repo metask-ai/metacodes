@@ -486,7 +486,7 @@ fn runInstall(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io
             error.NoHomeDirectory => "--shared-state needs an absolute home directory; set HOME (or USERPROFILE on Windows) or pass --state-dir",
             error.SelfCheckFailed => "the installed metacodes failed its self-check (details above); run the installer again, and if it fails again, report it with those details",
             error.ReplaceRefused => if (builtin.os.tag == .windows)
-                "metacodes is running from this install, so its files cannot be replaced; close every metacodes window, then run the installer again"
+                "metacodes is still running from this install, so its files cannot be replaced; close every metacodes window and run the installer again, and if it still fails, restart Windows first"
             else
                 "a file in the install folder could not be replaced; make sure you may write to it, then run the installer again",
             else => "",

@@ -756,6 +756,26 @@ test "install: a session running from the prefix keeps the legacy state root thi
     try testing.expect(std.mem.indexOf(u8, env.log.written(), "moved your settings, sign-in and sessions") != null);
 }
 
+test "install: a TinyKG service running from the prefix is stopped before the files are replaced" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    try env.installDirect(.{ .version = "1.0.0", .tinykgd = .probe }, null);
+    const staged = try env.stage(.{ .version = "1.1.0", .tinykgd = .probe });
+    const exe = try std.fs.path.join(a, &.{ env.prefix, "bin", EXE });
+    var service = try std.process.spawn(testing.io, .{ .argv = &.{ exe, "kgd" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+    defer service.kill(testing.io);
+    try waitForProcesses(&env, 2);
+
+    env.log.clearRetainingCapacity();
+    const outcome = try install.run(a, testing.io, staged.dir, .{ .prefix = env.prefix, .upgrade = true, .self_check = false, .blocks_migration = update.blocksMigration }, &env.log.writer);
+    try testing.expectEqualStrings("1.1.0", outcome.version);
+    try testing.expectEqualStrings(try std.fs.path.join(a, &.{ env.prefix, "state" }), outcome.state_root);
+    try testing.expectEqual(@as(usize, 0), (try platform.process_scan.listUnder(a, testing.io, env.prefix)).len);
+    try testing.expect((try install.measure(a, testing.io, env.prefix)).intact());
+}
+
 test "install: on Windows a session running the installed executable makes the install refuse in plain words" {
     if (!is_windows) return error.SkipZigTest;
     var env: Env = undefined;
