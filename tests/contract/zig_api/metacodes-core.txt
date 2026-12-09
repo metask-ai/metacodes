@@ -761,6 +761,7 @@ metacodes-core.agent_session.RestoredSessionState.session_id: SessionId
 metacodes-core.agent_session.RestoredSessionState.last_run_id: u64
 metacodes-core.agent_session.RestoredSessionState.last_compact_id: u64
 metacodes-core.agent_session.RestoredSessionState.conversation: *Conversation
+metacodes-core.agent_session.RestoredSessionState.take_conversation: bool = false
 metacodes-core.agent_session.RestoredSessionState.read_after_register: ?struct { ctx: *anyopaque, read: *const fn (*anyopaque, *Conversation) ReadError!void, } = null
 metacodes-core.agent_session.RestoredSessionState.goal: ?*const goal_mod.Goal = null
 metacodes-core.agent_session.RestoredSessionState.ReadError: const = error{ OutOfMemory, TranscriptNotFound, TranscriptExists, SuspendedPermissionModeMismatch, SuspendedModelMismatch, WriteFailed, NoSpaceLeft, ReadFailed, Overflow, InvalidCharacter, LockBusy, PathTooLong, NoParentDir, AccessDenied, NoSpace, OpenFailed, TranscriptTooLarge, TranscriptLineTooLarge, UnexpectedToken, InvalidNumber, InvalidEnumTag, DuplicateField, UnknownField, MissingField, LengthMismatch, SyntaxError, UnexpectedEndOfInput, BufferUnderrun, ValueTooLong, InvalidTranscript, WithdrawnDocumentBlock, SyncFailed, RenameFailed, OverlappingItems, }
@@ -1108,6 +1109,7 @@ metacodes-core.workspace_policy.resolveAdditionalDirs: fn resolveAdditionalDirs(
 metacodes-core.workspace_policy.freeDirs: fn freeDirs(allocator: std.mem.Allocator, dirs: []const []const u8) void
 metacodes-core.conversation: file
 metacodes-core.conversation.TOOL_RESULT_CLEARED_STUB: const = "[tool result cleared to save context]"
+metacodes-core.conversation.USER_IMAGE_CLEARED_STUB: const = "[earlier user image removed to fit the request image budget; do not guess its contents, and if the message mentions a file path you may read it again]"
 metacodes-core.conversation.TOOL_RESULT_COMMITMENT_PREFIX: const = "[tool-result-commitment "
 metacodes-core.conversation.TOOL_RESULT_CONTEXT_MIN_BYTES: const usize = 8 * 1024
 metacodes-core.conversation.TOOL_RESULT_CONTEXT_MAX_BYTES: const usize = 64 * 1024
@@ -1204,6 +1206,8 @@ metacodes-core.conversation.Conversation.nonTrimmableImageBytes: fn nonTrimmable
 metacodes-core.conversation.Conversation.activeImageBytesLocked: fn activeImageBytesLocked(self: *const Conversation, active_start: usize, only_non_trimmable: bool) usize
 metacodes-core.conversation.Conversation.DeliveryOptions: struct
 metacodes-core.conversation.Conversation.DeliveryOptions.image_placeholder_ids: ?[]const []const u8
+metacodes-core.conversation.Conversation.DeliveryOptions.user_images_omitted: bool = false
+metacodes-core.conversation.Conversation.clearUserImageLocked: fn clearUserImageLocked(self: *Conversation, message_index: usize, block_index: usize) ?usize
 metacodes-core.conversation.Conversation.clearToolResultLocked: fn clearToolResultLocked(self: *Conversation, message_index: usize, block_index: usize) ?usize
 metacodes-core.conversation.Conversation.replaceToolResultContentLocked: fn replaceToolResultContentLocked(self: *Conversation, message_index: usize, block_index: usize, content: []u8) void
 metacodes-core.conversation.isCommittedToolResultProjection: fn isCommittedToolResultProjection(content: []const u8) bool

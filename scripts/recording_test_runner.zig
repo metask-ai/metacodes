@@ -21,26 +21,44 @@ var test_ids: test_id_record.Record = undefined;
 var test_ids_buffer: [4096]u8 = undefined;
 var recording = false;
 var selected_tests: []const std.builtin.TestFn = &.{};
-var picker_trace: ?std.Io.File.Writer = null;
+var trace_writer: ?std.Io.File.Writer = null;
 var trace_buffer: [1024]u8 = undefined;
 
-fn openPickerTrace(environ: std.process.Environ, argv0: []const u8) !void {
-    if (!std.mem.eql(u8, std.fs.path.stem(argv0), "picker-test")) return;
-    const path = environ.getAlloc(std.heap.page_allocator, "METACODES_PICKER_TRACE") catch |err| switch (err) {
-        error.EnvironmentVariableMissing => return,
-        else => return err,
+const trace_dir_env = "METACODES_TEST_RUNNER_TRACE";
+const trace_dir_arg = "--trace-dir=";
+
+fn traceDirFromEnviron(environ: std.process.Environ) ?[]const u8 {
+    const dir_path = environ.getAlloc(std.heap.page_allocator, trace_dir_env) catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return null,
+        else => std.debug.panic("cannot read {s}: {t}", .{ trace_dir_env, err }),
     };
-    defer std.heap.page_allocator.free(path);
-    const file = try std.Io.Dir.cwd().createFile(runner_io, path, .{ .read = true, .truncate = false });
-    errdefer file.close(runner_io);
-    var writer = file.writer(runner_io, &trace_buffer);
-    try writer.seekTo(try file.length(runner_io));
-    picker_trace = writer;
+    return if (dir_path.len == 0) null else dir_path;
+}
+
+fn openTrace(dir_path: []const u8, argv0: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(runner_io, dir_path);
+    var dir = try cwd.openDir(runner_io, dir_path, .{});
+    defer dir.close(runner_io);
+    const stem = std.fs.path.stem(argv0);
+    var name_buffer: [std.fs.max_name_bytes]u8 = undefined;
+    var run: usize = 1;
+    const file = while (true) : (run += 1) {
+        const name = if (run == 1)
+            try std.fmt.bufPrint(&name_buffer, "{s}.log", .{stem})
+        else
+            try std.fmt.bufPrint(&name_buffer, "{s}.{d}.log", .{ stem, run });
+        break dir.createFile(runner_io, name, .{ .exclusive = true }) catch |err| switch (err) {
+            error.PathAlreadyExists => continue,
+            else => return err,
+        };
+    };
+    trace_writer = file.writer(runner_io, &trace_buffer);
     try trace("server starting", "");
 }
 
 fn trace(phase: []const u8, name: []const u8) !void {
-    if (picker_trace) |*writer| {
+    if (trace_writer) |*writer| {
         try writer.interface.print("{s}\t{s}\n", .{ phase, name });
         try writer.interface.flush();
     }
@@ -52,6 +70,7 @@ pub fn main(init: std.process.Init.Minimal) void {
     const args = init.args.toSlice(allocator) catch |err| std.debug.panic("unable to parse command line args: {t}", .{err});
     var listen = false;
     var dir_path = test_id_record.dirFromEnviron(init.environ);
+    var trace_dir = traceDirFromEnviron(init.environ);
     for (args[1..]) |arg| {
         if (std.mem.eql(u8, arg, "--listen=-")) {
             listen = true;
@@ -60,13 +79,15 @@ pub fn main(init: std.process.Init.Minimal) void {
                 @panic("unable to parse --seed command line argument");
         } else if (std.mem.startsWith(u8, arg, test_id_record.dir_arg)) {
             dir_path = arg[test_id_record.dir_arg.len..];
+        } else if (std.mem.startsWith(u8, arg, trace_dir_arg)) {
+            trace_dir = arg[trace_dir_arg.len..];
         } else if (!std.mem.startsWith(u8, arg, "--cache-dir=")) {
             std.debug.panic("unrecognized command line argument: {s}", .{arg});
         }
     }
     selected_tests = selectTests(init.environ);
-    if (listen) openPickerTrace(init.environ, args[0]) catch |err|
-        std.debug.panic("cannot open picker trace: {t}", .{err});
+    if (listen) if (trace_dir) |path| openTrace(path, args[0]) catch |err|
+        std.debug.panic("cannot open a trace file in {s}: {t}", .{ path, err });
     if (dir_path) |path| {
         test_id_record.open(&test_ids, &test_ids_buffer, runner_io, init.environ, path, args[0], "");
         recording = true;
@@ -149,7 +170,7 @@ fn mainServer(init: std.process.Init.Minimal) !void {
                 try trace("exit requested", "");
                 if (recording) test_ids.close(runner_io);
                 try trace("exiting", "");
-                if (picker_trace) |writer| writer.file.close(runner_io);
+                if (trace_writer) |writer| writer.file.close(runner_io);
                 return std.process.exit(0);
             },
             .query_test_metadata => {

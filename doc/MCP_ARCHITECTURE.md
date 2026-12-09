@@ -41,9 +41,21 @@ machine. Each row is pinned by the named test.
 | Catalog admission | Lenient: a malformed tool is skipped with a warning | Canonical: projected, fingerprinted, issue reported | The CLI registers what a server lists; AgentCore binds permission to a schema fingerprint | registry_bridge tests; catalog: "Catalog excludes broken Provider projections…" |
 | Model-facing name | Readable `mcp__<server>__<tool>` | Opaque hashed alias | Provider-visible bytes are a cache contract, on both sides | mcp_session: "the same server through the product registry and the AgentCore overlay…" |
 | Catalog lifetime | Published at startup; before each request of a top-level Run, configuration and login changes and `tools/list_changed` are applied and told to the model in history (`core/tool_changes.zig`); `/mcp reconnect` forces one server | Refresh, expiry, immutable generations, apply | CLI startup policy is the App's. The manager is shared and available to it | catalog tests; mcp_http_test: "a stale answer is skipped…"; mcp_hotplug_test; mcp_reconnect_test |
-| Failure presentation | Remote error is a tool error carrying its frame; a failure of the request is the transport's error plus "may have executed" | `host_failed` JSON (`code`, `phase`, `rpc_code`) | The diagnostics are documented public output | tool_invocation test; agentcore_abi_test: "L2 public MCP wire failures…" |
+| Failure presentation | Remote error is a tool error carrying its frame; a failure of the request is the transport's error plus "may have executed" | JSON diagnostic (`code`, `phase`, `rpc_code`): `host_failed`, or the detail of the transport's error when the Run cannot recover (below) | The diagnostics are documented public output | tool_invocation test; agentcore_abi_test: "L2 public MCP wire failures…", "L2 MCP call failures that cannot recover within the Run…" |
 | Failed-publication ceiling | Up to 1 MiB for a frame already in memory | `PER_RESULT_MAX_BYTES` | Existing commitment on each side | conformance: "profiles differ: the failed-publication ceiling…" |
 | Cancellation | stdio, HTTP+SSE: `notifications/cancelled`. Streamable HTTP closes the stream | The connector polls the cancellation it holds | A property of the transport (`Transport.cancelsItself`) | mcp_protocol_test: "a timed-out call is cancelled…"; conformance: "cancellation before the send…" |
+
+A failure the Run cannot recover from has one classification on both paths
+(`core/tool_error.zig`): `McpInstanceUnavailable` (a closed or retired
+connection), `McpOutcomeIndeterminate`, `McpAuthRequired` and
+`McpServerCrashed` are `system_error` with `recoverable: false`, so each counts
+toward the environment-fault stop and the third one ends the Run with
+`tool_loop`. The CLI reports them by that name already. AgentCore returns the
+same error for `instance_unavailable`, `indeterminate`, `auth_error` and
+`child_exit`, with the JSON diagnostic as its detail; a timeout, a network or
+server error, a resource limit and an answered protocol error stay
+`host_failed` and recoverable (#1319; environment_fault_stop_test: "an MCP tool
+whose connection is closed…").
 
 ## Replay
 

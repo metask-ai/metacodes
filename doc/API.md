@@ -244,11 +244,16 @@ authorization page does, ends Metask's browser sign-in and `metacodes mcp
 login` as it ends `login --provider <id>`'s OAuth: each says what the
 server said and stores nothing (#749).
 
-With a session stored, the sign-in replaces it only when asked: at a
-terminal `metacodes login` and `metacodes login --provider metask` say a
-sign-in is stored and change nothing unless given `--reauth`, and `/login`
-and `/login metask` replace it only after *Sign in again* or with `--reauth`
-(#1053); without a terminal the commands behave as before.
+With a session stored, the sign-in replaces it only when asked: `metacodes
+login` and `metacodes login --provider metask` say a sign-in is stored, exit
+0 and change nothing unless given `--reauth`, and `/login` and `/login
+metask` replace it only after *Sign in again* or with `--reauth` (#1053).
+This holds without a terminal too: the stored session is kept even when its
+access token has expired, since the next start renews it with the refresh
+token. With no stored session, or one that does not load, `login --provider
+metask` starts a device sign-in, and a bare `login` without a terminal exits
+1, since it asks for the model at a terminal. A caller that needs a new
+sign-in, as the Bench workbench's 登录 button does, passes `--reauth`.
 Every Metask sign-in that replaces a stored session (this one, `metacodes
 login`, `/login`, `/login metask`) revokes the replaced one at
 `$METASK_SITE_URL/api/oauth/revoke`, as `metacodes logout` revokes the current
@@ -841,7 +846,7 @@ does not restore feature permission or execute historical graphs; inactive
 host guidance is omitted only from provider projection. C ABI layouts are
 unchanged by these selections and AgentCore Sessions do not implicitly inherit CLI features.
 `metacodes update [--check] [--version X.Y.Z] [--release-base <url>] [--pull]
-[--allow-downgrade] [--no-sdk] [--ignore-running] [--json]` brings the install
+[--allow-downgrade] [--no-sdk] [--ignore-running] [--json] [--verbose]` brings the install
 the executable belongs to up to date from the source its install record names
 (doc/UPDATE_DESIGN.md).
 - **Exit codes:** 0 when it is done or there is nothing to do, 1 when it is
@@ -1180,13 +1185,16 @@ the real bytes. Because images bypass the byte budgets, the bytes they put
 on the wire are capped separately at `types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST`
 (16 MiB, under every wired provider's inline-image request limit): the
 projection spills the largest images of the current turn beyond the cap into
-artifact envelopes, and before each request the agent loop stubs the oldest
-already-delivered image results until the active history fits
+artifact envelopes, and before each request the agent loop clears the oldest
+already-delivered images — both image tool results and first-class user
+`.image` blocks — until the active history fits
 (`agent_loop.Options.image_request_bytes_cap`, also applied as the
-projection's per-turn image cap). The total counts first-class user images
-too (they are never cleared but consume the allowance) and a fresh tool turn
-is projected against what the cap leaves after such non-trimmable images.
-Only results whose persisted watermark says the picture was received
+projection's per-turn image cap). A cleared user image is replaced in place
+with the deterministic `conversation.USER_IMAGE_CLEARED_STUB` text block so the
+model does not invent what it can no longer see and the removed bytes stop
+counting toward durable session usage. A fresh tool turn is projected against
+what the cap leaves after undelivered (non-trimmable) images.
+Only images whose persisted watermark says the picture was received
 natively are ever trimmed; when the non-trimmable remainder still exceeds
 the cap the agent loop logs it explicitly and lets the provider decide. On Gemini 3, `image/gif`
 results travel as a sibling `inline_data` part rather than inside the
@@ -1295,6 +1303,40 @@ exceed the turn budget with nothing projection could trim. The decision is made
 in slot order at the upper bound before any thread runs, so which call is
 deferred never depends on scheduling and provider-visible bytes stay a pure
 function of the request.
+
+On Windows, Bash output that is not valid UTF-8 is decoded from the system
+code pages before it is budgeted. Two code pages are tried, in this order:
+the ANSI code page (`GetACP()`), then the OEM code page (`GetOEMCP()`) when it
+differs; UTF-8 (65001) is never one of them. `MultiByteToWideChar` runs with
+`MB_ERR_INVALID_CHARS`, so a code page that meets a byte sequence it does not
+define is skipped. ANSI goes first because a single-byte OEM page such as 437
+or 850 accepts every byte and would leave nothing to fall back to; on Chinese,
+Japanese and Korean Windows both are the same page (936, 932, 949, 950). This
+applies to a completed result's channels, to the `partial_stdout` and
+`partial_stderr` of an auto-backgrounded snapshot, and to each `BashOutput`
+page. Text that decodes reaches the model as UTF-8 (`<channel>_encoding:
+"utf-8"` on a completed result and in `BashOutput`), with
+`<channel>_source_encoding` naming the code page (`"cp936"`). On a completed
+result the preview, byte counts, SHA-256 and stored artifact are the decoded
+text; in a snapshot and in `BashOutput`, `*_next_offset` and the remembered
+cursor stay byte offsets into the original spool. While more output can follow
+(the job is running, or the page stops before the end of the spool), up to
+three trailing bytes that do not complete a character are left for the next
+read instead of being shown as base64 or as a wrong character. The bytes after
+them decide what they are: a lead byte such as `D6` is a GBK lead when `D0`
+follows and a UTF-8 lead when a continuation byte follows, so a character
+split at the end of a running job's output waits for the next read under
+either reading. A `BashOutput` page always makes progress: when not even one
+whole decoded character fits `max_bytes` or the page's share of the budget,
+the page returns that one character anyway, exceeding the limit by at most
+one character (two bytes in a double-byte code page), and `*_next_offset`
+moves past it. `until: "pattern"` matches the pattern's bytes against the raw
+spool bytes, not the decoded text, so a non-ASCII pattern does not match
+output in a code page other than UTF-8. Output that no
+code page decodes, or that decodes to a C0 control character other than tab,
+carriage return or newline, keeps its original bytes and stays `base64`. Valid
+UTF-8 is never converted, a completed spool larger than 16 MiB is not decoded,
+and other platforms do not decode (#1292).
 
 No staging path is model-visible from Bash at all - not on a completed
 channel, not in the auto-backgrounded snapshot, and not on the explicit
