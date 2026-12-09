@@ -12,25 +12,6 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
-- **`metacodes login` keeps a stored Metask sign-in without a terminal
-  too.** Without a terminal, `metacodes login` and `metacodes login
-  --provider metask` started a new device sign-in even when a working
-  session was stored. They now print the stored sign-in, exit 0 and contact
-  nobody, as they do at a terminal; a stored session whose one-hour access
-  token has expired still counts, since the next start renews it with the
-  refresh token. With no stored session, or one that does not load, `login
-  --provider metask` starts a device sign-in as before, while a bare `login`
-  without a terminal still exits 1, since it chooses the model at a
-  terminal. `--reauth` signs in again (#1053).
-- **The Bench workbench asks for the new sign-in it needs.** Its 登录 button
-  runs `metacodes login --provider metask --no-browser --reauth`, the setup
-  step names `metacodes login --reauth`, and the messages for a Metask
-  session that was refused or no longer refreshes name `metacodes login
-  --reauth`. `--reauth` arrived in 0.16.0: when the workbench's metacodes
-  (`--metacodes <path>`) records an earlier version, the button refuses and
-  asks for an upgrade to 0.16.0 or later instead of starting a sign-in that
-  would fail. A sign-in that fails now shows its exit code and the last
-  lines of its log on the page instead of only returning to 未登录.
 - tui-rs: on Windows, keys that were already waiting in the console when
   `metacodes` started no longer end the startup splash on its first frame.
   On unix the startup probe reads them before the splash and the composer
