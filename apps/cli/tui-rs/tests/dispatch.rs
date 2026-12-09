@@ -269,6 +269,47 @@ fn up_and_down_walk_the_history_and_restore_the_draft() {
 }
 
 #[test]
+fn up_and_down_move_between_soft_wrapped_rows_before_the_history() {
+    let mut d = Driver::new("", 12, 24, Path::new("/work/project"));
+    d.state.history = vec!["one".to_string()];
+    d.event(Event::Paste("abcdefghijklmno".into()));
+    assert_eq!(d.state.composer.cursor_row(10), (1, 2));
+    d.event(key(KeyCode::Up));
+    assert_eq!(d.state.composer.text(), "abcdefghijklmno");
+    assert_eq!(d.state.composer.cursor_row(10), (0, 2));
+    assert_eq!(d.state.composer.cursor(), 5);
+    d.event(key(KeyCode::Down));
+    assert_eq!(d.state.composer.text(), "abcdefghijklmno");
+    assert_eq!(d.state.composer.cursor_row(10), (1, 2));
+    d.event(key(KeyCode::Up));
+    d.event(key(KeyCode::Up));
+    assert_eq!(d.state.composer.text(), "one");
+    d.event(key(KeyCode::Down));
+    assert_eq!(d.state.composer.text(), "abcdefghijklmno");
+}
+
+#[test]
+fn up_and_down_walk_wrapped_double_width_rows_before_the_history() {
+    let wide = "你好世界你好世界你好";
+    let mut d = Driver::new("", 12, 24, Path::new("/work/project"));
+    d.state.history = vec![wide.to_string(), "two".to_string()];
+    d.event(key(KeyCode::Up));
+    assert_eq!(d.state.composer.text(), "two");
+    d.event(key(KeyCode::Up));
+    assert_eq!(d.state.composer.text(), wide);
+    assert_eq!(d.state.composer.cursor_row(10), (1, 2));
+    d.event(key(KeyCode::Up));
+    assert_eq!(d.state.composer.text(), wide);
+    assert_eq!(d.state.composer.cursor_row(10), (0, 2));
+    assert_eq!(d.state.composer.cursor(), "你好世界".len());
+    d.event(key(KeyCode::Down));
+    assert_eq!(d.state.composer.text(), wide);
+    assert_eq!(d.state.composer.cursor_row(10), (1, 2));
+    d.event(key(KeyCode::Down));
+    assert_eq!(d.state.composer.text(), "two");
+}
+
+#[test]
 fn messages_typed_during_a_reply_queue_and_run_after_it() {
     let mut d = driver("user q\nassistant a\n");
     d.advance(2);

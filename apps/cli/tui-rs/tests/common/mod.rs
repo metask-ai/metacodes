@@ -585,11 +585,11 @@ impl Driver {
                     self.apply(fx);
                 }
                 Effect::SetPermissionMode(mode) => {
-                    let result = self.kernel.set_permission_mode(&mode).map(|()| mode);
+                    let result = self.kernel.set_permission_mode(&mode);
                     let now = self.state.clock;
                     let fx = metacodes_tui::app::dispatch(
                         &mut self.state,
-                        metacodes_tui::app::Event::PermissionModeSet(result),
+                        metacodes_tui::app::Event::PermissionModeSet { mode, result },
                         now,
                     );
                     self.apply(fx);

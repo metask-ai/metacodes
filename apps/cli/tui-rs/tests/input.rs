@@ -644,6 +644,60 @@ fn shift_tab_cycles_default_and_accept_edits_during_a_reply_too() {
     assert_eq!(next_permission_mode("prompt"), "accept_edits");
 }
 
+#[test]
+fn shift_tab_while_the_kernel_is_busy_waits_for_the_turn_to_end() {
+    let mut d = driver("user q\nassistant a\nend\n");
+    d.advance(2);
+    assert!(d.state.is_generating());
+    d.kernel.refuse_mode = Some("Busy: Session has an active facade call".into());
+    d.event(key(KeyCode::BackTab));
+    assert_eq!(d.state.info.permission_mode, "default");
+    assert!(d.kernel.modes.is_empty());
+    assert_eq!(
+        d.rows().last().unwrap(),
+        " default → accept edits once this turn ends · esc to interrupt"
+    );
+    d.event(key(KeyCode::BackTab));
+    assert_eq!(d.state.pending_mode, None);
+    assert_eq!(d.rows().last().unwrap(), " esc to interrupt");
+    d.event(key(KeyCode::BackTab));
+    assert_eq!(d.state.pending_mode.as_deref(), Some("accept_edits"));
+    d.kernel.refuse_mode = None;
+    d.advance(1);
+    assert!(!d.state.is_generating());
+    assert_eq!(d.kernel.modes, vec!["accept_edits".to_string()]);
+    assert_eq!(d.state.info.permission_mode, "accept_edits");
+    assert_eq!(d.state.pending_mode, None);
+    assert_eq!(
+        d.rows().last().unwrap(),
+        " ⏵⏵ accept edits on (shift+tab to cycle)"
+    );
+}
+
+#[test]
+fn shift_tab_pending_from_a_mode_shows_both_and_a_refusal_is_said() {
+    let mut d = driver("user q\nassistant a\nend\n");
+    d.event(key(KeyCode::BackTab));
+    assert_eq!(d.state.info.permission_mode, "accept_edits");
+    d.advance(2);
+    d.kernel.refuse_mode = Some("Busy".into());
+    d.event(key(KeyCode::BackTab));
+    assert_eq!(
+        d.rows().last().unwrap(),
+        " ⏵⏵ accept edits → default once this turn ends · esc to interrupt"
+    );
+    d.kernel.refuse_mode = Some("InvalidArgument: unknown permission mode".into());
+    d.event(key(KeyCode::BackTab));
+    assert_eq!(d.state.pending_mode, None);
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::ResultWarn,
+            "Permission mode not changed: InvalidArgument: unknown permission mode".into()
+        )
+    );
+}
+
 fn ctrl_key(c: char) -> Event {
     Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
 }

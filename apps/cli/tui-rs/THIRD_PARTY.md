@@ -13,7 +13,7 @@ Source paths are relative to the metacode-rust root.
 |---|---|---|
 | `src/text/wrapping.rs` | `metacode-rs/tui/src/wrapping.rs` | Import path of `push_owned_lines`; removed the `tracing::warn!` call in `map_owned_wrapped_line_to_range`; replaced `url::Url::parse` in `is_absolute_url_like` with a plain `scheme://host` split (no `url` dependency); tests: dropped `itertools` and `pretty_assertions`, join via `Vec` |
 | `src/text/line_utils.rs` | `metacode-rs/tui/src/render/line_utils.rs` | None |
-| `src/composer/textarea.rs` | `metacode-rs/tui/src/bottom_pane/textarea.rs` | Import paths (`key_hint`, `text_element`, `wrapping`); removed the `debug-logs` tracing call in the unhandled-key arm; tests: removed the `rand`-based fuzz test and its helper, `pretty_assertions` replaced by `std` `assert_eq!` |
+| `src/composer/textarea.rs` | `metacode-rs/tui/src/bottom_pane/textarea.rs` | Import paths (`key_hint`, `text_element`, `wrapping`); removed the `debug-logs` tracing call in the unhandled-key arm; `cursor_visual_row`, and Up/Down onto a soft-wrapped row stop before its last grapheme (`visual_row_end`); tests: removed the `rand`-based fuzz test and its helper, `pretty_assertions` replaced by `std` `assert_eq!` |
 | `src/composer/paste_burst.rs` | `metacode-rs/tui/src/bottom_pane/paste_burst.rs` | Tests use `std` `assert_eq!` instead of `pretty_assertions` |
 | `src/composer/key_hint.rs` | `metacode-rs/tui/src/key_hint.rs` | Only `has_ctrl_or_alt` and `is_altgr` kept |
 | `src/composer/text_element.rs` | `metacode-rs/protocol/src/user_input.rs` | Only `TextElement` (fields and `new`) and `ByteRange` kept; serde/schemars derives and doc comments removed |
