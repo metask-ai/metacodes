@@ -312,6 +312,22 @@ status, compatibility boundaries, and entry points are defined by
   one prompt at the end of the turn, so `/compact` typed next to a message
   reached the model as text. `/status` during a reply shows what the session
   last reported ([doc/API.md](doc/API.md#cli-surface), #1354).
+- **A request over the image limit drops the oldest images the model has
+  already seen, including ones the user pasted.** When the images in a
+  conversation exceed the per-request limit (16 MiB by default), only image
+  tool results were cleared before, never an image from a user message. A
+  conversation with several pasted images therefore sent all of them with
+  every request until it ran out of budget or the provider refused the
+  request, and they left no room for a picture the model read with a tool,
+  which reached it as a stored file reference instead. Now the oldest images
+  already delivered to the model are cleared first, pasted ones and tool
+  results alike, and images not yet delivered are kept. A cleared pasted
+  image is replaced by the text `[earlier user image removed to fit the
+  request image budget; ...]`, which tells the model not to guess what it
+  showed; the placeholder is what the saved session keeps, so a resumed
+  session does not bring the image back. An image that was left out of a
+  request to a model without vision does not count as seen. Below the limit
+  nothing changes ([doc/API.md](doc/API.md), #1316, #1336).
 - **The drag-to-copy notice says how much was copied.** After a mouse drag
   copies text, `metacodes-tui` and the built-in interface show `✓ Copied
   2,207 chars` in the accent color instead of a dim `Copied to clipboard`,
