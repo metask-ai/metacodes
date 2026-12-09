@@ -513,14 +513,11 @@ pub const Environment = struct {
         }
         var instance = self.view.snapshot.retainInstance(
             entry.server.instance_id,
-        ) catch |err| return .{ .host_failed = try encodeFailure(
-            tool_ctx.allocator,
-            switch (err) {
-                error.InstanceUnavailable => .instance_unavailable,
-                error.ResourceLimit => .resource_limit,
-                error.OutOfMemory => .out_of_memory,
-            },
-        ) };
+        ) catch |err| return reportFailure(tool_ctx, switch (err) {
+            error.InstanceUnavailable => .instance_unavailable,
+            error.ResourceLimit => .resource_limit,
+            error.OutOfMemory => .out_of_memory,
+        });
         defer instance.deinit();
         const outcome = instance.client().callToolBody(
             tool_ctx.allocator,
@@ -534,7 +531,7 @@ pub const Environment = struct {
             .result => |body| .{ .ok = body },
             .failed => |failure| switch (failure) {
                 .out_of_memory => error.OutOfMemory,
-                else => .{ .host_failed = try encodeFailure(tool_ctx.allocator, failure) },
+                else => reportFailure(tool_ctx, failure),
             },
         };
     }
@@ -668,6 +665,40 @@ fn selectionFingerprint(
     return result;
 }
 
+const EnvironmentFault = error{
+    McpInstanceUnavailable,
+    McpOutcomeIndeterminate,
+    McpAuthRequired,
+    McpServerCrashed,
+};
+
+fn environmentFault(failure: runtime.CallFailure) ?EnvironmentFault {
+    return switch (failure) {
+        .instance_unavailable => error.McpInstanceUnavailable,
+        .indeterminate => error.McpOutcomeIndeterminate,
+        .auth_error => error.McpAuthRequired,
+        .child_exit => error.McpServerCrashed,
+        .diagnostic,
+        .timeout,
+        .network_error,
+        .server_error,
+        .cancelled,
+        .resource_limit,
+        .out_of_memory,
+        => null,
+    };
+}
+
+fn reportFailure(
+    tool_ctx: *const core.tool_context.ToolContext,
+    failure: runtime.CallFailure,
+) (EnvironmentFault || error{OutOfMemory})!core.tools.ToolDispatchOutcome {
+    const diagnostic = try encodeFailure(tool_ctx.allocator, failure);
+    const fault = environmentFault(failure) orelse return .{ .host_failed = diagnostic };
+    if (tool_ctx.error_detail) |slot| slot.* = diagnostic else tool_ctx.allocator.free(diagnostic);
+    return fault;
+}
+
 fn encodeFailure(
     allocator: std.mem.Allocator,
     failure: runtime.CallFailure,
@@ -710,6 +741,45 @@ fn canonicalMcpRuleMatches(rule: []const u8, server_namespace: []const u8, tool_
         return false;
     return std.mem.eql(u8, tool, "*") or
         std.mem.eql(u8, tool, tool_name);
+}
+
+test "a call failure the Run cannot recover from leaves dispatch as the product's error with its diagnostic as the detail; a transient one stays host_failed (#1319)" {
+    const allocator = std.testing.allocator;
+    const faults = [_]struct { failure: runtime.CallFailure, err: EnvironmentFault, diagnostic: []const u8 }{
+        .{ .failure = .instance_unavailable, .err = error.McpInstanceUnavailable, .diagnostic = "{\"code\":\"instance_unavailable\",\"phase\":\"transport\",\"rpc_code\":null}" },
+        .{ .failure = .indeterminate, .err = error.McpOutcomeIndeterminate, .diagnostic = "{\"code\":\"indeterminate\",\"phase\":\"transport\",\"rpc_code\":null}" },
+        .{ .failure = .auth_error, .err = error.McpAuthRequired, .diagnostic = "{\"code\":\"auth_error\",\"phase\":\"transport\",\"rpc_code\":null}" },
+        .{ .failure = .child_exit, .err = error.McpServerCrashed, .diagnostic = "{\"code\":\"child_exit\",\"phase\":\"transport\",\"rpc_code\":null}" },
+    };
+    for (faults) |fault| {
+        var detail: ?[]const u8 = null;
+        defer if (detail) |text| allocator.free(text);
+        const tool_context = core.tool_context.ToolContext{ .allocator = allocator, .error_detail = &detail };
+        try std.testing.expectError(fault.err, reportFailure(&tool_context, fault.failure));
+        try std.testing.expectEqualStrings(fault.diagnostic, detail.?);
+        const classified = core.tool_error.fromErrorName(@errorName(fault.err), "");
+        try std.testing.expectEqual(core.tool_error.Category.system_error, classified.category);
+        try std.testing.expect(!classified.recoverable);
+
+        const without_slot = core.tool_context.ToolContext{ .allocator = allocator };
+        try std.testing.expectError(fault.err, reportFailure(&without_slot, fault.failure));
+    }
+    const transient = [_]struct { failure: runtime.CallFailure, diagnostic: []const u8 }{
+        .{ .failure = .timeout, .diagnostic = "{\"code\":\"timeout\",\"phase\":\"transport\",\"rpc_code\":null}" },
+        .{ .failure = .network_error, .diagnostic = "{\"code\":\"network_error\",\"phase\":\"transport\",\"rpc_code\":null}" },
+        .{ .failure = .server_error, .diagnostic = "{\"code\":\"server_error\",\"phase\":\"transport\",\"rpc_code\":null}" },
+        .{ .failure = .cancelled, .diagnostic = "{\"code\":\"cancelled\",\"phase\":\"transport\",\"rpc_code\":null}" },
+        .{ .failure = .resource_limit, .diagnostic = "{\"code\":\"resource_limit\",\"phase\":\"transport\",\"rpc_code\":null}" },
+        .{ .failure = .{ .diagnostic = canonical.Diagnostic.init(.invalid_field, .tools_call) }, .diagnostic = "{\"code\":\"invalid_field\",\"phase\":\"tools_call\",\"rpc_code\":null}" },
+    };
+    for (transient) |case| {
+        var detail: ?[]const u8 = null;
+        const tool_context = core.tool_context.ToolContext{ .allocator = allocator, .error_detail = &detail };
+        var outcome = try reportFailure(&tool_context, case.failure);
+        defer outcome.deinit(allocator);
+        try std.testing.expectEqualStrings(case.diagnostic, outcome.host_failed.?);
+        try std.testing.expect(detail == null);
+    }
 }
 
 test "model-facing MCP name is stable bounded and does not expose raw tool name" {

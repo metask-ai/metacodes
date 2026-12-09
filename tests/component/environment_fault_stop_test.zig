@@ -203,3 +203,59 @@ test "environment_fault 事件排在它所属的 tool_result 之后(TUI 才能�
     const fault_at = order.indexOf("environment_fault") orelse return error.TestExpectedEnvironmentFault;
     try std.testing.expect(fault_at > tool_result_at);
 }
+
+const McpStop = struct {
+    stop_reason: agent_loop.StopReason,
+    requests: usize,
+};
+
+fn runClosedMcpConnection(a: std.mem.Allocator, capture: *Capture) !McpStop {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+
+    const argv = [_]?[*:0]const u8{ "zig-out/bin/mock_mcp_server", null };
+    var mcp = try cc.mcp_client.McpClient.connect(a, argv[0..]);
+    defer mcp.close();
+    var dyn = cc.tools_dynamic.DynRegistry.init(a);
+    defer dyn.deinit();
+    var session = cc.mcp_registry_bridge.McpSession.init(a, &mcp);
+    defer session.deinit();
+    try session.registerTools(&dyn, "mock");
+    mcp.close();
+
+    const bodies = [_][]const u8{ callSse("c1", "mcp__mock__echo"), callSse("c2", "mcp__mock__echo"), callSse("c3", "mcp__mock__echo"), FINAL_SSE };
+    var srv = try harness.MockServer.startCassette(&bodies, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = openai.OpenAIClient.init(a, io_rt.io(), "k", "gpt-4o", url);
+    defer client.deinit();
+
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "echo through the MCP server");
+    const perm = cc.permission.createContext(.bypass_permissions, a);
+    const tool_defs = try cc.tools.toToolDefinitionsFull(a, &dyn, null);
+    defer a.free(tool_defs);
+
+    var render = writer_backend.WriterBackend{ .sink_ctx = @ptrCast(capture), .sink = Capture.sink };
+    const be = render.backend();
+    const result = try agent_loop.run(&conv, client.provider(), tool_defs, &perm, .{ .max_turns = 8, .dyn_registry = &dyn, .artifact_root = root }, &be, a);
+    return .{ .stop_reason = result.stop_reason, .requests = srv.requestCount() };
+}
+
+test "environment fault: an MCP tool whose connection is closed stops the run after 3 results instead of reading as retryable (#1319)" {
+    const a = std.testing.allocator;
+    var capture = Capture{ .allocator = a };
+    defer capture.deinit();
+    const out = try runClosedMcpConnection(a, &capture);
+    try std.testing.expectEqual(agent_loop.StopReason.tool_loop, out.stop_reason);
+    try std.testing.expectEqual(@as(usize, 3), out.requests);
+    try std.testing.expect(capture.has("environment fault 1/3 [mcp__mock__echo · capability_unsupported]"));
+    try std.testing.expect(capture.has("environment fault 3/3"));
+    try std.testing.expect(capture.has("stopping this run"));
+}
