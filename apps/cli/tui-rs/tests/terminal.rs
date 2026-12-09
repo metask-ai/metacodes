@@ -754,3 +754,20 @@ fn a_sign_in_address_wider_than_the_screen_is_shown_whole_and_copies_as_one_line
         url
     );
 }
+
+#[test]
+fn a_resize_takes_the_window_size_not_the_size_the_event_reports() {
+    use crossterm::event::Event as Ce;
+    use metacodes_tui::app::run::translate;
+    let window = translate(Ce::Resize(121, 9001), || Ok((120, 30)));
+    assert!(matches!(window, Some(Event::Resize(120, 30))), "{window:?}");
+    let unknown = translate(Ce::Resize(81, 25), || {
+        Err(std::io::Error::other("no console"))
+    });
+    assert!(
+        matches!(unknown, Some(Event::Resize(81, 25))),
+        "{unknown:?}"
+    );
+    let empty = translate(Ce::Resize(81, 25), || Ok((0, 0)));
+    assert!(matches!(empty, Some(Event::Resize(81, 25))), "{empty:?}");
+}
