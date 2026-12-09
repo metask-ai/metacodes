@@ -13,7 +13,7 @@ through its C ABI; without it, it only runs against a scripted fake kernel.
 | `src/main.rs` | Argument parsing, the hand-back to the built-in interface, and the start of a `RealKernel` (feature `kernel`) or `FakeKernel` |
 | `src/zig_interface.rs` | Hand-back to the `metacodes` beside the TUI: the command, its environment and the notes it prints |
 | `src/app/mod.rs` | `UiState`, `Event`, `Effect` and the pure `dispatch(state, event, now)` |
-| `src/app/run.rs` | Run loop: terminal events, kernel messages, frame pacing, effects, exit; picks line mode when stdin is no terminal or `TERM=dumb` |
+| `src/app/run.rs` | Run loop: terminal events, kernel messages, frame pacing, effects, exit; picks line mode when stdin is no terminal, `TERM=dumb` or the full screen cannot start |
 | `src/app/lines.rs` | Line mode: a `> ` prompt read a line at a time, plain output |
 | `src/app/answer_queue.rs` | `METACODES_ANSWERS` answers for permission requests and questions in line mode |
 | `src/app/dialog.rs` | Permission and question dialogs: selection, keys, responses |
@@ -59,8 +59,9 @@ route and its credential come from the flags, the provider environment
 variables, `config.json` and the stored logins, by the built-in interface's
 rules ([doc/LOCAL_CONFIG.md](../../../doc/LOCAL_CONFIG.md)).
 
-When stdin is not a terminal, or `TERM` is `dumb`, the TUI draws nothing and
-reads a line at a time. Permission requests and questions are then refused,
+When stdin is not a terminal, `TERM` is `dumb`, or the full screen cannot start
+(a Windows console without VT processing, for example), the TUI draws nothing
+and reads a line at a time. Permission requests and questions are then refused,
 unless `METACODES_ANSWERS` names a file of answers, one per line, which they
 take in order as in the built-in REPL.
 
@@ -96,7 +97,7 @@ One step per line; `#` starts a comment line. Text arguments accept `\n`,
 
 | Line | Effect |
 |---|---|
-| `pace manual\|instant\|auto:<ms>` | Default pace for the script |
+| `pace manual\|instant\|auto <ms>` | Default pace for the script |
 | `user <text>` | Submits `<text>` as if typed |
 | `await-input` | Waits for the user to submit input |
 | `assistant <text>` | Starts a new reply segment with `<text>` |
