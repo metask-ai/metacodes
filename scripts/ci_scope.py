@@ -1,13 +1,8 @@
 #!/usr/bin/env python3
 """Decide which of CI's suites a change can affect.
 
-Design: doc/CI_DESIGN.md §2, "Change scope". The gate legs, TTY shards and
-the result jobs over them (the required checks) always run and report under
-their own names; the legs' and shards' expensive steps read the scope decided
-here, so a change that cannot affect a suite does not pay for it. Skipping
-whole jobs instead would leave a matrix job unnamed and a required check
-pending or, for a skipped result job, passing (the `on.pull_request.paths`
-filter of #134 blocked PRs the same way).
+Design: doc/CI_DESIGN.md §2, "Change scope". Required result jobs validate
+the selected workers and report under stable names.
 
 Scopes, narrowest first:
 
@@ -230,7 +225,7 @@ TEST_BINARIES = {
 TEST_ENVIRONMENT = {"METACODES_TEST_CLI_BIN": TTY_BINARY, "METACODES_TEST_RUNNER_BIN": RUNNER_BINARY}
 SKIP_FILES_ENV = "METACODES_TEST_SKIP_FILES"
 TEST_SELECTION_ENV = "METACODES_TEST_SELECTION"
-UNRELATED_TO_SUITES = ("docs", "script-test", "tty-test", "rust-tui")
+UNRELATED_TO_SUITES = ("bench", "docs", "script-test", "tty-test", "rust-tui")
 OTHER_SUITE_INPUTS = ("tests/tty/", "tests/contract/", "tests/test_ids/")
 SCOPE_CHECK_FAILED = "full scope: the scope check failed"
 SHOWN = 5
@@ -547,7 +542,7 @@ def workflow_requirement(before: str, after: str) -> Optional[Requirement]:
                     condition = step_condition(step)
                     if condition is not None:
                         steps.append(StepRun(step_name(step), condition, matrix_rows(header), scope_env(header)))
-        elif job in GATE_JOBS:
+        elif job in GATE_JOBS or (job == "bench-checks" and job in aliasing):
             continue
         elif job in JOB_LEGS:
             legs |= set(JOB_LEGS[job])
@@ -786,7 +781,7 @@ def classify(paths: Sequence[str], deleted: Sequence[str] = (), *,
         return "full", f"full scope: affected packages have no test:<package> step in {BUILD}: {', '.join(untested)}"
     ordered = [package for package in layout.order if package in changed]
     if affected == layout.products:
-        return "full", f"full scope: {', '.join(ordered)} affects every product package, so the full suite runs"
+        return "products", f"products scope: {', '.join(ordered)} affects every product package"
     return "packages", f"packages scope: {', '.join(ordered)} changed; the affected packages are {', '.join(affected)}"
 
 
@@ -1210,8 +1205,6 @@ def suite_selection(scope: str, changes: Sequence["Change"], layout: Optional[La
             return with_requirement(select("docs"), requirement.legs)
         rest_scope, _ = classify([path for _, path in rest], [path for status, path in rest if status == "D"],
                                  release_sources=release_sources, layout=layout)
-        if rest_scope == "bench" and requirement.legs & set(GATE_LEGS):
-            rest_scope = "eval"
         return with_requirement(select(rest_scope, rest, layout, release_sources, tty_domains, graph=graph,
                                        tty_coverage=tty_coverage), requirement.legs)
     if scope == "docs":
@@ -1226,7 +1219,7 @@ def suite_selection(scope: str, changes: Sequence["Change"], layout: Optional[La
     if scope not in ("tests", "packages") or layout is None:
         return Selection(suites=True, tty=True, sdk=True, units=True,
                          integration=True, product=True, release=True,
-                         packages=layout.products if layout else (), bench_tests=True, bench_smoke=True)
+                         packages=layout.products if layout else (), bench_tests=scope != "products", bench_smoke=scope != "products")
     kinds = {path: path_kind(path, layout, release_sources) for _, path in changes}
     modules = {"scripts.tests." + PurePosixPath(path).stem
                for status, path in changes if status != "D" and kinds[path] == "script-test"}
@@ -1255,7 +1248,7 @@ def suite_selection(scope: str, changes: Sequence["Change"], layout: Optional[La
                            integration=cli_affected, product=cli_affected, release=cli_affected,
                            packages=affected, package_tests=package_tests, inline_tests=inline, inline_note=note)
     offline_eval = chosen.product and any(
-        kind not in ("docs", "script-test", "tty-test", "rust-tui") and not path.startswith(("apps/cli/src/repl/tui/", "apps/cli/tests/"))
+        kind not in ("docs", "bench", "script-test", "tty-test", "rust-tui") and not path.startswith(("apps/cli/src/repl/tui/", "apps/cli/tests/"))
         for path, kind in kinds.items()
     )
     chosen = replace(chosen, offline_eval=offline_eval,
@@ -1490,7 +1483,7 @@ def local_commands(scope: str, selection: Selection, zig: str = "zig", windows: 
     when build.zig does not. The rest of the AGENTS.md checklist runs on its
     own."""
     bench = [
-        [sys.executable, "-m", "unittest", "scripts.tests.test_bench_feature_contract"],
+        [sys.executable, "-m", "unittest", "scripts.tests.test_bench_feature_contract", "scripts.tests.test_bench_boundary_discipline"],
         [sys.executable, "bench/tests/run.py", "--jobs", "4", "-v"],
     ] if selection.bench_tests else []
     if selection.bench_smoke and not windows:
@@ -1499,7 +1492,7 @@ def local_commands(scope: str, selection: Selection, zig: str = "zig", windows: 
         return bench
     scripts = tuple(scripts) + ((CI_SCOPE_TESTS,) if selection.replay and CI_SCOPE_TESTS not in scripts else ())
     unittest = [[sys.executable, "-m", "unittest", *scripts]] if scripts else []
-    if scope in ("full", "eval"):
+    if scope in ("full", "products", "eval"):
         return [[zig, "build", "test"], *unittest, *bench]
     steps = []
     if selection.units:
@@ -1699,7 +1692,7 @@ def replay_report(rows: Sequence[Tuple[str, str, str, Tuple[str, ...], str]], ti
     if not rows:
         return "\n".join(lines + ["No commits in the window.", ""])
     lines.extend(["| Scope | Commits | Share |", "|---|---|---|"])
-    for scope in ("docs", "bench", "eval", "tests", "ci", "packages", "full") + tuple(
+    for scope in ("docs", "bench", "eval", "tests", "ci", "packages", "products", "full") + tuple(
             extra for extra in ("fast-path", "unknown") if counts[extra]):
         lines.append(f"| {scope} | {counts[scope]} | {100 * counts[scope] / len(rows):.0f}% |")
     lines.extend(["", "| Commit | PR | Scope | Packages | Reason |", "|---|---|---|---|---|"])

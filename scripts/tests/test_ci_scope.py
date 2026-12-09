@@ -65,16 +65,13 @@ LEG_JOBS = (("gates-linux", "SUITES"), ("gates-macos", "SUITES"), ("gates-macos-
 # job whose legs or shards each one reports. Gates (macOS) and Gates (Windows)
 # report where the gates ran, a pool or the hosted legs: test_ci_pool_plan.py.
 RESULT_JOBS = {
-    "Gates (Linux)": ["gates-linux", "test-ids"],
-    "Gates (macOS)": ["runner-plan", "gates-macos-watch", "gates-macos"],
-    "Gates (Windows)": ["runner-plan", "windows-gates-watch", "windows-gates"],
-    "TTY (Linux)": "tty-linux",
-    "TTY (Windows)": "tty-windows",
+    "Gates (Linux)": ["release-fast-path", "scope", "gates-linux", "test-ids", "bench", "bench-checks"],
+    "Gates (macOS)": ["scope", "runner-plan", "gates-macos-watch", "gates-macos"],
+    "Gates (Windows)": ["scope", "runner-plan", "windows-gates-watch", "windows-gates"],
+    "TTY (Linux)": ["release-fast-path", "scope", "tty-linux"],
+    "TTY (Windows)": ["release-fast-path", "scope", "tty-windows"],
 }
-TTY_SHARD_NAME = ("${{ matrix.shard }} of ${{ strategy.job-total }}"
-                  "${{ needs.release-fast-path.outputs.fast == 'true' && ' (skipped: release fast path)'"
-                  " || needs.scope.outputs.tty == 'false' && format(' (skipped: {0} scope)', needs.scope.outputs.scope)"
-                  " || '' }}")
+TTY_SHARD_NAME = "${{ matrix.shard }} of ${{ strategy.job-total }}"
 # The leg flags a gate step may be gated on; a step without one runs on every leg.
 LEG_FLAGS = {"units", "integration", "product", "release", "cross", "checks"}
 # Each gate job, its runner OS and the flags its steps read there.
@@ -95,7 +92,8 @@ SETUP_STEPS = {
         "Stand down if the hosted legs took over", "Keep the caches on the pool host",
     },
     "windows-gates": {
-        "Release fast path", "Change scope",
+        "Release fast path", "Change scope", CHECKOUT,
+        "Normalize line endings of the checkout", "Install Python development dependencies",
         "mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29",
         "Restore the Zig cache main saved", "Save the Zig cache for pull requests",
         "Stand down if the hosted legs took over",
@@ -212,7 +210,7 @@ class ClassifyTest(unittest.TestCase):
         self.assertTrue(chosen.suites and chosen.bench_tests and chosen.bench_smoke)
         self.assertEqual(ci_scope.local_commands("eval", chosen, "zig"), [
             ["zig", "build", "test"],
-            [sys.executable, "-m", "unittest", "scripts.tests.test_bench_feature_contract"],
+            [sys.executable, "-m", "unittest", "scripts.tests.test_bench_feature_contract", "scripts.tests.test_bench_boundary_discipline"],
             [sys.executable, "bench/tests/run.py", "--jobs", "4", "-v"],
             [sys.executable, "bench/bench_cli_smoke.py"],
         ])
@@ -237,7 +235,7 @@ class ClassifyTest(unittest.TestCase):
                 self.assertFalse(chosen.tty or chosen.sdk or chosen.units or chosen.product or chosen.release)
                 self.assertEqual(
                     ci_scope.local_commands("bench", chosen, "zig"),
-                    [[sys.executable, "-m", "unittest", "scripts.tests.test_bench_feature_contract"],
+                    [[sys.executable, "-m", "unittest", "scripts.tests.test_bench_feature_contract", "scripts.tests.test_bench_boundary_discipline"],
                      [sys.executable, "bench/tests/run.py", "--jobs", "4", "-v"]],
                 )
         for changes in (
@@ -257,14 +255,14 @@ class ClassifyTest(unittest.TestCase):
                 self.assertEqual(
                     ci_scope.local_commands("bench", chosen, "zig"),
                     [
-                        [sys.executable, "-m", "unittest", "scripts.tests.test_bench_feature_contract"],
+                        [sys.executable, "-m", "unittest", "scripts.tests.test_bench_feature_contract", "scripts.tests.test_bench_boundary_discipline"],
                         [sys.executable, "bench/tests/run.py", "--jobs", "4", "-v"],
                         [sys.executable, "bench/bench_cli_smoke.py"],
                     ],
                 )
                 self.assertEqual(
                     ci_scope.local_commands("bench", chosen, "zig", windows=True),
-                    [[sys.executable, "-m", "unittest", "scripts.tests.test_bench_feature_contract"],
+                    [[sys.executable, "-m", "unittest", "scripts.tests.test_bench_feature_contract", "scripts.tests.test_bench_boundary_discipline"],
                      [sys.executable, "bench/tests/run.py", "--jobs", "4", "-v"]],
                 )
 
@@ -337,7 +335,7 @@ jobs:
     steps:
       - run: python3 scripts/ci_scope.py merged
 """
-NO_CI_REQUIREMENT_JOBS = {"release-fast-path", "scope", "runner-plan", "migration-baseline", "migration-replay",
+NO_CI_REQUIREMENT_JOBS = {"bench", "bench-checks", "release-fast-path", "scope", "runner-plan", "migration-baseline", "migration-replay",
                           "test-ids", "full-pr-evidence"}
 
 
@@ -479,7 +477,8 @@ class CiChangeTest(unittest.TestCase):
         self.assertTrue(every.complete)
         bench = ci_scope.select("ci", [("M", ci_scope.CI_WORKFLOW_PATH), ("M", "bench/harbor/cli.py")],
                                 requirement=ci_scope.Requirement(frozenset({"checks"})))
-        self.assertEqual((bench.product, bench.offline_eval), (True, True))
+        self.assertTrue(bench.bench_tests and bench.bench_smoke)
+        self.assertFalse(bench.product or bench.offline_eval)
         unknown = ci_scope.select("ci", [("M", ci_scope.CI_WORKFLOW_PATH)])
         self.assertEqual(unknown, ci_scope.select("full"))
 
@@ -537,20 +536,17 @@ class CiChangeTest(unittest.TestCase):
 
     def test_a_changed_step_that_records_test_ids_takes_the_full_scope(self) -> None:
         current = WORKFLOW.read_text(encoding="utf-8")
-        contract = "python3 -m unittest scripts.tests.test_bench_feature_contract && "
-        self.assertEqual(current.count(contract), 1)
         for name, before, after in (
-                ("Bench unit suites", current.replace(contract, ""), current),
                 ("Native platform modules", current, current.replace(
                     "--test-runner scripts/recording_test_runner.zig", "--test-runner scripts/recording_test_runner.zig ", 1)),
                 ("Record the executed test IDs", current, current.replace(
                     "(matrix.units || matrix.product || matrix.checks)", "(matrix.units || matrix.checks)", 1)),
                 *((f"Python floor on {spelling}", current, current.replace(
-                    "      - name: Bench unit suites\n",
+                    "      - name: Native platform modules\n",
                     f"      - name: Python floor on {spelling}\n"
                     f"        if: matrix.product && runner.os == '{spelling}' && env.FAST_PATH != 'true' && env.SUITES != 'false'\n"
                     "        run: python3 -m unittest scripts.tests.test_python_floor\n"
-                    "      - name: Bench unit suites\n", 1)) for spelling in ("Linux", "linux", "LINUX"))):
+                    "      - name: Native platform modules\n", 1)) for spelling in ("Linux", "linux", "LINUX"))):
             with self.subTest(step=name):
                 self.assertNotEqual(before, after)
                 changes = [("M", ci_scope.CI_WORKFLOW_PATH)]
@@ -828,6 +824,12 @@ class MainTest(unittest.TestCase):
             ("bench", "false", "true", "true"),
         )
 
+        self.git("mv", "bench/assets.zig", "evals/asset.zig")
+        self.commit("move bench input into evaluation")
+        moved = self.run_main("merge_group", "HEAD^1")
+        self.assertEqual((moved["scope"], moved["suites"], moved["bench_tests"], moved["bench_smoke"]),
+                         ("eval", "true", "true", "true"))
+
     def test_an_added_documentation_file_keeps_the_docs_scope(self) -> None:
         (self.repo / "doc" / "B.md").write_text("b\n", encoding="utf-8")
         self.commit("add")
@@ -958,8 +960,14 @@ class LayoutTest(unittest.TestCase):
                 self.assertEqual(chosen.sdk, expect_sdk)
                 self.assertTrue(chosen.tty and chosen.integration and chosen.product and chosen.release)
         scope, reason = ci_scope.classify(["packages/base/src/platform/process.zig"], layout=layout)
-        self.assertEqual(scope, "full", reason)
+        self.assertEqual(scope, "products", reason)
         self.assertIn("every product package", reason)
+        base = [("M", "packages/base/src/platform/process.zig")]
+        for changes, tests, smoke in ((base, False, False), (base + [("A", "bench/tests/test_x.py")], True, False),
+                                      (base + [("D", "bench/harbor/cli.py")], True, True)):
+            selected = ci_scope.select(scope, changes, layout)
+            self.assertTrue(selected.complete and selected.sdk and selected.tty)
+            self.assertEqual((selected.bench_tests, selected.bench_smoke), (tests, smoke))
         self.assertEqual(layout.owner("packages/kernel/src/conversation.zig"), "kernel")
         self.assertEqual(layout.owner("packages/coding/src/core/agent_loop.zig"), "coding")
         self.assertEqual(layout.owner("packages/coding/src/core/tools_extra.zig"), "coding")
@@ -1008,7 +1016,7 @@ class LayoutTest(unittest.TestCase):
         self.assertIn("no test:<package> step", ci_scope.classify(["src/side/a.zig"], layout=fixture_layout(".{}"))[1])
         self.assertEqual(ci_scope.classify(["src/side/a.zig"], layout=fixture_layout(".{}").cleared())[0], "packages")
         scope, reason = ci_scope.classify(["src/low/x.zig"], layout=fixture_layout(".{}").cleared())
-        self.assertEqual(scope, "full")
+        self.assertEqual(scope, "products")
         self.assertIn("every product package", reason)
 
     def test_an_affected_package_without_its_test_step_is_the_full_scope(self) -> None:
@@ -1113,7 +1121,7 @@ class LayoutTest(unittest.TestCase):
         self.assertIn(["zig", "build", "dev", "test:harness"], commands)
         self.assertEqual(ci_scope.local_commands("full", ci_scope.select("full"), "zig"), [
             ["zig", "build", "test"],
-            [sys.executable, "-m", "unittest", "scripts.tests.test_bench_feature_contract"],
+            [sys.executable, "-m", "unittest", "scripts.tests.test_bench_feature_contract", "scripts.tests.test_bench_boundary_discipline"],
             [sys.executable, "bench/tests/run.py", "--jobs", "4", "-v"],
             [sys.executable, "bench/bench_cli_smoke.py"],
         ])
@@ -1700,7 +1708,7 @@ class WorkflowTest(unittest.TestCase):
     def test_full_evidence_requires_all_suites_and_excludes_scope_fast_paths(self) -> None:
         job = self.jobs["full-pr-evidence"]
         # macOS and Windows through their result jobs: a pool job or the hosted legs.
-        self.assertEqual(set(job["needs"]), {"release-fast-path", "scope", "gates-linux-result", "gates-macos-result",
+        self.assertEqual(set(job["needs"]), {"release-fast-path", "scope", "bench", "gates-linux-result", "gates-macos-result",
                                             "gates-windows-result", "tty-linux", "tty-windows", "sdk-bindings",
                                             "sdk-bindings-macos-result"})
         self.assertIn("needs.scope.outputs.scope == 'full'", job["if"])
@@ -1741,7 +1749,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn(("docs", "", "release"), linux)
         self.assertIn(("bench viewer", "", "release"), linux)
         self.assertIn(("full", "true", "product"), linux)
-        self.assertNotIn(("bench viewer", "", "product"), linux)
+        self.assertIn(("bench viewer", "", "product"), linux)
         self.assertFalse({key for key in linux if key[2] == "units-checks" or key[0] in ("full", "failed") and not key[1]})
 
     def test_the_sdk_macos_row_reports_from_linux_only_when_it_runs_nothing(self) -> None:
@@ -1826,73 +1834,24 @@ class WorkflowTest(unittest.TestCase):
                                 self.assertEqual(proc.stdout.strip(), "scripts/check_version_state.py")
 
     def test_bench_switches_run_only_bench_checks_and_skip_unrelated_builds(self) -> None:
-        def selected(step, bench_tests, bench_smoke, *, suites="false", os_name="Linux",
-                     units=False, product=False, release=False, checks=False):
-            values = {
-                "env.FAST_PATH": "false",
-                "env.SUITES": suites,
-                "env.BENCH_TESTS": bench_tests,
-                "env.BENCH_SMOKE": bench_smoke,
-                "env.DOC_REFERENCES": "false",
-                "env.RELEASE_DOCS": "false",
-                "env.WARM_CACHE": "false",
-                "env.POOL_JOB": "false",
-                "runner.os": os_name,
-                "matrix.units": units,
-                "matrix.product": product,
-                "matrix.release": release,
-                "matrix.checks": checks,
-            }
-            condition = step.get("if", "True")
-            condition = re.sub(r"\b(?:env|matrix|runner)\.\w+|\bsteps\.[\w.-]+",
-                               lambda match: repr(values.get(match.group(), False)), condition)
-            condition = condition.replace("&&", "and").replace("||", "or")
-            return eval(condition, {"__builtins__": {}, "failure": lambda: False, "always": lambda: True}, {})
-
-        posix_steps = self.jobs["gates-linux"]["steps"]
-        zig = next(step for step in posix_steps if step.get("uses", "").startswith("mlugg/setup-zig@"))
-        # Tier B (viewer static / bench tests): no Zig, no Lean, no smoke; runs bench unit suites + Lint.
-        product_tier_b = {step_label(s) for s in posix_steps if selected(s, "true", "false", product=True)}
-        self.assertIn("Bench unit suites", product_tier_b)
-        self.assertNotIn("Bench CLI smoke", product_tier_b)
-        self.assertNotIn(step_label(zig), product_tier_b)
-        self.assertNotIn("Build pinned Lean kernel", product_tier_b)
-        self.assertNotIn("Provision the pinned WorkBuddy-Bench checkout", product_tier_b)
-        checks_tier_b = {step_label(s) for s in posix_steps if selected(s, "true", "false", checks=True)}
-        self.assertIn("Lint", checks_tier_b)
-        self.assertNotIn("ReleaseSafe core gate", checks_tier_b)
-        self.assertNotIn("Contract snapshots", checks_tier_b)
-        self.assertNotIn(step_label(zig), checks_tier_b)
-        # Tier A (bench runtime / bench_cli_smoke.py): adds the Bench CLI smoke on the product leg, still without Zig.
-        product_tier_a = {step_label(s) for s in posix_steps if selected(s, "true", "true", product=True)}
-        self.assertIn("Bench unit suites", product_tier_a)
-        self.assertIn("Bench CLI smoke", product_tier_a)
-        self.assertNotIn(step_label(zig), product_tier_a)
-        self.assertNotIn("Build pinned Lean kernel", product_tier_a)
-        uv = next(step for step in posix_steps if step.get("uses", "").startswith("astral-sh/setup-uv@"))
-        self.assertNotIn(step_label(uv), product_tier_a)
-        self.assertNotIn("Bench CLI smoke", {step_label(s) for s in posix_steps if selected(s, "true", "true", units=True)})
-        # Windows: runs Bench unit suites on product leg without Zig or Lean; other legs skip checkout.
-        win_steps = self.jobs["windows-gates"]["steps"]
-        win_product = {step_label(s) for s in win_steps if selected(s, "true", "true", os_name="Windows", product=True)}
-        self.assertIn("Bench unit suites", win_product)
-        self.assertNotIn(step_label(zig), win_product)
-        self.assertNotIn("Install pinned elan", win_product)
-        win_units = {step_label(s) for s in win_steps if selected(s, "true", "true", os_name="Windows", units=True)}
-        self.assertNotIn(CHECKOUT, win_units)
-        # Fail-open (empty scope outputs) runs full suites and never double-runs bench-only steps.
-        fail_open = {step_label(s) for s in posix_steps if selected(s, "", "", suites="", product=True)}
-        self.assertIn("Offline test suite (product)", fail_open)
-        self.assertIn("Bench unit suites", fail_open)
-        self.assertIn("Bench CLI smoke", fail_open)
-
-        for job, os_name, _ in GATE_JOBS:
-            with self.subTest(job=job):
-                step = next(s for s in self.jobs[job]["steps"] if step_label(s) == "Bench unit suites")
-                self.assertTrue(selected(step, "true", "false", product=True, os_name=os_name))
-                python = "python" if os_name == "Windows" else "python3"
-                self.assertEqual(step["run"], f"{python} -m unittest scripts.tests.test_bench_feature_contract"
-                                 f" && {python} bench/tests/run.py --jobs 4 -v")
+        job = self.jobs["bench"]
+        self.assertEqual(set(job["strategy"]["matrix"]["runner"]), {"ubuntu-latest", "macos-latest", "windows-latest"})
+        for workers in ("gates-linux", "gates-macos", "windows-gates", "sdk-bindings", "sdk-bindings-macos", "runner-plan"):
+            self.assertIn("needs.scope.outputs.scope != 'bench'", self.jobs[workers]["if"])
+        for workers in ("tty-linux", "tty-windows"):
+            self.assertIn("needs.scope.outputs.tty != 'false'", self.jobs[workers]["if"])
+            self.assertIn("needs.release-fast-path.outputs.fast != 'true'", self.jobs[workers]["if"])
+        self.assertEqual(job["if"], "${{ !cancelled() && needs.release-fast-path.outputs.fast != 'true' "
+                                    "&& needs.scope.outputs.bench_tests != 'false' }}")
+        self.assertEqual(job["steps"][-1]["if"], "runner.os != 'Windows' && needs.scope.outputs.bench_smoke != 'false'")
+        self.assertEqual(job["steps"][-1]["run"], "python3 bench/bench_cli_smoke.py")
+        for gate, _, _ in GATE_JOBS:
+            self.assertNotIn("bench/tests/run.py", str(self.jobs[gate]["steps"]))
+        checks = self.jobs["bench-checks"]
+        self.assertEqual(checks["steps"], self.jobs["gates-linux"]["steps"])
+        self.assertEqual(checks["if"], "needs.scope.outputs.scope == 'bench'")
+        self.assertEqual(checks["strategy"]["matrix"]["checks"], [True])
+        self.assertEqual(checks["env"]["BENCH_TESTS"], "${{ needs.scope.outputs.bench_tests }}")
 
     def test_bench_only_invalid_feature_fails_before_the_bench_runner(self) -> None:
         chosen = ci_scope.select("bench", [("M", "bench/harbor/command.py")])
@@ -1907,6 +1866,7 @@ class WorkflowTest(unittest.TestCase):
                 target.write_text((ROOT / relative).read_text(encoding="utf-8"), encoding="utf-8")
             for relative in ("scripts/__init__.py", "scripts/tests/__init__.py"):
                 (root / relative).write_text("", encoding="utf-8")
+            (root / "scripts/tests/test_bench_boundary_discipline.py").write_text("", encoding="utf-8")
             runner = root / "bench/tests/run.py"
             runner.parent.mkdir()
             runner.write_text("from pathlib import Path\nPath('bench-ran').touch()\n", encoding="utf-8")
@@ -1916,9 +1876,10 @@ class WorkflowTest(unittest.TestCase):
             mutated = original.replace("--preview=comment_guard", "--preview=nonexistent_feature")
             self.assertNotEqual(original, mutated)
             command.write_text(mutated, encoding="utf-8")
-            job = "windows-gates" if os.name == "nt" else "gates-linux"
+            job = "bench"
             step = next(s for s in self.jobs[job]["steps"] if step_label(s) == "Bench unit suites")
-            done = subprocess.run(step["run"], cwd=root, shell=True, capture_output=True, text=True)
+            done = subprocess.run(step["run"].replace('"$PYTHON"', f'"{sys.executable}"'), shell=True,
+                                  cwd=root, capture_output=True, text=True)
             self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
             self.assertIn("nonexistent_feature", done.stderr)
             self.assertFalse((root / "bench-ran").exists())
@@ -1983,10 +1944,7 @@ class WorkflowTest(unittest.TestCase):
                     # `!= 'false'`, never `== 'true'`: an empty output (the
                     # scope job failed) runs the full step; narrowed bench-only
                     # Bench steps read their own flag the same way.
-                    if label == "Bench unit suites":
-                        self.assertIn("env.BENCH_TESTS != 'false'", condition)
-                    else:
-                        self.assertIn("env.%s != 'false'" % var, condition)
+                    self.assertIn("env.%s != 'false'" % var, condition)
                     self.assertIn("env.FAST_PATH != 'true'", condition)
 
     def test_each_required_check_is_a_result_job_over_its_legs(self) -> None:
@@ -2016,27 +1974,46 @@ class WorkflowTest(unittest.TestCase):
             ("failure", "skipped", False),
             ("skipped", "skipped", False),
         ):
-            needs = {"gates-linux": {"result": legs}, "test-ids": {"result": test_ids}}
+            needs = {"gates-linux": {"result": legs}, "test-ids": {"result": test_ids},
+                     "bench-checks": {"result": "skipped"}, "bench": {"result": "success"},
+                     "release-fast-path": {"result": "success", "outputs": {"fast": "false"}},
+                     "scope": {"result": "success", "outputs": ci_scope.scope_outputs("full", ci_scope.select("full"))}}
             with self.subTest(needs=needs):
-                proc = subprocess.run([*BASH, step["run"]], env=dict(os.environ, NEEDS=json.dumps(needs)),
+                proc = subprocess.run([*BASH, step["run"]], env=dict(os.environ, NEEDS=json.dumps(needs), VERDICT=step["env"]["VERDICT"]),
                                       capture_output=True, text=True)
                 self.assertEqual(proc.returncode == 0, passes, proc.stdout + proc.stderr)
+
+    @unittest.skipIf(os.name == "nt", "bash and jq")
+    def test_bench_result_requires_explicit_scope_and_selected_workers(self) -> None:
+        step = self.jobs["gates-linux-result"]["steps"][0]
+        outputs = ci_scope.scope_outputs("bench", ci_scope.select("bench"))
+        needs = {"bench": {"result": "success"}, "bench-checks": {"result": "success"},
+                 "scope": {"result": "success", "outputs": outputs},
+                 "release-fast-path": {"result": "success", "outputs": {"fast": "false"}},
+                 "gates-linux": {"result": "skipped"}, "test-ids": {"result": "skipped"}}
+        def passes():
+            env = dict(os.environ, NEEDS=json.dumps(needs), VERDICT=step["env"]["VERDICT"])
+            return subprocess.run([*BASH, step["run"]], env=env, capture_output=True).returncode == 0
+        self.assertTrue(passes())
+        for worker in ("bench", "bench-checks", "scope", "release-fast-path"):
+            for outcome in ("failure", "skipped", "cancelled"):
+                with self.subTest(worker=worker, outcome=outcome), mock.patch.dict(needs[worker], result=outcome):
+                    self.assertFalse(passes())
+        for field in ("scope", "suites", "sdk", "tty", "bench_tests", "bench_smoke"):
+            with self.subTest(field=field), mock.patch.dict(outputs, {field: ""}):
+                self.assertFalse(passes())
 
     @unittest.skipIf(os.name == "nt", "bash and jq")
     def test_a_result_job_passes_only_when_every_leg_succeeded(self) -> None:
         step = self.jobs["tty-linux-result"]["steps"][0]
         self.assertEqual(step["env"]["NEEDS"], "${{ toJSON(needs) }}")
-        cases = (
-            ({"gates-linux": {"result": "success", "outputs": {}}}, True),
-            ({"gates-linux": {"result": "failure", "outputs": {}}}, False),
-            ({"gates-linux": {"result": "cancelled", "outputs": {}}}, False),
-            ({"gates-linux": {"result": "skipped", "outputs": {}}}, False),
-            ({"a": {"result": "success"}, "b": {"result": "failure"}}, False),
-            ({}, False),
-        )
-        for needs, passes in cases:
+        for fast, tty, result in itertools.product(("true", "false", ""), ("true", "false", ""),
+                                                   ("success", "failure", "cancelled", "skipped")):
+            needs = {"release-fast-path": {"result": "success", "outputs": {"fast": fast}},
+                     "scope": {"result": "success", "outputs": {"tty": tty}}, "tty-linux": {"result": result}}
+            passes = bool(fast and tty and result == ("skipped" if fast == "true" or tty == "false" else "success"))
             with self.subTest(needs=needs):
-                proc = subprocess.run([*BASH, step["run"]], env=dict(os.environ, NEEDS=json.dumps(needs)),
+                proc = subprocess.run([*BASH, step["run"]], env=dict(os.environ, NEEDS=json.dumps(needs), VERDICT=step["env"]["VERDICT"]),
                                       capture_output=True, text=True)
                 self.assertEqual(proc.returncode == 0, passes, proc.stdout + proc.stderr)
 
@@ -2148,7 +2125,7 @@ class WorkflowTest(unittest.TestCase):
         # Not a required check today; reporting under its own name on every
         # run keeps it safe to make one.
         spec = self.jobs["sdk-bindings"]
-        self.assertEqual(spec["if"], "${{ !cancelled() }}")
+        self.assertEqual(spec["if"], "${{ !cancelled() && needs.scope.outputs.scope != 'bench' }}")
         self.assertEqual(spec["env"]["SDK"], "${{ needs.scope.outputs.sdk }}")
         for step in spec["steps"]:
             label = step_label(step)
@@ -2165,20 +2142,20 @@ class WorkflowTest(unittest.TestCase):
                      "packages", "package_tests", "test_selection", "script_tests", "complete"):
             self.assertEqual(self.jobs["scope"]["outputs"][name], "${{ steps.decide.outputs.%s }}" % name)
         narrowed = [job for job, spec in self.jobs.items() if "PACKAGE_TESTS" in spec.get("env", {})]
-        self.assertEqual(len(narrowed), 5)
+        self.assertEqual(len(narrowed), 6)
         for job in narrowed:
             with self.subTest(job=job, output="test_selection"):
                 self.assertEqual(self.jobs[job]["env"][ci_scope.TEST_SELECTION_ENV],
                                  "${{ needs.scope.outputs.test_selection }}")
-        for job, names in (("gates-linux", ("units", "integration", "product", "release", "bench_tests", "bench_smoke",
+        for job, names in (("gates-linux", ("units", "integration", "product", "release", "bench_tests",
                                             "package_tests", "script_tests", "complete")),
-                           ("gates-macos", ("units", "integration", "product", "release", "bench_tests", "bench_smoke",
+                           ("gates-macos", ("units", "integration", "product", "release", "bench_tests",
                                             "package_tests", "script_tests", "complete")),
-                           ("gates-macos-vm", ("units", "integration", "product", "release", "bench_tests", "bench_smoke",
+                           ("gates-macos-vm", ("units", "integration", "product", "release", "bench_tests",
                                                "package_tests", "script_tests", "complete")),
-                           ("windows-gates", ("units", "integration", "product", "release", "bench_tests", "bench_smoke",
+                           ("windows-gates", ("units", "integration", "product", "release",
                                               "package_tests")),
-                           ("windows-gates-vm", ("units", "integration", "product", "release", "bench_tests", "bench_smoke",
+                           ("windows-gates-vm", ("units", "integration", "product", "release",
                                                  "package_tests"))):
             for name in names:
                 with self.subTest(job=job, output=name):
@@ -2338,7 +2315,7 @@ class AgentCoreWorkflowTest(unittest.TestCase):
             self.skipTest("PyYAML is not installed")
         workflow = yaml.safe_load(AGENTCORE_WORKFLOW.read_text(encoding="utf-8"))
         self.workflow = workflow
-        self.step = next(s for s in workflow["jobs"]["native-windows-gate"]["steps"] if s.get("id") == "scope")
+        self.step = next(s for s in workflow["jobs"]["scope"]["steps"] if s.get("id") == "scope")
 
     def test_native_gate_pattern_covers_build_files(self) -> None:
         pattern = re.search(r"^\s*pattern='([^']+)'$", self.step["run"], re.MULTILINE)
@@ -2393,7 +2370,7 @@ class AgentCoreWorkflowTest(unittest.TestCase):
     def test_a_merge_group_is_judged_by_its_diff_against_the_group_base(self) -> None:
         proc, calls, output = self.run_step("merge_group", "doc/API.md")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(calls, ["git fetch -q --depth=1 origin " + "m" * 40, "git diff --name-only %s HEAD" % ("m" * 40)])
+        self.assertEqual(calls, ["git fetch -q --depth=1 origin " + "m" * 40, "git diff --no-renames --name-only %s HEAD" % ("m" * 40)])
         self.assertIn("relevant=false", output)
         proc, _, output = self.run_step("merge_group", "packages/agentcore/abi_v1.zig")
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -2429,14 +2406,19 @@ class AgentCoreWorkflowTest(unittest.TestCase):
                 self.assertIn("relevant=true", output)
 
     def test_native_steps_read_relevance(self) -> None:
-        steps = self.workflow["jobs"]["native-windows-gate"]["steps"]
-        for step in steps:
-            if step.get("uses") == CHECKOUT or step.get("id") == "scope":
-                continue
-            if step.get("uses", "").startswith(("actions/cache/restore@", "actions/cache/save@")):
-                self.assertTrue(step.get("if", "").endswith(" && steps.scope.outputs.relevant == 'true'"))  # CacheTest
-            else:
-                self.assertEqual(step.get("if"), "steps.scope.outputs.relevant == 'true'")
+        jobs = self.workflow["jobs"]
+        self.assertEqual(jobs["scope"]["outputs"]["relevant"], "${{ steps.scope.outputs.relevant }}")
+        worker = jobs["native-windows-tests"]
+        self.assertEqual(worker["runs-on"], "windows-latest")
+        self.assertEqual(worker["needs"], "scope")
+        self.assertEqual(worker["if"], "needs.scope.outputs.relevant == 'true'")
+        result = jobs["native-windows-gate"]
+        self.assertEqual(result["if"], "${{ always() }}")
+        self.assertEqual(result["needs"], ["scope", "native-windows-tests"])
+        for relevant, outcome in itertools.product(("true", "false", ""), ("success", "failure", "cancelled", "skipped")):
+            env = dict(os.environ, SCOPE_RESULT="success", RELEVANT=relevant, RESULT=outcome)
+            passed = subprocess.run([*BASH, result["steps"][0]["run"]], env=env).returncode == 0
+            self.assertEqual(passed, (relevant, outcome) in (("true", "success"), ("false", "skipped")))
 
 
 def render_warm_cache(expression: str, ref: str, event: str) -> bool:
@@ -2490,7 +2472,7 @@ class CacheTest(unittest.TestCase):
                         if uses.startswith("mlugg/setup-zig@"):
                             self.assertIs(step["with"]["use-cache"], False)
                         if uses.startswith("actions/cache/save@"):
-                            self.assertTrue(step["if"].startswith("env.WARM_CACHE == 'true' && "), step["if"])
+                            self.assertEqual(step["if"].split(" && ")[0], "env.WARM_CACHE == 'true'")
 
     def test_every_zig_job_restores_exactly_what_main_saves(self) -> None:
         for name, workflow in self.workflows.items():
@@ -2516,9 +2498,14 @@ class CacheTest(unittest.TestCase):
                     # A job sharing the pool job's steps reads neither on the pool host.
                     pool = "env.POOL_JOB != 'true' && " if any(
                         step.get("name") == HOST_CACHE_STEP for step in steps) else ""
-                    self.assertEqual(restore["if"], "env.WARM_CACHE != 'true' && " + pool + zig["if"])
-                    self.assertTrue(save["if"].startswith("env.WARM_CACHE == 'true' && " + pool), save["if"])
-                    self.assertTrue(save["if"].endswith(" && " + zig["if"]), save["if"])
+                    suffix = " && " + pool + zig["if"] if "if" in zig else ""
+                    self.assertEqual(restore["if"], "env.WARM_CACHE != 'true'" + suffix)
+                    self.assertEqual(save["if"].split(" && ")[0], "env.WARM_CACHE == 'true'")
+                    if "if" in zig:
+                        self.assertTrue(save["if"].startswith("env.WARM_CACHE == 'true' && " + pool), save["if"])
+                        self.assertTrue(save["if"].endswith(" && " + zig["if"]), save["if"])
+                    else:
+                        self.assertEqual(save["if"], "env.WARM_CACHE == 'true'")
                     self.assertEqual(steps.index(restore), steps.index(zig) + 1)
                     self.assertEqual(steps.index(save), len(steps) - 1)
 
