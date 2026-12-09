@@ -2664,7 +2664,7 @@ const DATASET_STATUS = { running: '准备中', done: '已完成', failed: '失�
 
 const RUNNERS = { 'harbor-registry': 'Harbor 注册表', 'harbor-local': '本地生成数据集' };
 // The LLM judge that scores a suite/run: model id and how it is reached.
-const judgeText = (j) => '评委 ' + j.model + (j.via === 'metask' ? '（Metask 网关）' : j.via === 'provider' ? '（导入的 Provider）' : j.via === 'host_env' ? '（执行机器环境变量）' : '');
+const judgeText = (j) => '评委 ' + j.model + (j.via === 'metask' ? '（Metask 网关）' : j.via === 'provider' ? '（导入的 Provider）' : j.via === 'host_env' ? '（执行机器环境变量）' : '') + (j.custom_judge ? ' · 自定义评测' : '');
 
 function openRunDialog() {
   if (document.querySelector('.run-dialog[open]')) return;
@@ -3237,6 +3237,36 @@ function runForm(c, refreshForm, dialog, close) {
     }
     return h('div', { class: 'dataset-setup' }, ...rows);
   }
+  function judgeControl(s) {
+    const choices = c.judge_models || [];
+    const cfg = s.judge_config;
+    const current = s.judge?.via === 'metask' ? 'metask/' + s.judge.model : s.judge?.model;
+    const selected = cfg.model ? (current || cfg.model) : '';
+    const missing = current && s.judge?.via !== 'host_env' && !choices.some((m) => m.id === current);
+    const select = h('select', { 'aria-label': s.name + ' 评委模型', disabled: !c.can_run },
+      h('option', { value: '', text: '使用默认设置' }),
+      selected && !choices.some((m) => m.id === selected) ? h('option', { value: selected, disabled: true, text: selected }) : null,
+      choices.map((m) => h('option', { value: m.id, text: m.label })));
+    select.value = selected;
+    const feedback = h('div', { role: 'status', class: 'dataset-meta',
+      text: missing ? '当前模型未在评委目录中列出，请选择可用评委。' : '' });
+    const save = h('button', { type: 'button', class: 'button', disabled: true, onclick: async () => {
+      save.disabled = select.disabled = true;
+      try {
+        await api('/api/judges/config', { suite: s.id, model: select.value || null });
+        await refreshForm();
+      } catch (error) {
+        feedback.textContent = error.message;
+        save.disabled = select.disabled = false;
+      }
+    } }, '保存评委');
+    select.addEventListener('change', () => { save.disabled = select.value === selected; });
+    return h('div', { class: 'dataset-setup' },
+      h('div', { class: 'dataset-row' }, h('label', {}, '评委模型 ', select), save),
+      h('div', { class: 'dataset-meta', text: s.judge ? judgeText(s.judge) : '尚未配置评委' }),
+      cfg.published_model ? h('div', { class: 'dataset-meta', text: '官方评委为 ' + cfg.published_model + '。选择其他模型将记为自定义评测。' }) : null,
+      feedback);
+  }
   function suiteBox(s, entry) {
     const seen = new Set(setupReasons());
     const reasons = [];
@@ -3250,6 +3280,7 @@ function runForm(c, refreshForm, dialog, close) {
     const head = h('div', { class: 'suite-box-head' }, h('span', { class: 'muted', text: s.description || '' }), remove);
     const box = h('fieldset', {}, h('legend', { text: `${s.name} · ${(c.categories || []).find((x) => x.id === s.category)?.name || ''}` }), head,
       reasons.length ? h('div', { class: 'callout' }, reasons.map((text) => h('p', { text }))) : null);
+    if (s.judge_config) box.append(judgeControl(s));
     const localDataset = s.runner === 'harbor-local' && s.available;
     const datasetReady = (s.task_count !== null && s.task_count !== undefined && s.task_count > 0) || Boolean(entry && Array.isArray(entry.tasks) && entry.tasks.length);
     if (localDataset && !datasetReady) box.append(datasetControl(s, false));

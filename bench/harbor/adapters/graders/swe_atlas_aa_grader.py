@@ -35,8 +35,6 @@ def vote(request):
 
 def grade(spec, model, answer, date, cast=vote):
     cfg = spec["judge"]
-    if model.removeprefix("openai/") != cfg["model_id"].removeprefix("openai/"):
-        raise ValueError("SWE-Atlas-QnA-AA requires the published judge model")
     ballots = {}
     resolved = True
     for rule in spec["rubric"]:
@@ -46,6 +44,8 @@ def grade(spec, model, answer, date, cast=vote):
         request = {"model": model, "max_completion_tokens": cfg["max_completion_tokens"],
                    "reasoning_effort": cfg["reasoning_effort"], "response_format": cfg["response_format"],
                    "messages": [{"role": "system", "content": cfg["system_prompt"]}, {"role": "user", "content": prompt}]}
+        if model.removeprefix("openai/") != cfg["model_id"].removeprefix("openai/"):
+            request.pop("reasoning_effort")
         votes = []
         for _ in range(cfg["votes_per_criterion"]):
             for retry in range(cfg["max_retries"] + 1):
@@ -74,7 +74,8 @@ def main():
             score, ballots = grade(json.loads(Path("/tests/spec.json").read_text()), os.environ["JUDGE_MODEL"], text, date)
     logs = Path("/logs/verifier")
     logs.mkdir(parents=True, exist_ok=True)
-    (logs / "grade.json").write_text(json.dumps({"tracked_files_modified": status == "changed", "rubric_votes": ballots}))
+    (logs / "grade.json").write_text(json.dumps({"judge_model": os.environ["JUDGE_MODEL"],
+                                                "tracked_files_modified": status == "changed", "rubric_votes": ballots}))
     (logs / "reward.txt").write_text(str(score))
 
 
