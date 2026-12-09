@@ -32,8 +32,7 @@ three equal-weight components of a local v2.1 Coding Agent Index.
 FrontierHarness Eval v1.1 (62 tasks) has its own score alongside that index.
 The existing FrontierHarness runner remains available in the catalog.
 
-The run picker also lists the three v2.1 components. FrontierCode-AA 2.0
-requires an authorized Harbor task directory including the graders. The
+The run picker lists the two publicly available v2.1 components. The
 Terminal-Bench 4.1 entry runs 25 engineering tasks against the 4.1.0 registry
 version. For SWE-Atlas-QnA-AA use `metacodes-bench prepare --suite swe-atlas-qna-aa`
 or the picker’s prepare button. The adapter downloads the pinned AA Parquet

@@ -277,9 +277,6 @@ TERMINAL_41_ENGINEERING = (
 )
 
 SUITES: Tuple[Suite, ...] = (
-    Suite("frontiercode-aa-2.0", "long-horizon-coding", "FrontierCode-AA 2.0",
-          "官方 132 道软件工程题，题库及验证器需授权。可指定已授权的 Harbor 任务目录。",
-          HARBOR_LOCAL, adapter="frontiercode_aa", max_tasks=132),
     Suite("terminal-bench-4.1", "long-horizon-coding", "Terminal-Bench 4.1",
           "官方 66 题；此选题集提供其中的 25 道工程、数值和数据处理题，使用 4.1 验证器。",
           HARBOR_REGISTRY, dataset="terminal-bench/terminal-bench@4.1.0", filter_prefix="terminal-bench/",
@@ -715,7 +712,7 @@ def dataset_info(suite: Suite, ctx: Context) -> Optional[dict]:
         "default_path": str(default_dir),
         "configured": bool(configured),
         "custom_path": str(configured) if configured else None,
-        "mode": {"coding-injection": "local", "frontiercode-aa-2.0": "import"}.get(suite.id, "download"),
+        "mode": "local" if suite.id == "coding-injection" else "download",
     }
     if suite.id == "livemath":
         from bench.harbor.adapters import _common as adapter_common
