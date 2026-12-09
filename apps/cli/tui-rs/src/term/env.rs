@@ -119,7 +119,7 @@ impl TerminalEnv {
     }
 
     pub fn mouse_allowed(&self) -> bool {
-        !self.windows && !self.no_mouse && !self.inside_gnu_screen()
+        !self.no_mouse && !self.inside_gnu_screen()
     }
 
     pub fn copies_natively(&self) -> bool {

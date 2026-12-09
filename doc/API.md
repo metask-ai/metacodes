@@ -791,6 +791,15 @@ the mouse is reported, the wheel no longer scrolls the terminal's scrollback
 and the terminal's own selection needs its modifier key (Shift in most
 terminals, Option in iTerm2). Linux needs a terminal that accepts OSC 52.
 Windows keeps the terminal's own selection.
+The default interface (`metacodes-tui`) draws on the alternate screen and
+reports the mouse unless `"mouse"` is `false`, `METACODES_NO_MOUSE` is set
+or it runs inside GNU screen: the wheel scrolls the conversation and a
+left-button drag copies. On Windows it does so through the console input
+mode (`ENABLE_MOUSE_INPUT` on, `ENABLE_QUICK_EDIT_MODE` off while it owns
+the console, the original mode back when it lends the console or ends), and
+a drag also copies to the Windows clipboard; Windows Terminal selects for
+itself with Shift held
+([TERMINAL_SETUP.md](TERMINAL_SETUP.md#the-default-interface)).
 `metacodes mcp add <name> <url> [--type http|sse] [--header <name>=<value>]... [--force] [--no-check]`,
 `metacodes mcp add <name> [--env <name>=<value>]... [--force] [--no-check] -- <command> [<arg>...]`
 and `metacodes mcp add-json <name> '<json>'` write a server into `mcpServers`

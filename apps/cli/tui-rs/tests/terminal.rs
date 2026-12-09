@@ -140,14 +140,26 @@ fn multiplexer_layers_are_told_apart() {
 }
 
 #[test]
-fn mouse_selection_is_off_under_gnu_screen_windows_and_the_env_switch() {
+fn mouse_selection_is_off_under_gnu_screen_and_the_env_switch() {
     assert!(env_of(&[("TERM", "xterm")]).mouse_allowed());
     assert!(!env_of(&[("TERM", "screen")]).mouse_allowed());
     assert!(!env_of(&[("TERM", "xterm"), ("STY", "1.pts")]).mouse_allowed());
     assert!(!env_of(&[("TERM", "xterm"), ("METACODES_NO_MOUSE", "")]).mouse_allowed());
-    let mut windows = env_of(&[("TERM", "xterm")]);
-    windows.windows = true;
-    assert!(!windows.mouse_allowed());
+}
+
+#[test]
+fn the_mouse_is_reported_on_windows_too_unless_the_env_switch_is_set() {
+    let windows = |pairs: &[(&str, &str)]| {
+        let mut env = env_of(pairs);
+        env.windows = true;
+        env
+    };
+    assert!(windows(&[]).mouse_allowed());
+    assert!(windows(&[("TERM", "xterm-256color")]).mouse_allowed());
+    assert!(windows(&[("WT_SESSION", "1")]).mouse_allowed());
+    assert!(!windows(&[("METACODES_NO_MOUSE", "")]).mouse_allowed());
+    assert!(!windows(&[("METACODES_NO_MOUSE", "0")]).mouse_allowed());
+    assert!(!windows(&[("TERM", "screen")]).mouse_allowed());
 }
 
 #[test]

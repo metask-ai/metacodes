@@ -246,6 +246,32 @@ anyway; over SSH OSC 52 is the only way. The prompt says which happened:
 | `Sent to the terminal's clipboard` | OSC 52 was the only way: whether it arrived depends on the terminal |
 | `tmux did not pass it on: set-clipboard on` | inside tmux, whose `set-clipboard` is not `on` (metacodes asks tmux once at start) |
 
+### The default interface
+
+The default interface (`metacodes-tui`) draws on the terminal's alternate
+screen and keeps the conversation itself, so the terminal has no scrollback
+of it. It reports the mouse unless `config.json` says `"mouse": false`,
+`METACODES_NO_MOUSE` is set or it runs inside GNU screen. The wheel scrolls
+the conversation a line per notch, and releasing a left-button drag copies
+the text under it as described above; in a local Windows session the text
+also goes to the Windows clipboard. PageUp and PageDown scroll the
+conversation a screen at a time, with the mouse on or off.
+
+On Windows the console reports the mouse, not escape sequences. While the
+interface owns the console it turns the console's mouse input on
+(`ENABLE_MOUSE_INPUT`) and QuickEdit off (`ENABLE_QUICK_EDIT_MODE`), and it
+puts the input mode back as it was when it lends the console to an editor
+and when it ends, however it ends. Meanwhile:
+
+| Console | Select and paste while metacodes runs |
+| --- | --- |
+| Windows Terminal | hold Shift while dragging to select with the terminal; Ctrl+V or Ctrl+Shift+V pastes |
+| The classic console window (`conhost`) | QuickEdit selection and right-click paste are off: use Edit › Mark and Edit › Paste in the window menu (Alt+Space) |
+
+With `"mouse": false` or `METACODES_NO_MOUSE` the console keeps its input
+mode: the terminal selects and pastes as it does at the shell, and the
+wheel does not scroll the conversation.
+
 ## Multiplexers and remote sessions
 
 ### tmux
