@@ -3625,10 +3625,11 @@ Every persisted Session (`persist_transcript = 1`, whether opened via
 `saved_session_id`, `new_session_id`, a generated id, or
 `session_control->initialize` with `restore_transcript = 1`) holds its
 `<session_dir>/session.lock` handle non-blockingly for the full open-to-close
-lifetime (`session->destroy`). The lock handle is marked close-on-exec /
-non-inheritable so child processes spawned by the host cannot retain
-occupancy, and abnormal process exit releases the lock automatically through
-the operating system. Read-only `transcript` operations (`list_sessions`,
+lifetime (`session->destroy`). On POSIX, the owner explicitly unlocks before closing so a child
+between fork and exec cannot delay normal handoff. After a crash, the OS
+releases the lock when the last descriptor closes (including on exec or exit
+of such a child). On Windows the handle is non-inheritable and the OS
+releases the lock on close or process exit. Read-only `transcript` operations (`list_sessions`,
 `resolve_session_id`, `read_messages`, `export_session`) and `import_session`
 (which copies into a new session id) remain allowed while a session is open.
 

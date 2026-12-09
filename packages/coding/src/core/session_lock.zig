@@ -63,6 +63,7 @@ pub fn describeConflict(buf: []u8, holder: LockHolder) []const u8 {
 
 pub const SessionLock = struct {
     fd: pfs.Fd = pfs.invalid_fd,
+    owner_pid: i32 = 0,
 
     pub fn acquire(session_dir: []const u8) AcquireError!SessionLock {
         return acquireWithHolder(session_dir, null);
@@ -104,23 +105,28 @@ pub const SessionLock = struct {
                 _ = pfs.close(fd);
                 return error.SessionLockFailed;
             };
+            var held = owned(fd);
             const same = namesFile(path.ptr, fd) catch |err| {
-                _ = pfs.close(fd);
+                held.release();
                 return err;
             };
             if (!same) {
-                _ = pfs.close(fd);
+                held.release();
                 continue;
             }
-            writeRecord(fd, platform_process.currentPid(), util_time.nowWallNs()) catch {
-                _ = pfs.close(fd);
+            writeRecord(fd, held.owner_pid, util_time.nowWallNs()) catch {
+                held.release();
                 return error.SessionLockFailed;
             };
-            return .{ .fd = fd };
+            return held;
         }
         if (denied) return error.AccessDenied;
         if (holder_out) |out| out.* = .unknown;
         return error.SessionAlreadyOpen;
+    }
+
+    fn owned(fd: pfs.Fd) SessionLock {
+        return .{ .fd = fd, .owner_pid = platform_process.currentPid() };
     }
 
     pub fn isHeld(self: SessionLock) bool {
@@ -129,6 +135,9 @@ pub const SessionLock = struct {
 
     pub fn release(self: *SessionLock) void {
         if (self.fd != pfs.invalid_fd) {
+            if (!is_windows and self.owner_pid == platform_process.currentPid()) {
+                while (std.c.flock(self.fd, std.c.LOCK.UN) != 0 and pfs.lastErrnoIs(.INTR)) {}
+            }
             _ = pfs.close(self.fd);
             self.fd = pfs.invalid_fd;
         }
@@ -136,7 +145,7 @@ pub const SessionLock = struct {
 };
 
 pub const RemovalLock = struct {
-    fd: pfs.Fd = pfs.invalid_fd,
+    lock: SessionLock,
     path: [:0]u8,
     allocator: std.mem.Allocator,
     created: bool,
@@ -166,16 +175,17 @@ pub const RemovalLock = struct {
                     _ = pfs.close(created_fd);
                     return if (err == error.WouldBlock) error.SessionAlreadyOpen else error.SessionLockFailed;
                 };
+                var held = SessionLock.owned(created_fd);
                 const same = namesFile(path.ptr, created_fd) catch |err| {
-                    _ = pfs.close(created_fd);
+                    held.release();
                     return err;
                 };
                 if (!same) {
-                    _ = pfs.close(created_fd);
+                    held.release();
                     continue;
                 }
                 return .{
-                    .fd = created_fd,
+                    .lock = held,
                     .path = path,
                     .allocator = allocator,
                     .created = true,
@@ -212,16 +222,17 @@ pub const RemovalLock = struct {
                 _ = pfs.close(existing_fd);
                 return if (err == error.WouldBlock) error.SessionAlreadyOpen else error.SessionLockFailed;
             };
+            var held = SessionLock.owned(existing_fd);
             const same = namesFile(path.ptr, existing_fd) catch |err| {
-                _ = pfs.close(existing_fd);
+                held.release();
                 return err;
             };
             if (!same) {
-                _ = pfs.close(existing_fd);
+                held.release();
                 continue;
             }
             return .{
-                .fd = existing_fd,
+                .lock = held,
                 .path = path,
                 .allocator = allocator,
                 .created = false,
@@ -232,10 +243,7 @@ pub const RemovalLock = struct {
     }
 
     pub fn giveUp(self: *RemovalLock) void {
-        if (self.fd != pfs.invalid_fd) {
-            _ = pfs.close(self.fd);
-            self.fd = pfs.invalid_fd;
-        }
+        self.lock.release();
     }
 
     pub fn disown(self: *RemovalLock) void {
@@ -249,7 +257,7 @@ pub const RemovalLock = struct {
                 self.giveUp();
                 pfs.unlinkPath(self.path.ptr) catch {};
             } else {
-                if (self.fd != pfs.invalid_fd and (namesFile(self.path.ptr, self.fd) catch false)) {
+                if (self.lock.isHeld() and self.lock.owner_pid == platform_process.currentPid() and (namesFile(self.path.ptr, self.lock.fd) catch false)) {
                     pfs.unlinkPath(self.path.ptr) catch {};
                 }
                 self.giveUp();

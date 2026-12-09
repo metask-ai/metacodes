@@ -4541,12 +4541,13 @@ metacodes-core.session_lock.LockHolder.process: struct { pid: i64, acquired_wall
 metacodes-core.session_lock.describeConflict: fn describeConflict(buf: []u8, holder: LockHolder) []const u8
 metacodes-core.session_lock.SessionLock: struct
 metacodes-core.session_lock.SessionLock.fd: pfs.Fd = pfs.invalid_fd
+metacodes-core.session_lock.SessionLock.owner_pid: i32 = 0
 metacodes-core.session_lock.SessionLock.acquire: fn acquire(session_dir: []const u8) AcquireError!SessionLock
 metacodes-core.session_lock.SessionLock.acquireWithHolder: fn acquireWithHolder(session_dir: []const u8, holder_out: ?*LockHolder) AcquireError!SessionLock
 metacodes-core.session_lock.SessionLock.isHeld: fn isHeld(self: SessionLock) bool
 metacodes-core.session_lock.SessionLock.release: fn release(self: *SessionLock) void
 metacodes-core.session_lock.RemovalLock: struct
-metacodes-core.session_lock.RemovalLock.fd: pfs.Fd = pfs.invalid_fd
+metacodes-core.session_lock.RemovalLock.lock: SessionLock
 metacodes-core.session_lock.RemovalLock.path: [:0]u8
 metacodes-core.session_lock.RemovalLock.allocator: std.mem.Allocator
 metacodes-core.session_lock.RemovalLock.created: bool

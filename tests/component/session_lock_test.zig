@@ -174,3 +174,37 @@ test "L2 SessionLock fd is not inherited by child processes across release" {
     defer reacquired.release();
     try std.testing.expect(reacquired.isHeld());
 }
+
+test "L2 a session can reopen while a forked child still holds the pre-exec descriptor" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try subdir(&tmp, "session", &dir_buf);
+    var writer = try cc.session_lock.SessionLock.acquire(dir);
+    defer writer.release();
+    var gate: [2]c_int = undefined;
+    if (std.c.pipe(&gate) != 0) return error.PipeFailed;
+    defer _ = pfs.close(gate[0]);
+
+    const pid = std.c.fork();
+    if (pid == 0) {
+        _ = pfs.close(gate[1]);
+        var byte: [1]u8 = undefined;
+        while (pfs.read(gate[0], &byte) < 0 and pfs.lastErrnoIs(.INTR)) {}
+        std.c._exit(0);
+    }
+    defer {
+        _ = pfs.close(gate[1]);
+        if (pid > 0) {
+            var status: c_int = 0;
+            while (std.c.waitpid(pid, &status, 0) < 0 and pfs.lastErrnoIs(.INTR)) {}
+        }
+    }
+    if (pid < 0) return error.ForkFailed;
+
+    try std.testing.expectError(error.SessionAlreadyOpen, cc.session_lock.SessionLock.acquire(dir));
+    writer.release();
+    var reopened = try cc.session_lock.SessionLock.acquire(dir);
+    defer reopened.release();
+}
