@@ -134,6 +134,9 @@ BUILD_DOMAINS = {
     "build/docs.zig": ("checks", "units"),
     "build/eval.zig": ("checks", "product"),
     "build/release.zig": ("checks", "units", "release"),
+    "build/spawn_serial.zig": ("checks", "units", "integration", "product", "release", "sdk", "tty"),
+    "build/spawn_serial_child.zig": ("checks", "units"),
+    "build/spawn_serial_test.zig": ("checks", "units"),
 }
 GATE_JOBS = ("gates-linux", "gates-macos", "gates-macos-vm", "windows-gates", "windows-gates-vm")
 TEST_ID_JOB = "gates-linux"

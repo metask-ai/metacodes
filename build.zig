@@ -6,6 +6,7 @@ pub const manifest = @import("build.zig.zon");
 const agentcore = @import("build/agentcore.zig");
 const release = @import("build/release.zig");
 const docs = @import("build/docs.zig");
+const spawn_serial = @import("build/spawn_serial.zig");
 pub const checks = @import("build/checks.zig");
 pub const eval = @import("build/eval.zig");
 
@@ -1278,6 +1279,7 @@ fn addAggregateSuiteRun(
 }
 
 pub fn build(b: *std.Build) void {
+    b.graph.io = spawn_serial.serialized(b.graph.io);
     validateAggregateTestInventory(b);
     // The System-One advisor is on only where a service is named (#474: the CLI
     // no longer takes a built-in one), and a developer's shell may name one.

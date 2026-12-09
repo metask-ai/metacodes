@@ -1,5 +1,6 @@
 const std = @import("std");
 const root = @import("../build.zig");
+const spawn_serial = @import("spawn_serial.zig");
 
 const addRecordedTest = root.addRecordedTest;
 const addTestRunArtifact = root.addTestRunArtifact;
@@ -181,6 +182,44 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
             "zig:skips\tscripts.test_id_fixture\tskip\t1\n",
     );
     units_test_step.dependOn(&test_id_fixture_check.step);
+    const test_id_fixture_trace = test_id_fixture_run.addPrefixedOutputDirectoryArg("--trace-dir=", "trace");
+    const test_id_fixture_trace_check = b.addCheckFile(test_id_fixture_trace.path(b, "test-id-fixture.log"), .{
+        .expected_matches = &.{
+            "server starting\t\nwaiting for command\t\nsending metadata\t\n",
+            "sending test_started\ttest_id_fixture.test.passes\nstarted\ttest_id_fixture.test.passes\npass\ttest_id_fixture.test.passes\nwaiting for command\t\n",
+            "skip\ttest_id_fixture.test.skips\n",
+            "exit requested\t\nexiting\t\n",
+        },
+    });
+    units_test_step.dependOn(&test_id_fixture_trace_check.step);
+    const spawn_serial_child = b.addExecutable(.{
+        .name = "spawn-serial-child",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("build/spawn_serial_child.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    const spawn_serial_fixture = b.addOptions();
+    spawn_serial_fixture.addOptionPath("child", spawn_serial_child.getEmittedBin());
+    const spawn_serial_mod = b.createModule(.{
+        .root_source_file = b.path("build/spawn_serial_test.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    spawn_serial_mod.addOptions("spawn_serial_fixture", spawn_serial_fixture);
+    const spawn_serial_unit = addRecordedTest(b, .{ .name = "spawn-serial-unit", .root_module = spawn_serial_mod });
+    const spawn_serial_wired = b.allocator.create(std.Build.Step) catch @panic("OOM");
+    spawn_serial_wired.* = .init(.{
+        .id = .custom,
+        .name = "check that the build serializes its child process spawns",
+        .owner = b,
+        .makeFn = checkSpawnsSerialized,
+    });
+    const spawn_serial_step = b.step("test:spawn-serial", "Test that no child process of the build inherits another one's pipe");
+    spawn_serial_step.dependOn(&addTestRunArtifact(b, spawn_serial_unit).step);
+    spawn_serial_step.dependOn(spawn_serial_wired);
+    units_test_step.dependOn(spawn_serial_step);
     const test_ids_check_cmd = b.addSystemCommand(&.{
         if (@import("builtin").os.tag == .windows) "python" else "python3",
         "scripts/test_ids.py",
@@ -196,6 +235,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     const test_ids_test_step = b.step("test:test-ids", "Test the executed-test ID lists and their base comparison");
     test_ids_test_step.dependOn(&test_ids_test_cmd.step);
     test_ids_test_step.dependOn(&test_id_fixture_check.step);
+    test_ids_test_step.dependOn(&test_id_fixture_trace_check.step);
     units_test_step.dependOn(&test_ids_test_cmd.step);
     const ci_evidence_test_cmd = b.addSystemCommand(&.{
         if (@import("builtin").os.tag == .windows) "python" else "python3",
@@ -257,4 +297,11 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .model_name_test_cmd = model_name_test_cmd,
         .test_ids_check_cmd = test_ids_check_cmd,
     };
+}
+
+fn checkSpawnsSerialized(step: *std.Build.Step, options: std.Build.Step.MakeOptions) anyerror!void {
+    _ = options;
+    if (!spawn_serial.isSerialized(step.owner.graph.io)) {
+        return step.fail("b.graph.io spawns child processes without build/spawn_serial.zig", .{});
+    }
 }

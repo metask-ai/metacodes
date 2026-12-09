@@ -161,6 +161,8 @@ class CatalogTest(unittest.TestCase):
             ],
         )
         expected = {
+            "terminal-bench-4.1": "长程编码与终端工程",
+            "swe-atlas-qna-aa": "长程编码与终端工程",
             "frontier-harness-eval-1.1": "长程编码与终端工程",
             "terminal-bench-2.1": "长程编码与终端工程",
             "terminal-bench-2.0": "长程编码与终端工程",
@@ -256,7 +258,8 @@ class CatalogTest(unittest.TestCase):
     def test_every_adapter_suite_maps_to_its_module(self):
         harbor_local = [s for s in suites.ALL if s.runner == suites.HARBOR_LOCAL]
         self.assertEqual({s.id for s in harbor_local},
-                         set(ADAPTER_IDS) | {"gaia2-cli"} | {s.id for s in suites.WORKBUDDY_SUITES})
+                         set(ADAPTER_IDS) | {"gaia2-cli", "swe-atlas-qna-aa"} |
+                         {s.id for s in suites.WORKBUDDY_SUITES})
         for suite in harbor_local:
             module = suites.adapter_module(suite)
             self.assertIsNotNone(module, suite.id)
