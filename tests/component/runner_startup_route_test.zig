@@ -669,6 +669,22 @@ test "runner start #1276: --provider metask with a key on a gateway and no model
     try expectListingThenTurn(out, gateway, LISTING_KEY, "glm-5");
 }
 
+test "runner start #1276: a Metask session started with --provider metask --base-url lists that address, not the session's gateway, and runs there" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var stored = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, ANTHROPIC_SSE }, 0);
+    defer stored.stop();
+    var named = try harness.MockServer.startCassette(&.{ KEPT_MODELS, ANTHROPIC_SSE }, 0);
+    defer named.stop();
+    try case.storeSession(try originOf(a, stored));
+
+    const out = try case.runProbing(&.{}, &.{ "--provider", "metask", "--base-url", try originOf(a, named), "-p", "hi" });
+    try expectListingThenTurn(out, named, SESSION_TOKEN, "glm-kept");
+    try testing.expectEqual(@as(usize, 0), stored.requestCount());
+}
+
 test "runner start #1276: a Metask session whose gateway does not list uses the list kept on this machine, and METACODES_NO_PROBE uses it without asking" {
     var case: Case = undefined;
     try case.init();

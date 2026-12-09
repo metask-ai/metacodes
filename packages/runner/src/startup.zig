@@ -1437,9 +1437,11 @@ fn listMetaskAtStart(
     const route: metask_listing.Route, const gateway: []const u8, const wires: provider_host.Host.MetaskWires = if (config.metask_oauth_selected) session_route: {
         const tokens = (session orelse return .{ .handed = .{ .failed = "the Metask session holds no token" } }).tokens orelse
             return .{ .handed = .{ .failed = "the Metask session holds no token" } };
-        const stored = (metask_oauth.modelGateway(tokens.gateway_url) catch null) orelse
-            return .{ .handed = .{ .failed = "the Metask session names no model gateway" } };
-        const gateway = allocator.dupe(u8, stored) catch return .{ .handed = .{ .failed = "out of memory" } };
+        const requested = if (config.base_url) |base_url|
+            metask_listing.requestGateway(&messages_buffer, base_url) orelse return .{ .handed = .{ .failed = "the Metask address is not valid" } }
+        else
+            (metask_oauth.modelGateway(tokens.gateway_url) catch null) orelse return .{ .handed = .{ .failed = "the Metask session names no model gateway" } };
+        const gateway = allocator.dupe(u8, requested) catch return .{ .handed = .{ .failed = "out of memory" } };
         break :session_route .{ .{ .session = .{ .gateway = gateway, .bearer = secret } }, gateway, .messages_and_chat };
     } else key_route: {
         const messages_url = metask_listing.keyMessagesUrl(&messages_buffer, config.base_url) catch

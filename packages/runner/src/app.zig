@@ -1161,7 +1161,9 @@ pub const App = struct {
         errdefer app.metask_session_list.deinit(allocator);
         if (config.metask_oauth_selected) if (config.provider_profile) |profile_name| if (std.ascii.eqlIgnoreCase(profile_name, "metask")) metask_catalog: {
             if (app.oauth_session) |*session| if (session.tokens) |tokens| {
-                const gateway = (metask_oauth_mod.modelGateway(tokens.gateway_url) catch null) orelse {
+                var gateway_buffer: [1024]u8 = undefined;
+                const requested = if (config.base_url) |base_url| metask_listing_mod.requestGateway(&gateway_buffer, base_url) else (metask_oauth_mod.modelGateway(tokens.gateway_url) catch null);
+                const gateway = requested orelse {
                     @import("metacodes-internal").util.log.warn("catalog", "Metask gateway origin unavailable; keeping the compiled route", .{});
                     break :metask_catalog;
                 };

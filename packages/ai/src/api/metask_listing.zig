@@ -30,6 +30,14 @@ pub fn gatewayOrigin(messages_url: []const u8) ?[]const u8 {
     return messages_url[0 .. messages_url.len - MESSAGES_PATH.len];
 }
 
+pub fn requestGateway(buffer: []u8, base_url: []const u8) ?[]const u8 {
+    var base = std.mem.trimEnd(u8, base_url, "/");
+    for ([_][]const u8{ MESSAGES_PATH, "/v1/chat/completions" }) |path| {
+        if (std.mem.endsWith(u8, base, path)) base = base[0 .. base.len - path.len];
+    }
+    return gatewayOrigin(keyMessagesUrl(buffer, base) catch return null);
+}
+
 pub fn keyMessagesUrl(buffer: []u8, base_url: ?[]const u8) profile_mod.EndpointError![]const u8 {
     return metask_profile.PROFILE.channels[0].endpointFor(metask_profile.PROFILE.endpoint_policy, .anthropic_messages, base_url, buffer);
 }
@@ -108,6 +116,13 @@ const LIST =
 fn tmpRoot(tmp: *testing.TmpDir, buf: []u8) ![]const u8 {
     const n = try tmp.dir.realPath(testing.io, buf);
     return buf[0..n];
+}
+
+test "requestGateway is the origin of a Messages endpoint, a chat endpoint or a bare origin" {
+    var buffer: [256]u8 = undefined;
+    for ([_][]const u8{ "http://127.0.0.1:9000", "http://127.0.0.1:9000/", "http://127.0.0.1:9000/v1/messages", "http://127.0.0.1:9000/v1/chat/completions" }) |base_url| {
+        try std.testing.expectEqualStrings("http://127.0.0.1:9000", requestGateway(&buffer, base_url).?);
+    }
 }
 
 test "the kept Metask sign-in list answers whatever its age, and only for its own gateway" {
