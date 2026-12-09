@@ -10,47 +10,36 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
-### Changed
-
-- **AgentCore C ABI v1 moves to revision 32.** Revision 31 shipped in
-  AgentCore 0.21.0 and 0.21.1; the changes below that touch the binary ABI
-  take the next revision instead of changing a released one. A Host rebuilds
-  against one revision-32 bundle ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
-- **AgentCore restores a checkpoint with its run controls** (#1240).
-  `SessionRestoreConfigV1.run_control_flags` chooses a restored Session's
-  `RUN_CONTROL_*` bits, and a recording restore no longer overwrites a saved
-  transcript that has moved past the checkpoint: it appends only the records
-  the transcript lacks, or refuses with `CHECKPOINT_SUPERSEDED` (35).
-- **AgentCore can stop a running `run_shell`** (#1243). A `run_shell` request
-  that carries `operation_id` is stopped from another thread by the new
-  extension-profile Session slot `abort_shell`, and its result then carries
-  `"interrupted":true`. The CLI and TUI hosts start using it in their own
-  change.
-- **An AgentCore Host can state each model's window and output limit**
-  (#1300). `ModelCapabilityV1.profile` points at a `ModelProfileV1` with
-  `max_input_tokens` and `max_tokens`, with the layout of the `zogien/agent`
-  fork that MetaWork uses. A declaration outranks `models.toml`, the
-  provider's listing and the route's default, and yields only to the run
-  policy's `max_tokens`; it drives the local window check, compaction and
-  the tool-result budget for the Session, `set_model`, `set_route`, sub-agents
-  and a restore.
-
 ### Fixed
 
-- A start that uses the Metask sign-in or names Metask (`--provider metask`,
-  `METACODES_PROVIDER=metask`, `.env`) and chooses no model now starts on the
-  first model the Metask gateway lists, instead of a built-in Claude model the
-  gateway may not serve. The list is read when the start begins, within 5
-  seconds, and a copy is kept on this machine for when the gateway does not
-  answer; with neither, the terminal UI opens without a model (`/model`
-  chooses one) and `-p`, `serve` and `--web` stop with exit 2. Pass `--model`
-  to choose one. `metacodes logout` and `/logout` delete the kept copy. A
-  Metask key used without naming Metask (`--api-key`, or `METASK_API_KEY`
-  alone) still starts on the default model, and naming the `anthropic` alias
-  instead (`--provider anthropic`, `METACODES_PROVIDER=anthropic`) is not
-  affected: with no model it starts on `claude-opus-4-6` and reads no model
-  list. AgentCore's `list_offers` takes the same `metask` listing and marks
-  each offer `start_candidate` (#1276).
+- tui-rs: on Windows, keys that were already waiting in the console when
+  `metacodes` started no longer end the startup splash on its first frame.
+  On unix the startup probe reads them before the splash and the composer
+  gets them as startup text; on Windows nothing read them, so the first one
+  skipped the animation straight to the final Metask Lab wordmark. They are
+  now read before the splash and reach the composer first, in the order
+  they were typed; a key pressed while the splash plays still skips it.
+  With `METACODES_TUI_DEBUG_CONSOLE` set, the log records how the splash
+  ended (`splash outcome=completed|skipped_by_key|stopped|resized` with the
+  frame count, the time, the number of keys already queued and the key that
+  skipped it) or why it did not play (`splash skipped reason=...`) (#1277).
+- **AgentCore and `--state-dir` take a Windows verbatim path under its plain
+  spelling.** A Host could pass `\\?\C:\work` or
+  `\\?\UNC\srv\share\work`, as `realpath` and
+  `GetFinalPathNameByHandleW` produce, and AgentCore kept it, appended
+  children with `/` and failed later with `MkdirFailed` (#1272). Every
+  host-supplied path of the AgentCore ABI (`RuntimeSettingsV1.state_dir`,
+  `log_file`, `kg_service_executable`, plugin and Skill roots, the workspace
+  roots of Session creation, restore and the Skill catalog, and the path
+  members of the JSON control requests) and the state root resolved from
+  `--state-dir`, `METACODES_HOME` or the install manifest now use `C:\work`
+  or `\\srv\share\work`. A verbatim path with no equivalent plain
+  spelling is refused, naming the field: a volume GUID or other device path,
+  a missing root, server or share, an empty, `.`, `..`, dot- or
+  space-terminated or `/`-carrying component, a DOS device name such as
+  `CON` or `COM1.txt`, or a plain spelling longer than `MAX_PATH`. The CLI
+  reports such a root as `StateRootVerbatimUnsupported` (#1273,
+  [doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md#host-paths-in-windows-verbatim-form)).
 
 ## 0.18.0 — 2026-12-08
 
