@@ -1067,6 +1067,14 @@ const AbiSession = struct {
     last_transcript_outcome: session_authority.TranscriptPersistOutcome = .none,
     teamwork: teamwork_session.State = .{},
     checkpoint_generation: u64 = 0,
+    incremental_checkpoint: ?struct {
+        digest: [32]u8,
+        messages: session_checkpoint.MessagePrefix,
+        shrink_epoch: u64,
+        boundary: usize,
+        inactive_bytes: u64,
+        limits: session_checkpoint.Limits,
+    } = null,
     policy_generation: u64 = 1,
     policy_fingerprint: session_permission.PolicyFingerprint = [_]u8{0} ** 32,
     catalog_generation: u64 = 0,
@@ -3134,7 +3142,7 @@ const AbiSession = struct {
         limits: session_checkpoint.Limits,
         sink: session_checkpoint.Sink,
     ) !session_checkpoint.ExportReport {
-        return self.exportCheckpointWithMode(limits, sink, .projected);
+        return self.exportCheckpointWithMode(limits, sink, .projected, null);
     }
 
     fn exportCheckpointWithMode(
@@ -3142,6 +3150,7 @@ const AbiSession = struct {
         limits: session_checkpoint.Limits,
         sink: session_checkpoint.Sink,
         conversation_mode: session_checkpoint.ConversationMode,
+        increment: ?IncrementRequest,
     ) !session_checkpoint.ExportReport {
         if (self.facade_poisoned.load(.acquire))
             return error.InvalidSessionState;
@@ -3210,6 +3219,40 @@ const AbiSession = struct {
             .goal = goal_section,
             .conversation_mode = conversation_mode,
         };
+        if (increment) |request| {
+            const conversation = snapshot.conversation;
+            if (conversation.compact_summary != null and conversation.activeMessages().len >= bounded_limits.max_messages)
+                return error.ResourceLimit;
+            const previous = if (self.incremental_checkpoint) |saved| use: {
+                const parent = request.parent orelse break :use null;
+                if (!std.mem.eql(u8, parent, &saved.digest) or
+                    saved.shrink_epoch != conversation.shrink_epoch or saved.boundary != conversation.compact_boundary or
+                    !std.meta.eql(saved.limits, bounded_limits)) break :use null;
+                break :use saved;
+            } else null;
+            const prefix: session_checkpoint.MessagePrefix = if (previous) |saved| saved.messages else .{};
+            const inactive_bytes = if (previous) |saved| saved.inactive_bytes else inactive: {
+                if (conversation.compact_boundary == 0) break :inactive 0;
+                var projected = snapshot;
+                projected.conversation_mode = .projected;
+                const active = try session_checkpoint.measureSnapshot(projected, bounded_limits);
+                const full = try session_checkpoint.measureSnapshot(snapshot, bounded_limits);
+                break :inactive full.message_bytes - active.message_bytes;
+            };
+            const result = try session_checkpoint.exportIncrement(snapshot, bounded_limits, sink, request.messages, prefix);
+            self.incremental_checkpoint = .{
+                .digest = result.report.digest,
+                .messages = result.messages,
+                .shrink_epoch = conversation.shrink_epoch,
+                .boundary = conversation.compact_boundary,
+                .inactive_bytes = inactive_bytes,
+                .limits = bounded_limits,
+            };
+            request.reused.* = prefix.bytes;
+            self.commitCheckpointGeneration(next_generation);
+            self.budget_state.commitVerifiedUsage(result.report.total_bytes - inactive_bytes);
+            return result.report;
+        }
         var canonical = snapshot;
         canonical.conversation_mode = .projected;
         const canonical_usage = if (conversation_mode == .full) try session_checkpoint.measureSnapshot(canonical, bounded_limits) else null;
@@ -7286,7 +7329,7 @@ const SessionBuildConfig = struct {
     workspace_scope_id: [64]u8,
     repository_scope_id: ?[64]u8 = null,
     skill_binding: ?SkillBinding,
-    restored: ?*const session_checkpoint.Decoded = null,
+    restored: ?*session_checkpoint.Decoded = null,
     skill_summary: session_authority.AuthoritySummary = .{},
     permission_reconciliation: ?*session_permission.Reconciliation = null,
     mcp_selectors: []const mcp_session.Selector = &.{},
@@ -7694,7 +7737,8 @@ fn buildAbiSession(
             .session_id = decoded.descriptor.session_id,
             .last_run_id = decoded.descriptor.last_run_id,
             .last_compact_id = decoded.descriptor.last_compact_id,
-            .conversation = @constCast(&decoded.conversation),
+            .conversation = &decoded.conversation,
+            .take_conversation = true,
             .goal = if (restored_goal) |*goal| goal else null,
         })
     else if (saved_id) |id|
@@ -8067,6 +8111,14 @@ fn restoreCheckpoint(
         .transcript = config.transcript,
         .initial_goal = config.initial_goal,
     });
+    if (decoded.saved) |saved| self.incremental_checkpoint = .{
+        .digest = saved.digest,
+        .messages = saved.messages,
+        .inactive_bytes = saved.inactive_bytes,
+        .limits = limits,
+        .shrink_epoch = self.core_session.conversation.shrink_epoch,
+        .boundary = self.core_session.conversation.compact_boundary,
+    };
     keep_binding = true;
     return .{
         .session = self,
@@ -10028,14 +10080,32 @@ fn sessionExportCheckpoint(
     out_result: ?*wire.CheckpointExportResultV1,
     out_error: ?*wire.OwnedBytesV1,
 ) callconv(.c) u32 {
-    return sessionExportWithMode(handle, config_ptr, out_result, out_error, .projected);
+    return sessionExportWithMode(handle, config_ptr, out_result, out_error, .projected, null);
 }
 
 fn sessionExportState(handle: ?*wire.SessionHandle, config_ptr: ?*const wire.CheckpointExportConfigV1, out_result: ?*wire.CheckpointExportResultV1, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
-    return sessionExportWithMode(handle, config_ptr, out_result, out_error, .full);
+    return sessionExportWithMode(handle, config_ptr, out_result, out_error, .full, null);
 }
 
-fn sessionExportWithMode(handle: ?*wire.SessionHandle, config_ptr: ?*const wire.CheckpointExportConfigV1, out_result: ?*wire.CheckpointExportResultV1, out_error: ?*wire.OwnedBytesV1, mode: session_checkpoint.ConversationMode) u32 {
+const IncrementRequest = struct {
+    parent: ?*const [32]u8,
+    messages: session_checkpoint.Sink,
+    reused: *u64,
+};
+
+fn sessionExportIncrement(handle: ?*wire.SessionHandle, config: ?*const wire.CheckpointExportConfigV1, messages: ?*const wire.CheckpointSinkV1, parent: ?*const [32]u8, reused_bytes: ?*u64, result: ?*wire.CheckpointExportResultV1, diagnostic: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    if (result) |out| out.* = std.mem.zeroes(wire.CheckpointExportResultV1);
+    emptyError(diagnostic);
+    const reused = reused_bytes orelse return fail(wire.STATUS_INVALID_ARGUMENT, "missing message offset", diagnostic);
+    reused.* = 0;
+    const descriptor = messages orelse return fail(wire.STATUS_INVALID_ARGUMENT, "missing message sink", diagnostic);
+    if (descriptor.struct_size != @sizeOf(wire.CheckpointSinkV1) or descriptor.reserved0 != 0 or !allZero(descriptor.reserved) or descriptor.write == null)
+        return fail(wire.STATUS_INVALID_ARGUMENT, "invalid message sink", diagnostic);
+    var sink = AbiCheckpointSink{ .descriptor = descriptor.* };
+    return sessionExportWithMode(handle, config, result, diagnostic, .full, .{ .parent = parent, .messages = sink.interface(), .reused = reused });
+}
+
+fn sessionExportWithMode(handle: ?*wire.SessionHandle, config_ptr: ?*const wire.CheckpointExportConfigV1, out_result: ?*wire.CheckpointExportResultV1, out_error: ?*wire.OwnedBytesV1, mode: session_checkpoint.ConversationMode, increment: ?IncrementRequest) u32 {
     if (out_result) |out| out.* = std.mem.zeroes(wire.CheckpointExportResultV1);
     emptyError(out_error);
     const self = sessionFrom(handle orelse
@@ -10057,7 +10127,7 @@ fn sessionExportWithMode(handle: ?*wire.SessionHandle, config_ptr: ?*const wire.
     const limits = parseCheckpointLimits(limits_raw) catch |err|
         return failError(inputErrorStatus(err), err, out_error);
     var sink = AbiCheckpointSink{ .descriptor = sink_raw.* };
-    const report = self.exportCheckpointWithMode(limits, sink.interface(), mode) catch |err|
+    const report = self.exportCheckpointWithMode(limits, sink.interface(), mode, increment) catch |err|
         return failError(switch (err) {
             error.OutOfMemory => wire.STATUS_OUT_OF_MEMORY,
             error.InvalidBudget => wire.STATUS_INVALID_ARGUMENT,
@@ -10070,7 +10140,7 @@ fn sessionExportWithMode(handle: ?*wire.SessionHandle, config_ptr: ?*const wire.
     out.* = .{
         .struct_size = @sizeOf(wire.CheckpointExportResultV1),
         .reserved0 = 0,
-        .checkpoint_generation = self.checkpoint_generation,
+        .checkpoint_generation = report.generation,
         .total_bytes = report.total_bytes,
         .chunk_count = report.chunk_count,
         .digest = report.digest,
@@ -10144,6 +10214,7 @@ const session_control_api_v1 = wire.SessionControlApiV1{
     .append_input = sessionAppendInput,
     .initialize = sessionInitialize,
     .export_state = sessionExportState,
+    .export_increment = sessionExportIncrement,
     .rollback_for_retry = SessionJsonCall(sessionRollbackForRetry).run,
 };
 
@@ -10153,6 +10224,7 @@ const legacy_session_control_api_v1 = blk: {
     value.initialize = null;
     value.export_state = null;
     value.rollback_for_retry = null;
+    value.export_increment = null;
     break :blk value;
 };
 
@@ -11121,7 +11193,7 @@ test "ABI discovery is versioned" {
     try std.testing.expect(api.session_control.?.rewind_to_user_message != null);
     try std.testing.expect(api.session_control.?.set_additional_directories != null);
     try std.testing.expect(api.session_control.?.rollback_for_retry == null);
-    try std.testing.expectEqual(@as(u32, 168), extended.session_control.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 176), extended.session_control.?.struct_size);
     try std.testing.expect(extended.session_control.?.rollback_for_retry != null);
     try std.testing.expect(api.skill != null);
     try std.testing.expect(api.mcp != null);

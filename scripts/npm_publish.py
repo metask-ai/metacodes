@@ -38,8 +38,9 @@ NPM_PLATFORMS: Dict[str, Tuple[str, str]] = {
     "x86_64-linux-gnu": ("linux", "x64"),
     "aarch64-linux-gnu": ("linux", "arm64"),
     "x86_64-windows-gnu": ("win32", "x64"),
+    "x86_64-windows-msvc": ("win32", "x64"),
 }
-TARGETS = ("aarch64-macos", "x86_64-macos", "x86_64-linux-gnu", "aarch64-linux-gnu", "x86_64-windows-gnu")
+POSIX_TARGETS = ("aarch64-macos", "x86_64-macos", "x86_64-linux-gnu", "aarch64-linux-gnu")
 PLAN_FILE = "packages.json"
 
 AGENTCORE_LOADER = """'use strict';
@@ -99,8 +100,8 @@ class Product:
     targets: Tuple[str, ...]
 
 
-AGENTCORE = Product("agentcore", "Embed the metacodes agent runtime (AgentCore C ABI) in Node.js", TARGETS)
-METACODES = Product("metacodes", "metacodes, the coding agent CLI", TARGETS)
+AGENTCORE = Product("agentcore", "Embed the metacodes agent runtime (AgentCore C ABI) in Node.js", POSIX_TARGETS + ("x86_64-windows-msvc",))
+METACODES = Product("metacodes", "metacodes, the coding agent CLI", POSIX_TARGETS + ("x86_64-windows-gnu",))
 PRODUCTS = (AGENTCORE, METACODES)
 
 
@@ -201,7 +202,8 @@ def npm_package_version(coordinate: str) -> str:
 def find_assets(dist: Path, prefix: str, suffixes: Sequence[str], product: Product) -> Dict[str, Tuple[str, Path]]:
     found: Dict[str, Tuple[str, Path]] = {}
     for target in product.targets:
-        pattern = re.compile(rf"^{re.escape(prefix)}(?P<version>[0-9][0-9A-Za-z.+-]*)-{re.escape(target)}(?:{'|'.join(map(re.escape, suffixes))})$")
+        target_pattern = r"x86_64-windows-(?:msvc|gnu)" if target == "x86_64-windows-msvc" else re.escape(target)
+        pattern = re.compile(rf"^{re.escape(prefix)}(?P<version>[0-9][0-9A-Za-z.+-]*)-{target_pattern}(?:{'|'.join(map(re.escape, suffixes))})$")
         matches = [(m.group("version"), path) for path in sorted(dist.iterdir()) for m in [pattern.match(path.name)] if m]
         if not matches:
             raise NpmError(f"no {product.name} asset for {target} in {dist}")
@@ -396,6 +398,7 @@ def publish(directory: Path, dry_run: bool, runner: Runner = run, manual: bool =
 def release_patterns(tag: str) -> List[str]:
     if tag.startswith("agentcore-v"):
         names = [f"metacodes-node-*-{target}.tgz" for target in AGENTCORE.targets]
+        names.append("metacodes-node-*-x86_64-windows-gnu.tgz")
     else:
         names = [f"metacodes-[0-9]*-{target}{'.zip' if target.endswith('windows-gnu') else '.tar.gz'}" for target in METACODES.targets]
     return [pattern for name in names for pattern in (name, name + ".sha256")]
