@@ -270,6 +270,8 @@ def make_handler(workbench: Workbench, public_url=None):
                 self.send_json(workbench.store_status(self.authorized()))
             elif path == "/api/leaderboard":
                 self.send_found(workbench.leaderboard(query.get("suite"), price=query.get("price")), "no published board for this suite")
+            elif path == "/api/leaderboard/artificial-analysis":
+                self.send_json(workbench.artificial_analysis_board())
             elif path == "/api/run":
                 self.send_found(workbench.run(query.get("name"), worker_log=query.get("log") == "1"), "no such run")
             elif path == "/api/jobs":

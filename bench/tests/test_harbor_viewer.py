@@ -8,6 +8,7 @@ jobs directory.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -690,6 +691,37 @@ class ServerTest(unittest.TestCase):
         except urllib.error.HTTPError as error:
             with error:
                 return error.code, error.headers, error.read()
+
+    def test_artificial_analysis_board_imports_complete_official_pages(self):
+        endpoint = "/api/leaderboard/artificial-analysis"
+        source = self.root / "coding-agents.json"
+        first = {"coding_agent_index_version": "2.1", "pagination": {"page": 1, "total_pages": 2}, "data": [{
+            "id": "agent-1", "agent": {"name": "Codex"}, "model_label": "A (Max)",
+            "coding_agent_index": 72, "cost_per_task": 0, "time_per_task_seconds": 100,
+            "total_tokens_per_task": 12000, "safety": {"refusal_rate": 0.02},
+            "evaluations": [{"name": "Evaluation A", "reward_hacking": {"reward_hacking_rate": 0}}],
+            "unprojected": "not returned",
+        }]}
+        second = {**first, "pagination": {"page": 2, "total_pages": 2}, "data": [{
+            "id": "agent-2", "agent": {"name": "Pi"}, "model": {"name": "A (Max)"},
+            "coding_agent_index": None, "total_tokens_per_task": float("inf"),
+        }]}
+        with patch.dict(os.environ, {"METACODES_BENCH_ARTIFICIAL_ANALYSIS_SNAPSHOT": ""}):
+            self.assertEqual(json.loads(self.get(endpoint)[2])["status"], "unconfigured")
+        with patch.dict(os.environ, {"METACODES_BENCH_ARTIFICIAL_ANALYSIS_SNAPSHOT": str(source)}):
+            _write(source, first)
+            self.assertEqual(json.loads(self.get(endpoint)[2])["status"], "invalid")
+            _write(source, [first, second])
+            status, _, body = self.get(endpoint)
+            self.assertEqual(status, 200)
+            imported = json.loads(body)
+            self.assertEqual(imported["version"], "2.1")
+            self.assertEqual(imported["rows"], [
+                {"harness": "Codex", "model": "A (Max)", "index": 72, "cost": 0, "cost_note": "",
+                 "tokens": 12000, "seconds": 100, "refusals": 0.02, "reward_hacking": {"Evaluation A": 0}},
+                {"harness": "Pi", "model": "A (Max)", "index": None, "cost": None, "cost_note": "",
+                 "tokens": None, "seconds": None, "refusals": None, "reward_hacking": {}},
+            ])
 
     def test_public_bind_serves_http_without_reverse_dns(self):
         with patch('socket.getfqdn', side_effect=AssertionError('startup must not depend on reverse DNS')):

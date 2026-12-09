@@ -876,6 +876,7 @@ function route() {
   if (parts[0] === 'profile' && parts[1]) return { view: 'profile', profile: parts[1] };
   if (parts[0] === 'job' && parts[1] && parts[2]) return { view: 'trial', job: parts[1], trial: parts[2] };
   if (parts[0] === 'job' && parts[1]) return { view: 'job', job: parts[1] };
+  if (parts[0] === 'leaderboard' && parts[1] === 'artificial-analysis') return { view: 'artificial-analysis' };
   if (parts[0] === 'leaderboard') return { view: 'leaderboard', suite: parts[1] || null };
   if (parts[0] === 'compare') return { view: 'compare', jobs: (parts[1] || '').split(',').filter(Boolean) };
   if (parts[0] === 'batch' && parts[1]) return { view: 'batch', batch: parts[1] };
@@ -961,6 +962,7 @@ async function render() {
     else if (r.view === 'job') node = await renderJob(r.job);
     else if (r.view === 'trial') node = await renderTrial(r.job, r.trial);
     else if (r.view === 'leaderboard') node = await renderLeaderboard(r.suite);
+    else if (r.view === 'artificial-analysis') node = await renderArtificialAnalysis();
     else if (r.view === 'trace') node = await renderTraceCompare(r);
     else if (r.view === 'batch') node = await renderBatch(r.batch);
     else node = await renderCompare(r.jobs, r.profile);
@@ -5621,6 +5623,81 @@ function boardDetails(key, label, ...content) {
   return h('details', { class: 'board-details', 'data-key': key }, h('summary', { text: label }), content);
 }
 
+function boardSourceNav(current) {
+  const sources = [['bench', '#/leaderboard', 'Bench 对照'], ['aa', '#/leaderboard/artificial-analysis', 'Artificial Analysis']];
+  return h('nav', { class: 'board-source-nav', 'aria-label': '榜单来源' }, sources.map(([key, href, label]) =>
+    h('a', { href, 'aria-current': current === key ? 'page' : null, text: label })));
+}
+
+async function renderArtificialAnalysis() {
+  state.live = false;
+  navCurrent('leaderboard');
+  $('#title').textContent = 'Agent 榜单';
+  const d = await api('/api/leaderboard/artificial-analysis');
+  crumbs([{ text: 'Artificial Analysis' }]);
+  const sourceLink = h('a', { href: d.source, target: '_blank', rel: 'noopener noreferrer', text: '查看来源 ↗' });
+  if (d.status || !d.rows.length) {
+    const message = d.message || (d.status === 'unconfigured'
+      ? '尚未导入官方榜单数据。请使用有权限的 Coding Agents JSON 导出配置 Bench。' : '已导入的榜单暂无结果。');
+    return h('div', {}, boardSourceNav('aa'), panel('Artificial Analysis', null,
+      h('div', { class: 'empty', text: message }), sourceLink));
+  }
+  const formatIndex = (value) => value.toLocaleString('en-US', { maximumFractionDigits: 1 });
+  const metrics = [
+    ['index', '性能', 'Coding Agent Index（0–100）', formatIndex, true],
+    ['tokens', 'Token 用量', '平均 Token / 题', compact, false],
+    ['cost', '成本', '平均美元 / 题', usd, false],
+    ['seconds', '执行时间', '平均执行时间 / 题', dur, false],
+    ['refusals', '安全拒绝', '安全拒绝率', (value) => pct(value, 1), false],
+    ['reward_hacking', '奖励作弊', '奖励作弊率', (value) => pct(value, 1), false],
+    ['harness', 'Harness 对比', '同模型 Coding Agent Index（0–100）', formatIndex, true],
+  ];
+  const models = [...new Set(d.rows.map((row) => row.model))];
+  const evaluations = [...new Set(d.rows.flatMap((row) => Object.keys(row.reward_hacking)))];
+  const model = h('select', { onchange: () => draw() }, models.map((value) => h('option', { value, text: value })));
+  const evaluation = h('select', { onchange: () => draw() }, evaluations.map((value) => h('option', { value, text: value })));
+  const modelPicker = h('label', { class: 'scope' }, '模型', model);
+  const evaluationPicker = h('label', { class: 'scope' }, '基准', evaluation);
+  let active = metrics[0];
+  const buttons = metrics.map((metric) => h('button', { type: 'button',
+    onclick: () => { active = metric; draw(); },
+  }, metric[1]));
+  const title = h('h2', {});
+  const results = h('div', {});
+  function draw() {
+    const [key, , label, format, higher] = active;
+    buttons.forEach((button, i) => button.setAttribute('aria-pressed', String(metrics[i] === active)));
+    modelPicker.hidden = key !== 'harness';
+    evaluationPicker.hidden = key !== 'reward_hacking' || !evaluations.length;
+    title.textContent = label;
+    const valueOf = (row) => key === 'harness' ? row.index
+      : key === 'reward_hacking' ? row.reward_hacking[evaluation.value] : row[key];
+    const rows = d.rows.filter((row) => key !== 'harness' || row.model === model.value)
+      .map((row) => ({ row, value: valueOf(row) })).filter(({ value }) => Number.isFinite(value))
+      .sort((a, b) => higher ? b.value - a.value : a.value - b.value);
+    results.replaceChildren(rows.length ? h('div', { class: 'table-scroll' }, h('table', { class: 'aa-table' },
+      h('thead', {}, h('tr', {}, ['Harness', '模型', label].map((heading, i) =>
+        h('th', { class: i === 2 ? 'num' : null, text: heading })))),
+      h('tbody', {}, rows.map(({ row, value }) => h('tr', {},
+        h('td', { text: row.harness }), h('td', { text: row.model }),
+        h('td', { class: 'num mono', title: key === 'cost' ? row.cost_note : null },
+          higher ? h('div', { class: 'aa-score' },
+            h('span', { class: 'score-bar', 'aria-hidden': 'true' },
+              h('span', { width: value + '%' })), format(value)) : format(value)))))))
+      : h('div', { class: 'empty', text: '来源未提供这项指标。' }));
+  }
+  draw();
+  return h('div', {}, boardSourceNav('aa'),
+    h('section', { class: 'agent-board' },
+      h('div', { class: 'agent-board-head' },
+        h('div', {}, h('h2', { text: 'Artificial Analysis' }),
+          h('small', { class: 'muted', text: `Coding Agent Index v${d.version} · 官方数据快照` })),
+        sourceLink),
+      h('div', { class: 'aa-layout' },
+        h('div', { class: 'aa-metrics', role: 'group', 'aria-label': '对比指标' }, buttons),
+        h('div', { class: 'aa-results' }, title, modelPicker, evaluationPicker, results))));
+}
+
 async function renderLeaderboard(suiteId) {
   state.live = false;
   navCurrent('leaderboard');
@@ -5716,6 +5793,7 @@ async function renderLeaderboard(suiteId) {
       h('strong', { text: '外部公开榜单（次级参考）' }),
       h('span', { class: 'muted', text: '外部榜单口径与模型版本各异，仅作横向参考；以本工作台同模型自跑对照为准' })) : null;
     return [
+      boardSourceNav('bench'),
       topBar,
       selfView,
       matrix ? boardDetails(d.suite + ':pillars', '核心能力矩阵', matrix) : null,
