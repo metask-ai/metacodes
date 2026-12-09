@@ -549,7 +549,7 @@ jobs:
         run: python scripts\verify_install_prefix.py "%RUNNER_TEMP%\release" --release --doctor
       - name: AgentCore gate for the native target
         shell: cmd
-        run: zig build agentcore:gate -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe --test-timeout 5m
+        run: zig build agentcore:gate -Dtarget=x86_64-windows-msvc -Doptimize=ReleaseSafe --test-timeout 5m
       - *check-release-tree
       - name: Archive (CLI unit)
         if: env.RELEASE_PRODUCT != 'agentcore'
@@ -574,7 +574,7 @@ jobs:
       - name: Archive (AgentCore SDK)
         if: env.RELEASE_PRODUCT != 'metacodes'
         shell: cmd
-        run: zig build agentcore:archive -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\sdk" -Dagentcore-archive-dir="%RUNNER_TEMP%\dist"
+        run: zig build agentcore:archive -Dtarget=x86_64-windows-msvc -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\sdk" -Dagentcore-archive-dir="%RUNNER_TEMP%\dist"
       - name: Node-API headers
         if: env.RELEASE_PRODUCT != 'metacodes'
         shell: cmd
@@ -688,10 +688,12 @@ jobs:
           set -euo pipefail
           if [ "$RELEASE_PRODUCT" = agentcore ]; then
             prefix="metask-agentcore-${RELEASE_REF#agentcore-v}"
+            windows_unit=x86_64-windows-msvc.zip
           else
             prefix="metacodes-$RELEASE_REF"
+            windows_unit=x86_64-windows-gnu.zip
           fi
-          for unit in x86_64-linux-gnu.tar.gz aarch64-linux-gnu.tar.gz x86_64-macos.tar.gz aarch64-macos.tar.gz x86_64-windows-gnu.zip; do
+          for unit in x86_64-linux-gnu.tar.gz aarch64-linux-gnu.tar.gz x86_64-macos.tar.gz aarch64-macos.tar.gz "$windows_unit"; do
             archive="$prefix-$unit"
             if [[ ! -f "$RUNNER_TEMP/dist/$archive" ]]; then
               echo "::error::Missing release archive: $archive"

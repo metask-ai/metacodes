@@ -8,14 +8,17 @@
 //!   - `--help` names the `update` command;
 //!   - `install …` runs the real installer (apps/cli/src/app/install.zig) from the unit
 //!     around this executable, without the `doctor --strict` self check, unless
-//!     `METACODES_UPDATE_PROBE_EXIT` asks for a failure exit first;
+//!     `METACODES_UPDATE_PROBE_EXIT` asks for a failure exit first, which it
+//!     reports on stderr;
 //!   - `kgd` stands for this install's TinyKG service: it starts the prefix's
 //!     `vendor/tinykg/tinykgd wait-stdin` on a pipe and waits, and
 //!     `wait-stdin` exits when its stdin closes, as tinykgd does when its
 //!     supervisor goes away;
 //!   - a call as `curl` (its first argument is `-q`) exits with
 //!     `METACODES_UPDATE_PROBE_CURL_EXIT` when that is set;
-//!   - anything else (`kg install`, …) exits 0.
+//!   - `kg install` prints what the real one prints and exits with
+//!     `METACODES_UPDATE_PROBE_KG_EXIT` when that is set;
+//!   - anything else (`kg install` without that variable, …) exits 0.
 //! Every invocation is appended to `METACODES_UPDATE_PROBE_LOG` as one line:
 //! the arguments after argv[0], tab-separated.
 const std = @import("std");
@@ -80,8 +83,18 @@ pub fn main(init: std.process.Init) !u8 {
     if (a.len > 0 and std.mem.eql(u8, a[0], "-q")) {
         if (init.environ_map.get("METACODES_UPDATE_PROBE_CURL_EXIT")) |code| return std.fmt.parseInt(u8, code, 10) catch 1;
     }
+    if (a.len == 2 and std.mem.eql(u8, a[0], "kg") and std.mem.eql(u8, a[1], "install")) {
+        if (init.environ_map.get("METACODES_UPDATE_PROBE_KG_EXIT")) |code| {
+            try writeStdout(init.io, "TinyKG configured.\n  store:   /probe/kg/store\nStart it with: metacodes kgd\n");
+            std.debug.print("kg install diagnostic\n", .{});
+            return std.fmt.parseInt(u8, code, 10) catch 1;
+        }
+    }
     if (a.len == 0 or !std.mem.eql(u8, a[0], "install")) return 0;
-    if (init.environ_map.get("METACODES_UPDATE_PROBE_EXIT")) |code| return std.fmt.parseInt(u8, code, 10) catch 1;
+    if (init.environ_map.get("METACODES_UPDATE_PROBE_EXIT")) |code| {
+        std.debug.print("error: install failed (ProbeExit)\n", .{});
+        return std.fmt.parseInt(u8, code, 10) catch 1;
+    }
 
     var options: install.Options = .{ .prefix = "", .self_check = false };
     var i: usize = 1;
@@ -91,6 +104,8 @@ pub fn main(init: std.process.Init) !u8 {
             options.upgrade = true;
         } else if (std.mem.eql(u8, arg, "--allow-downgrade")) {
             options.allow_downgrade = true;
+        } else if (std.mem.eql(u8, arg, "--verbose")) {
+            options.verbose = true;
         } else if (i + 1 < a.len and std.mem.eql(u8, arg, "--prefix")) {
             i += 1;
             options.prefix = a[i];

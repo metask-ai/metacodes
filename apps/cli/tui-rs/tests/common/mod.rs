@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod runnable;
+
 use std::io::Read;
 use std::io::Write;
 use std::path::Path;
@@ -792,6 +794,7 @@ impl Driver {
                 | Effect::ExternalEdit { .. }
                 | Effect::CopySelection(_)
                 | Effect::CopyText(_)
+                | Effect::PasteClipboard
                 | Effect::OpenUrl(_) => self.terminal.push(effect),
                 Effect::Redraw
                 | Effect::RedrawNow
@@ -800,6 +803,10 @@ impl Driver {
                 | Effect::Panic => {}
             }
         }
+    }
+
+    pub fn notice(&self) -> Option<String> {
+        self.state.above_box_notice().map(|n| n.text.into_owned())
     }
 
     pub fn rows(&self) -> Vec<String> {

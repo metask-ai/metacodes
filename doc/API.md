@@ -244,11 +244,16 @@ authorization page does, ends Metask's browser sign-in and `metacodes mcp
 login` as it ends `login --provider <id>`'s OAuth: each says what the
 server said and stores nothing (#749).
 
-With a session stored, the sign-in replaces it only when asked: at a
-terminal `metacodes login` and `metacodes login --provider metask` say a
-sign-in is stored and change nothing unless given `--reauth`, and `/login`
-and `/login metask` replace it only after *Sign in again* or with `--reauth`
-(#1053); without a terminal the commands behave as before.
+With a session stored, the sign-in replaces it only when asked: `metacodes
+login` and `metacodes login --provider metask` say a sign-in is stored, exit
+0 and change nothing unless given `--reauth`, and `/login` and `/login
+metask` replace it only after *Sign in again* or with `--reauth` (#1053).
+This holds without a terminal too: the stored session is kept even when its
+access token has expired, since the next start renews it with the refresh
+token. With no stored session, or one that does not load, `login --provider
+metask` starts a device sign-in, and a bare `login` without a terminal exits
+1, since it asks for the model at a terminal. A caller that needs a new
+sign-in, as the Bench workbench's 登录 button does, passes `--reauth`.
 Every Metask sign-in that replaces a stored session (this one, `metacodes
 login`, `/login`, `/login metask`) revokes the replaced one at
 `$METASK_SITE_URL/api/oauth/revoke`, as `metacodes logout` revokes the current
@@ -347,7 +352,14 @@ says that OpenRouter's model list is still downloading (how much has come)
 or why it did not come (`Ctrl+R` downloads it again) and the list fills in
 when it comes, and closing without a
 choice prints `kept <model>` (transcript
-viewing moved to `Ctrl+X Ctrl+O`, also `/transcript`); `/providers` lists routes
+viewing moved to `Ctrl+X Ctrl+O`, also `/transcript`); with a Metask sign-in
+stored, `metacodes-tui` lists Metask's models only as the sign-in's gateway
+listed them in this run (at the sign-in, or when the picker asks: the first
+one of a run does, and a later one once the answer is a minute old): until
+the gateway answers the picker says `loading models…`, or lists the other
+providers under a line saying Metask is being asked; a gateway that does not
+answer is said with its reason and `Ctrl+R` asks again; the Metask profile's
+built-in models are listed only when Metask has an API key; `/providers` lists routes
 and takes `refresh`, `enable <id>`, `disable <id>`, `remove <id>`; `/alias`
 names a route (`pin`, `float`, `use`, `remove`); `/models` still selects the
 account key of a key route; `/login` alone runs the Metask browser sign-in
@@ -464,12 +476,14 @@ share one input pipeline (`apps/cli/src/session_intent.zig` + `apps/cli/src/sess
 - **Service verbs** (equivalent across hosts): `/model use <id>`, `/mode
   [name]`, `/effort <level>` (a level the current route declares, or any
   level when the route has no catalog entry), `/compact`, `/add-dir <path>`, `/theme <v>`,
-  `/vim`, `/retry`, `/edit <n> <text>`, `/commit`, `/review`, `/init`, plus
+  `/retry`, `/edit <n> <text>`, `/commit`, `/review`, `/init`, plus
   prompt and `!cmd` submission; `/mode` alone reports the mode in force and
   changes nothing. Web/daemon reach them via `POST /command`
   (queued to the driver thread; result arrives as a `command_result` journal
   event, run-producing commands then execute a normal agent run). Display-only verbs (`/help`,
   `/tools`, …) are terminal-rendered; web/daemon report them as unsupported.
+  There is no vim editing mode: `/vim` is not a verb, so web/daemon answer it
+  as an unsupported command (`CommandUnsupported`) and change nothing.
   `/add-dir` takes an existing directory (a relative path is read from the
   session's working directory) and records its absolute path; a missing path
   or a file is refused with `FileNotFound` or `NotDir`.
@@ -767,30 +781,40 @@ terminal alone or the change failed ([TERMINAL_SETUP.md](TERMINAL_SETUP.md)).
 turning on the Kitty keyboard protocol and xterm modifyOtherKeys in any
 terminal, and from asking the terminal about them at startup
 ([TERMINAL_SETUP.md](TERMINAL_SETUP.md#turning-the-keyboard-protocol-off)).
-The two interactive interfaces start with different mouse defaults, and
-`"mouse"` in `<state root>/config.json` (read at start) changes either one;
-a missing key or a value that is not a boolean keeps the default. The
-default interface (`metacodes-tui`) draws in the terminal's alternate screen
-and, on macOS and Linux, reports the mouse (`ESC[?1002h`, `ESC[?1006h`)
-unless `config.json` says `"mouse": false`: the wheel scrolls its transcript
-and a left-button drag selects text on its screen. The built-in interface
-(`--zig-tui`) leaves the mouse to the terminal unless `config.json` says
-`"mouse": true`; then it reports the mouse while it reads keys, keeps a copy
-of the text it printed and asks the terminal for the cursor position
-(`ESC[6n`) to place it on the screen, so text that other programs printed
-may not match what a drag covered. Either way, releasing the left button
-copies the text under the drag: the interface sends it as OSC 52 and, in a
-local session on macOS, also to `pbcopy`. The prompt then shows `Copied to
-clipboard` when `pbcopy` took it, `Sent to the terminal's clipboard` when
-OSC 52 was the only way, and, inside a tmux whose `set-clipboard` is not
-`on` (asked once at start with `tmux show-options -sv set-clipboard`),
-`tmux did not pass it on: set-clipboard on`. `METACODES_NO_MOUSE` (any
-value) keeps mouse reporting and drag-to-copy off in both interfaces
-whatever `config.json` says, and GNU screen never gets them. While the mouse
-is reported, the wheel no longer scrolls the terminal's scrollback and the
-terminal's own selection needs its modifier key (Shift in most terminals,
-Option in iTerm2). Linux needs a terminal that accepts OSC 52. Windows keeps
-the terminal's own selection in both interfaces.
+The built-in interface (`--zig-tui`) leaves the mouse to the terminal unless
+`<state root>/config.json` says `"mouse": true` (a missing key, `false` or a
+value that is not a boolean leaves it there). With it, on macOS and Linux the
+TUI reports the mouse (`ESC[?1002h`, `ESC[?1006h`) while it reads keys, so
+dragging with the left button copies the text under the drag when the button
+is released: the TUI sends it as OSC 52 and, in a local session on macOS,
+also to `pbcopy`. The prompt then shows, right-aligned above the input box,
+`✓ Copied <n> chars` in the accent color when `pbcopy` took it (in a local
+Windows session `metacodes-tui` shows it whenever it puts the text in the
+Windows clipboard: a mouse drag, or Ctrl+Y on a login link),
+`✓ Sent <n> chars to the terminal's clipboard` when OSC 52 was the only
+way, and, inside a tmux whose `set-clipboard` is not `on` (asked once at
+start with `tmux show-options -sv set-clipboard`), `! tmux did not pass it
+on: set-clipboard on` in the warning color. `<n>` counts characters with
+thousands separators (`1 char`, `2,207 chars`); the monochrome theme writes
+`+` for `✓`. `METACODES_NO_MOUSE` (any value) keeps mouse reporting
+and drag-to-copy off even then, and GNU screen never gets them. The TUI
+keeps a copy of the text it printed and asks the terminal for the cursor
+position (`ESC[6n`) to place it on the screen.
+Text that other programs printed may not match what the drag covered. While
+the mouse is reported, the wheel no longer scrolls the terminal's scrollback
+and the terminal's own selection needs its modifier key (Shift in most
+terminals, Option in iTerm2). Linux needs a terminal that accepts OSC 52.
+On Windows the built-in interface keeps the terminal's own selection.
+The default interface (`metacodes-tui`) draws on the alternate screen and
+reports the mouse unless `"mouse"` is `false`, `METACODES_NO_MOUSE` is set
+or it runs inside GNU screen: the wheel scrolls the conversation and a
+left-button drag copies. On Windows it does so through the console input
+mode (`ENABLE_MOUSE_INPUT` on, `ENABLE_QUICK_EDIT_MODE` off while it owns
+the console, the original mode back when it lends the console or ends), and
+a drag also copies to the Windows clipboard and, in a local session, a
+right-click pastes the Windows clipboard's text into the prompt as one
+paste; Windows Terminal selects for itself with Shift held
+([TERMINAL_SETUP.md](TERMINAL_SETUP.md#the-default-interface)).
 `metacodes mcp add <name> <url> [--type http|sse] [--header <name>=<value>]... [--force] [--no-check]`,
 `metacodes mcp add <name> [--env <name>=<value>]... [--force] [--no-check] -- <command> [<arg>...]`
 and `metacodes mcp add-json <name> '<json>'` write a server into `mcpServers`
@@ -814,9 +838,13 @@ answers the new token with 401 or 403, and a browser that does not come back
 within `METACODES_LOGIN_CALLBACK_TIMEOUT_MS`; nothing is stored then), and 2
 for a usage error
 ([SKILLS_AND_MCP.md](SKILLS_AND_MCP.md#authorization-oauth)).
-The flag surface is fail-closed: an unknown flag or positional argument exits with code
-2 and names the offender — nothing is silently ignored, because evaluation
-harnesses pass treatment configuration through this surface. Headless
+The flag surface is fail-closed: an unknown flag or a positional argument
+exits with code 2 and names the offender, and so do `--model`, `--base-url`,
+`--api-key`, `--settings`, `--allowedTools`/`--allowed-tools`,
+`--disallowedTools`/`--disallowed-tools` and `--add-dir` given without a
+value (`error: missing value for <flag>`). No unknown argument is silently
+ignored, because evaluation harnesses pass treatment configuration through
+this surface. Headless
 automation uses `-p/--print` (or `-` for stdin) with `--json`/`--stream-json`
 NDJSON output; introspection uses `--dump-prompt` and `--dump-plugins`.
 `metacodes-runner` takes the same print-mode options and prints the same
@@ -846,7 +874,7 @@ does not restore feature permission or execute historical graphs; inactive
 host guidance is omitted only from provider projection. C ABI layouts are
 unchanged by these selections and AgentCore Sessions do not implicitly inherit CLI features.
 `metacodes update [--check] [--version X.Y.Z] [--release-base <url>] [--pull]
-[--allow-downgrade] [--no-sdk] [--ignore-running] [--json]` brings the install
+[--allow-downgrade] [--no-sdk] [--ignore-running] [--json] [--verbose]` brings the install
 the executable belongs to up to date from the source its install record names
 (doc/UPDATE_DESIGN.md).
 - **Exit codes:** 0 when it is done or there is nothing to do, 1 when it is
@@ -902,8 +930,25 @@ removable by running uninstall again), and 2 means a usage error.
   built-in interface` and starts the `metacodes` beside it with the same
   arguments and `METACODES_TUI=zig` (and `METACODES_NO_UPDATE_CHECK=1` when
   `metacodes` handed it over, which already offered the update), whose exit
-  code it exits with. A bad value for an argument it takes is refused with
-  exit 2, and so is an unknown argument when no `metacodes` sits beside it.
+  code it exits with. `METACODES_OPENAI_PROTOCOL`, `METACODES_RECORD_DIR`
+  and `METACODES_LONG_HORIZON_ARM`, which only the built-in interface reads,
+  hand the session back the same way when set (even to an empty value), with
+  `note: metacodes-tui does not read <name>; using the built-in interface`.
+  A missing or bad value for an argument it takes is refused with exit 2
+  (`error: missing value for <flag>`), before any hand-back, and so is an
+  unknown argument or one of those variables when no `metacodes` sits beside
+  it. When its input is a pipe, `TERM` is `dumb`, or the full screen cannot
+  start (a Windows console without VT processing, for example),
+  `metacodes-tui` answers permission requests and questions from the file
+  `METACODES_ANSWERS` names,
+  one answer per non-empty line, in order, as the built-in REPL does: an
+  answer that starts with `y` or `a` (either case) allows once and any other
+  denies, writing `[Permission] <tool>: queued answer '<answer>' -> allowed`
+  (or `denied`) to stderr; a question takes an option number, comma-separated
+  numbers for one that allows several, or the line as its answer. Once the
+  answers run out a permission request is denied and a question takes its
+  first option. A file it cannot read is a warning on stderr; without the
+  variable it refuses every request.
 `metacodes --resume <id>` starts the interactive REPL as a stored session of
 the working directory (an id or id prefix, the rule `/resume <id>` uses) with
 its conversation, goal and model route restored, and appends to the same
@@ -1185,13 +1230,16 @@ the real bytes. Because images bypass the byte budgets, the bytes they put
 on the wire are capped separately at `types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST`
 (16 MiB, under every wired provider's inline-image request limit): the
 projection spills the largest images of the current turn beyond the cap into
-artifact envelopes, and before each request the agent loop stubs the oldest
-already-delivered image results until the active history fits
+artifact envelopes, and before each request the agent loop clears the oldest
+already-delivered images — both image tool results and first-class user
+`.image` blocks — until the active history fits
 (`agent_loop.Options.image_request_bytes_cap`, also applied as the
-projection's per-turn image cap). The total counts first-class user images
-too (they are never cleared but consume the allowance) and a fresh tool turn
-is projected against what the cap leaves after such non-trimmable images.
-Only results whose persisted watermark says the picture was received
+projection's per-turn image cap). A cleared user image is replaced in place
+with the deterministic `conversation.USER_IMAGE_CLEARED_STUB` text block so the
+model does not invent what it can no longer see and the removed bytes stop
+counting toward durable session usage. A fresh tool turn is projected against
+what the cap leaves after undelivered (non-trimmable) images.
+Only images whose persisted watermark says the picture was received
 natively are ever trimmed; when the non-trimmable remainder still exceeds
 the cap the agent loop logs it explicitly and lets the provider decide. On Gemini 3, `image/gif`
 results travel as a sibling `inline_data` part rather than inside the
@@ -1285,6 +1333,23 @@ the same reason.
 
 `ReadArtifact` returns bounded byte ranges from a stored result. The model receives the artifact ID and offset.
 
+A read that fails tells the model which of four things happened, and says an
+artifact is not stored only when the store says so:
+
+| What the store found | What the model receives (`error.detail`) |
+|---|---|
+| The ID is not in the store, or the Session has stored nothing yet (no store directory) | `ReadArtifact failed with ArtifactNotFound` |
+| The store could not be read: a directory or entry that denies access, a failed stat, read or seek, an entry that changed during the read | A storage fault naming the cause (`ArtifactOpenFailed`, `ArtifactDirectoryStatFailed`, ...): whether the ID is stored is unknown; retry once, then use the preview in the original result or run the producing tool again |
+| The store failed a safety check: a symlink in the store path or in place of the entry, a store path that is not a directory, group- or world-accessible permissions, a hard-linked entry | A storage fault naming the cause (`ArtifactPathSymlink`, `ArtifactDirectoryUnsafe`, `ArtifactUnsafeFile`): whether the ID is stored is unknown; do not retry, tell the user |
+| The entry is there but its bytes no longer hash to the ID | The stored copy is damaged (`ArtifactHashMismatch`): no bytes are returned; do not retry this ID |
+
+`Grep` with `artifact_id` checks the entry's bytes against the ID before it
+searches them, and reports the same storage faults and the same damaged
+copy; an ID the store does not hold stays
+`artifact '<id>' is not searchable: ArtifactNotFound`.
+`tool_result_artifact.ReadFailure.of` gives the same four classes to Zig
+callers of `readChunk` and `resolveSearchPath`.
+
 `ReadArtifact` remains exempt from result projection, but its recovery cost is
 bounded per turn. Before the batch executes, the agent loop walks the turn's
 tool calls in slot order and charges each `ReadArtifact` call its upper bound,
@@ -1300,6 +1365,40 @@ exceed the turn budget with nothing projection could trim. The decision is made
 in slot order at the upper bound before any thread runs, so which call is
 deferred never depends on scheduling and provider-visible bytes stay a pure
 function of the request.
+
+On Windows, Bash output that is not valid UTF-8 is decoded from the system
+code pages before it is budgeted. Two code pages are tried, in this order:
+the ANSI code page (`GetACP()`), then the OEM code page (`GetOEMCP()`) when it
+differs; UTF-8 (65001) is never one of them. `MultiByteToWideChar` runs with
+`MB_ERR_INVALID_CHARS`, so a code page that meets a byte sequence it does not
+define is skipped. ANSI goes first because a single-byte OEM page such as 437
+or 850 accepts every byte and would leave nothing to fall back to; on Chinese,
+Japanese and Korean Windows both are the same page (936, 932, 949, 950). This
+applies to a completed result's channels, to the `partial_stdout` and
+`partial_stderr` of an auto-backgrounded snapshot, and to each `BashOutput`
+page. Text that decodes reaches the model as UTF-8 (`<channel>_encoding:
+"utf-8"` on a completed result and in `BashOutput`), with
+`<channel>_source_encoding` naming the code page (`"cp936"`). On a completed
+result the preview, byte counts, SHA-256 and stored artifact are the decoded
+text; in a snapshot and in `BashOutput`, `*_next_offset` and the remembered
+cursor stay byte offsets into the original spool. While more output can follow
+(the job is running, or the page stops before the end of the spool), up to
+three trailing bytes that do not complete a character are left for the next
+read instead of being shown as base64 or as a wrong character. The bytes after
+them decide what they are: a lead byte such as `D6` is a GBK lead when `D0`
+follows and a UTF-8 lead when a continuation byte follows, so a character
+split at the end of a running job's output waits for the next read under
+either reading. A `BashOutput` page always makes progress: when not even one
+whole decoded character fits `max_bytes` or the page's share of the budget,
+the page returns that one character anyway, exceeding the limit by at most
+one character (two bytes in a double-byte code page), and `*_next_offset`
+moves past it. `until: "pattern"` matches the pattern's bytes against the raw
+spool bytes, not the decoded text, so a non-ASCII pattern does not match
+output in a code page other than UTF-8. Output that no
+code page decodes, or that decodes to a C0 control character other than tab,
+carriage return or newline, keeps its original bytes and stays `base64`. Valid
+UTF-8 is never converted, a completed spool larger than 16 MiB is not decoded,
+and other platforms do not decode (#1292).
 
 No staging path is model-visible from Bash at all - not on a completed
 channel, not in the auto-backgrounded snapshot, and not on the explicit

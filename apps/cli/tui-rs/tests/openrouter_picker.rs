@@ -47,6 +47,7 @@ fn ready(ids: &[&str]) -> metacodes_tui::kernel::ReadinessCheck {
     metacodes_tui::kernel::ReadinessCheck::Judged(metacodes_tui::kernel::Readiness {
         providers: ids.iter().map(|s| s.to_string()).collect(),
         local_config: None,
+        ..Default::default()
     })
 }
 

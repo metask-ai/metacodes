@@ -804,7 +804,7 @@ jobs:
         run: python3 -m unittest scripts.tests.test_check_doc_facts -v
       - name: Third-party notices unit tests
         if: matrix.checks && env.FAST_PATH != 'true' && env.RELEASE_DOCS != 'false'
-        run: python3 -m unittest scripts.tests.test_gen_third_party_notices -v
+        run: python3 -m unittest scripts.tests.test_gen_third_party_notices scripts.tests.test_tui_notices -v
       - name: Gate manifest unit tests
         if: matrix.checks && env.FAST_PATH != 'true'
         run: python3 -m unittest scripts.tests.test_gate_manifest -v
@@ -1057,7 +1057,7 @@ jobs:
             target: x86_64-linux-gnu
           - os: Windows
             runner: windows-latest
-            target: x86_64-windows-gnu
+            target: x86_64-windows-msvc
     runs-on: ${{ needs.scope.outputs.sdk == 'false' && 'ubuntu-latest' || matrix.runner }}
     env:
       SDK: ${{ needs.scope.outputs.sdk }}
@@ -1494,14 +1494,19 @@ jobs:
         shell: cmd
         id: windows_units
         env:
-          METACODES_PICKER_TRACE: ${{ runner.temp }}\picker.log
+          METACODES_TEST_RUNNER_TRACE: ${{ runner.temp }}\test-runner-trace
         run: zig build test:units -j%ZIG_BUILD_JOBS% --test-timeout 5m -Dlean-kernels=on --summary all
-      - name: Picker server events
+      - name: Test runner events
         if: failure() && matrix.units && env.FAST_PATH != 'true' && env.SUITES != 'false' && steps.windows_units.outcome == 'failure'
         shell: pwsh
         run: |
-          $trace = Join-Path $env:RUNNER_TEMP picker.log
-          if (Test-Path $trace) { Get-Content $trace } else { Write-Output "No picker server events recorded" }
+          $traces = Join-Path $env:RUNNER_TEMP test-runner-trace
+          if (Test-Path $traces) {
+            Get-ChildItem $traces -Filter *.log | Sort-Object Name | ForEach-Object {
+              Write-Output "== $($_.Name)"
+              Get-Content $_.FullName -Tail 8
+            }
+          } else { Write-Output "No test runner events recorded" }
       - name: Offline test suite (affected packages)
         if: matrix.units && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false' && env.PACKAGE_TESTS != ''
         shell: cmd

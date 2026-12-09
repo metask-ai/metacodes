@@ -134,6 +134,44 @@ test "missing value for a value-required flag fails closed" {
     try parseErr(config, "missing value for --max-tokens");
 }
 
+fn expectMissingValue(flags: []const [*:0]const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (flags) |flag| {
+        const leading = [_][]const [*:0]const u8{
+            &.{ "metacodes", flag },
+            &.{ "metacodes", "--verbose", flag },
+        };
+        for (leading) |argv| {
+            const config = cc.parseArgsForTest(argv, a);
+            const expected = try std.fmt.allocPrint(a, "missing value for {s}", .{std.mem.span(flag)});
+            std.testing.expectEqualStrings(expected, config.parse_error orelse "") catch |err| {
+                std.debug.print("argv ends with {s}\n", .{std.mem.span(flag)});
+                return err;
+            };
+        }
+    }
+}
+
+test "route flags without a value fail closed instead of starting without them" {
+    try expectMissingValue(&.{ "--model", "--base-url", "--api-key" });
+}
+
+test "permission rule flags without a value fail closed instead of starting without them" {
+    try expectMissingValue(&.{
+        "--settings",
+        "--allowedTools",
+        "--allowed-tools",
+        "--disallowedTools",
+        "--disallowed-tools",
+    });
+}
+
+test "--add-dir without a value fails closed instead of starting without it" {
+    try expectMissingValue(&.{"--add-dir"});
+}
+
 test "teammate-mode accepts its documented vocabulary" {
     const a = std.testing.allocator;
     const process_argv = [_][*:0]const u8{ "metacodes", "--teammate-mode", "process" };

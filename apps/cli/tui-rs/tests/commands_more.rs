@@ -721,13 +721,10 @@ fn memory_lists_slots_and_resolves_edit_targets() {
 fn terminal_setup_runs_the_cli_subcommand() {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("fake-metacodes");
-    std::fs::write(
+    common::runnable::script(
         &script,
-        "#!/bin/sh\necho \"args: $*\"\necho \"home: $METACODES_HOME\"\n[ \"$2\" = \"--restore\" ] && { echo nothing to restore >&2; exit 1; }\nexit 0\n",
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        "echo \"args: $*\"\necho \"home: $METACODES_HOME\"\n[ \"$2\" = \"--restore\" ] && { echo nothing to restore >&2; exit 1; }\nexit 0\n",
+    );
     unsafe { std::env::set_var(metacodes_tui::kernel::CLI_BIN_ENV, &script) };
     let mut d = driver("");
     d.kernel.state_root = Some(dir.path().join("state"));

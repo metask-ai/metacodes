@@ -32,6 +32,18 @@ three equal-weight components of a local v2.1 Coding Agent Index.
 FrontierHarness Eval v1.1 (62 tasks) has its own score alongside that index.
 The existing FrontierHarness runner remains available in the catalog.
 
+The run picker lists the two publicly available v2.1 components. The
+Terminal-Bench 4.1 entry runs 25 engineering tasks against the 4.1.0 registry
+version. For SWE-Atlas-QnA-AA use `metacodes-bench prepare --suite swe-atlas-qna-aa`
+or the picker’s prepare button. The adapter downloads the pinned AA Parquet
+and judge configuration and builds 64 engineering Q&A tasks across five
+repositories. In the run picker, select a judged suite and save its judge separately from
+the answering model. The selection persists in `judges.<suite>.model`.
+SWE-Atlas defaults to the published GPT-6 Luna judge with xhigh reasoning effort.
+Choosing another judge marks the run as a custom evaluation, using five votes
+per criterion and the selected model's own reasoning default. Re-prepare older
+SWE-Atlas datasets before using a custom judge. Subset runs only cover the selected tasks.
+
 Provide one agent variant's final, externally graded attempts in JSON. Use
 `metacodes-bench score-primary --results grades.json` to validate the file
 and print the report. On the workbench host, run
@@ -522,7 +534,7 @@ that is not a dry run is in progress; the service checks both under one lock.
 | 容器出网（经工作台） (`ssh` executors) | With `egress` other than `direct`: a container on a fresh user-defined Docker network fetches the workbench proxy's probe page through the forwarder and `ssh -R` (workbench mode), or connects to the site proxy. A tunnel port the executor cannot listen on is retried on another one, up to 5 ports, and then the step says the tunnel port could not be bound; any other failure names the gateway and the firewall to check |
 | 工作台 Harbor (`ssh` executors) | Harbor on the workbench machine itself, which downloads registry suites for SSH executors; installed with the local `uv` when missing, otherwise the command is reported |
 | psycopg | Only when `workbench.json` has `"store": {"backend": "postgres"}`: `pip install --user psycopg[binary]` pinned for the workbench's Python |
-| Metask login | Never automated. The step names the command; the page's 登录 button runs `metacodes login --provider metask --no-browser` and shows its device-flow URL and code |
+| Metask login | Never automated. The step names the command; the page's 登录 button runs `metacodes login --provider metask --no-browser --reauth` and shows its device-flow URL and code: the button always asks for a new sign-in, and without `--reauth` the command would keep a stored sign-in and exit 0. `--reauth` needs metacodes 0.16.0 or later, so with an earlier recorded `metacodes.version` the button refuses and asks for the upgrade. A sign-in that fails shows its exit code and the last 20 lines of `login.log` |
 
 Results the readiness checks read are written to
 `<state root>/bench/workbench.json`: `harbor` (or the executor's `harbor`),
@@ -722,7 +734,7 @@ The run record carries a secret-free `credential` object: `container:
 the login (for example after signing out elsewhere), or the token expires
 while the endpoint stays unreachable, the run stops at once instead of
 spending its remaining tasks on 401s: it ends `failed` with `error` (and
-`credential.error`) set to `Metask 登录已失效，请重新登录（metacodes login）后再运行评测`.
+`credential.error`) set to `Metask 登录已失效，请重新登录（metacodes login --reauth）后再运行评测`.
 A temporary refresh failure keeps the current token and retries after 30
 seconds.
 

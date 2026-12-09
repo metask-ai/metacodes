@@ -400,10 +400,7 @@ fn killing_text_shows_the_ctrl_y_hint_until_the_next_typed_character() {
         KeyModifiers::CONTROL,
     )));
     assert_eq!(d.state.composer.text(), "hello ");
-    assert_eq!(
-        d.state.above_box_notice(),
-        Some("Ctrl+Y to paste deleted text")
-    );
+    assert_eq!(d.notice().as_deref(), Some("Ctrl+Y to paste deleted text"));
     let rows = d.rows();
     assert!(
         rows.iter()

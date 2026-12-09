@@ -221,8 +221,6 @@ pub const Config = struct {
     /// SW6:lead 用 `--teammate-mode process` 让 Task(name) spawn 进程外 teammate(fork+exec +
     /// worktree 隔离)而非进程内线程。默认 false(进程内,SW1)。
     teammate_out_of_process: bool = false,
-    /// 编辑器模式:false=emacs(默认) / true=vim。`/vim` 命令切换。
-    vim_mode: bool = false,
     /// Headless 模式：非 null 时跑单次 prompt 后退出，不进 REPL。
     /// 来源：`-p "..."` / `--print "..."`，或 `-`（从 stdin 读全部）。
     prompt: ?[]const u8 = null,

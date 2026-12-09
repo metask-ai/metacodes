@@ -543,8 +543,8 @@
           "regex": "\\| 40 \\| `session_control` \\| non-null 144-byte default table; (\\d+)-byte negotiated extension \\|"
         },
         {
-          "file": "sdk/CHANGELOG.md",
-          "regex": "The Session Control table \\((\\d+) bytes"
+          "file": "sdk/README.md",
+          "regex": "The negotiated Session Control table is (\\d+) bytes"
         }
       ]
     },

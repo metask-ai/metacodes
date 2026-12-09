@@ -35,7 +35,7 @@ const prompt_sections = @import("../prompt_sections.zig");
 const goal = @import("../goal.zig");
 
 /// **跨 UI session 配置变更**(U4)。多 UI 附着同一 session 时的状态广播源。
-/// 只含**跨 UI 关心的 session 级配置**——model/mode/dirs/reasoning;theme/vim 是
+/// 只含**跨 UI 关心的 session 级配置**——model/mode/dirs/reasoning;theme 是
 /// TUI 呈现层本地态(web/gui 各有自己的),不进核心事件(且 theme.Variant 是 UI 类型,
 /// 进核心会破坏 lib UI-free 边界)。用 union → CoreEvent 只加 1 个 case,加轴时内层
 /// exhaustive switch 编译期强制所有消费者处理。

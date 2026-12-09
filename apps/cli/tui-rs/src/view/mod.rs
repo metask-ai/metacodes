@@ -29,6 +29,7 @@ use ratatui::buffer::CellWidth;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::app::NoticeTone;
 use crate::app::Phase;
 use crate::app::UiState;
 use crate::composer::complete;
@@ -294,9 +295,14 @@ fn render_body(state: &UiState, frame: &mut Frame) {
     if let Some(notice) = state.above_box_notice() {
         let rect = areas.notice.intersection(area);
         if rect.height > 0 {
-            let w = notice.width() as u16;
+            let w = notice.text.width() as u16;
             let x = rect.width.saturating_sub(w);
-            buf.set_stringn(x, rect.y, notice, rect.width as usize, theme::dim());
+            let style = match notice.tone {
+                NoticeTone::Dim => theme::dim(),
+                NoticeTone::Accent => theme::accent(),
+                NoticeTone::Warn => theme::warn(),
+            };
+            buf.set_stringn(x, rect.y, &notice.text, rect.width as usize, style);
         }
     }
     let rule_width = rule_width(state.width);
