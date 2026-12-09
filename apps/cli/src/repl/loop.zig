@@ -49,6 +49,7 @@ const agent_job_registry_mod = @import("metacodes-internal").core.agent_job_regi
 const msg_queue_mod = @import("msg_queue.zig");
 const test_hooks = @import("test_hooks.zig");
 const tui_term_root = @import("tui/term.zig");
+const color_probe = @import("tui/color_probe.zig");
 const tui_theme = @import("tui/theme.zig");
 const session_theme = @import("tui/session_theme.zig");
 const providers_cli = @import("../app/providers_cli.zig");
@@ -205,7 +206,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     // TTY 会话只拥有一个 Renderer。输入期、生成期和队列续发共享同一份固定区状态
     // (区高、光标所在区内行、UiState),各期之间不再新建 region。
     var tui_region: ?render_region_mod.RenderRegion = if (tty)
-        render_region_mod.RenderRegion.init(allocator, 2, session_theme.theme, tui_term_root.detectFromEnv(1))
+        render_region_mod.RenderRegion.init(allocator, 2, session_theme.theme, color_probe.detect(1))
     else
         null;
     defer if (tui_region) |*r| r.deinit();
@@ -5808,7 +5809,7 @@ fn splashPlan(allocator: std.mem.Allocator, state_root: []const u8) ?splash_play
 }
 
 fn splashStyle(variant: tui_theme.Variant) @import("tui/splash.zig").Style {
-    return splash_player.styleFor(variant, tui_term_root.detectFromEnv(1));
+    return splash_player.styleFor(variant, color_probe.detect(1));
 }
 
 fn splashSeed() u64 {

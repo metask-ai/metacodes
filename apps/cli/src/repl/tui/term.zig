@@ -9,6 +9,16 @@
 const std = @import("std");
 const char_width = @import("char_width.zig");
 
+pub const EnvLookup = *const fn (name: [*:0]const u8) ?[]const u8;
+
+pub fn processEnv(name: [*:0]const u8) ?[]const u8 {
+    return if (std.c.getenv(name)) |raw| std.mem.span(raw) else null;
+}
+
+fn nonEmpty(value: ?[]const u8) bool {
+    return if (value) |raw| raw.len > 0 else false;
+}
+
 pub const TerminalEnv = struct {
     term: ?[]const u8 = null,
     term_program: ?[]const u8 = null,
@@ -22,15 +32,19 @@ pub const TerminalEnv = struct {
     pub const Multiplexer = enum { none, tmux, gnu_screen, zellij, remote_tmux };
 
     pub fn fromProcess() TerminalEnv {
+        return fromLookup(processEnv);
+    }
+
+    pub fn fromLookup(lookup: EnvLookup) TerminalEnv {
         return .{
-            .term = value("TERM"),
-            .term_program = value("TERM_PROGRAM"),
-            .lc_terminal = value("LC_TERMINAL"),
-            .tmux = nonEmpty("TMUX"),
-            .sty = nonEmpty("STY"),
-            .zellij = value("ZELLIJ") != null,
-            .xterm = nonEmpty("XTERM_VERSION"),
-            .kitty_window = nonEmpty("KITTY_WINDOW_ID"),
+            .term = lookup("TERM"),
+            .term_program = lookup("TERM_PROGRAM"),
+            .lc_terminal = lookup("LC_TERMINAL"),
+            .tmux = nonEmpty(lookup("TMUX")),
+            .sty = nonEmpty(lookup("STY")),
+            .zellij = lookup("ZELLIJ") != null,
+            .xterm = nonEmpty(lookup("XTERM_VERSION")),
+            .kitty_window = nonEmpty(lookup("KITTY_WINDOW_ID")),
         };
     }
 
@@ -60,14 +74,6 @@ pub const TerminalEnv = struct {
         if (self.term_program) |program| if (program.len > 0) return program;
         if (self.lc_terminal) |terminal| if (std.mem.eql(u8, terminal, "iTerm2")) return "iTerm.app";
         return null;
-    }
-
-    fn value(name: [*:0]const u8) ?[]const u8 {
-        return if (std.c.getenv(name)) |raw| std.mem.span(raw) else null;
-    }
-
-    fn nonEmpty(name: [*:0]const u8) bool {
-        return if (value(name)) |raw| raw.len > 0 else false;
     }
 };
 
@@ -101,14 +107,56 @@ pub const ColorCapability = enum {
     truecolor,
 };
 
+pub const truecolor_conhost_build: u32 = 15063;
+
+pub const WindowsConsole = struct {
+    vt: bool,
+    build: ?u32,
+};
+
+pub const ColorEnv = struct {
+    tty: bool,
+    no_color: bool = false,
+    force_color: ?u8 = null,
+    term: ?[]const u8 = null,
+    colorterm: ?[]const u8 = null,
+    wt_session: bool = false,
+    term_program: ?[]const u8 = null,
+    conemu_ansi: ?[]const u8 = null,
+    console: ?WindowsConsole = null,
+
+    pub fn fromLookup(tty: bool, lookup: EnvLookup, console: ?WindowsConsole) ColorEnv {
+        const terminal = TerminalEnv.fromLookup(lookup);
+        return .{
+            .tty = tty,
+            .no_color = nonEmpty(lookup("NO_COLOR")),
+            .force_color = forceColorLevel(lookup("FORCE_COLOR")),
+            .term = terminal.term,
+            .colorterm = if (terminal.wrappedByGnuScreen()) null else lookup("COLORTERM"),
+            .wt_session = nonEmpty(lookup("WT_SESSION")),
+            .term_program = terminal.term_program,
+            .conemu_ansi = lookup("ConEmuANSI"),
+            .console = console,
+        };
+    }
+
+    fn forceColorLevel(value: ?[]const u8) ?u8 {
+        const raw = value orelse return null;
+        if (raw.len == 0) return null;
+        return std.fmt.parseInt(u8, raw, 10) catch 1;
+    }
+};
+
 /// 检测当前终端的颜色能力。
 /// 优先级:NO_COLOR(强制 none)→ 非 TTY(none)→ COLORTERM=truecolor →
-/// TERM 含 "256color" → TERM=xterm/screen/tmux(basic_16)→ none。
+/// TERM 含 "256color" → TERM=xterm/screen/tmux(basic_16)→ Windows 控制台(VT 开着:
+/// WT_SESSION / TERM_PROGRAM=vscode → truecolor,ConEmuANSI=ON → 256,conhost build ≥ 15063 →
+/// truecolor,更旧或未知 → basic_16)→ none。
 /// FORCE_COLOR=1/2/3 可强制对应级别(对齐 https://no-color.org / FORCE_COLOR 约定)。
-pub fn detectColor(env_no_color: bool, env_force_color: ?u8, term: ?[]const u8, colorterm: ?[]const u8, tty: bool) ColorCapability {
+pub fn detectColor(env: ColorEnv) ColorCapability {
     // FORCE_COLOR 优先级最高(对齐 no-color.org / chalk:FORCE_COLOR 显式压过 NO_COLOR)。
     // 必须在 NO_COLOR 之前判——否则 NO_COLOR 短路,用户用 FORCE_COLOR 强开颜色无效。
-    if (env_force_color) |level| {
+    if (env.force_color) |level| {
         return switch (level) {
             0 => .none,
             1 => .basic_16,
@@ -119,19 +167,19 @@ pub fn detectColor(env_no_color: bool, env_force_color: ?u8, term: ?[]const u8, 
     }
 
     // NO_COLOR 强制关闭(规范:任何非空值即关)。
-    if (env_no_color) return .none;
+    if (env.no_color) return .none;
 
-    if (!tty) return .none;
+    if (!env.tty) return .none;
 
-    if (term) |t| {
+    if (env.term) |t| {
         if (std.mem.eql(u8, t, "dumb")) return .none;
     }
 
-    if (colorterm) |ct| {
+    if (env.colorterm) |ct| {
         if (std.mem.eql(u8, ct, "truecolor") or std.mem.eql(u8, ct, "24bit")) return .truecolor;
     }
 
-    if (term) |t| {
+    if (env.term) |t| {
         if (std.mem.indexOf(u8, t, "256color") != null) return .extended_256;
         // 常见 TERM 值默认 basic_16
         if (std.mem.startsWith(u8, t, "xterm") or
@@ -142,30 +190,20 @@ pub fn detectColor(env_no_color: bool, env_force_color: ?u8, term: ?[]const u8, 
             std.mem.eql(u8, t, "ansi")) return .basic_16;
     }
 
-    return .none;
+    return if (env.console) |console| windowsConsoleColor(env, console) else .none;
 }
 
-/// 从进程环境 + fd 检测。便利封装。
-pub fn detectFromEnv(fd: c_int) ColorCapability {
-    const tty = isatty(fd);
-    const no_color = blk: {
-        const v = std.c.getenv("NO_COLOR") orelse break :blk false;
-        const s = std.mem.span(v);
-        break :blk s.len > 0;
-    };
-    var force_color: ?u8 = null;
-    if (std.c.getenv("FORCE_COLOR")) |v| {
-        const s = std.mem.span(v);
-        if (s.len > 0) {
-            // 数字 0-3
-            force_color = std.fmt.parseInt(u8, s, 10) catch 1; // 任何非空 = at least basic
-        }
+fn windowsConsoleColor(env: ColorEnv, console: WindowsConsole) ColorCapability {
+    if (!console.vt) return .none;
+    if (env.wt_session) return .truecolor;
+    if (env.term_program) |program| {
+        if (std.mem.eql(u8, program, "vscode")) return .truecolor;
     }
-    const env = TerminalEnv.fromProcess();
-    const inherited = if (std.c.getenv("COLORTERM")) |t| std.mem.span(t) else null;
-    const colorterm = if (env.wrappedByGnuScreen()) null else inherited;
-
-    return detectColor(no_color, force_color, env.term, colorterm, tty);
+    if (env.conemu_ansi) |state| {
+        if (std.ascii.eqlIgnoreCase(state, "on")) return .extended_256;
+    }
+    const build = console.build orelse return .basic_16;
+    return if (build >= truecolor_conhost_build) .truecolor else .basic_16;
 }
 
 pub fn effectiveColorterm(colorterm: ?[]const u8, sty: bool, tmux: bool, term: ?[]const u8) ?[]const u8 {
@@ -355,25 +393,25 @@ fn inRanges(ranges: []const [2]u21, cp: u21) bool {
 const testing = std.testing;
 
 test "detectColor: NO_COLOR 强制关闭" {
-    try testing.expectEqual(ColorCapability.none, detectColor(true, null, "xterm-256color", "truecolor", true));
+    try testing.expectEqual(ColorCapability.none, detectColor(.{ .tty = true, .no_color = true, .term = "xterm-256color", .colorterm = "truecolor" }));
 }
 
 test "detectColor: 非 TTY → none" {
-    try testing.expectEqual(ColorCapability.none, detectColor(false, null, "xterm-256color", null, false));
+    try testing.expectEqual(ColorCapability.none, detectColor(.{ .tty = false, .term = "xterm-256color" }));
 }
 
 test "detectColor: FORCE_COLOR 优先" {
-    try testing.expectEqual(ColorCapability.truecolor, detectColor(false, 3, null, null, false));
-    try testing.expectEqual(ColorCapability.extended_256, detectColor(false, 2, null, null, false));
-    try testing.expectEqual(ColorCapability.basic_16, detectColor(false, 1, null, null, false));
-    try testing.expectEqual(ColorCapability.none, detectColor(false, 0, null, null, false));
+    try testing.expectEqual(ColorCapability.truecolor, detectColor(.{ .tty = false, .force_color = 3 }));
+    try testing.expectEqual(ColorCapability.extended_256, detectColor(.{ .tty = false, .force_color = 2 }));
+    try testing.expectEqual(ColorCapability.basic_16, detectColor(.{ .tty = false, .force_color = 1 }));
+    try testing.expectEqual(ColorCapability.none, detectColor(.{ .tty = false, .force_color = 0 }));
 }
 
 test "detectColor: FORCE_COLOR 压过 NO_COLOR(no-color.org 优先级)" {
     // FORCE_COLOR=3 + NO_COLOR=1 → 仍 truecolor(FORCE_COLOR 更高,显式压过 NO_COLOR)。
-    try testing.expectEqual(ColorCapability.truecolor, detectColor(true, 3, "xterm-256color", null, true));
+    try testing.expectEqual(ColorCapability.truecolor, detectColor(.{ .tty = true, .no_color = true, .force_color = 3, .term = "xterm-256color" }));
     // FORCE_COLOR=0 + NO_COLOR=1 → none(两者都要关,一致)。
-    try testing.expectEqual(ColorCapability.none, detectColor(true, 0, "xterm-256color", null, true));
+    try testing.expectEqual(ColorCapability.none, detectColor(.{ .tty = true, .no_color = true, .force_color = 0, .term = "xterm-256color" }));
 }
 
 test "insideScreen: STY, or a screen TERM outside tmux" {
@@ -387,35 +425,128 @@ test "insideScreen: STY, or a screen TERM outside tmux" {
     try testing.expect(!insideScreen(false, false, null));
 }
 
+fn envTable(comptime pairs: []const [2][]const u8) EnvLookup {
+    return struct {
+        fn lookup(name: [*:0]const u8) ?[]const u8 {
+            for (pairs) |pair| {
+                if (std.mem.eql(u8, pair[0], std.mem.span(name))) return pair[1];
+            }
+            return null;
+        }
+    }.lookup;
+}
+
+fn colorOn(comptime pairs: []const [2][]const u8, console: ?WindowsConsole) ColorCapability {
+    return detectColor(ColorEnv.fromLookup(true, envTable(pairs), console));
+}
+
+fn conhost(build: ?u32) WindowsConsole {
+    return .{ .vt = true, .build = build };
+}
+
 test "detectColor: inside GNU screen the inherited COLORTERM is dropped and the TERM screen set decides; FORCE_COLOR still wins" {
     const screen_256 = "screen.xterm-256color";
-    try testing.expectEqual(ColorCapability.extended_256, detectColor(false, null, screen_256, effectiveColorterm("truecolor", true, false, screen_256), true));
-    try testing.expectEqual(ColorCapability.basic_16, detectColor(false, null, "screen", effectiveColorterm("truecolor", true, false, "screen"), true));
-    try testing.expectEqual(ColorCapability.basic_16, detectColor(false, null, "screen", effectiveColorterm("24bit", false, false, "screen"), true));
-    try testing.expectEqual(ColorCapability.truecolor, detectColor(false, 3, "screen", effectiveColorterm("truecolor", true, false, "screen"), true));
-    try testing.expectEqual(ColorCapability.none, detectColor(true, null, screen_256, effectiveColorterm("truecolor", true, false, screen_256), true));
-    try testing.expectEqual(ColorCapability.truecolor, detectColor(false, null, "screen-256color", effectiveColorterm("truecolor", false, true, "screen-256color"), true));
-    try testing.expectEqual(ColorCapability.truecolor, detectColor(false, null, "xterm-256color", effectiveColorterm("truecolor", false, false, "xterm-256color"), true));
+    const sty: [2][]const u8 = .{ "STY", "4242.pts-0.host" };
+    const truecolor: [2][]const u8 = .{ "COLORTERM", "truecolor" };
+    try testing.expectEqual(ColorCapability.extended_256, colorOn(&.{ .{ "TERM", screen_256 }, truecolor, sty }, null));
+    try testing.expectEqual(ColorCapability.basic_16, colorOn(&.{ .{ "TERM", "screen" }, truecolor, sty }, null));
+    try testing.expectEqual(ColorCapability.basic_16, colorOn(&.{ .{ "TERM", "screen" }, .{ "COLORTERM", "24bit" } }, null));
+    try testing.expectEqual(ColorCapability.truecolor, colorOn(&.{ .{ "TERM", "screen" }, truecolor, sty, .{ "FORCE_COLOR", "3" } }, null));
+    try testing.expectEqual(ColorCapability.none, colorOn(&.{ .{ "TERM", screen_256 }, truecolor, sty, .{ "NO_COLOR", "1" } }, null));
+    try testing.expectEqual(ColorCapability.truecolor, colorOn(&.{ .{ "TERM", "screen-256color" }, truecolor, .{ "TMUX", "/tmp/tmux-501/default,1,0" } }, null));
+    try testing.expectEqual(ColorCapability.truecolor, colorOn(&.{ .{ "TERM", "xterm-256color" }, truecolor }, null));
 }
 
 test "detectColor: COLORTERM=truecolor" {
-    try testing.expectEqual(ColorCapability.truecolor, detectColor(false, null, "xterm", "truecolor", true));
-    try testing.expectEqual(ColorCapability.truecolor, detectColor(false, null, null, "24bit", true));
+    try testing.expectEqual(ColorCapability.truecolor, detectColor(.{ .tty = true, .term = "xterm", .colorterm = "truecolor" }));
+    try testing.expectEqual(ColorCapability.truecolor, detectColor(.{ .tty = true, .colorterm = "24bit" }));
 }
 
 test "detectColor: TERM 含 256color" {
-    try testing.expectEqual(ColorCapability.extended_256, detectColor(false, null, "xterm-256color", null, true));
-    try testing.expectEqual(ColorCapability.extended_256, detectColor(false, null, "screen-256color", null, true));
+    try testing.expectEqual(ColorCapability.extended_256, detectColor(.{ .tty = true, .term = "xterm-256color" }));
+    try testing.expectEqual(ColorCapability.extended_256, detectColor(.{ .tty = true, .term = "screen-256color" }));
 }
 
 test "detectColor: TERM=dumb / 无 TERM → none" {
-    try testing.expectEqual(ColorCapability.none, detectColor(false, null, "dumb", null, true));
-    try testing.expectEqual(ColorCapability.none, detectColor(false, null, null, null, true));
+    try testing.expectEqual(ColorCapability.none, detectColor(.{ .tty = true, .term = "dumb" }));
+    try testing.expectEqual(ColorCapability.none, detectColor(.{ .tty = true }));
 }
 
 test "detectColor: TERM=xterm → basic_16" {
-    try testing.expectEqual(ColorCapability.basic_16, detectColor(false, null, "xterm", null, true));
-    try testing.expectEqual(ColorCapability.basic_16, detectColor(false, null, "tmux-direct", null, true));
+    try testing.expectEqual(ColorCapability.basic_16, detectColor(.{ .tty = true, .term = "xterm" }));
+    try testing.expectEqual(ColorCapability.basic_16, detectColor(.{ .tty = true, .term = "tmux-direct" }));
+}
+
+test "ColorEnv.fromLookup: empty NO_COLOR, FORCE_COLOR and WT_SESSION count as unset; a FORCE_COLOR that is not a number is level 1" {
+    const empty = ColorEnv.fromLookup(true, envTable(&.{ .{ "NO_COLOR", "" }, .{ "FORCE_COLOR", "" }, .{ "WT_SESSION", "" } }), null);
+    try testing.expect(!empty.no_color);
+    try testing.expectEqual(@as(?u8, null), empty.force_color);
+    try testing.expect(!empty.wt_session);
+    const set = ColorEnv.fromLookup(true, envTable(&.{ .{ "NO_COLOR", "0" }, .{ "FORCE_COLOR", "true" }, .{ "WT_SESSION", "8f1c" }, .{ "ConEmuANSI", "ON" }, .{ "TERM_PROGRAM", "vscode" } }), conhost(19045));
+    try testing.expect(set.no_color);
+    try testing.expectEqual(@as(?u8, 1), set.force_color);
+    try testing.expect(set.wt_session);
+    try testing.expectEqualStrings("ON", set.conemu_ansi.?);
+    try testing.expectEqualStrings("vscode", set.term_program.?);
+    try testing.expectEqual(@as(?WindowsConsole, conhost(19045)), set.console);
+    try testing.expectEqual(@as(?u8, 2), ColorEnv.fromLookup(true, envTable(&.{.{ "FORCE_COLOR", "2" }}), null).force_color);
+}
+
+test "detectColor: Windows Terminal and the VS Code terminal get truecolor whatever the build" {
+    try testing.expectEqual(ColorCapability.truecolor, colorOn(&.{.{ "WT_SESSION", "8f1c" }}, conhost(null)));
+    try testing.expectEqual(ColorCapability.truecolor, colorOn(&.{.{ "WT_SESSION", "8f1c" }}, conhost(14393)));
+    try testing.expectEqual(ColorCapability.truecolor, colorOn(&.{.{ "TERM_PROGRAM", "vscode" }}, conhost(14393)));
+    try testing.expectEqual(ColorCapability.basic_16, colorOn(&.{.{ "TERM_PROGRAM", "mintty" }}, conhost(14393)));
+}
+
+test "detectColor: ConEmuANSI=ON gets 256 colors, below Windows Terminal and VS Code" {
+    try testing.expectEqual(ColorCapability.extended_256, colorOn(&.{.{ "ConEmuANSI", "ON" }}, conhost(14393)));
+    try testing.expectEqual(ColorCapability.extended_256, colorOn(&.{.{ "ConEmuANSI", "on" }}, conhost(22631)));
+    try testing.expectEqual(ColorCapability.basic_16, colorOn(&.{.{ "ConEmuANSI", "OFF" }}, conhost(14393)));
+    try testing.expectEqual(ColorCapability.truecolor, colorOn(&.{.{ "ConEmuANSI", "OFF" }}, conhost(22631)));
+    try testing.expectEqual(ColorCapability.truecolor, colorOn(&.{ .{ "ConEmuANSI", "ON" }, .{ "WT_SESSION", "8f1c" } }, conhost(14393)));
+    try testing.expectEqual(ColorCapability.truecolor, colorOn(&.{ .{ "ConEmuANSI", "ON" }, .{ "TERM_PROGRAM", "vscode" } }, conhost(14393)));
+}
+
+test "detectColor: conhost with VT on gets truecolor from build 15063, 16 colors below it or when the build is unknown" {
+    try testing.expectEqual(@as(u32, 15063), truecolor_conhost_build);
+    try testing.expectEqual(ColorCapability.basic_16, colorOn(&.{}, conhost(truecolor_conhost_build - 1)));
+    try testing.expectEqual(ColorCapability.truecolor, colorOn(&.{}, conhost(truecolor_conhost_build)));
+    try testing.expectEqual(ColorCapability.truecolor, colorOn(&.{}, conhost(truecolor_conhost_build + 1)));
+    try testing.expectEqual(ColorCapability.truecolor, colorOn(&.{}, conhost(22631)));
+    try testing.expectEqual(ColorCapability.basic_16, colorOn(&.{}, conhost(14393)));
+    try testing.expectEqual(ColorCapability.basic_16, colorOn(&.{}, conhost(null)));
+}
+
+test "detectColor: a Windows console with VT off gets no color whatever names it" {
+    const legacy: WindowsConsole = .{ .vt = false, .build = 22631 };
+    try testing.expectEqual(ColorCapability.none, colorOn(&.{}, legacy));
+    try testing.expectEqual(ColorCapability.none, colorOn(&.{.{ "WT_SESSION", "8f1c" }}, legacy));
+    try testing.expectEqual(ColorCapability.none, colorOn(&.{.{ "TERM_PROGRAM", "vscode" }}, legacy));
+    try testing.expectEqual(ColorCapability.none, colorOn(&.{.{ "ConEmuANSI", "ON" }}, legacy));
+    try testing.expectEqual(ColorCapability.basic_16, colorOn(&.{ .{ "WT_SESSION", "8f1c" }, .{ "FORCE_COLOR", "1" } }, legacy));
+}
+
+test "detectColor: NO_COLOR, TERM=dumb and a non-tty turn color off on a Windows console; FORCE_COLOR and an explicit TERM or COLORTERM decide before it" {
+    const recent = conhost(22631);
+    try testing.expectEqual(ColorCapability.none, colorOn(&.{ .{ "WT_SESSION", "8f1c" }, .{ "NO_COLOR", "1" } }, recent));
+    try testing.expectEqual(ColorCapability.none, colorOn(&.{ .{ "TERM_PROGRAM", "vscode" }, .{ "NO_COLOR", "1" } }, recent));
+    try testing.expectEqual(ColorCapability.none, colorOn(&.{ .{ "ConEmuANSI", "ON" }, .{ "NO_COLOR", "1" } }, recent));
+    try testing.expectEqual(ColorCapability.none, colorOn(&.{.{ "NO_COLOR", "1" }}, recent));
+    try testing.expectEqual(ColorCapability.none, colorOn(&.{ .{ "WT_SESSION", "8f1c" }, .{ "TERM", "dumb" } }, recent));
+    try testing.expectEqual(ColorCapability.none, colorOn(&.{.{ "TERM", "dumb" }}, recent));
+    try testing.expectEqual(ColorCapability.none, detectColor(ColorEnv.fromLookup(false, envTable(&.{.{ "WT_SESSION", "8f1c" }}), recent)));
+    try testing.expectEqual(ColorCapability.none, detectColor(ColorEnv.fromLookup(false, envTable(&.{}), recent)));
+    try testing.expectEqual(ColorCapability.basic_16, colorOn(&.{ .{ "WT_SESSION", "8f1c" }, .{ "FORCE_COLOR", "1" } }, recent));
+    try testing.expectEqual(ColorCapability.truecolor, colorOn(&.{ .{ "WT_SESSION", "8f1c" }, .{ "NO_COLOR", "1" }, .{ "FORCE_COLOR", "3" } }, recent));
+    try testing.expectEqual(ColorCapability.extended_256, colorOn(&.{.{ "TERM", "xterm-256color" }}, recent));
+    try testing.expectEqual(ColorCapability.basic_16, colorOn(&.{ .{ "TERM", "xterm" }, .{ "WT_SESSION", "8f1c" } }, recent));
+    try testing.expectEqual(ColorCapability.truecolor, colorOn(&.{.{ "COLORTERM", "truecolor" }}, conhost(14393)));
+    try testing.expectEqual(ColorCapability.truecolor, colorOn(&.{.{ "TERM", "cygwin" }}, recent));
+}
+
+test "detectColor: without a Windows console the Windows names decide nothing" {
+    try testing.expectEqual(ColorCapability.none, colorOn(&.{ .{ "WT_SESSION", "8f1c" }, .{ "TERM_PROGRAM", "vscode" }, .{ "ConEmuANSI", "ON" } }, null));
 }
 
 test "detectReflow: xterm, GNU screen and the Linux console clip; tmux re-wraps inside them" {
