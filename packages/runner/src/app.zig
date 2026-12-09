@@ -1246,6 +1246,8 @@ pub const App = struct {
         if (config.provider_kind == .anthropic) {
             if (!bound) {
                 @import("metacodes-internal").util.log.debug("catalog", "probeModels skipped (no model is set up)", .{});
+            } else if (namedByStartAlias(app.allocator, config.provider_profile)) {
+                @import("metacodes-internal").util.log.debug("catalog", "probeModels skipped ({s} is an alias that starts on the compiled list)", .{config.provider_profile.?});
             } else if ((std.c.getenv("METACODES_NO_PROBE") == null or options.metask_start_listing == .kept) and !metask_session_active) {
                 // The account's key list waits for the `/models` key menu (ensureApiKeyCatalog).
                 app.api_key_catalog_load = .deferred;
@@ -3343,6 +3345,14 @@ pub const App = struct {
     /// Every UI reads offers and commits selections through this one object.
     /// A client that built its own registry would be a second place identity is
     /// decided, and the two would disagree the moment either refreshed.
+    fn namedByStartAlias(allocator: std.mem.Allocator, named: ?[]const u8) bool {
+        const name = named orelse return false;
+        const host = provider_host_mod.Host.create(allocator) catch return false;
+        defer host.destroy();
+        const profile = host.registry.find(name) orelse return false;
+        return profile.startChoiceFor(name) != profile.start_choice;
+    }
+
     pub fn providerHost(app: *App) !*provider_host_mod.Host {
         if (app.provider_host) |host| return host;
         const host = try provider_host_mod.Host.create(app.allocator);

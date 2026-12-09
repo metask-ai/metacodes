@@ -610,7 +610,7 @@ fn expectDefaultTurnWithoutListing(run: Run, server: *harness.MockServer, key: [
     try testing.expectEqualStrings("\"claude-opus-4-6\"", turn.jsonField("model") orelse "");
 }
 
-fn startNamingTheAlias(env: []const []const u8, config_json: ?[]const u8, args: []const []const u8) !void {
+fn startNamingTheAlias(probing: bool, env: []const []const u8, config_json: ?[]const u8, args: []const []const u8) !void {
     var case: Case = undefined;
     try case.init();
     defer case.deinit();
@@ -622,17 +622,22 @@ fn startNamingTheAlias(env: []const []const u8, config_json: ?[]const u8, args: 
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(a, args);
     try argv.appendSlice(a, &.{ "--base-url", origin, "-p", "hi" });
-    const out = try case.run(env, argv.items);
+    const out = if (probing) try case.runProbing(env, argv.items) else try case.run(env, argv.items);
     try expectDefaultTurnWithoutListing(out, gateway, LISTING_KEY);
     try expectAbsent(out.stderr, LISTING_KEY);
 }
 
 test "runner start #1276: --provider anthropic with a key and no model starts on claude-opus-4-6 and sends no listing request" {
-    try startNamingTheAlias(&.{}, null, &.{ "--provider", "anthropic", "--api-key", LISTING_KEY });
+    try startNamingTheAlias(false, &.{}, null, &.{ "--provider", "anthropic", "--api-key", LISTING_KEY });
 }
 
 test "runner start #1276: METACODES_PROVIDER=anthropic in the shell with a key and no model starts on claude-opus-4-6 and sends no listing request" {
-    try startNamingTheAlias(&.{ "METACODES_PROVIDER=anthropic", "METASK_API_KEY=" ++ LISTING_KEY }, null, &.{});
+    try startNamingTheAlias(false, &.{ "METACODES_PROVIDER=anthropic", "METASK_API_KEY=" ++ LISTING_KEY }, null, &.{});
+}
+
+test "runner start #1276: naming the anthropic alias with probing allowed sends no GET /v1/models, by flag and by the shell" {
+    try startNamingTheAlias(true, &.{}, null, &.{ "--provider", "anthropic", "--api-key", LISTING_KEY });
+    try startNamingTheAlias(true, &.{ "METACODES_PROVIDER=anthropic", "METASK_API_KEY=" ++ LISTING_KEY }, null, &.{});
 }
 
 test "runner start #1276: METACODES_PROVIDER=anthropic in .env beside its key takes the historical key route, which lists nothing and keeps its default model" {
@@ -654,7 +659,7 @@ test "runner start #1276: METACODES_PROVIDER=anthropic in .env beside its key ta
 }
 
 test "runner start #1276: a preset whose route is the anthropic alias's Claude model starts on it and sends no listing request" {
-    try startNamingTheAlias(&.{}, "{\"presets\":{\"claude\":{\"target\":{\"kind\":\"auto_route\",\"selector\":\"claude-opus-4-6\"}}}}", &.{ "--preset", "claude", "--api-key", LISTING_KEY });
+    try startNamingTheAlias(false, &.{}, "{\"presets\":{\"claude\":{\"target\":{\"kind\":\"auto_route\",\"selector\":\"claude-opus-4-6\"}}}}", &.{ "--preset", "claude", "--api-key", LISTING_KEY });
 }
 
 test "runner start #1276: --provider metask with a key on a gateway and no model still lists it and binds its first model" {
