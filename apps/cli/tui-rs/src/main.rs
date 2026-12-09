@@ -144,19 +144,14 @@ fn parse(argv: Vec<String>) -> Parsed {
             "--no-kitty" => a.probe_kitty = false,
             "--verbose" => a.verbose = true,
             "--no-theme" => a.no_theme = true,
-            "--model" => {
-                if let Some(v) = args.next() {
-                    a.flags.model = Some(v);
-                }
-            }
-            "--base-url" => {
-                if let Some(v) = args.next() {
-                    a.flags.base_url = Some(v);
-                }
-            }
-            "--api-key" => {
-                if let Some(v) = args.next() {
-                    a.flags.api_key = Some(Secret::new(v));
+            "--model" | "--base-url" | "--api-key" => {
+                let Some(v) = args.next() else {
+                    return missing();
+                };
+                match arg.as_str() {
+                    "--model" => a.flags.model = Some(v),
+                    "--base-url" => a.flags.base_url = Some(v),
+                    _ => a.flags.api_key = Some(Secret::new(v)),
                 }
             }
             "--provider" | "--channel" | "--offer" | "--preset" => {
@@ -189,26 +184,22 @@ fn parse(argv: Vec<String>) -> Parsed {
                 }
                 a.permission_mode = Some(v);
             }
-            "--settings" => {
-                if let Some(v) = args.next() {
-                    a.permissions.settings = Some(PathBuf::from(v));
-                }
-            }
-            "--allowedTools" | "--allowed-tools" => {
-                if let Some(v) = args.next() {
-                    a.permissions.add_allowed(&v);
-                }
-            }
-            "--disallowedTools" | "--disallowed-tools" => {
-                if let Some(v) = args.next() {
-                    a.permissions.add_disallowed(&v);
-                }
-            }
-            "--add-dir" => {
-                if let Some(v) = args.next() {
-                    a.add_dirs.push(v);
-                }
-            }
+            "--settings" => match args.next() {
+                Some(v) => a.permissions.settings = Some(PathBuf::from(v)),
+                None => return missing(),
+            },
+            "--allowedTools" | "--allowed-tools" => match args.next() {
+                Some(v) => a.permissions.add_allowed(&v),
+                None => return missing(),
+            },
+            "--disallowedTools" | "--disallowed-tools" => match args.next() {
+                Some(v) => a.permissions.add_disallowed(&v),
+                None => return missing(),
+            },
+            "--add-dir" => match args.next() {
+                Some(v) => a.add_dirs.push(v),
+                None => return missing(),
+            },
             "--state-dir" => match args.next() {
                 Some(v) if v.is_empty() => {
                     return Parsed::Refused("empty value for --state-dir".into());
@@ -247,11 +238,30 @@ fn refuse(why: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
-fn hand_back(unsupported: &str, argv: Vec<OsString>) -> ExitCode {
+enum Unsupported<'a> {
+    Flag(&'a str),
+    Env(&'static str),
+}
+
+fn hand_back(unsupported: Unsupported, argv: Vec<OsString>) -> ExitCode {
     let Some(hand_back) = HandBack::from_process(argv) else {
-        return refuse(&format!("unknown flag '{unsupported}'"));
+        return match unsupported {
+            Unsupported::Flag(flag) => refuse(&format!("unknown flag '{flag}'")),
+            Unsupported::Env(name) => {
+                eprintln!(
+                    "error: metacodes-tui does not read {name}; unset it to start metacodes-tui"
+                );
+                ExitCode::from(2)
+            }
+        };
     };
-    eprintln!("{}", zig_interface::note(unsupported));
+    eprintln!(
+        "{}",
+        match unsupported {
+            Unsupported::Flag(flag) => zig_interface::note(flag),
+            Unsupported::Env(name) => zig_interface::env_note(name),
+        }
+    );
     let err = zig_interface::replace_with(hand_back.command());
     eprintln!("error: cannot start {}: {err}", hand_back.program.display());
     ExitCode::from(2)
@@ -266,8 +276,13 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Parsed::Refused(why) => return refuse(&why),
-        Parsed::Unsupported(unsupported) => return hand_back(&unsupported, argv),
+        Parsed::Unsupported(unsupported) => {
+            return hand_back(Unsupported::Flag(&unsupported), argv);
+        }
     };
+    if let Some(name) = zig_interface::zig_only_env(|name| std::env::var_os(name).is_some()) {
+        return hand_back(Unsupported::Env(name), argv);
+    }
     metacodes_tui::term::console_log::record(|| {
         format!("start version={}", env!("METACODES_VERSION"))
     });

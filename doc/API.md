@@ -814,9 +814,13 @@ answers the new token with 401 or 403, and a browser that does not come back
 within `METACODES_LOGIN_CALLBACK_TIMEOUT_MS`; nothing is stored then), and 2
 for a usage error
 ([SKILLS_AND_MCP.md](SKILLS_AND_MCP.md#authorization-oauth)).
-The flag surface is fail-closed: an unknown flag or positional argument exits with code
-2 and names the offender — nothing is silently ignored, because evaluation
-harnesses pass treatment configuration through this surface. Headless
+The flag surface is fail-closed: an unknown flag or a positional argument
+exits with code 2 and names the offender, and so do `--model`, `--base-url`,
+`--api-key`, `--settings`, `--allowedTools`/`--allowed-tools`,
+`--disallowedTools`/`--disallowed-tools` and `--add-dir` given without a
+value (`error: missing value for <flag>`). No unknown argument is silently
+ignored, because evaluation harnesses pass treatment configuration through
+this surface. Headless
 automation uses `-p/--print` (or `-` for stdin) with `--json`/`--stream-json`
 NDJSON output; introspection uses `--dump-prompt` and `--dump-plugins`.
 `metacodes-runner` takes the same print-mode options and prints the same
@@ -902,8 +906,25 @@ removable by running uninstall again), and 2 means a usage error.
   built-in interface` and starts the `metacodes` beside it with the same
   arguments and `METACODES_TUI=zig` (and `METACODES_NO_UPDATE_CHECK=1` when
   `metacodes` handed it over, which already offered the update), whose exit
-  code it exits with. A bad value for an argument it takes is refused with
-  exit 2, and so is an unknown argument when no `metacodes` sits beside it.
+  code it exits with. `METACODES_OPENAI_PROTOCOL`, `METACODES_RECORD_DIR`
+  and `METACODES_LONG_HORIZON_ARM`, which only the built-in interface reads,
+  hand the session back the same way when set (even to an empty value), with
+  `note: metacodes-tui does not read <name>; using the built-in interface`.
+  A missing or bad value for an argument it takes is refused with exit 2
+  (`error: missing value for <flag>`), before any hand-back, and so is an
+  unknown argument or one of those variables when no `metacodes` sits beside
+  it. When its input is a pipe, `TERM` is `dumb`, or the full screen cannot
+  start (a Windows console without VT processing, for example),
+  `metacodes-tui` answers permission requests and questions from the file
+  `METACODES_ANSWERS` names,
+  one answer per non-empty line, in order, as the built-in REPL does: an
+  answer that starts with `y` or `a` (either case) allows once and any other
+  denies, writing `[Permission] <tool>: queued answer '<answer>' -> allowed`
+  (or `denied`) to stderr; a question takes an option number, comma-separated
+  numbers for one that allows several, or the line as its answer. Once the
+  answers run out a permission request is denied and a question takes its
+  first option. A file it cannot read is a warning on stderr; without the
+  variable it refuses every request.
 `metacodes --resume <id>` starts the interactive REPL as a stored session of
 the working directory (an id or id prefix, the rule `/resume <id>` uses) with
 its conversation, goal and model route restored, and appends to the same

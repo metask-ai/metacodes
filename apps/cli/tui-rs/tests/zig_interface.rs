@@ -195,6 +195,58 @@ fn a_non_utf8_argument_is_handed_back_unchanged() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn an_environment_setting_only_the_zig_interface_reads_hands_the_session_back_like_its_flag() {
+    for name in [
+        "METACODES_OPENAI_PROTOCOL",
+        "METACODES_RECORD_DIR",
+        "METACODES_LONG_HORIZON_ARM",
+    ] {
+        for value in ["responses", ""] {
+            let install = install(true);
+            let (code, out, err) = run(&install.tui, &["--model", "m"], &[(name, value)]);
+            assert_eq!(code, 7, "{name}={value:?}: {out}{err}");
+            assert_eq!(out, "zig-interface-ran\n", "{name}");
+            assert_eq!(
+                err,
+                format!("note: metacodes-tui does not read {name}; using the built-in interface\n")
+            );
+            let seen = std::fs::read_to_string(install.bin.join("seen")).unwrap();
+            assert_eq!(seen, "arg=--model\narg=m\ntui=zig\nupdate=\ninvoked=\n");
+        }
+    }
+}
+
+#[test]
+fn an_environment_setting_only_the_zig_interface_reads_is_refused_without_it() {
+    let install = install(false);
+    for name in metacodes_tui::zig_interface::ZIG_ONLY_ENVS {
+        let (code, out, err) = run(&install.tui, &["--demo"], &[(name, "x")]);
+        assert_eq!(code, 2, "{name}: {out}{err}");
+        assert_eq!(
+            err,
+            format!("error: metacodes-tui does not read {name}; unset it to start metacodes-tui\n")
+        );
+    }
+}
+
+#[test]
+fn a_supported_flag_with_a_bad_value_is_refused_before_an_environment_hand_back() {
+    let install = install(true);
+    let (code, _, err) = run(
+        &install.tui,
+        &["--model"],
+        &[("METACODES_RECORD_DIR", "/tmp/r")],
+    );
+    assert_eq!(code, 2, "{err}");
+    assert_eq!(
+        err,
+        "error: missing value for --model (use --help to list supported flags)\n"
+    );
+    assert!(!install.bin.join("seen").exists());
+}
+
 #[test]
 fn a_supported_flag_with_a_bad_value_is_still_refused_beside_the_zig_interface() {
     let install = install(true);
