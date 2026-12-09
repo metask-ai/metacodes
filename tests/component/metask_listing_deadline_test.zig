@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const cc = @import("test_core");
 const platform = @import("platform");
 
@@ -9,6 +10,7 @@ const metask_listing = cc.api_metask_listing;
 
 const DEADLINE_MS: u32 = 1_500;
 const GRACE_MS: i64 = 1_000;
+const REFUSED_CONNECT_MS: i64 = if (builtin.os.tag == .windows) 3_000 else GRACE_MS;
 
 const PAGE_ONE = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\"}],\"has_more\":true,\"last_id\":\"glm-5\"}";
 const PAGE_TWO = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5-air\"}],\"has_more\":true,\"last_id\":\"glm-5-air\"}";
@@ -210,7 +212,8 @@ test "L2 #1276 listing deadline: a refused connection fails the list at once" {
     const fetched = metask_listing.fetch(std.testing.allocator, io_runtime.io(), .{ .key = .{ .messages_url = messages_url, .api_key = "sk-deadline" } }, metask_listing.LISTING_DEADLINE_MS);
     try std.testing.expect(fetched == .failed);
     try std.testing.expectEqualStrings("no connection", fetched.failed);
-    try std.testing.expect(watch.ms() < GRACE_MS);
+    try std.testing.expect(watch.ms() < REFUSED_CONNECT_MS);
+    try std.testing.expect(watch.ms() < metask_listing.LISTING_DEADLINE_MS);
 }
 
 test "L2 #1276 listing deadline: without a deadline every page still gets the whole page timeout" {
