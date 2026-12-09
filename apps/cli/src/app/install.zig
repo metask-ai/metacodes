@@ -100,7 +100,10 @@ pub const Error = error{
     PathTooLong,
 };
 
+pub const Detail = enum { brief, full, verbose };
+
 pub const Outcome = struct {
+    detail: Detail = .full,
     version: []const u8,
     prefix: []const u8,
     executable: []const u8,
@@ -110,7 +113,17 @@ pub const Outcome = struct {
     launcher: ?[]const u8 = null,
     in_place: bool = false,
     update_source: UpdateSource = .default_release,
+
+    pub fn command(self: Outcome) []const u8 {
+        return commandOf(self.launcher orelse return self.executable);
+    }
 };
+
+pub fn commandOf(launcher: []const u8) []const u8 {
+    const name = std.fs.path.basename(launcher);
+    if (is_windows and name.len > 4 and std.ascii.endsWithIgnoreCase(name, ".cmd")) return name[0 .. name.len - 4];
+    return name;
+}
 
 const unit_name = "metacodes-cli";
 const unit_schema: u32 = 2;
@@ -229,6 +242,10 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         .set => |chosen| chosen,
         .keep => keepUpdateSource(try previousUpdateSource(arena, io, prefix, log), manifest.release.channel),
     };
+    const detail: Detail = if (options.verbose) .verbose else if (update_source == .checkout) .full else .brief;
+    var discard_buf: [256]u8 = undefined;
+    var discarding: std.Io.Writer.Discarding = .init(&discard_buf);
+    const detail_log = if (detail == .brief) &discarding.writer else log;
     const record = try std.json.Stringify.valueAlloc(arena, RecordOut{
         .schema_version = state_root.manifest_schema,
         .version = version,
@@ -260,22 +277,23 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
             .{},
         );
     }
-    if (previous) |old| try removeDropped(arena, io, prefix, old, manifest, log);
-    try log.print("installed metacodes {s}: {d} files verified under {s}\n", .{ version, manifest.files.len, prefix });
+    if (previous) |old| try removeDropped(arena, io, prefix, old, manifest, detail_log);
+    try detail_log.print("installed metacodes {s}: {d} files verified under {s}\n", .{ version, manifest.files.len, prefix });
     const kept_record = if (previous_root) |root| std.mem.eql(u8, root, recorded_root) else false;
-    try log.print("state root: {s}{s}\n", .{ resolved_root, if (kept_record) " (kept from the install record)" else "" });
+    try detail_log.print("state root: {s}{s}\n", .{ resolved_root, if (kept_record) " (kept from the install record)" else "" });
     if (options.local_config_template) |template| {
         const example = try std.fs.path.join(arena, &.{ resolved_root, local_config_example });
         try cwd.writeFile(io, .{ .sub_path = example, .data = template });
-        try log.print("local configuration: {s}{c}.env (template: {s})\n", .{ resolved_root, std.fs.path.sep, example });
+        try detail_log.print("local configuration: {s}{c}.env (template: {s})\n", .{ resolved_root, std.fs.path.sep, example });
     }
     switch (update_source) {
-        .default_release => try log.print("updates from: {s}\n", .{release_source.default_release_base}),
-        .mirror => |base| try log.print("updates from: {s} (a mirror)\n", .{base}),
-        .checkout => |path| try log.print("updates from: the checkout {s}\n", .{path}),
+        .default_release => try detail_log.print("updates from: {s}\n", .{release_source.default_release_base}),
+        .mirror => |base| try detail_log.print("updates from: {s} (a mirror)\n", .{base}),
+        .checkout => |path| try detail_log.print("updates from: the checkout {s}\n", .{path}),
     }
 
     var outcome: Outcome = .{
+        .detail = detail,
         .version = version,
         .prefix = prefix,
         .executable = executable,
@@ -285,9 +303,9 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         .update_source = update_source,
     };
 
-    if (sdk_manifest) |sdk| outcome.sdk = try installSdk(arena, io, options.sdk.?, sdk, prefix, log);
-    if (launcher) |plan| outcome.launcher = try writeLauncher(arena, io, plan, log);
-    if (options.self_check) try selfCheck(arena, outcome, options.verbose, log);
+    if (sdk_manifest) |sdk| outcome.sdk = try installSdk(arena, io, options.sdk.?, sdk, prefix, detail_log);
+    if (launcher) |plan| outcome.launcher = try writeLauncher(arena, io, plan, detail_log);
+    if (options.self_check) try selfCheck(arena, io, outcome, log);
     switch (migration) {
         .not_switching, .nothing_to_move => {},
         .moved => try log.print("moved your settings, sign-in and sessions from {s} to {s}\n", .{ legacy_root, chosen_root }),
@@ -744,30 +762,54 @@ fn writeLauncher(arena: std.mem.Allocator, io: std.Io, plan: Launcher, log: *std
 
 /// The installed executable vouches for itself: every runtime asset resolves
 /// adjacent and matches, and the state root comes from this install's record.
-fn selfCheck(arena: std.mem.Allocator, outcome: Outcome, verbose: bool, log: *std.Io.Writer) !void {
+fn selfCheck(arena: std.mem.Allocator, io: std.Io, outcome: Outcome, log: *std.Io.Writer) !void {
     const process = @import("platform").process;
     const exe_z = try arena.dupeZ(u8, outcome.executable);
     const argv = [_]?[*:0]const u8{ exe_z.ptr, "doctor", "--strict", null };
     // An empty environment on POSIX: no HOME, no METACODES_HOME, no override
     // pair can stand in for what the install itself provides.
     const captured = process.capture(&argv, arena, .{ .timeout_ms = 120_000, .inherit_env = false }) catch |err| {
-        try log.print("doctor --strict could not run: {s}\n", .{@errorName(err)});
+        try log.print("the installed metacodes could not run its self-check (doctor --strict): {s}\n", .{@errorName(err)});
         return error.SelfCheckFailed;
     };
     const verdict = judgeDoctor(captured, outcome.state_root);
     switch (verdict) {
-        .ok, .env_override => try log.writeAll(if (verbose) captured.stdout else "doctor: ok\n"),
-        .failed, .wrong_root => try writeDoctorOutput(log, captured),
+        .ok, .env_override => switch (outcome.detail) {
+            .brief => {},
+            .full => try log.writeAll("doctor: ok\n"),
+            .verbose => try log.writeAll(captured.stdout),
+        },
+        .failed, .wrong_root => if (outcome.detail == .brief) {
+            const report = try doctorReportPath(arena);
+            var text: std.Io.Writer.Allocating = .init(arena);
+            try writeDoctorOutput(&text.writer, captured);
+            if (verdict == .wrong_root) try writeWrongRoot(&text.writer, verdict.wrong_root, outcome.state_root);
+            std.Io.Dir.cwd().writeFile(io, .{ .sub_path = report, .data = text.written() }) catch {
+                try log.writeAll(text.written());
+                return error.SelfCheckFailed;
+            };
+            try log.print("the installed metacodes failed its self-check; the details are in {s}\n", .{report});
+            return error.SelfCheckFailed;
+        } else try writeDoctorOutput(log, captured),
     }
     switch (verdict) {
         .ok => {},
         .env_override => |path| try log.print("note: METACODES_HOME ({s}) overrides this install's state root while it is set\n", .{path}),
         .failed => return error.SelfCheckFailed,
         .wrong_root => |reported| {
-            try log.print("the installed doctor resolved state_root {s} (source={s}), expected {s} from the install record\n", .{ reported.path, reported.source, outcome.state_root });
+            try writeWrongRoot(log, reported, outcome.state_root);
             return error.SelfCheckFailed;
         },
     }
+}
+
+fn writeWrongRoot(w: *std.Io.Writer, reported: StateRootLine, expected: []const u8) !void {
+    try w.print("the installed doctor resolved state_root {s} (source={s}), expected {s} from the install record\n", .{ reported.path, reported.source, expected });
+}
+
+fn doctorReportPath(arena: std.mem.Allocator) ![]const u8 {
+    const name = try std.fmt.allocPrint(arena, "metacodes-install-{d}.log", .{@import("platform").process.currentPid()});
+    return std.fs.path.join(arena, &.{ @import("platform").paths.tempDir(), name });
 }
 
 const DoctorVerdict = union(enum) {
@@ -1446,7 +1488,7 @@ test "a stable unit over a development install updates from the default base; --
     try fixture.tmp.dir.deleteTree(testing.io, "unit");
     const stable = try fixture.channelUnit(arena, "0.3.0", .stable, &unit_files);
     log.clearRetainingCapacity();
-    const switched = try run(arena, testing.io, stable, .{ .prefix = prefix, .upgrade = true, .self_check = false }, &log.writer);
+    const switched = try run(arena, testing.io, stable, .{ .prefix = prefix, .upgrade = true, .self_check = false, .verbose = true }, &log.writer);
     try testing.expect(switched.update_source == .default_release);
     try testing.expect((try readRecord(arena, testing.io, prefix)).update_source == .default_release);
     try testing.expect(std.mem.indexOf(u8, try read(arena, record_path), "update_source") == null);
@@ -1579,7 +1621,7 @@ fn doctorUnit(fixture: *Fixture, arena: std.mem.Allocator, version: []const u8, 
     return dir;
 }
 
-test "a passing doctor prints one line, and its full report only with verbose" {
+test "a release install prints nothing of its own, a checkout install its paths and doctor: ok, verbose the doctor's report" {
     if (is_windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -1590,20 +1632,33 @@ test "a passing doctor prints one line, and its full report only with verbose" {
 
     const prefix = try fixture.path(arena, "opt/mc");
     const unit = try doctorUnit(&fixture, arena, "0.4.0", try std.fs.path.join(arena, &.{ prefix, "state" }), 0);
+    const bin_dir = try fixture.path(arena, "bin");
 
-    var quiet: std.Io.Writer.Allocating = .init(arena);
-    _ = try run(arena, testing.io, unit, .{ .prefix = prefix }, &quiet.writer);
-    try testing.expect(std.mem.endsWith(u8, quiet.written(), "\ndoctor: ok\n"));
-    try testing.expect(std.mem.indexOf(u8, quiet.written(), "sha256=") == null);
-    try testing.expect(std.mem.indexOf(u8, quiet.written(), "doctor diagnostic") == null);
+    var brief: std.Io.Writer.Allocating = .init(arena);
+    const released = try run(arena, testing.io, unit, .{ .prefix = prefix, .link_dir = bin_dir, .link_name = "mc", .local_config_template = "# template\n" }, &brief.writer);
+    try testing.expectEqualStrings("", brief.written());
+    try testing.expectEqual(Detail.brief, released.detail);
+    try testing.expectEqualStrings("mc", released.command());
+
+    var full: std.Io.Writer.Allocating = .init(arena);
+    const checkout: UpdateSource = .{ .checkout = try fixture.path(arena, "src") };
+    const built = try run(arena, testing.io, unit, .{ .prefix = prefix, .link_dir = bin_dir, .link_name = "mc", .update_source = .{ .set = checkout } }, &full.writer);
+    try testing.expectEqual(Detail.full, built.detail);
+    for ([_][]const u8{ "installed metacodes 0.4.0: 3 files verified under ", "state root: ", "updates from: the checkout ", "launcher: ", "\ndoctor: ok\n" }) |line| {
+        try testing.expect(std.mem.indexOf(u8, full.written(), line) != null);
+    }
+    try testing.expect(std.mem.indexOf(u8, full.written(), "sha256=") == null);
+    try testing.expect(std.mem.indexOf(u8, full.written(), "doctor diagnostic") == null);
 
     var verbose: std.Io.Writer.Allocating = .init(arena);
-    _ = try run(arena, testing.io, unit, .{ .prefix = prefix, .verbose = true }, &verbose.writer);
+    const detailed = try run(arena, testing.io, unit, .{ .prefix = prefix, .update_source = .{ .set = .default_release }, .verbose = true }, &verbose.writer);
+    try testing.expectEqual(Detail.verbose, detailed.detail);
+    try testing.expect(std.mem.indexOf(u8, verbose.written(), "updates from: ") != null);
     try testing.expect(std.mem.indexOf(u8, verbose.written(), "ripgrep /opt/mc/bin/rg sha256=0123\ntinykg_daemon /opt/mc/vendor/tinykg/tinykgd sha256=4567\nstate_root ") != null);
     try testing.expect(std.mem.indexOf(u8, verbose.written(), "doctor: ok") == null);
 }
 
-test "a failing doctor, or one that reports another state root, prints its full report" {
+test "a failing doctor's report goes to a file for a release install and to the log for a checkout install" {
     if (is_windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -1615,19 +1670,28 @@ test "a failing doctor, or one that reports another state root, prints its full 
     const failing = try doctorUnit(&fixture, arena, "0.4.0", try fixture.path(arena, "opt/a/state"), 3);
     var log: std.Io.Writer.Allocating = .init(arena);
     try testing.expectError(error.SelfCheckFailed, run(arena, testing.io, failing, .{ .prefix = try fixture.path(arena, "opt/a") }, &log.writer));
+    const report = try doctorReportPath(arena);
+    defer std.Io.Dir.cwd().deleteFile(testing.io, report) catch {};
+    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "the installed metacodes failed its self-check; the details are in {s}\n", .{report}), log.written());
+    const saved = try read(arena, report);
+    try testing.expect(std.mem.startsWith(u8, saved, "doctor --strict exited with 3:\nripgrep /opt/mc/bin/rg sha256=0123\n"));
+    try testing.expect(std.mem.indexOf(u8, saved, "doctor diagnostic\n") != null);
+
+    log.clearRetainingCapacity();
+    const checkout: UpdateSource = .{ .checkout = try fixture.path(arena, "src") };
+    try testing.expectError(error.SelfCheckFailed, run(arena, testing.io, failing, .{ .prefix = try fixture.path(arena, "opt/a"), .update_source = .{ .set = checkout } }, &log.writer));
     try testing.expect(std.mem.indexOf(u8, log.written(), "doctor --strict exited with 3:\nripgrep /opt/mc/bin/rg sha256=0123\n") != null);
     try testing.expect(std.mem.indexOf(u8, log.written(), "doctor diagnostic\n") != null);
-    try testing.expect(std.mem.indexOf(u8, log.written(), "doctor: ok") == null);
 
     try fixture.tmp.dir.deleteTree(testing.io, "unit");
     const elsewhere = try doctorUnit(&fixture, arena, "0.4.0", "/somewhere/else", 0);
     log.clearRetainingCapacity();
-    try testing.expectError(error.SelfCheckFailed, run(arena, testing.io, elsewhere, .{ .prefix = try fixture.path(arena, "opt/b") }, &log.writer));
+    try testing.expectError(error.SelfCheckFailed, run(arena, testing.io, elsewhere, .{ .prefix = try fixture.path(arena, "opt/b"), .verbose = true }, &log.writer));
     try testing.expect(std.mem.indexOf(u8, log.written(), "doctor --strict exited with 0:\nripgrep ") != null);
     try testing.expect(std.mem.indexOf(u8, log.written(), "the installed doctor resolved state_root /somewhere/else (source=install)") != null);
 }
 
-test "the line about moved state follows a quiet doctor, and a switch with nothing to move prints none (#1238)" {
+test "a release install prints only the line about moved state, and nothing when a switch moves nothing (#1238)" {
     if (is_windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -1645,8 +1709,7 @@ test "the line about moved state follows a quiet doctor, and a switch with nothi
     _ = try run(arena, testing.io, unit, .{ .prefix = empty, .self_check = false }, &log.writer);
     log.clearRetainingCapacity();
     _ = try run(arena, testing.io, unit, .{ .prefix = empty, .shared_state = true, .upgrade = true, .home = home }, &log.writer);
-    try testing.expect(std.mem.endsWith(u8, log.written(), "\ndoctor: ok\n"));
-    try testing.expect(std.mem.indexOf(u8, log.written(), "your settings, sign-in and sessions") == null);
+    try testing.expectEqualStrings("", log.written());
 
     try fixture.tmp.dir.deleteTree(testing.io, "home");
     const prefix = try fixture.path(arena, "opt/mc");
@@ -1655,8 +1718,7 @@ test "the line about moved state follows a quiet doctor, and a switch with nothi
     log.clearRetainingCapacity();
     const outcome = try run(arena, testing.io, unit, .{ .prefix = prefix, .shared_state = true, .upgrade = true, .home = home }, &log.writer);
     try testing.expectEqualStrings(shared, outcome.state_root);
-    const expected = try std.fmt.allocPrint(arena, "doctor: ok\nmoved your settings, sign-in and sessions from {s}{c}state to {s}\n", .{ prefix, std.fs.path.sep, shared });
-    try testing.expect(std.mem.endsWith(u8, log.written(), expected));
+    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "moved your settings, sign-in and sessions from {s}{c}state to {s}\n", .{ prefix, std.fs.path.sep, shared }), log.written());
 }
 
 test "upgrade never moves an install to an older version unless asked" {

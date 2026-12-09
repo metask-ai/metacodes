@@ -133,9 +133,20 @@ run from an extracted release unit or one staged from source (`release:verify`):
    is a launcher that execs it (`packages/runner/src/app/invocation.zig`);
 6. runs the installed `bin/metacodes doctor --strict` in an empty environment
    (POSIX) and requires every runtime asset adjacent and the state root to come
-   from the install record. A passing check prints `doctor: ok`; a failing one
-   prints the doctor's whole report and exit code, and `--verbose` prints the
-   report either way.
+   from the install record.
+
+What it prints depends on who installs. A release install (no `--checkout`
+in its record) is for everyday users: it prints `metacodes <version> is
+installed.` and `run: <command>`, and nothing else on success; a failed
+self-check writes the doctor's report to `metacodes-install-<pid>.log` in the
+temporary directory and names that file. An install from a checkout is for
+developers and keeps every detail: files verified, state root, `.env`
+template, update source, launcher, SDK and `doctor: ok`, and a failing
+doctor's whole report in the terminal. `--verbose` prints the details for a
+release install too, and the doctor's whole report either way. The line that
+says whether an upgrade moved the earlier settings, sign-in and sessions into
+the shared state root, or kept them where they were (below), is printed in
+every mode, and only when there was something to move.
 
 `scripts/install.sh` (macOS/Linux; default prefix `~/.local/opt/metacodes`,
 launcher in `~/.local/bin`) and `scripts/install.ps1` (Windows; default prefix
@@ -194,7 +205,12 @@ existing authenticated home state directory.
   of that log and its path, and `install.sh` exits with the step's exit code.
   `--verbose` sends the whole build output to the terminal instead, and
   passes `--verbose` on to a unit whose `install --help` names it
-  (`install.ps1 -Verbose` does the same on Windows). The install is
+  (`install.ps1 -Verbose` does the same on Windows). For a published
+  release, `install.sh` prints only `downloading metacodes <version>...`;
+  the target and release base, a missing SDK, the note about a separate
+  state root and other launchers on PATH need `--verbose`. `install.ps1`
+  prints only that a new terminal is needed when it added the install to the
+  user PATH. The install is
   named after the checkout: the main checkout is `metacodes-dev`, a linked
   git worktree `metacodes-dev-<worktree directory>`, so testing a worktree
   never replaces the main checkout's install. Its default prefix follows the

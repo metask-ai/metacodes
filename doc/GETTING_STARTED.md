@@ -127,9 +127,10 @@ AgentCore SDK under `<prefix>/sdk/agentcore/` (`include/metask/agentcore.h`,
 
 The scripts only unpack (and refuse a downgrade for a release up to 0.5.0,
 whose own install does not); the install is `bin/metacodes install` (`--help`
-lists its options), which ends with the installed `doctor --strict` (it
-prints `doctor: ok`, or the whole report when the check fails or with
-`--verbose`);
+lists its options), which ends with the installed `doctor --strict`. A
+release install prints only its version and how to run it (`--verbose` shows
+the paths, the update source and the doctor's report; a failed check names the
+file that holds the report);
 `--upgrade` replaces another version of the same product (the scripts always
 pass it) but not a newer one with an older one unless `--allow-downgrade`,
 `--force` also foreign files and another launcher. A launcher name held by

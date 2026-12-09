@@ -57,10 +57,11 @@ Where it goes:
                       this script for releases up to 0.5.0, which predate the
                       check)
   --force             also replace foreign files at --prefix or another launcher
-  --verbose           print the whole build output and the installed doctor's
-                      report; without it --dev writes the build output to
-                      zig-out/dev-unit.log in the checkout and prints its last
-                      40 lines only when the build fails
+  --verbose           show the details: what is downloaded, the install's
+                      paths and update source, the installed doctor's whole
+                      report and, with --dev, the whole build output (without
+                      it --dev writes the build to zig-out/dev-unit.log in the
+                      checkout and prints its last 40 lines only when it fails)
   --release-base URL  mirror of https://github.com/metask-ai/metacodes/releases;
                       the install records it and `metacodes update` keeps using it.
                       With an ARCHIVE nothing is downloaded from it, it is only
@@ -81,6 +82,7 @@ EOF
 
 die() { echo "install.sh: $*" >&2; exit 1; }
 note() { echo "install.sh: $*" >&2; }
+detail() { if [ "$dev" = 1 ] || [ "$verbose" = 1 ]; then note "$@"; fi; }
 
 # The "version" of a release manifest's release object or of an install
 # record, or nothing: both are written two-space indented, one key a line.
@@ -458,7 +460,11 @@ main() {
     if [ -z "$version" ]; then
       version=$(latest_tag "$base") || die "could not find the latest release at $base (pass --version X.Y.Z)"
     fi
-    note "metacodes $version for $target from $base"
+    if [ "$verbose" = 1 ]; then
+      note "metacodes $version for $target from $base"
+    else
+      note "downloading metacodes $version..."
+    fi
     fetch "$base/download/$version/metacodes-$version-SHA256SUMS" "$work/SHA256SUMS" ||
       die "release $version has no metacodes-$version-SHA256SUMS at $base"
     unit=$(download_asset "$base" "$version" "metacodes-$version-$target.tar.gz" "$work/SHA256SUMS")
@@ -467,7 +473,7 @@ main() {
       if [ -n "$sdk_name" ]; then
         sdk=$(download_asset "$base" "$version" "$sdk_name" "$work/SHA256SUMS")
       else
-        note "release $version carries no AgentCore SDK for $target; installing without it"
+        detail "release $version carries no AgentCore SDK for $target; installing without it"
       fi
     fi
   fi
@@ -549,15 +555,15 @@ main() {
       *) installed_root="$(cd "$prefix" && pwd -P)/${installed_root:-state}" ;;
     esac
     if [ ! -f "$installed_root/auth.json" ] && [ ! -f "$installed_root/config.json" ]; then
-      note "this install keeps its own state in $installed_root (empty, so sign in once)."
-      note "to reuse ~/.metacodes instead, rerun with --state-dir ~/.metacodes, or copy"
-      note "config.json, auth.json and models.toml from ~/.metacodes into $installed_root."
+      detail "this install keeps its own state in $installed_root (empty, so sign in once)."
+      detail "to reuse ~/.metacodes instead, rerun with --state-dir ~/.metacodes, or copy"
+      detail "config.json, auth.json and models.toml from ~/.metacodes into $installed_root."
     fi
   fi
   if [ -n "$link" ]; then
     case ":${PATH}:" in
       *":${link}:"*) ;;
-      *) note "$link is not on PATH; add it to run \`$link_name\` directly" ;;
+      *) note "to run \`$link_name\` by name, add $link to your PATH" ;;
     esac
     # Another command of the same name on PATH shadows this launcher or is
     # shadowed by it; either way the user should know which one runs.
@@ -569,7 +575,7 @@ main() {
     for entry in $PATH; do
       [ -n "$entry" ] && [ "$entry" != "$link" ] && [ "$entry/$link_name" != "$resolved" ] &&
         [ -x "$entry/$link_name" ] || continue
-      note "$entry/$link_name is also on PATH; \`$link_name\` does not run it"
+      detail "$entry/$link_name is also on PATH; \`$link_name\` does not run it"
     done
     set +f; IFS=$old_ifs
   fi

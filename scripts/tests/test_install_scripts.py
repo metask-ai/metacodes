@@ -335,7 +335,8 @@ class InstallShTest(unittest.TestCase):
                 code, err, argv = self.install(None, self.prefix(None), "--release-base", mirror.base, "--version", "0.8.0",
                                                host=self.host(system, machine, translated))
                 self.assertEqual(code, 0, err)
-                self.assertIn(f"metacodes 0.8.0 for {target} from {mirror.base}", err)
+                self.assertIn("install.sh: downloading metacodes 0.8.0...", err)
+                self.assertNotIn(mirror.base, err)
                 self.assertTrue(mirror.served(f"/download/0.8.0/metacodes-0.8.0-{target}.tar.gz"))
                 self.assertIsNotNone(argv)
 
@@ -349,6 +350,21 @@ class InstallShTest(unittest.TestCase):
                 self.assertIn(f"no metacodes release is built for {system} {machine}", err)
                 self.assertEqual(mirror.requests, [])
                 self.assertIsNone(argv)
+
+    def test_a_release_install_keeps_its_technical_notes_for_verbose(self):
+        (self.tmp / "home" / ".metacodes").mkdir()
+        (self.tmp / "home" / ".metacodes" / "auth.json").write_text("{}", encoding="utf-8")
+        host = self.host("Linux", "x86_64")
+        with ReleaseMirror(self, "0.8.0", "x86_64-linux-gnu", True) as mirror:
+            code, err, argv = self.install(None, self.prefix("0.7.0"), "--release-base", mirror.base, host=host)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(err.splitlines(), ["install.sh: downloading metacodes 0.8.0..."])
+            self.assertNotIn("--verbose", argv)
+
+            code, err, argv = self.install(None, self.prefix("0.7.0"), "--release-base", mirror.base, "--verbose", host=host)
+            self.assertEqual(code, 0, err)
+            self.assertIn(f"install.sh: metacodes 0.8.0 for x86_64-linux-gnu from {mirror.base}", err)
+            self.assertIn("this install keeps its own state in", err)
 
     def checkout(self):
         checkout = Path(tempfile.mkdtemp(dir=self.tmp, prefix="checkout-"))

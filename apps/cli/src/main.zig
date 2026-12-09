@@ -369,9 +369,13 @@ const install_usage =
     \\Installs the release unit this executable belongs to at <dir> as one isolated
     \\install: its own state root (default <dir>/state), kernels, TinyKG and, with
     \\--sdk, the AgentCore SDK under <dir>/sdk/agentcore. --link writes a launcher
-    \\into a directory on PATH. Ends with the installed `doctor --strict`, which
-    \\prints "doctor: ok" when it passes and its full output when it fails or
-    \\with --verbose.
+    \\into a directory on PATH. Ends with the installed `doctor --strict`.
+    \\A release install prints only its version, how to run it, whether
+    \\--shared-state moved earlier state, and on a failed self-check the file
+    \\holding the doctor's report. An install from a
+    \\checkout (--checkout) also prints the files, state root, update source,
+    \\launcher and "doctor: ok"; --verbose prints all of that and the doctor's
+    \\whole report.
     \\--shared-state uses the home .metacodes directory for fresh installs and
     \\upgrades from the relative state directory, moving that directory's
     \\contents there unless it already holds another set. --state-dir takes
@@ -478,7 +482,7 @@ fn runInstall(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io
             error.LinkOccupied => "the launcher name is taken by something else; pass --link-name or --force",
             error.LinkOwnedByAnotherInstall => "that launcher belongs to another metacodes install (above). Update that install instead (a development install: scripts/install.sh --dev from its checkout; a release: --prefix <its prefix>), install this one beside it with --link-name <another name>, or pass --force to point the launcher here",
             error.NoHomeDirectory => "--shared-state needs an absolute home directory; set HOME (or USERPROFILE on Windows) or pass --state-dir",
-            error.SelfCheckFailed => "the installed executable's `doctor --strict` failed (output above)",
+            error.SelfCheckFailed => "the installed metacodes failed its self-check (details above); run the installer again, and if it fails again, report it with those details",
             else => "",
         };
         std.debug.print("error: install failed ({s}){s}{s}\n", .{ @errorName(err), if (hint.len > 0) ": " else "", hint });
@@ -487,6 +491,11 @@ fn runInstall(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io
     dumpWrite(log.written());
     var summary: std.Io.Writer.Allocating = .init(allocator);
     defer summary.deinit();
+    if (outcome.detail == .brief) {
+        summary.writer.print("metacodes {s} is installed.\n  run: {s}\n", .{ outcome.version, outcome.command() }) catch {};
+        dumpWrite(summary.written());
+        return 0;
+    }
     summary.writer.print("metacodes {s} is installed at {s}\n  run: {s}\n", .{ outcome.version, outcome.prefix, outcome.launcher orelse outcome.executable }) catch {};
     summary.writer.print("  update: {s} update\n", .{outcome.launcher orelse outcome.executable}) catch {};
     if (outcome.launcher == null) summary.writer.print("  add {s}{c}bin to PATH, or reinstall with --link <dir on PATH>\n", .{ outcome.prefix, std.fs.path.sep }) catch {};
@@ -529,9 +538,11 @@ const update_usage =
     \\that, except on Windows) and stops this install's TinyKG service.
     \\--check reports and changes nothing: exit 0 when there is nothing to do,
     \\3 when there is. --json prints the result as one JSON document.
-    \\A development rebuild writes the build output to a log in the checkout
-    \\and prints its last lines only when the build fails; --verbose shows the
-    \\whole build, the installer's doctor output and the TinyKG repin.
+    \\A release update prints the new version and how to run it, and the
+    \\installer's output only when it fails. A development rebuild prints one
+    \\line a build step and writes the build output to a log in the checkout.
+    \\--verbose shows the downloads, the whole build, the installer's doctor
+    \\report and the TinyKG repin.
     \\
 ;
 
@@ -578,6 +589,7 @@ fn runUpdate(args: *std.process.Args.Iterator, init: std.process.Init, allocator
         std.debug.print("error: this executable is not inside an install (<prefix>/bin/metacodes)\n", .{});
         return 1;
     };
+    options.command = update.commandName(allocator, init.io, exe);
 
     var stderr_buf: [4096]u8 = undefined;
     // Streaming, not positional: stderr may be a file other writers share.

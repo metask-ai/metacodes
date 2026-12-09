@@ -63,7 +63,7 @@ metacodes [--state-dir DIR] update [--check] [--version X.Y.Z]
 | `--allow-downgrade` | let `--version` name an older release, or a checkout carry an older version, than the one installed |
 | `--no-sdk` | do not refresh the AgentCore SDK even though the install has one; the installed SDK stays |
 | `--ignore-running` | update while sessions run from this install (§6). Refused on Windows |
-| `--verbose` | show what the installers print in full: the whole build of a development install (§4.3), the installed `doctor --strict` report, and `kg install` (§6.3). Passed on as `--verbose` only to an installer whose `--help` names it |
+| `--verbose` | show the details. A release update otherwise prints only `metacodes <from> → <to>`, then `metacodes <to> is updated.` and `run: <command>` (and sessions left running); with `--verbose` it also prints the release base it checks, each download and its digest check, the TinyKG service it stops and repins, the installer's own output and the path of the changelog. A development update always shows the details (§4.3); `--verbose` adds the whole build and the doctor's report. Passed on as `--verbose` only to an installer whose `--help` names it |
 | `--json` | one result document on stdout: `{action, source, from, to, prefix, origin, sdk, checked_only, stopped_services[], running_sessions[], sessions[], services[], notes[]}`; a failure prints `{action: "refused", error}`. `stopped_services` and `running_sessions` are what a real run did: the service pids it stopped and the sessions it left running (`--ignore-running`); they are always empty under `--check`. `sessions` and `services` are what `--check` found: the session pids that would refuse the update and the service pids a real run would stop; they are always empty without `--check` |
 
 `action` is one of `up_to_date`, `newer_installed`, `upgrade`, `downgrade`,
@@ -214,8 +214,9 @@ or `{"kind": "checkout", "path": "/home/me/src/metacodes"}`.
    and its whole report when it fails or with `--verbose`.
 7. **Refresh the TinyKG pin** if the TinyKG binaries changed (§6.3).
 8. **Clean up and report.** Remove the run's staging directory. Print
-   `metacodes <from> → <to>` and the path of
-   `<prefix>/share/doc/CHANGELOG-<to>.md`. If sessions were left running,
+   `metacodes <from> → <to>`, then `metacodes <to> is updated.` and how to
+   run it (a release install; with `--verbose`, the install's path and
+   `<prefix>/share/doc/CHANGELOG-<to>.md` instead). If sessions were left running,
    say that they must be restarted.
 
 ### 4.2 A release install
@@ -293,9 +294,10 @@ or `{"kind": "checkout", "path": "/home/me/src/metacodes"}`.
 8. **Delegate** to the staged unit's installer:
    `<unit>/bin/metacodes install --prefix <prefix> --upgrade [--sdk <bundle>]
    [--release-base <base>] [--allow-downgrade] [--verbose]`, with stdin
-   closed, output relayed, and the environment inherited. `--verbose` is
-   passed only with update's `--verbose` and only when the unit's
-   `install --help` names it.
+   closed and the environment inherited. Its output is captured and shown
+   only when it fails, because the update prints its own two lines;
+   `--verbose` relays it as it runs. `--verbose` is passed only with
+   update's `--verbose` and only when the unit's `install --help` names it.
    - **No `--state-dir` and no `--shared-state`:** the installer keeps the
      recorded root (`install.zig` `previousStateRoot`), including the
      relative `state` that `scripts/install.sh` and `install.ps1` would
@@ -518,8 +520,8 @@ Two repairs now cover it, and they write the same value:
    `<prefix>/bin/metacodes [--state-dir DIR] kg install` when the old and new
    manifests list different digests for `vendor/tinykg/tinykg` or `tinykgd`,
    and the default `daemon.json` exists. That rewrites the id and keeps the
-   API key. Its output is captured: a successful repin prints nothing beyond
-   update's `repinning the TinyKG service` line, a failed one prints what
+   API key. Its output is captured: a successful repin prints nothing (the
+   `repinning the TinyKG service` line is a detail), a failed one prints what
    `kg install` printed and a note; `--verbose` relays it as it runs. A custom `METACODES_KG_CONFIG` or `METACODES_KG_*` environment is
    left alone with a note.
 2. **Autostart**, for every way the binaries can change (an update, a rerun
@@ -653,6 +655,9 @@ child. Every invocation is recorded. The tests assert:
   it fails;
 - `--verbose` reaches a release unit or checkout script only when its
   `--help` names the option;
+- a release update prints exactly `metacodes <from> → <to>`,
+  `metacodes <to> is updated.` and `run: metacodes`, and the installer's
+  output only when it fails;
 - `.update/` is empty afterwards;
 - a failed installer is reported, leaves the executable in place (renamed
   back on Windows), and the next run repairs a half-written install;

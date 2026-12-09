@@ -11,9 +11,9 @@ inside the unit (apps/cli/src/app/install.zig), the same code on every platform
 (doc/INSTALL_DESIGN.md §4). By default the install's bin directory is added
 to the user PATH so `metacodes` runs in any new terminal; -NoPath skips that.
 An archive with an `<archive>.sha256` sidecar beside it is checked first.
-The install ends with the installed `doctor --strict`, which prints
-"doctor: ok" when it passes and its full report when it fails; -Verbose
-prints the full report either way.
+It prints the installed version, how to run it and, when the user PATH
+changed, that a new terminal is needed. -Verbose also prints the install's
+paths, its update source and the installed `doctor --strict` report.
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1 metacodes-<version>-x86_64-windows-gnu.zip
@@ -201,7 +201,7 @@ try {
     if ($PSBoundParameters['Verbose'] -and $help -match '--verbose') { $installArgs += '--verbose' }
     if ($ReleaseBase) {
         if ($unitSources) { $installArgs += @('--release-base', $ReleaseBase.TrimEnd('/')) }
-        else { Write-Host "install.ps1: this unit cannot record a mirror; -ReleaseBase is ignored" }
+        else { Write-Verbose "install.ps1: this unit cannot record a mirror; -ReleaseBase is ignored" }
     }
 
     & $exe @installArgs
@@ -214,7 +214,8 @@ try {
         if ($userPath) { $entries = $userPath -split ';' | Where-Object { $_ } }
         if ($entries -notcontains $bin) {
             [Environment]::SetEnvironmentVariable('Path', (($entries + $bin) -join ';'), 'User')
-            Write-Host "added $bin to the user PATH; open a new terminal to run metacodes"
+            Write-Verbose "install.ps1: added $bin to the user PATH"
+            Write-Host "  Open a new terminal, then run: metacodes"
         }
     }
 }

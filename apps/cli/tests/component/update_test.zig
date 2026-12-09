@@ -615,7 +615,7 @@ test "update: the TinyKG repin prints nothing when it succeeds and all it printe
         platform.paths.setEnv(KG_EXIT_ENV, code);
         const outcome = try env.run(.{});
         const log = env.log.written();
-        try testing.expect(std.mem.indexOf(u8, log, "repinning the TinyKG service") != null);
+        try testing.expect(std.mem.indexOf(u8, log, "repinning the TinyKG service (") == null);
         if (std.mem.eql(u8, code, "0")) {
             try testing.expect(std.mem.indexOf(u8, log, "TinyKG configured.") == null);
             try testing.expect(std.mem.indexOf(u8, log, "kg install diagnostic") == null);
@@ -627,6 +627,35 @@ test "update: the TinyKG repin prints nothing when it succeeds and all it printe
             try testing.expect(std.mem.indexOf(u8, outcome.notes[0], "repinning the TinyKG service failed") != null);
         }
     }
+}
+
+test "update: a release update prints the new version and how to run it; --verbose the details" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.publish(.{ .version = "1.1.0" }, false);
+    try env.setLatest("1.1.0");
+
+    try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+    _ = try env.run(.{});
+    try testing.expectEqualStrings("update: metacodes 1.0.0 → 1.1.0\nmetacodes 1.1.0 is updated.\n  run: metacodes\n", env.log.written());
+
+    _ = try env.run(.{});
+    try testing.expectEqualStrings("update: metacodes 1.1.0 is up to date\n", env.log.written());
+
+    try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+    _ = try env.run(.{ .verbose = true });
+    const verbose = env.log.written();
+    for ([_][]const u8{ "checking ", "downloading metacodes-1.1.0-", "SHA-256 matches the release", "metacodes 1.1.0 is installed at " }) |line| {
+        try testing.expect(std.mem.indexOf(u8, verbose, line) != null);
+    }
+    try testing.expect(std.mem.indexOf(u8, verbose, "is updated.") == null);
+
+    try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+    platform.paths.setEnv(EXIT_ENV, "4");
+    try testing.expectError(error.InstallFailed, env.run(.{}));
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), "the installer exited with 4") != null);
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), "error: install failed (ProbeExit)\n") != null);
 }
 
 test "update: --verbose reaches a release unit whose installer names it, and only then" {

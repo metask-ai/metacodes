@@ -45,6 +45,7 @@ pub const Options = struct {
     no_sdk: bool = false,
     ignore_running: bool = false,
     verbose: bool = false,
+    command: []const u8 = "metacodes",
     /// A leading `--state-dir`: the TinyKG repin must look at the same root
     /// the user's sessions do.
     state_dir: ?[]const u8 = null,
@@ -275,17 +276,21 @@ pub fn hostTargetId() []const u8 {
 pub const Log = struct {
     w: *std.Io.Writer,
     label: []const u8 = "update",
+    full: bool = true,
 
     pub fn note(self: Log, comptime fmt: []const u8, args: anytype) void {
         self.w.print("{s}: ", .{self.label}) catch {};
         self.w.print(fmt ++ "\n", args) catch {};
         self.w.flush() catch {};
     }
+
+    pub fn detail(self: Log, comptime fmt: []const u8, args: anytype) void {
+        if (self.full) self.note(fmt, args);
+    }
 };
 
 /// `arena` owns everything returned.
 pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, out: *std.Io.Writer) !Outcome {
-    const log: Log = .{ .w = out };
     const prefix = options.prefix;
     const measurement = install.measure(arena, io, prefix) catch |err| return switch (err) {
         error.NoInstallRecord => error.NotAnInstall,
@@ -293,6 +298,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, out: *std.Io.
         else => err,
     };
     if (measurement.record.invalid_update_source) return error.InvalidUpdateSource;
+    const log: Log = .{ .w = out, .full = options.verbose or measurement.record.update_source == .checkout };
 
     const channel = if (measurement.manifest) |manifest| manifest.release.channel else "";
     switch (measurement.record.update_source) {
@@ -392,7 +398,7 @@ fn runRelease(
     errdefer |err| reportFetch(log, report, base, err);
 
     const latest: ?release_fetch.Located = if (options.version == null) blk: {
-        log.note("checking {s} for the latest release", .{base});
+        log.detail("checking {s} for the latest release", .{base});
         break :blk try fetcher.latest(arena, base, &report);
     } else null;
     const target = options.version orelse latest.?.tag;
@@ -401,7 +407,7 @@ fn runRelease(
     outcome.to = plan.tag;
     switch (plan.action) {
         .up_to_date => {
-            log.note("metacodes {s} is up to date ({s})", .{ installed, base });
+            if (log.full) log.note("metacodes {s} is up to date ({s})", .{ installed, base }) else log.note("metacodes {s} is up to date", .{installed});
             return outcome;
         },
         .newer_installed => {
@@ -432,7 +438,7 @@ fn runRelease(
     const target_id = if (measurement.manifest) |manifest| (if (manifest.target.id.len > 0) manifest.target.id else hostTargetId()) else hostTargetId();
     const want_sdk = measurement.sdk != null and !options.no_sdk;
     const assets = try release_fetch.selectAssets(arena, sums, plan.tag, target_id, want_sdk);
-    if (assets.sdk_missing) log.note("release {s} carries no AgentCore SDK for {s}; the installed SDK stays", .{ plan.tag, target_id });
+    if (assets.sdk_missing) log.detail("release {s} carries no AgentCore SDK for {s}; the installed SDK stays", .{ plan.tag, target_id });
 
     const staging = try stagingDir(arena, io, update_dir);
     defer std.Io.Dir.cwd().deleteTree(io, staging) catch {};
@@ -473,9 +479,23 @@ fn runRelease(
     try delegate(arena, io, prefix, argv.items, log);
     outcome.sdk = sdk_root != null;
     try repinTinyKg(arena, io, options, measurement.manifest, unit_manifest, log, &outcome);
-    log.note("metacodes {s} is installed at {s}; changes: {s}", .{ plan.tag, prefix, try std.fs.path.join(arena, &.{ prefix, "share", "doc", try std.fmt.allocPrint(arena, "CHANGELOG-{s}.md", .{plan.tag}) }) });
+    if (log.full) {
+        log.note("metacodes {s} is installed at {s}; changes: {s}", .{ plan.tag, prefix, try std.fs.path.join(arena, &.{ prefix, "share", "doc", try std.fmt.allocPrint(arena, "CHANGELOG-{s}.md", .{plan.tag}) }) });
+    } else {
+        log.w.print("metacodes {s} is updated.\n  run: {s}\n", .{ plan.tag, options.command }) catch {};
+        log.w.flush() catch {};
+    }
     if (running.len > 0) log.note("{d} session(s) still run the previous version; restart them", .{running.len});
     return outcome;
+}
+
+pub fn commandName(arena: std.mem.Allocator, io: std.Io, exe: []const u8) []const u8 {
+    const fallback = "metacodes";
+    const launcher = platform.paths.launcherEnv() orelse return fallback;
+    const body = std.Io.Dir.cwd().readFileAlloc(io, launcher, arena, .limited(64 << 10)) catch return fallback;
+    const target = (install.launcherTarget(arena, body) catch return fallback) orelse return fallback;
+    if (!samePath(target, exe)) return fallback;
+    return install.commandOf(launcher);
 }
 
 pub const user_agent = "metacodes-update/" ++ @import("metacodes-base").version.semver;
@@ -509,9 +529,9 @@ fn stageArchive(
     const format = unit_archive.Format.of(asset.name) orelse return error.StagedUnitMismatch;
     const archive = try std.fs.path.join(arena, &.{ staging, asset.name });
     const url = try files.url(arena, tag, asset.name);
-    log.note("downloading {s}", .{asset.name});
+    log.detail("downloading {s}", .{asset.name});
     const bytes = try fetcher.download(arena, io, url, archive, release_fetch.max_archive_bytes, asset.sha256, report);
-    log.note("{s}: {d} bytes, SHA-256 matches the release", .{ asset.name, bytes });
+    log.detail("{s}: {d} bytes, SHA-256 matches the release", .{ asset.name, bytes });
     const dest = try std.fs.path.join(arena, &.{ staging, sub });
     try std.Io.Dir.cwd().createDirPath(io, dest);
     var archive_report: unit_archive.Report = .{};
@@ -637,7 +657,7 @@ pub fn stopServices(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, se
         };
         try stopped.append(arena, service.pid);
     }
-    log.note("stopping this install's TinyKG service (pid {any})" ++ then, .{stopped.items});
+    log.detail("stopping this install's TinyKG service (pid {any})" ++ then, .{stopped.items});
     const deadline = time.nowMs() + @as(i64, @intCast(wait_ms));
     for (classes.services) |service| {
         while (process_scan.alive(service.pid)) {
@@ -651,9 +671,10 @@ pub fn stopServices(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, se
     return stopped.items;
 }
 
-/// Run an installer with the console inherited. On Windows the running
-/// executable is renamed aside first, and back if the installer failed
-/// before replacing it.
+/// Run an installer: with the console inherited for a development install or
+/// --verbose, else with its output captured and shown only when it fails. On
+/// Windows the running executable is renamed aside first, and back if the
+/// installer failed before replacing it.
 fn delegate(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, argv: []const []const u8, log: Log) !void {
     var aside: ?[]const u8 = null;
     const exe = try std.fs.path.join(arena, &.{ prefix, "bin", if (is_windows) "metacodes.exe" else "metacodes" });
@@ -665,10 +686,8 @@ fn delegate(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, argv: []co
         };
         aside = renamed;
     }
-    const argv_z = try arena.alloc(?[*:0]const u8, argv.len + 1);
-    for (argv, 0..) |arg, i| argv_z[i] = (try arena.dupeZ(u8, arg)).ptr;
-    argv_z[argv.len] = null;
-    const code = pprocess.runInherit(argv_z, true) catch |err| blk: {
+    const argv_z = try zArgv(arena, argv);
+    const code = runInstaller(arena, argv_z, log) catch |err| blk: {
         log.note("cannot run {s}: {s}", .{ argv[0], @errorName(err) });
         break :blk -1;
     };
@@ -680,6 +699,16 @@ fn delegate(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, argv: []co
     }
     log.note("the installer exited with {d}; rerun `metacodes update` to finish", .{code});
     return error.InstallFailed;
+}
+
+fn runInstaller(arena: std.mem.Allocator, argv: []const ?[*:0]const u8, log: Log) !i32 {
+    if (log.full) return pprocess.runInherit(argv, true);
+    const captured = try pprocess.capture(argv, arena, .{ .timeout_ms = 900_000, .inherit_env = true });
+    if (captured.exit_code != 0) {
+        log.w.writeAll(captured.stdout) catch {};
+        log.w.writeAll(captured.stderr) catch {};
+    }
+    return captured.exit_code;
 }
 
 fn renameZ(arena: std.mem.Allocator, from: []const u8, to: []const u8) !void {
@@ -713,7 +742,7 @@ fn repinTinyKg(arena: std.mem.Allocator, io: std.Io, options: Options, old: ?ins
     try argv.append(arena, exe);
     if (options.state_dir) |dir| try argv.appendSlice(arena, &.{ "--state-dir", dir });
     try argv.appendSlice(arena, &.{ "kg", "install" });
-    log.note("the TinyKG binaries changed; repinning the TinyKG service ({s})", .{daemon_config});
+    log.detail("the TinyKG binaries changed; repinning the TinyKG service ({s})", .{daemon_config});
     const argv_z = try zArgv(arena, argv.items);
     if (options.verbose) {
         const code = pprocess.runInherit(argv_z, true) catch -1;
