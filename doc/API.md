@@ -1296,6 +1296,17 @@ in slot order at the upper bound before any thread runs, so which call is
 deferred never depends on scheduling and provider-visible bytes stay a pure
 function of the request.
 
+On Windows, a completed Bash channel that is not valid UTF-8 is decoded
+before it is budgeted: first in the ANSI code page (`GetACP`), then in the OEM
+code page (`GetOEMCP`) when it differs, with `MultiByteToWideChar` refusing
+invalid sequences. Text that decodes reaches the model as
+`<channel>_encoding: "utf-8"` with `<channel>_source_encoding` naming the code
+page (`"cp936"`), and its preview, byte counts, SHA-256 and stored artifact are
+the decoded UTF-8 text. Output that no code page decodes, or that decodes to a
+C0 control character other than tab, carriage return or newline, keeps its
+original bytes and stays `base64`. Valid UTF-8 is never converted, a spool
+larger than 16 MiB is not decoded, and other platforms do not decode (#1292).
+
 No staging path is model-visible from Bash at all - not on a completed
 channel, not in the auto-backgrounded snapshot, and not on the explicit
 `run_in_background` response. All three handed one back for `Read` until they
