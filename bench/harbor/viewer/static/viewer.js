@@ -3220,8 +3220,7 @@ function runForm(c, refreshForm, dialog, close) {
       cfg.requires_hf_token ? h('div', { class: 'dataset-meta' },
         '受限数据集：需先在 Hugging Face 同意条款（非商业用途），再提供 HF_TOKEN：',
         cfg.terms_url ? h('a', { href: cfg.terms_url, target: '_blank', rel: 'noopener noreferrer', text: cfg.terms_url }) : null) : null,
-      cfg.mode === 'import' ? h('div', { class: 'dataset-meta', text: '请填写已授权的题库与验证器目录。' })
-        : h('div', { class: 'dataset-row' }, prepareBtn, tokenInput, endpointInput),
+      h('div', { class: 'dataset-row' }, prepareBtn, tokenInput, endpointInput),
       h('div', { class: 'dataset-row' }, pathInput, saveBtn, clearBtn),
       feedbackEl,
       jobSlot,
