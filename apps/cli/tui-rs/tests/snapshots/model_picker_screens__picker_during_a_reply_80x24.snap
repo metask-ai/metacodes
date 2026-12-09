@@ -2,7 +2,7 @@
 source: tests/model_picker_screens.rs
 expression: screen(&d)
 ---
-"╭─ metacodes v0.17.1-dev ─────────────────────────────────────────────────────╮ "
+"╭─ metacodes v0.0.0-test ─────────────────────────────────────────────────────╮ "
 "│  fake-model · scripted kernel                                               │ "
 "│  /work/project                                                              │ "
 "╰─────────────────────────────────────────────────────────────────────────────╯ "
