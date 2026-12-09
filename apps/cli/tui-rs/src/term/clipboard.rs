@@ -20,12 +20,28 @@ pub enum CopyNotice {
 
 impl CopyNotice {
     pub fn text(self) -> String {
+        self.forms().swap_remove(0)
+    }
+
+    pub fn forms(self) -> Vec<String> {
         match self {
-            CopyNotice::SystemClipboard { chars } => format!("✓ Copied {}", char_count(chars)),
-            CopyNotice::TerminalClipboard { chars } => {
-                format!("✓ Sent {} to the terminal's clipboard", char_count(chars))
+            CopyNotice::SystemClipboard { chars } => {
+                let count = char_count(chars);
+                vec![format!("✓ Copied {count}"), format!("✓ {count}")]
             }
-            CopyNotice::TmuxDropped => "! tmux did not pass it on: set-clipboard on".to_string(),
+            CopyNotice::TerminalClipboard { chars } => {
+                let count = char_count(chars);
+                vec![
+                    format!("✓ Sent {count} to the terminal's clipboard"),
+                    format!("✓ Sent {count}"),
+                    format!("✓ {count}"),
+                ]
+            }
+            CopyNotice::TmuxDropped => vec![
+                "! tmux did not pass it on: set-clipboard on".to_string(),
+                "! tmux: set-clipboard on".to_string(),
+                "! set-clipboard on".to_string(),
+            ],
         }
     }
 

@@ -181,3 +181,61 @@ fn copy_notices_above_the_box_60x12() {
     }
     insta::assert_snapshot!(screens.join("\n\n"));
 }
+
+#[test]
+fn copy_notices_fit_a_narrow_terminal() {
+    use metacodes_tui::term::clipboard::CopyNotice;
+    use unicode_width::UnicodeWidthStr;
+    let chars = std::num::NonZeroUsize::new(2_207).unwrap();
+    let notices = [
+        CopyNotice::SystemClipboard { chars },
+        CopyNotice::TerminalClipboard { chars },
+        CopyNotice::TmuxDropped,
+    ];
+    for (width, expected) in [
+        (
+            40,
+            [
+                "✓ Copied 2,207 chars",
+                "✓ Sent 2,207 chars",
+                "! tmux: set-clipboard on",
+            ],
+        ),
+        (
+            20,
+            [
+                "✓ Copied 2,207 chars",
+                "✓ Sent 2,207 chars",
+                "! set-clipboard on",
+            ],
+        ),
+    ] {
+        for (notice, text) in notices.into_iter().zip(expected) {
+            let mut d = driver("", width, 12, 0, "");
+            d.event(Event::Copied(Some(notice)));
+            assert_eq!(d.notice().as_deref(), Some(text), "{width} columns");
+            let y = usize::from(metacodes_tui::view::layout(&d.state).notice.y);
+            let rows = d.rows();
+            assert!(rows[y].ends_with(text), "{width}: {:?}", rows[y]);
+            assert!(rows[y + 1].starts_with('─'), "{width}: {:?}", rows[y + 1]);
+            assert!(rows.iter().all(|r| r.width() <= usize::from(width)));
+        }
+    }
+}
+
+#[test]
+fn a_notice_wider_than_every_form_is_cut_by_display_width() {
+    use metacodes_tui::app::fit_notice;
+    use metacodes_tui::term::clipboard::CopyNotice;
+    let chars = std::num::NonZeroUsize::new(1_234_567).unwrap();
+    assert_eq!(
+        fit_notice(CopyNotice::SystemClipboard { chars }.forms(), 8),
+        "✓ 1,234,"
+    );
+    assert_eq!(
+        fit_notice(CopyNotice::TerminalClipboard { chars }.forms(), 17),
+        "✓ 1,234,567 chars"
+    );
+    assert_eq!(fit_notice(vec!["中文中文".to_string()], 5), "中文");
+    assert_eq!(fit_notice(CopyNotice::TmuxDropped.forms(), 0), "");
+}

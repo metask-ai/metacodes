@@ -238,12 +238,28 @@ pub struct Notice {
 }
 
 impl Notice {
-    fn dim(text: &'static str) -> Self {
+    fn dim(text: &'static str, width: usize) -> Self {
         Self {
-            text: Cow::Borrowed(text),
+            text: Cow::Borrowed(crate::text::truncate_to_width(text, width).trim_end()),
             tone: NoticeTone::Dim,
         }
     }
+}
+
+pub fn fit_notice(forms: Vec<String>, width: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+    let last = forms.len().saturating_sub(1);
+    for (i, form) in forms.into_iter().enumerate() {
+        if form.width() <= width {
+            return form;
+        }
+        if i == last {
+            return crate::text::truncate_to_width(&form, width)
+                .trim_end()
+                .to_string();
+        }
+    }
+    String::new()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -595,11 +611,12 @@ impl UiState {
     }
 
     pub fn above_box_notice(&self) -> Option<Notice> {
+        let width = usize::from(self.width);
         if self.press_active(PressKind::ClearInput) {
-            Some(Notice::dim("Esc again to clear"))
+            Some(Notice::dim("Esc again to clear", width))
         } else if let Some(notice) = self.copied.filter(|_| !self.is_generating()) {
             Some(Notice {
-                text: Cow::Owned(notice.text()),
+                text: Cow::Owned(fit_notice(notice.forms(), width)),
                 tone: if notice.warns() {
                     NoticeTone::Warn
                 } else {
@@ -607,7 +624,7 @@ impl UiState {
                 },
             })
         } else if self.paste_hint && !self.is_generating() {
-            Some(Notice::dim("Ctrl+Y to paste deleted text"))
+            Some(Notice::dim("Ctrl+Y to paste deleted text", width))
         } else {
             None
         }

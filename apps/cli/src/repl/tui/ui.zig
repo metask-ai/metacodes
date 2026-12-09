@@ -451,29 +451,65 @@ pub const NoticeLine = struct {
     text: []const u8,
 };
 
-pub const NoticeBuf = [128]u8;
+pub const NoticeBuf = [256]u8;
 
-pub fn noticeLine(buf: *NoticeBuf, th: Theme, notice: AboveBoxNotice) NoticeLine {
-    const copied = switch (notice) {
-        .hint => |text| return .{ .style = th.dim, .text = text },
-        .copied => |copied| copied,
-    };
+pub fn noticeLine(buf: *NoticeBuf, th: Theme, notice: AboveBoxNotice, cols: usize) NoticeLine {
+    var forms: [3][]const u8 = undefined;
+    var count: usize = 0;
+    var style: []const u8 = th.dim;
     var w: std.Io.Writer = .fixed(buf);
-    const style = switch (copied) {
-        .system_clipboard => |chars| blk: {
-            w.print("{s} Copied ", .{th.icon_check}) catch unreachable;
-            writeCharCount(&w, chars) catch unreachable;
-            break :blk th.accent;
+    switch (notice) {
+        .hint => |text| {
+            forms[0] = text;
+            count = 1;
         },
-        .terminal_clipboard => |chars| blk: {
-            w.print("{s} Sent ", .{th.icon_check}) catch unreachable;
-            writeCharCount(&w, chars) catch unreachable;
-            w.writeAll(" to the terminal's clipboard") catch unreachable;
-            break :blk th.accent;
+        .copied => |copied| switch (copied) {
+            .system_clipboard => |chars| {
+                forms[0] = countForm(&w, th.icon_check, "Copied ", chars, "");
+                forms[1] = countForm(&w, th.icon_check, "", chars, "");
+                count = 2;
+                style = th.accent;
+            },
+            .terminal_clipboard => |chars| {
+                forms[0] = countForm(&w, th.icon_check, "Sent ", chars, " to the terminal's clipboard");
+                forms[1] = countForm(&w, th.icon_check, "Sent ", chars, "");
+                forms[2] = countForm(&w, th.icon_check, "", chars, "");
+                count = 3;
+                style = th.accent;
+            },
+            .tmux_dropped => {
+                forms = .{ "! tmux did not pass it on: set-clipboard on", "! tmux: set-clipboard on", "! set-clipboard on" };
+                count = 3;
+                style = th.warn;
+            },
         },
-        .tmux_dropped => return .{ .style = th.warn, .text = "! tmux did not pass it on: set-clipboard on" },
-    };
-    return .{ .style = style, .text = w.buffered() };
+    }
+    for (forms[0..count]) |text| {
+        if (term.displayWidth(text) <= cols) return .{ .style = style, .text = text };
+    }
+    return .{ .style = style, .text = prefixWithin(forms[count - 1], cols) };
+}
+
+fn countForm(w: *std.Io.Writer, mark: []const u8, verb: []const u8, chars: usize, tail: []const u8) []const u8 {
+    const start = w.end;
+    w.print("{s} {s}", .{ mark, verb }) catch unreachable;
+    writeCharCount(w, chars) catch unreachable;
+    w.writeAll(tail) catch unreachable;
+    return w.buffer[start..w.end];
+}
+
+fn prefixWithin(text: []const u8, cols: usize) []const u8 {
+    const view = std.unicode.Utf8View.init(text) catch return text[0..@min(text.len, cols)];
+    var it = view.iterator();
+    var used: usize = 0;
+    var end: usize = 0;
+    while (it.nextCodepointSlice()) |slice| {
+        const width = term.displayWidth(slice);
+        if (used + width > cols) break;
+        used += width;
+        end += slice.len;
+    }
+    return std.mem.trimEnd(u8, text[0..end], " ");
 }
 
 pub fn writeCharCount(w: *std.Io.Writer, chars: usize) std.Io.Writer.Error!void {
@@ -890,24 +926,47 @@ test "the notice above the box after a copy says where the text went" {
     for (cases) |c| {
         p.copied = c.notice;
         const notice = aboveBoxNotice(&state).?;
-        const dark = noticeLine(&buf, theme_mod.dark, notice);
+        const dark = noticeLine(&buf, theme_mod.dark, notice, 80);
         try testing.expectEqualStrings(c.unicode, dark.text);
         try testing.expectEqualStrings(if (c.warns) theme_mod.dark.warn else theme_mod.dark.accent, dark.style);
-        const light = noticeLine(&buf, theme_mod.light, notice);
+        const light = noticeLine(&buf, theme_mod.light, notice, 80);
         try testing.expectEqualStrings(c.unicode, light.text);
         try testing.expectEqualStrings(if (c.warns) theme_mod.light.warn else theme_mod.light.accent, light.style);
-        const no_color = noticeLine(&buf, theme_mod.select(.dark, .none), notice);
+        const no_color = noticeLine(&buf, theme_mod.select(.dark, .none), notice, 80);
         try testing.expectEqualStrings(c.unicode, no_color.text);
         try testing.expectEqualStrings("", no_color.style);
-        const mono = noticeLine(&buf, theme_mod.monochrome, notice);
+        const mono = noticeLine(&buf, theme_mod.monochrome, notice, 80);
         try testing.expectEqualStrings(c.ascii, mono.text);
         try testing.expectEqualStrings("", mono.style);
     }
     p.copied = null;
     p.paste_hint = true;
-    const hint = noticeLine(&buf, theme_mod.dark, aboveBoxNotice(&state).?);
+    const hint = noticeLine(&buf, theme_mod.dark, aboveBoxNotice(&state).?, 80);
     try testing.expectEqualStrings("Ctrl+Y to paste deleted text", hint.text);
     try testing.expectEqualStrings(theme_mod.dark.dim, hint.style);
+}
+
+test "a copy notice too wide for the terminal drops its trailing words, then cuts by display width" {
+    const theme_mod = @import("theme.zig");
+    var buf: NoticeBuf = undefined;
+    const sent: AboveBoxNotice = .{ .copied = .{ .terminal_clipboard = 2207 } };
+    try testing.expectEqualStrings("✓ Sent 2,207 chars to the terminal's clipboard", noticeLine(&buf, theme_mod.dark, sent, 46).text);
+    try testing.expectEqualStrings("✓ Sent 2,207 chars", noticeLine(&buf, theme_mod.dark, sent, 45).text);
+    try testing.expectEqualStrings("✓ Sent 2,207 chars", noticeLine(&buf, theme_mod.dark, sent, 40).text);
+    try testing.expectEqualStrings("✓ 2,207 chars", noticeLine(&buf, theme_mod.dark, sent, 17).text);
+    try testing.expectEqualStrings("+ 2,207 chars", noticeLine(&buf, theme_mod.monochrome, sent, 13).text);
+    try testing.expectEqualStrings("✓ 2,207", noticeLine(&buf, theme_mod.dark, sent, 8).text);
+    const copied: AboveBoxNotice = .{ .copied = .{ .system_clipboard = 1_234_567 } };
+    try testing.expectEqualStrings("✓ Copied 1,234,567 chars", noticeLine(&buf, theme_mod.dark, copied, 40).text);
+    try testing.expectEqualStrings("✓ 1,234,567 chars", noticeLine(&buf, theme_mod.dark, copied, 20).text);
+    try testing.expectEqualStrings("✓ 1,234,", noticeLine(&buf, theme_mod.dark, copied, 8).text);
+    const tmux: AboveBoxNotice = .{ .copied = .tmux_dropped };
+    try testing.expectEqualStrings("! tmux: set-clipboard on", noticeLine(&buf, theme_mod.dark, tmux, 40).text);
+    try testing.expectEqualStrings("! set-clipboard on", noticeLine(&buf, theme_mod.dark, tmux, 20).text);
+    try testing.expectEqualStrings("! set-cli", noticeLine(&buf, theme_mod.dark, tmux, 9).text);
+    try testing.expectEqualStrings("Ctrl+Y to paste", noticeLine(&buf, theme_mod.dark, .{ .hint = "Ctrl+Y to paste deleted text" }, 16).text);
+    try testing.expectEqualStrings("中文", noticeLine(&buf, theme_mod.dark, .{ .hint = "中文中文" }, 5).text);
+    try testing.expectEqualStrings("", noticeLine(&buf, theme_mod.dark, tmux, 0).text);
 }
 
 test "the copy notice writes its count with thousands separators" {

@@ -10,18 +10,6 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
-### Changed
-
-- **The drag-to-copy notice says how much was copied.** After a mouse drag
-  copies text, `metacodes-tui` and the Zig REPL show `✓ Copied 2,207 chars`
-  in the accent color instead of a dim `Copied to clipboard`, and
-  `✓ Sent 2,207 chars to the terminal's clipboard` when OSC 52 was the only
-  way. The count is in characters with thousands separators (`1 char`,
-  `中文` counts 2). Inside a tmux that drops OSC 52 the notice reads
-  `! tmux did not pass it on: set-clipboard on` in the warning color. The
-  monochrome theme writes `+` for `✓`; what is copied and where it goes is
-  unchanged ([doc/TERMINAL_SETUP.md](doc/TERMINAL_SETUP.md)).
-
 ### Fixed
 
 - **AgentCore and `--state-dir` take a Windows verbatim path under its plain

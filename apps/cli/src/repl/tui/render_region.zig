@@ -1230,19 +1230,7 @@ pub const RenderRegion = struct {
         new_rows += task_tab_rows;
 
         // -- 框上方右对齐提示(对齐 cc):`Esc again to clear` / DIFF#9 `Ctrl+Y to paste deleted text`--
-        if (self.aboveBoxNotice()) |notice| {
-            var notice_buf: ui_mod.NoticeBuf = undefined;
-            const hint = ui_mod.noticeLine(&notice_buf, self.theme, notice);
-            w.writeAll(ansi.clear.line) catch {};
-            const hw = displayWidth(hint.text);
-            if (self.cols > hw) {
-                var g: usize = 0;
-                while (g < self.cols - hw) : (g += 1) w.writeAll(" ") catch {};
-            }
-            w.print("{s}{s}{s}", .{ hint.style, hint.text, self.theme.reset }) catch {};
-            w.writeAll("\r\n") catch {};
-            new_rows += 1;
-        }
+        new_rows += self.drawAboveBoxNotice(w);
 
         // -- 上边框 --
         w.writeAll(ansi.clear.line) catch {};
@@ -1399,6 +1387,21 @@ pub const RenderRegion = struct {
     /// 匹配项多于 SLASH_MENU_MAX_ROWS 时按选中项滚动窗口,选中项永远可见;每行按终端宽截断,
     /// 保证"一项一行"(行数是导航与重画的前提)。skill 项在描述后标出来源层级 `(user)`。
     /// 返回新增行数(每行末尾 \r\n,光标停下一行行首供 footer 续画)。调用前光标停下边框下一行行首。
+    fn drawAboveBoxNotice(self: *RenderRegion, w: *std.Io.Writer) u16 {
+        const notice = self.aboveBoxNotice() orelse return 0;
+        var notice_buf: ui_mod.NoticeBuf = undefined;
+        const hint = ui_mod.noticeLine(&notice_buf, self.theme, notice, self.cols);
+        w.writeAll(ansi.clear.line) catch {};
+        const hw = displayWidth(hint.text);
+        if (self.cols > hw) {
+            var g: usize = 0;
+            while (g < self.cols - hw) : (g += 1) w.writeAll(" ") catch {};
+        }
+        w.print("{s}{s}{s}", .{ hint.style, hint.text, self.theme.reset }) catch {};
+        w.writeAll("\r\n") catch {};
+        return 1;
+    }
+
     fn drawSlashMenu(self: *RenderRegion, w: *std.Io.Writer, content: []const u8) u16 {
         const catalog = self.slashCatalog();
         const total = complete.slashFilterCount(catalog, content);
@@ -3784,6 +3787,32 @@ test "slash menu: skills appear, the window follows the selection, rows fit the 
         // Strip the clear-line escape and measure the visible part.
         const visible = if (std.mem.lastIndexOfScalar(u8, line, 'K')) |k| line[k + 1 ..] else line;
         try std.testing.expect(displayWidth(visible) <= 40);
+    }
+}
+
+test "the copy notice fits a narrow terminal on one row" {
+    for ([_]struct { cols: u16, texts: [3][]const u8 }{
+        .{ .cols = 40, .texts = .{ "✓ Copied 2,207 chars", "✓ Sent 2,207 chars", "! tmux: set-clipboard on" } },
+        .{ .cols = 20, .texts = .{ "✓ Copied 2,207 chars", "✓ Sent 2,207 chars", "! set-clipboard on" } },
+    }) |case| {
+        const notices = [_]ui_state_mod.CopyNotice{ .{ .system_clipboard = 2207 }, .{ .terminal_clipboard = 2207 }, .tmux_dropped };
+        for (notices, case.texts) |notice, text| {
+            var r = RenderRegion.init(std.testing.allocator, 2, theme_mod.select(.dark, .none), .none);
+            defer r.deinit();
+            r.cols = case.cols;
+            r.beginInput(.builtin);
+            r.ui.phase.input.copied = notice;
+            var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+            defer out.deinit();
+            try std.testing.expectEqual(@as(u16, 1), r.drawAboveBoxNotice(&out.writer));
+            const line = out.written();
+            try std.testing.expect(std.mem.endsWith(u8, line, "\r\n"));
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, line, "\r\n"));
+            const visible = line[ansi.clear.line.len .. line.len - 2];
+            try std.testing.expect(std.mem.endsWith(u8, visible, text));
+            try std.testing.expectEqual(@as(usize, case.cols), displayWidth(visible));
+            r.endInput();
+        }
     }
 }
 

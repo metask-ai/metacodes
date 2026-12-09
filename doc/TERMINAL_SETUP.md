@@ -249,7 +249,10 @@ and how many characters were copied, right-aligned above the input box:
 
 The count is in characters, so `中文` counts as 2, and a single character
 reads `1 char`. The monochrome theme writes `+` for `✓`, and without color
-the text stays the same.
+the text stays the same. A terminal too narrow for the whole notice gets a
+shorter one on the same row: `✓ Sent 2,207 chars`, then `✓ 2,207 chars`
+(`! tmux: set-clipboard on`, then `! set-clipboard on`), cut to the width
+as a last resort.
 
 ## Multiplexers and remote sessions
 
