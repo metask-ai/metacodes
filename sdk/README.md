@@ -3,14 +3,13 @@
 This directory contains source-free host bindings for the experimental AgentCore
 C ABI v1 revision 31.
 
-The negotiated Session Control tail provides optional `initialize`, with a
+The negotiated Session Control table is 176 bytes. Its optional `initialize` slot takes a
 separate 48-byte SessionInitializeConfigV1 referencing exactly one existing
 create/restore config. It can copy the full public Goal document without changing
 identity or usage. `restore_transcript: 1` binds a checkpoint's committed history
-to the existing recording/paging service. Recording restore requires the optional
-`export_state` slot's schema-2 complete conversation snapshot; legacy schema-1
-model projections are refused for binding. Original export/restore semantics and
-Run budget accounting remain unchanged.
+to the existing recording/paging service. Recording restore accepts complete history from `export_state` (schema 2) or
+`export_increment` (schema 3). For incremental saves, pass the last committed
+digest and retain the returned prefix length of the previous message stream.
 The original discovery profile retains its 144-byte Control table. Probe the tail
 before calling it. Python and Node creation accept a canonical document string as
 `initial_goal_json` and `initialGoalJson`; empty uses their existing creation path.

@@ -9,6 +9,7 @@ use common::*;
 use metacodes_tui::app::splash_play;
 use metacodes_tui::app::splash_play::Clock;
 use metacodes_tui::app::splash_play::Outcome;
+use metacodes_tui::app::splash_play::Woken;
 use metacodes_tui::view::color::ColorCapability;
 use metacodes_tui::view::splash::*;
 use metacodes_tui::view::theme::Variant;
@@ -283,13 +284,17 @@ impl Clock for FakeClock {
     fn now(&mut self) -> Duration {
         self.now
     }
-    fn wait_key(&mut self, until: Duration) -> bool {
+    fn wait_key(&mut self, until: Duration) -> Woken {
         self.frames += 1;
         self.now = until;
         if Some(self.frames) == self.resize_at_frame {
             self.size = (self.size.0 - 1, self.size.1);
         }
-        Some(self.frames) == self.key_at_frame
+        if Some(self.frames) == self.key_at_frame {
+            Woken::Key
+        } else {
+            Woken::Due
+        }
     }
     fn size(&mut self) -> Option<(u16, u16)> {
         Some(self.size)
@@ -316,11 +321,14 @@ fn played(c: &mut FakeClock) -> (Outcome, Option<Vec<String>>, Vec<u8>) {
     )
     .unwrap();
     let l = layout_for(100, 30).unwrap();
-    let (outcome, lines) = splash_play::play(&mut term, l, STYLE, 3, c).unwrap();
+    let played = splash_play::play(&mut term, l, STYLE, 3, c).unwrap();
+    assert_eq!(played.frames, c.frames);
     let bytes = sink.0.lock().unwrap().clone();
     (
-        outcome,
-        lines.map(|ls| ls.iter().map(|l| l.to_string()).collect()),
+        played.outcome,
+        played
+            .wordmark
+            .map(|ls| ls.iter().map(|l| l.to_string()).collect()),
         bytes,
     )
 }
