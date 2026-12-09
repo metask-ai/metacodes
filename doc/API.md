@@ -897,8 +897,23 @@ removable by running uninstall again), and 2 means a usage error.
   built-in interface` and starts the `metacodes` beside it with the same
   arguments and `METACODES_TUI=zig` (and `METACODES_NO_UPDATE_CHECK=1` when
   `metacodes` handed it over, which already offered the update), whose exit
-  code it exits with. A bad value for an argument it takes is refused with
-  exit 2, and so is an unknown argument when no `metacodes` sits beside it.
+  code it exits with. `METACODES_OPENAI_PROTOCOL`, `METACODES_RECORD_DIR`
+  and `METACODES_LONG_HORIZON_ARM`, which only the built-in interface reads,
+  hand the session back the same way when set (even to an empty value), with
+  `note: metacodes-tui does not read <name>; using the built-in interface`.
+  A missing or bad value for an argument it takes is refused with exit 2
+  (`error: missing value for <flag>`), before any hand-back, and so is an
+  unknown argument or one of those variables when no `metacodes` sits beside
+  it. When its input is a pipe or `TERM` is `dumb`, `metacodes-tui` answers
+  permission requests and questions from the file `METACODES_ANSWERS` names,
+  one answer per non-empty line, in order, as the built-in REPL does: an
+  answer that starts with `y` or `a` (either case) allows once and any other
+  denies, writing `[Permission] <tool>: queued answer '<answer>' -> allowed`
+  (or `denied`) to stderr; a question takes an option number, comma-separated
+  numbers for one that allows several, or the line as its answer. Once the
+  answers run out a permission request is denied and a question takes its
+  first option. A file it cannot read is a warning on stderr; without the
+  variable it refuses every request.
 `metacodes --resume <id>` starts the interactive REPL as a stored session of
 the working directory (an id or id prefix, the rule `/resume <id>` uses) with
 its conversation, goal and model route restored, and appends to the same

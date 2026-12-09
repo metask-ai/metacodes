@@ -468,7 +468,21 @@ fn run_line_mode<K: Kernel>(
     state.theme = crate::view::theme::Theme::new(variant, cap);
     let mut out = io::stdout().lock();
     let mut input = line_input()?;
+    let mut queue = match super::answer_queue::AnswerQueue::from_env(std::env::var_os(
+        super::answer_queue::ENV,
+    )) {
+        Some(Ok(queue)) => Some(queue),
+        Some(Err(why)) => {
+            eprintln!("warning: {why}");
+            None
+        }
+        None => None,
+    };
+    let mut notes = io::stderr();
     let mut mode = super::lines::LineMode::new(&mut state, &mut kernel, width);
+    if let Some(queue) = queue.as_mut() {
+        mode = mode.answering(queue, &mut notes);
+    }
     mode.banner(stdout_tty, &mut out)?;
     let mut recv = |wait: Duration| {
         if crate::term::take_interrupt() {

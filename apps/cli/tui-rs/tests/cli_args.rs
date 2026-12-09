@@ -106,6 +106,32 @@ fn flag_values_are_checked_with_the_zig_wording() {
 }
 
 #[test]
+fn a_flag_without_its_value_is_refused_and_not_ignored() {
+    for flag in [
+        "--model",
+        "--base-url",
+        "--api-key",
+        "--settings",
+        "--allowedTools",
+        "--allowed-tools",
+        "--disallowedTools",
+        "--disallowed-tools",
+        "--add-dir",
+    ] {
+        for args in [vec!["--demo", flag], vec![flag]] {
+            let (code, out, err) = run(&args);
+            assert_eq!(code, 2, "{args:?}: {out}{err}");
+            assert_eq!(
+                err,
+                format!("error: missing value for {flag} (use --help to list supported flags)\n"),
+                "{args:?}"
+            );
+            assert_eq!(out, "", "{args:?}");
+        }
+    }
+}
+
+#[test]
 fn help_lists_the_zig_flags() {
     let (code, out, _) = run(&["--help"]);
     assert_eq!(code, 0);

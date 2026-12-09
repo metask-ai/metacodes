@@ -10,6 +10,31 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Fixed
+
+- **`metacodes-tui` refuses a flag that is missing its value (#1302).**
+  `--model`, `--base-url`, `--api-key`, `--settings`, `--allowedTools`,
+  `--disallowedTools` and `--add-dir` (and their dashed spellings) given last
+  without a value were ignored and the session started without them. They now
+  stop with `error: missing value for <flag> (use --help to list supported
+  flags)` and exit 2, as the other flags and the built-in interface's flags
+  already did ([doc/API.md](doc/API.md#cli-surface)).
+- **`metacodes-tui` no longer ignores `METACODES_OPENAI_PROTOCOL`,
+  `METACODES_RECORD_DIR` and `METACODES_LONG_HORIZON_ARM` (#1302).** It reads
+  none of them, so a session started with one set ran without it. Like
+  `--openai-protocol` and `--record`, each now hands the session to the
+  built-in interface beside it, which reads it, after `note: metacodes-tui
+  does not read <name>; using the built-in interface`; with no `metacodes`
+  beside it, it exits 2.
+- **Piped `metacodes-tui` sessions take their answers from
+  `METACODES_ANSWERS` (#1302).** With its input a pipe or `TERM=dumb`, it
+  refused every permission request and question even when
+  `METACODES_ANSWERS` named an answer file. It now answers them from that
+  file in order, as the built-in REPL does: `y` or `a` allows once and
+  anything else denies, a question takes an option number (comma-separated
+  for several) or the line itself, and once the file runs out a permission
+  is denied and a question takes its first option.
+
 ## 0.18.0 — 2026-12-08
 
 ### Added
